@@ -105,14 +105,23 @@ impl MasterKeyProvider {
         &self,
         organization: &OrganizationId,
     ) -> Result<Zeroizing<[u8; KEY_LEN]>, KeyProviderError> {
-        let salt = Salt::new(hkdf::HKDF_SHA256, b"tarantula-agent/org-key-salt/v1");
-        let prk = salt.extract(&self.master_key[..]);
-        let info: [&[u8]; 2] = [
+        self.derive(&[
             b"tarantula-agent/org-key/v1",
             organization.as_str().as_bytes(),
-        ];
+        ])
+    }
+
+    /// Key that seals the AGENT's own TLS identity at rest (`identity` module).
+    /// Independent from every organization key.
+    pub fn identity_seal_key(&self) -> Result<Zeroizing<[u8; KEY_LEN]>, KeyProviderError> {
+        self.derive(&[b"tarantula-agent/identity-seal/v1"])
+    }
+
+    fn derive(&self, info: &[&[u8]]) -> Result<Zeroizing<[u8; KEY_LEN]>, KeyProviderError> {
+        let salt = Salt::new(hkdf::HKDF_SHA256, b"tarantula-agent/org-key-salt/v1");
+        let prk = salt.extract(&self.master_key[..]);
         let derived = prk
-            .expand(&info, OutputLength(KEY_LEN))
+            .expand(info, OutputLength(KEY_LEN))
             .map_err(|_| KeyProviderError::ProtectionFailed)?;
         let mut key = Zeroizing::new([0_u8; KEY_LEN]);
         derived
@@ -376,6 +385,21 @@ mod tests {
             .unwrap();
         assert_eq!(*a, *again);
         assert_ne!(*a, *b);
+    }
+
+    #[test]
+    fn identity_seal_key_is_stable_and_independent_from_organization_keys() {
+        let provider = MasterKeyProvider::from_master_key(Zeroizing::new([0x31; KEY_LEN]));
+        let seal = provider.identity_seal_key().unwrap();
+        assert_eq!(*seal, *provider.identity_seal_key().unwrap());
+        let other = MasterKeyProvider::from_master_key(Zeroizing::new([0x32; KEY_LEN]));
+        assert_ne!(*seal, *other.identity_seal_key().unwrap());
+        assert_ne!(
+            *seal,
+            *provider
+                .organization_key(&OrganizationId::new("org-a").unwrap())
+                .unwrap()
+        );
     }
 
     #[test]
