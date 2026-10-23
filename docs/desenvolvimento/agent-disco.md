@@ -45,6 +45,21 @@ Executado no Windows: testes unitários e `tests/storage_guard.rs` com medidor i
 
 Não executado: volume pequeno real no Windows (VHD), Windows Server, cotas por organização (não há valor aprovado; a política atua por volume), desempenho da purga com milhões de linhas, `statvfs` em NFS/overlay com cotas.
 
+## Revisão do Sênior (M2, M3, M5, B1, B4, B5)
+
+- **M2**: `enqueue` (coleta nova, inclusive `record_tcp_status` fora da agenda) respeita a pausa e devolve `SpoolError::StoragePaused` sem tocar na reserva. `enqueue_critical` (diagnóstico, reposição da âncora) e `apply_receipt` continuam com o volume pausado e usam a reserva em ENOSPC (única repetição, em `StorageGuard::critical`).
+- **M3**: `allows_new_work()` lê o estado em cache; a reserva de ocorrências o consulta **antes** de abrir a transação. Quem mede é o monitor (`maintain`: `evaluate` + recriação da reserva de 64 MiB em `spawn_blocking`, fora da trava de estado e de qualquer transação). `evaluate` só mede e faz `stat`. Consequência: o estado pode atrasar até `check_interval_seconds` (10 s); a escrita crítica em ENOSPC continua libertando a reserva na hora.
+- **M5**: a purga apaga um lote (até 256) por transação (um `fsync` por lote). `pending()` filtra no SQL os eventos com recibo retido; os recibos são reabertos (AEAD) **uma vez por processo** (em lotes de 512) para que um recibo adulterado continue sem confirmar evento em silêncio; os novos entram autenticados por `apply_receipt`.
+- **B1**: `apply_receipt` recusa `committed_at_unix_seconds` anterior a 2020-01-01 (`MIN_RECEIPT_COMMIT_UNIX`), inclusive zero e negativos.
+- **B4**: no máximo 8 diagnósticos não gravados por organização (os mais antigos caem) e o aviso `storage_diagnostic_deferred` se repete no máximo a cada 10 min por organização. A tentativa de purga conta antes de consultar a hora (uma consulta por 5 min, mesmo sem tempo comprovado).
+- **B5**: `f_frsize == 0` usa `f_bsize`; o comentário "respeita cota" vale só no Windows.
+
+## Dívida registrada (não feita)
+
+- **M4 — cotas por organização**: aguardam valor de produto; hoje só limiares por volume.
+- Campos de armazenamento no heartbeat (`HeartbeatLoad`): mudança de protocolo (G1), decisão do Gerente.
+- `[storage]` ainda não consta de `agent-servico.md` (arquivo de outra trilha).
+
 ## Limites conhecidos
 
 - O episódio em curso não é persistido entre reinícios: se o processo morre pausado, o diagnóstico daquele episódio se perde (ao reiniciar ainda pausado começa outro).

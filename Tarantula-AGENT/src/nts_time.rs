@@ -178,7 +178,22 @@ fn client_config(config: &NtsTimeSourceConfig) -> NtsClientConfig {
         .with_tls_verification(true)
 }
 
+/// Uma amostra ja aceita (e conferida pela ancora) que as organizacoes que dividem a
+/// fonte podem reaproveitar por pouco tempo, em vez de cada uma consultar o servidor.
+struct CachedSample {
+    boot_id: String,
+    earliest_utc_ms: i64,
+    latest_utc_ms: i64,
+    taken: Instant,
+}
+
+/// Por quanto tempo uma amostra aceita atende outras chamadas (alargando o intervalo).
+const EVIDENCE_REUSE: Duration = Duration::from_secs(15);
+/// Deriva assumida entre o relogio da fonte e o monotonico local (500 ppm).
+const CLOCK_DRIFT_PPM: u128 = 500;
+
 struct Session<E> {
+    last: Option<CachedSample>,
     exchange: E,
     /// A ultima consulta falhou: o material (cookies/chaves) pode ter sido
     /// rotacionado no servidor, entao a proxima amostra refaz o NTS-KE.
@@ -194,6 +209,7 @@ pub struct NtsTimeSource<E: NtsExchange = RkikExchange> {
     session: Mutex<Session<E>>,
     config: NtsTimeSourceConfig,
     anchor: Option<Arc<TimeAnchor>>,
+    reuse_for: Duration,
 }
 
 impl NtsTimeSource {
@@ -209,12 +225,20 @@ impl<E: NtsExchange> NtsTimeSource<E> {
     fn with_exchange(config: NtsTimeSourceConfig, exchange: E) -> Self {
         Self {
             session: Mutex::new(Session {
+                last: None,
                 exchange,
                 stale: false,
             }),
             config,
             anchor: None,
+            reuse_for: EVIDENCE_REUSE,
         }
+    }
+
+    /// Janela em que uma amostra aceita atende novas chamadas sem consultar a fonte.
+    pub fn with_evidence_reuse(mut self, reuse_for: Duration) -> Self {
+        self.reuse_for = reuse_for;
+        self
     }
 
     /// Passa toda amostra autenticada pela ancora de tempo persistente.
@@ -225,6 +249,25 @@ impl<E: NtsExchange> NtsTimeSource<E> {
 
     pub async fn sample(&self, current_boot_id: &str) -> Result<TimeEvidence, NtsTimeSourceError> {
         let mut session = self.session.lock().await;
+        if let Some(cached) = &session.last
+            && cached.boot_id == current_boot_id
+            && cached.taken.elapsed() <= self.reuse_for
+        {
+            // O limite inferior continua valido (o tempo so avanca); o superior cresce
+            // com o tempo decorrido + deriva, entao o intervalo so se alarga.
+            let elapsed_ms = cached.taken.elapsed().as_millis();
+            let growth = elapsed_ms + elapsed_ms * CLOCK_DRIFT_PPM / 1_000_000 + 1;
+            let latest = cached
+                .latest_utc_ms
+                .saturating_add(i64::try_from(growth).unwrap_or(i64::MAX));
+            return TimeEvidence::authenticated_sample(
+                cached.earliest_utc_ms,
+                latest,
+                current_boot_id,
+                cached.taken,
+            )
+            .ok_or(NtsTimeSourceError::InvalidTimeSample);
+        }
         if !session.exchange.is_connected() {
             session.exchange.connect().await?;
         } else if session.stale || session.exchange.needs_more_cookies() {
@@ -267,13 +310,20 @@ impl<E: NtsExchange> NtsTimeSource<E> {
             Instant::now(),
         )
         .ok_or(NtsTimeSourceError::InvalidTimeSample)?;
-        match &self.anchor {
+        let evidence = match &self.anchor {
             Some(anchor) => anchor
                 .vet(evidence)
                 .await
-                .map_err(NtsTimeSourceError::Anchor),
-            None => Ok(evidence),
-        }
+                .map_err(NtsTimeSourceError::Anchor)?,
+            None => evidence,
+        };
+        session.last = Some(CachedSample {
+            boot_id: current_boot_id.to_owned(),
+            earliest_utc_ms: evidence.earliest_utc_ms(),
+            latest_utc_ms: evidence.latest_utc_ms(),
+            taken: evidence.observed_at(),
+        });
+        Ok(evidence)
     }
 }
 
@@ -504,6 +554,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn organizations_sharing_the_source_cause_one_query_not_one_each() {
+        // Quatro organizacoes (um escalonador cada) pedem a hora juntas: so a primeira
+        // consulta o servidor. O roteiro tem UMA resposta; qualquer segunda consulta
+        // falharia com Timeout.
+        let source = Arc::new(source(Fake::new(vec![Ok(snapshot(1_000))])));
+        let (a, b, c, d) = tokio::join!(
+            source.sample("boot"),
+            source.sample("boot"),
+            source.sample("boot"),
+            source.sample("boot")
+        );
+        let samples = [a, b, c, d].map(|result| result.expect("served by one query"));
+        assert!(
+            samples
+                .iter()
+                .all(|s| s.earliest_utc_ms() == samples[0].earliest_utc_ms())
+        );
+        let session = source.session.lock().await;
+        assert!(session.exchange.script.is_empty());
+        assert_eq!(session.exchange.connects, 1);
+    }
+
+    #[tokio::test]
+    async fn a_reused_sample_widens_its_interval_and_expires() {
+        let source = source(Fake::new(vec![Ok(snapshot(1_000)), Ok(snapshot(1_100))]))
+            .with_evidence_reuse(Duration::from_millis(80));
+        let first = source.sample("boot").await.unwrap();
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        let reused = source.sample("boot").await.unwrap();
+        assert_eq!(reused.earliest_utc_ms(), first.earliest_utc_ms());
+        assert!(
+            reused.latest_utc_ms() >= first.latest_utc_ms() + 30,
+            "the upper bound must grow with the elapsed time"
+        );
+        assert_eq!(
+            reused.observed_at(),
+            first.observed_at(),
+            "age keeps counting"
+        );
+        // Outro boot nunca reaproveita; vencida a janela, consulta de novo.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let fresh = source.sample("boot").await.unwrap();
+        assert!(fresh.earliest_utc_ms() > first.latest_utc_ms());
+        assert!(source.sample("other-boot").await.is_err());
+    }
+
+    #[tokio::test]
     async fn authenticated_samples_go_through_the_time_anchor() {
         use crate::{
             log::Logger,
@@ -523,8 +620,9 @@ mod tests {
             .unwrap(),
         );
         // A fonte autentica as duas respostas, mas a segunda esta no passado.
-        let source =
-            source(Fake::new(vec![Ok(snapshot(2_000)), Ok(snapshot(1_000))])).with_anchor(anchor);
+        let source = source(Fake::new(vec![Ok(snapshot(2_000)), Ok(snapshot(1_000))]))
+            .with_anchor(anchor)
+            .with_evidence_reuse(Duration::ZERO);
         assert!(source.sample("boot").await.is_ok());
         assert!(matches!(
             source.sample("boot").await,

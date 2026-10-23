@@ -116,6 +116,7 @@ struct RawTime {
     nts_ke_server: String,
     nts_ke_port: Option<u16>,
     source_uncertainty_ms: u64,
+    ahead_tolerance_seconds: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -155,6 +156,8 @@ pub struct TimeConfig {
     pub nts_ke_server: String,
     pub nts_ke_port: u16,
     pub source_uncertainty: Duration,
+    /// Salto maximo a frente, alem do tempo decorrido, aceito entre duas amostras.
+    pub ahead_tolerance: Duration,
 }
 
 #[derive(Clone, Debug)]
@@ -190,6 +193,9 @@ impl Config {
         validate_host("time.nts_ke_server", &raw.time.nts_ke_server)?;
         if raw.time.nts_ke_port == Some(0) {
             return Err(invalid("time.nts_ke_port", "must be 1..=65535"));
+        }
+        if !(1..=86_400).contains(&raw.time.ahead_tolerance_seconds.unwrap_or(300)) {
+            return Err(invalid("time.ahead_tolerance_seconds", "must be 1..=86400"));
         }
         if !(1..=60_000).contains(&raw.time.source_uncertainty_ms) {
             return Err(invalid("time.source_uncertainty_ms", "must be 1..=60000"));
@@ -238,6 +244,9 @@ impl Config {
                 nts_ke_server: raw.time.nts_ke_server,
                 nts_ke_port: raw.time.nts_ke_port.unwrap_or(DEFAULT_NTS_PORT),
                 source_uncertainty: Duration::from_millis(raw.time.source_uncertainty_ms),
+                ahead_tolerance: Duration::from_secs(
+                    raw.time.ahead_tolerance_seconds.unwrap_or(300),
+                ),
             },
             storage,
             organizations,
@@ -533,6 +542,7 @@ binding_revision = 7
         assert_eq!(config.sync_interval, Duration::from_secs(30));
         assert_eq!(config.scheduler_interval, Duration::from_secs(5));
         assert_eq!(config.time.nts_ke_port, 4460);
+        assert_eq!(config.time.ahead_tolerance, Duration::from_secs(300));
         // P-22/P-23: 1 GiB / 10 % para pausar, 15 % para retomar, 64 MiB, 7 dias.
         assert_eq!(config.storage.policy, StoragePolicy::default());
         assert_eq!(config.storage.check_interval, Duration::from_secs(10));
@@ -681,6 +691,24 @@ binding_revision = 7
                     "source_uncertainty_ms = 0",
                 ),
                 "time.source_uncertainty_ms",
+            ),
+            (
+                "zero ahead tolerance",
+                replaced(
+                    &base,
+                    "source_uncertainty_ms = 50",
+                    "source_uncertainty_ms = 50\nahead_tolerance_seconds = 0",
+                ),
+                "time.ahead_tolerance_seconds",
+            ),
+            (
+                "unbounded ahead tolerance",
+                replaced(
+                    &base,
+                    "source_uncertainty_ms = 50",
+                    "source_uncertainty_ms = 50\nahead_tolerance_seconds = 99999",
+                ),
+                "time.ahead_tolerance_seconds",
             ),
             (
                 "zero nts port",

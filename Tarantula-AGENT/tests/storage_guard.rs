@@ -62,7 +62,10 @@ fn receipt_for(organization: &str, event: &PendingEvent, committed_at: i64) -> D
 
 /// Enfileira `payload` e devolve o evento pendente correspondente.
 async fn enqueue(store: &OrganizationStore, payload: &[u8], created_at: i64) -> PendingEvent {
-    let saved = store.enqueue(payload, created_at, origin()).await.unwrap();
+    let saved = store
+        .enqueue_critical(payload, created_at, origin())
+        .await
+        .unwrap();
     store
         .pending()
         .await
@@ -82,6 +85,11 @@ async fn direct_pool(root: &Path, organization: &str) -> sqlx::SqlitePool {
         )
         .await
         .unwrap()
+}
+
+/// Mede agora (a guarda em producao so le o estado em cache; o monitor e quem mede).
+fn normal(guard: &StorageGuard) -> bool {
+    guard.evaluate().state == StorageState::Normal
 }
 
 fn test_policy() -> StoragePolicy {
@@ -323,8 +331,18 @@ async fn a_paused_volume_starts_no_new_collection_and_resumes_with_one_coalesced
     assert!(events.is_empty());
     assert!(store.pending().await.unwrap().is_empty());
 
-    // Espaco recuperado: a mesma agenda executa, coalescida em UMA ocorrencia.
+    // Espaco recuperado: o monitor recria a reserva e libera; a mesma agenda executa,
+    // coalescida em UMA ocorrencia.
     meter.set_available(60 * MIB);
+    // O escalonador le o estado em CACHE (nao mede nem grava a reserva dentro da
+    // transacao de reserva da ocorrencia): so o monitor reavalia.
+    assert!(
+        run_due_tcp_statuses(&store, trusted_time_at(NOW + 3600), origin())
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    guard.maintain().await;
     let events = run_due_tcp_statuses(&store, trusted_time_at(NOW + 3600), origin())
         .await
         .unwrap();
@@ -348,6 +366,50 @@ async fn without_a_guard_the_scheduler_is_unchanged() {
 }
 
 #[tokio::test]
+async fn a_new_collection_is_refused_while_paused_but_critical_events_are_not() {
+    use tarantula_agent::status_probe::{StatusProbeError, TcpStatusProbe, record_tcp_status};
+    let root = tempfile::tempdir().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let probe = TcpStatusProbe::new(
+        "asset-probe",
+        listener.local_addr().unwrap(),
+        Duration::from_secs(1),
+    )
+    .unwrap();
+    let meter = ManualSpaceMeter::new(100 * MIB, 5 * MIB);
+    let guard = guard_for(root.path(), &meter);
+    let store = open_store(root.path(), "org-refuse")
+        .await
+        .with_storage_guard(Arc::clone(&guard));
+    assert_eq!(guard.snapshot().state, StorageState::Paused);
+
+    // Coleta fora da agenda: recusada, nada gravado, e a reserva nao e tocada.
+    assert!(matches!(
+        record_tcp_status(&store, &probe, NOW, origin()).await,
+        Err(StatusProbeError::Spool(SpoolError::StoragePaused))
+    ));
+    assert!(matches!(
+        store.enqueue(b"collected", NOW, origin()).await,
+        Err(SpoolError::StoragePaused)
+    ));
+    assert_eq!(store.count_all().await.unwrap(), 0);
+    // Evento critico (diagnostico) segue sendo gravado.
+    store
+        .enqueue_critical(b"diagnostic", NOW, origin())
+        .await
+        .unwrap();
+    assert_eq!(store.count_all().await.unwrap(), 1);
+
+    // Volume liberado: a mesma coleta passa.
+    meter.set_available(60 * MIB);
+    guard.maintain().await;
+    record_tcp_status(&store, &probe, NOW, origin())
+        .await
+        .unwrap();
+    assert_eq!(store.count_all().await.unwrap(), 2);
+}
+
+#[tokio::test]
 async fn critical_writes_continue_while_paused() {
     let root = tempfile::tempdir().unwrap();
     let meter = ManualSpaceMeter::new(100 * MIB, 5 * MIB);
@@ -356,6 +418,7 @@ async fn critical_writes_continue_while_paused() {
         .await
         .with_storage_guard(Arc::clone(&guard));
     assert!(!guard.allows_new_work());
+    assert!(!normal(&guard));
 
     // Recibos e eventos ja produzidos continuam sendo gravados.
     let event = enqueue(&store, b"status-already-produced", NOW).await;
@@ -388,9 +451,9 @@ async fn a_recovered_episode_is_recorded_as_a_diagnostic_event_and_retention_run
 
     // Pausa e recupera antes de o monitor existir: o episodio fica registrado.
     meter.set_available(2 * MIB);
-    assert!(!guard.allows_new_work());
+    assert!(!normal(&guard));
     meter.set_available(40 * MIB);
-    assert!(guard.allows_new_work());
+    assert!(normal(&guard));
 
     let (stop, shutdown) = tokio::sync::watch::channel(false);
     let monitor = tokio::spawn(run_storage_monitor(
@@ -448,6 +511,7 @@ async fn retention_does_not_run_when_trusted_time_is_unavailable() {
         .apply_receipt(receipt_for("org-no-clock", &confirmed, NOW - 20 * DAY))
         .await
         .unwrap();
+    let time_queries = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let (stop, shutdown) = tokio::sync::watch::channel(false);
     let monitor = tokio::spawn(run_storage_monitor(
         guard,
@@ -455,7 +519,13 @@ async fn retention_does_not_run_when_trusted_time_is_unavailable() {
             store: Arc::clone(&store),
             origin: origin(),
         }],
-        || async { None },
+        {
+            let calls = Arc::clone(&time_queries);
+            move || {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                async { None }
+            }
+        },
         Duration::from_millis(10),
         shutdown,
         Logger::memory().0,
@@ -464,6 +534,8 @@ async fn retention_does_not_run_when_trusted_time_is_unavailable() {
     stop.send(true).unwrap();
     monitor.await.unwrap();
     assert_eq!(store.count_all().await.unwrap(), 1);
+    // Mesmo sem tempo comprovado a tentativa conta: ~15 ciclos, UMA consulta (nao uma por ciclo).
+    assert_eq!(time_queries.load(std::sync::atomic::Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -540,13 +612,13 @@ async fn physical_enospc_releases_the_reserve_keeps_pending_and_recovers() {
 
     // Outro processo enche o volume por completo.
     let filler = fill_volume(work.path());
-    assert!(!guard.allows_new_work());
+    assert!(!normal(&guard));
     assert_eq!(guard.snapshot().cause, Some(PauseCause::LowSpace));
 
     // Um evento critico grande o bastante para exigir paginas novas ainda e gravado,
     // porque a reserva e liberada e a escrita repetida.
     let big = vec![0xC3_u8; 600 * 1024];
-    let saved = store.enqueue(&big, NOW + 1, origin()).await;
+    let saved = store.enqueue_critical(&big, NOW + 1, origin()).await;
     assert!(
         saved.is_ok(),
         "critical write must succeed using the reserve: {saved:?}"
@@ -556,7 +628,7 @@ async fn physical_enospc_releases_the_reserve_keeps_pending_and_recovers() {
 
     // Sem reserva e sem espaco, outra escrita falha sem falso sucesso.
     let refused = store
-        .enqueue(&vec![0xC4_u8; 2 * 1024 * 1024], NOW + 2, origin())
+        .enqueue_critical(&vec![0xC4_u8; 2 * 1024 * 1024], NOW + 2, origin())
         .await;
     assert!(
         matches!(refused, Err(SpoolError::StorageFull)),
@@ -575,7 +647,8 @@ async fn physical_enospc_releases_the_reserve_keeps_pending_and_recovers() {
 
     // Recupera espaco: retoma, recria a reserva e o episodio fica registrado.
     std::fs::remove_file(&filler).unwrap();
-    assert!(guard.allows_new_work());
+    guard.maintain().await;
+    assert_eq!(guard.snapshot().state, StorageState::Normal);
     assert!(guard.snapshot().reserve_present);
     assert_eq!(
         std::fs::metadata(state.join("storage-reserve.bin"))
@@ -587,4 +660,54 @@ async fn physical_enospc_releases_the_reserve_keeps_pending_and_recovers() {
     let episodes = guard.take_finished_episodes();
     assert_eq!(episodes.len(), 1);
     assert!(episodes[0].reserve_consumed);
+}
+
+#[tokio::test]
+async fn a_receipt_with_an_absurd_commit_time_is_refused_and_the_event_stays_pending() {
+    use tarantula_agent::spool::MIN_RECEIPT_COMMIT_UNIX;
+    let root = tempfile::tempdir().unwrap();
+    let store = open_store(root.path(), "org-sanity").await;
+    let event = enqueue(&store, b"must-stay-pending", NOW).await;
+    for committed_at in [i64::MIN, -5, 0, 1, MIN_RECEIPT_COMMIT_UNIX - 1] {
+        assert!(
+            matches!(
+                store
+                    .apply_receipt(receipt_for("org-sanity", &event, committed_at))
+                    .await,
+                Err(SpoolError::InvalidReceipt)
+            ),
+            "{committed_at}"
+        );
+    }
+    assert_eq!(store.pending().await.unwrap().len(), 1);
+    store
+        .apply_receipt(receipt_for("org-sanity", &event, MIN_RECEIPT_COMMIT_UNIX))
+        .await
+        .unwrap();
+    assert!(store.pending().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn purge_works_in_batches_and_pending_skips_retained_receipts_in_sql() {
+    let root = tempfile::tempdir().unwrap();
+    let store = open_store(root.path(), "org-batches").await;
+    // Mais de um lote (256) de confirmados antigos e uma pendencia entre eles.
+    let mut ids = Vec::new();
+    for index in 0..600_i64 {
+        ids.push(enqueue(&store, b"old", NOW - 40 * DAY + index).await);
+    }
+    let pending = enqueue(&store, b"in-the-middle", NOW - 40 * DAY + 300).await;
+    for event in &ids {
+        store
+            .apply_receipt(receipt_for("org-batches", event, NOW - 30 * DAY))
+            .await
+            .unwrap();
+    }
+    assert_eq!(store.pending().await.unwrap().len(), 1);
+    let report = store.purge_confirmed(RETENTION, NOW).await.unwrap();
+    assert_eq!(report.purged, 600);
+    let left = store.pending().await.unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(left[0].event_id, pending.event_id);
+    assert_eq!(store.count_all().await.unwrap(), 1);
 }

@@ -17,6 +17,7 @@
 //! O medidor e injetavel ([`SpaceMeter`]) para provar a logica sem encher disco.
 
 use std::{
+    collections::HashMap,
     fs::{self, OpenOptions},
     future::Future,
     io::{self, Write},
@@ -39,14 +40,19 @@ pub const GIB: u64 = 1024 * MIB;
 /// Intervalo minimo entre purgas de retencao.
 const PURGE_INTERVAL: Duration = Duration::from_secs(300);
 const MAX_FINISHED_EPISODES: usize = 8;
-const DIAGNOSTIC_PREFIX: &str = "TARANTULA_AGENT_DIAG_V1\n";
+/// Diagnosticos ainda nao gravados guardados por organizacao (os mais antigos caem).
+const MAX_UNDELIVERED_PER_ORGANIZATION: usize = 8;
+/// O aviso "diagnostico adiado" de uma organizacao se repete no maximo neste intervalo.
+const DEFERRED_LOG_INTERVAL: Duration = Duration::from_secs(600);
+pub const DIAGNOSTIC_PREFIX: &str = "TARANTULA_AGENT_DIAG_V1\n";
 
 // ---- medidor ----------------------------------------------------------------
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct VolumeSpace {
     pub total_bytes: u64,
-    /// Bytes que este processo ainda pode alocar (respeita cota de usuario).
+    /// Bytes que este processo ainda pode alocar (Windows: respeita a cota do usuario;
+    /// Unix: `f_bavail`, que descarta a reserva do root mas nao cotas de usuario).
     pub available_bytes: u64,
 }
 
@@ -78,11 +84,22 @@ fn os_space(path: &Path) -> io::Result<VolumeSpace> {
         }
         status
     };
-    let block = status.f_frsize as u64;
+    // Alguns sistemas de arquivos deixam f_frsize em 0: usa o tamanho de bloco de E/S.
+    let block = block_size(status.f_frsize as u64, status.f_bsize as u64);
     Ok(VolumeSpace {
         total_bytes: (status.f_blocks as u64).saturating_mul(block),
         available_bytes: (status.f_bavail as u64).saturating_mul(block),
     })
+}
+
+/// `statvfs` conta blocos em unidades de `f_frsize`; se vier 0, vale `f_bsize`.
+#[cfg_attr(not(unix), allow(dead_code))]
+fn block_size(fragment_size: u64, block_size: u64) -> u64 {
+    if fragment_size == 0 {
+        block_size
+    } else {
+        fragment_size
+    }
 }
 
 #[cfg(windows)]
@@ -305,6 +322,9 @@ struct Inner {
     last: Option<VolumeSpace>,
     thresholds: Option<Thresholds>,
     reserve_present: bool,
+    /// Ha espaco para a reserva mas ela nao existe: o monitor deve recria-la
+    /// (`maintain`), fora de qualquer trava e transacao.
+    reserve_wanted: bool,
     transitions: u64,
     open_episode: Option<OpenEpisode>,
     finished: Vec<StorageEpisode>,
@@ -350,11 +370,23 @@ impl StorageGuard {
                 last: None,
                 thresholds: None,
                 reserve_present: false,
+                reserve_wanted: false,
                 transitions: 0,
                 open_episode: None,
                 finished: Vec::new(),
             }),
         };
+        // Partida: ainda sem travas nem transacoes, cria a reserva se houver folga.
+        if let Ok(space) = guard.meter.measure(&guard.volume) {
+            let thresholds = guard.policy.thresholds(space.total_bytes);
+            if space.available_bytes
+                >= thresholds
+                    .pause_below
+                    .saturating_add(guard.policy.critical_reserve_bytes)
+            {
+                guard.ensure_reserve();
+            }
+        }
         // A primeira medicao decide o estado inicial (falha fechada se nao medir).
         guard.evaluate();
         guard
@@ -383,10 +415,15 @@ impl StorageGuard {
         }
     }
 
-    /// Mede o volume agora, aplica a histerese e registra a transicao.
+    /// Mede o volume agora, aplica a histerese e registra a transicao. Nao grava a
+    /// reserva (isso e do `maintain`): so um `stat` e uma chamada de medicao, ambos
+    /// fora da trava.
     pub fn evaluate(&self) -> StorageSnapshot {
         let measured = self.meter.measure(&self.volume);
+        let reserve_ok = self.reserve_ok();
         let mut inner = self.lock();
+        inner.reserve_present = reserve_ok;
+        inner.reserve_wanted = false;
         match measured {
             Err(_) => self.enter_paused(&mut inner, PauseCause::MeasureFailed, None),
             Ok(space) => {
@@ -401,23 +438,22 @@ impl StorageGuard {
                     StorageState::Normal => {
                         if space.available_bytes < thresholds.pause_below {
                             self.enter_paused(&mut inner, PauseCause::LowSpace, Some(space));
-                        } else {
-                            // Confere (ou recria) a reserva: um `stat` por avaliacao.
-                            inner.reserve_present = self.ensure_reserve();
+                        } else if !reserve_ok {
+                            inner.reserve_wanted = true;
                         }
                     }
                     StorageState::Paused => {
-                        let missing = if inner.reserve_present {
+                        let missing = if reserve_ok {
                             0
                         } else {
                             self.policy.critical_reserve_bytes
                         };
                         if space.available_bytes >= thresholds.resume_at.saturating_add(missing) {
-                            if self.ensure_reserve() {
-                                inner.reserve_present = true;
+                            if reserve_ok {
                                 self.leave_paused(&mut inner, space);
-                            } else if inner.cause != Some(PauseCause::ReserveUnavailable) {
+                            } else {
                                 inner.cause = Some(PauseCause::ReserveUnavailable);
+                                inner.reserve_wanted = true;
                             }
                         } else if inner.cause == Some(PauseCause::MeasureFailed) {
                             // A medicao voltou, mas ainda abaixo do limiar de retomada.
@@ -437,9 +473,23 @@ impl StorageGuard {
         }
     }
 
-    /// `true` somente em `Normal`. Mede de novo: barato e sempre atual.
+    /// Ciclo do monitor: reavalia e, se houver espaco mas faltar a reserva, recria os
+    /// 64 MiB em `spawn_blocking` (nunca dentro de transacao ou sob a trava de
+    /// estado) e reavalia para que a retomada ocorra.
+    pub async fn maintain(self: &Arc<Self>) -> StorageSnapshot {
+        let snapshot = self.evaluate();
+        if !self.lock().reserve_wanted {
+            return snapshot;
+        }
+        let guard = Arc::clone(self);
+        let _ = tokio::task::spawn_blocking(move || guard.ensure_reserve()).await;
+        self.evaluate()
+    }
+
+    /// `true` somente em `Normal`, segundo o ultimo estado avaliado (monitor): leitura
+    /// barata, sem medir nem tocar em arquivos.
     pub fn allows_new_work(&self) -> bool {
-        self.evaluate().state == StorageState::Normal
+        self.lock().state == StorageState::Normal
     }
 
     fn enter_paused(&self, inner: &mut Inner, cause: PauseCause, space: Option<VolumeSpace>) {
@@ -543,11 +593,10 @@ impl StorageGuard {
 
     /// Libera a reserva por ENOSPC. `false` se ela ja nao existia.
     fn release_reserve(&self) -> bool {
-        let mut inner = self.lock();
-        let released = remove_file_if_exists(&self.reserve_path).unwrap_or(false);
-        if !released {
+        if !remove_file_if_exists(&self.reserve_path).unwrap_or(false) {
             return false;
         }
+        let mut inner = self.lock();
         inner.reserve_present = false;
         self.log.error("storage_reserve_released", &[]);
         let last = inner.last;
@@ -557,6 +606,13 @@ impl StorageGuard {
             open.reserve_consumed = true;
         }
         true
+    }
+
+    /// So confere (um `stat`) que a reserva existe com o tamanho certo.
+    fn reserve_ok(&self) -> bool {
+        fs::symlink_metadata(&self.reserve_path).is_ok_and(|metadata| {
+            metadata.is_file() && metadata.len() == self.policy.critical_reserve_bytes
+        })
     }
 
     /// Cria a reserva (bytes aleatorios para que compressao/deduplicacao do volume
@@ -643,6 +699,7 @@ pub async fn run_storage_monitor<F, Fut>(
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     // (indice da organizacao, episodio) ainda sem diagnostico gravado.
     let mut undelivered: Vec<(usize, StorageEpisode)> = Vec::new();
+    let mut deferred_logged: HashMap<usize, std::time::Instant> = HashMap::new();
     let mut last_purge: Option<std::time::Instant> = None;
     loop {
         tokio::select! {
@@ -657,17 +714,20 @@ pub async fn run_storage_monitor<F, Fut>(
         if *shutdown.borrow() {
             return;
         }
-        guard.evaluate();
+        guard.maintain().await;
         for episode in guard.take_finished_episodes() {
             for index in 0..stores.len() {
-                undelivered.push((index, episode.clone()));
+                push_capped(&mut undelivered, index, episode.clone());
             }
         }
-        deliver_diagnostics(&guard, &stores, &mut undelivered, &log).await;
-        if last_purge.is_none_or(|at| at.elapsed() >= PURGE_INTERVAL)
-            && let Some(now) = trusted_now().await
-        {
+        deliver_diagnostics(&stores, &mut undelivered, &mut deferred_logged, &log).await;
+        if last_purge.is_none_or(|at| at.elapsed() >= PURGE_INTERVAL) {
+            // A tentativa conta mesmo sem tempo comprovado: sem isto cada tick (10 s)
+            // consultaria a fonte de tempo enquanto ela estivesse indisponivel.
             last_purge = Some(std::time::Instant::now());
+            let Some(now) = trusted_now().await else {
+                continue;
+            };
             let retention =
                 i64::try_from(guard.policy().local_retention.as_secs()).unwrap_or(i64::MAX);
             for monitored in &stores {
@@ -699,10 +759,25 @@ pub async fn run_storage_monitor<F, Fut>(
     }
 }
 
+/// Acrescenta respeitando o teto por organizacao: o mais antigo daquela organizacao cai.
+fn push_capped(
+    undelivered: &mut Vec<(usize, StorageEpisode)>,
+    index: usize,
+    episode: StorageEpisode,
+) {
+    undelivered.push((index, episode));
+    let count = undelivered.iter().filter(|(i, _)| *i == index).count();
+    if count > MAX_UNDELIVERED_PER_ORGANIZATION
+        && let Some(oldest) = undelivered.iter().position(|(i, _)| *i == index)
+    {
+        undelivered.remove(oldest);
+    }
+}
+
 async fn deliver_diagnostics(
-    guard: &StorageGuard,
     stores: &[MonitoredStore],
     undelivered: &mut Vec<(usize, StorageEpisode)>,
+    deferred_logged: &mut HashMap<usize, std::time::Instant>,
     log: &Logger,
 ) {
     let mut remaining = Vec::new();
@@ -710,12 +785,10 @@ async fn deliver_diagnostics(
         let monitored = &stores[index];
         let payload = episode.to_payload();
         let created_at = i64::try_from(episode.ended_wall_ms / 1000).unwrap_or(i64::MAX);
-        let outcome = guard
-            .critical(|| {
-                monitored
-                    .store
-                    .enqueue(&payload, created_at, monitored.origin)
-            })
+        // Critico: continua com o volume pausado e usa a reserva em ENOSPC.
+        let outcome = monitored
+            .store
+            .enqueue_critical(&payload, created_at, monitored.origin)
             .await;
         match outcome {
             Ok(_) => log.info(
@@ -726,13 +799,19 @@ async fn deliver_diagnostics(
                 )],
             ),
             Err(_) => {
-                log.warn(
-                    "storage_diagnostic_deferred",
-                    &[(
-                        "organization",
-                        Field::Str(monitored.store.organization_id()),
-                    )],
-                );
+                let due = deferred_logged
+                    .get(&index)
+                    .is_none_or(|at| at.elapsed() >= DEFERRED_LOG_INTERVAL);
+                if due {
+                    deferred_logged.insert(index, std::time::Instant::now());
+                    log.warn(
+                        "storage_diagnostic_deferred",
+                        &[(
+                            "organization",
+                            Field::Str(monitored.store.organization_id()),
+                        )],
+                    );
+                }
                 remaining.push((index, episode));
             }
         }
@@ -744,6 +823,12 @@ async fn deliver_diagnostics(
 mod tests {
     use super::*;
     use crate::spool::OrganizationStore;
+
+    /// Mede agora e diz se as coletas estao liberadas (a guarda em producao so le o
+    /// estado em cache; quem mede e o monitor).
+    fn normal(guard: &StorageGuard) -> bool {
+        guard.evaluate().state == StorageState::Normal
+    }
 
     fn policy() -> StoragePolicy {
         StoragePolicy::default()
@@ -827,32 +912,32 @@ mod tests {
         // total 100 MiB: pausa < 10 MiB, retoma >= 15 MiB.
         let meter = ManualSpaceMeter::new(100 * MIB, 50 * MIB);
         let guard = guard_with(&meter, dir.path());
-        assert!(guard.allows_new_work());
+        assert!(normal(&guard));
 
         meter.set_available(9 * MIB);
-        assert!(!guard.allows_new_work());
+        assert!(!normal(&guard));
         let transitions = guard.snapshot().transitions;
         // Sobe para dentro da faixa de histerese: continua pausado, sem transicao.
         for available in [10 * MIB, 11 * MIB, 14 * MIB, 12 * MIB, 14 * MIB] {
             meter.set_available(available);
-            assert!(!guard.allows_new_work(), "resumed too early at {available}");
+            assert!(!normal(&guard), "resumed too early at {available}");
         }
         assert_eq!(guard.snapshot().transitions, transitions);
         // Oscilar ao redor do limiar de pausa nao reabre as coletas.
         for available in [9 * MIB, 11 * MIB, 9 * MIB, 11 * MIB] {
             meter.set_available(available);
-            assert!(!guard.allows_new_work());
+            assert!(!normal(&guard));
         }
         // Retoma so quando o livre alcanca o limiar de retomada.
         meter.set_available(15 * MIB);
-        assert!(guard.allows_new_work());
+        assert!(normal(&guard));
         // E volta a pausar apenas abaixo do limiar de pausa, nao da retomada.
         meter.set_available(14 * MIB);
-        assert!(guard.allows_new_work());
+        assert!(normal(&guard));
         meter.set_available(10 * MIB);
-        assert!(guard.allows_new_work());
+        assert!(normal(&guard));
         meter.set_available(10 * MIB - 1);
-        assert!(!guard.allows_new_work());
+        assert!(!normal(&guard));
     }
 
     #[test]
@@ -860,12 +945,12 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let meter = ManualSpaceMeter::new(100 * MIB, 50 * MIB);
         let guard = guard_with(&meter, dir.path());
-        assert!(guard.allows_new_work());
+        assert!(normal(&guard));
         meter.fail();
-        assert!(!guard.allows_new_work());
+        assert!(!normal(&guard));
         assert_eq!(guard.snapshot().cause, Some(PauseCause::MeasureFailed));
         meter.set(100 * MIB, 50 * MIB);
-        assert!(guard.allows_new_work());
+        assert!(normal(&guard));
     }
 
     #[test]
@@ -874,11 +959,11 @@ mod tests {
         let meter = ManualSpaceMeter::new(100 * MIB, 50 * MIB);
         let guard = guard_with(&meter, dir.path());
         meter.set_available(8 * MIB);
-        assert!(!guard.allows_new_work());
+        assert!(!normal(&guard));
         meter.set_available(2 * MIB);
         guard.evaluate();
         meter.set_available(30 * MIB);
-        assert!(guard.allows_new_work());
+        assert!(normal(&guard));
         let episodes = guard.take_finished_episodes();
         assert_eq!(episodes.len(), 1);
         assert_eq!(episodes[0].min_available_bytes, 2 * MIB);
@@ -889,16 +974,19 @@ mod tests {
         assert!(payload.contains("\"min_available_bytes\":2097152"));
     }
 
-    #[test]
-    fn reserve_file_is_allocated_with_the_configured_size_and_recreated() {
+    #[tokio::test]
+    async fn reserve_file_is_allocated_with_the_configured_size_and_recreated() {
         let dir = tempfile::tempdir().unwrap();
         let meter = ManualSpaceMeter::new(100 * MIB, 50 * MIB);
-        let guard = guard_with(&meter, dir.path());
+        let guard = Arc::new(guard_with(&meter, dir.path()));
         let reserve = dir.path().join("storage-reserve.bin");
         assert_eq!(fs::metadata(&reserve).unwrap().len(), MIB);
         assert!(guard.snapshot().reserve_present);
         fs::remove_file(&reserve).unwrap();
+        // `evaluate` nunca escreve a reserva (so o monitor, fora de trava/transacao).
         guard.evaluate();
+        assert!(!reserve.exists());
+        guard.maintain().await;
         assert_eq!(fs::metadata(&reserve).unwrap().len(), MIB);
     }
 
@@ -907,7 +995,7 @@ mod tests {
         use crate::spool::OrganizationId;
         let dir = tempfile::tempdir().unwrap();
         let meter = ManualSpaceMeter::new(100 * MIB, 50 * MIB);
-        let log = Logger::memory().0;
+        let (log, log_buffer) = Logger::memory();
         let guard = Arc::new(StorageGuard::new(
             policy_for_tests(),
             Arc::new(meter.clone()),
@@ -954,21 +1042,28 @@ mod tests {
         }
         let stored = store.count_all().await.unwrap();
 
+        let mut gate = HashMap::new();
         let stores = vec![MonitoredStore {
             store: Arc::clone(&store),
             origin,
         }];
         let mut undelivered = vec![(0, episode)];
-        deliver_diagnostics(&guard, &stores, &mut undelivered, &log).await;
+        deliver_diagnostics(&stores, &mut undelivered, &mut gate, &log).await;
         assert_eq!(
             undelivered.len(),
             1,
             "no false success while the disk is full"
         );
         assert_eq!(store.count_all().await.unwrap(), stored);
+        // O aviso "adiado" nao se repete a cada ciclo (backoff do log).
+        deliver_diagnostics(&stores, &mut undelivered, &mut gate, &log).await;
+        deliver_diagnostics(&stores, &mut undelivered, &mut gate, &log).await;
+        deliver_diagnostics(&stores, &mut undelivered, &mut gate, &log).await;
+        let logged = String::from_utf8(log_buffer.lock().unwrap().clone()).unwrap();
+        assert_eq!(logged.matches("storage_diagnostic_deferred").count(), 1);
 
         store.limit_pages_for_test(1_000_000).await;
-        deliver_diagnostics(&guard, &stores, &mut undelivered, &log).await;
+        deliver_diagnostics(&stores, &mut undelivered, &mut gate, &log).await;
         assert!(undelivered.is_empty());
         assert_eq!(store.count_all().await.unwrap(), stored + 1);
     }
@@ -1031,7 +1126,13 @@ mod tests {
 
         // Recuperado o espaco, a pausa termina e a reserva volta a existir.
         meter.set_available(60 * MIB);
-        assert!(guard.allows_new_work());
+        // Espaco de sobra mas sem reserva: so retoma depois de o monitor recria-la.
+        assert!(!normal(&guard));
+        assert_eq!(guard.snapshot().cause, Some(PauseCause::ReserveUnavailable));
+        assert!(!reserve.exists());
+        let guard = Arc::new(guard);
+        guard.maintain().await;
+        assert_eq!(guard.snapshot().state, StorageState::Normal);
         assert!(reserve.exists());
         assert!(guard.snapshot().reserve_present);
         let episodes = guard.take_finished_episodes();
@@ -1045,6 +1146,64 @@ mod tests {
             critical_reserve_bytes: MIB,
             ..StoragePolicy::default()
         }
+    }
+
+    #[test]
+    fn allows_new_work_reads_the_cached_state_without_measuring_or_touching_files() {
+        struct Counting(ManualSpaceMeter, std::sync::atomic::AtomicUsize);
+        impl SpaceMeter for Counting {
+            fn measure(&self, path: &Path) -> io::Result<VolumeSpace> {
+                self.1.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                self.0.measure(path)
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let manual = ManualSpaceMeter::new(100 * MIB, 50 * MIB);
+        let meter = Arc::new(Counting(manual.clone(), Default::default()));
+        let guard = StorageGuard::new(
+            policy_for_tests(),
+            meter.clone(),
+            dir.path(),
+            &dir.path().join("storage-reserve.bin"),
+            Logger::memory().0,
+        );
+        let measured = meter.1.load(std::sync::atomic::Ordering::SeqCst);
+        manual.set_available(1);
+        for _ in 0..100 {
+            assert!(guard.allows_new_work(), "stale on purpose: monitor decides");
+        }
+        assert_eq!(meter.1.load(std::sync::atomic::Ordering::SeqCst), measured);
+    }
+
+    #[test]
+    fn a_zero_fragment_size_falls_back_to_the_block_size() {
+        assert_eq!(block_size(0, 4096), 4096);
+        assert_eq!(block_size(512, 4096), 512);
+    }
+
+    #[test]
+    fn undelivered_diagnostics_are_capped_per_organization() {
+        let episode = |started| StorageEpisode {
+            started_wall_ms: started,
+            ended_wall_ms: started + 1,
+            cause: PauseCause::LowSpace,
+            min_available_bytes: 0,
+            total_bytes: 0,
+            pause_below_bytes: 0,
+            reserve_consumed: false,
+        };
+        let mut undelivered = Vec::new();
+        for started in 0..50 {
+            push_capped(&mut undelivered, 0, episode(started));
+        }
+        push_capped(&mut undelivered, 1, episode(1_000));
+        let first: Vec<_> = undelivered.iter().filter(|(i, _)| *i == 0).collect();
+        assert_eq!(first.len(), MAX_UNDELIVERED_PER_ORGANIZATION);
+        assert_eq!(
+            first[0].1.started_wall_ms, 42,
+            "the oldest ones are dropped"
+        );
+        assert_eq!(undelivered.iter().filter(|(i, _)| *i == 1).count(), 1);
     }
 
     #[test]

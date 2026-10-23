@@ -1,5 +1,4 @@
 use std::{
-    collections::HashMap,
     path::{Path, PathBuf},
     sync::Arc,
     time::Duration,
@@ -58,6 +57,8 @@ pub enum SpoolError {
     OrganizationMismatch,
     WrongKey,
     StorageFull,
+    /// Coleta nova recusada: o volume esta pausado pela guarda de disco (DEC-025).
+    StoragePaused,
     InvalidPayload,
     InvalidProvenance,
     InvalidReceipt,
@@ -97,6 +98,8 @@ pub struct OrganizationStore {
     directory: PathBuf,
     /// Guarda de disco compartilhada pelo volume (02-T15); ausente em usos sem servico.
     storage_guard: Option<Arc<StorageGuard>>,
+    /// Todos os recibos retidos ja foram reabertos (AEAD) neste processo.
+    receipts_verified: std::sync::atomic::AtomicBool,
 }
 
 /// Resultado de uma passagem da purga de retencao local.
@@ -108,6 +111,9 @@ pub struct PurgeReport {
 }
 
 const PURGE_BATCH: i64 = 256;
+/// Recibo com commit central anterior a 2020-01-01 (ou nao positivo) e absurdo: o
+/// relogio do SERVER estaria quebrado e a retencao local o trataria como "antigo".
+pub const MIN_RECEIPT_COMMIT_UNIX: i64 = 1_577_836_800;
 
 /// Copia autenticada do ancora de tempo guardada no spool (ver `time_anchor`).
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
@@ -245,6 +251,7 @@ impl OrganizationStore {
             pool,
             directory,
             storage_guard: None,
+            receipts_verified: std::sync::atomic::AtomicBool::new(false),
         };
         store.check_or_initialize_identity().await?;
         Ok(store)
@@ -466,6 +473,11 @@ impl OrganizationStore {
         {
             return Err(SpoolError::InvalidStatusSchedule);
         }
+        // Estado em cache da guarda de disco, lido ANTES da transacao.
+        let admit_new = self
+            .storage_guard
+            .as_ref()
+            .is_none_or(|guard| guard.allows_new_work());
         let mut transaction = self.pool.begin().await?;
         let mut claimed = Vec::new();
         let stale_runs = sqlx::query_as::<_, (String, i64, i64, i64, i64, Vec<u8>)>(
@@ -519,12 +531,7 @@ impl OrganizationStore {
         // dependem de espaco (DEC-025). Pausado, a agenda nao avanca: ao retomar,
         // a ocorrencia atrasada e coalescida em uma (DEC-085).
         let remaining = 256_usize.saturating_sub(claimed.len());
-        let due = if remaining == 0
-            || !self
-                .storage_guard
-                .as_ref()
-                .is_none_or(|guard| guard.allows_new_work())
-        {
+        let due = if remaining == 0 || !admit_new {
             Vec::new()
         } else {
             sqlx::query_as::<_, (String, i64, i64, i64, i64, Vec<u8>)>(
@@ -733,6 +740,25 @@ impl OrganizationStore {
         created_at_unix: i64,
         origin: EventOrigin,
     ) -> Result<PersistedEvent, SpoolError> {
+        // Coleta nova: respeita a pausa e NAO usa a reserva (que e so para o critico).
+        if self
+            .storage_guard
+            .as_ref()
+            .is_some_and(|guard| !guard.allows_new_work())
+        {
+            return Err(SpoolError::StoragePaused);
+        }
+        self.enqueue_once(payload, created_at_unix, origin).await
+    }
+
+    /// Evento critico (diagnostico, reposicao): continua com o volume pausado e,
+    /// em ENOSPC fisico, usa a reserva.
+    pub async fn enqueue_critical(
+        &self,
+        payload: &[u8],
+        created_at_unix: i64,
+        origin: EventOrigin,
+    ) -> Result<PersistedEvent, SpoolError> {
         self.critical(|| self.enqueue_once(payload, created_at_unix, origin))
             .await
     }
@@ -766,15 +792,11 @@ impl OrganizationStore {
     }
 
     pub async fn pending(&self) -> Result<Vec<PendingEvent>, SpoolError> {
-        let rows = sqlx::query_as::<_, (String, String, Vec<u8>, Vec<u8>, i64, Option<Vec<u8>>, Option<i64>)>("SELECT event_id, organization_id, payload_hash, payload_ciphertext, created_at_unix, origin_boot_id, binding_revision FROM pending_events ORDER BY created_at_unix, event_id")
+        self.verify_receipts_once().await?;
+        // Eventos com recibo retido (P-22) ficam de fora ja no SQL: sem ler nem decifrar
+        // os recibos de toda a retencao a cada sincronizacao.
+        let rows = sqlx::query_as::<_, (String, String, Vec<u8>, Vec<u8>, i64, Option<Vec<u8>>, Option<i64>)>("SELECT e.event_id, e.organization_id, e.payload_hash, e.payload_ciphertext, e.created_at_unix, e.origin_boot_id, e.binding_revision FROM pending_events e LEFT JOIN event_receipts r ON r.event_id = e.event_id WHERE r.event_id IS NULL ORDER BY e.created_at_unix, e.event_id")
             .fetch_all(&self.pool).await?;
-        let receipts = sqlx::query_as::<_, (String, Vec<u8>)>(
-            "SELECT event_id, receipt_ciphertext FROM event_receipts",
-        )
-        .fetch_all(&self.pool)
-        .await?
-        .into_iter()
-        .collect::<HashMap<_, _>>();
         rows.into_iter()
             .map(
                 |(event_id, org, hash, ciphertext, created_at_unix, boot_id, revision)| {
@@ -782,13 +804,6 @@ impl OrganizationStore {
                         return Err(SpoolError::OrganizationMismatch);
                     }
                     let hash: [u8; 32] = hash.try_into().map_err(|_| SpoolError::InvalidPayload)?;
-                    if let Some(receipt_ciphertext) = receipts.get(&event_id) {
-                        let receipt = self.decrypt(&event_id, &hash, receipt_ciphertext)?;
-                        if receipt.len() != 24 {
-                            return Err(SpoolError::InvalidReceipt);
-                        }
-                        return Ok(None);
-                    }
                     let origin = match (boot_id, revision) {
                         (Some(boot_id), Some(revision)) => {
                             let boot_id: [u8; 16] = boot_id
@@ -830,6 +845,38 @@ impl OrganizationStore {
             .collect()
     }
 
+    /// Reabre (AEAD) todos os recibos retidos UMA vez por processo, em lotes: um recibo
+    /// adulterado ou ilegivel nunca confirma um evento em silencio (devolve erro a cada
+    /// chamada ate ser tratado). Depois disso `pending()` nao toca nos recibos; os
+    /// novos entram por `apply_receipt`, que ja os autentica.
+    async fn verify_receipts_once(&self) -> Result<(), SpoolError> {
+        use std::sync::atomic::Ordering;
+        if self.receipts_verified.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut after = String::new();
+        loop {
+            let rows = sqlx::query_as::<_, (String, Vec<u8>, Vec<u8>)>(
+                "SELECT r.event_id, e.payload_hash, r.receipt_ciphertext FROM event_receipts r JOIN pending_events e ON e.event_id = r.event_id WHERE r.event_id > ? ORDER BY r.event_id LIMIT 512",
+            )
+            .bind(&after)
+            .fetch_all(&self.pool)
+            .await?;
+            let Some(last) = rows.last().map(|row| row.0.clone()) else {
+                break;
+            };
+            for (event_id, hash, ciphertext) in rows {
+                let hash: [u8; 32] = hash.try_into().map_err(|_| SpoolError::InvalidPayload)?;
+                if self.decrypt(&event_id, &hash, &ciphertext)?.len() != 24 {
+                    return Err(SpoolError::InvalidReceipt);
+                }
+            }
+            after = last;
+        }
+        self.receipts_verified.store(true, Ordering::Release);
+        Ok(())
+    }
+
     /// Applies a receipt received over the authenticated SERVER session.
     /// The receipt is stored encrypted/authenticated with this organization's
     /// key; confirmed event ciphertext is retained until a separate retention
@@ -850,6 +897,7 @@ impl OrganizationStore {
             || receipt.event_id.len() != 16
             || receipt.payload_sha256.len() != 32
             || receipt.central_commit_id.len() != 16
+            || receipt.committed_at_unix_seconds < MIN_RECEIPT_COMMIT_UNIX
         {
             return Err(SpoolError::InvalidReceipt);
         }
@@ -931,6 +979,9 @@ impl OrganizationStore {
             .await?;
             let mut progressed = false;
             let mut invalid = 0;
+            // Um lote (ate PURGE_BATCH) por transacao: um fsync por lote, nao por evento.
+            let mut transaction = self.pool.begin().await?;
+            let mut batch_purged = 0;
             for (event_id, hash, receipt, confirmed_at) in candidates {
                 let confirmed = hash.as_slice().try_into().ok().and_then(|hash: [u8; 32]| {
                     self.receipt_commit_time(&event_id, &hash, &receipt)
@@ -939,7 +990,6 @@ impl OrganizationStore {
                     invalid += 1;
                     continue;
                 }
-                let mut transaction = self.pool.begin().await?;
                 let receipt_gone = sqlx::query("DELETE FROM event_receipts WHERE event_id = ?")
                     .bind(&event_id)
                     .execute(&mut *transaction)
@@ -953,10 +1003,11 @@ impl OrganizationStore {
                 if receipt_gone != 1 || event_gone != 1 {
                     return Err(SpoolError::ReceiptConflict);
                 }
-                transaction.commit().await?;
-                report.purged += 1;
-                progressed = true;
+                batch_purged += 1;
             }
+            transaction.commit().await?;
+            report.purged += batch_purged;
+            progressed |= batch_purged > 0;
             report.skipped_invalid = invalid;
             if !progressed {
                 break;
@@ -1068,6 +1119,65 @@ impl OrganizationStore {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Apaga a testemunha do ancora de tempo (reposicao local).
+    pub async fn clear_time_witness(&self) -> Result<(), SpoolError> {
+        sqlx::query("DELETE FROM time_witness")
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    /// Reposicao da ancora: agendas ativas cujo `next_due` chegou a `threshold_unix`
+    /// ou alem (avancado por uma amostra adiantada) voltam a vencer no proximo tempo
+    /// comprovado (coalescido em UMA execucao, DEC-085). Devolve quantas.
+    pub async fn rewind_schedules_due_from(
+        &self,
+        threshold_unix: i64,
+    ) -> Result<usize, SpoolError> {
+        let rows = sqlx::query_as::<_, (String, i64, i64, i64, i64, Vec<u8>)>(
+            "SELECT schedule_id, revision, interval_seconds, next_due_at_unix, expires_at_unix, config_ciphertext FROM status_schedules WHERE status = 'active' AND next_due_at_unix >= ?",
+        )
+        .bind(threshold_unix)
+        .fetch_all(&self.pool)
+        .await?;
+        let mut rewound = 0;
+        for (schedule_id, revision, interval, due, expiry, ciphertext) in rows {
+            let config = self.decrypt_with_aad(
+                &status_schedule_aad(
+                    &self.organization.0,
+                    &schedule_id,
+                    revision,
+                    interval,
+                    expiry,
+                    due,
+                ),
+                &ciphertext,
+            )?;
+            let renewed = self.encrypt_with_aad(
+                &status_schedule_aad(
+                    &self.organization.0,
+                    &schedule_id,
+                    revision,
+                    interval,
+                    expiry,
+                    0,
+                ),
+                &config,
+            )?;
+            let updated = sqlx::query(
+                "UPDATE status_schedules SET next_due_at_unix = 0, config_ciphertext = ? WHERE schedule_id = ? AND revision = ? AND next_due_at_unix = ? AND status = 'active'",
+            )
+            .bind(renewed)
+            .bind(&schedule_id)
+            .bind(revision)
+            .bind(due)
+            .execute(&self.pool)
+            .await?;
+            rewound += updated.rows_affected() as usize;
+        }
+        Ok(rewound)
     }
 
     /// Simula disco cheio: impede o crescimento da base alem de `pages` paginas.

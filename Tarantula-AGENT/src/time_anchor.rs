@@ -16,15 +16,23 @@
 //!
 //! Persistencia: arquivo selado (AES-256-GCM, chave HKDF do segredo mestre,
 //! AAD = rotulo + versao + instancia) substituido atomicamente (`rename`), mais uma
-//! **testemunha** autenticada em cada spool de organizacao. Apagar ou restaurar uma
-//! copia antiga do arquivo deixa a geracao dele abaixo da testemunha e e detectado.
-//! Limite: quem restaura o diretorio de estado inteiro (arquivo e spools) para uma
-//! copia antiga consistente nao e detectavel localmente; a defesa seria comparar
-//! `generation`/`high_earliest_ms` com o SERVER (proposta no relatorio da trilha).
+//! **testemunha** autenticada em cada spool de organizacao. A testemunha so detecta
+//! a restauracao ACIDENTAL (ou o apagamento) do arquivo isolado: quem tem acesso de
+//! escrita ao `state_dir` pode restaurar arquivo e spools juntos, ou apagar a
+//! testemunha, e isso nao e detectavel localmente. A defesa real contra rebobinar o
+//! tempo e comparar `generation`/`high_earliest_ms` com o SERVER, que tem relogio
+//! proprio (mudanca de protocolo pendente: divida registrada em agent-tempo.md).
+//!
+//! Amostra adiantada: dentro do processo, uma amostra cujo `earliest` passe do
+//! ultimo `latest` aceito + tempo monotonico decorrido (+500 ppm de deriva) +
+//! tolerancia (padrao 5 min) e rejeitada SEM gravar ancora nem testemunha
+//! (`SampleAheadOfAnchor`), porque aceita-la fixaria um maximo irrecuperavel. A
+//! primeira amostra de um processo nao tem referencia e e aceita; se ela estava
+//! errada, a recuperacao e o subcomando local `time reset-anchor` (`reset_anchor`).
 
 use std::{
     fmt,
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::{Read, Write},
     path::{Path, PathBuf},
     sync::{Arc, Mutex, MutexGuard},
@@ -52,6 +60,10 @@ const PLAINTEXT_LEN: usize = 24;
 const MAX_FILE_BYTES: u64 = 4096;
 /// Recuo do relogio local tolerado antes de considera-lo regressivo.
 pub const WALL_CLOCK_TOLERANCE_MS: i64 = 60_000;
+/// Tolerancia padrao do salto a frente (alem do tempo decorrido).
+pub const DEFAULT_AHEAD_TOLERANCE_MS: i64 = 300_000;
+/// Deriva maxima assumida entre o relogio da fonte e o monotonico local.
+const CLOCK_DRIFT_PPM: i64 = 500;
 /// O arquivo so e regravado quando o maior instante avanca pelo menos isto (ou
 /// quando o estado muda): limita fsync e desgaste sem enfraquecer a protecao
 /// (o atraso maximo do registro persistido e este valor).
@@ -79,10 +91,14 @@ impl WallClock for SystemWallClock {
 pub enum RegressionReason {
     /// A amostra autenticada esta atras de um instante ja aceito.
     SampleBehindAnchor,
+    /// A amostra salta alem do que o tempo decorrido (monotonico) permite.
+    SampleAheadOfAnchor,
     /// O arquivo da ancora sumiu ou esta mais antigo que a testemunha do spool.
     AnchorRollback,
     /// Arquivo adulterado, truncado, de outra instancia ou selado com outra chave.
     AnchorUnreadable,
+    /// Falha transitoria de E/S ao ler o arquivo: nada foi para quarentena; tenta de novo.
+    AnchorIo,
     /// O relogio local recuou (entre execucoes ou durante esta).
     WallClockBehind,
 }
@@ -91,6 +107,8 @@ impl RegressionReason {
     pub fn name(self) -> &'static str {
         match self {
             Self::SampleBehindAnchor => "sample_behind_anchor",
+            Self::SampleAheadOfAnchor => "sample_ahead_of_anchor",
+            Self::AnchorIo => "anchor_io",
             Self::AnchorRollback => "anchor_rollback",
             Self::AnchorUnreadable => "anchor_unreadable",
             Self::WallClockBehind => "wall_clock_behind",
@@ -146,6 +164,8 @@ struct Inner {
     last_wall_ms: Option<i64>,
     /// Amostras observadas ate este instante nao valem mais (relogio recuou).
     invalid_before: Option<Instant>,
+    /// Ultimo `latest` aceito neste processo e quando foi observado (monotonico).
+    last_accepted: Option<(i64, Instant)>,
 }
 
 pub struct TimeAnchor {
@@ -156,6 +176,7 @@ pub struct TimeAnchor {
     clock: Arc<dyn WallClock>,
     witnesses: Vec<Arc<OrganizationStore>>,
     log: Logger,
+    ahead_tolerance_ms: i64,
     persist_lock: tokio::sync::Mutex<()>,
     inner: Mutex<Inner>,
 }
@@ -164,6 +185,34 @@ struct Record {
     generation: u64,
     high_earliest_ms: i64,
     wall_ms: i64,
+}
+
+struct Assessment {
+    generation: u64,
+    high: i64,
+    saved_wall: Option<i64>,
+    regression: Option<RegressionReason>,
+}
+
+enum FileRead {
+    Missing,
+    Record(Record),
+    /// Existe mas nao e confiavel (conteudo, tipo, tamanho, permissao, link).
+    Invalid,
+    /// Falha de E/S que nao diz nada sobre o conteudo.
+    Transient,
+}
+
+/// Separa "nao existe" e "link/loop" (conteudo invalido) de falha transitoria.
+fn classify_open_error(error: &std::io::Error) -> FileRead {
+    if error.kind() == std::io::ErrorKind::NotFound {
+        return FileRead::Missing;
+    }
+    #[cfg(unix)]
+    if error.raw_os_error() == Some(libc::ELOOP) {
+        return FileRead::Invalid;
+    }
+    FileRead::Transient
 }
 
 impl TimeAnchor {
@@ -190,6 +239,7 @@ impl TimeAnchor {
             clock,
             witnesses,
             log,
+            ahead_tolerance_ms: DEFAULT_AHEAD_TOLERANCE_MS,
             persist_lock: tokio::sync::Mutex::new(()),
             inner: Mutex::new(Inner {
                 generation: 0,
@@ -201,24 +251,37 @@ impl TimeAnchor {
                 last_ok: None,
                 last_wall_ms: None,
                 invalid_before: None,
+                last_accepted: None,
             }),
         };
         anchor.load().await?;
         Ok(anchor)
     }
 
-    async fn load(&mut self) -> Result<(), AnchorError> {
+    /// Tolerancia do salto a frente (alem do tempo decorrido); padrao 5 min.
+    pub fn with_ahead_tolerance(mut self, tolerance: std::time::Duration) -> Self {
+        self.ahead_tolerance_ms = i64::try_from(tolerance.as_millis()).unwrap_or(i64::MAX);
+        self
+    }
+
+    /// Le arquivo e testemunhas. Conteudo invalido vai para quarentena; falha
+    /// transitoria de E/S NAO (o arquivo pode estar integro).
+    async fn assess(&self) -> Assessment {
         let mut regression = None;
         let (mut generation, mut high, saved_wall) = match self.read_file() {
-            Ok(Some(record)) => (
+            FileRead::Record(record) => (
                 record.generation,
                 record.high_earliest_ms,
                 Some(record.wall_ms),
             ),
-            Ok(None) => (0, 0, None),
-            Err(()) => {
+            FileRead::Missing => (0, 0, None),
+            FileRead::Invalid => {
                 self.quarantine_file();
                 regression = Some(RegressionReason::AnchorUnreadable);
+                (0, 0, None)
+            }
+            FileRead::Transient => {
+                regression = Some(RegressionReason::AnchorIo);
                 (0, 0, None)
             }
         };
@@ -238,9 +301,23 @@ impl TimeAnchor {
                 }
             }
         }
+        Assessment {
+            generation,
+            high,
+            saved_wall,
+            regression,
+        }
+    }
+
+    async fn load(&mut self) -> Result<(), AnchorError> {
+        let assessment = self.assess().await;
+        let mut regression = assessment.regression;
         let now = self.clock.now_ms();
         let mut invalid_before = None;
-        if saved_wall.is_some_and(|saved| now.saturating_add(WALL_CLOCK_TOLERANCE_MS) < saved) {
+        if assessment
+            .saved_wall
+            .is_some_and(|saved| now.saturating_add(WALL_CLOCK_TOLERANCE_MS) < saved)
+        {
             regression.get_or_insert(RegressionReason::WallClockBehind);
             invalid_before = Some(Instant::now());
         }
@@ -251,13 +328,23 @@ impl TimeAnchor {
             );
         }
         let inner = self.inner.get_mut().unwrap_or_else(|p| p.into_inner());
-        inner.generation = generation;
-        inner.high_earliest_ms = high;
-        inner.persisted_high_ms = high;
+        inner.generation = assessment.generation;
+        inner.high_earliest_ms = assessment.high;
+        inner.persisted_high_ms = assessment.high;
         inner.regression = regression;
         inner.last_wall_ms = Some(now);
         inner.invalid_before = invalid_before;
         Ok(())
+    }
+
+    /// Nova tentativa depois de falha transitoria de leitura.
+    async fn reassess(&self) {
+        let assessment = self.assess().await;
+        let mut inner = self.lock();
+        inner.generation = inner.generation.max(assessment.generation);
+        inner.high_earliest_ms = inner.high_earliest_ms.max(assessment.high);
+        inner.persisted_high_ms = inner.persisted_high_ms.max(assessment.high);
+        inner.regression = assessment.regression;
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -301,8 +388,14 @@ impl TimeAnchor {
     /// somente se ela nao esta atras do maior instante ja visto e nao foi colhida
     /// antes de um recuo do relogio local; ao aceitar, avanca e persiste a ancora.
     pub async fn vet(&self, evidence: TimeEvidence) -> Result<TimeEvidence, AnchorError> {
+        if self.lock().regression == Some(RegressionReason::AnchorIo) {
+            self.reassess().await;
+        }
         let persist = {
             let mut inner = self.lock();
+            if inner.regression == Some(RegressionReason::AnchorIo) {
+                return Err(self.reject(&mut inner, RegressionReason::AnchorIo));
+            }
             let now_wall = self.clock.now_ms();
             let stepped_back = inner.last_wall_ms.is_some_and(|previous| {
                 now_wall.saturating_add(WALL_CLOCK_TOLERANCE_MS) < previous
@@ -322,7 +415,24 @@ impl TimeAnchor {
             if evidence.latest_utc_ms() < inner.high_earliest_ms {
                 return Err(self.reject(&mut inner, RegressionReason::SampleBehindAnchor));
             }
+            if let Some((previous_latest, previous_observed)) = inner.last_accepted {
+                let elapsed = i64::try_from(
+                    evidence
+                        .observed_at()
+                        .saturating_duration_since(previous_observed)
+                        .as_millis(),
+                )
+                .unwrap_or(i64::MAX);
+                let allowed = previous_latest
+                    .saturating_add(elapsed)
+                    .saturating_add(elapsed.saturating_mul(CLOCK_DRIFT_PPM) / 1_000_000)
+                    .saturating_add(self.ahead_tolerance_ms);
+                if evidence.earliest_utc_ms() > allowed {
+                    return Err(self.reject(&mut inner, RegressionReason::SampleAheadOfAnchor));
+                }
+            }
             let previous = Self::state_of(&inner, Instant::now());
+            inner.last_accepted = Some((evidence.latest_utc_ms(), evidence.observed_at()));
             inner.high_earliest_ms = inner.high_earliest_ms.max(evidence.earliest_utc_ms());
             inner.generation = inner.generation.saturating_add(1);
             inner.regression = None;
@@ -464,28 +574,48 @@ impl TimeAnchor {
         })
     }
 
-    /// `Ok(None)`: nao existe. `Err`: existe mas nao e confiavel.
-    fn read_file(&self) -> Result<Option<Record>, ()> {
-        let metadata = match fs::symlink_metadata(&self.path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(_) => return Err(()),
+    /// Abre sem seguir link e sem bloquear (padrao de `identity.rs`) e valida o que
+    /// foi realmente aberto (tipo, tamanho, permissao).
+    fn read_file(&self) -> FileRead {
+        let mut options = OpenOptions::new();
+        options.read(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::custom_flags(
+            &mut options,
+            libc::O_NOFOLLOW | libc::O_NONBLOCK,
+        );
+        // FILE_FLAG_OPEN_REPARSE_POINT: abre o proprio link, em vez do alvo.
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::custom_flags(&mut options, 0x0020_0000);
+        let file = match options.open(&self.path) {
+            Ok(file) => file,
+            Err(error) => return classify_open_error(&error),
         };
-        if metadata.file_type().is_symlink() || !metadata.is_file() {
-            return Err(());
+        let Ok(metadata) = file.metadata() else {
+            return FileRead::Transient;
+        };
+        if !metadata.is_file() || metadata.len() > MAX_FILE_BYTES {
+            return FileRead::Invalid;
         }
         #[cfg(unix)]
         if std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o077 != 0 {
-            return Err(());
+            return FileRead::Invalid;
         }
         let mut bytes = Vec::new();
-        File::open(&self.path)
-            .and_then(|file| file.take(MAX_FILE_BYTES + 1).read_to_end(&mut bytes))
-            .map_err(|_| ())?;
-        if bytes.len() as u64 > MAX_FILE_BYTES {
-            return Err(());
+        if file
+            .take(MAX_FILE_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .is_err()
+        {
+            return FileRead::Transient;
         }
-        self.unseal(&bytes).map(Some).ok_or(())
+        if bytes.len() as u64 > MAX_FILE_BYTES {
+            return FileRead::Invalid;
+        }
+        match self.unseal(&bytes) {
+            Some(record) => FileRead::Record(record),
+            None => FileRead::Invalid,
+        }
     }
 
     /// Guarda o arquivo ruim como evidencia (um so, sobrescrito) e libera o nome.
@@ -517,6 +647,123 @@ fn write_replace(dir: &Path, target: &Path, bytes: &[u8]) -> std::io::Result<()>
         return result;
     }
     #[cfg(unix)]
-    File::open(dir).and_then(|handle| handle.sync_all())?;
+    fs::File::open(dir).and_then(|handle| handle.sync_all())?;
     Ok(())
+}
+
+// ---- reposicao local (A1) ----------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct ResetReport {
+    pub old_generation: u64,
+    pub old_high_earliest_ms: i64,
+    pub organizations: usize,
+    /// Agendas cujo `next_due` foi devolvido a "vence no proximo tempo comprovado".
+    pub schedules_rewound: usize,
+}
+
+/// Reposicao da ancora de tempo (subcomando local `time reset-anchor`). O chamador
+/// DEVE ter a trava de instancia (servico parado). Ordem segura contra queda: DIAG,
+/// agendas, testemunhas e, por fim, os arquivos; repetir o comando e idempotente.
+/// Nunca toca em pendencias nem recibos: so acrescenta um evento DIAG por organizacao
+/// com a geracao e o maximo antigos. O estado volta a `Untrusted`.
+pub async fn reset_anchor(
+    state_dir: &Path,
+    instance_id: [u8; 16],
+    seal_key: Zeroizing<[u8; 32]>,
+    stores: &[(Arc<OrganizationStore>, crate::spool::EventOrigin)],
+    clock: Arc<dyn WallClock>,
+    log: Logger,
+) -> Result<ResetReport, AnchorError> {
+    let witnesses = stores.iter().map(|(store, _)| Arc::clone(store)).collect();
+    let old = TimeAnchor::open(
+        state_dir,
+        instance_id,
+        seal_key,
+        clock.clone(),
+        witnesses,
+        log.clone(),
+    )
+    .await?
+    .snapshot();
+    let payload = {
+        let body = serde_json::json!({
+            "kind": "time_anchor_reset",
+            "old_generation": old.generation,
+            "old_high_earliest_ms": old.high_earliest_ms,
+        });
+        let mut payload = crate::storage_guard::DIAGNOSTIC_PREFIX.as_bytes().to_vec();
+        payload.extend_from_slice(body.to_string().as_bytes());
+        payload
+    };
+    let created_at = clock.now_ms().div_euclid(1000);
+    let threshold = old.high_earliest_ms.div_euclid(1000);
+    let mut rewound = 0;
+    for (store, origin) in stores {
+        store
+            .enqueue_critical(&payload, created_at, *origin)
+            .await
+            .map_err(|_| AnchorError::Io)?;
+        rewound += store
+            .rewind_schedules_due_from(threshold)
+            .await
+            .map_err(|_| AnchorError::Io)?;
+    }
+    for (store, _) in stores {
+        store
+            .clear_time_witness()
+            .await
+            .map_err(|_| AnchorError::Io)?;
+    }
+    for name in [ANCHOR_FILE.to_owned(), format!("{ANCHOR_FILE}.corrupt")] {
+        match fs::remove_file(state_dir.join(name)) {
+            Ok(()) => {}
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+            Err(_) => return Err(AnchorError::Io),
+        }
+    }
+    log.info(
+        "time_anchor_reset",
+        &[
+            ("old_generation", Field::Num(old.generation)),
+            ("organizations", Field::Num(stores.len() as u64)),
+            ("schedules_rewound", Field::Num(rewound as u64)),
+        ],
+    );
+    Ok(ResetReport {
+        old_generation: old.generation,
+        old_high_earliest_ms: old.high_earliest_ms,
+        organizations: stores.len(),
+        schedules_rewound: rewound,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Error, ErrorKind};
+
+    #[test]
+    fn open_errors_are_classified_by_what_they_say_about_the_content() {
+        assert!(matches!(
+            classify_open_error(&Error::from(ErrorKind::NotFound)),
+            FileRead::Missing
+        ));
+        for kind in [
+            ErrorKind::PermissionDenied,
+            ErrorKind::TimedOut,
+            ErrorKind::Interrupted,
+            ErrorKind::Other,
+        ] {
+            assert!(
+                matches!(classify_open_error(&Error::from(kind)), FileRead::Transient),
+                "{kind:?}"
+            );
+        }
+        #[cfg(unix)]
+        assert!(matches!(
+            classify_open_error(&Error::from_raw_os_error(libc::ELOOP)),
+            FileRead::Invalid
+        ));
+    }
 }

@@ -86,6 +86,9 @@ async fn open_with(
     )
     .await
     .unwrap()
+    // Estes testes saltam minutos de uma amostra para outra sem tempo monotonico
+    // correspondente; o limite de salto a frente tem testes proprios (time_anchor_ahead).
+    .with_ahead_tolerance(Duration::from_secs(365 * 24 * 3600))
 }
 
 async fn store(root: &Path, organization: &str) -> Arc<OrganizationStore> {
@@ -619,4 +622,40 @@ fn the_seal_key_is_distinct_from_the_identity_and_organization_keys() {
             .organization_key(&OrganizationId::new("org-a").unwrap())
             .unwrap()
     );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn a_transient_read_failure_is_not_quarantined_and_is_retried() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let clock = ManualWall::new(T0);
+    seeded(dir.path(), &clock).await;
+    // Outro processo (antivirus, backup) segura o arquivo sem compartilhamento.
+    let holder = fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(anchor_path(dir.path()))
+        .unwrap();
+    let anchor = open(dir.path(), &clock).await;
+    assert_eq!(
+        anchor.state(),
+        TimeState::Regressed(RegressionReason::AnchorIo)
+    );
+    assert!(
+        anchor_path(dir.path()).exists(),
+        "no quarantine on I/O errors"
+    );
+    assert!(!dir.path().join(format!("{ANCHOR_FILE}.corrupt")).exists());
+    // Enquanto nao le, recusa; nao grava por cima do arquivo que nao viu.
+    assert_eq!(
+        anchor.vet(sample(T0 + 40 * MINUTE)).await,
+        regressed(RegressionReason::AnchorIo)
+    );
+    drop(holder);
+    // Liberado: a proxima amostra recarrega o arquivo (maior instante preservado).
+    anchor.vet(sample(T0 + 41 * MINUTE)).await.unwrap();
+    assert_eq!(anchor.state(), TimeState::Trusted);
+    assert_eq!(anchor.snapshot().high_earliest_ms, T0 + 41 * MINUTE - 50);
+    assert!(anchor.vet(sample(T0 + 29 * MINUTE)).await.is_err());
 }

@@ -163,7 +163,8 @@ pub async fn run(
             log.clone(),
         )
         .await
-        .map_err(|_| SupervisorError::TimeSource)?,
+        .map_err(|_| SupervisorError::TimeSource)?
+        .with_ahead_tolerance(config.time.ahead_tolerance),
     );
     let time_source = Arc::new(
         NtsTimeSource::new(nts)
@@ -468,6 +469,57 @@ fn read_root_certificate(path: &Path) -> Result<Vec<u8>, SupervisorError> {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// `time reset-anchor`: com a trava de instancia ja tomada pelo chamador (servico
+/// parado), abre os spools e repoe a ancora de tempo (ver `time_anchor::reset_anchor`).
+pub async fn reset_time_anchor(
+    config: &Config,
+    master: &MasterKeyProvider,
+    log: &Logger,
+) -> Result<crate::time_anchor::ResetReport, SupervisorError> {
+    let stores_root = config.state_dir.join("orgs");
+    let mut stores = Vec::with_capacity(config.organizations.len());
+    let mut boot_id = [0_u8; 16];
+    SystemRandom::new()
+        .fill(&mut boot_id)
+        .map_err(|_| SupervisorError::Random)?;
+    if boot_id == [0; 16] {
+        boot_id[0] = 1;
+    }
+    for organization in &config.organizations {
+        let key = master
+            .organization_key(&organization.id)
+            .map_err(|error| SupervisorError::Identity(IdentityError::Key(error)))?;
+        let store_error = |source| SupervisorError::Store {
+            organization: organization.id.as_str().to_owned(),
+            source,
+        };
+        let store = OrganizationStore::open(&stores_root, organization.id.clone(), key)
+            .await
+            .map_err(store_error)?;
+        let origin =
+            EventOrigin::new(boot_id, organization.binding_revision).map_err(store_error)?;
+        stores.push((Arc::new(store), origin));
+    }
+    let outcome = crate::time_anchor::reset_anchor(
+        &config.state_dir,
+        config.instance_id,
+        master
+            .time_anchor_seal_key()
+            .map_err(|error| SupervisorError::Identity(IdentityError::Key(error)))?,
+        &stores,
+        Arc::new(SystemWallClock),
+        log.clone(),
+    )
+    .await
+    .map_err(|_| SupervisorError::TimeSource);
+    for (store, _) in stores {
+        if let Ok(store) = Arc::try_unwrap(store) {
+            store.close().await;
+        }
+    }
+    outcome
 }
 
 /// Carrega o segredo mestre da plataforma para o `run` (ver `identity::load_master_key`).
