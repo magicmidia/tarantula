@@ -1723,6 +1723,10 @@ fn the_service_directory_with_the_root_key_stops_serve_before_it_listens() {
     // `serve` carrega a autoridade ANTES de abrir qualquer porta; com a chave da raiz no
     // diretorio o processo sai com erro (a raiz nunca entra no processo de servico).
     use std::process::{Command, Stdio};
+    let Ok(runtime_url) = std::env::var("TARANTULA_TEST_DATABASE_URL") else {
+        common::skip("the runtime database is not configured");
+        return;
+    };
     let h = hierarchy(1095);
     std::fs::copy(
         h.root_dir.path().join("root.key.enc"),
@@ -1733,11 +1737,7 @@ fn the_service_directory_with_the_root_key_stops_serve_before_it_listens() {
     operator_server_cert(scratch.path());
     let mut child = Command::new(env!("CARGO_BIN_EXE_tarantula-server"))
         .arg("serve")
-        .env(
-            "TARANTULA_DATABASE_URL",
-            std::env::var("TARANTULA_TEST_DATABASE_URL")
-                .unwrap_or_else(|_| "postgres://nobody@127.0.0.1:1/none".into()),
-        )
+        .env("TARANTULA_DATABASE_URL", runtime_url)
         .env("TARANTULA_TOTP_KEY", "11".repeat(32))
         .env(
             "TARANTULA_PASSWORD_BLOCKLIST_PATH",
