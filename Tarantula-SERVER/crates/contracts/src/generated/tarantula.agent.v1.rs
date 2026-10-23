@@ -31,9 +31,10 @@ pub struct AgentHello {
     /// Replay keeps these IDs; it never creates new events.
     #[prost(message, repeated, tag = "5")]
     pub pending: ::prost::alloc::vec::Vec<PendingEventRef>,
-    /// Organization stores this client is synchronizing; the SERVER revalidates each binding.
+    /// Organization stores this client is synchronizing; server revalidates each binding.
     #[prost(bytes = "vec", repeated, tag = "6")]
     pub organizations: ::prost::alloc::vec::Vec<::prost::alloc::vec::Vec<u8>>,
+    /// Optional one-time grant; accepted only with a trusted mTLS certificate.
     #[prost(bytes = "vec", tag = "7")]
     pub enrollment_token: ::prost::alloc::vec::Vec<u8>,
 }
@@ -56,6 +57,7 @@ pub struct AgentEvent {
     pub event_id: ::prost::alloc::vec::Vec<u8>,
     #[prost(bytes = "vec", tag = "3")]
     pub payload_sha256: ::prost::alloc::vec::Vec<u8>,
+    /// Bounded event envelope (64 KiB); larger artifacts use the separate HTTPS path.
     #[prost(bytes = "vec", tag = "4")]
     pub payload: ::prost::alloc::vec::Vec<u8>,
     #[prost(bytes = "vec", tag = "5")]
@@ -73,14 +75,14 @@ pub struct AgentHeartbeat {
     #[prost(uint64, tag = "2")]
     pub sequence: u64,
 }
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ServerFrame {
     #[prost(oneof = "server_frame::Body", tags = "1, 2, 3, 4")]
     pub body: ::core::option::Option<server_frame::Body>,
 }
 /// Nested message and enum types in `ServerFrame`.
 pub mod server_frame {
-    #[derive(Clone, PartialEq, Eq, Hash, ::prost::Oneof)]
+    #[derive(Clone, PartialEq, ::prost::Oneof)]
     pub enum Body {
         #[prost(message, tag = "1")]
         Accepted(super::SessionAccepted),
@@ -92,7 +94,7 @@ pub mod server_frame {
         Heartbeat(super::HeartbeatResponse),
     }
 }
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct SessionAccepted {
     #[prost(uint32, tag = "1")]
     pub protocol_major: u32,
