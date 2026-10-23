@@ -4,11 +4,14 @@ use App\Http\Controllers\AgentEnrollmentController;
 use App\Http\Controllers\AssetController;
 use App\Http\Controllers\InstanceController;
 use App\Http\Controllers\MembershipController;
+use App\Http\Controllers\OperatorGrantController;
 use App\Http\Controllers\OrganizationController;
 use App\Http\Controllers\OverviewController;
 use App\Http\Controllers\PasswordCheckController;
 use App\Http\Controllers\PasswordController;
+use App\Http\Controllers\ProfileController;
 use App\Http\Controllers\SessionController;
+use App\Http\Controllers\SiteController;
 use App\Http\Controllers\StatusScheduleController;
 use App\Http\Controllers\UserController;
 use App\Http\Middleware\EnforcePasswordChange;
@@ -20,6 +23,7 @@ use Illuminate\Support\Facades\Route;
 foreach (['organizationId', 'userId', 'assetId', 'scheduleId', 'grantId'] as $parameter) {
     Route::pattern($parameter, '[A-Za-z0-9][A-Za-z0-9._-]{0,63}');
 }
+Route::pattern('siteId', '[A-Za-z0-9][A-Za-z0-9._-]{0,63}'); // W2
 
 Route::get('/login', [SessionController::class, 'create'])->name('login');
 Route::post('/login', [SessionController::class, 'store'])->middleware('throttle:login')->name('login.store');
@@ -56,4 +60,31 @@ Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->
     Route::post('/organizations/{organizationId}/members', [MembershipController::class, 'store'])->name('organizations.members.store');
     Route::patch('/organizations/{organizationId}/members/{userId}', [MembershipController::class, 'update'])->name('organizations.members.update');
     Route::post('/logout', [SessionController::class, 'destroy'])->name('logout');
+
+    // --- W2: Dispositivos (detalhe, excluir, restaurar) e Sites ---
+    Route::get('/organizations/{organizationId}/assets/{assetId}', [AssetController::class, 'show'])->name('organizations.assets.show');
+    Route::delete('/organizations/{organizationId}/assets/{assetId}', [AssetController::class, 'destroy'])->name('organizations.assets.destroy');
+    Route::post('/organizations/{organizationId}/assets/{assetId}/restore', [AssetController::class, 'restore'])->name('organizations.assets.restore');
+    Route::get('/organizations/{organizationId}/sites', [SiteController::class, 'index'])->name('organizations.sites.index');
+    Route::post('/organizations/{organizationId}/sites', [SiteController::class, 'store'])->name('organizations.sites.store');
+    Route::patch('/organizations/{organizationId}/sites/{siteId}', [SiteController::class, 'update'])->name('organizations.sites.update');
+    Route::delete('/organizations/{organizationId}/sites/{siteId}', [SiteController::class, 'destroy'])->name('organizations.sites.destroy');
+    // --- fim W2 ---
+});
+
+// --- W1 (trilha W1: usuários, segurança, organizações e permissões de operação; 01R-T11). Bloco próprio, no fim, para a integração. ---
+// sessionId = UUID público da sessão (o SERVER recusa o resto; aqui o formato barra o que reescreveria o caminho da chamada).
+Route::pattern('sessionId', '[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12}');
+Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->group(function (): void {
+    Route::get('/users/{userId}', [UserController::class, 'show'])->name('users.show');
+    Route::patch('/users/{userId}/profile', [UserController::class, 'updateProfile'])->name('users.profile.update');
+    Route::delete('/users/{userId}/sessions', [UserController::class, 'revokeSessions'])->name('users.sessions.destroy');
+    Route::delete('/users/{userId}/sessions/{sessionId}', [UserController::class, 'revokeSession'])->name('users.sessions.revoke');
+    Route::patch('/account/profile', [ProfileController::class, 'update'])->name('account.profile.update');
+    Route::post('/account/sessions/revoke-others', [ProfileController::class, 'revokeOthers'])->name('account.sessions.revoke-others');
+    Route::delete('/account/sessions/{sessionId}', [ProfileController::class, 'revokeSession'])->name('account.sessions.revoke');
+    Route::patch('/organizations/{organizationId}/name', [OrganizationController::class, 'rename'])->name('organizations.rename');
+    Route::post('/organizations/{organizationId}/operator-grants', [OperatorGrantController::class, 'store'])->name('organizations.operator-grants.store');
+    Route::patch('/organizations/{organizationId}/operator-grants/{grantId}', [OperatorGrantController::class, 'update'])->name('organizations.operator-grants.update');
+    Route::delete('/organizations/{organizationId}/operator-grants/{grantId}', [OperatorGrantController::class, 'destroy'])->name('organizations.operator-grants.destroy');
 });

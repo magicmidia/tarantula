@@ -1,19 +1,29 @@
 <script setup lang="ts">
 import { Link, router, useForm, usePage } from '@inertiajs/vue3';
 import { computed } from 'vue';
+import AccessOwnGrants from '../../Components/AccessOwnGrants.vue';
+import AccessProfileForm from '../../Components/AccessProfileForm.vue';
+import AccessSessionList from '../../Components/AccessSessionList.vue';
 import FieldError from '../../Components/FieldError.vue';
 import PasswordCheckSettingsForm from '../../Components/PasswordCheckSettingsForm.vue';
 import SettingsLayout from '../../Components/SettingsLayout.vue';
+import type { RoleCatalog } from '../../lib/accessCatalog';
+import type { Grant } from '../../lib/accessGrants';
+import { formatUnix } from '../../lib/accessTime';
 import type { PasswordCheckSettings } from '../../lib/passwordCheck';
 import { generateTotpSecret, totpProvisioningUri } from '../../lib/totp';
 
 type PasswordCheck = { state: 'ready' | 'forbidden' | 'unavailable' | 'blocked'; settings?: PasswordCheckSettings } | null;
+type Session = { id: string; current?: boolean; created_at_unix_seconds: number; last_activity_at_unix_seconds: number; expires_at_unix_seconds: number; origin: string | null };
 defineProps<{
-  user: { username: string; display_name: string; is_global_administrator: boolean } | null;
+  user: { username: string; display_name: string; is_global_administrator: boolean; email?: string | null; revision?: number; last_login_at_unix_seconds?: number | null } | null;
   serverState: 'ready' | 'unavailable';
   mustChangePassword: boolean;
   passwordCheck: PasswordCheck;
   success?: string | null;
+  sessions: { state: 'ready' | 'forbidden' | 'unavailable' | 'blocked'; data: Session[]; nextCursor: string | null };
+  ownGrants: { state: 'ready' | 'forbidden' | 'unavailable' | 'blocked'; data: Grant[]; more: boolean };
+  roles: RoleCatalog;
 }>();
 
 const form = useForm({ current_password: '', new_password: '', new_password_confirmation: '', totp: '' });
@@ -60,6 +70,10 @@ function submit() {
     <template v-else>
       <p v-if="mustChangePassword" class="notice" data-tone="warn" role="alert">Sua senha precisa ser trocada antes de continuar: a organização exige verificação contra senhas comprometidas.</p>
       <p v-if="success" class="notice" data-tone="ok" role="status">{{ success }}</p>
+      <section v-if="user && typeof user.revision === 'number'" class="panel" aria-labelledby="profile-title">
+        <div><h2 id="profile-title" class="panel-title">Perfil</h2><p class="panel-desc">Seu nome de exibição e e-mail. O último acesso registrado é {{ formatUnix(user.last_login_at_unix_seconds, 'indisponível') }}.</p></div>
+        <AccessProfileForm :account="{ username: user.username, display_name: user.display_name, email: user.email ?? null, revision: user.revision }" endpoint="/account/profile" scope="own-profile" />
+      </section>
       <form class="panel" aria-labelledby="password-title" @submit.prevent="submit">
         <div><h2 id="password-title" class="panel-title">Senha</h2><p class="panel-desc">Confirme sua senha atual e o TOTP para definir uma nova frase-senha.</p></div>
         <p v-if="errors.service" class="notice" data-tone="err" role="alert">{{ errors.service }}</p>
@@ -126,6 +140,19 @@ function submit() {
           <button class="ui-btn ui-btn-primary ui-btn-lg" type="submit" :disabled="rotation.processing">{{ rotation.processing ? 'Validando…' : 'Validar e trocar autenticador' }}</button>
         </div>
       </form>
+
+      <section v-if="sessions.state !== 'blocked'" class="panel" aria-labelledby="sessions-title">
+        <div><h2 id="sessions-title" class="panel-title">Sessões ativas</h2><p class="panel-desc">Navegadores com a sua conta aberta. Encerre os que você não reconhece; a origem é o que o navegador informou no login e não é verificada.</p></div>
+        <AccessSessionList
+          :sessions="sessions as { state: 'ready' | 'forbidden' | 'unavailable'; data: Session[]; nextCursor: string | null }"
+          :item-url="(id) => `/account/sessions/${encodeURIComponent(id)}`"
+          :bulk="{ label: 'Encerrar as demais sessões', url: '/account/sessions/revoke-others', method: 'post', confirm: 'Encerrar todas as sessões, exceto esta?' }"
+          :next-href="(cursor) => `/settings/security?sessions_cursor=${encodeURIComponent(cursor)}`"
+          empty-text="Nenhuma sessão ativa"
+        />
+      </section>
+
+      <AccessOwnGrants v-if="ownGrants.state !== 'blocked'" :grants="ownGrants as { state: 'ready' | 'forbidden' | 'unavailable'; data: Grant[]; more: boolean }" :roles="roles" />
 
       <PasswordCheckSettingsForm v-if="passwordCheck && passwordCheck.state !== 'blocked'" :state="passwordCheck.state" :settings="passwordCheck.settings" />
     </template>

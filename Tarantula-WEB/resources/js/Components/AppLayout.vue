@@ -67,12 +67,13 @@ const activeKey = computed<NavKey | null>(() => {
   if (/^\/organizations\/[^/]+\/status-schedules(\/|$)/.test(p)) return 'schedules';
   if (p.startsWith('/users') || /^\/organizations\/[^/]+\/members(\/|$)/.test(p)) return 'users';
   if (p.startsWith('/settings') || p === '/organizations' || p.startsWith('/account') || /^\/organizations\/[^/]+\/agent-enrollment-grants(\/|$)/.test(p)) return 'settings';
+  if (/^\/organizations\/[^/]+\/sites(\/|$)/.test(p)) return 'settings'; // W2
   return null;
 });
 
 function switchOrganization(event: Event) {
   const value = (event.target as HTMLSelectElement).value;
-  const section = path.value.match(/^\/organizations\/[^/]+\/(assets|status-schedules|members|agent-enrollment-grants)(\/|$)/)?.[1];
+  const section = path.value.match(/^\/organizations\/[^/]+\/(assets|status-schedules|members|agent-enrollment-grants|sites)(\/|$)/)?.[1]; // W2: sites
   const query = `active_organization=${encodeURIComponent(value)}`;
   if (section && value !== 'all') router.visit(`/organizations/${encodeURIComponent(value)}/${section}`);
   else router.visit(section ? `/?${query}` : `${path.value}?${query}`);

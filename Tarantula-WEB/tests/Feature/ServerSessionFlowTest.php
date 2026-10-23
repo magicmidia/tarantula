@@ -297,6 +297,7 @@ class ServerSessionFlowTest extends TestCase
     {
         Http::fake([
             '*/api/v1/auth/me' => Http::response(['id' => 'user-1', 'username' => 'operator', 'display_name' => 'Operator', 'is_global_administrator' => false]),
+            '*/api/v1/organizations/org-1/sites*' => Http::response(['data' => [], 'next_cursor' => null]),
             '*/api/v1/organizations/org-1/assets*' => Http::response([
                 'data' => [[
                     'id' => 'asset-1', 'hostname' => 'edge-01.example.net', 'display_name' => 'Edge 01',
@@ -334,7 +335,7 @@ class ServerSessionFlowTest extends TestCase
             ->post('/organizations/org-1/assets', [
                 'hostname' => 'edge-01.example.net', 'display_name' => 'Edge 01',
                 'management_ip' => '192.0.2.1', 'vendor' => 'Example', 'platform' => 'router',
-                'model' => 'R-1', 'serial_number' => '', 'os_version' => '', 'site' => 'Lab',
+                'model' => 'R-1', 'serial_number' => '', 'os_version' => '', 'site_id' => 'site-lab',
                 'rack' => '', 'tenant' => '', 'asset_role' => 'edge', 'environment' => 'test',
                 'criticality' => 'medium', 'status' => 'planned', 'tags' => ['lab', 'edge'],
                 'custom_fields' => ['room' => 'A1'], 'idempotency_key' => 'asset-create-1',
@@ -359,7 +360,7 @@ class ServerSessionFlowTest extends TestCase
             ->patch('/organizations/org-1/assets/asset-1', [
                 'hostname' => 'edge-01.example.net', 'display_name' => 'Edge Core',
                 'management_ip' => '192.0.2.1', 'vendor' => 'Example', 'platform' => 'router',
-                'model' => 'R-1', 'serial_number' => '', 'os_version' => '', 'site' => 'Lab',
+                'model' => 'R-1', 'serial_number' => '', 'os_version' => '', 'site_id' => 'site-lab',
                 'rack' => '', 'tenant' => '', 'asset_role' => 'edge', 'environment' => 'test',
                 'criticality' => 'medium', 'status' => 'active', 'tags' => ['lab'],
                 'custom_fields' => [], 'revision' => 1, 'idempotency_key' => 'asset-edit-1',

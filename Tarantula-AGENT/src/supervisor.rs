@@ -23,7 +23,10 @@ use crate::{
     log::{Field, Logger},
     nts_time::{NtsTimeSource, NtsTimeSourceConfig},
     runtime::{SyncOutcome, run_organization_service},
-    spool::{OrganizationStore, SpoolError},
+    spool::{EventOrigin, OrganizationStore, SpoolError},
+    storage_guard::{MonitoredStore, OsSpaceMeter, StorageGuard, run_storage_monitor},
+    time_anchor::{SystemWallClock, TimeAnchor},
+    trusted_time::TrustedTimeGuard,
 };
 
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
@@ -31,6 +34,7 @@ const INITIAL_RESTART_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_RESTART_BACKOFF: Duration = Duration::from_secs(60);
 const HEALTHY_RUN: Duration = Duration::from_secs(60);
 const MAX_ROOT_CERTIFICATE_BYTES: u64 = 64 * 1024;
+const RESERVE_FILE: &str = "storage-reserve.bin";
 
 #[derive(Debug)]
 pub enum SupervisorError {
@@ -107,6 +111,14 @@ pub async fn run(
     }
     let client_identity = Arc::new(identity_store.load().map_err(SupervisorError::Identity)?);
 
+    // Um unico medidor por volume: todos os spools vivem sob `state_dir`.
+    let storage_guard = Arc::new(StorageGuard::new(
+        config.storage.policy.clone(),
+        Arc::new(OsSpaceMeter),
+        &config.state_dir,
+        &config.state_dir.join(RESERVE_FILE),
+        log.clone(),
+    ));
     let stores_root = config.state_dir.join("orgs");
     let mut stores = Vec::with_capacity(config.organizations.len());
     for organization in &config.organizations {
@@ -114,7 +126,10 @@ pub async fn run(
             .organization_key(&organization.id)
             .map_err(|error| SupervisorError::Identity(IdentityError::Key(error)))?;
         match OrganizationStore::open(&stores_root, organization.id.clone(), key).await {
-            Ok(store) => stores.push((organization.clone(), Arc::new(store))),
+            Ok(store) => stores.push((
+                organization.clone(),
+                Arc::new(store.with_storage_guard(Arc::clone(&storage_guard))),
+            )),
             Err(source) => {
                 for (_, opened) in stores {
                     if let Ok(opened) = Arc::try_unwrap(opened) {
@@ -135,7 +150,27 @@ pub async fn run(
     )
     .map_err(|_| SupervisorError::TimeSource)?;
     nts.nts_ke_port = config.time.nts_ke_port;
-    let time_source = Arc::new(NtsTimeSource::new(nts).map_err(|_| SupervisorError::TimeSource)?);
+    // Ancora de tempo: toda amostra NTS passa por ela (nunca ha hora vinda do disco).
+    let anchor = Arc::new(
+        TimeAnchor::open(
+            &config.state_dir,
+            config.instance_id,
+            master
+                .time_anchor_seal_key()
+                .map_err(|error| SupervisorError::Identity(IdentityError::Key(error)))?,
+            Arc::new(SystemWallClock),
+            stores.iter().map(|(_, store)| Arc::clone(store)).collect(),
+            log.clone(),
+        )
+        .await
+        .map_err(|_| SupervisorError::TimeSource)?
+        .with_ahead_tolerance(config.time.ahead_tolerance),
+    );
+    let time_source = Arc::new(
+        NtsTimeSource::new(nts)
+            .map_err(|_| SupervisorError::TimeSource)?
+            .with_anchor(Arc::clone(&anchor)),
+    );
 
     // Identificador desta execucao (proveniencia, nao prova de tempo).
     let mut boot_id = [0_u8; 16];
@@ -179,7 +214,48 @@ pub async fn run(
         ));
     }
 
+    // Monitor de disco: diagnosticos de episodios e retencao local pos-recibo.
+    let monitored = config
+        .organizations
+        .iter()
+        .zip(&stores)
+        .map(|(organization, (_, store))| {
+            Ok(MonitoredStore {
+                store: Arc::clone(store),
+                origin: EventOrigin::new(boot_id, organization.binding_revision).map_err(
+                    |source| SupervisorError::Store {
+                        organization: organization.id.as_str().to_owned(),
+                        source,
+                    },
+                )?,
+            })
+        })
+        .collect::<Result<Vec<_>, SupervisorError>>()?;
+    let time_guard = Arc::new(std::sync::Mutex::new(
+        TrustedTimeGuard::new(hex(&boot_id)).ok_or(SupervisorError::Random)?,
+    ));
+    let purge_source = Arc::clone(&context.time_source);
+    let purge_boot = hex(&boot_id);
+    tasks.spawn(run_storage_monitor(
+        Arc::clone(&storage_guard),
+        monitored,
+        move || {
+            let source = Arc::clone(&purge_source);
+            let guard = Arc::clone(&time_guard);
+            let boot = purge_boot.clone();
+            async move {
+                let evidence = source.sample(&boot).await.ok()?;
+                let accepted = guard.lock().ok()?.accept(Some(&evidence), Instant::now())?;
+                Some(accepted.earliest_unix_seconds())
+            }
+        },
+        config.storage.check_interval,
+        internal_receiver.clone(),
+        log.clone(),
+    ));
+
     let outcome = supervise(tasks, shutdown, internal_stop, &log).await;
+    anchor.flush().await;
     drop(context);
     for (_, store) in stores {
         if let Ok(store) = Arc::try_unwrap(store) {
@@ -393,6 +469,57 @@ fn read_root_certificate(path: &Path) -> Result<Vec<u8>, SupervisorError> {
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// `time reset-anchor`: com a trava de instancia ja tomada pelo chamador (servico
+/// parado), abre os spools e repoe a ancora de tempo (ver `time_anchor::reset_anchor`).
+pub async fn reset_time_anchor(
+    config: &Config,
+    master: &MasterKeyProvider,
+    log: &Logger,
+) -> Result<crate::time_anchor::ResetReport, SupervisorError> {
+    let stores_root = config.state_dir.join("orgs");
+    let mut stores = Vec::with_capacity(config.organizations.len());
+    let mut boot_id = [0_u8; 16];
+    SystemRandom::new()
+        .fill(&mut boot_id)
+        .map_err(|_| SupervisorError::Random)?;
+    if boot_id == [0; 16] {
+        boot_id[0] = 1;
+    }
+    for organization in &config.organizations {
+        let key = master
+            .organization_key(&organization.id)
+            .map_err(|error| SupervisorError::Identity(IdentityError::Key(error)))?;
+        let store_error = |source| SupervisorError::Store {
+            organization: organization.id.as_str().to_owned(),
+            source,
+        };
+        let store = OrganizationStore::open(&stores_root, organization.id.clone(), key)
+            .await
+            .map_err(store_error)?;
+        let origin =
+            EventOrigin::new(boot_id, organization.binding_revision).map_err(store_error)?;
+        stores.push((Arc::new(store), origin));
+    }
+    let outcome = crate::time_anchor::reset_anchor(
+        &config.state_dir,
+        config.instance_id,
+        master
+            .time_anchor_seal_key()
+            .map_err(|error| SupervisorError::Identity(IdentityError::Key(error)))?,
+        &stores,
+        Arc::new(SystemWallClock),
+        log.clone(),
+    )
+    .await
+    .map_err(|_| SupervisorError::TimeSource);
+    for (store, _) in stores {
+        if let Ok(store) = Arc::try_unwrap(store) {
+            store.close().await;
+        }
+    }
+    outcome
 }
 
 /// Carrega o segredo mestre da plataforma para o `run` (ver `identity::load_master_key`).

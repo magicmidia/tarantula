@@ -23,16 +23,7 @@ export function statusLabel(map: Record<string, Label>, code: string): Label {
   return map[code] ?? { label: code, tone: 'neutral' };
 }
 
-export type LocalRole = 'organization_administrator' | 'operator' | 'reader';
-export const LOCAL_ROLES: { value: LocalRole; label: string }[] = [
-  { value: 'reader', label: 'Leitor' },
-  { value: 'operator', label: 'Operador' },
-  { value: 'organization_administrator', label: 'Administrador da organização' },
-];
-
-export function roleLabel(role: string): string {
-  return LOCAL_ROLES.find((item) => item.value === role)?.label ?? role;
-}
+// W1: a lista de papéis saiu daqui; nomes e papéis vêm de GET /roles (lib/accessCatalog.ts).
 
 // Iniciais como no mockup: primeiras letras das palavras (separadas por espaço ou hífen), no máximo duas.
 export function initials(name: string): string {

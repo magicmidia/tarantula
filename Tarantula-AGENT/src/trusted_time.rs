@@ -13,6 +13,19 @@ pub struct TimeEvidence {
 }
 
 impl TimeEvidence {
+    pub fn earliest_utc_ms(&self) -> i64 {
+        self.earliest_utc_ms
+    }
+
+    pub fn latest_utc_ms(&self) -> i64 {
+        self.latest_utc_ms
+    }
+
+    /// Monotonic instant at which the source produced the sample.
+    pub fn observed_at(&self) -> Instant {
+        self.observed_at
+    }
+
     /// Builds evidence after the caller has authenticated its time source and
     /// calculated a conservative UTC interval. This function does not itself
     /// authenticate NTS or platform time services.
@@ -41,6 +54,11 @@ pub struct TrustedTime {
 }
 
 impl TrustedTime {
+    /// Limite inferior comprovado do instante atual (segundos Unix, truncado).
+    pub fn earliest_unix_seconds(self) -> i64 {
+        self.earliest_utc_ms.div_euclid(1_000)
+    }
+
     pub(crate) fn status_window(self, maximum_probe_seconds: i64) -> Option<(i64, i64, i64)> {
         if maximum_probe_seconds < 0 || self.earliest_utc_ms > self.latest_utc_ms {
             return None;

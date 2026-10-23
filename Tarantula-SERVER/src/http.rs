@@ -8,7 +8,7 @@ use axum::{
         Path, Query, State,
         rejection::{JsonRejection, PathRejection, QueryRejection},
     },
-    http::{HeaderValue, StatusCode, header::CONTENT_TYPE},
+    http::{HeaderValue, StatusCode, Uri, header::CONTENT_TYPE},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -37,7 +37,12 @@ pub struct AppState {
     pub(crate) clock: Clock,
     /// Modo de PKI desta instalacao; carimba os grants de enrollment emitidos (02-T9).
     pub(crate) pki_mode: crate::pki::PkiMode,
+    /// Open CSV exports (01R-T8): each holds a database connection while it streams.
+    pub(crate) export_slots: Arc<tokio::sync::Semaphore>,
 }
+
+/// Simultaneous CSV exports (each keeps a database connection for the whole transfer).
+const DEFAULT_EXPORT_SLOTS: usize = 4;
 
 impl AppState {
     pub fn new(database: PgPool) -> Self {
@@ -48,6 +53,7 @@ impl AppState {
             outbound_checks: OutboundChecks::production(),
             clock: system_clock(),
             pki_mode: crate::pki::PkiMode::External,
+            export_slots: Arc::new(tokio::sync::Semaphore::new(DEFAULT_EXPORT_SLOTS)),
         }
     }
 
@@ -59,7 +65,14 @@ impl AppState {
             outbound_checks: OutboundChecks::production(),
             clock: system_clock(),
             pki_mode: crate::pki::PkiMode::External,
+            export_slots: Arc::new(tokio::sync::Semaphore::new(DEFAULT_EXPORT_SLOTS)),
         }
+    }
+
+    /// Replaces how many CSV exports may stream at the same time.
+    pub fn with_export_limit(mut self, slots: usize) -> Self {
+        self.export_slots = Arc::new(tokio::sync::Semaphore::new(slots));
+        self
     }
 
     /// Replaces the clock that decides authorization windows. Sessions and rate limits keep using
@@ -100,6 +113,9 @@ pub fn router(state: AppState) -> Router {
         .nest("/api/v1", crate::auth::routes())
         .nest("/api/v1", crate::agent_enrollment::routes())
         .nest("/api/v1", crate::assets::routes())
+        .nest("/api/v1", crate::assets_csv::routes())
+        .nest("/api/v1", crate::audit_read::routes())
+        .nest("/api/v1", crate::changelog::routes())
         .nest("/api/v1", crate::instance::routes())
         .nest("/api/v1", crate::operator_grants::routes())
         .nest("/api/v1", crate::organizations::routes())
@@ -109,7 +125,40 @@ pub fn router(state: AppState) -> Router {
         .nest("/api/v1", crate::sessions::routes())
         .nest("/api/v1", crate::sites::routes())
         .nest("/api/v1", crate::users::routes())
+        // Keep these two LAST: `method_not_allowed_fallback` applies only to the routes registered
+        // before it, so a route added below this line would answer 405 with an empty body.
+        .fallback(unknown_route)
+        .method_not_allowed_fallback(wrong_method)
         .with_state(state)
+}
+
+/// An unknown path is a Problem like every other error, never an empty `404`. A path under another
+/// MAJOR version of the API (`/api/v2/...`) says so, so a client built for it sees why (DEC-064:
+/// only version 1 is served; an incompatible version is refused, never reinterpreted).
+async fn unknown_route(uri: Uri) -> Problem {
+    let major = uri
+        .path()
+        .strip_prefix("/api/v")
+        .and_then(|rest| rest.split('/').next())
+        .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()));
+    match major {
+        Some(version) if version != "1" => Problem::new(
+            StatusCode::NOT_FOUND,
+            "Unsupported API version",
+            "This server speaks the API major version 1 only, under /api/v1.",
+            "unsupported_api_version",
+        ),
+        _ => Problem::not_found(),
+    }
+}
+
+async fn wrong_method() -> Problem {
+    Problem::new(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "Method not allowed",
+        "This resource does not support the method of the request.",
+        "method_not_allowed",
+    )
 }
 
 #[derive(Serialize)]

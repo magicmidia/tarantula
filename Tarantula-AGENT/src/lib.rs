@@ -10,7 +10,9 @@ pub mod session;
 pub mod spool;
 pub mod status_probe;
 pub mod status_scheduler;
+pub mod storage_guard;
 pub mod supervisor;
+pub mod time_anchor;
 pub mod trusted_time;
 
 pub mod protocol {

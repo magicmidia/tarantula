@@ -76,6 +76,7 @@ fn label(capability: Capability) -> &'static str {
         Capability::MembershipManage => "Gerenciar membros e papéis locais",
         Capability::PolicyManage => "Gerenciar políticas",
         Capability::OrganizationManage => "Administrar organizações",
+        Capability::AuditRead => "Consultar a auditoria",
         Capability::CollectionRun => "Executar coletas",
         Capability::DiscoveryRun => "Iniciar descoberta",
         Capability::TerminalOpen => "Abrir terminal remoto",
