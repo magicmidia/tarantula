@@ -811,7 +811,8 @@ async fn create_user(
     let encoded_secret = Zeroizing::new(raw_secret);
     let totp_code = Zeroizing::new(raw_code);
     let username = normalize_username(&raw_username);
-    let display_name = raw_display_name.trim();
+    let cleaned_name = crate::users::clean_text(&raw_display_name, 120);
+    let display_name = cleaned_name.as_deref().unwrap_or("");
     let email = raw_email
         .as_deref()
         .map(str::trim)
@@ -822,14 +823,12 @@ async fn create_user(
     } else if !valid_username(&username) {
         errors.add("username", "invalid_format");
     }
-    if display_name.is_empty() {
-        errors.add("display_name", "required");
-    } else if display_name.chars().count() > 120 {
-        errors.add("display_name", "too_long");
+    if let Err(code) = &cleaned_name {
+        errors.add("display_name", code);
     }
     if email.is_some_and(|value| value.len() > 254) {
         errors.add("email", "too_long");
-    } else if email.is_some_and(|value| value.chars().any(char::is_control)) {
+    } else if email.is_some_and(|value| !crate::users::valid_email(&value.to_lowercase())) {
         errors.add("email", "invalid_format");
     }
     if encoded_secret.len() != 32 {
@@ -1127,13 +1126,9 @@ async fn create_organization(
     if !identity.global {
         return Err(Problem::forbidden());
     }
-    let name = input.name.trim();
-    if name.is_empty() {
-        return Err(Problem::invalid_field("name", "required"));
-    }
-    if name.chars().count() > 160 {
-        return Err(Problem::invalid_field("name", "too_long"));
-    }
+    let name = crate::users::clean_text(&input.name, 160)
+        .map_err(|code| Problem::invalid_field("name", code))?;
+    let name = name.as_str();
     let idempotency_key = headers
         .get("Idempotency-Key")
         .and_then(|value| value.to_str().ok())

@@ -1,4 +1,4 @@
-//! 01R-T4: read one organization, rename it, and unique names regardless of case (DEC-121).
+//! 01R-T4: read one organization, rename it, and unique names regardless of case.
 //! Real PostgreSQL, runtime login without privileges.
 
 mod common;
@@ -638,4 +638,79 @@ async fn duplicate_names_abort_the_migration_listing_them_and_change_nothing() {
         .await
         .unwrap();
     assert!(index);
+}
+
+/// Names shown to people: no control or invisible/directional formatting characters, on creation
+/// and on rename, and one spelling per name (NFC), so look-alike duplicates cannot exist.
+#[tokio::test]
+async fn organization_names_refuse_disguised_characters_and_are_nfc_on_both_paths() {
+    let Some(c) = ctx().await else { return };
+    let (_, global) = admin(&c, "or-uni2-admin").await;
+    let org = c.org_named(&name("unicode")).await;
+    for hidden in [
+        "Rede\u{202E}Matriz",
+        "Rede\u{2066}Matriz",
+        "Rede\u{200B}Matriz",
+        "Rede\u{200D}Matriz",
+        "Rede\u{FEFF}Matriz",
+        "Rede\u{061C}Matriz",
+        "Rede\u{00AD}Matriz",
+        "Rede\u{2028}Matriz",
+        "Rede\u{E0041}Matriz",
+        "Rede\tMatriz",
+        "Rede\nMatriz",
+        "Rede\u{0007}Matriz",
+    ] {
+        let created = c
+            .call(
+                "POST",
+                "/api/v1/organizations",
+                Some(&global),
+                &[("Idempotency-Key", &key("hidden"))],
+                json!({"name": hidden}),
+            )
+            .await;
+        assert_problem(&created, StatusCode::BAD_REQUEST, "invalid_request");
+        assert_eq!(created.2["errors"]["name"], "invalid_format", "{hidden:?}");
+        let renamed = c
+            .patch(&uri(&org), &global, 1, json!({"name": hidden}))
+            .await;
+        assert_problem(&renamed, StatusCode::BAD_REQUEST, "invalid_request");
+        assert_eq!(renamed.2["errors"]["name"], "invalid_format", "{hidden:?}");
+    }
+    assert_eq!(
+        c.get(&uri(&org), &global).await.2["revision"],
+        1,
+        "nothing was applied"
+    );
+
+    // NFC: stored composed, and the decomposed spelling is the SAME name for uniqueness.
+    let tag = random_hex();
+    let composed = format!("Zo\u{00E9} Rede {tag}");
+    let decomposed = format!("Zoe\u{0301} Rede {tag}");
+    let created = c
+        .call(
+            "POST",
+            "/api/v1/organizations",
+            Some(&global),
+            &[("Idempotency-Key", &key("nfc"))],
+            json!({"name": decomposed}),
+        )
+        .await;
+    assert_eq!(created.0, StatusCode::CREATED, "{}", created.2);
+    assert_eq!(created.2["name"], composed.as_str());
+    let again = c
+        .call(
+            "POST",
+            "/api/v1/organizations",
+            Some(&global),
+            &[("Idempotency-Key", &key("nfc"))],
+            json!({"name": composed}),
+        )
+        .await;
+    assert_problem(&again, StatusCode::CONFLICT, "organization_name_exists");
+    let renamed = c
+        .patch(&uri(&org), &global, 1, json!({"name": decomposed}))
+        .await;
+    assert_problem(&renamed, StatusCode::CONFLICT, "organization_name_exists");
 }

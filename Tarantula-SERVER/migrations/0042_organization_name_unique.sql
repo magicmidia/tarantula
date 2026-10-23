@@ -1,4 +1,4 @@
--- 01R-T4 (DEC-121): organization names are unique regardless of case and surrounding spaces, and an
+-- 01R-T4: organization names are unique regardless of case and surrounding spaces, and an
 -- organization can be renamed (`PATCH /organizations/{id}`).
 --
 -- Existing rows are never renamed or deleted. If ANY name is blank, longer than 160 characters

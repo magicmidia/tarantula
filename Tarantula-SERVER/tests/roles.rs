@@ -1,6 +1,6 @@
-//! 01R-T4: the fixed role catalog (DEC-066/069/121), served by the SERVER for the WEB and the
-//! CLI. It is computed from the same authorization matrix the SERVER enforces, so the two cannot
-//! drift. Real PostgreSQL for the HTTP part; the matrix check needs no database.
+//! 01R-T4: the fixed role catalog (DEC-066/069/122), served by the SERVER for the WEB and the
+//! CLI. It is computed from the matrix of the `authorization` module (not yet what every route
+//! checks, 01R-T5), so the two cannot drift apart. Real PostgreSQL for the HTTP part; the matrix check needs no database.
 
 mod common;
 mod trilha_a;
@@ -142,7 +142,7 @@ async fn the_password_change_gate_closes_the_catalog_like_everything_else() {
 }
 
 #[tokio::test]
-async fn the_catalog_is_computed_from_the_enforced_authorization_matrix() {
+async fn the_catalog_is_computed_from_the_authorization_matrix() {
     let Some(c) = ctx().await else { return };
     let (_, id) = c.user("rl-matrix", true).await;
     let token = c.session(&id).await;

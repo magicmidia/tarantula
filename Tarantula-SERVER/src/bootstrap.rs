@@ -57,6 +57,10 @@ pub async fn run_with(
     if display_name.trim().is_empty() {
         return Err("O nome de exibição é obrigatório.".into());
     }
+    let email = email.trim().to_lowercase();
+    if !email.is_empty() && !crate::users::valid_email(&email) {
+        return Err("O e-mail informado é inválido (use nome@dominio).".into());
+    }
 
     let password = terminal.read_secret("Senha (mínimo 15 caracteres): ")?;
     let confirmation = terminal.read_secret("Confirme a senha: ")?;
@@ -88,7 +92,7 @@ pub async fn run_with(
                 .map_err(|error| format!("{error} Bootstrap não concluído; nada foi gravado."))?;
             let finished = sqlx::query("SELECT tarantula.bootstrap_finish($1,$2,$3,$4,$5,$6,$7)")
                 .bind(&username)
-                .bind(email.trim())
+                .bind(&email)
                 .bind(display_name.trim())
                 .bind(password_hash.as_str())
                 .bind(ciphertext)

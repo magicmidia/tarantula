@@ -1,4 +1,4 @@
-//! Account profile (01R-T2, DEC-115): read/edit an account (`GET`/`PATCH /users/{id}`), edit the
+//! Account profile (01R-T2, DEC-116): read/edit an account (`GET`/`PATCH /users/{id}`), edit the
 //! caller's own profile (`PATCH /auth/me`) and the memberships of an account. The login is
 //! immutable; the e-mail is optional, stored lowercase and not unique. Authorization is final here:
 //! reading or editing ANOTHER account is for the global administrator only, so there is no
@@ -17,6 +17,7 @@ use axum::{
 use ring::digest;
 use serde::{Deserialize, Deserializer, Serialize};
 use sqlx::{Postgres, Transaction};
+use unicode_normalization::UnicodeNormalization;
 
 use crate::{
     assets::{decode_cursor, encode_cursor},
@@ -100,26 +101,96 @@ where
     Option::<T>::deserialize(deserializer).map(Some)
 }
 
+/// `Some(None)` is a key sent as `null`: a PRESENT key, so a forbidden field is refused whatever
+/// its value, and a field that always has a value refuses `null` instead of ignoring it.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PatchUserRequest {
-    status: Option<String>,
-    display_name: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    status: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    display_name: Option<Option<String>>,
     #[serde(default, deserialize_with = "present")]
     email: Option<Option<String>>,
     /// Accepted only to be refused by name: the login is immutable.
-    username: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "present")]
+    username: Option<Option<serde_json::Value>>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PatchMeRequest {
-    display_name: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    display_name: Option<Option<String>>,
     #[serde(default, deserialize_with = "present")]
     email: Option<Option<String>>,
-    username: Option<serde_json::Value>,
-    status: Option<serde_json::Value>,
-    is_global_administrator: Option<serde_json::Value>,
+    #[serde(default, deserialize_with = "present")]
+    username: Option<Option<serde_json::Value>>,
+    #[serde(default, deserialize_with = "present")]
+    status: Option<Option<serde_json::Value>>,
+    #[serde(default, deserialize_with = "present")]
+    is_global_administrator: Option<Option<serde_json::Value>>,
+}
+
+/// A field that always has a value: absent stays `None`, `null` is a field error (`code`).
+pub(crate) fn not_null<T>(
+    value: Option<Option<T>>,
+    field: &'static str,
+    code: &'static str,
+    errors: &mut FieldErrors,
+) -> Option<T> {
+    match value {
+        Some(None) => {
+            errors.add(field, code);
+            None
+        }
+        other => other.flatten(),
+    }
+}
+
+/// Characters that disguise a text in the shell and in audit views: controls (Cc) and invisible or
+/// directional formatting characters (Cf and the line/paragraph separators).
+fn disguised(character: char) -> bool {
+    character.is_control()
+        || matches!(
+            character,
+            '\u{00AD}'
+                | '\u{0600}'..='\u{0605}'
+                | '\u{061C}'
+                | '\u{06DD}'
+                | '\u{070F}'
+                | '\u{08E2}'
+                | '\u{115F}'
+                | '\u{180E}'
+                | '\u{200B}'..='\u{200F}'
+                | '\u{2028}'..='\u{202E}'
+                | '\u{2060}'..='\u{206F}'
+                | '\u{3164}'
+                | '\u{FEFF}'
+                | '\u{FFF9}'..='\u{FFFB}'
+                | '\u{110BD}'
+                | '\u{110CD}'
+                | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}'
+                | '\u{E0000}'..='\u{E007F}'
+        )
+}
+
+/// A name shown to people (display name, organization name): trimmed, NFC-normalized (so one
+/// spelling is one name), 1 to `max_chars` characters, with no control or invisible/directional
+/// formatting characters. Returns the stored form or a short field code.
+pub(crate) fn clean_text(value: &str, max_chars: usize) -> Result<String, &'static str> {
+    let text: String = value.trim().nfc().collect();
+    let length = text.chars().count();
+    if length == 0 {
+        Err("required")
+    } else if length > max_chars {
+        Err("too_long")
+    } else if text.chars().any(disguised) {
+        Err("invalid_format")
+    } else {
+        Ok(text)
+    }
 }
 
 /// The profile fields of a request after trimming/lowercasing and validation.
@@ -158,15 +229,10 @@ fn validate_profile(
     errors: &mut FieldErrors,
 ) -> Profile {
     let display_name = display_name.map(|value| {
-        let value = value.trim().to_owned();
-        if value.is_empty() {
-            errors.add("display_name", "required");
-        } else if value.chars().count() > 120 {
-            errors.add("display_name", "too_long");
-        } else if value.chars().any(char::is_control) {
-            errors.add("display_name", "invalid_format");
-        }
-        value
+        clean_text(&value, 120).unwrap_or_else(|code| {
+            errors.add("display_name", code);
+            String::new()
+        })
     });
     let email = email.map(|value| {
         let value = value.map(|value| value.trim().to_lowercase());
@@ -192,7 +258,7 @@ fn validate_profile(
 /// `local@domain` with an RFC 5322 `atext` local part (no leading, trailing or doubled dots) and a
 /// DNS-style domain of letters, digits and inner hyphens. Anything fancier (quoted locals, IP
 /// literals, internationalized names) is refused rather than guessed at.
-fn valid_email(value: &str) -> bool {
+pub(crate) fn valid_email(value: &str) -> bool {
     let Some((local, domain)) = value.split_once('@') else {
         return false;
     };
@@ -300,16 +366,17 @@ async fn patch_user(
     if input.username.is_some() {
         errors.add("username", "immutable");
     }
-    if input
-        .status
+    let status = not_null(input.status, "status", "invalid_value", &mut errors);
+    if status
         .as_deref()
         .is_some_and(|status| !matches!(status, "active" | "suspended"))
     {
         errors.add("status", "invalid_value");
     }
-    let profile = validate_profile(input.display_name, input.email, &mut errors);
+    let display_name = not_null(input.display_name, "display_name", "required", &mut errors);
+    let profile = validate_profile(display_name, input.email, &mut errors);
     errors.finish()?;
-    if input.status.is_none() && profile.is_empty() {
+    if status.is_none() && profile.is_empty() {
         return Err(Problem::invalid_request());
     }
     let expected_revision = if_match_revision(&headers)?;
@@ -319,7 +386,7 @@ async fn patch_user(
         &digest::SHA256,
         format!(
             "{user_id}\0{expected_revision}\0{:?}\0{}",
-            input.status,
+            status,
             profile.fingerprint()
         )
         .as_bytes(),
@@ -362,7 +429,7 @@ async fn patch_user(
     if current_revision != expected_revision {
         return Err(Problem::precondition_failed());
     }
-    if target_is_global && input.status.as_deref() == Some("suspended") {
+    if target_is_global && status.as_deref() == Some("suspended") {
         sqlx::query("SELECT pg_advisory_xact_lock(hashtext('tarantula:global-admin-lifecycle'))")
             .execute(&mut *transaction)
             .await
@@ -385,7 +452,7 @@ async fn patch_user(
         account_columns!()
     ))
     .bind(&user_id)
-    .bind(input.status.as_deref())
+    .bind(status.as_deref())
     .bind(profile.display_name.as_deref())
     .bind(email_present)
     .bind(email_value)
@@ -395,7 +462,7 @@ async fn patch_user(
     .map_err(|_| Problem::unavailable())?
     .ok_or_else(Problem::precondition_failed)?
     .into();
-    if input.status.as_deref() == Some("suspended") {
+    if status.as_deref() == Some("suspended") {
         sqlx::query("UPDATE tarantula.sessions SET revoked_at=COALESCE(revoked_at,clock_timestamp()) WHERE user_id=$1 AND revoked_at IS NULL")
             .bind(&user_id)
             .execute(&mut *transaction)
@@ -411,7 +478,7 @@ async fn patch_user(
         .execute(&mut *transaction)
         .await
         .map_err(|_| Problem::unavailable())?;
-    if input.status.is_some() {
+    if status.is_some() {
         audit_global(
             &mut transaction,
             &identity.id,
@@ -452,7 +519,8 @@ async fn patch_me(
     if input.is_global_administrator.is_some() {
         errors.add("is_global_administrator", "not_editable");
     }
-    let profile = validate_profile(input.display_name, input.email, &mut errors);
+    let display_name = not_null(input.display_name, "display_name", "required", &mut errors);
+    let profile = validate_profile(display_name, input.email, &mut errors);
     errors.finish()?;
     if profile.is_empty() {
         return Err(Problem::invalid_request());
@@ -620,7 +688,47 @@ async fn list_user_memberships(
 
 #[cfg(test)]
 mod tests {
-    use super::valid_email;
+    use super::{clean_text, valid_email};
+
+    #[test]
+    fn names_are_trimmed_nfc_and_free_of_disguised_characters() {
+        assert_eq!(
+            clean_text("  Jose\u{0301}  ", 20).as_deref(),
+            Ok("Jos\u{e9}")
+        );
+        assert_eq!(
+            clean_text("\u{674E}\u{5C0F}\u{9F8D} Zo\u{eb}", 20).as_deref(),
+            Ok("\u{674E}\u{5C0F}\u{9F8D} Zo\u{eb}")
+        );
+        assert_eq!(clean_text("   ", 20), Err("required"));
+        assert_eq!(clean_text("", 20), Err("required"));
+        assert_eq!(clean_text(&"x".repeat(21), 20), Err("too_long"));
+        assert!(clean_text(&"x".repeat(20), 20).is_ok());
+        // Length is counted after NFC: two code points that compose into one count as one.
+        assert!(clean_text(&"e\u{0301}".repeat(20), 20).is_ok());
+        for hidden in [
+            "a\u{202E}b",
+            "a\u{2066}b",
+            "a\u{2069}b",
+            "a\u{200B}b",
+            "a\u{200D}b",
+            "a\u{FEFF}b",
+            "a\u{061C}b",
+            "a\u{00AD}b",
+            "a\u{2028}b",
+            "a\u{2029}b",
+            "a\u{2060}b",
+            "a\u{206A}b",
+            "a\u{E0041}b",
+            "a\u{0600}b",
+            "a\tb",
+            "a\nb",
+            "a\u{7}b",
+            "a\u{85}b",
+        ] {
+            assert_eq!(clean_text(hidden, 20), Err("invalid_format"), "{hidden:?}");
+        }
+    }
 
     #[test]
     fn email_format_accepts_ordinary_addresses_and_refuses_the_rest() {

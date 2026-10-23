@@ -1,4 +1,4 @@
-//! 01R-T3: individual sessions (DEC-061/116). A public id separate from the token hash, listing,
+//! 01R-T3: individual sessions (DEC-061/117). A public id separate from the token hash, listing,
 //! ending one session or all the others, and the global administrator's view of any account.
 //! Real PostgreSQL, runtime login without privileges.
 
@@ -11,6 +11,8 @@ use serde_json::{Value, json};
 use trilha_a::{Ctx, assert_problem, ctx, key, owner_tx, token_hash};
 
 const ME: &str = "/api/v1/auth/me";
+/// The session mutations require a well-formed key (nothing is stored: they are idempotent).
+const KEY: [(&str, &str); 1] = [("Idempotency-Key", "sessions-test")];
 const SESSIONS: &str = "/api/v1/auth/sessions";
 
 fn ids(page: &Value) -> Vec<String> {
@@ -27,7 +29,7 @@ async fn alive(c: &Ctx, token: &str) -> bool {
 }
 
 async fn delete(c: &Ctx, uri: &str, token: &str) -> (StatusCode, Value) {
-    let reply = c.call("DELETE", uri, Some(token), &[], Value::Null).await;
+    let reply = c.call("DELETE", uri, Some(token), &KEY, Value::Null).await;
     (reply.0, reply.2)
 }
 
@@ -207,7 +209,7 @@ async fn a_session_id_is_not_an_oracle_and_never_reaches_another_account() {
                 "DELETE",
                 &format!("{SESSIONS}/{bad}"),
                 Some(&attacker_token),
-                &[],
+                &KEY,
                 Value::Null,
             )
             .await;
@@ -259,7 +261,7 @@ async fn ending_the_other_sessions_keeps_the_current_one_and_other_accounts() {
             "POST",
             &format!("{SESSIONS}/revoke-others"),
             Some(&a),
-            &[],
+            &KEY,
             Value::Null,
         )
         .await;
@@ -281,7 +283,7 @@ async fn ending_the_other_sessions_keeps_the_current_one_and_other_accounts() {
             "POST",
             &format!("{SESSIONS}/revoke-others"),
             Some(&admin_a),
-            &[],
+            &KEY,
             Value::Null,
         )
         .await;
@@ -294,7 +296,7 @@ async fn ending_the_other_sessions_keeps_the_current_one_and_other_accounts() {
             "POST",
             &format!("{SESSIONS}/revoke-others"),
             Some(&a),
-            &[],
+            &KEY,
             Value::Null,
         )
         .await;
@@ -606,4 +608,53 @@ async fn concurrent_requests_end_a_session_once_and_audit_once() {
     assert_eq!(c.audit("auth.session_revoked", &user).await.len(), 1);
     assert!(alive(&c, &caller).await);
     let _ = key("unused");
+}
+
+#[tokio::test]
+async fn the_session_mutations_require_a_well_formed_idempotency_key() {
+    let Some(c) = ctx().await else { return };
+    let (_, admin) = c.user("sa-key-adm", true).await;
+    let admin_token = c.session(&admin).await;
+    let (_, user) = c.user("sa-key", false).await;
+    let caller = c.session(&user).await;
+    let other = c.session(&user).await;
+    let other_id = c.public_id(&other).await;
+    let list = format!("/api/v1/users/{user}/sessions");
+    let routes: [(&str, String, &str); 4] = [
+        ("DELETE", format!("{SESSIONS}/{other_id}"), caller.as_str()),
+        ("POST", format!("{SESSIONS}/revoke-others"), caller.as_str()),
+        ("DELETE", list.clone(), admin_token.as_str()),
+        ("DELETE", format!("{list}/{other_id}"), admin_token.as_str()),
+    ];
+    let too_long = "k".repeat(129);
+    for (method, uri, token) in &routes {
+        for headers in [
+            vec![],
+            vec![("Idempotency-Key", "")],
+            vec![("Idempotency-Key", "has space")],
+            vec![("Idempotency-Key", too_long.as_str())],
+        ] {
+            let reply = c
+                .call(method, uri, Some(token), &headers, Value::Null)
+                .await;
+            assert_problem(&reply, StatusCode::BAD_REQUEST, "invalid_request");
+        }
+        assert!(
+            alive(&c, &other).await,
+            "{method} {uri}: nothing is ended without a key"
+        );
+    }
+    assert_eq!(
+        c.call(
+            "POST",
+            &format!("{SESSIONS}/revoke-others"),
+            Some(&caller),
+            &KEY,
+            Value::Null
+        )
+        .await
+        .0,
+        StatusCode::NO_CONTENT
+    );
+    assert!(!alive(&c, &other).await);
 }

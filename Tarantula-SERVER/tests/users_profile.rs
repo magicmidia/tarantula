@@ -1,5 +1,5 @@
 //! 01R-T2: account profile (name, e-mail), immutable login, last access and the memberships of an
-//! account (DEC-115). Real PostgreSQL, runtime login without privileges.
+//! account (DEC-116). Real PostgreSQL, runtime login without privileges.
 
 mod common;
 mod trilha_a;
@@ -793,6 +793,43 @@ async fn memberships_of_an_account_across_organizations_for_global_administrator
     );
 }
 
+/// Reactivates the global administrators a test parked when it ends, on a panic too. It uses its
+/// own thread and runtime: `Drop` cannot await on the runtime of a test that is unwinding.
+struct ParkedAdministrators {
+    ids: Vec<String>,
+}
+
+impl Drop for ParkedAdministrators {
+    fn drop(&mut self) {
+        let ids = std::mem::take(&mut self.ids);
+        let url = std::env::var("TARANTULA_TEST_MIGRATION_DATABASE_URL").expect("owner URL");
+        let restored = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime")
+                .block_on(async move {
+                    let pool = sqlx::PgPool::connect(&url).await.expect("owner pool");
+                    let mut tx = pool.begin().await.expect("transaction");
+                    sqlx::query("SELECT set_config('tarantula.global_administrator','true',true)")
+                        .execute(&mut *tx)
+                        .await
+                        .expect("context");
+                    sqlx::query("UPDATE tarantula.users SET status='active' WHERE id = ANY($1)")
+                        .bind(&ids)
+                        .execute(&mut *tx)
+                        .await
+                        .expect("reactivate");
+                    tx.commit().await.expect("commit");
+                });
+        })
+        .join();
+        if restored.is_err() {
+            eprintln!("the parked administrators were not restored");
+        }
+    }
+}
+
 #[tokio::test]
 async fn the_last_active_global_administrator_cannot_be_suspended() {
     let Some(c) = ctx_exclusive().await else {
@@ -810,6 +847,8 @@ async fn the_last_active_global_administrator_cannot_be_suspended() {
     .await
     .unwrap();
     tx.commit().await.unwrap();
+    // Put back when the test ends, also when an assertion below panics.
+    let _parked = ParkedAdministrators { ids: parked };
 
     let refused = c
         .patch(
@@ -841,14 +880,6 @@ async fn the_last_active_global_administrator_cannot_be_suspended() {
         .await;
     assert_eq!(allowed.0, StatusCode::OK, "{}", allowed.2);
     assert_eq!(allowed.2["status"], "suspended");
-
-    let mut tx = owner_tx(&c.db.migration).await;
-    sqlx::query("UPDATE tarantula.users SET status='active' WHERE id = ANY($1)")
-        .bind(&parked)
-        .execute(&mut *tx)
-        .await
-        .unwrap();
-    tx.commit().await.unwrap();
     let _ = second_id;
 }
 
@@ -937,4 +968,586 @@ async fn malformed_input_authenticates_first_and_is_never_echoed() {
             reply.2
         );
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Revisão Sênior
+
+/// Texts shown to people refuse control and invisible/directional formatting characters, and are
+/// stored NFC-normalized, on both profile routes and on account creation.
+#[tokio::test]
+async fn display_names_refuse_disguised_characters_and_are_stored_nfc() {
+    let Some(c) = ctx().await else { return };
+    let (_, admin) = c.user("pf-uni-admin", true).await;
+    let admin_token = c.session(&admin).await;
+    let (_, user) = c.user("pf-uni", false).await;
+    let own = c.session(&user).await;
+    let user_uri = format!("/api/v1/users/{user}");
+    for hidden in [
+        "Ana\u{202E}Souza",  // right-to-left override
+        "Ana\u{2066}Souza",  // isolate
+        "Ana\u{200B}Souza",  // zero-width space
+        "Ana\u{200D}Souza",  // zero-width joiner
+        "Ana\u{FEFF}Souza",  // byte order mark
+        "Ana\u{061C}Souza",  // Arabic letter mark
+        "Ana\u{00AD}Souza",  // soft hyphen
+        "Ana\u{2028}Souza",  // line separator
+        "Ana\u{E0041}Souza", // tag character
+        "Ana\u{0007}Souza",  // bell
+    ] {
+        let by_admin = c
+            .patch(&user_uri, &admin_token, 1, json!({"display_name": hidden}))
+            .await;
+        assert_problem(&by_admin, StatusCode::BAD_REQUEST, "invalid_request");
+        assert_eq!(
+            by_admin.2["errors"]["display_name"], "invalid_format",
+            "{hidden:?}"
+        );
+        let by_self = c
+            .patch("/api/v1/auth/me", &own, 1, json!({"display_name": hidden}))
+            .await;
+        assert_eq!(
+            by_self.2["errors"]["display_name"], "invalid_format",
+            "{hidden:?}"
+        );
+    }
+    assert_eq!(
+        c.get(&user_uri, &admin_token).await.2["revision"],
+        1,
+        "nothing was applied"
+    );
+
+    // NFC: the decomposed and the composed spellings are one name.
+    let decomposed = "Jose\u{0301} Ana\u{0303}";
+    let composed = "Jos\u{00E9} An\u{00E3}";
+    let reply = c
+        .patch(
+            &user_uri,
+            &admin_token,
+            1,
+            json!({"display_name": format!(" {decomposed} ")}),
+        )
+        .await;
+    assert_eq!(reply.0, StatusCode::OK, "{}", reply.2);
+    assert_eq!(reply.2["display_name"], composed);
+    let own_reply = c
+        .patch(
+            "/api/v1/auth/me",
+            &own,
+            2,
+            json!({"display_name": decomposed}),
+        )
+        .await;
+    assert_eq!(own_reply.2["display_name"], composed);
+    // Legitimate non-ASCII text stays.
+    let kept = c
+        .patch(
+            &user_uri,
+            &admin_token,
+            3,
+            json!({"display_name": "李小龍 ‑ Zoë"}),
+        )
+        .await;
+    assert_eq!(kept.0, StatusCode::OK, "{}", kept.2);
+
+    // Account creation applies the same rules (and a well-formed e-mail, like the profile).
+    let create = |name: String, display: &str, email: Value| {
+        let body = json!({
+            "username": name,
+            "display_name": display,
+            "email": email,
+            "password": PASSWORD,
+            "totp_secret_base32": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+            "totp_code": "000000",
+            "is_global_administrator": false,
+        });
+        (body, key("create"))
+    };
+    for (display, email, field, code) in [
+        (
+            "Ana\u{202E}Souza",
+            Value::Null,
+            "display_name",
+            "invalid_format",
+        ),
+        (
+            "Ana\u{200B}Souza",
+            Value::Null,
+            "display_name",
+            "invalid_format",
+        ),
+        ("Ana Souza", json!("sem-arroba"), "email", "invalid_format"),
+        (
+            "Ana Souza",
+            json!("a b@c.example"),
+            "email",
+            "invalid_format",
+        ),
+        (
+            "Ana Souza",
+            json!("a@b..example"),
+            "email",
+            "invalid_format",
+        ),
+    ] {
+        let (body, idempotency) = create(format!("pf-new-{}", random_hex()), display, email);
+        let reply = c
+            .call(
+                "POST",
+                "/api/v1/users",
+                Some(&admin_token),
+                &[("Idempotency-Key", &idempotency)],
+                body,
+            )
+            .await;
+        assert_problem(&reply, StatusCode::BAD_REQUEST, "invalid_request");
+        assert_eq!(reply.2["errors"][field], code, "{display:?}: {}", reply.2);
+    }
+    // A valid one is accepted and stored lowercase.
+    let username = format!("pf-new-{}", random_hex());
+    let secret = totp_rs::Secret::new(SECRET.to_vec().into_boxed_slice()).to_base32();
+    let code = totp_code(&username, now());
+    let created = c
+        .call(
+            "POST",
+            "/api/v1/users",
+            Some(&admin_token),
+            &[("Idempotency-Key", &key("create"))],
+            json!({
+                "username": username,
+                "display_name": decomposed,
+                "email": " Nova.Conta@Exemplo.COM ",
+                "password": PASSWORD,
+                "totp_secret_base32": secret,
+                "totp_code": code,
+                "is_global_administrator": false,
+            }),
+        )
+        .await;
+    assert_eq!(created.0, StatusCode::CREATED, "{}", created.2);
+    assert_eq!(created.2["email"], "nova.conta@exemplo.com");
+    assert_eq!(created.2["display_name"], composed);
+}
+
+/// A key sent as `null` is a PRESENT key: forbidden fields are refused whatever their value and
+/// fields that always have a value refuse `null` instead of ignoring it.
+#[tokio::test]
+async fn explicit_null_is_a_present_key() {
+    let Some(c) = ctx().await else { return };
+    let (_, admin) = c.user("pf-null-admin", true).await;
+    let admin_token = c.session(&admin).await;
+    let (_, user) = c.user("pf-null", false).await;
+    let own = c.session(&user).await;
+    let org = c.org("pf-null").await;
+    let user_uri = format!("/api/v1/users/{user}");
+    let org_uri = format!("/api/v1/organizations/{org}");
+
+    for (body, field, code) in [
+        (json!({"username": null}), "username", "immutable"),
+        (
+            json!({"username": null, "display_name": "Novo"}),
+            "username",
+            "immutable",
+        ),
+        (json!({"status": null}), "status", "invalid_value"),
+        (json!({"display_name": null}), "display_name", "required"),
+    ] {
+        let reply = c.patch(&user_uri, &admin_token, 1, body).await;
+        assert_problem(&reply, StatusCode::BAD_REQUEST, "invalid_request");
+        assert_eq!(reply.2["errors"][field], code, "{}", reply.2);
+    }
+    for (body, field, code) in [
+        (json!({"username": null}), "username", "immutable"),
+        (json!({"status": null}), "status", "not_editable"),
+        (
+            json!({"is_global_administrator": null}),
+            "is_global_administrator",
+            "not_editable",
+        ),
+        (json!({"display_name": null}), "display_name", "required"),
+        (
+            json!({"status": null, "email": "a@b.example"}),
+            "status",
+            "not_editable",
+        ),
+    ] {
+        let reply = c.patch("/api/v1/auth/me", &own, 1, body).await;
+        assert_problem(&reply, StatusCode::BAD_REQUEST, "invalid_request");
+        assert_eq!(reply.2["errors"][field], code, "{}", reply.2);
+    }
+    for (body, field, code) in [
+        (json!({"name": null}), "name", "required"),
+        (json!({"status": null}), "status", "invalid_value"),
+    ] {
+        let reply = c.patch(&org_uri, &admin_token, 1, body).await;
+        assert_problem(&reply, StatusCode::BAD_REQUEST, "invalid_request");
+        assert_eq!(reply.2["errors"][field], code, "{}", reply.2);
+    }
+    // Nothing moved; `email: null` still clears (it is nullable).
+    assert_eq!(c.get(&user_uri, &admin_token).await.2["revision"], 1);
+    assert_eq!(c.get(&org_uri, &admin_token).await.2["revision"], 1);
+    let cleared = c
+        .patch("/api/v1/auth/me", &own, 1, json!({"email": null}))
+        .await;
+    assert_eq!(cleared.0, StatusCode::OK, "{}", cleared.2);
+}
+
+/// The interactive bootstrap refuses a malformed e-mail before asking for any secret. The bootstrap
+/// only runs while no administrator exists, so this needs a freshly migrated database
+/// (TARANTULA_TEST_BOOTSTRAP_DATABASE_URL, the runtime login, as `bootstrap.rs`); nothing is written.
+#[tokio::test]
+async fn the_bootstrap_refuses_a_malformed_email_before_any_secret() {
+    use common::terminal::FakeTerminal;
+    let Ok(url) = std::env::var("TARANTULA_TEST_BOOTSTRAP_DATABASE_URL") else {
+        common::skip("bootstrap database is not configured");
+        return;
+    };
+    let runtime = sqlx::PgPool::connect(&url)
+        .await
+        .expect("bootstrap runtime pool");
+    let mut terminal = FakeTerminal::new(true, |prompt, _| {
+        Some(match prompt {
+            p if p.starts_with("Nome de usuário") => format!("boot-{}", random_hex()),
+            p if p.starts_with("Nome de exibição") => "Administrador".to_owned(),
+            p if p.starts_with("E-mail") => "sem-arroba".to_owned(),
+            _ => String::new(),
+        })
+    });
+    let result = tarantula_server::bootstrap::run_with(
+        &mut terminal,
+        &runtime,
+        &TOTP_KEY,
+        &test_blocklist(),
+    )
+    .await;
+    let error = result.expect_err("a malformed e-mail stops the bootstrap");
+    assert!(error.to_string().contains("e-mail"), "{error}");
+    assert!(!terminal.asked("Senha"), "no secret was asked for");
+}
+
+fn sqlstate<T: std::fmt::Debug>(result: Result<T, sqlx::Error>) -> String {
+    match result {
+        Err(sqlx::Error::Database(error)) => {
+            error.code().map(|c| c.to_string()).unwrap_or_default()
+        }
+        other => panic!("expected a database error, got {other:?}"),
+    }
+}
+
+/// A runtime transaction in the context of `user` with the session of `token` (and a declared
+/// global flag), the way `set_context` does it.
+async fn runtime_tx(
+    c: &trilha_a::Ctx,
+    user: &str,
+    global: bool,
+    token: &str,
+) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut tx = c.db.runtime.begin().await.unwrap();
+    sqlx::query("SELECT set_config('tarantula.user_id',$1,true), set_config('tarantula.global_administrator',$2,true), set_config('tarantula.session_token_hash',$3,true)")
+        .bind(user)
+        .bind(if global { "true" } else { "false" })
+        .bind(trilha_a::token_hash(token).iter().map(|b| format!("{b:02x}")).collect::<String>())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx
+}
+
+async fn flag(tx: &mut sqlx::Transaction<'static, sqlx::Postgres>) -> Option<String> {
+    sqlx::query_scalar("SELECT current_setting('tarantula.global_administrator', true)")
+        .fetch_one(&mut **tx)
+        .await
+        .unwrap()
+}
+
+/// `record_account_audit` and `record_last_login` raise the global context only while they run:
+/// the caller gets its own context back, a forged context or an action outside the closed list is
+/// refused (42501), and neither is callable by anybody else.
+#[tokio::test]
+async fn the_definer_routines_restore_the_callers_context_and_refuse_forgeries() {
+    let Some(c) = ctx().await else { return };
+    let (_, user) = c.user("pf-def", false).await;
+    let token = c.session(&user).await;
+    let (_, other) = c.user("pf-def-other", false).await;
+    let other_token = c.session(&other).await;
+
+    // record_account_audit, happy path: the row is written for the CURRENT user, the caller keeps a
+    // non-global context and still cannot read other accounts.
+    let mut tx = runtime_tx(&c, &user, false, &token).await;
+    sqlx::query(
+        "SELECT tarantula.record_account_audit('auth.profile_updated','{\"fields\":[]}'::jsonb)",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(
+        flag(&mut tx).await.as_deref(),
+        Some("false"),
+        "context restored"
+    );
+    let visible: i64 = sqlx::query_scalar("SELECT count(*) FROM tarantula.users")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(visible, 1, "the caller still reads only itself");
+    tx.commit().await.unwrap();
+    assert_eq!(c.audit("auth.profile_updated", &user).await.len(), 1);
+
+    // After a failure INSIDE the routine (after it raised the context) the caller's context is
+    // intact: a details value that is not an object violates the table CHECK.
+    let mut tx = runtime_tx(&c, &user, false, &token).await;
+    sqlx::query("SAVEPOINT attempt")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let broken =
+        sqlx::query("SELECT tarantula.record_account_audit('auth.profile_updated','[]'::jsonb)")
+            .execute(&mut *tx)
+            .await;
+    assert_eq!(sqlstate(broken), "23514");
+    sqlx::query("ROLLBACK TO attempt")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(flag(&mut tx).await.as_deref(), Some("false"));
+    tx.rollback().await.unwrap();
+
+    // Refused with 42501: an action outside the closed list, a user that is not the session's, a
+    // declared global flag the session does not have, a session that is not live, no context.
+    c.end_session(&other_token).await;
+    let cases: [(&str, &str, bool, &str, &str); 4] = [
+        (
+            "action outside the list",
+            &user,
+            false,
+            &token,
+            "user.created",
+        ),
+        (
+            "forged actor",
+            &other,
+            false,
+            &token,
+            "auth.profile_updated",
+        ),
+        (
+            "forged global flag",
+            &user,
+            true,
+            &token,
+            "auth.profile_updated",
+        ),
+        (
+            "ended session",
+            &other,
+            false,
+            &other_token,
+            "auth.profile_updated",
+        ),
+    ];
+    for (label, as_user, global, with_token, action) in cases {
+        let mut tx = runtime_tx(&c, as_user, global, with_token).await;
+        let refused = sqlx::query("SELECT tarantula.record_account_audit($1,'{}'::jsonb)")
+            .bind(action)
+            .execute(&mut *tx)
+            .await;
+        assert_eq!(sqlstate(refused), "42501", "{label}");
+        tx.rollback().await.unwrap();
+    }
+    let mut tx = c.db.runtime.begin().await.unwrap();
+    let refused =
+        sqlx::query("SELECT tarantula.record_account_audit('auth.profile_updated','{}'::jsonb)")
+            .execute(&mut *tx)
+            .await;
+    assert_eq!(sqlstate(refused), "42501", "no context at all");
+    tx.rollback().await.unwrap();
+    assert!(c.audit("user.created", &user).await.is_empty());
+    assert_eq!(c.audit("auth.profile_updated", &other).await.len(), 0);
+
+    // ACL: nothing is granted to PUBLIC; only the runtime executes the audit routine; the trigger
+    // routine is executable by nobody but its owner.
+    for (routine, runtime_may) in [
+        ("tarantula.record_account_audit(text,jsonb)", true),
+        ("tarantula.record_last_login()", false),
+    ] {
+        let public: bool = c
+            .text(
+                "SELECT EXISTS (SELECT 1 FROM pg_proc p, aclexplode(p.proacl) a WHERE p.oid = $1::regprocedure AND a.grantee = 0)::text",
+                &[routine],
+            )
+            .await
+            == "true";
+        assert!(!public, "{routine} must not be granted to PUBLIC");
+        let runtime: bool = c
+            .text("SELECT has_function_privilege('tarantula_runtime', $1::regprocedure, 'EXECUTE')::text", &[routine])
+            .await
+            == "true";
+        assert_eq!(runtime, runtime_may, "{routine}");
+        let recovery: bool = c
+            .text("SELECT has_function_privilege('tarantula_recovery', $1::regprocedure, 'EXECUTE')::text", &[routine])
+            .await
+            == "true";
+        assert!(!recovery, "{routine}");
+    }
+    let mut tx = runtime_tx(&c, &user, false, &token).await;
+    let direct = sqlx::query("SELECT tarantula.record_last_login()")
+        .execute(&mut *tx)
+        .await;
+    assert_eq!(sqlstate(direct), "42501");
+    tx.rollback().await.unwrap();
+
+    // record_last_login (a trigger): creating a session as an ordinary runtime session writes the
+    // last access of THAT user only and leaves the caller's context as it was.
+    let mut tx = runtime_tx(&c, &user, false, &token).await;
+    sqlx::query("INSERT INTO tarantula.sessions(token_hash,user_id,expires_at) VALUES ($1,$2,clock_timestamp()+interval '1 hour')")
+        .bind(ring::digest::digest(&ring::digest::SHA256, random_hex().as_bytes()).as_ref().to_vec())
+        .bind(&user)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(
+        flag(&mut tx).await.as_deref(),
+        Some("false"),
+        "context restored"
+    );
+    let visible: i64 = sqlx::query_scalar("SELECT count(*) FROM tarantula.users")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(visible, 1);
+    tx.commit().await.unwrap();
+    assert_eq!(
+        c.count("SELECT count(*) FROM tarantula.users WHERE id=$1 AND last_login_at IS NOT NULL AND last_login_at > now() - interval '1 minute'", &[&user]).await,
+        1
+    );
+}
+
+/// Migration 0040/0041 over data that already exists: the last access of old accounts comes from
+/// their newest session (NULL for an account that never had one), e-mails are normalized with a
+/// new revision, and every old session gets its own public id. Needs the migration-abort database
+/// (TARANTULA_TEST_MIGRATION_ABORT_DATABASE_URL: empty, `tarantula_*_migration`).
+#[tokio::test]
+async fn upgrading_fills_the_last_access_of_existing_accounts_from_their_sessions() {
+    use sqlx::{migrate::Migrator, postgres::PgPoolOptions};
+    static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+    let Ok(url) = std::env::var("TARANTULA_TEST_MIGRATION_ABORT_DATABASE_URL") else {
+        common::skip("migration-abort database is not configured");
+        return;
+    };
+    let pool = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+        .unwrap();
+    let database: String = sqlx::query_scalar("SELECT current_database()")
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    assert!(
+        url.contains("@127.0.0.1:")
+            && database.starts_with("tarantula_")
+            && database.ends_with("_migration"),
+        "refusing to reset {database}"
+    );
+    sqlx::query("DROP SCHEMA IF EXISTS tarantula CASCADE")
+        .execute(&pool)
+        .await
+        .unwrap();
+    sqlx::query("DROP TABLE IF EXISTS public._sqlx_migrations")
+        .execute(&pool)
+        .await
+        .unwrap();
+    MIGRATOR.run_to(36, &pool).await.unwrap();
+    common::assert_owner_enforces_rls(&pool).await;
+
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SELECT set_config('tarantula.global_administrator','true',true)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    for (name, email) in [
+        ("veteran", Some("  Vet.Eran@Example.COM ")),
+        ("newcomer", None),
+        ("tidy", Some("tidy@example.com")),
+    ] {
+        sqlx::query("INSERT INTO tarantula.users(username,display_name,password_hash,encrypted_totp_secret,email) VALUES ($1,'Legacy','fixture-only',decode('00','hex'),$2)")
+            .bind(name)
+            .bind(email)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    // Two sessions of "veteran" (one ended) and one of "tidy"; "newcomer" never logged in.
+    for (token, name, ago, ended) in [
+        (1u8, "veteran", "3 days", false),
+        (2, "veteran", "10 days", true),
+        (3, "tidy", "1 hour", false),
+    ] {
+        sqlx::query("INSERT INTO tarantula.sessions(token_hash,user_id,created_at,last_activity_at,expires_at,revoked_at) SELECT $1,id,clock_timestamp()-$3::interval,clock_timestamp()-$3::interval,clock_timestamp()+interval '8 hours',CASE WHEN $4 THEN clock_timestamp() END FROM tarantula.users WHERE username=$2")
+            .bind(vec![token; 32])
+            .bind(name)
+            .bind(ago)
+            .bind(ended)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    let expected: Vec<(String, Option<i64>, i64)> = sqlx::query_as(
+        "SELECT u.username, floor(extract(epoch FROM max(s.created_at)))::bigint, u.revision FROM tarantula.users u LEFT JOIN tarantula.sessions s ON s.user_id=u.id GROUP BY u.id ORDER BY u.username",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+
+    MIGRATOR.run(&pool).await.unwrap();
+
+    let mut tx = pool.begin().await.unwrap();
+    sqlx::query("SELECT set_config('tarantula.global_administrator','true',true)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let after: Vec<(String, Option<i64>, i64, Option<String>)> = sqlx::query_as(
+        "SELECT username, floor(extract(epoch FROM last_login_at))::bigint, revision, email FROM tarantula.users ORDER BY username",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(after.len(), 3);
+    for ((name, last, revision, email), (before_name, newest, before_revision)) in
+        after.iter().zip(&expected)
+    {
+        assert_eq!(name, before_name);
+        assert_eq!(last, newest, "{name}: last access = newest session");
+        let rewritten = name == "veteran";
+        assert_eq!(
+            *revision,
+            before_revision + i64::from(rewritten),
+            "{name}: only the rewritten e-mail changes the revision"
+        );
+        let _ = email;
+    }
+    assert_eq!(
+        after.iter().find(|row| row.0 == "newcomer").unwrap().1,
+        None,
+        "never logged in: NULL"
+    );
+    assert_eq!(
+        after
+            .iter()
+            .find(|row| row.0 == "veteran")
+            .unwrap()
+            .3
+            .as_deref(),
+        Some("vet.eran@example.com")
+    );
+    let ids: Vec<String> =
+        sqlx::query_scalar("SELECT public_id::text FROM tarantula.sessions ORDER BY token_hash")
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+    assert_eq!(ids.len(), 3);
+    let distinct: std::collections::HashSet<_> = ids.iter().collect();
+    assert_eq!(distinct.len(), 3, "every old session has its own public id");
+    tx.rollback().await.unwrap();
 }

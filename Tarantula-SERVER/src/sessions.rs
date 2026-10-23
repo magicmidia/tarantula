@@ -1,10 +1,11 @@
-//! Individual sessions (01R-T3, DEC-061/116). A session has a public id (a UUID the database
+//! Individual sessions (01R-T3, DEC-061/117). A session has a public id (a UUID the database
 //! generates, unrelated to the bearer token or to its hash) so an account can list its live
 //! sessions and end one, or all the others, and a global administrator can do the same for any
 //! account. The token and its hash are never selected here. Ending a session sets `revoked_at`
 //! once: the database trigger of 0036 already refuses to reopen it, and ending an already ended
-//! session answers 204 again (the operation is idempotent by nature, so there is no revision and
-//! no `Idempotency-Key`). A session that is not the caller's answers 404, never 403.
+//! session answers 204 again (the operation is idempotent by nature, so there is no revision; the
+//! mutations still require a well-formed `Idempotency-Key` like every other one, but store nothing).
+//! A session that is not the caller's answers 404, never 403.
 
 use axum::{
     Json, Router,
@@ -20,7 +21,7 @@ use sqlx::{Postgres, Transaction};
 
 use crate::{
     assets::{decode_cursor, encode_cursor},
-    auth::{Identity, authenticate, bearer_hash, refresh_session, set_context},
+    auth::{Identity, authenticate, bearer_hash, idempotency_key, refresh_session, set_context},
     http::{AppState, Problem, path_param, query_params},
 };
 
@@ -219,6 +220,8 @@ async fn revoke_own(
 ) -> Result<StatusCode, Problem> {
     let identity = authenticate(&state.database, &headers).await?;
     let session = session_id(path_param(session)?)?;
+    // Well-formed, required like on every mutation; nothing is stored (the call is idempotent).
+    idempotency_key(&headers)?;
     let token_hash = bearer_hash(&headers)?;
     let mut transaction = begin(&state).await?;
     set_context(&mut transaction, &identity.id, identity.global, &token_hash).await?;
@@ -259,6 +262,8 @@ async fn revoke_others(
     headers: HeaderMap,
 ) -> Result<StatusCode, Problem> {
     let identity = authenticate(&state.database, &headers).await?;
+    // Well-formed, required like on every mutation; nothing is stored (the call is idempotent).
+    idempotency_key(&headers)?;
     let token_hash = bearer_hash(&headers)?;
     let mut transaction = begin(&state).await?;
     set_context(&mut transaction, &identity.id, identity.global, &token_hash).await?;
@@ -339,6 +344,8 @@ async fn revoke_user_all(
     if !identity.global {
         return Err(Problem::forbidden());
     }
+    // Well-formed, required like on every mutation; nothing is stored (the call is idempotent).
+    idempotency_key(&headers)?;
     let token_hash = bearer_hash(&headers)?;
     let mut transaction = admin_context(&state, &identity, &token_hash, &user_id).await?;
     let revoked = sqlx::query("UPDATE tarantula.sessions SET revoked_at=clock_timestamp() WHERE user_id=$1 AND revoked_at IS NULL")
@@ -370,6 +377,8 @@ async fn revoke_user_one(
         return Err(Problem::forbidden());
     }
     let session = session_id(session)?;
+    // Well-formed, required like on every mutation; nothing is stored (the call is idempotent).
+    idempotency_key(&headers)?;
     let token_hash = bearer_hash(&headers)?;
     let mut transaction = admin_context(&state, &identity, &token_hash, &user_id).await?;
     // A session of another account is "not found" for this account: the pair must match.

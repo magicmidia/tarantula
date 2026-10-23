@@ -1,8 +1,10 @@
-//! The fixed role catalog (01R-T4, DEC-066/069/121): `GET /roles`. The v1 has four system roles and
+//! The fixed role catalog (01R-T4, DEC-066/069/122): `GET /roles`. The v1 has four system roles and
 //! no custom ones, so this is data, not configuration. The permissions of each role are COMPUTED
-//! from the authorization matrix the SERVER enforces (`authorization::authorize`), so the catalog
-//! the WEB and the CLI show can never promise what the SERVER refuses. `assignable_local_role` is
-//! also what a membership accepts, so there is one list of roles to assign.
+//! from the matrix of the `authorization` module (`authorization::authorize`). That module is not
+//! yet what every route checks (each route still applies its own rule until the central
+//! authorization of 01R-T5), so the catalog describes the approved matrix, not a guarantee about
+//! each operation. `assignable_local_role` is also what a membership accepts, so there is one list
+//! of roles to assign.
 //!
 //! The only coupling to the matrix is `access`; when `authorization` is reworked (01R-T5) that
 //! function is the single place to adapt.

@@ -1,4 +1,4 @@
--- 01R-T2 (DEC-115): editable account profile and last access.
+-- 01R-T2 (DEC-116): editable account profile and last access.
 --
 -- * `last_login_at`: written by the DATABASE when a session is created (a trigger), never by the
 --   API and never as a revision change: logging in is not an edit of the profile, so an
@@ -6,6 +6,8 @@
 -- * The runtime may edit exactly two more columns, `display_name` and `email`. The login
 --   (`username`) stays immutable for everybody, the schema owner included: a trigger refuses the
 --   change, so no code path or manual statement can rename an account by accident.
+-- * Accounts that already existed get `last_login_at` from their newest session (NULL only for an
+--   account that never had one).
 -- * `email` is stored trimmed and lowercase (a blank value is NULL) whoever writes it; the API
 --   validates the format and answers by field, the database only normalizes. Not unique.
 -- * `record_account_audit`: audit rows of an account's OWN mutations (no organization). A function
@@ -16,6 +18,15 @@
 SELECT set_config('tarantula.global_administrator', 'true', true);
 
 ALTER TABLE tarantula.users ADD COLUMN last_login_at timestamptz;
+
+UPDATE tarantula.users account
+SET last_login_at = newest.moment
+FROM (
+    SELECT user_id, max(created_at) AS moment
+    FROM tarantula.sessions
+    GROUP BY user_id
+) newest
+WHERE newest.user_id = account.id;
 
 -- ---------------------------------------------------------------------------------------------
 CREATE FUNCTION tarantula.normalize_user_email() RETURNS trigger

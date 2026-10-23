@@ -23,6 +23,7 @@ use crate::{
         if_match_revision, record_member_audit, refresh_session, set_context,
     },
     http::{AppState, FieldErrors, Problem, json_body, path_param},
+    users::{clean_text, not_null},
 };
 
 pub fn routes() -> Router<AppState> {
@@ -108,8 +109,18 @@ async fn get_organization(
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PatchOrganizationRequest {
-    name: Option<String>,
-    status: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    name: Option<Option<String>>,
+    #[serde(default, deserialize_with = "present")]
+    status: Option<Option<String>>,
+}
+
+/// `Some(None)` is a key sent as `null` (a present key, refused by `not_null`).
+fn present<'de, D>(deserializer: D) -> Result<Option<Option<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<String>::deserialize(deserializer).map(Some)
 }
 
 async fn patch_organization(
@@ -125,22 +136,21 @@ async fn patch_organization(
         return Err(Problem::forbidden());
     }
     let mut errors = FieldErrors::default();
-    let name = input.name.as_deref().map(str::trim);
-    match name {
-        Some("") => errors.add("name", "required"),
-        Some(name) if name.chars().count() > 160 => errors.add("name", "too_long"),
-        Some(name) if name.chars().any(char::is_control) => errors.add("name", "invalid_format"),
-        _ => {}
-    }
-    if input
-        .status
+    // Trimmed, NFC, 1 to 160 characters, no control or invisible/directional formatting characters.
+    let name = not_null(input.name, "name", "required", &mut errors).and_then(|raw| {
+        clean_text(&raw, 160)
+            .map_err(|code| errors.add("name", code))
+            .ok()
+    });
+    let status = not_null(input.status, "status", "invalid_value", &mut errors);
+    if status
         .as_deref()
         .is_some_and(|status| !matches!(status, "active" | "suspended"))
     {
         errors.add("status", "invalid_value");
     }
     errors.finish()?;
-    if name.is_none() && input.status.is_none() {
+    if name.is_none() && status.is_none() {
         return Err(Problem::invalid_request());
     }
     let expected_revision = if_match_revision(&headers)?;
@@ -150,7 +160,7 @@ async fn patch_organization(
         &digest::SHA256,
         format!(
             "{organization_id}\0{expected_revision}\0{:?}\0{name:?}",
-            input.status
+            status
         )
         .as_bytes(),
     );
@@ -206,8 +216,8 @@ async fn patch_organization(
         "UPDATE tarantula.organizations SET name=COALESCE($2,name),status=COALESCE($3,status),revision=revision+1,updated_at=clock_timestamp() WHERE id=$1 AND revision=$4 RETURNING id,name,status,revision",
     )
     .bind(&organization_id)
-    .bind(name)
-    .bind(input.status.as_deref())
+    .bind(name.as_deref())
+    .bind(status.as_deref())
     .bind(expected_revision)
     .fetch_optional(&mut *transaction)
     .await
@@ -229,7 +239,7 @@ async fn patch_organization(
         .execute(&mut *transaction)
         .await
         .map_err(|_| Problem::unavailable())?;
-    if input.status.is_some() {
+    if status.is_some() {
         record_member_audit(
             &mut transaction,
             &identity,

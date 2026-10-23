@@ -2280,6 +2280,7 @@ dependencies = [
  "tonic",
  "totp-rs",
  "tower",
+ "unicode-normalization",
  "webpki-roots",
  "zeroize",
 ]

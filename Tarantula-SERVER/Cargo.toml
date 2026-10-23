@@ -31,6 +31,8 @@ tokio = { version = "=1.53.3", features = ["macros", "rt-multi-thread", "net", "
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
 tokio-stream = "=0.1.19"
 totp-rs = { version = "=6.0.0", features = ["otpauth", "gen_secret", "zeroize"] }
+# Already in the lockfile (via sqlx); promoted to a direct dependency for NFC of names shown to people.
+unicode-normalization = "=0.1.25"
 webpki-roots = "=1.0.9"
 zeroize = { version = "=1.9.1", features = ["alloc"] }
 
