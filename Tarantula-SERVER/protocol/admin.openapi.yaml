@@ -132,6 +132,7 @@ paths:
         '204': { description: New factor validated; old sessions were revoked. }
         '400': { $ref: '#/components/responses/Problem' }
         '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
         '413': { $ref: '#/components/responses/Problem' }
         '429': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
@@ -551,6 +552,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/InstanceSettings' }
         '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
     patch:
       operationId: changeInstanceSettings
@@ -672,6 +674,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/OrganizationPasswordCheck' }
+        '400': { $ref: '#/components/responses/Problem' }
         '401': { $ref: '#/components/responses/Problem' }
         '403': { $ref: '#/components/responses/Problem' }
         '404': { $ref: '#/components/responses/Problem' }
@@ -757,6 +760,7 @@ paths:
               schema: { $ref: '#/components/schemas/OrganizationPage' }
         '400': { $ref: '#/components/responses/Problem' }
         '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
     post:
       operationId: createOrganization
       summary: Create an organization (global administrator only)
@@ -1387,7 +1391,11 @@ paths:
         - { $ref: '#/components/parameters/Cursor' }
         - { $ref: '#/components/parameters/PageLimit' }
       responses:
-        '200': { description: Current page of status schedules. }
+        '200':
+          description: Current page of status schedules.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StatusSchedulePage' }
         '400': { $ref: '#/components/responses/Problem' }
         '401': { $ref: '#/components/responses/Problem' }
         '403': { $ref: '#/components/responses/Problem' }
@@ -1416,7 +1424,11 @@ paths:
                 expires_at_unix_seconds: { type: integer, minimum: 1 }
                 timeout_millis: { type: integer, minimum: 1, maximum: 30000 }
       responses:
-        '201': { description: Schedule created at revision 1. }
+        '201':
+          description: Schedule created at revision 1.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StatusSchedule' }
         '400': { $ref: '#/components/responses/Problem' }
         '401': { $ref: '#/components/responses/Problem' }
         '403': { $ref: '#/components/responses/Problem' }
@@ -1495,7 +1507,7 @@ paths:
       summary: Revoke an unused enrollment grant
       security: [{ bearerAuth: [] }]
       responses:
-        '204': { description: Grant revoked, expired, consumed or already absent in this organization; operation is idempotent. }
+        '204': { description: 'Nothing remains to revoke: the grant was revoked now, or was already revoked, expired, consumed or absent in this organization. The operation is idempotent, needs no Idempotency-Key and leaves an audit event only when it revoked something.' }
         '400': { $ref: '#/components/responses/Problem' }
         '401': { $ref: '#/components/responses/Problem' }
         '403': { $ref: '#/components/responses/Problem' }
@@ -1512,7 +1524,11 @@ paths:
         Read audit (DEC-105): `status_agents.listed` only for a global administrator without an active membership in an active organization.
       security: [{ bearerAuth: [] }]
       responses:
-        '200': { description: Active agent bindings for the organization. }
+        '200':
+          description: Active agent bindings for the organization (not paginated).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StatusAgentList' }
         '400': { $ref: '#/components/responses/Problem' }
         '401': { $ref: '#/components/responses/Problem' }
         '403': { $ref: '#/components/responses/Problem' }
@@ -1546,7 +1562,11 @@ paths:
                 expires_at_unix_seconds: { type: integer, minimum: 1 }
                 timeout_millis: { type: integer, minimum: 1, maximum: 30000 }
       responses:
-        '200': { description: Schedule updated and activated at the incremented revision. }
+        '200':
+          description: Schedule updated and activated at the incremented revision.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StatusSchedule' }
         '400': { $ref: '#/components/responses/Problem' }
         '401': { $ref: '#/components/responses/Problem' }
         '403': { $ref: '#/components/responses/Problem' }
@@ -1565,7 +1585,11 @@ paths:
         - { $ref: '#/components/parameters/IdempotencyKey' }
         - { $ref: '#/components/parameters/IfMatch' }
       responses:
-        '200': { description: Schedule revoked; response includes the incremented revision. }
+        '200':
+          description: Schedule revoked; response includes the incremented revision.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/StatusSchedule' }
         '400': { $ref: '#/components/responses/Problem' }
         '401': { $ref: '#/components/responses/Problem' }
         '403': { $ref: '#/components/responses/Problem' }
@@ -1948,6 +1972,95 @@ paths:
         '412': { $ref: '#/components/responses/Problem' }
         '428': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/audit-events:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listOrganizationAuditEvents
+      summary: Read the audit trail of one organization
+      description: >-
+        Administrators of THAT organization (active vinculo, active organization) and global
+        administrators (DEC-121, 01R-T9). Operators and readers get `403`; somebody who cannot see the
+        organization gets the same `404` as for an organization that does not exist. Newest first
+        (`occurred_at` descending, then `id`), keyset cursor. The cursor is bound to the organization and
+        to every filter: a cursor from another organization or another filter set is
+        `400` with `errors.cursor = invalid_format`. `action` is a PREFIX (`site.` lists every site
+        event); `from_unix_seconds` is inclusive and `to_unix_seconds` exclusive. `details` of every
+        event is rebuilt from a closed list of keys with plain values: whatever else a writer put there
+        never leaves the SERVER; the logins typed into a refused recovery (`target_login`,
+        `claimed_operator`) are not on the list, since a person may have typed a password there. Read
+        audit (DEC-105): a global administrator reading without an active membership in an active
+        organization, or whose vinculo is not an organization administrator's (the global privilege is
+        what reads), leaves `audit.read` (`details.scope = organization`,
+        `details.count`); the event is written after the page was read, so a listing never shows the
+        read it causes.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
+        - { $ref: '#/components/parameters/AuditActorId' }
+        - { $ref: '#/components/parameters/AuditAction' }
+        - { $ref: '#/components/parameters/AuditOutcome' }
+        - { $ref: '#/components/parameters/AuditFrom' }
+        - { $ref: '#/components/parameters/AuditTo' }
+      responses:
+        '200':
+          description: Events and optional next-page cursor.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuditEventPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /audit-events:
+    get:
+      operationId: listAuditEvents
+      summary: Read the audit trail of the whole installation (global administrator)
+      description: >-
+        Same filters, ordering, cursor and redaction as the organization listing, over every event,
+        including those with no organization (`organization_id` null). Everyone but a global
+        administrator gets `403`. Every call is an access without a vinculo (DEC-105) and leaves
+        `audit.read` with `details.scope = installation` and no organization.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
+        - { $ref: '#/components/parameters/AuditActorId' }
+        - { $ref: '#/components/parameters/AuditAction' }
+        - { $ref: '#/components/parameters/AuditOutcome' }
+        - { $ref: '#/components/parameters/AuditFrom' }
+        - { $ref: '#/components/parameters/AuditTo' }
+      responses:
+        '200':
+          description: Events and optional next-page cursor.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuditEventPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /changelog:
+    get:
+      operationId: getChangelog
+      summary: Release notes of this build
+      description: >-
+        Any signed-in account (01R-T10). The notes are `Tarantula-SERVER/CHANGELOG.md` embedded in the
+        executable and `version` is the package version of the build; nothing is fetched and no update
+        is looked up. Newest release first. A session that owes a password change gets
+        `403 password_change_required` like every route outside the short exempt list.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The version of the build and its release notes.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Changelog' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
 components:
   parameters:
     Cursor:
@@ -1962,6 +2075,36 @@ components:
       required: false
       schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
       description: Page size; omitted values use 50.
+    AuditActorId:
+      name: actor_id
+      in: query
+      required: false
+      schema: { type: string, maxLength: 64, pattern: '^[0-9A-Za-z-]*$' }
+      description: Only events by this account (`errors.actor_id = invalid_format`).
+    AuditAction:
+      name: action
+      in: query
+      required: false
+      schema: { type: string, maxLength: 64, pattern: '^[a-z0-9_.]*$' }
+      description: Action PREFIX, for example `site.` or `asset.deleted` (`errors.action = invalid_format`).
+    AuditOutcome:
+      name: outcome
+      in: query
+      required: false
+      schema: { type: string, enum: [accepted, denied, completed, failed] }
+      description: Only events with this outcome (`errors.outcome = invalid_value`).
+    AuditFrom:
+      name: from_unix_seconds
+      in: query
+      required: false
+      schema: { type: integer, minimum: 0, maximum: 4102444800 }
+      description: Inclusive start of the time range (`errors.from_unix_seconds = out_of_range`).
+    AuditTo:
+      name: to_unix_seconds
+      in: query
+      required: false
+      schema: { type: integer, minimum: 0, maximum: 4102444800 }
+      description: Exclusive end of the time range; not after `from_unix_seconds` is `errors.to_unix_seconds = not_after_from`.
     IdempotencyKey:
       name: Idempotency-Key
       in: header
@@ -1977,6 +2120,86 @@ components:
       type: http
       scheme: bearer
   schemas:
+    StatusSchedule:
+      type: object
+      required: [schedule_id, organization_id, agent_instance_id, asset_id, revision, port, interval_seconds, next_due_at_unix_seconds, expires_at_unix_seconds, timeout_millis, status]
+      properties:
+        schedule_id: { type: string }
+        organization_id: { type: string }
+        agent_instance_id: { type: string, pattern: '^[0-9a-f]{32}$' }
+        asset_id: { type: string }
+        revision: { type: integer, minimum: 1 }
+        port: { type: integer, minimum: 1, maximum: 65535 }
+        interval_seconds: { type: integer, minimum: 1 }
+        next_due_at_unix_seconds: { type: integer }
+        expires_at_unix_seconds: { type: integer }
+        timeout_millis: { type: integer, minimum: 1, maximum: 30000 }
+        status: { type: string, enum: [active, revoked] }
+    StatusSchedulePage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/StatusSchedule' } }
+        next_cursor: { type: [string, 'null'] }
+    StatusAgentList:
+      type: object
+      required: [data]
+      properties:
+        data:
+          type: array
+          items:
+            type: object
+            required: [agent_instance_id, last_seen_at_unix_seconds]
+            properties:
+              agent_instance_id: { type: string, pattern: '^[0-9a-f]{32}$' }
+              last_seen_at_unix_seconds: { type: [integer, 'null'] }
+    Changelog:
+      type: object
+      required: [version, releases]
+      properties:
+        version: { type: string, description: 'Package version of the running build.' }
+        releases:
+          type: array
+          items:
+            type: object
+            required: [version, date, sections]
+            properties:
+              version: { type: string }
+              date: { type: [string, 'null'] }
+              sections:
+                type: array
+                items:
+                  type: object
+                  required: [title, items]
+                  properties:
+                    title: { type: string }
+                    items: { type: array, items: { type: string } }
+    AuditEvent:
+      type: object
+      required: [id, organization_id, actor_user_id, action, outcome, correlation_id, occurred_at_unix_seconds, details]
+      properties:
+        id: { type: string }
+        organization_id: { type: [string, 'null'], description: 'Null for events that belong to no organization (installation, account, console).' }
+        actor_user_id: { type: [string, 'null'], description: 'Null for events no signed-in account caused (console recovery, purge).' }
+        action: { type: string, examples: [site.created] }
+        outcome: { type: string, enum: [accepted, denied, completed, failed] }
+        correlation_id: { type: string }
+        occurred_at_unix_seconds: { type: integer }
+        details:
+          type: object
+          description: >-
+            Only keys of the closed list (count, total, asset_id, site_id, schedule_id, grant_id,
+            user_id, session_id, current, role, status, revision, fields, capability, scope_kind,
+            max_seconds, valid_from_unix_seconds, valid_until_unix_seconds, expires_at_unix_seconds,
+            deleted_at_unix_seconds, retention_days, enabled, from, to, is_global_administrator,
+            password_changed, material_revision, origin, reason, scope) with a scalar value (or a short list of short scalars); everything else is dropped.
+          additionalProperties: true
+    AuditEventPage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/AuditEvent' } }
+        next_cursor: { type: [string, 'null'] }
     AgentEnrollmentGrant:
       type: object
       required: [grant_id, status, issued_at_unix_seconds, expires_at_unix_seconds, consumed_at_unix_seconds, revoked_at_unix_seconds]
