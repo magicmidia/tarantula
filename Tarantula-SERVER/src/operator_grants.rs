@@ -642,7 +642,7 @@ async fn create_grant(
         }
         "asset" => {
             let exists: bool = sqlx::query_scalar(
-                "SELECT EXISTS(SELECT 1 FROM tarantula.assets WHERE organization_id=$1 AND id=$2)",
+                "SELECT EXISTS(SELECT 1 FROM tarantula.assets WHERE organization_id=$1 AND id=$2 AND deleted_at IS NULL)",
             )
             .bind(&organization_id)
             .bind(scope.asset_id.as_deref())
@@ -1022,7 +1022,6 @@ async fn list_limits(
                 "organization_max_seconds": own.map(|(_, max, _)| *max),
                 "effective_max_seconds": effective,
                 "default_seconds": default_seconds(capability).min(effective),
-                "revision": own.map(|(_, _, revision)| *revision),
             })
         })
         .collect();
@@ -1122,7 +1121,6 @@ async fn set_limit(
         "organization_max_seconds": input.max_seconds,
         "effective_max_seconds": input.max_seconds,
         "default_seconds": default_seconds(capability).min(input.max_seconds),
-        "revision": revision,
     });
     save_idempotency(
         &mut transaction,

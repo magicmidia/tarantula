@@ -251,6 +251,21 @@ impl Env {
         id
     }
 
+    /// An active asset with a management address (what a status schedule needs).
+    pub async fn asset_with_ip(&self, organization_id: &str) -> String {
+        let mut tx = self.owner().await;
+        let id: String = sqlx::query_scalar(
+            "INSERT INTO tarantula.assets(organization_id,hostname,display_name,status,management_ip) VALUES ($1,$2,$2,'active','192.0.2.7') RETURNING id",
+        )
+        .bind(organization_id)
+        .bind(format!("ip{}.example.net", common::random_hex()))
+        .fetch_one(&mut *tx)
+        .await
+        .expect("asset with ip fixture");
+        tx.commit().await.expect("commit asset");
+        id
+    }
+
     /// A logically deleted asset, deleted `age_days` ago by `deleted_by` (a user id).
     pub async fn deleted_asset(
         &self,

@@ -72,6 +72,9 @@ fn allowed(role: Role, capability: Capability) -> bool {
         AssetRead | SiteRead => true,
         AssetCreate | AssetUpdate => role != Reader,
         AssetDelete | AssetRestore => matches!(role, Global | OrgAdmin | OperatorGranted),
+        // Tags and site are what grants are scoped by, and the recycle bin lists everybody's
+        // deletions: administrators only, whatever grants an operator holds.
+        AssetReclassify | AssetListDeleted => matches!(role, Global | OrgAdmin),
         SiteManage | StatusScheduleManage | OperatorGrantManage | MembershipManage => {
             matches!(role, Global | OrgAdmin)
         }
@@ -83,9 +86,20 @@ fn allowed(role: Role, capability: Capability) -> bool {
     }
 }
 
+fn random_bytes(length: usize) -> Vec<u8> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut bytes = vec![0_u8; length];
+    SystemRandom::new().fill(&mut bytes).expect("secure random");
+    bytes
+}
+
 struct World {
     /// A user that deleted the fixture assets (any existing user will do).
     actor: String,
+    /// Administrator of each organization (signs the fixture grants).
+    grantors: BTreeMap<String, String>,
+    /// An active agent bound to each of the organizations that requests address.
+    agents: BTreeMap<String, Vec<u8>>,
     env: Env,
     org_a: String,
     org_b: String,
@@ -180,10 +194,33 @@ async fn world() -> Option<World> {
             );
         }
     }
+    // One agent per addressed organization, bound while the organization is still active.
+    let mut agents = BTreeMap::new();
+    for (index, org) in [&org_a, &org_s].into_iter().enumerate() {
+        let _ = index;
+        let agent = random_bytes(16);
+        let mut tx = env.owner().await;
+        sqlx::query("INSERT INTO tarantula.agent_identities(agent_instance_id,certificate_sha256) VALUES ($1,$2)")
+            .bind(&agent)
+            .bind(random_bytes(32))
+            .execute(&mut *tx)
+            .await
+            .expect("agent fixture");
+        sqlx::query("INSERT INTO tarantula.agent_organization_bindings(agent_instance_id,organization_id) VALUES ($1,$2)")
+            .bind(&agent)
+            .bind(org)
+            .execute(&mut *tx)
+            .await
+            .expect("binding fixture");
+        tx.commit().await.expect("commit agent");
+        agents.insert(org.clone(), agent);
+    }
     env.set_org_status(&org_s, "suspended").await;
     let actor = grantors[&org_a].clone();
     Some(World {
         actor,
+        grantors,
+        agents,
         env,
         org_a,
         org_b,
@@ -216,6 +253,16 @@ enum Endpoint {
     GetAsset,
     DeleteAsset,
     RestoreAsset,
+    ListDeletedAssets,
+    GetGrant,
+    PatchGrant,
+    DeleteGrant,
+    GetSite,
+    PatchSchedule,
+    DeleteSchedule,
+    RevokeEnrollmentGrant,
+    /// `GET /auth/me/grants`: not addressed to an organization, any session may call it.
+    MyGrants,
 }
 
 const ENDPOINTS: &[Endpoint] = &[
@@ -241,6 +288,15 @@ const ENDPOINTS: &[Endpoint] = &[
     Endpoint::GetAsset,
     Endpoint::DeleteAsset,
     Endpoint::RestoreAsset,
+    Endpoint::ListDeletedAssets,
+    Endpoint::GetGrant,
+    Endpoint::PatchGrant,
+    Endpoint::DeleteGrant,
+    Endpoint::GetSite,
+    Endpoint::PatchSchedule,
+    Endpoint::DeleteSchedule,
+    Endpoint::RevokeEnrollmentGrant,
+    Endpoint::MyGrants,
 ];
 
 impl Endpoint {
@@ -254,9 +310,18 @@ impl Endpoint {
             Self::RestoreAsset => Capability::AssetRestore,
             Self::CreateAsset => Capability::AssetCreate,
             Self::PatchAsset => Capability::AssetUpdate,
-            Self::StatusAgents | Self::ListSchedules | Self::CreateSchedule => {
-                Capability::StatusScheduleManage
+            Self::StatusAgents
+            | Self::ListSchedules
+            | Self::CreateSchedule
+            | Self::PatchSchedule
+            | Self::DeleteSchedule => Capability::StatusScheduleManage,
+            Self::ListDeletedAssets => Capability::AssetListDeleted,
+            Self::GetGrant | Self::PatchGrant | Self::DeleteGrant => {
+                Capability::OperatorGrantManage
             }
+            Self::GetSite => Capability::SiteRead,
+            Self::MyGrants => return None,
+            Self::RevokeEnrollmentGrant => return None,
             Self::ListMemberships | Self::CreateMembership => Capability::MembershipManage,
             Self::ListEnrollmentGrants | Self::IssueEnrollmentGrant => return None,
             Self::ListSites => Capability::SiteRead,
@@ -272,7 +337,9 @@ impl Endpoint {
         match self.capability() {
             Some(capability) => allowed(role, capability),
             // Enrollment: global and organization administrators only (CONTRATO, OP-08).
-            None => matches!(role, Role::Global | Role::OrgAdmin),
+            // `GET /auth/me/grants` belongs to whoever is signed in.
+            None if self.org_scoped() => matches!(role, Role::Global | Role::OrgAdmin),
+            None => true,
         }
     }
 
@@ -285,7 +352,12 @@ impl Endpoint {
                 | Self::CreateMembership
                 | Self::ListEnrollmentGrants
                 | Self::IssueEnrollmentGrant
+                | Self::RevokeEnrollmentGrant
         )
+    }
+
+    fn org_scoped(self) -> bool {
+        !matches!(self, Self::MyGrants)
     }
 }
 
@@ -299,6 +371,15 @@ impl Endpoint {
             _ => StatusCode::FORBIDDEN,
         }
     }
+}
+
+fn schedule_body(agent: &[u8], asset_id: &str, t: i64) -> Value {
+    let agent_hex: String = agent.iter().map(|byte| format!("{byte:02x}")).collect();
+    json!({
+        "agent_instance_id": agent_hex, "asset_id": asset_id, "port": 22,
+        "interval_seconds": 60, "next_due_at_unix_seconds": t + 60,
+        "expires_at_unix_seconds": t + 3600, "timeout_millis": 1000
+    })
 }
 
 struct Call {
@@ -355,17 +436,12 @@ async fn call_for(world: &World, endpoint: Endpoint, org: &str) -> Call {
             body: Value::Null,
         },
         Endpoint::CreateSchedule => {
-            let id = env.asset(org, "active", &[]).await;
-            let t = common::now() as i64;
+            let id = env.asset_with_ip(org).await;
             Call {
                 method: "POST",
                 uri: format!("{base}/status-schedules"),
                 headers: vec![idem("Idempotency-Key")],
-                body: json!({
-                    "agent_instance_id": "00112233445566778899aabbccddeeff", "asset_id": id, "port": 22,
-                    "interval_seconds": 60, "next_due_at_unix_seconds": t + 60,
-                    "expires_at_unix_seconds": t + 3600, "timeout_millis": 1000
-                }),
+                body: schedule_body(&world.agents[org], &id, common::now() as i64),
             }
         }
         Endpoint::ListMemberships => Call {
@@ -477,6 +553,105 @@ async fn call_for(world: &World, endpoint: Endpoint, org: &str) -> Call {
                 body: Value::Null,
             }
         }
+        Endpoint::ListDeletedAssets => Call {
+            method: "GET",
+            uri: format!("{base}/assets?deleted=only"),
+            headers: vec![],
+            body: Value::Null,
+        },
+        Endpoint::GetGrant | Endpoint::PatchGrant | Endpoint::DeleteGrant => {
+            let target = env.person("m-holder", Some((org, "operator"))).await;
+            let mut tx = env.owner_as(&world.grantors[org]).await;
+            let id: String = sqlx::query_scalar("INSERT INTO tarantula.operator_grants(organization_id,user_id,capability,scope_kind,valid_from,valid_until,reason,granted_by) VALUES ($1,$2,'collection.run','organization',clock_timestamp()-interval '1 minute',clock_timestamp()+interval '1 hour','matrix',$3) RETURNING id")
+                .bind(org)
+                .bind(&target.id)
+                .bind(&world.grantors[org])
+                .fetch_one(&mut *tx)
+                .await
+                .expect("grant fixture");
+            tx.commit().await.expect("commit grant");
+            let uri = format!("{base}/operator-grants/{id}");
+            match endpoint {
+                Endpoint::GetGrant => Call {
+                    method: "GET",
+                    uri,
+                    headers: vec![],
+                    body: Value::Null,
+                },
+                Endpoint::PatchGrant => Call {
+                    method: "PATCH",
+                    uri,
+                    headers: vec![idem("Idempotency-Key"), ("If-Match", "\"1\"".to_owned())],
+                    body: json!({"reason": "matrix edited"}),
+                },
+                _ => Call {
+                    method: "DELETE",
+                    uri,
+                    headers: vec![idem("Idempotency-Key"), ("If-Match", "\"1\"".to_owned())],
+                    body: Value::Null,
+                },
+            }
+        }
+        Endpoint::GetSite => {
+            let id = env.site(org).await;
+            Call {
+                method: "GET",
+                uri: format!("{base}/sites/{id}"),
+                headers: vec![],
+                body: Value::Null,
+            }
+        }
+        Endpoint::PatchSchedule | Endpoint::DeleteSchedule => {
+            let asset = env.asset_with_ip(org).await;
+            let agent = &world.agents[org];
+            let t = common::now() as i64;
+            let schedule = format!("m-{}", common::random_hex());
+            let mut tx = env.owner_as(&world.actor).await;
+            sqlx::query("INSERT INTO tarantula.agent_status_schedules(schedule_id,organization_id,agent_instance_id,asset_id,port,interval_seconds,next_due_at,expires_at,timeout_millis,created_by) VALUES ($1,$2,$3,$4,22,60,to_timestamp($5),to_timestamp($6),1000,$7)")
+                .bind(&schedule)
+                .bind(org)
+                .bind(agent)
+                .bind(&asset)
+                .bind((t + 60) as f64)
+                .bind((t + 3600) as f64)
+                .bind(&world.actor)
+                .execute(&mut *tx)
+                .await
+                .expect("schedule fixture");
+            tx.commit().await.expect("commit schedule");
+            let uri = format!("{base}/status-schedules/{schedule}");
+            if matches!(endpoint, Endpoint::PatchSchedule) {
+                Call {
+                    method: "PATCH",
+                    uri,
+                    headers: vec![idem("Idempotency-Key"), ("If-Match", "\"1\"".to_owned())],
+                    body: schedule_body(agent, &asset, t),
+                }
+            } else {
+                Call {
+                    method: "DELETE",
+                    uri,
+                    headers: vec![idem("Idempotency-Key"), ("If-Match", "\"1\"".to_owned())],
+                    body: Value::Null,
+                }
+            }
+        }
+        Endpoint::RevokeEnrollmentGrant => Call {
+            method: "DELETE",
+            uri: format!(
+                "{base}/agent-enrollment-grants/{}{}",
+                common::random_hex(),
+                common::random_hex()[..8].to_owned()
+            ),
+            headers: vec![],
+            body: Value::Null,
+        },
+        Endpoint::MyGrants => Call {
+            method: "GET",
+            uri: "/api/v1/auth/me/grants".to_owned(),
+            headers: vec![],
+            body: Value::Null,
+        },
         Endpoint::SetGrantLimit => Call {
             method: "PUT",
             uri: format!("{base}/operator-grant-limits/collection.run"),
@@ -488,20 +663,39 @@ async fn call_for(world: &World, endpoint: Endpoint, org: &str) -> Call {
 
 #[derive(Debug, Eq, PartialEq)]
 enum Expect {
-    /// Authorization let the request in: whatever the handler then says, it is not a denial.
-    Pass,
+    /// Authorization let the request in AND the prepared request was valid, so it succeeded: any
+    /// 4xx/5xx here would be a real problem (or a masked one), never "authorized".
+    Success,
     Status(StatusCode),
 }
 
 fn expected(endpoint: Endpoint, role: Role, cond: Cond) -> Expect {
     match cond {
         Cond::NoSession | Cond::RevokedSession => Expect::Status(StatusCode::UNAUTHORIZED),
+        // Not addressed to an organization: every signed-in account gets its own (maybe empty) list.
+        _ if !endpoint.org_scoped() => Expect::Success,
         // The global administrator keeps administrative access regardless (DEC-060/067), including
-        // after losing their own vinculo.
-        _ if role == Role::Global => Expect::Pass,
+        // after losing their own vinculo. The one thing a suspended organization still refuses
+        // them is a business rule: an agent cannot be scheduled while its organization is suspended.
+        Cond::SuspendedOrganization
+            if role == Role::Global
+                && matches!(endpoint, Endpoint::CreateSchedule | Endpoint::PatchSchedule) =>
+        {
+            Expect::Status(StatusCode::BAD_REQUEST)
+        }
+        // FINDING (agent_enrollment.rs, not this trilha): issuing an enrollment grant in a suspended
+        // organization is refused inside `issue_agent_enrollment_grant`, and the handler reports
+        // every database refusal as 503 `database_unavailable` instead of a 4xx. The refusal itself
+        // is right; the status is recorded here so a fix has to update this line.
+        Cond::SuspendedOrganization
+            if role == Role::Global && matches!(endpoint, Endpoint::IssueEnrollmentGrant) =>
+        {
+            Expect::Status(StatusCode::SERVICE_UNAVAILABLE)
+        }
+        _ if role == Role::Global => Expect::Success,
         Cond::Own => {
             if endpoint.allowed(role) {
-                Expect::Pass
+                Expect::Success
             } else {
                 Expect::Status(endpoint.denial_in_own_organization())
             }
@@ -517,11 +711,8 @@ fn expected(endpoint: Endpoint, role: Role, cond: Cond) -> Expect {
     }
 }
 
-fn is_pass(status: StatusCode) -> bool {
-    !matches!(
-        status,
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN | StatusCode::NOT_FOUND
-    )
+fn is_success(status: StatusCode) -> bool {
+    status.is_success()
 }
 
 #[tokio::test]
@@ -552,7 +743,7 @@ async fn every_organization_endpoint_matches_the_authorization_table_in_every_ce
                     .await;
                 cells += 1;
                 let verdict = match expected(*endpoint, role, cond) {
-                    Expect::Pass => is_pass(status),
+                    Expect::Success => is_success(status),
                     Expect::Status(want) => status == want,
                 };
                 if !verdict {
@@ -666,8 +857,22 @@ async fn the_central_decision_matches_the_table_for_every_capability_role_and_st
                 Cond::SuspendedOrganization,
                 Cond::RevokedVinculo,
             ] {
+                // Operations on equipment, written out by hand (not asked of the code under test).
+                let is_operation = matches!(
+                    capability,
+                    Capability::CollectionRun
+                        | Capability::DiscoveryRun
+                        | Capability::TerminalOpen
+                        | Capability::ChangeApply
+                );
                 let want = if role == Role::Global {
-                    Verdict::Allowed
+                    // Administrative access to a suspended organization stays (DEC-060/067);
+                    // operating equipment there does not (Revisão Sênior M3).
+                    if is_operation && cond == Cond::SuspendedOrganization {
+                        Verdict::Denied(StatusCode::FORBIDDEN)
+                    } else {
+                        Verdict::Allowed
+                    }
                 } else {
                     match cond {
                         Cond::Own => {

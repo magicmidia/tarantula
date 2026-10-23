@@ -39,7 +39,7 @@ CREATE TABLE tarantula.operator_grants (
     created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     -- The validity is mandatory and bounded by the installation ceiling (P-10): 90 days.
-    CHECK (valid_until > valid_from AND valid_until <= valid_from + interval '90 days'),
+    CHECK (valid_until > valid_from AND valid_until <= valid_from + interval '7776000 seconds'),
     CHECK ((status = 'revoked') = (revoked_at IS NOT NULL)),
     CHECK ((status = 'revoked') = (revoked_cause IS NOT NULL)),
     CHECK (
@@ -91,6 +91,8 @@ CREATE POLICY operator_grants_read ON tarantula.operator_grants FOR SELECT USING
 -- new grant always records the real session user as its grantor.
 CREATE POLICY operator_grants_insert ON tarantula.operator_grants FOR INSERT WITH CHECK (
     granted_by = tarantula.current_user_id()
+    -- Nobody grants to themself, not even a global administrator (segregation of duties).
+    AND user_id <> tarantula.current_user_id()
     AND (
         tarantula.is_global_administrator()
         OR (
@@ -203,7 +205,12 @@ CREATE POLICY operator_grant_limits_update ON tarantula.operator_grant_limits FO
     )
 );
 
-GRANT SELECT, INSERT, UPDATE ON tarantula.operator_grants TO tarantula_runtime;
+-- The runtime role may change only what a grant legitimately changes after creation: its end, its
+-- reason and its revocation. Holder, organization, capability, scope, start and grantor never move
+-- (a trigger repeats the rule below).
+GRANT SELECT, INSERT ON tarantula.operator_grants TO tarantula_runtime;
+GRANT UPDATE (valid_until, reason, status, revoked_at, revoked_by, revoked_cause, revision, updated_at)
+    ON tarantula.operator_grants TO tarantula_runtime;
 GRANT SELECT, INSERT, UPDATE ON tarantula.operator_grant_limits TO tarantula_runtime;
 
 -- "Does not survive": when an active operator vinculo is revoked or stops being an operator, every
@@ -236,3 +243,57 @@ CREATE TRIGGER memberships_revoke_operator_grants
     FOR EACH ROW
     WHEN (OLD.role = 'operator' AND OLD.status = 'active' AND (NEW.role <> 'operator' OR NEW.status <> 'active'))
     EXECUTE FUNCTION tarantula.revoke_operator_grants_of_lost_membership();
+
+-- What identifies and scopes a grant is frozen for every login except the schema owner (the
+-- migration/maintenance role, which the runtime never is). The column privileges above already
+-- refuse the runtime role; this trigger keeps the rule if a privilege is ever widened by mistake.
+CREATE FUNCTION tarantula.operator_grants_freeze() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, tarantula AS $$
+BEGIN
+    IF current_user = (SELECT pg_get_userbyid(relowner) FROM pg_class WHERE oid = 'tarantula.operator_grants'::regclass) THEN
+        RETURN NEW;
+    END IF;
+    IF NEW.id IS DISTINCT FROM OLD.id
+        OR NEW.organization_id IS DISTINCT FROM OLD.organization_id
+        OR NEW.user_id IS DISTINCT FROM OLD.user_id
+        OR NEW.capability IS DISTINCT FROM OLD.capability
+        OR NEW.scope_kind IS DISTINCT FROM OLD.scope_kind
+        OR NEW.scope_site_id IS DISTINCT FROM OLD.scope_site_id
+        OR NEW.scope_tag IS DISTINCT FROM OLD.scope_tag
+        OR NEW.scope_asset_id IS DISTINCT FROM OLD.scope_asset_id
+        OR NEW.valid_from IS DISTINCT FROM OLD.valid_from
+        OR NEW.granted_by IS DISTINCT FROM OLD.granted_by
+        OR NEW.created_at IS DISTINCT FROM OLD.created_at THEN
+        RAISE EXCEPTION 'the holder, scope, capability and start of an operator grant are immutable'
+            USING ERRCODE = '42501';
+    END IF;
+    RETURN NEW;
+END
+$$;
+CREATE TRIGGER operator_grants_freeze
+    BEFORE UPDATE ON tarantula.operator_grants
+    FOR EACH ROW EXECUTE FUNCTION tarantula.operator_grants_freeze();
+
+-- A destructive action holds a share lock on the grant that authorized it until it commits, so a
+-- concurrent revocation (an UPDATE) waits for the action instead of racing it. A function, because
+-- a lock needs UPDATE visibility that an operator's own session does not have under RLS. Only the
+-- caller's own active grants can be locked.
+CREATE FUNCTION tarantula.lock_operator_grant(target_grant_id text) RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, tarantula AS $$
+DECLARE
+    prior_global text := current_setting('tarantula.global_administrator', true);
+    held boolean;
+BEGIN
+    PERFORM set_config('tarantula.global_administrator', 'true', true);
+    PERFORM 1 FROM tarantula.operator_grants grant_row
+    WHERE grant_row.id = target_grant_id
+        AND grant_row.user_id = tarantula.current_user_id()
+        AND grant_row.status = 'active'
+    FOR SHARE;
+    held := FOUND;
+    PERFORM set_config('tarantula.global_administrator', COALESCE(prior_global, ''), true);
+    RETURN held;
+END
+$$;
+REVOKE ALL ON FUNCTION tarantula.lock_operator_grant(text) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION tarantula.lock_operator_grant(text) TO tarantula_runtime;

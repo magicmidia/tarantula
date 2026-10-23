@@ -9,6 +9,10 @@ use axum::http::StatusCode;
 use org_fixture::{Env, Person, key};
 use serde_json::{Value, json};
 
+/// The purge is database-wide and the retention is a single setting: the tests that age assets or
+/// call the purge take turns, so one cannot purge (or change the retention under) another.
+static PURGE_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct Scene {
     env: Env,
     org: String,
@@ -529,10 +533,13 @@ async fn deleted_assets_are_visible_only_to_whoever_may_restore_them() {
         "tag not covered"
     );
     s.grant_delete(json!({"kind": "tag", "tag": "edge"})).await;
-    assert_eq!(
-        s.ids(&s.operator.token, "&deleted=only").await,
-        vec![id.clone()]
-    );
+    // The recycle bin stays the administrators' even for an operator whose grant covers this very
+    // asset (Revisão Sênior M1): it would list other people's deletions too. The operator who knows
+    // the id (they just deleted it) may still restore what the grant covers.
+    let (status, ..) = s
+        .get(&s.operator.token, &format!("{}?deleted=only", s.assets()))
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
     let (status, _, restored) = s.restore(&s.operator.token, &id, 2).await;
     assert_eq!(status, StatusCode::OK, "{restored}");
     // A stranger sees nothing, and a bad value is refused.
@@ -922,8 +929,9 @@ async fn the_database_keeps_the_lifecycle_invariants_whatever_the_code_does() {
     assert_eq!(state(&twice).as_deref(), Some("23505"), "{twice:?}");
     drop(tx);
 
-    // The runtime role cannot delete rows or read the retention parameter, and a runtime session
-    // gains nothing by calling the purge: only what is past the retention goes.
+    // The runtime role cannot delete rows or read the retention parameter. (That calling the purge
+    // gains it nothing holds only because the runtime role also cannot backdate a deletion: see
+    // `backdating_a_deletion_does_not_bring_the_purge_forward`.)
     let mut tx = s.env.runtime_tx(&s.admin, false, &s.org).await;
     let r = sqlx::query("DELETE FROM tarantula.assets WHERE id=$1")
         .bind(&deleted)
@@ -950,6 +958,7 @@ async fn the_database_keeps_the_lifecycle_invariants_whatever_the_code_does() {
 /// grants scoped to it; one audit event per asset; and nothing that is live or recent.
 #[tokio::test]
 async fn the_purge_removes_expired_deletions_with_their_dependents_and_nothing_else() {
+    let _turn = PURGE_TURN.lock().await;
     let Some(s) = scene().await else { return };
     let t = common::now() as i64;
     let old = s.env.deleted_asset(&s.org, &s.admin.id, 91).await;
@@ -1064,4 +1073,338 @@ async fn the_purge_removes_expired_deletions_with_their_dependents_and_nothing_e
         .await
         .unwrap();
     tx.commit().await.unwrap();
+}
+
+/// Revisão Sênior B1: a grant scoped to a tag must not be escapable by retagging. The operator
+/// cannot change `tags`, `site_id` or `site` of an EXISTING asset (only an administrator can); the
+/// rest of the edit stays open to them, and on creation they may set both.
+#[tokio::test]
+async fn an_operator_cannot_widen_a_scoped_grant_by_retagging_or_moving_an_asset() {
+    let Some(s) = scene().await else { return };
+    let core = s
+        .create(json!({"hostname": "core1.example.net", "status": "active", "tags": ["core"]}))
+        .await;
+    let id = core["id"].as_str().unwrap().to_owned();
+    s.grant_delete(json!({"kind": "tag", "tag": "lab"})).await;
+    let (_, _, site) = s
+        .env
+        .call(
+            "POST",
+            &format!("/api/v1/organizations/{}/sites", s.org),
+            Some(&s.admin.token),
+            &[("Idempotency-Key", &key())],
+            json!({"name": "Matriz"}),
+        )
+        .await;
+    let (site_id, site_name) = (
+        site["id"].as_str().unwrap().to_owned(),
+        site["name"].as_str().unwrap().to_owned(),
+    );
+
+    // The attack: retag into the grant's scope AND decommission, then delete.
+    let (status, ..) = s
+        .patch(
+            &s.operator.token,
+            &id,
+            1,
+            json!({"tags": ["core", "lab"], "status": "decommissioned"}),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "retagging an existing asset is an administrator's"
+    );
+    let (_, _, unchanged) = s.get(&s.admin.token, &format!("{}/{id}", s.assets())).await;
+    assert_eq!(unchanged["tags"], json!(["core"]));
+    assert_eq!(
+        unchanged["status"], "active",
+        "the refused edit changed nothing, not even the status"
+    );
+    assert_eq!(
+        s.delete(&s.operator.token, &id, 1).await.0,
+        StatusCode::FORBIDDEN
+    );
+
+    // Same for the site, in every spelling, and for emptying the tags.
+    for (label, body) in [
+        ("tags to empty", json!({"tags": []})),
+        ("site_id", json!({"site_id": site_id})),
+        ("site by name", json!({"site": site_name})),
+        ("clear site_id", json!({"clear_fields": ["site_id"]})),
+        ("clear site", json!({"clear_fields": ["site"]})),
+    ] {
+        let (status, ..) = s.patch(&s.operator.token, &id, 1, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{label}");
+    }
+    assert_eq!(
+        s.patch(&s.reader.token, &id, 1, json!({"tags": ["lab"]}))
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+
+    // Everything else is still the operator's to edit, including decommissioning.
+    let (status, _, edited) = s
+        .patch(
+            &s.operator.token,
+            &id,
+            1,
+            json!({"display_name": "Core 1", "vendor": "Acme", "rack": "A1", "status": "decommissioned", "custom_fields": {"k": 1}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{edited}");
+    let (status, ..) = s
+        .patch(
+            &s.operator.token,
+            &id,
+            2,
+            json!({"clear_fields": ["vendor", "rack"]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    // Out of the grant's reach: still not deletable by the operator.
+    assert_eq!(
+        s.delete(&s.operator.token, &id, 3).await.0,
+        StatusCode::FORBIDDEN
+    );
+
+    // The administrator retags and moves normally, and the operator may set both on CREATION.
+    let (status, _, retagged) = s
+        .patch(
+            &s.admin.token,
+            &id,
+            3,
+            json!({"tags": ["core", "lab"], "site_id": site_id}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{retagged}");
+    assert_eq!(
+        s.delete(&s.operator.token, &id, 4).await.0,
+        StatusCode::OK,
+        "now inside the grant, by the administrator's decision"
+    );
+    let (status, _, created) = s
+        .env
+        .call(
+            "POST",
+            &s.assets(),
+            Some(&s.operator.token),
+            &[("Idempotency-Key", &key())],
+            json!({"hostname": "ops-new.example.net", "tags": ["lab"], "site_id": site_id}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+}
+
+/// Revisão Sênior B2: nobody but the schema owner can make a deletion look old. A runtime session
+/// that backdates `deleted_at` (on insert or update) gets "now", and a purge afterwards removes
+/// nothing that is live or recent.
+#[tokio::test]
+async fn backdating_a_deletion_does_not_bring_the_purge_forward() {
+    let _turn = PURGE_TURN.lock().await;
+    let Some(s) = scene().await else { return };
+    let victim = s.env.asset(&s.org, "decommissioned", &[]).await;
+
+    // Update: the operator's own session sets a deletion 100 days in the past.
+    let mut tx = s.env.runtime_tx(&s.operator, false, &s.org).await;
+    sqlx::query("UPDATE tarantula.assets SET deleted_at=now()-interval '100 days',deleted_by=$2 WHERE id=$1")
+        .bind(&victim)
+        .bind(&s.operator.id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let age_days: f64 = sqlx::query_scalar(
+        "SELECT (extract(epoch FROM clock_timestamp()-deleted_at)/86400)::float8 FROM tarantula.assets WHERE id=$1",
+    )
+    .bind(&victim)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert!(
+        age_days < 1.0,
+        "the trigger stamps the real time, got {age_days} days"
+    );
+    let purged: i64 = sqlx::query_scalar("SELECT tarantula.purge_deleted_assets()")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(purged, 0, "a freshly deleted asset is not purged");
+    tx.commit().await.unwrap();
+
+    // Insert: an already-deleted, already-old row from the runtime role is stamped too.
+    let mut tx = s.env.runtime_tx(&s.operator, false, &s.org).await;
+    let planted: String = sqlx::query_scalar("INSERT INTO tarantula.assets(organization_id,hostname,display_name,status,deleted_at,deleted_by) VALUES ($1,$2,$2,'decommissioned',now()-interval '100 days',$3) RETURNING id")
+        .bind(&s.org)
+        .bind(format!("planted{}.example.net", common::random_hex()))
+        .bind(&s.operator.id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    // Once deleted, the time cannot be moved by the runtime role...
+    let mut tx = s.env.runtime_tx(&s.operator, false, &s.org).await;
+    let moved = sqlx::query(
+        "UPDATE tarantula.assets SET deleted_at=deleted_at-interval '100 days' WHERE id=$1",
+    )
+    .bind(&victim)
+    .execute(&mut *tx)
+    .await;
+    match moved {
+        Err(sqlx::Error::Database(error)) => assert_eq!(error.code().as_deref(), Some("42501")),
+        other => panic!("moving deleted_at must be refused: {other:?}"),
+    }
+    drop(tx);
+    // ...and only a restore (back to NULL) clears it.
+    let mut tx = s.env.runtime_tx(&s.operator, false, &s.org).await;
+    sqlx::query("UPDATE tarantula.assets SET deleted_at=NULL,deleted_by=NULL WHERE id=$1")
+        .bind(&victim)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let purged = tarantula_server::assets::purge_deleted_assets(&s.env.db.runtime)
+        .await
+        .unwrap();
+    assert_eq!(
+        purged, 0,
+        "nothing the runtime role did made anything old enough"
+    );
+    let mut tx = s.env.owner().await;
+    let alive: i64 = sqlx::query_scalar("SELECT count(*) FROM tarantula.assets WHERE id=ANY($1)")
+        .bind(vec![victim, planted])
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(alive, 2);
+}
+
+/// Revisão Sênior M2: a suspension PAUSES a grant, it does not revoke it. While the organization is
+/// suspended the grant opens nothing; while the account is suspended the session is refused; both
+/// come back when the suspension ends.
+#[tokio::test]
+async fn a_suspension_pauses_a_grant_and_restores_it_afterwards() {
+    let Some(s) = scene().await else { return };
+    let asset = s.decommissioned(&[]).await;
+    let id = asset["id"].as_str().unwrap().to_owned();
+    s.grant_delete(json!({"kind": "organization"})).await;
+
+    s.env.set_org_status(&s.org, "suspended").await;
+    assert_eq!(
+        s.delete(&s.operator.token, &id, 1).await.0,
+        StatusCode::FORBIDDEN,
+        "organization suspended"
+    );
+    s.env.set_org_status(&s.org, "active").await;
+    s.env.set_user_status(&s.operator.id, "suspended").await;
+    assert_eq!(
+        s.delete(&s.operator.token, &id, 1).await.0,
+        StatusCode::UNAUTHORIZED,
+        "account suspended"
+    );
+    // Nothing happened to the asset meanwhile, and the grant is still there (paused, not revoked).
+    assert_eq!(
+        s.get(&s.admin.token, &format!("{}/{id}", s.assets()))
+            .await
+            .0,
+        StatusCode::OK
+    );
+    s.env.set_user_status(&s.operator.id, "active").await;
+    assert_eq!(
+        s.delete(&s.operator.token, &id, 1).await.0,
+        StatusCode::OK,
+        "the paused grant is back"
+    );
+}
+
+/// Revisão Sênior (baixas): the purge works in batches, never waits on or removes a row somebody
+/// holds, and its system audit rows are the only audit rows without an actor the database admits.
+#[tokio::test]
+async fn the_purge_works_in_batches_skips_locked_rows_and_audits_only_as_the_system() {
+    let _turn = PURGE_TURN.lock().await;
+    let Some(s) = scene().await else { return };
+    let mut aged = Vec::new();
+    for _ in 0..5 {
+        aged.push(s.env.deleted_asset(&s.org, &s.admin.id, 91).await);
+    }
+    // Batches: the caller asked for at most two at a time.
+    let mut counts = Vec::new();
+    for _ in 0..3 {
+        let mut tx = s.env.runtime_tx(&s.admin, false, &s.org).await;
+        let n: i64 = sqlx::query_scalar("SELECT tarantula.purge_deleted_assets(2)")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        counts.push(n);
+    }
+    assert_eq!(counts, [2, 2, 1]);
+    let mut tx = s.env.runtime_tx(&s.admin, false, &s.org).await;
+    for bad in [0_i32, -1, 10_001] {
+        let r = sqlx::query_scalar::<_, i64>("SELECT tarantula.purge_deleted_assets($1)")
+            .bind(bad)
+            .fetch_one(&mut *tx)
+            .await;
+        assert!(r.is_err(), "batch size {bad} is refused");
+        drop(tx);
+        tx = s.env.runtime_tx(&s.admin, false, &s.org).await;
+    }
+    drop(tx);
+
+    // A row somebody holds is skipped, not waited for and not removed.
+    let held = s.env.deleted_asset(&s.org, &s.admin.id, 91).await;
+    let free = s.env.deleted_asset(&s.org, &s.admin.id, 91).await;
+    let mut holder = s.env.owner().await;
+    sqlx::query("SELECT 1 FROM tarantula.assets WHERE id=$1 FOR UPDATE")
+        .bind(&held)
+        .fetch_one(&mut *holder)
+        .await
+        .unwrap();
+    let mut tx = s.env.runtime_tx(&s.admin, false, &s.org).await;
+    sqlx::query("SET LOCAL lock_timeout = '2s'")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let purged: i64 = sqlx::query_scalar("SELECT tarantula.purge_deleted_assets()")
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        purged, 1,
+        "only the free one; the held row was skipped without waiting"
+    );
+    let present: Vec<String> =
+        sqlx::query_scalar("SELECT id FROM tarantula.assets WHERE id=ANY($1)")
+            .bind(vec![held.clone(), free.clone()])
+            .fetch_all(&mut *holder)
+            .await
+            .unwrap();
+    assert_eq!(present, vec![held.clone()]);
+    holder.rollback().await.unwrap();
+    assert_eq!(
+        tarantula_server::assets::purge_deleted_assets(&s.env.db.runtime)
+            .await
+            .unwrap(),
+        1
+    );
+
+    // Audit rows without an actor: only `asset.purged`, only by the owner.
+    let mut tx = s.env.owner().await;
+    let other = sqlx::query("INSERT INTO tarantula.audit_events(actor_user_id,organization_id,action,outcome,correlation_id) VALUES (NULL,$1,'membership.updated','completed','c')")
+        .bind(&s.org).execute(&mut *tx).await;
+    assert!(
+        matches!(&other, Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("42501")),
+        "{other:?}"
+    );
+    drop(tx);
+    let mut tx = s.env.runtime_tx(&s.admin, false, &s.org).await;
+    let forged = sqlx::query("INSERT INTO tarantula.audit_events(actor_user_id,organization_id,action,outcome,correlation_id) VALUES (NULL,$1,'asset.purged','completed','c')")
+        .bind(&s.org).execute(&mut *tx).await;
+    assert!(
+        forged.is_err(),
+        "the runtime role cannot forge a system audit row"
+    );
 }

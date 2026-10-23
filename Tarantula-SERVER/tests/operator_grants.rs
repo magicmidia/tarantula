@@ -1364,3 +1364,245 @@ async fn the_database_enforces_who_may_write_and_read_grants() {
         "no DELETE privilege for the runtime role: {deleted:?}"
     );
 }
+
+/// Revisão Sênior M6: what identifies a grant never moves and nobody grants to themself, enforced
+/// by the database whatever the application code does.
+#[tokio::test]
+async fn the_database_freezes_the_identity_of_a_grant_and_refuses_self_grants() {
+    let Some(s) = scene().await else { return };
+    let t = now();
+    let grant = s
+        .grant("terminal.open", json!({"kind": "organization"}), t + HOUR)
+        .await;
+    let id = grant["id"].as_str().unwrap().to_owned();
+
+    // The mutable columns still work for an administrator's session.
+    let mut tx = s.env.runtime_tx(&s.admin, false, &s.org).await;
+    let changed = sqlx::query("UPDATE tarantula.operator_grants SET reason='novo',valid_until=valid_until+interval '1 minute',revision=revision+1,updated_at=now() WHERE id=$1")
+        .bind(&id).execute(&mut *tx).await.unwrap();
+    assert_eq!(changed.rows_affected(), 1);
+    drop(tx);
+
+    // Everything that identifies or scopes it is outside the runtime role's column privileges.
+    for set in [
+        "user_id=$2",
+        "organization_id=$2",
+        "capability='collection.run'",
+        "scope_kind='tag',scope_tag='x'",
+        "valid_from=valid_from-interval '1 hour'",
+        "granted_by=$2",
+    ] {
+        let mut tx = s.env.runtime_tx(&s.admin, false, &s.org).await;
+        let r = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE tarantula.operator_grants SET {set} WHERE id=$1"
+        )))
+        .bind(&id)
+        .bind(&s.reader.id)
+        .execute(&mut *tx)
+        .await;
+        assert_eq!(sqlstate(&r), Some("42501".to_owned()), "{set}: {r:?}");
+        // Refused by the column privilege itself, not (only) by the trigger behind it.
+        assert!(
+            matches!(&r, Err(sqlx::Error::Database(e)) if e.message().contains("permission denied")),
+            "{set}: {r:?}"
+        );
+    }
+
+    // The trigger repeats the rule if a column privilege is ever widened by mistake: widen it for
+    // a moment (as the owner) and the update is still refused, by the trigger this time.
+    let widen = "UPDATE (user_id, capability, valid_from, granted_by, scope_tag) ON tarantula.operator_grants";
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "GRANT {widen} TO tarantula_runtime"
+    )))
+    .execute(&s.env.db.migration)
+    .await
+    .unwrap();
+    let mut outcomes = Vec::new();
+    for set in [
+        "user_id=$2",
+        "capability='collection.run'",
+        "valid_from=valid_from-interval '1 hour'",
+        "granted_by=$2",
+    ] {
+        let mut tx = s.env.runtime_tx(&s.admin, false, &s.org).await;
+        let r = sqlx::query(sqlx::AssertSqlSafe(format!(
+            "UPDATE tarantula.operator_grants SET {set} WHERE id=$1"
+        )))
+        .bind(&id)
+        .bind(&s.reader.id)
+        .execute(&mut *tx)
+        .await;
+        let message = match &r {
+            Err(sqlx::Error::Database(error)) => error.message().to_owned(),
+            _ => String::new(),
+        };
+        outcomes.push((set, sqlstate(&r), message));
+    }
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "REVOKE {widen} FROM tarantula_runtime"
+    )))
+    .execute(&s.env.db.migration)
+    .await
+    .unwrap();
+    for (set, state, message) in outcomes {
+        assert_eq!(state, Some("42501".to_owned()), "{set}");
+        assert!(
+            message.contains("immutable"),
+            "{set}: refused by the trigger, got {message:?}"
+        );
+    }
+
+    // Self-grants are refused by RLS: an administrator of the organization...
+    let mut tx = s.env.runtime_tx(&s.admin, false, &s.org).await;
+    let r = sqlx::query("INSERT INTO tarantula.operator_grants(organization_id,user_id,capability,scope_kind,valid_from,valid_until,reason,granted_by) VALUES ($1,$2,'collection.run','organization',now(),now()+interval '1 hour','x',$2)")
+        .bind(&s.org).bind(&s.admin.id).execute(&mut *tx).await;
+    assert_eq!(sqlstate(&r), Some("42501".to_owned()), "{r:?}");
+    drop(tx);
+    // ...and a global administrator who happens to be an operator member.
+    let global = s.env.global_person("grants-global-op").await;
+    s.env.link(&global.id, &s.org, "operator").await;
+    let mut tx = s.env.runtime_tx(&global, true, &s.org).await;
+    let r = sqlx::query("INSERT INTO tarantula.operator_grants(organization_id,user_id,capability,scope_kind,valid_from,valid_until,reason,granted_by) VALUES ($1,$2,'collection.run','organization',now(),now()+interval '1 hour','x',$2)")
+        .bind(&s.org).bind(&global.id).execute(&mut *tx).await;
+    assert_eq!(sqlstate(&r), Some("42501".to_owned()), "{r:?}");
+    drop(tx);
+    // Giving it to somebody else is fine for the same session.
+    let mut tx = s.env.runtime_tx(&global, true, &s.org).await;
+    let r = sqlx::query("INSERT INTO tarantula.operator_grants(organization_id,user_id,capability,scope_kind,valid_from,valid_until,reason,granted_by) VALUES ($1,$2,'collection.run','organization',now(),now()+interval '1 hour','x',$3)")
+        .bind(&s.org).bind(&s.operator.id).bind(&global.id).execute(&mut *tx).await;
+    assert!(r.is_ok(), "{r:?}");
+}
+
+/// Revisão Sênior (baixa): the beneficiary cannot touch their own grant, even as a global
+/// administrator who otherwise manages every grant.
+#[tokio::test]
+async fn a_global_beneficiary_cannot_edit_or_revoke_their_own_grant() {
+    let Some(s) = scene().await else { return };
+    let t = now();
+    let beneficiary = s.env.global_person("grants-global-ben").await;
+    s.env.link(&beneficiary.id, &s.org, "operator").await;
+    let other_global = s.env.global_person("grants-global-giver").await;
+    let (status, _, grant) = s
+        .create(
+            &other_global.token,
+            body(
+                &beneficiary.id,
+                "terminal.open",
+                json!({"kind": "organization"}),
+                t + HOUR,
+            ),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{grant}");
+    let item = format!("{}/{}", grants_url(&s.org), grant["id"].as_str().unwrap());
+    for (method, payload) in [
+        ("PATCH", json!({"valid_until_unix_seconds": t + 2 * HOUR})),
+        ("DELETE", Value::Null),
+    ] {
+        let (status, ..) = s
+            .env
+            .call(
+                method,
+                &item,
+                Some(&beneficiary.token),
+                &[("If-Match", "\"1\""), ("Idempotency-Key", &key())],
+                payload,
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method}");
+    }
+    // Somebody else can, and the grant was untouched until then.
+    let (_, _, read) = s
+        .env
+        .call("GET", &item, Some(&other_global.token), &[], Value::Null)
+        .await;
+    assert_eq!(read["state"], "active");
+    assert_eq!(read["revision"], 1);
+    let (status, ..) = s
+        .env
+        .call(
+            "DELETE",
+            &item,
+            Some(&other_global.token),
+            &[("If-Match", "\"1\""), ("Idempotency-Key", &key())],
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+/// Revisão Sênior (baixa): a grant cannot be scoped to an asset that is deleted.
+#[tokio::test]
+async fn a_grant_cannot_be_scoped_to_a_deleted_asset() {
+    let Some(s) = scene().await else { return };
+    let deleted = s.env.deleted_asset(&s.org, &s.admin.id, 1).await;
+    let (status, _, problem) = s
+        .create(
+            &s.admin.token,
+            body(
+                &s.operator.id,
+                "asset.delete",
+                json!({"kind": "asset", "asset_id": deleted}),
+                now() + HOUR,
+            ),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
+    assert_eq!(problem["errors"]["scope"], "unknown_asset");
+}
+
+/// Revisão Sênior (baixa): a destructive action holds a share lock on its grant until it commits,
+/// so a concurrent revocation waits for it instead of racing it.
+#[tokio::test]
+async fn an_action_holds_its_grant_so_a_revocation_waits_for_it() {
+    let Some(s) = scene().await else { return };
+    let grant = s
+        .grant(
+            "asset.delete",
+            json!({"kind": "organization"}),
+            now() + HOUR,
+        )
+        .await;
+    let id = grant["id"].as_str().unwrap().to_owned();
+    // Only the holder's own active grant can be locked.
+    let mut other = s.env.runtime_tx(&s.reader, false, &s.org).await;
+    let held: bool = sqlx::query_scalar("SELECT tarantula.lock_operator_grant($1)")
+        .bind(&id)
+        .fetch_one(&mut *other)
+        .await
+        .unwrap();
+    assert!(!held, "somebody else's grant cannot be locked");
+    drop(other);
+
+    let mut action = s.env.runtime_tx(&s.operator, false, &s.org).await;
+    let held: bool = sqlx::query_scalar("SELECT tarantula.lock_operator_grant($1)")
+        .bind(&id)
+        .fetch_one(&mut *action)
+        .await
+        .unwrap();
+    assert!(held);
+    // The administrator's revocation cannot proceed while the action is open.
+    let mut revoke = s.env.runtime_tx(&s.admin, false, &s.org).await;
+    sqlx::query("SET LOCAL lock_timeout = '400ms'")
+        .execute(&mut *revoke)
+        .await
+        .unwrap();
+    let blocked = sqlx::query("UPDATE tarantula.operator_grants SET status='revoked',revoked_at=now(),revoked_by=$2,revoked_cause='administrator',revision=revision+1 WHERE id=$1")
+        .bind(&id).bind(&s.admin.id).execute(&mut *revoke).await;
+    assert_eq!(sqlstate(&blocked), Some("55P03".to_owned()), "{blocked:?}");
+    drop(revoke);
+    action.commit().await.unwrap();
+    // Once the action is done the revocation goes through, and a revoked grant cannot be locked.
+    let mut revoke = s.env.runtime_tx(&s.admin, false, &s.org).await;
+    let done = sqlx::query("UPDATE tarantula.operator_grants SET status='revoked',revoked_at=now(),revoked_by=$2,revoked_cause='administrator',revision=revision+1 WHERE id=$1")
+        .bind(&id).bind(&s.admin.id).execute(&mut *revoke).await.unwrap();
+    assert_eq!(done.rows_affected(), 1);
+    revoke.commit().await.unwrap();
+    let mut late = s.env.runtime_tx(&s.operator, false, &s.org).await;
+    let held: bool = sqlx::query_scalar("SELECT tarantula.lock_operator_grant($1)")
+        .bind(&id)
+        .fetch_one(&mut *late)
+        .await
+        .unwrap();
+    assert!(!held);
+}

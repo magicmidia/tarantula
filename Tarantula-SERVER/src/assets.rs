@@ -393,13 +393,14 @@ async fn list_assets(
         .await
         .map_err(|_| Problem::unavailable())?;
     set_organization_context(&mut transaction, &identity, &token_hash, &organization_id).await?;
-    // Seeing the deleted assets takes the same right as restoring them.
+    // The deleted view is the administrators' (an operator with a narrow grant could not be shown
+    // only what the grant covers, and must not list other people's deletions).
     let is_member = authorize(
         &state,
         &mut transaction,
         &identity,
         if deleted_only {
-            Capability::AssetRestore
+            Capability::AssetListDeleted
         } else {
             Capability::AssetRead
         },
@@ -532,7 +533,21 @@ async fn authorize_asset_action(
     )
     .await
     {
-        Ok(access) => Ok(access),
+        Ok(access) => {
+            // A destructive action holds a share lock on the grant that authorized it until it
+            // commits: a concurrent revocation waits for the action instead of racing it.
+            if let Some(grant_id) = &access.grant_id {
+                let held: bool = sqlx::query_scalar("SELECT tarantula.lock_operator_grant($1)")
+                    .bind(grant_id)
+                    .fetch_one(&mut **transaction)
+                    .await
+                    .map_err(|_| Problem::unavailable())?;
+                if !held {
+                    return Err(Problem::forbidden());
+                }
+            }
+            Ok(access)
+        }
         Err(denied) if lifecycle.deleted => {
             authorize(
                 state,
@@ -844,9 +859,18 @@ async fn restore_asset(
 /// asset-scoped grants, auditing each one (`asset.purged`). No scheduler calls it yet. Returns how
 /// many assets were purged.
 pub async fn purge_deleted_assets(database: &sqlx::PgPool) -> Result<i64, sqlx::Error> {
-    sqlx::query_scalar("SELECT tarantula.purge_deleted_assets()")
-        .fetch_one(database)
-        .await
+    const BATCH: i32 = 500;
+    let mut total = 0;
+    loop {
+        let purged: i64 = sqlx::query_scalar("SELECT tarantula.purge_deleted_assets($1)")
+            .bind(BATCH)
+            .fetch_one(database)
+            .await?;
+        total += purged;
+        if purged < i64::from(BATCH) {
+            return Ok(total);
+        }
+    }
 }
 
 const VENDOR_SUMMARY_LIMIT: i64 = 8;
@@ -1129,6 +1153,25 @@ async fn update_asset(
         &organization_id,
     )
     .await?;
+    // Tags and site are what operator grants are scoped by: an operator editing an existing asset
+    // cannot move it into (or out of) their own scope, so only an administrator changes them.
+    let reclassifies = patch.tags.is_some()
+        || patch.site.is_some()
+        || patch.site_id.is_some()
+        || patch
+            .clear_fields
+            .as_ref()
+            .is_some_and(|fields| fields.iter().any(|f| f == "site" || f == "site_id"));
+    if reclassifies {
+        authorize(
+            &state,
+            &mut transaction,
+            &identity,
+            Capability::AssetReclassify,
+            &organization_id,
+        )
+        .await?;
+    }
     lock_idempotency(&mut transaction, &identity.id, &organization_id, key).await?;
     let operation = format!("assets.update:{asset_id}");
     if let Some(saved) = replay(

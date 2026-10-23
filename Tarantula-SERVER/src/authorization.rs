@@ -43,6 +43,12 @@ pub enum Capability {
     AssetUpdate,
     AssetDelete,
     AssetRestore,
+    /// Changing the tags or the site of an EXISTING asset. These are what operator grants are
+    /// scoped by, so whoever holds a scoped grant must not be able to move an asset into (or out
+    /// of) their own scope: an administrator decides (Revisão Sênior B1).
+    AssetReclassify,
+    /// Listing the logically deleted assets: the administrators' recycle bin (Revisão Sênior M1).
+    AssetListDeleted,
     SiteRead,
     SiteManage,
     StatusScheduleManage,
@@ -57,6 +63,15 @@ pub enum Capability {
 }
 
 impl Capability {
+    /// Operations on equipment (as opposed to administering records). Even the global
+    /// administrator does not run them in a suspended organization (DEC-067, Revisão Sênior M3).
+    pub fn is_operation(self) -> bool {
+        matches!(
+            self,
+            Self::CollectionRun | Self::DiscoveryRun | Self::TerminalOpen | Self::ChangeApply
+        )
+    }
+
     /// Stable machine name, for catalogs such as `GET /roles`.
     pub fn name(self) -> &'static str {
         match self {
@@ -65,6 +80,8 @@ impl Capability {
             Self::AssetUpdate => "asset.update",
             Self::AssetDelete => "asset.delete",
             Self::AssetRestore => "asset.restore",
+            Self::AssetReclassify => "asset.reclassify",
+            Self::AssetListDeleted => "asset.list_deleted",
             Self::SiteRead => "site.read",
             Self::SiteManage => "site.manage",
             Self::StatusScheduleManage => "status_schedule.manage",
@@ -79,12 +96,14 @@ impl Capability {
         }
     }
 
-    pub const ALL: [Capability; 16] = [
+    pub const ALL: [Capability; 18] = [
         Self::AssetRead,
         Self::AssetCreate,
         Self::AssetUpdate,
         Self::AssetDelete,
         Self::AssetRestore,
+        Self::AssetReclassify,
+        Self::AssetListDeleted,
         Self::SiteRead,
         Self::SiteManage,
         Self::StatusScheduleManage,
@@ -148,7 +167,11 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
     use OrganizationRole::*;
     match (role, capability) {
         (_, AssetRead | SiteRead) => RoleRule::Allowed,
-        (OrganizationAdministrator, AssetCreate | AssetUpdate | AssetDelete | AssetRestore)
+        (
+            OrganizationAdministrator,
+            AssetCreate | AssetUpdate | AssetDelete | AssetRestore | AssetReclassify
+            | AssetListDeleted,
+        )
         | (
             OrganizationAdministrator,
             SiteManage | StatusScheduleManage | OperatorGrantManage | MembershipManage
@@ -293,6 +316,12 @@ pub async fn require(
         return Err(Problem::not_found());
     };
     if subject.global {
+        // The global administrator keeps administrative access to a suspended organization
+        // (DEC-060/067) but runs no operation on equipment there. Whether the global administrator
+        // may run operations without a grant at all is an open product question (CONTRATO-OND-01).
+        if status != "active" && capability.is_operation() {
+            return Err(Problem::forbidden());
+        }
         // A suspended organization does not make the grant an active membership (DEC-060/067).
         return Ok(Access {
             member: role.is_some() && status == "active",
