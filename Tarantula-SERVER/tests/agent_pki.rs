@@ -442,6 +442,39 @@ async fn a_replay_does_not_resurrect_a_revoked_or_expired_certificate() {
 }
 
 #[tokio::test]
+async fn a_recovered_certificate_that_no_longer_verifies_is_never_delivered() {
+    // O registro diz "ativo" e dentro do prazo, mas o DER guardado ja venceu: a resposta recuperada
+    // passa de novo pelo verificador do handshake antes de sair.
+    let Some(db) = database().await else { return };
+    let old = hierarchy_at(1095, now() - 400 * 86_400);
+    let authority = Arc::new(load(&old));
+    let org = org(&db).await;
+    let (token, _) = grant(&db, &org, Grant::Active).await;
+    let (agent_id, key) = (new_agent_id(), new_key());
+    let csr = parse_csr(&csr_der(&key, "agent:stale")).unwrap();
+    let stale = authority.issue_leaf(&csr, &agent_id, now() - 300 * 86_400).unwrap();
+    assert!(authority.verify_leaf(&stale.der, now()).is_err(), "a folha de teste esta vencida");
+    let (outcome, _): (String, Option<Vec<u8>>) = sqlx::query_as(
+        "SELECT * FROM tarantula.consume_managed_agent_enrollment($1,$2,$3,$4,$5,$6,$7,$8)",
+    )
+    .bind(token_hash(&token))
+    .bind(agent_id.as_slice())
+    .bind(csr.spki_sha256().as_slice())
+    .bind(&stale.der)
+    .bind(authority.issuer_sha256().as_slice())
+    .bind(stale.serial.as_slice())
+    .bind(now() - 60)
+    .bind(now() + 3600)
+    .fetch_one(&db.runtime)
+    .await
+    .unwrap();
+    assert_eq!(outcome, "issued");
+    let app = router(EnrollState::new(db.runtime.clone(), authority).with_limits(generous()));
+    let (status, _, _) = send(&app, request(Some(&token), peer(1), enroll_body(&agent_id, &key), &[])).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
 async fn refusals_are_one_uniform_answer_and_change_nothing() {
     let Some(e) = env().await else { return };
     let org = org(&e.db).await;
@@ -733,14 +766,7 @@ async fn malformed_requests_are_refused_before_the_database_and_never_consume_th
         ),
     ];
     // prova de posse com a assinatura de outra chave
-    let forged = {
-        let victim = csr_der(&new_key(), "agent:x");
-        let attacker = csr_der(&new_key(), "agent:x");
-        let mut forged = victim.clone();
-        let tail = attacker.len().min(victim.len()) - 70;
-        forged[tail..].copy_from_slice(&attacker[tail..]);
-        forged
-    };
+    let forged = csr_der_signed_by(&new_key(), &new_key(), "agent:x");
     cases.push((
         "assinatura de outra chave",
         post(json!({"agent_instance_id": hex(&id), "csr_pem": csr_pem(&forged)})),

@@ -56,6 +56,11 @@ const ECDSA_SHA256: [u8; 12] = [
 
 /// Mesma estrutura de `Tarantula-AGENT/src/csr.rs::build_csr_der`.
 pub fn csr_der(key: &EcdsaKeyPair, common_name: &str) -> Vec<u8> {
+    csr_der_signed_by(key, key, common_name)
+}
+
+/// CSR com a chave publica de `key` mas assinado por `signer` (sem prova de posse se diferentes).
+pub fn csr_der_signed_by(key: &EcdsaKeyPair, signer: &EcdsaKeyPair, common_name: &str) -> Vec<u8> {
     let attribute = der(
         0x30,
         &[
@@ -67,7 +72,7 @@ pub fn csr_der(key: &EcdsaKeyPair, common_name: &str) -> Vec<u8> {
     let mut spki = SPKI_PREFIX.to_vec();
     spki.extend_from_slice(key.public_key().as_ref());
     let info = der(0x30, &[&[0x02, 0x01, 0x00], &subject, &spki, &[0xa0, 0x00]]);
-    let signature = key.sign(&SystemRandom::new(), &info).unwrap();
+    let signature = signer.sign(&SystemRandom::new(), &info).unwrap();
     let mut bits = vec![0x00];
     bits.extend_from_slice(signature.as_ref());
     der(0x30, &[&info, &ECDSA_SHA256, &der(0x03, &[&bits])])
