@@ -9,6 +9,7 @@ use App\Http\Controllers\OverviewController;
 use App\Http\Controllers\PasswordCheckController;
 use App\Http\Controllers\PasswordController;
 use App\Http\Controllers\SessionController;
+use App\Http\Controllers\SiteController;
 use App\Http\Controllers\StatusScheduleController;
 use App\Http\Controllers\UserController;
 use App\Http\Middleware\EnforcePasswordChange;
@@ -20,6 +21,7 @@ use Illuminate\Support\Facades\Route;
 foreach (['organizationId', 'userId', 'assetId', 'scheduleId', 'grantId'] as $parameter) {
     Route::pattern($parameter, '[A-Za-z0-9][A-Za-z0-9._-]{0,63}');
 }
+Route::pattern('siteId', '[A-Za-z0-9][A-Za-z0-9._-]{0,63}'); // W2
 
 Route::get('/login', [SessionController::class, 'create'])->name('login');
 Route::post('/login', [SessionController::class, 'store'])->middleware('throttle:login')->name('login.store');
@@ -56,4 +58,14 @@ Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->
     Route::post('/organizations/{organizationId}/members', [MembershipController::class, 'store'])->name('organizations.members.store');
     Route::patch('/organizations/{organizationId}/members/{userId}', [MembershipController::class, 'update'])->name('organizations.members.update');
     Route::post('/logout', [SessionController::class, 'destroy'])->name('logout');
+
+    // --- W2: Dispositivos (detalhe, excluir, restaurar) e Sites ---
+    Route::get('/organizations/{organizationId}/assets/{assetId}', [AssetController::class, 'show'])->name('organizations.assets.show');
+    Route::delete('/organizations/{organizationId}/assets/{assetId}', [AssetController::class, 'destroy'])->name('organizations.assets.destroy');
+    Route::post('/organizations/{organizationId}/assets/{assetId}/restore', [AssetController::class, 'restore'])->name('organizations.assets.restore');
+    Route::get('/organizations/{organizationId}/sites', [SiteController::class, 'index'])->name('organizations.sites.index');
+    Route::post('/organizations/{organizationId}/sites', [SiteController::class, 'store'])->name('organizations.sites.store');
+    Route::patch('/organizations/{organizationId}/sites/{siteId}', [SiteController::class, 'update'])->name('organizations.sites.update');
+    Route::delete('/organizations/{organizationId}/sites/{siteId}', [SiteController::class, 'destroy'])->name('organizations.sites.destroy');
+    // --- fim W2 ---
 });

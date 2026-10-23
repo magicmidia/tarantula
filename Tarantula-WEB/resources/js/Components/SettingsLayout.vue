@@ -5,7 +5,7 @@ import AppLayout from './AppLayout.vue';
 
 // Navegação de seções do mockup (Geral, Retenção, Notificações, Integrações, Segurança) + Organizações e Agentes.
 // Seções sem backend ficam visíveis e desabilitadas ("Em breve"), sem formulário nem valores.
-type Section = 'general' | 'security' | 'organizations' | 'agents';
+type Section = 'general' | 'security' | 'organizations' | 'agents' | 'sites'; // W2: 'sites'
 const props = defineProps<{
   active: Section;
   subtitle?: string;
@@ -28,6 +28,8 @@ const items = computed<{ key: string; label: string; href: string | null; hint?:
   { key: 'security', label: 'Segurança', href: '/settings/security' },
   { key: 'organizations', label: 'Organizações', href: '/settings/organizations' },
   { key: 'agents', label: 'Agentes', href: agentsHref.value, hint: 'Selecione uma organização para ver a inscrição de AGENTs' },
+  // --- W2: Sites (por organização, como Agentes) ---
+  { key: 'sites', label: 'Sites', href: shell.value?.activeOrganizationId ? `/organizations/${encodeURIComponent(shell.value.activeOrganizationId)}/sites` : null, hint: 'Selecione uma organização para ver os sites' },
 ]);
 </script>
 

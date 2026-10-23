@@ -114,15 +114,16 @@ class VueContractTest extends TestCase
     public function test_create_asset_accepts_tags_list_and_custom_fields_object_as_the_vue_sends_them(): void
     {
         Http::fake(['*/assets' => Http::response(['id' => 'a1'], 201)]);
-        // Assets/Index.vue: submitAsset() troca tags por array e custom_fields por objeto (A2); revision vai junto, mesmo na criação.
+        // W2AssetFormDialog.vue: submit() troca tags por array e custom_fields por objeto (A2); revision vai junto, mesmo na criação.
+        // O corpo exato produzido pelo Vue é exercitado em W2VueContractTest; aqui, o formato que o PHP aceita.
         $payload = [
             'hostname' => 'qa-sw-01.example.net', 'display_name' => 'QA Switch', 'management_ip' => '192.0.2.10',
             'vendor' => 'Example', 'platform' => '', 'model' => 'S-1', 'serial_number' => '', 'os_version' => '',
-            'site' => 'Lab', 'rack' => '', 'tenant' => '', 'asset_role' => '', 'environment' => 'test', 'criticality' => '',
+            'site_id' => 'site-lab', 'rack' => '', 'tenant' => '', 'asset_role' => '', 'environment' => 'test', 'criticality' => '',
             'status' => 'planned', 'tags' => ['lab', 'qa'], 'custom_fields' => (object) ['sala' => 'A1', 'extra' => (object) []],
             'revision' => 1, 'idempotency_key' => '6f1c1c5e-0000-4000-8000-000000000002',
         ];
-        $this->assertSameKeysAsVue($payload, 'Pages/Assets/Index.vue');
+        $this->assertSameKeysAsVue($payload, 'Components/W2AssetFormDialog.vue');
 
         $this->inertia('POST', '/organizations/org-1/assets', $payload)->assertRedirect('/organizations/org-1/assets');
 
@@ -131,7 +132,8 @@ class VueContractTest extends TestCase
             return $request->url() === 'http://127.0.0.1:8080/api/v1/organizations/org-1/assets'
                 && $request['tags'] === ['lab', 'qa']
                 && str_contains($request->body(), '"custom_fields":{"sala":"A1","extra":{}}')
-                && in_array('platform', $request['clear_fields'], true);
+                && $request['site_id'] === 'site-lab'
+                && ! array_key_exists('clear_fields', $request->data()); // AssetInput não tem clear_fields; só o PATCH
         });
     }
 
@@ -141,7 +143,7 @@ class VueContractTest extends TestCase
 
         $this->inertia('POST', '/organizations/org-1/assets', [
             'hostname' => 'qa-sw-02', 'display_name' => '', 'management_ip' => '', 'vendor' => '', 'platform' => '', 'model' => '',
-            'serial_number' => '', 'os_version' => '', 'site' => '', 'rack' => '', 'tenant' => '', 'asset_role' => '',
+            'serial_number' => '', 'os_version' => '', 'site_id' => '', 'rack' => '', 'tenant' => '', 'asset_role' => '',
             'environment' => '', 'criticality' => '', 'status' => 'planned', 'tags' => [], 'custom_fields' => (object) [],
             'revision' => 1, 'idempotency_key' => 'k-asset-2',
         ])->assertRedirect();
@@ -166,7 +168,7 @@ class VueContractTest extends TestCase
 
         $this->inertia('PATCH', '/organizations/org-1/assets/asset-1', [
             'hostname' => 'qa-sw-01', 'display_name' => 'QA', 'management_ip' => '192.0.2.10', 'vendor' => '', 'platform' => '',
-            'model' => '', 'serial_number' => '', 'os_version' => '', 'site' => '', 'rack' => '', 'tenant' => '', 'asset_role' => '',
+            'model' => '', 'serial_number' => '', 'os_version' => '', 'site_id' => '', 'rack' => '', 'tenant' => '', 'asset_role' => '',
             'environment' => '', 'criticality' => '', 'status' => 'active', 'tags' => ['a'], 'custom_fields' => (object) ['k-idem-001' => 'v'],
             'revision' => 2, 'idempotency_key' => 'k-asset-edit',
         ])->assertRedirect('/organizations/org-1/assets');
@@ -180,6 +182,7 @@ class VueContractTest extends TestCase
         $this->withoutVite();
         Http::fake([
             '*auth/me' => Http::response(['id' => 'u', 'username' => 'op', 'display_name' => 'Op', 'is_global_administrator' => false]),
+            '*organizations/org-1/sites*' => Http::response(['data' => [], 'next_cursor' => null]),
             '*assets*' => Http::response('{"data":[{"id":"a1","hostname":"h","status":"active","observed_status":"unknown","revision":1,"tags":[],"custom_fields":{"sala":"A1","vazio":{}}},{"id":"a2","hostname":"h2","status":"active","observed_status":"unknown","revision":1,"tags":[],"custom_fields":{}}],"next_cursor":null}', 200, ['Content-Type' => 'application/json']),
         ]);
 
