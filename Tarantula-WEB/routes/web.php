@@ -2,6 +2,8 @@
 
 use App\Http\Controllers\AgentEnrollmentController;
 use App\Http\Controllers\AssetController;
+use App\Http\Controllers\AuditController;
+use App\Http\Controllers\ChangelogController;
 use App\Http\Controllers\InstanceController;
 use App\Http\Controllers\MembershipController;
 use App\Http\Controllers\OperatorGrantController;
@@ -48,6 +50,8 @@ Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->
     Route::patch('/organizations/{organizationId}', [OrganizationController::class, 'updateStatus'])->name('organizations.status');
     Route::get('/organizations/{organizationId}/members', [MembershipController::class, 'index'])->name('organizations.members.index');
     Route::get('/organizations/{organizationId}/assets', [AssetController::class, 'index'])->name('organizations.assets.index');
+    // W3: antes de `/assets/{assetId}` (o detalhe aceitaria "export" como id).
+    Route::get('/organizations/{organizationId}/assets/export', [AssetController::class, 'export'])->name('organizations.assets.export');
     Route::get('/organizations/{organizationId}/status-schedules', [StatusScheduleController::class, 'index'])->name('organizations.status-schedules.index');
     Route::get('/organizations/{organizationId}/agent-enrollment-grants', [AgentEnrollmentController::class, 'index'])->name('organizations.agent-enrollment.index');
     Route::post('/organizations/{organizationId}/agent-enrollment-grants', [AgentEnrollmentController::class, 'store'])->name('organizations.agent-enrollment.store');
@@ -87,4 +91,12 @@ Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->
     Route::post('/organizations/{organizationId}/operator-grants', [OperatorGrantController::class, 'store'])->name('organizations.operator-grants.store');
     Route::patch('/organizations/{organizationId}/operator-grants/{grantId}', [OperatorGrantController::class, 'update'])->name('organizations.operator-grants.update');
     Route::delete('/organizations/{organizationId}/operator-grants/{grantId}', [OperatorGrantController::class, 'destroy'])->name('organizations.operator-grants.destroy');
+});
+
+// --- W3 (trilha W3: Atividade, Changelog e importação/exportação CSV de dispositivos; 01R-T11). Bloco próprio, no fim, para a integração. ---
+Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->group(function (): void {
+    Route::get('/activity', [AuditController::class, 'installation'])->name('activity.index');
+    Route::get('/organizations/{organizationId}/activity', [AuditController::class, 'organization'])->name('organizations.activity.index');
+    Route::get('/changelog', [ChangelogController::class, 'index'])->name('changelog.index');
+    Route::post('/organizations/{organizationId}/assets/import', [AssetController::class, 'import'])->name('organizations.assets.import');
 });

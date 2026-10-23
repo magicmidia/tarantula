@@ -514,3 +514,56 @@ a.ov-legend-row:hover { color: var(--accfg); }
   .w2-site-grid .c-name, .w2-site-grid .c-desc, .w2-site-grid .c-nets { grid-column: 1; }
   .w2-site-grid .c-menu { grid-column: 2; grid-row: 1 / 4; }
 }
+
+/* --- W3: Atividade, Changelog e importação de dispositivos. Mesmos tokens e padrões das listas acima. --- */
+a.chip, a.footer-version { text-decoration: none; }
+a.chip:hover { color: var(--mfg); }
+.chip[aria-current="page"] { border-color: var(--pri); background: var(--acc); color: var(--accfg); }
+a.footer-version:hover { color: var(--fg); }
+.w3-activity { display: flex; flex-direction: column; gap: var(--gap); }
+.w3-filter-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.w3-activity-grid { --cols: minmax(0, 1.1fr) minmax(0, 1.3fr) minmax(0, .8fr) minmax(0, 1.2fr) minmax(0, 3fr); align-items: start; }
+.w3-activity-grid .row { align-items: start; }
+.w3-sub { display: block; color: var(--mfg); font-size: 11px; overflow-wrap: anywhere; }
+.w3-details { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 0; }
+.w3-details > div { display: flex; min-width: 0; gap: 5px; }
+.w3-details dt { color: var(--mfg); font-size: 11px; font-weight: 600; }
+.w3-details dt::after { content: ":"; }
+.w3-details dd { margin: 0; font-size: 12px; overflow-wrap: anywhere; }
+.w3-corr dd { color: var(--mfg); font-size: 11px; }
+.w3-recent { margin: 0; padding: 0; list-style: none; }
+.w3-recent li { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 2px 10px; border-top: 1px solid var(--bd); padding: 10px var(--cp); font-size: 12px; }
+.w3-recent li:first-child { border-top: 0; }
+.w3-recent-when { grid-column: 1 / -1; color: var(--mfg); font-size: 11px; }
+.ov-empty strong { color: var(--fg); font-size: 13px; }
+.dlg-wide { max-width: 760px; }
+.w3-import-summary p { margin: 0; }
+.w3-import-table { max-height: 320px; overflow: auto; border: 1px solid var(--bd); border-radius: var(--r); }
+.w3-import-grid { --cols: 56px minmax(0, 1.2fr) 112px minmax(0, 2fr); }
+.w3-import-grid .row { align-items: start; }
+.w3-problems { display: flex; flex-direction: column; gap: 2px; margin: 0; padding: 0; list-style: none; }
+.w3-notes { display: flex; flex-direction: column; gap: 6px; }
+.w3-notes ul { display: flex; flex-direction: column; gap: 4px; margin: 0; padding-left: 18px; font-size: 13px; }
+.w3-changelog .panel { gap: 12px; }
+@media (max-width: 767.98px) {
+  .w3-activity-grid { --cols: minmax(0, 1fr) auto; row-gap: 6px; }
+  .w3-activity-grid .c-when { grid-column: 1; grid-row: 1; }
+  .w3-activity-grid .c-outcome { grid-column: 2; grid-row: 1; }
+  .w3-activity-grid .c-action, .w3-activity-grid .c-actor, .w3-activity-grid .c-details { grid-column: 1 / -1; }
+  .w3-import-grid { --cols: 44px minmax(0, 1fr); row-gap: 6px; }
+  .w3-import-grid .c-host { grid-column: 2; grid-row: 1; }
+  .w3-import-grid .c-act { grid-column: 2; grid-row: 2; }
+  .w3-import-grid .c-why { grid-column: 1 / -1; }
+}
+/* Dispositivos: a barra mede 36 px como a do mockup (o seletor de ordem tem o tamanho dos botões vizinhos: 12 px, 7 px de respiro)
+   e, no móvel, os chips rolam em UMA linha em vez de ocupar três (são os 6 estados observados reais do SERVER mais as visões). */
+.toolbar .w2-sort .ui-input { padding: 7px 30px 7px 10px; font-size: 12px; font-weight: 600; }
+@media (max-width: 767.98px) {
+  .w2-sort { flex: 1 1 140px; min-width: 0; }
+  .chips { flex-wrap: nowrap; overflow-x: auto; scrollbar-width: none; }
+  .chips .chip { flex: none; }
+  .chips .chip:focus-visible { outline-offset: -2px; }
+}
+.dlg-wide .dlg-actions { flex-wrap: wrap; justify-content: flex-end; }
+a.ov-aside { color: var(--mfg); font-weight: 500; text-decoration: underline; text-underline-offset: 2px; } /* mesmo texto do mockup, só sublinhado por ser link */
+a.ov-aside:hover { color: var(--fg); }

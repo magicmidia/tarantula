@@ -5,6 +5,8 @@ import AppLayout from '../../Components/AppLayout.vue';
 import HealthDonut, { type HealthRow } from '../../Components/HealthDonut.vue';
 import OrganizationsPanel from '../../Components/OrganizationsPanel.vue';
 import OverviewCard from '../../Components/OverviewCard.vue';
+import StatusPill from '../../Components/StatusPill.vue';
+import { formatUnix, outcomeLabel, type AuditEvent } from '../../lib/activity';
 import { ASSET_ADMIN_STATUS, ASSET_OBSERVED_STATUS } from '../../lib/labels';
 import { useNavigating } from '../../lib/navigating';
 
@@ -25,6 +27,7 @@ const props = defineProps<{
   user: User | null; serverState: 'ready' | 'unavailable'; generatedAt: string;
   scope: Scope | null; summary: Summary | null; problem: 'unavailable' | 'forbidden' | 'not_found' | null;
   organizations: Organization[]; nextCursor?: string | null; success?: string | null;
+  activity?: { state: 'ready' | 'forbidden' | 'unavailable' | 'not_loaded'; events: AuditEvent[]; href: string } | null;
 }>();
 
 const loading = useNavigating();
@@ -158,8 +161,32 @@ const errorText = computed(() => ({
         <div class="ov-grid" data-min="300">
           <OverviewCard title="Alertas abertos" flush empty="Sem dados de alertas ainda." />
           <OverviewCard title="Divergências recentes" flush empty="Sem dados de conformidade ainda: chega com a onda de políticas e conformidade." />
-          <OverviewCard title="Atividade recente" flush empty="A trilha de auditoria ainda não é exibida aqui.">
-            <template #aside><span class="ov-aside">auditoria</span></template>
+          <OverviewCard title="Atividade recente" flush>
+            <template #aside>
+              <Link v-if="activity && (activity.state === 'ready' || activity.state === 'not_loaded')" class="ov-aside" :href="activity.href">Ver tudo<span class="sr-only"> da atividade</span></Link>
+              <span v-else class="ov-aside">auditoria</span>
+            </template>
+            <div v-if="!activity || activity.state === 'unavailable'" class="ov-empty" role="alert">
+              <strong>Não foi possível consultar a atividade</strong>
+              <span>O SERVER não respondeu. Nenhum evento é exibido sem a confirmação dele.</span>
+              <button class="ui-btn ui-btn-outline" type="button" @click="router.reload()">Tentar novamente</button>
+            </div>
+            <div v-else-if="activity.state === 'not_loaded'" class="ov-empty">
+              <span>Cada leitura da auditoria pelo administrador global fica registrada na própria trilha. Carregue só quando precisar.</span>
+              <button class="ui-btn ui-btn-outline" type="button" @click="router.reload({ data: { activity: 1 } })">Carregar atividade recente</button>
+            </div>
+            <div v-else-if="activity.state === 'forbidden'" class="ov-empty">
+              <strong>Sem permissão para ver a atividade</strong>
+              <span>Só os administradores da organização e o administrador global leem a trilha de auditoria.</span>
+            </div>
+            <div v-else-if="activity.events.length === 0" class="ov-empty"><span>Nenhum evento registrado ainda.</span></div>
+            <ul v-else class="w3-recent" aria-label="Eventos mais recentes">
+              <li v-for="event in activity.events" :key="event.id">
+                <span class="mono ellipsis" :title="event.action">{{ event.action }}</span>
+                <StatusPill v-bind="outcomeLabel(event.outcome)" />
+                <time class="w3-recent-when" :datetime="new Date(event.occurred_at_unix_seconds * 1000).toISOString()">{{ formatUnix(event.occurred_at_unix_seconds) }}</time>
+              </li>
+            </ul>
           </OverviewCard>
         </div>
 
