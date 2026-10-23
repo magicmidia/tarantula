@@ -1,0 +1,494 @@
+//! Reading the audit trail (01R-T9, DEC-121, DEC-105). `GET /organizations/{id}/audit-events`
+//! (administrator of that organization, or a global administrator) and `GET /audit-events` (global
+//! administrator: the whole installation). Newest first, keyset pagination, filters by actor,
+//! action prefix, outcome and time range.
+//!
+//! Three things make this safe to expose:
+//! - the organization of the URL is the ONLY scope an organization administrator reaches: the query
+//!   filters by it AND row-level security (`audit_events_read_scope`) limits the transaction to it,
+//!   two independent walls; an organization the caller cannot see is `404`, like every other route;
+//! - `details` is rebuilt from a closed list of keys (`redact`): whatever a writer of the trail put
+//!   there that is not on the list never leaves the SERVER, so a new action cannot leak by accident;
+//! - reading is itself audited when the access is not through a vinculo (DEC-105): `audit.read`,
+//!   written AFTER the page was read in the same transaction, so a listing never contains the event
+//!   it causes and reading the trail adds exactly one row per call, never a loop.
+
+use axum::{
+    Json, Router,
+    extract::{
+        Path, Query, State,
+        rejection::{PathRejection, QueryRejection},
+    },
+    http::HeaderMap,
+    routing::get,
+};
+use ring::digest::{SHA256, digest};
+use serde::Deserialize;
+use serde_json::{Map, Value, json};
+use sqlx::{FromRow, Postgres, Transaction};
+
+use crate::{
+    auth::{
+        Identity, authenticate, bearer_hash, decode_hex, hex, refresh_session, set_context,
+        set_organization_context,
+    },
+    authorization::{Capability, Subject, Target, require},
+    http::{AppState, FieldErrors, Problem, path_param, query_params},
+};
+
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/organizations/{organization_id}/audit-events",
+            get(list_organization_events),
+        )
+        .route("/audit-events", get(list_installation_events))
+}
+
+/// The keys of `details` that may leave the SERVER, with the actions that write them in
+/// parentheses. Everything else is dropped. Adding an action that writes a new key means adding it
+/// here on purpose.
+const DETAIL_KEYS: &[&str] = &[
+    "count",                    // *.listed
+    "total",                    // asset.summarized
+    "asset_id",                 // asset.*, status_schedule.*
+    "site_id",                  // site.*
+    "schedule_id",              // status_schedule.*
+    "grant_id",                 // operator_grant.*, agent_enrollment_grant.*, asset.deleted
+    "user_id",                  // membership.*, user.*, operator_grant.*, account.recovered_*
+    "session_id",               // auth.session_revoked, user.session_revoked
+    "current",                  // auth.session_revoked
+    "role",                     // membership.*
+    "status",                   // membership.updated, organization.status_changed, status_schedule
+    "revision",                 // every mutation
+    "fields",                   // user.profile_updated, auth.profile_updated, *.settings_updated
+    "capability",               // operator_grant.*, operator_grant_limit.updated
+    "scope_kind",               // operator_grant.created
+    "max_seconds",              // operator_grant_limit.updated
+    "valid_from_unix_seconds",  // operator_grant.created
+    "valid_until_unix_seconds", // operator_grant.*
+    "expires_at_unix_seconds",  // agent_enrollment_grant.issued
+    "deleted_at_unix_seconds",  // asset.purged
+    "retention_days",           // asset.purged
+    "enabled",                  // organization.password_check_*
+    "from",                     // organization.renamed
+    "to",                       // organization.renamed
+    "is_global_administrator",  // user.created
+    "password_changed",         // account.recovered_with_material
+    "material_revision",        // account.recovered_with_material
+    "origin",                   // recovery_material.*
+    "reason",                   // account.recovery_denied, password_change.denied_*
+    "target_login",             // account.recovery_denied (well-formed login, 0029)
+    "claimed_operator",         // account.recovery_denied (well-formed login, 0029)
+    "scope",                    // audit.read
+];
+
+/// A value that is safe to show: a scalar, or a short list of short scalars. Objects and long text
+/// are never shown, whatever their key.
+fn plain(value: &Value) -> bool {
+    match value {
+        Value::Null | Value::Bool(_) | Value::Number(_) => true,
+        Value::String(text) => text.chars().count() <= 256,
+        Value::Array(items) => {
+            items.len() <= 16
+                && items.iter().all(|item| match item {
+                    Value::String(text) => text.chars().count() <= 64,
+                    Value::Null | Value::Bool(_) | Value::Number(_) => true,
+                    _ => false,
+                })
+        }
+        Value::Object(_) => false,
+    }
+}
+
+/// `details` as shown to a reader: only the listed keys, only plain values.
+pub(crate) fn redact(details: &Value) -> Value {
+    let mut shown = Map::new();
+    if let Value::Object(map) = details {
+        for (key, value) in map {
+            if DETAIL_KEYS.contains(&key.as_str()) && plain(value) {
+                shown.insert(key.clone(), value.clone());
+            }
+        }
+    }
+    Value::Object(shown)
+}
+
+#[derive(Deserialize)]
+struct EventQuery {
+    cursor: Option<String>,
+    limit: Option<u16>,
+    actor_id: Option<String>,
+    action: Option<String>,
+    outcome: Option<String>,
+    from_unix_seconds: Option<i64>,
+    to_unix_seconds: Option<i64>,
+}
+
+/// The validated request: filters, page size and the cursor position, if any.
+struct Page {
+    limit: i64,
+    actor: Option<String>,
+    action: Option<String>,
+    outcome: Option<String>,
+    from: Option<i64>,
+    to: Option<i64>,
+    /// What a cursor must have been issued for: the scope and every filter, so a cursor taken from
+    /// another organization, or from the same listing with other filters, is refused.
+    fingerprint: String,
+    after: Option<(i64, String)>,
+}
+
+const OUTCOMES: [&str; 4] = ["accepted", "denied", "completed", "failed"];
+/// Year 2100: far past anything real, small enough that the arithmetic in SQL cannot overflow.
+const MAX_SECONDS: i64 = 4_102_444_800;
+
+fn non_empty(value: Option<String>) -> Option<String> {
+    value.filter(|text| !text.is_empty())
+}
+
+fn check_actor(value: Option<String>) -> Result<Option<String>, &'static str> {
+    match non_empty(value) {
+        Some(id)
+            if id.len() > 64 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-') =>
+        {
+            Err("invalid_format")
+        }
+        other => Ok(other),
+    }
+}
+
+fn check_action(value: Option<String>) -> Result<Option<String>, &'static str> {
+    match non_empty(value) {
+        Some(prefix)
+            if prefix.len() > 64
+                || !prefix.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_' || b == b'.'
+                }) =>
+        {
+            Err("invalid_format")
+        }
+        other => Ok(other),
+    }
+}
+
+fn check_outcome(value: Option<String>) -> Result<Option<String>, &'static str> {
+    match non_empty(value) {
+        Some(outcome) if !OUTCOMES.contains(&outcome.as_str()) => Err("invalid_value"),
+        other => Ok(other),
+    }
+}
+
+fn check_instant(value: Option<i64>) -> Result<Option<i64>, &'static str> {
+    match value {
+        Some(seconds) if !(0..=MAX_SECONDS).contains(&seconds) => Err("out_of_range"),
+        other => Ok(other),
+    }
+}
+
+impl Page {
+    /// `scope` is the organization id, or `*` for the whole installation.
+    fn parse(query: EventQuery, scope: &str) -> Result<Self, Problem> {
+        let mut errors = FieldErrors::default();
+        let actor = errors.check("actor_id", check_actor(query.actor_id));
+        let action = errors.check("action", check_action(query.action));
+        let outcome = errors.check("outcome", check_outcome(query.outcome));
+        let from = errors.check("from_unix_seconds", check_instant(query.from_unix_seconds));
+        let to = errors.check("to_unix_seconds", check_instant(query.to_unix_seconds));
+        if matches!((from, to), (Some(from), Some(to)) if from >= to) {
+            errors.add("to_unix_seconds", "not_after_from");
+        }
+        let fingerprint = hex(digest(
+            &SHA256,
+            json!([scope, actor, action, outcome, from, to])
+                .to_string()
+                .as_bytes(),
+        )
+        .as_ref());
+        let after = match query
+            .cursor
+            .as_deref()
+            .map(|text| decode_cursor(text, &fingerprint))
+        {
+            Some(Ok(position)) => Some(position),
+            Some(Err(())) => {
+                errors.add("cursor", "invalid_format");
+                None
+            }
+            None => None,
+        };
+        errors.finish()?;
+        Ok(Self {
+            limit: i64::from(query.limit.unwrap_or(50).clamp(1, 100)),
+            actor,
+            action,
+            outcome,
+            from,
+            to,
+            fingerprint,
+            after,
+        })
+    }
+}
+
+fn encode_cursor(fingerprint: &str, micros: i64, id: &str) -> String {
+    hex(&serde_json::to_vec(&(fingerprint, micros, id)).expect("cursor serialization"))
+}
+
+fn decode_cursor(value: &str, fingerprint: &str) -> Result<(i64, String), ()> {
+    if value.len() > 2048 {
+        return Err(());
+    }
+    let bytes = decode_hex(value).ok_or(())?;
+    let (issued_for, micros, id): (String, i64, String) =
+        serde_json::from_slice(&bytes).map_err(|_| ())?;
+    if issued_for != fingerprint {
+        return Err(());
+    }
+    Ok((micros, id))
+}
+
+#[derive(FromRow)]
+struct EventRow {
+    id: String,
+    organization_id: Option<String>,
+    actor_user_id: Option<String>,
+    action: String,
+    outcome: String,
+    correlation_id: String,
+    occurred_at_unix_seconds: i64,
+    occurred_micros: i64,
+    details: Value,
+}
+
+impl EventRow {
+    fn json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "organization_id": self.organization_id,
+            "actor_user_id": self.actor_user_id,
+            "action": self.action,
+            "outcome": self.outcome,
+            "correlation_id": self.correlation_id,
+            "occurred_at_unix_seconds": self.occurred_at_unix_seconds,
+            "details": redact(&self.details),
+        })
+    }
+}
+
+/// The page statement for one scope (`$1` is the organization, or NULL for the installation).
+/// Keyset on `(occurred_at, id)` descending: `$2/$3` cursor position in microseconds and id,
+/// `$4` actor, `$5` action prefix, `$6` outcome, `$7/$8` time range in seconds (from inclusive, to
+/// exclusive), `$9` limit. Microseconds are computed by the database so the cursor holds exactly
+/// what ORDER BY compared.
+macro_rules! page_sql {
+    ($scope:literal) => {
+        concat!(
+            "SELECT e.id,e.organization_id,e.actor_user_id,e.action,e.outcome,e.correlation_id,floor(extract(epoch FROM e.occurred_at))::bigint AS occurred_at_unix_seconds,(extract(epoch FROM e.occurred_at)*1000000)::bigint AS occurred_micros,e.details FROM tarantula.audit_events e WHERE ",
+            $scope,
+            " AND ($2::bigint IS NULL OR (e.occurred_at,e.id) < ('epoch'::timestamptz+$2::double precision*interval '1 microsecond',$3::text)) AND ($4::text IS NULL OR e.actor_user_id=$4) AND ($5::text IS NULL OR starts_with(e.action,$5)) AND ($6::text IS NULL OR e.outcome=$6) AND ($7::bigint IS NULL OR e.occurred_at>='epoch'::timestamptz+$7::double precision*interval '1 second') AND ($8::bigint IS NULL OR e.occurred_at<'epoch'::timestamptz+$8::double precision*interval '1 second') ORDER BY e.occurred_at DESC,e.id DESC LIMIT $9"
+        )
+    };
+}
+
+async fn fetch(
+    transaction: &mut Transaction<'_, Postgres>,
+    organization_id: Option<&str>,
+    page: &Page,
+) -> Result<(Vec<EventRow>, Option<String>), Problem> {
+    let sql = if organization_id.is_some() {
+        page_sql!("e.organization_id=$1")
+    } else {
+        page_sql!("$1::text IS NULL")
+    };
+    let mut rows = sqlx::query_as::<_, EventRow>(sql)
+        .bind(organization_id)
+        .bind(page.after.as_ref().map(|(micros, _)| *micros))
+        .bind(page.after.as_ref().map(|(_, id)| id.as_str()))
+        .bind(page.actor.as_deref())
+        .bind(page.action.as_deref())
+        .bind(page.outcome.as_deref())
+        .bind(page.from)
+        .bind(page.to)
+        .bind(page.limit + 1)
+        .fetch_all(&mut **transaction)
+        .await
+        .map_err(|_| Problem::unavailable())?;
+    let has_more = rows.len() as i64 > page.limit;
+    if has_more {
+        rows.truncate(page.limit as usize);
+    }
+    let next = has_more
+        .then(|| {
+            rows.last()
+                .map(|row| encode_cursor(&page.fingerprint, row.occurred_micros, &row.id))
+        })
+        .flatten();
+    Ok((rows, next))
+}
+
+/// DEC-105: reading the trail without a vinculo is itself an auditable access.
+async fn record_read(
+    transaction: &mut Transaction<'_, Postgres>,
+    identity: &Identity,
+    organization_id: Option<&str>,
+    count: usize,
+) -> Result<(), Problem> {
+    sqlx::query("INSERT INTO tarantula.audit_events(actor_user_id,organization_id,action,outcome,correlation_id,details) VALUES ($1,$2,'audit.read','completed',gen_random_uuid()::text,$3)")
+        .bind(&identity.id)
+        .bind(organization_id)
+        .bind(json!({
+            "scope": if organization_id.is_some() { "organization" } else { "installation" },
+            "count": count,
+        }))
+        .execute(&mut **transaction)
+        .await
+        .map_err(|_| Problem::unavailable())?;
+    Ok(())
+}
+
+async fn list_organization_events(
+    State(state): State<AppState>,
+    organization_id: Result<Path<String>, PathRejection>,
+    query: Result<Query<EventQuery>, QueryRejection>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, Problem> {
+    let identity = authenticate(&state.database, &headers).await?;
+    let organization_id = path_param(organization_id)?;
+    let query = query_params(query)?;
+    let token_hash = bearer_hash(&headers)?;
+    let page = Page::parse(query, &organization_id)?;
+    let mut transaction = state
+        .database
+        .begin()
+        .await
+        .map_err(|_| Problem::unavailable())?;
+    set_organization_context(&mut transaction, &identity, &token_hash, &organization_id).await?;
+    let access = require(
+        &mut transaction,
+        &Subject::of(&identity),
+        Capability::AuditRead,
+        &Target::Organization(&organization_id),
+        state.now(),
+    )
+    .await?;
+    let (rows, next_cursor) = fetch(&mut transaction, Some(&organization_id), &page).await?;
+    if !access.member {
+        record_read(
+            &mut transaction,
+            &identity,
+            Some(&organization_id),
+            rows.len(),
+        )
+        .await?;
+    }
+    refresh_session(&mut transaction, &identity.id, &token_hash).await?;
+    transaction
+        .commit()
+        .await
+        .map_err(|_| Problem::unavailable())?;
+    let data: Vec<Value> = rows.iter().map(EventRow::json).collect();
+    Ok(Json(json!({"data": data, "next_cursor": next_cursor})))
+}
+
+async fn list_installation_events(
+    State(state): State<AppState>,
+    query: Result<Query<EventQuery>, QueryRejection>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, Problem> {
+    let identity = authenticate(&state.database, &headers).await?;
+    if !identity.global {
+        return Err(Problem::forbidden());
+    }
+    let query = query_params(query)?;
+    let token_hash = bearer_hash(&headers)?;
+    let page = Page::parse(query, "*")?;
+    let mut transaction = state
+        .database
+        .begin()
+        .await
+        .map_err(|_| Problem::unavailable())?;
+    set_context(&mut transaction, &identity.id, identity.global, &token_hash).await?;
+    let (rows, next_cursor) = fetch(&mut transaction, None, &page).await?;
+    // Every installation-wide read is vinculo-less by definition (DEC-105).
+    record_read(&mut transaction, &identity, None, rows.len()).await?;
+    refresh_session(&mut transaction, &identity.id, &token_hash).await?;
+    transaction
+        .commit()
+        .await
+        .map_err(|_| Problem::unavailable())?;
+    let data: Vec<Value> = rows.iter().map(EventRow::json).collect();
+    Ok(Json(json!({"data": data, "next_cursor": next_cursor})))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_listed_keys_with_plain_values_survive() {
+        let shown = redact(&json!({
+            "count": 3,
+            "fields": ["display_name", "email"],
+            "password": "hunter2",
+            "token": "abc",
+            "totp_secret": "JBSWY3DP",
+            "nested": {"count": 1},
+            "reason": "network",
+            "revision": 4,
+            "role": {"smuggled": "object under a listed key"},
+        }));
+        assert_eq!(
+            shown,
+            json!({"count": 3, "fields": ["display_name", "email"], "reason": "network", "revision": 4})
+        );
+    }
+
+    #[test]
+    fn long_text_and_non_objects_are_not_shown() {
+        assert_eq!(redact(&json!({"reason": "x".repeat(257)})), json!({}));
+        assert_eq!(
+            redact(&json!({"reason": "x".repeat(256)})),
+            json!({"reason": "x".repeat(256)})
+        );
+        assert_eq!(
+            redact(&json!({"fields": (0..17).map(|n| n.to_string()).collect::<Vec<_>>()})),
+            json!({})
+        );
+        assert_eq!(redact(&json!("password")), json!({}));
+        assert_eq!(redact(&json!(["count"])), json!({}));
+        assert_eq!(redact(&Value::Null), json!({}));
+    }
+
+    #[test]
+    fn a_cursor_belongs_to_the_scope_and_filters_it_was_issued_for() {
+        let query = |cursor: Option<String>, scope: &str, action: Option<&str>| {
+            Page::parse(
+                EventQuery {
+                    cursor,
+                    limit: None,
+                    actor_id: None,
+                    action: action.map(str::to_owned),
+                    outcome: None,
+                    from_unix_seconds: None,
+                    to_unix_seconds: None,
+                },
+                scope,
+            )
+        };
+        let issued = query(None, "org-a", Some("site.")).ok().expect("page");
+        let cursor = encode_cursor(&issued.fingerprint, 1_700_000_000_000_000, "event-1");
+        let back = query(Some(cursor.clone()), "org-a", Some("site."))
+            .ok()
+            .expect("page");
+        assert_eq!(
+            back.after,
+            Some((1_700_000_000_000_000, "event-1".to_owned()))
+        );
+        assert!(query(Some(cursor.clone()), "org-b", Some("site.")).is_err());
+        assert!(query(Some(cursor.clone()), "org-a", Some("asset.")).is_err());
+        assert!(query(Some(cursor), "*", Some("site.")).is_err());
+        assert!(query(Some("zz".into()), "org-a", None).is_err());
+        assert!(query(Some("00".repeat(1100)), "org-a", None).is_err());
+    }
+}

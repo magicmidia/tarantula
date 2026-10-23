@@ -2,6 +2,7 @@ pub mod agent_enrollment;
 pub mod agents;
 pub mod artifacts;
 pub mod assets;
+pub mod audit_read;
 pub mod auth;
 pub mod authorization;
 pub mod blocked_passwords;

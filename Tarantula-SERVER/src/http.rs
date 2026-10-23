@@ -90,6 +90,7 @@ pub fn router(state: AppState) -> Router {
         .nest("/api/v1", crate::auth::routes())
         .nest("/api/v1", crate::agent_enrollment::routes())
         .nest("/api/v1", crate::assets::routes())
+        .nest("/api/v1", crate::audit_read::routes())
         .nest("/api/v1", crate::instance::routes())
         .nest("/api/v1", crate::operator_grants::routes())
         .nest("/api/v1", crate::organizations::routes())

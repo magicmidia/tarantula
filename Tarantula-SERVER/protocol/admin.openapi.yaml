@@ -1818,6 +1818,73 @@ paths:
         '412': { $ref: '#/components/responses/Problem' }
         '428': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/audit-events:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listOrganizationAuditEvents
+      summary: Read the audit trail of one organization
+      description: >-
+        Administrators of THAT organization (active vinculo, active organization) and global
+        administrators (DEC-121, 01R-T9). Operators and readers get `403`; somebody who cannot see the
+        organization gets the same `404` as for an organization that does not exist. Newest first
+        (`occurred_at` descending, then `id`), keyset cursor. The cursor is bound to the organization and
+        to every filter: a cursor from another organization or another filter set is
+        `400` with `errors.cursor = invalid_format`. `action` is a PREFIX (`site.` lists every site
+        event); `from_unix_seconds` is inclusive and `to_unix_seconds` exclusive. `details` of every
+        event is rebuilt from a closed list of keys with plain values: whatever else a writer put there
+        never leaves the SERVER. Read audit (DEC-105): a global administrator reading without an active
+        membership in an active organization leaves `audit.read` (`details.scope = organization`,
+        `details.count`); the event is written after the page was read, so a listing never shows the
+        read it causes.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
+        - { $ref: '#/components/parameters/AuditActorId' }
+        - { $ref: '#/components/parameters/AuditAction' }
+        - { $ref: '#/components/parameters/AuditOutcome' }
+        - { $ref: '#/components/parameters/AuditFrom' }
+        - { $ref: '#/components/parameters/AuditTo' }
+      responses:
+        '200':
+          description: Events and optional next-page cursor.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuditEventPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /audit-events:
+    get:
+      operationId: listAuditEvents
+      summary: Read the audit trail of the whole installation (global administrator)
+      description: >-
+        Same filters, ordering, cursor and redaction as the organization listing, over every event,
+        including those with no organization (`organization_id` null). Everyone but a global
+        administrator gets `403`. Every call is an access without a vinculo (DEC-105) and leaves
+        `audit.read` with `details.scope = installation` and no organization.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
+        - { $ref: '#/components/parameters/AuditActorId' }
+        - { $ref: '#/components/parameters/AuditAction' }
+        - { $ref: '#/components/parameters/AuditOutcome' }
+        - { $ref: '#/components/parameters/AuditFrom' }
+        - { $ref: '#/components/parameters/AuditTo' }
+      responses:
+        '200':
+          description: Events and optional next-page cursor.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AuditEventPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
 components:
   parameters:
     Cursor:
@@ -1832,6 +1899,36 @@ components:
       required: false
       schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
       description: Page size; omitted values use 50.
+    AuditActorId:
+      name: actor_id
+      in: query
+      required: false
+      schema: { type: string, maxLength: 64, pattern: '^[0-9A-Za-z-]*$' }
+      description: Only events by this account (`errors.actor_id = invalid_format`).
+    AuditAction:
+      name: action
+      in: query
+      required: false
+      schema: { type: string, maxLength: 64, pattern: '^[a-z0-9_.]*$' }
+      description: Action PREFIX, for example `site.` or `asset.deleted` (`errors.action = invalid_format`).
+    AuditOutcome:
+      name: outcome
+      in: query
+      required: false
+      schema: { type: string, enum: [accepted, denied, completed, failed] }
+      description: Only events with this outcome (`errors.outcome = invalid_value`).
+    AuditFrom:
+      name: from_unix_seconds
+      in: query
+      required: false
+      schema: { type: integer, minimum: 0, maximum: 4102444800 }
+      description: Inclusive start of the time range (`errors.from_unix_seconds = out_of_range`).
+    AuditTo:
+      name: to_unix_seconds
+      in: query
+      required: false
+      schema: { type: integer, minimum: 0, maximum: 4102444800 }
+      description: Exclusive end of the time range; not after `from_unix_seconds` is `errors.to_unix_seconds = not_after_from`.
     IdempotencyKey:
       name: Idempotency-Key
       in: header
@@ -1847,6 +1944,33 @@ components:
       type: http
       scheme: bearer
   schemas:
+    AuditEvent:
+      type: object
+      required: [id, organization_id, actor_user_id, action, outcome, correlation_id, occurred_at_unix_seconds, details]
+      properties:
+        id: { type: string }
+        organization_id: { type: [string, 'null'], description: 'Null for events that belong to no organization (installation, account, console).' }
+        actor_user_id: { type: [string, 'null'], description: 'Null for events no signed-in account caused (console recovery, purge).' }
+        action: { type: string, examples: [site.created] }
+        outcome: { type: string, enum: [accepted, denied, completed, failed] }
+        correlation_id: { type: string }
+        occurred_at_unix_seconds: { type: integer }
+        details:
+          type: object
+          description: >-
+            Only keys of the closed list (count, total, asset_id, site_id, schedule_id, grant_id,
+            user_id, session_id, current, role, status, revision, fields, capability, scope_kind,
+            max_seconds, valid_from_unix_seconds, valid_until_unix_seconds, expires_at_unix_seconds,
+            deleted_at_unix_seconds, retention_days, enabled, from, to, is_global_administrator,
+            password_changed, material_revision, origin, reason, target_login, claimed_operator,
+            scope) with a scalar value (or a short list of short scalars); everything else is dropped.
+          additionalProperties: true
+    AuditEventPage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/AuditEvent' } }
+        next_cursor: { type: [string, 'null'] }
     AgentEnrollmentGrant:
       type: object
       required: [grant_id, status, issued_at_unix_seconds, expires_at_unix_seconds, consumed_at_unix_seconds, revoked_at_unix_seconds]

@@ -78,7 +78,7 @@ fn allowed(role: Role, capability: Capability) -> bool {
         SiteManage | StatusScheduleManage | OperatorGrantManage | MembershipManage => {
             matches!(role, Global | OrgAdmin)
         }
-        PolicyManage => matches!(role, Global | OrgAdmin),
+        PolicyManage | AuditRead => matches!(role, Global | OrgAdmin),
         OrganizationManage => role == Global,
         CollectionRun | DiscoveryRun | TerminalOpen | ChangeApply => {
             matches!(role, Global | OperatorGranted)

@@ -56,6 +56,8 @@ pub enum Capability {
     MembershipManage,
     PolicyManage,
     OrganizationManage,
+    /// Reading the audit trail of an organization (01R-T9, DEC-121): administrators only.
+    AuditRead,
     CollectionRun,
     DiscoveryRun,
     TerminalOpen,
@@ -101,6 +103,7 @@ impl Capability {
             Self::MembershipManage => "membership.manage",
             Self::PolicyManage => "policy.manage",
             Self::OrganizationManage => "organization.manage",
+            Self::AuditRead => "audit.read",
             Self::CollectionRun => "collection.run",
             Self::DiscoveryRun => "discovery.run",
             Self::TerminalOpen => "terminal.open",
@@ -108,7 +111,7 @@ impl Capability {
         }
     }
 
-    pub const ALL: [Capability; 18] = [
+    pub const ALL: [Capability; 19] = [
         Self::AssetRead,
         Self::AssetCreate,
         Self::AssetUpdate,
@@ -123,6 +126,7 @@ impl Capability {
         Self::MembershipManage,
         Self::PolicyManage,
         Self::OrganizationManage,
+        Self::AuditRead,
         Self::CollectionRun,
         Self::DiscoveryRun,
         Self::TerminalOpen,
@@ -187,7 +191,7 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
         | (
             OrganizationAdministrator,
             SiteManage | StatusScheduleManage | OperatorGrantManage | MembershipManage
-            | PolicyManage,
+            | PolicyManage | AuditRead,
         )
         | (Operator, AssetCreate | AssetUpdate) => RoleRule::Allowed,
         (Operator, AssetDelete | AssetRestore) => {
