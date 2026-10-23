@@ -23,6 +23,7 @@ use crate::{
         idempotency_key, if_match_revision, record_member_audit, refresh_session,
         set_organization_context,
     },
+    authorization::{Access, Capability, Subject, Target, require},
     http::{AppState, FieldErrors, Problem, json_body, path_param, query_params},
 };
 
@@ -195,8 +196,15 @@ async fn list_assets(
         .await
         .map_err(|_| Problem::unavailable())?;
     set_organization_context(&mut transaction, &identity, &token_hash, &organization_id).await?;
-    let is_member =
-        ensure_asset_access(&mut transaction, &identity, &organization_id, false).await?;
+    let is_member = authorize(
+        &state,
+        &mut transaction,
+        &identity,
+        Capability::AssetRead,
+        &organization_id,
+    )
+    .await?
+    .member;
     let cursor_hostname = cursor.as_ref().map(|value| value.0.as_str());
     let cursor_id = cursor.as_ref().map(|value| value.1.as_str());
     let mut assets = sqlx::query_as::<_, Asset>(
@@ -303,8 +311,15 @@ async fn asset_summary(
         .await
         .map_err(|_| Problem::unavailable())?;
     set_organization_context(&mut transaction, &identity, &token_hash, &organization_id).await?;
-    let is_member =
-        ensure_asset_access(&mut transaction, &identity, &organization_id, false).await?;
+    let is_member = authorize(
+        &state,
+        &mut transaction,
+        &identity,
+        Capability::AssetRead,
+        &organization_id,
+    )
+    .await?
+    .member;
     // One statement = one snapshot, so totals and the vendor remainder always agree. The vendor
     // ranking uses the "C" collation (same as Rust's byte ordering below) so it does not depend
     // on the database locale.
@@ -408,7 +423,14 @@ async fn create_asset(
         .await
         .map_err(|_| Problem::unavailable())?;
     set_organization_context(&mut transaction, &identity, &token_hash, &organization_id).await?;
-    ensure_asset_access(&mut transaction, &identity, &organization_id, true).await?;
+    authorize(
+        &state,
+        &mut transaction,
+        &identity,
+        Capability::AssetCreate,
+        &organization_id,
+    )
+    .await?;
     lock_idempotency(&mut transaction, &identity.id, &organization_id, key).await?;
     if let Some(saved) = replay(
         &mut transaction,
@@ -487,7 +509,14 @@ async fn update_asset(
         .await
         .map_err(|_| Problem::unavailable())?;
     set_organization_context(&mut transaction, &identity, &token_hash, &organization_id).await?;
-    ensure_asset_access(&mut transaction, &identity, &organization_id, true).await?;
+    authorize(
+        &state,
+        &mut transaction,
+        &identity,
+        Capability::AssetUpdate,
+        &organization_id,
+    )
+    .await?;
     lock_idempotency(&mut transaction, &identity.id, &organization_id, key).await?;
     let operation = format!("assets.update:{asset_id}");
     if let Some(saved) = replay(
@@ -632,7 +661,14 @@ async fn list_status_schedules(
         .await
         .map_err(|_| Problem::unavailable())?;
     set_organization_context(&mut transaction, &identity, &token_hash, &organization_id).await?;
-    ensure_status_schedule_admin(&mut transaction, &identity, &organization_id).await?;
+    authorize(
+        &state,
+        &mut transaction,
+        &identity,
+        Capability::StatusScheduleManage,
+        &organization_id,
+    )
+    .await?;
     let mut data = sqlx::query_as::<_, StatusScheduleRecord>(
         "SELECT schedule_id,organization_id,encode(agent_instance_id,'hex') AS agent_instance_id,asset_id,revision,port,interval_seconds,floor(extract(epoch FROM next_due_at))::bigint AS next_due_at_unix_seconds,floor(extract(epoch FROM expires_at))::bigint AS expires_at_unix_seconds,timeout_millis,status FROM tarantula.agent_status_schedules WHERE organization_id=$1 AND ($2::text IS NULL OR schedule_id>$2) ORDER BY schedule_id LIMIT $3",
     )
@@ -680,7 +716,14 @@ async fn list_status_agents(
         .await
         .map_err(|_| Problem::unavailable())?;
     set_organization_context(&mut transaction, &identity, &token_hash, &organization_id).await?;
-    ensure_status_schedule_admin(&mut transaction, &identity, &organization_id).await?;
+    authorize(
+        &state,
+        &mut transaction,
+        &identity,
+        Capability::StatusScheduleManage,
+        &organization_id,
+    )
+    .await?;
     let data = sqlx::query_as::<_, StatusAgent>(
         "SELECT encode(agent_instance_id,'hex') AS agent_instance_id,last_seen_at_unix_seconds FROM tarantula.list_active_agent_bindings($1)",
     )
@@ -728,7 +771,14 @@ async fn create_status_schedule(
         .await
         .map_err(|_| Problem::unavailable())?;
     set_organization_context(&mut transaction, &identity, &token_hash, &organization_id).await?;
-    ensure_status_schedule_admin(&mut transaction, &identity, &organization_id).await?;
+    authorize(
+        &state,
+        &mut transaction,
+        &identity,
+        Capability::StatusScheduleManage,
+        &organization_id,
+    )
+    .await?;
     lock_idempotency(&mut transaction, &identity.id, &organization_id, key).await?;
     if let Some(saved) = replay(
         &mut transaction,
@@ -842,7 +892,14 @@ async fn revoke_status_schedule(
         .await
         .map_err(|_| Problem::unavailable())?;
     set_organization_context(&mut transaction, &identity, &token_hash, &organization_id).await?;
-    ensure_status_schedule_admin(&mut transaction, &identity, &organization_id).await?;
+    authorize(
+        &state,
+        &mut transaction,
+        &identity,
+        Capability::StatusScheduleManage,
+        &organization_id,
+    )
+    .await?;
     lock_idempotency(&mut transaction, &identity.id, &organization_id, key).await?;
     if let Some(saved) = replay(
         &mut transaction,
@@ -929,7 +986,14 @@ async fn update_status_schedule(
         .await
         .map_err(|_| Problem::unavailable())?;
     set_organization_context(&mut transaction, &identity, &token_hash, &organization_id).await?;
-    ensure_status_schedule_admin(&mut transaction, &identity, &organization_id).await?;
+    authorize(
+        &state,
+        &mut transaction,
+        &identity,
+        Capability::StatusScheduleManage,
+        &organization_id,
+    )
+    .await?;
     lock_idempotency(&mut transaction, &identity.id, &organization_id, key).await?;
     if let Some(saved) = replay(
         &mut transaction,
@@ -1038,22 +1102,22 @@ async fn update_status_schedule(
     Ok(Json(body))
 }
 
-async fn ensure_status_schedule_admin(
+/// Every authorization decision of this module goes through `authorization::require` (T-04).
+async fn authorize(
+    state: &AppState,
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     identity: &Identity,
+    capability: Capability,
     organization_id: &str,
-) -> Result<(), Problem> {
-    let permitted: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM tarantula.organizations organization WHERE organization.id=$1 AND (organization.status='active' OR $2)) AND ($2 OR EXISTS(SELECT 1 FROM tarantula.memberships membership WHERE membership.organization_id=$1 AND membership.user_id=$3 AND membership.status='active' AND membership.role='organization_administrator'))",
+) -> Result<Access, Problem> {
+    require(
+        transaction,
+        &Subject::of(identity),
+        capability,
+        &Target::Organization(organization_id),
+        state.now(),
     )
-    .bind(organization_id).bind(identity.global).bind(&identity.id).fetch_one(&mut **transaction).await.map_err(|_| Problem::unavailable())?;
-    if permitted {
-        Ok(())
-    } else if identity.global {
-        Err(Problem::not_found())
-    } else {
-        Err(Problem::forbidden())
-    }
+    .await
 }
 
 /// Field-level validation shared by schedule creation and edit; returns the decoded agent ID.
@@ -1107,36 +1171,6 @@ fn unix_time_now() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|duration| duration.as_secs() as i64)
         .unwrap_or(0)
-}
-
-async fn ensure_asset_access(
-    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
-    identity: &Identity,
-    organization_id: &str,
-    write: bool,
-) -> Result<bool, Problem> {
-    let organization = sqlx::query_as::<_, (String, Option<String>)>(
-        "SELECT organization.status,membership.role FROM tarantula.organizations organization LEFT JOIN tarantula.memberships membership ON membership.organization_id=organization.id AND membership.user_id=$2 AND membership.status='active' WHERE organization.id=$1",
-    )
-    .bind(organization_id).bind(&identity.id).fetch_optional(&mut **transaction).await.map_err(|_| Problem::unavailable())?;
-    let Some((status, role)) = organization else {
-        return Err(Problem::not_found());
-    };
-    // Returns whether the caller acts through an active membership in an active organization
-    // (false: a global administrator without one, or reading a suspended organization).
-    if identity.global {
-        // A suspended organization does not make the grant an active membership (DEC-060/067).
-        return Ok(role.is_some() && status == "active");
-    }
-    if status != "active" {
-        return Err(Problem::forbidden());
-    }
-    match role.as_deref() {
-        Some("organization_administrator" | "operator") => Ok(true),
-        Some("reader") if !write => Ok(true),
-        Some("reader") => Err(Problem::forbidden()),
-        _ => Err(Problem::forbidden()),
-    }
 }
 
 async fn insert_asset(
@@ -1407,7 +1441,7 @@ pub(crate) fn decode_cursor(value: &str) -> Result<(String, String), Problem> {
     serde_json::from_slice(&bytes).map_err(|_| invalid())
 }
 
-async fn lock_idempotency(
+pub(crate) async fn lock_idempotency(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     actor_id: &str,
     organization_id: &str,
@@ -1423,7 +1457,7 @@ async fn lock_idempotency(
     Ok(())
 }
 
-async fn replay(
+pub(crate) async fn replay(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     actor_id: &str,
     organization_id: &str,
@@ -1444,17 +1478,17 @@ async fn replay(
     }
 }
 
-struct IdempotencyRecord<'a> {
-    actor_id: &'a str,
-    organization_id: &'a str,
-    operation: &'a str,
-    key: &'a str,
-    request_hash: &'a [u8],
-    status: i16,
-    body: &'a Value,
+pub(crate) struct IdempotencyRecord<'a> {
+    pub(crate) actor_id: &'a str,
+    pub(crate) organization_id: &'a str,
+    pub(crate) operation: &'a str,
+    pub(crate) key: &'a str,
+    pub(crate) request_hash: &'a [u8],
+    pub(crate) status: i16,
+    pub(crate) body: &'a Value,
 }
 
-async fn save_idempotency(
+pub(crate) async fn save_idempotency(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     record: IdempotencyRecord<'_>,
 ) -> Result<(), Problem> {

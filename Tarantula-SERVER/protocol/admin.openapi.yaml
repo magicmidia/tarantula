@@ -1032,6 +1032,240 @@ paths:
         '412': { $ref: '#/components/responses/Problem' }
         '428': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
+  /auth/me/grants:
+    get:
+      operationId: listMyOperatorGrants
+      summary: The caller's own operator grants that can be used or will be
+      description: >-
+        "What may I do?" (01R-T5). Lists only grants of the authenticated user that are not revoked,
+        have not ended, and whose vinculo is still an active operator vinculo of an active
+        organization, so a grant of a suspended organization or of a lost vinculo is not shown. Own data
+        across organizations: not audited (DEC-105). `state` is `active` inside the window and
+        `scheduled` before it starts.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
+      responses:
+        '200':
+          description: Own grants, newest first.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OperatorGrantPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/operator-grants:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listOperatorGrants
+      summary: List the operator grants of an organization
+      description: >-
+        Global administrator or administrator of the organization (`authorization::require`,
+        capability OperatorGrantManage); operators and readers answer 403, an organization the caller
+        cannot see answers 404. Newest first with a keyset cursor. `state` is computed with the
+        SERVER clock: `scheduled`, `active`, `expired` or `revoked`. Read audit (DEC-105):
+        `operator_grant.listed` only for a global administrator without an active vinculo.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
+        - { name: user_id, in: query, required: false, schema: { type: string, maxLength: 64 } }
+        - { name: capability, in: query, required: false, schema: { $ref: '#/components/schemas/GrantCapability' } }
+        - { name: state, in: query, required: false, schema: { type: string, enum: [scheduled, active, expired, revoked] } }
+      responses:
+        '200':
+          description: Grants.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OperatorGrantPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: createOperatorGrant
+      summary: Give an operator an explicit, scoped, time-boxed permission
+      description: >-
+        DEC-074/075, P-10. The holder must be an ACTIVE OPERATOR vinculo of an active account of this
+        organization (`errors.user_id = not_operator` otherwise: readers, administrators, other
+        organizations, suspended accounts and unknown ids look the same). Nobody grants to themself
+        (403), not even a global administrator. `valid_until_unix_seconds` is mandatory and bounded:
+        in the future (`expired`), after the start (`before_start`), and both its length and its
+        horizon within the effective ceiling (`exceeds_ceiling`): the installation ceiling is 90 days
+        and the organization can only lower it per capability. `valid_from_unix_seconds` defaults to
+        now and may be at most 5 minutes in the past (`out_of_range`). A `site` scope needs the sites
+        of 01R-T6 and an `asset` scope an existing asset of this organization (`unknown_asset`).
+        The free-text `reason` is stored but never copied into audit details.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OperatorGrantInput' }
+      responses:
+        '201':
+          description: Grant created; a replay of the same key and content returns the same grant.
+          headers:
+            ETag: { schema: { type: string, example: '"1"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OperatorGrant' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/operator-grants/{grantId}:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: grantId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getOperatorGrant
+      summary: Read one operator grant
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The grant.
+          headers:
+            ETag: { schema: { type: string, example: '"2"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OperatorGrant' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    patch:
+      operationId: updateOperatorGrant
+      summary: Change the end or the reason of an unrevoked grant
+      description: >-
+        Capability, scope, holder and start never change (create a new grant instead). A new end is
+        checked like a creation, counting the length from the ORIGINAL start. A revoked grant answers
+        409 `grant_revoked`; nobody edits a grant that gives them permissions (403).
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OperatorGrantPatch' }
+      responses:
+        '200':
+          description: Grant updated; the revision is incremented.
+          headers:
+            ETag: { schema: { type: string, example: '"3"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OperatorGrant' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    delete:
+      operationId: revokeOperatorGrant
+      summary: Revoke a grant (immediate and final)
+      description: >-
+        The very next authorization decision no longer finds the grant. The row stays as history
+        (`state: revoked`, `revoked_cause: administrator`). A grant is also revoked automatically,
+        with `revoked_cause: membership_changed`, when its holder's operator vinculo is revoked or
+        stops being an operator; reactivating the vinculo does not bring it back.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      responses:
+        '200':
+          description: Grant revoked.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OperatorGrant' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/operator-grant-limits:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listOperatorGrantLimits
+      summary: Ceilings and defaults of operator grants for the five capabilities
+      description: >-
+        P-10: installation ceiling 90 days; defaults 30 days for collection and discovery, 8 hours for
+        terminal, 24 hours for applying changes (and, conservatively, for deleting assets, which P-10
+        does not list). `default_seconds` is what a client proposes; the API still requires an explicit
+        end. `effective_max_seconds` is the installation ceiling lowered by the organization's own limit.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: One row per capability.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: { type: array, items: { $ref: '#/components/schemas/OperatorGrantLimit' } }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/operator-grant-limits/{capability}:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: capability, in: path, required: true, schema: { $ref: '#/components/schemas/GrantCapability' } }
+    put:
+      operationId: setOperatorGrantLimit
+      summary: Lower (or restore) the organization's ceiling for one capability
+      description: >-
+        An absolute replacement between 60 seconds and the installation ceiling (90 days): an
+        organization can lower the ceiling and never raise it (`errors.max_seconds = out_of_range`).
+        Idempotency-Key only (the value is absolute, so no If-Match). It bounds grants created or
+        extended afterwards; it does not shorten grants already issued, which are revoked explicitly.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [max_seconds]
+              properties:
+                max_seconds: { type: integer, minimum: 60, maximum: 7776000 }
+      responses:
+        '200':
+          description: The limit row after the change.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OperatorGrantLimit' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
 components:
   parameters:
     Cursor:
@@ -1312,6 +1546,71 @@ components:
         timezone: { type: string, maxLength: 64, description: 'IANA name such as America/Sao_Paulo; unknown names answer 400 with `errors.timezone` = `unknown_timezone`.' }
         locale: { type: string, enum: [pt-BR] }
         clear_fields: { type: array, maxItems: 1, items: { type: string, enum: [public_url] } }
+    GrantCapability:
+      type: string
+      enum: [asset.delete, collection.run, discovery.run, terminal.open, change.apply]
+    GrantScope:
+      type: object
+      required: [kind]
+      additionalProperties: false
+      description: Exactly the id that matches `kind`; any other member is rejected.
+      properties:
+        kind: { type: string, enum: [organization, site, tag, asset] }
+        site_id: { type: string, maxLength: 64 }
+        tag: { type: string, maxLength: 64 }
+        asset_id: { type: string, maxLength: 64 }
+    OperatorGrant:
+      type: object
+      required: [id, organization_id, user_id, username, capability, scope, valid_from_unix_seconds, valid_until_unix_seconds, reason, granted_by, state, revoked_at_unix_seconds, revoked_cause, revision]
+      properties:
+        id: { type: string }
+        organization_id: { type: string }
+        user_id: { type: string }
+        username: { type: string }
+        capability: { $ref: '#/components/schemas/GrantCapability' }
+        scope: { $ref: '#/components/schemas/GrantScope' }
+        valid_from_unix_seconds: { type: integer }
+        valid_until_unix_seconds: { type: integer, description: 'First second WITHOUT the permission.' }
+        reason: { type: string, maxLength: 500 }
+        granted_by: { type: string }
+        state: { type: string, enum: [scheduled, active, expired, revoked] }
+        revoked_at_unix_seconds: { type: [integer, 'null'] }
+        revoked_cause: { type: [string, 'null'], enum: [administrator, membership_changed, null] }
+        revision: { type: integer, minimum: 1 }
+    OperatorGrantPage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/OperatorGrant' } }
+        next_cursor: { type: [string, 'null'] }
+    OperatorGrantInput:
+      type: object
+      additionalProperties: false
+      required: [user_id, capability, scope, valid_until_unix_seconds, reason]
+      properties:
+        user_id: { type: string, maxLength: 64 }
+        capability: { $ref: '#/components/schemas/GrantCapability' }
+        scope: { $ref: '#/components/schemas/GrantScope' }
+        valid_from_unix_seconds: { type: integer, description: 'Defaults to now; at most 5 minutes in the past.' }
+        valid_until_unix_seconds: { type: integer }
+        reason: { type: string, minLength: 1, maxLength: 500 }
+    OperatorGrantPatch:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        valid_until_unix_seconds: { type: integer }
+        reason: { type: string, minLength: 1, maxLength: 500 }
+    OperatorGrantLimit:
+      type: object
+      required: [capability, installation_max_seconds, organization_max_seconds, effective_max_seconds, default_seconds, revision]
+      properties:
+        capability: { $ref: '#/components/schemas/GrantCapability' }
+        installation_max_seconds: { type: integer, const: 7776000 }
+        organization_max_seconds: { type: [integer, 'null'], description: 'The organization''s own lower limit, if it set one.' }
+        effective_max_seconds: { type: integer }
+        default_seconds: { type: integer }
+        revision: { type: [integer, 'null'] }
     Problem:
       type: object
       required: [type, title, status, detail, code]
@@ -1351,6 +1650,10 @@ components:
               - conflicts_with_clear
               - not_schedulable
               - not_active
+              - before_start
+              - exceeds_ceiling
+              - not_operator
+              - unknown_asset
           examples:
             - { management_ip: invalid_ip, tags: too_many }
       examples:

@@ -10,6 +10,7 @@ pub mod console;
 pub mod credentials;
 pub mod http;
 pub mod instance;
+pub mod operator_grants;
 pub mod password_check;
 pub mod password_policy;
 pub mod protocol {

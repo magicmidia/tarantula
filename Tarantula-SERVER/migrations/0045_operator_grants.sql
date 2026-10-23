@@ -1,0 +1,238 @@
+-- 01R-T5 (DEC-074/075, P-10): explicit, scoped, time-boxed permissions of operators. Roles alone
+-- never let an operator delete an asset or run collection, discovery, terminal or changes; an
+-- administrator grants each one with a scope and a mandatory end. The SERVER evaluates them on every
+-- request (`authorization::require`); nothing here is a cache of a decision.
+
+-- Per-organization ceilings. The installation ceiling (90 days) is the CHECK below and
+-- `operator_grants.rs`; an organization may only lower it, never raise it (P-10).
+CREATE TABLE tarantula.operator_grant_limits (
+    organization_id text NOT NULL REFERENCES tarantula.organizations(id),
+    capability text NOT NULL
+        CHECK (capability IN ('asset.delete', 'collection.run', 'discovery.run', 'terminal.open', 'change.apply')),
+    max_seconds bigint NOT NULL CHECK (max_seconds BETWEEN 60 AND 7776000),
+    revision bigint NOT NULL DEFAULT 1 CHECK (revision > 0),
+    updated_by text NOT NULL REFERENCES tarantula.users(id),
+    updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    PRIMARY KEY (organization_id, capability)
+);
+
+CREATE TABLE tarantula.operator_grants (
+    id text PRIMARY KEY DEFAULT gen_random_uuid()::text,
+    organization_id text NOT NULL REFERENCES tarantula.organizations(id),
+    user_id text NOT NULL REFERENCES tarantula.users(id),
+    capability text NOT NULL
+        CHECK (capability IN ('asset.delete', 'collection.run', 'discovery.run', 'terminal.open', 'change.apply')),
+    scope_kind text NOT NULL CHECK (scope_kind IN ('organization', 'site', 'tag', 'asset')),
+    -- scope_site_id gets its foreign key together with the sites table (0046).
+    scope_site_id text,
+    scope_tag text CHECK (scope_tag IS NULL OR char_length(scope_tag) BETWEEN 1 AND 64),
+    scope_asset_id text,
+    valid_from timestamptz NOT NULL,
+    valid_until timestamptz NOT NULL,
+    reason text NOT NULL CHECK (char_length(reason) BETWEEN 1 AND 500),
+    granted_by text NOT NULL REFERENCES tarantula.users(id),
+    status text NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked')),
+    revoked_at timestamptz,
+    revoked_by text REFERENCES tarantula.users(id),
+    revoked_cause text CHECK (revoked_cause IN ('administrator', 'membership_changed')),
+    revision bigint NOT NULL DEFAULT 1 CHECK (revision > 0),
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    updated_at timestamptz NOT NULL DEFAULT clock_timestamp(),
+    -- The validity is mandatory and bounded by the installation ceiling (P-10): 90 days.
+    CHECK (valid_until > valid_from AND valid_until <= valid_from + interval '90 days'),
+    CHECK ((status = 'revoked') = (revoked_at IS NOT NULL)),
+    CHECK ((status = 'revoked') = (revoked_cause IS NOT NULL)),
+    CHECK (
+        (scope_kind = 'organization' AND scope_site_id IS NULL AND scope_tag IS NULL AND scope_asset_id IS NULL)
+        OR (scope_kind = 'site' AND scope_site_id IS NOT NULL AND scope_tag IS NULL AND scope_asset_id IS NULL)
+        OR (scope_kind = 'tag' AND scope_tag IS NOT NULL AND scope_site_id IS NULL AND scope_asset_id IS NULL)
+        OR (scope_kind = 'asset' AND scope_asset_id IS NOT NULL AND scope_site_id IS NULL AND scope_tag IS NULL)
+    ),
+    -- A grant belongs to a vinculo of the same organization, and an asset scope to an asset of it.
+    -- Purging an asset removes the grants that pointed at it.
+    FOREIGN KEY (organization_id, user_id)
+        REFERENCES tarantula.memberships(organization_id, user_id),
+    FOREIGN KEY (organization_id, scope_asset_id)
+        REFERENCES tarantula.assets(organization_id, id) ON DELETE CASCADE
+);
+
+CREATE INDEX operator_grants_effective
+    ON tarantula.operator_grants (organization_id, user_id, capability, valid_until)
+    WHERE status = 'active';
+CREATE INDEX operator_grants_by_organization
+    ON tarantula.operator_grants (organization_id, created_at DESC, id DESC);
+CREATE INDEX operator_grants_by_user
+    ON tarantula.operator_grants (user_id, created_at DESC, id DESC);
+
+ALTER TABLE tarantula.operator_grants ENABLE ROW LEVEL SECURITY;
+ALTER TABLE tarantula.operator_grants FORCE ROW LEVEL SECURITY;
+ALTER TABLE tarantula.operator_grant_limits ENABLE ROW LEVEL SECURITY;
+ALTER TABLE tarantula.operator_grant_limits FORCE ROW LEVEL SECURITY;
+
+-- Reading: the global administrator, the grantee (own grants, across organizations: "what may I
+-- do?") and an active administrator of an active organization (its own context only).
+CREATE POLICY operator_grants_read ON tarantula.operator_grants FOR SELECT USING (
+    tarantula.is_global_administrator()
+    OR user_id = tarantula.current_user_id()
+    OR (
+        organization_id = tarantula.current_organization_id()
+        AND EXISTS (
+            SELECT 1 FROM tarantula.organizations organization
+            JOIN tarantula.memberships membership ON membership.organization_id = organization.id
+            WHERE organization.id = operator_grants.organization_id
+                AND organization.status = 'active'
+                AND membership.user_id = tarantula.current_user_id()
+                AND membership.status = 'active'
+                AND membership.role = 'organization_administrator'
+        )
+    )
+);
+-- Writing: only global administrators and active administrators of an active organization, and a
+-- new grant always records the real session user as its grantor.
+CREATE POLICY operator_grants_insert ON tarantula.operator_grants FOR INSERT WITH CHECK (
+    granted_by = tarantula.current_user_id()
+    AND (
+        tarantula.is_global_administrator()
+        OR (
+            organization_id = tarantula.current_organization_id()
+            AND EXISTS (
+                SELECT 1 FROM tarantula.organizations organization
+                JOIN tarantula.memberships membership ON membership.organization_id = organization.id
+                WHERE organization.id = operator_grants.organization_id
+                    AND organization.status = 'active'
+                    AND membership.user_id = tarantula.current_user_id()
+                    AND membership.status = 'active'
+                    AND membership.role = 'organization_administrator'
+            )
+        )
+    )
+);
+CREATE POLICY operator_grants_update ON tarantula.operator_grants FOR UPDATE USING (
+    tarantula.is_global_administrator()
+    OR (
+        organization_id = tarantula.current_organization_id()
+        AND EXISTS (
+            SELECT 1 FROM tarantula.organizations organization
+            JOIN tarantula.memberships membership ON membership.organization_id = organization.id
+            WHERE organization.id = operator_grants.organization_id
+                AND organization.status = 'active'
+                AND membership.user_id = tarantula.current_user_id()
+                AND membership.status = 'active'
+                AND membership.role = 'organization_administrator'
+        )
+    )
+) WITH CHECK (
+    tarantula.is_global_administrator()
+    OR (
+        organization_id = tarantula.current_organization_id()
+        AND EXISTS (
+            SELECT 1 FROM tarantula.organizations organization
+            JOIN tarantula.memberships membership ON membership.organization_id = organization.id
+            WHERE organization.id = operator_grants.organization_id
+                AND organization.status = 'active'
+                AND membership.user_id = tarantula.current_user_id()
+                AND membership.status = 'active'
+                AND membership.role = 'organization_administrator'
+        )
+    )
+);
+
+CREATE POLICY operator_grant_limits_read ON tarantula.operator_grant_limits FOR SELECT USING (
+    tarantula.is_global_administrator()
+    OR (
+        organization_id = tarantula.current_organization_id()
+        AND EXISTS (
+            SELECT 1 FROM tarantula.organizations organization
+            JOIN tarantula.memberships membership ON membership.organization_id = organization.id
+            WHERE organization.id = operator_grant_limits.organization_id
+                AND organization.status = 'active'
+                AND membership.user_id = tarantula.current_user_id()
+                AND membership.status = 'active'
+                AND membership.role = 'organization_administrator'
+        )
+    )
+);
+CREATE POLICY operator_grant_limits_insert ON tarantula.operator_grant_limits FOR INSERT WITH CHECK (
+    updated_by = tarantula.current_user_id()
+    AND (
+        tarantula.is_global_administrator()
+        OR (
+            organization_id = tarantula.current_organization_id()
+            AND EXISTS (
+                SELECT 1 FROM tarantula.organizations organization
+                JOIN tarantula.memberships membership ON membership.organization_id = organization.id
+                WHERE organization.id = operator_grant_limits.organization_id
+                    AND organization.status = 'active'
+                    AND membership.user_id = tarantula.current_user_id()
+                    AND membership.status = 'active'
+                    AND membership.role = 'organization_administrator'
+            )
+        )
+    )
+);
+CREATE POLICY operator_grant_limits_update ON tarantula.operator_grant_limits FOR UPDATE USING (
+    tarantula.is_global_administrator()
+    OR (
+        organization_id = tarantula.current_organization_id()
+        AND EXISTS (
+            SELECT 1 FROM tarantula.organizations organization
+            JOIN tarantula.memberships membership ON membership.organization_id = organization.id
+            WHERE organization.id = operator_grant_limits.organization_id
+                AND organization.status = 'active'
+                AND membership.user_id = tarantula.current_user_id()
+                AND membership.status = 'active'
+                AND membership.role = 'organization_administrator'
+        )
+    )
+) WITH CHECK (
+    updated_by = tarantula.current_user_id()
+    AND (
+        tarantula.is_global_administrator()
+        OR (
+            organization_id = tarantula.current_organization_id()
+            AND EXISTS (
+                SELECT 1 FROM tarantula.organizations organization
+                JOIN tarantula.memberships membership ON membership.organization_id = organization.id
+                WHERE organization.id = operator_grant_limits.organization_id
+                    AND organization.status = 'active'
+                    AND membership.user_id = tarantula.current_user_id()
+                    AND membership.status = 'active'
+                    AND membership.role = 'organization_administrator'
+            )
+        )
+    )
+);
+
+GRANT SELECT, INSERT, UPDATE ON tarantula.operator_grants TO tarantula_runtime;
+GRANT SELECT, INSERT, UPDATE ON tarantula.operator_grant_limits TO tarantula_runtime;
+
+-- "Does not survive": when an active operator vinculo is revoked or stops being an operator, every
+-- grant it carried is revoked for good (cause `membership_changed`). Reactivating the vinculo later
+-- is a new decision of an administrator and starts with no grants. Suspensions of the user or of the
+-- organization are temporary and are handled on every request instead (the grant waits).
+CREATE FUNCTION tarantula.revoke_operator_grants_of_lost_membership() RETURNS trigger
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, tarantula AS $$
+DECLARE
+    prior_global text := current_setting('tarantula.global_administrator', true);
+BEGIN
+    PERFORM set_config('tarantula.global_administrator', 'true', true);
+    UPDATE tarantula.operator_grants
+    SET status = 'revoked',
+        revoked_at = clock_timestamp(),
+        revoked_cause = 'membership_changed',
+        revision = revision + 1,
+        updated_at = clock_timestamp()
+    WHERE organization_id = NEW.organization_id
+        AND user_id = NEW.user_id
+        AND status = 'active';
+    PERFORM set_config('tarantula.global_administrator', COALESCE(prior_global, ''), true);
+    RETURN NEW;
+END
+$$;
+REVOKE ALL ON FUNCTION tarantula.revoke_operator_grants_of_lost_membership() FROM PUBLIC;
+
+CREATE TRIGGER memberships_revoke_operator_grants
+    AFTER UPDATE OF role, status ON tarantula.memberships
+    FOR EACH ROW
+    WHEN (OLD.role = 'operator' AND OLD.status = 'active' AND (NEW.role <> 'operator' OR NEW.status <> 'active'))
+    EXECUTE FUNCTION tarantula.revoke_operator_grants_of_lost_membership();
