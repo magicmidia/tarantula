@@ -77,3 +77,23 @@ O horizonte offline é de até 30 dias desde a primeira versão (DEC-014). O mod
 ## Condição de entrega
 
 Entrega de produto exige evidência de comportamento, testes relevantes, revisão de segurança e comparação visual. Build verde sozinho não comprova fidelidade, confiabilidade offline nem prontidão para produção. Não publicar, conectar a rede real ou executar mudanças em ativos sem escopo e autorização correspondentes.
+
+## Conferências de migrações, contrato e links (01R-T1 e 01R-T12)
+
+Três conferências rodam sem banco e sem rede. Estado em 23/10/2026: a 1 passa; a 2 falha porque o contrato tem violações registradas no [STATUS](../STATUS-IMPLEMENTACAO.md), que não foram corrigidas nesta trilha.
+
+| # | Conferência | Onde rodar | Comando | Resultado |
+|---|---|---|---|---|
+| 1 | Checksums das migrações 0001–0036 | raiz do workspace (onde está o `Cargo.toml`) | `cargo test --offline -p tarantula-server --test migrations_checksums` | `test result: ok. 8 passed` |
+| 2 | Lint do contrato administrativo | `Tarantula-SERVER` | `python -X utf8 tools/openapi_lint.py` (também `--regras` e `--autoteste`) | código `0` sem violações; `1` com violações por severidade; `2` documento fora do subconjunto YAML lido (nenhuma regra avaliada) |
+| 3 | Links locais dos documentos alterados | raiz do repositório | ver comando abaixo | `links locais quebrados: 0` |
+
+```
+python -X utf8 -c "import re,sys,pathlib as p; r=[(f,l) for f in sys.argv[1:] for l in re.findall(r'\]\(([^)\s]+)\)', p.Path(f).read_text(encoding='utf-8')) if not l.startswith(('http','mailto:','#')) and not (p.Path(f).parent/l.split('#')[0]).exists()]; print(*[f'QUEBRADO {f} -> {l}' for f,l in r], sep='\n'); print('links locais quebrados:', len(r)); sys.exit(1 if r else 0)" docs/STATUS-IMPLEMENTACAO.md docs/analise/REQUISITOS.md docs/desenvolvimento/QUALIDADE.md
+```
+
+**Migrações (1).** O critério é o SHA-256 do conteúdo com CRLF trocado por LF, porque o blob do Git é LF e o checkout Windows grava CRLF. O sqlx calcula SHA-384 sobre os bytes sem normalizar, então este teste não substitui a verificação dele no banco. Para acrescentar uma migração nova, crie o arquivo com o próximo número livre (hoje 0037), acrescente ao fim de `Tarantula-SERVER/tests/fixtures/migrations.sha256` a linha `<sha256>  0037_nome.sql` (com LF) e obtenha o hash com `tr -d '\r' < migrations/0037_nome.sql | sha256sum`. Migração listada não se edita nem se remove: a correção é migração nova (T-01). Limite: o teste não lê o histórico do Git; apagar uma linha do manifesto junto com o arquivo só aparece na revisão do diff.
+
+**Contrato OpenAPI (2).** `--regras` lista as regras: `OAS-01`, `YAML-01`, `ERR-01`, `SEC-01` a `SEC-03`, `ERR-02`, `ERR-03`, `ID-01`, `ID-02`, `PAR-01`, `REF-01`, `RES-01`, `RES-02`, `IDEM-01`, `CONC-01` a `CONC-03`, `PAG-01` e `PAG-02`. As regras saem do próprio `admin.openapi.yaml` (texto de `components.responses.Problem` e descrições) e da base aprovada em DEC-064. Severidade: ALTA contradiz regra normativa; MÉDIA é lacuna sob decisão pendente (abrangência de Idempotency-Key, If-Match e paginação por operação, TBD em `docs/arquitetura/CONTRATO-OND-01.md`); BAIXA é convenção. A lista de operações isentas do 403 (`EXENTAS_DO_GATE`) copia o texto de `Problem`; mudá-la exige mudar o texto do contrato antes. O lint não corrige o contrato. Limite do leitor: só biblioteca padrão e um subconjunto de YAML (cabeçalho do script); construções fora dele saem com código `2`, nunca em silêncio. A árvore lida foi conferida uma vez contra o PyYAML, em 23/10/2026, e ficou igual; o PyYAML não é dependência. `--autoteste` deve sair com `0`: prova que as regras disparam num documento com violações e não disparam no documento limpo.
+
+**Links (3).** A expressão confere apenas links de markdown relativos ao arquivo que os contém. Caminhos com espaço não são conferidos.

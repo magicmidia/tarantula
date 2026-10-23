@@ -1,5 +1,7 @@
 # Tarântula — Plano mestre Implementation Plan
 
+> **Histórico (23/10/2026, 01R-T1):** os gates G0–G5 e a ordem de ondas deste plano são anteriores ao DEC-113. O plano vigente é [`2026-10-22-roadmap-produto-completo.md`](2026-10-22-roadmap-produto-completo.md) (§0.4). Conteúdo original mantido sem alterações.
+
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
 **Goal:** Organizar a execução do desenho aprovado em ondas verificáveis, preservando todas as capacidades da primeira versão e submetendo os planos detalhados à aprovação antes da execução.

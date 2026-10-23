@@ -41,6 +41,8 @@
 
 ## Sequência de entrega para avaliação
 
+> Nota de 23/10/2026 (01R-T1): esta sequência foi superada pela ordem de ondas do DEC-113 no roadmap [`2026-10-22-roadmap-produto-completo.md`](../superpowers/plans/2026-10-22-roadmap-produto-completo.md) (§0.4). OND-04 (autonomia), OND-05A/B/C e as demais linhas abaixo permanecem como registro histórico; a ordem vigente é a do roadmap.
+
 | Onda | Resultado | Dependências | Condição para concluir |
 |---|---|---|---|
 | OND-00 | Plano e contratos detalhados aprovados; provas de compatibilidade | Desenho aprovado em DEC-041 e Laragon/WSL em DEC-042; plano 00 ainda em revisão | Resolver/fixar versões e validar integração WEB, transportes, tempo/PKI, persistência e pacotes; escolhas materiais novas retornam para aprovação; nenhum requisito declarado implementado por apenas passar a prova |
