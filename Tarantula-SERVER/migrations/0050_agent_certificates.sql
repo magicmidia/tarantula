@@ -19,8 +19,9 @@ ALTER TABLE tarantula.agent_enrollment_grants
         NOT (pki_mode = 'managed' AND status = 'consumed') OR consumed_spki_sha256 IS NOT NULL);
 
 -- The mode is stamped at insertion from the transaction setting the issuing process raises
--- (`tarantula.pki_mode`); unset means `external`, so a missed stamp fails closed (an `external`
--- grant is useless to the managed endpoint).
+-- (`tarantula.pki_mode`). Unset leaves the column default (`external`): such a grant is refused
+-- by the managed endpoint (`wrong_mode`) and by the hello path of a managed installation, and a
+-- stamped mode can never change afterwards (guard below), so a missed stamp is visible, not silent.
 CREATE FUNCTION tarantula.stamp_enrollment_grant_pki_mode() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog, tarantula AS $$
 DECLARE
@@ -35,6 +36,20 @@ $$;
 CREATE TRIGGER agent_enrollment_grants_stamp_pki_mode
     BEFORE INSERT ON tarantula.agent_enrollment_grants
     FOR EACH ROW EXECUTE FUNCTION tarantula.stamp_enrollment_grant_pki_mode();
+
+-- The mode of a grant is immutable: it decides which CA may consume it.
+CREATE FUNCTION tarantula.guard_enrollment_grant_pki_mode() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, tarantula AS $$
+BEGIN
+    IF NEW.pki_mode IS DISTINCT FROM OLD.pki_mode THEN
+        RAISE EXCEPTION 'the PKI mode of an enrollment grant cannot change' USING ERRCODE = '42501';
+    END IF;
+    RETURN NEW;
+END
+$$;
+CREATE TRIGGER agent_enrollment_grants_guard_pki_mode
+    BEFORE UPDATE OF pki_mode ON tarantula.agent_enrollment_grants
+    FOR EACH ROW EXECUTE FUNCTION tarantula.guard_enrollment_grant_pki_mode();
 
 CREATE TABLE tarantula.agent_certificates (
     cert_sha256 bytea PRIMARY KEY CHECK (octet_length(cert_sha256) = 32),
@@ -89,13 +104,14 @@ CREATE POLICY audit_events_agent_pki ON tarantula.audit_events FOR INSERT
         AND outcome IN ('completed', 'denied')
     );
 
--- Authentication reads the new table. The extra column lets an open session stop at `not_after`.
+-- Authentication reads the new table. The extra columns let an open session stop at `not_after` and
+-- let the SERVER refuse a certificate that belongs to the other PKI mode.
 DROP FUNCTION tarantula.resolve_agent_certificate(bytea);
 CREATE FUNCTION tarantula.resolve_agent_certificate(target_fingerprint bytea)
-RETURNS TABLE(agent_instance_id bytea, session_epoch bigint, not_after_unix bigint)
+RETURNS TABLE(agent_instance_id bytea, session_epoch bigint, not_after_unix bigint, certificate_pki_mode text)
 LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, tarantula AS $$
     SELECT identity.agent_instance_id, identity.session_epoch,
-           floor(extract(epoch FROM certificate.not_after))::bigint
+           floor(extract(epoch FROM certificate.not_after))::bigint, certificate.pki_mode
     FROM tarantula.agent_certificates certificate
     JOIN tarantula.agent_identities identity ON identity.agent_instance_id = certificate.agent_instance_id
     WHERE certificate.cert_sha256 = target_fingerprint

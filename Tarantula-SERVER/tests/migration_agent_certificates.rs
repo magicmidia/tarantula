@@ -123,17 +123,17 @@ async fn identities_enrolled_before_the_certificate_table_keep_authenticating_af
         .connect(&runtime_url)
         .await
         .unwrap();
-    let resolved: Option<(Vec<u8>, i64, Option<i64>)> =
+    let resolved: Option<(Vec<u8>, i64, Option<i64>, String)> =
         sqlx::query_as("SELECT * FROM tarantula.resolve_agent_certificate($1)")
             .bind(&active_cert)
             .fetch_optional(&runtime)
             .await
             .unwrap();
     assert_eq!(
-        resolved.map(|row| (row.0, row.2)),
-        Some((active_agent, None))
+        resolved.map(|row| (row.0, row.2, row.3)),
+        Some((active_agent, None, "external".to_owned()))
     );
-    let revoked: Option<(Vec<u8>, i64, Option<i64>)> =
+    let revoked: Option<(Vec<u8>, i64, Option<i64>, String)> =
         sqlx::query_as("SELECT * FROM tarantula.resolve_agent_certificate($1)")
             .bind(&revoked_cert)
             .fetch_optional(&runtime)

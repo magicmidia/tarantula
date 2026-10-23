@@ -33,7 +33,7 @@ use tarantula_server::{
     agents,
     artifacts::ArtifactStore,
     pki::{
-        PkiAuthority,
+        PkiAuthority, PkiMode,
         authority::{DEFAULT_LEAF_VALIDITY_SECONDS, INTERMEDIATE_CSR_FILE, ROOT_CERT_FILE},
         cli,
     },
@@ -324,6 +324,11 @@ struct Running {
 }
 
 async fn start_server(database: &TestDatabase) -> Running {
+    start_server_in_mode(database, PkiMode::Managed).await
+}
+
+/// `mode` e o modo de PKI com que o gRPC do SERVER autentica (a ancora e sempre a raiz gerenciada).
+async fn start_server_in_mode(database: &TestDatabase, mode: PkiMode) -> Running {
     let scratch = tempfile::tempdir().unwrap();
     operator_pki(scratch.path());
     let (root_dir, pki_dir) = (scratch.path().join("root"), scratch.path().join("pki"));
@@ -376,13 +381,14 @@ async fn start_server(database: &TestDatabase) -> Running {
         (database.runtime.clone(), root_pem.clone(), stopped.clone());
     let grpc_task = tokio::spawn(async move {
         // A ancora de clientes do handshake e a RAIZ gerenciada, nao a CA do operador.
-        agents::serve_with_listener(
+        agents::serve_with_listener_in_mode(
             runtime,
             artifacts,
             grpc_listener,
             &server_cert,
             &server_key,
             &anchor,
+            mode,
             async move {
                 let _ = watcher.wait_for(|stop| *stop).await;
             },
@@ -460,6 +466,22 @@ async fn open_raw_session(
     mpsc::Sender<AgentFrame>,
     tonic::Streaming<tarantula_agent::protocol::ServerFrame>,
 ) {
+    let (sender, stream) = try_open_raw_session(server, agent, organization_id, Vec::new()).await;
+    (
+        sender,
+        stream.expect("the managed certificate opens an mTLS session"),
+    )
+}
+
+async fn try_open_raw_session(
+    server: &Running,
+    agent: &EnrolledAgent,
+    organization_id: &str,
+    enrollment_token: Vec<u8>,
+) -> (
+    mpsc::Sender<AgentFrame>,
+    Result<tonic::Streaming<tarantula_agent::protocol::ServerFrame>, tonic::Status>,
+) {
     let ca = std::fs::read(&server.ca_pem).unwrap();
     let tls = agent.identity.client_tls_config(&ca, "localhost").unwrap();
     let channel = tonic::transport::Endpoint::from_shared(format!(
@@ -483,7 +505,7 @@ async fn open_raw_session(
                 boot_id: vec![0x73; 16],
                 pending: Vec::new(),
                 organizations: vec![organization_id.as_bytes().to_vec()],
-                enrollment_token: Vec::new(),
+                enrollment_token,
             })),
         })
         .await
@@ -494,10 +516,7 @@ async fn open_raw_session(
         ))
         .await
         .map(|response| response.into_inner());
-    (
-        sender,
-        stream.expect("the managed certificate opens an mTLS session"),
-    )
+    (sender, stream)
 }
 
 fn heartbeat(sequence: u64) -> AgentFrame {
@@ -566,8 +585,10 @@ async fn a_real_agent_enrolls_with_a_grant_and_opens_an_mtls_session_with_the_ma
     assert_eq!(client.sync_pending(&store).await.unwrap().confirmed, 1);
     assert!(store.pending().await.unwrap().is_empty());
 
-    // 3. Resposta perdida: o mesmo token e a mesma chave (outra prova de posse) devolvem o MESMO
-    //    certificado; o AGENT que reinstala a mesma folha e idempotente.
+    // 3. Um segundo IdentityStore (chave NOVA, o mesmo identificador) tentando o mesmo grant ja
+    //    consumido e recusado. A recuperacao do MESMO certificado pela MESMA chave (resposta
+    //    perdida) e provada em `Tarantula-SERVER/tests/agent_pki.rs`
+    //    (`a_lost_response_is_recovered_with_the_same_certificate_and_only_by_the_same_key`).
     let workspace = tempfile::tempdir().unwrap();
     let again = IdentityStore::open(
         &workspace.path().join("identity"),
@@ -759,4 +780,100 @@ async fn an_open_session_does_not_outlive_the_certificate_not_after() {
         "vencida: nao resolve mais"
     );
     server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_managed_certificate_does_not_authenticate_in_an_installation_of_the_other_mode() {
+    // gRPC ancorado na raiz gerenciada (a cadeia passa no handshake) mas a instalacao esta no modo
+    // `external`: o certificado gerenciado e recusado pelo modo guardado, nao pela cadeia.
+    let Some(database) = test_database().await else {
+        return;
+    };
+    let fixture = fixture(&database).await;
+    let server = start_server_in_mode(&database, PkiMode::External).await;
+    let token = new_grant(&database, &fixture).await;
+    let id = random_id();
+    let agent = enroll_agent(&server, &token, id).await;
+    let (_sender, stream) =
+        try_open_raw_session(&server, &agent, &fixture.organization_id, Vec::new()).await;
+    let error = stream.expect_err("o certificado do outro modo nao abre sessao");
+    assert_eq!(error.code(), tonic::Code::Unauthenticated);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_managed_installation_never_enrolls_through_the_hello_token() {
+    // A inscricao pelo hello (CA externa) nao existe no modo `managed`: um token de grant
+    // `external` no hello e recusado e o grant continua intacto.
+    let Some(database) = test_database().await else {
+        return;
+    };
+    let fixture = fixture(&database).await;
+    let server = start_server(&database).await;
+    // Um AGENT com folha gerenciada VALIDA (cadeia passa no handshake) mas sem registro no banco:
+    // e exatamente quem tentaria se inscrever pelo hello. Sem a recusa do modo, o consumo da
+    // rotina DEC-091 criaria a identidade.
+    let id = random_id();
+    let pkcs8 = tarantula_agent::csr::generate_pkcs8().unwrap();
+    let csr = tarantula_agent::csr::build_csr_der(&pkcs8, "agent:hello").unwrap();
+    let parsed = tarantula_server::pki::parse_csr(&csr).unwrap();
+    let leaf = server.authority.issue_leaf(&parsed, &id, now()).unwrap();
+    let identity = ClientTlsIdentity::from_pem(
+        server.authority.chain_pem(&leaf.der).into_bytes(),
+        tarantula_agent::csr::pem_encode("PRIVATE KEY", &pkcs8),
+    )
+    .unwrap();
+    let agent = EnrolledAgent {
+        id,
+        identity,
+        fingerprint: leaf.sha256.to_vec(),
+        not_after: leaf.not_after,
+        _workspace: tempfile::tempdir().unwrap(),
+    };
+    let mut entropy = [0_u8; 48];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut entropy).unwrap();
+    let external_token = format!("TARENR_{}", hex(&entropy[..32]));
+    sqlx::query("INSERT INTO tarantula.agent_enrollment_grants(grant_id,organization_id,token_sha256,issued_by,expires_at,pki_mode) VALUES ($1,$2,$3,$4,clock_timestamp()+interval '10 minutes','external')")
+        .bind(hex(&entropy[32..]))
+        .bind(&fixture.organization_id)
+        .bind(digest(&SHA256, external_token.as_bytes()).as_ref())
+        .bind(&fixture.creator_id)
+        .execute(&database.migration)
+        .await
+        .unwrap();
+    let (_sender, stream) = try_open_raw_session(
+        &server,
+        &agent,
+        &fixture.organization_id,
+        external_token.clone().into_bytes(),
+    )
+    .await;
+    let error = stream.expect_err("hello com token no modo managed");
+    assert_eq!(error.code(), tonic::Code::Unauthenticated);
+    let status: String = sqlx::query_scalar(
+        "SELECT status FROM tarantula.agent_enrollment_grants WHERE token_sha256=$1",
+    )
+    .bind(digest(&SHA256, external_token.as_bytes()).as_ref())
+    .fetch_one(&database.migration)
+    .await
+    .unwrap();
+    assert_eq!(status, "issued");
+    let created: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM tarantula.agent_identities WHERE agent_instance_id=$1",
+    )
+    .bind(id.as_slice())
+    .fetch_one(&database.migration)
+    .await
+    .unwrap();
+    assert_eq!(
+        created, 0,
+        "nenhuma identidade nasce pelo hello no modo managed"
+    );
+    server.shutdown().await;
+}
+
+fn random_id() -> [u8; 16] {
+    let mut id = [0_u8; 16];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut id).unwrap();
+    id
 }

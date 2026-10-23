@@ -124,6 +124,12 @@ async fn serve() -> Result<(), Box<dyn Error>> {
                 &pki_key,
                 managed.leaf_validity_seconds,
             )?);
+            // Intermediaria vencida: o servico nao sobe (nenhuma folha seria emitida). Perto do
+            // fim: aviso claro no log. A rotacao em si (diretorio novo) ainda e manual.
+            if let Some(warning) = authority.startup_check(tarantula_server::pki::cli::unix_now())?
+            {
+                eprintln!("{warning}");
+            }
             let tls = agent_tls.as_ref().ok_or("agent TLS is not configured")?;
             let enroll_bind: SocketAddr = managed.enroll_bind.parse()?;
             Some((
@@ -148,13 +154,14 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     {
         let grpc_shutdown = shutdown_tx.subscribe();
         tasks.spawn(async move {
-            tarantula_server::agents::serve(
+            tarantula_server::agents::serve_in_mode(
                 grpc_database,
                 grpc_artifacts,
                 grpc_bind,
                 std::path::Path::new(&certificate),
                 std::path::Path::new(&key),
                 std::path::Path::new(&client_ca),
+                pki_mode,
                 wait_for_shutdown(grpc_shutdown),
             )
             .await
