@@ -8,7 +8,7 @@ use axum::{
         Path, Query, State,
         rejection::{JsonRejection, PathRejection, QueryRejection},
     },
-    http::{HeaderValue, StatusCode, header::CONTENT_TYPE},
+    http::{HeaderValue, StatusCode, Uri, header::CONTENT_TYPE},
     response::{IntoResponse, Response},
     routing::get,
 };
@@ -101,7 +101,38 @@ pub fn router(state: AppState) -> Router {
         .nest("/api/v1", crate::sessions::routes())
         .nest("/api/v1", crate::sites::routes())
         .nest("/api/v1", crate::users::routes())
+        .fallback(unknown_route)
+        .method_not_allowed_fallback(wrong_method)
         .with_state(state)
+}
+
+/// An unknown path is a Problem like every other error, never an empty `404`. A path under another
+/// MAJOR version of the API (`/api/v2/...`) says so, so a client built for it sees why (DEC-064:
+/// only version 1 is served; an incompatible version is refused, never reinterpreted).
+async fn unknown_route(uri: Uri) -> Problem {
+    let major = uri
+        .path()
+        .strip_prefix("/api/v")
+        .and_then(|rest| rest.split('/').next())
+        .filter(|digits| !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()));
+    match major {
+        Some(version) if version != "1" => Problem::new(
+            StatusCode::NOT_FOUND,
+            "Unsupported API version",
+            "This server speaks the API major version 1 only, under /api/v1.",
+            "unsupported_api_version",
+        ),
+        _ => Problem::not_found(),
+    }
+}
+
+async fn wrong_method() -> Problem {
+    Problem::new(
+        StatusCode::METHOD_NOT_ALLOWED,
+        "Method not allowed",
+        "This resource does not support the method of the request.",
+        "method_not_allowed",
+    )
 }
 
 #[derive(Serialize)]

@@ -60,6 +60,8 @@ Consulta remota de senhas (DEC-098, Fases B1, B1c e B1d, API): `tests/password_c
 
 Identidade residual (01R-T2 a T4, migrações 0040 a 0042): `tests/users_profile.rs`, `tests/sessions_api.rs`, `tests/organization_rename.rs` e `tests/roles.rs` usam o banco descartável comum (mesmas variáveis das demais suítes) e as fixtures de `tests/trilha_a/mod.rs`; sessões vêm de fixture (sem gastar passo TOTP), exceto onde o login real é o objeto da prova. O teste do último administrador global ativo de `users_profile` suspende temporariamente os demais administradores do banco e por isso toma uma trava exclusiva que serializa os outros testes do mesmo binário; `organization_rename::duplicate_names_abort_the_migration_listing_them_and_change_nothing` precisa de `TARANTULA_TEST_MIGRATION_ABORT_DATABASE_URL` (banco vazio `tarantula_*_migration`, como o aborto da 0025; o teste zera o schema) e prova que a 0042 aborta listando nomes duplicados/vazios sem alterar nada.
 
+Leitura da auditoria e administração sem a WEB (01R-T9 e T12, migração 0043): `tests/audit_read.rs` (11 testes, banco descartável comum) cobre quem lê (administrador da organização e global; operador e leitor `403`; outra organização e organização inexistente `404`; suspensa; vínculo revogado), que a listagem de uma organização nunca mostra outra (inclusive para o global, que enxerga tudo no banco), a redação de `details` por lista fechada (chaves e objetos fora da lista, texto longo), filtros exatos (prefixo de ação, ator, resultado, `from` inclusivo e `to` exclusivo no segundo exato), validação por campo, paginação com empate no instante e inserções entre páginas, cursor ligado a escopo e filtros, `audit.read` do global sem vínculo (uma linha por chamada, nunca a que a própria listagem causa; membro e negado não geram), e como `tarantula_runtime` que `UPDATE`, `DELETE` e `TRUNCATE` em `audit_events` dão `42501`. `tests/administration_without_web.rs` percorre a administração inteira só por HTTP (login com TOTP, organização, conta, vínculo, ativos, `If-Match`, replay idempotente, cursor, auditoria, revogação, logout) e confere que todo erro do caminho é Problem Details. `tests/changelog.rs` e os testes unitários de `changelog` cobrem `GET /api/v1/changelog`. Estas suítes usam as mesmas variáveis das demais; nenhuma exige banco próprio.
+
 ## Aceite do fluxo completo
 
 Em laboratório autorizado, cadastrar ativo, agente e agenda; executar coleta inicial; desconectar SERVER antes de novo slot; comprovar novos backups/status locais; reiniciar agente; restabelecer comunicação; repetir eventos e perder ACK deliberadamente; confirmar que todas as coleções duráveis aparecem uma vez, o histórico está ordenado corretamente, a configuração atual não regride e não há segredo em logs.
@@ -82,11 +84,12 @@ Entrega de produto exige evidência de comportamento, testes relevantes, revisã
 
 ## Conferências de migrações, contrato e links (01R-T1 e 01R-T12)
 
-Três conferências rodam sem banco e sem rede. Estado em 23/10/2026: a 1 passa; a 2 falha porque o contrato tem violações registradas no [STATUS](../STATUS-IMPLEMENTACAO.md), que não foram corrigidas nesta trilha.
+Três conferências rodam sem banco e sem rede. Estado em 23/10/2026 (trilha G1): a 1 passa (inclui a 0043); a 2 sai com `1` por 8 violações MÉDIA registradas no [CONTRATO-OND-01](../arquitetura/CONTRATO-OND-01.md) (ALTA = 0); `tests/contract.rs` (sem banco) confere rota↔OpenAPI nos dois sentidos, versão principal e Problem Details.
 
 | # | Conferência | Onde rodar | Comando | Resultado |
 |---|---|---|---|---|
 | 1 | Checksums das migrações 0001–0036 | raiz do workspace (onde está o `Cargo.toml`) | `cargo test --offline -p tarantula-server --test migrations_checksums` | `test result: ok. 8 passed` |
+| 1b | Contrato × roteador (rotas↔YAML, versão principal, Problem Details) | raiz do workspace | `cargo test --offline -p tarantula-server --test contract` | `test result: ok. 5 passed` |
 | 2 | Lint do contrato administrativo | `Tarantula-SERVER` | `python -X utf8 tools/openapi_lint.py` (também `--regras` e `--autoteste`) | código `0` sem violações; `1` com violações por severidade; `2` documento fora do subconjunto YAML lido (nenhuma regra avaliada) |
 | 3 | Links locais dos documentos alterados | raiz do repositório | ver comando abaixo | `links locais quebrados: 0` |
 
