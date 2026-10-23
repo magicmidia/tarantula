@@ -84,8 +84,7 @@ class VueContractTest extends TestCase
         ];
         $this->assertSameKeysAsVue($payload, 'Pages/Users/Index.vue');
         // O PHP exige `confirmed`: nenhum transform pode tirar password_confirmation do que createUser() envia.
-        preg_match('/function createUser\(\).*?
-}/s', (string) file_get_contents(resource_path('js/Pages/Users/Index.vue')), $createUser);
+        preg_match('/function createUser\(\).*?\R}/s', (string) file_get_contents(resource_path('js/Pages/Users/Index.vue')), $createUser);
         $this->assertNotEmpty($createUser);
         $this->assertStringNotContainsString('transform(', $createUser[0]);
 
