@@ -10,6 +10,7 @@ pub mod console;
 pub mod credentials;
 pub mod http;
 pub mod instance;
+pub mod organizations;
 pub mod password_check;
 pub mod password_policy;
 pub mod protocol {
@@ -18,4 +19,7 @@ pub mod protocol {
 pub mod recovery;
 pub mod recovery_material;
 pub mod remote_password_check;
+pub mod roles;
 pub mod runtime_guard;
+pub mod sessions;
+pub mod users;

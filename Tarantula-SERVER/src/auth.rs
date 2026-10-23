@@ -50,18 +50,10 @@ pub fn routes() -> axum::Router<AppState> {
                 .layer(DefaultBodyLimit::max(16_384)),
         )
         .route(
-            "/users/{user_id}",
-            axum::routing::patch(update_user_status).layer(DefaultBodyLimit::max(4096)),
-        )
-        .route(
             "/organizations",
             get(organizations)
                 .post(create_organization)
                 .layer(DefaultBodyLimit::max(16_384)),
-        )
-        .route(
-            "/organizations/{organization_id}",
-            axum::routing::patch(update_organization_status).layer(DefaultBodyLimit::max(4096)),
         )
         .route(
             "/organizations/{organization_id}/memberships",
@@ -112,6 +104,10 @@ struct UserResponse {
     username: String,
     display_name: String,
     is_global_administrator: bool,
+    /// 01R-T2: own profile (the `ETag` carries the revision `PATCH /auth/me` needs).
+    email: Option<String>,
+    revision: i64,
+    last_login_at_unix_seconds: Option<i64>,
     must_change_password: bool,
     /// DEC-111: only while a change is pending. Where the administrator can switch the check off.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -177,6 +173,7 @@ pub(crate) struct Identity {
 
 async fn login(
     State(state): State<AppState>,
+    headers: HeaderMap,
     input: Result<Json<LoginRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, Problem> {
     let input = json_body(input)?;
@@ -276,8 +273,8 @@ async fn login(
             .fetch_one(&mut *transaction)
             .await
             .map_err(|_| Problem::unavailable())?;
-    sqlx::query("INSERT INTO tarantula.sessions(token_hash,user_id,expires_at) VALUES ($1,$2,clock_timestamp()+interval '8 hours')")
-        .bind(token_hash.as_ref()).bind(&user_id).execute(&mut *transaction).await.map_err(|_| Problem::unavailable())?;
+    sqlx::query("INSERT INTO tarantula.sessions(token_hash,user_id,expires_at,origin_info) VALUES ($1,$2,clock_timestamp()+interval '8 hours',$3)")
+        .bind(token_hash.as_ref()).bind(&user_id).bind(crate::sessions::origin_info(&headers)).execute(&mut *transaction).await.map_err(|_| Problem::unavailable())?;
     sqlx::query("SELECT tarantula.login_clear_failures($1)")
         .bind(&username)
         .execute(&mut *transaction)
@@ -649,7 +646,7 @@ async fn rotate_totp(
 async fn me(
     State(state): State<AppState>,
     headers: HeaderMap,
-) -> Result<Json<UserResponse>, Problem> {
+) -> Result<impl IntoResponse, Problem> {
     let identity = authenticate_unrestricted(&state.database, &headers).await?;
     let token_hash = bearer_hash(&headers)?;
     let mut transaction = state
@@ -658,8 +655,8 @@ async fn me(
         .await
         .map_err(|_| Problem::unavailable())?;
     set_context(&mut transaction, &identity.id, identity.global, &token_hash).await?;
-    let user = sqlx::query_as::<_, (String, String, String, bool)>(
-        "SELECT id,username,display_name,is_global_administrator FROM tarantula.users WHERE id=$1",
+    let user = sqlx::query_as::<_, (String, String, String, bool, Option<String>, i64, Option<i64>)>(
+        "SELECT id,username,display_name,is_global_administrator,email,revision,floor(extract(epoch FROM last_login_at))::bigint FROM tarantula.users WHERE id=$1",
     )
     .bind(&identity.id)
     .fetch_one(&mut *transaction)
@@ -686,14 +683,22 @@ async fn me(
         .commit()
         .await
         .map_err(|_| Problem::unavailable())?;
-    Ok(Json(UserResponse {
-        id: user.0,
-        username: user.1,
-        display_name: user.2,
-        is_global_administrator: user.3,
-        must_change_password: identity.password_change_required,
-        password_check_organizations,
-    }))
+    let etag = format!("\"{}\"", user.5);
+    Ok((
+        StatusCode::OK,
+        [("ETag", etag)],
+        Json(UserResponse {
+            id: user.0,
+            username: user.1,
+            display_name: user.2,
+            is_global_administrator: user.3,
+            email: user.4,
+            revision: user.5,
+            last_login_at_unix_seconds: user.6,
+            must_change_password: identity.password_change_required,
+            password_check_organizations,
+        }),
+    ))
 }
 
 #[derive(Serialize, Deserialize)]
@@ -806,7 +811,8 @@ async fn create_user(
     let encoded_secret = Zeroizing::new(raw_secret);
     let totp_code = Zeroizing::new(raw_code);
     let username = normalize_username(&raw_username);
-    let display_name = raw_display_name.trim();
+    let cleaned_name = crate::users::clean_text(&raw_display_name, 120);
+    let display_name = cleaned_name.as_deref().unwrap_or("");
     let email = raw_email
         .as_deref()
         .map(str::trim)
@@ -817,14 +823,12 @@ async fn create_user(
     } else if !valid_username(&username) {
         errors.add("username", "invalid_format");
     }
-    if display_name.is_empty() {
-        errors.add("display_name", "required");
-    } else if display_name.chars().count() > 120 {
-        errors.add("display_name", "too_long");
+    if let Err(code) = &cleaned_name {
+        errors.add("display_name", code);
     }
     if email.is_some_and(|value| value.len() > 254) {
         errors.add("email", "too_long");
-    } else if email.is_some_and(|value| value.chars().any(char::is_control)) {
+    } else if email.is_some_and(|value| !crate::users::valid_email(&value.to_lowercase())) {
         errors.add("email", "invalid_format");
     }
     if encoded_secret.len() != 32 {
@@ -1050,185 +1054,6 @@ pub fn valid_username(value: &str) -> bool {
         })
 }
 
-#[derive(Deserialize)]
-struct UpdateStatusRequest {
-    status: String,
-}
-
-async fn update_user_status(
-    State(state): State<AppState>,
-    user_id: Result<Path<String>, PathRejection>,
-    headers: HeaderMap,
-    input: Result<Json<UpdateStatusRequest>, JsonRejection>,
-) -> Result<impl IntoResponse, Problem> {
-    let identity = authenticate(&state.database, &headers).await?;
-    let user_id = path_param(user_id)?;
-    let input = json_body(input)?;
-    if !identity.global {
-        return Err(Problem::forbidden());
-    }
-    if !matches!(input.status.as_str(), "active" | "suspended") {
-        return Err(Problem::invalid_field("status", "invalid_value"));
-    }
-    let expected_revision = if_match_revision(&headers)?;
-    let key = idempotency_key(&headers)?;
-    let token_hash = bearer_hash(&headers)?;
-    let request_hash = digest::digest(
-        &digest::SHA256,
-        format!("{user_id}\0{}\0{expected_revision}", input.status).as_bytes(),
-    );
-    let mut transaction = state
-        .database
-        .begin()
-        .await
-        .map_err(|_| Problem::unavailable())?;
-    set_context(&mut transaction, &identity.id, true, &token_hash).await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
-        .bind(format!("tarantula:user-status:{}:{}", identity.id, key))
-        .execute(&mut *transaction)
-        .await
-        .map_err(|_| Problem::unavailable())?;
-    if let Some((saved_hash, saved_body)) = sqlx::query_as::<_, (Vec<u8>, serde_json::Value)>(
-        "SELECT request_hash,response_body FROM tarantula.organization_idempotency WHERE actor_user_id=$1 AND scope_key='' AND operation='users.status' AND idempotency_key=$2")
-        .bind(&identity.id).bind(key).fetch_optional(&mut *transaction).await.map_err(|_| Problem::unavailable())? {
-        if saved_hash.as_slice() != request_hash.as_ref() { return Err(Problem::conflict()); }
-        let response: AdminUserResponse = serde_json::from_value(saved_body).map_err(|_| Problem::unavailable())?;
-        refresh_session(&mut transaction, &identity.id, &token_hash).await?;
-        transaction.commit().await.map_err(|_| Problem::unavailable())?;
-        let etag = format!("\"{}\"", response.revision);
-        return Ok((StatusCode::OK, [("ETag", etag)], Json(response)));
-    }
-    let target = sqlx::query_as::<_, (i64, bool)>(
-        "SELECT revision,is_global_administrator FROM tarantula.users WHERE id=$1 FOR UPDATE",
-    )
-    .bind(&user_id)
-    .fetch_optional(&mut *transaction)
-    .await
-    .map_err(|_| Problem::unavailable())?
-    .ok_or_else(Problem::not_found)?;
-    if target.0 != expected_revision {
-        return Err(Problem::precondition_failed());
-    }
-    if target.1 && input.status == "suspended" {
-        sqlx::query("SELECT pg_advisory_xact_lock(hashtext('tarantula:global-admin-lifecycle'))")
-            .execute(&mut *transaction)
-            .await
-            .map_err(|_| Problem::unavailable())?;
-        let remaining: i64 = sqlx::query_scalar("SELECT count(*) FROM tarantula.users WHERE is_global_administrator AND status='active' AND id<>$1")
-            .bind(&user_id).fetch_one(&mut *transaction).await.map_err(|_| Problem::unavailable())?;
-        if remaining == 0 {
-            return Err(Problem::conflict());
-        }
-    }
-    let row = sqlx::query_as::<_, (String, String, Option<String>, String, bool, String, i64)>(
-        "UPDATE tarantula.users SET status=$2,revision=revision+1,updated_at=clock_timestamp() WHERE id=$1 AND revision=$3 RETURNING id,username,email,display_name,is_global_administrator,status,revision")
-        .bind(&user_id).bind(&input.status).bind(expected_revision).fetch_optional(&mut *transaction).await.map_err(|_| Problem::unavailable())?.ok_or_else(Problem::precondition_failed)?;
-    if input.status == "suspended" {
-        sqlx::query("UPDATE tarantula.sessions SET revoked_at=COALESCE(revoked_at,clock_timestamp()) WHERE user_id=$1 AND revoked_at IS NULL")
-            .bind(&user_id).execute(&mut *transaction).await.map_err(|_| Problem::unavailable())?;
-    }
-    let response = AdminUserResponse {
-        id: row.0,
-        username: row.1,
-        email: row.2,
-        display_name: row.3,
-        is_global_administrator: row.4,
-        status: row.5,
-        revision: row.6,
-    };
-    let body = serde_json::to_value(&response).map_err(|_| Problem::unavailable())?;
-    sqlx::query("INSERT INTO tarantula.organization_idempotency(actor_user_id,scope_key,operation,idempotency_key,request_hash,response_status,response_body) VALUES ($1,'','users.status',$2,$3,200,$4)")
-        .bind(&identity.id).bind(key).bind(request_hash.as_ref()).bind(&body).execute(&mut *transaction).await.map_err(|_| Problem::unavailable())?;
-    sqlx::query("INSERT INTO tarantula.audit_events(actor_user_id,action,outcome,correlation_id,details) VALUES ($1,'user.status_changed','completed',gen_random_uuid()::text,jsonb_build_object('user_id',$2,'status',$3,'revision',$4))")
-        .bind(&identity.id).bind(&user_id).bind(&response.status).bind(response.revision).execute(&mut *transaction).await.map_err(|_| Problem::unavailable())?;
-    refresh_session(&mut transaction, &identity.id, &token_hash).await?;
-    transaction
-        .commit()
-        .await
-        .map_err(|_| Problem::unavailable())?;
-    let etag = format!("\"{}\"", response.revision);
-    Ok((StatusCode::OK, [("ETag", etag)], Json(response)))
-}
-
-async fn update_organization_status(
-    State(state): State<AppState>,
-    organization_id: Result<Path<String>, PathRejection>,
-    headers: HeaderMap,
-    input: Result<Json<UpdateStatusRequest>, JsonRejection>,
-) -> Result<impl IntoResponse, Problem> {
-    let identity = authenticate(&state.database, &headers).await?;
-    let organization_id = path_param(organization_id)?;
-    let input = json_body(input)?;
-    if !identity.global {
-        return Err(Problem::forbidden());
-    }
-    if !matches!(input.status.as_str(), "active" | "suspended") {
-        return Err(Problem::invalid_field("status", "invalid_value"));
-    }
-    let expected_revision = if_match_revision(&headers)?;
-    let key = idempotency_key(&headers)?;
-    let token_hash = bearer_hash(&headers)?;
-    let request_hash = digest::digest(
-        &digest::SHA256,
-        format!("{organization_id}\0{}\0{expected_revision}", input.status).as_bytes(),
-    );
-    let mut transaction = state
-        .database
-        .begin()
-        .await
-        .map_err(|_| Problem::unavailable())?;
-    set_context(&mut transaction, &identity.id, true, &token_hash).await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
-        .bind(format!(
-            "tarantula:organization-status:{}:{}",
-            identity.id, key
-        ))
-        .execute(&mut *transaction)
-        .await
-        .map_err(|_| Problem::unavailable())?;
-    if let Some((saved_hash, saved_body)) = sqlx::query_as::<_, (Vec<u8>, serde_json::Value)>(
-        "SELECT request_hash,response_body FROM tarantula.organization_idempotency WHERE actor_user_id=$1 AND scope_key='' AND operation='organizations.status' AND idempotency_key=$2")
-        .bind(&identity.id).bind(key).fetch_optional(&mut *transaction).await.map_err(|_| Problem::unavailable())? {
-        if saved_hash.as_slice() != request_hash.as_ref() { return Err(Problem::conflict()); }
-        let response: OrganizationResponse = serde_json::from_value(saved_body).map_err(|_| Problem::unavailable())?;
-        refresh_session(&mut transaction, &identity.id, &token_hash).await?;
-        transaction.commit().await.map_err(|_| Problem::unavailable())?;
-        let etag = format!("\"{}\"", response.revision);
-        return Ok((StatusCode::OK, [("ETag", etag)], Json(response)));
-    }
-    let current: i64 =
-        sqlx::query_scalar("SELECT revision FROM tarantula.organizations WHERE id=$1 FOR UPDATE")
-            .bind(&organization_id)
-            .fetch_optional(&mut *transaction)
-            .await
-            .map_err(|_| Problem::unavailable())?
-            .ok_or_else(Problem::not_found)?;
-    if current != expected_revision {
-        return Err(Problem::precondition_failed());
-    }
-    let row = sqlx::query_as::<_, (String, String, String, i64)>(
-        "UPDATE tarantula.organizations SET status=$2,revision=revision+1,updated_at=clock_timestamp() WHERE id=$1 AND revision=$3 RETURNING id,name,status,revision")
-        .bind(&organization_id).bind(&input.status).bind(expected_revision).fetch_optional(&mut *transaction).await.map_err(|_| Problem::unavailable())?.ok_or_else(Problem::precondition_failed)?;
-    let response = OrganizationResponse {
-        id: row.0,
-        name: row.1,
-        status: row.2,
-        revision: row.3,
-    };
-    let body = serde_json::to_value(&response).map_err(|_| Problem::unavailable())?;
-    sqlx::query("INSERT INTO tarantula.organization_idempotency(actor_user_id,scope_key,operation,idempotency_key,request_hash,response_status,response_body) VALUES ($1,'','organizations.status',$2,$3,200,$4)")
-        .bind(&identity.id).bind(key).bind(request_hash.as_ref()).bind(&body).execute(&mut *transaction).await.map_err(|_| Problem::unavailable())?;
-    sqlx::query("INSERT INTO tarantula.audit_events(actor_user_id,organization_id,action,outcome,correlation_id,details) VALUES ($1,$2,'organization.status_changed','completed',gen_random_uuid()::text,jsonb_build_object('status',$3,'revision',$4))")
-        .bind(&identity.id).bind(&organization_id).bind(&response.status).bind(response.revision).execute(&mut *transaction).await.map_err(|_| Problem::unavailable())?;
-    refresh_session(&mut transaction, &identity.id, &token_hash).await?;
-    transaction
-        .commit()
-        .await
-        .map_err(|_| Problem::unavailable())?;
-    let etag = format!("\"{}\"", response.revision);
-    Ok((StatusCode::OK, [("ETag", etag)], Json(response)))
-}
-
 async fn organizations(
     State(state): State<AppState>,
     query: Result<Query<ListQuery>, QueryRejection>,
@@ -1301,13 +1126,9 @@ async fn create_organization(
     if !identity.global {
         return Err(Problem::forbidden());
     }
-    let name = input.name.trim();
-    if name.is_empty() {
-        return Err(Problem::invalid_field("name", "required"));
-    }
-    if name.chars().count() > 160 {
-        return Err(Problem::invalid_field("name", "too_long"));
-    }
+    let name = crate::users::clean_text(&input.name, 160)
+        .map_err(|code| Problem::invalid_field("name", code))?;
+    let name = name.as_str();
     let idempotency_key = headers
         .get("Idempotency-Key")
         .and_then(|value| value.to_str().ok())
@@ -1347,7 +1168,13 @@ async fn create_organization(
     .bind(name)
     .fetch_one(&mut *transaction)
     .await
-    .map_err(|_| Problem::unavailable())?;
+    .map_err(|error| {
+        if is_unique_violation(&error) {
+            Problem::organization_name_exists()
+        } else {
+            Problem::unavailable()
+        }
+    })?;
     let body = serde_json::json!({"id":id,"name":name,"status":status,"revision":revision});
     sqlx::query("INSERT INTO tarantula.organization_idempotency(actor_user_id,organization_id,operation,idempotency_key,request_hash,response_status,response_body) VALUES ($1,$2,'organizations.create',$3,$4,201,$5)")
         .bind(&identity.id).bind(&id).bind(idempotency_key).bind(request_hash.as_ref()).bind(&body)
@@ -1688,7 +1515,7 @@ async fn update_membership(
 }
 
 fn valid_local_role(role: &str) -> bool {
-    matches!(role, "organization_administrator" | "operator" | "reader")
+    crate::roles::assignable_local_role(role)
 }
 
 pub(crate) fn idempotency_key(headers: &HeaderMap) -> Result<&str, Problem> {

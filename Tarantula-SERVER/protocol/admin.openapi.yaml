@@ -14,6 +14,16 @@ paths:
     post:
       operationId: login
       summary: Authenticate with local password and TOTP
+      parameters:
+        - name: X-Client-Info
+          in: header
+          required: false
+          schema: { type: string, minLength: 1, maxLength: 200 }
+          description: >-
+            Optional text the WEB reports about the browser (for example product and address as the
+            WEB saw them). Stored with the session only to help a person recognize it in the list
+            (`origin`); informational, never verified, and dropped silently when empty, longer
+            than 200 characters or containing control characters.
       requestBody:
         required: true
         content:
@@ -132,16 +142,21 @@ paths:
       responses:
         '200':
           description: Current authenticated user.
+          headers:
+            ETag: { schema: { type: string }, description: 'Strong tag of the profile revision, the `If-Match` of `PATCH /auth/me`.' }
           content:
             application/json:
               schema:
                 type: object
-                required: [id, username, display_name, is_global_administrator, must_change_password]
+                required: [id, username, display_name, is_global_administrator, email, revision, last_login_at_unix_seconds, must_change_password]
                 properties:
                   id: { type: string }
                   username: { type: string }
                   display_name: { type: string }
                   is_global_administrator: { type: boolean }
+                  email: { type: [string, 'null'], description: 'Lowercase; optional; not unique.' }
+                  revision: { type: integer, minimum: 1 }
+                  last_login_at_unix_seconds: { type: [integer, 'null'], description: 'When the most recent session was created (null: never); accounts that existed before the field was added are filled from their newest session. It includes the CURRENT session (this is the present access, not the previous one). Written by the database; logging in does not change `revision`.' }
                   must_change_password:
                     type: boolean
                     description: >-
@@ -164,6 +179,107 @@ paths:
                         id: { type: string }
                         name: { type: string }
         '401': { $ref: '#/components/responses/Problem' }
+    patch:
+      operationId: updateOwnProfile
+      summary: Edit the caller's own display name and e-mail (01R-T2)
+      description: >-
+        The login (`username`) is immutable and the other account fields are not editable here: a
+        body with `username`, `status` or `is_global_administrator` (even as `null`) answers 400
+        with `errors` (`immutable` or `not_editable`) and nothing is applied. `email: null` or a blank string
+        clears the e-mail. Gated like every operation while a password change is owed.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IfMatch'
+        - $ref: '#/components/parameters/IdempotencyKey'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              minProperties: 1
+              additionalProperties: false
+              properties:
+                display_name: { type: string, minLength: 1, maxLength: 120, description: 'Trimmed and NFC-normalized; no control or invisible/directional formatting characters. `null` answers 400 `required`.' }
+                email: { type: [string, 'null'], maxLength: 254, description: 'Trimmed and lowercased; `local@domain` with an ASCII dot-atom local part and DNS-style domain.' }
+      responses:
+        '200':
+          description: Profile updated (or the idempotent replay of the same request).
+          headers:
+            ETag: { schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AccountDetail' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+  /auth/sessions:
+    get:
+      operationId: listOwnSessions
+      summary: Live sessions of the caller (01R-T3)
+      description: >-
+        Sessions not ended, inside their 8 h lifetime and active in the last 15 minutes, newest
+        first (keyset on creation time and id). The id is a random public id, unrelated to the
+        bearer token; neither the token nor its hash is ever returned.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/PageLimit'
+      responses:
+        '200':
+          description: One page; `current` marks the session that made the call.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SessionPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+  /auth/sessions/revoke-others:
+    post:
+      operationId: revokeOtherSessions
+      summary: End every other session of the caller, keeping the current one
+      description: >-
+        Idempotent by nature (a repeat ends nothing and still answers 204); the required
+        `Idempotency-Key` is validated for uniformity but nothing is stored. Audited as
+        `auth.sessions_revoked` with the number of sessions ended.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '204': { description: The other sessions of the caller are ended. }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+  /auth/sessions/{sessionId}:
+    parameters:
+      - name: sessionId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      operationId: revokeOwnSession
+      summary: End one of the caller's sessions (the current one is a logout)
+      description: >-
+        A session of another account and one that does not exist answer the same 404, so the id
+        is not an oracle. Ending an already ended session answers 204 again and records nothing
+        more (idempotent by nature: no revision; the required `Idempotency-Key` is validated for
+        uniformity but nothing is stored). An ended session is never reopened (database
+        trigger). Audited as `auth.session_revoked` (a logout through this route is also
+        `auth.session_revoked`, not `auth.logout`). A request gated by
+        `password_change_required` answers 403 and ends no other session.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '204': { description: The session is ended. }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
   /auth/logout:
     post:
       operationId: logout
@@ -240,9 +356,36 @@ paths:
         in: path
         required: true
         schema: { type: string }
+    get:
+      operationId: getUser
+      summary: Read one account (global administrator only)
+      description: >-
+        Local roles never read accounts through this route, whatever the organization of the
+        account (403). The read is audited (`user.read`). Credentials and factors are never part of
+        the representation.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The account, with its last access.
+          headers:
+            ETag: { schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AccountDetail' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
     patch:
-      operationId: changeUserStatus
-      summary: Suspend or reactivate a local account (global administrator only)
+      operationId: updateUser
+      summary: Edit an account's status, display name or e-mail (global administrator only)
+      description: >-
+        At least one of `status`, `display_name`, `email`; one request is one revision. The login
+        is immutable: `username` (even as `null`) answers 400 with `errors.username` = `immutable`
+        and nothing is applied. Suspending revokes every session of the account; a global
+        administrator can suspend themselves only while another active global administrator
+        exists, otherwise 409. Audit: `user.status_changed` and/or
+        `user.profile_updated` (the names of the fields, never their values).
       security: [{ bearerAuth: [] }]
       parameters:
         - name: If-Match
@@ -259,17 +402,20 @@ paths:
           application/json:
             schema:
               type: object
-              required: [status]
+              minProperties: 1
+              additionalProperties: false
               properties:
                 status: { type: string, enum: [active, suspended] }
+                display_name: { type: string, minLength: 1, maxLength: 120, description: 'Trimmed and NFC-normalized; no control or invisible/directional formatting characters. `null` answers 400 `required`.' }
+                email: { type: [string, 'null'], maxLength: 254, description: 'Trimmed and lowercased; `null` or blank clears it.' }
       responses:
         '200':
-          description: Account status changed and its sessions were revoked when suspended.
+          description: Account changed (sessions revoked when suspended).
           headers:
             ETag: { schema: { type: string } }
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Account' }
+              schema: { $ref: '#/components/schemas/AccountDetail' }
         '400': { $ref: '#/components/responses/Problem' }
         '401': { $ref: '#/components/responses/Problem' }
         '403': { $ref: '#/components/responses/Problem' }
@@ -278,6 +424,115 @@ paths:
         '412': { $ref: '#/components/responses/Problem' }
         '413': { $ref: '#/components/responses/Problem' }
         '428': { $ref: '#/components/responses/Problem' }
+  /users/{userId}/memberships:
+    parameters:
+      - name: userId
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      operationId: listUserMemberships
+      summary: Memberships of one account across organizations (global administrator only)
+      description: >-
+        Revoked memberships and suspended organizations are listed with their state. Keyset
+        pagination by lowercase organization name and id. The read is audited
+        (`user.memberships_listed`).
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/PageLimit'
+      responses:
+        '200':
+          description: One page of memberships.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AccountMembershipPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+  /users/{userId}/sessions:
+    parameters:
+      - name: userId
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      operationId: listUserSessions
+      summary: Live sessions of one account (global administrator only)
+      description: Same listing as `/auth/sessions` without `current`. The read is audited (`user.sessions_listed`).
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/PageLimit'
+      responses:
+        '200':
+          description: One page.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SessionPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+    delete:
+      operationId: revokeUserSessions
+      summary: End every session of one account (global administrator only)
+      description: Idempotent by nature (the required `Idempotency-Key` is validated, nothing is stored). Audited as `user.sessions_revoked` with the number ended.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '204': { description: Every session of the account is ended. }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+  /users/{userId}/sessions/{sessionId}:
+    parameters:
+      - name: userId
+        in: path
+        required: true
+        schema: { type: string }
+      - name: sessionId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      operationId: revokeUserSession
+      summary: End one session of one account (global administrator only)
+      description: >-
+        The pair must match: a session of another account answers 404 and nothing changes.
+        Idempotent by nature (the required `Idempotency-Key` is validated, nothing is stored).
+        Audited as `user.session_revoked`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
+      responses:
+        '204': { description: The session is ended. }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+  /roles:
+    get:
+      operationId: getRoleCatalog
+      summary: The fixed role catalog with its permissions (any signed-in account)
+      description: >-
+        The four system roles of the v1 (no custom roles, DEC-066/069/122), with the permissions of
+        the authorization module's matrix (it will be rebuilt on the central authorization of 01R-T5;
+        until then the per-operation checks of each route are the authority). The same for every caller; it describes no
+        organization or account. `assignable` roles are the ones a membership accepts. Read only:
+        any other method answers 405.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The catalog.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RoleCatalog' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
   /instance:
     get:
       operationId: getInstanceSettings
@@ -505,6 +760,10 @@ paths:
     post:
       operationId: createOrganization
       summary: Create an organization (global administrator only)
+      description: >-
+        The name is trimmed and NFC-normalized (1 to 160 characters, no control or invisible/directional formatting
+        characters, 400 `invalid_format`). A name already in use, regardless of case and surrounding spaces,
+        answers 409 `organization_name_exists`.
       security: [{ bearerAuth: [] }]
       parameters:
         - name: Idempotency-Key
@@ -538,9 +797,36 @@ paths:
         in: path
         required: true
         schema: { type: string }
+    get:
+      operationId: getOrganization
+      summary: Read one organization (members and global administrators)
+      description: >-
+        An organization the caller has no active link to answers the same 404 as one that does
+        not exist. Only a global administrator reading WITHOUT an active link in an active
+        organization leaves an audit event (`organization.read`, DEC-105).
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The organization (a suspended one is still shown to its members).
+          headers:
+            ETag: { schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Organization' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
     patch:
-      operationId: changeOrganizationStatus
-      summary: Suspend or reactivate an organization (global administrator only)
+      operationId: updateOrganization
+      summary: Rename an organization and/or suspend or reactivate it (global administrator only)
+      description: >-
+        At least one of `name`, `status`; one request is one revision. Names are trimmed and
+        NFC-normalized, 1 to 160 characters without control or invisible/directional formatting
+        characters (also on creation), and unique regardless of case and surrounding
+        spaces: a name already in use answers 409 `organization_name_exists` (changing only the
+        case of the organization's own name is allowed). Audit: `organization.renamed` (old and
+        new name) and/or `organization.status_changed`.
       security: [{ bearerAuth: [] }]
       parameters:
         - name: If-Match
@@ -557,12 +843,14 @@ paths:
           application/json:
             schema:
               type: object
-              required: [status]
+              minProperties: 1
+              additionalProperties: false
               properties:
+                name: { type: string, minLength: 1, maxLength: 160, description: 'Trimmed and NFC-normalized; no control or invisible/directional formatting characters. `null` answers 400 `required`.' }
                 status: { type: string, enum: [active, suspended] }
       responses:
         '200':
-          description: Organization status changed; existing users retain access to other organizations.
+          description: Organization changed; existing users retain access to other organizations.
           headers:
             ETag: { schema: { type: string } }
           content:
@@ -1110,6 +1398,76 @@ components:
       properties:
         data: { type: array, items: { $ref: '#/components/schemas/Account' } }
         next_cursor: { type: [string, 'null'] }
+    AccountDetail:
+      description: An account as read or edited one by one; the list shows the fields of `Account`.
+      allOf:
+        - $ref: '#/components/schemas/Account'
+        - type: object
+          required: [last_login_at_unix_seconds]
+          properties:
+            last_login_at_unix_seconds:
+              type: [integer, 'null']
+              description: >-
+                When the most recent session was created (null: never). Written by the database
+                on login; it does not change `revision`.
+    AccountMembership:
+      type: object
+      required: [organization_id, organization_name, organization_status, role, status, revision]
+      properties:
+        organization_id: { type: string }
+        organization_name: { type: string }
+        organization_status: { type: string, enum: [active, suspended] }
+        role: { $ref: '#/components/schemas/LocalRole' }
+        status: { type: string, enum: [active, revoked] }
+        revision: { type: integer, minimum: 1 }
+    AccountMembershipPage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/AccountMembership' } }
+        next_cursor: { type: [string, 'null'] }
+    Session:
+      type: object
+      required: [id, created_at_unix_seconds, last_activity_at_unix_seconds, expires_at_unix_seconds, origin]
+      properties:
+        id: { type: string, format: uuid, description: 'Public id; never derived from the bearer token or its hash.' }
+        current: { type: boolean, description: 'Only in the caller''s own list.' }
+        created_at_unix_seconds: { type: integer }
+        last_activity_at_unix_seconds: { type: integer }
+        expires_at_unix_seconds: { type: integer, description: 'Absolute end of the session (8 h after creation).' }
+        origin: { type: [string, 'null'], maxLength: 200, description: 'What the WEB reported at login (`X-Client-Info`); informational, unverified.' }
+    SessionPage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/Session' } }
+        next_cursor: { type: [string, 'null'] }
+    Permission:
+      type: object
+      required: [id, label, access, audited]
+      properties:
+        id: { type: string, examples: [asset.read] }
+        label: { type: string, description: 'pt-BR text for screens and the CLI.' }
+        access:
+          type: string
+          enum: [allowed, grant_required]
+          description: '`grant_required`: only with an explicit grant of scope and validity (DEC-074/075).'
+        audited: { type: boolean, description: 'Use across organizations is audited (global administrator, DEC-060).' }
+    Role:
+      type: object
+      required: [id, name, description, scope, assignable, permissions]
+      properties:
+        id: { type: string, enum: [global_administrator, organization_administrator, operator, reader] }
+        name: { type: string }
+        description: { type: string }
+        scope: { type: string, enum: [installation, organization] }
+        assignable: { type: boolean, description: 'True for the roles a membership can take.' }
+        permissions: { type: array, items: { $ref: '#/components/schemas/Permission' } }
+    RoleCatalog:
+      type: object
+      required: [data]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/Role' } }
     LocalRole:
       type: string
       enum: [organization_administrator, operator, reader]
@@ -1351,6 +1709,8 @@ components:
               - conflicts_with_clear
               - not_schedulable
               - not_active
+              - immutable
+              - not_editable
           examples:
             - { management_ip: invalid_ip, tags: too_many }
       examples:
