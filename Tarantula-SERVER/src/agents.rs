@@ -8,15 +8,19 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+use crate::agent_lifecycle::{
+    GrantedSession, RenewalError, RenewingSession, SessionStart, SessionState, begin_session,
+    consume_binding_grant, diagnose_session, end_session, renew_certificate,
+};
 use crate::artifacts::{ArtifactError, ArtifactStore, MAX_EVENT_PAYLOAD_BYTES};
-use crate::pki::PkiMode;
+use crate::pki::{PkiAuthority, PkiMode};
 use ring::digest::{SHA256, digest};
 use sqlx::PgPool;
 use std::sync::Arc;
 use tarantula_contracts::agent_session::{
-    AgentEvent, AgentFrame, AgentHello, DurableReceipt, HeartbeatResponse, ServerFrame,
-    SessionAccepted, SessionErrorCode, SessionRejected, StatusScheduleAssignment, agent_frame,
-    agent_session_server, server_frame,
+    AgentEvent, AgentFrame, AgentHello, DurableReceipt, HeartbeatResponse, RenewalRequest,
+    RenewalResponse, ServerFrame, SessionAccepted, SessionErrorCode, SessionRejected,
+    StatusScheduleAssignment, agent_frame, agent_session_server, server_frame,
 };
 use tarantula_contracts::status_event::AgentStatusEvent;
 use tokio::net::TcpListener;
@@ -27,23 +31,80 @@ use tonic::{
     Request, Response, Status,
     transport::{Certificate, Identity, Server, ServerTlsConfig},
 };
-use zeroize::Zeroize;
+use zeroize::Zeroizing;
 
 const PROTOCOL_MAJOR: u32 = 1;
-const PROTOCOL_MINOR: u32 = 0;
+/// 1.1: renovacao do certificado na sessao e rejeicoes tipadas (aditivo sobre 1.0).
+const PROTOCOL_MINOR: u32 = 1;
 const MAX_PENDING_REFS: usize = 10_000;
 const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
 const OUTBOUND_CAPACITY: usize = 32;
+
+/// Renovacao de certificados pela sessao (modo `managed`): quem assina e a janela (P-21).
+#[derive(Clone)]
+pub struct RenewalPolicy {
+    pub authority: Arc<PkiAuthority>,
+    pub window_seconds: i64,
+}
+
+/// Como o servico de sessao roda: o modo de PKI da instalacao e, no `managed`, a renovacao.
+#[derive(Clone)]
+pub struct SessionOptions {
+    pub pki_mode: PkiMode,
+    pub renewal: Option<RenewalPolicy>,
+}
+
+impl SessionOptions {
+    pub fn in_mode(pki_mode: PkiMode) -> Self {
+        Self {
+            pki_mode,
+            renewal: None,
+        }
+    }
+}
 
 #[derive(Clone)]
 struct AgentSessionService {
     database: PgPool,
     artifacts: Arc<ArtifactStore>,
     /// Modo de PKI da instalacao: so certificados deste modo autenticam (PKI-AGENT §1).
-    pki_mode: PkiMode,
+    options: SessionOptions,
 }
 
 type ResponseStream = Pin<Box<dyn tokio_stream::Stream<Item = Result<ServerFrame, Status>> + Send>>;
+
+/// Falha ao abrir a sessao: erro gRPC comum ou rejeicao tipada (o AGENT sabe o que fazer).
+enum OpenFailure {
+    Status(Status),
+    Rejected(SessionState),
+}
+
+impl From<Status> for OpenFailure {
+    fn from(status: Status) -> Self {
+        Self::Status(status)
+    }
+}
+
+/// O que a sessao aberta sabe de si; tudo vem da autenticacao, nunca do que o AGENT declara.
+struct SessionContext {
+    database: PgPool,
+    artifacts: Arc<ArtifactStore>,
+    options: SessionOptions,
+    agent_id: Vec<u8>,
+    epoch: u64,
+    /// Fingerprint da folha que autenticou a sessao.
+    certificate_hash: Vec<u8>,
+    certificate_not_after: Option<i64>,
+    boot_id: Vec<u8>,
+    /// Versao menor negociada: a renovacao (v1.1) so existe a partir da 1.
+    negotiated_minor: u32,
+}
+
+enum Step {
+    Reply(Result<ServerFrame, Status>),
+    /// A sessao nao vale mais: rejeicao tipada e fim do fluxo.
+    End(SessionState),
+}
 
 #[tonic::async_trait]
 impl agent_session_server::AgentSession for AgentSessionService {
@@ -64,81 +125,21 @@ impl agent_session_server::AgentSession for AgentSessionService {
             ));
         };
         validate_hello(&hello.agent_instance_id, &hello)?;
-        let agent = if hello.enrollment_token.is_empty() {
-            let (id, epoch, not_after, certificate_mode) =
-                sqlx::query_as::<_, (Vec<u8>, i64, Option<i64>, String)>(
-                    "SELECT agent_instance_id, session_epoch, not_after_unix, certificate_pki_mode FROM tarantula.resolve_agent_certificate($1)",
-                )
-                .bind(&certificate_hash)
-                .fetch_optional(&self.database)
-                .await
-                .map_err(|_| Status::unavailable("agent identity lookup failed"))?
-                .ok_or_else(|| {
-                    Status::unauthenticated("agent certificate is not enrolled or has been revoked")
-                })?;
-            // Um certificado do outro modo de PKI nunca autentica, mesmo que a cadeia passe.
-            if certificate_mode != self.pki_mode.as_str() {
-                return Err(Status::unauthenticated(
-                    "agent certificate is not enrolled or has been revoked",
-                ));
-            }
-            (id, epoch, not_after)
-        } else {
-            // Inscricao pelo hello (CA externa, DEC-091) so existe no modo `external`; no modo
-            // `managed` a inscricao passa por `/agent/v1/enroll`.
-            if self.pki_mode != PkiMode::External {
-                hello.enrollment_token.zeroize();
-                return Err(Status::unauthenticated(
-                    "agent enrollment grant is invalid or expired",
-                ));
-            }
-            if hello.organizations.len() != 1 {
-                hello.enrollment_token.zeroize();
-                return Err(Status::invalid_argument(
-                    "enrollment must name exactly one organization",
-                ));
-            }
-            let token_hash_result = enrollment_token_hash(&hello.enrollment_token);
-            hello.enrollment_token.zeroize();
-            let token_hash = token_hash_result?;
-            let organization_id = std::str::from_utf8(&hello.organizations[0])
-                .map_err(|_| Status::invalid_argument("invalid enrollment organization"))?;
-            let enrolled = sqlx::query_as::<_, (Vec<u8>, i64, String)>(
-                "SELECT agent_instance_id, session_epoch, organization_id FROM tarantula.consume_agent_enrollment_grant($1,$2,$3,$4)",
-            )
-            .bind(token_hash)
-            .bind(&hello.agent_instance_id)
-            .bind(&certificate_hash)
-            .bind(organization_id)
-            .fetch_optional(&self.database)
-            .await
-            .map_err(|error| match error {
-                sqlx::Error::Database(database_error)
-                    if database_error.code().as_deref() == Some("42501") => {
-                        Status::unauthenticated("agent enrollment grant is invalid or expired")
-                    }
-                _ => Status::unavailable("agent enrollment could not be committed"),
-            })?
-            .ok_or_else(|| {
-                Status::unauthenticated("agent enrollment grant is invalid or expired")
-            })?;
-            if hello.organizations[0].as_slice() != enrolled.2.as_bytes() {
-                return Err(Status::unauthenticated(
-                    "agent hello does not match the enrollment organization",
-                ));
-            }
-            // O caminho do token (CA externa) nao carrega `not_after`: a cadeia e o handshake decidem.
-            (enrolled.0, enrolled.1, None)
+        let session = match self.open_session(&certificate_hash, &mut hello).await {
+            Ok(session) => session,
+            Err(OpenFailure::Status(status)) => return Err(status),
+            Err(OpenFailure::Rejected(state)) => return rejected_stream(state),
         };
-        validate_hello(&agent.0, &hello)?;
+        validate_hello(&session.agent_id, &hello)?;
         // Pending references are hints, not grants. Each event is authorized
         // atomically against its own organization binding or existing receipt.
 
-        let session_epoch = u64::try_from(agent.1)
+        let session_epoch = u64::try_from(session.epoch)
             .map_err(|_| Status::internal("invalid session epoch in agent registry"))?;
+        let negotiated_minor = hello.protocol_minor.min(PROTOCOL_MINOR);
         let status_schedules = load_assigned_status_schedules(
             &self.database,
-            &agent.0,
+            &session.agent_id,
             session_epoch,
             &hello.organizations,
         )
@@ -148,7 +149,7 @@ impl agent_session_server::AgentSession for AgentSessionService {
             .send(Ok(ServerFrame {
                 body: Some(server_frame::Body::Accepted(SessionAccepted {
                     protocol_major: PROTOCOL_MAJOR,
-                    protocol_minor: PROTOCOL_MINOR,
+                    protocol_minor: negotiated_minor,
                     session_epoch: session_epoch.to_be_bytes().to_vec(),
                     server_time_unix_seconds: unix_time_informational(),
                     status_schedules,
@@ -157,11 +158,17 @@ impl agent_session_server::AgentSession for AgentSessionService {
             .await
             .map_err(|_| Status::unavailable("session response queue closed"))?;
 
-        let database = self.database.clone();
-        let artifacts = Arc::clone(&self.artifacts);
-        let agent_id = agent.0;
-        let certificate_not_after = agent.2;
-        let boot_id = hello.boot_id;
+        let context = SessionContext {
+            database: self.database.clone(),
+            artifacts: Arc::clone(&self.artifacts),
+            options: self.options.clone(),
+            agent_id: session.agent_id,
+            epoch: session_epoch,
+            certificate_hash,
+            certificate_not_after: session.not_after_unix,
+            boot_id: hello.boot_id,
+            negotiated_minor,
+        };
         tokio::spawn(async move {
             while let Some(frame) = inbound.message().await.transpose() {
                 let frame = match frame {
@@ -169,66 +176,261 @@ impl agent_session_server::AgentSession for AgentSessionService {
                     Err(_) => break,
                 };
                 // Folha gerenciada vencida: a sessao aberta nao a sobrevive (PKI-AGENT §5).
-                if certificate_expired(certificate_not_after, unix_time_checked()) {
-                    let _ = outbound
-                        .send(Err(Status::unauthenticated(
-                            "agent certificate has expired",
-                        )))
-                        .await;
-                    break;
-                }
-                let response = match frame.body {
-                    Some(agent_frame::Body::Heartbeat(heartbeat)) => {
-                        if heartbeat.boot_id.len() != 16 {
-                            Err(Status::invalid_argument(
-                                "heartbeat boot_id must be 16 bytes",
-                            ))
-                        } else {
-                            match refresh_session(&database, &agent_id, session_epoch).await {
-                                Ok(true) => Ok(ServerFrame {
-                                    body: Some(server_frame::Body::Heartbeat(HeartbeatResponse {
-                                        boot_id: heartbeat.boot_id,
-                                        sequence: heartbeat.sequence,
-                                        server_time_unix_seconds: unix_time_informational(),
-                                    })),
-                                }),
-                                Ok(false) => {
-                                    Err(Status::unauthenticated("agent session was revoked"))
-                                }
-                                Err(()) => Err(Status::unavailable("agent session check failed")),
-                            }
+                let step =
+                    if certificate_expired(context.certificate_not_after, unix_time_checked()) {
+                        Step::End(SessionState::CertificateExpired)
+                    } else {
+                        context.handle(frame.body).await
+                    };
+                match step {
+                    Step::Reply(response) => {
+                        let stop = response.is_err();
+                        if outbound.send(response).await.is_err() || stop {
+                            break;
                         }
                     }
-                    Some(agent_frame::Body::Event(event)) => {
-                        ingest_event(
-                            &database,
-                            &artifacts,
-                            &agent_id,
-                            session_epoch,
-                            &boot_id,
-                            event,
-                        )
-                        .await
+                    Step::End(state) => {
+                        if let Some((code, retryable, message)) = state.rejection() {
+                            let _ = outbound
+                                .send(Ok(rejected_event(code, retryable, message)))
+                                .await;
+                        }
+                        break;
                     }
-                    Some(agent_frame::Body::Hello(_)) | None => Err(Status::invalid_argument(
-                        "hello is valid only as the first frame",
-                    )),
-                    // Renovacao (v1.1): ainda nao atendida por este incremento do contrato.
-                    Some(agent_frame::Body::Renewal(_)) => Ok(rejected_event(
-                        SessionErrorCode::SessionErrorRenewalDenied,
-                        false,
-                        "Certificate renewal is not available.",
-                    )),
-                };
-                let stop = response.is_err();
-                if outbound.send(response).await.is_err() || stop {
-                    break;
                 }
+            }
+            if let Ok(epoch) = i64::try_from(context.epoch) {
+                end_session(&context.database, &context.agent_id, epoch).await;
             }
         });
 
         Ok(Response::new(Box::pin(ReceiverStream::new(receiver))))
     }
+}
+
+impl AgentSessionService {
+    /// Autentica o AGENT e toma o `session_epoch` da sessao nova. Com token no hello: no modo
+    /// `external` a inscricao (DEC-091); no `managed` so o vinculo adicional de uma identidade que ja
+    /// tem folha gerenciada (a inscricao e `/agent/v1/enroll`).
+    async fn open_session(
+        &self,
+        certificate_hash: &[u8],
+        hello: &mut AgentHello,
+    ) -> Result<GrantedSession, OpenFailure> {
+        let token = Zeroizing::new(std::mem::take(&mut hello.enrollment_token));
+        if token.is_empty() {
+            return self.authenticate(certificate_hash).await;
+        }
+        let grant_denied =
+            || Status::unauthenticated("agent enrollment grant is invalid or expired");
+        if hello.organizations.len() != 1 {
+            return Err(
+                Status::invalid_argument("enrollment must name exactly one organization").into(),
+            );
+        }
+        let token_hash = enrollment_token_hash(&token)?;
+        let organization_id = std::str::from_utf8(&hello.organizations[0])
+            .map_err(|_| Status::invalid_argument("invalid enrollment organization"))?
+            .to_owned();
+        match self.options.pki_mode {
+            PkiMode::External => {
+                let enrolled = sqlx::query_as::<_, (Vec<u8>, i64, String)>(
+                    "SELECT agent_instance_id, session_epoch, organization_id FROM tarantula.consume_agent_enrollment_grant($1,$2,$3,$4)",
+                )
+                .bind(token_hash)
+                .bind(&hello.agent_instance_id)
+                .bind(certificate_hash)
+                .bind(&organization_id)
+                .fetch_optional(&self.database)
+                .await
+                .map_err(|error| match error {
+                    sqlx::Error::Database(database_error)
+                        if database_error.code().as_deref() == Some("42501") =>
+                    {
+                        grant_denied()
+                    }
+                    _ => Status::unavailable("agent enrollment could not be committed"),
+                })?
+                .ok_or_else(grant_denied)?;
+                if hello.organizations[0].as_slice() != enrolled.2.as_bytes() {
+                    return Err(Status::unauthenticated(
+                        "agent hello does not match the enrollment organization",
+                    )
+                    .into());
+                }
+                // A identidade acabou de nascer (ou foi recertificada): a sessao e como as demais.
+                self.authenticate(certificate_hash).await
+            }
+            PkiMode::Managed => {
+                let session = self.authenticate(certificate_hash).await?;
+                let added = consume_binding_grant(
+                    &self.database,
+                    &token_hash,
+                    &session.agent_id,
+                    certificate_hash,
+                    &organization_id,
+                )
+                .await
+                .map_err(|_| Status::unavailable("agent enrollment could not be committed"))?;
+                if added {
+                    Ok(session)
+                } else {
+                    Err(grant_denied().into())
+                }
+            }
+        }
+    }
+
+    async fn authenticate(&self, certificate_hash: &[u8]) -> Result<GrantedSession, OpenFailure> {
+        match begin_session(&self.database, certificate_hash, self.options.pki_mode).await {
+            Ok(SessionStart::Granted(session)) => Ok(session),
+            Ok(SessionStart::Refused(state)) => Err(OpenFailure::Rejected(state)),
+            // Um certificado do outro modo de PKI nunca autentica, mesmo que a cadeia passe.
+            Ok(SessionStart::Unknown) => Err(Status::unauthenticated(
+                "agent certificate is not enrolled or has been revoked",
+            )
+            .into()),
+            Err(_) => Err(Status::unavailable("agent identity lookup failed").into()),
+        }
+    }
+}
+
+impl SessionContext {
+    async fn handle(&self, body: Option<agent_frame::Body>) -> Step {
+        match body {
+            Some(agent_frame::Body::Heartbeat(heartbeat)) => {
+                if heartbeat.boot_id.len() != 16 {
+                    return Step::Reply(Err(Status::invalid_argument(
+                        "heartbeat boot_id must be 16 bytes",
+                    )));
+                }
+                match refresh_session(&self.database, &self.agent_id, self.epoch).await {
+                    Ok(true) => Step::Reply(Ok(ServerFrame {
+                        body: Some(server_frame::Body::Heartbeat(HeartbeatResponse {
+                            boot_id: heartbeat.boot_id,
+                            sequence: heartbeat.sequence,
+                            server_time_unix_seconds: unix_time_informational(),
+                        })),
+                    })),
+                    Ok(false) => self.stopped().await,
+                    Err(()) => Step::Reply(Err(Status::unavailable("agent session check failed"))),
+                }
+            }
+            Some(agent_frame::Body::Event(event)) => {
+                let response = ingest_event(
+                    &self.database,
+                    &self.artifacts,
+                    &self.agent_id,
+                    self.epoch,
+                    &self.boot_id,
+                    event,
+                )
+                .await;
+                // O banco recusa por vinculo OU por sessao/identidade; so a segunda encerra a sessao.
+                if matches!(
+                    &response,
+                    Ok(ServerFrame { body: Some(server_frame::Body::Rejected(rejected)) })
+                        if rejected.code == SessionErrorCode::SessionErrorBindingRevoked as i32
+                ) && let Some(state) = self.diagnose().await
+                    && state != SessionState::Current
+                {
+                    return Step::End(state);
+                }
+                Step::Reply(response)
+            }
+            Some(agent_frame::Body::Renewal(request)) => Step::Reply(self.renew(request).await),
+            Some(agent_frame::Body::Hello(_)) | None => Step::Reply(Err(Status::invalid_argument(
+                "hello is valid only as the first frame",
+            ))),
+        }
+    }
+
+    async fn diagnose(&self) -> Option<SessionState> {
+        let epoch = i64::try_from(self.epoch).ok()?;
+        diagnose_session(
+            &self.database,
+            &self.agent_id,
+            &self.certificate_hash,
+            epoch,
+        )
+        .await
+    }
+
+    /// A sessao deixou de valer: o motivo vai tipado; falha de banco ao descobrir e temporaria.
+    async fn stopped(&self) -> Step {
+        match self.diagnose().await {
+            None => Step::Reply(Err(Status::unavailable("agent session check failed"))),
+            Some(SessionState::Current) => Step::End(SessionState::SessionReplaced),
+            Some(state) => Step::End(state),
+        }
+    }
+
+    /// `RenewalRequest` (v1.1): so no modo `managed`, com a versao 1.1 negociada e a autoridade
+    /// carregada. A decisao e do banco (PKI-AGENT §5); aqui so a emissao e a traducao.
+    async fn renew(&self, request: RenewalRequest) -> Result<ServerFrame, Status> {
+        let denied = |message: &str| {
+            Ok(rejected_event(
+                SessionErrorCode::SessionErrorRenewalDenied,
+                false,
+                message,
+            ))
+        };
+        let Some(policy) =
+            self.options.renewal.as_ref().filter(|_| {
+                self.options.pki_mode == PkiMode::Managed && self.negotiated_minor >= 1
+            })
+        else {
+            return denied("Certificate renewal is not available on this session.");
+        };
+        let (Ok(agent_id), Ok(epoch), Some(now)) = (
+            <[u8; 16]>::try_from(self.agent_id.as_slice()),
+            i64::try_from(self.epoch),
+            unix_time_checked(),
+        ) else {
+            return Ok(retryable_renewal_rejection());
+        };
+        match renew_certificate(
+            &self.database,
+            &policy.authority,
+            policy.window_seconds,
+            &RenewingSession {
+                agent_id: &agent_id,
+                fingerprint: &self.certificate_hash,
+                epoch,
+            },
+            &request.csr_pem,
+            now,
+        )
+        .await
+        {
+            Ok(leaf) => Ok(ServerFrame {
+                body: Some(server_frame::Body::Renewal(RenewalResponse {
+                    certificate_chain_pem: leaf.chain_pem,
+                    not_after_unix_seconds: leaf.not_after_unix,
+                })),
+            }),
+            Err(RenewalError::Denied(reason)) => denied(reason.message()),
+            Err(RenewalError::Unavailable) => Ok(retryable_renewal_rejection()),
+        }
+    }
+}
+
+fn retryable_renewal_rejection() -> ServerFrame {
+    rejected_event(
+        SessionErrorCode::SessionErrorTemporary,
+        true,
+        "Certificate renewal is temporarily unavailable; retry later.",
+    )
+}
+
+/// Rejeicao tipada como unico quadro do fluxo (a sessao nem chega a abrir).
+fn rejected_stream(state: SessionState) -> Result<Response<ResponseStream>, Status> {
+    let (code, retryable, message) = state
+        .rejection()
+        .ok_or_else(|| Status::internal("a valid session has no rejection"))?;
+    Ok(Response::new(Box::pin(tokio_stream::iter([Ok(
+        rejected_event(code, retryable, message),
+    )]))))
 }
 
 fn validate_organization_id(value: &[u8]) -> Result<&str, Status> {
@@ -657,15 +859,40 @@ pub async fn serve_in_mode(
     pki_mode: PkiMode,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    serve_with_options(
+        database,
+        artifacts,
+        bind,
+        certificate_path,
+        private_key_path,
+        client_ca_path,
+        SessionOptions::in_mode(pki_mode),
+        shutdown,
+    )
+    .await
+}
+
+/// Como `serve_in_mode`, com as opcoes completas da sessao (modo e renovacao do `managed`).
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_with_options(
+    database: PgPool,
+    artifacts: Arc<ArtifactStore>,
+    bind: SocketAddr,
+    certificate_path: &Path,
+    private_key_path: &Path,
+    client_ca_path: &Path,
+    options: SessionOptions,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
     let listener = TcpListener::bind(bind).await?;
-    serve_with_listener_in_mode(
+    serve_with_listener_options(
         database,
         artifacts,
         listener,
         certificate_path,
         private_key_path,
         client_ca_path,
-        pki_mode,
+        options,
         shutdown,
     )
     .await
@@ -704,6 +931,30 @@ pub async fn serve_with_listener_in_mode(
     pki_mode: PkiMode,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    serve_with_listener_options(
+        database,
+        artifacts,
+        listener,
+        certificate_path,
+        private_key_path,
+        client_ca_path,
+        SessionOptions::in_mode(pki_mode),
+        shutdown,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_with_listener_options(
+    database: PgPool,
+    artifacts: Arc<ArtifactStore>,
+    listener: TcpListener,
+    certificate_path: &Path,
+    private_key_path: &Path,
+    client_ca_path: &Path,
+    options: SessionOptions,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
     let identity = Identity::from_pem(
         std::fs::read(certificate_path)?,
         std::fs::read(private_key_path)?,
@@ -718,7 +969,7 @@ pub async fn serve_with_listener_in_mode(
             agent_session_server::AgentSessionServer::new(AgentSessionService {
                 database,
                 artifacts,
-                pki_mode,
+                options,
             })
             .max_decoding_message_size(MAX_FRAME_BYTES),
         )

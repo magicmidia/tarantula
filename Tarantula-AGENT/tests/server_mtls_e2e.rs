@@ -919,10 +919,18 @@ async fn enrolled_mtls_agent_commits_event_and_unenrolled_identity_is_rejected()
         })
         .await
         .unwrap();
+    // 02-T12 (DEC-124): o encerramento e uma rejeicao tipada (sessao substituida, repetivel), seguida
+    // do fim do fluxo, e nao mais um erro gRPC opaco.
     assert!(
-        stream.message().await.is_err(),
+        matches!(
+            stream.message().await.unwrap().unwrap().body,
+            Some(server_frame::Body::Rejected(rejection))
+                if rejection.code == SessionErrorCode::SessionErrorSuperseded as i32
+                    && rejection.retryable
+        ),
         "a stale session epoch terminates the next frame on an open session"
     );
+    assert!(stream.message().await.unwrap().is_none());
     drop(sender);
     sqlx::query("UPDATE tarantula.agent_identities SET status='revoked',revoked_at=clock_timestamp() WHERE agent_instance_id=$1")
         .bind(&agent_id)
