@@ -760,3 +760,276 @@ fn the_pki_command_runs_the_offline_ceremony_without_printing_any_secret() {
     assert!(!server_dir.path().join(ROOT_KEY_FILE).exists());
     PkiAuthority::load(server_dir.path(), &PKI_KEY, DEFAULT_LEAF_VALIDITY_SECONDS).unwrap();
 }
+
+// ---- Revisao do Senior M2: pathlen 0 e EKU da intermediaria ------------------------------------
+
+use ring::signature::EcdsaKeyPair;
+use tarantula_server::pki::{authority, vault};
+
+fn ca_cert(
+    profile: &pki_cert::Profile<'_>,
+    issuer: (&[u8], &EcdsaKeyPair, Option<[u8; 20]>),
+    subject_cn: &str,
+    subject_key: &EcdsaKeyPair,
+    now: i64,
+) -> Vec<u8> {
+    let point = pki_cert::public_point(subject_key).unwrap();
+    pki_cert::build(
+        profile,
+        &pki_cert::Tbs {
+            serial: &pki_cert::random_serial().unwrap(),
+            issuer_name: issuer.0,
+            subject_name: &pki_cert::name_cn(subject_cn).unwrap(),
+            not_before: now - 60,
+            not_after: now + 1000 * 86_400,
+            point: &point,
+            authority_key_id: issuer.2,
+        },
+        issuer.1,
+    )
+    .unwrap()
+}
+
+fn random_name() -> String {
+    let mut bytes = [0_u8; 6];
+    ring::rand::SecureRandom::fill(&ring::rand::SystemRandom::new(), &mut bytes).unwrap();
+    tarantula_server::pki::hex(&bytes)
+}
+
+#[test]
+fn import_refuses_pathlen_other_than_zero_and_extra_eku_even_signed_by_the_right_root() {
+    let now = now();
+    let root_dir = tempfile::tempdir().unwrap();
+    let server = tempfile::tempdir().unwrap();
+    cli::init_root(root_dir.path(), PASSWORD, now).unwrap();
+    cli::init_intermediate(server.path(), &PKI_KEY).unwrap();
+    let root_cert = root_dir.path().join(ROOT_CERT_FILE);
+    let root_der =
+        pem_decode("CERTIFICATE", &std::fs::read_to_string(&root_cert).unwrap()).unwrap();
+    let root = pki_cert::parse(&root_der).unwrap();
+    let root_pkcs8 = vault::open_root_key(
+        PASSWORD,
+        &std::fs::read(root_dir.path().join(ROOT_KEY_FILE)).unwrap(),
+    )
+    .unwrap();
+    let root_key = pki_cert::signer_from_pkcs8(&root_pkcs8).unwrap();
+    let csr_text = std::fs::read_to_string(server.path().join(INTERMEDIATE_CSR_FILE)).unwrap();
+    let pending = parse_csr(&pem_decode("CERTIFICATE REQUEST", &csr_text).unwrap()).unwrap();
+    let sign = |profile: pki_cert::Profile<'_>| {
+        let der = pki_cert::build(
+            &profile,
+            &pki_cert::Tbs {
+                serial: &pki_cert::random_serial().unwrap(),
+                issuer_name: root.subject_raw,
+                subject_name: &pki_cert::name_cn(pki_cert::INTERMEDIATE_COMMON_NAME).unwrap(),
+                not_before: now - 60,
+                not_after: now + 1000 * 86_400,
+                point: &pending.point,
+                authority_key_id: root.subject_key_id,
+            },
+            &root_key,
+        )
+        .unwrap();
+        let path = server
+            .path()
+            .join(format!("candidate-{}.pem", random_name()));
+        std::fs::write(&path, pem_encode("CERTIFICATE", &der)).unwrap();
+        path
+    };
+    let import =
+        |path: &Path| cli::import_intermediate(server.path(), &PKI_KEY, path, &root_cert, now);
+
+    for (name, profile) in [
+        (
+            "pathlen 1",
+            pki_cert::Profile::IntermediateOffProfile {
+                path_len: Some(1),
+                extra_server_auth: false,
+            },
+        ),
+        (
+            "sem pathlen",
+            pki_cert::Profile::IntermediateOffProfile {
+                path_len: None,
+                extra_server_auth: false,
+            },
+        ),
+        (
+            "EKU extra (serverAuth)",
+            pki_cert::Profile::IntermediateOffProfile {
+                path_len: Some(0),
+                extra_server_auth: true,
+            },
+        ),
+    ] {
+        assert_eq!(
+            import(&sign(profile)).unwrap_err(),
+            PkiError::Profile,
+            "{name}"
+        );
+        assert!(
+            !server.path().join(INTERMEDIATE_CERT_FILE).exists(),
+            "{name}: nada instalado"
+        );
+    }
+    // Controle: o mesmo caminho com o perfil correto importa.
+    import(&sign(pki_cert::Profile::IntermediateOffProfile {
+        path_len: Some(0),
+        extra_server_auth: false,
+    }))
+    .unwrap();
+}
+
+/// sub-CA assinada por `parent` + folha de AGENT assinada pela sub-CA.
+fn sub_ca_and_leaf(parent: (&[u8], &EcdsaKeyPair, [u8; 20]), now: i64) -> (Vec<u8>, Vec<u8>) {
+    let sub_key = new_key();
+    let sub_der = ca_cert(
+        &pki_cert::Profile::IntermediateOffProfile {
+            path_len: Some(0),
+            extra_server_auth: false,
+        },
+        (parent.0, parent.1, Some(parent.2)),
+        "Sub CA",
+        &sub_key,
+        now,
+    );
+    let sub = pki_cert::parse(&sub_der).unwrap();
+    let leaf = ca_cert(
+        &pki_cert::Profile::AgentLeaf {
+            agent_id: &AGENT_ID,
+        },
+        (
+            sub.subject_raw,
+            &sub_key,
+            Some(pki_cert::key_id(&sub.point)),
+        ),
+        "ignored",
+        &new_key(),
+        now,
+    );
+    (sub_der, leaf)
+}
+
+#[test]
+fn a_sub_ca_below_the_pathlen_zero_intermediate_cannot_issue_client_certificates() {
+    let now = now();
+    // Real: raiz offline -> intermediaria (pathlen 0) -> sub-CA -> folha.
+    let h = hierarchy(1095);
+    let inter = pki_cert::parse(h.authority.intermediate_der()).unwrap();
+    let sealed = vault::read_sealed(&h.server_dir.path().join(INTERMEDIATE_KEY_FILE)).unwrap();
+    let spki = tarantula_server::pki::csr::spki_from_point(&inter.point);
+    let pkcs8 =
+        vault::open_intermediate_key(&PKI_KEY, &sealed, &tarantula_server::pki::sha256(&spki))
+            .unwrap();
+    let inter_key = pki_cert::signer_from_pkcs8(&pkcs8).unwrap();
+    let (sub, leaf) = sub_ca_and_leaf(
+        (
+            inter.subject_raw,
+            &inter_key,
+            pki_cert::key_id(&inter.point),
+        ),
+        now,
+    );
+    let verifier = authority::client_verifier(h.authority.root_der()).unwrap();
+    assert_eq!(
+        authority::verify_client_chain(
+            verifier.as_ref(),
+            &leaf,
+            &[&sub, h.authority.intermediate_der()],
+            now
+        ),
+        Err(PkiError::Chain),
+        "o webpki recusa a cadeia por causa de pathlen:0"
+    );
+
+    // Controle: a MESMA construcao sob uma intermediaria sem pathlen e aceita, entao a recusa acima
+    // vem do pathlen e nao de um defeito da sub-CA ou da folha.
+    let root_key = new_key();
+    let root_name = pki_cert::name_cn("Control Root").unwrap();
+    let root_der = ca_cert(
+        &pki_cert::Profile::Root,
+        (&root_name, &root_key, None),
+        "Control Root",
+        &root_key,
+        now,
+    );
+    let root = pki_cert::parse(&root_der).unwrap();
+    let open_key = new_key();
+    let open_der = ca_cert(
+        &pki_cert::Profile::IntermediateOffProfile {
+            path_len: None,
+            extra_server_auth: false,
+        },
+        (root.subject_raw, &root_key, root.subject_key_id),
+        "Control Open CA",
+        &open_key,
+        now,
+    );
+    let open = pki_cert::parse(&open_der).unwrap();
+    let (control_sub, control_leaf) = sub_ca_and_leaf(
+        (open.subject_raw, &open_key, pki_cert::key_id(&open.point)),
+        now,
+    );
+    let control = authority::client_verifier(&root_der).unwrap();
+    assert_eq!(
+        authority::verify_client_chain(
+            control.as_ref(),
+            &control_leaf,
+            &[&control_sub, &open_der],
+            now
+        ),
+        Ok(())
+    );
+}
+
+// ---- Revisao do Senior B7: validade da intermediaria na inicializacao do serve -------------------
+
+#[test]
+fn startup_check_fails_closed_when_the_intermediate_is_expired_and_warns_near_the_end() {
+    use tarantula_server::pki::authority::{RotationState, rotation_state};
+    let now = now();
+    let leaf = DEFAULT_LEAF_VALIDITY_SECONDS;
+
+    let healthy = hierarchy(1095);
+    assert_eq!(healthy.authority.startup_check(now), Ok(None));
+
+    // 200 dias restantes: abaixo de 180 + 60 -> o servico sobe, mas com aviso claro.
+    let short = hierarchy(200);
+    let warning = short.authority.startup_check(now).unwrap().expect("aviso");
+    assert!(
+        warning.contains("ALERTA") && warning.contains("vence em"),
+        "{warning}"
+    );
+
+    // Vencida (ou ainda nao valida): erro, o servico nao sobe.
+    assert_eq!(
+        short.authority.startup_check(now + 400 * 86_400),
+        Err(PkiError::Clock)
+    );
+    assert_eq!(
+        short.authority.startup_check(now - 400 * 86_400),
+        Err(PkiError::Clock)
+    );
+
+    // A funcao pura e a mesma do `status`.
+    assert_eq!(
+        rotation_state(0, 1000 * 86_400, 10, leaf),
+        RotationState::Ok
+    );
+    assert_eq!(
+        rotation_state(0, 100 * 86_400, 10, leaf),
+        RotationState::RotateSoon { days_left: 99 }
+    );
+    assert_eq!(rotation_state(0, 100, 100, leaf), RotationState::Expired);
+    assert_eq!(
+        rotation_state(50, 100, 10, leaf),
+        RotationState::NotYetValid
+    );
+    // exatamente no limite 180+60 dias: ainda nao avisa; um segundo antes, avisa.
+    let limit = leaf + 60 * 86_400;
+    assert_eq!(rotation_state(0, limit, 0, leaf), RotationState::Ok);
+    assert!(matches!(
+        rotation_state(0, limit - 1, 0, leaf),
+        RotationState::RotateSoon { .. }
+    ));
+}

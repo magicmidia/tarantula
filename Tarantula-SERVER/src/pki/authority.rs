@@ -26,6 +26,41 @@ pub const DEFAULT_LEAF_VALIDITY_SECONDS: i64 = 180 * 86_400;
 /// `not_before` recuado para absorver diferenca de relogio (~1 minuto).
 const NOT_BEFORE_SKEW_SECONDS: i64 = 60;
 
+/// Margem de antecedencia da rotacao, alem da validade de uma folha (PKI-AGENT §2).
+pub const ROTATION_MARGIN_SECONDS: i64 = 60 * 86_400;
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub enum RotationState {
+    Ok,
+    /// Restam menos de (validade da folha + margem): iniciar a rotacao.
+    RotateSoon {
+        days_left: i64,
+    },
+    Expired,
+    NotYetValid,
+}
+
+/// Situacao da validade da intermediaria diante de `now` (funcao pura; usada por `status` e pelo
+/// `serve`).
+pub fn rotation_state(
+    not_before: i64,
+    not_after: i64,
+    now: i64,
+    leaf_validity_seconds: i64,
+) -> RotationState {
+    if now < not_before {
+        RotationState::NotYetValid
+    } else if now >= not_after {
+        RotationState::Expired
+    } else if not_after - now < leaf_validity_seconds + ROTATION_MARGIN_SECONDS {
+        RotationState::RotateSoon {
+            days_left: (not_after - now) / 86_400,
+        }
+    } else {
+        RotationState::Ok
+    }
+}
+
 pub struct IssuedLeaf {
     pub der: Vec<u8>,
     pub sha256: [u8; 32],
@@ -120,6 +155,23 @@ impl PkiAuthority {
             verifier,
             leaf_validity_seconds,
         })
+    }
+
+    /// Conferencia de inicializacao do `serve`: intermediaria vencida (ou ainda nao valida) e
+    /// erro, entao o servico NAO sobe; perto do fim devolve um aviso para o log.
+    pub fn startup_check(&self, now_unix: i64) -> Result<Option<String>, PkiError> {
+        match rotation_state(
+            self.intermediate_not_before,
+            self.intermediate_not_after,
+            now_unix,
+            self.leaf_validity_seconds,
+        ) {
+            RotationState::Expired | RotationState::NotYetValid => Err(PkiError::Clock),
+            RotationState::Ok => Ok(None),
+            RotationState::RotateSoon { days_left } => Ok(Some(format!(
+                "ALERTA: a intermediaria da PKI vence em {days_left} dia(s); inicie a rotacao (tarantula-server pki init-intermediate em diretorio novo)."
+            ))),
+        }
     }
 
     pub fn root_der(&self) -> &[u8] {

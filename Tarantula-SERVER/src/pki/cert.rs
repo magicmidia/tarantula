@@ -34,6 +34,8 @@ const OID_SUBJECT_KEY_ID: [u8; 5] = [0x06, 0x03, 0x55, 0x1d, 0x0e];
 const OID_AUTHORITY_KEY_ID: [u8; 5] = [0x06, 0x03, 0x55, 0x1d, 0x23];
 /// id-kp-clientAuth 1.3.6.1.5.5.7.3.2
 const OID_CLIENT_AUTH: [u8; 10] = [0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x02];
+/// id-kp-serverAuth 1.3.6.1.5.5.7.3.1 (so para o perfil fora do padrao dos testes).
+const OID_SERVER_AUTH: [u8; 10] = [0x06, 0x08, 0x2b, 0x06, 0x01, 0x05, 0x05, 0x07, 0x03, 0x01];
 
 const KEY_USAGE_DIGITAL_SIGNATURE: u8 = 0x80;
 const KEY_USAGE_KEY_CERT_SIGN: u8 = 0x04;
@@ -49,6 +51,12 @@ pub enum Profile<'a> {
     Root,
     /// CA restrita a certificados de cliente de AGENT: pathlen 0.
     Intermediate,
+    /// CA FORA do perfil restrito, para provar que a importacao e o verificador a recusam
+    /// (pathlen diferente de 0 / sem pathlen, EKU extra). Nunca usada para emitir de verdade.
+    IntermediateOffProfile {
+        path_len: Option<u8>,
+        extra_server_auth: bool,
+    },
     AgentLeaf {
         agent_id: &'a [u8; 16],
     },
@@ -145,25 +153,35 @@ fn extensions(profile: &Profile<'_>, tbs: &Tbs<'_>) -> Result<Vec<u8>, PkiError>
                 &key_usage(KEY_USAGE_KEY_CERT_SIGN | KEY_USAGE_CRL_SIGN)?,
             )?);
         }
-        Profile::Intermediate => {
-            list.push(extension(
-                &OID_BASIC_CONSTRAINTS,
-                true,
-                &tlv(
-                    TAG_SEQUENCE,
-                    &[&tlv(TAG_BOOLEAN, &[&[0xff]])?, &small_integer(0)?],
-                )?,
-            )?);
+        Profile::Intermediate
+        | Profile::IntermediateOffProfile {
+            path_len: _,
+            extra_server_auth: _,
+        } => {
+            let (path_len, extra_server_auth) = match profile {
+                Profile::IntermediateOffProfile {
+                    path_len,
+                    extra_server_auth,
+                } => (*path_len, *extra_server_auth),
+                _ => (Some(0), false),
+            };
+            let flag = tlv(TAG_BOOLEAN, &[&[0xff]])?;
+            let constraints = match path_len {
+                Some(length) => tlv(TAG_SEQUENCE, &[&flag, &small_integer(length)?])?,
+                None => tlv(TAG_SEQUENCE, &[&flag])?,
+            };
+            list.push(extension(&OID_BASIC_CONSTRAINTS, true, &constraints)?);
             list.push(extension(
                 &OID_KEY_USAGE,
                 true,
                 &key_usage(KEY_USAGE_KEY_CERT_SIGN)?,
             )?);
-            list.push(extension(
-                &OID_EXT_KEY_USAGE,
-                false,
-                &tlv(TAG_SEQUENCE, &[&OID_CLIENT_AUTH])?,
-            )?);
+            let usages = if extra_server_auth {
+                tlv(TAG_SEQUENCE, &[&OID_CLIENT_AUTH, &OID_SERVER_AUTH])?
+            } else {
+                tlv(TAG_SEQUENCE, &[&OID_CLIENT_AUTH])?
+            };
+            list.push(extension(&OID_EXT_KEY_USAGE, false, &usages)?);
         }
         Profile::AgentLeaf { agent_id } => {
             // CA:FALSE e o valor padrao: SEQUENCE vazia.

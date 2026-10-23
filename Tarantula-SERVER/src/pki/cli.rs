@@ -22,8 +22,8 @@ use super::{
     PkiError,
     authority::{
         DEFAULT_LEAF_VALIDITY_SECONDS, INTERMEDIATE_CERT_FILE, INTERMEDIATE_CSR_FILE,
-        INTERMEDIATE_KEY_FILE, ROOT_CERT_FILE, ROOT_KEY_FILE, read_certificate,
-        validate_intermediate, validate_root,
+        INTERMEDIATE_KEY_FILE, ROOT_CERT_FILE, ROOT_KEY_FILE, RotationState, read_certificate,
+        rotation_state, validate_intermediate, validate_root,
     },
     cert::{self, Profile, Tbs},
     csr::{self, parse_csr, spki_from_point},
@@ -33,8 +33,6 @@ use super::{
 const ROOT_VALIDITY_DAYS: i64 = 3650;
 pub const DEFAULT_INTERMEDIATE_DAYS: i64 = 1095;
 const NOT_BEFORE_SKEW_SECONDS: i64 = 60;
-/// Margem de antecedencia do alerta de rotacao, alem da validade de uma folha (§2).
-const ROTATION_MARGIN_SECONDS: i64 = 60 * 86_400;
 
 pub fn unix_now() -> i64 {
     std::time::SystemTime::now()
@@ -230,11 +228,17 @@ pub fn status(dir: &Path, now: i64) -> Result<Status, PkiError> {
         "intermediate.days_remaining {}",
         remaining.div_euclid(86_400)
     ));
-    if now >= intermediate.not_after || now < intermediate.not_before {
+    let state = rotation_state(
+        intermediate.not_before,
+        intermediate.not_after,
+        now,
+        DEFAULT_LEAF_VALIDITY_SECONDS,
+    );
+    if matches!(state, RotationState::Expired | RotationState::NotYetValid) {
         lines.push(
             "ALERTA: a intermediaria esta fora da validade; nenhuma folha sera emitida.".into(),
         );
-    } else if remaining < DEFAULT_LEAF_VALIDITY_SECONDS + ROTATION_MARGIN_SECONDS {
+    } else if matches!(state, RotationState::RotateSoon { .. }) {
         lines.push(
             "ALERTA: inicie a rotacao da intermediaria (restam menos de 180 dias mais a margem)."
                 .into(),
