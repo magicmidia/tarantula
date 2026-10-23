@@ -1,0 +1,18 @@
+# Ferramenta do laboratório visual (DEC-099). Fora do workspace do produto: não é entregue nem instalada.
+# Cargo.lock é copiado do workspace raiz por up.ps1 (versões idênticas às do SERVER); não versionar.
+[package]
+name = "tarantula-lab-helper"
+version = "0.0.0"
+edition = "2024"
+license = "UNLICENSED"
+publish = false
+
+[workspace]
+
+[dependencies]
+tarantula-server = { path = "../../../../Tarantula-SERVER" }
+ring = "=0.17.14"
+sqlx = { version = "=0.9.0", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres"] }
+tokio = { version = "=1.53.3", features = ["macros", "rt-multi-thread"] }
+totp-rs = { version = "=6.0.0", features = ["otpauth", "gen_secret", "zeroize"] }
+zeroize = { version = "=1.9.1", features = ["alloc"] }

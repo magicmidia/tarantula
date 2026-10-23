@@ -1,0 +1,170 @@
+<script setup lang="ts">
+import { Link, router } from '@inertiajs/vue3';
+import { computed } from 'vue';
+import AppLayout from '../../Components/AppLayout.vue';
+import HealthDonut, { type HealthRow } from '../../Components/HealthDonut.vue';
+import OrganizationsPanel from '../../Components/OrganizationsPanel.vue';
+import OverviewCard from '../../Components/OverviewCard.vue';
+import { ASSET_ADMIN_STATUS, ASSET_OBSERVED_STATUS } from '../../lib/labels';
+import { useNavigating } from '../../lib/navigating';
+
+type User = { id: string; username: string; display_name: string; is_global_administrator: boolean };
+type Organization = { id: string; name: string; status: 'active' | 'suspended'; revision: number };
+type Summary = {
+  total: number;
+  by_status: Record<string, number>;
+  by_observed_status: Record<string, number>;
+  by_vendor: { top: { vendor: string; count: number }[]; other_count: number; unspecified_count: number };
+};
+type Scope =
+  | { kind: 'none' }
+  | { kind: 'organization'; organization: { id: string; name: string } }
+  | { kind: 'all'; listed: number; included: number; failed: number; truncated: boolean };
+
+const props = defineProps<{
+  user: User | null; serverState: 'ready' | 'unavailable'; generatedAt: string;
+  scope: Scope | null; summary: Summary | null; problem: 'unavailable' | 'forbidden' | 'not_found' | null;
+  organizations: Organization[]; nextCursor?: string | null; success?: string | null;
+}>();
+
+const loading = useNavigating();
+const updatedAt = computed(() => new Date(props.generatedAt).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }));
+const organizationScope = computed(() => (props.scope?.kind === 'organization' ? props.scope.organization : null));
+const allScope = computed(() => (props.scope?.kind === 'all' ? props.scope : null));
+const devicesHref = computed(() => (organizationScope.value ? `/organizations/${encodeURIComponent(organizationScope.value.id)}/assets` : null));
+
+// Texto de escopo: sempre diz de onde vêm os números (organização, soma, truncamento).
+const scopeText = computed(() => {
+  if (organizationScope.value) return `Organização: ${organizationScope.value.name}`;
+  const all = allScope.value;
+  if (!all) return '';
+  const plural = (n: number) => `${n} ${n === 1 ? 'organização' : 'organizações'}`;
+  if (all.truncated) return `Todas as organizações: soma das primeiras ${all.listed} (há mais organizações além destas)`;
+  return `Todas as organizações: soma de ${plural(all.listed)}`;
+});
+const failureNotice = computed(() => {
+  const all = allScope.value;
+  if (!all || all.failed === 0) return '';
+  return `Os totais incluem ${all.included} de ${all.listed} organizações: ${all.failed} não responderam ao SERVER e ficaram de fora da soma.`;
+});
+
+// Estados observados em ordem fixa; a cor é só reforço: legenda leva rótulo, contagem e percentual.
+const OBSERVED_ORDER: { key: string; color: string; hatched?: boolean }[] = [
+  { key: 'reachable', color: 'var(--ok)' },
+  { key: 'unreachable', color: 'var(--err)' },
+  { key: 'degraded', color: 'var(--warn)' },
+  { key: 'auth_failed', color: 'var(--info)' },
+  { key: 'collection_failed', color: 'var(--err)', hatched: true }, // mesma família de falha de "Inalcançável", distinta pela hachura
+  { key: 'unknown', color: 'var(--mfg)' },
+];
+const health = computed<HealthRow[]>(() => OBSERVED_ORDER.map(({ key, color, hatched }) => ({
+  key, color, hatched, label: ASSET_OBSERVED_STATUS[key].label, count: props.summary?.by_observed_status[key] ?? 0,
+  href: devicesHref.value ? `${devicesHref.value}?observed_status=${key}` : null,
+})));
+
+const statusNote = computed(() => {
+  const parts = Object.entries(props.summary?.by_status ?? {}).filter(([, count]) => count > 0).map(([key, count]) => `${ASSET_ADMIN_STATUS[key]?.label ?? key}: ${count}`);
+  return parts.length ? parts : ['Nenhum dispositivo cadastrado'];
+});
+
+// Fabricantes: barras proporcionais ao maior grupo; "Outros" e "Não informado" são grupos neutros.
+const vendorRows = computed(() => {
+  const vendor = props.summary?.by_vendor;
+  if (!vendor) return [];
+  const rows = vendor.top.map((row) => ({ name: row.vendor, count: row.count, neutral: false }));
+  if (vendor.other_count > 0) rows.push({ name: 'Outros', count: vendor.other_count, neutral: true });
+  if (vendor.unspecified_count > 0) rows.push({ name: 'Não informado', count: vendor.unspecified_count, neutral: true });
+  return rows;
+});
+const vendorMax = computed(() => Math.max(1, ...vendorRows.value.map((row) => row.count)));
+
+const pendingKpis = [
+  { title: 'Em conformidade', note: 'sem dados de conformidade ainda' },
+  { title: 'Alertas críticos', note: 'sem dados de alertas ainda' },
+  { title: 'Jobs nas últimas 24 h', note: 'sem dados de execução ainda' },
+  { title: 'Mudanças de config', note: 'sem dados de coleta ainda' },
+];
+const errorText = computed(() => ({
+  unavailable: { title: 'Não foi possível consultar o SERVER', body: 'Os números da Visão geral não estão disponíveis agora. Nenhum valor é exibido sem confirmação do SERVER.', retry: true },
+  forbidden: { title: 'Sem permissão para ver esta organização', body: 'Sua conta não pode consultar os dispositivos desta organização. Escolha outra na barra superior ou peça acesso a um administrador.', retry: false },
+  not_found: { title: 'Organização não encontrada', body: 'O SERVER não encontrou esta organização, ou ela não está visível para sua conta. Escolha outra na barra superior.', retry: false },
+}[props.problem ?? 'unavailable']));
+</script>
+
+<template>
+  <AppLayout title="Visão geral" :user="user" :server-state="serverState">
+    <div class="screen" data-screen-label="Visão geral" :aria-busy="loading">
+      <div class="ov-toolbar">
+        <span v-if="scopeText" class="ov-scope">{{ scopeText }}</span>
+        <span class="ov-updated"><i class="ov-dot" aria-hidden="true"></i>Atualizado às {{ updatedAt }}</span>
+        <button class="ui-btn ui-btn-outline" type="button" @click="router.reload()">Atualizar</button>
+      </div>
+
+      <div v-if="problem" class="panel">
+        <div class="state state-error" role="alert">
+          <strong>{{ errorText.title }}</strong>
+          <span>{{ errorText.body }}</span>
+          <button v-if="errorText.retry" class="ui-btn ui-btn-outline" type="button" @click="router.reload()">Tentar novamente</button>
+        </div>
+      </div>
+
+      <div v-else-if="scope?.kind === 'none'" class="panel">
+        <div class="state">
+          <strong>Nenhuma organização disponível</strong>
+          <span>Sua conta ainda não tem vínculo com nenhuma organização, então não há dispositivos para resumir. Peça a um administrador que vincule sua conta.</span>
+        </div>
+      </div>
+
+      <template v-else-if="summary">
+        <p v-if="failureNotice" class="notice" data-tone="warn" role="status">{{ failureNotice }}</p>
+
+        <div class="ov-kpis">
+          <component :is="devicesHref ? Link : 'div'" v-bind="devicesHref ? { href: devicesHref } : {}" class="ov-kpi" :data-link="devicesHref ? '' : undefined">
+            <div class="ov-kpi-label">Dispositivos</div>
+            <div class="ov-kpi-value">{{ summary.total }}</div>
+            <div class="ov-kpi-note"><span v-for="part in statusNote" :key="part" class="ov-kpi-part">{{ part }}</span></div>
+          </component>
+          <div v-for="kpi in pendingKpis" :key="kpi.title" class="ov-kpi">
+            <div class="ov-kpi-label">{{ kpi.title }}</div>
+            <div class="ov-kpi-value ov-kpi-pending"><span aria-hidden="true">—</span><span class="sr-only">Sem dados</span></div>
+            <div class="ov-kpi-note">Em breve · {{ kpi.note }}</div>
+          </div>
+        </div>
+
+        <div class="ov-grid" data-min="300">
+          <OverviewCard class="ov-span2" title="Backups nas últimas 24 h" empty="Sem dados de coleta ainda: o histórico de backups chega com a onda de captura de configurações." />
+          <OverviewCard title="Saúde da frota">
+            <div v-if="summary.total === 0" class="ov-empty"><span>Nenhum dispositivo cadastrado.</span></div>
+            <HealthDonut v-else :rows="health" :total="summary.total" />
+            <p class="ov-footnote">Estado observado de cada dispositivo, como o SERVER o registrou.</p>
+          </OverviewCard>
+        </div>
+
+        <div class="ov-grid" data-min="280">
+          <OverviewCard title="Conformidade por site" empty="Sem dados de conformidade ainda: chega com a onda de políticas e conformidade." />
+          <OverviewCard title="Fila de sincronização" flush empty="Sem dados de sincronização ainda." />
+          <OverviewCard title="Por fabricante">
+            <div v-if="vendorRows.length === 0" class="ov-empty"><span>Nenhum fabricante informado nos dispositivos.</span></div>
+            <ul v-else class="ov-vendors" aria-label="Dispositivos por fabricante">
+              <li v-for="row in vendorRows" :key="row.name" class="ov-vendor">
+                <span class="ov-vendor-name" :title="row.name" :data-neutral="row.neutral || undefined">{{ row.name }}</span>
+                <span class="ov-bar" aria-hidden="true"><span class="ov-bar-fill" :data-neutral="row.neutral || undefined" :style="{ width: `${(row.count / vendorMax) * 100}%` }"></span></span>
+                <span class="ov-vendor-n mono">{{ row.count }}</span>
+              </li>
+            </ul>
+          </OverviewCard>
+        </div>
+
+        <div class="ov-grid" data-min="300">
+          <OverviewCard title="Alertas abertos" flush empty="Sem dados de alertas ainda." />
+          <OverviewCard title="Divergências recentes" flush empty="Sem dados de conformidade ainda: chega com a onda de políticas e conformidade." />
+          <OverviewCard title="Atividade recente" flush empty="A trilha de auditoria ainda não é exibida aqui.">
+            <template #aside><span class="ov-aside">auditoria</span></template>
+          </OverviewCard>
+        </div>
+
+        <OrganizationsPanel v-if="allScope" :user="user" :organizations="organizations" :next-cursor="nextCursor" :server-state="serverState" :success="success" base-path="/organizations" />
+      </template>
+    </div>
+  </AppLayout>
+</template>

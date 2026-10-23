@@ -1,0 +1,18 @@
+{
+  "scope": "Preparação documental e ferramentas; sem aplicação implementada",
+  "references_preserved": 10,
+  "local_document_links": 143,
+  "toml_files": 5,
+  "roles_high": 4,
+  "svg_files": 3,
+  "graph_nodes": 95,
+  "graph_edges": 147,
+  "mcp_local_calls": [
+    "initialize",
+    "list_tools",
+    "graph_stats",
+    "query_graph"
+  ],
+  "codex_chat_activation": "não confirmada",
+  "product_tests": "não aplicável nesta etapa"
+}

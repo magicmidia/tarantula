@@ -1,0 +1,1426 @@
+openapi: 3.1.1
+info:
+  title: Tarantula SERVER Administrative API
+  version: 1.0.0
+  description: >-
+    Contract for the currently implemented authentication, organization,
+    membership, asset-inventory and installation-settings slices. This document is intentionally limited to behavior
+    present in code; it is not the complete administrative API required for v1.
+servers:
+  - url: /api/v1
+security: []
+paths:
+  /auth/login:
+    post:
+      operationId: login
+      summary: Authenticate with local password and TOTP
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password, totp]
+              properties:
+                username:
+                  type: string
+                  maxLength: 64
+                  description: >-
+                    Login name as typed. The SERVER normalizes it (surrounding whitespace removed,
+                    lowercase, DEC-095) before lookup and before counting failed attempts, so every
+                    spelling of the same login shares one account and one lockout counter.
+                password: { type: string, maxLength: 1024, format: password }
+                totp: { type: string, pattern: '^\d{6}$' }
+      responses:
+        '200':
+          description: Authenticated; token is opaque and returned once.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [token, token_type, expires_in, must_change_password]
+                properties:
+                  token: { type: string, minLength: 64, maxLength: 64 }
+                  token_type: { const: Bearer }
+                  expires_in: { type: integer, const: 28800 }
+                  must_change_password:
+                    type: boolean
+                    description: >-
+                      DEC-108/111. True when, at this login, the remote password check applies to
+                      the account (active link to an active organization with the check on) and its
+                      current password was never checked remotely. The session is marked; the login
+                      does not fail. While the mark holds AND the rule still applies, every other
+                      operation of THIS session answers `403 password_change_required`; sessions
+                      opened before the check applied are never marked.
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '429': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /auth/password:
+    post:
+      operationId: changeCurrentPassword
+      summary: Change the authenticated account password with current password and TOTP
+      description: >-
+        Order: session, body format, local policy (`422 password_policy`), signed local list
+        (`422 password_blocked`), the current password and the TOTP code in one short transaction
+        (throttle and failures as usual; nothing is consumed, so a caller who cannot prove both
+        never reaches the service), then, only when the account has an active link to an active
+        organization with the remote check on (DEC-053/063/098/108), the k-anonymity query, made
+        outside any transaction and before the new password is hashed, and finally a second
+        transaction that locks the row and confirms the stored hash and last TOTP step did not
+        change (`409 password_change_conflict` and no effect otherwise). A compromised password
+        answers `422 password_blocked` and spends the TOTP step (one code, one query with a
+        definite answer); an unavailable service answers `503` and does not. The stored step only
+        moves forward. If the service cannot answer (network, timeout, malformed
+        or oversized answer, rejected endpoint) the answer is `503 remote_password_check_unavailable`
+        (fail closed): nothing changes, sessions stay valid and the TOTP step is not consumed; an
+        administrator may switch the check off for the organization. A successful change after a
+        clean answer marks the password as verified remotely; any other change marks it unverified.
+        This operation stays available while `403 password_change_required` blocks the others.
+        Only the first five hex characters of the SHA-1 reach the service; neither the password nor
+        the hash is stored, logged or audited.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [current_password, new_password, totp]
+              properties:
+                current_password: { type: string, maxLength: 1024, format: password }
+                new_password: { type: string, minLength: 15, maxLength: 1024, format: password }
+                totp: { type: string, pattern: '^\d{6}$' }
+      responses:
+        '204': { description: Password changed; all sessions were revoked. }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '429': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /auth/totp:
+    post:
+      operationId: rotateCurrentTotp
+      summary: Rotate the authenticated account TOTP after proving both factors
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [current_password, current_totp, new_secret_base32, new_totp]
+              properties:
+                current_password: { type: string, maxLength: 1024, format: password }
+                current_totp: { type: string, pattern: '^\\d{6}$' }
+                new_secret_base32: { type: string, minLength: 32, maxLength: 32, pattern: '^[A-Z2-7]{32}$' }
+                new_totp: { type: string, pattern: '^\\d{6}$' }
+      responses:
+        '204': { description: New factor validated; old sessions were revoked. }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '429': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /auth/me:
+    get:
+      operationId: getCurrentIdentity
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Current authenticated user.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, username, display_name, is_global_administrator, must_change_password]
+                properties:
+                  id: { type: string }
+                  username: { type: string }
+                  display_name: { type: string }
+                  is_global_administrator: { type: boolean }
+                  must_change_password:
+                    type: boolean
+                    description: >-
+                      The session gate (DEC-111): the session was marked at login AND the rule
+                      (active link, active organization, check on, password never verified) still
+                      holds now. Evaluated on every request, so switching the check off,
+                      suspending the organization, revoking the membership or changing the
+                      password releases the session at once. Available while the other operations
+                      answer `403 password_change_required`.
+                  password_check_organizations:
+                    type: array
+                    description: >-
+                      Present only while `must_change_password` is true: the ACTIVE organizations
+                      where the account has an ACTIVE membership and the check is on, so an
+                      administrator knows where to switch it off.
+                    items:
+                      type: object
+                      required: [id, name]
+                      properties:
+                        id: { type: string }
+                        name: { type: string }
+        '401': { $ref: '#/components/responses/Problem' }
+  /auth/logout:
+    post:
+      operationId: logout
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: Session revoked. }
+        '401': { $ref: '#/components/responses/Problem' }
+  /users:
+    get:
+      operationId: listUsers
+      summary: List installation accounts (global administrator only)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/PageLimit'
+      responses:
+        '200':
+          description: Accounts in this SERVER installation.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AccountPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: createUser
+      summary: Create an account after validating its password and initial TOTP (global administrator only)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 128 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, display_name, password, totp_secret_base32, totp_code, is_global_administrator]
+              properties:
+                username:
+                  type: string
+                  minLength: 3
+                  maxLength: 64
+                  pattern: '^[a-z0-9][a-z0-9._-]*$'
+                  description: >-
+                    Normalized before validation (surrounding whitespace removed, lowercase, DEC-095);
+                    length and pattern apply to the normalized form, which is what is stored and
+                    returned. Unique after normalization: another spelling of an existing login
+                    answers 409 `username_exists`.
+                email: { type: [string, 'null'], maxLength: 254, format: email }
+                display_name: { type: string, minLength: 1, maxLength: 120 }
+                password: { type: string, minLength: 15, maxLength: 1024, format: password }
+                totp_secret_base32: { type: string, minLength: 32, maxLength: 32, pattern: '^[A-Z2-7]{32}$', writeOnly: true }
+                totp_code: { type: string, pattern: '^\d{6}$', writeOnly: true }
+                is_global_administrator: { type: boolean }
+      responses:
+        '201':
+          description: Account persisted after initial TOTP validation. Secrets are never returned.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Account' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /users/{userId}:
+    parameters:
+      - name: userId
+        in: path
+        required: true
+        schema: { type: string }
+    patch:
+      operationId: changeUserStatus
+      summary: Suspend or reactivate a local account (global administrator only)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: If-Match
+          in: header
+          required: true
+          schema: { type: string, example: '"2"' }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 128 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status: { type: string, enum: [active, suspended] }
+      responses:
+        '200':
+          description: Account status changed and its sessions were revoked when suspended.
+          headers:
+            ETag: { schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Account' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+  /instance:
+    get:
+      operationId: getInstanceSettings
+      summary: Read the installation-wide general settings
+      description: >-
+        Any active session may read name, locale and time zone (the name is shown in the
+        application shell). `public_url` and `updated_by` are administrative data: the keys are
+        returned to global administrators only and are absent for every other session.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Current settings.
+          headers:
+            ETag: { schema: { type: string, example: '"3"' }, description: 'Current revision, quoted.' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/InstanceSettings' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    patch:
+      operationId: changeInstanceSettings
+      summary: Change the general settings (global administrator only)
+      description: >-
+        Omitted fields keep their value. `public_url` is cleared with `clear_fields: [public_url]`
+        (the only clearable field); an explicit `null` in any other field answers 400. Retrying the same request with the same Idempotency-Key
+        replays the stored response; the key reused with a different request answers 409. A stale
+        `If-Match` answers 412 and changes nothing. The audit trail records the changed field
+        names and the new revision, never the values. The time zone only sets the default for
+        displaying times; it does not change how trusted time is determined.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IfMatch' }
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/InstanceSettingsPatch' }
+      responses:
+        '200':
+          description: Settings changed (or stored response replayed).
+          headers:
+            ETag: { schema: { type: string, example: '"4"' }, description: 'New revision, quoted.' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/InstanceSettings' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /password-check:
+    get:
+      operationId: getPasswordCheckSettings
+      summary: Read the installation settings of the remote password check (global administrator only)
+      description: >-
+        DEC-108. The endpoint and timeout are installation-wide; organizations only switch the
+        check on or off. `endpoint` and `timeout_ms` are the stored overrides (null = default);
+        `effective_*` are what the SERVER uses (default service
+        `https://api.pwnedpasswords.com/range`, default timeout 3000 ms).
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Current settings.
+          headers:
+            ETag: { schema: { type: string, example: '"1"' }, description: 'Current revision, quoted.' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PasswordCheckSettings' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    patch:
+      operationId: changePasswordCheckSettings
+      summary: Change the endpoint and/or timeout of the remote password check (global administrator only)
+      description: >-
+        Omitted fields keep their value; `null` or an empty `endpoint` clears the override. The
+        endpoint is validated and stored normalized: https only, a DNS name (IP literals of any
+        kind, `localhost`, userinfo, query, fragment and `%` are refused), https on port 443 only
+        (an explicit `:443` is accepted and dropped; any other port is refused, DEC-110), path of
+        unreserved characters. The service must be reachable at a PUBLIC IP address with a
+        certificate from a public CA (DEC-110): whether the name resolves to public addresses
+        only is decided at connection time, and there is no allow list of private ranges nor CA
+        bundle. The same Idempotency-Key replays the stored response (409 when reused for a
+        different request); a stale `If-Match` answers 412. The audit trail
+        (`password_check.settings_updated`) records the revision and the changed field names,
+        never the values.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IfMatch' }
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PasswordCheckSettingsPatch' }
+      responses:
+        '200':
+          description: Settings changed (or stored response replayed).
+          headers:
+            ETag: { schema: { type: string, example: '"2"' }, description: 'New revision, quoted.' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PasswordCheckSettings' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/password-check:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getOrganizationPasswordCheck
+      summary: Read the remote password check switch of an organization
+      description: >-
+        Global administrator, or organization administrator with an active link to the (active)
+        organization; everyone else answers 403 (404 for a global administrator and an unknown
+        organization). Without a stored row the switch is off at revision 1. Not subject to
+        `403 password_change_required` (the way out when the service is down, DEC-063).
+        `affected_accounts` (GET only) counts the active accounts with an active membership whose
+        password was never checked remotely: how many will be asked to change it at their next
+        login once the check is on. The read is audited (`organization.password_check_listed`)
+        only for a global administrator WITHOUT an active membership in the organization (DEC-105).
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Current switch.
+          headers:
+            ETag: { schema: { type: string, example: '"1"' }, description: 'Current revision, quoted.' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationPasswordCheck' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    patch:
+      operationId: changeOrganizationPasswordCheck
+      summary: Switch the remote password check on or off for an organization
+      description: >-
+        Off by default. While on, every account with an active link to this (active) organization
+        that changes its password is checked, and accounts whose password was never checked
+        remotely must change it after their NEXT LOGIN (`403 password_change_required` on the
+        sessions created from then on, see `/auth/me`; sessions already open are not affected). Switching it off releases them at once (derived live). Authority as in GET;
+        a suspended organization can only be changed by a global administrator. The same
+        Idempotency-Key replays the stored response (409 for a different request); a stale
+        `If-Match` answers 412. Audit action `organization.password_check_toggled` with the new
+        state and revision.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IfMatch' }
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [enabled]
+              additionalProperties: false
+              properties:
+                enabled: { type: boolean }
+      responses:
+        '200':
+          description: Switch changed (or stored response replayed).
+          headers:
+            ETag: { schema: { type: string, example: '"2"' }, description: 'New revision, quoted.' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationPasswordCheck' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /recovery-material:
+    get:
+      operationId: getRecoveryMaterialState
+      summary: Read whether the installation has an active recovery material (global administrator only)
+      description: >-
+        DEC-097/DEC-107. Returns metadata only: whether an active recovery material exists, when
+        and how it was created and its revision. The material itself and its digest never leave the
+        database; issuing and rotating it are console-only operations (they need a global
+        administrator's password and TOTP at the SERVER console), so this endpoint lets the
+        interface warn that no material exists. Not audited, like every read of installation-level
+        data (it is not organization data, DEC-105). Other sessions answer 403.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Current state.
+          headers:
+            ETag: { schema: { type: string, example: '"2"' }, description: 'Current revision, quoted; "0" when no material exists.' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RecoveryMaterialState' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations:
+    get:
+      operationId: listOrganizations
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/PageLimit'
+      responses:
+        '200':
+          description: Organizations visible to the authenticated identity.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: createOrganization
+      summary: Create an organization (global administrator only)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 128 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 160 }
+      responses:
+        '201':
+          description: Organization created; retries with the same key and request replay this response.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Organization' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}:
+    parameters:
+      - name: organizationId
+        in: path
+        required: true
+        schema: { type: string }
+    patch:
+      operationId: changeOrganizationStatus
+      summary: Suspend or reactivate an organization (global administrator only)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: If-Match
+          in: header
+          required: true
+          schema: { type: string, example: '"2"' }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 128 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [status]
+              properties:
+                status: { type: string, enum: [active, suspended] }
+      responses:
+        '200':
+          description: Organization status changed; existing users retain access to other organizations.
+          headers:
+            ETag: { schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Organization' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/memberships:
+    parameters:
+      - name: organizationId
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      operationId: listOrganizationMemberships
+      summary: List members for a global or organization administrator
+      description: >-
+        Read audit (DEC-105): `membership.listed` only for a global administrator without an active
+        membership in an active organization.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/PageLimit'
+      responses:
+        '200':
+          description: Memberships ordered by account name.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/MembershipPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: createOrganizationMembership
+      summary: Link an existing active user and assign a local role
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 128 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, role]
+              properties:
+                username: { type: string, maxLength: 64, description: 'Login as typed; normalized like the login endpoint (DEC-095).' }
+                role: { $ref: '#/components/schemas/LocalRole' }
+      responses:
+        '201':
+          description: Membership created; retry with the same key returns the same membership.
+          headers:
+            ETag: { schema: { type: string, example: '"1"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Membership' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/memberships/{userId}:
+    parameters:
+      - name: organizationId
+        in: path
+        required: true
+        schema: { type: string }
+      - name: userId
+        in: path
+        required: true
+        schema: { type: string }
+    patch:
+      operationId: updateOrganizationMembership
+      summary: Change a local role or revoke/reactivate a membership
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: If-Match
+          in: header
+          required: true
+          schema: { type: string, example: '"3"' }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 128 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [role, status]
+              properties:
+                role: { $ref: '#/components/schemas/LocalRole' }
+                status: { type: string, enum: [active, revoked] }
+      responses:
+        '200':
+          description: Membership updated.
+          headers:
+            ETag: { schema: { type: string, example: '"4"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Membership' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/assets/summary:
+    parameters:
+      - name: organizationId
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      operationId: summarizeOrganizationAssets
+      summary: Inventory aggregates for the overview
+      description: >-
+        Counts computed in the database for the organization: total, per administrative status,
+        per observed status and per vendor. Same authorization, row-level security and session
+        refresh as the listing. Read audit (DEC-105): it records `asset.summarized` only when a global
+        administrator reads an organization they have no active membership in (a membership in a
+        suspended organization does not count); member reads leave no event. An organization the
+        caller cannot see answers 404. Every status key is always present, zeros included. Vendors are
+        grouped by their stored value (exact spelling); `top` has at most 8 entries ordered by
+        count descending, then vendor name by byte value; `other_count` is the number of assets
+        with a vendor that are not in `top`; assets without a vendor are `unspecified_count`.
+        total = sum(by_status) = sum(by_observed_status) = sum(top) + other_count + unspecified_count.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Aggregates.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AssetSummary' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/assets:
+    parameters:
+      - name: organizationId
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      operationId: listOrganizationAssets
+      summary: List assets using organization-scoped keyset pagination
+      description: >-
+        Read audit (DEC-105), same rule as the summary: it records `asset.listed` only when a global
+        administrator reads an organization they have no active membership in (a membership in a
+        suspended organization does not count); member reads leave
+        no event.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: cursor
+          in: query
+          required: false
+          schema: { type: string, pattern: '^[a-f0-9]+$' }
+        - name: limit
+          in: query
+          required: false
+          schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+        - name: q
+          in: query
+          required: false
+          description: Literal case-insensitive search in hostname, display name, management IP, vendor, model or site.
+          schema: { type: string, maxLength: 128 }
+        - name: status
+          in: query
+          required: false
+          schema: { type: string, enum: [planned, active, maintenance, decommissioning, decommissioned] }
+        - name: observed_status
+          in: query
+          required: false
+          schema: { type: string, enum: [unknown, reachable, unreachable, degraded, auth_failed, collection_failed] }
+      responses:
+        '200':
+          description: Assets and optional next-page cursor.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AssetPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: createOrganizationAsset
+      summary: Create an asset (global administrator, organization administrator, or operator)
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 128 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AssetInput' }
+      responses:
+        '201':
+          description: Asset created; same-key replay returns the original result.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Asset' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/assets/{assetId}:
+    parameters:
+      - name: organizationId
+        in: path
+        required: true
+        schema: { type: string }
+      - name: assetId
+        in: path
+        required: true
+        schema: { type: string }
+    patch:
+      operationId: updateOrganizationAsset
+      summary: Edit an asset with optimistic revision and idempotency checks
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: If-Match
+          in: header
+          required: true
+          schema: { type: string, example: '"3"' }
+        - name: Idempotency-Key
+          in: header
+          required: true
+          schema: { type: string, minLength: 1, maxLength: 128 }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AssetPatch' }
+      responses:
+        '200':
+          description: Asset updated; revision is incremented.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Asset' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/status-schedules:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listStatusSchedules
+      summary: List status schedules for an organization
+      description: >-
+        Restricted to the global administrator or an organization administrator. Uses keyset pagination.
+        Read audit (DEC-105): `status_schedule.listed` only for a global administrator without an active membership in an active organization.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
+      responses:
+        '200': { description: Current page of status schedules. }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: createStatusSchedule
+      summary: Create an authorized TCP status schedule
+      description: The destination is read from the asset management IP; a request cannot choose a host.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [agent_instance_id, asset_id, port, interval_seconds, next_due_at_unix_seconds, expires_at_unix_seconds, timeout_millis]
+              properties:
+                agent_instance_id: { type: string, pattern: '^[0-9a-fA-F]{32}$' }
+                asset_id: { type: string, minLength: 1, maxLength: 64 }
+                port: { type: integer, minimum: 1, maximum: 65535 }
+                interval_seconds: { type: integer, minimum: 1, maximum: 31536000 }
+                next_due_at_unix_seconds: { type: integer, minimum: 0 }
+                expires_at_unix_seconds: { type: integer, minimum: 1 }
+                timeout_millis: { type: integer, minimum: 1, maximum: 30000 }
+      responses:
+        '201': { description: Schedule created at revision 1. }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/agent-enrollment-grants:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listAgentEnrollmentGrants
+      summary: List enrollment grants without returning their secrets
+      description: >-
+        Restricted to the global administrator or an organization administrator. Tokens are never returned by list operations.
+        Read audit (DEC-105): `agent_enrollment_grant.listed` only for a global administrator without an active membership in an active organization.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: cursor, in: query, required: false, schema: { type: string, maxLength: 256 } }
+        - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 100, default: 50 } }
+      responses:
+        '200':
+          description: Enrollment grant metadata.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data, next_cursor]
+                properties:
+                  data: { type: array, items: { $ref: '#/components/schemas/AgentEnrollmentGrant' } }
+                  next_cursor: { type: [string, 'null'] }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: issueAgentEnrollmentGrant
+      summary: Issue a one-time enrollment grant
+      description: The secret is returned only on first success. Replaying the same idempotency key and request returns metadata with a null token; revoke and issue a new grant if the original response was lost.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: Idempotency-Key, in: header, required: true, schema: { type: string, minLength: 8, maxLength: 128 } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                expires_in_seconds: { type: integer, minimum: 60, maximum: 86400, default: 1800 }
+      responses:
+        '201':
+          description: Grant created. The secret is present only in this response.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AgentEnrollmentGrantIssue' }
+        '200':
+          description: Idempotent replay; enrollment_token is null because secrets are not retained for redisplay.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AgentEnrollmentGrantIssue' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/agent-enrollment-grants/{grantId}:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: grantId, in: path, required: true, schema: { type: string, pattern: '^[0-9a-fA-F]{32}$' } }
+    delete:
+      operationId: revokeAgentEnrollmentGrant
+      summary: Revoke an unused enrollment grant
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: Grant revoked, expired, consumed or already absent in this organization; operation is idempotent. }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/status-agents:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listStatusAgents
+      summary: List active agents that can receive status schedules
+      description: >-
+        Restricted to the global administrator or an organization administrator. Includes only active identity and organization bindings; last_seen_at_unix_seconds is null until the agent connects.
+        Read audit (DEC-105): `status_agents.listed` only for a global administrator without an active membership in an active organization.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200': { description: Active agent bindings for the organization. }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/status-schedules/{scheduleId}:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: scheduleId, in: path, required: true, schema: { type: string, minLength: 1, maxLength: 64 } }
+    patch:
+      operationId: updateStatusSchedule
+      summary: Update or reactivate a status schedule
+      description: Requires the current revision through If-Match. A successful update increments the revision and activates the schedule, including when its preceding revision was revoked.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [agent_instance_id, asset_id, port, interval_seconds, next_due_at_unix_seconds, expires_at_unix_seconds, timeout_millis]
+              properties:
+                agent_instance_id: { type: string, pattern: '^[0-9a-fA-F]{32}$' }
+                asset_id: { type: string, minLength: 1, maxLength: 64 }
+                port: { type: integer, minimum: 1, maximum: 65535 }
+                interval_seconds: { type: integer, minimum: 1, maximum: 31536000 }
+                next_due_at_unix_seconds: { type: integer, minimum: 0 }
+                expires_at_unix_seconds: { type: integer, minimum: 1 }
+                timeout_millis: { type: integer, minimum: 1, maximum: 30000 }
+      responses:
+        '200': { description: Schedule updated and activated at the incremented revision. }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    delete:
+      operationId: revokeStatusSchedule
+      summary: Revoke a status schedule
+      description: Increments the revision; a tombstone is sent to the AGENT on its next successful mTLS synchronization.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      responses:
+        '200': { description: Schedule revoked; response includes the incremented revision. }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+components:
+  parameters:
+    Cursor:
+      name: cursor
+      in: query
+      required: false
+      schema: { type: string, maxLength: 1024 }
+      description: Opaque keyset cursor returned by the preceding page.
+    PageLimit:
+      name: limit
+      in: query
+      required: false
+      schema: { type: integer, minimum: 1, maximum: 100, default: 50 }
+      description: Page size; omitted values use 50.
+    IdempotencyKey:
+      name: Idempotency-Key
+      in: header
+      required: true
+      schema: { type: string, minLength: 1, maxLength: 128 }
+    IfMatch:
+      name: If-Match
+      in: header
+      required: true
+      schema: { type: string, pattern: '^"[1-9][0-9]*"$' }
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+  schemas:
+    AgentEnrollmentGrant:
+      type: object
+      required: [grant_id, status, issued_at_unix_seconds, expires_at_unix_seconds, consumed_at_unix_seconds, revoked_at_unix_seconds]
+      properties:
+        grant_id: { type: string, pattern: '^[0-9a-f]{32}$' }
+        status: { type: string, enum: [issued, consumed, revoked, expired] }
+        issued_at_unix_seconds: { type: integer }
+        expires_at_unix_seconds: { type: integer }
+        consumed_at_unix_seconds: { type: [integer, 'null'] }
+        revoked_at_unix_seconds: { type: [integer, 'null'] }
+    AgentEnrollmentGrantIssue:
+      type: object
+      required: [grant_id, status, expires_at_unix_seconds, enrollment_token]
+      properties:
+        grant_id: { type: string, pattern: '^[0-9a-f]{32}$' }
+        status: { type: string, enum: [issued, consumed, revoked, expired] }
+        expires_at_unix_seconds: { type: integer }
+        enrollment_token: { type: [string, 'null'], pattern: '^TARENR_[0-9a-f]{64}$' }
+    Organization:
+      type: object
+      required: [id, name, status, revision]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        status: { type: string, enum: [active, suspended] }
+        revision: { type: integer, minimum: 1 }
+    OrganizationPage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/Organization' } }
+        next_cursor: { type: [string, 'null'] }
+    Account:
+      type: object
+      required: [id, username, display_name, is_global_administrator, status, revision]
+      properties:
+        id: { type: string }
+        username: { type: string }
+        email: { type: [string, 'null'], format: email }
+        display_name: { type: string }
+        is_global_administrator: { type: boolean }
+        status: { type: string, enum: [active, suspended] }
+        revision: { type: integer, minimum: 1 }
+    AccountPage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/Account' } }
+        next_cursor: { type: [string, 'null'] }
+    LocalRole:
+      type: string
+      enum: [organization_administrator, operator, reader]
+    Membership:
+      type: object
+      required: [user_id, username, display_name, role, status, revision]
+      properties:
+        user_id: { type: string }
+        username: { type: string }
+        display_name: { type: string }
+        role: { $ref: '#/components/schemas/LocalRole' }
+        status: { type: string, enum: [active, revoked] }
+        revision: { type: integer, minimum: 1 }
+    MembershipPage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/Membership' } }
+        next_cursor: { type: [string, 'null'] }
+    Asset:
+      type: object
+      required: [id, organization_id, hostname, display_name, status, observed_status, tags, custom_fields, revision]
+      properties:
+        id: { type: string }
+        organization_id: { type: string }
+        hostname: { type: string, maxLength: 253 }
+        display_name: { type: string, maxLength: 120 }
+        management_ip: { type: [string, 'null'], format: ip }
+        vendor: { type: [string, 'null'], maxLength: 160 }
+        platform: { type: [string, 'null'], maxLength: 160 }
+        model: { type: [string, 'null'], maxLength: 160 }
+        serial_number: { type: [string, 'null'], maxLength: 160 }
+        os_version: { type: [string, 'null'], maxLength: 160 }
+        site: { type: [string, 'null'], maxLength: 160 }
+        rack: { type: [string, 'null'], maxLength: 160 }
+        tenant: { type: [string, 'null'], maxLength: 160 }
+        asset_role: { type: [string, 'null'], maxLength: 160 }
+        environment: { type: [string, 'null'], maxLength: 160 }
+        criticality: { type: [string, 'null'], maxLength: 160 }
+        status: { type: string, enum: [planned, active, maintenance, decommissioning, decommissioned] }
+        observed_status: { type: string, enum: [unknown, reachable, unreachable, degraded, auth_failed, collection_failed] }
+        tags: { type: array, maxItems: 32, items: { type: string, maxLength: 64 } }
+        custom_fields: { type: object, maxProperties: 128 }
+        revision: { type: integer, minimum: 1 }
+    AssetSummary:
+      type: object
+      required: [total, by_status, by_observed_status, by_vendor]
+      properties:
+        total: { type: integer, minimum: 0 }
+        by_status:
+          type: object
+          required: [planned, active, maintenance, decommissioning, decommissioned]
+          properties:
+            planned: { type: integer, minimum: 0 }
+            active: { type: integer, minimum: 0 }
+            maintenance: { type: integer, minimum: 0 }
+            decommissioning: { type: integer, minimum: 0 }
+            decommissioned: { type: integer, minimum: 0 }
+        by_observed_status:
+          type: object
+          required: [unknown, reachable, unreachable, degraded, auth_failed, collection_failed]
+          properties:
+            unknown: { type: integer, minimum: 0 }
+            reachable: { type: integer, minimum: 0 }
+            unreachable: { type: integer, minimum: 0 }
+            degraded: { type: integer, minimum: 0 }
+            auth_failed: { type: integer, minimum: 0 }
+            collection_failed: { type: integer, minimum: 0 }
+        by_vendor:
+          type: object
+          required: [top, other_count, unspecified_count]
+          properties:
+            top:
+              type: array
+              maxItems: 8
+              items:
+                type: object
+                required: [vendor, count]
+                properties:
+                  vendor: { type: string }
+                  count: { type: integer, minimum: 1 }
+            other_count: { type: integer, minimum: 0 }
+            unspecified_count: { type: integer, minimum: 0 }
+    AssetPage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/Asset' } }
+        next_cursor: { type: [string, 'null'] }
+    AssetInput:
+      type: object
+      required: [hostname]
+      properties:
+        hostname: { type: string, minLength: 1, maxLength: 253 }
+        display_name: { type: [string, 'null'], maxLength: 120 }
+        management_ip: { type: [string, 'null'], format: ip }
+        vendor: { type: [string, 'null'], maxLength: 160 }
+        platform: { type: [string, 'null'], maxLength: 160 }
+        model: { type: [string, 'null'], maxLength: 160 }
+        serial_number: { type: [string, 'null'], maxLength: 160 }
+        os_version: { type: [string, 'null'], maxLength: 160 }
+        site: { type: [string, 'null'], maxLength: 160 }
+        rack: { type: [string, 'null'], maxLength: 160 }
+        tenant: { type: [string, 'null'], maxLength: 160 }
+        asset_role: { type: [string, 'null'], maxLength: 160 }
+        environment: { type: [string, 'null'], maxLength: 160 }
+        criticality: { type: [string, 'null'], maxLength: 160 }
+        status: { type: string, enum: [planned, active, maintenance, decommissioning, decommissioned], default: planned }
+        tags: { type: array, maxItems: 32, items: { type: string, maxLength: 64 } }
+        custom_fields: { type: object }
+    AssetPatch:
+      type: object
+      minProperties: 1
+      properties:
+        hostname: { type: string, maxLength: 253 }
+        display_name: { type: string, maxLength: 120 }
+        management_ip: { type: [string, 'null'], format: ip }
+        vendor: { type: [string, 'null'], maxLength: 160 }
+        platform: { type: [string, 'null'], maxLength: 160 }
+        model: { type: [string, 'null'], maxLength: 160 }
+        serial_number: { type: [string, 'null'], maxLength: 160 }
+        os_version: { type: [string, 'null'], maxLength: 160 }
+        site: { type: [string, 'null'], maxLength: 160 }
+        rack: { type: [string, 'null'], maxLength: 160 }
+        tenant: { type: [string, 'null'], maxLength: 160 }
+        asset_role: { type: [string, 'null'], maxLength: 160 }
+        environment: { type: [string, 'null'], maxLength: 160 }
+        criticality: { type: [string, 'null'], maxLength: 160 }
+        status: { type: string, enum: [planned, active, maintenance, decommissioning, decommissioned] }
+        tags: { type: array, maxItems: 32, items: { type: string, maxLength: 64 } }
+        custom_fields: { type: object }
+        clear_fields: { type: array, items: { type: string, enum: [management_ip, vendor, platform, model, serial_number, os_version, site, rack, tenant, asset_role, environment, criticality] } }
+    InstanceSettings:
+      type: object
+      required: [instance_name, timezone, locale, revision, updated_at_unix_seconds]
+      properties:
+        instance_name: { type: string, minLength: 1, maxLength: 80, default: Tarantula }
+        public_url:
+          type: [string, 'null']
+          maxLength: 2048
+          pattern: '^https?://'
+          description: >-
+            Present (string or null when unset) for global administrators only; absent for other
+            sessions. Informational only: clients must not use it for redirects and must not
+            render it as raw HTML. Normalized (lowercase scheme and host, default port and lone
+            trailing slash removed); never carries credentials or a fragment; path and query
+            contain only characters close to RFC 3986 (no brackets outside the host, valid %XX).
+        timezone:
+          type: string
+          maxLength: 64
+          default: America/Sao_Paulo
+          description: IANA zone name known to the database; display default only.
+        locale: { type: string, enum: [pt-BR], default: pt-BR }
+        revision: { type: integer, minimum: 1 }
+        updated_at_unix_seconds: { type: integer }
+        updated_by: { type: string, description: 'Present for global administrators only; absent for other sessions and before the first change.' }
+    PasswordCheckSettings:
+      type: object
+      required: [endpoint, effective_endpoint, timeout_ms, effective_timeout_ms, revision, updated_at_unix_seconds, updated_by]
+      properties:
+        endpoint: { type: [string, 'null'], maxLength: 2048, description: 'Stored override, normalized; null = the default service.' }
+        effective_endpoint: { type: string, description: 'The base URL in use; the SERVER requests {base}/{first 5 hex of the SHA-1}.' }
+        timeout_ms: { type: [integer, 'null'], minimum: 1, maximum: 30000 }
+        effective_timeout_ms: { type: integer, minimum: 1, maximum: 30000, description: 'Total deadline for DNS, connection, TLS and body.' }
+        revision: { type: integer, minimum: 1 }
+        updated_at_unix_seconds: { type: integer }
+        updated_by: { type: [string, 'null'] }
+    PasswordCheckSettingsPatch:
+      type: object
+      minProperties: 1
+      additionalProperties: false
+      properties:
+        endpoint: { type: [string, 'null'], maxLength: 2048, description: 'https://dns-name[/path] on port 443 (an explicit :443 is accepted); null or empty clears the override. Invalid values answer 400 with `errors.endpoint` = `invalid_format`.' }
+        timeout_ms: { type: [integer, 'null'], minimum: 1, maximum: 30000, description: 'null clears the override. Out of range answers 400 with `errors.timeout_ms` = `out_of_range`.' }
+    OrganizationPasswordCheck:
+      type: object
+      required: [organization_id, enabled, revision, updated_at_unix_seconds]
+      properties:
+        organization_id: { type: string }
+        enabled: { type: boolean }
+        revision: { type: integer, minimum: 1 }
+        updated_at_unix_seconds: { type: integer }
+        affected_accounts: { type: integer, minimum: 0, description: 'GET only.' }
+        updated_by: { type: [string, 'null'], description: 'Present for global administrators only.' }
+    RecoveryMaterialState:
+      type: object
+      required: [state, revision]
+      properties:
+        state: { type: string, enum: [none, active] }
+        created_at_unix_seconds: { type: integer, description: 'Present only when state is active.' }
+        origin: { type: string, enum: [bootstrap, rotation, recovery], description: 'Present only when state is active: bootstrap (first administrator), rotation (issued or rotated at the console) or recovery (replacement created by a recovery).' }
+        revision: { type: integer, minimum: 0, description: 'Increases with every new material; 0 when none exists.' }
+    InstanceSettingsPatch:
+      type: object
+      minProperties: 1
+      additionalProperties: false
+      properties:
+        instance_name: { type: string, minLength: 1, maxLength: 80, description: 'Trimmed; no control, zero-width, bidirectional, line/paragraph separator, word-joiner, soft-hyphen or BOM characters (U+00AD, U+061C, U+200B-U+200F, U+2028-U+202E, U+2060-U+2064, U+2066-U+2069, U+FEFF). Never null.' }
+        public_url: { type: string, maxLength: 2048, description: 'http or https, ASCII (punycode hosts), no user information, no fragment; path and query only characters close to RFC 3986 (unreserved, reserved except brackets, valid %XX); a host whose last label is numeric (decimal or 0x-hex, as a WHATWG parser would read an IPv4 address) must be a strict dotted-decimal IPv4 address. Never null: use clear_fields to remove it.' }
+        timezone: { type: string, maxLength: 64, description: 'IANA name such as America/Sao_Paulo; unknown names answer 400 with `errors.timezone` = `unknown_timezone`.' }
+        locale: { type: string, enum: [pt-BR] }
+        clear_fields: { type: array, maxItems: 1, items: { type: string, enum: [public_url] } }
+    Problem:
+      type: object
+      required: [type, title, status, detail, code]
+      properties:
+        type: { type: string, format: uri-reference }
+        title: { type: string }
+        status: { type: integer }
+        detail: { type: string }
+        code: { type: string }
+        errors:
+          type: object
+          description: >-
+            RFC 9457 extension member, present only on `400 invalid_request` problems caused by
+            invalid body fields or query parameters (accounts, organizations, memberships,
+            status changes, assets, status schedules, installation settings, list filters and
+            cursors). Maps each failing field name to a short, stable code. It never carries the
+            submitted value or internal text, so it is safe to show next to the field. Clients
+            must ignore unknown codes and fall back to `detail`. Absent on other problems and
+            when the failure is not attributable to one field (for example an empty patch, a
+            missing or malformed header, or a malformed JSON body).
+          additionalProperties:
+            type: string
+            enum:
+              - required
+              - too_long
+              - too_many
+              - too_large
+              - duplicate
+              - invalid_format
+              - invalid_value
+              - invalid_ip
+              - out_of_range
+              - before_next_due
+              - expired
+              - unsupported
+              - unknown_timezone
+              - conflicts_with_clear
+              - not_schedulable
+              - not_active
+          examples:
+            - { management_ip: invalid_ip, tags: too_many }
+      examples:
+        - type: about:blank
+          title: Invalid request
+          status: 400
+          detail: The request is missing required or valid fields.
+          code: invalid_request
+          errors: { management_ip: invalid_ip, tags: too_many }
+  responses:
+    Problem:
+      description: >-
+        Error response using RFC 9457 media type. Validation failures (`400 invalid_request`)
+        may carry `errors` (field to short code). Password failures answer
+        `422 password_policy` (fewer than 15 characters or more than 1024 bytes) or
+        `422 password_blocked` (listed in the signed local blocklist, or reported by the remote
+        check when it is on for the account), without `errors`. While the session is gated
+        (DEC-108/111: marked at login and the rule still holds), every operation except `GET /auth/me`, `POST /auth/logout`,
+        `POST /auth/password` and the organization password-check switch answers
+        `403 password_change_required`.
+        A request body that is not valid JSON for the operation (malformed, missing or mistyped
+        member, missing or wrong `Content-Type`) answers `400 invalid_request` without `errors`
+        and without echoing any part of the body; no `415` is emitted. The same answer
+        covers a malformed query string (`?limit=abc`, out-of-range number) and an undecodable path
+        parameter. For every operation that requires a session, authentication is evaluated before
+        any of this, so an unauthenticated caller always gets `401`. (`POST /auth/login` has no
+        session to check; its malformed body answers `400`.) A body above the
+        route limit answers `413 payload_too_large`.
+      content:
+        application/problem+json:
+          schema: { $ref: '#/components/schemas/Problem' }
+          examples:
+            fieldErrors:
+              summary: Invalid fields on asset creation
+              value:
+                type: about:blank
+                title: Invalid request
+                status: 400
+                detail: The request is missing required or valid fields.
+                code: invalid_request
+                errors: { hostname: invalid_format, management_ip: invalid_ip, tags: too_many }
+            passwordPolicy:
+              summary: Password below the policy
+              value:
+                type: about:blank
+                title: Password does not meet policy
+                status: 422
+                detail: Choose a password with at least 15 characters and no more than 1024 bytes.
+                code: password_policy
+            remotePasswordCheckUnavailable:
+              summary: The remote password check is on and could not answer (fail closed)
+              value:
+                type: about:blank
+                title: Password check unavailable
+                status: 503
+                detail: The password cannot be verified right now. Try again later or ask an administrator.
+                code: remote_password_check_unavailable
+            passwordChangeRequired:
+              summary: The account must change a password never checked remotely
+              value:
+                type: about:blank
+                title: Password change required
+                status: 403
+                detail: Change your password before using other operations.
+                code: password_change_required
+            passwordBlocked:
+              summary: Password in the signed blocklist
+              value:
+                type: about:blank
+                title: Password is blocked
+                status: 422
+                detail: "Choose a different password: this one was found in a list of compromised passwords."
+                code: password_blocked

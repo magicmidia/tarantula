@@ -1,0 +1,12 @@
+# Copy to a private .local/homologacao/t5 path, replace placeholders there.
+# Do not bind monitoring or a cluster listener to a public interface.
+port: 4222
+jetstream {
+  store_dir: "/data"
+  max_mem_store: 64MB
+  max_file_store: 2GB
+}
+authorization {
+  user: "replace_synthetic_user"
+  password: "replace_synthetic_password"
+}

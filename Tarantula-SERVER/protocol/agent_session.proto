@@ -1,0 +1,112 @@
+syntax = "proto3";
+
+package tarantula.agent.v1;
+
+// This is the single source for the SERVER and AGENT Rust wire types.
+// A successful TLS handshake authenticates the peer certificate; the SERVER
+// still resolves its fingerprint and validates each organization binding.
+service AgentSession {
+  rpc StreamSession(stream AgentFrame) returns (stream ServerFrame);
+}
+
+message AgentFrame {
+  oneof body {
+    AgentHello hello = 1;
+    AgentEvent event = 2;
+    AgentHeartbeat heartbeat = 3;
+  }
+}
+
+message AgentHello {
+  uint32 protocol_major = 1;
+  uint32 protocol_minor = 2;
+  bytes agent_instance_id = 3; // 16-byte ID; must match the mTLS certificate binding.
+  bytes boot_id = 4; // 16-byte ID, changes on process/host boot as specified by runtime.
+  repeated PendingEventRef pending = 5; // Replay keeps these IDs; it never creates new events.
+  repeated bytes organizations = 6; // Organization stores this client is synchronizing; server revalidates each binding.
+  bytes enrollment_token = 7; // Optional one-time grant; accepted only with a trusted mTLS certificate.
+}
+
+message PendingEventRef {
+  bytes organization_id = 1;
+  bytes event_id = 2; // 16 bytes
+  bytes payload_sha256 = 3; // 32 bytes
+}
+
+message AgentEvent {
+  bytes organization_id = 1;
+  bytes event_id = 2;
+  bytes payload_sha256 = 3;
+  bytes payload = 4; // Bounded event envelope (64 KiB); larger artifacts use the separate HTTPS path.
+  bytes boot_id = 5;
+  int64 observed_at_unix_seconds = 6; // Evidence only; never grants temporal authorization.
+  uint64 binding_revision = 7;
+}
+
+message AgentHeartbeat {
+  bytes boot_id = 1;
+  uint64 sequence = 2;
+}
+
+message ServerFrame {
+  oneof body {
+    SessionAccepted accepted = 1;
+    DurableReceipt receipt = 2;
+    SessionRejected rejected = 3;
+    HeartbeatResponse heartbeat = 4;
+  }
+}
+
+message SessionAccepted {
+  uint32 protocol_major = 1;
+  uint32 protocol_minor = 2;
+  bytes session_epoch = 3; // Opaque server-issued epoch; it is not an offline lease.
+  int64 server_time_unix_seconds = 4; // Informational until the approved time proof is applied.
+  repeated StatusScheduleAssignment status_schedules = 5;
+}
+
+message StatusScheduleAssignment {
+  bytes organization_id = 1;
+  string schedule_id = 2;
+  uint64 revision = 3;
+  string asset_id = 4;
+  string host = 5; // IP literal from the current asset inventory, not an arbitrary agent-provided hostname.
+  uint32 port = 6;
+  uint64 interval_seconds = 7;
+  int64 next_due_at_unix_seconds = 8;
+  int64 expires_at_unix_seconds = 9;
+  uint32 timeout_millis = 10;
+  string status = 11; // active or revoked; revoked assignments cancel the local offline copy.
+}
+
+message DurableReceipt {
+  bytes organization_id = 1;
+  bytes event_id = 2;
+  bytes payload_sha256 = 3;
+  bytes central_commit_id = 4;
+  int64 committed_at_unix_seconds = 5;
+}
+
+enum SessionErrorCode {
+  SESSION_ERROR_UNSPECIFIED = 0;
+  SESSION_ERROR_PROTOCOL_VERSION = 1;
+  SESSION_ERROR_CERTIFICATE_REVOKED = 2;
+  SESSION_ERROR_AGENT_DISABLED = 3;
+  SESSION_ERROR_BINDING_REVOKED = 4;
+  SESSION_ERROR_EVENT_CONFLICT = 5;
+  SESSION_ERROR_TEMPORARY = 6;
+  SESSION_ERROR_INVALID_EVENT = 7;
+  SESSION_ERROR_ASSET_NOT_FOUND = 8;
+}
+
+message SessionRejected {
+  SessionErrorCode code = 1;
+  bool retryable = 2;
+  string safe_message = 3;
+}
+
+message HeartbeatResponse {
+  bytes boot_id = 1;
+  uint64 sequence = 2;
+  int64 server_time_unix_seconds = 3;
+}

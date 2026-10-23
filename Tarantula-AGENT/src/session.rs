@@ -1,0 +1,963 @@
+use std::{
+    net::{IpAddr, SocketAddr},
+    time::Duration,
+};
+
+use tokio::sync::mpsc;
+use tokio_stream::wrappers::ReceiverStream;
+use tonic::{
+    Request,
+    transport::{Channel, ClientTlsConfig, Endpoint},
+};
+use zeroize::Zeroizing;
+
+use crate::{
+    key_provider::{ClientTlsIdentity, KeyProviderError},
+    protocol::{
+        AgentEvent, AgentFrame, AgentHello, PendingEventRef, SessionErrorCode, agent_frame,
+        agent_session_client::AgentSessionClient, server_frame,
+    },
+    spool::{OrganizationStore, PendingEvent, SpoolError},
+    status_scheduler::StatusSchedule,
+};
+
+const PROTOCOL_MAJOR: u32 = 1;
+const PROTOCOL_MINOR: u32 = 0;
+const MAX_PENDING_REFERENCES: usize = 10_000;
+const MAX_EVENT_PAYLOAD_BYTES: usize = 64 * 1024;
+
+pub struct AgentSyncClient {
+    client: AgentSessionClient<Channel>,
+    agent_instance_id: [u8; 16],
+    current_boot_id: [u8; 16],
+    enrollment_token: Option<Zeroizing<Vec<u8>>>,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct SyncReport {
+    pub attempted: usize,
+    pub confirmed: usize,
+    pub unsendable: usize,
+    pub remaining: usize,
+    pub schedules_received: usize,
+}
+
+#[derive(Debug)]
+pub enum AgentSyncError {
+    InsecureEndpoint,
+    InvalidIdentity,
+    InvalidEndpoint(tonic::transport::Error),
+    KeyProvider(KeyProviderError),
+    Transport(tonic::transport::Error),
+    Rpc(tonic::Status),
+    Store(SpoolError),
+    InvalidAcceptance,
+    InvalidEvent(String),
+    UnexpectedFrame,
+    Rejected {
+        event_id: String,
+        code: i32,
+        retryable: bool,
+    },
+}
+
+impl From<tonic::transport::Error> for AgentSyncError {
+    fn from(error: tonic::transport::Error) -> Self {
+        Self::Transport(error)
+    }
+}
+
+impl From<tonic::Status> for AgentSyncError {
+    fn from(error: tonic::Status) -> Self {
+        Self::Rpc(error)
+    }
+}
+
+impl From<SpoolError> for AgentSyncError {
+    fn from(error: SpoolError) -> Self {
+        Self::Store(error)
+    }
+}
+
+impl AgentSyncClient {
+    pub async fn connect_mtls_with_identity(
+        uri: &str,
+        root_certificate_pem: &[u8],
+        server_name: &str,
+        identity: &ClientTlsIdentity,
+        agent_instance_id: [u8; 16],
+        current_boot_id: [u8; 16],
+    ) -> Result<Self, AgentSyncError> {
+        let tls = identity
+            .client_tls_config(root_certificate_pem, server_name)
+            .map_err(AgentSyncError::KeyProvider)?;
+        Self::connect_mtls(uri, tls, agent_instance_id, current_boot_id).await
+    }
+
+    /// Establishes an HTTPS channel using caller-provided TLS roots and client
+    /// identity. The SERVER requires mTLS; failed identity validation never
+    /// falls back to plaintext. Private-key acquisition remains the caller's
+    /// responsibility so it can use the configured OS key provider.
+    pub async fn connect_mtls(
+        uri: &str,
+        tls: ClientTlsConfig,
+        agent_instance_id: [u8; 16],
+        current_boot_id: [u8; 16],
+    ) -> Result<Self, AgentSyncError> {
+        if !uri.starts_with("https://") {
+            return Err(AgentSyncError::InsecureEndpoint);
+        }
+        if agent_instance_id == [0; 16] || current_boot_id == [0; 16] {
+            return Err(AgentSyncError::InvalidIdentity);
+        }
+        let endpoint = Endpoint::from_shared(uri.to_owned())
+            .map_err(AgentSyncError::InvalidEndpoint)?
+            .tls_config(tls)?;
+        let channel = endpoint.connect().await?;
+        Ok(Self {
+            client: AgentSessionClient::new(channel),
+            agent_instance_id,
+            current_boot_id,
+            enrollment_token: None,
+        })
+    }
+
+    /// Adds a one-time enrollment grant for an identity whose mTLS certificate
+    /// is already trusted by the SERVER. The token is held only until a session
+    /// is accepted and is never included in logs or persistent spool data.
+    pub fn with_enrollment_token(
+        mut self,
+        token: Zeroizing<Vec<u8>>,
+    ) -> Result<Self, AgentSyncError> {
+        if token.len() != 71
+            || !token.starts_with(b"TARENR_")
+            || !token[7..]
+                .iter()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(byte))
+        {
+            return Err(AgentSyncError::InvalidIdentity);
+        }
+        self.enrollment_token = Some(token);
+        Ok(self)
+    }
+
+    pub async fn sync_pending(
+        &mut self,
+        store: &OrganizationStore,
+    ) -> Result<SyncReport, AgentSyncError> {
+        let pending = store.pending().await?;
+        let mut events: Vec<(PendingEvent, AgentEvent)> = Vec::new();
+        let mut unsendable = 0;
+        for event in pending {
+            if event.origin.is_none() {
+                unsendable += 1;
+                continue;
+            }
+            let wire = event
+                .to_protocol_event()
+                .map_err(|_| AgentSyncError::InvalidEvent(event.event_id.clone()))?;
+            if wire.payload.len() > MAX_EVENT_PAYLOAD_BYTES {
+                return Err(AgentSyncError::InvalidEvent(event.event_id));
+            }
+            events.push((event, wire));
+        }
+
+        let mut report = SyncReport {
+            attempted: 0,
+            confirmed: 0,
+            unsendable,
+            remaining: 0,
+            schedules_received: 0,
+        };
+        if events.len() > MAX_PENDING_REFERENCES {
+            events.truncate(MAX_PENDING_REFERENCES);
+            report.remaining = store.pending().await?.len();
+        }
+
+        let references = events
+            .iter()
+            .map(|(_, event)| PendingEventRef {
+                organization_id: event.organization_id.clone(),
+                event_id: event.event_id.clone(),
+                payload_sha256: event.payload_sha256.clone(),
+            })
+            .collect();
+        let (sender, receiver) = mpsc::channel(1);
+        sender
+            .send(AgentFrame {
+                body: Some(agent_frame::Body::Hello(AgentHello {
+                    protocol_major: PROTOCOL_MAJOR,
+                    protocol_minor: PROTOCOL_MINOR,
+                    agent_instance_id: self.agent_instance_id.to_vec(),
+                    boot_id: self.current_boot_id.to_vec(),
+                    pending: references,
+                    organizations: vec![store.organization_id().as_bytes().to_vec()],
+                    enrollment_token: self
+                        .enrollment_token
+                        .as_ref()
+                        .map(|token| token.to_vec())
+                        .unwrap_or_default(),
+                })),
+            })
+            .await
+            .map_err(|_| AgentSyncError::UnexpectedFrame)?;
+        let mut response = self
+            .client
+            .stream_session(Request::new(ReceiverStream::new(receiver)))
+            .await?
+            .into_inner();
+        match response.message().await? {
+            Some(frame) => match frame.body {
+                Some(server_frame::Body::Accepted(accepted))
+                    if accepted.protocol_major == PROTOCOL_MAJOR
+                        && accepted.protocol_minor == PROTOCOL_MINOR
+                        && accepted.session_epoch.len() == 8 =>
+                {
+                    self.enrollment_token = None;
+                    report.schedules_received =
+                        install_schedules(store, accepted.status_schedules).await?;
+                }
+                _ => return Err(AgentSyncError::InvalidAcceptance),
+            },
+            None => return Err(AgentSyncError::InvalidAcceptance),
+        }
+
+        for (pending, event) in &events {
+            sender
+                .send(AgentFrame {
+                    body: Some(agent_frame::Body::Event(event.clone())),
+                })
+                .await
+                .map_err(|_| AgentSyncError::UnexpectedFrame)?;
+            report.attempted += 1;
+            let frame = response
+                .message()
+                .await?
+                .ok_or(AgentSyncError::UnexpectedFrame)?;
+            match frame.body {
+                Some(server_frame::Body::Receipt(receipt)) => {
+                    if receipt.organization_id != event.organization_id
+                        || receipt.event_id != event.event_id
+                        || receipt.payload_sha256 != event.payload_sha256
+                    {
+                        return Err(AgentSyncError::InvalidEvent(pending.event_id.clone()));
+                    }
+                    store.apply_receipt(receipt).await?;
+                    report.confirmed += 1;
+                }
+                Some(server_frame::Body::Rejected(rejection)) => {
+                    let retryable = rejection.retryable
+                        || rejection.code == SessionErrorCode::SessionErrorTemporary as i32;
+                    return Err(AgentSyncError::Rejected {
+                        event_id: pending.event_id.clone(),
+                        code: rejection.code,
+                        retryable,
+                    });
+                }
+                _ => return Err(AgentSyncError::UnexpectedFrame),
+            }
+        }
+        drop(sender);
+        if response.message().await?.is_some() {
+            return Err(AgentSyncError::UnexpectedFrame);
+        }
+        report.remaining = store.pending().await?.len();
+        Ok(report)
+    }
+
+    #[cfg(test)]
+    fn from_channel_for_test(
+        channel: Channel,
+        agent_instance_id: [u8; 16],
+        current_boot_id: [u8; 16],
+    ) -> Self {
+        Self {
+            client: AgentSessionClient::new(channel),
+            agent_instance_id,
+            current_boot_id,
+            enrollment_token: None,
+        }
+    }
+}
+
+async fn install_schedules(
+    store: &OrganizationStore,
+    assignments: Vec<crate::protocol::StatusScheduleAssignment>,
+) -> Result<usize, AgentSyncError> {
+    let organization = store.organization_id().as_bytes();
+    if assignments.len() > MAX_PENDING_REFERENCES {
+        return Err(AgentSyncError::InvalidAcceptance);
+    }
+    let mut installed = 0;
+    for assignment in assignments {
+        if assignment.organization_id.as_slice() != organization {
+            return Err(AgentSyncError::InvalidAcceptance);
+        }
+        if assignment.status == "revoked" {
+            store
+                .revoke_status_schedule(&assignment.schedule_id, assignment.revision)
+                .await?;
+            installed += 1;
+            continue;
+        }
+        if assignment.status != "active" {
+            return Err(AgentSyncError::InvalidAcceptance);
+        }
+        let ip: IpAddr = assignment
+            .host
+            .parse()
+            .map_err(|_| AgentSyncError::InvalidAcceptance)?;
+        let port = u16::try_from(assignment.port)
+            .ok()
+            .filter(|port| *port != 0)
+            .ok_or(AgentSyncError::InvalidAcceptance)?;
+        let schedule = StatusSchedule::new(
+            assignment.schedule_id,
+            assignment.revision,
+            assignment.asset_id,
+            SocketAddr::new(ip, port),
+            assignment.interval_seconds,
+            assignment.next_due_at_unix_seconds,
+            assignment.expires_at_unix_seconds,
+            Duration::from_millis(u64::from(assignment.timeout_millis)),
+        )
+        .map_err(|_| AgentSyncError::InvalidAcceptance)?;
+        store.install_status_schedule(&schedule).await?;
+        installed += 1;
+    }
+    Ok(installed)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        path::Path,
+        pin::Pin,
+        process::{Command, Stdio},
+    };
+
+    use tokio::{net::TcpListener, sync::oneshot};
+    use tokio_stream::{Stream, wrappers::TcpListenerStream};
+    use tonic::{
+        Request, Response, Status,
+        transport::{Certificate, Channel, Identity, Server, ServerTlsConfig},
+    };
+
+    use crate::{
+        key_provider::ClientTlsIdentity,
+        protocol::{
+            AgentFrame, DurableReceipt, ServerFrame, SessionAccepted, StatusScheduleAssignment,
+            agent_frame,
+            agent_session_server::{AgentSession, AgentSessionServer},
+            server_frame,
+        },
+        spool::{EventOrigin, OrganizationId, OrganizationStore},
+    };
+
+    use super::*;
+
+    type TestStream = Pin<Box<dyn Stream<Item = Result<ServerFrame, Status>> + Send>>;
+
+    #[derive(Clone, Copy)]
+    enum ReceiptMode {
+        Valid,
+        Mismatched,
+        Reject,
+        Drop,
+    }
+
+    #[derive(Clone)]
+    struct ReceiptServer(ReceiptMode);
+
+    #[tonic::async_trait]
+    impl AgentSession for ReceiptServer {
+        type StreamSessionStream = TestStream;
+
+        async fn stream_session(
+            &self,
+            request: Request<tonic::Streaming<AgentFrame>>,
+        ) -> Result<Response<Self::StreamSessionStream>, Status> {
+            let mut inbound = request.into_inner();
+            let hello = inbound
+                .message()
+                .await?
+                .ok_or_else(|| Status::invalid_argument("missing hello"))?;
+            if !matches!(hello.body, Some(agent_frame::Body::Hello(_))) {
+                return Err(Status::invalid_argument("hello must be first"));
+            }
+            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            tx.send(Ok(ServerFrame {
+                body: Some(server_frame::Body::Accepted(SessionAccepted {
+                    protocol_major: 1,
+                    protocol_minor: 0,
+                    session_epoch: vec![1; 8],
+                    server_time_unix_seconds: 1_700_000_000,
+                    status_schedules: vec![],
+                })),
+            }))
+            .await
+            .map_err(|_| Status::unavailable("response channel closed"))?;
+            let mode = self.0;
+            tokio::spawn(async move {
+                while let Ok(Some(frame)) = inbound.message().await {
+                    let Some(agent_frame::Body::Event(event)) = frame.body else {
+                        break;
+                    };
+                    if matches!(mode, ReceiptMode::Drop) {
+                        return;
+                    }
+                    let response = match mode {
+                        ReceiptMode::Valid => ServerFrame {
+                            body: Some(server_frame::Body::Receipt(DurableReceipt {
+                                organization_id: event.organization_id,
+                                event_id: event.event_id,
+                                payload_sha256: event.payload_sha256,
+                                central_commit_id: vec![9; 16],
+                                committed_at_unix_seconds: 1_700_000_001,
+                            })),
+                        },
+                        ReceiptMode::Mismatched => ServerFrame {
+                            body: Some(server_frame::Body::Receipt(DurableReceipt {
+                                organization_id: event.organization_id,
+                                event_id: event.event_id,
+                                payload_sha256: vec![0; 32],
+                                central_commit_id: vec![9; 16],
+                                committed_at_unix_seconds: 1_700_000_001,
+                            })),
+                        },
+                        ReceiptMode::Reject => ServerFrame {
+                            body: Some(server_frame::Body::Rejected(
+                                crate::protocol::SessionRejected {
+                                    code: SessionErrorCode::SessionErrorTemporary as i32,
+                                    retryable: true,
+                                    safe_message: "retry later".into(),
+                                },
+                            )),
+                        },
+                        ReceiptMode::Drop => unreachable!("handled before building a response"),
+                    };
+                    if tx.send(Ok(response)).await.is_err() {
+                        return;
+                    }
+                }
+            });
+            Ok(Response::new(Box::pin(
+                tokio_stream::wrappers::ReceiverStream::new(rx),
+            )))
+        }
+    }
+
+    async fn test_channel_with_endpoint(
+        mode: ReceiptMode,
+    ) -> (Channel, oneshot::Sender<()>, String) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let _ = Server::builder()
+                .add_service(AgentSessionServer::new(ReceiptServer(mode)))
+                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
+                    let _ = shutdown_rx.await;
+                })
+                .await;
+        });
+        let channel = tonic::transport::Endpoint::from_shared(format!("http://{address}"))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        (channel, shutdown_tx, format!("http://{address}"))
+    }
+
+    async fn test_channel(mode: ReceiptMode) -> (Channel, oneshot::Sender<()>) {
+        let (channel, shutdown, _) = test_channel_with_endpoint(mode).await;
+        (channel, shutdown)
+    }
+
+    fn run_openssl(directory: &Path, arguments: &[&str]) {
+        let result = Command::new("openssl")
+            .current_dir(directory)
+            .args(arguments)
+            .output()
+            .expect("OpenSSL must be installed for the disposable mTLS test");
+        assert!(result.status.success(), "disposable PKI generation failed");
+    }
+
+    fn synthetic_pki(directory: &Path) {
+        run_openssl(
+            directory,
+            &[
+                "req",
+                "-x509",
+                "-newkey",
+                "rsa:2048",
+                "-nodes",
+                "-keyout",
+                "ca.key",
+                "-out",
+                "ca.pem",
+                "-subj",
+                "/CN=Tarantula-Disposable-Test-CA",
+                "-days",
+                "1",
+                "-addext",
+                "basicConstraints=critical,CA:TRUE",
+                "-addext",
+                "keyUsage=critical,keyCertSign,cRLSign",
+            ],
+        );
+        for (name, common_name, extension, usage) in [
+            ("server", "localhost", "server.ext", "serverAuth"),
+            ("client", "Tarantula-Test-Agent", "client.ext", "clientAuth"),
+        ] {
+            run_openssl(
+                directory,
+                &[
+                    "req",
+                    "-newkey",
+                    "rsa:2048",
+                    "-nodes",
+                    "-keyout",
+                    &format!("{name}.key"),
+                    "-out",
+                    &format!("{name}.csr"),
+                    "-subj",
+                    &format!("/CN={common_name}"),
+                ],
+            );
+            let extension_contents = format!(
+                "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage={usage}\n{}",
+                if name == "server" {
+                    "subjectAltName=DNS:localhost\n"
+                } else {
+                    ""
+                }
+            );
+            std::fs::write(directory.join(extension), extension_contents)
+                .expect("write disposable certificate extension");
+            run_openssl(
+                directory,
+                &[
+                    "x509",
+                    "-req",
+                    "-in",
+                    &format!("{name}.csr"),
+                    "-CA",
+                    "ca.pem",
+                    "-CAkey",
+                    "ca.key",
+                    "-CAcreateserial",
+                    "-out",
+                    &format!("{name}.pem"),
+                    "-days",
+                    "1",
+                    "-extfile",
+                    extension,
+                ],
+            );
+        }
+    }
+
+    fn key() -> zeroize::Zeroizing<[u8; 32]> {
+        zeroize::Zeroizing::new([17; 32])
+    }
+
+    #[tokio::test]
+    async fn authenticated_schedule_assignments_install_and_revoke_local_work() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = OrganizationStore::open(
+            dir.path(),
+            OrganizationId::new("org-assignment").unwrap(),
+            key(),
+        )
+        .await
+        .unwrap();
+        let active = StatusScheduleAssignment {
+            organization_id: b"org-assignment".to_vec(),
+            schedule_id: "sched-assignment".into(),
+            revision: 1,
+            asset_id: "asset-a".into(),
+            host: "127.0.0.1".into(),
+            port: 9000,
+            interval_seconds: 60,
+            next_due_at_unix_seconds: 1_800_000_000,
+            expires_at_unix_seconds: 1_802_592_000,
+            timeout_millis: 1000,
+            status: "active".into(),
+        };
+        assert_eq!(
+            install_schedules(&store, vec![active.clone()])
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .claim_due_status_schedules(1_800_000_000, 1_800_000_000, 1_800_000_000, "runner")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+        let revoked = StatusScheduleAssignment {
+            organization_id: b"org-assignment".to_vec(),
+            schedule_id: active.schedule_id.clone(),
+            revision: 2,
+            status: "revoked".into(),
+            ..Default::default()
+        };
+        assert_eq!(install_schedules(&store, vec![revoked]).await.unwrap(), 1);
+        assert!(
+            store
+                .claim_due_status_schedules(1_800_000_060, 1_800_000_060, 1_800_000_060, "runner")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn reconnect_replays_same_event_and_applies_only_matching_durable_receipt() {
+        let dir = tempfile::tempdir().unwrap();
+        let organization = OrganizationId::new("org-sync").unwrap();
+        let store = OrganizationStore::open(dir.path(), organization, key())
+            .await
+            .unwrap();
+        let origin = EventOrigin::new([3; 16], 4).unwrap();
+        let first = store
+            .enqueue(b"offline result", 1_700_000_000, origin)
+            .await
+            .unwrap();
+        let (channel, shutdown) = test_channel(ReceiptMode::Valid).await;
+        let mut client = AgentSyncClient::from_channel_for_test(channel, [1; 16], [2; 16]);
+
+        let report = client.sync_pending(&store).await.unwrap();
+        assert_eq!(report.attempted, 1);
+        assert_eq!(report.confirmed, 1);
+        assert_eq!(report.remaining, 0);
+        assert_eq!(store.count_all().await.unwrap(), 1);
+        assert!(store.pending().await.unwrap().is_empty());
+
+        drop(client);
+        let _ = shutdown.send(());
+        drop(first);
+    }
+
+    #[tokio::test]
+    async fn shared_agent_recovers_lost_ack_without_crossing_organization_spools() {
+        if let (Ok(root), Ok(endpoint)) = (
+            std::env::var("TARANTULA_AGENT_RESTART_CHILD_ROOT"),
+            std::env::var("TARANTULA_AGENT_RESTART_CHILD_ENDPOINT"),
+        ) {
+            let root = Path::new(&root);
+            let store_a = OrganizationStore::open(
+                root,
+                OrganizationId::new("org-lost-ack-restart-a").unwrap(),
+                key(),
+            )
+            .await
+            .unwrap();
+            let store_b = OrganizationStore::open(
+                root,
+                OrganizationId::new("org-lost-ack-restart-b").unwrap(),
+                zeroize::Zeroizing::new([0x72; 32]),
+            )
+            .await
+            .unwrap();
+            let channel = tonic::transport::Endpoint::from_shared(endpoint)
+                .unwrap()
+                .connect()
+                .await
+                .unwrap();
+            let mut client = AgentSyncClient::from_channel_for_test(channel, [1; 16], [2; 16]);
+            assert!(client.sync_pending(&store_a).await.is_err());
+            assert_eq!(store_a.pending().await.unwrap().len(), 1);
+            assert_eq!(store_b.pending().await.unwrap().len(), 1);
+            return;
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let organization_a = OrganizationId::new("org-lost-ack-restart-a").unwrap();
+        let organization_b = OrganizationId::new("org-lost-ack-restart-b").unwrap();
+        let store_a = OrganizationStore::open(dir.path(), organization_a.clone(), key())
+            .await
+            .unwrap();
+        let store_b = OrganizationStore::open(
+            dir.path(),
+            organization_b.clone(),
+            zeroize::Zeroizing::new([0x72; 32]),
+        )
+        .await
+        .unwrap();
+        let original_a = store_a
+            .enqueue(
+                b"organization-a result before lost acknowledgement",
+                1_700_000_000,
+                EventOrigin::new([0x61; 16], 3).unwrap(),
+            )
+            .await
+            .unwrap();
+        let original_b = store_b
+            .enqueue(
+                b"organization-b independent result",
+                1_700_000_001,
+                EventOrigin::new([0x62; 16], 5).unwrap(),
+            )
+            .await
+            .unwrap();
+        store_a.close().await;
+        store_b.close().await;
+        let (_, shutdown, endpoint) = test_channel_with_endpoint(ReceiptMode::Drop).await;
+        let child = Command::new(std::env::current_exe().unwrap())
+            .arg("shared_agent_recovers_lost_ack_without_crossing_organization_spools")
+            .arg("--nocapture")
+            .env("TARANTULA_AGENT_RESTART_CHILD_ROOT", dir.path())
+            .env("TARANTULA_AGENT_RESTART_CHILD_ENDPOINT", endpoint)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn AGENT process for lost-ACK recovery");
+        let child_output = tokio::task::spawn_blocking(move || child.wait_with_output())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(
+            child_output.status.success(),
+            "AGENT restart child failed: {}{}",
+            String::from_utf8_lossy(&child_output.stdout),
+            String::from_utf8_lossy(&child_output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&child_output.stdout).contains(
+                "shared_agent_recovers_lost_ack_without_crossing_organization_spools ... ok"
+            ),
+            "the subprocess test harness did not execute the AGENT recovery case: {}",
+            String::from_utf8_lossy(&child_output.stdout)
+        );
+        let _ = shutdown.send(());
+
+        let reopened_a = OrganizationStore::open(dir.path(), organization_a, key())
+            .await
+            .unwrap();
+        let reopened_b = OrganizationStore::open(
+            dir.path(),
+            organization_b,
+            zeroize::Zeroizing::new([0x72; 32]),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            reopened_a.pending().await.unwrap()[0].event_id,
+            original_a.event_id
+        );
+        assert_eq!(
+            reopened_a.pending().await.unwrap()[0].payload.as_slice(),
+            b"organization-a result before lost acknowledgement"
+        );
+        assert_eq!(
+            reopened_b.pending().await.unwrap()[0].event_id,
+            original_b.event_id
+        );
+        assert_eq!(
+            reopened_b.pending().await.unwrap()[0].payload.as_slice(),
+            b"organization-b independent result"
+        );
+
+        let (channel, shutdown) = test_channel(ReceiptMode::Valid).await;
+        let mut client_b = AgentSyncClient::from_channel_for_test(channel, [1; 16], [8; 16]);
+        let report_b = client_b.sync_pending(&reopened_b).await.unwrap();
+        assert_eq!(report_b.confirmed, 1);
+        assert!(reopened_b.pending().await.unwrap().is_empty());
+        assert_eq!(
+            reopened_a.pending().await.unwrap()[0].event_id,
+            original_a.event_id
+        );
+        let _ = shutdown.send(());
+
+        let (channel, shutdown) = test_channel(ReceiptMode::Valid).await;
+        let mut client_a = AgentSyncClient::from_channel_for_test(channel, [1; 16], [9; 16]);
+        let report_a = client_a.sync_pending(&reopened_a).await.unwrap();
+        assert_eq!(report_a.attempted, 1);
+        assert_eq!(report_a.confirmed, 1);
+        assert_eq!(reopened_a.count_all().await.unwrap(), 1);
+        assert!(reopened_a.pending().await.unwrap().is_empty());
+        assert_eq!(reopened_b.count_all().await.unwrap(), 1);
+        assert!(reopened_b.pending().await.unwrap().is_empty());
+        let _ = shutdown.send(());
+    }
+
+    #[tokio::test]
+    async fn pending_event_is_retained_when_server_stream_cannot_be_opened() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = OrganizationStore::open(
+            dir.path(),
+            OrganizationId::new("org-offline").unwrap(),
+            key(),
+        )
+        .await
+        .unwrap();
+        store
+            .enqueue(
+                b"keep me",
+                1_700_000_000,
+                EventOrigin::new([3; 16], 1).unwrap(),
+            )
+            .await
+            .unwrap();
+        let channel = tonic::transport::Endpoint::from_static("http://127.0.0.1:1").connect_lazy();
+        let mut client = AgentSyncClient::from_channel_for_test(channel, [1; 16], [2; 16]);
+        assert!(client.sync_pending(&store).await.is_err());
+        assert_eq!(store.pending().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn mismatched_receipt_cannot_confirm_any_local_event() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = OrganizationStore::open(
+            dir.path(),
+            OrganizationId::new("org-mismatch").unwrap(),
+            key(),
+        )
+        .await
+        .unwrap();
+        store
+            .enqueue(
+                b"retain on mismatch",
+                1_700_000_000,
+                EventOrigin::new([4; 16], 2).unwrap(),
+            )
+            .await
+            .unwrap();
+        let (channel, shutdown) = test_channel(ReceiptMode::Mismatched).await;
+        let mut client = AgentSyncClient::from_channel_for_test(channel, [1; 16], [2; 16]);
+        assert!(matches!(
+            client.sync_pending(&store).await,
+            Err(AgentSyncError::InvalidEvent(_))
+        ));
+        assert_eq!(store.pending().await.unwrap().len(), 1);
+        let _ = shutdown.send(());
+    }
+
+    #[tokio::test]
+    async fn retryable_rejection_keeps_the_event_for_a_later_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            OrganizationStore::open(dir.path(), OrganizationId::new("org-retry").unwrap(), key())
+                .await
+                .unwrap();
+        store
+            .enqueue(
+                b"retry me",
+                1_700_000_000,
+                EventOrigin::new([4; 16], 2).unwrap(),
+            )
+            .await
+            .unwrap();
+        let original_id = store.pending().await.unwrap()[0].event_id.clone();
+        let (channel, shutdown) = test_channel(ReceiptMode::Reject).await;
+        let mut client = AgentSyncClient::from_channel_for_test(channel, [1; 16], [2; 16]);
+        assert!(matches!(
+            client.sync_pending(&store).await,
+            Err(AgentSyncError::Rejected {
+                retryable: true,
+                ..
+            })
+        ));
+        assert_eq!(store.pending().await.unwrap()[0].event_id, original_id);
+        let _ = shutdown.send(());
+
+        let (channel, shutdown) = test_channel(ReceiptMode::Valid).await;
+        let mut client = AgentSyncClient::from_channel_for_test(channel, [1; 16], [8; 16]);
+        let report = client.sync_pending(&store).await.unwrap();
+        assert_eq!(report.attempted, 1);
+        assert_eq!(report.confirmed, 1);
+        assert_eq!(store.pending().await.unwrap().len(), 0);
+        let _ = shutdown.send(());
+    }
+
+    #[tokio::test]
+    async fn plaintext_endpoint_is_rejected_before_connecting() {
+        let error = AgentSyncClient::connect_mtls(
+            "http://127.0.0.1:1",
+            ClientTlsConfig::new(),
+            [1; 16],
+            [2; 16],
+        )
+        .await
+        .err()
+        .unwrap();
+        assert!(matches!(error, AgentSyncError::InsecureEndpoint));
+    }
+
+    #[tokio::test]
+    async fn client_mtls_handshake_and_event_receipt_work_with_disposable_pki() {
+        let pki = tempfile::tempdir().unwrap();
+        synthetic_pki(pki.path());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = oneshot::channel();
+        let server_identity = Identity::from_pem(
+            std::fs::read(pki.path().join("server.pem")).unwrap(),
+            std::fs::read(pki.path().join("server.key")).unwrap(),
+        );
+        let client_ca = Certificate::from_pem(std::fs::read(pki.path().join("ca.pem")).unwrap());
+        let tls = ServerTlsConfig::new()
+            .identity(server_identity)
+            .client_ca_root(client_ca);
+        tokio::spawn(async move {
+            let _ = Server::builder()
+                .tls_config(tls)
+                .unwrap()
+                .add_service(AgentSessionServer::new(ReceiptServer(ReceiptMode::Valid)))
+                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
+                    let _ = shutdown_rx.await;
+                })
+                .await;
+        });
+
+        let client_identity = ClientTlsIdentity::from_pem(
+            std::fs::read(pki.path().join("client.pem")).unwrap(),
+            zeroize::Zeroizing::new(std::fs::read(pki.path().join("client.key")).unwrap()),
+        )
+        .unwrap();
+        let client_ca = std::fs::read(pki.path().join("ca.pem")).unwrap();
+        let uri = format!("https://127.0.0.1:{}", address.port());
+        let mut client = AgentSyncClient::connect_mtls_with_identity(
+            &uri,
+            &client_ca,
+            "localhost",
+            &client_identity,
+            [1; 16],
+            [2; 16],
+        )
+        .await
+        .unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            OrganizationStore::open(dir.path(), OrganizationId::new("org-mtls").unwrap(), key())
+                .await
+                .unwrap();
+        store
+            .enqueue(
+                b"mTLS verified event",
+                1_700_000_000,
+                EventOrigin::new([3; 16], 1).unwrap(),
+            )
+            .await
+            .unwrap();
+        let no_identity = ClientTlsConfig::new()
+            .ca_certificate(Certificate::from_pem(client_ca))
+            .domain_name("localhost");
+        let mut unauthenticated =
+            AgentSyncClient::connect_mtls(&uri, no_identity, [1; 16], [2; 16]).await;
+        if let Ok(client) = &mut unauthenticated {
+            assert!(client.sync_pending(&store).await.is_err());
+        }
+        assert_eq!(store.pending().await.unwrap().len(), 1);
+        let report = client.sync_pending(&store).await.unwrap();
+        assert_eq!(report.confirmed, 1);
+        assert_eq!(store.pending().await.unwrap().len(), 0);
+        let _ = shutdown_tx.send(());
+    }
+}

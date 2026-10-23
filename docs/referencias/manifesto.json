@@ -1,0 +1,62 @@
+[
+  {
+    "origem": "temp\\Tarantula — Arquitetura Master-Agent e Protocolo gRPC — SDD-002 v0.1.md",
+    "copia": "docs\\referencias\\sdd\\SDD-002-arquitetura-protocolo.md",
+    "bytes": 84960,
+    "sha256": "4b2c0b40c741b6fb1df6c3e42a1005f5859ba649ebe894d74b699ce29fd81e83"
+  },
+  {
+    "origem": "temp\\Tarantula — Device Model DSL + Security-Compliance Policy DSL — SDD-004 v0.1.md",
+    "copia": "docs\\referencias\\sdd\\SDD-004-modelos-politicas.md",
+    "bytes": 74964,
+    "sha256": "5f0bacfa2b60d41f2ad287cfce4b93399721b1c6426466eaaf80a7f23423ccd8"
+  },
+  {
+    "origem": "temp\\Tarantula — Modelo Relacional Completo - ERD — SDD-003 v0.1.md",
+    "copia": "docs\\referencias\\sdd\\SDD-003-modelo-relacional.md",
+    "bytes": 80829,
+    "sha256": "6004fdd2c54328d93972d50493a1d7151c880463458533b0f7d2924ce5227264"
+  },
+  {
+    "origem": "temp\\Tarantula — System Design Document v0.1.md",
+    "copia": "docs\\referencias\\sdd\\SDD-001-visao-produto.md",
+    "bytes": 63604,
+    "sha256": "af2199d7cd91e92788d043ddc6129735b079d49b7c0c544d5804effa7623dfa6"
+  },
+  {
+    "origem": "temp\\Tarantula_ Sistema de gestão de ativos.zip!.thumbnail",
+    "copia": "docs\\referencias\\mockups\\.thumbnail",
+    "bytes": 12062,
+    "sha256": "3463b6a40af661f92093ef422047b780411d1d3f13afafb9a24a47a1e1dc3459"
+  },
+  {
+    "origem": "temp\\Tarantula_ Sistema de gestão de ativos.zip!Tarantula App v1.dc.html",
+    "copia": "docs\\referencias\\mockups\\Tarantula App v1.dc.html",
+    "bytes": 106118,
+    "sha256": "c178e1a29e04a65b020a7ccf9b6ea4c83206936902226227db37d61901f33762"
+  },
+  {
+    "origem": "temp\\Tarantula_ Sistema de gestão de ativos.zip!Tarantula App.dc.html",
+    "copia": "docs\\referencias\\mockups\\Tarantula App.dc.html",
+    "bytes": 242287,
+    "sha256": "e664889c51578facbe67e203536aa65ee96c64398f51223cbdede51c6f0c469d"
+  },
+  {
+    "origem": "temp\\Tarantula_ Sistema de gestão de ativos.zip!Tarantula Identidade Visual.dc.html",
+    "copia": "docs\\referencias\\mockups\\Tarantula Identidade Visual.dc.html",
+    "bytes": 106156,
+    "sha256": "b88cad9e7176e55d0f780c6099a401fdff5ea8aed33ea91d82fc1e6a7a6c1aef"
+  },
+  {
+    "origem": "temp\\Tarantula_ Sistema de gestão de ativos.zip!Tarantula Marca - Opcoes.dc.html",
+    "copia": "docs\\referencias\\mockups\\Tarantula Marca - Opcoes.dc.html",
+    "bytes": 100493,
+    "sha256": "cb530956e683e6b45b8f5fa48cf92ea719504a0e6417e5b9fa4280b624fff653"
+  },
+  {
+    "origem": "temp\\Tarantula_ Sistema de gestão de ativos.zip!support.js",
+    "copia": "docs\\referencias\\mockups\\support.js",
+    "bytes": 69150,
+    "sha256": "8fe7df74405f3c55f49b7249c74ea1397e65d07dea2b1bd3b4a489bec2e28cbe"
+  }
+]

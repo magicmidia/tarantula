@@ -1,0 +1,30 @@
+{
+  "source": "Tarantula App.dc.html",
+  "desktop": [
+    1440,
+    1000
+  ],
+  "mobile": [
+    390,
+    844
+  ],
+  "mobileMetrics": {
+    "viewport": 390,
+    "document": 390,
+    "fonts": "loaded"
+  },
+  "errors": [],
+  "buttons": [
+    "",
+    "",
+    "4",
+    "Todos os sites",
+    "Sincronizar tudo",
+    "Corrigir",
+    "Corrigir",
+    "Corrigir",
+    "Corrigir",
+    ""
+  ],
+  "body": "Tarantula\nNetwork Config Manager\n⌘K\nVisão geral\nDispositivos\n248\nTopologia\nConformidade\n86%\nCredenciais\nAgendamentos\nFerramentas\nAlertas\n7\nUsuários\nConfigurações\nColetor\nworker-01\nativo · 3 na fila\nAS\nAna Souza\nAdministradora\nVisão geral\nTerça, 25 de setembro · 248 dispositivos em 3 sites\n4\n24 h\n7 d\n30 d\nTodos os sites\nAtualizado há 20 s\nSincronizar tudo\nDispositivos\n248\n+4 esta semana · 3 sites\nEm conformidade\n86% ▲ 2,1\n38 divergentes · 12 falhas · 8 sem política\nAlertas críticos\n2 de 7 abertos\nBackup 7 d sem sucesso · credencial expirada\nacc-sw-17\nedge-fw-01\nJobs nas últimas 24 h\n13/14\n75%\nColeta noturna · ETA 6 min\nMudanças de config\n17 3 fora da janela\n+212\n−96\nlinhas\nem 11 dispositivos · 4 autores\nBackups nas últimas 24 h\n612 coletas · 98,2% de sucesso · tempo médio 4,1 s\nSucesso\nDivergência\nFalha\n10:00\n16:00\n22:00\n04:00\nagora\nSaúde da frota\n248\ndispositivos\nConformes\n186\n75%\nDivergentes\n38\n15%\nFalha de backup\n12\n5%\nSincronizando\n4\n2%\nSem política\n8\n3%\nConformidade por site\nPolíticas\nDC1 · São Paulo\n91% · 142 disp.\nDC2 · Rio de Janeiro\n78% · 74 disp.\nFilial · Belo Horizonte\n94% · 22 disp.\nFilial · Curitiba\n60% · 10 disp.\nFila de sincronização\n4 workers · 62 na fila\nwlc-01\ncoletando config\nacc-sw-09\nautenticando\nacc-sw-10\nconectando SSH\ndist-sw-04\nna fila\nVer job completo →\nPor fabricante\nCisco\n168\nFortinet\n24\nAruba\n22\nJuniper\n18\nOutros\n16\nconformes\ncom pendências\nAlertas abertos\nVer todos\nBackup falhou 7 dias seguidos\nacc-sw-17 · SSH timeout após 30 s\nhá 12 min\nCredencial expirada\nedge-fw-01 · svc-fortinet · 401 Unauthorized\nhá 40 min\nConfiguração divergente da política\nedge-fw-02 · 2 regras violadas em Perímetro v5\nhá 2 h\nMudança fora da janela\ndist-sw-03 · 12 linhas alteradas às 14:02 por usuário desconhecido\nontem 14:05\nDivergências recentes\nConformidade\nedge-fw-02 · Perímetro v5\nR3 · admin via HTTPS exposto na WAN\nCorrigir\ndist-sw-03 · Distribuição v4\nR2 · feature telnet habilitada\nCorrigir\ncore-sw-01 · Core L3 v2\nR1 · banner de acesso ausente\nCorrigir\nacc-sw-21 · Acesso v3\nR5 · storm-control ausente em 2 portas\nCorrigir\nAtividade recente\nauditoria\nAS\nAna Souza aplicou o padrão Core L3 v2 em core-sw-02\n09:40\nTR\nTarantula criou snapshot automático de edge-fw-02\n09:12\nRM\nRafael Melo publicou a política Perímetro v5\nontem\nTR\nTarantula rotacionou a credencial svc-netops\nontem\n2026 — Tarantula — MagicMidia — Todos os direitos reservados\nv0.0.8"
+}

@@ -1,0 +1,42 @@
+# Referências originais são preservadas no disco; snapshots documentais em docs.
+/temp/
+/.local/
+/.tools/
+/.cache/
+/graphify-out/
+/.impeccable/
+**/node_modules/
+**/vendor/
+**/target/
+**/dist/
+**/.venv/
+**/__pycache__/
+**/.pytest_cache/
+**/.env
+**/.env.*
+!**/.env.example
+**/*.log
+**/logs/
+**/spool/
+**/*.key
+**/*.p12
+**/*.pfx
+**/*.sqlite
+**/*.sqlite-wal
+**/*.sqlite-shm
+
+# Artefatos locais das provas de homologacao
+/.local/homologacao/
+/.local/dev/
+/Tarantula-WEB/provas/compatibilidade-windows/public/build/
+/Tarantula-WEB/provas/compatibilidade-windows/bootstrap/cache/
+/Tarantula-WEB/provas/compatibilidade-windows/storage/framework/
+# Capturas e relatórios do harness visual mockup × WEB (DEC-099)
+/Tarantula-WEB/tests/visual/__generated__/
+# Resultados e relatórios da auditoria de geometria mockup × WEB (DEC-099, F5)
+/Tarantula-WEB/tests/geometry/__generated__/
+
+# Claude Code (configuração pessoal)
+.claude/settings.local.json
+CLAUDE.local.md
+.claude/agent-memory-local/

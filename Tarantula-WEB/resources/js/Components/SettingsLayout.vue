@@ -1,0 +1,48 @@
+<script setup lang="ts">
+import { Link, usePage } from '@inertiajs/vue3';
+import { computed, onMounted, ref } from 'vue';
+import AppLayout from './AppLayout.vue';
+
+// Navegação de seções do mockup (Geral, Retenção, Notificações, Integrações, Segurança) + Organizações e Agentes.
+// Seções sem backend ficam visíveis e desabilitadas ("Em breve"), sem formulário nem valores.
+type Section = 'general' | 'security' | 'organizations' | 'agents';
+const props = defineProps<{
+  active: Section;
+  subtitle?: string;
+  user: { username: string; display_name: string; is_global_administrator: boolean } | null;
+  serverState?: 'ready' | 'unavailable';
+}>();
+
+const nav = ref<HTMLElement | null>(null);
+// Em telas estreitas as seções rolam na horizontal: mantém a seção atual à vista.
+onMounted(() => nav.value?.querySelector('[aria-current="page"]')?.scrollIntoView({ inline: 'center', block: 'nearest' }));
+const shell = computed(() => usePage<{ shell?: { activeOrganizationId: string | null } }>().props.shell ?? null);
+const agentsHref = computed(() => shell.value?.activeOrganizationId
+  ? `/organizations/${encodeURIComponent(shell.value.activeOrganizationId)}/agent-enrollment-grants` : null);
+
+const items = computed<{ key: string; label: string; href: string | null; hint?: string }[]>(() => [
+  { key: 'general', label: 'Geral', href: '/settings/general' },
+  { key: 'retention', label: 'Retenção', href: null },
+  { key: 'notifications', label: 'Notificações', href: null },
+  { key: 'integrations', label: 'Integrações', href: null },
+  { key: 'security', label: 'Segurança', href: '/settings/security' },
+  { key: 'organizations', label: 'Organizações', href: '/settings/organizations' },
+  { key: 'agents', label: 'Agentes', href: agentsHref.value, hint: 'Selecione uma organização para ver a inscrição de AGENTs' },
+]);
+</script>
+
+<template>
+  <AppLayout title="Configurações" :subtitle="props.subtitle" :user="user" :server-state="serverState">
+    <div class="settings" data-screen-label="Configurações">
+      <nav ref="nav" class="settings-nav" aria-label="Seções de configurações">
+        <template v-for="item in items" :key="item.key">
+          <Link v-if="item.href" class="settings-link" :href="item.href" :aria-current="item.key === active ? 'page' : undefined">{{ item.label }}</Link>
+          <span v-else class="settings-link" aria-disabled="true" role="link" :title="item.hint">
+            {{ item.label }}<span class="nav-badge">{{ item.hint ? 'Selecione' : 'Em breve' }}</span>
+          </span>
+        </template>
+      </nav>
+      <div class="settings-body"><slot /></div>
+    </div>
+  </AppLayout>
+</template>

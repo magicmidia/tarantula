@@ -1,0 +1,415 @@
+use crate::{
+    blocked_passwords::SignedPasswordBlocklist,
+    password_check::{OutboundChecks, PasswordChecker},
+};
+use axum::{
+    Json, Router,
+    extract::{
+        Path, Query, State,
+        rejection::{JsonRejection, PathRejection, QueryRejection},
+    },
+    http::{HeaderValue, StatusCode, header::CONTENT_TYPE},
+    response::{IntoResponse, Response},
+    routing::get,
+};
+use serde::Serialize;
+use sqlx::PgPool;
+use std::{collections::BTreeMap, sync::Arc};
+
+#[derive(Clone)]
+pub struct AppState {
+    pub(crate) database: PgPool,
+    pub(crate) totp_key: Option<[u8; 32]>,
+    pub(crate) password_blocklist: Option<SignedPasswordBlocklist>,
+    pub(crate) outbound_checks: OutboundChecks,
+}
+
+impl AppState {
+    pub fn new(database: PgPool) -> Self {
+        Self {
+            database,
+            totp_key: None,
+            password_blocklist: None,
+            outbound_checks: OutboundChecks::production(),
+        }
+    }
+
+    pub fn with_totp_key(database: PgPool, key: [u8; 32]) -> Self {
+        Self {
+            database,
+            totp_key: Some(key),
+            password_blocklist: None,
+            outbound_checks: OutboundChecks::production(),
+        }
+    }
+
+    pub fn with_password_blocklist(mut self, blocklist: SignedPasswordBlocklist) -> Self {
+        self.password_blocklist = Some(blocklist);
+        self
+    }
+
+    /// Replaces the outbound HTTPS checker (DEC-098). Production uses the real one by default; the
+    /// integration tests inject a fake because the transport's test exception is `cfg(test)`.
+    pub fn with_password_checker(mut self, checker: Arc<dyn PasswordChecker>) -> Self {
+        self.outbound_checks = OutboundChecks::new(checker);
+        self
+    }
+}
+
+pub fn router(state: AppState) -> Router {
+    Router::new()
+        .route("/healthz/live", get(liveness))
+        .route("/healthz/ready", get(readiness))
+        .route("/api/v1", get(api_info))
+        .nest("/api/v1", crate::auth::routes())
+        .nest("/api/v1", crate::agent_enrollment::routes())
+        .nest("/api/v1", crate::assets::routes())
+        .nest("/api/v1", crate::instance::routes())
+        .nest("/api/v1", crate::password_check::routes())
+        .nest("/api/v1", crate::recovery_material::routes())
+        .with_state(state)
+}
+
+#[derive(Serialize)]
+struct HealthResponse {
+    status: &'static str,
+}
+
+async fn liveness() -> Json<HealthResponse> {
+    Json(HealthResponse { status: "live" })
+}
+
+async fn readiness(State(state): State<AppState>) -> Result<Json<HealthResponse>, Problem> {
+    sqlx::query("SELECT 1")
+        .execute(&state.database)
+        .await
+        .map_err(|_| Problem::database_unavailable())?;
+
+    Ok(Json(HealthResponse { status: "ready" }))
+}
+
+async fn api_info() -> Json<ApiInfo> {
+    Json(ApiInfo {
+        name: "Tarantula SERVER",
+        api_version: "v1",
+    })
+}
+
+#[derive(Serialize)]
+struct ApiInfo {
+    name: &'static str,
+    api_version: &'static str,
+}
+
+#[derive(Serialize)]
+struct ProblemBody {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    title: &'static str,
+    status: u16,
+    detail: &'static str,
+    code: &'static str,
+    /// RFC 9457 extension member: failed field -> short code. Both sides are static strings, so
+    /// request text can never be echoed back.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    errors: Option<BTreeMap<&'static str, &'static str>>,
+}
+
+/// Validation failures collected per field, reported as the `errors` member of a 400 problem.
+#[derive(Default)]
+pub(crate) struct FieldErrors(BTreeMap<&'static str, &'static str>);
+
+impl FieldErrors {
+    pub(crate) fn add(&mut self, field: &'static str, code: &'static str) {
+        self.0.entry(field).or_insert(code);
+    }
+
+    /// Records the failure under `field` and yields the default value; callers must run
+    /// `finish` before using the collected values.
+    pub(crate) fn check<T: Default>(
+        &mut self,
+        field: &'static str,
+        result: Result<T, &'static str>,
+    ) -> T {
+        result.unwrap_or_else(|code| {
+            self.add(field, code);
+            T::default()
+        })
+    }
+
+    pub(crate) fn finish(self) -> Result<(), Problem> {
+        if self.0.is_empty() {
+            Ok(())
+        } else {
+            Err(Problem::invalid_fields(self))
+        }
+    }
+}
+
+/// Converts the `Json` extractor outcome into the body or a problem without any serde text.
+/// Handlers take `Result<Json<T>, JsonRejection>` and call this AFTER `authenticate`, so an
+/// unauthenticated caller always gets 401 first, never a parser detail (M1).
+pub(crate) fn json_body<T>(body: Result<Json<T>, JsonRejection>) -> Result<T, Problem> {
+    match body {
+        Ok(Json(value)) => Ok(value),
+        Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            Err(Problem::payload_too_large())
+        }
+        Err(_) => Err(Problem::invalid_request()),
+    }
+}
+
+/// Same contract as `json_body` for path parameters (e.g. invalid percent-encoding) (B4).
+pub(crate) fn path_param<T>(path: Result<Path<T>, PathRejection>) -> Result<T, Problem> {
+    path.map(|Path(value)| value)
+        .map_err(|_| Problem::invalid_request())
+}
+
+/// Same contract as `json_body` for query strings (e.g. `?limit=abc`) (B4).
+pub(crate) fn query_params<T>(query: Result<Query<T>, QueryRejection>) -> Result<T, Problem> {
+    query
+        .map(|Query(value)| value)
+        .map_err(|_| Problem::invalid_request())
+}
+
+pub struct Problem {
+    status: StatusCode,
+    body: ProblemBody,
+}
+
+impl Problem {
+    pub(crate) fn unauthorized() -> Self {
+        Self::new(
+            StatusCode::UNAUTHORIZED,
+            "Authentication required",
+            "Invalid credentials or expired session.",
+            "unauthorized",
+        )
+    }
+
+    pub(crate) fn password_change_unauthorized() -> Self {
+        Self::new(
+            StatusCode::UNAUTHORIZED,
+            "Password confirmation failed",
+            "The current password or TOTP code is invalid.",
+            "password_change_unauthorized",
+        )
+    }
+
+    pub(crate) fn factor_rotation_unauthorized() -> Self {
+        Self::new(
+            StatusCode::UNAUTHORIZED,
+            "Factor confirmation failed",
+            "The current password or TOTP code is invalid.",
+            "factor_rotation_unauthorized",
+        )
+    }
+
+    pub(crate) fn forbidden() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "Forbidden",
+            "This operation is not allowed for the current account.",
+            "forbidden",
+        )
+    }
+
+    pub(crate) fn invalid_request() -> Self {
+        Self::new(
+            StatusCode::BAD_REQUEST,
+            "Invalid request",
+            "The request is missing required or valid fields.",
+            "invalid_request",
+        )
+    }
+
+    pub(crate) fn payload_too_large() -> Self {
+        Self::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Payload too large",
+            "The request body exceeds the limit for this operation.",
+            "payload_too_large",
+        )
+    }
+
+    pub(crate) fn invalid_fields(errors: FieldErrors) -> Self {
+        let mut problem = Self::invalid_request();
+        problem.body.errors = Some(errors.0);
+        problem
+    }
+
+    pub(crate) fn invalid_field(field: &'static str, code: &'static str) -> Self {
+        let mut errors = FieldErrors::default();
+        errors.add(field, code);
+        Self::invalid_fields(errors)
+    }
+
+    pub(crate) fn conflict() -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "Conflict",
+            "The idempotency key was already used for a different request.",
+            "idempotency_conflict",
+        )
+    }
+
+    pub(crate) fn membership_exists() -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "Membership already exists",
+            "The account already has a membership in this organization.",
+            "membership_exists",
+        )
+    }
+
+    pub(crate) fn username_exists() -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "Username already exists",
+            "The username is already registered in this installation.",
+            "username_exists",
+        )
+    }
+
+    pub(crate) fn password_blocked() -> Self {
+        Self::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Password is blocked",
+            "Choose a different password: this one was found in a list of compromised passwords.",
+            "password_blocked",
+        )
+    }
+
+    /// DEC-063: the remote check is on for this account and could not answer; the password is not
+    /// accepted. The detail never says why (network, malformed, too large) nor what was sent.
+    pub(crate) fn remote_password_check_unavailable() -> Self {
+        Self::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Password check unavailable",
+            "The password cannot be verified right now. Try again later or ask an administrator.",
+            "remote_password_check_unavailable",
+        )
+    }
+
+    /// The account changed (password or TOTP step) between the checks and the write; retry.
+    pub(crate) fn password_change_conflict() -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "Password change conflict",
+            "The account changed while the password was being checked. Try again.",
+            "password_change_conflict",
+        )
+    }
+
+    /// DEC-108 #3: the account must replace a password that was never checked remotely.
+    pub(crate) fn password_change_required() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "Password change required",
+            "Change your password before using other operations.",
+            "password_change_required",
+        )
+    }
+
+    pub(crate) fn password_policy() -> Self {
+        Self::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Password does not meet policy",
+            "Choose a password with at least 15 characters and no more than 1024 bytes.",
+            "password_policy",
+        )
+    }
+
+    pub(crate) fn account_unavailable() -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "Account unavailable",
+            "Only an active account can be linked to an organization.",
+            "account_unavailable",
+        )
+    }
+
+    pub(crate) fn not_found() -> Self {
+        Self::new(
+            StatusCode::NOT_FOUND,
+            "Not found",
+            "The requested resource does not exist.",
+            "not_found",
+        )
+    }
+
+    pub(crate) fn precondition_required() -> Self {
+        Self::new(
+            StatusCode::PRECONDITION_REQUIRED,
+            "Precondition required",
+            "The request must include the current resource revision.",
+            "precondition_required",
+        )
+    }
+
+    pub(crate) fn precondition_failed() -> Self {
+        Self::new(
+            StatusCode::PRECONDITION_FAILED,
+            "Precondition failed",
+            "The resource changed since the supplied revision was read.",
+            "revision_conflict",
+        )
+    }
+
+    pub(crate) fn throttled() -> Self {
+        Self::new(
+            StatusCode::TOO_MANY_REQUESTS,
+            "Too many attempts",
+            "Authentication is temporarily locked.",
+            "authentication_throttled",
+        )
+    }
+
+    pub(crate) fn unavailable() -> Self {
+        Self::database_unavailable()
+    }
+
+    fn new(
+        status: StatusCode,
+        title: &'static str,
+        detail: &'static str,
+        code: &'static str,
+    ) -> Self {
+        Self {
+            status,
+            body: ProblemBody {
+                kind: "about:blank",
+                title,
+                status: status.as_u16(),
+                detail,
+                code,
+                errors: None,
+            },
+        }
+    }
+
+    fn database_unavailable() -> Self {
+        Self {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            body: ProblemBody {
+                kind: "about:blank",
+                title: "Service unavailable",
+                status: StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+                detail: "A required service is currently unavailable.",
+                code: "database_unavailable",
+                errors: None,
+            },
+        }
+    }
+}
+
+impl IntoResponse for Problem {
+    fn into_response(self) -> Response {
+        let mut response = (self.status, Json(self.body)).into_response();
+        response.headers_mut().insert(
+            CONTENT_TYPE,
+            HeaderValue::from_static("application/problem+json"),
+        );
+        response
+    }
+}

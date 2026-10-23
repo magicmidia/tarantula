@@ -1,0 +1,59 @@
+<?php
+
+use App\Http\Controllers\AgentEnrollmentController;
+use App\Http\Controllers\AssetController;
+use App\Http\Controllers\InstanceController;
+use App\Http\Controllers\MembershipController;
+use App\Http\Controllers\OrganizationController;
+use App\Http\Controllers\OverviewController;
+use App\Http\Controllers\PasswordCheckController;
+use App\Http\Controllers\PasswordController;
+use App\Http\Controllers\SessionController;
+use App\Http\Controllers\StatusScheduleController;
+use App\Http\Controllers\UserController;
+use App\Http\Middleware\EnforcePasswordChange;
+use App\Http\Middleware\RequireServerSession;
+use Illuminate\Support\Facades\Route;
+
+// IDs de rota: 1 a 64 caracteres de [A-Za-z0-9._-] que não começam por ponto (rejeita ".", ".." e vazio, que
+// reescreveriam o caminho da chamada ao SERVER). Cobre UUIDs e os IDs hexadecimais do SERVER.
+foreach (['organizationId', 'userId', 'assetId', 'scheduleId', 'grantId'] as $parameter) {
+    Route::pattern($parameter, '[A-Za-z0-9][A-Za-z0-9._-]{0,63}');
+}
+
+Route::get('/login', [SessionController::class, 'create'])->name('login');
+Route::post('/login', [SessionController::class, 'store'])->middleware('throttle:login')->name('login.store');
+
+Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->group(function (): void {
+    Route::get('/', [OverviewController::class, 'index'])->name('overview');
+    Route::get('/settings/general', [InstanceController::class, 'index'])->name('settings.general');
+    Route::patch('/settings/general', [InstanceController::class, 'update'])->name('settings.general.update');
+    Route::get('/settings/security', [PasswordController::class, 'index'])->name('settings.security');
+    Route::patch('/settings/security/password-check', [PasswordCheckController::class, 'updateInstallation'])->name('settings.security.password-check.update');
+    Route::patch('/organizations/{organizationId}/password-check', [PasswordCheckController::class, 'updateOrganization'])->name('organizations.password-check.update');
+    Route::get('/settings/organizations', [OrganizationController::class, 'settings'])->name('settings.organizations');
+    // Rota antiga: mantida por compatibilidade com links e favoritos.
+    Route::redirect('/account/password', '/settings/security')->name('account.password.index');
+    Route::post('/account/password', [PasswordController::class, 'update'])->name('account.password.update');
+    Route::post('/account/totp', [PasswordController::class, 'rotateTotp'])->name('account.totp.rotate');
+    Route::get('/organizations', [OrganizationController::class, 'index'])->name('organizations.index');
+    Route::post('/organizations', [OrganizationController::class, 'store'])->name('organizations.store');
+    Route::get('/users', [UserController::class, 'index'])->name('users.index');
+    Route::post('/users', [UserController::class, 'store'])->name('users.store');
+    Route::patch('/users/{userId}', [UserController::class, 'updateStatus'])->name('users.status');
+    Route::patch('/organizations/{organizationId}', [OrganizationController::class, 'updateStatus'])->name('organizations.status');
+    Route::get('/organizations/{organizationId}/members', [MembershipController::class, 'index'])->name('organizations.members.index');
+    Route::get('/organizations/{organizationId}/assets', [AssetController::class, 'index'])->name('organizations.assets.index');
+    Route::get('/organizations/{organizationId}/status-schedules', [StatusScheduleController::class, 'index'])->name('organizations.status-schedules.index');
+    Route::get('/organizations/{organizationId}/agent-enrollment-grants', [AgentEnrollmentController::class, 'index'])->name('organizations.agent-enrollment.index');
+    Route::post('/organizations/{organizationId}/agent-enrollment-grants', [AgentEnrollmentController::class, 'store'])->name('organizations.agent-enrollment.store');
+    Route::delete('/organizations/{organizationId}/agent-enrollment-grants/{grantId}', [AgentEnrollmentController::class, 'destroy'])->name('organizations.agent-enrollment.destroy');
+    Route::post('/organizations/{organizationId}/status-schedules', [StatusScheduleController::class, 'store'])->name('organizations.status-schedules.store');
+    Route::patch('/organizations/{organizationId}/status-schedules/{scheduleId}', [StatusScheduleController::class, 'update'])->name('organizations.status-schedules.update');
+    Route::delete('/organizations/{organizationId}/status-schedules/{scheduleId}', [StatusScheduleController::class, 'destroy'])->name('organizations.status-schedules.destroy');
+    Route::post('/organizations/{organizationId}/assets', [AssetController::class, 'store'])->name('organizations.assets.store');
+    Route::patch('/organizations/{organizationId}/assets/{assetId}', [AssetController::class, 'update'])->name('organizations.assets.update');
+    Route::post('/organizations/{organizationId}/members', [MembershipController::class, 'store'])->name('organizations.members.store');
+    Route::patch('/organizations/{organizationId}/members/{userId}', [MembershipController::class, 'update'])->name('organizations.members.update');
+    Route::post('/logout', [SessionController::class, 'destroy'])->name('logout');
+});

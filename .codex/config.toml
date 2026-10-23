@@ -1,0 +1,48 @@
+# Configuração local do Tarântula. Não altera preferências globais.
+model = "gpt-6-astra"
+model_reasoning_effort = "high"
+
+# Perfis [profiles.*] são ignorados na configuração de projeto.
+# Os papéis abaixo usam configurações próprias de agentes.
+[agents.tarantula-gerente]
+description = "Astra Alto: planejamento e revisão das decisões importantes; escolhas finais dependem do usuário."
+config_file = "agents/tarantula-gerente.toml"
+
+[agents.tarantula-senior]
+description = "SOL Alto: análise técnica, verificações e decisões simples no escopo aprovado."
+config_file = "agents/tarantula-senior.toml"
+
+[agents.tarantula-pleno]
+description = "TERRA Alto: codificação geral conforme desenho e plano aprovados."
+config_file = "agents/tarantula-pleno.toml"
+
+[agents.tarantula-junior]
+description = "LUNA Alto: testes, conferências e alterações de baixa complexidade."
+config_file = "agents/tarantula-junior.toml"
+
+[[skills.config]]
+path = "C:/Users/strik/.codex/skills/ponytail"
+enabled = true
+
+[[skills.config]]
+path = "C:/Users/strik/.codex/skills/impeccable"
+enabled = true
+
+[[skills.config]]
+path = "C:/Users/strik/.codex/skills/design-taste-frontend"
+enabled = true
+
+[[skills.config]]
+path = "C:/Users/strik/.codex/skills/graphify"
+enabled = true
+
+# Superpowers e Context7 já estão habilitados na instalação global.
+# Não duplicar um segundo servidor de documentação/navegador.
+[mcp_servers.tarantula_graphify]
+command = "rtk"
+args = ["proxy", "C:/laragon/bin/python/python-3.13/python.exe", "-X", "utf8", "-m", "graphify.serve", "C:/Repositórios/Tarantula/graphify-out/graph.json"]
+cwd = "C:/Repositórios/Tarantula"
+enabled = true
+startup_timeout_sec = 30
+tool_timeout_sec = 30
+enabled_tools = ["query_graph", "get_node", "get_neighbors", "get_community", "god_nodes", "graph_stats", "shortest_path"]

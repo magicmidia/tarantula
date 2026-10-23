@@ -1,0 +1,536 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<script src="./support.js"></script>
+</head>
+<body>
+<x-dc>
+<helmet data-dc-atomics><meta name="design_doc_mode" content="canvas"><link rel="preconnect" href="https://fonts.googleapis.com"><link href="https://fonts.googleapis.com/css2?family=Manrope:wght@500;700;800&family=Sora:wght@500;600&family=Bricolage+Grotesque:opsz,wght@12..96,600;12..96,800&family=Space+Grotesk:wght@500;700&family=JetBrains+Mono:wght@400;500&display=swap" rel="stylesheet"><style>body{margin:0;background:#f0eee9;font-family:system-ui,sans-serif}a{color:#1a1a1a}a:hover{color:#2a78d6}.dv-turn{padding:40px 44px 32px;border-bottom:1px solid rgba(0,0,0,.08);scroll-margin-top:16px}.dv-thd{display:flex;align-items:baseline;gap:10px;margin:0 0 20px}.dv-tid{font:600 10px ui-monospace,Menlo,monospace;padding:3px 7px;background:#1a1a1a;color:#fff;border-radius:4px;text-decoration:none}.dv-tname{font:600 13px/1.2 system-ui,sans-serif;color:#1a1a1a}.dv-opts{display:flex;flex-wrap:wrap;gap:28px;align-items:flex-start}.dv-opt{flex:none;display:flex;flex-direction:column;gap:9px;scroll-margin-top:16px}.dv-oid{font:600 10.5px ui-monospace,Menlo,monospace;padding:3px 7px;background:rgba(0,0,0,.08);color:#1a1a1a;border-radius:5px;text-decoration:none}.dv-olabel{display:flex;align-items:baseline;gap:8px;font:400 11px/1.3 system-ui,sans-serif;color:rgba(0,0,0,.55)}.dv-card{max-width:100%;background:#fff;border:1px solid rgba(0,0,0,.08);border-radius:8px;box-shadow:0 1px 3px rgba(0,0,0,.06);overflow:hidden}.dv-opt:target .dv-oid{background:#2a78d6;color:#fff}.dv-next{margin:22px 0 0;font:12px/1.5 system-ui,sans-serif;color:rgba(0,0,0,.5)}</style></helmet>
+<section class="dv-turn" id="t2">
+  <div class="dv-thd"><a class="dv-tid" href="#t2">2</a><span class="dv-tname">Símbolo de <a class="dv-oid" href="#1a">1a</a> com a paleta de <a class="dv-oid" href="#1b">1b</a> · 2 fusões com a teia</span></div>
+  <div class="dv-card" style="max-width:960px;margin:0 0 24px;padding:12px 20px;display:flex;flex-wrap:wrap;gap:10px 18px;align-items:center"><span style="font:600 11px system-ui,sans-serif;color:#1a1a1a;margin-right:4px">Paleta fixa (1b)</span><div style="display:flex;align-items:center;gap:6px"><span style="width:18px;height:18px;border-radius:5px;background:#0E9F8E;border:1px solid rgba(0,0,0,.08)"></span><span style="font:10px 'JetBrains Mono',monospace;color:#555">#0E9F8E primário</span></div><div style="display:flex;align-items:center;gap:6px"><span style="width:18px;height:18px;border-radius:5px;background:#0B8577;border:1px solid rgba(0,0,0,.08)"></span><span style="font:10px 'JetBrains Mono',monospace;color:#555">#0B8577 hover</span></div><div style="display:flex;align-items:center;gap:6px"><span style="width:18px;height:18px;border-radius:5px;background:#2DC5B2;border:1px solid rgba(0,0,0,.08)"></span><span style="font:10px 'JetBrains Mono',monospace;color:#555">#2DC5B2 primário dark</span></div><div style="display:flex;align-items:center;gap:6px"><span style="width:18px;height:18px;border-radius:5px;background:#F2A93B;border:1px solid rgba(0,0,0,.08)"></span><span style="font:10px 'JetBrains Mono',monospace;color:#555">#F2A93B secundário</span></div><div style="display:flex;align-items:center;gap:6px"><span style="width:18px;height:18px;border-radius:5px;background:#F7F8F6;border:1px solid rgba(0,0,0,.08)"></span><span style="font:10px 'JetBrains Mono',monospace;color:#555">#F7F8F6 fundo</span></div><div style="display:flex;align-items:center;gap:6px"><span style="width:18px;height:18px;border-radius:5px;background:#15201D;border:1px solid rgba(0,0,0,.08)"></span><span style="font:10px 'JetBrains Mono',monospace;color:#555">#15201D texto</span></div><div style="display:flex;align-items:center;gap:6px"><span style="width:18px;height:18px;border-radius:5px;background:#0C1412;border:1px solid rgba(0,0,0,.08)"></span><span style="font:10px 'JetBrains Mono',monospace;color:#555">#0C1412 fundo dark</span></div><div style="display:flex;align-items:center;gap:6px"><span style="width:18px;height:18px;border-radius:5px;background:#132019;border:1px solid rgba(0,0,0,.08)"></span><span style="font:10px 'JetBrains Mono',monospace;color:#555">#132019 superfície dark</span></div><div style="display:flex;align-items:center;gap:6px"><span style="width:18px;height:18px;border-radius:5px;background:#EEF3F0;border:1px solid rgba(0,0,0,.08)"></span><span style="font:10px 'JetBrains Mono',monospace;color:#555">#EEF3F0 texto dark</span></div></div>
+  <div class="dv-opts">
+
+    <div class="dv-opt" id="2a">
+      <div class="dv-olabel"><a class="dv-oid" href="#2a">2a</a>1a original · teal</div>
+      <div class="dv-card" style="width:480px">
+        <div style="display:grid;grid-template-columns:1fr 1fr">
+          <div style="background:#F7F8F6;padding:28px 24px;display:flex;flex-direction:column;gap:14px;align-items:flex-start">
+            <svg width="72" height="72" viewBox="0 0 100 100"><g fill="none" stroke="#15201D" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><path d="M50 50 L68 34 L82 18"></path><path d="M50 50 L74 46 L92 40"></path><path d="M50 50 L72 60 L90 68"></path><path d="M50 50 L64 70 L76 88"></path><path d="M50 50 L32 34 L18 18"></path><path d="M50 50 L26 46 L8 40"></path><path d="M50 50 L28 60 L10 68"></path><path d="M50 50 L36 70 L24 88"></path></g><g fill="#15201D"><circle cx="68" cy="34" r="3"></circle><circle cx="74" cy="46" r="3"></circle><circle cx="72" cy="60" r="3"></circle><circle cx="64" cy="70" r="3"></circle><circle cx="32" cy="34" r="3"></circle><circle cx="26" cy="46" r="3"></circle><circle cx="28" cy="60" r="3"></circle><circle cx="36" cy="70" r="3"></circle></g><g fill="#0E9F8E"><circle cx="82" cy="18" r="5"></circle><circle cx="92" cy="40" r="5"></circle><circle cx="90" cy="68" r="5"></circle><circle cx="76" cy="88" r="5"></circle><circle cx="18" cy="18" r="5"></circle><circle cx="8" cy="40" r="5"></circle><circle cx="10" cy="68" r="5"></circle><circle cx="24" cy="88" r="5"></circle></g><circle cx="50" cy="50" r="11" fill="#0E9F8E"></circle></svg>
+            <div><div style="font:800 30px/1 Manrope,sans-serif;letter-spacing:-0.03em;color:#15201D">tarantula</div><div style="font:500 11px/1.4 'JetBrains Mono',monospace;color:#5F6E69;margin-top:6px">network config manager</div></div>
+          </div>
+          <div style="background:#0C1412;padding:28px 24px;display:flex;flex-direction:column;gap:14px;align-items:flex-start">
+            <svg width="72" height="72" viewBox="0 0 100 100"><g fill="none" stroke="#EEF3F0" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><path d="M50 50 L68 34 L82 18"></path><path d="M50 50 L74 46 L92 40"></path><path d="M50 50 L72 60 L90 68"></path><path d="M50 50 L64 70 L76 88"></path><path d="M50 50 L32 34 L18 18"></path><path d="M50 50 L26 46 L8 40"></path><path d="M50 50 L28 60 L10 68"></path><path d="M50 50 L36 70 L24 88"></path></g><g fill="#EEF3F0"><circle cx="68" cy="34" r="3"></circle><circle cx="74" cy="46" r="3"></circle><circle cx="72" cy="60" r="3"></circle><circle cx="64" cy="70" r="3"></circle><circle cx="32" cy="34" r="3"></circle><circle cx="26" cy="46" r="3"></circle><circle cx="28" cy="60" r="3"></circle><circle cx="36" cy="70" r="3"></circle></g><g fill="#2DC5B2"><circle cx="82" cy="18" r="5"></circle><circle cx="92" cy="40" r="5"></circle><circle cx="90" cy="68" r="5"></circle><circle cx="76" cy="88" r="5"></circle><circle cx="18" cy="18" r="5"></circle><circle cx="8" cy="40" r="5"></circle><circle cx="10" cy="68" r="5"></circle><circle cx="24" cy="88" r="5"></circle></g><circle cx="50" cy="50" r="11" fill="#2DC5B2"></circle></svg>
+            <div><div style="font:800 30px/1 Manrope,sans-serif;letter-spacing:-0.03em;color:#EEF3F0">tarantula</div><div style="font:500 11px/1.4 'JetBrains Mono',monospace;color:#8FA39C;margin-top:6px">network config manager</div></div>
+          </div>
+        </div>
+        <div style="padding:18px 20px;display:flex;flex-direction:column;gap:14px">
+          <div style="display:flex;align-items:center;gap:16px">
+            <span style="font:500 10px 'JetBrains Mono',monospace;color:#888;width:64px">ESCALAS</span>
+            <svg width="40" height="40" viewBox="0 0 100 100"><g fill="none" stroke="#15201D" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><path d="M50 50 L68 34 L82 18"></path><path d="M50 50 L74 46 L92 40"></path><path d="M50 50 L72 60 L90 68"></path><path d="M50 50 L64 70 L76 88"></path><path d="M50 50 L32 34 L18 18"></path><path d="M50 50 L26 46 L8 40"></path><path d="M50 50 L28 60 L10 68"></path><path d="M50 50 L36 70 L24 88"></path></g><g fill="#15201D"><circle cx="68" cy="34" r="3"></circle><circle cx="74" cy="46" r="3"></circle><circle cx="72" cy="60" r="3"></circle><circle cx="64" cy="70" r="3"></circle><circle cx="32" cy="34" r="3"></circle><circle cx="26" cy="46" r="3"></circle><circle cx="28" cy="60" r="3"></circle><circle cx="36" cy="70" r="3"></circle></g><g fill="#0E9F8E"><circle cx="82" cy="18" r="5"></circle><circle cx="92" cy="40" r="5"></circle><circle cx="90" cy="68" r="5"></circle><circle cx="76" cy="88" r="5"></circle><circle cx="18" cy="18" r="5"></circle><circle cx="8" cy="40" r="5"></circle><circle cx="10" cy="68" r="5"></circle><circle cx="24" cy="88" r="5"></circle></g><circle cx="50" cy="50" r="11" fill="#0E9F8E"></circle></svg><svg width="24" height="24" viewBox="0 0 100 100"><g fill="none" stroke="#15201D" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><path d="M50 50 L68 34 L82 18"></path><path d="M50 50 L74 46 L92 40"></path><path d="M50 50 L72 60 L90 68"></path><path d="M50 50 L64 70 L76 88"></path><path d="M50 50 L32 34 L18 18"></path><path d="M50 50 L26 46 L8 40"></path><path d="M50 50 L28 60 L10 68"></path><path d="M50 50 L36 70 L24 88"></path></g><g fill="#15201D"><circle cx="68" cy="34" r="3"></circle><circle cx="74" cy="46" r="3"></circle><circle cx="72" cy="60" r="3"></circle><circle cx="64" cy="70" r="3"></circle><circle cx="32" cy="34" r="3"></circle><circle cx="26" cy="46" r="3"></circle><circle cx="28" cy="60" r="3"></circle><circle cx="36" cy="70" r="3"></circle></g><g fill="#0E9F8E"><circle cx="82" cy="18" r="5"></circle><circle cx="92" cy="40" r="5"></circle><circle cx="90" cy="68" r="5"></circle><circle cx="76" cy="88" r="5"></circle><circle cx="18" cy="18" r="5"></circle><circle cx="8" cy="40" r="5"></circle><circle cx="10" cy="68" r="5"></circle><circle cx="24" cy="88" r="5"></circle></g><circle cx="50" cy="50" r="11" fill="#0E9F8E"></circle></svg><svg width="16" height="16" viewBox="0 0 100 100"><g fill="none" stroke="#15201D" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><path d="M50 50 L68 34 L82 18"></path><path d="M50 50 L74 46 L92 40"></path><path d="M50 50 L72 60 L90 68"></path><path d="M50 50 L64 70 L76 88"></path><path d="M50 50 L32 34 L18 18"></path><path d="M50 50 L26 46 L8 40"></path><path d="M50 50 L28 60 L10 68"></path><path d="M50 50 L36 70 L24 88"></path></g><g fill="#15201D"><circle cx="68" cy="34" r="3"></circle><circle cx="74" cy="46" r="3"></circle><circle cx="72" cy="60" r="3"></circle><circle cx="64" cy="70" r="3"></circle><circle cx="32" cy="34" r="3"></circle><circle cx="26" cy="46" r="3"></circle><circle cx="28" cy="60" r="3"></circle><circle cx="36" cy="70" r="3"></circle></g><g fill="#0E9F8E"><circle cx="82" cy="18" r="5"></circle><circle cx="92" cy="40" r="5"></circle><circle cx="90" cy="68" r="5"></circle><circle cx="76" cy="88" r="5"></circle><circle cx="18" cy="18" r="5"></circle><circle cx="8" cy="40" r="5"></circle><circle cx="10" cy="68" r="5"></circle><circle cx="24" cy="88" r="5"></circle></g><circle cx="50" cy="50" r="11" fill="#0E9F8E"></circle></svg>
+            <div style="width:32px;height:32px;border-radius:8px;background:#0E9F8E;display:grid;place-items:center"><svg width="22" height="22" viewBox="0 0 100 100"><g fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><path d="M50 50 L68 34 L82 18"></path><path d="M50 50 L74 46 L92 40"></path><path d="M50 50 L72 60 L90 68"></path><path d="M50 50 L64 70 L76 88"></path><path d="M50 50 L32 34 L18 18"></path><path d="M50 50 L26 46 L8 40"></path><path d="M50 50 L28 60 L10 68"></path><path d="M50 50 L36 70 L24 88"></path></g><g fill="#fff"><circle cx="68" cy="34" r="3"></circle><circle cx="74" cy="46" r="3"></circle><circle cx="72" cy="60" r="3"></circle><circle cx="64" cy="70" r="3"></circle><circle cx="32" cy="34" r="3"></circle><circle cx="26" cy="46" r="3"></circle><circle cx="28" cy="60" r="3"></circle><circle cx="36" cy="70" r="3"></circle></g><g fill="#fff"><circle cx="82" cy="18" r="5"></circle><circle cx="92" cy="40" r="5"></circle><circle cx="90" cy="68" r="5"></circle><circle cx="76" cy="88" r="5"></circle><circle cx="18" cy="18" r="5"></circle><circle cx="8" cy="40" r="5"></circle><circle cx="10" cy="68" r="5"></circle><circle cx="24" cy="88" r="5"></circle></g><circle cx="50" cy="50" r="11" fill="#fff"></circle></svg></div>
+            <div style="width:32px;height:32px;border-radius:8px;background:#15201D;display:grid;place-items:center"><svg width="22" height="22" viewBox="0 0 100 100"><g fill="none" stroke="#EEF3F0" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><path d="M50 50 L68 34 L82 18"></path><path d="M50 50 L74 46 L92 40"></path><path d="M50 50 L72 60 L90 68"></path><path d="M50 50 L64 70 L76 88"></path><path d="M50 50 L32 34 L18 18"></path><path d="M50 50 L26 46 L8 40"></path><path d="M50 50 L28 60 L10 68"></path><path d="M50 50 L36 70 L24 88"></path></g><g fill="#EEF3F0"><circle cx="68" cy="34" r="3"></circle><circle cx="74" cy="46" r="3"></circle><circle cx="72" cy="60" r="3"></circle><circle cx="64" cy="70" r="3"></circle><circle cx="32" cy="34" r="3"></circle><circle cx="26" cy="46" r="3"></circle><circle cx="28" cy="60" r="3"></circle><circle cx="36" cy="70" r="3"></circle></g><g fill="#2DC5B2"><circle cx="82" cy="18" r="5"></circle><circle cx="92" cy="40" r="5"></circle><circle cx="90" cy="68" r="5"></circle><circle cx="76" cy="88" r="5"></circle><circle cx="18" cy="18" r="5"></circle><circle cx="8" cy="40" r="5"></circle><circle cx="10" cy="68" r="5"></circle><circle cx="24" cy="88" r="5"></circle></g><circle cx="50" cy="50" r="11" fill="#2DC5B2"></circle></svg></div>
+            <div style="display:flex;align-items:center;gap:8px;margin-left:auto;background:#fff;border:1px solid #E1E6E3;border-radius:7px;padding:5px 10px"><svg width="18" height="18" viewBox="0 0 100 100"><g fill="none" stroke="#15201D" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><path d="M50 50 L68 34 L82 18"></path><path d="M50 50 L74 46 L92 40"></path><path d="M50 50 L72 60 L90 68"></path><path d="M50 50 L64 70 L76 88"></path><path d="M50 50 L32 34 L18 18"></path><path d="M50 50 L26 46 L8 40"></path><path d="M50 50 L28 60 L10 68"></path><path d="M50 50 L36 70 L24 88"></path></g><g fill="#15201D"><circle cx="68" cy="34" r="3"></circle><circle cx="74" cy="46" r="3"></circle><circle cx="72" cy="60" r="3"></circle><circle cx="64" cy="70" r="3"></circle><circle cx="32" cy="34" r="3"></circle><circle cx="26" cy="46" r="3"></circle><circle cx="28" cy="60" r="3"></circle><circle cx="36" cy="70" r="3"></circle></g><g fill="#0E9F8E"><circle cx="82" cy="18" r="5"></circle><circle cx="92" cy="40" r="5"></circle><circle cx="90" cy="68" r="5"></circle><circle cx="76" cy="88" r="5"></circle><circle cx="18" cy="18" r="5"></circle><circle cx="8" cy="40" r="5"></circle><circle cx="10" cy="68" r="5"></circle><circle cx="24" cy="88" r="5"></circle></g><circle cx="50" cy="50" r="11" fill="#0E9F8E"></circle></svg><span style="font:700 13px Manrope,sans-serif;letter-spacing:-0.02em;color:#15201D">tarantula</span></div>
+          </div>
+          <p style="margin:0;font:12px/1.5 system-ui,sans-serif;color:#555">O grafo-aranha de <a class="dv-oid" href="#1a">1a</a> sem alterações, apenas recolorido. Nós ativos em teal, malha em grafite esverdeado.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="dv-opt" id="2b">
+      <div class="dv-olabel"><a class="dv-oid" href="#2b">2b</a>1a refinado · pontas em anel</div>
+      <div class="dv-card" style="width:480px">
+        <div style="display:grid;grid-template-columns:1fr 1fr">
+          <div style="background:#F7F8F6;padding:28px 24px;display:flex;flex-direction:column;gap:14px;align-items:flex-start">
+            <svg width="72" height="72" viewBox="0 0 100 100"><g fill="none" stroke="#15201D" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"><path d="M50 50 L68 34 L82 18"></path><path d="M50 50 L74 46 L92 40"></path><path d="M50 50 L72 60 L90 68"></path><path d="M50 50 L64 70 L76 88"></path><path d="M50 50 L32 34 L18 18"></path><path d="M50 50 L26 46 L8 40"></path><path d="M50 50 L28 60 L10 68"></path><path d="M50 50 L36 70 L24 88"></path></g><g fill="none" stroke="#0E9F8E" stroke-width="3.5"><circle cx="82" cy="18" r="5.5"></circle><circle cx="92" cy="40" r="5.5"></circle><circle cx="90" cy="68" r="5.5"></circle><circle cx="76" cy="88" r="5.5"></circle><circle cx="18" cy="18" r="5.5"></circle><circle cx="8" cy="40" r="5.5"></circle><circle cx="10" cy="68" r="5.5"></circle><circle cx="24" cy="88" r="5.5"></circle></g><circle cx="50" cy="50" r="12" fill="#0E9F8E"></circle></svg>
+            <div><div style="font:600 30px/1 Sora,sans-serif;letter-spacing:-0.02em;color:#15201D">Tarantula</div><div style="font:500 11px/1.4 'JetBrains Mono',monospace;color:#5F6E69;margin-top:6px">network config manager</div></div>
+          </div>
+          <div style="background:#0C1412;padding:28px 24px;display:flex;flex-direction:column;gap:14px;align-items:flex-start">
+            <svg width="72" height="72" viewBox="0 0 100 100"><g fill="none" stroke="#EEF3F0" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"><path d="M50 50 L68 34 L82 18"></path><path d="M50 50 L74 46 L92 40"></path><path d="M50 50 L72 60 L90 68"></path><path d="M50 50 L64 70 L76 88"></path><path d="M50 50 L32 34 L18 18"></path><path d="M50 50 L26 46 L8 40"></path><path d="M50 50 L28 60 L10 68"></path><path d="M50 50 L36 70 L24 88"></path></g><g fill="none" stroke="#2DC5B2" stroke-width="3.5"><circle cx="82" cy="18" r="5.5"></circle><circle cx="92" cy="40" r="5.5"></circle><circle cx="90" cy="68" r="5.5"></circle><circle cx="76" cy="88" r="5.5"></circle><circle cx="18" cy="18" r="5.5"></circle><circle cx="8" cy="40" r="5.5"></circle><circle cx="10" cy="68" r="5.5"></circle><circle cx="24" cy="88" r="5.5"></circle></g><circle cx="50" cy="50" r="12" fill="#2DC5B2"></circle></svg>
+            <div><div style="font:600 30px/1 Sora,sans-serif;letter-spacing:-0.02em;color:#EEF3F0">Tarantula</div><div style="font:500 11px/1.4 'JetBrains Mono',monospace;color:#8FA39C;margin-top:6px">network config manager</div></div>
+          </div>
+        </div>
+        <div style="padding:18px 20px;display:flex;flex-direction:column;gap:14px">
+          <div style="display:flex;align-items:center;gap:16px">
+            <span style="font:500 10px 'JetBrains Mono',monospace;color:#888;width:64px">ESCALAS</span>
+            <svg width="40" height="40" viewBox="0 0 100 100"><g fill="none" stroke="#15201D" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"><path d="M50 50 L68 34 L82 18"></path><path d="M50 50 L74 46 L92 40"></path><path d="M50 50 L72 60 L90 68"></path><path d="M50 50 L64 70 L76 88"></path><path d="M50 50 L32 34 L18 18"></path><path d="M50 50 L26 46 L8 40"></path><path d="M50 50 L28 60 L10 68"></path><path d="M50 50 L36 70 L24 88"></path></g><g fill="none" stroke="#0E9F8E" stroke-width="3.5"><circle cx="82" cy="18" r="5.5"></circle><circle cx="92" cy="40" r="5.5"></circle><circle cx="90" cy="68" r="5.5"></circle><circle cx="76" cy="88" r="5.5"></circle><circle cx="18" cy="18" r="5.5"></circle><circle cx="8" cy="40" r="5.5"></circle><circle cx="10" cy="68" r="5.5"></circle><circle cx="24" cy="88" r="5.5"></circle></g><circle cx="50" cy="50" r="12" fill="#0E9F8E"></circle></svg><svg width="24" height="24" viewBox="0 0 100 100"><g fill="none" stroke="#15201D" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"><path d="M50 50 L68 34 L82 18"></path><path d="M50 50 L74 46 L92 40"></path><path d="M50 50 L72 60 L90 68"></path><path d="M50 50 L64 70 L76 88"></path><path d="M50 50 L32 34 L18 18"></path><path d="M50 50 L26 46 L8 40"></path><path d="M50 50 L28 60 L10 68"></path><path d="M50 50 L36 70 L24 88"></path></g><g fill="none" stroke="#0E9F8E" stroke-width="3.5"><circle cx="82" cy="18" r="5.5"></circle><circle cx="92" cy="40" r="5.5"></circle><circle cx="90" cy="68" r="5.5"></circle><circle cx="76" cy="88" r="5.5"></circle><circle cx="18" cy="18" r="5.5"></circle><circle cx="8" cy="40" r="5.5"></circle><circle cx="10" cy="68" r="5.5"></circle><circle cx="24" cy="88" r="5.5"></circle></g><circle cx="50" cy="50" r="12" fill="#0E9F8E"></circle></svg><svg width="16" height="16" viewBox="0 0 100 100"><g fill="none" stroke="#15201D" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"><path d="M50 50 L68 34 L82 18"></path><path d="M50 50 L74 46 L92 40"></path><path d="M50 50 L72 60 L90 68"></path><path d="M50 50 L64 70 L76 88"></path><path d="M50 50 L32 34 L18 18"></path><path d="M50 50 L26 46 L8 40"></path><path d="M50 50 L28 60 L10 68"></path><path d="M50 50 L36 70 L24 88"></path></g><g fill="none" stroke="#0E9F8E" stroke-width="3.5"><circle cx="82" cy="18" r="5.5"></circle><circle cx="92" cy="40" r="5.5"></circle><circle cx="90" cy="68" r="5.5"></circle><circle cx="76" cy="88" r="5.5"></circle><circle cx="18" cy="18" r="5.5"></circle><circle cx="8" cy="40" r="5.5"></circle><circle cx="10" cy="68" r="5.5"></circle><circle cx="24" cy="88" r="5.5"></circle></g><circle cx="50" cy="50" r="12" fill="#0E9F8E"></circle></svg>
+            <div style="width:32px;height:32px;border-radius:8px;background:#0E9F8E;display:grid;place-items:center"><svg width="22" height="22" viewBox="0 0 100 100"><g fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"><path d="M50 50 L68 34 L82 18"></path><path d="M50 50 L74 46 L92 40"></path><path d="M50 50 L72 60 L90 68"></path><path d="M50 50 L64 70 L76 88"></path><path d="M50 50 L32 34 L18 18"></path><path d="M50 50 L26 46 L8 40"></path><path d="M50 50 L28 60 L10 68"></path><path d="M50 50 L36 70 L24 88"></path></g><g fill="none" stroke="#fff" stroke-width="3.5"><circle cx="82" cy="18" r="5.5"></circle><circle cx="92" cy="40" r="5.5"></circle><circle cx="90" cy="68" r="5.5"></circle><circle cx="76" cy="88" r="5.5"></circle><circle cx="18" cy="18" r="5.5"></circle><circle cx="8" cy="40" r="5.5"></circle><circle cx="10" cy="68" r="5.5"></circle><circle cx="24" cy="88" r="5.5"></circle></g><circle cx="50" cy="50" r="12" fill="#fff"></circle></svg></div>
+            <div style="width:32px;height:32px;border-radius:8px;background:#15201D;display:grid;place-items:center"><svg width="22" height="22" viewBox="0 0 100 100"><g fill="none" stroke="#EEF3F0" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"><path d="M50 50 L68 34 L82 18"></path><path d="M50 50 L74 46 L92 40"></path><path d="M50 50 L72 60 L90 68"></path><path d="M50 50 L64 70 L76 88"></path><path d="M50 50 L32 34 L18 18"></path><path d="M50 50 L26 46 L8 40"></path><path d="M50 50 L28 60 L10 68"></path><path d="M50 50 L36 70 L24 88"></path></g><g fill="none" stroke="#2DC5B2" stroke-width="3.5"><circle cx="82" cy="18" r="5.5"></circle><circle cx="92" cy="40" r="5.5"></circle><circle cx="90" cy="68" r="5.5"></circle><circle cx="76" cy="88" r="5.5"></circle><circle cx="18" cy="18" r="5.5"></circle><circle cx="8" cy="40" r="5.5"></circle><circle cx="10" cy="68" r="5.5"></circle><circle cx="24" cy="88" r="5.5"></circle></g><circle cx="50" cy="50" r="12" fill="#2DC5B2"></circle></svg></div>
+            <div style="display:flex;align-items:center;gap:8px;margin-left:auto;background:#fff;border:1px solid #E1E6E3;border-radius:7px;padding:5px 10px"><svg width="18" height="18" viewBox="0 0 100 100"><g fill="none" stroke="#15201D" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"><path d="M50 50 L68 34 L82 18"></path><path d="M50 50 L74 46 L92 40"></path><path d="M50 50 L72 60 L90 68"></path><path d="M50 50 L64 70 L76 88"></path><path d="M50 50 L32 34 L18 18"></path><path d="M50 50 L26 46 L8 40"></path><path d="M50 50 L28 60 L10 68"></path><path d="M50 50 L36 70 L24 88"></path></g><g fill="none" stroke="#0E9F8E" stroke-width="3.5"><circle cx="82" cy="18" r="5.5"></circle><circle cx="92" cy="40" r="5.5"></circle><circle cx="90" cy="68" r="5.5"></circle><circle cx="76" cy="88" r="5.5"></circle><circle cx="18" cy="18" r="5.5"></circle><circle cx="8" cy="40" r="5.5"></circle><circle cx="10" cy="68" r="5.5"></circle><circle cx="24" cy="88" r="5.5"></circle></g><circle cx="50" cy="50" r="12" fill="#0E9F8E"></circle></svg><span style="font:700 13px Manrope,sans-serif;letter-spacing:-0.02em;color:#15201D">tarantula</span></div>
+          </div>
+          <p style="margin:0;font:12px/1.5 system-ui,sans-serif;color:#555">Patas mais grossas, sem articulações, pontas vazadas (anéis) — lê como "portas" de dispositivos. Mais limpo em 16px. Nome em Sora (de <a class="dv-oid" href="#1b">1b</a>).</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="dv-opt" id="2c">
+      <div class="dv-olabel"><a class="dv-oid" href="#2c">2c</a>Fusão · aranha sobre a teia — <strong style="color:#0E9F8E">aprovado</strong></div>
+      <div class="dv-card" style="width:480px">
+        <div style="display:grid;grid-template-columns:1fr 1fr">
+          <div style="background:#F7F8F6;padding:28px 24px;display:flex;flex-direction:column;gap:14px;align-items:flex-start">
+            <svg width="72" height="72" viewBox="0 0 100 100"><polygon points="94,50 81.1,81.1 50,94 18.9,81.1 6,50 18.9,18.9 50,6 81.1,18.9" fill="none" stroke="#C3CDC7" stroke-width="2" stroke-linejoin="round"></polygon><polygon points="80,50 71.2,71.2 50,80 28.8,71.2 20,50 28.8,28.8 50,20 71.2,28.8" fill="none" stroke="#C3CDC7" stroke-width="2" stroke-linejoin="round"></polygon><g fill="none" stroke="#15201D" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><path d="M50 50 L68 34 L82 18"></path><path d="M50 50 L74 46 L92 40"></path><path d="M50 50 L72 60 L90 68"></path><path d="M50 50 L64 70 L76 88"></path><path d="M50 50 L32 34 L18 18"></path><path d="M50 50 L26 46 L8 40"></path><path d="M50 50 L28 60 L10 68"></path><path d="M50 50 L36 70 L24 88"></path></g><g fill="#15201D"><circle cx="68" cy="34" r="3"></circle><circle cx="74" cy="46" r="3"></circle><circle cx="72" cy="60" r="3"></circle><circle cx="64" cy="70" r="3"></circle><circle cx="32" cy="34" r="3"></circle><circle cx="26" cy="46" r="3"></circle><circle cx="28" cy="60" r="3"></circle><circle cx="36" cy="70" r="3"></circle></g><g fill="#0E9F8E"><circle cx="82" cy="18" r="5"></circle><circle cx="92" cy="40" r="5"></circle><circle cx="90" cy="68" r="5"></circle><circle cx="76" cy="88" r="5"></circle><circle cx="18" cy="18" r="5"></circle><circle cx="8" cy="40" r="5"></circle><circle cx="10" cy="68" r="5"></circle><circle cx="24" cy="88" r="5"></circle></g><circle cx="50" cy="50" r="11" fill="#0E9F8E"></circle></svg>
+            <div><div style="font:800 30px/1 Manrope,sans-serif;letter-spacing:-0.03em;color:#15201D">Tarantula</div><div style="font:500 11px/1.4 'JetBrains Mono',monospace;color:#5F6E69;margin-top:6px">Network Config Manager</div></div>
+          </div>
+          <div style="background:#0C1412;padding:28px 24px;display:flex;flex-direction:column;gap:14px;align-items:flex-start">
+            <svg width="72" height="72" viewBox="0 0 100 100"><polygon points="94,50 81.1,81.1 50,94 18.9,81.1 6,50 18.9,18.9 50,6 81.1,18.9" fill="none" stroke="#33463E" stroke-width="2" stroke-linejoin="round"></polygon><polygon points="80,50 71.2,71.2 50,80 28.8,71.2 20,50 28.8,28.8 50,20 71.2,28.8" fill="none" stroke="#33463E" stroke-width="2" stroke-linejoin="round"></polygon><g fill="none" stroke="#EEF3F0" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><path d="M50 50 L68 34 L82 18"></path><path d="M50 50 L74 46 L92 40"></path><path d="M50 50 L72 60 L90 68"></path><path d="M50 50 L64 70 L76 88"></path><path d="M50 50 L32 34 L18 18"></path><path d="M50 50 L26 46 L8 40"></path><path d="M50 50 L28 60 L10 68"></path><path d="M50 50 L36 70 L24 88"></path></g><g fill="#EEF3F0"><circle cx="68" cy="34" r="3"></circle><circle cx="74" cy="46" r="3"></circle><circle cx="72" cy="60" r="3"></circle><circle cx="64" cy="70" r="3"></circle><circle cx="32" cy="34" r="3"></circle><circle cx="26" cy="46" r="3"></circle><circle cx="28" cy="60" r="3"></circle><circle cx="36" cy="70" r="3"></circle></g><g fill="#2DC5B2"><circle cx="82" cy="18" r="5"></circle><circle cx="92" cy="40" r="5"></circle><circle cx="90" cy="68" r="5"></circle><circle cx="76" cy="88" r="5"></circle><circle cx="18" cy="18" r="5"></circle><circle cx="8" cy="40" r="5"></circle><circle cx="10" cy="68" r="5"></circle><circle cx="24" cy="88" r="5"></circle></g><circle cx="50" cy="50" r="11" fill="#2DC5B2"></circle></svg>
+            <div><div style="font:800 30px/1 Manrope,sans-serif;letter-spacing:-0.03em;color:#EEF3F0">Tarantula</div><div style="font:500 11px/1.4 'JetBrains Mono',monospace;color:#8FA39C;margin-top:6px">Network Config Manager</div></div>
+          </div>
+        </div>
+        <div style="padding:18px 20px;display:flex;flex-direction:column;gap:14px">
+          <div style="display:flex;align-items:center;gap:16px">
+            <span style="font:500 10px 'JetBrains Mono',monospace;color:#888;width:64px">ESCALAS</span>
+            <svg width="40" height="40" viewBox="0 0 100 100"><polygon points="94,50 81.1,81.1 50,94 18.9,81.1 6,50 18.9,18.9 50,6 81.1,18.9" fill="none" stroke="#C3CDC7" stroke-width="2" stroke-linejoin="round"></polygon><polygon points="80,50 71.2,71.2 50,80 28.8,71.2 20,50 28.8,28.8 50,20 71.2,28.8" fill="none" stroke="#C3CDC7" stroke-width="2" stroke-linejoin="round"></polygon><g fill="none" stroke="#15201D" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><path d="M50 50 L68 34 L82 18"></path><path d="M50 50 L74 46 L92 40"></path><path d="M50 50 L72 60 L90 68"></path><path d="M50 50 L64 70 L76 88"></path><path d="M50 50 L32 34 L18 18"></path><path d="M50 50 L26 46 L8 40"></path><path d="M50 50 L28 60 L10 68"></path><path d="M50 50 L36 70 L24 88"></path></g><g fill="#15201D"><circle cx="68" cy="34" r="3"></circle><circle cx="74" cy="46" r="3"></circle><circle cx="72" cy="60" r="3"></circle><circle cx="64" cy="70" r="3"></circle><circle cx="32" cy="34" r="3"></circle><circle cx="26" cy="46" r="3"></circle><circle cx="28" cy="60" r="3"></circle><circle cx="36" cy="70" r="3"></circle></g><g fill="#0E9F8E"><circle cx="82" cy="18" r="5"></circle><circle cx="92" cy="40" r="5"></circle><circle cx="90" cy="68" r="5"></circle><circle cx="76" cy="88" r="5"></circle><circle cx="18" cy="18" r="5"></circle><circle cx="8" cy="40" r="5"></circle><circle cx="10" cy="68" r="5"></circle><circle cx="24" cy="88" r="5"></circle></g><circle cx="50" cy="50" r="11" fill="#0E9F8E"></circle></svg><svg width="24" height="24" viewBox="0 0 100 100"><polygon points="94,50 81.1,81.1 50,94 18.9,81.1 6,50 18.9,18.9 50,6 81.1,18.9" fill="none" stroke="#C3CDC7" stroke-width="2" stroke-linejoin="round"></polygon><polygon points="80,50 71.2,71.2 50,80 28.8,71.2 20,50 28.8,28.8 50,20 71.2,28.8" fill="none" stroke="#C3CDC7" stroke-width="2" stroke-linejoin="round"></polygon><g fill="none" stroke="#15201D" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><path d="M50 50 L68 34 L82 18"></path><path d="M50 50 L74 46 L92 40"></path><path d="M50 50 L72 60 L90 68"></path><path d="M50 50 L64 70 L76 88"></path><path d="M50 50 L32 34 L18 18"></path><path d="M50 50 L26 46 L8 40"></path><path d="M50 50 L28 60 L10 68"></path><path d="M50 50 L36 70 L24 88"></path></g><g fill="#15201D"><circle cx="68" cy="34" r="3"></circle><circle cx="74" cy="46" r="3"></circle><circle cx="72" cy="60" r="3"></circle><circle cx="64" cy="70" r="3"></circle><circle cx="32" cy="34" r="3"></circle><circle cx="26" cy="46" r="3"></circle><circle cx="28" cy="60" r="3"></circle><circle cx="36" cy="70" r="3"></circle></g><g fill="#0E9F8E"><circle cx="82" cy="18" r="5"></circle><circle cx="92" cy="40" r="5"></circle><circle cx="90" cy="68" r="5"></circle><circle cx="76" cy="88" r="5"></circle><circle cx="18" cy="18" r="5"></circle><circle cx="8" cy="40" r="5"></circle><circle cx="10" cy="68" r="5"></circle><circle cx="24" cy="88" r="5"></circle></g><circle cx="50" cy="50" r="11" fill="#0E9F8E"></circle></svg><svg width="16" height="16" viewBox="0 0 100 100"><polygon points="94,50 81.1,81.1 50,94 18.9,81.1 6,50 18.9,18.9 50,6 81.1,18.9" fill="none" stroke="#C3CDC7" stroke-width="2" stroke-linejoin="round"></polygon><polygon points="80,50 71.2,71.2 50,80 28.8,71.2 20,50 28.8,28.8 50,20 71.2,28.8" fill="none" stroke="#C3CDC7" stroke-width="2" stroke-linejoin="round"></polygon><g fill="none" stroke="#15201D" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><path d="M50 50 L68 34 L82 18"></path><path d="M50 50 L74 46 L92 40"></path><path d="M50 50 L72 60 L90 68"></path><path d="M50 50 L64 70 L76 88"></path><path d="M50 50 L32 34 L18 18"></path><path d="M50 50 L26 46 L8 40"></path><path d="M50 50 L28 60 L10 68"></path><path d="M50 50 L36 70 L24 88"></path></g><g fill="#15201D"><circle cx="68" cy="34" r="3"></circle><circle cx="74" cy="46" r="3"></circle><circle cx="72" cy="60" r="3"></circle><circle cx="64" cy="70" r="3"></circle><circle cx="32" cy="34" r="3"></circle><circle cx="26" cy="46" r="3"></circle><circle cx="28" cy="60" r="3"></circle><circle cx="36" cy="70" r="3"></circle></g><g fill="#0E9F8E"><circle cx="82" cy="18" r="5"></circle><circle cx="92" cy="40" r="5"></circle><circle cx="90" cy="68" r="5"></circle><circle cx="76" cy="88" r="5"></circle><circle cx="18" cy="18" r="5"></circle><circle cx="8" cy="40" r="5"></circle><circle cx="10" cy="68" r="5"></circle><circle cx="24" cy="88" r="5"></circle></g><circle cx="50" cy="50" r="11" fill="#0E9F8E"></circle></svg>
+            <div style="width:32px;height:32px;border-radius:8px;background:#0E9F8E;display:grid;place-items:center"><svg width="22" height="22" viewBox="0 0 100 100"><polygon points="94,50 81.1,81.1 50,94 18.9,81.1 6,50 18.9,18.9 50,6 81.1,18.9" fill="none" stroke="#8FD9CE" stroke-width="2" stroke-linejoin="round"></polygon><polygon points="80,50 71.2,71.2 50,80 28.8,71.2 20,50 28.8,28.8 50,20 71.2,28.8" fill="none" stroke="#8FD9CE" stroke-width="2" stroke-linejoin="round"></polygon><g fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><path d="M50 50 L68 34 L82 18"></path><path d="M50 50 L74 46 L92 40"></path><path d="M50 50 L72 60 L90 68"></path><path d="M50 50 L64 70 L76 88"></path><path d="M50 50 L32 34 L18 18"></path><path d="M50 50 L26 46 L8 40"></path><path d="M50 50 L28 60 L10 68"></path><path d="M50 50 L36 70 L24 88"></path></g><g fill="#fff"><circle cx="68" cy="34" r="3"></circle><circle cx="74" cy="46" r="3"></circle><circle cx="72" cy="60" r="3"></circle><circle cx="64" cy="70" r="3"></circle><circle cx="32" cy="34" r="3"></circle><circle cx="26" cy="46" r="3"></circle><circle cx="28" cy="60" r="3"></circle><circle cx="36" cy="70" r="3"></circle></g><g fill="#fff"><circle cx="82" cy="18" r="5"></circle><circle cx="92" cy="40" r="5"></circle><circle cx="90" cy="68" r="5"></circle><circle cx="76" cy="88" r="5"></circle><circle cx="18" cy="18" r="5"></circle><circle cx="8" cy="40" r="5"></circle><circle cx="10" cy="68" r="5"></circle><circle cx="24" cy="88" r="5"></circle></g><circle cx="50" cy="50" r="11" fill="#fff"></circle></svg></div>
+            <div style="width:32px;height:32px;border-radius:8px;background:#15201D;display:grid;place-items:center"><svg width="22" height="22" viewBox="0 0 100 100"><polygon points="94,50 81.1,81.1 50,94 18.9,81.1 6,50 18.9,18.9 50,6 81.1,18.9" fill="none" stroke="#33463E" stroke-width="2" stroke-linejoin="round"></polygon><polygon points="80,50 71.2,71.2 50,80 28.8,71.2 20,50 28.8,28.8 50,20 71.2,28.8" fill="none" stroke="#33463E" stroke-width="2" stroke-linejoin="round"></polygon><g fill="none" stroke="#EEF3F0" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><path d="M50 50 L68 34 L82 18"></path><path d="M50 50 L74 46 L92 40"></path><path d="M50 50 L72 60 L90 68"></path><path d="M50 50 L64 70 L76 88"></path><path d="M50 50 L32 34 L18 18"></path><path d="M50 50 L26 46 L8 40"></path><path d="M50 50 L28 60 L10 68"></path><path d="M50 50 L36 70 L24 88"></path></g><g fill="#EEF3F0"><circle cx="68" cy="34" r="3"></circle><circle cx="74" cy="46" r="3"></circle><circle cx="72" cy="60" r="3"></circle><circle cx="64" cy="70" r="3"></circle><circle cx="32" cy="34" r="3"></circle><circle cx="26" cy="46" r="3"></circle><circle cx="28" cy="60" r="3"></circle><circle cx="36" cy="70" r="3"></circle></g><g fill="#2DC5B2"><circle cx="82" cy="18" r="5"></circle><circle cx="92" cy="40" r="5"></circle><circle cx="90" cy="68" r="5"></circle><circle cx="76" cy="88" r="5"></circle><circle cx="18" cy="18" r="5"></circle><circle cx="8" cy="40" r="5"></circle><circle cx="10" cy="68" r="5"></circle><circle cx="24" cy="88" r="5"></circle></g><circle cx="50" cy="50" r="11" fill="#2DC5B2"></circle></svg></div>
+            <div style="display:flex;align-items:center;gap:8px;margin-left:auto;background:#fff;border:1px solid #E1E6E3;border-radius:7px;padding:5px 10px"><svg width="18" height="18" viewBox="0 0 100 100"><polygon points="94,50 81.1,81.1 50,94 18.9,81.1 6,50 18.9,18.9 50,6 81.1,18.9" fill="none" stroke="#C3CDC7" stroke-width="2" stroke-linejoin="round"></polygon><polygon points="80,50 71.2,71.2 50,80 28.8,71.2 20,50 28.8,28.8 50,20 71.2,28.8" fill="none" stroke="#C3CDC7" stroke-width="2" stroke-linejoin="round"></polygon><g fill="none" stroke="#15201D" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><path d="M50 50 L68 34 L82 18"></path><path d="M50 50 L74 46 L92 40"></path><path d="M50 50 L72 60 L90 68"></path><path d="M50 50 L64 70 L76 88"></path><path d="M50 50 L32 34 L18 18"></path><path d="M50 50 L26 46 L8 40"></path><path d="M50 50 L28 60 L10 68"></path><path d="M50 50 L36 70 L24 88"></path></g><g fill="#15201D"><circle cx="68" cy="34" r="3"></circle><circle cx="74" cy="46" r="3"></circle><circle cx="72" cy="60" r="3"></circle><circle cx="64" cy="70" r="3"></circle><circle cx="32" cy="34" r="3"></circle><circle cx="26" cy="46" r="3"></circle><circle cx="28" cy="60" r="3"></circle><circle cx="36" cy="70" r="3"></circle></g><g fill="#0E9F8E"><circle cx="82" cy="18" r="5"></circle><circle cx="92" cy="40" r="5"></circle><circle cx="90" cy="68" r="5"></circle><circle cx="76" cy="88" r="5"></circle><circle cx="18" cy="18" r="5"></circle><circle cx="8" cy="40" r="5"></circle><circle cx="10" cy="68" r="5"></circle><circle cx="24" cy="88" r="5"></circle></g><circle cx="50" cy="50" r="11" fill="#0E9F8E"></circle></svg><span style="font:700 13px Manrope,sans-serif;letter-spacing:-0.02em;color:#15201D">Tarantula</span></div>
+          </div>
+          <p style="margin:0;font:12px/1.5 system-ui,sans-serif;color:#555">Os dois anéis octogonais de <a class="dv-oid" href="#1b">1b</a> ficam atrás, em tom neutro; as 8 pontas de <a class="dv-oid" href="#1a">1a</a> pousam exatamente no anel externo. A teia é o perímetro da rede, a aranha é o sistema.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="dv-opt" id="2d">
+      <div class="dv-olabel"><a class="dv-oid" href="#2d">2d</a>Fusão · fio ativo</div>
+      <div class="dv-card" style="width:480px">
+        <div style="display:grid;grid-template-columns:1fr 1fr">
+          <div style="background:#F7F8F6;padding:28px 24px;display:flex;flex-direction:column;gap:14px;align-items:flex-start">
+            <svg width="72" height="72" viewBox="0 0 100 100"><polygon points="94,50 81.1,81.1 50,94 18.9,81.1 6,50 18.9,18.9 50,6 81.1,18.9" fill="none" stroke="#C3CDC7" stroke-width="2.5" stroke-linejoin="round"></polygon><g fill="none" stroke="#15201D" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><path d="M50 50 L68 34 L82 18"></path><path d="M50 50 L74 46 L92 40"></path><path d="M50 50 L72 60 L90 68"></path><path d="M50 50 L64 70 L76 88"></path><path d="M50 50 L32 34 L18 18"></path><path d="M50 50 L26 46 L8 40"></path><path d="M50 50 L28 60 L10 68"></path><path d="M50 50 L36 70 L24 88"></path></g><path d="M50 50 L68 34 L82 18" fill="none" stroke="#0E9F8E" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"></path><g fill="#15201D"><circle cx="82" cy="18" r="4"></circle><circle cx="92" cy="40" r="4"></circle><circle cx="90" cy="68" r="4"></circle><circle cx="76" cy="88" r="4"></circle><circle cx="18" cy="18" r="4"></circle><circle cx="8" cy="40" r="4"></circle><circle cx="10" cy="68" r="4"></circle><circle cx="24" cy="88" r="4"></circle></g><circle cx="82" cy="18" r="6.5" fill="#0E9F8E"></circle><circle cx="50" cy="50" r="11" fill="#0E9F8E"></circle></svg>
+            <div><div style="font:600 30px/1 Sora,sans-serif;letter-spacing:-0.02em;color:#15201D">Tarantula</div><div style="font:500 11px/1.4 'JetBrains Mono',monospace;color:#5F6E69;margin-top:6px">network config manager</div></div>
+          </div>
+          <div style="background:#0C1412;padding:28px 24px;display:flex;flex-direction:column;gap:14px;align-items:flex-start">
+            <svg width="72" height="72" viewBox="0 0 100 100"><polygon points="94,50 81.1,81.1 50,94 18.9,81.1 6,50 18.9,18.9 50,6 81.1,18.9" fill="none" stroke="#33463E" stroke-width="2.5" stroke-linejoin="round"></polygon><g fill="none" stroke="#EEF3F0" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><path d="M50 50 L68 34 L82 18"></path><path d="M50 50 L74 46 L92 40"></path><path d="M50 50 L72 60 L90 68"></path><path d="M50 50 L64 70 L76 88"></path><path d="M50 50 L32 34 L18 18"></path><path d="M50 50 L26 46 L8 40"></path><path d="M50 50 L28 60 L10 68"></path><path d="M50 50 L36 70 L24 88"></path></g><path d="M50 50 L68 34 L82 18" fill="none" stroke="#2DC5B2" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"></path><g fill="#EEF3F0"><circle cx="82" cy="18" r="4"></circle><circle cx="92" cy="40" r="4"></circle><circle cx="90" cy="68" r="4"></circle><circle cx="76" cy="88" r="4"></circle><circle cx="18" cy="18" r="4"></circle><circle cx="8" cy="40" r="4"></circle><circle cx="10" cy="68" r="4"></circle><circle cx="24" cy="88" r="4"></circle></g><circle cx="82" cy="18" r="6.5" fill="#2DC5B2"></circle><circle cx="50" cy="50" r="11" fill="#2DC5B2"></circle></svg>
+            <div><div style="font:600 30px/1 Sora,sans-serif;letter-spacing:-0.02em;color:#EEF3F0">Tarantula</div><div style="font:500 11px/1.4 'JetBrains Mono',monospace;color:#8FA39C;margin-top:6px">network config manager</div></div>
+          </div>
+        </div>
+        <div style="padding:18px 20px;display:flex;flex-direction:column;gap:14px">
+          <div style="display:flex;align-items:center;gap:16px">
+            <span style="font:500 10px 'JetBrains Mono',monospace;color:#888;width:64px">ESCALAS</span>
+            <svg width="40" height="40" viewBox="0 0 100 100"><polygon points="94,50 81.1,81.1 50,94 18.9,81.1 6,50 18.9,18.9 50,6 81.1,18.9" fill="none" stroke="#C3CDC7" stroke-width="2.5" stroke-linejoin="round"></polygon><g fill="none" stroke="#15201D" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><path d="M50 50 L68 34 L82 18"></path><path d="M50 50 L74 46 L92 40"></path><path d="M50 50 L72 60 L90 68"></path><path d="M50 50 L64 70 L76 88"></path><path d="M50 50 L32 34 L18 18"></path><path d="M50 50 L26 46 L8 40"></path><path d="M50 50 L28 60 L10 68"></path><path d="M50 50 L36 70 L24 88"></path></g><path d="M50 50 L68 34 L82 18" fill="none" stroke="#0E9F8E" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"></path><g fill="#15201D"><circle cx="82" cy="18" r="4"></circle><circle cx="92" cy="40" r="4"></circle><circle cx="90" cy="68" r="4"></circle><circle cx="76" cy="88" r="4"></circle><circle cx="18" cy="18" r="4"></circle><circle cx="8" cy="40" r="4"></circle><circle cx="10" cy="68" r="4"></circle><circle cx="24" cy="88" r="4"></circle></g><circle cx="82" cy="18" r="6.5" fill="#0E9F8E"></circle><circle cx="50" cy="50" r="11" fill="#0E9F8E"></circle></svg><svg width="24" height="24" viewBox="0 0 100 100"><polygon points="94,50 81.1,81.1 50,94 18.9,81.1 6,50 18.9,18.9 50,6 81.1,18.9" fill="none" stroke="#C3CDC7" stroke-width="2.5" stroke-linejoin="round"></polygon><g fill="none" stroke="#15201D" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><path d="M50 50 L68 34 L82 18"></path><path d="M50 50 L74 46 L92 40"></path><path d="M50 50 L72 60 L90 68"></path><path d="M50 50 L64 70 L76 88"></path><path d="M50 50 L32 34 L18 18"></path><path d="M50 50 L26 46 L8 40"></path><path d="M50 50 L28 60 L10 68"></path><path d="M50 50 L36 70 L24 88"></path></g><path d="M50 50 L68 34 L82 18" fill="none" stroke="#0E9F8E" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"></path><g fill="#15201D"><circle cx="82" cy="18" r="4"></circle><circle cx="92" cy="40" r="4"></circle><circle cx="90" cy="68" r="4"></circle><circle cx="76" cy="88" r="4"></circle><circle cx="18" cy="18" r="4"></circle><circle cx="8" cy="40" r="4"></circle><circle cx="10" cy="68" r="4"></circle><circle cx="24" cy="88" r="4"></circle></g><circle cx="82" cy="18" r="6.5" fill="#0E9F8E"></circle><circle cx="50" cy="50" r="11" fill="#0E9F8E"></circle></svg><svg width="16" height="16" viewBox="0 0 100 100"><polygon points="94,50 81.1,81.1 50,94 18.9,81.1 6,50 18.9,18.9 50,6 81.1,18.9" fill="none" stroke="#C3CDC7" stroke-width="2.5" stroke-linejoin="round"></polygon><g fill="none" stroke="#15201D" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><path d="M50 50 L68 34 L82 18"></path><path d="M50 50 L74 46 L92 40"></path><path d="M50 50 L72 60 L90 68"></path><path d="M50 50 L64 70 L76 88"></path><path d="M50 50 L32 34 L18 18"></path><path d="M50 50 L26 46 L8 40"></path><path d="M50 50 L28 60 L10 68"></path><path d="M50 50 L36 70 L24 88"></path></g><path d="M50 50 L68 34 L82 18" fill="none" stroke="#0E9F8E" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"></path><g fill="#15201D"><circle cx="82" cy="18" r="4"></circle><circle cx="92" cy="40" r="4"></circle><circle cx="90" cy="68" r="4"></circle><circle cx="76" cy="88" r="4"></circle><circle cx="18" cy="18" r="4"></circle><circle cx="8" cy="40" r="4"></circle><circle cx="10" cy="68" r="4"></circle><circle cx="24" cy="88" r="4"></circle></g><circle cx="82" cy="18" r="6.5" fill="#0E9F8E"></circle><circle cx="50" cy="50" r="11" fill="#0E9F8E"></circle></svg>
+            <div style="width:32px;height:32px;border-radius:8px;background:#0E9F8E;display:grid;place-items:center"><svg width="22" height="22" viewBox="0 0 100 100"><polygon points="94,50 81.1,81.1 50,94 18.9,81.1 6,50 18.9,18.9 50,6 81.1,18.9" fill="none" stroke="#8FD9CE" stroke-width="2.5" stroke-linejoin="round"></polygon><g fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><path d="M50 50 L68 34 L82 18"></path><path d="M50 50 L74 46 L92 40"></path><path d="M50 50 L72 60 L90 68"></path><path d="M50 50 L64 70 L76 88"></path><path d="M50 50 L32 34 L18 18"></path><path d="M50 50 L26 46 L8 40"></path><path d="M50 50 L28 60 L10 68"></path><path d="M50 50 L36 70 L24 88"></path></g><path d="M50 50 L68 34 L82 18" fill="none" stroke="#fff" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"></path><g fill="#fff"><circle cx="82" cy="18" r="4"></circle><circle cx="92" cy="40" r="4"></circle><circle cx="90" cy="68" r="4"></circle><circle cx="76" cy="88" r="4"></circle><circle cx="18" cy="18" r="4"></circle><circle cx="8" cy="40" r="4"></circle><circle cx="10" cy="68" r="4"></circle><circle cx="24" cy="88" r="4"></circle></g><circle cx="82" cy="18" r="6.5" fill="#fff"></circle><circle cx="50" cy="50" r="11" fill="#fff"></circle></svg></div>
+            <div style="width:32px;height:32px;border-radius:8px;background:#15201D;display:grid;place-items:center"><svg width="22" height="22" viewBox="0 0 100 100"><polygon points="94,50 81.1,81.1 50,94 18.9,81.1 6,50 18.9,18.9 50,6 81.1,18.9" fill="none" stroke="#33463E" stroke-width="2.5" stroke-linejoin="round"></polygon><g fill="none" stroke="#EEF3F0" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><path d="M50 50 L68 34 L82 18"></path><path d="M50 50 L74 46 L92 40"></path><path d="M50 50 L72 60 L90 68"></path><path d="M50 50 L64 70 L76 88"></path><path d="M50 50 L32 34 L18 18"></path><path d="M50 50 L26 46 L8 40"></path><path d="M50 50 L28 60 L10 68"></path><path d="M50 50 L36 70 L24 88"></path></g><path d="M50 50 L68 34 L82 18" fill="none" stroke="#2DC5B2" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"></path><g fill="#EEF3F0"><circle cx="82" cy="18" r="4"></circle><circle cx="92" cy="40" r="4"></circle><circle cx="90" cy="68" r="4"></circle><circle cx="76" cy="88" r="4"></circle><circle cx="18" cy="18" r="4"></circle><circle cx="8" cy="40" r="4"></circle><circle cx="10" cy="68" r="4"></circle><circle cx="24" cy="88" r="4"></circle></g><circle cx="82" cy="18" r="6.5" fill="#2DC5B2"></circle><circle cx="50" cy="50" r="11" fill="#2DC5B2"></circle></svg></div>
+            <div style="display:flex;align-items:center;gap:8px;margin-left:auto;background:#fff;border:1px solid #E1E6E3;border-radius:7px;padding:5px 10px"><svg width="18" height="18" viewBox="0 0 100 100"><polygon points="94,50 81.1,81.1 50,94 18.9,81.1 6,50 18.9,18.9 50,6 81.1,18.9" fill="none" stroke="#C3CDC7" stroke-width="2.5" stroke-linejoin="round"></polygon><g fill="none" stroke="#15201D" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"><path d="M50 50 L68 34 L82 18"></path><path d="M50 50 L74 46 L92 40"></path><path d="M50 50 L72 60 L90 68"></path><path d="M50 50 L64 70 L76 88"></path><path d="M50 50 L32 34 L18 18"></path><path d="M50 50 L26 46 L8 40"></path><path d="M50 50 L28 60 L10 68"></path><path d="M50 50 L36 70 L24 88"></path></g><path d="M50 50 L68 34 L82 18" fill="none" stroke="#0E9F8E" stroke-width="5" stroke-linecap="round" stroke-linejoin="round"></path><g fill="#15201D"><circle cx="82" cy="18" r="4"></circle><circle cx="92" cy="40" r="4"></circle><circle cx="90" cy="68" r="4"></circle><circle cx="76" cy="88" r="4"></circle><circle cx="18" cy="18" r="4"></circle><circle cx="8" cy="40" r="4"></circle><circle cx="10" cy="68" r="4"></circle><circle cx="24" cy="88" r="4"></circle></g><circle cx="82" cy="18" r="6.5" fill="#0E9F8E"></circle><circle cx="50" cy="50" r="11" fill="#0E9F8E"></circle></svg><span style="font:700 13px Manrope,sans-serif;letter-spacing:-0.02em;color:#15201D">tarantula</span></div>
+          </div>
+          <p style="margin:0;font:12px/1.5 system-ui,sans-serif;color:#555">Anel externo + aranha com uma pata destacada em teal (o "fio ativo" de <a class="dv-oid" href="#1b">1b</a>): uma sincronização em andamento. Pontas neutras, só o nó em sync acende — vira linguagem de status no app.</p>
+        </div>
+      </div>
+    </div>
+  </div>
+  <p class="dv-next">Próximos passos: "seguir com <a class="dv-oid" href="#2c">2c</a>" · "<a class="dv-oid" href="#2b">2b</a> com a pata ativa de <a class="dv-oid" href="#2d">2d</a>" · "testar wordmark Manrope vs Sora lado a lado" · "aprovado — criar identidade completa"</p>
+</section>
+<section class="dv-turn" id="t1">
+  <div class="dv-thd"><a class="dv-tid" href="#t1">1</a><span class="dv-tname">Tarantula — marca e paleta: 4 direções</span></div>
+  <div class="dv-card" style="max-width:960px;margin:0 0 24px;padding:16px 20px;display:grid;grid-template-columns:repeat(auto-fit,minmax(220px,1fr));gap:16px;font:12px/1.5 system-ui,sans-serif;color:#333">
+    <div><div style="font-weight:600;color:#1a1a1a;margin-bottom:4px">Premissas</div>Produto: gestão de ativos de rede (backup de configs via SSH/Telnet, conformidade, status). Público técnico (NOC / infra). UI em pt-BR. Base visual tipo Shadcn, porém mais clara e moderna, com dark mode.</div>
+    <div><div style="font-weight:600;color:#1a1a1a;margin-bottom:4px">Conceito</div>Aranha = topologia: um nó central com 8 ligações. Cada direção explora a metáfora de forma diferente — grafo, teia, monograma e circuito — sem ilustração literal.</div>
+    <div><div style="font-weight:600;color:#1a1a1a;margin-bottom:4px">O que avaliar</div>Símbolo, tipografia do nome e paleta são independentes: dá para combinar (ex.: símbolo de <a class="dv-oid" href="#1a">1a</a> com paleta de <a class="dv-oid" href="#1c">1c</a>). Cada card mostra claro/escuro, escalas mínimas e amostra de UI.</div>
+  </div>
+  <div class="dv-opts">
+
+    <div class="dv-opt" id="1a">
+      <div class="dv-olabel"><a class="dv-oid" href="#1a">1a</a>Grafo · violeta elétrico</div>
+      <div class="dv-card" style="width:480px">
+        <div style="display:grid;grid-template-columns:1fr 1fr">
+          <div style="background:#F8F8FC;padding:28px 24px;display:flex;flex-direction:column;gap:14px;align-items:flex-start">
+            <svg width="72" height="72" viewBox="0 0 100 100"><g fill="none" stroke="#15151F" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M50 50 L68 34 L82 18"></path><path d="M50 50 L74 46 L92 40"></path><path d="M50 50 L72 60 L90 68"></path><path d="M50 50 L64 70 L76 88"></path>
+      <path d="M50 50 L32 34 L18 18"></path><path d="M50 50 L26 46 L8 40"></path><path d="M50 50 L28 60 L10 68"></path><path d="M50 50 L36 70 L24 88"></path>
+    </g>
+    <g fill="#15151F"><circle cx="68" cy="34" r="3"></circle><circle cx="74" cy="46" r="3"></circle><circle cx="72" cy="60" r="3"></circle><circle cx="64" cy="70" r="3"></circle><circle cx="32" cy="34" r="3"></circle><circle cx="26" cy="46" r="3"></circle><circle cx="28" cy="60" r="3"></circle><circle cx="36" cy="70" r="3"></circle></g>
+    <g fill="#6E56F5"><circle cx="82" cy="18" r="5"></circle><circle cx="92" cy="40" r="5"></circle><circle cx="90" cy="68" r="5"></circle><circle cx="76" cy="88" r="5"></circle><circle cx="18" cy="18" r="5"></circle><circle cx="8" cy="40" r="5"></circle><circle cx="10" cy="68" r="5"></circle><circle cx="24" cy="88" r="5"></circle><circle cx="50" cy="50" r="11"></circle></g></svg>
+            <div><div style="font:800 30px/1 Manrope,sans-serif;letter-spacing:-0.03em;color:#15151F">tarantula</div><div style="font:500 11px/1.4 'JetBrains Mono',monospace;color:#6B6B80;margin-top:6px">network config manager</div></div>
+          </div>
+          <div style="background:#0E0F16;padding:28px 24px;display:flex;flex-direction:column;gap:14px;align-items:flex-start">
+            <svg width="72" height="72" viewBox="0 0 100 100"><g fill="none" stroke="#F2F2F7" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M50 50 L68 34 L82 18"></path><path d="M50 50 L74 46 L92 40"></path><path d="M50 50 L72 60 L90 68"></path><path d="M50 50 L64 70 L76 88"></path>
+      <path d="M50 50 L32 34 L18 18"></path><path d="M50 50 L26 46 L8 40"></path><path d="M50 50 L28 60 L10 68"></path><path d="M50 50 L36 70 L24 88"></path>
+    </g>
+    <g fill="#F2F2F7"><circle cx="68" cy="34" r="3"></circle><circle cx="74" cy="46" r="3"></circle><circle cx="72" cy="60" r="3"></circle><circle cx="64" cy="70" r="3"></circle><circle cx="32" cy="34" r="3"></circle><circle cx="26" cy="46" r="3"></circle><circle cx="28" cy="60" r="3"></circle><circle cx="36" cy="70" r="3"></circle></g>
+    <g fill="#8B78FF"><circle cx="82" cy="18" r="5"></circle><circle cx="92" cy="40" r="5"></circle><circle cx="90" cy="68" r="5"></circle><circle cx="76" cy="88" r="5"></circle><circle cx="18" cy="18" r="5"></circle><circle cx="8" cy="40" r="5"></circle><circle cx="10" cy="68" r="5"></circle><circle cx="24" cy="88" r="5"></circle><circle cx="50" cy="50" r="11"></circle></g></svg>
+            <div><div style="font:800 30px/1 Manrope,sans-serif;letter-spacing:-0.03em;color:#F2F2F7">tarantula</div><div style="font:500 11px/1.4 'JetBrains Mono',monospace;color:#9A9AB0;margin-top:6px">network config manager</div></div>
+          </div>
+        </div>
+        <div style="padding:18px 20px;display:flex;flex-direction:column;gap:16px">
+          <div style="display:flex;align-items:center;gap:16px">
+            <span style="font:500 10px 'JetBrains Mono',monospace;color:#888;width:64px">ESCALAS</span>
+            <svg width="40" height="40" viewBox="0 0 100 100"><g fill="none" stroke="#15151F" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M50 50 L68 34 L82 18"></path><path d="M50 50 L74 46 L92 40"></path><path d="M50 50 L72 60 L90 68"></path><path d="M50 50 L64 70 L76 88"></path>
+      <path d="M50 50 L32 34 L18 18"></path><path d="M50 50 L26 46 L8 40"></path><path d="M50 50 L28 60 L10 68"></path><path d="M50 50 L36 70 L24 88"></path>
+    </g>
+    <g fill="#15151F"><circle cx="68" cy="34" r="3"></circle><circle cx="74" cy="46" r="3"></circle><circle cx="72" cy="60" r="3"></circle><circle cx="64" cy="70" r="3"></circle><circle cx="32" cy="34" r="3"></circle><circle cx="26" cy="46" r="3"></circle><circle cx="28" cy="60" r="3"></circle><circle cx="36" cy="70" r="3"></circle></g>
+    <g fill="#6E56F5"><circle cx="82" cy="18" r="5"></circle><circle cx="92" cy="40" r="5"></circle><circle cx="90" cy="68" r="5"></circle><circle cx="76" cy="88" r="5"></circle><circle cx="18" cy="18" r="5"></circle><circle cx="8" cy="40" r="5"></circle><circle cx="10" cy="68" r="5"></circle><circle cx="24" cy="88" r="5"></circle><circle cx="50" cy="50" r="11"></circle></g></svg>
+            <svg width="24" height="24" viewBox="0 0 100 100"><g fill="none" stroke="#15151F" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M50 50 L68 34 L82 18"></path><path d="M50 50 L74 46 L92 40"></path><path d="M50 50 L72 60 L90 68"></path><path d="M50 50 L64 70 L76 88"></path>
+      <path d="M50 50 L32 34 L18 18"></path><path d="M50 50 L26 46 L8 40"></path><path d="M50 50 L28 60 L10 68"></path><path d="M50 50 L36 70 L24 88"></path>
+    </g>
+    <g fill="#15151F"><circle cx="68" cy="34" r="3"></circle><circle cx="74" cy="46" r="3"></circle><circle cx="72" cy="60" r="3"></circle><circle cx="64" cy="70" r="3"></circle><circle cx="32" cy="34" r="3"></circle><circle cx="26" cy="46" r="3"></circle><circle cx="28" cy="60" r="3"></circle><circle cx="36" cy="70" r="3"></circle></g>
+    <g fill="#6E56F5"><circle cx="82" cy="18" r="5"></circle><circle cx="92" cy="40" r="5"></circle><circle cx="90" cy="68" r="5"></circle><circle cx="76" cy="88" r="5"></circle><circle cx="18" cy="18" r="5"></circle><circle cx="8" cy="40" r="5"></circle><circle cx="10" cy="68" r="5"></circle><circle cx="24" cy="88" r="5"></circle><circle cx="50" cy="50" r="11"></circle></g></svg>
+            <svg width="16" height="16" viewBox="0 0 100 100"><g fill="none" stroke="#15151F" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M50 50 L68 34 L82 18"></path><path d="M50 50 L74 46 L92 40"></path><path d="M50 50 L72 60 L90 68"></path><path d="M50 50 L64 70 L76 88"></path>
+      <path d="M50 50 L32 34 L18 18"></path><path d="M50 50 L26 46 L8 40"></path><path d="M50 50 L28 60 L10 68"></path><path d="M50 50 L36 70 L24 88"></path>
+    </g>
+    <g fill="#15151F"><circle cx="68" cy="34" r="3"></circle><circle cx="74" cy="46" r="3"></circle><circle cx="72" cy="60" r="3"></circle><circle cx="64" cy="70" r="3"></circle><circle cx="32" cy="34" r="3"></circle><circle cx="26" cy="46" r="3"></circle><circle cx="28" cy="60" r="3"></circle><circle cx="36" cy="70" r="3"></circle></g>
+    <g fill="#6E56F5"><circle cx="82" cy="18" r="5"></circle><circle cx="92" cy="40" r="5"></circle><circle cx="90" cy="68" r="5"></circle><circle cx="76" cy="88" r="5"></circle><circle cx="18" cy="18" r="5"></circle><circle cx="8" cy="40" r="5"></circle><circle cx="10" cy="68" r="5"></circle><circle cx="24" cy="88" r="5"></circle><circle cx="50" cy="50" r="11"></circle></g></svg>
+            <div style="width:32px;height:32px;border-radius:8px;background:#6E56F5;display:grid;place-items:center"><svg width="22" height="22" viewBox="0 0 100 100"><g fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M50 50 L68 34 L82 18"></path><path d="M50 50 L74 46 L92 40"></path><path d="M50 50 L72 60 L90 68"></path><path d="M50 50 L64 70 L76 88"></path>
+      <path d="M50 50 L32 34 L18 18"></path><path d="M50 50 L26 46 L8 40"></path><path d="M50 50 L28 60 L10 68"></path><path d="M50 50 L36 70 L24 88"></path>
+    </g>
+    <g fill="#fff"><circle cx="68" cy="34" r="3"></circle><circle cx="74" cy="46" r="3"></circle><circle cx="72" cy="60" r="3"></circle><circle cx="64" cy="70" r="3"></circle><circle cx="32" cy="34" r="3"></circle><circle cx="26" cy="46" r="3"></circle><circle cx="28" cy="60" r="3"></circle><circle cx="36" cy="70" r="3"></circle></g>
+    <g fill="#fff"><circle cx="82" cy="18" r="5"></circle><circle cx="92" cy="40" r="5"></circle><circle cx="90" cy="68" r="5"></circle><circle cx="76" cy="88" r="5"></circle><circle cx="18" cy="18" r="5"></circle><circle cx="8" cy="40" r="5"></circle><circle cx="10" cy="68" r="5"></circle><circle cx="24" cy="88" r="5"></circle><circle cx="50" cy="50" r="11"></circle></g></svg></div>
+            <div style="width:32px;height:32px;border-radius:8px;background:#15151F;display:grid;place-items:center"><svg width="22" height="22" viewBox="0 0 100 100"><g fill="none" stroke="#F2F2F7" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M50 50 L68 34 L82 18"></path><path d="M50 50 L74 46 L92 40"></path><path d="M50 50 L72 60 L90 68"></path><path d="M50 50 L64 70 L76 88"></path>
+      <path d="M50 50 L32 34 L18 18"></path><path d="M50 50 L26 46 L8 40"></path><path d="M50 50 L28 60 L10 68"></path><path d="M50 50 L36 70 L24 88"></path>
+    </g>
+    <g fill="#F2F2F7"><circle cx="68" cy="34" r="3"></circle><circle cx="74" cy="46" r="3"></circle><circle cx="72" cy="60" r="3"></circle><circle cx="64" cy="70" r="3"></circle><circle cx="32" cy="34" r="3"></circle><circle cx="26" cy="46" r="3"></circle><circle cx="28" cy="60" r="3"></circle><circle cx="36" cy="70" r="3"></circle></g>
+    <g fill="#8B78FF"><circle cx="82" cy="18" r="5"></circle><circle cx="92" cy="40" r="5"></circle><circle cx="90" cy="68" r="5"></circle><circle cx="76" cy="88" r="5"></circle><circle cx="18" cy="18" r="5"></circle><circle cx="8" cy="40" r="5"></circle><circle cx="10" cy="68" r="5"></circle><circle cx="24" cy="88" r="5"></circle><circle cx="50" cy="50" r="11"></circle></g></svg></div>
+          </div>
+          <div style="display:flex;align-items:flex-start;gap:16px">
+            <span style="font:500 10px 'JetBrains Mono',monospace;color:#888;width:64px;padding-top:2px">ACENTOS</span>
+            <div style="display:grid;grid-template-columns:repeat(6,1fr);gap:6px;flex:1">
+              <div><div style="height:36px;border-radius:6px;background:#6E56F5"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#6E56F5</div></div>
+              <div><div style="height:36px;border-radius:6px;background:#5A43D9"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#5A43D9</div></div>
+              <div><div style="height:36px;border-radius:6px;background:#22D3EE"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#22D3EE</div></div>
+              <div><div style="height:36px;border-radius:6px;background:#2FB37A"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#2FB37A</div></div>
+              <div><div style="height:36px;border-radius:6px;background:#E8A33D"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#E8A33D</div></div>
+              <div><div style="height:36px;border-radius:6px;background:#E5484D"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#E5484D</div></div>
+            </div>
+          </div>
+          <div style="display:flex;align-items:flex-start;gap:16px">
+            <span style="font:500 10px 'JetBrains Mono',monospace;color:#888;width:64px;padding-top:2px">NEUTROS</span>
+            <div style="display:grid;grid-template-columns:repeat(6,1fr);gap:6px;flex:1">
+              <div><div style="height:36px;border-radius:6px;background:#F8F8FC;border:1px solid #E4E4EE"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#F8F8FC</div></div>
+              <div><div style="height:36px;border-radius:6px;background:#E4E4EE"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#E4E4EE</div></div>
+              <div><div style="height:36px;border-radius:6px;background:#15151F"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#15151F</div></div>
+              <div><div style="height:36px;border-radius:6px;background:#0E0F16"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#0E0F16</div></div>
+              <div><div style="height:36px;border-radius:6px;background:#161722"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#161722</div></div>
+              <div><div style="height:36px;border-radius:6px;background:#272838"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#272838</div></div>
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:16px">
+            <span style="font:500 10px 'JetBrains Mono',monospace;color:#888;width:64px">AMOSTRA</span>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap;font-family:Manrope,sans-serif">
+              <span style="background:#6E56F5;color:#fff;font:700 12px Manrope,sans-serif;padding:7px 12px;border-radius:7px">Sincronizar</span>
+              <span style="border:1px solid #E4E4EE;color:#15151F;font:700 12px Manrope,sans-serif;padding:6px 12px;border-radius:7px">Ver diff</span>
+              <span style="background:#E4F7EE;color:#1B7A52;font:600 11px Manrope,sans-serif;padding:3px 8px;border-radius:999px">● Em conformidade</span>
+              <span style="background:#FCE8E9;color:#B4353A;font:600 11px Manrope,sans-serif;padding:3px 8px;border-radius:999px">● Fora do padrão</span>
+            </div>
+          </div>
+          <p style="margin:0;font:12px/1.5 system-ui,sans-serif;color:#555">Topologia em forma de aranha: nó central, articulações e 8 pontas ativas. Violeta dá o tom "tech" sem cair no azul corporativo; ciano é o acento de link/sync.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="dv-opt" id="1b">
+      <div class="dv-olabel"><a class="dv-oid" href="#1b">1b</a>Teia · teal calmo</div>
+      <div class="dv-card" style="width:480px">
+        <div style="display:grid;grid-template-columns:1fr 1fr">
+          <div style="background:#F7F8F6;padding:28px 24px;display:flex;flex-direction:column;gap:14px;align-items:flex-start">
+            <svg width="72" height="72" viewBox="0 0 100 100"><g fill="none" stroke="#15201D" stroke-width="2.5" stroke-linejoin="round">
+      <polygon points="94,50 81.1,81.1 50,94 18.9,81.1 6,50 18.9,18.9 50,6 81.1,18.9"></polygon>
+      <polygon points="80,50 71.2,71.2 50,80 28.8,71.2 20,50 28.8,28.8 50,20 71.2,28.8"></polygon>
+      <polygon points="66,50 61.3,61.3 50,66 38.7,61.3 34,50 38.7,38.7 50,34 61.3,38.7"></polygon>
+      <path d="M50 50 L94 50 M50 50 L81.1 81.1 M50 50 L50 94 M50 50 L18.9 81.1 M50 50 L6 50 M50 50 L18.9 18.9 M50 50 L50 6 M50 50 L81.1 18.9"></path>
+    </g>
+    <path d="M50 50 L81.1 18.9" fill="none" stroke="#0E9F8E" stroke-width="4" stroke-linecap="round"></path>
+    <circle cx="50" cy="50" r="7" fill="#0E9F8E"></circle>
+    <circle cx="81.1" cy="18.9" r="7" fill="#0E9F8E"></circle></svg>
+            <div><div style="font:600 30px/1 Sora,sans-serif;letter-spacing:-0.02em;color:#15201D">Tarantula</div><div style="font:500 11px/1.4 'JetBrains Mono',monospace;color:#5F6E69;margin-top:6px">network config manager</div></div>
+          </div>
+          <div style="background:#0C1412;padding:28px 24px;display:flex;flex-direction:column;gap:14px;align-items:flex-start">
+            <svg width="72" height="72" viewBox="0 0 100 100"><g fill="none" stroke="#EEF3F0" stroke-width="2.5" stroke-linejoin="round">
+      <polygon points="94,50 81.1,81.1 50,94 18.9,81.1 6,50 18.9,18.9 50,6 81.1,18.9"></polygon>
+      <polygon points="80,50 71.2,71.2 50,80 28.8,71.2 20,50 28.8,28.8 50,20 71.2,28.8"></polygon>
+      <polygon points="66,50 61.3,61.3 50,66 38.7,61.3 34,50 38.7,38.7 50,34 61.3,38.7"></polygon>
+      <path d="M50 50 L94 50 M50 50 L81.1 81.1 M50 50 L50 94 M50 50 L18.9 81.1 M50 50 L6 50 M50 50 L18.9 18.9 M50 50 L50 6 M50 50 L81.1 18.9"></path>
+    </g>
+    <path d="M50 50 L81.1 18.9" fill="none" stroke="#2DC5B2" stroke-width="4" stroke-linecap="round"></path>
+    <circle cx="50" cy="50" r="7" fill="#2DC5B2"></circle>
+    <circle cx="81.1" cy="18.9" r="7" fill="#2DC5B2"></circle></svg>
+            <div><div style="font:600 30px/1 Sora,sans-serif;letter-spacing:-0.02em;color:#EEF3F0">Tarantula</div><div style="font:500 11px/1.4 'JetBrains Mono',monospace;color:#8FA39C;margin-top:6px">network config manager</div></div>
+          </div>
+        </div>
+        <div style="padding:18px 20px;display:flex;flex-direction:column;gap:16px">
+          <div style="display:flex;align-items:center;gap:16px">
+            <span style="font:500 10px 'JetBrains Mono',monospace;color:#888;width:64px">ESCALAS</span>
+            <svg width="40" height="40" viewBox="0 0 100 100"><g fill="none" stroke="#15201D" stroke-width="2.5" stroke-linejoin="round">
+      <polygon points="94,50 81.1,81.1 50,94 18.9,81.1 6,50 18.9,18.9 50,6 81.1,18.9"></polygon>
+      <polygon points="80,50 71.2,71.2 50,80 28.8,71.2 20,50 28.8,28.8 50,20 71.2,28.8"></polygon>
+      <polygon points="66,50 61.3,61.3 50,66 38.7,61.3 34,50 38.7,38.7 50,34 61.3,38.7"></polygon>
+      <path d="M50 50 L94 50 M50 50 L81.1 81.1 M50 50 L50 94 M50 50 L18.9 81.1 M50 50 L6 50 M50 50 L18.9 18.9 M50 50 L50 6 M50 50 L81.1 18.9"></path>
+    </g>
+    <path d="M50 50 L81.1 18.9" fill="none" stroke="#0E9F8E" stroke-width="4" stroke-linecap="round"></path>
+    <circle cx="50" cy="50" r="7" fill="#0E9F8E"></circle>
+    <circle cx="81.1" cy="18.9" r="7" fill="#0E9F8E"></circle></svg>
+            <svg width="24" height="24" viewBox="0 0 100 100"><g fill="none" stroke="#15201D" stroke-width="2.5" stroke-linejoin="round">
+      <polygon points="94,50 81.1,81.1 50,94 18.9,81.1 6,50 18.9,18.9 50,6 81.1,18.9"></polygon>
+      <polygon points="80,50 71.2,71.2 50,80 28.8,71.2 20,50 28.8,28.8 50,20 71.2,28.8"></polygon>
+      <polygon points="66,50 61.3,61.3 50,66 38.7,61.3 34,50 38.7,38.7 50,34 61.3,38.7"></polygon>
+      <path d="M50 50 L94 50 M50 50 L81.1 81.1 M50 50 L50 94 M50 50 L18.9 81.1 M50 50 L6 50 M50 50 L18.9 18.9 M50 50 L50 6 M50 50 L81.1 18.9"></path>
+    </g>
+    <path d="M50 50 L81.1 18.9" fill="none" stroke="#0E9F8E" stroke-width="4" stroke-linecap="round"></path>
+    <circle cx="50" cy="50" r="7" fill="#0E9F8E"></circle>
+    <circle cx="81.1" cy="18.9" r="7" fill="#0E9F8E"></circle></svg>
+            <svg width="16" height="16" viewBox="0 0 100 100"><g fill="none" stroke="#15201D" stroke-width="2.5" stroke-linejoin="round">
+      <polygon points="94,50 81.1,81.1 50,94 18.9,81.1 6,50 18.9,18.9 50,6 81.1,18.9"></polygon>
+      <polygon points="80,50 71.2,71.2 50,80 28.8,71.2 20,50 28.8,28.8 50,20 71.2,28.8"></polygon>
+      <polygon points="66,50 61.3,61.3 50,66 38.7,61.3 34,50 38.7,38.7 50,34 61.3,38.7"></polygon>
+      <path d="M50 50 L94 50 M50 50 L81.1 81.1 M50 50 L50 94 M50 50 L18.9 81.1 M50 50 L6 50 M50 50 L18.9 18.9 M50 50 L50 6 M50 50 L81.1 18.9"></path>
+    </g>
+    <path d="M50 50 L81.1 18.9" fill="none" stroke="#0E9F8E" stroke-width="4" stroke-linecap="round"></path>
+    <circle cx="50" cy="50" r="7" fill="#0E9F8E"></circle>
+    <circle cx="81.1" cy="18.9" r="7" fill="#0E9F8E"></circle></svg>
+            <div style="width:32px;height:32px;border-radius:8px;background:#0E9F8E;display:grid;place-items:center"><svg width="24" height="24" viewBox="0 0 100 100"><g fill="none" stroke="#fff" stroke-width="2.5" stroke-linejoin="round">
+      <polygon points="94,50 81.1,81.1 50,94 18.9,81.1 6,50 18.9,18.9 50,6 81.1,18.9"></polygon>
+      <polygon points="80,50 71.2,71.2 50,80 28.8,71.2 20,50 28.8,28.8 50,20 71.2,28.8"></polygon>
+      <polygon points="66,50 61.3,61.3 50,66 38.7,61.3 34,50 38.7,38.7 50,34 61.3,38.7"></polygon>
+      <path d="M50 50 L94 50 M50 50 L81.1 81.1 M50 50 L50 94 M50 50 L18.9 81.1 M50 50 L6 50 M50 50 L18.9 18.9 M50 50 L50 6 M50 50 L81.1 18.9"></path>
+    </g>
+    <path d="M50 50 L81.1 18.9" fill="none" stroke="#fff" stroke-width="4" stroke-linecap="round"></path>
+    <circle cx="50" cy="50" r="7" fill="#fff"></circle>
+    <circle cx="81.1" cy="18.9" r="7" fill="#fff"></circle></svg></div>
+            <div style="width:32px;height:32px;border-radius:8px;background:#15201D;display:grid;place-items:center"><svg width="24" height="24" viewBox="0 0 100 100"><g fill="none" stroke="#EEF3F0" stroke-width="2.5" stroke-linejoin="round">
+      <polygon points="94,50 81.1,81.1 50,94 18.9,81.1 6,50 18.9,18.9 50,6 81.1,18.9"></polygon>
+      <polygon points="80,50 71.2,71.2 50,80 28.8,71.2 20,50 28.8,28.8 50,20 71.2,28.8"></polygon>
+      <polygon points="66,50 61.3,61.3 50,66 38.7,61.3 34,50 38.7,38.7 50,34 61.3,38.7"></polygon>
+      <path d="M50 50 L94 50 M50 50 L81.1 81.1 M50 50 L50 94 M50 50 L18.9 81.1 M50 50 L6 50 M50 50 L18.9 18.9 M50 50 L50 6 M50 50 L81.1 18.9"></path>
+    </g>
+    <path d="M50 50 L81.1 18.9" fill="none" stroke="#2DC5B2" stroke-width="4" stroke-linecap="round"></path>
+    <circle cx="50" cy="50" r="7" fill="#2DC5B2"></circle>
+    <circle cx="81.1" cy="18.9" r="7" fill="#2DC5B2"></circle></svg></div>
+          </div>
+          <div style="display:flex;align-items:flex-start;gap:16px">
+            <span style="font:500 10px 'JetBrains Mono',monospace;color:#888;width:64px;padding-top:2px">ACENTOS</span>
+            <div style="display:grid;grid-template-columns:repeat(6,1fr);gap:6px;flex:1">
+              <div><div style="height:36px;border-radius:6px;background:#0E9F8E"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#0E9F8E</div></div>
+              <div><div style="height:36px;border-radius:6px;background:#0B8577"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#0B8577</div></div>
+              <div><div style="height:36px;border-radius:6px;background:#F2A93B"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#F2A93B</div></div>
+              <div><div style="height:36px;border-radius:6px;background:#2FB37A"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#2FB37A</div></div>
+              <div><div style="height:36px;border-radius:6px;background:#E8A33D"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#E8A33D</div></div>
+              <div><div style="height:36px;border-radius:6px;background:#DC4A4A"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#DC4A4A</div></div>
+            </div>
+          </div>
+          <div style="display:flex;align-items:flex-start;gap:16px">
+            <span style="font:500 10px 'JetBrains Mono',monospace;color:#888;width:64px;padding-top:2px">NEUTROS</span>
+            <div style="display:grid;grid-template-columns:repeat(6,1fr);gap:6px;flex:1">
+              <div><div style="height:36px;border-radius:6px;background:#F7F8F6;border:1px solid #E1E6E3"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#F7F8F6</div></div>
+              <div><div style="height:36px;border-radius:6px;background:#E1E6E3"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#E1E6E3</div></div>
+              <div><div style="height:36px;border-radius:6px;background:#15201D"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#15201D</div></div>
+              <div><div style="height:36px;border-radius:6px;background:#0C1412"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#0C1412</div></div>
+              <div><div style="height:36px;border-radius:6px;background:#132019"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#132019</div></div>
+              <div><div style="height:36px;border-radius:6px;background:#21332D"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#21332D</div></div>
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:16px">
+            <span style="font:500 10px 'JetBrains Mono',monospace;color:#888;width:64px">AMOSTRA</span>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+              <span style="background:#0E9F8E;color:#fff;font:600 12px Sora,sans-serif;padding:7px 12px;border-radius:7px">Sincronizar</span>
+              <span style="border:1px solid #E1E6E3;color:#15201D;font:600 12px Sora,sans-serif;padding:6px 12px;border-radius:7px">Ver diff</span>
+              <span style="background:#E3F5EC;color:#1B7A52;font:600 11px Sora,sans-serif;padding:3px 8px;border-radius:999px">● Em conformidade</span>
+              <span style="background:#FBE7E7;color:#A93636;font:600 11px Sora,sans-serif;padding:3px 8px;border-radius:999px">● Fora do padrão</span>
+            </div>
+          </div>
+          <p style="margin:0;font:12px/1.5 system-ui,sans-serif;color:#555">A teia como radar: anéis octogonais e 8 raios; a aranha é o nó que se desloca pela malha (o fio ativo = sincronização em curso). Teal transmite estabilidade; âmbar cobre alertas.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="dv-opt" id="1c">
+      <div class="dv-olabel"><a class="dv-oid" href="#1c">1c</a>Monograma T · "red-knee" (laranja + grafite)</div>
+      <div class="dv-card" style="width:480px">
+        <div style="display:grid;grid-template-columns:1fr 1fr">
+          <div style="background:#F7F6F3;padding:28px 24px;display:flex;flex-direction:column;gap:14px;align-items:flex-start">
+            <svg width="72" height="72" viewBox="0 0 100 100"><g fill="none" stroke="#191715" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M16 36 L4 20"></path><path d="M16 36 L4 52"></path><path d="M84 36 L96 20"></path><path d="M84 36 L96 52"></path>
+      <path d="M50 58 L26 66"></path><path d="M50 58 L74 66"></path><path d="M50 72 L30 88"></path><path d="M50 72 L70 88"></path>
+    </g>
+    <g fill="none" stroke="#F04E23" stroke-width="12" stroke-linecap="round">
+      <path d="M16 36 L84 36"></path><path d="M50 36 L50 84"></path>
+    </g></svg>
+            <div><div style="font:800 26px/1 'Bricolage Grotesque',sans-serif;letter-spacing:0.08em;color:#191715">TARANTULA</div><div style="font:500 11px/1.4 'JetBrains Mono',monospace;color:#6F6962;margin-top:6px">network config manager</div></div>
+          </div>
+          <div style="background:#111010;padding:28px 24px;display:flex;flex-direction:column;gap:14px;align-items:flex-start">
+            <svg width="72" height="72" viewBox="0 0 100 100"><g fill="none" stroke="#F4F1EC" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M16 36 L4 20"></path><path d="M16 36 L4 52"></path><path d="M84 36 L96 20"></path><path d="M84 36 L96 52"></path>
+      <path d="M50 58 L26 66"></path><path d="M50 58 L74 66"></path><path d="M50 72 L30 88"></path><path d="M50 72 L70 88"></path>
+    </g>
+    <g fill="none" stroke="#FF6A3D" stroke-width="12" stroke-linecap="round">
+      <path d="M16 36 L84 36"></path><path d="M50 36 L50 84"></path>
+    </g></svg>
+            <div><div style="font:800 26px/1 'Bricolage Grotesque',sans-serif;letter-spacing:0.08em;color:#F4F1EC">TARANTULA</div><div style="font:500 11px/1.4 'JetBrains Mono',monospace;color:#A39C93;margin-top:6px">network config manager</div></div>
+          </div>
+        </div>
+        <div style="padding:18px 20px;display:flex;flex-direction:column;gap:16px">
+          <div style="display:flex;align-items:center;gap:16px">
+            <span style="font:500 10px 'JetBrains Mono',monospace;color:#888;width:64px">ESCALAS</span>
+            <svg width="40" height="40" viewBox="0 0 100 100"><g fill="none" stroke="#191715" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M16 36 L4 20"></path><path d="M16 36 L4 52"></path><path d="M84 36 L96 20"></path><path d="M84 36 L96 52"></path>
+      <path d="M50 58 L26 66"></path><path d="M50 58 L74 66"></path><path d="M50 72 L30 88"></path><path d="M50 72 L70 88"></path>
+    </g>
+    <g fill="none" stroke="#F04E23" stroke-width="12" stroke-linecap="round">
+      <path d="M16 36 L84 36"></path><path d="M50 36 L50 84"></path>
+    </g></svg>
+            <svg width="24" height="24" viewBox="0 0 100 100"><g fill="none" stroke="#191715" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M16 36 L4 20"></path><path d="M16 36 L4 52"></path><path d="M84 36 L96 20"></path><path d="M84 36 L96 52"></path>
+      <path d="M50 58 L26 66"></path><path d="M50 58 L74 66"></path><path d="M50 72 L30 88"></path><path d="M50 72 L70 88"></path>
+    </g>
+    <g fill="none" stroke="#F04E23" stroke-width="12" stroke-linecap="round">
+      <path d="M16 36 L84 36"></path><path d="M50 36 L50 84"></path>
+    </g></svg>
+            <svg width="16" height="16" viewBox="0 0 100 100"><g fill="none" stroke="#191715" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M16 36 L4 20"></path><path d="M16 36 L4 52"></path><path d="M84 36 L96 20"></path><path d="M84 36 L96 52"></path>
+      <path d="M50 58 L26 66"></path><path d="M50 58 L74 66"></path><path d="M50 72 L30 88"></path><path d="M50 72 L70 88"></path>
+    </g>
+    <g fill="none" stroke="#F04E23" stroke-width="12" stroke-linecap="round">
+      <path d="M16 36 L84 36"></path><path d="M50 36 L50 84"></path>
+    </g></svg>
+            <div style="width:32px;height:32px;border-radius:8px;background:#F04E23;display:grid;place-items:center"><svg width="22" height="22" viewBox="0 0 100 100"><g fill="none" stroke="#191715" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M16 36 L4 20"></path><path d="M16 36 L4 52"></path><path d="M84 36 L96 20"></path><path d="M84 36 L96 52"></path>
+      <path d="M50 58 L26 66"></path><path d="M50 58 L74 66"></path><path d="M50 72 L30 88"></path><path d="M50 72 L70 88"></path>
+    </g>
+    <g fill="none" stroke="#fff" stroke-width="12" stroke-linecap="round">
+      <path d="M16 36 L84 36"></path><path d="M50 36 L50 84"></path>
+    </g></svg></div>
+            <div style="width:32px;height:32px;border-radius:8px;background:#191715;display:grid;place-items:center"><svg width="22" height="22" viewBox="0 0 100 100"><g fill="none" stroke="#F4F1EC" stroke-width="6" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M16 36 L4 20"></path><path d="M16 36 L4 52"></path><path d="M84 36 L96 20"></path><path d="M84 36 L96 52"></path>
+      <path d="M50 58 L26 66"></path><path d="M50 58 L74 66"></path><path d="M50 72 L30 88"></path><path d="M50 72 L70 88"></path>
+    </g>
+    <g fill="none" stroke="#FF6A3D" stroke-width="12" stroke-linecap="round">
+      <path d="M16 36 L84 36"></path><path d="M50 36 L50 84"></path>
+    </g></svg></div>
+          </div>
+          <div style="display:flex;align-items:flex-start;gap:16px">
+            <span style="font:500 10px 'JetBrains Mono',monospace;color:#888;width:64px;padding-top:2px">ACENTOS</span>
+            <div style="display:grid;grid-template-columns:repeat(6,1fr);gap:6px;flex:1">
+              <div><div style="height:36px;border-radius:6px;background:#F04E23"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#F04E23</div></div>
+              <div><div style="height:36px;border-radius:6px;background:#D13F17"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#D13F17</div></div>
+              <div><div style="height:36px;border-radius:6px;background:#FFB74A"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#FFB74A</div></div>
+              <div><div style="height:36px;border-radius:6px;background:#3FB27F"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#3FB27F</div></div>
+              <div><div style="height:36px;border-radius:6px;background:#E8A33D"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#E8A33D</div></div>
+              <div><div style="height:36px;border-radius:6px;background:#C43C3C"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#C43C3C</div></div>
+            </div>
+          </div>
+          <div style="display:flex;align-items:flex-start;gap:16px">
+            <span style="font:500 10px 'JetBrains Mono',monospace;color:#888;width:64px;padding-top:2px">NEUTROS</span>
+            <div style="display:grid;grid-template-columns:repeat(6,1fr);gap:6px;flex:1">
+              <div><div style="height:36px;border-radius:6px;background:#F7F6F3;border:1px solid #E6E2DC"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#F7F6F3</div></div>
+              <div><div style="height:36px;border-radius:6px;background:#E6E2DC"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#E6E2DC</div></div>
+              <div><div style="height:36px;border-radius:6px;background:#191715"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#191715</div></div>
+              <div><div style="height:36px;border-radius:6px;background:#111010"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#111010</div></div>
+              <div><div style="height:36px;border-radius:6px;background:#1A1817"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#1A1817</div></div>
+              <div><div style="height:36px;border-radius:6px;background:#2C2926"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#2C2926</div></div>
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:16px">
+            <span style="font:500 10px 'JetBrains Mono',monospace;color:#888;width:64px">AMOSTRA</span>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+              <span style="background:#F04E23;color:#fff;font:600 12px 'Bricolage Grotesque',sans-serif;padding:7px 12px;border-radius:7px">Sincronizar</span>
+              <span style="border:1px solid #E6E2DC;color:#191715;font:600 12px 'Bricolage Grotesque',sans-serif;padding:6px 12px;border-radius:7px">Ver diff</span>
+              <span style="background:#E5F5EC;color:#1E7A50;font:600 11px 'Bricolage Grotesque',sans-serif;padding:3px 8px;border-radius:999px">● Em conformidade</span>
+              <span style="background:#FBE6E6;color:#A13030;font:600 11px 'Bricolage Grotesque',sans-serif;padding:3px 8px;border-radius:999px">● Fora do padrão</span>
+            </div>
+          </div>
+          <p style="margin:0;font:12px/1.5 system-ui,sans-serif;color:#555">O "T" é o corpo; 8 patas em grafite saem dele. Paleta inspirada na tarântula <em>red-knee</em> (preto + laranja) — a mais quente e memorável das quatro, boa para se destacar entre ferramentas azuis/verdes.</p>
+        </div>
+      </div>
+    </div>
+
+    <div class="dv-opt" id="1d">
+      <div class="dv-olabel"><a class="dv-oid" href="#1d">1d</a>Circuito · lima + ardósia</div>
+      <div class="dv-card" style="width:480px">
+        <div style="display:grid;grid-template-columns:1fr 1fr">
+          <div style="background:#F5F7F3;padding:28px 24px;display:flex;flex-direction:column;gap:14px;align-items:flex-start">
+            <svg width="72" height="72" viewBox="0 0 100 100"><g fill="none" stroke="#0F1A12" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M61 44 H74 V26"></path><path d="M61 50 H86"></path><path d="M61 56 H74 V74"></path><path d="M56 61 V70 H64"></path>
+      <path d="M39 44 H26 V26"></path><path d="M39 50 H14"></path><path d="M39 56 H26 V74"></path><path d="M44 61 V70 H36"></path>
+    </g>
+    <g fill="none" stroke="#0F1A12" stroke-width="3"><circle cx="74" cy="22" r="3.5"></circle><circle cx="90" cy="50" r="3.5"></circle><circle cx="74" cy="78" r="3.5"></circle><circle cx="68" cy="70" r="3.5"></circle><circle cx="26" cy="22" r="3.5"></circle><circle cx="10" cy="50" r="3.5"></circle><circle cx="26" cy="78" r="3.5"></circle><circle cx="32" cy="70" r="3.5"></circle></g>
+    <rect x="39" y="39" width="22" height="22" rx="5" fill="#5E9E10"></rect></svg>
+            <div><div style="font:700 26px/1 'Space Grotesk',sans-serif;letter-spacing:0.06em;color:#0F1A12">TARANTULA</div><div style="font:500 11px/1.4 'JetBrains Mono',monospace;color:#5C6B60;margin-top:6px">network config manager</div></div>
+          </div>
+          <div style="background:#0B1210;padding:28px 24px;display:flex;flex-direction:column;gap:14px;align-items:flex-start">
+            <svg width="72" height="72" viewBox="0 0 100 100"><g fill="none" stroke="#EEF3EE" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M61 44 H74 V26"></path><path d="M61 50 H86"></path><path d="M61 56 H74 V74"></path><path d="M56 61 V70 H64"></path>
+      <path d="M39 44 H26 V26"></path><path d="M39 50 H14"></path><path d="M39 56 H26 V74"></path><path d="M44 61 V70 H36"></path>
+    </g>
+    <g fill="none" stroke="#EEF3EE" stroke-width="3"><circle cx="74" cy="22" r="3.5"></circle><circle cx="90" cy="50" r="3.5"></circle><circle cx="74" cy="78" r="3.5"></circle><circle cx="68" cy="70" r="3.5"></circle><circle cx="26" cy="22" r="3.5"></circle><circle cx="10" cy="50" r="3.5"></circle><circle cx="26" cy="78" r="3.5"></circle><circle cx="32" cy="70" r="3.5"></circle></g>
+    <rect x="39" y="39" width="22" height="22" rx="5" fill="#9BE22E"></rect></svg>
+            <div><div style="font:700 26px/1 'Space Grotesk',sans-serif;letter-spacing:0.06em;color:#EEF3EE">TARANTULA</div><div style="font:500 11px/1.4 'JetBrains Mono',monospace;color:#8E9E92;margin-top:6px">network config manager</div></div>
+          </div>
+        </div>
+        <div style="padding:18px 20px;display:flex;flex-direction:column;gap:16px">
+          <div style="display:flex;align-items:center;gap:16px">
+            <span style="font:500 10px 'JetBrains Mono',monospace;color:#888;width:64px">ESCALAS</span>
+            <svg width="40" height="40" viewBox="0 0 100 100"><g fill="none" stroke="#0F1A12" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M61 44 H74 V26"></path><path d="M61 50 H86"></path><path d="M61 56 H74 V74"></path><path d="M56 61 V70 H64"></path>
+      <path d="M39 44 H26 V26"></path><path d="M39 50 H14"></path><path d="M39 56 H26 V74"></path><path d="M44 61 V70 H36"></path>
+    </g>
+    <g fill="none" stroke="#0F1A12" stroke-width="3"><circle cx="74" cy="22" r="3.5"></circle><circle cx="90" cy="50" r="3.5"></circle><circle cx="74" cy="78" r="3.5"></circle><circle cx="68" cy="70" r="3.5"></circle><circle cx="26" cy="22" r="3.5"></circle><circle cx="10" cy="50" r="3.5"></circle><circle cx="26" cy="78" r="3.5"></circle><circle cx="32" cy="70" r="3.5"></circle></g>
+    <rect x="39" y="39" width="22" height="22" rx="5" fill="#5E9E10"></rect></svg>
+            <svg width="24" height="24" viewBox="0 0 100 100"><g fill="none" stroke="#0F1A12" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M61 44 H74 V26"></path><path d="M61 50 H86"></path><path d="M61 56 H74 V74"></path><path d="M56 61 V70 H64"></path>
+      <path d="M39 44 H26 V26"></path><path d="M39 50 H14"></path><path d="M39 56 H26 V74"></path><path d="M44 61 V70 H36"></path>
+    </g>
+    <g fill="none" stroke="#0F1A12" stroke-width="3"><circle cx="74" cy="22" r="3.5"></circle><circle cx="90" cy="50" r="3.5"></circle><circle cx="74" cy="78" r="3.5"></circle><circle cx="68" cy="70" r="3.5"></circle><circle cx="26" cy="22" r="3.5"></circle><circle cx="10" cy="50" r="3.5"></circle><circle cx="26" cy="78" r="3.5"></circle><circle cx="32" cy="70" r="3.5"></circle></g>
+    <rect x="39" y="39" width="22" height="22" rx="5" fill="#5E9E10"></rect></svg>
+            <svg width="16" height="16" viewBox="0 0 100 100"><g fill="none" stroke="#0F1A12" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M61 44 H74 V26"></path><path d="M61 50 H86"></path><path d="M61 56 H74 V74"></path><path d="M56 61 V70 H64"></path>
+      <path d="M39 44 H26 V26"></path><path d="M39 50 H14"></path><path d="M39 56 H26 V74"></path><path d="M44 61 V70 H36"></path>
+    </g>
+    <g fill="none" stroke="#0F1A12" stroke-width="3"><circle cx="74" cy="22" r="3.5"></circle><circle cx="90" cy="50" r="3.5"></circle><circle cx="74" cy="78" r="3.5"></circle><circle cx="68" cy="70" r="3.5"></circle><circle cx="26" cy="22" r="3.5"></circle><circle cx="10" cy="50" r="3.5"></circle><circle cx="26" cy="78" r="3.5"></circle><circle cx="32" cy="70" r="3.5"></circle></g>
+    <rect x="39" y="39" width="22" height="22" rx="5" fill="#5E9E10"></rect></svg>
+            <div style="width:32px;height:32px;border-radius:8px;background:#9BE22E;display:grid;place-items:center"><svg width="24" height="24" viewBox="0 0 100 100"><g fill="none" stroke="#0F1A12" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M61 44 H74 V26"></path><path d="M61 50 H86"></path><path d="M61 56 H74 V74"></path><path d="M56 61 V70 H64"></path>
+      <path d="M39 44 H26 V26"></path><path d="M39 50 H14"></path><path d="M39 56 H26 V74"></path><path d="M44 61 V70 H36"></path>
+    </g>
+    <g fill="none" stroke="#0F1A12" stroke-width="3"><circle cx="74" cy="22" r="3.5"></circle><circle cx="90" cy="50" r="3.5"></circle><circle cx="74" cy="78" r="3.5"></circle><circle cx="68" cy="70" r="3.5"></circle><circle cx="26" cy="22" r="3.5"></circle><circle cx="10" cy="50" r="3.5"></circle><circle cx="26" cy="78" r="3.5"></circle><circle cx="32" cy="70" r="3.5"></circle></g>
+    <rect x="39" y="39" width="22" height="22" rx="5" fill="#0F1A12"></rect></svg></div>
+            <div style="width:32px;height:32px;border-radius:8px;background:#0F1A12;display:grid;place-items:center"><svg width="24" height="24" viewBox="0 0 100 100"><g fill="none" stroke="#EEF3EE" stroke-width="4" stroke-linecap="round" stroke-linejoin="round">
+      <path d="M61 44 H74 V26"></path><path d="M61 50 H86"></path><path d="M61 56 H74 V74"></path><path d="M56 61 V70 H64"></path>
+      <path d="M39 44 H26 V26"></path><path d="M39 50 H14"></path><path d="M39 56 H26 V74"></path><path d="M44 61 V70 H36"></path>
+    </g>
+    <g fill="none" stroke="#EEF3EE" stroke-width="3"><circle cx="74" cy="22" r="3.5"></circle><circle cx="90" cy="50" r="3.5"></circle><circle cx="74" cy="78" r="3.5"></circle><circle cx="68" cy="70" r="3.5"></circle><circle cx="26" cy="22" r="3.5"></circle><circle cx="10" cy="50" r="3.5"></circle><circle cx="26" cy="78" r="3.5"></circle><circle cx="32" cy="70" r="3.5"></circle></g>
+    <rect x="39" y="39" width="22" height="22" rx="5" fill="#9BE22E"></rect></svg></div>
+          </div>
+          <div style="display:flex;align-items:flex-start;gap:16px">
+            <span style="font:500 10px 'JetBrains Mono',monospace;color:#888;width:64px;padding-top:2px">ACENTOS</span>
+            <div style="display:grid;grid-template-columns:repeat(6,1fr);gap:6px;flex:1">
+              <div><div style="height:36px;border-radius:6px;background:#9BE22E"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#9BE22E</div></div>
+              <div><div style="height:36px;border-radius:6px;background:#5E9E10"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#5E9E10</div></div>
+              <div><div style="height:36px;border-radius:6px;background:#38BDF8"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#38BDF8</div></div>
+              <div><div style="height:36px;border-radius:6px;background:#2FB37A"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#2FB37A</div></div>
+              <div><div style="height:36px;border-radius:6px;background:#E8A33D"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#E8A33D</div></div>
+              <div><div style="height:36px;border-radius:6px;background:#E5484D"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#E5484D</div></div>
+            </div>
+          </div>
+          <div style="display:flex;align-items:flex-start;gap:16px">
+            <span style="font:500 10px 'JetBrains Mono',monospace;color:#888;width:64px;padding-top:2px">NEUTROS</span>
+            <div style="display:grid;grid-template-columns:repeat(6,1fr);gap:6px;flex:1">
+              <div><div style="height:36px;border-radius:6px;background:#F5F7F3;border:1px solid #DDE3D8"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#F5F7F3</div></div>
+              <div><div style="height:36px;border-radius:6px;background:#DDE3D8"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#DDE3D8</div></div>
+              <div><div style="height:36px;border-radius:6px;background:#0F1A12"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#0F1A12</div></div>
+              <div><div style="height:36px;border-radius:6px;background:#0B1210"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#0B1210</div></div>
+              <div><div style="height:36px;border-radius:6px;background:#121A16"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#121A16</div></div>
+              <div><div style="height:36px;border-radius:6px;background:#1F2B24"></div><div style="font:10px 'JetBrains Mono',monospace;color:#555;margin-top:4px">#1F2B24</div></div>
+            </div>
+          </div>
+          <div style="display:flex;align-items:center;gap:16px">
+            <span style="font:500 10px 'JetBrains Mono',monospace;color:#888;width:64px">AMOSTRA</span>
+            <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+              <span style="background:#9BE22E;color:#0F1A12;font:700 12px 'Space Grotesk',sans-serif;padding:7px 12px;border-radius:7px">Sincronizar</span>
+              <span style="border:1px solid #DDE3D8;color:#0F1A12;font:700 12px 'Space Grotesk',sans-serif;padding:6px 12px;border-radius:7px">Ver diff</span>
+              <span style="background:#E4F7EE;color:#1B7A52;font:600 11px 'Space Grotesk',sans-serif;padding:3px 8px;border-radius:999px">● Em conformidade</span>
+              <span style="background:#FCE8E9;color:#B4353A;font:600 11px 'Space Grotesk',sans-serif;padding:3px 8px;border-radius:999px">● Fora do padrão</span>
+            </div>
+          </div>
+          <p style="margin:0;font:12px/1.5 system-ui,sans-serif;color:#555">Aranha como chip: corpo = componente, patas = trilhas de PCB com vias nas pontas. Lima brilhante funciona no escuro; no claro usa-se o verde escuro (#5E9E10) para manter contraste em texto.</p>
+        </div>
+      </div>
+    </div>
+
+  </div>
+  <p class="dv-next">Próximos passos: "seguir com <a class="dv-oid" href="#1a">1a</a>" · "símbolo de <a class="dv-oid" href="#1d">1d</a> com a paleta de <a class="dv-oid" href="#1c">1c</a>" · "quero o símbolo mais literal / mais abstrato" · "mais 3 direções"</p>
+</section>
+</x-dc>
+</body>
+</html>

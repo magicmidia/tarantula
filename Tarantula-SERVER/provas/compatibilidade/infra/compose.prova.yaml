@@ -1,0 +1,33 @@
+name: tarantula-ond00
+
+# Optional reproduction recipe. The current T5 services were started separately
+# and must not be replaced while collecting evidence.
+services:
+  postgres:
+    image: docker.io/library/postgres:18.6
+    environment:
+      POSTGRES_DB: ${TARANTULA_T5_POSTGRES_DB:?set in private env}
+      POSTGRES_USER: ${TARANTULA_T5_POSTGRES_USER:?set in private env}
+      POSTGRES_PASSWORD: ${TARANTULA_T5_POSTGRES_PASSWORD:?set in private env}
+    ports:
+      - "127.0.0.1:${TARANTULA_T5_POSTGRES_PORT:-15432}:5432"
+    volumes:
+      - tarantula-ond00-postgres:/var/lib/postgresql
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${TARANTULA_T5_POSTGRES_USER:?} -d ${TARANTULA_T5_POSTGRES_DB:?}"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  nats:
+    image: docker.io/amd64/nats:2.15.1-linux
+    command: ["-c", "/etc/nats/nats.conf"]
+    ports:
+      - "127.0.0.1:${TARANTULA_T5_NATS_PORT:-14222}:4222"
+    volumes:
+      - "${TARANTULA_T5_NATS_CONFIG:?absolute private file}:/etc/nats/nats.conf:ro"
+      - tarantula-ond00-nats:/data
+
+volumes:
+  tarantula-ond00-postgres:
+  tarantula-ond00-nats:

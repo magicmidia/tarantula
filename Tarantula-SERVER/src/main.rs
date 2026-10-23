@@ -1,0 +1,237 @@
+use std::{env, error::Error, net::SocketAddr, process};
+
+use sqlx::{PgPool, postgres::PgPoolOptions};
+use tarantula_server::http::{AppState, router};
+use tokio::net::TcpListener;
+
+// Migrations are embedded in the SERVER binary and applied only by the explicit command;
+// the release artifact must include the complete ordered migration set.
+static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
+
+#[tokio::main]
+async fn main() {
+    if let Err(error) = run().await {
+        eprintln!("Tarantula SERVER stopped: {error}");
+        process::exit(1);
+    }
+}
+
+async fn run() -> Result<(), Box<dyn Error>> {
+    match env::args().nth(1).as_deref() {
+        Some("migrate") => migrate().await,
+        Some("bootstrap") => bootstrap().await,
+        Some("recover-account") => recover_account().await,
+        Some("recover-with-material") => recover_with_material().await,
+        Some("rotate-recovery-material") => rotate_recovery_material().await,
+        Some("serve") => serve().await,
+        _ => {
+            eprintln!(
+                "Usage: tarantula-server <migrate|bootstrap|recover-account|recover-with-material|rotate-recovery-material|serve>"
+            );
+            process::exit(2);
+        }
+    }
+}
+
+async fn migrate() -> Result<(), Box<dyn Error>> {
+    let url = env::var("TARANTULA_MIGRATION_DATABASE_URL")?;
+    let database = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await?;
+    MIGRATOR.run(&database).await?;
+    println!("Tarantula SERVER migrations are up to date.");
+    Ok(())
+}
+
+async fn serve() -> Result<(), Box<dyn Error>> {
+    let database = runtime_database().await?;
+    let totp_key = tarantula_server::bootstrap::load_encryption_key()?;
+    let bind: SocketAddr = env::var("TARANTULA_SERVER_BIND")
+        .unwrap_or_else(|_| "127.0.0.1:8080".to_owned())
+        .parse()?;
+    if !bind.ip().is_loopback() {
+        return Err(
+            "SERVER currently accepts loopback only; expose it through a TLS reverse proxy".into(),
+        );
+    }
+
+    let listener = TcpListener::bind(bind).await?;
+    let http_state = AppState::with_totp_key(database.clone(), totp_key).with_password_blocklist(
+        tarantula_server::blocked_passwords::SignedPasswordBlocklist::from_env()
+            .map_err(|_| "signed password blocklist is required to serve account provisioning")?,
+    );
+
+    let tls_paths = (
+        env::var("TARANTULA_AGENT_TLS_CERT").ok(),
+        env::var("TARANTULA_AGENT_TLS_KEY").ok(),
+        env::var("TARANTULA_AGENT_CLIENT_CA").ok(),
+    );
+    let grpc_task = match tls_paths {
+        (None, None, None) => {
+            eprintln!("Agent gRPC is disabled: configure server certificate, private key, and client CA to enable mTLS.");
+            None
+        }
+        (Some(certificate), Some(key), Some(client_ca)) => {
+            let artifact_key = tarantula_server::bootstrap::load_artifact_key()?;
+            if artifact_key == totp_key {
+                return Err(
+                    "TARANTULA_ARTIFACT_KEY must be independent from TARANTULA_TOTP_KEY".into(),
+                );
+            }
+            let artifact_root =
+                env::var("TARANTULA_ARTIFACT_DIR").unwrap_or_else(|_| "data/artifacts".to_owned());
+            let artifacts = std::sync::Arc::new(tarantula_server::artifacts::ArtifactStore::new(
+                artifact_root,
+                &artifact_key,
+            )?);
+            let grpc_bind: SocketAddr = env::var("TARANTULA_AGENT_BIND")
+                .unwrap_or_else(|_| "127.0.0.1:7443".to_owned())
+                .parse()?;
+            let grpc_database = database.clone();
+            Some((grpc_database, std::sync::Arc::clone(&artifacts), grpc_bind, certificate, key, client_ca))
+        }
+        _ => return Err("TARANTULA_AGENT_TLS_CERT, TARANTULA_AGENT_TLS_KEY, and TARANTULA_AGENT_CLIENT_CA must be configured together".into()),
+    };
+    println!("Tarantula SERVER listening on {bind}");
+    let (shutdown_tx, _) = tokio::sync::watch::channel(false);
+    let mut tasks = tokio::task::JoinSet::new();
+    let http_shutdown = shutdown_tx.subscribe();
+    tasks.spawn(async move {
+        axum::serve(listener, router(http_state))
+            .with_graceful_shutdown(wait_for_shutdown(http_shutdown))
+            .await
+            .map_err(|error| error.to_string())
+    });
+    if let Some((grpc_database, grpc_artifacts, grpc_bind, certificate, key, client_ca)) = grpc_task
+    {
+        let grpc_shutdown = shutdown_tx.subscribe();
+        tasks.spawn(async move {
+            tarantula_server::agents::serve(
+                grpc_database,
+                grpc_artifacts,
+                grpc_bind,
+                std::path::Path::new(&certificate),
+                std::path::Path::new(&key),
+                std::path::Path::new(&client_ca),
+                wait_for_shutdown(grpc_shutdown),
+            )
+            .await
+            .map_err(|error| error.to_string())
+        });
+    }
+    let first_result = tokio::select! {
+        result = tasks.join_next() => result,
+        _ = shutdown_signal() => None,
+    };
+    let _ = shutdown_tx.send(true);
+    let mut failure = first_result.and_then(|result| {
+        result
+            .map_err(std::io::Error::other)
+            .and_then(|result| result.map_err(std::io::Error::other))
+            .err()
+    });
+    while let Some(result) = tasks.join_next().await {
+        if failure.is_none() {
+            failure = result
+                .map_err(std::io::Error::other)
+                .and_then(|result| result.map_err(std::io::Error::other))
+                .err();
+        }
+    }
+    if let Some(error) = failure {
+        return Err(Box::new(error));
+    }
+    Ok(())
+}
+
+/// The four interactive commands show or read secrets: refuse before even connecting to the
+/// database when the terminal is not interactive (the flows check again, as a second line).
+fn require_terminal() -> Result<(), Box<dyn Error>> {
+    tarantula_server::console::require_interactive(&tarantula_server::console::StdTerminal)
+}
+
+async fn bootstrap() -> Result<(), Box<dyn Error>> {
+    require_terminal()?;
+    tarantula_server::bootstrap::run(runtime_database().await?).await
+}
+
+async fn recover_account() -> Result<(), Box<dyn Error>> {
+    require_terminal()?;
+    tarantula_server::recovery::run(
+        runtime_database().await?,
+        tarantula_server::bootstrap::load_encryption_key()?,
+    )
+    .await
+}
+
+async fn recover_with_material() -> Result<(), Box<dyn Error>> {
+    require_terminal()?;
+    // The signed list is only needed when the operator chooses to set a new password; why it is
+    // unusable (missing or invalid configuration) is told then.
+    let blocklist = tarantula_server::blocked_passwords::SignedPasswordBlocklist::from_env();
+    let database = recovery_database().await?;
+    tarantula_server::console::recover_with_material(
+        &mut tarantula_server::console::StdTerminal,
+        &database,
+        &tarantula_server::bootstrap::load_encryption_key()?,
+        blocklist.as_ref(),
+    )
+    .await
+}
+
+async fn rotate_recovery_material() -> Result<(), Box<dyn Error>> {
+    require_terminal()?;
+    let database = recovery_database().await?;
+    tarantula_server::console::rotate_recovery_material(
+        &mut tarantula_server::console::StdTerminal,
+        &database,
+        &tarantula_server::bootstrap::load_encryption_key()?,
+    )
+    .await
+}
+
+async fn recovery_database() -> Result<PgPool, Box<dyn Error>> {
+    // The only place that opens the console pool; it also enforces the login invariants.
+    tarantula_server::runtime_guard::connect_recovery(
+        &env::var("TARANTULA_RECOVERY_DATABASE_URL")?,
+        4,
+    )
+    .await
+}
+
+async fn runtime_database() -> Result<PgPool, Box<dyn Error>> {
+    // The only place that opens the runtime pool; it also enforces the login invariants.
+    tarantula_server::runtime_guard::connect_runtime(&env::var("TARANTULA_DATABASE_URL")?, 32).await
+}
+
+async fn wait_for_shutdown(mut shutdown: tokio::sync::watch::Receiver<bool>) {
+    let _ = shutdown.wait_for(|is_shutdown| *is_shutdown).await;
+}
+
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        if let Err(error) = tokio::signal::ctrl_c().await {
+            eprintln!("Could not register Ctrl-C handler: {error}");
+        }
+    };
+
+    #[cfg(unix)]
+    let terminate = async {
+        use tokio::signal::unix::{SignalKind, signal};
+        match signal(SignalKind::terminate()) {
+            Ok(mut signal) => {
+                signal.recv().await;
+            }
+            Err(error) => eprintln!("Could not register SIGTERM handler: {error}"),
+        }
+    };
+
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+}

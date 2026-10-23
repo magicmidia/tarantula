@@ -1,0 +1,239 @@
+<script setup lang="ts">
+import { Head, Link, router, usePage } from '@inertiajs/vue3';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
+import BrandMark from './BrandMark.vue';
+import { applyDensity, applyTheme, currentDensity, currentTheme } from '../theme';
+
+type Shell = { organizations: { id: string; name: string; status: string }[] | null; activeOrganizationId: string | null; instanceName: string | null; version: string };
+type NavKey = 'overview' | 'devices' | 'topology' | 'compliance' | 'credentials' | 'schedules' | 'tools' | 'alerts' | 'users' | 'settings';
+
+const props = defineProps<{
+  title: string;
+  subtitle?: string;
+  user: { username: string; display_name: string; is_global_administrator: boolean } | null;
+  serverState?: 'ready' | 'unavailable';
+}>();
+
+const page = usePage<{ shell?: Shell }>();
+const shell = computed(() => page.props.shell ?? null);
+const path = computed(() => page.url.split('?')[0]);
+const copyright = `${new Date().getFullYear()} — Tarantula — MagicMidia — Todos os direitos reservados`;
+
+// Ícones de traço e rótulos do menu: mockup "Tarantula App.dc.html" (const NAV), mesma ordem.
+const NAV: { key: NavKey; label: string; icon: string }[] = [
+  { key: 'overview', label: 'Visão geral', icon: 'M3 3h7v7H3zM14 3h7v7h-7zM3 14h7v7H3zM14 14h7v7h-7z' },
+  { key: 'devices', label: 'Dispositivos', icon: 'M3 4h18v7H3zM3 13h18v7H3z' },
+  { key: 'topology', label: 'Topologia', icon: 'M12 12a3 3 0 100-6 3 3 0 000 6zM5 21a2 2 0 100-4 2 2 0 000 4zM19 21a2 2 0 100-4 2 2 0 000 4zM12 12v3M12 15l-6 3M12 15l6 3' },
+  { key: 'compliance', label: 'Conformidade', icon: 'M12 3l8 4v5c0 5-3.5 8-8 9-4.5-1-8-4-8-9V7z' },
+  { key: 'credentials', label: 'Credenciais', icon: 'M4 10h16v11H4zM8 10V7a4 4 0 018 0v3' },
+  { key: 'schedules', label: 'Agendamentos', icon: 'M12 3a9 9 0 100 18 9 9 0 000-18zM12 7v5l3 2' },
+  { key: 'tools', label: 'Ferramentas', icon: 'M14.7 6.3a1 1 0 000 1.4l1.6 1.6a1 1 0 001.4 0l3.77-3.77a6 6 0 01-7.94 7.94l-6.91 6.91a2.12 2.12 0 01-3-3l6.91-6.91a6 6 0 017.94-7.94l-3.76 3.76z' },
+  { key: 'alerts', label: 'Alertas', icon: 'M6 16V11a6 6 0 0112 0v5l2 2H4zM10 21h4' },
+  { key: 'users', label: 'Usuários', icon: 'M12 12a4 4 0 100-8 4 4 0 000 8zM4 21a8 8 0 0116 0' },
+  { key: 'settings', label: 'Configurações', icon: 'M4 6h16M4 12h16M4 18h16M8 4v4M16 10v4M10 16v4' },
+];
+// DEC-103 (desvio declarado do mockup, que tem Topologia, Conformidade e Alertas desabilitados): a barra móvel só leva itens
+// habilitados. 'users' só existe para o administrador global (ver `items`); para os demais são 4 itens, em colunas iguais.
+const MOBILE_KEYS: NavKey[] = ['overview', 'devices', 'schedules', 'users', 'settings'];
+
+// Organização ativa: a da sessão (validada contra a lista do SERVER); quem não é administrador global
+// não tem "Todas", então cai na primeira organização a que tem acesso.
+const organizations = computed(() => shell.value?.organizations ?? null);
+const activeId = computed(() => {
+  const list = organizations.value;
+  if (!list) return null;
+  if (shell.value?.activeOrganizationId) return shell.value.activeOrganizationId;
+  return props.user?.is_global_administrator ? null : (list[0]?.id ?? null);
+});
+const activeOrganization = computed(() => organizations.value?.find((o) => o.id === activeId.value) ?? null);
+
+const orgBase = computed(() => (activeId.value ? `/organizations/${encodeURIComponent(activeId.value)}` : null));
+const hrefs = computed<Partial<Record<NavKey, string>>>(() => ({
+  overview: '/',
+  devices: orgBase.value ? `${orgBase.value}/assets` : '/',
+  schedules: orgBase.value ? `${orgBase.value}/status-schedules` : '/',
+  users: '/users',
+  settings: '/settings/general',
+}));
+const items = computed(() => NAV
+  .filter((item) => item.key !== 'users' || props.user?.is_global_administrator) // /users é só do administrador global
+  .map((item) => ({ ...item, href: hrefs.value[item.key] ?? null })));
+const mobileItems = computed(() => items.value.filter((item) => MOBILE_KEYS.includes(item.key)).sort((a, b) => MOBILE_KEYS.indexOf(a.key) - MOBILE_KEYS.indexOf(b.key)));
+
+const activeKey = computed<NavKey | null>(() => {
+  const p = path.value;
+  if (p === '/') return 'overview';
+  if (/^\/organizations\/[^/]+\/assets(\/|$)/.test(p)) return 'devices';
+  if (/^\/organizations\/[^/]+\/status-schedules(\/|$)/.test(p)) return 'schedules';
+  if (p.startsWith('/users') || /^\/organizations\/[^/]+\/members(\/|$)/.test(p)) return 'users';
+  if (p.startsWith('/settings') || p === '/organizations' || p.startsWith('/account') || /^\/organizations\/[^/]+\/agent-enrollment-grants(\/|$)/.test(p)) return 'settings';
+  return null;
+});
+
+function switchOrganization(event: Event) {
+  const value = (event.target as HTMLSelectElement).value;
+  const section = path.value.match(/^\/organizations\/[^/]+\/(assets|status-schedules|members|agent-enrollment-grants)(\/|$)/)?.[1];
+  const query = `active_organization=${encodeURIComponent(value)}`;
+  if (section && value !== 'all') router.visit(`/organizations/${encodeURIComponent(value)}/${section}`);
+  else router.visit(section ? `/?${query}` : `${path.value}?${query}`);
+}
+
+const subtitleText = computed(() => props.subtitle
+  ?? (activeOrganization.value ? `Organização ativa: ${activeOrganization.value.name}` : 'Administração central do ambiente Tarantula'));
+
+const serverStatus = computed(() => props.serverState === 'unavailable'
+  ? { state: 'unavailable', text: 'indisponível' }
+  : props.serverState === 'ready' ? { state: 'ready', text: 'conectado' } : { state: 'unknown', text: 'não verificado' });
+
+const accountLabel = computed(() => activeOrganization.value ? `Conta e organização (ativa: ${activeOrganization.value.name})` : 'Conta e organização');
+const displayName = computed(() => props.user?.display_name || props.user?.username || 'Conta Tarantula');
+const initials = computed(() => {
+  const words = (props.user?.display_name || props.user?.username || '').trim().split(/\s+/).filter(Boolean);
+  if (words.length === 0) return '?';
+  return (words.length > 1 ? words[0][0] + words[words.length - 1][0] : words[0].slice(0, 2)).toUpperCase();
+});
+// /auth/me só informa o papel global; o papel por organização ainda não chega à WEB.
+const roleText = computed(() => props.user?.is_global_administrator ? 'Administrador global' : 'Conta Tarantula');
+
+const theme = ref(currentTheme());
+const density = ref(currentDensity());
+function toggleTheme() { theme.value = theme.value === 'dark' ? 'light' : 'dark'; applyTheme(theme.value); }
+function toggleDensity() { density.value = density.value === 'compact' ? 'confortavel' : 'compact'; applyDensity(density.value); }
+const THEME_ICON = { dark: 'M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6l1.4 1.4M17 17l1.4 1.4M5.6 18.4L7 17M17 7l1.4-1.4M12 8a4 4 0 100 8 4 4 0 000-8z', light: 'M21 13A8.5 8.5 0 0111 3a8 8 0 1010 10z' };
+const densityIcon = computed(() => density.value === 'compact' ? 'M4 7h16M4 12h16M4 17h16' : 'M4 6h16M4 18h16');
+
+const notifOpen = ref(false);
+const notifButton = ref<HTMLButtonElement | null>(null);
+function closeNotifications() { notifOpen.value = false; notifButton.value?.focus(); }
+
+// Móvel (< 768 px): o seletor de organização e a conta ficam no painel do avatar, fora do fluxo do topo (a altura do topo é a do mockup).
+// No desktop o painel não existe como painel: só o seletor aparece, na barra (CSS: display: contents).
+const accountOpen = ref(false);
+const accountButton = ref<HTMLButtonElement | null>(null);
+const accountPanel = ref<HTMLElement | null>(null);
+function toggleAccount() {
+  accountOpen.value = !accountOpen.value;
+  if (accountOpen.value) { notifOpen.value = false; nextTick(() => accountPanel.value?.querySelector<HTMLElement>('select:not(:disabled), a, button')?.focus()); }
+}
+function closeAccount(restoreFocus = true) { accountOpen.value = false; if (restoreFocus) accountButton.value?.focus(); }
+function onKeydown(event: KeyboardEvent) {
+  if (event.key !== 'Escape') return;
+  if (notifOpen.value) closeNotifications();
+  else if (accountOpen.value) closeAccount();
+}
+onMounted(() => window.addEventListener('keydown', onKeydown));
+onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
+</script>
+
+<template>
+  <Head :title="`${title} — ${shell?.instanceName ?? 'Tarantula'}`" />
+  <a class="skip-link" href="#conteudo">Ir para o conteúdo</a>
+  <div class="app-shell">
+    <aside class="sidebar" aria-label="Barra lateral">
+      <Link class="brand" href="/" aria-label="Tarantula — Visão geral">
+        <BrandMark />
+        <span class="brand-copy"><span class="brand-name">Tarantula</span><span class="brand-sub">Network Config Manager</span></span>
+      </Link>
+
+      <label class="sidebar-search" title="A busca global ainda não está disponível">
+        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="M20 20l-3.5-3.5" /></svg>
+        <input type="search" placeholder="Buscar…" aria-label="Buscar (em breve)" disabled>
+        <kbd aria-hidden="true">⌘K</kbd>
+      </label>
+
+      <nav class="primary-nav" aria-label="Principal">
+        <template v-for="item in items" :key="item.key">
+          <Link v-if="item.href" class="nav-item" :href="item.href" :aria-current="activeKey === item.key ? 'page' : undefined">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path :d="item.icon" /></svg>
+            <span class="nav-label">{{ item.label }}</span>
+          </Link>
+          <a v-else class="nav-item" role="link" aria-disabled="true">
+            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path :d="item.icon" /></svg>
+            <span class="nav-label">{{ item.label }}</span>
+            <span class="nav-badge">Em breve</span>
+          </a>
+        </template>
+      </nav>
+
+      <div class="sidebar-bottom">
+        <div class="server-state" :data-state="serverStatus.state"><i aria-hidden="true"></i><span><span class="mono">SERVER</span> {{ serverStatus.text }}</span></div>
+        <div class="profile">
+          <span class="avatar" aria-hidden="true">{{ initials }}</span>
+          <div class="profile-copy"><span class="profile-name">{{ displayName }}</span><span class="profile-role">{{ roleText }}</span></div>
+          <button class="logout-button" type="button" title="Sair" aria-label="Encerrar sessão" @click="router.post('/logout')">
+            <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 4H5v16h5M14 8l4 4-4 4M18 12H9" /></svg>
+          </button>
+        </div>
+      </div>
+    </aside>
+
+    <div class="app-main">
+      <header class="topbar">
+        <BrandMark class="topbar-mark" variant="mobile" />
+        <div class="topbar-title"><h1>{{ title }}</h1><p class="topbar-sub">{{ subtitleText }}</p></div>
+
+        <button class="icon-button" type="button" title="Densidade compacta" aria-label="Densidade compacta" :aria-pressed="density === 'compact'" @click="toggleDensity">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><path :d="densityIcon" /></svg>
+        </button>
+        <button class="icon-button theme-button" type="button" :title="theme === 'dark' ? 'Mudar para modo claro' : 'Mudar para modo escuro'" :aria-label="theme === 'dark' ? 'Mudar para modo claro' : 'Mudar para modo escuro'" @click="toggleTheme">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path :d="THEME_ICON[theme]" /></svg>
+        </button>
+        <button ref="notifButton" class="icon-button" type="button" title="Notificações" aria-label="Notificações" aria-controls="painel-notificacoes" :aria-expanded="notifOpen" @click="notifOpen = !notifOpen; accountOpen = false">
+          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 16V11a6 6 0 0112 0v5l2 2H4zM10 21h4" /></svg>
+        </button>
+        <template v-if="notifOpen">
+          <div class="notif-backdrop" @click="closeNotifications"></div>
+          <div id="painel-notificacoes" class="notif-panel" role="region" aria-label="Notificações">
+            <div class="notif-head">Notificações</div>
+            <p class="notif-empty">Nenhuma notificação. Os alertas do SERVER aparecerão aqui quando estiverem disponíveis.</p>
+          </div>
+        </template>
+        <button ref="accountButton" class="avatar header-avatar" type="button" :title="accountLabel" :aria-label="accountLabel" aria-haspopup="true" aria-controls="painel-conta" :aria-expanded="accountOpen" @click="toggleAccount">{{ initials }}</button>
+
+        <div v-if="accountOpen" class="account-backdrop" @click="closeAccount(false)"></div>
+        <div id="painel-conta" ref="accountPanel" class="account-panel" role="region" aria-label="Conta e organização" :data-open="accountOpen || undefined">
+          <div class="account-head">
+            <span class="avatar" aria-hidden="true">{{ initials }}</span>
+            <div class="profile-copy"><span class="profile-name">{{ displayName }}</span><span class="profile-role">{{ roleText }}</span></div>
+          </div>
+          <div class="org-picker">
+            <label class="org-label" for="organizacao-ativa">Organização ativa</label>
+            <div class="org-select">
+              <select v-if="organizations && organizations.length > 0" id="organizacao-ativa" :value="activeId ?? 'all'" title="Organização ativa" @change="switchOrganization">
+                <option v-if="user?.is_global_administrator" value="all">Todas as organizações</option>
+                <option v-for="organization in organizations" :key="organization.id" :value="organization.id">{{ organization.name }}{{ organization.status === 'active' ? '' : ' (suspensa)' }}</option>
+              </select>
+              <select v-else id="organizacao-ativa" disabled title="Organização ativa">
+                <option>{{ organizations ? 'Nenhuma organização' : 'Organizações indisponíveis' }}</option>
+              </select>
+            </div>
+          </div>
+          <div class="account-actions">
+            <Link class="menu-item" href="/settings/security" @click="closeAccount(false)">Minha conta e segurança</Link>
+            <button class="menu-item" type="button" @click="router.post('/logout')">Encerrar sessão</button>
+          </div>
+        </div>
+      </header>
+
+      <main id="conteudo" class="page-content" tabindex="-1"><slot /></main>
+
+      <footer class="app-footer">
+        <span :title="copyright">{{ copyright }}</span>
+        <span v-if="shell?.version" class="footer-version" title="Versão do build">v{{ shell.version }}</span>
+      </footer>
+
+      <nav class="mobile-nav" aria-label="Principal (móvel)">
+        <template v-for="item in mobileItems" :key="item.key">
+          <Link v-if="item.href" class="nav-item" :href="item.href" :aria-current="activeKey === item.key ? 'page' : undefined">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path :d="item.icon" /></svg>
+            {{ item.label }}
+          </Link>
+          <a v-else class="nav-item" role="link" aria-disabled="true">
+            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path :d="item.icon" /></svg>
+            {{ item.label }}<span class="sr-only"> (em breve)</span>
+          </a>
+        </template>
+      </nav>
+    </div>
+  </div>
+</template>

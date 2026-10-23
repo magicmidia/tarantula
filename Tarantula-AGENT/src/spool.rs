@@ -1,0 +1,1206 @@
+use std::{
+    collections::HashMap,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use ring::{
+    aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
+    digest::{SHA256, digest},
+    rand::{SecureRandom, SystemRandom},
+};
+use sqlx::{
+    SqlitePool,
+    migrate::{MigrateError, Migrator},
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
+};
+use zeroize::Zeroizing;
+
+use crate::status_scheduler::{ClaimedStatusRun, StatusSchedule, occurrence_event_id};
+
+static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+const NONCE_LEN: usize = 12;
+const KEY_CHECK: &[u8] = b"tarantula-agent-organization-key-check-v1";
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OrganizationId(String);
+
+impl OrganizationId {
+    pub fn new(value: impl Into<String>) -> Result<Self, SpoolError> {
+        let value = value.into();
+        if value.is_empty()
+            || value.len() > 64
+            || !value
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+        {
+            return Err(SpoolError::InvalidOrganizationId);
+        }
+        Ok(Self(value))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+#[derive(Debug)]
+pub enum SpoolError {
+    InvalidOrganizationId,
+    StoragePath,
+    OrganizationMismatch,
+    WrongKey,
+    StorageFull,
+    InvalidPayload,
+    InvalidProvenance,
+    InvalidReceipt,
+    EventNotFound,
+    ReceiptConflict,
+    InvalidStatusSchedule,
+    StatusScheduleConflict,
+    Database(sqlx::Error),
+    Migration(MigrateError),
+    Crypto,
+}
+
+impl From<sqlx::Error> for SpoolError {
+    fn from(error: sqlx::Error) -> Self {
+        if error
+            .as_database_error()
+            .and_then(|database| database.code())
+            .as_deref()
+            == Some("13")
+        {
+            Self::StorageFull
+        } else {
+            Self::Database(error)
+        }
+    }
+}
+impl From<MigrateError> for SpoolError {
+    fn from(error: MigrateError) -> Self {
+        Self::Migration(error)
+    }
+}
+
+pub struct OrganizationStore {
+    organization: OrganizationId,
+    key: Zeroizing<[u8; 32]>,
+    pool: SqlitePool,
+    directory: PathBuf,
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct PersistedEvent {
+    pub event_id: String,
+    pub payload_hash: [u8; 32],
+}
+
+#[derive(Debug, Clone, Eq, PartialEq)]
+pub struct PendingEvent {
+    pub organization_id: String,
+    pub event_id: String,
+    pub payload_hash: [u8; 32],
+    pub created_at_unix: i64,
+    pub payload: Zeroizing<Vec<u8>>,
+    /// Missing only for rows written before provenance became mandatory.
+    /// Such records stay readable but cannot be sent to the SERVER.
+    pub origin: Option<EventOrigin>,
+}
+
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct EventOrigin {
+    pub boot_id: [u8; 16],
+    pub binding_revision: u64,
+}
+
+impl EventOrigin {
+    pub fn new(boot_id: [u8; 16], binding_revision: u64) -> Result<Self, SpoolError> {
+        if boot_id == [0; 16] || binding_revision == 0 || binding_revision > i64::MAX as u64 {
+            return Err(SpoolError::InvalidProvenance);
+        }
+        Ok(Self {
+            boot_id,
+            binding_revision,
+        })
+    }
+}
+
+impl PendingEvent {
+    /// Builds the canonical wire event. Legacy rows without authenticated
+    /// provenance remain in the spool and fail closed here.
+    pub fn to_protocol_event(
+        &self,
+    ) -> Result<tarantula_contracts::agent_session::AgentEvent, SpoolError> {
+        let origin = self.origin.ok_or(SpoolError::InvalidProvenance)?;
+        OrganizationId::new(self.organization_id.clone())?;
+        let event_id = decode_hex(&self.event_id).ok_or(SpoolError::InvalidProvenance)?;
+        Ok(tarantula_contracts::agent_session::AgentEvent {
+            organization_id: self.organization_id.as_bytes().to_vec(),
+            event_id,
+            payload_sha256: self.payload_hash.to_vec(),
+            payload: self.payload.to_vec(),
+            boot_id: origin.boot_id.to_vec(),
+            observed_at_unix_seconds: self.created_at_unix,
+            binding_revision: origin.binding_revision,
+        })
+    }
+}
+
+impl OrganizationStore {
+    /// Opens one SQLite database per organization after the caller has
+    /// authenticated its organization binding. `key` must come from an
+    /// approved OS-protected key provider; this crate intentionally has no
+    /// file, environment-variable, or database key fallback. Enrollment and
+    /// the OS key provider are not implemented by this storage primitive.
+    pub async fn open(
+        root: &Path,
+        organization: OrganizationId,
+        key: Zeroizing<[u8; 32]>,
+    ) -> Result<Self, SpoolError> {
+        if root.exists()
+            && std::fs::symlink_metadata(root)
+                .map_err(|_| SpoolError::StoragePath)?
+                .file_type()
+                .is_symlink()
+        {
+            return Err(SpoolError::StoragePath);
+        }
+        std::fs::create_dir_all(root).map_err(|_| SpoolError::StoragePath)?;
+        let root = root.canonicalize().map_err(|_| SpoolError::StoragePath)?;
+        let directory = root.join(&organization.0);
+        std::fs::create_dir_all(&directory).map_err(|_| SpoolError::StoragePath)?;
+        let metadata =
+            std::fs::symlink_metadata(&directory).map_err(|_| SpoolError::StoragePath)?;
+        if metadata.file_type().is_symlink() {
+            return Err(SpoolError::StoragePath);
+        }
+        let directory = directory
+            .canonicalize()
+            .map_err(|_| SpoolError::StoragePath)?;
+        if !directory.starts_with(&root) {
+            return Err(SpoolError::StoragePath);
+        }
+        let database = directory.join("state.sqlite");
+        if database.exists()
+            && std::fs::symlink_metadata(&database)
+                .map_err(|_| SpoolError::StoragePath)?
+                .file_type()
+                .is_symlink()
+        {
+            return Err(SpoolError::StoragePath);
+        }
+
+        let options = SqliteConnectOptions::new()
+            .filename(&database)
+            .create_if_missing(true)
+            .foreign_keys(true)
+            .journal_mode(SqliteJournalMode::Wal)
+            .synchronous(SqliteSynchronous::Full)
+            .busy_timeout(Duration::from_secs(5));
+        let pool = SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await?;
+        MIGRATOR.run(&pool).await?;
+        let store = Self {
+            organization,
+            key,
+            pool,
+            directory,
+        };
+        store.check_or_initialize_identity().await?;
+        Ok(store)
+    }
+
+    pub fn directory(&self) -> &Path {
+        &self.directory
+    }
+
+    pub fn organization_id(&self) -> &str {
+        self.organization.as_str()
+    }
+
+    pub async fn close(self) {
+        self.pool.close().await;
+    }
+
+    /// Stores a versioned schedule received from an authenticated SERVER
+    /// assignment. Callers must verify the assignment and its validity before
+    /// invoking this method.
+    pub async fn install_status_schedule(
+        &self,
+        schedule: &StatusSchedule,
+    ) -> Result<(), SpoolError> {
+        let revision =
+            i64::try_from(schedule.revision).map_err(|_| SpoolError::InvalidStatusSchedule)?;
+        let interval = i64::try_from(schedule.interval_seconds)
+            .map_err(|_| SpoolError::InvalidStatusSchedule)?;
+        let config = Zeroizing::new(schedule.encrypted_config());
+        let ciphertext = self.encrypt_with_aad(
+            &status_schedule_aad(
+                &self.organization.0,
+                &schedule.schedule_id,
+                revision,
+                interval,
+                schedule.expires_at_unix,
+                schedule.next_due_at_unix,
+            ),
+            &config,
+        )?;
+        let mut transaction = self.pool.begin().await?;
+        let revoked_revision = sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT revision FROM status_schedule_revocations WHERE schedule_id = ?",
+        )
+        .bind(&schedule.schedule_id)
+        .fetch_optional(&mut *transaction)
+        .await?
+        .flatten();
+        if revoked_revision.is_some_and(|revoked_revision| revision <= revoked_revision) {
+            return Err(SpoolError::InvalidStatusSchedule);
+        }
+        let existing = sqlx::query_as::<_, (i64, i64, i64, i64, Vec<u8>, String)>(
+            "SELECT revision, interval_seconds, next_due_at_unix, expires_at_unix, config_ciphertext, status FROM status_schedules WHERE schedule_id = ?",
+        )
+        .bind(&schedule.schedule_id)
+        .fetch_optional(&mut *transaction)
+        .await?;
+        match existing {
+            Some((old_revision, old_interval, old_due, old_expiry, old_ciphertext, old_status)) => {
+                if revision < old_revision {
+                    return Err(SpoolError::InvalidStatusSchedule);
+                }
+                if revision == old_revision {
+                    let old_config = self.decrypt_with_aad(
+                        &status_schedule_aad(
+                            &self.organization.0,
+                            &schedule.schedule_id,
+                            old_revision,
+                            old_interval,
+                            old_expiry,
+                            old_due,
+                        ),
+                        &old_ciphertext,
+                    )?;
+                    if old_status != "active"
+                        || old_interval != interval
+                        || old_expiry != schedule.expires_at_unix
+                        || old_due < schedule.next_due_at_unix
+                        || old_config != *config
+                    {
+                        return Err(SpoolError::StatusScheduleConflict);
+                    }
+                    transaction.commit().await?;
+                    return Ok(());
+                }
+                sqlx::query(
+                    "UPDATE status_schedules SET revision = ?, interval_seconds = ?, next_due_at_unix = ?, expires_at_unix = ?, config_ciphertext = ?, status = 'active' WHERE schedule_id = ?",
+                )
+                .bind(revision)
+                .bind(interval)
+                .bind(schedule.next_due_at_unix)
+                .bind(schedule.expires_at_unix)
+                .bind(ciphertext)
+                .bind(&schedule.schedule_id)
+                .execute(&mut *transaction)
+                .await?;
+                sqlx::query("DELETE FROM status_schedule_revocations WHERE schedule_id = ? AND revision < ?")
+                    .bind(&schedule.schedule_id)
+                    .bind(revision)
+                    .execute(&mut *transaction)
+                    .await?;
+                sqlx::query(
+                    "UPDATE status_schedule_runs SET state = 'cancelled', runner_id = NULL WHERE schedule_id = ? AND revision < ? AND state = 'running'",
+                )
+                .bind(&schedule.schedule_id)
+                .bind(revision)
+                .execute(&mut *transaction)
+                .await?;
+            }
+            None => {
+                sqlx::query(
+                    "INSERT INTO status_schedules (schedule_id, revision, interval_seconds, next_due_at_unix, expires_at_unix, config_ciphertext, status) VALUES (?, ?, ?, ?, ?, ?, 'active')",
+                )
+                .bind(&schedule.schedule_id)
+                .bind(revision)
+                .bind(interval)
+                .bind(schedule.next_due_at_unix)
+                .bind(schedule.expires_at_unix)
+                .bind(ciphertext)
+                .execute(&mut *transaction)
+                .await?;
+                sqlx::query("DELETE FROM status_schedule_revocations WHERE schedule_id = ? AND revision < ?")
+                    .bind(&schedule.schedule_id)
+                    .bind(revision)
+                    .execute(&mut *transaction)
+                    .await?;
+            }
+        }
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    /// Persists a SERVER revocation, including when this AGENT never received
+    /// the active assignment. A later assignment can reactivate it only with a
+    /// strictly newer revision.
+    pub async fn revoke_status_schedule(
+        &self,
+        schedule_id: &str,
+        revision: u64,
+    ) -> Result<(), SpoolError> {
+        if !valid_store_id(schedule_id) {
+            return Err(SpoolError::InvalidStatusSchedule);
+        }
+        let revision = i64::try_from(revision).map_err(|_| SpoolError::InvalidStatusSchedule)?;
+        if revision <= 0 {
+            return Err(SpoolError::InvalidStatusSchedule);
+        }
+        let mut transaction = self.pool.begin().await?;
+        let known = sqlx::query_scalar::<_, Option<i64>>(
+            "SELECT MAX(revision) FROM (SELECT revision FROM status_schedules WHERE schedule_id = ? UNION ALL SELECT revision FROM status_schedule_revocations WHERE schedule_id = ?)",
+        )
+        .bind(schedule_id)
+        .bind(schedule_id)
+        .fetch_one(&mut *transaction)
+        .await?;
+        if known.is_some_and(|known_revision| revision < known_revision) {
+            transaction.commit().await?;
+            return Ok(());
+        }
+        sqlx::query(
+            "INSERT INTO status_schedule_revocations (schedule_id, revision) VALUES (?, ?) ON CONFLICT (schedule_id) DO UPDATE SET revision = MAX(status_schedule_revocations.revision, excluded.revision)",
+        )
+        .bind(schedule_id)
+        .bind(revision)
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query(
+            "UPDATE status_schedules SET status = 'revoked', revision = MAX(revision, ?) WHERE schedule_id = ?",
+        )
+        .bind(revision)
+        .bind(schedule_id)
+        .execute(&mut *transaction)
+        .await?;
+        sqlx::query(
+            "UPDATE status_schedule_runs SET state = 'cancelled', runner_id = NULL WHERE schedule_id = ? AND state = 'running' AND revision <= ?",
+        )
+        .bind(schedule_id)
+        .bind(revision)
+        .execute(&mut *transaction)
+        .await?;
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    pub(crate) async fn claim_due_status_schedules(
+        &self,
+        due_as_of_unix: i64,
+        valid_through_unix: i64,
+        advance_from_unix: i64,
+        runner_id: &str,
+    ) -> Result<Vec<ClaimedStatusRun>, SpoolError> {
+        if due_as_of_unix < 0
+            || valid_through_unix < due_as_of_unix
+            || advance_from_unix < due_as_of_unix
+            || !valid_store_id(runner_id)
+        {
+            return Err(SpoolError::InvalidStatusSchedule);
+        }
+        let mut transaction = self.pool.begin().await?;
+        let mut claimed = Vec::new();
+        let stale_runs = sqlx::query_as::<_, (String, i64, i64, i64, i64, Vec<u8>)>(
+            "SELECT run.schedule_id, run.revision, run.scheduled_at_unix, run.interval_seconds, run.expires_at_unix, run.config_ciphertext FROM status_schedule_runs run JOIN status_schedules schedule ON schedule.schedule_id = run.schedule_id AND schedule.revision = run.revision AND schedule.status = 'active' WHERE run.state = 'running' AND (run.runner_id IS NULL OR run.runner_id <> ?) AND run.expires_at_unix > ? ORDER BY run.scheduled_at_unix LIMIT 256",
+        )
+        .bind(runner_id)
+        .bind(valid_through_unix)
+        .fetch_all(&mut *transaction)
+        .await?;
+        for (schedule_id, revision, scheduled_at, interval, expiry, ciphertext) in stale_runs {
+            let updated = sqlx::query(
+                "UPDATE status_schedule_runs SET runner_id = ? WHERE schedule_id = ? AND revision = ? AND scheduled_at_unix = ? AND state = 'running' AND (runner_id IS NULL OR runner_id <> ?)",
+            )
+            .bind(runner_id)
+            .bind(&schedule_id)
+            .bind(revision)
+            .bind(scheduled_at)
+            .bind(runner_id)
+            .execute(&mut *transaction)
+            .await?;
+            if updated.rows_affected() == 1 {
+                let config = self.decrypt_with_aad(
+                    &status_schedule_aad(
+                        &self.organization.0,
+                        &schedule_id,
+                        revision,
+                        interval,
+                        expiry,
+                        scheduled_at,
+                    ),
+                    &ciphertext,
+                )?;
+                let schedule = StatusSchedule::from_encrypted_config(
+                    schedule_id,
+                    revision,
+                    interval,
+                    scheduled_at,
+                    expiry,
+                    &config,
+                )
+                .map_err(|_| SpoolError::InvalidStatusSchedule)?;
+                claimed.push(ClaimedStatusRun {
+                    schedule,
+                    scheduled_at_unix: scheduled_at,
+                    runner_id: runner_id.to_owned(),
+                });
+            }
+        }
+
+        let remaining = 256_usize.saturating_sub(claimed.len());
+        let due = if remaining == 0 {
+            Vec::new()
+        } else {
+            sqlx::query_as::<_, (String, i64, i64, i64, i64, Vec<u8>)>(
+                "SELECT schedule_id, revision, interval_seconds, next_due_at_unix, expires_at_unix, config_ciphertext FROM status_schedules WHERE status = 'active' AND next_due_at_unix <= ? AND expires_at_unix > ? ORDER BY next_due_at_unix, schedule_id LIMIT ?",
+            )
+            .bind(due_as_of_unix)
+            .bind(valid_through_unix)
+            .bind(remaining as i64)
+            .fetch_all(&mut *transaction)
+            .await?
+        };
+        for (schedule_id, revision, interval, due_at, expiry, ciphertext) in due {
+            let next_due = advance_from_unix
+                .checked_add(interval)
+                .ok_or(SpoolError::InvalidStatusSchedule)?
+                .min(expiry);
+            let config = self.decrypt_with_aad(
+                &status_schedule_aad(
+                    &self.organization.0,
+                    &schedule_id,
+                    revision,
+                    interval,
+                    expiry,
+                    due_at,
+                ),
+                &ciphertext,
+            )?;
+            let next_ciphertext = self.encrypt_with_aad(
+                &status_schedule_aad(
+                    &self.organization.0,
+                    &schedule_id,
+                    revision,
+                    interval,
+                    expiry,
+                    next_due,
+                ),
+                &config,
+            )?;
+            let inserted = sqlx::query(
+                "INSERT INTO status_schedule_runs (schedule_id, revision, scheduled_at_unix, interval_seconds, expires_at_unix, state, runner_id, config_ciphertext) VALUES (?, ?, ?, ?, ?, 'running', ?, ?) ON CONFLICT (schedule_id, revision, scheduled_at_unix) DO NOTHING",
+            )
+            .bind(&schedule_id)
+            .bind(revision)
+            .bind(due_at)
+            .bind(interval)
+            .bind(expiry)
+            .bind(runner_id)
+            .bind(&ciphertext)
+            .execute(&mut *transaction)
+            .await?;
+            if inserted.rows_affected() == 0 {
+                continue;
+            }
+            sqlx::query(
+                "UPDATE status_schedules SET next_due_at_unix = ?, config_ciphertext = ? WHERE schedule_id = ? AND revision = ? AND next_due_at_unix = ?",
+            )
+            .bind(next_due)
+            .bind(next_ciphertext)
+            .bind(&schedule_id)
+            .bind(revision)
+            .bind(due_at)
+            .execute(&mut *transaction)
+            .await?;
+            let schedule = StatusSchedule::from_encrypted_config(
+                schedule_id,
+                revision,
+                interval,
+                due_at,
+                expiry,
+                &config,
+            )
+            .map_err(|_| SpoolError::InvalidStatusSchedule)?;
+            claimed.push(ClaimedStatusRun {
+                schedule,
+                scheduled_at_unix: due_at,
+                runner_id: runner_id.to_owned(),
+            });
+        }
+
+        transaction.commit().await?;
+        Ok(claimed)
+    }
+
+    pub(crate) async fn complete_status_schedule_run(
+        &self,
+        run: &ClaimedStatusRun,
+        payload: &[u8],
+        observed_at_unix: i64,
+        origin: EventOrigin,
+    ) -> Result<PersistedEvent, SpoolError> {
+        if payload.is_empty() || observed_at_unix < 0 {
+            return Err(SpoolError::InvalidPayload);
+        }
+        let event_id = occurrence_event_id(
+            &run.schedule.schedule_id,
+            run.schedule.revision,
+            run.scheduled_at_unix,
+        );
+        let hash: [u8; 32] = digest(&SHA256, payload)
+            .as_ref()
+            .try_into()
+            .map_err(|_| SpoolError::Crypto)?;
+        let ciphertext = self.encrypt_event(&event_id, &hash, payload, &origin)?;
+        let mut transaction = self.pool.begin().await?;
+        let run_state = sqlx::query_as::<_, (String, Option<String>)>(
+            "SELECT state, runner_id FROM status_schedule_runs WHERE schedule_id = ? AND revision = ? AND scheduled_at_unix = ?",
+        )
+        .bind(&run.schedule.schedule_id)
+        .bind(run.schedule.revision as i64)
+        .bind(run.scheduled_at_unix)
+        .fetch_optional(&mut *transaction)
+        .await?;
+        match run_state {
+            Some((state, Some(owner))) if state == "running" && owner == run.runner_id => {}
+            _ => return Err(SpoolError::StatusScheduleConflict),
+        }
+        sqlx::query(
+            "INSERT INTO pending_events (event_id, organization_id, payload_hash, payload_ciphertext, created_at_unix, origin_boot_id, binding_revision) VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT (event_id) DO NOTHING",
+        )
+        .bind(&event_id)
+        .bind(&self.organization.0)
+        .bind(hash.as_slice())
+        .bind(ciphertext)
+        .bind(observed_at_unix)
+        .bind(origin.boot_id.as_slice())
+        .bind(origin.binding_revision as i64)
+        .execute(&mut *transaction)
+        .await?;
+        let existing = sqlx::query_as::<_, (String, Vec<u8>, Vec<u8>, i64, Vec<u8>, i64)>(
+            "SELECT organization_id, payload_hash, payload_ciphertext, created_at_unix, origin_boot_id, binding_revision FROM pending_events WHERE event_id = ?",
+        )
+        .bind(&event_id)
+        .fetch_one(&mut *transaction)
+        .await?;
+        let existing_hash: [u8; 32] = existing
+            .1
+            .try_into()
+            .map_err(|_| SpoolError::InvalidPayload)?;
+        let existing_origin = EventOrigin::new(
+            existing
+                .4
+                .try_into()
+                .map_err(|_| SpoolError::InvalidProvenance)?,
+            u64::try_from(existing.5).map_err(|_| SpoolError::InvalidProvenance)?,
+        )?;
+        if existing.0 != self.organization.0
+            || existing_hash != hash
+            || existing.3 != observed_at_unix
+            || existing_origin != origin
+            || self.decrypt_event(&event_id, &hash, &existing.2, &origin)? != payload
+        {
+            return Err(SpoolError::StatusScheduleConflict);
+        }
+        let completed = sqlx::query(
+            "UPDATE status_schedule_runs SET state = 'completed', event_id = ? WHERE schedule_id = ? AND revision = ? AND scheduled_at_unix = ? AND state = 'running' AND runner_id = ?",
+        )
+        .bind(&event_id)
+        .bind(&run.schedule.schedule_id)
+        .bind(run.schedule.revision as i64)
+        .bind(run.scheduled_at_unix)
+        .bind(&run.runner_id)
+        .execute(&mut *transaction)
+        .await?;
+        if completed.rows_affected() != 1 {
+            return Err(SpoolError::StatusScheduleConflict);
+        }
+        transaction.commit().await?;
+        Ok(PersistedEvent {
+            event_id,
+            payload_hash: hash,
+        })
+    }
+
+    pub(crate) async fn release_status_schedule_run(
+        &self,
+        run: &ClaimedStatusRun,
+    ) -> Result<(), SpoolError> {
+        sqlx::query(
+            "UPDATE status_schedule_runs SET runner_id = NULL WHERE schedule_id = ? AND revision = ? AND scheduled_at_unix = ? AND state = 'running' AND runner_id = ?",
+        )
+        .bind(&run.schedule.schedule_id)
+        .bind(run.schedule.revision as i64)
+        .bind(run.scheduled_at_unix)
+        .bind(&run.runner_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
+    pub async fn enqueue(
+        &self,
+        payload: &[u8],
+        created_at_unix: i64,
+        origin: EventOrigin,
+    ) -> Result<PersistedEvent, SpoolError> {
+        if payload.is_empty() {
+            return Err(SpoolError::InvalidPayload);
+        }
+        let mut id_bytes = [0_u8; 16];
+        SystemRandom::new()
+            .fill(&mut id_bytes)
+            .map_err(|_| SpoolError::Crypto)?;
+        let event_id = encode_hex(&id_bytes);
+        let hash: [u8; 32] = digest(&SHA256, payload)
+            .as_ref()
+            .try_into()
+            .map_err(|_| SpoolError::Crypto)?;
+        let ciphertext = self.encrypt_event(&event_id, &hash, payload, &origin)?;
+        sqlx::query("INSERT INTO pending_events (event_id, organization_id, payload_hash, payload_ciphertext, created_at_unix, origin_boot_id, binding_revision) VALUES (?, ?, ?, ?, ?, ?, ?)")
+            .bind(&event_id).bind(&self.organization.0).bind(hash.as_slice()).bind(ciphertext).bind(created_at_unix).bind(origin.boot_id.as_slice()).bind(origin.binding_revision as i64)
+            .execute(&self.pool).await?;
+        Ok(PersistedEvent {
+            event_id,
+            payload_hash: hash,
+        })
+    }
+
+    pub async fn pending(&self) -> Result<Vec<PendingEvent>, SpoolError> {
+        let rows = sqlx::query_as::<_, (String, String, Vec<u8>, Vec<u8>, i64, Option<Vec<u8>>, Option<i64>)>("SELECT event_id, organization_id, payload_hash, payload_ciphertext, created_at_unix, origin_boot_id, binding_revision FROM pending_events ORDER BY created_at_unix, event_id")
+            .fetch_all(&self.pool).await?;
+        let receipts = sqlx::query_as::<_, (String, Vec<u8>)>(
+            "SELECT event_id, receipt_ciphertext FROM event_receipts",
+        )
+        .fetch_all(&self.pool)
+        .await?
+        .into_iter()
+        .collect::<HashMap<_, _>>();
+        rows.into_iter()
+            .map(
+                |(event_id, org, hash, ciphertext, created_at_unix, boot_id, revision)| {
+                    if org != self.organization.0 {
+                        return Err(SpoolError::OrganizationMismatch);
+                    }
+                    let hash: [u8; 32] = hash.try_into().map_err(|_| SpoolError::InvalidPayload)?;
+                    if let Some(receipt_ciphertext) = receipts.get(&event_id) {
+                        let receipt = self.decrypt(&event_id, &hash, receipt_ciphertext)?;
+                        if receipt.len() != 24 {
+                            return Err(SpoolError::InvalidReceipt);
+                        }
+                        return Ok(None);
+                    }
+                    let origin = match (boot_id, revision) {
+                        (Some(boot_id), Some(revision)) => {
+                            let boot_id: [u8; 16] = boot_id
+                                .try_into()
+                                .map_err(|_| SpoolError::InvalidProvenance)?;
+                            Some(EventOrigin::new(
+                                boot_id,
+                                u64::try_from(revision)
+                                    .map_err(|_| SpoolError::InvalidProvenance)?,
+                            )?)
+                        }
+                        (None, None) => None,
+                        _ => return Err(SpoolError::InvalidProvenance),
+                    };
+                    let payload = match origin {
+                        Some(origin) => {
+                            self.decrypt_event(&event_id, &hash, &ciphertext, &origin)?
+                        }
+                        None => self.decrypt(&event_id, &hash, &ciphertext)?,
+                    };
+                    let actual: [u8; 32] = digest(&SHA256, &payload)
+                        .as_ref()
+                        .try_into()
+                        .map_err(|_| SpoolError::Crypto)?;
+                    if actual != hash {
+                        return Err(SpoolError::InvalidPayload);
+                    }
+                    Ok(Some(PendingEvent {
+                        organization_id: self.organization.0.clone(),
+                        event_id,
+                        payload_hash: hash,
+                        created_at_unix,
+                        payload: Zeroizing::new(payload),
+                        origin,
+                    }))
+                },
+            )
+            .filter_map(Result::transpose)
+            .collect()
+    }
+
+    /// Applies a receipt received over the authenticated SERVER session.
+    /// The receipt is stored encrypted/authenticated with this organization's
+    /// key; confirmed event ciphertext is retained until a separate retention
+    /// policy permits its removal.
+    pub async fn apply_receipt(
+        &self,
+        receipt: tarantula_contracts::agent_session::DurableReceipt,
+    ) -> Result<(), SpoolError> {
+        if receipt.organization_id != self.organization.0.as_bytes()
+            || receipt.event_id.len() != 16
+            || receipt.payload_sha256.len() != 32
+            || receipt.central_commit_id.len() != 16
+        {
+            return Err(SpoolError::InvalidReceipt);
+        }
+        let event_id = encode_hex(&receipt.event_id);
+        let hash: [u8; 32] = receipt
+            .payload_sha256
+            .as_slice()
+            .try_into()
+            .map_err(|_| SpoolError::InvalidReceipt)?;
+        let mut plaintext = Zeroizing::new(receipt.central_commit_id);
+        plaintext.extend_from_slice(&receipt.committed_at_unix_seconds.to_be_bytes());
+        let ciphertext = self.encrypt(&event_id, &hash, &plaintext)?;
+
+        let mut transaction = self.pool.begin().await?;
+        let event = sqlx::query_as::<_, (String, Vec<u8>)>(
+            "SELECT organization_id, payload_hash FROM pending_events WHERE event_id = ?",
+        )
+        .bind(&event_id)
+        .fetch_optional(&mut *transaction)
+        .await?
+        .ok_or(SpoolError::EventNotFound)?;
+        if event.0 != self.organization.0 || event.1.as_slice() != hash {
+            return Err(SpoolError::InvalidReceipt);
+        }
+
+        let existing = sqlx::query_scalar::<_, Vec<u8>>(
+            "SELECT receipt_ciphertext FROM event_receipts WHERE event_id = ?",
+        )
+        .bind(&event_id)
+        .fetch_optional(&mut *transaction)
+        .await?;
+        match existing {
+            Some(existing) => {
+                let stored = self.decrypt(&event_id, &hash, &existing)?;
+                if stored.as_slice() != plaintext.as_slice() {
+                    return Err(SpoolError::ReceiptConflict);
+                }
+            }
+            None => {
+                sqlx::query(
+                    "INSERT INTO event_receipts (event_id, receipt_ciphertext) VALUES (?, ?)",
+                )
+                .bind(&event_id)
+                .bind(ciphertext)
+                .execute(&mut *transaction)
+                .await?;
+            }
+        }
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    pub async fn count_all(&self) -> Result<i64, SpoolError> {
+        Ok(
+            sqlx::query_scalar("SELECT count(*) FROM pending_events WHERE organization_id = ?")
+                .bind(&self.organization.0)
+                .fetch_one(&self.pool)
+                .await?,
+        )
+    }
+
+    async fn check_or_initialize_identity(&self) -> Result<(), SpoolError> {
+        let row = sqlx::query_as::<_, (String, Vec<u8>)>(
+            "SELECT organization_id, key_check FROM organization_metadata WHERE singleton = 1",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some((org, check)) => {
+                if org != self.organization.0 {
+                    return Err(SpoolError::OrganizationMismatch);
+                }
+                match self.decrypt("__key_check__", &[0; 32], &check) {
+                    Ok(value) if value.as_slice() == KEY_CHECK => {}
+                    _ => return Err(SpoolError::WrongKey),
+                }
+            }
+            None => {
+                let check = self.encrypt("__key_check__", &[0; 32], KEY_CHECK)?;
+                sqlx::query("INSERT INTO organization_metadata (singleton, organization_id, key_check) VALUES (1, ?, ?)").bind(&self.organization.0).bind(check).execute(&self.pool).await?;
+            }
+        }
+        Ok(())
+    }
+
+    fn encrypt(
+        &self,
+        event_id: &str,
+        hash: &[u8; 32],
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, SpoolError> {
+        let key = LessSafeKey::new(
+            UnboundKey::new(&AES_256_GCM, &self.key[..]).map_err(|_| SpoolError::Crypto)?,
+        );
+        let mut nonce = [0_u8; NONCE_LEN];
+        SystemRandom::new()
+            .fill(&mut nonce)
+            .map_err(|_| SpoolError::Crypto)?;
+        let mut ciphertext = Zeroizing::new(plaintext.to_vec());
+        key.seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(aad(&self.organization.0, event_id, hash)),
+            &mut *ciphertext,
+        )
+        .map_err(|_| SpoolError::Crypto)?;
+        let mut result = nonce.to_vec();
+        result.extend_from_slice(&ciphertext);
+        Ok(result)
+    }
+
+    fn encrypt_event(
+        &self,
+        event_id: &str,
+        hash: &[u8; 32],
+        plaintext: &[u8],
+        origin: &EventOrigin,
+    ) -> Result<Vec<u8>, SpoolError> {
+        self.encrypt_with_aad(
+            &event_id_aad(&self.organization.0, event_id, hash, origin),
+            plaintext,
+        )
+    }
+
+    fn decrypt_event(
+        &self,
+        event_id: &str,
+        hash: &[u8; 32],
+        ciphertext: &[u8],
+        origin: &EventOrigin,
+    ) -> Result<Vec<u8>, SpoolError> {
+        self.decrypt_with_aad(
+            &event_id_aad(&self.organization.0, event_id, hash, origin),
+            ciphertext,
+        )
+    }
+
+    fn encrypt_with_aad(&self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, SpoolError> {
+        let key = LessSafeKey::new(
+            UnboundKey::new(&AES_256_GCM, &self.key[..]).map_err(|_| SpoolError::Crypto)?,
+        );
+        let mut nonce = [0_u8; NONCE_LEN];
+        SystemRandom::new()
+            .fill(&mut nonce)
+            .map_err(|_| SpoolError::Crypto)?;
+        let mut ciphertext = Zeroizing::new(plaintext.to_vec());
+        key.seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(aad),
+            &mut *ciphertext,
+        )
+        .map_err(|_| SpoolError::Crypto)?;
+        let mut result = nonce.to_vec();
+        result.extend_from_slice(&ciphertext);
+        Ok(result)
+    }
+
+    fn decrypt(
+        &self,
+        event_id: &str,
+        hash: &[u8; 32],
+        ciphertext: &[u8],
+    ) -> Result<Vec<u8>, SpoolError> {
+        self.decrypt_with_aad(&aad(&self.organization.0, event_id, hash), ciphertext)
+    }
+
+    fn decrypt_with_aad(&self, aad: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, SpoolError> {
+        if ciphertext.len() < NONCE_LEN + 16 {
+            return Err(SpoolError::InvalidPayload);
+        }
+        let nonce: [u8; NONCE_LEN] = ciphertext[..NONCE_LEN]
+            .try_into()
+            .map_err(|_| SpoolError::InvalidPayload)?;
+        let key = LessSafeKey::new(
+            UnboundKey::new(&AES_256_GCM, &self.key[..]).map_err(|_| SpoolError::Crypto)?,
+        );
+        let mut plaintext = Zeroizing::new(ciphertext[NONCE_LEN..].to_vec());
+        let opened = key
+            .open_in_place(
+                Nonce::assume_unique_for_key(nonce),
+                Aad::from(aad),
+                &mut plaintext,
+            )
+            .map_err(|_| SpoolError::WrongKey)?;
+        let len = opened.len();
+        plaintext.truncate(len);
+        Ok(plaintext.to_vec())
+    }
+}
+
+fn event_id_aad(
+    organization: &str,
+    event_id: &str,
+    hash: &[u8; 32],
+    origin: &EventOrigin,
+) -> Vec<u8> {
+    let mut aad = aad(organization, event_id, hash);
+    aad.extend_from_slice(b"\0origin/v1\0");
+    aad.extend_from_slice(&origin.boot_id);
+    aad.extend_from_slice(&origin.binding_revision.to_be_bytes());
+    aad
+}
+
+fn decode_hex(value: &str) -> Option<Vec<u8>> {
+    if value.len() != 32 {
+        return None;
+    }
+    value
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| {
+            let text = std::str::from_utf8(pair).ok()?;
+            u8::from_str_radix(text, 16).ok()
+        })
+        .collect()
+}
+
+fn aad(organization: &str, event_id: &str, hash: &[u8; 32]) -> Vec<u8> {
+    let mut aad = b"tarantula-agent/spool/v1\0".to_vec();
+    aad.extend_from_slice(organization.as_bytes());
+    aad.push(0);
+    aad.extend_from_slice(event_id.as_bytes());
+    aad.push(0);
+    aad.extend_from_slice(hash);
+    aad
+}
+
+fn status_schedule_aad(
+    organization: &str,
+    schedule_id: &str,
+    revision: i64,
+    interval_seconds: i64,
+    expires_at_unix: i64,
+    due_at_unix: i64,
+) -> Vec<u8> {
+    let mut aad = b"tarantula-agent/status-schedule/v1\0".to_vec();
+    aad.extend_from_slice(organization.as_bytes());
+    aad.push(0);
+    aad.extend_from_slice(schedule_id.as_bytes());
+    aad.push(0);
+    aad.extend_from_slice(&revision.to_be_bytes());
+    aad.extend_from_slice(&interval_seconds.to_be_bytes());
+    aad.extend_from_slice(&expires_at_unix.to_be_bytes());
+    aad.extend_from_slice(&due_at_unix.to_be_bytes());
+    aad
+}
+
+fn valid_store_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+fn encode_hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[cfg(test)]
+mod status_schedule_storage_tests {
+    use super::*;
+    use crate::status_scheduler::StatusSchedule;
+    use std::{net::SocketAddr, time::Duration};
+
+    #[tokio::test]
+    async fn tampered_schedule_due_time_fails_closed_before_probe() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = OrganizationStore::open(
+            directory.path(),
+            OrganizationId::new("org-tamper").unwrap(),
+            Zeroizing::new([29; 32]),
+        )
+        .await
+        .unwrap();
+        let endpoint: SocketAddr = "127.0.0.1:9000".parse().unwrap();
+        let schedule = StatusSchedule::new(
+            "schedule-tamper",
+            1,
+            "asset-tamper",
+            endpoint,
+            60,
+            1_800_000_000,
+            1_802_592_000,
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        store.install_status_schedule(&schedule).await.unwrap();
+        sqlx::query(
+            "UPDATE status_schedules SET next_due_at_unix = 1799999999 WHERE schedule_id = 'schedule-tamper'",
+        )
+        .execute(&store.pool)
+        .await
+        .unwrap();
+
+        let result = store
+            .claim_due_status_schedules(1_800_000_100, 1_800_000_100, 1_800_000_100, "test-runner")
+            .await;
+        assert!(matches!(result, Err(SpoolError::WrongKey)));
+    }
+
+    #[tokio::test]
+    async fn revocation_cancels_runs_and_requires_a_newer_revision_to_reactivate() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = OrganizationStore::open(
+            directory.path(),
+            OrganizationId::new("org-revoke").unwrap(),
+            Zeroizing::new([31; 32]),
+        )
+        .await
+        .unwrap();
+        let endpoint: SocketAddr = "127.0.0.1:9001".parse().unwrap();
+        let active = StatusSchedule::new(
+            "schedule-revoke",
+            1,
+            "asset-revoke",
+            endpoint,
+            60,
+            1_800_000_000,
+            1_802_592_000,
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        store.install_status_schedule(&active).await.unwrap();
+        assert_eq!(
+            store
+                .claim_due_status_schedules(1_800_000_000, 1_800_000_000, 1_800_000_000, "runner")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+
+        store
+            .revoke_status_schedule("schedule-revoke", 2)
+            .await
+            .unwrap();
+        store
+            .revoke_status_schedule("schedule-revoke", 2)
+            .await
+            .unwrap();
+        assert!(
+            store
+                .claim_due_status_schedules(1_800_000_060, 1_800_000_060, 1_800_000_060, "runner")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+        assert!(store.install_status_schedule(&active).await.is_err());
+
+        let reactivated = StatusSchedule::new(
+            "schedule-revoke",
+            3,
+            "asset-revoke",
+            endpoint,
+            60,
+            1_800_000_060,
+            1_802_592_000,
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        store.install_status_schedule(&reactivated).await.unwrap();
+        assert_eq!(
+            store
+                .claim_due_status_schedules(1_800_000_060, 1_800_000_060, 1_800_000_060, "runner")
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[tokio::test]
+    async fn unknown_revocation_is_persisted_as_a_tombstone() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = OrganizationStore::open(
+            directory.path(),
+            OrganizationId::new("org-tombstone").unwrap(),
+            Zeroizing::new([37; 32]),
+        )
+        .await
+        .unwrap();
+        store
+            .revoke_status_schedule("never-received", 4)
+            .await
+            .unwrap();
+        let stale = StatusSchedule::new(
+            "never-received",
+            4,
+            "asset-tombstone",
+            "127.0.0.1:9002".parse().unwrap(),
+            60,
+            1_800_000_000,
+            1_802_592_000,
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        assert!(store.install_status_schedule(&stale).await.is_err());
+    }
+}
+
+#[cfg(test)]
+mod storage_capacity_tests {
+    use super::{EventOrigin, OrganizationId, OrganizationStore, SpoolError};
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use zeroize::Zeroizing;
+
+    #[tokio::test]
+    async fn sqlite_full_is_classified_and_preserves_existing_pending_events() {
+        let root = tempfile::tempdir().unwrap();
+        let organization = OrganizationId::new("capacity-test").unwrap();
+        let key = Zeroizing::new([0x45; 32]);
+        let store = OrganizationStore::open(root.path(), organization.clone(), key.clone())
+            .await
+            .unwrap();
+        let created_at = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        let origin = EventOrigin::new([0x31; 16], 1).unwrap();
+        let saved = store
+            .enqueue(b"keep-this-pending", created_at, origin)
+            .await
+            .unwrap();
+        let page_count: i64 = sqlx::query_scalar("PRAGMA page_count")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+        assert!(
+            page_count < 32,
+            "test database unexpectedly exceeds page cap"
+        );
+        let _: i64 = sqlx::query_scalar("PRAGMA max_page_count = 32")
+            .fetch_one(&store.pool)
+            .await
+            .unwrap();
+
+        let error = store
+            .enqueue(&vec![0xA5; 1_000_000], created_at + 1, origin)
+            .await
+            .unwrap_err();
+        assert!(matches!(error, SpoolError::StorageFull));
+        assert_eq!(store.pending().await.unwrap().len(), 1);
+        drop(store);
+
+        let reopened = OrganizationStore::open(root.path(), organization, key)
+            .await
+            .unwrap();
+        let pending = reopened.pending().await.unwrap();
+        assert_eq!(pending.len(), 1);
+        assert_eq!(pending[0].event_id, saved.event_id);
+        assert_eq!(pending[0].payload.as_slice(), b"keep-this-pending");
+    }
+}

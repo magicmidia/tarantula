@@ -1,0 +1,398 @@
+use std::{fmt, sync::Arc, time::Duration};
+
+use tokio::time::MissedTickBehavior;
+use zeroize::Zeroizing;
+
+use crate::{
+    key_provider::ClientTlsIdentity,
+    nts_time::NtsTimeSource,
+    session::{AgentSyncClient, SyncReport},
+    spool::{EventOrigin, OrganizationStore, SpoolError},
+    status_scheduler::{StatusSchedulerError, run_status_scheduler_with_nts},
+};
+
+const SYNC_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug)]
+pub enum AgentRuntimeError {
+    InvalidConfiguration,
+    InvalidOrigin(SpoolError),
+    Scheduler(StatusSchedulerError),
+}
+
+impl fmt::Display for AgentRuntimeError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidConfiguration => {
+                formatter.write_str("invalid AGENT runtime configuration")
+            }
+            Self::InvalidOrigin(_) => formatter.write_str("invalid AGENT binding provenance"),
+            Self::Scheduler(_) => formatter.write_str("local status scheduler stopped"),
+        }
+    }
+}
+
+impl std::error::Error for AgentRuntimeError {}
+
+impl From<StatusSchedulerError> for AgentRuntimeError {
+    fn from(error: StatusSchedulerError) -> Self {
+        Self::Scheduler(error)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SyncOutcome {
+    Completed(SyncReport),
+    Unavailable,
+}
+
+/// Owns the online sync loop and offline scheduler for one organization.
+/// The caller must provide a store/key, identity, and binding revision that
+/// came from the validated enrollment for this AGENT instance.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_organization_service<F>(
+    store: Arc<OrganizationStore>,
+    server_uri: &str,
+    server_name: &str,
+    root_certificate_pem: &[u8],
+    identity: &ClientTlsIdentity,
+    agent_instance_id: [u8; 16],
+    boot_id: [u8; 16],
+    binding_revision: u64,
+    time_source: Arc<NtsTimeSource>,
+    sync_interval: Duration,
+    scheduler_interval: Duration,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+    observe_sync: F,
+) -> Result<(), AgentRuntimeError>
+where
+    F: FnMut(SyncOutcome) + Send,
+{
+    run_organization_service_inner(
+        store,
+        server_uri,
+        server_name,
+        root_certificate_pem,
+        identity,
+        agent_instance_id,
+        boot_id,
+        binding_revision,
+        None,
+        time_source,
+        sync_interval,
+        scheduler_interval,
+        shutdown,
+        observe_sync,
+    )
+    .await
+}
+
+/// Starts the organization service with the initial one-time enrollment grant.
+/// The secret stays in zeroizing memory until SERVER accepts the session; a
+/// lost first response retries the same grant and resolves to the same identity.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_organization_service_with_enrollment<F>(
+    store: Arc<OrganizationStore>,
+    server_uri: &str,
+    server_name: &str,
+    root_certificate_pem: &[u8],
+    identity: &ClientTlsIdentity,
+    agent_instance_id: [u8; 16],
+    boot_id: [u8; 16],
+    binding_revision: u64,
+    enrollment_token: Zeroizing<Vec<u8>>,
+    time_source: Arc<NtsTimeSource>,
+    sync_interval: Duration,
+    scheduler_interval: Duration,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+    observe_sync: F,
+) -> Result<(), AgentRuntimeError>
+where
+    F: FnMut(SyncOutcome) + Send,
+{
+    run_organization_service_inner(
+        store,
+        server_uri,
+        server_name,
+        root_certificate_pem,
+        identity,
+        agent_instance_id,
+        boot_id,
+        binding_revision,
+        Some(enrollment_token),
+        time_source,
+        sync_interval,
+        scheduler_interval,
+        shutdown,
+        observe_sync,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_organization_service_inner<F>(
+    store: Arc<OrganizationStore>,
+    server_uri: &str,
+    server_name: &str,
+    root_certificate_pem: &[u8],
+    identity: &ClientTlsIdentity,
+    agent_instance_id: [u8; 16],
+    boot_id: [u8; 16],
+    binding_revision: u64,
+    mut enrollment_token: Option<Zeroizing<Vec<u8>>>,
+    time_source: Arc<NtsTimeSource>,
+    sync_interval: Duration,
+    scheduler_interval: Duration,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    mut observe_sync: F,
+) -> Result<(), AgentRuntimeError>
+where
+    F: FnMut(SyncOutcome) + Send,
+{
+    if sync_interval.is_zero()
+        || scheduler_interval.is_zero()
+        || server_uri.trim().is_empty()
+        || server_name.trim().is_empty()
+        || root_certificate_pem.is_empty()
+    {
+        return Err(AgentRuntimeError::InvalidConfiguration);
+    }
+    let origin =
+        EventOrigin::new(boot_id, binding_revision).map_err(AgentRuntimeError::InvalidOrigin)?;
+    if *shutdown.borrow() {
+        return Ok(());
+    }
+
+    let scheduler_store = Arc::clone(&store);
+    let scheduler_boot_id = hex_boot_id(boot_id);
+    let (scheduler_shutdown_tx, scheduler_shutdown_rx) = tokio::sync::watch::channel(false);
+    let mut scheduler = tokio::spawn(async move {
+        run_status_scheduler_with_nts(
+            &scheduler_store,
+            &scheduler_boot_id,
+            &time_source,
+            origin,
+            scheduler_shutdown_rx,
+            scheduler_interval,
+        )
+        .await
+    });
+
+    let mut sync_ticks = tokio::time::interval(sync_interval);
+    sync_ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow_and_update() {
+                    let _ = scheduler_shutdown_tx.send(true);
+                    let _ = scheduler.await;
+                    return Ok(());
+                }
+            }
+            result = &mut scheduler => {
+                return match result {
+                    Ok(Ok(())) => Ok(()),
+                    Ok(Err(error)) => Err(AgentRuntimeError::Scheduler(error)),
+                    Err(_) => Err(AgentRuntimeError::Scheduler(StatusSchedulerError::InvalidSchedule)),
+                };
+            }
+            _ = sync_ticks.tick() => {
+                let outcome = sync_once(
+                    &store,
+                    server_uri,
+                    server_name,
+                    root_certificate_pem,
+                    identity,
+                    agent_instance_id,
+                    boot_id,
+                    &mut enrollment_token,
+                ).await;
+                observe_sync(outcome);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn sync_once(
+    store: &OrganizationStore,
+    server_uri: &str,
+    server_name: &str,
+    root_certificate_pem: &[u8],
+    identity: &ClientTlsIdentity,
+    agent_instance_id: [u8; 16],
+    boot_id: [u8; 16],
+    enrollment_token: &mut Option<Zeroizing<Vec<u8>>>,
+) -> SyncOutcome {
+    let result = tokio::time::timeout(SYNC_TIMEOUT, async {
+        let mut client = AgentSyncClient::connect_mtls_with_identity(
+            server_uri,
+            root_certificate_pem,
+            server_name,
+            identity,
+            agent_instance_id,
+            boot_id,
+        )
+        .await?;
+        if let Some(token) = enrollment_token.as_ref() {
+            client = client.with_enrollment_token(Zeroizing::new(token.to_vec()))?;
+        }
+        let report = client.sync_pending(store).await?;
+        enrollment_token.take();
+        Ok::<SyncReport, crate::session::AgentSyncError>(report)
+    })
+    .await;
+
+    match result {
+        Ok(Ok(report)) => SyncOutcome::Completed(report),
+        Ok(Err(_)) | Err(_) => SyncOutcome::Unavailable,
+    }
+}
+
+fn hex_boot_id(boot_id: [u8; 16]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut value = String::with_capacity(32);
+    for byte in boot_id {
+        value.push(HEX[(byte >> 4) as usize] as char);
+        value.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    value
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        key_provider::ClientTlsIdentity,
+        nts_time::{NtsTimeSource, NtsTimeSourceConfig},
+        spool::OrganizationId,
+    };
+    use std::{
+        sync::atomic::{AtomicUsize, Ordering},
+        time::Duration,
+    };
+    use tempfile::tempdir;
+    use zeroize::Zeroizing;
+
+    #[tokio::test]
+    async fn shutdown_before_start_does_not_attempt_sync_or_time_source() {
+        let directory = tempdir().unwrap();
+        let store = Arc::new(
+            OrganizationStore::open(
+                directory.path(),
+                OrganizationId::new("org-runtime-shutdown").unwrap(),
+                Zeroizing::new([41; 32]),
+            )
+            .await
+            .unwrap(),
+        );
+        let identity = ClientTlsIdentity::from_pem(
+            b"-----BEGIN CERTIFICATE-----\nAQ==\n-----END CERTIFICATE-----".to_vec(),
+            Zeroizing::new(
+                b"-----BEGIN PRIVATE KEY-----\nAQ==\n-----END PRIVATE KEY-----".to_vec(),
+            ),
+        )
+        .unwrap();
+        let source = Arc::new(
+            NtsTimeSource::new(
+                NtsTimeSourceConfig::new("127.0.0.1", Duration::from_secs(1)).unwrap(),
+            )
+            .unwrap(),
+        );
+        let (_shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(true);
+        let observations = AtomicUsize::new(0);
+
+        run_organization_service(
+            store,
+            "http://127.0.0.1:7443",
+            "localhost",
+            b"root",
+            &identity,
+            [1; 16],
+            [2; 16],
+            1,
+            source,
+            Duration::from_millis(10),
+            Duration::from_millis(10),
+            shutdown_rx,
+            |_| {
+                observations.fetch_add(1, Ordering::SeqCst);
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(observations.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn unavailable_server_is_reported_and_does_not_stop_the_service() {
+        let directory = tempdir().unwrap();
+        let store = Arc::new(
+            OrganizationStore::open(
+                directory.path(),
+                OrganizationId::new("org-runtime-retry").unwrap(),
+                Zeroizing::new([42; 32]),
+            )
+            .await
+            .unwrap(),
+        );
+        let identity = ClientTlsIdentity::from_pem(
+            b"-----BEGIN CERTIFICATE-----\nAQ==\n-----END CERTIFICATE-----".to_vec(),
+            Zeroizing::new(
+                b"-----BEGIN PRIVATE KEY-----\nAQ==\n-----END PRIVATE KEY-----".to_vec(),
+            ),
+        )
+        .unwrap();
+        let source = Arc::new(
+            NtsTimeSource::new(
+                NtsTimeSourceConfig::new("127.0.0.1", Duration::from_secs(1)).unwrap(),
+            )
+            .unwrap(),
+        );
+        let (shutdown_tx, shutdown_rx) = tokio::sync::watch::channel(false);
+        let (outcome_tx, mut outcome_rx) = tokio::sync::mpsc::channel(1);
+        let service = tokio::spawn(async move {
+            run_organization_service(
+                store,
+                "http://127.0.0.1:7443",
+                "localhost",
+                b"root",
+                &identity,
+                [3; 16],
+                [4; 16],
+                1,
+                source,
+                Duration::from_millis(10),
+                Duration::from_millis(20),
+                shutdown_rx,
+                move |outcome| {
+                    let _ = outcome_tx.try_send(outcome);
+                },
+            )
+            .await
+        });
+
+        let outcome = tokio::time::timeout(Duration::from_secs(2), outcome_rx.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(outcome, SyncOutcome::Unavailable);
+        assert!(!service.is_finished());
+        shutdown_tx.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(2), service)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+    }
+
+    #[test]
+    fn boot_id_encoding_is_stable_and_fixed_width() {
+        assert_eq!(
+            hex_boot_id([0xabu8; 16]),
+            "abababababababababababababababab"
+        );
+    }
+}

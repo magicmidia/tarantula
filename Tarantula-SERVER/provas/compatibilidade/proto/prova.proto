@@ -1,0 +1,18 @@
+syntax = "proto3";
+
+package tarantula.probe.v1;
+
+message ProbeEnvelope {
+  string organization_id = 1;
+  string request_id = 2;
+  bytes payload = 3;
+}
+
+message ProbeAck {
+  string request_id = 1;
+  string payload_hash = 2;
+}
+
+service Probe {
+  rpc Exchange(stream ProbeEnvelope) returns (stream ProbeAck);
+}
