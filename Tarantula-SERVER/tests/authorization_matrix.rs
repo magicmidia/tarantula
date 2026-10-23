@@ -266,6 +266,12 @@ enum Endpoint {
     /// `PATCH /assets/{id}` that changes the tags: the operator may edit the asset but not this.
     ReclassifyAsset,
     PatchMembership,
+    /// 01R-T8: `GET /assets/export` (AssetRead) and `POST /assets/import` in both modes
+    /// (AssetCreate + AssetUpdate, the same allowed set). The import body is raw `text/csv`
+    /// (a JSON string in `Call::body`, sent as it is).
+    ExportAssets,
+    ImportDryRun,
+    ImportCommit,
 }
 
 const ENDPOINTS: &[Endpoint] = &[
@@ -302,6 +308,9 @@ const ENDPOINTS: &[Endpoint] = &[
     Endpoint::MyGrants,
     Endpoint::ReclassifyAsset,
     Endpoint::PatchMembership,
+    Endpoint::ExportAssets,
+    Endpoint::ImportDryRun,
+    Endpoint::ImportCommit,
 ];
 
 impl Endpoint {
@@ -310,10 +319,12 @@ impl Endpoint {
     /// table gives its allowed set explicitly instead.
     fn capability(self) -> Option<Capability> {
         Some(match self {
-            Self::ListAssets | Self::Summary | Self::GetAsset => Capability::AssetRead,
+            Self::ListAssets | Self::Summary | Self::GetAsset | Self::ExportAssets => {
+                Capability::AssetRead
+            }
             Self::DeleteAsset => Capability::AssetDelete,
             Self::RestoreAsset => Capability::AssetRestore,
-            Self::CreateAsset => Capability::AssetCreate,
+            Self::CreateAsset | Self::ImportDryRun | Self::ImportCommit => Capability::AssetCreate,
             Self::PatchAsset => Capability::AssetUpdate,
             Self::StatusAgents
             | Self::ListSchedules
@@ -673,6 +684,30 @@ async fn call_for(world: &World, endpoint: Endpoint, org: &str) -> Call {
                 body: json!({"role": "reader", "status": "active"}),
             }
         }
+        Endpoint::ExportAssets => Call {
+            method: "GET",
+            uri: format!("{base}/assets/export"),
+            headers: vec![],
+            body: Value::Null,
+        },
+        Endpoint::ImportDryRun | Endpoint::ImportCommit => {
+            let mode = if matches!(endpoint, Endpoint::ImportDryRun) {
+                "dry-run"
+            } else {
+                "commit"
+            };
+            let columns = "hostname,display_name,management_ip,vendor,platform,model,serial_number,os_version,site,rack,tenant,asset_role,environment,criticality,status,tags";
+            Call {
+                method: "POST",
+                uri: format!("{base}/assets/import?mode={mode}"),
+                headers: vec![idem("Idempotency-Key")],
+                body: Value::String(format!(
+                    "{columns}\nmx{}.example.net{}\n",
+                    common::random_hex(),
+                    ",".repeat(15)
+                )),
+            }
+        }
         Endpoint::MyGrants => Call {
             method: "GET",
             uri: "/api/v1/auth/me/grants".to_owned(),
@@ -758,16 +793,26 @@ async fn every_organization_endpoint_matches_the_authorization_table_in_every_ce
                     .iter()
                     .map(|(name, value)| (*name, value.as_str()))
                     .collect();
-                let (status, _, body) = world
-                    .env
-                    .call(
-                        call.method,
-                        &call.uri,
-                        person.map(|p| p.token.as_str()),
-                        &headers,
-                        call.body,
-                    )
-                    .await;
+                let token = person.map(|p| p.token.as_str());
+                let (status, _, body) = match call.body {
+                    // A raw `text/csv` body (the import): sent as it is.
+                    Value::String(csv) => {
+                        let mut request =
+                            common::request(call.method, &call.uri, token, &headers, Value::Null);
+                        *request.body_mut() = axum::body::Body::from(csv);
+                        request.headers_mut().insert(
+                            axum::http::header::CONTENT_TYPE,
+                            axum::http::HeaderValue::from_static("text/csv"),
+                        );
+                        common::send(&world.env.app, request).await
+                    }
+                    body => {
+                        world
+                            .env
+                            .call(call.method, &call.uri, token, &headers, body)
+                            .await
+                    }
+                };
                 cells += 1;
                 let verdict = match expected(*endpoint, role, cond) {
                     Expect::Success => is_success(status),

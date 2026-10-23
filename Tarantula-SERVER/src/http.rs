@@ -35,7 +35,12 @@ pub struct AppState {
     pub(crate) password_blocklist: Option<SignedPasswordBlocklist>,
     pub(crate) outbound_checks: OutboundChecks,
     pub(crate) clock: Clock,
+    /// Open CSV exports (01R-T8): each holds a database connection while it streams.
+    pub(crate) export_slots: Arc<tokio::sync::Semaphore>,
 }
+
+/// Simultaneous CSV exports (each keeps a database connection for the whole transfer).
+const DEFAULT_EXPORT_SLOTS: usize = 4;
 
 impl AppState {
     pub fn new(database: PgPool) -> Self {
@@ -45,6 +50,7 @@ impl AppState {
             password_blocklist: None,
             outbound_checks: OutboundChecks::production(),
             clock: system_clock(),
+            export_slots: Arc::new(tokio::sync::Semaphore::new(DEFAULT_EXPORT_SLOTS)),
         }
     }
 
@@ -55,7 +61,14 @@ impl AppState {
             password_blocklist: None,
             outbound_checks: OutboundChecks::production(),
             clock: system_clock(),
+            export_slots: Arc::new(tokio::sync::Semaphore::new(DEFAULT_EXPORT_SLOTS)),
         }
+    }
+
+    /// Replaces how many CSV exports may stream at the same time.
+    pub fn with_export_limit(mut self, slots: usize) -> Self {
+        self.export_slots = Arc::new(tokio::sync::Semaphore::new(slots));
+        self
     }
 
     /// Replaces the clock that decides authorization windows. Sessions and rate limits keep using
@@ -90,6 +103,7 @@ pub fn router(state: AppState) -> Router {
         .nest("/api/v1", crate::auth::routes())
         .nest("/api/v1", crate::agent_enrollment::routes())
         .nest("/api/v1", crate::assets::routes())
+        .nest("/api/v1", crate::assets_csv::routes())
         .nest("/api/v1", crate::instance::routes())
         .nest("/api/v1", crate::operator_grants::routes())
         .nest("/api/v1", crate::organizations::routes())

@@ -45,7 +45,7 @@ REGRAS = {
     "PAR-01": ("ALTA", "todo {parâmetro} do caminho é declarado com in: path (no caminho ou na operação)."),
     "REF-01": ("ALTA", "todo $ref resolve dentro do documento; todo esquema de segurança citado existe em components.securitySchemes."),
     "RES-01": ("MÉDIA", "operação tem ao menos uma resposta 2xx."),
-    "RES-02": ("MÉDIA", "resposta 200/201 declara corpo com schema (204 não tem corpo)."),
+    "RES-02": ("MÉDIA", "resposta 200/201 declara corpo com schema application/json (ou text/csv, a exportação de ativos; 204 não tem corpo)."),
     "IDEM-01": ("MÉDIA", "mutação autenticada (POST/PUT/PATCH/DELETE) declara Idempotency-Key obrigatório. DEC-064 aprova a repetição protegida; a abrangência por operação é TBD (CONTRATO-OND-01)."),
     "CONC-01": ("ALTA", "mutação de recurso com revisão (resposta 200/201 com campo revision, ou ETag no caminho) declara If-Match obrigatório (DEC-064: concorrência otimista)."),
     "CONC-02": ("MÉDIA", "operação com If-Match declara 412 e 428."),
@@ -409,6 +409,14 @@ def _schema_json(doc, resposta):
     return app.get("schema")
 
 
+def _schema_csv(doc, resposta):
+    """Schema de um corpo text/csv (a exportação de ativos, 01R-T8): isenta a RES-02."""
+    r = _resolver(doc, resposta)
+    if not isinstance(r, dict):
+        return None
+    return ((r.get("content") or {}).get("text/csv") or {}).get("schema")
+
+
 def _tem_campo(doc, schema, campo, prof=0):
     s = _resolver(doc, schema)
     if not isinstance(s, dict) or prof > 8:
@@ -548,7 +556,11 @@ def verificar(doc, avisos=()):
         if not any(str(c).startswith("2") for c in respostas):
             add("RES-01", rotulo, "sem resposta 2xx", linha)
         for codigo in ("200", "201"):
-            if codigo in respostas and _schema_json(doc, respostas[codigo]) is None:
+            if (
+                codigo in respostas
+                and _schema_json(doc, respostas[codigo]) is None
+                and _schema_csv(doc, respostas[codigo]) is None
+            ):
                 add("RES-02", rotulo, f"resposta {codigo} sem schema application/json", linha)
 
         for nome in re.findall(r"\{([^}]+)\}", caminho):
