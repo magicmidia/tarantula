@@ -213,6 +213,12 @@ impl agent_session_server::AgentSession for AgentSessionService {
                     Some(agent_frame::Body::Hello(_)) | None => Err(Status::invalid_argument(
                         "hello is valid only as the first frame",
                     )),
+                    // Renovacao (v1.1): ainda nao atendida por este incremento do contrato.
+                    Some(agent_frame::Body::Renewal(_)) => Ok(rejected_event(
+                        SessionErrorCode::SessionErrorRenewalDenied,
+                        false,
+                        "Certificate renewal is not available.",
+                    )),
                 };
                 let stop = response.is_err();
                 if outbound.send(response).await.is_err() || stop {
