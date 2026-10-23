@@ -1,112 +1,77 @@
 <script setup lang="ts">
 import AppLayout from '../../Components/AppLayout.vue';
 import Dropdown from '../../Components/Dropdown.vue';
-import FieldError from '../../Components/FieldError.vue';
-import ModalDialog from '../../Components/ModalDialog.vue';
 import StatusPill from '../../Components/StatusPill.vue';
-import { computed, ref } from 'vue';
-import { Link, router, useForm, usePage } from '@inertiajs/vue3';
+import W2AssetDeleteDialog from '../../Components/W2AssetDeleteDialog.vue';
+import W2AssetFormDialog from '../../Components/W2AssetFormDialog.vue';
+import { computed, nextTick, ref, watch } from 'vue';
+import { Link, router, usePage } from '@inertiajs/vue3';
 import { ASSET_ADMIN_STATUS, ASSET_OBSERVED_STATUS, statusLabel } from '../../lib/labels';
 import { forgetIdempotencyKey, idempotencyKey } from '../../lib/idempotency';
+import { formatUnix, type Asset, type Site } from '../../lib/assetForm';
 import { useNavigating } from '../../lib/navigating';
 
 type User = { id: string; username: string; display_name: string; is_global_administrator: boolean };
-type Asset = {
-  id: string; hostname: string; display_name: string; management_ip: string | null; vendor: string | null;
-  platform: string | null; model: string | null; serial_number: string | null; os_version: string | null;
-  site: string | null; rack: string | null; tenant: string | null; asset_role: string | null;
-  environment: string | null; criticality: string | null; status: string; observed_status: string; tags: string[];
-  custom_fields: Record<string, unknown>; revision: number;
-};
+type Filters = { q: string; status: string; observed_status: string; tag: string; site_id: string; vendor: string; sort: string; deleted: string };
 const props = defineProps<{
   user: User | null; organizationId: string; assets: Asset[]; nextCursor: string | null;
   serverState: 'ready' | 'unavailable'; success?: string | null;
-  filters: { q: string; status: string; observed_status: string }; filterError?: string | null;
+  filters: Filters; filterError?: string | null;
+  sites: Site[]; sitesTruncated: boolean; canViewDeleted: boolean; deletedForbidden: boolean;
 }>();
 
-const formOpen = ref(false);
-const editingId = ref<string | null>(null);
+const page = usePage<{ errors: Record<string, string> }>();
 const loading = useNavigating();
-const form = useForm({
-  hostname: '', display_name: '', management_ip: '', vendor: '', platform: '', model: '',
-  serial_number: '', os_version: '', site: '', rack: '', tenant: '', asset_role: '',
-  environment: '', criticality: '', status: 'planned', tags: '', custom_fields: '{}',
-  revision: 1, idempotency_key: window.crypto.randomUUID() as string,
-});
-const errors = computed(() => form.errors as Record<string, string>);
-// Erros de itens da lista chegam como `tags.0`, `tags.1`...: mostra o primeiro junto ao campo.
-const tagsError = computed(() => errors.value.tags ?? Object.entries(errors.value).find(([key]) => key.startsWith('tags.'))?.[1]);
 const filters = ref({ ...props.filters });
-const fields = [
-  ['hostname', 'Hostname', true], ['management_ip', 'IP de gerenciamento', false],
-  ['display_name', 'Nome de exibição', false], ['vendor', 'Fabricante', false],
-  ['model', 'Modelo', false], ['platform', 'Plataforma', false], ['site', 'Site', false],
-  ['serial_number', 'Número de série', false], ['os_version', 'Versão de sistema', false], ['rack', 'Rack', false],
-  ['tenant', 'Tenant', false], ['asset_role', 'Função', false], ['environment', 'Ambiente', false],
-  ['criticality', 'Criticidade', false],
-] as const;
-const MONO_FIELDS = ['hostname', 'management_ip', 'serial_number'];
+watch(() => props.filters, (value) => { filters.value = { ...value }; }); // voltar/avançar no histórico traz outros filtros
+const formOpen = ref(false);
+const formAsset = ref<Asset | null>(null);
+const staleNotice = ref<string | null>(null);
+const deleteTarget = ref<Asset | null>(null);
+
 const ADMIN_OPTIONS = Object.entries(ASSET_ADMIN_STATUS).map(([value, { label }]) => ({ value, label }));
 const OBSERVED_OPTIONS = Object.entries(ASSET_OBSERVED_STATUS).map(([value, { label }]) => ({ value, label }));
+const SORT_OPTIONS = [
+  { value: '', label: 'Hostname (A–Z)' }, { value: '-hostname', label: 'Hostname (Z–A)' },
+  { value: 'vendor', label: 'Fabricante (A–Z)' }, { value: '-vendor', label: 'Fabricante (Z–A)' },
+  { value: 'status', label: 'Estado administrativo (A–Z)' }, { value: '-status', label: 'Estado administrativo (Z–A)' },
+  { value: '-updated_at', label: 'Alterados mais recentemente' }, { value: 'updated_at', label: 'Alterados há mais tempo' },
+];
 const base = computed(() => `/organizations/${encodeURIComponent(props.organizationId)}/assets`);
-const page = usePage();
+const sitesHref = computed(() => `/organizations/${encodeURIComponent(props.organizationId)}/sites`);
 const onFirstPage = computed(() => !page.url.includes('cursor='));
+const deletedView = computed(() => props.filters.deleted === 'only');
+const siteName = (id: string) => props.sites.find((site) => site.id === id)?.name ?? id;
+// Erro de uma operação sem diálogo (restaurar): o SERVER recusou ou não confirmou. Os diálogos mostram os próprios erros.
+const restoreFailed = ref(false);
+const pageError = computed(() => (restoreFailed.value ? page.props.errors?.asset : undefined));
 
-function startCreate() {
-  editingId.value = null;
-  form.reset();
-  form.clearErrors();
-  form.idempotency_key = window.crypto.randomUUID();
-  formOpen.value = true;
-}
-function startEdit(asset: Asset) {
-  editingId.value = asset.id;
-  form.clearErrors();
-  for (const [key] of fields) form[key] = String(asset[key] ?? '');
-  form.status = asset.status;
-  form.tags = asset.tags.join(', ');
-  // O PHP devolve {} vazio como [] (array); o formulário exige objeto JSON.
-  form.custom_fields = Array.isArray(asset.custom_fields) ? '{}' : JSON.stringify(asset.custom_fields, null, 2);
-  form.revision = asset.revision;
-  form.idempotency_key = window.crypto.randomUUID();
-  formOpen.value = true;
-}
-function closeForm() { formOpen.value = false; editingId.value = null; form.clearErrors(); }
-async function submitAsset() {
-  let customFields: unknown;
-  try { customFields = JSON.parse(form.custom_fields || '{}'); }
-  catch { form.setError('custom_fields', 'Informe um objeto JSON válido.'); return; }
-  if (customFields === null || Array.isArray(customFields) || typeof customFields !== 'object') {
-    form.setError('custom_fields', 'Os campos adicionais devem ser um objeto JSON.'); return;
-  }
-  const payload = {
-    ...form.data(),
-    tags: form.tags.split(',').map((tag) => tag.trim()).filter(Boolean),
-    custom_fields: customFields,
-  };
-  // Chave derivada do conteúdo (e da revisão, na edição): repetir após resultado incerto reaproveita; alterar gera outra.
-  const scope = `asset:${editingId.value ?? 'new'}`;
-  const { idempotency_key: _key, ...content } = payload;
-  payload.idempotency_key = await idempotencyKey(scope, content);
-  const options = { preserveScroll: true, onSuccess: () => {
-    forgetIdempotencyKey(scope);
-    formOpen.value = false; editingId.value = null; form.reset(); form.idempotency_key = window.crypto.randomUUID();
-  }, onError: (problems: Record<string, string>) => { if (problems.revision) reloadStaleAsset(problems.revision); } };
-  if (editingId.value) form.transform(() => payload).patch(`${base.value}/${encodeURIComponent(editingId.value)}`, options);
-  else form.transform(() => payload).post(base.value, options);
-}
+function startCreate() { formAsset.value = null; staleNotice.value = null; formOpen.value = true; }
+function startEdit(asset: Asset) { formAsset.value = asset; staleNotice.value = null; formOpen.value = true; }
+function closeForm() { formOpen.value = false; formAsset.value = null; staleNotice.value = null; }
 
 // 412: o ativo mudou desde a leitura. Recarrega a lista e reabre o diálogo com o registro atual (e a revisão atual).
-function reloadStaleAsset(message: string) {
-  const id = editingId.value;
+function reloadStale(message: string) {
+  const id = formAsset.value?.id;
   router.reload({
     only: ['assets'],
     onSuccess: () => {
       const fresh = props.assets.find((asset) => asset.id === id);
-      if (!fresh) { closeForm(); return; }
-      startEdit(fresh);
-      form.setError('revision', message);
+      closeForm();
+      if (fresh) nextTick(() => { formAsset.value = fresh; staleNotice.value = message; formOpen.value = true; });
     },
+  });
+}
+function editFromDelete(asset: Asset) { deleteTarget.value = null; startEdit(asset); }
+
+async function restore(asset: Asset) {
+  const scope = `asset-restore:${asset.id}`;
+  const data = { revision: asset.revision, idempotency_key: await idempotencyKey(scope, { revision: asset.revision }) };
+  router.post(`${base.value}/${encodeURIComponent(asset.id)}/restore`, data, {
+    preserveScroll: true,
+    onStart: () => { restoreFailed.value = false; },
+    onSuccess: () => forgetIdempotencyKey(scope),
+    onError: () => { restoreFailed.value = true; },
   });
 }
 
@@ -114,14 +79,25 @@ function applyFilters() {
   const query = Object.fromEntries(Object.entries(filters.value).filter(([, value]) => value !== ''));
   router.get(base.value, query, { preserveState: true, preserveScroll: true, replace: true });
 }
-function setObserved(value: string) { filters.value.observed_status = value; applyFilters(); }
-function clearAdminStatus() { filters.value.status = ''; applyFilters(); }
-const nextPageUrl = computed(() => {
-  const query = new URLSearchParams({ cursor: props.nextCursor || '' });
+function setFilter(key: keyof Filters, value: string) { filters.value[key] = value; applyFilters(); }
+function clearFilters() { filters.value = { q: '', status: '', observed_status: '', tag: '', site_id: '', vendor: '', sort: filters.value.sort, deleted: filters.value.deleted }; applyFilters(); }
+
+// Filtros ativos como etiquetas removíveis (a busca textual e os chips de estado observado têm controle próprio).
+const activeFilters = computed(() => [
+  props.filters.status && { key: 'status' as const, text: `Estado: ${statusLabel(ASSET_ADMIN_STATUS, props.filters.status).label}` },
+  props.filters.site_id && { key: 'site_id' as const, text: `Site: ${siteName(props.filters.site_id)}` },
+  props.filters.tag && { key: 'tag' as const, text: `Tag: ${props.filters.tag}` },
+  props.filters.vendor && { key: 'vendor' as const, text: `Fabricante: ${props.filters.vendor}` },
+].filter((item): item is { key: 'status' | 'site_id' | 'tag' | 'vendor'; text: string } => Boolean(item)));
+const filtered = computed(() => Boolean(props.filters.q || props.filters.status || props.filters.observed_status || props.filters.tag || props.filters.site_id || props.filters.vendor));
+
+function pageUrl(cursor?: string): string {
+  const query = new URLSearchParams();
+  if (cursor) query.set('cursor', cursor);
   for (const [key, value] of Object.entries(props.filters)) if (value) query.set(key, value);
-  return `${base.value}?${query.toString()}`;
-});
-const filtered = computed(() => Boolean(props.filters.q || props.filters.status || props.filters.observed_status));
+  const text = query.toString();
+  return text ? `${base.value}?${text}` : base.value;
+}
 </script>
 
 <template>
@@ -133,10 +109,10 @@ const filtered = computed(() => Boolean(props.filters.q || props.filters.status 
           <span class="sr-only">Buscar dispositivo</span>
           <input v-model="filters.q" type="search" maxlength="128" placeholder="Buscar por hostname, IP, fabricante, modelo ou site">
         </label>
-        <button v-if="filters.status" class="ui-btn ui-btn-acc" type="button" @click="clearAdminStatus">
-          Estado: {{ statusLabel(ASSET_ADMIN_STATUS, filters.status).label }}
+        <button v-for="item in activeFilters" :key="item.key" class="ui-btn ui-btn-acc" type="button" @click="setFilter(item.key, '')">
+          {{ item.text }}
           <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg>
-          <span class="sr-only">Remover filtro de estado administrativo</span>
+          <span class="sr-only">Remover este filtro</span>
         </button>
         <Dropdown label="Adicionar filtro" trigger-class="ui-btn ui-btn-dashed" align="left">
           <template #trigger><svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>Filtro</template>
@@ -144,21 +120,49 @@ const filtered = computed(() => Boolean(props.filters.q || props.filters.status 
             <label for="asset-admin-status">Estado administrativo</label>
             <span class="ui-select"><select id="asset-admin-status" v-model="filters.status" class="ui-input" @change="applyFilters"><option value="">Todos</option><option v-for="option in ADMIN_OPTIONS" :key="option.value" :value="option.value">{{ option.label }}</option></select></span>
           </div>
+          <div class="popover-field">
+            <label for="asset-filter-site">Site</label>
+            <span class="ui-select"><select id="asset-filter-site" v-model="filters.site_id" class="ui-input" @change="applyFilters"><option value="">Todos</option><option v-for="site in sites" :key="site.id" :value="site.id">{{ site.name }}</option></select></span>
+          </div>
+          <div class="popover-field">
+            <label for="asset-filter-tag">Tag (exata)</label>
+            <input id="asset-filter-tag" v-model="filters.tag" class="ui-input" maxlength="64" @keydown.enter.prevent="applyFilters">
+          </div>
+          <div class="popover-field">
+            <label for="asset-filter-vendor">Fabricante</label>
+            <input id="asset-filter-vendor" v-model="filters.vendor" class="ui-input" maxlength="160" @keydown.enter.prevent="applyFilters">
+          </div>
+          <div class="popover-field"><button class="ui-btn ui-btn-primary" type="button" @click="applyFilters">Aplicar filtros</button></div>
         </Dropdown>
+        <label class="w2-sort">
+          <span class="sr-only">Ordenar por</span>
+          <span class="ui-select"><select v-model="filters.sort" class="ui-input" aria-label="Ordenar por" @change="applyFilters"><option v-for="option in SORT_OPTIONS" :key="option.value" :value="option.value">{{ option.label }}</option></select></span>
+        </label>
         <span class="spacer"></span>
-        <button v-if="serverState === 'ready'" class="ui-btn ui-btn-primary" type="button" @click="startCreate">
+        <button v-if="serverState === 'ready' && !deletedView" class="ui-btn ui-btn-primary" type="button" @click="startCreate">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>Novo
         </button>
         <button class="sr-only" type="submit">Buscar</button>
       </form>
 
-      <div v-if="serverState === 'ready'" class="chips" role="group" aria-label="Filtrar por estado observado">
-        <button class="chip" type="button" :aria-pressed="filters.observed_status === ''" @click="setObserved('')">Todos</button>
-        <button v-for="option in OBSERVED_OPTIONS" :key="option.value" class="chip" type="button" :aria-pressed="filters.observed_status === option.value" @click="setObserved(option.value)">{{ option.label }}</button>
+      <div v-if="serverState === 'ready'" class="chips" role="group" aria-label="Filtrar por visão e estado observado">
+        <template v-if="canViewDeleted">
+          <button class="chip" type="button" :aria-pressed="!deletedView" @click="setFilter('deleted', '')">Em uso</button>
+          <button class="chip" type="button" :aria-pressed="deletedView" @click="setFilter('deleted', 'only')">Excluídos</button>
+          <span class="w2-chip-sep" aria-hidden="true"></span>
+        </template>
+        <template v-if="!deletedView">
+          <button class="chip" type="button" :aria-pressed="filters.observed_status === ''" @click="setFilter('observed_status', '')">Todos</button>
+          <button v-for="option in OBSERVED_OPTIONS" :key="option.value" class="chip" type="button" :aria-pressed="filters.observed_status === option.value" @click="setFilter('observed_status', option.value)">{{ option.label }}</button>
+        </template>
       </div>
 
       <p v-if="success" class="notice" data-tone="ok" role="status">{{ success }}</p>
       <p v-if="filterError" class="notice" data-tone="err" role="alert">{{ filterError }}</p>
+      <p v-if="pageError" class="notice" data-tone="err" role="alert">{{ pageError }}</p>
+      <p v-if="serverState === 'ready' && !deletedView && sites.length === 0" class="notice" data-tone="warn" role="status">
+        Esta organização ainda não tem sites. <Link :href="sitesHref">Crie um site em Configurações → Sites</Link> para classificar os dispositivos por local.
+      </p>
 
       <div class="list-card" :aria-busy="loading">
         <div v-if="serverState === 'unavailable'" class="state state-error" role="alert">
@@ -166,21 +170,28 @@ const filtered = computed(() => Boolean(props.filters.q || props.filters.status 
           <span>O inventário não está atualizado. Nenhuma alteração foi declarada como concluída.</span>
           <button class="ui-btn ui-btn-outline" type="button" @click="router.reload()">Tentar novamente</button>
         </div>
+        <div v-else-if="deletedForbidden" class="state" role="alert">
+          <strong>Sem permissão para ver os dispositivos excluídos</strong>
+          <span>Só administradores da organização consultam e restauram dispositivos excluídos.</span>
+          <Link class="ui-btn ui-btn-outline" :href="base">Voltar aos dispositivos</Link>
+        </div>
         <div v-else-if="assets.length === 0" class="state">
-          <strong>{{ filtered ? 'Nenhum dispositivo corresponde aos filtros' : 'Nenhum dispositivo nesta organização' }}</strong>
-          <span>{{ filtered ? 'Ajuste a busca ou remova filtros para ver outros dispositivos.' : 'Cadastre um dispositivo com “Novo”. O SERVER mantém a fonte canônica do inventário.' }}</span>
+          <strong>{{ deletedView ? 'Nenhum dispositivo excluído' : filtered ? 'Nenhum dispositivo corresponde aos filtros' : 'Nenhum dispositivo nesta organização' }}</strong>
+          <span>{{ deletedView ? 'Os dispositivos excluídos aparecem aqui enquanto o SERVER os retém, e podem ser restaurados.' : filtered ? 'Ajuste a busca ou remova filtros para ver outros dispositivos.' : 'Cadastre um dispositivo com “Novo”. O SERVER mantém a fonte canônica do inventário.' }}</span>
+          <button v-if="filtered" class="ui-btn ui-btn-outline" type="button" @click="clearFilters">Limpar filtros</button>
         </div>
         <template v-else>
           <div class="grid-table asset-grid" role="table" aria-label="Dispositivos">
             <div class="row row-head" role="row">
-              <span class="c-device" role="columnheader">Dispositivo</span><span class="c-ip" role="columnheader">Endereço IP</span><span class="c-vendor" role="columnheader">Fabricante</span><span class="c-model" role="columnheader">Modelo</span><span class="c-site" role="columnheader">Site</span><span class="c-adm" role="columnheader">Estado administrativo</span><span class="c-obs" role="columnheader">Estado observado</span><span class="c-menu" role="columnheader"><span class="sr-only">Ações</span></span>
+              <span class="c-device" role="columnheader">Dispositivo</span><span class="c-ip" role="columnheader">Endereço IP</span><span class="c-vendor" role="columnheader">Fabricante</span><span class="c-model" role="columnheader">Modelo</span><span class="c-site" role="columnheader">Site</span><span class="c-adm" role="columnheader">Estado administrativo</span><span class="c-obs" role="columnheader">{{ deletedView ? 'Excluído em' : 'Estado observado' }}</span><span class="c-menu" role="columnheader"><span class="sr-only">Ações</span></span>
             </div>
             <div v-for="asset in assets" :key="asset.id" class="row" role="row">
               <span class="c-device device" role="cell">
                 <span class="device-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M3 4h18v7H3zM3 13h18v7H3z" /></svg></span>
                 <span class="device-copy">
-                  <span class="device-host">{{ asset.hostname }}</span>
-                  <span class="device-sub only-desktop">{{ asset.display_name && asset.display_name !== asset.hostname ? asset.display_name : ' ' }}</span>
+                  <Link v-if="!deletedView" class="device-host w2-hostlink" :href="`${base}/${encodeURIComponent(asset.id)}`">{{ asset.hostname }}</Link>
+                  <span v-else class="device-host">{{ asset.hostname }}</span>
+                  <span class="device-sub only-desktop">{{ asset.display_name && asset.display_name !== asset.hostname ? asset.display_name : ' ' }}</span>
                   <span class="device-sub only-mobile">{{ [asset.vendor, asset.model].filter(Boolean).join(' ') || 'Sem modelo' }} · <span class="mono">{{ asset.management_ip || 'sem IP' }}</span></span>
                 </span>
               </span>
@@ -189,10 +200,20 @@ const filtered = computed(() => Boolean(props.filters.q || props.filters.status 
               <span class="c-model" role="cell">{{ asset.model || '—' }}</span>
               <span class="c-site" role="cell">{{ asset.site || '—' }}</span>
               <span class="c-adm" role="cell"><StatusPill v-bind="statusLabel(ASSET_ADMIN_STATUS, asset.status)" /></span>
-              <span class="c-obs" role="cell"><StatusPill v-bind="statusLabel(ASSET_OBSERVED_STATUS, asset.observed_status)" /></span>
+              <span class="c-obs" role="cell">
+                <template v-if="deletedView">{{ asset.deleted_at_unix_seconds ? formatUnix(asset.deleted_at_unix_seconds) : '—' }}</template>
+                <StatusPill v-else v-bind="statusLabel(ASSET_OBSERVED_STATUS, asset.observed_status)" />
+              </span>
               <span class="c-menu" role="cell">
                 <Dropdown :label="`Ações de ${asset.hostname}`" menu>
-                  <template #default="{ close }"><button class="menu-item" type="button" role="menuitem" @click="close(); startEdit(asset)">Editar dispositivo</button></template>
+                  <template #default="{ close }">
+                    <button v-if="deletedView" class="menu-item" type="button" role="menuitem" @click="close(); restore(asset)">Restaurar dispositivo</button>
+                    <template v-else>
+                      <Link class="menu-item" role="menuitem" :href="`${base}/${encodeURIComponent(asset.id)}`">Ver detalhes</Link>
+                      <button class="menu-item" type="button" role="menuitem" @click="close(); startEdit(asset)">Editar dispositivo</button>
+                      <button class="menu-item" type="button" role="menuitem" data-danger @click="close(); deleteTarget = asset">Excluir dispositivo</button>
+                    </template>
+                  </template>
                 </Dropdown>
               </span>
             </div>
@@ -200,45 +221,15 @@ const filtered = computed(() => Boolean(props.filters.q || props.filters.status 
           <div class="list-foot">
             <span>{{ assets.length }} {{ assets.length === 1 ? 'dispositivo' : 'dispositivos' }} nesta página</span>
             <nav class="foot-actions" aria-label="Paginação de dispositivos">
-              <Link v-if="!onFirstPage" class="page-btn" :href="base">‹ Início</Link>
-              <Link v-if="nextCursor" class="page-btn" :href="nextPageUrl">Próxima página ›</Link>
+              <Link v-if="!onFirstPage" class="page-btn" :href="pageUrl()">‹ Início</Link>
+              <Link v-if="nextCursor" class="page-btn" :href="pageUrl(nextCursor)">Próxima página ›</Link>
             </nav>
           </div>
         </template>
       </div>
     </div>
 
-    <ModalDialog v-if="formOpen" :title="editingId ? 'Editar dispositivo' : 'Novo dispositivo'" :subtitle="editingId ? 'A alteração só vale depois da confirmação do SERVER.' : 'Cadastre o equipamento no inventário desta organização.'" @close="closeForm">
-      <form @submit.prevent="submitAsset">
-        <div class="dlg-body">
-          <div v-for="[key, label, required] in fields" :key="key" class="field">
-            <label :for="`asset-${key}`">{{ label }} <span v-if="required" class="req" aria-hidden="true">*</span></label>
-            <input :id="`asset-${key}`" v-model="form[key]" class="ui-input" :class="{ mono: MONO_FIELDS.includes(key) }" :required="required || (Boolean(editingId) && key === 'display_name')" :maxlength="key === 'hostname' ? 253 : 160" :autofocus="key === 'hostname'" :aria-invalid="Boolean(errors[key])" :aria-describedby="errors[key] ? `asset-${key}-error` : undefined">
-            <p v-if="editingId && key === 'display_name'" class="field-hint">O SERVER não permite limpar o nome de exibição; para trocá-lo, escreva o novo nome.</p>
-            <FieldError :id="`asset-${key}-error`" :message="errors[key]" />
-          </div>
-          <div class="field">
-            <label for="asset-status">Estado administrativo</label>
-            <span class="ui-select"><select id="asset-status" v-model="form.status" class="ui-input" :aria-invalid="Boolean(errors.status)" :aria-describedby="errors.status ? 'asset-status-error' : undefined"><option v-for="option in ADMIN_OPTIONS" :key="option.value" :value="option.value">{{ option.label }}</option></select></span>
-            <FieldError id="asset-status-error" :message="errors.status" />
-          </div>
-          <div class="field"><label for="asset-tags">Tags, separadas por vírgula</label><input id="asset-tags" v-model="form.tags" class="ui-input" maxlength="2048" :aria-invalid="Boolean(tagsError)" :aria-describedby="tagsError ? 'asset-tags-error' : undefined"><FieldError id="asset-tags-error" :message="tagsError" /></div>
-          <div class="field wide">
-            <label for="asset-custom-fields">Campos adicionais (JSON)</label>
-            <textarea id="asset-custom-fields" v-model="form.custom_fields" class="ui-input mono" rows="3" spellcheck="false" :aria-invalid="Boolean(errors.custom_fields)" :aria-describedby="errors.custom_fields ? 'asset-custom-fields-error' : undefined"></textarea>
-            <FieldError id="asset-custom-fields-error" :message="errors.custom_fields" />
-          </div>
-          <p v-if="errors.asset" class="notice wide" data-tone="err" role="alert">{{ errors.asset }}</p>
-          <p v-if="errors.revision" class="notice wide" data-tone="err" role="alert">{{ errors.revision }}</p>
-        </div>
-        <div class="dlg-foot">
-          <span></span>
-          <div class="dlg-actions">
-            <button class="ui-btn ui-btn-outline ui-btn-lg" type="button" @click="closeForm">Cancelar</button>
-            <button class="ui-btn ui-btn-primary ui-btn-lg" type="submit" :disabled="form.processing">{{ form.processing ? 'Salvando…' : editingId ? 'Salvar alterações' : 'Cadastrar dispositivo' }}</button>
-          </div>
-        </div>
-      </form>
-    </ModalDialog>
+    <W2AssetFormDialog v-if="formOpen" :organization-id="organizationId" :asset="formAsset" :sites="sites" :sites-truncated="sitesTruncated" :notice="staleNotice" @close="closeForm" @stale="reloadStale" />
+    <W2AssetDeleteDialog v-if="deleteTarget" :organization-id="organizationId" :asset="deleteTarget" @close="deleteTarget = null" @edit="deleteTarget && editFromDelete(deleteTarget)" />
   </AppLayout>
 </template>
