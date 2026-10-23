@@ -67,6 +67,7 @@ pub fn router(state: AppState) -> Router {
         .nest("/api/v1", crate::instance::routes())
         .nest("/api/v1", crate::password_check::routes())
         .nest("/api/v1", crate::recovery_material::routes())
+        .nest("/api/v1", crate::users::routes())
         .with_state(state)
 }
 
