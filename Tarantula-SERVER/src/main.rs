@@ -49,6 +49,8 @@ async fn migrate() -> Result<(), Box<dyn Error>> {
 }
 
 async fn serve() -> Result<(), Box<dyn Error>> {
+    // Configuration errors (e.g. both PKI modes) fail before any connection is opened.
+    let agent_tls = tarantula_server::pki::config::resolve_agent_tls(|name| env::var(name).ok())?;
     let database = runtime_database().await?;
     let totp_key = tarantula_server::bootstrap::load_encryption_key()?;
     let bind: SocketAddr = env::var("TARANTULA_SERVER_BIND")
@@ -61,22 +63,25 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     }
 
     let listener = TcpListener::bind(bind).await?;
-    let http_state = AppState::with_totp_key(database.clone(), totp_key).with_password_blocklist(
-        tarantula_server::blocked_passwords::SignedPasswordBlocklist::from_env()
-            .map_err(|_| "signed password blocklist is required to serve account provisioning")?,
-    );
+    let pki_mode = agent_tls
+        .as_ref()
+        .map_or(tarantula_server::pki::PkiMode::External, |tls| tls.mode);
+    let http_state = AppState::with_totp_key(database.clone(), totp_key)
+        .with_pki_mode(pki_mode)
+        .with_password_blocklist(
+            tarantula_server::blocked_passwords::SignedPasswordBlocklist::from_env().map_err(
+                |_| "signed password blocklist is required to serve account provisioning",
+            )?,
+        );
 
-    let tls_paths = (
-        env::var("TARANTULA_AGENT_TLS_CERT").ok(),
-        env::var("TARANTULA_AGENT_TLS_KEY").ok(),
-        env::var("TARANTULA_AGENT_CLIENT_CA").ok(),
-    );
-    let grpc_task = match tls_paths {
-        (None, None, None) => {
-            eprintln!("Agent gRPC is disabled: configure server certificate, private key, and client CA to enable mTLS.");
+    let grpc_task = match &agent_tls {
+        None => {
+            eprintln!(
+                "Agent gRPC is disabled: configure server certificate, private key, and client CA to enable mTLS."
+            );
             None
         }
-        (Some(certificate), Some(key), Some(client_ca)) => {
+        Some(tls) => {
             let artifact_key = tarantula_server::bootstrap::load_artifact_key()?;
             if artifact_key == totp_key {
                 return Err(
@@ -92,10 +97,42 @@ async fn serve() -> Result<(), Box<dyn Error>> {
             let grpc_bind: SocketAddr = env::var("TARANTULA_AGENT_BIND")
                 .unwrap_or_else(|_| "127.0.0.1:7443".to_owned())
                 .parse()?;
-            let grpc_database = database.clone();
-            Some((grpc_database, std::sync::Arc::clone(&artifacts), grpc_bind, certificate, key, client_ca))
+            Some((
+                database.clone(),
+                std::sync::Arc::clone(&artifacts),
+                grpc_bind,
+                tls.certificate.clone(),
+                tls.private_key.clone(),
+                tls.client_ca.clone(),
+            ))
         }
-        _ => return Err("TARANTULA_AGENT_TLS_CERT, TARANTULA_AGENT_TLS_KEY, and TARANTULA_AGENT_CLIENT_CA must be configured together".into()),
+    };
+    // Modo managed (02-T9): a intermediaria selada e o listener de enrollment. A chave da PKI e
+    // independente de TOTP e de artefatos (DEC-082); a chave da raiz nunca e lida aqui.
+    let enroll_task = match agent_tls.as_ref().and_then(|tls| tls.managed.as_ref()) {
+        None => None,
+        Some(managed) => {
+            let pki_key = tarantula_server::bootstrap::load_pki_key()?;
+            if pki_key == totp_key || pki_key == tarantula_server::bootstrap::load_artifact_key()? {
+                return Err(
+                    "TARANTULA_PKI_KEY must be independent from TARANTULA_TOTP_KEY and TARANTULA_ARTIFACT_KEY"
+                        .into(),
+                );
+            }
+            let authority = std::sync::Arc::new(tarantula_server::pki::PkiAuthority::load(
+                &managed.dir,
+                &pki_key,
+                managed.leaf_validity_seconds,
+            )?);
+            let tls = agent_tls.as_ref().ok_or("agent TLS is not configured")?;
+            let enroll_bind: SocketAddr = managed.enroll_bind.parse()?;
+            Some((
+                authority,
+                enroll_bind,
+                tls.certificate.clone(),
+                tls.private_key.clone(),
+            ))
+        }
     };
     println!("Tarantula SERVER listening on {bind}");
     let (shutdown_tx, _) = tokio::sync::watch::channel(false);
@@ -119,6 +156,22 @@ async fn serve() -> Result<(), Box<dyn Error>> {
                 std::path::Path::new(&key),
                 std::path::Path::new(&client_ca),
                 wait_for_shutdown(grpc_shutdown),
+            )
+            .await
+            .map_err(|error| error.to_string())
+        });
+    }
+    if let Some((authority, enroll_bind, certificate, key)) = enroll_task {
+        let enroll_shutdown = shutdown_tx.subscribe();
+        let enroll_state =
+            tarantula_server::agent_enroll_http::EnrollState::new(database.clone(), authority);
+        tasks.spawn(async move {
+            tarantula_server::agent_enroll_http::serve(
+                enroll_state,
+                enroll_bind,
+                std::path::Path::new(&certificate),
+                std::path::Path::new(&key),
+                wait_for_shutdown(enroll_shutdown),
             )
             .await
             .map_err(|error| error.to_string())
