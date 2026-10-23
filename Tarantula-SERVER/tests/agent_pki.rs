@@ -24,7 +24,10 @@ use ring::{
 use serde_json::{Value, json};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use tarantula_server::{
-    agent_enroll_http::{EnrollLimits, EnrollState, PeerAddr, router, serve_with_listener},
+    agent_enroll_http::{
+        ConnectionLimits, EnrollLimits, EnrollState, PeerAddr, router, serve_with_limits,
+        serve_with_listener,
+    },
     http::{AppState, router as api_router},
     pki::{PkiAuthority, hex, parse_csr},
 };
@@ -1084,6 +1087,20 @@ async fn https_post(
     headers: &str,
     body: &[u8],
 ) -> (u16, Vec<u8>) {
+    try_https_post(None, address, ca, headers, body)
+        .await
+        .expect("TLS handshake and request")
+}
+
+/// `None` se a conexao for recusada/cortada antes de haver resposta. `local` escolhe o endereco de
+/// origem (127.0.0.x), para simular origens diferentes em loopback.
+async fn try_https_post(
+    local: Option<std::net::IpAddr>,
+    address: SocketAddr,
+    ca: &std::path::Path,
+    headers: &str,
+    body: &[u8],
+) -> Option<(u16, Vec<u8>)> {
     use rustls::pki_types::{CertificateDer, ServerName, pem::PemObject};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     let mut roots = rustls::RootCertStore::empty();
@@ -1098,17 +1115,21 @@ async fn https_post(
     .with_root_certificates(roots)
     .with_no_client_auth();
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
-    let tcp = tokio::net::TcpStream::connect(address).await.unwrap();
+    let socket = tokio::net::TcpSocket::new_v4().unwrap();
+    if let Some(local) = local {
+        socket.bind(SocketAddr::new(local, 0)).unwrap();
+    }
+    let tcp = socket.connect(address).await.ok()?;
     let mut stream = connector
         .connect(ServerName::try_from("localhost").unwrap(), tcp)
         .await
-        .unwrap();
+        .ok()?;
     let head = format!(
         "POST /agent/v1/enroll HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n{headers}\r\n",
         body.len()
     );
-    stream.write_all(head.as_bytes()).await.unwrap();
-    stream.write_all(body).await.unwrap();
+    stream.write_all(head.as_bytes()).await.ok()?;
+    stream.write_all(body).await.ok()?;
     let mut raw = Vec::new();
     let _ = stream.read_to_end(&mut raw).await;
     let text = String::from_utf8_lossy(&raw).to_string();
@@ -1116,12 +1137,12 @@ async fn https_post(
         .split(' ')
         .nth(1)
         .and_then(|code| code.parse().ok())
-        .unwrap_or(0);
+        .filter(|status| *status != 0)?;
     let body = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .map_or(Vec::new(), |i| raw[i + 4..].to_vec());
-    (status, body)
+    Some((status, body))
 }
 
 #[tokio::test]
@@ -1195,13 +1216,15 @@ async fn the_https_listener_enrolls_and_rate_limits_by_socket_ignoring_forwarded
 }
 
 #[tokio::test]
-async fn a_slow_or_idle_connection_is_not_served_forever() {
-    // O listener limita a vida da conexao e o semaforo; aqui so provamos que um cliente que
-    // conecta e nao fala TLS nao impede outro de ser atendido.
+async fn idle_connections_of_one_origin_do_not_block_another_origin_and_die_at_the_handshake_deadline()
+ {
+    // Teto por origem (2) e prazo de handshake (1 s) injetados: uma origem que abre conexoes e nao
+    // fala TLS esgota SO a propria cota, e as conexoes ociosas sao cortadas no prazo.
     let Some(e) = env().await else { return };
     let scratch = tempfile::tempdir().unwrap();
     operator_server_cert(scratch.path());
-    let state = EnrollState::new(e.db.runtime.clone(), Arc::new(load(&e.hierarchy)));
+    let state = EnrollState::new(e.db.runtime.clone(), Arc::new(load(&e.hierarchy)))
+        .with_limits(generous());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let (stop, stopped) = tokio::sync::oneshot::channel::<()>();
@@ -1209,16 +1232,54 @@ async fn a_slow_or_idle_connection_is_not_served_forever() {
         scratch.path().join("server.pem"),
         scratch.path().join("server.key"),
     );
+    let limits = ConnectionLimits {
+        max_total: 64,
+        per_address: 2,
+        handshake: Duration::from_secs(1),
+        total: Duration::from_secs(30),
+    };
     let server = tokio::spawn(async move {
-        serve_with_listener(state, listener, &cert, &key, async move {
+        serve_with_limits(state, listener, &cert, &key, limits, async move {
             let _ = stopped.await;
         })
         .await
     });
-    let _idle = tokio::net::TcpStream::connect(address).await.unwrap();
     let ca = scratch.path().join("ca.pem");
-    let (status, _) = https_post(address, &ca, "", b"{}").await;
-    assert_eq!(status, 401, "um cliente ocioso nao bloqueia os demais");
+    let origin_a: std::net::IpAddr = "127.0.0.1".parse().unwrap();
+    let origin_b: std::net::IpAddr = "127.0.0.2".parse().unwrap();
+    let idle = |local: std::net::IpAddr| async move {
+        let socket = tokio::net::TcpSocket::new_v4().unwrap();
+        socket.bind(SocketAddr::new(local, 0)).unwrap();
+        socket.connect(address).await.unwrap()
+    };
+    let mut idle_connections = vec![idle(origin_a).await, idle(origin_a).await];
+    // A origem A esgotou a cota: uma terceira conexao dela e fechada antes do TLS...
+    assert!(
+        try_https_post(Some(origin_a), address, &ca, "", b"{}")
+            .await
+            .is_none(),
+        "terceira conexao da mesma origem"
+    );
+    // ...e a origem B segue atendida.
+    let (status, _) = try_https_post(Some(origin_b), address, &ca, "", b"{}")
+        .await
+        .expect("outra origem e atendida");
+    assert_eq!(status, 401);
+    // Passado o prazo de handshake as ociosas sao cortadas e a cota volta.
+    tokio::time::sleep(Duration::from_millis(2500)).await;
+    let (status, _) = try_https_post(Some(origin_a), address, &ca, "", b"{}")
+        .await
+        .expect("a cota da origem A foi devolvida");
+    assert_eq!(status, 401);
+    use tokio::io::AsyncReadExt;
+    for connection in &mut idle_connections {
+        let mut byte = [0_u8; 1];
+        let read = tokio::time::timeout(Duration::from_secs(2), connection.read(&mut byte)).await;
+        assert!(
+            matches!(read, Ok(Ok(0)) | Ok(Err(_))),
+            "a conexao ociosa foi encerrada pelo servidor"
+        );
+    }
     let _ = stop.send(());
     server.await.unwrap().unwrap();
 }
@@ -1580,13 +1641,17 @@ async fn grants_carry_the_pki_mode_and_each_path_consumes_only_its_own() {
     .await
     .unwrap();
     assert_eq!(recorded, ("external".to_owned(), "active".to_owned()));
-    let resolved: (Vec<u8>, i64, Option<i64>) =
+    let resolved: (Vec<u8>, i64, Option<i64>, String) =
         sqlx::query_as("SELECT * FROM tarantula.resolve_agent_certificate($1)")
             .bind(&fingerprint)
             .fetch_one(&db.runtime)
             .await
             .unwrap();
-    assert_eq!((resolved.0, resolved.2), (id.to_vec(), None));
+    assert_eq!(
+        (resolved.0, resolved.2, resolved.3.as_str()),
+        (id.to_vec(), None, "external"),
+        "o modo da PKI do certificado acompanha a resolucao (o SERVER confere)"
+    );
     // e o endpoint gerenciado recusa o grant externo (coberto em `refusals_are_one_uniform_answer`).
     // Revogar o certificado externo tambem fecha o retry do token (nao ressuscita).
     let mut transaction = as_owner(&db).await;
@@ -1783,5 +1848,59 @@ fn the_service_directory_with_the_root_key_stops_serve_before_it_listens() {
         String::from_utf8_lossy(&out.stderr).contains("root private key"),
         "{}",
         String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+#[tokio::test]
+async fn the_resolution_of_a_managed_certificate_says_managed_and_the_grant_mode_cannot_change() {
+    let Some(e) = env().await else { return };
+    let org = org(&e.db).await;
+    let (token, grant_id) = grant(&e.db, &org, Grant::Active).await;
+    let (id, key) = (new_agent_id(), new_key());
+    let (status, _, body) = send(
+        &e.app,
+        request(Some(&token), peer(1), enroll_body(&id, &key), &[]),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK);
+    let fingerprint = digest(&SHA256, &leaf_of(&json_of(&body))).as_ref().to_vec();
+    let mode: String = sqlx::query_scalar(
+        "SELECT certificate_pki_mode FROM tarantula.resolve_agent_certificate($1)",
+    )
+    .bind(&fingerprint)
+    .fetch_one(&e.db.runtime)
+    .await
+    .unwrap();
+    assert_eq!(mode, "managed");
+    // B2: o modo do grant e imutavel, ate para o dono do schema.
+    for target in ["external", "managed"] {
+        let mut transaction = as_owner(&e.db).await;
+        let error = sqlx::query("UPDATE tarantula.agent_enrollment_grants SET pki_mode = $2 WHERE grant_id = $1 AND pki_mode <> $2")
+            .bind(&grant_id)
+            .bind(target)
+            .execute(&mut *transaction)
+            .await;
+        match (target, error) {
+            ("external", Err(error)) => {
+                assert_eq!(
+                    error.as_database_error().and_then(|e| e.code()).as_deref(),
+                    Some("42501")
+                );
+            }
+            ("managed", Ok(done)) => {
+                assert_eq!(done.rows_affected(), 0, "ja e managed: nada a mudar")
+            }
+            (target, other) => panic!("{target}: {other:?}"),
+        }
+    }
+    let mut transaction = as_owner(&e.db).await;
+    let error = sqlx::query("UPDATE tarantula.agent_enrollment_grants SET pki_mode = 'external', status = status WHERE grant_id = $1")
+        .bind(&grant_id)
+        .execute(&mut *transaction)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.as_database_error().and_then(|e| e.code()).as_deref(),
+        Some("42501")
     );
 }

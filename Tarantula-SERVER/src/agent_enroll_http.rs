@@ -56,9 +56,6 @@ use crate::{
 
 /// Corpo do pedido: o CSR tem no maximo 4 KiB e vem em PEM dentro de um JSON pequeno.
 pub const MAX_BODY_BYTES: usize = 16 * 1024;
-const MAX_CONCURRENT_CONNECTIONS: usize = 256;
-/// Vida maxima de uma conexao (handshake + pedido + resposta): corta conexoes lentas.
-const CONNECTION_DEADLINE: Duration = Duration::from_secs(30);
 const SERIAL_RETRIES: usize = 3;
 
 // ---- limite de taxa -----------------------------------------------------------------------------
@@ -105,7 +102,7 @@ impl RateLimiter {
         }
     }
 
-    fn key(address: IpAddr) -> u128 {
+    pub(crate) fn key(address: IpAddr) -> u128 {
         match address.to_canonical() {
             IpAddr::V4(v4) => u128::from(u32::from(v4)),
             IpAddr::V6(v6) => (u128::from(v6) >> 64) | (1_u128 << 100),
@@ -401,6 +398,69 @@ fn respond(state: &EnrollState, agent_id: &[u8; 16], der: &[u8], now: i64) -> Re
 
 // ---- listener HTTPS -----------------------------------------------------------------------------
 
+/// Limites de conexao do listener (valores provisorios; injetaveis para os testes).
+#[derive(Clone, Copy, Debug)]
+pub struct ConnectionLimits {
+    /// Conexoes simultaneas no total.
+    pub max_total: usize,
+    /// Conexoes simultaneas por chave de endereco (a mesma de `RateLimiter::key`), contadas ANTES
+    /// do handshake TLS: uma origem ociosa nao esgota o teto global.
+    pub per_address: usize,
+    /// Prazo para concluir o handshake TLS.
+    pub handshake: Duration,
+    /// Vida maxima da conexao (handshake + pedido + resposta).
+    pub total: Duration,
+}
+
+impl Default for ConnectionLimits {
+    fn default() -> Self {
+        Self {
+            max_total: 256,
+            per_address: 8,
+            handshake: Duration::from_secs(10),
+            total: Duration::from_secs(30),
+        }
+    }
+}
+
+/// Vaga por chave de endereco; devolvida quando a conexao cai.
+struct AddressSlot {
+    counts: Arc<Mutex<HashMap<u128, usize>>>,
+    key: u128,
+}
+
+impl AddressSlot {
+    fn take(counts: &Arc<Mutex<HashMap<u128, usize>>>, key: u128, cap: usize) -> Option<Self> {
+        let mut map = counts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let held = map.entry(key).or_insert(0);
+        if *held >= cap {
+            return None;
+        }
+        *held += 1;
+        Some(Self {
+            counts: Arc::clone(counts),
+            key,
+        })
+    }
+}
+
+impl Drop for AddressSlot {
+    fn drop(&mut self) {
+        let mut map = self
+            .counts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(held) = map.get_mut(&self.key) {
+            *held -= 1;
+            if *held == 0 {
+                map.remove(&self.key);
+            }
+        }
+    }
+}
+
 enum ConnectionState {
     Handshake(Box<Accept<TcpStream>>),
     Ready(Box<TlsStream<TcpStream>>),
@@ -408,11 +468,13 @@ enum ConnectionState {
 }
 
 /// Conexao TLS cujo handshake roda DENTRO da tarefa da conexao (o `accept` nao espera por ele) e
-/// que tem prazo total e uma vaga no semaforo de conexoes simultaneas.
+/// que tem prazo de handshake, prazo total, uma vaga global e uma vaga por endereco.
 pub struct EnrollConnection {
     state: ConnectionState,
     deadline: Pin<Box<Sleep>>,
+    handshake_deadline: Pin<Box<Sleep>>,
     _permit: OwnedSemaphorePermit,
+    _slot: AddressSlot,
 }
 
 impl EnrollConnection {
@@ -423,16 +485,22 @@ impl EnrollConnection {
         }
         loop {
             match &mut self.state {
-                ConnectionState::Handshake(accept) => match Pin::new(accept.as_mut()).poll(cx) {
-                    Poll::Ready(Ok(stream)) => {
-                        self.state = ConnectionState::Ready(Box::new(stream))
-                    }
-                    Poll::Ready(Err(error)) => {
+                ConnectionState::Handshake(accept) => {
+                    if self.handshake_deadline.as_mut().poll(cx).is_ready() {
                         self.state = ConnectionState::Failed;
-                        return Poll::Ready(Err(error));
+                        return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
                     }
-                    Poll::Pending => return Poll::Pending,
-                },
+                    match Pin::new(accept.as_mut()).poll(cx) {
+                        Poll::Ready(Ok(stream)) => {
+                            self.state = ConnectionState::Ready(Box::new(stream))
+                        }
+                        Poll::Ready(Err(error)) => {
+                            self.state = ConnectionState::Failed;
+                            return Poll::Ready(Err(error));
+                        }
+                        Poll::Pending => return Poll::Pending,
+                    }
+                }
                 ConnectionState::Ready(_) => return Poll::Ready(Ok(())),
                 ConnectionState::Failed => {
                     return Poll::Ready(Err(io::ErrorKind::NotConnected.into()));
@@ -505,6 +573,8 @@ pub struct EnrollListener {
     tcp: TcpListener,
     acceptor: TlsAcceptor,
     permits: Arc<Semaphore>,
+    limits: ConnectionLimits,
+    per_address: Arc<Mutex<HashMap<u128, usize>>>,
 }
 
 impl Listener for EnrollListener {
@@ -520,10 +590,21 @@ impl Listener for EnrollListener {
             };
             match self.tcp.accept().await {
                 Ok((stream, address)) => {
+                    // Teto por origem ANTES do handshake: a conexao excedente e fechada sem TLS.
+                    let Some(slot) = AddressSlot::take(
+                        &self.per_address,
+                        RateLimiter::key(address.ip()),
+                        self.limits.per_address,
+                    ) else {
+                        drop(stream);
+                        continue;
+                    };
                     let connection = EnrollConnection {
                         state: ConnectionState::Handshake(Box::new(self.acceptor.accept(stream))),
-                        deadline: Box::pin(tokio::time::sleep(CONNECTION_DEADLINE)),
+                        deadline: Box::pin(tokio::time::sleep(self.limits.total)),
+                        handshake_deadline: Box::pin(tokio::time::sleep(self.limits.handshake)),
                         _permit: permit,
+                        _slot: slot,
                     };
                     return (connection, address);
                 }
@@ -572,10 +653,31 @@ pub async fn serve_with_listener(
     private_key_path: &Path,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    serve_with_limits(
+        state,
+        tcp,
+        certificate_path,
+        private_key_path,
+        ConnectionLimits::default(),
+        shutdown,
+    )
+    .await
+}
+
+pub async fn serve_with_limits(
+    state: EnrollState,
+    tcp: TcpListener,
+    certificate_path: &Path,
+    private_key_path: &Path,
+    limits: ConnectionLimits,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
     let listener = EnrollListener {
         tcp,
         acceptor: tls_acceptor(certificate_path, private_key_path)?,
-        permits: Arc::new(Semaphore::new(MAX_CONCURRENT_CONNECTIONS)),
+        permits: Arc::new(Semaphore::new(limits.max_total)),
+        limits,
+        per_address: Arc::new(Mutex::new(HashMap::new())),
     };
     axum::serve(
         listener,
