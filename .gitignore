@@ -40,3 +40,6 @@
 .claude/settings.local.json
 CLAUDE.local.md
 .claude/agent-memory-local/
+
+# Worktrees de agentes (locais)
+/.claude/worktrees/
