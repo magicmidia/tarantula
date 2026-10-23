@@ -63,6 +63,18 @@ pub enum Capability {
 }
 
 impl Capability {
+    /// The grant capability that can authorize this one for an operator, if any.
+    pub fn grant_capability(self) -> Option<GrantCapability> {
+        match self {
+            Self::AssetDelete | Self::AssetRestore => Some(GrantCapability::AssetDelete),
+            Self::CollectionRun => Some(GrantCapability::CollectionRun),
+            Self::DiscoveryRun => Some(GrantCapability::DiscoveryRun),
+            Self::TerminalOpen => Some(GrantCapability::TerminalOpen),
+            Self::ChangeApply => Some(GrantCapability::ChangeApply),
+            _ => None,
+        }
+    }
+
     /// Operations on equipment (as opposed to administering records). Even the global
     /// administrator does not run them in a suspended organization (DEC-067, Revisão Sênior M3).
     pub fn is_operation(self) -> bool {
@@ -380,21 +392,81 @@ async fn load_grants(
     Ok(rows
         .into_iter()
         .filter_map(|(id, kind, site, tag, asset, valid_from, valid_until)| {
-            // An unknown shape (never written by this code) is dropped: fail closed.
-            let scope = match (kind.as_str(), site, tag, asset) {
-                ("organization", None, None, None) => Scope::Organization,
-                ("site", Some(site), None, None) => Scope::Site(site),
-                ("tag", None, Some(tag), None) => Scope::Tag(tag),
-                ("asset", None, None, Some(asset)) => Scope::Asset(asset),
-                _ => return None,
-            };
-            Some(Grant {
-                id,
-                capability: wanted,
-                scope,
-                valid_from,
-                valid_until,
-            })
+            grant_from(id, wanted, &kind, site, tag, asset, valid_from, valid_until)
         })
         .collect())
+}
+
+/// A grant from its stored shape. An unknown shape (never written by this code) is dropped: fail
+/// closed.
+#[allow(clippy::too_many_arguments)]
+fn grant_from(
+    id: String,
+    capability: GrantCapability,
+    kind: &str,
+    site: Option<String>,
+    tag: Option<String>,
+    asset: Option<String>,
+    valid_from: i64,
+    valid_until: i64,
+) -> Option<Grant> {
+    let scope = match (kind, site, tag, asset) {
+        ("organization", None, None, None) => Scope::Organization,
+        ("site", Some(site), None, None) => Scope::Site(site),
+        ("tag", None, Some(tag), None) => Scope::Tag(tag),
+        ("asset", None, None, Some(asset)) => Scope::Asset(asset),
+        _ => return None,
+    };
+    Some(Grant {
+        id,
+        capability,
+        scope,
+        valid_from,
+        valid_until,
+    })
+}
+
+/// Holds the grant that authorized a destructive action (a share lock until the transaction ends,
+/// so a revocation waits for the action) and decides AGAIN, on the locked row, with the injected
+/// clock: the row may have been revoked, shortened or already expired between the first read and
+/// the lock. Callers lock the asset row first and the grant second, the order the purge uses.
+pub(crate) async fn hold_grant(
+    transaction: &mut Transaction<'_, Postgres>,
+    grant_id: &str,
+    capability: Capability,
+    target: &Target<'_>,
+    now: i64,
+) -> Result<(), Problem> {
+    let Some(wanted) = capability.grant_capability() else {
+        return Ok(());
+    };
+    let row = sqlx::query_as::<
+        _,
+        (String, String, Option<String>, Option<String>, Option<String>, i64, i64),
+    >(
+        "SELECT capability,scope_kind,scope_site_id,scope_tag,scope_asset_id,valid_from_unix_seconds,valid_until_unix_seconds FROM tarantula.lock_operator_grant($1)",
+    )
+    .bind(grant_id)
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(|_| Problem::unavailable())?;
+    let Some((held, kind, site, tag, asset, valid_from, valid_until)) = row else {
+        return Err(Problem::forbidden());
+    };
+    let grant = GrantCapability::parse(&held).and_then(|held| {
+        grant_from(
+            grant_id.to_owned(),
+            held,
+            &kind,
+            site,
+            tag,
+            asset,
+            valid_from,
+            valid_until,
+        )
+    });
+    match grant {
+        Some(grant) if grant_authorizes(&grant, wanted, target, now) => Ok(()),
+        _ => Err(Problem::forbidden()),
+    }
 }

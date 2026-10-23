@@ -887,10 +887,12 @@ paths:
       operationId: updateOrganizationAsset
       summary: Edit an asset with optimistic revision and idempotency checks
       description: >-
-        Changing the `tags`, the `site` or the `site_id` of an EXISTING asset (also by
+        CHANGING the `tags`, the `site` or the `site_id` of an EXISTING asset (also by
         `clear_fields`) takes the capability `AssetReclassify`: the organization and the global
         administrator only. An operator who attempts it answers 403 and nothing in the request is
-        applied. Tags and site are what operator grants are scoped by, so an operator who could
+        applied. Only a difference counts: sending the stored tags (in any order), the stored site,
+        or clearing a site the asset does not have changes nothing, so a form that always sends the
+        whole classification keeps working for an operator. Tags and site are what operator grants are scoped by, so an operator who could
         change them could move an asset into their own grant. Every other field stays editable by an
         operator, and on creation an operator may set both. A logically deleted asset answers 404.
       security: [{ bearerAuth: [] }]

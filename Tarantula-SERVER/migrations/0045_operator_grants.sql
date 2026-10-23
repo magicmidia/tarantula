@@ -277,22 +277,29 @@ CREATE TRIGGER operator_grants_freeze
 -- A destructive action holds a share lock on the grant that authorized it until it commits, so a
 -- concurrent revocation (an UPDATE) waits for the action instead of racing it. A function, because
 -- a lock needs UPDATE visibility that an operator's own session does not have under RLS. Only the
--- caller's own active grants can be locked.
-CREATE FUNCTION tarantula.lock_operator_grant(target_grant_id text) RETURNS boolean
+-- caller's own active grants can be locked. It returns the locked row's capability, scope and window
+-- (no row when it is not the caller's, or not active) so the caller decides again on what it holds,
+-- with its own clock. Locking order of the whole system: the asset row first, the grant second.
+CREATE FUNCTION tarantula.lock_operator_grant(target_grant_id text)
+RETURNS TABLE(capability text, scope_kind text, scope_site_id text, scope_tag text, scope_asset_id text,
+              valid_from_unix_seconds bigint, valid_until_unix_seconds bigint)
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, tarantula AS $$
 DECLARE
     prior_global text := current_setting('tarantula.global_administrator', true);
-    held boolean;
 BEGIN
     PERFORM set_config('tarantula.global_administrator', 'true', true);
-    PERFORM 1 FROM tarantula.operator_grants grant_row
-    WHERE grant_row.id = target_grant_id
-        AND grant_row.user_id = tarantula.current_user_id()
-        AND grant_row.status = 'active'
-    FOR SHARE;
-    held := FOUND;
+    RETURN QUERY
+        SELECT grant_row.capability, grant_row.scope_kind, grant_row.scope_site_id, grant_row.scope_tag,
+               grant_row.scope_asset_id,
+               ceil(extract(epoch FROM grant_row.valid_from))::bigint,
+               floor(extract(epoch FROM grant_row.valid_until))::bigint
+        FROM tarantula.operator_grants grant_row
+        WHERE grant_row.id = target_grant_id
+            AND grant_row.user_id = tarantula.current_user_id()
+            AND grant_row.status = 'active'
+        FOR SHARE;
     PERFORM set_config('tarantula.global_administrator', COALESCE(prior_global, ''), true);
-    RETURN held;
+    RETURN;
 END
 $$;
 REVOKE ALL ON FUNCTION tarantula.lock_operator_grant(text) FROM PUBLIC;

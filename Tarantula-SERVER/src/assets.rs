@@ -23,7 +23,7 @@ use crate::{
         idempotency_key, if_match_revision, record_member_audit, refresh_session,
         set_organization_context,
     },
-    authorization::{Access, AssetFacts, Capability, Subject, Target, require},
+    authorization::{Access, AssetFacts, Capability, Subject, Target, hold_grant, require},
     http::{AppState, FieldErrors, Problem, json_body, path_param, query_params},
 };
 
@@ -302,6 +302,18 @@ fn decode_asset_cursor(value: &str, token: &str) -> Result<(String, String), Pro
     Ok((key, id))
 }
 
+/// The tags as a set: order does not matter (the stored tags are unique).
+fn same_tags(new: &[String], current: &Value) -> bool {
+    let mut new: Vec<&str> = new.iter().map(String::as_str).collect();
+    let mut current: Vec<&str> = current
+        .as_array()
+        .map(|tags| tags.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    new.sort_unstable();
+    current.sort_unstable();
+    new == current
+}
+
 fn optional_filter(value: Option<&str>, maximum: usize) -> Result<Option<String>, &'static str> {
     match value.map(str::trim) {
         None | Some("") => Ok(None),
@@ -535,16 +547,31 @@ async fn authorize_asset_action(
     {
         Ok(access) => {
             // A destructive action holds a share lock on the grant that authorized it until it
-            // commits: a concurrent revocation waits for the action instead of racing it.
+            // commits: a concurrent revocation waits for the action instead of racing it. The
+            // asset row is locked FIRST and the grant second, the order the purge uses (it locks
+            // the asset, then cascades into the grants), so the two can never wait on each other.
+            // The decision is then made again on the locked grant, with the injected clock.
             if let Some(grant_id) = &access.grant_id {
-                let held: bool = sqlx::query_scalar("SELECT tarantula.lock_operator_grant($1)")
-                    .bind(grant_id)
-                    .fetch_one(&mut **transaction)
-                    .await
-                    .map_err(|_| Problem::unavailable())?;
-                if !held {
-                    return Err(Problem::forbidden());
-                }
+                sqlx::query_scalar::<_, i32>(
+                    "SELECT 1 FROM tarantula.assets WHERE organization_id=$1 AND id=$2 FOR NO KEY UPDATE",
+                )
+                .bind(organization_id)
+                .bind(&lifecycle.facts.id)
+                .fetch_optional(&mut **transaction)
+                .await
+                .map_err(|_| Problem::unavailable())?
+                .ok_or_else(Problem::not_found)?;
+                hold_grant(
+                    transaction,
+                    grant_id,
+                    capability,
+                    &Target::Asset {
+                        organization_id,
+                        asset: &lifecycle.facts,
+                    },
+                    state.now(),
+                )
+                .await?;
             }
             Ok(access)
         }
@@ -1153,25 +1180,6 @@ async fn update_asset(
         &organization_id,
     )
     .await?;
-    // Tags and site are what operator grants are scoped by: an operator editing an existing asset
-    // cannot move it into (or out of) their own scope, so only an administrator changes them.
-    let reclassifies = patch.tags.is_some()
-        || patch.site.is_some()
-        || patch.site_id.is_some()
-        || patch
-            .clear_fields
-            .as_ref()
-            .is_some_and(|fields| fields.iter().any(|f| f == "site" || f == "site_id"));
-    if reclassifies {
-        authorize(
-            &state,
-            &mut transaction,
-            &identity,
-            Capability::AssetReclassify,
-            &organization_id,
-        )
-        .await?;
-    }
     lock_idempotency(&mut transaction, &identity.id, &organization_id, key).await?;
     let operation = format!("assets.update:{asset_id}");
     if let Some(saved) = replay(
@@ -1199,6 +1207,50 @@ async fn update_asset(
         patch.site.as_deref(),
     )
     .await?;
+    // Tags and site are what operator grants are scoped by: an operator editing an existing asset
+    // cannot move it into (or out of) their own scope, so only an administrator CHANGES them. The
+    // forms send the whole classification on every save, so what matters is the difference from
+    // the stored value: the same tags in any order, the same site, or clearing a site the asset
+    // never had change nothing. The comparison reads the very revision the UPDATE below is
+    // conditioned on, so nothing can change in between: a newer revision fails with 412 here, as
+    // the UPDATE would.
+    let clears_site = patch
+        .clear_fields
+        .as_ref()
+        .is_some_and(|fields| fields.iter().any(|f| f == "site" || f == "site_id"));
+    if patch.tags.is_some() || site_id.is_some() || clears_site {
+        let (tags_now, site_now, revision_now) = sqlx::query_as::<_, (Value, Option<String>, i64)>(
+            "SELECT tags,site_id,revision FROM tarantula.assets WHERE organization_id=$1 AND id=$2 AND deleted_at IS NULL",
+        )
+        .bind(&organization_id)
+        .bind(&asset_id)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(|_| Problem::unavailable())?
+        .ok_or_else(Problem::not_found)?;
+        if revision_now != expected_revision {
+            return Err(Problem::precondition_failed());
+        }
+        let tags_changed = patch
+            .tags
+            .as_ref()
+            .is_some_and(|tags| !same_tags(tags, &tags_now));
+        let site_changed = if clears_site {
+            site_now.is_some()
+        } else {
+            site_id.is_some() && site_id != site_now
+        };
+        if tags_changed || site_changed {
+            authorize(
+                &state,
+                &mut transaction,
+                &identity,
+                Capability::AssetReclassify,
+                &organization_id,
+            )
+            .await?;
+        }
+    }
     let updated = sqlx::query_as::<_, Asset>(asset_select!(
         "WITH a AS (UPDATE tarantula.assets SET hostname=COALESCE($1,hostname), display_name=COALESCE($2,display_name), management_ip=CASE WHEN $20 @> '[\"management_ip\"]'::jsonb THEN NULL ELSE COALESCE($3,management_ip) END, vendor=CASE WHEN $20 @> '[\"vendor\"]'::jsonb THEN NULL ELSE COALESCE($4,vendor) END, platform=CASE WHEN $20 @> '[\"platform\"]'::jsonb THEN NULL ELSE COALESCE($5,platform) END, model=CASE WHEN $20 @> '[\"model\"]'::jsonb THEN NULL ELSE COALESCE($6,model) END, serial_number=CASE WHEN $20 @> '[\"serial_number\"]'::jsonb THEN NULL ELSE COALESCE($7,serial_number) END, os_version=CASE WHEN $20 @> '[\"os_version\"]'::jsonb THEN NULL ELSE COALESCE($8,os_version) END, site_id=CASE WHEN $20 @> '[\"site\"]'::jsonb OR $20 @> '[\"site_id\"]'::jsonb THEN NULL ELSE COALESCE($21,site_id) END, rack=CASE WHEN $20 @> '[\"rack\"]'::jsonb THEN NULL ELSE COALESCE($9,rack) END, tenant=CASE WHEN $20 @> '[\"tenant\"]'::jsonb THEN NULL ELSE COALESCE($10,tenant) END, asset_role=CASE WHEN $20 @> '[\"asset_role\"]'::jsonb THEN NULL ELSE COALESCE($11,asset_role) END, environment=CASE WHEN $20 @> '[\"environment\"]'::jsonb THEN NULL ELSE COALESCE($12,environment) END, criticality=CASE WHEN $20 @> '[\"criticality\"]'::jsonb THEN NULL ELSE COALESCE($13,criticality) END, status=COALESCE($14,status), tags=COALESCE($15,tags), custom_fields=COALESCE($16,custom_fields), revision=revision+1,updated_at=clock_timestamp() WHERE id=$17 AND organization_id=$18 AND revision=$19 AND deleted_at IS NULL RETURNING *) ",
         "FROM a",

@@ -263,6 +263,9 @@ enum Endpoint {
     RevokeEnrollmentGrant,
     /// `GET /auth/me/grants`: not addressed to an organization, any session may call it.
     MyGrants,
+    /// `PATCH /assets/{id}` that changes the tags: the operator may edit the asset but not this.
+    ReclassifyAsset,
+    PatchMembership,
 }
 
 const ENDPOINTS: &[Endpoint] = &[
@@ -297,6 +300,8 @@ const ENDPOINTS: &[Endpoint] = &[
     Endpoint::DeleteSchedule,
     Endpoint::RevokeEnrollmentGrant,
     Endpoint::MyGrants,
+    Endpoint::ReclassifyAsset,
+    Endpoint::PatchMembership,
 ];
 
 impl Endpoint {
@@ -322,7 +327,10 @@ impl Endpoint {
             Self::GetSite => Capability::SiteRead,
             Self::MyGrants => return None,
             Self::RevokeEnrollmentGrant => return None,
-            Self::ListMemberships | Self::CreateMembership => Capability::MembershipManage,
+            Self::ListMemberships | Self::CreateMembership | Self::PatchMembership => {
+                Capability::MembershipManage
+            }
+            Self::ReclassifyAsset => Capability::AssetReclassify,
             Self::ListEnrollmentGrants | Self::IssueEnrollmentGrant => return None,
             Self::ListSites => Capability::SiteRead,
             Self::CreateSite | Self::PatchSite | Self::DeleteSite => Capability::SiteManage,
@@ -350,6 +358,7 @@ impl Endpoint {
             self,
             Self::ListMemberships
                 | Self::CreateMembership
+                | Self::PatchMembership
                 | Self::ListEnrollmentGrants
                 | Self::IssueEnrollmentGrant
                 | Self::RevokeEnrollmentGrant
@@ -646,6 +655,24 @@ async fn call_for(world: &World, endpoint: Endpoint, org: &str) -> Call {
             headers: vec![],
             body: Value::Null,
         },
+        Endpoint::ReclassifyAsset => {
+            let id = env.asset(org, "active", &["old"]).await;
+            Call {
+                method: "PATCH",
+                uri: format!("{base}/assets/{id}"),
+                headers: vec![idem("Idempotency-Key"), ("If-Match", "\"1\"".to_owned())],
+                body: json!({"tags": ["matrix-new"]}),
+            }
+        }
+        Endpoint::PatchMembership => {
+            let member = env.person("m-member", Some((org, "reader"))).await;
+            Call {
+                method: "PATCH",
+                uri: format!("{base}/memberships/{}", member.id),
+                headers: vec![idem("Idempotency-Key"), ("If-Match", "\"1\"".to_owned())],
+                body: json!({"role": "reader", "status": "active"}),
+            }
+        }
         Endpoint::MyGrants => Call {
             method: "GET",
             uri: "/api/v1/auth/me/grants".to_owned(),

@@ -1566,7 +1566,7 @@ async fn an_action_holds_its_grant_so_a_revocation_waits_for_it() {
     let id = grant["id"].as_str().unwrap().to_owned();
     // Only the holder's own active grant can be locked.
     let mut other = s.env.runtime_tx(&s.reader, false, &s.org).await;
-    let held: bool = sqlx::query_scalar("SELECT tarantula.lock_operator_grant($1)")
+    let held: bool = sqlx::query_scalar("SELECT count(*)>0 FROM tarantula.lock_operator_grant($1)")
         .bind(&id)
         .fetch_one(&mut *other)
         .await
@@ -1575,7 +1575,7 @@ async fn an_action_holds_its_grant_so_a_revocation_waits_for_it() {
     drop(other);
 
     let mut action = s.env.runtime_tx(&s.operator, false, &s.org).await;
-    let held: bool = sqlx::query_scalar("SELECT tarantula.lock_operator_grant($1)")
+    let held: bool = sqlx::query_scalar("SELECT count(*)>0 FROM tarantula.lock_operator_grant($1)")
         .bind(&id)
         .fetch_one(&mut *action)
         .await
@@ -1599,7 +1599,7 @@ async fn an_action_holds_its_grant_so_a_revocation_waits_for_it() {
     assert_eq!(done.rows_affected(), 1);
     revoke.commit().await.unwrap();
     let mut late = s.env.runtime_tx(&s.operator, false, &s.org).await;
-    let held: bool = sqlx::query_scalar("SELECT tarantula.lock_operator_grant($1)")
+    let held: bool = sqlx::query_scalar("SELECT count(*)>0 FROM tarantula.lock_operator_grant($1)")
         .bind(&id)
         .fetch_one(&mut *late)
         .await

@@ -6,7 +6,7 @@ mod common;
 mod org_fixture;
 
 use axum::http::StatusCode;
-use org_fixture::{Env, Person, key};
+use org_fixture::{Env, Person, call_on, key};
 use serde_json::{Value, json};
 
 /// The purge is database-wide and the retention is a single setting: the tests that age assets or
@@ -1131,8 +1131,6 @@ async fn an_operator_cannot_widen_a_scoped_grant_by_retagging_or_moving_an_asset
         ("tags to empty", json!({"tags": []})),
         ("site_id", json!({"site_id": site_id})),
         ("site by name", json!({"site": site_name})),
-        ("clear site_id", json!({"clear_fields": ["site_id"]})),
-        ("clear site", json!({"clear_fields": ["site"]})),
     ] {
         let (status, ..) = s.patch(&s.operator.token, &id, 1, body).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "{label}");
@@ -1407,4 +1405,219 @@ async fn the_purge_works_in_batches_skips_locked_rows_and_audits_only_as_the_sys
         forged.is_err(),
         "the runtime role cannot forge a system audit row"
     );
+}
+
+/// Revisão Sênior 2, A1: the classification is protected only when it would CHANGE. The WEB always
+/// sends `tags` and `site` (or `clear_fields: ["site"]`) with the whole form, so an operator saving
+/// the unchanged classification must succeed, while any real change is still an administrator's.
+#[tokio::test]
+async fn an_operator_saving_the_unchanged_classification_is_not_reclassifying() {
+    let Some(s) = scene().await else { return };
+    let site_of = |name: &str| {
+        let (env, org, token) = (&s.env, s.org.clone(), s.admin.token.clone());
+        let name = name.to_owned();
+        async move {
+            let (_, _, site) = env
+                .call(
+                    "POST",
+                    &format!("/api/v1/organizations/{org}/sites"),
+                    Some(&token),
+                    &[("Idempotency-Key", &key())],
+                    json!({"name": name}),
+                )
+                .await;
+            site["id"].as_str().unwrap().to_owned()
+        }
+    };
+    let matriz = site_of("Matriz").await;
+    let _filial = site_of("Filial").await;
+    let asset = s
+        .create(json!({"hostname": "web1.example.net", "status": "active", "vendor": "Acme", "tags": ["edge", "lab"], "site_id": matriz}))
+        .await;
+    let id = asset["id"].as_str().unwrap().to_owned();
+
+    // The WEB form, whole: same tags (even in another order), same site by name, other fields edited.
+    let (status, _, saved) = s
+        .patch(
+            &s.operator.token,
+            &id,
+            1,
+            json!({"hostname": "web1.example.net", "display_name": "Novo nome", "vendor": "Acme 2", "status": "maintenance",
+                   "tags": ["lab", "edge"], "site": "matriz", "custom_fields": {}, "clear_fields": ["management_ip"]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    assert_eq!(saved["display_name"], "Novo nome");
+    assert_eq!(saved["site_id"], json!(matriz), "the site is untouched");
+
+    // A real change of tags is refused, whatever else the form says, and nothing is applied.
+    for (label, tags) in [
+        ("fewer", json!(["edge"])),
+        ("more", json!(["edge", "lab", "core"])),
+        ("other", json!(["edge", "core"])),
+        ("empty", json!([])),
+    ] {
+        let (status, ..) = s
+            .patch(
+                &s.operator.token,
+                &id,
+                2,
+                json!({"display_name": "Nao deve gravar", "tags": tags}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "tags {label}");
+    }
+    // ...and so is a real change of site, by name, by id, or by clearing it.
+    for (label, body) in [
+        ("other site by name", json!({"site": "Filial"})),
+        ("other site by id", json!({"site_id": _filial})),
+        ("clear site", json!({"clear_fields": ["site"]})),
+        ("clear site_id", json!({"clear_fields": ["site_id"]})),
+    ] {
+        let mut body = body;
+        body["display_name"] = json!("Nao deve gravar");
+        let (status, ..) = s.patch(&s.operator.token, &id, 2, body).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{label}");
+    }
+    let (_, _, unchanged) = s.get(&s.admin.token, &format!("{}/{id}", s.assets())).await;
+    assert_eq!(unchanged["display_name"], "Novo nome");
+    assert_eq!(
+        unchanged["tags"],
+        json!(["lab", "edge"]),
+        "stored as last saved"
+    );
+
+    // Same tags with a stale revision is the usual 412, not a permission problem.
+    let (status, ..) = s
+        .patch(
+            &s.operator.token,
+            &id,
+            1,
+            json!({"tags": ["edge", "lab"], "site": "Matriz"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED);
+
+    // An asset without a site: the form sends `clear_fields: ["site"]`, which changes nothing.
+    let bare = s
+        .create(json!({"hostname": "web2.example.net", "tags": ["x"]}))
+        .await;
+    let bare_id = bare["id"].as_str().unwrap().to_owned();
+    let (status, _, saved) = s
+        .patch(
+            &s.operator.token,
+            &bare_id,
+            1,
+            json!({"display_name": "Sem site", "tags": ["x"], "clear_fields": ["site"]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{saved}");
+    let (status, ..) = s
+        .patch(&s.operator.token, &bare_id, 2, json!({"site": "Matriz"}))
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "giving it a site is a change"
+    );
+
+    // The administrator keeps changing both.
+    let (status, ..) = s
+        .patch(
+            &s.admin.token,
+            &id,
+            2,
+            json!({"tags": ["edge"], "site": "Filial"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+/// Revisão Sênior 2, B and C. A destructive action by grant locks the asset row FIRST and the grant
+/// SECOND (the purge's order), so while it waits for the asset it holds nothing of the grant: a
+/// revocation or an expiry in that window goes through at once, and the action, once it has the
+/// asset, decides again on the locked grant and is refused.
+#[tokio::test]
+async fn a_grant_action_locks_the_asset_first_and_decides_again_on_the_locked_grant() {
+    let Some(s) = scene().await else { return };
+    for how in ["revoked", "expired"] {
+        let asset = s.decommissioned(&[]).await;
+        let id = asset["id"].as_str().unwrap().to_owned();
+        let grant = s.grant_delete(json!({"kind": "organization"})).await;
+        let grant_id = grant["id"].as_str().unwrap().to_owned();
+
+        // Somebody holds the asset row, so the operator's DELETE gets as far as waiting for it.
+        let mut holder = s.env.owner().await;
+        sqlx::query("SELECT 1 FROM tarantula.assets WHERE id=$1 FOR UPDATE")
+            .bind(&id)
+            .fetch_one(&mut *holder)
+            .await
+            .unwrap();
+        let (app, uri, token, idem) = (
+            s.env.app.clone(),
+            format!("{}/{id}", s.assets()),
+            s.operator.token.clone(),
+            key(),
+        );
+        let waiting = tokio::spawn(async move {
+            call_on(
+                &app,
+                "DELETE",
+                &uri,
+                Some(&token),
+                &[("If-Match", "\"1\""), ("Idempotency-Key", &idem)],
+                Value::Null,
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(600)).await;
+
+        // The grant is free meanwhile: ending it must not wait for the action (a 1 s limit proves
+        // that; with the lock order reversed this would time out with 55P03).
+        let mut end = s.env.runtime_tx(&s.admin, false, &s.org).await;
+        sqlx::query("SET LOCAL lock_timeout = '1s'")
+            .execute(&mut *end)
+            .await
+            .unwrap();
+        let ended = if how == "revoked" {
+            sqlx::query("UPDATE tarantula.operator_grants SET status='revoked',revoked_at=now(),revoked_by=$2,revoked_cause='administrator',revision=revision+1 WHERE id=$1")
+                .bind(&grant_id)
+                .bind(&s.admin.id)
+                .execute(&mut *end)
+                .await
+        } else {
+            // Expiry cannot be requested through the API (an end in the past is refused): the
+            // maintenance role simulates the clock passing the end.
+            drop(end);
+            let mut owner = s.env.owner().await;
+            let result = sqlx::query("UPDATE tarantula.operator_grants SET valid_from=now()-interval '2 hours',valid_until=now()-interval '1 hour' WHERE id=$1")
+                .bind(&grant_id)
+                .execute(&mut *owner)
+                .await;
+            owner.commit().await.unwrap();
+            end = s.env.runtime_tx(&s.admin, false, &s.org).await;
+            result
+        };
+        assert_eq!(
+            ended.unwrap().rows_affected(),
+            1,
+            "{how}: not blocked by the waiting action"
+        );
+        end.commit().await.unwrap();
+
+        holder.rollback().await.unwrap();
+        let (status, ..) = waiting.await.unwrap();
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "{how}: the action decides again on the locked grant"
+        );
+        assert_eq!(
+            s.get(&s.admin.token, &format!("{}/{id}", s.assets()))
+                .await
+                .0,
+            StatusCode::OK,
+            "{how}: nothing was deleted"
+        );
+    }
 }
