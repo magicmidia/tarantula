@@ -58,6 +58,13 @@ fn skip_or_fail() {
     eprintln!("skipped: isolated PostgreSQL credentials are not configured");
 }
 
+/// Nome do banco descartavel esperado; `TARANTULA_TEST_EXPECTED_DATABASE` permite
+/// usar um banco com prefixo proprio de laboratorio sem afrouxar a conferencia.
+fn expected_database() -> String {
+    env::var("TARANTULA_TEST_EXPECTED_DATABASE")
+        .unwrap_or_else(|_| "tarantula_agent_e2e".to_owned())
+}
+
 async fn test_database() -> Option<TestDatabase> {
     let migration_url = match env::var("TARANTULA_TEST_MIGRATION_DATABASE_URL") {
         Ok(value) => value,
@@ -96,7 +103,7 @@ async fn test_database() -> Option<TestDatabase> {
         .fetch_one(&migration)
         .await
         .unwrap();
-    assert_eq!(migration_database, "tarantula_agent_e2e");
+    assert_eq!(migration_database, expected_database());
     // A non-superuser owner cannot create roles: the runtime role is pre-provisioned by the
     // cluster administrator and only created here when the owner is allowed to.
     let runtime_role_exists: bool = sqlx::query_scalar(
@@ -142,7 +149,7 @@ async fn test_database() -> Option<TestDatabase> {
         .fetch_one(&runtime)
         .await
         .unwrap();
-    assert_eq!(runtime_database, "tarantula_agent_e2e");
+    assert_eq!(runtime_database, expected_database());
     Some(TestDatabase { migration, runtime })
 }
 

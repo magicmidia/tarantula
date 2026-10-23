@@ -1,0 +1,404 @@
+//! Supervisor do AGENT (02-T11): abre a identidade e um store por organizacao
+//! (tudo-ou-nada), inicia `run_organization_service` para cada uma, reinicia com
+//! recuo exponencial o servico que falhar sem derrubar as demais e propaga o
+//! desligamento. Pendencias vivem no SQLite com `synchronous=FULL`; abortar uma
+//! sincronizacao no meio e seguro (recibos sao idempotentes), por isso o
+//! desligamento espera `SHUTDOWN_GRACE` e depois cancela o que restar.
+
+use std::{
+    fmt, fs,
+    io::Read,
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+use ring::rand::{SecureRandom, SystemRandom};
+use tokio::{sync::watch, task::JoinSet};
+
+use crate::{
+    config::{Config, OrganizationConfig},
+    identity::{self, IdentityError, IdentityState, IdentityStore},
+    key_provider::MasterKeyProvider,
+    log::{Field, Logger},
+    nts_time::{NtsTimeSource, NtsTimeSourceConfig},
+    runtime::{SyncOutcome, run_organization_service},
+    spool::{OrganizationStore, SpoolError},
+};
+
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
+const INITIAL_RESTART_BACKOFF: Duration = Duration::from_secs(1);
+const MAX_RESTART_BACKOFF: Duration = Duration::from_secs(60);
+const HEALTHY_RUN: Duration = Duration::from_secs(60);
+const MAX_ROOT_CERTIFICATE_BYTES: u64 = 64 * 1024;
+
+#[derive(Debug)]
+pub enum SupervisorError {
+    RootCertificate,
+    /// Nenhuma identidade instalada (inscricao ausente ou incompleta).
+    NotEnrolled,
+    Identity(IdentityError),
+    Store {
+        organization: String,
+        source: SpoolError,
+    },
+    TimeSource,
+    Random,
+    /// Todos os servicos de organizacao terminaram sem pedido de desligamento.
+    Stopped,
+}
+
+impl SupervisorError {
+    /// Codigo de saida do processo (documentado em `docs/desenvolvimento/agent-servico.md`).
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Self::NotEnrolled | Self::Identity(_) => 4,
+            Self::Store { .. } => 5,
+            Self::RootCertificate => 6,
+            Self::TimeSource => 7,
+            Self::Random | Self::Stopped => 1,
+        }
+    }
+}
+
+impl fmt::Display for SupervisorError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::RootCertificate => formatter.write_str("server root certificate is unusable"),
+            Self::NotEnrolled => formatter.write_str("no AGENT identity is installed"),
+            Self::Identity(error) => write!(formatter, "AGENT identity unavailable: {error}"),
+            Self::Store { organization, .. } => {
+                write!(
+                    formatter,
+                    "organization store cannot be opened: {organization}"
+                )
+            }
+            Self::TimeSource => formatter.write_str("NTS time source configuration is invalid"),
+            Self::Random => formatter.write_str("random number generator unavailable"),
+            Self::Stopped => formatter.write_str("all organization services stopped unexpectedly"),
+        }
+    }
+}
+
+impl std::error::Error for SupervisorError {}
+
+/// Executa o AGENT ate `shutdown` virar `true`. Devolve `Ok` somente em
+/// desligamento solicitado; qualquer falha de partida e devolvida antes de
+/// iniciar qualquer servico.
+pub async fn run(
+    config: Config,
+    master: MasterKeyProvider,
+    mut shutdown: watch::Receiver<bool>,
+    log: Logger,
+) -> Result<(), SupervisorError> {
+    let root_pem = Arc::new(read_root_certificate(&config.server.root_certificate)?);
+
+    let identity_store = IdentityStore::open(
+        &config.state_dir.join("identity"),
+        config.instance_id,
+        &master,
+    )
+    .map_err(SupervisorError::Identity)?;
+    if identity_store.state().map_err(SupervisorError::Identity)? != IdentityState::Installed {
+        return Err(SupervisorError::NotEnrolled);
+    }
+    let client_identity = Arc::new(identity_store.load().map_err(SupervisorError::Identity)?);
+
+    let stores_root = config.state_dir.join("orgs");
+    let mut stores = Vec::with_capacity(config.organizations.len());
+    for organization in &config.organizations {
+        let key = master
+            .organization_key(&organization.id)
+            .map_err(|error| SupervisorError::Identity(IdentityError::Key(error)))?;
+        match OrganizationStore::open(&stores_root, organization.id.clone(), key).await {
+            Ok(store) => stores.push((organization.clone(), Arc::new(store))),
+            Err(source) => {
+                for (_, opened) in stores {
+                    if let Ok(opened) = Arc::try_unwrap(opened) {
+                        opened.close().await;
+                    }
+                }
+                return Err(SupervisorError::Store {
+                    organization: organization.id.as_str().to_owned(),
+                    source,
+                });
+            }
+        }
+    }
+
+    let mut nts = NtsTimeSourceConfig::new(
+        config.time.nts_ke_server.clone(),
+        config.time.source_uncertainty,
+    )
+    .map_err(|_| SupervisorError::TimeSource)?;
+    nts.nts_ke_port = config.time.nts_ke_port;
+    let time_source = Arc::new(NtsTimeSource::new(nts).map_err(|_| SupervisorError::TimeSource)?);
+
+    // Identificador desta execucao (proveniencia, nao prova de tempo).
+    let mut boot_id = [0_u8; 16];
+    SystemRandom::new()
+        .fill(&mut boot_id)
+        .map_err(|_| SupervisorError::Random)?;
+    if boot_id == [0; 16] {
+        boot_id[0] = 1;
+    }
+
+    log.info(
+        "agent_started",
+        &[
+            ("organizations", Field::Num(stores.len() as u64)),
+            ("boot_id", Field::Str(&hex(&boot_id))),
+        ],
+    );
+
+    let context = Arc::new(Context {
+        server_uri: config.server.uri.clone(),
+        server_name: config.server.name.clone(),
+        root_pem,
+        identity: client_identity,
+        instance_id: config.instance_id,
+        boot_id,
+        time_source,
+        sync_interval: config.sync_interval,
+        scheduler_interval: config.scheduler_interval,
+        log: log.clone(),
+    });
+    let mut tasks = JoinSet::new();
+    for (organization, store) in &stores {
+        tasks.spawn(organization_loop(
+            Arc::clone(&context),
+            organization.clone(),
+            Arc::clone(store),
+            shutdown.clone(),
+        ));
+    }
+
+    let mut unexpected_stop = false;
+    loop {
+        // `changed()` so enxerga mudancas futuras; um pedido anterior vale tambem.
+        if *shutdown.borrow_and_update() {
+            break;
+        }
+        tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow_and_update() {
+                    break;
+                }
+            }
+            finished = tasks.join_next() => {
+                match finished {
+                    Some(Ok(())) => {}
+                    Some(Err(_)) => log.error("organization_task_panicked", &[]),
+                    None => { unexpected_stop = true; break; }
+                }
+            }
+        }
+    }
+
+    log.info("shutdown_started", &[]);
+    let drained = tokio::time::timeout(SHUTDOWN_GRACE, async {
+        while tasks.join_next().await.is_some() {}
+    })
+    .await;
+    if drained.is_err() {
+        log.warn(
+            "shutdown_grace_exceeded",
+            &[("grace_seconds", Field::Num(SHUTDOWN_GRACE.as_secs()))],
+        );
+        tasks.abort_all();
+        while tasks.join_next().await.is_some() {}
+    }
+    drop(context);
+    for (_, store) in stores {
+        if let Ok(store) = Arc::try_unwrap(store) {
+            store.close().await;
+        }
+    }
+    log.info("shutdown_complete", &[]);
+    if unexpected_stop {
+        log.error("all_organization_tasks_stopped", &[]);
+        return Err(SupervisorError::Stopped);
+    }
+    Ok(())
+}
+
+struct Context {
+    server_uri: String,
+    server_name: String,
+    root_pem: Arc<Vec<u8>>,
+    identity: Arc<crate::key_provider::ClientTlsIdentity>,
+    instance_id: [u8; 16],
+    boot_id: [u8; 16],
+    time_source: Arc<NtsTimeSource>,
+    sync_interval: Duration,
+    scheduler_interval: Duration,
+    log: Logger,
+}
+
+async fn organization_loop(
+    context: Arc<Context>,
+    organization: OrganizationConfig,
+    store: Arc<OrganizationStore>,
+    shutdown: watch::Receiver<bool>,
+) {
+    let name = organization.id.as_str().to_owned();
+    let mut backoff = INITIAL_RESTART_BACKOFF;
+    loop {
+        if *shutdown.borrow() {
+            return;
+        }
+        let started = Instant::now();
+        let observer_log = context.log.clone();
+        let observed_name = name.clone();
+        let mut was_unavailable = false;
+        let result = run_organization_service(
+            Arc::clone(&store),
+            &context.server_uri,
+            &context.server_name,
+            &context.root_pem,
+            &context.identity,
+            context.instance_id,
+            context.boot_id,
+            organization.binding_revision,
+            Arc::clone(&context.time_source),
+            context.sync_interval,
+            context.scheduler_interval,
+            shutdown.clone(),
+            move |outcome| match outcome {
+                SyncOutcome::Completed(report) => {
+                    if was_unavailable {
+                        observer_log.info(
+                            "sync_restored",
+                            &[("organization", Field::Str(&observed_name))],
+                        );
+                        was_unavailable = false;
+                    }
+                    if report.attempted > 0
+                        || report.unsendable > 0
+                        || report.schedules_received > 0
+                    {
+                        observer_log.info(
+                            "sync_completed",
+                            &[
+                                ("organization", Field::Str(&observed_name)),
+                                ("attempted", Field::Num(report.attempted as u64)),
+                                ("confirmed", Field::Num(report.confirmed as u64)),
+                                ("unsendable", Field::Num(report.unsendable as u64)),
+                                ("remaining", Field::Num(report.remaining as u64)),
+                                (
+                                    "schedules_received",
+                                    Field::Num(report.schedules_received as u64),
+                                ),
+                            ],
+                        );
+                    }
+                }
+                SyncOutcome::Unavailable => {
+                    if !was_unavailable {
+                        observer_log.warn(
+                            "sync_unavailable",
+                            &[("organization", Field::Str(&observed_name))],
+                        );
+                        was_unavailable = true;
+                    }
+                }
+            },
+        )
+        .await;
+        match result {
+            Ok(()) => return,
+            Err(error) => {
+                backoff = delay_after_failure(backoff, started.elapsed());
+                context.log.error(
+                    "organization_service_stopped",
+                    &[
+                        ("organization", Field::Str(&name)),
+                        ("reason", Field::Str(&error.to_string())),
+                        ("restart_in_seconds", Field::Num(backoff.as_secs())),
+                    ],
+                );
+                let mut watcher = shutdown.clone();
+                tokio::select! {
+                    _ = tokio::time::sleep(backoff) => {}
+                    _ = watcher.wait_for(|stop| *stop) => return,
+                }
+                backoff = doubled(backoff);
+            }
+        }
+    }
+}
+
+fn doubled(delay: Duration) -> Duration {
+    (delay * 2).min(MAX_RESTART_BACKOFF)
+}
+
+/// Atraso antes de reiniciar um servico que falhou: o corrente, ou 1 s se o
+/// servico rodou saudavel por `HEALTHY_RUN` (falhas isoladas nao herdam recuo alto).
+fn delay_after_failure(current: Duration, ran_for: Duration) -> Duration {
+    if ran_for >= HEALTHY_RUN {
+        INITIAL_RESTART_BACKOFF
+    } else {
+        current
+    }
+}
+
+fn read_root_certificate(path: &Path) -> Result<Vec<u8>, SupervisorError> {
+    let metadata = fs::symlink_metadata(path).map_err(|_| SupervisorError::RootCertificate)?;
+    if metadata.file_type().is_symlink()
+        || !metadata.is_file()
+        || metadata.len() > MAX_ROOT_CERTIFICATE_BYTES
+    {
+        return Err(SupervisorError::RootCertificate);
+    }
+    let mut bytes = Vec::new();
+    fs::File::open(path)
+        .and_then(|file| {
+            file.take(MAX_ROOT_CERTIFICATE_BYTES + 1)
+                .read_to_end(&mut bytes)
+        })
+        .map_err(|_| SupervisorError::RootCertificate)?;
+    let marker = b"-----BEGIN CERTIFICATE-----";
+    if bytes.len() as u64 > MAX_ROOT_CERTIFICATE_BYTES
+        || !bytes.windows(marker.len()).any(|part| part == marker)
+    {
+        return Err(SupervisorError::RootCertificate);
+    }
+    Ok(bytes)
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Carrega o segredo mestre da plataforma para o `run` (ver `identity::load_master_key`).
+pub fn load_master_key(config: &Config) -> Result<MasterKeyProvider, SupervisorError> {
+    identity::load_master_key(&config.state_dir).map_err(SupervisorError::Identity)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn restart_delay_doubles_to_a_cap_and_resets_only_after_a_healthy_run() {
+        let mut delay = INITIAL_RESTART_BACKOFF;
+        let mut seen = Vec::new();
+        for _ in 0..9 {
+            seen.push(delay.as_secs());
+            delay = doubled(delay);
+        }
+        assert_eq!(seen, [1, 2, 4, 8, 16, 32, 60, 60, 60]);
+
+        let high = Duration::from_secs(32);
+        assert_eq!(delay_after_failure(high, Duration::from_secs(5)), high);
+        assert_eq!(
+            delay_after_failure(high, HEALTHY_RUN - Duration::from_millis(1)),
+            high
+        );
+        assert_eq!(
+            delay_after_failure(high, HEALTHY_RUN),
+            INITIAL_RESTART_BACKOFF
+        );
+    }
+}

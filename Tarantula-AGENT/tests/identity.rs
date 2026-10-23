@@ -5,7 +5,6 @@
 use std::{
     fs,
     path::{Path, PathBuf},
-    process::Command,
     sync::{Arc, Barrier},
     time::Duration,
 };
@@ -17,109 +16,14 @@ use tarantula_agent::{
 };
 use zeroize::Zeroizing;
 
+mod common;
+use common::TestCa;
+
 const INSTANCE: [u8; 16] = [7; 16];
 
 fn master(byte: u8) -> MasterKeyProvider {
     MasterKeyProvider::from_master_key(Zeroizing::new([byte; 32]))
 }
-
-fn openssl(directory: &Path, arguments: &[&str]) -> bool {
-    Command::new("openssl")
-        .current_dir(directory)
-        .args(arguments)
-        .output()
-        .expect("OpenSSL must be installed for the disposable identity tests")
-        .status
-        .success()
-}
-
-/// CA descartavel que assina CSRs como o SERVER faria (definindo EKU/SAN).
-struct TestCa {
-    dir: tempfile::TempDir,
-}
-
-impl TestCa {
-    fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
-        assert!(openssl(
-            dir.path(),
-            &[
-                "req",
-                "-x509",
-                "-newkey",
-                "ec",
-                "-pkeyopt",
-                "ec_paramgen_curve:prime256v1",
-                "-nodes",
-                "-keyout",
-                "ca.key",
-                "-out",
-                "ca.pem",
-                "-subj",
-                "/CN=Identity-Test-CA",
-                "-days",
-                "1",
-                "-addext",
-                "basicConstraints=critical,CA:TRUE",
-                "-addext",
-                "keyUsage=critical,keyCertSign",
-            ],
-        ));
-        Self { dir }
-    }
-
-    fn ca_pem(&self) -> Vec<u8> {
-        fs::read(self.dir.path().join("ca.pem")).unwrap()
-    }
-
-    /// Emite a cadeia (folha + CA) para o CSR; `is_ca` cria um certificado de CA indevido.
-    fn issue(&self, csr_pem: &str, name: &str, is_ca: bool) -> Vec<u8> {
-        let dir = self.dir.path();
-        fs::write(dir.join(format!("{name}.csr")), csr_pem).unwrap();
-        fs::write(
-            dir.join(format!("{name}.ext")),
-            if is_ca {
-                "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\n"
-            } else {
-                "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=clientAuth\n"
-            },
-        )
-        .unwrap();
-        assert!(openssl(
-            dir,
-            &[
-                "x509",
-                "-req",
-                "-in",
-                &format!("{name}.csr"),
-                "-CA",
-                "ca.pem",
-                "-CAkey",
-                "ca.key",
-                "-CAcreateserial",
-                "-out",
-                &format!("{name}.pem"),
-                "-days",
-                "1",
-                "-extfile",
-                &format!("{name}.ext"),
-            ],
-        ));
-        let mut chain = fs::read(dir.join(format!("{name}.pem"))).unwrap();
-        chain.extend_from_slice(&self.ca_pem());
-        chain
-    }
-
-    /// `openssl req -verify` recalcula a assinatura do CSR (prova de posse).
-    fn csr_proves_possession(&self, csr_pem: &str) -> bool {
-        fs::write(self.dir.path().join("verify.csr"), csr_pem).unwrap();
-        openssl(
-            self.dir.path(),
-            &["req", "-verify", "-noout", "-in", "verify.csr"],
-        )
-    }
-}
-
 fn new_store(dir: &Path) -> IdentityStore {
     IdentityStore::open(dir, INSTANCE, &master(0x11)).unwrap()
 }
@@ -582,110 +486,20 @@ mod windows_links {
 }
 
 mod mtls_handshake {
-    use std::pin::Pin;
+    use std::sync::atomic::Ordering;
 
     use tarantula_agent::{
-        protocol::{
-            AgentFrame, ServerFrame, SessionAccepted, agent_frame,
-            agent_session_server::{AgentSession, AgentSessionServer},
-            server_frame,
-        },
         session::AgentSyncClient,
         spool::{OrganizationId, OrganizationStore},
     };
-    use tokio::net::TcpListener;
-    use tokio_stream::{Stream, wrappers::TcpListenerStream};
-    use tonic::{
-        Request, Response, Status,
-        transport::{Certificate, ClientTlsConfig, Identity, Server, ServerTlsConfig},
-    };
+    use tonic::transport::{Certificate, ClientTlsConfig};
 
     use super::*;
-
-    struct AcceptingServer;
-
-    #[tonic::async_trait]
-    impl AgentSession for AcceptingServer {
-        type StreamSessionStream = Pin<Box<dyn Stream<Item = Result<ServerFrame, Status>> + Send>>;
-
-        async fn stream_session(
-            &self,
-            request: Request<tonic::Streaming<AgentFrame>>,
-        ) -> Result<Response<Self::StreamSessionStream>, Status> {
-            let mut inbound = request.into_inner();
-            let hello = inbound
-                .message()
-                .await?
-                .ok_or_else(|| Status::invalid_argument("hello"))?;
-            if !matches!(hello.body, Some(agent_frame::Body::Hello(_))) {
-                return Err(Status::invalid_argument("hello first"));
-            }
-            let (tx, rx) = tokio::sync::mpsc::channel(1);
-            tx.send(Ok(ServerFrame {
-                body: Some(server_frame::Body::Accepted(SessionAccepted {
-                    protocol_major: 1,
-                    protocol_minor: 0,
-                    session_epoch: vec![1; 8],
-                    server_time_unix_seconds: 1_700_000_000,
-                    status_schedules: vec![],
-                })),
-            }))
-            .await
-            .map_err(|_| Status::unavailable("closed"))?;
-            Ok(Response::new(Box::pin(
-                tokio_stream::wrappers::ReceiverStream::new(rx),
-            )))
-        }
-    }
+    use crate::common::{MODE_ACK, ServerState, start_server};
 
     #[tokio::test]
     async fn generated_p256_identity_completes_mtls_and_a_client_without_identity_cannot() {
         let ca = TestCa::new();
-        // Certificado de servidor emitido pela mesma CA (SAN localhost).
-        let dir = ca.dir.path();
-        assert!(openssl(
-            dir,
-            &[
-                "req",
-                "-newkey",
-                "ec",
-                "-pkeyopt",
-                "ec_paramgen_curve:prime256v1",
-                "-nodes",
-                "-keyout",
-                "server.key",
-                "-out",
-                "server.csr",
-                "-subj",
-                "/CN=localhost"
-            ],
-        ));
-        fs::write(
-            dir.join("server.ext"),
-            "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost\n",
-        )
-        .unwrap();
-        assert!(openssl(
-            dir,
-            &[
-                "x509",
-                "-req",
-                "-in",
-                "server.csr",
-                "-CA",
-                "ca.pem",
-                "-CAkey",
-                "ca.key",
-                "-CAcreateserial",
-                "-out",
-                "server.pem",
-                "-days",
-                "1",
-                "-extfile",
-                "server.ext"
-            ],
-        ));
-
         let workspace = tempfile::tempdir().unwrap();
         let store = new_store(&workspace.path().join("identity"));
         let request = store.begin_enrollment("agent:test").unwrap();
@@ -694,26 +508,8 @@ mod mtls_handshake {
             .unwrap();
         let identity = store.load().unwrap();
 
-        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        let (stop_tx, stop_rx) = tokio::sync::oneshot::channel::<()>();
-        let tls = ServerTlsConfig::new()
-            .identity(Identity::from_pem(
-                fs::read(dir.join("server.pem")).unwrap(),
-                fs::read(dir.join("server.key")).unwrap(),
-            ))
-            .client_ca_root(Certificate::from_pem(ca.ca_pem()));
-        tokio::spawn(async move {
-            let _ = Server::builder()
-                .tls_config(tls)
-                .unwrap()
-                .add_service(AgentSessionServer::new(AcceptingServer))
-                .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async {
-                    let _ = stop_rx.await;
-                })
-                .await;
-        });
-
+        let state = ServerState::new(MODE_ACK);
+        let (port, stop) = start_server(&ca, Arc::clone(&state)).await;
         let spool = tempfile::tempdir().unwrap();
         let org = OrganizationStore::open(
             spool.path(),
@@ -722,22 +518,7 @@ mod mtls_handshake {
         )
         .await
         .unwrap();
-        let uri = format!("https://127.0.0.1:{}", address.port());
-        let mut client = AgentSyncClient::connect_mtls_with_identity(
-            &uri,
-            &ca.ca_pem(),
-            "localhost",
-            &identity,
-            INSTANCE,
-            [2; 16],
-        )
-        .await
-        .unwrap();
-        let report = tokio::time::timeout(Duration::from_secs(10), client.sync_pending(&org))
-            .await
-            .expect("sync must not hang")
-            .expect("mTLS session with the generated identity must be accepted");
-        assert_eq!(report.remaining, 0);
+        let uri = format!("https://127.0.0.1:{port}");
 
         // Sem identidade de cliente o servidor recusa (nenhuma sessao).
         let anonymous = ClientTlsConfig::new()
@@ -757,6 +538,24 @@ mod mtls_handshake {
             rejected,
             "a client without a certificate must not obtain a session"
         );
-        let _ = stop_tx.send(());
+        assert_eq!(state.sessions.load(Ordering::SeqCst), 0);
+
+        let mut client = AgentSyncClient::connect_mtls_with_identity(
+            &uri,
+            &ca.ca_pem(),
+            "localhost",
+            &identity,
+            INSTANCE,
+            [2; 16],
+        )
+        .await
+        .unwrap();
+        let report = tokio::time::timeout(Duration::from_secs(10), client.sync_pending(&org))
+            .await
+            .expect("sync must not hang")
+            .expect("mTLS session with the generated identity must be accepted");
+        assert_eq!(report.remaining, 0);
+        assert_eq!(state.sessions.load(Ordering::SeqCst), 1);
+        let _ = stop.send(());
     }
 }
