@@ -135,7 +135,10 @@ fn der(tag: u8, parts: &[&[u8]]) -> Vec<u8> {
     match length {
         0..=127 => out.push(length as u8),
         128..=255 => out.extend_from_slice(&[0x81, length as u8]),
-        _ => out.extend_from_slice(&[0x82, (length >> 8) as u8, length as u8]),
+        256..=0xFFFF => out.extend_from_slice(&[0x82, (length >> 8) as u8, length as u8]),
+        // Todo conteudo deste modulo e pequeno e limitado (CN <= 64, SPKI fixo); mais que
+        // isso e bug do chamador e nunca deve ser truncado em silencio.
+        _ => panic!("DER content longer than 65535 bytes is not supported"),
     }
     for part in parts {
         out.extend_from_slice(part);
@@ -243,6 +246,27 @@ mod tests {
         let mut truncated = a.to_vec();
         truncated.truncate(truncated.len() / 2);
         assert_eq!(public_key(&truncated), Err(CsrError::InvalidKey));
+    }
+
+    #[test]
+    fn der_length_encoding_covers_every_form_and_refuses_to_truncate() {
+        for (length, header) in [
+            (0_usize, vec![0x04, 0x00]),
+            (127, vec![0x04, 0x7f]),
+            (128, vec![0x04, 0x81, 0x80]),
+            (255, vec![0x04, 0x81, 0xff]),
+            (256, vec![0x04, 0x82, 0x01, 0x00]),
+            (65_535, vec![0x04, 0x82, 0xff, 0xff]),
+        ] {
+            let encoded = der(0x04, &[&vec![7; length]]);
+            assert_eq!(&encoded[..header.len()], header.as_slice(), "{length}");
+            assert_eq!(encoded.len(), header.len() + length);
+        }
+        let too_long = std::panic::catch_unwind(|| der(0x04, &[&vec![7; 65_536]]));
+        assert!(
+            too_long.is_err(),
+            "lengths above 65535 must not be truncated"
+        );
     }
 
     #[test]

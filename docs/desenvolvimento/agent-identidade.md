@@ -8,7 +8,7 @@ Código: `Tarantula-AGENT/src/csr.rs` (chave e CSR), `src/identity.rs` (armazena
 
 ## Armazenamento protegido
 
-A chave privada nunca sai do AGENT e não existe em claro em disco, argv, ambiente ou log. Ela é selada com AES-256-GCM sob uma chave derivada (HKDF) do **segredo mestre da instância**, que já é protegido pela plataforma:
+A chave privada nunca sai do AGENT e não existe em claro em disco, argv, ambiente ou log (a proteção de memória é parcial, ver "Cópias em memória"). Ela é selada com AES-256-GCM sob uma chave derivada (HKDF) do **segredo mestre da instância**, que já é protegido pela plataforma:
 
 - Windows: segredo mestre cifrado por DPAPI (contexto da conta do serviço), arquivo `master-key.dpapi` criado uma única vez por `identity::init_master_key`.
 - Linux: credencial systemd `tarantula-agent-master-key` (`LoadCredentialEncrypted=`), lida por `from_systemd_credentials`; o AGENT não a cria.
@@ -27,6 +27,10 @@ Formato: `TAI1 | tipo | nonce(12, aleatório) | cifra+tag`; AAD = rótulo, tipo 
 Estados e quedas: `begin_enrollment` é idempotente (reutiliza a chave pendente; o SERVER vê sempre a mesma chave pública). `install_certificate` só aceita folha que certifica a chave pendente, que não seja CA, com 1 a 8 certificados e até 64 KiB; grava a instalada sem substituir nada (`hard_link`) e só depois remove a pendente. Queda entre as duas etapas: na abertura, a instalada vence depois de provar que abre. Reaplicar a mesma resposta é idempotente; outra folha é recusada (`AlreadyEnrolled`). Chave pendente ou instalada corrompida nunca é substituída em silêncio.
 
 Leitura segura: recusa symlink, tipo inesperado, arquivo > 128 KiB e (Unix) permissão de grupo/outros; compara `dev/ino` entre `lstat` e o arquivo aberto; no Windows abre sem seguir reparse point. Escrita: temporário `create_new` modo 0600 → `fsync` → `hard_link` (nunca substitui) → `fsync` do diretório.
+
+## Cópias em memória (zeroização parcial)
+
+Os buffers que o código do AGENT controla são `Zeroizing` (PKCS#8 devolvido por `generate_pkcs8`, resultado de `unseal`, PEM da chave de `pem_encode`, `ClientTlsIdentity.private_key_pem`, texto claro montado em `install_certificate`; a cópia de trabalho de `seal` é zerada à mão). **Existem cópias que não são zeradas e estão fora do controle desta camada**: o `Document` PKCS#8 criado pelo `ring` (descartado sem zerar) e o par `EcdsaKeyPair` e a chave expandida mantidos pelo `ring`; o `Identity::from_pem` do tonic copia o PEM da chave para buffers próprios e o rustls guarda a chave analisada pelo tempo de vida da conexão; o `Vec` intermediário de `to_vec()` em `read_regular` contém só texto cifrado. O processo, portanto, não oferece garantia contra leitura de memória (dump, swap, núcleo) por quem já controla a conta do serviço; a mitigação é o isolamento do processo/conta e `RLIMIT_CORE`/swap criptografado do host (OND-07), não a zeroização.
 
 ## Dependências (política P-01)
 

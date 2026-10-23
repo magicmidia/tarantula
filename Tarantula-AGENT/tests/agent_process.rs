@@ -192,6 +192,12 @@ source_uncertainty_ms = 50
     }
 
     fn spawn(&self, subcommand: &str) -> Agent {
+        self.spawn_with(subcommand, true)
+    }
+
+    /// `credentials = false` omite `CREDENTIALS_DIRECTORY`: um processo que lesse
+    /// o segredo mestre antes de qualquer outra coisa falharia com codigo 4.
+    fn spawn_with(&self, subcommand: &str, credentials: bool) -> Agent {
         let log_path = self.root.path().join(format!("stderr-{}.log", unique()));
         let mut command = Command::new(env!("CARGO_BIN_EXE_tarantula-agent"));
         command
@@ -201,7 +207,7 @@ source_uncertainty_ms = 50
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::from(fs::File::create(&log_path).unwrap()));
-        if let Some(directory) = &self.credentials {
+        if let Some(directory) = self.credentials.as_ref().filter(|_| credentials) {
             command.env("CREDENTIALS_DIRECTORY", directory);
         }
         // Grupo proprio: o Ctrl+Break de teste atinge so o AGENT, nunca o runner.
@@ -358,6 +364,36 @@ fn check_accepts_a_valid_configuration_and_rejects_bad_input_with_distinct_exit_
     assert_eq!(missing.status.code(), Some(3));
 }
 
+/// Sonda executada em subprocesso por `a_missing_platform_capability_fails_when_required`.
+#[test]
+fn platform_probe() {
+    if std::env::var_os("TARANTULA_TEST_PROBE").is_some() {
+        common::platform_unavailable("probe capability");
+    }
+}
+
+#[test]
+fn a_missing_platform_capability_fails_when_required_and_skips_otherwise() {
+    let run = |require: bool| {
+        let mut command = Command::new(std::env::current_exe().unwrap());
+        command
+            .args(["--exact", "platform_probe", "--nocapture"])
+            .env("TARANTULA_TEST_PROBE", "1")
+            .env_remove("TARANTULA_TEST_REQUIRE_PLATFORM");
+        if require {
+            command.env("TARANTULA_TEST_REQUIRE_PLATFORM", "1");
+        }
+        command.output().unwrap().status.success()
+    };
+    assert!(
+        run(false),
+        "without the variable the capability gap only skips"
+    );
+    assert!(
+        !run(true),
+        "with TARANTULA_TEST_REQUIRE_PLATFORM=1 the gap must fail"
+    );
+}
 #[test]
 fn init_creates_the_private_state_directory_and_never_replaces_the_master_key() {
     let harness = Harness::new(&[("org-a", 1)], false);
@@ -577,6 +613,44 @@ async fn kill_dash_nine_during_sync_preserves_every_pending_event_and_restart_de
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_second_process_on_the_same_state_directory_exits_8_before_touching_anything() {
+    let harness = Harness::new(&[("org-a", 1)], true);
+    let expected = harness.seed("org-a", 1, 3).await;
+    let mut first = harness.spawn("run");
+    wait_until(Duration::from_secs(20), "first agent started", || {
+        first.log().contains("agent_started")
+    })
+    .await;
+
+    // Sem credencial: se o segundo lesse o segredo mestre antes da trava, sairia com 4 (ou
+    // seguiria rodando no Windows); sair com 8 prova que a trava vem antes de segredo,
+    // identidade e spool.
+    let mut second = harness.spawn_with("run", false);
+    let status = second.wait_exit(Duration::from_secs(20)).await;
+    assert_eq!(status.code(), Some(8), "{}", second.log());
+    let log = second.log();
+    assert!(log.contains("instance_locked"), "{log}");
+    assert!(!log.contains("agent_started"), "{log}");
+
+    // `init` tambem respeita a trava.
+    let mut init = harness.spawn_with("init", false);
+    assert_eq!(
+        init.wait_exit(Duration::from_secs(20)).await.code(),
+        Some(8)
+    );
+
+    // O primeiro segue integro e a trava morre com ele (kill -9): outro processo assume.
+    assert!(first.child.try_wait().unwrap().is_none(), "{}", first.log());
+    first.kill_abruptly();
+    assert_eq!(harness.pending("org-a").await, expected);
+    let mut third = harness.spawn("run");
+    wait_until(Duration::from_secs(20), "agent after lock release", || {
+        third.log().contains("agent_started")
+    })
+    .await;
+    third.kill_abruptly();
+}
+#[tokio::test(flavor = "multi_thread")]
 async fn unreachable_server_keeps_the_agent_running_and_the_pending_events_intact() {
     let harness = Harness::new(&[("org-a", 1)], true);
     let expected = harness.seed("org-a", 1, 5).await;
@@ -641,7 +715,9 @@ async fn a_stop_signal_stops_the_process_cleanly_with_exit_code_zero_after_drain
     })
     .await;
     let Some(signal_name) = send_stop_signal(&agent) else {
-        eprintln!("no console is attached to the test runner; console stop signal not exercised");
+        common::platform_unavailable(
+            "a console is attached to the test runner (console stop signal)",
+        );
         return;
     };
     let status = agent.wait_exit(Duration::from_secs(30)).await;

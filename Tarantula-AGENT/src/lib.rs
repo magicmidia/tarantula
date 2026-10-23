@@ -1,6 +1,7 @@
 pub mod config;
 pub mod csr;
 pub mod identity;
+pub mod instance_lock;
 pub mod key_provider;
 pub mod log;
 pub mod nts_time;

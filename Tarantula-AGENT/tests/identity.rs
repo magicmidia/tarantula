@@ -5,6 +5,7 @@
 use std::{
     fs,
     path::{Path, PathBuf},
+    process::Command,
     sync::{Arc, Barrier},
     time::Duration,
 };
@@ -436,25 +437,30 @@ mod unix_permissions {
 mod windows_links {
     use super::*;
 
+    /// Juncao NTFS (reparse point criavel sem privilegio) no lugar do arquivo selado.
     #[test]
-    fn symlinked_key_file_is_refused_when_the_platform_allows_creating_links() {
+    fn a_reparse_point_in_place_of_the_key_file_is_refused() {
         let workspace = tempfile::tempdir().unwrap();
         let dir = workspace.path().join("identity");
         let store = new_store(&dir);
         store.begin_enrollment("agent:test").unwrap();
         let victim = workspace.path().join("victim");
-        fs::copy(dir.join("identity.pending"), &victim).unwrap();
+        fs::create_dir(&victim).unwrap();
         fs::remove_file(dir.join("identity.pending")).unwrap();
-        if std::os::windows::fs::symlink_file(&victim, dir.join("identity.pending")).is_err() {
-            eprintln!("symlink creation requires privilege here; negative not exercised");
-            return;
-        }
+        let created = Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(dir.join("identity.pending"))
+            .arg(&victim)
+            .output()
+            .unwrap()
+            .status
+            .success();
+        assert!(created, "mklink /J must work without privilege");
         assert!(matches!(
             store.begin_enrollment("agent:test"),
             Err(IdentityError::InsecurePath)
         ));
     }
-
     #[test]
     fn dpapi_protected_master_key_round_trips_and_is_never_recreated() {
         let workspace = tempfile::tempdir().unwrap();

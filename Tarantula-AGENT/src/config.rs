@@ -358,9 +358,9 @@ fn checked_path(field: &'static str, value: &str, kind: PathKind) -> Result<Path
         }
         #[cfg(unix)]
         if kind == PathKind::Directory
-            && std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o022 != 0
+            && std::os::unix::fs::PermissionsExt::mode(&metadata.permissions()) & 0o077 != 0
         {
-            return Err(invalid(field, "must not be writable by group or others"));
+            return Err(invalid(field, "must not be accessible by group or others"));
         }
     }
     Ok(path)
@@ -398,6 +398,8 @@ mod tests {
     fn valid_with(dir: &Path) -> String {
         let state = dir.join("state");
         fs::create_dir_all(&state).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
         let ca = dir.join("ca.pem");
         fs::write(&ca, "x").unwrap();
         // Em TOML, aspas simples = string literal (sem escapes de barra invertida).
@@ -683,13 +685,14 @@ binding_revision = 7
         let real_ca = dir.path().join("ca.pem");
         let link_state = dir.path().join("state-link");
         let link_ca = dir.path().join("ca-link.pem");
-        let linked = fs::read_dir(dir.path()).is_ok()
-            && link(&real_state, &link_state, true)
-            && link(&real_ca, &link_ca, false);
-        if !linked {
-            eprintln!("symlink creation unavailable on this host; negative not exercised");
-            return;
-        }
+        // Windows so cria link sem privilegio para diretorio (juncao): o link do
+        // certificado aponta para um diretorio; em Unix, para o proprio arquivo.
+        let ca_target = if cfg!(windows) { &real_state } else { &real_ca };
+        assert!(
+            link_dir(&real_state, &link_state),
+            "directory link must be creatable"
+        );
+        assert!(link_dir(ca_target, &link_ca), "link must be creatable");
         let with_state_link = replaced(
             &base,
             &real_state.display().to_string(),
@@ -789,20 +792,24 @@ binding_revision = 7
         fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(Config::load(&path).is_ok());
 
+        // O diretorio de estado guarda a identidade e os spools: qualquer acesso de
+        // grupo/outros (nao so escrita) e recusado, como no diretorio de identidade.
         let state = dir.path().join("state");
-        fs::set_permissions(&state, fs::Permissions::from_mode(0o777)).unwrap();
-        assert!(matches!(
-            Config::load(&path),
-            Err(ConfigError::Invalid {
-                field: "agent.state_dir",
-                ..
-            })
-        ));
-    }
-
-    #[cfg(unix)]
-    fn link(target: &Path, link: &Path, _dir: bool) -> bool {
-        std::os::unix::fs::symlink(target, link).is_ok()
+        for mode in [0o777, 0o770, 0o750, 0o705, 0o701, 0o740] {
+            fs::set_permissions(&state, fs::Permissions::from_mode(mode)).unwrap();
+            assert!(
+                matches!(
+                    Config::load(&path),
+                    Err(ConfigError::Invalid {
+                        field: "agent.state_dir",
+                        ..
+                    })
+                ),
+                "{mode:o}"
+            );
+        }
+        fs::set_permissions(&state, fs::Permissions::from_mode(0o700)).unwrap();
+        assert!(Config::load(&path).is_ok());
     }
 
     /// Diretorio-link sem privilegio: symlink no Unix, juncao NTFS no Windows
@@ -852,14 +859,6 @@ binding_revision = 7
                 "{}",
                 through.display()
             );
-        }
-    }
-    #[cfg(windows)]
-    fn link(target: &Path, link: &Path, dir: bool) -> bool {
-        if dir {
-            std::os::windows::fs::symlink_dir(target, link).is_ok()
-        } else {
-            std::os::windows::fs::symlink_file(target, link).is_ok()
         }
     }
 }

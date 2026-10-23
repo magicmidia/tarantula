@@ -25,6 +25,16 @@ use tonic::{
     transport::{Certificate, Identity, Server, ServerTlsConfig},
 };
 
+/// Capacidade da plataforma ausente no host de teste (ex.: console para Ctrl+Break).
+/// Com `TARANTULA_TEST_REQUIRE_PLATFORM=1` a ausencia FALHA o teste em vez de pular.
+pub fn platform_unavailable(what: &str) {
+    assert!(
+        std::env::var("TARANTULA_TEST_REQUIRE_PLATFORM").as_deref() != Ok("1"),
+        "TARANTULA_TEST_REQUIRE_PLATFORM=1 but the platform capability is missing: {what}"
+    );
+    eprintln!("skipped: {what}");
+}
+
 pub fn openssl(directory: &Path, arguments: &[&str]) -> bool {
     Command::new("openssl")
         .current_dir(directory)

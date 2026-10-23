@@ -44,13 +44,15 @@ binding_revision = 1         # provisório: até o enrollment completo (02-T12) 
 
 Falha fechada com código 3 e mensagem `campo: motivo` (nunca o conteúdo do arquivo): campo desconhecido ou ausente, tipo errado, URL não-`https`, credenciais/caminho/consulta na URL, porta 0 ou >65535, caminho relativo ou com `.`/`..`/NUL, symlink ou junção NTFS em qualquer componente existente, tipo de arquivo errado, arquivo de configuração > 1 MiB, não-UTF-8 ou (Unix) gravável por grupo/outros, diretório de estado gravável por grupo/outros, organização repetida, `binding_revision` 0.
 
+Instância única: `run` e `init` (e o futuro `enroll`) tomam, antes de ler segredo, identidade ou spool, o bloqueio exclusivo `File::try_lock` de `state_dir/agent.lock` (flock/LockFileEx, sem dependência nova), mantido até o fim do processo e liberado pelo sistema se ele morrer (`kill -9`). Segundo processo: log `instance_locked` e código 8. `check` não trava. O `state_dir` deve ter modo 0700 no Unix (qualquer acesso de grupo/outros é recusado).
+
 Layout em `state_dir`: `identity/` (identidade selada), `orgs/<organização>/state.sqlite` (um spool cifrado por organização, chave derivada do segredo mestre) e, no Windows, `master-key.dpapi`.
 
 ## Supervisor
 
 1. Lê o certificado raiz do SERVER, abre a identidade (exige estado `Installed`) e **todos** os stores. Se qualquer store não abrir (chave diferente, base de outra instalação, corrompida), nada é iniciado (código 5): evita servir parte das organizações sem que o operador perceba.
 2. Inicia um `run_organization_service` por organização, com a `binding_revision` e o store dela; as organizações compartilham apenas a identidade, o `boot_id` da execução (aleatório por processo) e a fonte NTS.
-3. Se o serviço de uma organização falhar, só ele é reiniciado, com recuo 1 s dobrando até 60 s (volta a 1 s após 60 s saudáveis). Falha de sincronização com o SERVER não é falha do serviço: registra `sync_unavailable` uma vez por transição e mantém coleta e spool.
+3. Se o serviço de uma organização **terminar com erro**, só ele é reiniciado, com recuo 1 s dobrando até 60 s (volta a 1 s após 60 s saudáveis). Falha de sincronização com o SERVER não é falha do serviço: registra `sync_unavailable` uma vez por transição e mantém coleta e spool. **Pânico** em uma tarefa de organização é fatal: estado desconhecido, então o supervisor aciona o desligamento das demais, aguarda e sai com código 1 (`organization_task_panicked`); não há reinício automático após pânico.
 4. Desligamento: o sinal vira um `watch` compartilhado. O supervisor aguarda até 10 s; o que restar é cancelado (cancelar uma sincronização é seguro: recibos são idempotentes e o spool é SQLite `synchronous=FULL`) e os stores são fechados.
 
 ### Códigos de saída
@@ -61,10 +63,11 @@ Layout em `state_dir`: `identity/` (identidade selada), `orgs/<organização>/st
 | 1 | falha interna (runtime, sinais, gerador aleatório, todos os serviços pararam) |
 | 2 | uso incorreto da linha de comando |
 | 3 | configuração inválida |
-| 4 | identidade ou segredo mestre ausente/ilegível, ou `init` recusando substituir o segredo |
+| 4 | identidade ou segredo mestre ausente/ilegível, `state_dir`/`agent.lock` inutilizável, ou `init` recusando substituir o segredo |
 | 5 | store de organização não abre |
 | 6 | certificado raiz do SERVER inutilizável |
 | 7 | configuração da fonte de tempo inválida |
+| 8 | outra instância já usa o `state_dir` (trava `agent.lock`) |
 
 ### Logs
 
@@ -95,7 +98,7 @@ TimeoutStopSec=30
 Restart=on-failure
 RestartSec=5
 # Configuração/identidade/store/raiz/tempo inválidos não melhoram sozinhos: não reiniciar em laço.
-RestartPreventExitStatus=2 3 4 5 6 7
+RestartPreventExitStatus=2 3 4 5 6 7 8
 NoNewPrivileges=yes
 ProtectSystem=strict
 ProtectHome=yes
@@ -110,6 +113,21 @@ Criação da credencial (32 bytes aleatórios): `head -c 32 /dev/urandom | syste
 ### Windows
 
 `run` roda em primeiro plano e já trata Ctrl+C, Ctrl+Break, fechamento de console e desligamento do sistema. Execute `init` e `run` com a mesma conta (DPAPI). **Serviço SCM (`sc.exe`) não implementado**: exige `StartServiceCtrlDispatcher` e prova com `sc create`, que precisa de elevação e altera configuração do sistema; o ambiente de desenvolvimento não está elevado. Proposta: adotar a crate `windows-service` (MIT/Apache-2.0; não é criptografia nem rede; não está no cache offline atual) ou código sobre `windows-sys` já presente, na tarefa 07, com prova em Windows Server 2025.
+
+## Testes dependentes da plataforma
+
+Casos que só podem ser exercidos com uma capacidade do host (hoje: console anexado ao runner para enviar Ctrl+Break) pulam com aviso por padrão. Com `TARANTULA_TEST_REQUIRE_PLATFORM=1` a ausência da capacidade **falha** o teste (`tests/common::platform_unavailable`). Os negativos de link usam symlink no Unix e junção NTFS no Windows (sem privilégio), então não pulam. Rode `TARANTULA_TEST_REQUIRE_PLATFORM=1 cargo test --workspace --offline` no Windows e `TARANTULA_TEST_REQUIRE_PLATFORM=1` no `tools/agent-linux-test.py` (a variável é repassada pelo runner) em CI/gates.
+
+## Dívida conhecida
+
+Itens da revisão do Sênior aceitos como dívida (os identificadores B4, B5, B7 e B8 foram citados sem o texto original; as entradas abaixo são a minha leitura do código e devem ser reconciliadas com o relatório do Sênior):
+
+- B4/B5/B7/B8: pendentes de reconciliação com o relatório do Sênior.
+- Windows: ACL do `state_dir` não é definida (instalador, OND-07); o dono do `state_dir` não é verificado no Unix.
+- Sem rotação/arquivo de log; sem `enroll`/`status`/`diag`; serviço SCM não implementado.
+- Corrida `lstat`→`open` coberta só pela comparação `dev/ino`, sem teste determinístico.
+- Reinício por falha de serviço de organização sem teste de laço completo (apenas a função de recuo).
+- A `binding_revision` vem da configuração até o 02-T12.
 
 ## Provas e limites
 

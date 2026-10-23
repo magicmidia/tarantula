@@ -8,7 +8,8 @@
 //! contem e o segredo mestre vem do DPAPI (Windows) ou da credencial systemd.
 //! Codigos de saida: 0 ok/desligamento pedido, 1 falha interna, 2 uso,
 //! 3 configuracao invalida, 4 identidade/segredo ausente ou ilegivel,
-//! 5 store de organizacao, 6 certificado raiz do SERVER, 7 fonte de tempo.
+//! 5 store de organizacao, 6 certificado raiz do SERVER, 7 fonte de tempo,
+//! 8 outra instancia ja usa o diretorio de estado (trava `agent.lock`).
 
 use std::{
     ffi::OsString,
@@ -18,6 +19,7 @@ use std::{
 
 use tarantula_agent::{
     config::Config,
+    instance_lock::{InstanceLock, LockError},
     log::{Field, Logger},
     supervisor::{self, SupervisorError},
 };
@@ -84,6 +86,10 @@ fn initialize(config: &Config, log: &Logger) -> ExitCode {
         log.error("init_failed", &[("reason", Field::Str(&error.to_string()))]);
         return ExitCode::from(1);
     }
+    let _lock = match acquire_lock(config, log) {
+        Ok(lock) => lock,
+        Err(code) => return code,
+    };
     #[cfg(windows)]
     if let Err(error) = tarantula_agent::identity::init_master_key(&config.state_dir) {
         log.error("init_failed", &[("reason", Field::Str(&error.to_string()))]);
@@ -101,7 +107,26 @@ fn create_state_dir(path: &Path) -> std::io::Result<()> {
     builder.create(path)
 }
 
+/// Trava de instancia unica: antes de ler segredo, identidade ou spool.
+fn acquire_lock(config: &Config, log: &Logger) -> Result<InstanceLock, ExitCode> {
+    InstanceLock::acquire(&config.state_dir).map_err(|error| {
+        let event = match error {
+            LockError::Busy => "instance_locked",
+            LockError::Unavailable => "instance_lock_unavailable",
+        };
+        log.error(event, &[("reason", Field::Str(&error.to_string()))]);
+        ExitCode::from(match error {
+            LockError::Busy => 8,
+            LockError::Unavailable => 4,
+        })
+    })
+}
+
 fn run(config: Config, log: Logger) -> ExitCode {
+    let _lock = match acquire_lock(&config, &log) {
+        Ok(lock) => lock,
+        Err(code) => return code,
+    };
     let master = match supervisor::load_master_key(&config) {
         Ok(master) => master,
         Err(error) => return fail(&log, &error),

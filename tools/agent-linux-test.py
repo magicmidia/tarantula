@@ -12,6 +12,7 @@ ficam sem TARANTULA_TEST_* e se auto-ignoram.
 """
 from __future__ import annotations
 
+import os
 import shlex
 import sys
 
@@ -28,7 +29,11 @@ def main() -> int:
         "cargo test -p tarantula-agent --offline --locked --no-fail-fast "
         + " ".join(shlex.quote(argument) for argument in arguments)
     )
-    result = run(script, extra_podman_args=["-v", f"{VOLUME}:/tmp/target"])
+    extra = ["-v", f"{VOLUME}:/tmp/target"]
+    # Repassa o interruptor de testes dependentes de plataforma (nao e segredo).
+    if os.environ.get("TARANTULA_TEST_REQUIRE_PLATFORM"):
+        extra += ["-e", f"TARANTULA_TEST_REQUIRE_PLATFORM={os.environ['TARANTULA_TEST_REQUIRE_PLATFORM']}"]
+    result = run(script, extra_podman_args=extra)
     return result.returncode
 
 

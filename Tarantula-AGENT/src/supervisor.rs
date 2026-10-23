@@ -46,6 +46,8 @@ pub enum SupervisorError {
     Random,
     /// Todos os servicos de organizacao terminaram sem pedido de desligamento.
     Stopped,
+    /// Uma tarefa de organizacao entrou em panico: estado desconhecido, parada fatal.
+    TaskPanicked,
 }
 
 impl SupervisorError {
@@ -56,7 +58,7 @@ impl SupervisorError {
             Self::Store { .. } => 5,
             Self::RootCertificate => 6,
             Self::TimeSource => 7,
-            Self::Random | Self::Stopped => 1,
+            Self::Random | Self::Stopped | Self::TaskPanicked => 1,
         }
     }
 }
@@ -76,6 +78,7 @@ impl fmt::Display for SupervisorError {
             Self::TimeSource => formatter.write_str("NTS time source configuration is invalid"),
             Self::Random => formatter.write_str("random number generator unavailable"),
             Self::Stopped => formatter.write_str("all organization services stopped unexpectedly"),
+            Self::TaskPanicked => formatter.write_str("an organization task panicked"),
         }
     }
 }
@@ -88,7 +91,7 @@ impl std::error::Error for SupervisorError {}
 pub async fn run(
     config: Config,
     master: MasterKeyProvider,
-    mut shutdown: watch::Receiver<bool>,
+    shutdown: watch::Receiver<bool>,
     log: Logger,
 ) -> Result<(), SupervisorError> {
     let root_pem = Arc::new(read_root_certificate(&config.server.root_certificate)?);
@@ -163,40 +166,73 @@ pub async fn run(
         scheduler_interval: config.scheduler_interval,
         log: log.clone(),
     });
+    // Os servicos obedecem ao canal interno: o supervisor o aciona tanto no
+    // pedido externo de desligamento quanto ao detectar falha fatal de uma tarefa.
+    let (internal_stop, internal_receiver) = watch::channel(false);
     let mut tasks = JoinSet::new();
     for (organization, store) in &stores {
         tasks.spawn(organization_loop(
             Arc::clone(&context),
             organization.clone(),
             Arc::clone(store),
-            shutdown.clone(),
+            internal_receiver.clone(),
         ));
     }
 
-    let mut unexpected_stop = false;
+    let outcome = supervise(tasks, shutdown, internal_stop, &log).await;
+    drop(context);
+    for (_, store) in stores {
+        if let Ok(store) = Arc::try_unwrap(store) {
+            store.close().await;
+        }
+    }
+    log.info("shutdown_complete", &[]);
+    outcome
+}
+
+/// Espera o pedido externo de parada ou o fim de alguma tarefa. Panico de uma
+/// tarefa de organizacao e FATAL (estado desconhecido): aciona o desligamento
+/// das demais e devolve erro (codigo 1) em vez de seguir com organizacoes
+/// silenciosamente paradas. Depois espera `SHUTDOWN_GRACE` e cancela o resto.
+async fn supervise(
+    mut tasks: JoinSet<()>,
+    mut external: watch::Receiver<bool>,
+    internal_stop: watch::Sender<bool>,
+    log: &Logger,
+) -> Result<(), SupervisorError> {
+    let mut failure = None;
     loop {
         // `changed()` so enxerga mudancas futuras; um pedido anterior vale tambem.
-        if *shutdown.borrow_and_update() {
+        if *external.borrow_and_update() {
             break;
         }
         tokio::select! {
             biased;
-            changed = shutdown.changed() => {
-                if changed.is_err() || *shutdown.borrow_and_update() {
+            changed = external.changed() => {
+                if changed.is_err() || *external.borrow_and_update() {
                     break;
                 }
             }
             finished = tasks.join_next() => {
                 match finished {
                     Some(Ok(())) => {}
-                    Some(Err(_)) => log.error("organization_task_panicked", &[]),
-                    None => { unexpected_stop = true; break; }
+                    Some(Err(_)) => {
+                        log.error("organization_task_panicked", &[]);
+                        failure = Some(SupervisorError::TaskPanicked);
+                        break;
+                    }
+                    None => {
+                        log.error("all_organization_tasks_stopped", &[]);
+                        failure = Some(SupervisorError::Stopped);
+                        break;
+                    }
                 }
             }
         }
     }
 
     log.info("shutdown_started", &[]);
+    let _ = internal_stop.send(true);
     let drained = tokio::time::timeout(SHUTDOWN_GRACE, async {
         while tasks.join_next().await.is_some() {}
     })
@@ -209,20 +245,8 @@ pub async fn run(
         tasks.abort_all();
         while tasks.join_next().await.is_some() {}
     }
-    drop(context);
-    for (_, store) in stores {
-        if let Ok(store) = Arc::try_unwrap(store) {
-            store.close().await;
-        }
-    }
-    log.info("shutdown_complete", &[]);
-    if unexpected_stop {
-        log.error("all_organization_tasks_stopped", &[]);
-        return Err(SupervisorError::Stopped);
-    }
-    Ok(())
+    failure.map_or(Ok(()), Err)
 }
-
 struct Context {
     server_uri: String,
     server_name: String,
@@ -378,7 +402,61 @@ pub fn load_master_key(config: &Config) -> Result<MasterKeyProvider, SupervisorE
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
     use super::*;
+
+    /// Servico injetado que obedece ao canal interno de parada.
+    async fn obedient(mut stop: watch::Receiver<bool>, stopped: Arc<AtomicBool>) {
+        let _ = stop.wait_for(|requested| *requested).await;
+        stopped.store(true, Ordering::SeqCst);
+    }
+
+    #[tokio::test]
+    async fn a_panicking_organization_task_is_fatal_and_stops_the_others() {
+        let (log, buffer) = Logger::memory();
+        let (_external_tx, external) = watch::channel(false);
+        let (internal_tx, internal_rx) = watch::channel(false);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let mut tasks = JoinSet::new();
+        tasks.spawn(obedient(internal_rx.clone(), Arc::clone(&stopped)));
+        tasks.spawn(async { panic!("injected organization service panic") });
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            supervise(tasks, external, internal_tx, &log),
+        )
+        .await
+        .expect("a panic must end supervision, not be ignored");
+        let error = outcome.unwrap_err();
+        assert!(matches!(error, SupervisorError::TaskPanicked), "{error}");
+        assert_eq!(error.exit_code(), 1);
+        assert!(
+            stopped.load(Ordering::SeqCst),
+            "healthy tasks must be told to stop"
+        );
+        let log = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+        assert!(log.contains("organization_task_panicked"), "{log}");
+    }
+
+    #[tokio::test]
+    async fn an_external_stop_request_ends_supervision_cleanly() {
+        let (log, _buffer) = Logger::memory();
+        let (external_tx, external) = watch::channel(false);
+        let (internal_tx, internal_rx) = watch::channel(false);
+        let stopped = Arc::new(AtomicBool::new(false));
+        let mut tasks = JoinSet::new();
+        tasks.spawn(obedient(internal_rx, Arc::clone(&stopped)));
+        external_tx.send(true).unwrap();
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            supervise(tasks, external, internal_tx, &log),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(stopped.load(Ordering::SeqCst));
+    }
 
     #[test]
     fn restart_delay_doubles_to_a_cap_and_resets_only_after_a_healthy_run() {
