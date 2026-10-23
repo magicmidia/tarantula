@@ -2,6 +2,7 @@
 
 namespace App\Http\Controllers;
 
+use App\Http\Controllers\Concerns\SendsServerMutations;
 use App\Services\ServerApi;
 use Illuminate\Http\Client\Response as ServerResponse;
 use Illuminate\Http\RedirectResponse;
@@ -12,6 +13,8 @@ use Inertia\Response;
 
 class OrganizationController extends Controller
 {
+    use SendsServerMutations;
+
     public function store(Request $request, ServerApi $api): RedirectResponse
     {
         $input = $request->validate([
@@ -84,6 +87,32 @@ class OrganizationController extends Controller
         }
 
         return redirect($this->landing())->with('success', 'Estado da organização atualizado pelo SERVER.');
+    }
+
+    /**
+     * W1: renomear (PATCH com If-Match). Nome duplicado (409 `organization_name_exists`, sem distinguir caixa) vira erro do
+     * campo `name`; só o administrador global renomeia, e o SERVER decide.
+     */
+    public function rename(Request $request, string $organizationId, ServerApi $api): RedirectResponse
+    {
+        $input = $request->validate([
+            'name' => ['required', 'string', 'max:160'],
+            'revision' => ['required', 'integer', 'min:1'],
+            'idempotency_key' => self::idempotencyKeyRules(),
+        ]);
+        $result = $this->mutate($request, $api, 'PATCH', '/api/v1/organizations/'.rawurlencode($organizationId), ['name' => $input['name']], [
+            'If-Match' => '"'.$input['revision'].'"',
+            'Idempotency-Key' => $input['idempotency_key'],
+        ], 'organization', ['name'], [
+            'organization_name_exists' => ['name', 'Já existe uma organização com este nome (maiúsculas e minúsculas não diferenciam).'],
+            403 => ['organization', 'Somente um administrador global pode renomear organizações.'],
+            404 => ['organization', 'A organização não existe nesta instalação.'],
+            409 => ['organization', 'A chave de operação foi reutilizada com dados diferentes. Recarregue a página e tente de novo.'],
+            412 => ['organization', 'A organização foi alterada desde a leitura. Atualize a lista.'],
+            428 => ['organization', 'A organização foi alterada desde a leitura. Atualize a lista.'],
+        ]);
+
+        return $result instanceof RedirectResponse ? $result : redirect($this->landing())->with('success', 'Organização renomeada pelo SERVER.');
     }
 
     public function index(Request $request, ServerApi $api): Response|RedirectResponse

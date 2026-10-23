@@ -36,6 +36,14 @@ abstract class Controller
         'not_active' => 'O AGENT escolhido não tem vínculo ativo com a organização.',
         'unknown_timezone' => 'Fuso horário desconhecido.',
         'conflicts_with_clear' => 'Não é possível alterar e limpar o campo ao mesmo tempo.',
+        // --- W1 (contas, sessões e permissões do operador) ---
+        'immutable' => 'Este campo não pode ser alterado.',
+        'not_editable' => 'Este campo não pode ser alterado aqui.',
+        'before_start' => 'A validade deve terminar depois do início.',
+        'exceeds_ceiling' => 'A validade passa do teto permitido para esta permissão.',
+        'not_operator' => 'A conta escolhida não é um operador ativo desta organização.',
+        'unknown_site' => 'O site escolhido não existe nesta organização.',
+        'unknown_asset' => 'O ativo escolhido não existe nesta organização.',
     ];
 
     /**

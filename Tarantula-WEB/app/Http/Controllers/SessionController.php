@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Services\ServerApi;
+use App\Support\ClientInfo;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Inertia\Inertia;
@@ -32,7 +33,11 @@ class SessionController extends Controller
         ]);
 
         try {
-            $response = $api->request(slow: true)->post('/api/v1/auth/login', $input);
+            // W1: X-Client-Info (01R-T3) = só navegador e sistema, para a pessoa reconhecer a sessão na lista; nada de IP.
+            $clientInfo = ClientInfo::fromUserAgent($request->userAgent());
+            $response = $api->request(slow: true)
+                ->withHeaders($clientInfo === null ? [] : ['X-Client-Info' => $clientInfo])
+                ->post('/api/v1/auth/login', $input);
         } catch (\Throwable) {
             return back()->withErrors(['service' => 'O SERVER não está disponível. Tente novamente.'])->onlyInput('username');
         }

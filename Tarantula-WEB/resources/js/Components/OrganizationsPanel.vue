@@ -21,12 +21,32 @@ const statusError = ref('');
 const loading = useNavigating();
 const form = useForm({ name: '', idempotency_key: window.crypto.randomUUID() as string });
 const errors = computed(() => form.errors as Record<string, string>);
+// W1: renomear (PATCH com If-Match). O nome duplicado volta do SERVER como erro do campo.
+const renaming = ref<Organization | null>(null);
+const rename = useForm({ name: '', revision: 1, idempotency_key: '' });
+const renameErrors = computed(() => rename.errors as Record<string, string>);
 const canManage = computed(() => props.user?.is_global_administrator === true);
 
 function closeCreate() { createOpen.value = false; form.clearErrors(); }
 async function createOrganization() {
   form.idempotency_key = await idempotencyKey('organization-create', { name: form.name });
   form.post('/organizations', { onSuccess: () => { forgetIdempotencyKey('organization-create'); createOpen.value = false; form.reset(); form.idempotency_key = window.crypto.randomUUID(); } });
+}
+function startRename(organization: Organization) {
+  rename.clearErrors();
+  rename.name = organization.name;
+  renaming.value = organization;
+}
+async function renameOrganization() {
+  const organization = renaming.value;
+  if (!organization || rename.name === organization.name) return;
+  const scope = `organization-rename:${organization.id}`;
+  const sent = { name: rename.name, revision: organization.revision };
+  const key = await idempotencyKey(scope, sent);
+  rename.transform(() => ({ ...sent, idempotency_key: key })).patch(`/organizations/${encodeURIComponent(organization.id)}/name`, {
+    preserveScroll: true,
+    onSuccess: () => { forgetIdempotencyKey(scope); renaming.value = null; },
+  });
 }
 function changeStatus(organization: Organization) {
   const status = organization.status === 'active' ? 'suspended' : 'active';
@@ -69,6 +89,7 @@ function changeStatus(organization: Organization) {
         <Link class="ui-btn ui-btn-outline" :href="`/organizations/${encodeURIComponent(organization.id)}/members`">Membros</Link>
         <Dropdown v-if="canManage" :label="`Ações de ${organization.name}`" menu>
           <template #default="{ close }">
+            <button class="menu-item" type="button" role="menuitem" @click="close(); startRename(organization)">Renomear organização</button>
             <button class="menu-item" type="button" role="menuitem" :data-danger="organization.status === 'active' || undefined" @click="close(); changeStatus(organization)">{{ organization.status === 'active' ? 'Suspender organização' : 'Reativar organização' }}</button>
           </template>
         </Dropdown>
@@ -93,6 +114,26 @@ function changeStatus(organization: Organization) {
           <div class="dlg-actions">
             <button class="ui-btn ui-btn-outline ui-btn-lg" type="button" @click="closeCreate">Cancelar</button>
             <button class="ui-btn ui-btn-primary ui-btn-lg" type="submit" :disabled="form.processing">{{ form.processing ? 'Salvando…' : 'Criar organização' }}</button>
+          </div>
+        </div>
+      </form>
+    </ModalDialog>
+
+    <ModalDialog v-if="renaming" title="Renomear organização" subtitle="O nome é único na instalação, sem diferenciar maiúsculas de minúsculas." @close="renaming = null">
+      <form @submit.prevent="renameOrganization">
+        <div class="dlg-body">
+          <div class="field wide">
+            <label for="organization-rename">Novo nome <span class="req" aria-hidden="true">*</span></label>
+            <input id="organization-rename" v-model="rename.name" class="ui-input" maxlength="160" required autofocus :aria-invalid="Boolean(renameErrors.name || renameErrors.organization)" :aria-describedby="renameErrors.name ? 'organization-rename-error' : renameErrors.organization ? 'organization-rename-general' : undefined">
+            <FieldError id="organization-rename-error" :message="renameErrors.name" />
+            <FieldError id="organization-rename-general" :message="renameErrors.organization" />
+          </div>
+        </div>
+        <div class="dlg-foot">
+          <span></span>
+          <div class="dlg-actions">
+            <button class="ui-btn ui-btn-outline ui-btn-lg" type="button" @click="renaming = null">Cancelar</button>
+            <button class="ui-btn ui-btn-primary ui-btn-lg" type="submit" :disabled="rename.processing || rename.name === renaming.name">{{ rename.processing ? 'Salvando…' : 'Renomear' }}</button>
           </div>
         </div>
       </form>
