@@ -29,6 +29,7 @@ use ring::{
     aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
     digest::{SHA256, digest},
     rand::{SecureRandom, SystemRandom},
+    signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey},
 };
 use x509_parser::{
     asn1_rs::FromDer, certificate::X509Certificate, parse_x509_certificate, pem::Pem,
@@ -195,10 +196,10 @@ impl IdentityStore {
         &self,
         chain_pem: &[u8],
     ) -> Result<InstalledIdentity, IdentityError> {
-        let chain = parse_chain(chain_pem)?;
+        let chain = parse_chain(chain_pem, None)?;
         if let Some(installed) = self.read_installed()? {
             let (stored_chain, _) = split_installed(&installed)?;
-            return if parse_chain(stored_chain)?.leaf_der == chain.leaf_der {
+            return if parse_chain(stored_chain, None)?.leaf_der == chain.leaf_der {
                 Ok(chain.info())
             } else {
                 Err(IdentityError::AlreadyEnrolled)
@@ -361,40 +362,138 @@ impl Chain {
     }
 }
 
-/// Valida a estrutura da cadeia (1..=8 blocos CERTIFICATE bem formados; folha
-/// primeiro e nao-CA). Nao avalia validade temporal: o relogio local nao e
-/// prova de tempo (DEC-036); a renovacao usa `not_after_unix`.
-fn parse_chain(chain_pem: &[u8]) -> Result<Chain, IdentityError> {
+/// Valida a cadeia SEM instalar nada (02-T10, B4): ver `parse_chain`. Serve ao
+/// `enroll`, que confere a resposta do SERVER antes de qualquer escrita.
+pub fn validate_chain(
+    chain_pem: &[u8],
+    expected_root_der: Option<&[u8]>,
+) -> Result<InstalledIdentity, IdentityError> {
+    parse_chain(chain_pem, expected_root_der).map(|chain| chain.info())
+}
+
+/// OID ecdsa-with-SHA256: unico algoritmo de assinatura aceito na v1 (PKI-AGENT §2).
+const OID_ECDSA_SHA256: &str = "1.2.840.10045.4.3.2";
+
+/// `certificate` foi assinado pela chave de `issuer` (ECDSA P-256 + SHA-256; o
+/// algoritmo do TBS e o externo coincidem).
+fn signed_by(certificate: &X509Certificate<'_>, issuer: &X509Certificate<'_>) -> bool {
+    let outer = &certificate.signature_algorithm.algorithm;
+    outer.to_id_string() == OID_ECDSA_SHA256
+        && certificate.tbs_certificate.signature.algorithm == *outer
+        && UnparsedPublicKey::new(
+            &ECDSA_P256_SHA256_ASN1,
+            issuer.public_key().subject_public_key.data.as_ref(),
+        )
+        .verify(
+            certificate.tbs_certificate.as_ref(),
+            certificate.signature_value.data.as_ref(),
+        )
+        .is_ok()
+}
+
+/// `certificate` pode emitir outros: CA, `keyCertSign` se declarado e `pathlen`
+/// compativel com `below` CAs intermediarias abaixo dele.
+fn may_issue(certificate: &X509Certificate<'_>, below: usize) -> bool {
+    let Ok(Some(constraints)) = certificate.basic_constraints() else {
+        return false;
+    };
+    if !constraints.value.ca
+        || constraints
+            .value
+            .path_len_constraint
+            .is_some_and(|limit| below > limit as usize)
+    {
+        return false;
+    }
+    match certificate.key_usage() {
+        Ok(None) => true,
+        Ok(Some(usage)) => usage.value.key_cert_sign(),
+        Err(_) => false,
+    }
+}
+
+/// Folha de AGENT: nao-CA, `clientAuth` explicito e, se houver `keyUsage`,
+/// `digitalSignature`.
+fn is_client_leaf(certificate: &X509Certificate<'_>) -> bool {
+    if certificate.basic_constraints().is_err()
+        || certificate.is_ca()
+        || !matches!(certificate.extended_key_usage(), Ok(Some(eku)) if eku.value.client_auth)
+    {
+        return false;
+    }
+    match certificate.key_usage() {
+        Ok(None) => true,
+        Ok(Some(usage)) => usage.value.digital_signature(),
+        Err(_) => false,
+    }
+}
+
+/// Valida a cadeia (1..=8 blocos CERTIFICATE bem formados, folha primeiro):
+/// folha nao-CA com `clientAuth`; cada certificado assinado pelo seguinte, cujo
+/// assunto e o emissor do anterior e que pode emitir (CA, `keyCertSign`,
+/// `pathlen`); um ultimo certificado autoassinado assina a si mesmo. Com
+/// `expected_root_der` a cadeia tem de terminar nessa raiz (ela propria ou
+/// assinada por ela); sem ele o ultimo elo nao e ancorado (o SERVER recusa no
+/// handshake). So ECDSA P-256 + SHA-256. Nao avalia validade temporal: o relogio
+/// local nao e prova de tempo (DEC-036); a renovacao usa `not_after_unix`.
+fn parse_chain(chain_pem: &[u8], expected_root_der: Option<&[u8]>) -> Result<Chain, IdentityError> {
     if chain_pem.is_empty() || chain_pem.len() > MAX_CHAIN_PEM_BYTES {
         return Err(IdentityError::InvalidCertificate);
     }
-    let mut leaf: Option<Chain> = None;
-    let mut count = 0;
+    let mut blocks = Vec::new();
     for block in Pem::iter_from_buffer(chain_pem) {
         let block = block.map_err(|_| IdentityError::InvalidCertificate)?;
-        if block.label != "CERTIFICATE" {
+        if block.label != "CERTIFICATE" || blocks.len() == MAX_CHAIN_CERTIFICATES {
             return Err(IdentityError::InvalidCertificate);
         }
-        let (rest, certificate) = parse_x509_certificate(&block.contents)
-            .map_err(|_| IdentityError::InvalidCertificate)?;
-        if !rest.is_empty() {
+        blocks.push(block.contents);
+    }
+    let certificates = blocks
+        .iter()
+        .map(|der| match parse_x509_certificate(der) {
+            Ok(([], certificate)) => Ok(certificate),
+            _ => Err(IdentityError::InvalidCertificate),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let (Some(leaf), Some(last)) = (certificates.first(), certificates.last()) else {
+        return Err(IdentityError::InvalidCertificate);
+    };
+    if !is_client_leaf(leaf) {
+        return Err(IdentityError::InvalidCertificate);
+    }
+    for (index, pair) in certificates.windows(2).enumerate() {
+        let (certificate, issuer) = (&pair[0], &pair[1]);
+        if certificate.issuer().as_raw() != issuer.subject().as_raw()
+            || !signed_by(certificate, issuer)
+            || !may_issue(issuer, index)
+        {
             return Err(IdentityError::InvalidCertificate);
-        }
-        count += 1;
-        if count > MAX_CHAIN_CERTIFICATES {
-            return Err(IdentityError::InvalidCertificate);
-        }
-        if leaf.is_none() {
-            if certificate.is_ca() {
-                return Err(IdentityError::InvalidCertificate);
-            }
-            leaf = Some(Chain {
-                not_after_unix: certificate.validity().not_after.timestamp(),
-                leaf_der: block.contents.clone(),
-            });
         }
     }
-    leaf.ok_or(IdentityError::InvalidCertificate)
+    let self_signed = last.issuer().as_raw() == last.subject().as_raw();
+    if self_signed && !signed_by(last, last) {
+        return Err(IdentityError::InvalidCertificate);
+    }
+    if let Some(root_der) = expected_root_der {
+        let (rest, root) =
+            parse_x509_certificate(root_der).map_err(|_| IdentityError::InvalidCertificate)?;
+        let ends_at_root = if last.as_raw() == root_der {
+            true
+        } else {
+            rest.is_empty()
+                && !self_signed
+                && last.issuer().as_raw() == root.subject().as_raw()
+                && signed_by(last, &root)
+                && may_issue(&root, certificates.len() - 1)
+        };
+        if !ends_at_root {
+            return Err(IdentityError::InvalidCertificate);
+        }
+    }
+    Ok(Chain {
+        not_after_unix: leaf.validity().not_after.timestamp(),
+        leaf_der: blocks[0].clone(),
+    })
 }
 
 fn leaf_certifies(leaf_der: &[u8], pkcs8: &[u8]) -> Result<bool, IdentityError> {

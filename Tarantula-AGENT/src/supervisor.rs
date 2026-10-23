@@ -443,7 +443,7 @@ fn delay_after_failure(current: Duration, ran_for: Duration) -> Duration {
     }
 }
 
-fn read_root_certificate(path: &Path) -> Result<Vec<u8>, SupervisorError> {
+pub(crate) fn read_root_certificate(path: &Path) -> Result<Vec<u8>, SupervisorError> {
     let metadata = fs::symlink_metadata(path).map_err(|_| SupervisorError::RootCertificate)?;
     if metadata.file_type().is_symlink()
         || !metadata.is_file()
