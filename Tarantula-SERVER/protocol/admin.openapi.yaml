@@ -1885,6 +1885,25 @@ paths:
         '401': { $ref: '#/components/responses/Problem' }
         '403': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
+  /changelog:
+    get:
+      operationId: getChangelog
+      summary: Release notes of this build
+      description: >-
+        Any signed-in account (01R-T10). The notes are `Tarantula-SERVER/CHANGELOG.md` embedded in the
+        executable and `version` is the package version of the build; nothing is fetched and no update
+        is looked up. Newest release first. A session that owes a password change gets
+        `403 password_change_required` like every route outside the short exempt list.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The version of the build and its release notes.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Changelog' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
 components:
   parameters:
     Cursor:
@@ -1944,6 +1963,27 @@ components:
       type: http
       scheme: bearer
   schemas:
+    Changelog:
+      type: object
+      required: [version, releases]
+      properties:
+        version: { type: string, description: 'Package version of the running build.' }
+        releases:
+          type: array
+          items:
+            type: object
+            required: [version, date, sections]
+            properties:
+              version: { type: string }
+              date: { type: [string, 'null'] }
+              sections:
+                type: array
+                items:
+                  type: object
+                  required: [title, items]
+                  properties:
+                    title: { type: string }
+                    items: { type: array, items: { type: string } }
     AuditEvent:
       type: object
       required: [id, organization_id, actor_user_id, action, outcome, correlation_id, occurred_at_unix_seconds, details]

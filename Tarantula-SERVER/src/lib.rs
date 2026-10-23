@@ -7,6 +7,7 @@ pub mod auth;
 pub mod authorization;
 pub mod blocked_passwords;
 pub mod bootstrap;
+pub mod changelog;
 pub mod console;
 pub mod credentials;
 pub mod http;
