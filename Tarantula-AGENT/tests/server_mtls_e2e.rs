@@ -58,6 +58,64 @@ fn skip_or_fail() {
     eprintln!("skipped: isolated PostgreSQL credentials are not configured");
 }
 
+/// Somente bancos de teste descartaveis: `tarantula_test_*` ou `*_e2e`. O teste
+/// migra e escreve no banco, entao qualquer outro nome (inclusive vindo do
+/// ambiente) e recusado, nunca apenas comparado.
+fn is_disposable_database_name(name: &str) -> bool {
+    name.starts_with("tarantula_test_") || name.ends_with("_e2e")
+}
+
+/// Nome esperado do banco; `TARANTULA_TEST_EXPECTED_DATABASE` troca o padrao
+/// `tarantula_agent_e2e` mas continua sujeito a `is_disposable_database_name`.
+fn expected_database() -> String {
+    expected_database_from(env::var("TARANTULA_TEST_EXPECTED_DATABASE").ok())
+}
+
+fn expected_database_from(from_environment: Option<String>) -> String {
+    let name = from_environment.unwrap_or_else(|| "tarantula_agent_e2e".to_owned());
+    assert!(
+        is_disposable_database_name(&name),
+        "refusing database name {name:?}: tests only run on tarantula_test_* or *_e2e databases"
+    );
+    name
+}
+
+#[test]
+#[should_panic(expected = "refusing database name")]
+fn an_environment_value_naming_a_non_disposable_database_is_refused() {
+    expected_database_from(Some("tarantula_lab".to_owned()));
+}
+
+#[test]
+fn the_environment_value_or_the_default_is_used_when_disposable() {
+    assert_eq!(expected_database_from(None), "tarantula_agent_e2e");
+    assert_eq!(
+        expected_database_from(Some("tarantula_tc_agent_e2e".to_owned())),
+        "tarantula_tc_agent_e2e"
+    );
+}
+
+#[test]
+fn only_disposable_database_names_are_accepted() {
+    for good in [
+        "tarantula_agent_e2e",
+        "tarantula_tc_agent_e2e",
+        "tarantula_test_x",
+    ] {
+        assert!(is_disposable_database_name(good), "{good}");
+    }
+    for bad in [
+        "",
+        "postgres",
+        "tarantula_lab",
+        "tarantula_tc_agent",
+        "tarantula_tb_test_x",
+        "e2e",
+        "tarantula_e2e_prod",
+    ] {
+        assert!(!is_disposable_database_name(bad), "{bad}");
+    }
+}
 async fn test_database() -> Option<TestDatabase> {
     let migration_url = match env::var("TARANTULA_TEST_MIGRATION_DATABASE_URL") {
         Ok(value) => value,
@@ -96,7 +154,7 @@ async fn test_database() -> Option<TestDatabase> {
         .fetch_one(&migration)
         .await
         .unwrap();
-    assert_eq!(migration_database, "tarantula_agent_e2e");
+    assert_eq!(migration_database, expected_database());
     // A non-superuser owner cannot create roles: the runtime role is pre-provisioned by the
     // cluster administrator and only created here when the owner is allowed to.
     let runtime_role_exists: bool = sqlx::query_scalar(
@@ -142,7 +200,7 @@ async fn test_database() -> Option<TestDatabase> {
         .fetch_one(&runtime)
         .await
         .unwrap();
-    assert_eq!(runtime_database, "tarantula_agent_e2e");
+    assert_eq!(runtime_database, expected_database());
     Some(TestDatabase { migration, runtime })
 }
 
