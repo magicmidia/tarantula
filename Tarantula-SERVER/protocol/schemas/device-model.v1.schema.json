@@ -1,0 +1,880 @@
+{
+  "$defs": {
+    "Action": {
+      "additionalProperties": false,
+      "properties": {
+        "commands": {
+          "items": {
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 32,
+          "minItems": 1,
+          "type": "array"
+        },
+        "description": {
+          "maxLength": 120,
+          "minLength": 1,
+          "type": "string"
+        },
+        "params": {
+          "additionalProperties": {
+            "$ref": "#/$defs/Param"
+          },
+          "maxProperties": 16,
+          "propertyNames": {
+            "pattern": "^[a-z][a-z0-9_]{0,47}$"
+          },
+          "type": "object"
+        },
+        "preconditions": {
+          "items": {
+            "$ref": "#/$defs/Precondition"
+          },
+          "maxItems": 16,
+          "type": "array"
+        },
+        "transport": {
+          "enum": [
+            "ssh",
+            "telnet",
+            "rest",
+            "snmp"
+          ]
+        }
+      },
+      "required": [
+        "transport",
+        "commands"
+      ],
+      "type": "object"
+    },
+    "Detection": {
+      "additionalProperties": false,
+      "properties": {
+        "banner": {
+          "items": {
+            "description": "Regular expression compiled by the linear-time `regex` engine; lookaround, backreferences and expressions matching the empty string are refused.",
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 16,
+          "type": "array"
+        },
+        "prompt": {
+          "items": {
+            "description": "Regular expression compiled by the linear-time `regex` engine; lookaround, backreferences and expressions matching the empty string are refused.",
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 16,
+          "type": "array"
+        },
+        "sys_descr": {
+          "items": {
+            "description": "Regular expression compiled by the linear-time `regex` engine; lookaround, backreferences and expressions matching the empty string are refused.",
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 16,
+          "type": "array"
+        },
+        "sys_object_id": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 16,
+          "type": "array"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "Extract": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "by": {
+              "const": "regex"
+            },
+            "group": {
+              "maximum": 255,
+              "minimum": 0,
+              "type": "integer"
+            },
+            "pattern": {
+              "description": "Regular expression compiled by the linear-time `regex` engine; lookaround, backreferences and expressions matching the empty string are refused.",
+              "maxLength": 512,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "by",
+            "pattern",
+            "group"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "by": {
+              "const": "json_pointer"
+            },
+            "pointer": {
+              "maxLength": 256,
+              "type": "string"
+            }
+          },
+          "required": [
+            "by",
+            "pointer"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "by": {
+              "const": "oid"
+            },
+            "oid": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "by",
+            "oid"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Fact": {
+      "additionalProperties": false,
+      "properties": {
+        "description": {
+          "maxLength": 120,
+          "minLength": 1,
+          "type": "string"
+        },
+        "extract": {
+          "$ref": "#/$defs/Extract"
+        },
+        "from": {
+          "description": "<flow>.<capture>",
+          "type": "string"
+        }
+      },
+      "required": [
+        "from",
+        "extract"
+      ],
+      "type": "object"
+    },
+    "FirmwareRange": {
+      "additionalProperties": false,
+      "properties": {
+        "max": {
+          "maxLength": 32,
+          "minLength": 1,
+          "type": "string"
+        },
+        "min": {
+          "maxLength": 32,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "FixtureRef": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "sha256"
+      ],
+      "type": "object"
+    },
+    "Flow": {
+      "additionalProperties": false,
+      "properties": {
+        "capability": {
+          "enum": [
+            "config.collect",
+            "facts.collect",
+            "status.probe",
+            "interfaces.collect",
+            "neighbors.collect",
+            "config.restore"
+          ]
+        },
+        "steps": {
+          "items": {
+            "$ref": "#/$defs/Step"
+          },
+          "maxItems": 64,
+          "minItems": 1,
+          "type": "array"
+        },
+        "transport": {
+          "enum": [
+            "ssh",
+            "telnet",
+            "rest",
+            "snmp"
+          ]
+        }
+      },
+      "required": [
+        "transport",
+        "capability",
+        "steps"
+      ],
+      "type": "object"
+    },
+    "Identity": {
+      "additionalProperties": false,
+      "properties": {
+        "family": {
+          "maxLength": 64,
+          "minLength": 1,
+          "type": "string"
+        },
+        "firmware": {
+          "items": {
+            "$ref": "#/$defs/FirmwareRange"
+          },
+          "maxItems": 16,
+          "type": "array"
+        },
+        "platform": {
+          "maxLength": 64,
+          "minLength": 1,
+          "type": "string"
+        },
+        "vendor": {
+          "maxLength": 64,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "vendor",
+        "platform",
+        "family"
+      ],
+      "type": "object"
+    },
+    "Limits": {
+      "additionalProperties": false,
+      "properties": {
+        "max_bytes": {
+          "maximum": 67108864,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_duration_ms": {
+          "maximum": 3600000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "max_lines": {
+          "maximum": 2000000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "step_timeout_ms": {
+          "maximum": 300000,
+          "minimum": 1,
+          "type": "integer"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "Normalization": {
+      "additionalProperties": false,
+      "properties": {
+        "volatile_lines": {
+          "items": {
+            "description": "Regular expression compiled by the linear-time `regex` engine; lookaround, backreferences and expressions matching the empty string are refused.",
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 64,
+          "type": "array"
+        }
+      },
+      "required": [],
+      "type": "object"
+    },
+    "Paginate": {
+      "additionalProperties": false,
+      "properties": {
+        "max_pages": {
+          "maximum": 10000,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "pattern": {
+          "description": "Regular expression compiled by the linear-time `regex` engine; lookaround, backreferences and expressions matching the empty string are refused.",
+          "maxLength": 512,
+          "minLength": 1,
+          "type": "string"
+        },
+        "send": {
+          "maxLength": 8,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "pattern",
+        "send",
+        "max_pages"
+      ],
+      "type": "object"
+    },
+    "Param": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "max_len": {
+              "maximum": 256,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "pattern": {
+              "description": "Regular expression compiled by the linear-time `regex` engine; lookaround, backreferences and expressions matching the empty string are refused.",
+              "maxLength": 512,
+              "minLength": 1,
+              "type": "string"
+            },
+            "type": {
+              "const": "string"
+            }
+          },
+          "required": [
+            "type",
+            "pattern",
+            "max_len"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "max": {
+              "type": "integer"
+            },
+            "min": {
+              "type": "integer"
+            },
+            "type": {
+              "const": "integer"
+            }
+          },
+          "required": [
+            "type",
+            "min",
+            "max"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "enum"
+            },
+            "values": {
+              "items": {
+                "maxLength": 64,
+                "minLength": 1,
+                "type": "string"
+              },
+              "maxItems": 32,
+              "minItems": 1,
+              "type": "array"
+            }
+          },
+          "required": [
+            "type",
+            "values"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "type": {
+              "const": "boolean"
+            }
+          },
+          "required": [
+            "type"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Precondition": {
+      "additionalProperties": false,
+      "properties": {
+        "fact": {
+          "type": "string"
+        },
+        "op": {
+          "enum": [
+            "equals",
+            "not_equals",
+            "present"
+          ]
+        },
+        "value": {
+          "maxLength": 128,
+          "minLength": 1,
+          "type": "string"
+        }
+      },
+      "required": [
+        "fact",
+        "op"
+      ],
+      "type": "object"
+    },
+    "Redaction": {
+      "additionalProperties": false,
+      "properties": {
+        "pattern": {
+          "description": "Regular expression compiled by the linear-time `regex` engine; lookaround, backreferences and expressions matching the empty string are refused.",
+          "maxLength": 512,
+          "minLength": 1,
+          "type": "string"
+        },
+        "replacement": {
+          "description": "`${N}` (N >= 1) and `$$` only.",
+          "maxLength": 64,
+          "type": "string"
+        }
+      },
+      "required": [
+        "pattern",
+        "replacement"
+      ],
+      "type": "object"
+    },
+    "Resolved": {
+      "additionalProperties": false,
+      "properties": {
+        "depth": {
+          "maximum": 4,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "from": {
+          "items": {
+            "$ref": "#/$defs/ResolvedParent"
+          },
+          "maxItems": 4,
+          "type": "array"
+        }
+      },
+      "required": [
+        "from",
+        "depth"
+      ],
+      "type": "object"
+    },
+    "ResolvedParent": {
+      "additionalProperties": false,
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "sha256": {
+          "pattern": "^[0-9a-f]{64}$",
+          "type": "string"
+        }
+      },
+      "required": [
+        "id",
+        "sha256"
+      ],
+      "type": "object"
+    },
+    "Step": {
+      "oneOf": [
+        {
+          "additionalProperties": false,
+          "properties": {
+            "op": {
+              "const": "send"
+            },
+            "secret": {
+              "type": "boolean"
+            },
+            "text": {
+              "maxLength": 512,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "text"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "op": {
+              "const": "expect"
+            },
+            "pattern": {
+              "description": "Regular expression compiled by the linear-time `regex` engine; lookaround, backreferences and expressions matching the empty string are refused.",
+              "maxLength": 512,
+              "minLength": 1,
+              "type": "string"
+            },
+            "timeout_ms": {
+              "maximum": 300000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "op",
+            "pattern"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "max_bytes": {
+              "maximum": 67108864,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "max_lines": {
+              "maximum": 2000000,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "name": {
+              "type": "string"
+            },
+            "op": {
+              "const": "capture"
+            },
+            "paginate": {
+              "$ref": "#/$defs/Paginate"
+            },
+            "timeout_ms": {
+              "maximum": 300000,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "until": {
+              "description": "Regular expression compiled by the linear-time `regex` engine; lookaround, backreferences and expressions matching the empty string are refused.",
+              "maxLength": 512,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "op",
+            "name",
+            "until"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "capture": {
+              "type": "string"
+            },
+            "max_bytes": {
+              "maximum": 67108864,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "op": {
+              "const": "request"
+            },
+            "path": {
+              "maxLength": 386,
+              "minLength": 1,
+              "type": "string"
+            },
+            "timeout_ms": {
+              "maximum": 300000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "op",
+            "path",
+            "capture"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "capture": {
+              "type": "string"
+            },
+            "oid": {
+              "type": "string"
+            },
+            "op": {
+              "const": "snmp_get"
+            }
+          },
+          "required": [
+            "op",
+            "oid",
+            "capture"
+          ],
+          "type": "object"
+        },
+        {
+          "additionalProperties": false,
+          "properties": {
+            "capture": {
+              "type": "string"
+            },
+            "max_bytes": {
+              "maximum": 67108864,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "max_rows": {
+              "maximum": 1000000,
+              "minimum": 1,
+              "type": "integer"
+            },
+            "oid": {
+              "type": "string"
+            },
+            "op": {
+              "const": "snmp_walk"
+            },
+            "timeout_ms": {
+              "maximum": 300000,
+              "minimum": 1,
+              "type": "integer"
+            }
+          },
+          "required": [
+            "op",
+            "oid",
+            "capture"
+          ],
+          "type": "object"
+        }
+      ]
+    },
+    "Transport": {
+      "additionalProperties": false,
+      "properties": {
+        "allowed_path_prefixes": {
+          "items": {
+            "type": "string"
+          },
+          "maxItems": 16,
+          "type": "array"
+        },
+        "kind": {
+          "enum": [
+            "ssh",
+            "telnet",
+            "rest",
+            "snmp"
+          ]
+        },
+        "port": {
+          "maximum": 65535,
+          "minimum": 1,
+          "type": "integer"
+        },
+        "snmp_versions": {
+          "items": {
+            "enum": [
+              "v2c",
+              "v3"
+            ]
+          },
+          "maxItems": 2,
+          "type": "array"
+        }
+      },
+      "required": [
+        "kind"
+      ],
+      "type": "object"
+    }
+  },
+  "$id": "https://tarantula.invalid/schemas/device-model.v1.schema.json",
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "additionalProperties": false,
+  "description": "Declarative device model. Generated by tarantula-device-model (schema::json_schema); do not edit by hand. Content rules beyond shape (compilable regular expressions, cross references, per-step limits, inheritance) are enforced by the validator.",
+  "properties": {
+    "actions": {
+      "additionalProperties": {
+        "$ref": "#/$defs/Action"
+      },
+      "maxProperties": 32,
+      "propertyNames": {
+        "pattern": "^[a-z][a-z0-9_]{0,47}$"
+      },
+      "type": "object"
+    },
+    "capabilities": {
+      "items": {
+        "enum": [
+          "config.collect",
+          "facts.collect",
+          "status.probe",
+          "interfaces.collect",
+          "neighbors.collect",
+          "config.restore"
+        ]
+      },
+      "maxItems": 6,
+      "type": "array"
+    },
+    "detection": {
+      "$ref": "#/$defs/Detection"
+    },
+    "extends": {
+      "items": {
+        "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+        "type": "string"
+      },
+      "maxItems": 4,
+      "type": "array"
+    },
+    "facts": {
+      "additionalProperties": {
+        "$ref": "#/$defs/Fact"
+      },
+      "maxProperties": 128,
+      "propertyNames": {
+        "pattern": "^[a-z][a-z0-9_]{0,47}$"
+      },
+      "type": "object"
+    },
+    "fixtures": {
+      "items": {
+        "$ref": "#/$defs/FixtureRef"
+      },
+      "maxItems": 64,
+      "type": "array"
+    },
+    "flows": {
+      "additionalProperties": {
+        "$ref": "#/$defs/Flow"
+      },
+      "maxProperties": 32,
+      "propertyNames": {
+        "pattern": "^[a-z][a-z0-9_]{0,47}$"
+      },
+      "type": "object"
+    },
+    "id": {
+      "pattern": "^[a-z0-9][a-z0-9._-]{0,62}$",
+      "type": "string"
+    },
+    "identity": {
+      "$ref": "#/$defs/Identity"
+    },
+    "limits": {
+      "$ref": "#/$defs/Limits"
+    },
+    "maturity": {
+      "additionalProperties": {
+        "enum": [
+          "required",
+          "in_development",
+          "validated_simulator",
+          "validated_device",
+          "known_failure",
+          "not_applicable"
+        ]
+      },
+      "description": "Entry key: `<transport>` or `<transport>/<capability>`. validated_* states are granted by the registry with attached evidence and are refused in documents.",
+      "maxProperties": 64,
+      "type": "object"
+    },
+    "normalization": {
+      "$ref": "#/$defs/Normalization"
+    },
+    "resolved": {
+      "$ref": "#/$defs/Resolved"
+    },
+    "sanitization": {
+      "additionalProperties": {
+        "$ref": "#/$defs/Redaction"
+      },
+      "maxProperties": 64,
+      "propertyNames": {
+        "pattern": "^[a-z][a-z0-9_]{0,47}$"
+      },
+      "type": "object"
+    },
+    "schema": {
+      "const": "tarantula.model/v1"
+    },
+    "session_init": {
+      "items": {
+        "$ref": "#/$defs/Step"
+      },
+      "maxItems": 32,
+      "type": "array"
+    },
+    "title": {
+      "maxLength": 120,
+      "minLength": 1,
+      "type": "string"
+    },
+    "transports": {
+      "items": {
+        "$ref": "#/$defs/Transport"
+      },
+      "maxItems": 4,
+      "type": "array"
+    }
+  },
+  "required": [
+    "schema",
+    "id",
+    "identity"
+  ],
+  "title": "tarantula.model/v1",
+  "type": "object"
+}

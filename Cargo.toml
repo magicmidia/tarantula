@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["Tarantula-SERVER", "Tarantula-SERVER/crates/contracts", "Tarantula-AGENT"]
+members = ["Tarantula-SERVER", "Tarantula-SERVER/crates/contracts", "Tarantula-SERVER/crates/device-model", "Tarantula-AGENT"]
 exclude = ["Tarantula-SERVER/provas/compatibilidade"]
 
 [workspace.package]
