@@ -289,6 +289,27 @@ impl Env {
         id
     }
 
+    /// An AGENT identity bound to the organization, inserted directly (02-T16 suites). Returns its
+    /// 16-byte instance id; `last_seen_at` is unset.
+    pub async fn agent(&self, organization_id: &str) -> Vec<u8> {
+        let id = random_bytes(16);
+        let mut tx = self.owner().await;
+        sqlx::query("INSERT INTO tarantula.agent_identities(agent_instance_id,certificate_sha256) VALUES ($1,$2)")
+            .bind(&id)
+            .bind(random_bytes(32))
+            .execute(&mut *tx)
+            .await
+            .expect("agent fixture");
+        sqlx::query("INSERT INTO tarantula.agent_organization_bindings(agent_instance_id,organization_id) VALUES ($1,$2)")
+            .bind(&id)
+            .bind(organization_id)
+            .execute(&mut *tx)
+            .await
+            .expect("agent binding fixture");
+        tx.commit().await.expect("commit agent");
+        id
+    }
+
     /// A site inserted directly (name unique per call).
     pub async fn site(&self, organization_id: &str) -> String {
         let mut tx = self.owner().await;
@@ -364,6 +385,12 @@ pub async fn call_on(
 /// Unique idempotency key.
 pub fn key() -> String {
     format!("key-{}", common::random_hex())
+}
+
+pub fn random_bytes(length: usize) -> Vec<u8> {
+    let mut bytes = vec![0_u8; length];
+    SystemRandom::new().fill(&mut bytes).expect("secure random");
+    bytes
 }
 
 pub async fn count(pool: &PgPool, sql: &str, binds: &[&str]) -> i64 {

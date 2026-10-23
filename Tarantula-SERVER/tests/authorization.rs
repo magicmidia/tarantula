@@ -119,14 +119,61 @@ fn organization_administrator_manages_the_local_scope_policies_included_but_not_
         role_rule(admin, Capability::OrganizationManage),
         RoleRule::Denied
     );
-    // Operational actions are NOT implied by the administrator role (DEC-074; matrix row TBD).
-    for denied in [
-        Capability::CollectionRun,
-        Capability::DiscoveryRun,
-        Capability::TerminalOpen,
-        Capability::ChangeApply,
+    // DEC-126 #4: operations on equipment are NOT implied by the administrator role either; they
+    // take the same explicit grant as an operator's, with scope and validity.
+    for (capability, grant) in [
+        (Capability::CollectionRun, GrantCapability::CollectionRun),
+        (Capability::DiscoveryRun, GrantCapability::DiscoveryRun),
+        (Capability::TerminalOpen, GrantCapability::TerminalOpen),
+        (Capability::ChangeApply, GrantCapability::ChangeApply),
     ] {
-        assert_eq!(role_rule(admin, denied), RoleRule::Denied, "{denied:?}");
+        assert_eq!(
+            role_rule(admin, capability),
+            RoleRule::NeedsGrant(grant),
+            "{capability:?}"
+        );
+    }
+}
+
+/// Every capability that operates equipment needs a grant from every local role that may hold one,
+/// and no role is a shortcut (a new operation added to `is_operation` cannot slip through).
+#[test]
+fn no_local_role_runs_an_operation_without_a_grant() {
+    for capability in Capability::ALL.into_iter().filter(|c| c.is_operation()) {
+        for role in [
+            OrganizationRole::OrganizationAdministrator,
+            OrganizationRole::Operator,
+        ] {
+            assert!(
+                matches!(role_rule(role, capability), RoleRule::NeedsGrant(_)),
+                "{role:?} {capability:?}"
+            );
+        }
+        assert_eq!(
+            role_rule(OrganizationRole::Reader, capability),
+            RoleRule::Denied
+        );
+    }
+}
+
+#[test]
+fn agents_are_visible_to_every_member_and_labelled_only_by_administrators() {
+    for role in [
+        OrganizationRole::OrganizationAdministrator,
+        OrganizationRole::Operator,
+        OrganizationRole::Reader,
+    ] {
+        assert_eq!(role_rule(role, Capability::AgentRead), RoleRule::Allowed);
+    }
+    assert_eq!(
+        role_rule(
+            OrganizationRole::OrganizationAdministrator,
+            Capability::AgentManage
+        ),
+        RoleRule::Allowed
+    );
+    for role in [OrganizationRole::Operator, OrganizationRole::Reader] {
+        assert_eq!(role_rule(role, Capability::AgentManage), RoleRule::Denied);
     }
 }
 

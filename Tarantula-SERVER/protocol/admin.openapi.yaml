@@ -1656,10 +1656,16 @@ paths:
       operationId: createOperatorGrant
       summary: Give an operator an explicit, scoped, time-boxed permission
       description: >-
-        DEC-074/075, P-10. The holder must be an ACTIVE OPERATOR vinculo of an active account of this
-        organization (`errors.user_id = not_operator` otherwise: readers, administrators, other
-        organizations, suspended accounts and unknown ids look the same). Nobody grants to themself
-        (403), not even a global administrator. `valid_until_unix_seconds` is mandatory and bounded:
+        DEC-074/075, P-10, DEC-126 #4. The holder must be an ACTIVE vinculo of an OPERATOR or of an
+        ORGANIZATION ADMINISTRATOR of an active account of this organization
+        (`errors.user_id = not_operator` otherwise: readers, other organizations, suspended accounts,
+        a global administrator with no vinculo of its own here, and unknown ids look the same; the
+        code keeps its name for existing clients). Operations on equipment (`collection.run`,
+        `discovery.run`, `terminal.open`, `change.apply`) need such a grant for EVERY role, the
+        global administrator and the organization administrator included, so an administrator is
+        given them by ANOTHER administrator: nobody grants to themself (403), not even a global
+        administrator. The grant ends with the vinculo or its role (a revoked vinculo, or a change
+        of role, revokes it for good). `valid_until_unix_seconds` is mandatory and bounded:
         in the future (`expired`), after the start (`before_start`), and both its length and its
         horizon within the effective ceiling (`exceeds_ceiling`): the installation ceiling is 90 days
         and the organization can only lower it per capability. `valid_from_unix_seconds` defaults to
@@ -1971,6 +1977,128 @@ paths:
         '409': { $ref: '#/components/responses/Problem' }
         '412': { $ref: '#/components/responses/Problem' }
         '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/agents:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listAgents
+      summary: List the AGENTs bound to an organization, with presence (02-T16)
+      description: >-
+        Any active member of an active organization (Reader, Operator, administrators); a global
+        administrator may read a suspended one. Ordered by identifier with a keyset cursor (the
+        identifier of the last AGENT of the previous page). Both active and revoked vinculos are
+        listed (`binding_status`); an AGENT bound only to another organization never appears, and a
+        shared AGENT shows only its vinculo with THIS organization. `presence.state` is derived by the
+        SERVER from the last contact and its clock, never stored: `online` when heard within 60 s (twice
+        the reference heartbeat of 30 s, a provisional value until the session protocol fixes one),
+        `delayed` within 300 s, `offline` beyond that, when never heard, or when the vinculo or the
+        identity is revoked. It says only whether the AGENT is talking to the SERVER: an `offline` AGENT
+        may be collecting in isolation (DEC-014) and `online` says nothing about any asset.
+        `reported.*` is what the AGENT itself says (version, platform) and is null until the session
+        protocol carries it. Read audit (DEC-105): `agent.listed` only for a global administrator
+        without an active membership in an active organization.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
+      responses:
+        '200':
+          description: AGENTs and optional next-page cursor.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AgentPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/agents/{agentId}:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: agentId, in: path, required: true, schema: { type: string, pattern: '^[0-9a-fA-F]{32}$' } }
+    get:
+      operationId: getAgent
+      summary: Read one AGENT of the organization
+      description: >-
+        Same visibility as the listing. An identifier that is malformed, unknown, or bound only to
+        another organization is the same `404`. Read audit (DEC-105): `agent.read` for a global
+        administrator without an active membership in an active organization.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The AGENT; the ETag is the revision of its vinculo with the organization.
+          headers:
+            ETag: { schema: { type: string, example: '"2"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Agent' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    patch:
+      operationId: updateAgent
+      summary: Set or clear the label the organization gives the AGENT
+      description: >-
+        Administrators of the organization and the global administrator (`agent.manage`). The label
+        belongs to the vinculo, so one organization never sees or changes another's. Set it with
+        `label` (trimmed, NFC, 1 to 80 characters, no control or invisible characters) or clear it with
+        `clear_fields: ["label"]`; both together is `conflicts_with_clear`, neither is `400`. Requires
+        the current revision through If-Match (`412` when stale, `428` when absent); a successful
+        change moves the revision and leaves `agent.label_changed` in the audit trail. Revoking an
+        AGENT, renewing its certificate and its lifecycle are not here.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AgentPatch' }
+      responses:
+        '200':
+          description: The AGENT with its new revision; a replay of the same key and content returns the same answer.
+          headers:
+            ETag: { schema: { type: string, example: '"3"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Agent' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/agents/{agentId}/bindings:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: agentId, in: path, required: true, schema: { type: string, pattern: '^[0-9a-fA-F]{32}$' } }
+    get:
+      operationId: getAgentBindings
+      summary: The vinculo of the AGENT with this organization
+      description: >-
+        Same visibility as `getAgent`. The pair (AGENT, organization) has at most one vinculo, so the
+        collection holds that one and is not paginated (`next_cursor` is always null); vinculos of the
+        AGENT with OTHER organizations are shown to nobody here, a global administrator included
+        (DEC-013/030).
+        Read audit (DEC-105): `agent.bindings_listed`.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The vinculo.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AgentBindingPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
   /organizations/{organizationId}/audit-events:
     parameters:
@@ -2653,6 +2781,67 @@ components:
         description: { type: string, minLength: 1, maxLength: 500 }
         cidrs: { type: array, maxItems: 32, items: { type: string } }
         clear_fields: { type: array, maxItems: 1, items: { type: string, enum: [description] } }
+    Agent:
+      type: object
+      required: [id, organization_id, label, binding_status, identity_status, bound_at_unix_seconds, binding_revoked_at_unix_seconds, presence, reported, revision]
+      properties:
+        id: { type: string, pattern: '^[0-9a-f]{32}$', description: 'The AGENT instance identifier.' }
+        organization_id: { type: string }
+        label: { type: [string, 'null'], minLength: 1, maxLength: 80, description: 'What THIS organization calls the AGENT.' }
+        binding_status: { type: string, enum: [active, revoked] }
+        identity_status: { type: string, enum: [active, revoked] }
+        bound_at_unix_seconds: { type: integer }
+        binding_revoked_at_unix_seconds: { type: [integer, 'null'] }
+        presence: { $ref: '#/components/schemas/AgentPresence' }
+        reported: { $ref: '#/components/schemas/AgentReported' }
+        revision: { type: integer, minimum: 1, description: 'Revision of the vinculo with this organization; the ETag and the If-Match of `updateAgent`.' }
+    AgentPresence:
+      type: object
+      required: [state, last_seen_at_unix_seconds]
+      description: >-
+        Whether the AGENT is talking to the SERVER, derived at request time. Not the state of any
+        asset, and not a promise that an `offline` AGENT is idle.
+      properties:
+        state: { type: string, enum: [online, delayed, offline] }
+        last_seen_at_unix_seconds: { type: [integer, 'null'], description: 'Last contact; null until the AGENT first connects.' }
+    AgentReported:
+      type: object
+      required: [version, platform, reported_at_unix_seconds]
+      description: What the AGENT says about itself; every field is null until the session protocol carries it.
+      properties:
+        version: { type: [string, 'null'], maxLength: 64 }
+        platform: { type: [string, 'null'], maxLength: 64 }
+        reported_at_unix_seconds: { type: [integer, 'null'] }
+    AgentPage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/Agent' } }
+        next_cursor: { type: [string, 'null'] }
+    AgentPatch:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        label: { type: string, minLength: 1, maxLength: 80 }
+        clear_fields: { type: array, maxItems: 1, items: { type: string, enum: [label] } }
+    AgentBinding:
+      type: object
+      required: [organization_id, agent_id, status, label, bound_at_unix_seconds, revoked_at_unix_seconds, revision]
+      properties:
+        organization_id: { type: string }
+        agent_id: { type: string, pattern: '^[0-9a-f]{32}$' }
+        status: { type: string, enum: [active, revoked] }
+        label: { type: [string, 'null'], maxLength: 80 }
+        bound_at_unix_seconds: { type: integer }
+        revoked_at_unix_seconds: { type: [integer, 'null'] }
+        revision: { type: integer, minimum: 1 }
+    AgentBindingPage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, maxItems: 1, items: { $ref: '#/components/schemas/AgentBinding' } }
+        next_cursor: { type: 'null' }
     Problem:
       type: object
       required: [type, title, status, detail, code]

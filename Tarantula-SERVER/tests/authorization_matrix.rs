@@ -1,11 +1,13 @@
 //! T-04: authorization matrix, generated, not sampled. Every organization endpoint is called by
-//! five roles (global administrator, organization administrator, operator, operator holding every
-//! grant, reader) under six conditions (own organization, another organization's member, suspended
-//! organization, revoked vinculo, no session, revoked session) and each cell is compared with the
-//! expected outcome derived from the TABLE below, which is written by hand from DEC-072..075 and
-//! `CONTRATO-OND-01` and never calls the code under test. A second part runs the same table against
-//! `authorization::require` for all capabilities, grants and scopes; a third part ties the two:
-//! each endpoint's allowed set must equal its capability's row. Any cell failing blocks the wave.
+//! seven roles (global administrator, global administrator holding every grant through its own
+//! vinculo, organization administrator, organization administrator holding every grant, operator,
+//! operator holding every grant, reader) under six conditions (own organization, another
+//! organization's member, suspended organization, revoked vinculo, no session, revoked session) and
+//! each cell is compared with the expected outcome derived from the TABLE below, which is written
+//! by hand from DEC-072..075, DEC-126 #4 and `CONTRATO-OND-01` and never calls the code under test.
+//! A second part runs the same table against `authorization::require` for all capabilities, grants
+//! and scopes; a third part ties the two: each endpoint's allowed set must equal its capability's
+//! row. Any cell failing blocks the wave.
 
 mod common;
 mod org_fixture;
@@ -21,17 +23,38 @@ use tarantula_server::authorization::{
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum Role {
+    /// A global administrator without a vinculo (and without grants) in the organization.
     Global,
+    /// A global administrator with its OWN active vinculo (operator) and every grant, issued by
+    /// another administrator: the only way a global administrator operates equipment.
+    GlobalGranted,
     OrgAdmin,
+    /// An organization administrator holding an organization-wide grant of every capability.
+    OrgAdminGranted,
     Operator,
     /// An operator holding an organization-wide grant of every grantable capability.
     OperatorGranted,
     Reader,
 }
 
-const ROLES: [Role; 5] = [
+impl Role {
+    fn is_global(self) -> bool {
+        matches!(self, Role::Global | Role::GlobalGranted)
+    }
+
+    fn holds_grants(self) -> bool {
+        matches!(
+            self,
+            Role::GlobalGranted | Role::OrgAdminGranted | Role::OperatorGranted
+        )
+    }
+}
+
+const ROLES: [Role; 7] = [
     Role::Global,
+    Role::GlobalGranted,
     Role::OrgAdmin,
+    Role::OrgAdminGranted,
     Role::Operator,
     Role::OperatorGranted,
     Role::Reader,
@@ -61,28 +84,27 @@ const CONDS: [Cond; 6] = [
 ///   - DEC-072/073 and the Gerente's decision: administrators manage their organization (members,
 ///     inventory incl. deletion, sites, status schedules, grants, policies); creating, suspending
 ///     and renaming organizations is global-only;
-///   - DEC-074/075: an operator creates/edits assets by role, but deleting/restoring and every
-///     operation (collection, discovery, terminal, change) need an explicit grant;
-///   - readers only read; organization administrators do NOT run operations by role (matrix row
-///     still TBD in CONTRATO-OND-01, so it fails closed).
+///   - DEC-074/075: an operator creates/edits assets by role, but deleting/restoring needs an
+///     explicit grant;
+///   - DEC-126 #4: EVERY operation (collection, discovery, terminal, change) needs an explicit
+///     grant for EVERY role, the global administrator and the organization administrator included
+///     (ONLY the `*Granted` roles hold them);
+///   - readers only read.
 fn allowed(role: Role, capability: Capability) -> bool {
     use Capability::*;
     use Role::*;
+    let administrator = matches!(role, Global | GlobalGranted | OrgAdmin | OrgAdminGranted);
     match capability {
-        AssetRead | SiteRead => true,
+        AssetRead | SiteRead | AgentRead => true,
         AssetCreate | AssetUpdate => role != Reader,
-        AssetDelete | AssetRestore => matches!(role, Global | OrgAdmin | OperatorGranted),
+        AssetDelete | AssetRestore => administrator || role == OperatorGranted,
         // Tags and site are what grants are scoped by, and the recycle bin lists everybody's
         // deletions: administrators only, whatever grants an operator holds.
-        AssetReclassify | AssetListDeleted => matches!(role, Global | OrgAdmin),
-        SiteManage | StatusScheduleManage | OperatorGrantManage | MembershipManage => {
-            matches!(role, Global | OrgAdmin)
-        }
-        PolicyManage | AuditRead => matches!(role, Global | OrgAdmin),
-        OrganizationManage => role == Global,
-        CollectionRun | DiscoveryRun | TerminalOpen | ChangeApply => {
-            matches!(role, Global | OperatorGranted)
-        }
+        AssetReclassify | AssetListDeleted => administrator,
+        SiteManage | StatusScheduleManage | OperatorGrantManage | MembershipManage => administrator,
+        PolicyManage | AuditRead | AgentManage => administrator,
+        OrganizationManage => role.is_global(),
+        CollectionRun | DiscoveryRun | TerminalOpen | ChangeApply => role.holds_grants(),
     }
 }
 
@@ -150,12 +172,17 @@ async fn world() -> Option<World> {
     for role in ROLES {
         for cond in CONDS {
             let local = match role {
-                Role::OrgAdmin => "organization_administrator",
+                Role::OrgAdmin | Role::OrgAdminGranted => "organization_administrator",
                 Role::Reader => "reader",
                 _ => "operator",
             };
             // Logins are limited to 64 characters: keep the label short.
             let label = format!("m-{}-{}", role as u8, cond as u8);
+            let home = match cond {
+                Cond::OtherOrganizationMember => &org_b,
+                Cond::SuspendedOrganization => &org_s,
+                _ => &org_a,
+            };
             let person = if role == Role::Global {
                 let person = env.global_person(&label).await;
                 if cond == Cond::RevokedVinculo {
@@ -165,14 +192,19 @@ async fn world() -> Option<World> {
                         .await;
                 }
                 person
+            } else if role == Role::GlobalGranted {
+                // Global, with a vinculo of its own at `home` and every grant issued by the
+                // administrator of that organization.
+                let person = env.global_person(&label).await;
+                env.link(&person.id, home, local).await;
+                grant_everything(&env, home, &person.id, &grantors[home]).await;
+                if cond == Cond::RevokedVinculo {
+                    env.change_link(&person.id, &org_a, local, "revoked").await;
+                }
+                person
             } else {
-                let home = match cond {
-                    Cond::OtherOrganizationMember => &org_b,
-                    Cond::SuspendedOrganization => &org_s,
-                    _ => &org_a,
-                };
                 let person = env.person(&label, Some((home, local))).await;
-                if role == Role::OperatorGranted {
+                if role.holds_grants() {
                     grant_everything(&env, home, &person.id, &grantors[home]).await;
                 }
                 if cond == Cond::RevokedVinculo {
@@ -272,9 +304,18 @@ enum Endpoint {
     ExportAssets,
     ImportDryRun,
     ImportCommit,
+    /// 02-T16: the AGENTs of the organization. Every member reads; only administrators label.
+    ListAgents,
+    GetAgent,
+    ListAgentBindings,
+    PatchAgent,
 }
 
 const ENDPOINTS: &[Endpoint] = &[
+    Endpoint::ListAgents,
+    Endpoint::GetAgent,
+    Endpoint::ListAgentBindings,
+    Endpoint::PatchAgent,
     Endpoint::ListAssets,
     Endpoint::Summary,
     Endpoint::CreateAsset,
@@ -344,6 +385,8 @@ impl Endpoint {
             Self::ReclassifyAsset => Capability::AssetReclassify,
             Self::ListEnrollmentGrants | Self::IssueEnrollmentGrant => return None,
             Self::ListSites => Capability::SiteRead,
+            Self::ListAgents | Self::GetAgent | Self::ListAgentBindings => Capability::AgentRead,
+            Self::PatchAgent => Capability::AgentManage,
             Self::CreateSite | Self::PatchSite | Self::DeleteSite => Capability::SiteManage,
             Self::ListOperatorGrants
             | Self::CreateOperatorGrant
@@ -357,7 +400,10 @@ impl Endpoint {
             Some(capability) => allowed(role, capability),
             // Enrollment: global and organization administrators only (CONTRATO, OP-08).
             // `GET /auth/me/grants` belongs to whoever is signed in.
-            None if self.org_scoped() => matches!(role, Role::Global | Role::OrgAdmin),
+            None if self.org_scoped() => matches!(
+                role,
+                Role::Global | Role::GlobalGranted | Role::OrgAdmin | Role::OrgAdminGranted
+            ),
             None => true,
         }
     }
@@ -720,6 +766,37 @@ async fn call_for(world: &World, endpoint: Endpoint, org: &str) -> Call {
             headers: vec![idem("Idempotency-Key")],
             body: json!({"max_seconds": 3600}),
         },
+        Endpoint::ListAgents => Call {
+            method: "GET",
+            uri: format!("{base}/agents"),
+            headers: vec![],
+            body: Value::Null,
+        },
+        Endpoint::GetAgent | Endpoint::ListAgentBindings | Endpoint::PatchAgent => {
+            // A fresh agent per call: the label change below moves its revision.
+            let agent = env.agent(org).await;
+            let hex: String = agent.iter().map(|byte| format!("{byte:02x}")).collect();
+            match endpoint {
+                Endpoint::GetAgent => Call {
+                    method: "GET",
+                    uri: format!("{base}/agents/{hex}"),
+                    headers: vec![],
+                    body: Value::Null,
+                },
+                Endpoint::ListAgentBindings => Call {
+                    method: "GET",
+                    uri: format!("{base}/agents/{hex}/bindings"),
+                    headers: vec![],
+                    body: Value::Null,
+                },
+                _ => Call {
+                    method: "PATCH",
+                    uri: format!("{base}/agents/{hex}"),
+                    headers: vec![idem("Idempotency-Key"), ("If-Match", "\"1\"".to_owned())],
+                    body: json!({"label": "matrix"}),
+                },
+            }
+        }
     }
 }
 
@@ -740,7 +817,7 @@ fn expected(endpoint: Endpoint, role: Role, cond: Cond) -> Expect {
         // after losing their own vinculo. The one thing a suspended organization still refuses
         // them is a business rule: an agent cannot be scheduled while its organization is suspended.
         Cond::SuspendedOrganization
-            if role == Role::Global
+            if role.is_global()
                 && matches!(endpoint, Endpoint::CreateSchedule | Endpoint::PatchSchedule) =>
         {
             Expect::Status(StatusCode::BAD_REQUEST)
@@ -750,11 +827,11 @@ fn expected(endpoint: Endpoint, role: Role, cond: Cond) -> Expect {
         // every database refusal as 503 `database_unavailable` instead of a 4xx. The refusal itself
         // is right; the status is recorded here so a fix has to update this line.
         Cond::SuspendedOrganization
-            if role == Role::Global && matches!(endpoint, Endpoint::IssueEnrollmentGrant) =>
+            if role.is_global() && matches!(endpoint, Endpoint::IssueEnrollmentGrant) =>
         {
             Expect::Status(StatusCode::SERVICE_UNAVAILABLE)
         }
-        _ if role == Role::Global => Expect::Success,
+        _ if role.is_global() => Expect::Success,
         Cond::Own => {
             if endpoint.allowed(role) {
                 Expect::Success
@@ -873,13 +950,10 @@ async fn verdict(
         .as_ref()
         .expect("a session person");
     let org = world.path_org(cond).to_owned();
-    let mut tx = world
-        .env
-        .runtime_tx(person, role == Role::Global, &org)
-        .await;
+    let mut tx = world.env.runtime_tx(person, role.is_global(), &org).await;
     let subject = Subject {
         user_id: person.id.clone(),
-        global: role == Role::Global,
+        global: role.is_global(),
     };
     let result = match asset {
         Some(asset) => {
@@ -937,11 +1011,19 @@ async fn the_central_decision_matches_the_table_for_every_capability_role_and_st
                         | Capability::TerminalOpen
                         | Capability::ChangeApply
                 );
-                let want = if role == Role::Global {
-                    // Administrative access to a suspended organization stays (DEC-060/067);
-                    // operating equipment there does not (Revisão Sênior M3).
-                    if is_operation && cond == Cond::SuspendedOrganization {
-                        Verdict::Denied(StatusCode::FORBIDDEN)
+                let want = if role.is_global() {
+                    // Administrative access to a suspended organization stays (DEC-060/067).
+                    // Operating equipment is NOT administrative (DEC-126 #4): a global
+                    // administrator needs the grant, through an active vinculo of its own in an
+                    // active organization, exactly like everybody else. Where it has none (no
+                    // vinculo, revoked, other organization, suspended) it gets 403, never 404:
+                    // the organization is visible to it.
+                    if is_operation {
+                        if role == Role::GlobalGranted && cond == Cond::Own {
+                            Verdict::Allowed
+                        } else {
+                            Verdict::Denied(StatusCode::FORBIDDEN)
+                        }
                     } else {
                         Verdict::Allowed
                     }
@@ -1024,54 +1106,76 @@ async fn scoped_grants_admit_only_what_they_cover() {
         _ => false,
     };
     let mut failures = Vec::new();
-    for (label, kind, value, from, until) in cases {
-        for capability in GrantCapability::ALL {
-            let operator = env
-                .person("matrix-scope-op", Some((&org, "operator")))
-                .await;
-            let mut tx = env.owner_as(&admin.id).await;
-            sqlx::query("INSERT INTO tarantula.operator_grants(organization_id,user_id,capability,scope_kind,scope_tag,scope_asset_id,valid_from,valid_until,reason,granted_by) VALUES ($1,$2,$3,$4,$5,$6,clock_timestamp()+make_interval(secs=>$7),clock_timestamp()+make_interval(secs=>$8),'matrix',$9)")
+    // The same scoped grants bind every kind of holder (DEC-126 #4): an operator, an organization
+    // administrator and a global administrator with a vinculo of its own. (label, local role, global)
+    let holders = [
+        ("operator", "operator", false),
+        ("org admin", "organization_administrator", false),
+        ("global admin", "operator", true),
+    ];
+    for (holder, local, global) in holders {
+        for (label, kind, value, from, until) in cases {
+            for capability in GrantCapability::ALL {
+                let operator = if global {
+                    let person = env.global_person("matrix-scope-gl").await;
+                    env.link(&person.id, &org, local).await;
+                    person
+                } else {
+                    env.person("matrix-scope-op", Some((&org, local))).await
+                };
+                let mut tx = env.owner_as(&admin.id).await;
+                sqlx::query("INSERT INTO tarantula.operator_grants(organization_id,user_id,capability,scope_kind,scope_tag,scope_asset_id,valid_from,valid_until,reason,granted_by) VALUES ($1,$2,$3,$4,$5,$6,clock_timestamp()+make_interval(secs=>$7),clock_timestamp()+make_interval(secs=>$8),'matrix',$9)")
                 .bind(&org).bind(&operator.id).bind(capability.as_str()).bind(kind)
                 .bind(if kind == "tag" { value } else { None })
                 .bind(if kind == "asset" { value } else { None })
                 .bind(from as f64).bind(until as f64).bind(&admin.id)
                 .execute(&mut *tx).await.unwrap();
-            tx.commit().await.unwrap();
-            let in_window = from <= 0 && until > 0;
-            for (asset, name) in [(&inside, "inside"), (&outside, "outside")] {
-                // Every request capability backed by this grant kind; the others must stay denied.
-                for requested in Capability::ALL {
-                    let backing = match requested {
-                        Capability::AssetDelete | Capability::AssetRestore => {
-                            Some(GrantCapability::AssetDelete)
+                tx.commit().await.unwrap();
+                let in_window = from <= 0 && until > 0;
+                // An administrator deletes and restores by role, grant or not (only operations on
+                // equipment need one); an operator needs the grant for those too.
+                let administrator = local == "organization_administrator" || global;
+                for (asset, name) in [(&inside, "inside"), (&outside, "outside")] {
+                    // Every request capability backed by this grant kind; the others must stay denied.
+                    for requested in Capability::ALL {
+                        let backing = match requested {
+                            Capability::AssetDelete | Capability::AssetRestore => {
+                                Some(GrantCapability::AssetDelete)
+                            }
+                            Capability::CollectionRun => Some(GrantCapability::CollectionRun),
+                            Capability::DiscoveryRun => Some(GrantCapability::DiscoveryRun),
+                            Capability::TerminalOpen => Some(GrantCapability::TerminalOpen),
+                            Capability::ChangeApply => Some(GrantCapability::ChangeApply),
+                            _ => None,
+                        };
+                        let Some(backing) = backing else { continue };
+                        let by_role = administrator
+                            && matches!(
+                                requested,
+                                Capability::AssetDelete | Capability::AssetRestore
+                            );
+                        let want = by_role
+                            || (backing == capability && in_window && covers(kind, value, asset));
+                        let mut tx = env.runtime_tx(&operator, global, &org).await;
+                        let subject = Subject {
+                            user_id: operator.id.clone(),
+                            global,
+                        };
+                        let got = require(
+                            &mut tx,
+                            &subject,
+                            requested,
+                            &Target::Asset {
+                                organization_id: &org,
+                                asset,
+                            },
+                            common::now() as i64,
+                        )
+                        .await
+                        .is_ok();
+                        if got != want {
+                            failures.push(format!("{holder}: grant {capability:?}/{label} requested {requested:?} on {name}: expected {want}, got {got}"));
                         }
-                        Capability::CollectionRun => Some(GrantCapability::CollectionRun),
-                        Capability::DiscoveryRun => Some(GrantCapability::DiscoveryRun),
-                        Capability::TerminalOpen => Some(GrantCapability::TerminalOpen),
-                        Capability::ChangeApply => Some(GrantCapability::ChangeApply),
-                        _ => None,
-                    };
-                    let Some(backing) = backing else { continue };
-                    let want = backing == capability && in_window && covers(kind, value, asset);
-                    let mut tx = env.runtime_tx(&operator, false, &org).await;
-                    let subject = Subject {
-                        user_id: operator.id.clone(),
-                        global: false,
-                    };
-                    let got = require(
-                        &mut tx,
-                        &subject,
-                        requested,
-                        &Target::Asset {
-                            organization_id: &org,
-                            asset,
-                        },
-                        common::now() as i64,
-                    )
-                    .await
-                    .is_ok();
-                    if got != want {
-                        failures.push(format!("grant {capability:?}/{label} requested {requested:?} on {name}: expected {want}, got {got}"));
                     }
                 }
             }

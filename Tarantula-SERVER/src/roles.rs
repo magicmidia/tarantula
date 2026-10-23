@@ -32,14 +32,14 @@ const ROLES: [RoleDef; 4] = [
     RoleDef {
         id: "global_administrator",
         name: "Administrador global",
-        description: "Administra a instalação inteira e acessa qualquer organização; o acesso sem vínculo é auditado.",
+        description: "Administra a instalação inteira e acessa qualquer organização; o acesso sem vínculo é auditado. Coleta, descoberta, terminal e mudanças em equipamentos exigem permissão explícita concedida por outro administrador.",
         scope: "installation",
         local: None,
     },
     RoleDef {
         id: "organization_administrator",
         name: "Administrador da organização",
-        description: "Gerencia membros, papéis locais e o inventário da própria organização; não cria nem suspende organizações.",
+        description: "Gerencia membros, papéis locais e o inventário da própria organização; não cria nem suspende organizações. Operações em equipamentos exigem permissão explícita concedida por outro administrador.",
         scope: "organization",
         local: Some(OrganizationRole::OrganizationAdministrator),
     },
@@ -77,6 +77,8 @@ fn label(capability: Capability) -> &'static str {
         Capability::PolicyManage => "Gerenciar políticas",
         Capability::OrganizationManage => "Administrar organizações",
         Capability::AuditRead => "Consultar a auditoria",
+        Capability::AgentRead => "Consultar AGENTs e presença",
+        Capability::AgentManage => "Gerenciar AGENTs (rótulo)",
         Capability::CollectionRun => "Executar coletas",
         Capability::DiscoveryRun => "Iniciar descoberta",
         Capability::TerminalOpen => "Abrir terminal remoto",
@@ -117,10 +119,12 @@ struct Catalog {
 }
 
 /// What the SERVER enforces for `role` and `capability`: allowed, allowed only with an explicit
-/// grant, or not at all. The global administrator (`None`) is admitted for everything, and its
-/// cross-organization use is audited (DEC-060, `authorization::require`).
+/// grant, or not at all. The global administrator (`None`) is admitted for every administrative
+/// capability and its cross-organization use is audited (DEC-060); operations on equipment need an
+/// explicit grant from it too (DEC-126 #4, `authorization::require`).
 fn access(role: Option<OrganizationRole>, capability: Capability) -> Option<(&'static str, bool)> {
     match role {
+        None if capability.is_operation() => Some(("grant_required", true)),
         None => Some(("allowed", true)),
         Some(role) => match role_rule(role, capability) {
             RoleRule::Allowed => Some(("allowed", false)),

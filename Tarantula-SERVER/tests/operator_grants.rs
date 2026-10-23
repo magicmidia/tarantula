@@ -609,7 +609,7 @@ async fn limits_are_listed_with_p10_defaults() {
 }
 
 #[tokio::test]
-async fn only_an_active_operator_of_the_organization_can_hold_a_grant() {
+async fn only_an_active_operator_or_administrator_of_the_organization_can_hold_a_grant() {
     let Some(s) = scene().await else { return };
     let t = now();
     let other_org = s.env.org("grants-other").await;
@@ -637,9 +637,17 @@ async fn only_an_active_operator_of_the_organization_can_hold_a_grant() {
         )
         .await;
     let scope = json!({"kind": "organization"});
+    // Administrators hold grants too since DEC-126 #4 (`operations_require_grant`); a second one is
+    // accepted here, the others are not.
+    let (status, _, accepted) = s
+        .create(
+            &s.admin.token,
+            body(&second_admin.id, "collection.run", scope.clone(), t + HOUR),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{accepted}");
     for (label, user) in [
         ("reader", s.reader.id.as_str()),
-        ("organization administrator", second_admin.id.as_str()),
         ("operator of another organization", outsider.id.as_str()),
         ("suspended account", suspended.id.as_str()),
         ("revoked vinculo", revoked.id.as_str()),
