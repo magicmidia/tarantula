@@ -120,9 +120,13 @@ Casos que só podem ser exercidos com uma capacidade do host (hoje: console anex
 
 ## Dívida conhecida
 
-Itens da revisão do Sênior aceitos como dívida (os identificadores B4, B5, B7 e B8 foram citados sem o texto original; as entradas abaixo são a minha leitura do código e devem ser reconciliadas com o relatório do Sênior):
+Itens da revisão do Sênior aceitos como dívida:
 
-- B4/B5/B7/B8: pendentes de reconciliação com o relatório do Sênior.
+- B4: `parse_chain` (`identity.rs`) só valida a estrutura e que a folha não é CA; não confere o encadeamento emissor/assinatura, o EKU clientAuth da folha nem se a cadeia termina na raiz de `server.root_certificate`. O SERVER recusa no handshake; recusar localmente antes de descartar a chave pendente é requisito do 02-T12.
+- B5: no Windows não há a comparação de identidade do arquivo entre `lstat` e `open`, e `FILE_FLAG_OPEN_REPARSE_POINT` protege só o último componente (junção trocada no diretório pai é seguida). O AEAD limita o dano a negação de serviço; ACLs ficam com a OND-07.
+- B7: `main.rs` deixa o `Runtime` cair pelo `drop`, que espera tarefas bloqueantes (consulta NTS travada atrasa a saída; usar `shutdown_timeout`); após o primeiro sinal, um segundo SIGINT não força a saída (a carência de 10 s limita).
+- B8: `MasterKeyProvider` permanece vivo durante todo o `run` (poderia ser solto após derivar as chaves); rótulo de salt `org-key-salt` reaproveitado para a chave de identidade (sem impacto de segurança: o `info` é distinto).
+- Segredo mestre: gerado localmente no `init` e nunca trafega (DEC-125, emenda de DEC-079).
 - Windows: ACL do `state_dir` não é definida (instalador, OND-07); o dono do `state_dir` não é verificado no Unix.
 - Sem rotação/arquivo de log; sem `enroll`/`status`/`diag`; serviço SCM não implementado.
 - Corrida `lstat`→`open` coberta só pela comparação `dev/ino`, sem teste determinístico.
