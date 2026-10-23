@@ -544,11 +544,13 @@ mod tests {
     fn presence_has_exact_boundaries_and_never_claims_what_it_does_not_know() {
         let now = 1_000_000;
         let at = |age: i64| presence(Some(now - age), now);
+        // Written out in seconds on purpose (60 = twice a 30 s heartbeat, 300 = ten times): a test
+        // built from the constants would follow them wherever they were moved.
         assert_eq!(at(0), Presence::Online);
-        assert_eq!(at(ONLINE_WITHIN_SECONDS), Presence::Online);
-        assert_eq!(at(ONLINE_WITHIN_SECONDS + 1), Presence::Delayed);
-        assert_eq!(at(DELAYED_WITHIN_SECONDS), Presence::Delayed);
-        assert_eq!(at(DELAYED_WITHIN_SECONDS + 1), Presence::Offline);
+        assert_eq!(at(60), Presence::Online);
+        assert_eq!(at(61), Presence::Delayed);
+        assert_eq!(at(300), Presence::Delayed);
+        assert_eq!(at(301), Presence::Offline);
         assert_eq!(at(30 * 86_400), Presence::Offline);
         // Never heard from: offline, not "unknown but probably fine".
         assert_eq!(presence(None, now), Presence::Offline);
