@@ -8,3 +8,9 @@ edition = "2024"
 license = "UNLICENSED"
 rust-version = "1.97"
 
+
+# Desenvolvimento: backtraces úteis sem a informação de depuração completa (era a maior parte do
+# `target/`, dezenas de GB entre executáveis de teste) e sem compilação incremental.
+[profile.dev]
+debug = "line-tables-only"
+incremental = false
