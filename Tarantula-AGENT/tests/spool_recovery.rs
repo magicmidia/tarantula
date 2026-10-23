@@ -231,7 +231,7 @@ async fn durable_receipt_confirms_pending_event_without_deleting_it() {
         event_id: decode_hex(&event.event_id),
         payload_sha256: event.payload_hash.to_vec(),
         central_commit_id: vec![4; 16],
-        committed_at_unix_seconds: 123456,
+        committed_at_unix_seconds: 1_700_000_001,
     };
 
     store.apply_receipt(receipt.clone()).await.unwrap();
@@ -263,7 +263,7 @@ async fn receipt_with_wrong_organization_or_digest_cannot_confirm_event() {
             event_id: decode_hex(&event.event_id),
             payload_sha256,
             central_commit_id: vec![5; 16],
-            committed_at_unix_seconds: 123456,
+            committed_at_unix_seconds: 1_700_000_001,
         }
     };
 
@@ -297,7 +297,7 @@ async fn conflicting_receipt_cannot_replace_an_already_applied_receipt() {
         event_id: decode_hex(&event.event_id),
         payload_sha256: event.payload_hash.to_vec(),
         central_commit_id: vec![commit_id; 16],
-        committed_at_unix_seconds: 123456,
+        committed_at_unix_seconds: 1_700_000_001,
     };
 
     store.apply_receipt(receipt(6)).await.unwrap();
@@ -323,7 +323,7 @@ async fn tampered_receipt_cannot_silently_confirm_pending_event() {
             event_id: decode_hex(&event.event_id),
             payload_sha256: event.payload_hash.to_vec(),
             central_commit_id: vec![8; 16],
-            committed_at_unix_seconds: 123456,
+            committed_at_unix_seconds: 1_700_000_001,
         })
         .await
         .unwrap();

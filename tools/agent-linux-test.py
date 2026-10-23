@@ -30,6 +30,8 @@ def main() -> int:
         + " ".join(shlex.quote(argument) for argument in arguments)
     )
     extra = ["-v", f"{VOLUME}:/tmp/target"]
+    # Volume pequeno real (ENOSPC fisico, 02-T15): 16 MiB de tmpfs para o teste de disco.
+    extra += ["--tmpfs", "/tmp/small:rw,size=16m", "-e", "TARANTULA_TEST_SMALL_VOLUME=/tmp/small"]
     # Repassa o interruptor de testes dependentes de plataforma (nao e segredo).
     if os.environ.get("TARANTULA_TEST_REQUIRE_PLATFORM"):
         extra += ["-e", f"TARANTULA_TEST_REQUIRE_PLATFORM={os.environ['TARANTULA_TEST_REQUIRE_PLATFORM']}"]

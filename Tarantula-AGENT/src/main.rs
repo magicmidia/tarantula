@@ -3,6 +3,7 @@
 //!   tarantula-agent run   --config <arquivo.toml>   # primeiro plano; Ctrl+C/SIGTERM desligam com limpeza
 //!   tarantula-agent check --config <arquivo.toml>   # valida a configuracao e sai
 //!   tarantula-agent init  --config <arquivo.toml>   # cria o diretorio de estado (e o segredo mestre no Windows)
+//!   tarantula-agent time reset-anchor --config <arquivo.toml>   # repoe a ancora de tempo (servico parado)
 //!
 //! Nenhum segredo trafega por argumentos ou ambiente: a configuracao nao os
 //! contem e o segredo mestre vem do DPAPI (Windows) ou da credencial systemd.
@@ -24,23 +25,26 @@ use tarantula_agent::{
     supervisor::{self, SupervisorError},
 };
 
-const USAGE: &str = "usage: tarantula-agent <run|check|init> --config <file.toml>";
+const USAGE: &str =
+    "usage: tarantula-agent <run|check|init|time reset-anchor> --config <file.toml>";
 
 #[derive(Clone, Copy, Eq, PartialEq)]
 enum Command {
     Run,
     Check,
     Init,
+    TimeResetAnchor,
 }
 
 fn parse_arguments(arguments: &[OsString]) -> Option<(Command, PathBuf)> {
-    let command = match arguments.first()?.to_str()? {
-        "run" => Command::Run,
-        "check" => Command::Check,
-        "init" => Command::Init,
+    let (command, rest) = match arguments.first()?.to_str()? {
+        "run" => (Command::Run, 1),
+        "check" => (Command::Check, 1),
+        "init" => (Command::Init, 1),
+        "time" if arguments.get(1)?.to_str()? == "reset-anchor" => (Command::TimeResetAnchor, 2),
         _ => return None,
     };
-    let path = match arguments.get(1..)? {
+    let path = match arguments.get(rest..)? {
         [flag, value] if flag == "--config" => PathBuf::from(value),
         [joined] => PathBuf::from(joined.to_str()?.strip_prefix("--config=")?),
         _ => return None,
@@ -78,6 +82,44 @@ fn main() -> ExitCode {
         }
         Command::Init => initialize(&config, &log),
         Command::Run => run(config, log),
+        Command::TimeResetAnchor => reset_anchor(config, log),
+    }
+}
+
+/// Reposicao local da ancora de tempo: exige o servico parado (trava de instancia,
+/// codigo 8 se ocupada); nunca toca em pendencias nem recibos.
+fn reset_anchor(config: Config, log: Logger) -> ExitCode {
+    let _lock = match acquire_lock(&config, &log) {
+        Ok(lock) => lock,
+        Err(code) => return code,
+    };
+    let master = match supervisor::load_master_key(&config) {
+        Ok(master) => master,
+        Err(error) => return fail(&log, &error),
+    };
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        log.error("runtime_unavailable", &[]);
+        return ExitCode::from(1);
+    };
+    match runtime.block_on(supervisor::reset_time_anchor(&config, &master, &log)) {
+        Ok(report) => {
+            log.info(
+                "time_reset_complete",
+                &[
+                    ("old_generation", Field::Num(report.old_generation)),
+                    ("organizations", Field::Num(report.organizations as u64)),
+                    (
+                        "schedules_rewound",
+                        Field::Num(report.schedules_rewound as u64),
+                    ),
+                ],
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => fail(&log, &error),
     }
 }
 
@@ -250,6 +292,14 @@ mod tests {
             parse_arguments(&args(&["init", "--config", "x"])),
             Some((Command::Init, _))
         ));
+        assert!(matches!(
+            parse_arguments(&args(&["time", "reset-anchor", "--config", "x"])),
+            Some((Command::TimeResetAnchor, path)) if path == Path::new("x")
+        ));
+        assert!(matches!(
+            parse_arguments(&args(&["time", "reset-anchor", "--config=y"])),
+            Some((Command::TimeResetAnchor, _))
+        ));
         for bad in [
             &[][..],
             &["run"],
@@ -259,6 +309,9 @@ mod tests {
             &["serve", "--config", "a"],
             &["run", "--token", "secret"],
             &["--config", "a"],
+            &["time", "--config", "a"],
+            &["time", "reset", "--config", "a"],
+            &["time", "reset-anchor"],
         ] {
             assert!(parse_arguments(&args(bad)).is_none(), "{bad:?}");
         }

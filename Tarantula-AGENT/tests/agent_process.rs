@@ -201,7 +201,7 @@ source_uncertainty_ms = 50
         let log_path = self.root.path().join(format!("stderr-{}.log", unique()));
         let mut command = Command::new(env!("CARGO_BIN_EXE_tarantula-agent"));
         command
-            .arg(subcommand)
+            .args(subcommand.split(' '))
             .arg("--config")
             .arg(&self.config)
             .stdin(Stdio::null())
@@ -729,4 +729,88 @@ async fn a_stop_signal_stops_the_process_cleanly_with_exit_code_zero_after_drain
     assert!(harness.pending("org-a").await.is_empty());
     assert_no_secrets(&log);
     let _ = stop.send(());
+}
+
+// ---- reposicao local da ancora de tempo (revisao do Senior, A1) -------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn time_reset_anchor_is_refused_while_the_service_runs_and_works_when_stopped() {
+    use tarantula_agent::time_anchor::{ANCHOR_FILE, SystemWallClock, TimeAnchor};
+
+    let harness = Harness::new(&[("org-a", 1)], true);
+    let expected = harness.seed("org-a", 1, 3).await;
+
+    // Ancora envenenada por uma primeira amostra adiantada (dez anos).
+    let store = Arc::new(harness.open_store("org-a").await);
+    let anchor = TimeAnchor::open(
+        &harness.state,
+        instance(),
+        harness.master().time_anchor_seal_key().unwrap(),
+        Arc::new(SystemWallClock),
+        vec![Arc::clone(&store)],
+        Logger::memory().0,
+    )
+    .await
+    .unwrap();
+    let ahead = 1_800_000_000_000_i64 + 3650 * 24 * 3600 * 1000;
+    anchor
+        .vet(
+            tarantula_agent::trusted_time::TimeEvidence::authenticated_sample(
+                ahead,
+                ahead + 100,
+                "boot-test",
+                Instant::now(),
+            )
+            .unwrap(),
+        )
+        .await
+        .unwrap();
+    drop(anchor);
+    if let Ok(store) = Arc::try_unwrap(store) {
+        store.close().await;
+    }
+    let anchor_file = harness.state.join(ANCHOR_FILE);
+    assert!(anchor_file.exists());
+
+    // Servico rodando: a reposicao e recusada com o codigo 8 antes de ler qualquer segredo.
+    let mut running = harness.spawn("run");
+    wait_until(Duration::from_secs(20), "agent started", || {
+        running.log().contains("agent_started")
+    })
+    .await;
+    let mut refused = harness.spawn_with("time reset-anchor", false);
+    assert_eq!(
+        refused.wait_exit(Duration::from_secs(20)).await.code(),
+        Some(8),
+        "{}",
+        refused.log()
+    );
+    assert!(refused.log().contains("instance_locked"));
+    assert!(
+        anchor_file.exists(),
+        "a refused reset must not touch the anchor"
+    );
+    running.kill_abruptly();
+
+    // Servico parado: repoe, sem tocar nas pendencias (so acrescenta o evento DIAG).
+    let mut reset = harness.spawn("time reset-anchor");
+    assert_eq!(
+        reset.wait_exit(Duration::from_secs(30)).await.code(),
+        Some(0),
+        "{}",
+        reset.log()
+    );
+    assert!(
+        reset.log().contains("time_reset_complete"),
+        "{}",
+        reset.log()
+    );
+    assert_no_secrets(&reset.log());
+    assert!(!anchor_file.exists());
+    let after = harness.pending("org-a").await;
+    assert!(expected.is_subset(&after));
+    assert_eq!(after.len(), expected.len() + 1, "exactly one DIAG event");
+    let store = harness.open_store("org-a").await;
+    assert_eq!(store.time_witness().await.unwrap(), None);
+    store.close().await;
 }
