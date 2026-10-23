@@ -14,6 +14,7 @@ pub mod operator_grants;
 pub mod organizations;
 pub mod password_check;
 pub mod password_policy;
+pub mod pki;
 pub mod protocol {
     pub use tarantula_contracts::agent_session;
 }

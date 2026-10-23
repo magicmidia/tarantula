@@ -2295,6 +2295,7 @@ dependencies = [
  "tower",
  "unicode-normalization",
  "webpki-roots",
+ "x509-parser",
  "zeroize",
 ]
 
