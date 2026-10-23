@@ -62,8 +62,8 @@ impl agent_session_server::AgentSession for AgentSessionService {
         };
         validate_hello(&hello.agent_instance_id, &hello)?;
         let agent = if hello.enrollment_token.is_empty() {
-            sqlx::query_as::<_, (Vec<u8>, i64)>(
-                "SELECT agent_instance_id, session_epoch FROM tarantula.resolve_agent_certificate($1)",
+            sqlx::query_as::<_, (Vec<u8>, i64, Option<i64>)>(
+                "SELECT agent_instance_id, session_epoch, not_after_unix FROM tarantula.resolve_agent_certificate($1)",
             )
             .bind(&certificate_hash)
             .fetch_optional(&self.database)
@@ -108,7 +108,8 @@ impl agent_session_server::AgentSession for AgentSessionService {
                     "agent hello does not match the enrollment organization",
                 ));
             }
-            (enrolled.0, enrolled.1)
+            // O caminho do token (CA externa) nao carrega `not_after`: a cadeia e o handshake decidem.
+            (enrolled.0, enrolled.1, None)
         };
         validate_hello(&agent.0, &hello)?;
         // Pending references are hints, not grants. Each event is authorized
@@ -140,6 +141,7 @@ impl agent_session_server::AgentSession for AgentSessionService {
         let database = self.database.clone();
         let artifacts = Arc::clone(&self.artifacts);
         let agent_id = agent.0;
+        let certificate_not_after = agent.2;
         let boot_id = hello.boot_id;
         tokio::spawn(async move {
             while let Some(frame) = inbound.message().await.transpose() {
@@ -147,6 +149,15 @@ impl agent_session_server::AgentSession for AgentSessionService {
                     Ok(frame) => frame,
                     Err(_) => break,
                 };
+                // Folha gerenciada vencida: a sessao aberta nao a sobrevive (PKI-AGENT §5).
+                if certificate_not_after.is_some_and(|limit| unix_time_informational() >= limit) {
+                    let _ = outbound
+                        .send(Err(Status::unauthenticated(
+                            "agent certificate has expired",
+                        )))
+                        .await;
+                    break;
+                }
                 let response = match frame.body {
                     Some(agent_frame::Body::Heartbeat(heartbeat)) => {
                         if heartbeat.boot_id.len() != 16 {
@@ -259,7 +270,7 @@ fn validate_hello(agent_id: &[u8], hello: &AgentHello) -> Result<(), Status> {
     Ok(())
 }
 
-fn enrollment_token_hash(token: &[u8]) -> Result<Vec<u8>, Status> {
+pub(crate) fn enrollment_token_hash(token: &[u8]) -> Result<Vec<u8>, Status> {
     if token.len() != 71
         || !token.starts_with(b"TARENR_")
         || !token[7..]

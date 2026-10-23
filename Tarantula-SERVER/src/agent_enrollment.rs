@@ -125,6 +125,12 @@ async fn issue_grant(
         .map_err(|_| Problem::unavailable())?;
     set_organization_context(&mut transaction, &identity, &token_hash, &organization_id).await?;
     ensure_can_manage_members(&mut transaction, &identity, &organization_id).await?;
+    // O grant nasce carimbado com o modo de PKI desta instalacao (trigger da 0050).
+    sqlx::query("SELECT set_config('tarantula.pki_mode', $1, true)")
+        .bind(state.pki_mode.as_str())
+        .execute(&mut *transaction)
+        .await
+        .map_err(|_| Problem::unavailable())?;
     let result = sqlx::query_as::<_, (Option<String>, Option<i64>, Option<String>, bool, bool)>(
         "SELECT grant_id,expires_at_unix_seconds,current_status,created,request_conflict FROM tarantula.issue_agent_enrollment_grant($1,$2,$3,$4,$5,$6)",
     )
