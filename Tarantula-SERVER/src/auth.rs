@@ -177,6 +177,7 @@ pub(crate) struct Identity {
 
 async fn login(
     State(state): State<AppState>,
+    headers: HeaderMap,
     input: Result<Json<LoginRequest>, JsonRejection>,
 ) -> Result<impl IntoResponse, Problem> {
     let input = json_body(input)?;
@@ -276,8 +277,8 @@ async fn login(
             .fetch_one(&mut *transaction)
             .await
             .map_err(|_| Problem::unavailable())?;
-    sqlx::query("INSERT INTO tarantula.sessions(token_hash,user_id,expires_at) VALUES ($1,$2,clock_timestamp()+interval '8 hours')")
-        .bind(token_hash.as_ref()).bind(&user_id).execute(&mut *transaction).await.map_err(|_| Problem::unavailable())?;
+    sqlx::query("INSERT INTO tarantula.sessions(token_hash,user_id,expires_at,origin_info) VALUES ($1,$2,clock_timestamp()+interval '8 hours',$3)")
+        .bind(token_hash.as_ref()).bind(&user_id).bind(crate::sessions::origin_info(&headers)).execute(&mut *transaction).await.map_err(|_| Problem::unavailable())?;
     sqlx::query("SELECT tarantula.login_clear_failures($1)")
         .bind(&username)
         .execute(&mut *transaction)

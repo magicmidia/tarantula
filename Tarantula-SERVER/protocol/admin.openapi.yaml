@@ -14,6 +14,16 @@ paths:
     post:
       operationId: login
       summary: Authenticate with local password and TOTP
+      parameters:
+        - name: X-Client-Info
+          in: header
+          required: false
+          schema: { type: string, minLength: 1, maxLength: 200 }
+          description: >-
+            Optional text the WEB reports about the browser (for example product and address as the
+            WEB saw them). Stored with the session only to help a person recognize it in the list
+            (`origin`); informational, never verified, and dropped silently when empty, longer
+            than 200 characters or containing control characters.
       requestBody:
         required: true
         content:
@@ -206,6 +216,60 @@ paths:
         '412': { $ref: '#/components/responses/Problem' }
         '413': { $ref: '#/components/responses/Problem' }
         '428': { $ref: '#/components/responses/Problem' }
+  /auth/sessions:
+    get:
+      operationId: listOwnSessions
+      summary: Live sessions of the caller (01R-T3)
+      description: >-
+        Sessions not ended, inside their 8 h lifetime and active in the last 15 minutes, newest
+        first (keyset on creation time and id). The id is a random public id, unrelated to the
+        bearer token; neither the token nor its hash is ever returned.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/PageLimit'
+      responses:
+        '200':
+          description: One page; `current` marks the session that made the call.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SessionPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+  /auth/sessions/revoke-others:
+    post:
+      operationId: revokeOtherSessions
+      summary: End every other session of the caller, keeping the current one
+      description: >-
+        Idempotent (a repeat ends nothing and still answers 204), so it takes no `Idempotency-Key`.
+        Audited as `auth.sessions_revoked` with the number of sessions ended.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: The other sessions of the caller are ended. }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+  /auth/sessions/{sessionId}:
+    parameters:
+      - name: sessionId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      operationId: revokeOwnSession
+      summary: End one of the caller's sessions (the current one is a logout)
+      description: >-
+        A session of another account and one that does not exist answer the same 404, so the id
+        is not an oracle. Ending an already ended session answers 204 again and records nothing
+        more (the operation is idempotent by nature: no revision, no `Idempotency-Key`). An ended
+        session is never reopened (database trigger). Audited as `auth.session_revoked`.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: The session is ended. }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
   /auth/logout:
     post:
       operationId: logout
@@ -370,6 +434,63 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/AccountMembershipPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+  /users/{userId}/sessions:
+    parameters:
+      - name: userId
+        in: path
+        required: true
+        schema: { type: string }
+    get:
+      operationId: listUserSessions
+      summary: Live sessions of one account (global administrator only)
+      description: Same listing as `/auth/sessions` without `current`. The read is audited (`user.sessions_listed`).
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/PageLimit'
+      responses:
+        '200':
+          description: One page.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SessionPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+    delete:
+      operationId: revokeUserSessions
+      summary: End every session of one account (global administrator only)
+      description: Idempotent. Audited as `user.sessions_revoked` with the number ended.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: Every session of the account is ended. }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+  /users/{userId}/sessions/{sessionId}:
+    parameters:
+      - name: userId
+        in: path
+        required: true
+        schema: { type: string }
+      - name: sessionId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      operationId: revokeUserSession
+      summary: End one session of one account (global administrator only)
+      description: >-
+        The pair must match: a session of another account answers 404 and nothing changes.
+        Idempotent. Audited as `user.session_revoked`.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: The session is ended. }
         '400': { $ref: '#/components/responses/Problem' }
         '401': { $ref: '#/components/responses/Problem' }
         '403': { $ref: '#/components/responses/Problem' }
@@ -1233,6 +1354,22 @@ components:
       required: [data, next_cursor]
       properties:
         data: { type: array, items: { $ref: '#/components/schemas/AccountMembership' } }
+        next_cursor: { type: [string, 'null'] }
+    Session:
+      type: object
+      required: [id, created_at_unix_seconds, last_activity_at_unix_seconds, expires_at_unix_seconds, origin]
+      properties:
+        id: { type: string, format: uuid, description: 'Public id; never derived from the bearer token or its hash.' }
+        current: { type: boolean, description: 'Only in the caller''s own list.' }
+        created_at_unix_seconds: { type: integer }
+        last_activity_at_unix_seconds: { type: integer }
+        expires_at_unix_seconds: { type: integer, description: 'Absolute end of the session (8 h after creation).' }
+        origin: { type: [string, 'null'], maxLength: 200, description: 'What the WEB reported at login (`X-Client-Info`); informational, unverified.' }
+    SessionPage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/Session' } }
         next_cursor: { type: [string, 'null'] }
     LocalRole:
       type: string

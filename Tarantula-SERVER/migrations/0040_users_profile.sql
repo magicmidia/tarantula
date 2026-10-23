@@ -66,7 +66,7 @@ DECLARE
     prior_global text := current_setting('tarantula.global_administrator', true);
 BEGIN
     PERFORM set_config('tarantula.global_administrator', 'true', true);
-    UPDATE tarantula.users SET last_login_at = NEW.created_at WHERE id = NEW.user_id;
+    UPDATE tarantula.users SET last_login_at = clock_timestamp() WHERE id = NEW.user_id;
     PERFORM set_config('tarantula.global_administrator', COALESCE(prior_global, ''), true);
     RETURN NULL;
 EXCEPTION WHEN OTHERS THEN

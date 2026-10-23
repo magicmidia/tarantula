@@ -95,15 +95,29 @@ impl Ctx {
 
     /// `lifetime`: time left until the absolute expiry; `idle`: time since the last activity.
     pub async fn session_with(&self, user_id: &str, lifetime: &str, idle: &str) -> String {
+        self.session_custom(user_id, "1 second", lifetime, idle)
+            .await
+    }
+
+    /// `created_ago`: age of the session; `lifetime`: time left until the absolute expiry (negative:
+    /// already expired); `idle`: time since the last activity.
+    pub async fn session_custom(
+        &self,
+        user_id: &str,
+        created_ago: &str,
+        lifetime: &str,
+        idle: &str,
+    ) -> String {
         let mut bytes = [0u8; 32];
         SystemRandom::new().fill(&mut bytes).unwrap();
         let token: String = bytes.iter().map(|byte| format!("{byte:02x}")).collect();
         let mut tx = owner_tx(&self.db.migration).await;
-        sqlx::query("INSERT INTO tarantula.sessions(token_hash,user_id,expires_at,created_at,last_activity_at) VALUES ($1,$2,clock_timestamp()+$3::interval,clock_timestamp()-interval '1 second',clock_timestamp()-$4::interval)")
+        sqlx::query("INSERT INTO tarantula.sessions(token_hash,user_id,expires_at,created_at,last_activity_at) VALUES ($1,$2,clock_timestamp()+$3::interval,clock_timestamp()-$5::interval,clock_timestamp()-$4::interval)")
             .bind(digest(&SHA256, &bytes).as_ref())
             .bind(user_id)
             .bind(lifetime)
             .bind(idle)
+            .bind(created_ago)
             .execute(&mut *tx)
             .await
             .expect("fixture session");
@@ -171,6 +185,33 @@ impl Ctx {
             body,
         )
         .await
+    }
+
+    /// Public id (UUID text) of the session that belongs to the bearer token.
+    pub async fn public_id(&self, token: &str) -> String {
+        let mut tx = owner_tx(&self.db.migration).await;
+        let id: String = sqlx::query_scalar(
+            "SELECT public_id::text FROM tarantula.sessions WHERE token_hash=$1",
+        )
+        .bind(token_hash(token))
+        .fetch_one(&mut *tx)
+        .await
+        .expect("session public id");
+        tx.commit().await.unwrap();
+        id
+    }
+
+    /// Ends a fixture session directly in the database.
+    pub async fn end_session(&self, token: &str) {
+        let mut tx = owner_tx(&self.db.migration).await;
+        sqlx::query(
+            "UPDATE tarantula.sessions SET revoked_at=clock_timestamp() WHERE token_hash=$1",
+        )
+        .bind(token_hash(token))
+        .execute(&mut *tx)
+        .await
+        .expect("end session");
+        tx.commit().await.unwrap();
     }
 
     /// Runs a query as the schema owner (global context) and returns the first column as text.
