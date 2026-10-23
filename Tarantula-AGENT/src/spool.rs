@@ -109,6 +109,21 @@ pub struct PurgeReport {
 
 const PURGE_BATCH: i64 = 256;
 
+/// Copia autenticada do ancora de tempo guardada no spool (ver `time_anchor`).
+#[derive(Debug, Clone, Copy, Eq, PartialEq)]
+pub struct TimeWitness {
+    pub generation: u64,
+    pub high_earliest_ms: i64,
+}
+
+fn time_witness_aad(organization: &str, generation: u64) -> Vec<u8> {
+    let mut aad = b"tarantula-agent/time-witness/v1\0".to_vec();
+    aad.extend_from_slice(organization.as_bytes());
+    aad.push(0);
+    aad.extend_from_slice(&generation.to_be_bytes());
+    aad
+}
+
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct PersistedEvent {
     pub event_id: String,
@@ -999,6 +1014,60 @@ impl OrganizationStore {
             return None;
         }
         Some(i64::from_be_bytes(plaintext[16..24].try_into().ok()?))
+    }
+
+    /// Testemunha do ancora de tempo (02-T14): geracao e maior instante confiavel
+    /// ja aceitos, autenticados com a chave da organizacao. `Err` se o conteudo foi
+    /// adulterado ou nao abre sob a chave.
+    pub async fn time_witness(&self) -> Result<Option<TimeWitness>, SpoolError> {
+        let row = sqlx::query_as::<_, (i64, Vec<u8>)>(
+            "SELECT generation, witness_ciphertext FROM time_witness WHERE singleton = 1",
+        )
+        .fetch_optional(&self.pool)
+        .await?;
+        let Some((generation, ciphertext)) = row else {
+            return Ok(None);
+        };
+        let generation = u64::try_from(generation).map_err(|_| SpoolError::InvalidPayload)?;
+        let plaintext = self.decrypt_with_aad(
+            &time_witness_aad(&self.organization.0, generation),
+            &ciphertext,
+        )?;
+        if plaintext.len() != 16 || plaintext[..8] != generation.to_be_bytes() {
+            return Err(SpoolError::InvalidPayload);
+        }
+        let high = i64::from_be_bytes(
+            plaintext[8..]
+                .try_into()
+                .map_err(|_| SpoolError::InvalidPayload)?,
+        );
+        Ok(Some(TimeWitness {
+            generation,
+            high_earliest_ms: high,
+        }))
+    }
+
+    /// Grava a testemunha somente se a geracao for maior que a guardada (so cresce).
+    pub async fn record_time_witness(&self, witness: TimeWitness) -> Result<(), SpoolError> {
+        let generation =
+            i64::try_from(witness.generation).map_err(|_| SpoolError::InvalidPayload)?;
+        if generation <= 0 || witness.high_earliest_ms < 0 {
+            return Err(SpoolError::InvalidPayload);
+        }
+        let mut plaintext = Zeroizing::new(witness.generation.to_be_bytes().to_vec());
+        plaintext.extend_from_slice(&witness.high_earliest_ms.to_be_bytes());
+        let ciphertext = self.encrypt_with_aad(
+            &time_witness_aad(&self.organization.0, witness.generation),
+            &plaintext,
+        )?;
+        sqlx::query(
+            "INSERT INTO time_witness (singleton, generation, witness_ciphertext) VALUES (1, ?, ?) ON CONFLICT (singleton) DO UPDATE SET generation = excluded.generation, witness_ciphertext = excluded.witness_ciphertext WHERE excluded.generation > time_witness.generation",
+        )
+        .bind(generation)
+        .bind(ciphertext)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     /// Simula disco cheio: impede o crescimento da base alem de `pages` paginas.

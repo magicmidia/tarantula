@@ -25,6 +25,7 @@ use crate::{
     runtime::{SyncOutcome, run_organization_service},
     spool::{EventOrigin, OrganizationStore, SpoolError},
     storage_guard::{MonitoredStore, OsSpaceMeter, StorageGuard, run_storage_monitor},
+    time_anchor::{SystemWallClock, TimeAnchor},
     trusted_time::TrustedTimeGuard,
 };
 
@@ -149,7 +150,26 @@ pub async fn run(
     )
     .map_err(|_| SupervisorError::TimeSource)?;
     nts.nts_ke_port = config.time.nts_ke_port;
-    let time_source = Arc::new(NtsTimeSource::new(nts).map_err(|_| SupervisorError::TimeSource)?);
+    // Ancora de tempo: toda amostra NTS passa por ela (nunca ha hora vinda do disco).
+    let anchor = Arc::new(
+        TimeAnchor::open(
+            &config.state_dir,
+            config.instance_id,
+            master
+                .time_anchor_seal_key()
+                .map_err(|error| SupervisorError::Identity(IdentityError::Key(error)))?,
+            Arc::new(SystemWallClock),
+            stores.iter().map(|(_, store)| Arc::clone(store)).collect(),
+            log.clone(),
+        )
+        .await
+        .map_err(|_| SupervisorError::TimeSource)?,
+    );
+    let time_source = Arc::new(
+        NtsTimeSource::new(nts)
+            .map_err(|_| SupervisorError::TimeSource)?
+            .with_anchor(Arc::clone(&anchor)),
+    );
 
     // Identificador desta execucao (proveniencia, nao prova de tempo).
     let mut boot_id = [0_u8; 16];
@@ -234,6 +254,7 @@ pub async fn run(
     ));
 
     let outcome = supervise(tasks, shutdown, internal_stop, &log).await;
+    anchor.flush().await;
     drop(context);
     for (_, store) in stores {
         if let Ok(store) = Arc::try_unwrap(store) {

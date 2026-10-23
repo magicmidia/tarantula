@@ -117,6 +117,12 @@ impl MasterKeyProvider {
         self.derive(&[b"tarantula-agent/identity-seal/v1"])
     }
 
+    /// Key that seals the persistent time anchor (`time_anchor` module). Distinct
+    /// from the identity and organization keys.
+    pub fn time_anchor_seal_key(&self) -> Result<Zeroizing<[u8; KEY_LEN]>, KeyProviderError> {
+        self.derive(&[b"tarantula-agent/time-anchor-seal/v1"])
+    }
+
     fn derive(&self, info: &[&[u8]]) -> Result<Zeroizing<[u8; KEY_LEN]>, KeyProviderError> {
         let salt = Salt::new(hkdf::HKDF_SHA256, b"tarantula-agent/org-key-salt/v1");
         let prk = salt.extract(&self.master_key[..]);

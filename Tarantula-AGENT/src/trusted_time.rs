@@ -13,6 +13,19 @@ pub struct TimeEvidence {
 }
 
 impl TimeEvidence {
+    pub fn earliest_utc_ms(&self) -> i64 {
+        self.earliest_utc_ms
+    }
+
+    pub fn latest_utc_ms(&self) -> i64 {
+        self.latest_utc_ms
+    }
+
+    /// Monotonic instant at which the source produced the sample.
+    pub fn observed_at(&self) -> Instant {
+        self.observed_at
+    }
+
     /// Builds evidence after the caller has authenticated its time source and
     /// calculated a conservative UTC interval. This function does not itself
     /// authenticate NTS or platform time services.
