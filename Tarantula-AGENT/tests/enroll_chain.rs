@@ -73,6 +73,9 @@ fn links_out_of_order_or_missing_are_refused() {
     ));
     // intermediaria ausente com raiz esperada: a folha nao e assinada pela raiz
     invalid(validate_chain(&leaf, Some(&h.root_der())));
+    // assinatura correta, mas o nome do emissor da folha nao e o assunto do certificado seguinte
+    let aliased = h.issue_under_alias(&csr_pem(), "aliased");
+    invalid(validate_chain(&[aliased, inter.clone()].concat(), None));
     // lixo, rotulo errado, vazio
     invalid(validate_chain(b"", None));
     invalid(validate_chain(

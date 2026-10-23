@@ -139,7 +139,8 @@ async fn a_signed_chain_for_the_pending_key_is_installed_and_the_request_is_well
 async fn hostile_or_broken_answers_install_nothing_and_keep_the_same_pending_key() {
     let pki = ServerPki::new("operator");
     let managed = Arc::new(Hierarchy::new("managed"));
-    let foreign = Arc::new(Hierarchy::new("foreign"));
+    // Mesmo nome de emissor, outras chaves: so a ASSINATURA distingue da hierarquia real.
+    let foreign = Arc::new(Hierarchy::new("managed"));
     let home = Home::new(&pki.ca_pem());
     let token = random_token();
     let evil = FakeServer::start(&pki, sync_handler(|_| http(200, "text/plain", b"evil"))).await;
@@ -253,7 +254,7 @@ async fn hostile_or_broken_answers_install_nothing_and_keep_the_same_pending_key
             matches!(e, EnrollError::InvalidResponse("certificate_chain_invalid"))
         }),
         (
-            "leaf signed by a foreign intermediate",
+            "leaf signed by a look-alike intermediate (same name, other key)",
             {
                 let (m, f) = (Arc::clone(&managed), Arc::clone(&foreign));
                 sync_handler(move |captured| {

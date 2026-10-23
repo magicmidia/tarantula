@@ -8,11 +8,12 @@ Código: `Tarantula-AGENT/src/main.rs` (comandos e sinais), `config.rs`, `superv
 tarantula-agent run   --config <arquivo.toml>   # primeiro plano; SIGTERM/SIGINT (Unix) ou Ctrl+C/Ctrl+Break/close/shutdown (Windows) desligam com limpeza
 tarantula-agent check --config <arquivo.toml>   # valida e sai (útil como ExecStartPre)
 tarantula-agent init  --config <arquivo.toml>   # cria o diretório de estado (0700 no Unix); no Windows cria o segredo mestre protegido por DPAPI
+tarantula-agent enroll --config <arquivo.toml> (--token-stdin | --token-file <arquivo>)   # inscrição (serviço parado); ver agent-enroll.md
 ```
 
 Nenhum segredo trafega por argumento ou variável de ambiente. `--token` e afins são recusados (código 2). O segredo mestre vem do DPAPI (arquivo `master-key.dpapi` no diretório de estado, criado por `init` na conta que executará o AGENT) ou, no Linux, da credencial systemd `tarantula-agent-master-key` (`CREDENTIALS_DIRECTORY` carrega só o caminho). `run` nunca cria nem substitui o segredo mestre.
 
-`run` exige identidade mTLS já instalada (`identity.installed`, ver `agent-identidade.md`). O comando `enroll` ponta a ponta depende do endpoint do SERVER (02-T9) e ainda não existe; os testes instalam a identidade pela biblioteca.
+`run` exige identidade mTLS já instalada (`identity.installed`, ver `agent-identidade.md`), que o comando `enroll` instala (`agent-enroll.md`: token por stdin/arquivo, âncora exclusiva `server.root_certificate`, códigos de saída 9 a 13).
 
 ## Configuração (TOML)
 
@@ -25,6 +26,7 @@ state_dir   = "/var/lib/tarantula-agent"           # absoluto, existente (init),
 uri  = "https://servidor.exemplo:7443"             # só https://host[:porta]
 name = "servidor.exemplo"                          # nome TLS esperado no certificado
 root_certificate = "/etc/tarantula-agent/ca.pem"   # absoluto, arquivo regular, <= 64 KiB
+enroll_url = "https://servidor.exemplo:7444"       # opcional; só o `enroll` o exige (https://host[:porta], mesma validação de uri)
 
 [sync]                       # opcional
 interval_seconds = 30        # 1..=3600 (padrão 30)
@@ -44,7 +46,7 @@ binding_revision = 1         # provisório: até o enrollment completo (02-T12) 
 
 Falha fechada com código 3 e mensagem `campo: motivo` (nunca o conteúdo do arquivo): campo desconhecido ou ausente, tipo errado, URL não-`https`, credenciais/caminho/consulta na URL, porta 0 ou >65535, caminho relativo ou com `.`/`..`/NUL, symlink ou junção NTFS em qualquer componente existente, tipo de arquivo errado, arquivo de configuração > 1 MiB, não-UTF-8 ou (Unix) gravável por grupo/outros, diretório de estado gravável por grupo/outros, organização repetida, `binding_revision` 0.
 
-Instância única: `run` e `init` (e o futuro `enroll`) tomam, antes de ler segredo, identidade ou spool, o bloqueio exclusivo `File::try_lock` de `state_dir/agent.lock` (flock/LockFileEx, sem dependência nova), mantido até o fim do processo e liberado pelo sistema se ele morrer (`kill -9`). Segundo processo: log `instance_locked` e código 8. `check` não trava. O `state_dir` deve ter modo 0700 no Unix (qualquer acesso de grupo/outros é recusado).
+Instância única: `run`, `init` e `enroll` tomam, antes de ler segredo, identidade ou spool, o bloqueio exclusivo `File::try_lock` de `state_dir/agent.lock` (flock/LockFileEx, sem dependência nova), mantido até o fim do processo e liberado pelo sistema se ele morrer (`kill -9`). Segundo processo: log `instance_locked` e código 8. `check` não trava. O `state_dir` deve ter modo 0700 no Unix (qualquer acesso de grupo/outros é recusado).
 
 Layout em `state_dir`: `identity/` (identidade selada), `orgs/<organização>/state.sqlite` (um spool cifrado por organização, chave derivada do segredo mestre) e, no Windows, `master-key.dpapi`.
 
@@ -68,6 +70,7 @@ Layout em `state_dir`: `identity/` (identidade selada), `orgs/<organização>/st
 | 6 | certificado raiz do SERVER inutilizável |
 | 7 | configuração da fonte de tempo inválida |
 | 8 | outra instância já usa o `state_dir` (trava `agent.lock`) |
+| 9–13 | somente `enroll`: 9 já inscrito, 10 token recusado, 11 rede/servidor indisponível, 12 pedido recusado ou resposta inválida, 13 servidor não confiável (ver `agent-enroll.md`) |
 
 ### Logs
 
@@ -122,7 +125,7 @@ Casos que só podem ser exercidos com uma capacidade do host (hoje: console anex
 
 Itens da revisão do Sênior aceitos como dívida:
 
-- B4: `parse_chain` (`identity.rs`) só valida a estrutura e que a folha não é CA; não confere o encadeamento emissor/assinatura, o EKU clientAuth da folha nem se a cadeia termina na raiz de `server.root_certificate`. O SERVER recusa no handshake; recusar localmente antes de descartar a chave pendente é requisito do 02-T12.
+- B4 (parcialmente fechada na 02-T10/enroll): `parse_chain` agora confere encadeamento por nome e assinatura, EKU `clientAuth` da folha, CA/`keyCertSign`/`pathlen` dos emissores e a raiz esperada quando fornecida, antes de instalar e de descartar a chave pendente. **Aberto:** o AGENT não possui a raiz gerenciada (`server.root_certificate` é a CA do servidor, outra hierarquia), então o `enroll` não ancora o fim da cadeia; a decisão está em `agent-enroll.md`.
 - B5: no Windows não há a comparação de identidade do arquivo entre `lstat` e `open`, e `FILE_FLAG_OPEN_REPARSE_POINT` protege só o último componente (junção trocada no diretório pai é seguida). O AEAD limita o dano a negação de serviço; ACLs ficam com a OND-07.
 - B7: `main.rs` deixa o `Runtime` cair pelo `drop`, que espera tarefas bloqueantes (consulta NTS travada atrasa a saída; usar `shutdown_timeout`); após o primeiro sinal, um segundo SIGINT não força a saída (a carência de 10 s limita).
 - B8: `MasterKeyProvider` permanece vivo durante todo o `run` (poderia ser solto após derivar as chaves); rótulo de salt `org-key-salt` reaproveitado para a chave de identidade (sem impacto de segurança: o `info` é distinto).

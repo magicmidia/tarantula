@@ -223,6 +223,37 @@ impl Hierarchy {
         self.read("sub.pem")
     }
 
+    /// Assina com a chave da intermediaria mas sob OUTRO nome de emissor (`alias`): a assinatura
+    /// confere contra a intermediaria real; so o encadeamento por nome denuncia.
+    pub fn issue_under_alias(&self, csr_pem: &str, stem: &str) -> Vec<u8> {
+        openssl(
+            self.dir.path(),
+            &[
+                "req",
+                "-x509",
+                "-new",
+                "-key",
+                "inter.key",
+                "-out",
+                "alias.pem",
+                "-subj",
+                "/CN=alias-issuer",
+                "-days",
+                "2",
+                "-addext",
+                "basicConstraints=critical,CA:TRUE,pathlen:0",
+                "-addext",
+                "keyUsage=critical,keyCertSign",
+            ],
+        );
+        fs::copy(
+            self.dir.path().join("inter.key"),
+            self.dir.path().join("alias.key"),
+        )
+        .unwrap();
+        self.issue_with("alias", csr_pem, stem, LeafKind::Client)
+    }
+
     /// Certificado com chave guardada (`{stem}.key`) para assinar outros, emitido pela intermediaria.
     pub fn add_signer(&self, stem: &str, kind: LeafKind) -> Vec<u8> {
         key_and_csr(self.dir.path(), stem, &format!("/CN={stem}"));
