@@ -34,4 +34,7 @@ tempfile = "=3.27.0"
 tarantula-server = { path = "../Tarantula-SERVER" }
 tokio-stream = { version = "=0.1.19", features = ["net"] }
 tonic = { version = "=0.14.6", default-features = false, features = ["transport", "tls-ring", "router", "codegen"] }
-
+# 02-T9: cliente HTTPS minimo do E2E de enrollment (as mesmas versoes ja fixadas no SERVER).
+rustls = { version = "=0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
+tokio = { version = "=1.53.3", features = ["io-util"] }
