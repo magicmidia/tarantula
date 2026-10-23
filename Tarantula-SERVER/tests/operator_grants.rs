@@ -40,8 +40,12 @@ async fn scene() -> Option<Scene> {
     })
 }
 
+/// The instant the suite started, the same for every test: grants begin exactly here and every
+/// decision and end time is computed from it, so a second ticking over between "create" and
+/// "decide" can never flip a result.
 fn now() -> i64 {
-    common::now() as i64
+    static START: std::sync::OnceLock<i64> = std::sync::OnceLock::new();
+    *START.get_or_init(|| common::now() as i64)
 }
 
 fn grants_url(org: &str) -> String {
@@ -51,7 +55,8 @@ fn grants_url(org: &str) -> String {
 fn body(user: &str, capability: &str, scope: Value, until: i64) -> Value {
     json!({
         "user_id": user, "capability": capability, "scope": scope,
-        "valid_until_unix_seconds": until, "reason": "chamado 1234: janela de manutencao"
+        "valid_from_unix_seconds": now(), "valid_until_unix_seconds": until,
+        "reason": "chamado 1234: janela de manutencao"
     })
 }
 
@@ -1272,7 +1277,7 @@ async fn errors_are_authenticated_first_and_validated_per_field() {
         "valid_until_unix_seconds": t + HOUR, "reason": "ok", "granted_by": s.reader.id
     })).await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    // A site scope cannot be validated until sites exist (01R-T6).
+    // A site scope must name a site of THIS organization (see tests/sites.rs for the positive case).
     let (status, _, problem) = s
         .create(
             &s.admin.token,
@@ -1285,7 +1290,7 @@ async fn errors_are_authenticated_first_and_validated_per_field() {
         )
         .await;
     assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
-    assert_eq!(problem["errors"]["scope"], "unsupported");
+    assert_eq!(problem["errors"]["scope"], "unknown_site");
 }
 
 #[tokio::test]

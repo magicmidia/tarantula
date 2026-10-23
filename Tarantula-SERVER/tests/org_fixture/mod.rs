@@ -251,6 +251,21 @@ impl Env {
         id
     }
 
+    /// A site inserted directly (name unique per call).
+    pub async fn site(&self, organization_id: &str) -> String {
+        let mut tx = self.owner().await;
+        let id: String = sqlx::query_scalar(
+            "INSERT INTO tarantula.sites(organization_id,name) VALUES ($1,$2) RETURNING id",
+        )
+        .bind(organization_id)
+        .bind(format!("site-{}", common::random_hex()))
+        .fetch_one(&mut *tx)
+        .await
+        .expect("site fixture");
+        tx.commit().await.expect("commit site");
+        id
+    }
+
     /// One request against the default application.
     pub async fn call(
         &self,

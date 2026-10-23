@@ -71,7 +71,9 @@ struct AssetInput {
     model: Option<String>,
     serial_number: Option<String>,
     os_version: Option<String>,
+    /// Legacy name of the site (resolved to `site_id` by case-insensitive name).
     site: Option<String>,
+    site_id: Option<String>,
     rack: Option<String>,
     tenant: Option<String>,
     asset_role: Option<String>,
@@ -92,7 +94,9 @@ struct AssetPatch {
     model: Option<String>,
     serial_number: Option<String>,
     os_version: Option<String>,
+    /// Legacy name of the site (resolved to `site_id` by case-insensitive name).
     site: Option<String>,
+    site_id: Option<String>,
     rack: Option<String>,
     tenant: Option<String>,
     asset_role: Option<String>,
@@ -116,7 +120,9 @@ struct Asset {
     model: Option<String>,
     serial_number: Option<String>,
     os_version: Option<String>,
+    /// Read-only mirror of the name of the site `site_id` points at.
     site: Option<String>,
+    site_id: Option<String>,
     rack: Option<String>,
     tenant: Option<String>,
     asset_role: Option<String>,
@@ -127,6 +133,20 @@ struct Asset {
     tags: Value,
     custom_fields: Value,
     revision: i64,
+}
+
+/// One projection for every read and for INSERT/UPDATE ... RETURNING (through a CTE named `a`):
+/// the site name is joined, so the `site` text a client sees can never disagree with `site_id`.
+macro_rules! asset_select {
+    ($with:literal, $from:literal, $tail:literal) => {
+        concat!(
+            $with,
+            "SELECT a.id,a.organization_id,a.hostname,a.display_name,a.management_ip,a.vendor,a.platform,a.model,a.serial_number,a.os_version,s.name AS site,a.site_id,a.rack,a.tenant,a.asset_role,a.environment,a.criticality,a.status,a.observed_status,a.tags,a.custom_fields,a.revision ",
+            $from,
+            " LEFT JOIN tarantula.sites s ON s.organization_id=a.organization_id AND s.id=a.site_id ",
+            $tail
+        )
+    };
 }
 
 #[derive(Serialize)]
@@ -207,9 +227,11 @@ async fn list_assets(
     .member;
     let cursor_hostname = cursor.as_ref().map(|value| value.0.as_str());
     let cursor_id = cursor.as_ref().map(|value| value.1.as_str());
-    let mut assets = sqlx::query_as::<_, Asset>(
-        "SELECT id,organization_id,hostname,display_name,management_ip,vendor,platform,model,serial_number,os_version,site,rack,tenant,asset_role,environment,criticality,status,observed_status,tags,custom_fields,revision FROM tarantula.assets WHERE organization_id=$1 AND ($2::text IS NULL OR (lower(hostname),id) > (lower($2),$3)) AND ($4::text IS NULL OR status=$4) AND ($5::text IS NULL OR observed_status=$5) AND ($6::text IS NULL OR position(lower($6) in lower(hostname))>0 OR position(lower($6) in lower(COALESCE(display_name,'')))>0 OR position(lower($6) in COALESCE(management_ip::text,''))>0 OR position(lower($6) in lower(COALESCE(vendor,'')))>0 OR position(lower($6) in lower(COALESCE(model,'')))>0 OR position(lower($6) in lower(COALESCE(site,'')))>0) ORDER BY lower(hostname),id LIMIT $7",
-    )
+    let mut assets = sqlx::query_as::<_, Asset>(asset_select!(
+        "",
+        "FROM tarantula.assets a",
+        "WHERE a.organization_id=$1 AND ($2::text IS NULL OR (lower(a.hostname),a.id) > (lower($2),$3)) AND ($4::text IS NULL OR a.status=$4) AND ($5::text IS NULL OR a.observed_status=$5) AND ($6::text IS NULL OR position(lower($6) in lower(a.hostname))>0 OR position(lower($6) in lower(COALESCE(a.display_name,'')))>0 OR position(lower($6) in COALESCE(a.management_ip::text,''))>0 OR position(lower($6) in lower(COALESCE(a.vendor,'')))>0 OR position(lower($6) in lower(COALESCE(a.model,'')))>0 OR position(lower($6) in lower(COALESCE(s.name,'')))>0) ORDER BY lower(a.hostname),a.id LIMIT $7"
+    ))
     .bind(&organization_id)
     .bind(cursor_hostname)
     .bind(cursor_id)
@@ -452,7 +474,20 @@ async fn create_asset(
             Json(saved.1),
         ));
     }
-    let asset = insert_asset(&mut transaction, &organization_id, &values).await?;
+    let site_id = resolve_site(
+        &mut transaction,
+        &organization_id,
+        values.site_id.as_deref(),
+        values.site.as_deref(),
+    )
+    .await?;
+    let asset = insert_asset(
+        &mut transaction,
+        &organization_id,
+        &values,
+        site_id.as_deref(),
+    )
+    .await?;
     let body = serde_json::to_value(&asset).map_err(|_| Problem::unavailable())?;
     save_idempotency(
         &mut transaction,
@@ -536,15 +571,26 @@ async fn update_asset(
             .map_err(|_| Problem::unavailable())?;
         return Ok(Json(saved.1));
     }
-    let updated = sqlx::query_as::<_, Asset>(
-        "UPDATE tarantula.assets SET hostname=COALESCE($1,hostname), display_name=COALESCE($2,display_name), management_ip=CASE WHEN $21 @> '[\"management_ip\"]'::jsonb THEN NULL ELSE COALESCE($3,management_ip) END, vendor=CASE WHEN $21 @> '[\"vendor\"]'::jsonb THEN NULL ELSE COALESCE($4,vendor) END, platform=CASE WHEN $21 @> '[\"platform\"]'::jsonb THEN NULL ELSE COALESCE($5,platform) END, model=CASE WHEN $21 @> '[\"model\"]'::jsonb THEN NULL ELSE COALESCE($6,model) END, serial_number=CASE WHEN $21 @> '[\"serial_number\"]'::jsonb THEN NULL ELSE COALESCE($7,serial_number) END, os_version=CASE WHEN $21 @> '[\"os_version\"]'::jsonb THEN NULL ELSE COALESCE($8,os_version) END, site=CASE WHEN $21 @> '[\"site\"]'::jsonb THEN NULL ELSE COALESCE($9,site) END, rack=CASE WHEN $21 @> '[\"rack\"]'::jsonb THEN NULL ELSE COALESCE($10,rack) END, tenant=CASE WHEN $21 @> '[\"tenant\"]'::jsonb THEN NULL ELSE COALESCE($11,tenant) END, asset_role=CASE WHEN $21 @> '[\"asset_role\"]'::jsonb THEN NULL ELSE COALESCE($12,asset_role) END, environment=CASE WHEN $21 @> '[\"environment\"]'::jsonb THEN NULL ELSE COALESCE($13,environment) END, criticality=CASE WHEN $21 @> '[\"criticality\"]'::jsonb THEN NULL ELSE COALESCE($14,criticality) END, status=COALESCE($15,status), tags=COALESCE($16,tags), custom_fields=COALESCE($17,custom_fields), revision=revision+1,updated_at=clock_timestamp() WHERE id=$18 AND organization_id=$19 AND revision=$20 RETURNING id,organization_id,hostname,display_name,management_ip,vendor,platform,model,serial_number,os_version,site,rack,tenant,asset_role,environment,criticality,status,observed_status,tags,custom_fields,revision",
+    // `site_id` wins over the legacy name; both must agree. Clearing either clears the site.
+    let site_id = resolve_site(
+        &mut transaction,
+        &organization_id,
+        patch.site_id.as_deref(),
+        patch.site.as_deref(),
     )
+    .await?;
+    let updated = sqlx::query_as::<_, Asset>(asset_select!(
+        "WITH a AS (UPDATE tarantula.assets SET hostname=COALESCE($1,hostname), display_name=COALESCE($2,display_name), management_ip=CASE WHEN $20 @> '[\"management_ip\"]'::jsonb THEN NULL ELSE COALESCE($3,management_ip) END, vendor=CASE WHEN $20 @> '[\"vendor\"]'::jsonb THEN NULL ELSE COALESCE($4,vendor) END, platform=CASE WHEN $20 @> '[\"platform\"]'::jsonb THEN NULL ELSE COALESCE($5,platform) END, model=CASE WHEN $20 @> '[\"model\"]'::jsonb THEN NULL ELSE COALESCE($6,model) END, serial_number=CASE WHEN $20 @> '[\"serial_number\"]'::jsonb THEN NULL ELSE COALESCE($7,serial_number) END, os_version=CASE WHEN $20 @> '[\"os_version\"]'::jsonb THEN NULL ELSE COALESCE($8,os_version) END, site_id=CASE WHEN $20 @> '[\"site\"]'::jsonb OR $20 @> '[\"site_id\"]'::jsonb THEN NULL ELSE COALESCE($21,site_id) END, rack=CASE WHEN $20 @> '[\"rack\"]'::jsonb THEN NULL ELSE COALESCE($9,rack) END, tenant=CASE WHEN $20 @> '[\"tenant\"]'::jsonb THEN NULL ELSE COALESCE($10,tenant) END, asset_role=CASE WHEN $20 @> '[\"asset_role\"]'::jsonb THEN NULL ELSE COALESCE($11,asset_role) END, environment=CASE WHEN $20 @> '[\"environment\"]'::jsonb THEN NULL ELSE COALESCE($12,environment) END, criticality=CASE WHEN $20 @> '[\"criticality\"]'::jsonb THEN NULL ELSE COALESCE($13,criticality) END, status=COALESCE($14,status), tags=COALESCE($15,tags), custom_fields=COALESCE($16,custom_fields), revision=revision+1,updated_at=clock_timestamp() WHERE id=$17 AND organization_id=$18 AND revision=$19 RETURNING *) ",
+        "FROM a",
+        ""
+    ))
     .bind(&patch.hostname).bind(&patch.display_name).bind(&patch.management_ip).bind(&patch.vendor)
     .bind(&patch.platform).bind(&patch.model).bind(&patch.serial_number).bind(&patch.os_version)
-    .bind(&patch.site).bind(&patch.rack).bind(&patch.tenant).bind(&patch.asset_role).bind(&patch.environment)
+    .bind(&patch.rack).bind(&patch.tenant).bind(&patch.asset_role).bind(&patch.environment)
     .bind(&patch.criticality).bind(&patch.status).bind(patch.tags.map(Value::from)).bind(patch.custom_fields)
     .bind(&asset_id).bind(&organization_id).bind(expected_revision)
     .bind(Value::Array(patch.clear_fields.clone().unwrap_or_default().into_iter().map(Value::String).collect()))
+    .bind(site_id)
     .fetch_optional(&mut *transaction).await.map_err(|error| {
         if is_unique_violation(&error) { Problem::conflict() } else { Problem::unavailable() }
     })?;
@@ -1177,17 +1223,65 @@ async fn insert_asset(
     transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
     organization_id: &str,
     input: &NormalizedInput,
+    site_id: Option<&str>,
 ) -> Result<Asset, Problem> {
-    sqlx::query_as::<_, Asset>(
-        "INSERT INTO tarantula.assets(organization_id,hostname,display_name,management_ip,vendor,platform,model,serial_number,os_version,site,rack,tenant,asset_role,environment,criticality,status,tags,custom_fields) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) RETURNING id,organization_id,hostname,display_name,management_ip,vendor,platform,model,serial_number,os_version,site,rack,tenant,asset_role,environment,criticality,status,observed_status,tags,custom_fields,revision",
-    )
+    sqlx::query_as::<_, Asset>(asset_select!(
+        "WITH a AS (INSERT INTO tarantula.assets(organization_id,hostname,display_name,management_ip,vendor,platform,model,serial_number,os_version,site_id,rack,tenant,asset_role,environment,criticality,status,tags,custom_fields) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) RETURNING *) ",
+        "FROM a",
+        ""
+    ))
     .bind(organization_id).bind(&input.hostname).bind(&input.display_name).bind(&input.management_ip)
     .bind(&input.vendor).bind(&input.platform).bind(&input.model).bind(&input.serial_number)
-    .bind(&input.os_version).bind(&input.site).bind(&input.rack).bind(&input.tenant).bind(&input.asset_role)
+    .bind(&input.os_version).bind(site_id).bind(&input.rack).bind(&input.tenant).bind(&input.asset_role)
     .bind(&input.environment).bind(&input.criticality).bind(&input.status).bind(&input.tags).bind(&input.custom_fields)
     .fetch_one(&mut **transaction).await.map_err(|error| {
         if is_unique_violation(&error) { Problem::conflict() } else { Problem::unavailable() }
     })
+}
+
+/// The site named by `site_id` and/or by the legacy `site` name, inside the organization of the
+/// request (a site of another organization is simply unknown). Both given must agree.
+async fn resolve_site(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    organization_id: &str,
+    site_id: Option<&str>,
+    site_name: Option<&str>,
+) -> Result<Option<String>, Problem> {
+    let by_id = match site_id {
+        Some(id) => Some(
+            sqlx::query_scalar::<_, String>(
+                "SELECT id FROM tarantula.sites WHERE organization_id=$1 AND id=$2",
+            )
+            .bind(organization_id)
+            .bind(id)
+            .fetch_optional(&mut **transaction)
+            .await
+            .map_err(|_| Problem::unavailable())?
+            .ok_or_else(|| Problem::invalid_field("site_id", "unknown_site"))?,
+        ),
+        None => None,
+    };
+    let by_name = match site_name {
+        Some(name) => Some(
+            sqlx::query_scalar::<_, String>(
+                "SELECT id FROM tarantula.sites WHERE organization_id=$1 AND lower(name)=lower($2)",
+            )
+            .bind(organization_id)
+            .bind(name)
+            .fetch_optional(&mut **transaction)
+            .await
+            .map_err(|_| Problem::unavailable())?
+            .ok_or_else(|| Problem::invalid_field("site", "unknown_site"))?,
+        ),
+        None => None,
+    };
+    match (by_id, by_name) {
+        (Some(by_id), Some(by_name)) if by_id != by_name => {
+            Err(Problem::invalid_field("site", "conflicts_with_site_id"))
+        }
+        (Some(found), _) | (None, Some(found)) => Ok(Some(found)),
+        (None, None) => Ok(None),
+    }
 }
 
 #[derive(Clone, Serialize)]
@@ -1201,6 +1295,7 @@ struct NormalizedInput {
     serial_number: Option<String>,
     os_version: Option<String>,
     site: Option<String>,
+    site_id: Option<String>,
     rack: Option<String>,
     tenant: Option<String>,
     asset_role: Option<String>,
@@ -1225,6 +1320,7 @@ fn normalize_input(input: AssetInput) -> Result<NormalizedInput, Problem> {
         serial_number: errors.check("serial_number", optional_text(input.serial_number, 160)),
         os_version: errors.check("os_version", optional_text(input.os_version, 160)),
         site: errors.check("site", optional_text(input.site, 160)),
+        site_id: errors.check("site_id", optional_id(input.site_id)),
         rack: errors.check("rack", optional_text(input.rack, 160)),
         tenant: errors.check("tenant", optional_text(input.tenant, 160)),
         asset_role: errors.check("asset_role", optional_text(input.asset_role, 160)),
@@ -1271,6 +1367,9 @@ fn normalize_patch(mut patch: AssetPatch) -> Result<AssetPatch, Problem> {
             *value = Some(errors.check(field, required_text(text, 160)));
         }
     }
+    if let Some(id) = patch.site_id.take() {
+        patch.site_id = errors.check("site_id", optional_id(Some(id)));
+    }
     if let Some(status) = patch.status.take() {
         patch.status = Some(errors.check("status", normalize_status(Some(&status))));
     }
@@ -1289,6 +1388,7 @@ fn normalize_patch(mut patch: AssetPatch) -> Result<AssetPatch, Problem> {
             "serial_number",
             "os_version",
             "site",
+            "site_id",
             "rack",
             "tenant",
             "asset_role",
@@ -1323,6 +1423,7 @@ fn patch_has_values(patch: &AssetPatch) -> bool {
         || patch.serial_number.is_some()
         || patch.os_version.is_some()
         || patch.site.is_some()
+        || patch.site_id.is_some()
         || patch.rack.is_some()
         || patch.tenant.is_some()
         || patch.asset_role.is_some()
@@ -1369,6 +1470,23 @@ fn normalize_ip(value: Option<String>) -> Result<Option<String>, &'static str> {
                 .map_err(|_| "invalid_ip")
         })
         .transpose()
+}
+
+/// An identifier sent by a client (`site_id`): empty means absent; otherwise the characters the
+/// SERVER itself generates, so nothing else can be probed.
+fn optional_id(value: Option<String>) -> Result<Option<String>, &'static str> {
+    match value.as_deref().map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(id)
+            if id.len() <= 64
+                && id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_')) =>
+        {
+            Ok(Some(id.to_owned()))
+        }
+        Some(_) => Err("invalid_format"),
+    }
 }
 
 fn optional_text(value: Option<String>, maximum: usize) -> Result<Option<String>, &'static str> {

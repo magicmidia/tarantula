@@ -627,8 +627,19 @@ async fn create_grant(
         return Err(Problem::invalid_field("user_id", "not_operator"));
     }
     match scope.kind {
-        // Sites arrive with 01R-T6; until then a site scope cannot be validated.
-        "site" => return Err(Problem::invalid_field("scope", "unsupported")),
+        "site" => {
+            let exists: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM tarantula.sites WHERE organization_id=$1 AND id=$2)",
+            )
+            .bind(&organization_id)
+            .bind(scope.site_id.as_deref())
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(|_| Problem::unavailable())?;
+            if !exists {
+                return Err(Problem::invalid_field("scope", "unknown_site"));
+            }
+        }
         "asset" => {
             let exists: bool = sqlx::query_scalar(
                 "SELECT EXISTS(SELECT 1 FROM tarantula.assets WHERE organization_id=$1 AND id=$2)",

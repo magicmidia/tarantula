@@ -203,6 +203,10 @@ enum Endpoint {
     CreateOperatorGrant,
     ListGrantLimits,
     SetGrantLimit,
+    ListSites,
+    CreateSite,
+    PatchSite,
+    DeleteSite,
 }
 
 const ENDPOINTS: &[Endpoint] = &[
@@ -221,6 +225,10 @@ const ENDPOINTS: &[Endpoint] = &[
     Endpoint::CreateOperatorGrant,
     Endpoint::ListGrantLimits,
     Endpoint::SetGrantLimit,
+    Endpoint::ListSites,
+    Endpoint::CreateSite,
+    Endpoint::PatchSite,
+    Endpoint::DeleteSite,
 ];
 
 impl Endpoint {
@@ -237,6 +245,8 @@ impl Endpoint {
             }
             Self::ListMemberships | Self::CreateMembership => Capability::MembershipManage,
             Self::ListEnrollmentGrants | Self::IssueEnrollmentGrant => return None,
+            Self::ListSites => Capability::SiteRead,
+            Self::CreateSite | Self::PatchSite | Self::DeleteSite => Capability::SiteManage,
             Self::ListOperatorGrants
             | Self::CreateOperatorGrant
             | Self::ListGrantLimits
@@ -384,6 +394,36 @@ async fn call_for(world: &World, endpoint: Endpoint, org: &str) -> Call {
             headers: vec![],
             body: Value::Null,
         },
+        Endpoint::ListSites => Call {
+            method: "GET",
+            uri: format!("{base}/sites"),
+            headers: vec![],
+            body: Value::Null,
+        },
+        Endpoint::CreateSite => Call {
+            method: "POST",
+            uri: format!("{base}/sites"),
+            headers: vec![idem("Idempotency-Key")],
+            body: json!({"name": format!("matrix-{}", common::random_hex())}),
+        },
+        Endpoint::PatchSite => {
+            let id = env.site(org).await;
+            Call {
+                method: "PATCH",
+                uri: format!("{base}/sites/{id}"),
+                headers: vec![idem("Idempotency-Key"), ("If-Match", "\"1\"".to_owned())],
+                body: json!({"description": "matrix"}),
+            }
+        }
+        Endpoint::DeleteSite => {
+            let id = env.site(org).await;
+            Call {
+                method: "DELETE",
+                uri: format!("{base}/sites/{id}"),
+                headers: vec![idem("Idempotency-Key"), ("If-Match", "\"1\"".to_owned())],
+                body: Value::Null,
+            }
+        }
         Endpoint::SetGrantLimit => Call {
             method: "PUT",
             uri: format!("{base}/operator-grant-limits/collection.run"),

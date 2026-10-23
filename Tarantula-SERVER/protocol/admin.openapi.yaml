@@ -743,7 +743,7 @@ paths:
         - name: q
           in: query
           required: false
-          description: Literal case-insensitive search in hostname, display name, management IP, vendor, model or site.
+          description: Literal case-insensitive search in hostname, display name, management IP, vendor, model or the NAME of the site.
           schema: { type: string, maxLength: 128 }
         - name: status
           in: query
@@ -1097,8 +1097,8 @@ paths:
         in the future (`expired`), after the start (`before_start`), and both its length and its
         horizon within the effective ceiling (`exceeds_ceiling`): the installation ceiling is 90 days
         and the organization can only lower it per capability. `valid_from_unix_seconds` defaults to
-        now and may be at most 5 minutes in the past (`out_of_range`). A `site` scope needs the sites
-        of 01R-T6 and an `asset` scope an existing asset of this organization (`unknown_asset`).
+        now and may be at most 5 minutes in the past (`out_of_range`). A `site` scope needs an existing
+        site of this organization (`unknown_site`) and an `asset` scope an existing asset of it (`unknown_asset`).
         The free-text `reason` is stored but never copied into audit details.
       security: [{ bearerAuth: [] }]
       parameters:
@@ -1266,6 +1266,139 @@ paths:
         '409': { $ref: '#/components/responses/Problem' }
         '413': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/sites:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listSites
+      summary: List the sites of an organization
+      description: >-
+        Any active member of an active organization (Reader, Operator, administrators); a global
+        administrator reading without a vinculo leaves `site.listed` (DEC-105). Ordered by
+        lower(name), id with a keyset cursor; `q` is a literal case-insensitive substring of the name.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
+        - { name: q, in: query, required: false, schema: { type: string, maxLength: 128 } }
+      responses:
+        '200':
+          description: Sites and optional next-page cursor.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SitePage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: createSite
+      summary: Create a site (global or organization administrator)
+      description: >-
+        The name is unique per organization without regard to case (`409 site_name_exists`). `cidrs`
+        are canonical networks without host bits, at most 32, no duplicates.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SiteInput' }
+      responses:
+        '201':
+          description: Site created; a replay of the same key and content returns the same site.
+          headers:
+            ETag: { schema: { type: string, example: '"1"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Site' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/sites/{siteId}:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: siteId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getSite
+      summary: Read one site
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The site.
+          headers:
+            ETag: { schema: { type: string, example: '"2"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Site' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    patch:
+      operationId: updateSite
+      summary: Rename a site or change its description or networks
+      description: >-
+        Omitted fields stay; `cidrs` replaces the whole list (`[]` clears it); the description is
+        cleared with `clear_fields: ["description"]` (setting and clearing it together is
+        `conflicts_with_clear`).
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SitePatch' }
+      responses:
+        '200':
+          description: Site updated; the revision is incremented.
+          headers:
+            ETag: { schema: { type: string, example: '"3"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Site' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    delete:
+      operationId: deleteSite
+      summary: Delete a site that nothing uses
+      description: >-
+        `409 site_in_use` while any asset (even a deleted one still within retention) points at the
+        site or an operator grant that is still usable is scoped to it. Ended and revoked grants of
+        the site are removed with it (their events stay in the audit trail).
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      responses:
+        '200':
+          description: The deleted site.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Site' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
 components:
   parameters:
     Cursor:
@@ -1377,7 +1510,8 @@ components:
         model: { type: [string, 'null'], maxLength: 160 }
         serial_number: { type: [string, 'null'], maxLength: 160 }
         os_version: { type: [string, 'null'], maxLength: 160 }
-        site: { type: [string, 'null'], maxLength: 160 }
+        site: { type: [string, 'null'], maxLength: 160, description: 'Read-only mirror of the NAME of the site `site_id` points at (01R-T6).' }
+        site_id: { type: [string, 'null'], description: 'The site of the organization this asset belongs to; composite foreign key, never another organization.' }
         rack: { type: [string, 'null'], maxLength: 160 }
         tenant: { type: [string, 'null'], maxLength: 160 }
         asset_role: { type: [string, 'null'], maxLength: 160 }
@@ -1445,7 +1579,8 @@ components:
         model: { type: [string, 'null'], maxLength: 160 }
         serial_number: { type: [string, 'null'], maxLength: 160 }
         os_version: { type: [string, 'null'], maxLength: 160 }
-        site: { type: [string, 'null'], maxLength: 160 }
+        site: { type: [string, 'null'], maxLength: 160, description: 'Legacy: the NAME of an existing site of the organization, matched without case (`errors.site = unknown_site` otherwise). Prefer `site_id`; both given must agree (`conflicts_with_site_id`).' }
+        site_id: { type: [string, 'null'], description: 'Id of a site of THIS organization (`errors.site_id = unknown_site` otherwise, also for another organization''s site).' }
         rack: { type: [string, 'null'], maxLength: 160 }
         tenant: { type: [string, 'null'], maxLength: 160 }
         asset_role: { type: [string, 'null'], maxLength: 160 }
@@ -1466,7 +1601,8 @@ components:
         model: { type: [string, 'null'], maxLength: 160 }
         serial_number: { type: [string, 'null'], maxLength: 160 }
         os_version: { type: [string, 'null'], maxLength: 160 }
-        site: { type: [string, 'null'], maxLength: 160 }
+        site: { type: [string, 'null'], maxLength: 160, description: 'Legacy: the NAME of an existing site (see AssetInput).' }
+        site_id: { type: [string, 'null'], description: 'Id of a site of this organization (see AssetInput).' }
         rack: { type: [string, 'null'], maxLength: 160 }
         tenant: { type: [string, 'null'], maxLength: 160 }
         asset_role: { type: [string, 'null'], maxLength: 160 }
@@ -1475,7 +1611,7 @@ components:
         status: { type: string, enum: [planned, active, maintenance, decommissioning, decommissioned] }
         tags: { type: array, maxItems: 32, items: { type: string, maxLength: 64 } }
         custom_fields: { type: object }
-        clear_fields: { type: array, items: { type: string, enum: [management_ip, vendor, platform, model, serial_number, os_version, site, rack, tenant, asset_role, environment, criticality] } }
+        clear_fields: { type: array, items: { type: string, enum: [management_ip, vendor, platform, model, serial_number, os_version, site, site_id, rack, tenant, asset_role, environment, criticality] } }
     InstanceSettings:
       type: object
       required: [instance_name, timezone, locale, revision, updated_at_unix_seconds]
@@ -1611,6 +1747,39 @@ components:
         effective_max_seconds: { type: integer }
         default_seconds: { type: integer }
         revision: { type: [integer, 'null'] }
+    Site:
+      type: object
+      required: [id, organization_id, name, description, cidrs, revision]
+      properties:
+        id: { type: string }
+        organization_id: { type: string }
+        name: { type: string, minLength: 1, maxLength: 160 }
+        description: { type: [string, 'null'], maxLength: 500 }
+        cidrs: { type: array, maxItems: 32, items: { type: string, description: 'Canonical network, for example 10.0.0.0/8 or 2001:db8::/32.' } }
+        revision: { type: integer, minimum: 1 }
+    SitePage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/Site' } }
+        next_cursor: { type: [string, 'null'] }
+    SiteInput:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 160 }
+        description: { type: [string, 'null'], maxLength: 500 }
+        cidrs: { type: array, maxItems: 32, items: { type: string } }
+    SitePatch:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        name: { type: string, minLength: 1, maxLength: 160 }
+        description: { type: string, minLength: 1, maxLength: 500 }
+        cidrs: { type: array, maxItems: 32, items: { type: string } }
+        clear_fields: { type: array, maxItems: 1, items: { type: string, enum: [description] } }
     Problem:
       type: object
       required: [type, title, status, detail, code]
@@ -1654,6 +1823,8 @@ components:
               - exceeds_ceiling
               - not_operator
               - unknown_asset
+              - unknown_site
+              - conflicts_with_site_id
           examples:
             - { management_ip: invalid_ip, tags: too_many }
       examples:
