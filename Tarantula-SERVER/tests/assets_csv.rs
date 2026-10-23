@@ -12,6 +12,7 @@ use axum::{
 };
 use org_fixture::{Env, Person, key};
 use serde_json::{Value, json};
+use tarantula_server::http::{AppState, router};
 use tower::ServiceExt;
 
 const HEADER: &str = "hostname,display_name,management_ip,vendor,platform,model,serial_number,os_version,site,rack,tenant,asset_role,environment,criticality,status,tags";
@@ -880,6 +881,19 @@ async fn a_commit_creates_updates_and_audits_once_without_content() {
         !imports[0].1.to_string().contains("example.net"),
         "no row content in the audit"
     );
+    // M2: one event per created / updated asset (id and revision, nothing else); none for the
+    // unchanged one.
+    let created_id = created.0.clone();
+    let updated_id = updated.0.clone();
+    let per_asset: Vec<_> = audit
+        .iter()
+        .filter(|(a, d)| (a == "asset.created" || a == "asset.updated") && d["source"] == "import")
+        .collect();
+    assert_eq!(per_asset.len(), 2, "{audit:?}");
+    assert!(per_asset.iter().any(|(a, d)| a == "asset.created"
+        && *d == json!({"asset_id": created_id, "revision": 1, "source": "import"})));
+    assert!(per_asset.iter().any(|(a, d)| a == "asset.updated"
+        && *d == json!({"asset_id": updated_id, "revision": revision + 1, "source": "import"})));
 }
 
 #[tokio::test]
@@ -1428,15 +1442,34 @@ async fn limits_and_malformed_files_are_refused_before_any_row_is_considered() {
     .await;
     // Structure: unknown, duplicate and missing columns; quoting errors; empty file.
     refuse(
-        format!("{HEADER},extra\n").into_bytes(),
+        HEADER.replace(",tags", ",extra").into_bytes(),
         "header",
         "unknown_column",
     )
     .await;
     refuse(
-        format!("{HEADER},hostname\n").into_bytes(),
+        HEADER.replace(",tags", ",hostname").into_bytes(),
         "header",
         "duplicate_column",
+    )
+    .await;
+    // More cells than columns anywhere (header or row) refuses the file at once (B3).
+    refuse(
+        format!("{HEADER},extra\n").into_bytes(),
+        "file",
+        "too_many_columns",
+    )
+    .await;
+    refuse(
+        format!("{HEADER}\n{},x\n", host("wide.example.net")).into_bytes(),
+        "file",
+        "too_many_columns",
+    )
+    .await;
+    refuse(
+        format!("{HEADER}\n{}\n", ",".repeat(1_900_000)).into_bytes(),
+        "file",
+        "too_many_columns",
     )
     .await;
     refuse(
@@ -1498,6 +1531,14 @@ async fn control_characters_in_a_field_reject_that_row_only() {
     let (_, report) = s.import(&s.admin.token, "dry-run", &csv).await;
     assert_eq!(report["rows"][1]["action"], "reject");
     assert_eq!(report["rows"][1]["errors"]["row"], "wrong_column_count");
+
+    // The label of such a row is the hostname CELL (wherever the header puts it), not the first.
+    let mut columns = COLUMNS.to_vec();
+    columns.swap(0, 3); // vendor first, hostname fourth
+    let csv = format!("{}\nfirst,b,c,lbl.example.net,e\n", columns.join(","));
+    let (_, report) = s.import(&s.admin.token, "dry-run", &csv).await;
+    assert_eq!(report["rows"][0]["hostname"], "lbl.example.net", "{report}");
+    assert_eq!(report["rows"][0]["errors"]["row"], "wrong_column_count");
 }
 
 #[tokio::test]
@@ -1534,4 +1575,222 @@ async fn the_mode_and_the_content_type_are_validated() {
         assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE, "{content_type}");
     }
     assert!(s.live("m.example.net").await.is_none());
+}
+
+// ---------------------------------------------------------------- Revisão Sênior fixes
+
+async fn bulk_assets(s: &Scene, count: i64) {
+    let mut tx = s.env.owner().await;
+    sqlx::query("INSERT INTO tarantula.assets(organization_id,hostname,display_name) SELECT $1,'bulk'||lpad(i::text,5,'0')||'.example.net','bulk'||i FROM generate_series(1,$2) AS i")
+        .bind(&s.org)
+        .bind(count)
+        .execute(&mut *tx)
+        .await
+        .expect("bulk fixture");
+    tx.commit().await.expect("commit bulk");
+}
+
+type Fut = std::pin::Pin<Box<dyn std::future::Future<Output = axum::response::Response>>>;
+
+/// B1: only the configured number of exports stream at once (each holds a database connection),
+/// the refused one is a 503 with Retry-After, and the slot comes back when the export finishes
+/// and when the client goes away.
+#[tokio::test]
+async fn at_most_the_configured_exports_stream_at_once_and_the_slot_comes_back() {
+    let Some(s) = scene().await else { return };
+    bulk_assets(&s, 1203).await;
+    // One slot: the test pool has two connections and one is held by the streaming export.
+    let app = router(
+        AppState::with_totp_key(s.env.db.runtime.clone(), common::TOTP_KEY).with_export_limit(1),
+    );
+    let uri = s.export_uri("");
+    let open = |token: &str| -> Fut {
+        let request = Request::builder()
+            .method("GET")
+            .uri(uri.clone())
+            .header("Authorization", format!("Bearer {token}"))
+            .body(Body::empty())
+            .unwrap();
+        let app = app.clone();
+        Box::pin(async move { app.oneshot(request).await.unwrap() })
+    };
+    let until_open = |token: String| {
+        let open = &open;
+        async move {
+            for _ in 0..100 {
+                let response = open(&token).await;
+                if response.status() == StatusCode::OK {
+                    return response;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            panic!("the slot never came back");
+        }
+    };
+
+    let first = open(&s.reader.token).await;
+    assert_eq!(first.status(), StatusCode::OK);
+    let refused = open(&s.admin.token).await;
+    assert_eq!(refused.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(refused.headers().get("retry-after").is_some());
+    let body = to_bytes(refused.into_body(), 1 << 20).await.unwrap();
+    assert_eq!(json_of(&body)["code"], "export_busy");
+
+    // Finishing frees the slot.
+    let all = to_bytes(first.into_body(), 64 << 20).await.unwrap();
+    assert_eq!(String::from_utf8_lossy(&all).matches("\r\n").count(), 1204);
+    let second = until_open(s.reader.token.clone()).await;
+    // Abandoning frees it too (the client went away before reading).
+    assert_eq!(
+        open(&s.admin.token).await.status(),
+        StatusCode::SERVICE_UNAVAILABLE
+    );
+    drop(second);
+    let third = until_open(s.admin.token.clone()).await;
+    to_bytes(third.into_body(), 64 << 20).await.unwrap();
+}
+
+/// B2: a spreadsheet in a locale that separates by `;` turns `a;=cmd` into two cells, so every
+/// segment between semicolons is neutralized, in text columns and in the tags cell, and the
+/// import undoes it.
+#[tokio::test]
+async fn formula_characters_after_a_semicolon_are_neutralized_and_restored() {
+    let Some(s) = scene().await else { return };
+    let hostname = "semi.example.net";
+    s.env
+        .asset_with(&s.org, "active", &[], None, Some(hostname))
+        .await;
+    s.set_column(hostname, "display_name", "a;=cmd").await;
+    s.set_column(hostname, "vendor", "x;@y;+z;-w").await;
+    let mut tx = s.env.owner().await;
+    sqlx::query("UPDATE tarantula.assets SET tags='[\"=t1\",\"@t2\",\"a;=b\"]' WHERE organization_id=$1 AND hostname=$2")
+        .bind(&s.org)
+        .bind(hostname)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let (_, _, body) = s.export(&s.admin.token, "?q=semi").await;
+    assert!(body.contains(",a;'=cmd,"), "{body}");
+    assert!(body.contains(",x;'@y;'+z;'-w,"), "{body}");
+    assert!(body.contains(",active,'=t1;'@t2;a\\;'=b\r\n"), "{body}");
+    // Nothing is left that starts a cell after a separator.
+    for dangerous in [";=", ";@", ";+", ";-"] {
+        assert!(!body.contains(dangerous), "{dangerous}: {body}");
+    }
+    let (status, report) = s.import(&s.admin.token, "dry-run", &body).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["unchanged"], 1, "{report}");
+}
+
+/// M1: the default display name is the hostname (up to 253) but the column holds 120.
+#[tokio::test]
+async fn a_hostname_too_long_to_be_the_default_display_name_is_refused() {
+    let Some(s) = scene().await else { return };
+    let long = format!(
+        "{}.{}.{}.example.net",
+        "a".repeat(50),
+        "b".repeat(50),
+        "c".repeat(50)
+    );
+    assert!(long.len() > 120 && long.len() <= 253);
+    let csv = file(&[
+        host(&long),
+        line(&[
+            ("hostname", &format!("x.{long}")),
+            ("display_name", "short"),
+        ]),
+    ]);
+    let (status, report) = s.import(&s.admin.token, "dry-run", &csv).await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["rows"][0]["action"], "reject");
+    assert_eq!(report["rows"][0]["errors"]["display_name"], "too_long");
+    assert_eq!(report["rows"][1]["action"], "create", "{report}");
+    let (status, problem) = s.import(&s.admin.token, "commit", &csv).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
+    assert_eq!(problem["rows"][0]["errors"]["display_name"], "too_long");
+    assert_eq!(s.asset_count().await, 0);
+    // Only the row with its own display name is accepted.
+    let ok = file(&[line(&[("hostname", &long), ("display_name", "short")])]);
+    let (status, receipt) = s.import(&s.admin.token, "commit", &ok).await;
+    assert_eq!(status, StatusCode::OK, "{receipt}");
+    // The same default is refused by POST /assets as a 400 with the field, not a 503.
+    let (status, _, problem) = s
+        .env
+        .call(
+            "POST",
+            &format!("/api/v1/organizations/{}/assets", s.org),
+            Some(&s.admin.token),
+            &[("Idempotency-Key", &key())],
+            json!({"hostname": format!("y.{long}")}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
+    assert_eq!(problem["errors"]["display_name"], "too_long");
+}
+
+/// An operator holding every grant is still no administrator: tags and site stay out of reach of
+/// an import (grants never reclassify).
+#[tokio::test]
+async fn an_operator_with_grants_still_cannot_reclassify_through_an_import() {
+    let Some(s) = scene().await else { return };
+    s.env
+        .asset_with(
+            &s.org,
+            "active",
+            &["edge"],
+            None,
+            Some("granted.example.net"),
+        )
+        .await;
+    for capability in [
+        "asset.delete",
+        "collection.run",
+        "discovery.run",
+        "terminal.open",
+        "change.apply",
+    ] {
+        let (status, _, grant) = s
+            .env
+            .call(
+                "POST",
+                &format!("/api/v1/organizations/{}/operator-grants", s.org),
+                Some(&s.admin.token),
+                &[("Idempotency-Key", &key())],
+                json!({"user_id": s.operator.id, "capability": capability, "scope": {"kind": "organization"},
+                       "valid_until_unix_seconds": common::now() as i64 + 3600, "reason": "teste"}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{grant}");
+    }
+    let csv = file(&[line(&[
+        ("hostname", "granted.example.net"),
+        ("status", "active"),
+        ("tags", "core"),
+    ])]);
+    let (status, problem) = s.import(&s.operator.token, "commit", &csv).await;
+    assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{problem}");
+    assert_eq!(problem["rows"][0]["errors"]["tags"], "reclassify_forbidden");
+    assert_eq!(
+        s.live("granted.example.net").await.unwrap().5,
+        json!(["edge"])
+    );
+}
+
+/// The export takes `observed_status` like the listing (one validation for both).
+#[tokio::test]
+async fn the_export_filters_by_observed_status_like_the_listing() {
+    let Some(s) = scene().await else { return };
+    s.env
+        .asset_with(&s.org, "active", &[], None, Some("obs.example.net"))
+        .await;
+    let (status, _, body) = s.export(&s.admin.token, "?observed_status=unknown").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("obs.example.net"));
+    let (_, _, body) = s.export(&s.admin.token, "?observed_status=reachable").await;
+    assert!(!body.contains("obs.example.net"));
+    assert_eq!(
+        s.export(&s.admin.token, "?observed_status=bogus").await.0,
+        StatusCode::BAD_REQUEST
+    );
 }

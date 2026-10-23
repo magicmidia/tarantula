@@ -27,7 +27,7 @@ use axum::{
     },
     http::{
         HeaderMap, HeaderValue, StatusCode,
-        header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE},
+        header::{CACHE_CONTROL, CONTENT_DISPOSITION, CONTENT_TYPE, RETRY_AFTER},
     },
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -35,15 +35,15 @@ use axum::{
 use ring::digest::{SHA256, digest};
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sqlx::{FromRow, PgPool, Row};
+use sqlx::{FromRow, Row};
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
 
 use crate::{
     assets::{
-        IdempotencyRecord, asset_filters, is_unique_violation, lock_idempotency,
-        normalize_hostname, normalize_ip, normalize_status, normalize_tags, optional_filter,
-        optional_id, optional_text, replay, same_tags, save_idempotency,
+        AssetFilters, IdempotencyRecord, asset_filters, lock_idempotency, normalize_hostname,
+        normalize_ip, normalize_status, normalize_tags, optional_text, replay, same_tags,
+        save_idempotency,
     },
     auth::{
         Identity, authenticate, bearer_hash, idempotency_key, record_member_audit, refresh_session,
@@ -63,6 +63,9 @@ const EXPORT_CHUNK: i64 = 500;
 /// How long the export waits for a client that stopped reading before it gives up and releases
 /// its database connection.
 const EXPORT_STALL: Duration = Duration::from_secs(30);
+/// How long ONE export may take in total (a slow but moving client cannot keep a connection and
+/// a snapshot forever).
+const EXPORT_DEADLINE: Duration = Duration::from_secs(600);
 
 const COLUMNS: [&str; 16] = [
     "hostname",
@@ -105,29 +108,43 @@ pub fn routes() -> Router<AppState> {
 
 // ------------------------------------------------------------------------------------ CSV text
 
-/// `= + - @ TAB CR` start a formula in a spreadsheet.
-fn starts_formula(value: &str) -> bool {
-    value
-        .trim_start_matches('\'')
-        .starts_with(['=', '+', '-', '@', '\t', '\r'])
+/// `= + - @ TAB CR` start a formula in a spreadsheet; the full-width forms are included because
+/// it costs nothing and some importers fold them.
+const FORMULA_START: [char; 10] = ['=', '+', '-', '@', '\t', '\r', '＝', '＋', '－', '＠'];
+
+/// A segment (the text between two `;`) that a spreadsheet could take for a formula.
+fn starts_formula(segment: &str) -> bool {
+    segment.trim_start_matches('\'').starts_with(FORMULA_START)
 }
 
-/// A value on its way out: a dangerous start gets one `'` in front (also when it already begins
-/// with apostrophes, so [`restore`] can tell a prefix from data).
+/// A value on its way out. A spreadsheet in a locale that separates cells by `;` splits `a;=cmd`
+/// into two cells, so EVERY segment between semicolons is treated like the start of a cell: a
+/// dangerous one gets one `'` in front (also when it already begins with apostrophes, so
+/// [`restore`] can tell a prefix from data). Applied segment by segment, so it is reversible.
 fn neutralize(value: &str) -> String {
-    if starts_formula(value) {
-        format!("'{value}")
-    } else {
-        value.to_owned()
-    }
+    value
+        .split(';')
+        .map(|segment| {
+            if starts_formula(segment) {
+                format!("'{segment}")
+            } else {
+                segment.to_owned()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(";")
 }
 
 /// The inverse of [`neutralize`].
-fn restore(value: &str) -> &str {
-    match value.strip_prefix('\'') {
-        Some(rest) if starts_formula(value) => rest,
-        _ => value,
-    }
+fn restore(value: &str) -> String {
+    value
+        .split(';')
+        .map(|segment| match segment.strip_prefix('\'') {
+            Some(rest) if starts_formula(segment) => rest,
+            _ => segment,
+        })
+        .collect::<Vec<_>>()
+        .join(";")
 }
 
 fn write_cell(out: &mut String, value: &str) {
@@ -244,6 +261,11 @@ fn parse_csv(bytes: &[u8]) -> Result<Vec<Record>, FileError> {
             }
             blank &= cell.is_empty();
             cells.push(cell);
+            // A record wider than the table is refused as soon as it is seen, so a file made of
+            // separators never builds a long vector of empty cells.
+            if cells.len() > COLUMNS.len() {
+                return Err(("file", "too_many_columns"));
+            }
             match chars.next() {
                 Some(',') => blank = false,
                 Some('\r') if chars.next() == Some('\n') => {
@@ -317,7 +339,8 @@ struct Candidate {
 /// `cells` are in [`COLUMNS`] order.
 fn candidate(cells: &[String; 16]) -> Result<Candidate, FieldCodes> {
     let mut errors = FieldCodes::new();
-    let cell = |index: usize| restore(cells[index].trim());
+    let restored: Vec<String> = cells.iter().map(|cell| restore(cell.trim())).collect();
+    let cell = |index: usize| restored[index].as_str();
     let text = |errors: &mut FieldCodes, index: usize, maximum: usize| {
         check(
             errors,
@@ -331,6 +354,10 @@ fn candidate(cells: &[String; 16]) -> Result<Candidate, FieldCodes> {
         normalize_hostname(cell(HOSTNAME)),
     );
     let display_name = text(&mut errors, DISPLAY_NAME, 120).unwrap_or_else(|| hostname.clone());
+    // The default is the hostname (up to 253 characters) and the column holds 120.
+    if display_name.chars().count() > 120 {
+        errors.entry(COLUMNS[DISPLAY_NAME]).or_insert("too_long");
+    }
     let mut texts: [Option<String>; 11] = Default::default();
     for (slot, &index) in texts.iter_mut().zip(&TEXT_COLUMNS) {
         *slot = if index == MANAGEMENT_IP {
@@ -436,8 +463,8 @@ macro_rules! existing_sql {
     };
 }
 
-const INSERT: &str = "INSERT INTO tarantula.assets(organization_id,hostname,display_name,status,site_id,tags,management_ip,vendor,platform,model,serial_number,os_version,rack,tenant,asset_role,environment,criticality) VALUES ($1,$2,$3,COALESCE($4::text,'planned'),$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17)";
-const UPDATE: &str = "UPDATE tarantula.assets SET display_name=$3,status=COALESCE($4::text,status),site_id=$5,tags=$6,management_ip=$7,vendor=$8,platform=$9,model=$10,serial_number=$11,os_version=$12,rack=$13,tenant=$14,asset_role=$15,environment=$16,criticality=$17,revision=revision+1,updated_at=clock_timestamp() WHERE organization_id=$1 AND id=$2 AND revision=$18 AND deleted_at IS NULL";
+const INSERT: &str = "INSERT INTO tarantula.assets(organization_id,hostname,display_name,status,site_id,tags,management_ip,vendor,platform,model,serial_number,os_version,rack,tenant,asset_role,environment,criticality) VALUES ($1,$2,$3,COALESCE($4::text,'planned'),$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17) RETURNING id,revision";
+const UPDATE: &str = "UPDATE tarantula.assets SET display_name=$3,status=COALESCE($4::text,status),site_id=$5,tags=$6,management_ip=$7,vendor=$8,platform=$9,model=$10,serial_number=$11,os_version=$12,rack=$13,tenant=$14,asset_role=$15,environment=$16,criticality=$17,revision=revision+1,updated_at=clock_timestamp() WHERE organization_id=$1 AND id=$2 AND revision=$18 AND deleted_at IS NULL RETURNING revision";
 
 /// Decides what each row would do. `lock` (commit) takes a row lock on the assets the file names,
 /// so nothing changes between the decision and the write; the dry run takes none.
@@ -477,9 +504,10 @@ async fn plan(
                 }
             }
         } else {
+            // The hostname cell wherever the header puts it (it may be missing from a short row).
             planned.label = record
                 .cells
-                .first()
+                .get(positions[HOSTNAME])
                 .map_or_else(String::new, |cell| cell.trim().chars().take(253).collect());
             keys.push(None);
             planned.reject("row", "wrong_column_count");
@@ -539,7 +567,7 @@ async fn plan(
     let mut existing: HashMap<String, Existing> = HashMap::new();
     if !hostnames.is_empty() {
         let statement = if lock {
-            existing_sql!(" FOR UPDATE")
+            existing_sql!(" FOR NO KEY UPDATE")
         } else {
             existing_sql!("")
         };
@@ -548,7 +576,7 @@ async fn plan(
             .bind(&hostnames)
             .fetch_all(&mut **transaction)
             .await
-            .map_err(|_| Problem::unavailable())?;
+            .map_err(|error| write_error(&error))?;
         for row in found {
             let read = || -> Result<(String, Existing), sqlx::Error> {
                 let mut texts: [Option<String>; 11] = Default::default();
@@ -657,6 +685,31 @@ fn unsupported_media_type() -> Problem {
         "The body must be text/csv encoded as UTF-8.",
         "unsupported_media_type",
     )
+}
+
+/// The inventory moved under the file (a deadlock, a serialization failure, or a site deleted
+/// between the lookup and the write): nothing was written and the same file may be sent again.
+fn try_again() -> Problem {
+    Problem::new(
+        StatusCode::CONFLICT,
+        "Try again",
+        "The inventory changed while the file was being applied; nothing was written. Send the file again.",
+        "try_again",
+    )
+}
+
+/// What a failed statement of the import means: a hostname taken meanwhile (unique), or a
+/// retryable conflict (deadlock 40P01, serialization 40001, foreign key 23503), else unavailable.
+fn write_error(error: &sqlx::Error) -> Problem {
+    let code = match error {
+        sqlx::Error::Database(database) => database.code(),
+        _ => None,
+    };
+    match code.as_deref() {
+        Some("23505") => hostname_in_use(),
+        Some("40P01" | "40001" | "23503") => try_again(),
+        _ => Problem::unavailable(),
+    }
 }
 
 fn hostname_in_use() -> Problem {
@@ -864,13 +917,20 @@ async fn import_assets(
 
     // ponytail: one statement per changed row (at most 5,000 per request, in one transaction);
     // batch with unnest if imports ever get slow.
-    for row in &rows {
-        let (Some(candidate), action) = (row.candidate.as_ref(), row.action) else {
+    // In hostname order, so two imports with overlapping files take their locks (the unique index
+    // entries of the creations) in the same order and cannot deadlock; one audit event per asset.
+    let mut writes: Vec<&Planned> = rows
+        .iter()
+        .filter(|row| matches!(row.action, Action::Create | Action::Update))
+        .collect();
+    writes.sort_by(|a, b| a.label.cmp(&b.label));
+    for row in writes {
+        let Some(candidate) = row.candidate.as_ref() else {
             continue;
         };
-        let affected = match (action, &row.existing) {
+        let (event, asset_id, revision) = match (row.action, &row.existing) {
             (Action::Create, _) => {
-                let mut statement = sqlx::query(INSERT)
+                let mut statement = sqlx::query_as::<_, (String, i64)>(INSERT)
                     .bind(&organization_id)
                     .bind(&candidate.hostname)
                     .bind(&candidate.display_name)
@@ -880,10 +940,14 @@ async fn import_assets(
                 for text in &candidate.texts {
                     statement = statement.bind(text);
                 }
-                statement
+                let (id, revision) = statement
+                    .fetch_one(&mut *transaction)
+                    .await
+                    .map_err(|error| write_error(&error))?;
+                ("asset.created", id, revision)
             }
             (Action::Update, Some(asset)) => {
-                let mut statement = sqlx::query(UPDATE)
+                let mut statement = sqlx::query_scalar::<_, i64>(UPDATE)
                     .bind(&organization_id)
                     .bind(&asset.id)
                     .bind(&candidate.display_name)
@@ -893,23 +957,25 @@ async fn import_assets(
                 for text in &candidate.texts {
                     statement = statement.bind(text);
                 }
-                statement.bind(asset.revision)
+                // The row is locked since the lookup, so no row means it moved under us.
+                let revision = statement
+                    .bind(asset.revision)
+                    .fetch_optional(&mut *transaction)
+                    .await
+                    .map_err(|error| write_error(&error))?
+                    .ok_or_else(try_again)?;
+                ("asset.updated", asset.id.clone(), revision)
             }
             _ => continue,
-        }
-        .execute(&mut *transaction)
-        .await
-        .map_err(|error| {
-            if is_unique_violation(&error) {
-                hostname_in_use()
-            } else {
-                Problem::unavailable()
-            }
-        })?
-        .rows_affected();
-        if affected != 1 {
-            return Err(Problem::precondition_failed());
-        }
+        };
+        record_member_audit(
+            &mut transaction,
+            &identity,
+            &organization_id,
+            event,
+            json!({"asset_id": asset_id, "revision": revision, "source": "import"}),
+        )
+        .await?;
     }
     let receipt = json!({
         "mode": "commit", "total": rows.len(), "created": create, "updated": update, "unchanged": unchanged,
@@ -951,58 +1017,37 @@ async fn import_assets(
 struct ExportQuery {
     q: Option<String>,
     status: Option<String>,
+    observed_status: Option<String>,
     tag: Option<String>,
     site_id: Option<String>,
     vendor: Option<String>,
 }
 
-/// The listing's filters, validated the way the listing validates them.
-struct Filters {
-    status: Option<String>,
-    search: Option<String>,
-    tag: Option<String>,
-    site_id: Option<String>,
-    vendor: Option<String>,
-}
-
-fn validate_filters(query: ExportQuery) -> Result<Filters, Problem> {
+/// The listing's own validation (`assets::AssetFilters`), shared so both mean the same.
+fn validate_filters(query: &ExportQuery) -> Result<AssetFilters, Problem> {
     let mut errors = FieldErrors::default();
-    let search = query
-        .q
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    if search.is_some_and(|value| value.chars().count() > 128) {
-        errors.add("q", "too_long");
-    } else if search.is_some_and(|value| value.chars().any(char::is_control)) {
-        errors.add("q", "invalid_format");
-    }
-    let filters = Filters {
-        status: errors.check(
-            "status",
-            query
-                .status
-                .as_deref()
-                .map(|value| normalize_status(Some(value)))
-                .transpose(),
-        ),
-        search: search.map(str::to_lowercase),
-        tag: errors.check("tag", optional_filter(query.tag.as_deref(), 64)),
-        site_id: errors.check("site_id", optional_id(query.site_id)),
-        vendor: errors.check("vendor", optional_filter(query.vendor.as_deref(), 160)),
-    };
+    let filters = AssetFilters::validate(
+        &mut errors,
+        [
+            query.q.as_deref(),
+            query.status.as_deref(),
+            query.observed_status.as_deref(),
+            query.tag.as_deref(),
+            query.site_id.as_deref(),
+            query.vendor.as_deref(),
+        ],
+    );
     errors.finish()?;
     Ok(filters)
 }
 
-impl Filters {
-    fn any(&self) -> bool {
-        self.status.is_some()
-            || self.search.is_some()
-            || self.tag.is_some()
-            || self.site_id.is_some()
-            || self.vendor.is_some()
-    }
+fn any_filter(filters: &AssetFilters) -> bool {
+    filters.status.is_some()
+        || filters.observed_status.is_some()
+        || filters.search.is_some()
+        || filters.tag.is_some()
+        || filters.site_id.is_some()
+        || filters.vendor.is_some()
 }
 
 #[derive(FromRow)]
@@ -1047,8 +1092,13 @@ async fn export_assets(
 ) -> Result<Response, Problem> {
     let identity = authenticate(&state.database, &headers).await?;
     let organization_id = path_param(organization_id)?;
-    let filters = validate_filters(query_params(query)?)?;
+    let filters = validate_filters(&query_params(query)?)?;
     let token_hash = bearer_hash(&headers)?;
+    // Each streaming export keeps a database connection until it ends: a bounded number may run,
+    // and the slot is taken before anything is opened (it travels into the streaming task).
+    let Ok(slot) = state.export_slots.clone().try_acquire_owned() else {
+        return Ok(export_busy());
+    };
     let mut transaction = state
         .database
         .begin()
@@ -1070,7 +1120,7 @@ async fn export_assets(
             &identity,
             &organization_id,
             "asset.exported",
-            json!({"filtered": filters.any()}),
+            json!({"filtered": any_filter(&filters)}),
         )
         .await?;
     }
@@ -1082,17 +1132,21 @@ async fn export_assets(
 
     let (sender, receiver) = mpsc::channel(2);
     tokio::spawn(async move {
-        if run_export(
-            &state.database,
-            &identity,
-            &token_hash,
-            &organization_id,
-            &filters,
-            &sender,
+        // The slot is released when the task ends: finished, failed, abandoned or out of time.
+        let _slot = slot;
+        let finished = tokio::time::timeout(
+            EXPORT_DEADLINE,
+            run_export(
+                &state,
+                &identity,
+                &token_hash,
+                &organization_id,
+                &filters,
+                &sender,
+            ),
         )
-        .await
-        .is_err()
-        {
+        .await;
+        if !matches!(finished, Ok(Ok(()))) {
             let _ = sender
                 .send(Err(std::io::Error::other("export aborted")))
                 .await;
@@ -1125,15 +1179,29 @@ async fn push(sender: &ExportSender, chunk: String) -> Result<(), ()> {
         .map_err(|_| ())
 }
 
+fn export_busy() -> Response {
+    let mut response = Problem::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Export busy",
+        "Too many exports are running right now; try again shortly.",
+        "export_busy",
+    )
+    .into_response();
+    response
+        .headers_mut()
+        .insert(RETRY_AFTER, HeaderValue::from_static("5"));
+    response
+}
+
 async fn run_export(
-    database: &PgPool,
+    state: &AppState,
     identity: &Identity,
     token_hash: &[u8],
     organization_id: &str,
-    filters: &Filters,
+    filters: &AssetFilters,
     sender: &ExportSender,
 ) -> Result<(), ()> {
-    let mut transaction = database.begin().await.map_err(|_| ())?;
+    let mut transaction = state.database.begin().await.map_err(|_| ())?;
     // One snapshot for the whole file, and nothing here can write.
     sqlx::query("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ, READ ONLY")
         .execute(&mut *transaction)
@@ -1142,6 +1210,17 @@ async fn run_export(
     set_organization_context(&mut transaction, identity, token_hash, organization_id)
         .await
         .map_err(|_| ())?;
+    // The decision again, in the transaction that reads: whatever happened between the first
+    // transaction and this one (suspension, revoked vinculo) ends the export before any row.
+    require(
+        &mut transaction,
+        &Subject::of(identity),
+        Capability::AssetRead,
+        &Target::Organization(organization_id),
+        state.now(),
+    )
+    .await
+    .map_err(|_| ())?;
     let mut head = String::from("\u{feff}");
     write_row(&mut head, &COLUMNS.map(str::to_owned));
     push(sender, head).await?;
@@ -1152,7 +1231,7 @@ async fn run_export(
             .bind(&after.0)
             .bind(&after.1)
             .bind(&filters.status)
-            .bind(None::<String>)
+            .bind(&filters.observed_status)
             .bind(&filters.search)
             .bind(&filters.tag)
             .bind(&filters.site_id)
@@ -1230,6 +1309,67 @@ mod tests {
         }
         assert_eq!(neutralize("plain"), "plain");
         assert_eq!(neutralize("'=x"), "''=x");
+    }
+
+    /// Every string over a small alphabet that holds the trouble makers, up to five characters:
+    /// the export transformation is reversible, and after it no segment (between `;`, which a
+    /// spreadsheet in a `;` locale splits cells at) starts with a formula character.
+    #[test]
+    fn neutralize_is_a_bijection_and_leaves_no_segment_starting_a_formula() {
+        let alphabet = ['\'', '=', ';', 'a', '-', '\t', '＝'];
+        let mut values = vec![String::new()];
+        let mut layer = vec![String::new()];
+        for _ in 0..5 {
+            layer = layer
+                .iter()
+                .flat_map(|prefix| alphabet.iter().map(move |c| format!("{prefix}{c}")))
+                .collect();
+            values.extend(layer.iter().cloned());
+        }
+        for value in &values {
+            let out = neutralize(value);
+            assert_eq!(restore(&out), *value, "{value:?} -> {out:?}");
+            for segment in out.split(';') {
+                assert!(
+                    !segment.starts_with(['=', '+', '-', '@', '\t', '\r', '＝', '＋', '－', '＠']),
+                    "{value:?} -> {out:?}"
+                );
+            }
+        }
+        for value in [
+            "a;=cmd",
+            "=tag;@t",
+            "';=x",
+            "''=a;'+b",
+            ";",
+            ";;=",
+            "＋1;＠x",
+        ] {
+            assert_eq!(restore(&neutralize(value)), value, "{value:?}");
+        }
+        assert_eq!(neutralize("a;=cmd"), "a;'=cmd");
+        assert_eq!(neutralize("=tag;@t"), "'=tag;'@t");
+        assert_eq!(
+            neutralize("＝1"),
+            "'＝1",
+            "full-width forms are neutralized too"
+        );
+    }
+
+    #[test]
+    fn a_record_with_more_cells_than_columns_is_refused_at_once() {
+        let commas = ",".repeat(2 * 1024 * 1024 - 8);
+        assert_eq!(
+            parse_csv(format!("h\n{commas}\n").as_bytes()).err(),
+            Some(("file", "too_many_columns"))
+        );
+        // The limit is the number of columns: 16 cells pass, 17 do not.
+        let row = |cells: usize| format!("h\n{}\n", vec!["x"; cells].join(","));
+        assert!(parse_csv(row(COLUMNS.len()).as_bytes()).is_ok());
+        assert_eq!(
+            parse_csv(row(COLUMNS.len() + 1).as_bytes()).err(),
+            Some(("file", "too_many_columns"))
+        );
     }
 
     #[test]

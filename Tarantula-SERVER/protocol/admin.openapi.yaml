@@ -1116,17 +1116,22 @@ paths:
       operationId: exportOrganizationAssets
       summary: Export the live assets as CSV (01R-T8)
       description: >-
-        Any member (Reader included), under the listing's filters (`q`, `status`, `tag`, `site_id`,
-        `vendor`, validated and combined exactly as in the listing; any other parameter, `deleted`
-        and `sort` included, answers 400). Logically deleted assets and assets of other
-        organizations are never exported. The file is UTF-8 with a BOM, CRLF line ends and one
+        Any member (Reader included), under the listing's filters (`q`, `status`, `observed_status`,
+        `tag`, `site_id`, `vendor`, validated and combined exactly as in the listing, by the same
+        code; any other parameter, `deleted` and `sort` included, answers 400). Logically deleted
+        assets and assets of other organizations are never exported. The file is UTF-8 with a BOM,
+        CRLF line ends and one
         header with the 16 columns hostname, display_name, management_ip, vendor, platform, model,
         serial_number, os_version, site (the NAME of the site), rack, tenant, asset_role,
         environment, criticality, status and tags (separated by `;`, with `\;` and `\\` as
-        escapes); ordered by lower(hostname) and id. Cells that start with `=`, `+`, `-`, `@`, TAB
-        or CR get a leading apostrophe against formula injection (a cell that already starts with
-        apostrophes before such a character gets one more); the import takes it off again, so an
-        exported file imports back as no change. `Content-Disposition` is the fixed
+        escapes); ordered by lower(hostname) and id. Against formula injection every segment of a
+        cell (the text between two `;`, which a spreadsheet in a `;` locale takes for a cell) that
+        starts with `=`, `+`, `-`, `@`, TAB, CR or the full-width forms of the first four gets a
+        leading apostrophe (one more when it already starts with apostrophes before such a
+        character); the import takes it off again, so an exported file imports back as no change.
+        At most 4 exports stream at once (each holds a database connection): the next one answers
+        `503 export_busy` with `Retry-After`; one export lasts at most 10 minutes and a client
+        that stops reading for 30 seconds is abandoned. `Content-Disposition` is the fixed
         `attachment; filename="assets.csv"`. Authorization and the audit trail are settled before
         the first byte, then the rows are read from one snapshot in chunks and streamed (nothing
         is held in memory); a failure after the response started aborts the transfer instead of
@@ -1139,6 +1144,10 @@ paths:
           in: query
           required: false
           schema: { type: string, enum: [planned, active, maintenance, decommissioning, decommissioned] }
+        - name: observed_status
+          in: query
+          required: false
+          schema: { type: string, enum: [unknown, reachable, unreachable, degraded, auth_failed, collection_failed] }
         - { name: tag, in: query, required: false, schema: { type: string, maxLength: 64 } }
         - { name: site_id, in: query, required: false, schema: { type: string } }
         - { name: vendor, in: query, required: false, schema: { type: string, maxLength: 160 } }
@@ -1147,6 +1156,8 @@ paths:
           description: The CSV file.
           headers:
             Content-Disposition: { schema: { type: string, example: 'attachment; filename="assets.csv"' } }
+            Cache-Control: { schema: { type: string, example: no-store } }
+            X-Content-Type-Options: { schema: { type: string, example: nosniff } }
           content:
             text/csv:
               schema: { type: string }
@@ -1184,13 +1195,20 @@ paths:
         (nothing to change, the revision is kept) and `reject`; `line` is the physical line where
         the record starts (the header is line 1). Commit (`mode=commit`): one transaction; if any
         row is rejected NOTHING is written and the answer is `422 import_rejected` (Problem Details
-        extended as the schema `AssetImportRejection`: `total`, `reject`, `rows` with at most 100
-        rejected rows, and `rows_truncated`); otherwise
-        `200` with the receipt, one audit event `asset.imported` with the counts only, and the
-        receipt stored under the `Idempotency-Key` (the same key and body return the same receipt;
-        another body with the same key is `409`). The key is required in both modes (the dry run
-        stores nothing). A hostname created by someone else between the dry run and the commit
-        answers `409 hostname_in_use`.
+        extended with `total`, `reject`, `rows` (at most 100 rejected rows, each shaped as
+        `AssetImportRow`) and `rows_truncated`); otherwise `200` with the receipt, one audit event
+        `asset.imported` with the counts and, for each asset created or updated, one event
+        `asset.created` / `asset.updated` (id, revision and `source = import`, no content), and
+        the receipt stored under the `Idempotency-Key` (the same key and body return the same
+        receipt; another body with the same key is `409`). The key is required in both modes
+        (the dry run stores nothing). Conflicts that leave nothing written answer `409`: a
+        hostname created by someone else between the dry run and the commit
+        (`hostname_in_use`), and a deadlock, serialization failure or site deleted meanwhile
+        (`try_again`: send the file again); there is no `412` (the rows are locked from the
+        lookup to the write). More cells than the 16 columns in any record (header included)
+        refuse the file at once (`errors.file = too_many_columns`). A `display_name` left empty
+        defaults to the hostname and must then fit the 120 characters of the field
+        (`errors.display_name = too_long` on the row).
       security: [{ bearerAuth: [] }]
       parameters:
         - name: mode
@@ -2200,19 +2218,6 @@ components:
         created: { type: integer, minimum: 0 }
         updated: { type: integer, minimum: 0 }
         unchanged: { type: integer, minimum: 0 }
-    AssetImportRejection:
-      type: object
-      required: [type, title, status, detail, code, total, reject, rows, rows_truncated]
-      properties:
-        type: { type: string, format: uri-reference }
-        title: { type: string }
-        status: { type: integer, enum: [422] }
-        detail: { type: string }
-        code: { type: string, enum: [import_rejected] }
-        total: { type: integer, minimum: 1 }
-        reject: { type: integer, minimum: 1 }
-        rows: { type: array, maxItems: 100, items: { $ref: '#/components/schemas/AssetImportRow' } }
-        rows_truncated: { type: boolean }
     AssetInput:
       type: object
       required: [hostname]

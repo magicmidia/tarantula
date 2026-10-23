@@ -326,6 +326,56 @@ pub(crate) fn same_tags(new: &[String], current: &Value) -> bool {
     new == current
 }
 
+/// The listing's filters, validated once for the listing and the CSV export.
+pub(crate) struct AssetFilters {
+    pub(crate) status: Option<String>,
+    pub(crate) observed_status: Option<String>,
+    /// Trimmed and lowercased, as the search statement compares it.
+    pub(crate) search: Option<String>,
+    pub(crate) tag: Option<String>,
+    pub(crate) site_id: Option<String>,
+    pub(crate) vendor: Option<String>,
+}
+
+impl AssetFilters {
+    /// `raw` is `[q, status, observed_status, tag, site_id, vendor]`; failures go to `errors`.
+    pub(crate) fn validate(errors: &mut FieldErrors, raw: [Option<&str>; 6]) -> Self {
+        let [q, status, observed_status, tag, site_id, vendor] = raw;
+        let search = q.map(str::trim).filter(|value| !value.is_empty());
+        if search.is_some_and(|value| value.chars().count() > 128) {
+            errors.add("q", "too_long");
+        } else if search.is_some_and(|value| value.chars().any(char::is_control)) {
+            errors.add("q", "invalid_format");
+        }
+        if observed_status.is_some_and(|value| {
+            !matches!(
+                value,
+                "unknown"
+                    | "reachable"
+                    | "unreachable"
+                    | "degraded"
+                    | "auth_failed"
+                    | "collection_failed"
+            )
+        }) {
+            errors.add("observed_status", "invalid_value");
+        }
+        Self {
+            status: errors.check(
+                "status",
+                status
+                    .map(|value| normalize_status(Some(value)))
+                    .transpose(),
+            ),
+            observed_status: observed_status.map(str::to_owned),
+            search: search.map(str::to_lowercase),
+            tag: errors.check("tag", optional_filter(tag, 64)),
+            site_id: errors.check("site_id", optional_id(site_id.map(str::to_owned))),
+            vendor: errors.check("vendor", optional_filter(vendor, 160)),
+        }
+    }
+}
+
 pub(crate) fn optional_filter(
     value: Option<&str>,
     maximum: usize,
@@ -370,41 +420,17 @@ async fn list_assets(
             None
         }
     };
-    let search = query
-        .q
-        .as_deref()
-        .map(str::trim)
-        .filter(|value| !value.is_empty());
-    if search.is_some_and(|value| value.chars().count() > 128) {
-        errors.add("q", "too_long");
-    } else if search.is_some_and(|value| value.chars().any(char::is_control)) {
-        errors.add("q", "invalid_format");
-    }
-    let status = errors.check(
-        "status",
-        query
-            .status
-            .as_deref()
-            .map(|value| normalize_status(Some(value)))
-            .transpose(),
+    let filters = AssetFilters::validate(
+        &mut errors,
+        [
+            query.q.as_deref(),
+            query.status.as_deref(),
+            query.observed_status.as_deref(),
+            query.tag.as_deref(),
+            query.site_id.as_deref(),
+            query.vendor.as_deref(),
+        ],
     );
-    let observed_status = query.observed_status.as_deref();
-    if observed_status.is_some_and(|value| {
-        !matches!(
-            value,
-            "unknown"
-                | "reachable"
-                | "unreachable"
-                | "degraded"
-                | "auth_failed"
-                | "collection_failed"
-        )
-    }) {
-        errors.add("observed_status", "invalid_value");
-    }
-    let tag = errors.check("tag", optional_filter(query.tag.as_deref(), 64));
-    let vendor = errors.check("vendor", optional_filter(query.vendor.as_deref(), 160));
-    let site_id = errors.check("site_id", optional_id(query.site_id.clone()));
     let deleted_only = match query.deleted.as_deref() {
         None | Some("exclude") => false,
         Some("only") => true,
@@ -441,12 +467,12 @@ async fn list_assets(
         .bind(&organization_id)
         .bind(cursor_key)
         .bind(cursor_id)
-        .bind(status)
-        .bind(observed_status)
-        .bind(search.map(str::to_lowercase))
-        .bind(tag)
-        .bind(site_id)
-        .bind(vendor)
+        .bind(&filters.status)
+        .bind(&filters.observed_status)
+        .bind(&filters.search)
+        .bind(&filters.tag)
+        .bind(&filters.site_id)
+        .bind(&filters.vendor)
         .bind(deleted_only)
         .bind(limit + 1)
         .fetch_all(&mut *transaction)
@@ -1999,6 +2025,11 @@ fn normalize_input(input: AssetInput) -> Result<NormalizedInput, Problem> {
     let display_name = errors
         .check("display_name", optional_text(input.display_name, 120))
         .unwrap_or_else(|| hostname.clone());
+    // The default is the hostname (up to 253 characters) but the column holds 120: refuse here
+    // instead of letting the CHECK turn it into a 503.
+    if display_name.chars().count() > 120 {
+        errors.add("display_name", "too_long");
+    }
     let normalized = NormalizedInput {
         management_ip: errors.check("management_ip", normalize_ip(input.management_ip)),
         vendor: errors.check("vendor", optional_text(input.vendor, 160)),
