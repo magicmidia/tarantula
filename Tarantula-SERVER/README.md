@@ -12,6 +12,14 @@ Responsabilidades confirmadas em DEC-024/034/041: autoridade administrativa de u
 
 Ver [arquitetura](../docs/arquitetura/ARQUITETURA.md) e o [OpenAPI da fatia atualmente implementada](protocol/admin.openapi.yaml). O contrato não cobre ainda a API administrativa integral da v1. Contratos e crates reutilizáveis ficam dentro do SERVER, com workspace Cargo na raiz; não duplicar protocolo. Laragon/WSL auxiliam testes (DEC-042), sem substituir homologação Ubuntu Server/Windows Server.
 
+## Migrações 0040 a 0042 (perfil, sessões individuais, nomes de organização)
+
+- **Parar o SERVER antes de migrar.** A 0041 acrescenta `sessions.public_id` com valor padrão volátil e por isso REESCREVE a tabela `sessions` sob `ACCESS EXCLUSIVE`; rode `tarantula-server migrate` com o SERVER parado. Não há retenção nem limpeza de sessões antigas (dívida: a tabela cresce a cada login).
+- **Atualização com requisições em voo.** As chaves de idempotência de `PATCH /users/{id}` e `PATCH /organizations/{id}` passaram a usar as operações `users.update` e `organizations.update` (antes `users.status` e `organizations.status`). Repetir, depois do upgrade, uma requisição feita com o binário antigo não encontra a resposta guardada e é reavaliada: com `If-Match` desatualizado responde 412 (falha fechada, nada é aplicado em duplicidade).
+- **Auditoria.** Encerrar uma sessão pelo ID (inclusive a própria) grava `auth.session_revoked`; `POST /auth/logout` continua gravando `auth.logout`.
+- **WEB.** Para a lista de sessões mostrar a origem, o WEB deve enviar `X-Client-Info` (texto curto, até 200 caracteres, sem controles) no `POST /auth/login`.
+- **0040.** Contas existentes recebem `last_login_at` da sessão mais recente (NULL só se nunca houve sessão) e e-mails passam a ser gravados aparados e em minúsculas. O nome de usuário não pode mais ser alterado nem pelo dono do schema (gatilho): para renomear uma conta em manutenção excepcional, remova o gatilho `users_login_immutable` na mesma transação e recoloque-o.
+
 ## Migração 0042 abortada (nomes de organização)
 
 A 0042 torna o nome da organização único sem distinção de caixa nem de espaços nas pontas e exige 1 a 160 caracteres. Se algum nome estiver vazio, passar de 160 caracteres ou colidir com outro depois de aparado e em minúsculas, a migração inteira é abortada (uma transação) com UMA mensagem que lista todos os casos, e nada é alterado ou apagado. Renomeie as organizações listadas como **dono do schema** (a RLS é forçada também para o dono: declare o contexto global na transação, `SELECT set_config('tarantula.global_administrator','true',true);`) e repita `tarantula-server migrate`. Nomes que só diferem por espaços nas pontas são aparados na própria migração (nova revisão).

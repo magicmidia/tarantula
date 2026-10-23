@@ -156,7 +156,7 @@ paths:
                   is_global_administrator: { type: boolean }
                   email: { type: [string, 'null'], description: 'Lowercase; optional; not unique.' }
                   revision: { type: integer, minimum: 1 }
-                  last_login_at_unix_seconds: { type: [integer, 'null'], description: 'Written by the database when a session is created; logging in does not change `revision`.' }
+                  last_login_at_unix_seconds: { type: [integer, 'null'], description: 'When the most recent session was created (null: never); accounts that existed before the field was added are filled from their newest session. It includes the CURRENT session (this is the present access, not the previous one). Written by the database; logging in does not change `revision`.' }
                   must_change_password:
                     type: boolean
                     description: >-
@@ -184,8 +184,8 @@ paths:
       summary: Edit the caller's own display name and e-mail (01R-T2)
       description: >-
         The login (`username`) is immutable and the other account fields are not editable here: a
-        body with `username`, `status` or `is_global_administrator` answers 400 with `errors`
-        (`immutable` or `not_editable`) and nothing is applied. `email: null` or a blank string
+        body with `username`, `status` or `is_global_administrator` (even as `null`) answers 400
+        with `errors` (`immutable` or `not_editable`) and nothing is applied. `email: null` or a blank string
         clears the e-mail. Gated like every operation while a password change is owed.
       security: [{ bearerAuth: [] }]
       parameters:
@@ -198,8 +198,9 @@ paths:
             schema:
               type: object
               minProperties: 1
+              additionalProperties: false
               properties:
-                display_name: { type: string, minLength: 1, maxLength: 120, description: Trimmed. }
+                display_name: { type: string, minLength: 1, maxLength: 120, description: 'Trimmed and NFC-normalized; no control or invisible/directional formatting characters. `null` answers 400 `required`.' }
                 email: { type: [string, 'null'], maxLength: 254, description: 'Trimmed and lowercased; `local@domain` with an ASCII dot-atom local part and DNS-style domain.' }
       responses:
         '200':
@@ -242,11 +243,15 @@ paths:
       operationId: revokeOtherSessions
       summary: End every other session of the caller, keeping the current one
       description: >-
-        Idempotent (a repeat ends nothing and still answers 204), so it takes no `Idempotency-Key`.
-        Audited as `auth.sessions_revoked` with the number of sessions ended.
+        Idempotent by nature (a repeat ends nothing and still answers 204); the required
+        `Idempotency-Key` is validated for uniformity but nothing is stored. Audited as
+        `auth.sessions_revoked` with the number of sessions ended.
       security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
       responses:
         '204': { description: The other sessions of the caller are ended. }
+        '400': { $ref: '#/components/responses/Problem' }
         '401': { $ref: '#/components/responses/Problem' }
         '403': { $ref: '#/components/responses/Problem' }
   /auth/sessions/{sessionId}:
@@ -261,9 +266,14 @@ paths:
       description: >-
         A session of another account and one that does not exist answer the same 404, so the id
         is not an oracle. Ending an already ended session answers 204 again and records nothing
-        more (the operation is idempotent by nature: no revision, no `Idempotency-Key`). An ended
-        session is never reopened (database trigger). Audited as `auth.session_revoked`.
+        more (idempotent by nature: no revision; the required `Idempotency-Key` is validated for
+        uniformity but nothing is stored). An ended session is never reopened (database
+        trigger). Audited as `auth.session_revoked` (a logout through this route is also
+        `auth.session_revoked`, not `auth.logout`). A request gated by
+        `password_change_required` answers 403 and ends no other session.
       security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
       responses:
         '204': { description: The session is ended. }
         '400': { $ref: '#/components/responses/Problem' }
@@ -362,6 +372,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/AccountDetail' }
+        '400': { $ref: '#/components/responses/Problem' }
         '401': { $ref: '#/components/responses/Problem' }
         '403': { $ref: '#/components/responses/Problem' }
         '404': { $ref: '#/components/responses/Problem' }
@@ -370,9 +381,10 @@ paths:
       summary: Edit an account's status, display name or e-mail (global administrator only)
       description: >-
         At least one of `status`, `display_name`, `email`; one request is one revision. The login
-        is immutable: `username` answers 400 with `errors.username` = `immutable` and nothing is
-        applied. Suspending revokes every session of the account and the last active global
-        administrator cannot be suspended (409). Audit: `user.status_changed` and/or
+        is immutable: `username` (even as `null`) answers 400 with `errors.username` = `immutable`
+        and nothing is applied. Suspending revokes every session of the account; a global
+        administrator can suspend themselves only while another active global administrator
+        exists, otherwise 409. Audit: `user.status_changed` and/or
         `user.profile_updated` (the names of the fields, never their values).
       security: [{ bearerAuth: [] }]
       parameters:
@@ -391,9 +403,10 @@ paths:
             schema:
               type: object
               minProperties: 1
+              additionalProperties: false
               properties:
                 status: { type: string, enum: [active, suspended] }
-                display_name: { type: string, minLength: 1, maxLength: 120, description: Trimmed. }
+                display_name: { type: string, minLength: 1, maxLength: 120, description: 'Trimmed and NFC-normalized; no control or invisible/directional formatting characters. `null` answers 400 `required`.' }
                 email: { type: [string, 'null'], maxLength: 254, description: 'Trimmed and lowercased; `null` or blank clears it.' }
       responses:
         '200':
@@ -465,10 +478,13 @@ paths:
     delete:
       operationId: revokeUserSessions
       summary: End every session of one account (global administrator only)
-      description: Idempotent. Audited as `user.sessions_revoked` with the number ended.
+      description: Idempotent by nature (the required `Idempotency-Key` is validated, nothing is stored). Audited as `user.sessions_revoked` with the number ended.
       security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
       responses:
         '204': { description: Every session of the account is ended. }
+        '400': { $ref: '#/components/responses/Problem' }
         '401': { $ref: '#/components/responses/Problem' }
         '403': { $ref: '#/components/responses/Problem' }
         '404': { $ref: '#/components/responses/Problem' }
@@ -487,8 +503,11 @@ paths:
       summary: End one session of one account (global administrator only)
       description: >-
         The pair must match: a session of another account answers 404 and nothing changes.
-        Idempotent. Audited as `user.session_revoked`.
+        Idempotent by nature (the required `Idempotency-Key` is validated, nothing is stored).
+        Audited as `user.session_revoked`.
       security: [{ bearerAuth: [] }]
+      parameters:
+        - $ref: '#/components/parameters/IdempotencyKey'
       responses:
         '204': { description: The session is ended. }
         '400': { $ref: '#/components/responses/Problem' }
@@ -497,11 +516,12 @@ paths:
         '404': { $ref: '#/components/responses/Problem' }
   /roles:
     get:
-      operationId: listRoles
+      operationId: getRoleCatalog
       summary: The fixed role catalog with its permissions (any signed-in account)
       description: >-
-        The four system roles of the v1 (no custom roles, DEC-066/069), computed from the
-        authorization matrix the SERVER enforces. The same for every caller; it describes no
+        The four system roles of the v1 (no custom roles, DEC-066/069/122), with the permissions of
+        the authorization module's matrix (it will be rebuilt on the central authorization of 01R-T5;
+        until then the per-operation checks of each route are the authority). The same for every caller; it describes no
         organization or account. `assignable` roles are the ones a membership accepts. Read only:
         any other method answers 405.
       security: [{ bearerAuth: [] }]
@@ -740,7 +760,10 @@ paths:
     post:
       operationId: createOrganization
       summary: Create an organization (global administrator only)
-      description: A name already in use, regardless of case and surrounding spaces, answers 409 `organization_name_exists`.
+      description: >-
+        The name is trimmed and NFC-normalized (1 to 160 characters, no control or invisible/directional formatting
+        characters, 400 `invalid_format`). A name already in use, regardless of case and surrounding spaces,
+        answers 409 `organization_name_exists`.
       security: [{ bearerAuth: [] }]
       parameters:
         - name: Idempotency-Key
@@ -790,6 +813,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/Organization' }
+        '400': { $ref: '#/components/responses/Problem' }
         '401': { $ref: '#/components/responses/Problem' }
         '403': { $ref: '#/components/responses/Problem' }
         '404': { $ref: '#/components/responses/Problem' }
@@ -797,8 +821,9 @@ paths:
       operationId: updateOrganization
       summary: Rename an organization and/or suspend or reactivate it (global administrator only)
       description: >-
-        At least one of `name`, `status`; one request is one revision. Names are trimmed, 1 to 160
-        characters without control characters, and unique regardless of case and surrounding
+        At least one of `name`, `status`; one request is one revision. Names are trimmed and
+        NFC-normalized, 1 to 160 characters without control or invisible/directional formatting
+        characters (also on creation), and unique regardless of case and surrounding
         spaces: a name already in use answers 409 `organization_name_exists` (changing only the
         case of the organization's own name is allowed). Audit: `organization.renamed` (old and
         new name) and/or `organization.status_changed`.
@@ -819,8 +844,9 @@ paths:
             schema:
               type: object
               minProperties: 1
+              additionalProperties: false
               properties:
-                name: { type: string, minLength: 1, maxLength: 160 }
+                name: { type: string, minLength: 1, maxLength: 160, description: 'Trimmed and NFC-normalized; no control or invisible/directional formatting characters. `null` answers 400 `required`.' }
                 status: { type: string, enum: [active, suspended] }
       responses:
         '200':
