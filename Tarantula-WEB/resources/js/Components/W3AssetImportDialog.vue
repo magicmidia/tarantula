@@ -111,7 +111,7 @@ async function submit(mode: 'dry-run' | 'commit') {
                 <span class="c-host mono ellipsis" role="cell" :title="row.hostname">{{ row.hostname || '—' }}</span>
                 <span class="c-act" role="cell"><StatusPill v-bind="ROW_ACTIONS[row.action]" /></span>
                 <span class="c-why" role="cell">
-                  <span v-if="rowProblems(row).length === 0" class="w2-muted">—</span>
+                  <span v-if="rowProblems(row).length === 0" class="w2-muted only-desktop">—</span>
                   <ul v-else class="w3-problems">
                     <li v-for="problem in rowProblems(row)" :key="problem.field"><span class="mono">{{ problem.field }}</span>: {{ problem.text }}</li>
                   </ul>

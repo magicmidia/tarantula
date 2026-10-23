@@ -154,6 +154,15 @@ class W3VueContractTest extends TestCase
         $this->assertStringContainsString('>‹ Contas</Link>', (string) file_get_contents(resource_path('js/Pages/Users/Show.vue')));
     }
 
+    public function test_the_devices_toolbar_keeps_36px_and_the_chips_stay_on_one_line_on_mobile(): void
+    {
+        $css = (string) file_get_contents(resource_path('css/app.css'));
+
+        // Seletor de ordem com o tamanho dos botões vizinhos (senão a barra passa dos 36 px do mockup) e chips rolando em uma linha.
+        $this->assertStringContainsString('.toolbar .w2-sort .ui-input { padding: 7px 30px 7px 10px; font-size: 12px; font-weight: 600; }', $css);
+        $this->assertMatchesRegularExpression('~@media \(max-width: 767\.98px\) \{[^}]*\.w2-sort \{ flex: 1 1 140px; min-width: 0; \}\s*\.chips \{ flex-wrap: nowrap; overflow-x: auto;~', $css);
+    }
+
     public function test_the_403_page_is_neutral_about_who_can_grant_access(): void
     {
         $view = (string) file_get_contents(resource_path('views/errors/403.blade.php'));
