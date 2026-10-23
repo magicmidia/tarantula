@@ -491,3 +491,26 @@ a.ov-legend-row:hover { color: var(--accfg); }
 .switch-hint { display: block; color: var(--mfg); font-size: 11px; }
 .notice p { margin: 0; }
 .notice .notice-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; margin-top: 8px; }
+
+/* --- W2: Dispositivos (filtros, detalhe) e Sites. Mesmos tokens e padrões das listas acima. --- */
+.w2-sort { flex: 0 0 auto; min-width: 200px; }
+.w2-chip-sep { align-self: stretch; width: 1px; margin: 0 4px; background: var(--bd); }
+.w2-hostlink { color: inherit; text-decoration: none; }
+.w2-hostlink:hover { text-decoration: underline; }
+.w2-pills { display: flex; flex-wrap: wrap; gap: 6px; }
+.w2-groups { display: flex; flex-direction: column; gap: 18px; }
+.w2-dl { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px 20px; margin: 8px 0 0; }
+.w2-dl > div { display: flex; min-width: 0; flex-direction: column; gap: 3px; }
+.w2-dl dt { color: var(--mfg); font-size: 11px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; }
+.w2-dl dd { margin: 0; font-size: 13px; font-weight: 500; overflow-wrap: anywhere; }
+.w2-tags { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 0; padding: 0; list-style: none; }
+.w2-json { max-height: 280px; margin: 8px 0 0; overflow: auto; border: 1px solid var(--bd); border-radius: var(--r); padding: 10px 12px; background: var(--bg); font-size: 12px; }
+.w2-site-grid { --cols: minmax(0, 1.2fr) minmax(0, 1.6fr) minmax(0, 1.8fr) 36px; }
+.w2-nets { display: flex; flex-wrap: wrap; gap: 4px; }
+.w2-muted { color: var(--mfg); }
+@media (max-width: 767.98px) {
+  .w2-sort { flex: 1 1 100%; }
+  .w2-site-grid { --cols: minmax(0, 1fr) 36px; row-gap: 6px; }
+  .w2-site-grid .c-name, .w2-site-grid .c-desc, .w2-site-grid .c-nets { grid-column: 1; }
+  .w2-site-grid .c-menu { grid-column: 2; grid-row: 1 / 4; }
+}

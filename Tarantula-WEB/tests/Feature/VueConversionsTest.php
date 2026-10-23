@@ -20,14 +20,14 @@ class VueConversionsTest extends TestCase
 
     public function test_asset_submit_converts_tags_and_custom_fields_with_transform(): void
     {
-        $submit = $this->fn('Pages/Assets/Index.vue', 'submitAsset');
+        $submit = $this->fn('Components/W2AssetFormDialog.vue', 'submit');
 
-        // Criação e edição: os DOIS caminhos passam pelo transform.
+        // Criação e edição: os DOIS caminhos passam pelo transform; a conversão (tags -> lista, custom_fields -> objeto)
+        // mora em lib/assetForm.ts e é executada de verdade por W2VueContractTest.
         $this->assertStringContainsString('form.transform(() => payload).patch(', $submit);
         $this->assertStringContainsString('form.transform(() => payload).post(', $submit);
-        $this->assertStringContainsString('tags: form.tags.split', $submit, 'tags precisam sair como lista (o PHP exige array)');
-        $this->assertStringContainsString('custom_fields: customFields', $submit, 'custom_fields precisa sair como objeto (o PHP exige array/objeto JSON)');
-        $this->assertStringContainsString('JSON.parse(form.custom_fields', $submit);
+        $this->assertStringContainsString('assetPayload(form.data(), custom.value)', $submit);
+        $this->assertStringContainsString('parseCustomFields(form.custom_fields)', $submit);
     }
 
     public function test_schedule_submit_converts_numbers_and_dates_to_the_unix_seconds_the_php_expects(): void
@@ -113,7 +113,7 @@ class VueConversionsTest extends TestCase
             ['Pages/Users/Index.vue', 'createUser', "idempotencyKey('user-create'"],
             ['Components/OrganizationsPanel.vue', 'createOrganization', "idempotencyKey('organization-create'"],
             ['Pages/Organizations/Members.vue', 'addMember', 'idempotencyKey(scope'],
-            ['Pages/Assets/Index.vue', 'submitAsset', 'idempotencyKey(scope'],
+            ['Components/W2AssetFormDialog.vue', 'submit', 'idempotencyKey(scope'],
             ['Pages/StatusSchedules/Index.vue', 'submit', 'idempotencyKey(scope'],
         ] as [$file, $function, $needle]) {
             $body = $this->fn($file, $function);
