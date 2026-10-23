@@ -228,6 +228,16 @@ fn sort_token(key: SortKey, descending: bool) -> &'static str {
     }
 }
 
+/// The filter predicates of the listing (`$4` status, `$5` observed status, `$6` search, `$7` tag,
+/// `$8` site, `$9` vendor; the statement must join `sites s`). The CSV export (`assets_csv`) splices
+/// the very same text, so a filter can never mean one thing in the list and another in the export.
+macro_rules! asset_filters {
+    () => {
+        "($4::text IS NULL OR a.status=$4) AND ($5::text IS NULL OR a.observed_status=$5) AND ($6::text IS NULL OR position(lower($6) in lower(a.hostname))>0 OR position(lower($6) in lower(COALESCE(a.display_name,'')))>0 OR position(lower($6) in COALESCE(a.management_ip::text,''))>0 OR position(lower($6) in lower(COALESCE(a.vendor,'')))>0 OR position(lower($6) in lower(COALESCE(a.model,'')))>0 OR position(lower($6) in lower(COALESCE(s.name,'')))>0) AND ($7::text IS NULL OR a.tags @> jsonb_build_array($7::text)) AND ($8::text IS NULL OR a.site_id=$8) AND ($9::text IS NULL OR lower(a.vendor)=lower($9))"
+    };
+}
+pub(crate) use asset_filters;
+
 /// The listing statement for one ordering. Eight literal statements (key x direction) built from
 /// one template, so no SQL text ever depends on request data. `$1` organization, `$2/$3` cursor
 /// key and id, `$4` status, `$5` observed status, `$6` search, `$7` tag, `$8` site, `$9` vendor,
@@ -243,7 +253,9 @@ macro_rules! asset_list {
             $key,
             ",a.id) ",
             $cmp,
-            " ($2,$3)) AND ($4::text IS NULL OR a.status=$4) AND ($5::text IS NULL OR a.observed_status=$5) AND ($6::text IS NULL OR position(lower($6) in lower(a.hostname))>0 OR position(lower($6) in lower(COALESCE(a.display_name,'')))>0 OR position(lower($6) in COALESCE(a.management_ip::text,''))>0 OR position(lower($6) in lower(COALESCE(a.vendor,'')))>0 OR position(lower($6) in lower(COALESCE(a.model,'')))>0 OR position(lower($6) in lower(COALESCE(s.name,'')))>0) AND ($7::text IS NULL OR a.tags @> jsonb_build_array($7::text)) AND ($8::text IS NULL OR a.site_id=$8) AND ($9::text IS NULL OR lower(a.vendor)=lower($9)) AND (CASE WHEN $10 THEN a.deleted_at IS NOT NULL ELSE a.deleted_at IS NULL END) ORDER BY ",
+            " ($2,$3)) AND ",
+            asset_filters!(),
+            " AND (CASE WHEN $10 THEN a.deleted_at IS NOT NULL ELSE a.deleted_at IS NULL END) ORDER BY ",
             $key,
             " ",
             $dir,
@@ -303,7 +315,7 @@ fn decode_asset_cursor(value: &str, token: &str) -> Result<(String, String), Pro
 }
 
 /// The tags as a set: order does not matter (the stored tags are unique).
-fn same_tags(new: &[String], current: &Value) -> bool {
+pub(crate) fn same_tags(new: &[String], current: &Value) -> bool {
     let mut new: Vec<&str> = new.iter().map(String::as_str).collect();
     let mut current: Vec<&str> = current
         .as_array()
@@ -314,7 +326,10 @@ fn same_tags(new: &[String], current: &Value) -> bool {
     new == current
 }
 
-fn optional_filter(value: Option<&str>, maximum: usize) -> Result<Option<String>, &'static str> {
+pub(crate) fn optional_filter(
+    value: Option<&str>,
+    maximum: usize,
+) -> Result<Option<String>, &'static str> {
     match value.map(str::trim) {
         None | Some("") => Ok(None),
         Some(text) if text.chars().count() > maximum => Err("too_long"),
@@ -2110,7 +2125,7 @@ fn patch_has_values(patch: &AssetPatch) -> bool {
             .is_some_and(|fields| !fields.is_empty())
 }
 
-fn normalize_hostname(value: &str) -> Result<String, &'static str> {
+pub(crate) fn normalize_hostname(value: &str) -> Result<String, &'static str> {
     let value = value.trim().trim_end_matches('.').to_ascii_lowercase();
     if value.is_empty() {
         return Err("required");
@@ -2132,7 +2147,7 @@ fn normalize_hostname(value: &str) -> Result<String, &'static str> {
     Ok(value)
 }
 
-fn normalize_ip(value: Option<String>) -> Result<Option<String>, &'static str> {
+pub(crate) fn normalize_ip(value: Option<String>) -> Result<Option<String>, &'static str> {
     value
         .map(|value| {
             value
@@ -2146,7 +2161,7 @@ fn normalize_ip(value: Option<String>) -> Result<Option<String>, &'static str> {
 
 /// An identifier sent by a client (`site_id`): empty means absent; otherwise the characters the
 /// SERVER itself generates, so nothing else can be probed.
-fn optional_id(value: Option<String>) -> Result<Option<String>, &'static str> {
+pub(crate) fn optional_id(value: Option<String>) -> Result<Option<String>, &'static str> {
     match value.as_deref().map(str::trim) {
         None | Some("") => Ok(None),
         Some(id)
@@ -2161,7 +2176,10 @@ fn optional_id(value: Option<String>) -> Result<Option<String>, &'static str> {
     }
 }
 
-fn optional_text(value: Option<String>, maximum: usize) -> Result<Option<String>, &'static str> {
+pub(crate) fn optional_text(
+    value: Option<String>,
+    maximum: usize,
+) -> Result<Option<String>, &'static str> {
     match value.as_deref().map(str::trim) {
         None | Some("") => Ok(None),
         Some(text) => required_text(text.to_owned(), maximum).map(Some),
@@ -2181,7 +2199,7 @@ fn required_text(value: String, maximum: usize) -> Result<String, &'static str> 
     }
 }
 
-fn normalize_status(value: Option<&str>) -> Result<String, &'static str> {
+pub(crate) fn normalize_status(value: Option<&str>) -> Result<String, &'static str> {
     let status = value.unwrap_or("planned");
     if matches!(
         status,
@@ -2193,7 +2211,7 @@ fn normalize_status(value: Option<&str>) -> Result<String, &'static str> {
     }
 }
 
-fn normalize_tags(tags: Vec<String>) -> Result<Vec<String>, &'static str> {
+pub(crate) fn normalize_tags(tags: Vec<String>) -> Result<Vec<String>, &'static str> {
     if tags.len() > 32 {
         return Err("too_many");
     }
@@ -2288,6 +2306,6 @@ pub(crate) async fn save_idempotency(
     Ok(())
 }
 
-fn is_unique_violation(error: &sqlx::Error) -> bool {
+pub(crate) fn is_unique_violation(error: &sqlx::Error) -> bool {
     matches!(error, sqlx::Error::Database(database_error) if database_error.code().as_deref() == Some("23505"))
 }

@@ -1109,6 +1109,118 @@ paths:
         '404': { $ref: '#/components/responses/Problem' }
         '409': { $ref: '#/components/responses/Problem' }
         '413': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/assets/export:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: exportOrganizationAssets
+      summary: Export the live assets as CSV (01R-T8)
+      description: >-
+        Any member (Reader included), under the listing's filters (`q`, `status`, `tag`, `site_id`,
+        `vendor`, validated and combined exactly as in the listing; any other parameter, `deleted`
+        and `sort` included, answers 400). Logically deleted assets and assets of other
+        organizations are never exported. The file is UTF-8 with a BOM, CRLF line ends and one
+        header with the 16 columns hostname, display_name, management_ip, vendor, platform, model,
+        serial_number, os_version, site (the NAME of the site), rack, tenant, asset_role,
+        environment, criticality, status and tags (separated by `;`, with `\;` and `\\` as
+        escapes); ordered by lower(hostname) and id. Cells that start with `=`, `+`, `-`, `@`, TAB
+        or CR get a leading apostrophe against formula injection (a cell that already starts with
+        apostrophes before such a character gets one more); the import takes it off again, so an
+        exported file imports back as no change. `Content-Disposition` is the fixed
+        `attachment; filename="assets.csv"`. Authorization and the audit trail are settled before
+        the first byte, then the rows are read from one snapshot in chunks and streamed (nothing
+        is held in memory); a failure after the response started aborts the transfer instead of
+        ending the file as if it were complete. Read audit (DEC-105): `asset.exported`, without
+        content, only when a global administrator without an active membership exports.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: q, in: query, required: false, schema: { type: string, maxLength: 128 } }
+        - name: status
+          in: query
+          required: false
+          schema: { type: string, enum: [planned, active, maintenance, decommissioning, decommissioned] }
+        - { name: tag, in: query, required: false, schema: { type: string, maxLength: 64 } }
+        - { name: site_id, in: query, required: false, schema: { type: string } }
+        - { name: vendor, in: query, required: false, schema: { type: string, maxLength: 160 } }
+      responses:
+        '200':
+          description: The CSV file.
+          headers:
+            Content-Disposition: { schema: { type: string, example: 'attachment; filename="assets.csv"' } }
+          content:
+            text/csv:
+              schema: { type: string }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/assets/import:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: importOrganizationAssets
+      summary: Import assets from CSV, dry run or all-or-nothing commit (01R-T8)
+      description: >-
+        Body `text/csv` (optionally `; charset=utf-8`, otherwise 415), UTF-8 (a BOM is accepted),
+        RFC 4180, CRLF or LF, at most 5,000 data rows and 2 MiB (more bytes answer 413 before
+        anything is parsed; more rows answer 400 `errors.file = too_many_rows`). The header must
+        hold the 16 columns of the export exactly once each, in any order (400 `errors.header` =
+        `unknown_column`, `duplicate_column` or `missing_column`; other file errors:
+        `errors.file` = `empty`, `no_rows`, `invalid_encoding`, `contains_nul`, `malformed_csv`).
+        Every row is the full desired state of the asset it names (matched by hostname without
+        regard to case among the LIVE assets of the organization): an empty cell clears an optional
+        field, except `display_name` (defaults to the hostname) and `status` (create: `planned`;
+        update: unchanged). `site` is the NAME of an existing site (`errors.site = unknown_site`;
+        sites are never created). A deleted asset is not matched: its hostname creates a new asset
+        and the deleted one is untouched. Needs `AssetCreate` and `AssetUpdate` (Reader answers
+        403, in both modes). A row that CHANGES the tags or the site of an existing asset also
+        needs `AssetReclassify` (administrators): otherwise the row is rejected with
+        `errors.tags` or `errors.site` = `reclassify_forbidden`, so an import is no way around
+        what `PATCH` forbids an operator; an operator may set them on rows that create. Dry run
+        (`mode=dry-run`): no effect on assets, receipts or audit (only a global administrator
+        without a membership leaves `asset.import_previewed`, DEC-105); `200` lists every row
+        `{line, hostname, action, errors}` with `action` in `create`, `update`, `unchanged`
+        (nothing to change, the revision is kept) and `reject`; `line` is the physical line where
+        the record starts (the header is line 1). Commit (`mode=commit`): one transaction; if any
+        row is rejected NOTHING is written and the answer is `422 import_rejected` (Problem Details
+        extended as the schema `AssetImportRejection`: `total`, `reject`, `rows` with at most 100
+        rejected rows, and `rows_truncated`); otherwise
+        `200` with the receipt, one audit event `asset.imported` with the counts only, and the
+        receipt stored under the `Idempotency-Key` (the same key and body return the same receipt;
+        another body with the same key is `409`). The key is required in both modes (the dry run
+        stores nothing). A hostname created by someone else between the dry run and the commit
+        answers `409 hostname_in_use`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - name: mode
+          in: query
+          required: true
+          schema: { type: string, enum: [dry-run, commit] }
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          text/csv:
+            schema: { type: string, maxLength: 2097152 }
+      responses:
+        '200':
+          description: The dry-run report or the commit receipt (`mode` tells them apart).
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - { $ref: '#/components/schemas/AssetImportReport' }
+                  - { $ref: '#/components/schemas/AssetImportReceipt' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '415': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
   /organizations/{organizationId}/assets/{assetId}:
     parameters:
       - name: organizationId
@@ -2057,6 +2169,50 @@ components:
       properties:
         data: { type: array, items: { $ref: '#/components/schemas/Asset' } }
         next_cursor: { type: [string, 'null'] }
+    AssetImportRow:
+      type: object
+      required: [line, hostname, action, errors]
+      properties:
+        line: { type: integer, minimum: 2 }
+        hostname: { type: string }
+        action: { type: string, enum: [create, update, unchanged, reject] }
+        errors:
+          type: object
+          description: Column name to short code; also `row` (`wrong_column_count`).
+          additionalProperties: { type: string }
+    AssetImportReport:
+      type: object
+      required: [mode, total, create, update, unchanged, reject, rows]
+      properties:
+        mode: { type: string, enum: [dry-run] }
+        total: { type: integer, minimum: 1, maximum: 5000 }
+        create: { type: integer, minimum: 0 }
+        update: { type: integer, minimum: 0 }
+        unchanged: { type: integer, minimum: 0 }
+        reject: { type: integer, minimum: 0 }
+        rows: { type: array, items: { $ref: '#/components/schemas/AssetImportRow' } }
+    AssetImportReceipt:
+      type: object
+      required: [mode, total, created, updated, unchanged]
+      properties:
+        mode: { type: string, enum: [commit] }
+        total: { type: integer, minimum: 1, maximum: 5000 }
+        created: { type: integer, minimum: 0 }
+        updated: { type: integer, minimum: 0 }
+        unchanged: { type: integer, minimum: 0 }
+    AssetImportRejection:
+      type: object
+      required: [type, title, status, detail, code, total, reject, rows, rows_truncated]
+      properties:
+        type: { type: string, format: uri-reference }
+        title: { type: string }
+        status: { type: integer, enum: [422] }
+        detail: { type: string }
+        code: { type: string, enum: [import_rejected] }
+        total: { type: integer, minimum: 1 }
+        reject: { type: integer, minimum: 1 }
+        rows: { type: array, maxItems: 100, items: { $ref: '#/components/schemas/AssetImportRow' } }
+        rows_truncated: { type: boolean }
     AssetInput:
       type: object
       required: [hostname]
