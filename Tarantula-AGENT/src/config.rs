@@ -17,13 +17,17 @@ use std::{
 
 use serde::Deserialize;
 
-use crate::spool::{EventOrigin, OrganizationId};
+use crate::{
+    spool::{EventOrigin, OrganizationId},
+    storage_guard::{GIB, MIB, StoragePolicy},
+};
 
 const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 const MAX_PATH_CHARS: usize = 4096;
 const DEFAULT_SYNC_SECONDS: u64 = 30;
 const DEFAULT_SCHEDULER_SECONDS: u64 = 5;
 const DEFAULT_NTS_PORT: u16 = 4460;
+const DEFAULT_STORAGE_CHECK_SECONDS: u64 = 10;
 
 #[derive(Debug, Eq, PartialEq)]
 pub enum ConfigError {
@@ -68,7 +72,21 @@ struct RawConfig {
     #[serde(default)]
     scheduler: RawIntervals,
     time: RawTime,
+    #[serde(default)]
+    storage: RawStorage,
     organizations: Vec<RawOrganization>,
+}
+
+/// Limiares de disco e retencao local (02-T15). Todos opcionais; padroes P-22/P-23.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct RawStorage {
+    min_free_mib: Option<u64>,
+    pause_free_percent: Option<u8>,
+    resume_free_percent: Option<u8>,
+    critical_reserve_mib: Option<u64>,
+    local_retention_days: Option<u64>,
+    check_interval_seconds: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -115,7 +133,14 @@ pub struct Config {
     pub sync_interval: Duration,
     pub scheduler_interval: Duration,
     pub time: TimeConfig,
+    pub storage: StorageConfig,
     pub organizations: Vec<OrganizationConfig>,
+}
+
+#[derive(Clone, Debug)]
+pub struct StorageConfig {
+    pub policy: StoragePolicy,
+    pub check_interval: Duration,
 }
 
 #[derive(Clone, Debug)]
@@ -170,6 +195,8 @@ impl Config {
             return Err(invalid("time.source_uncertainty_ms", "must be 1..=60000"));
         }
 
+        let storage = storage_config(raw.storage)?;
+
         if raw.organizations.is_empty() {
             return Err(invalid(
                 "organizations",
@@ -212,9 +239,70 @@ impl Config {
                 nts_ke_port: raw.time.nts_ke_port.unwrap_or(DEFAULT_NTS_PORT),
                 source_uncertainty: Duration::from_millis(raw.time.source_uncertainty_ms),
             },
+            storage,
             organizations,
         })
     }
+}
+
+fn storage_config(raw: RawStorage) -> Result<StorageConfig, ConfigError> {
+    let defaults = StoragePolicy::default();
+    let mib = |field: &'static str, value: Option<u64>, default: u64, max: u64| {
+        let value = value.unwrap_or(default);
+        if value == 0 || value > max {
+            return Err(invalid(field, "out of range"));
+        }
+        Ok(value * MIB)
+    };
+    let min_free = mib(
+        "storage.min_free_mib",
+        raw.min_free_mib,
+        defaults.min_free_bytes / MIB,
+        16 * 1024 * 1024,
+    )?;
+    let reserve = mib(
+        "storage.critical_reserve_mib",
+        raw.critical_reserve_mib,
+        defaults.critical_reserve_bytes / MIB,
+        GIB / MIB,
+    )?;
+    let days = raw.local_retention_days.unwrap_or(7);
+    if !(1..=3650).contains(&days) {
+        return Err(invalid("storage.local_retention_days", "must be 1..=3650"));
+    }
+    let policy = StoragePolicy {
+        min_free_bytes: min_free,
+        pause_free_percent: raw
+            .pause_free_percent
+            .unwrap_or(defaults.pause_free_percent),
+        resume_free_percent: raw
+            .resume_free_percent
+            .unwrap_or(defaults.resume_free_percent),
+        critical_reserve_bytes: reserve,
+        local_retention: Duration::from_secs(days * 24 * 3600),
+    };
+    policy.validate().map_err(|(field, reason)| {
+        invalid(
+            match field {
+                "pause_free_percent" => "storage.pause_free_percent",
+                "resume_free_percent" => "storage.resume_free_percent",
+                "critical_reserve" => "storage.critical_reserve_mib",
+                "min_free" => "storage.min_free_mib",
+                _ => "storage.local_retention_days",
+            },
+            reason,
+        )
+    })?;
+    Ok(StorageConfig {
+        policy,
+        check_interval: interval(
+            "storage.check_interval_seconds",
+            RawIntervals {
+                interval_seconds: raw.check_interval_seconds,
+            },
+            DEFAULT_STORAGE_CHECK_SECONDS,
+        )?,
+    })
 }
 
 fn interval(field: &'static str, raw: RawIntervals, default: u64) -> Result<Duration, ConfigError> {
@@ -445,8 +533,34 @@ binding_revision = 7
         assert_eq!(config.sync_interval, Duration::from_secs(30));
         assert_eq!(config.scheduler_interval, Duration::from_secs(5));
         assert_eq!(config.time.nts_ke_port, 4460);
+        // P-22/P-23: 1 GiB / 10 % para pausar, 15 % para retomar, 64 MiB, 7 dias.
+        assert_eq!(config.storage.policy, StoragePolicy::default());
+        assert_eq!(config.storage.check_interval, Duration::from_secs(10));
         assert_eq!(config.instance_id[0], 0x00);
         assert_eq!(config.instance_id[15], 0xff);
+    }
+
+    #[test]
+    fn storage_limits_are_configurable_and_unknown_keys_are_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = valid_with(dir.path());
+        let text = format!(
+            "{base}\n[storage]\nmin_free_mib = 2048\npause_free_percent = 20\nresume_free_percent = 30\ncritical_reserve_mib = 128\nlocal_retention_days = 30\ncheck_interval_seconds = 60\n"
+        );
+        let storage = Config::parse(&text).unwrap().storage;
+        assert_eq!(storage.policy.min_free_bytes, 2 * GIB);
+        assert_eq!(storage.policy.pause_free_percent, 20);
+        assert_eq!(storage.policy.resume_free_percent, 30);
+        assert_eq!(storage.policy.critical_reserve_bytes, 128 * MIB);
+        assert_eq!(
+            storage.policy.local_retention,
+            Duration::from_secs(30 * 24 * 3600)
+        );
+        assert_eq!(storage.check_interval, Duration::from_secs(60));
+        assert!(matches!(
+            Config::parse(&format!("{base}\n[storage]\nunlimited = true\n")),
+            Err(ConfigError::Syntax { .. })
+        ));
     }
 
     #[test]
@@ -596,6 +710,41 @@ binding_revision = 7
                 "duplicate organization differing only by case",
                 replaced(&base, "id = \"org-b\"", "id = \"ORG-A\""),
                 "organizations.id",
+            ),
+            (
+                "pause percent zero",
+                format!("{base}\n[storage]\npause_free_percent = 0\n"),
+                "storage.pause_free_percent",
+            ),
+            (
+                "resume not above pause",
+                format!("{base}\n[storage]\nresume_free_percent = 10\n"),
+                "storage.resume_free_percent",
+            ),
+            (
+                "reserve above the minimum free space",
+                format!("{base}\n[storage]\nmin_free_mib = 32\n"),
+                "storage.min_free_mib",
+            ),
+            (
+                "zero reserve",
+                format!("{base}\n[storage]\ncritical_reserve_mib = 0\n"),
+                "storage.critical_reserve_mib",
+            ),
+            (
+                "zero retention",
+                format!("{base}\n[storage]\nlocal_retention_days = 0\n"),
+                "storage.local_retention_days",
+            ),
+            (
+                "unbounded retention",
+                format!("{base}\n[storage]\nlocal_retention_days = 100000\n"),
+                "storage.local_retention_days",
+            ),
+            (
+                "zero check interval",
+                format!("{base}\n[storage]\ncheck_interval_seconds = 0\n"),
+                "storage.check_interval_seconds",
             ),
             (
                 "no organizations",

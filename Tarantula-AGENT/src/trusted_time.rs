@@ -41,6 +41,11 @@ pub struct TrustedTime {
 }
 
 impl TrustedTime {
+    /// Limite inferior comprovado do instante atual (segundos Unix, truncado).
+    pub fn earliest_unix_seconds(self) -> i64 {
+        self.earliest_utc_ms.div_euclid(1_000)
+    }
+
     pub(crate) fn status_window(self, maximum_probe_seconds: i64) -> Option<(i64, i64, i64)> {
         if maximum_probe_seconds < 0 || self.earliest_utc_ms > self.latest_utc_ms {
             return None;

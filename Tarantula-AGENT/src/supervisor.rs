@@ -23,7 +23,9 @@ use crate::{
     log::{Field, Logger},
     nts_time::{NtsTimeSource, NtsTimeSourceConfig},
     runtime::{SyncOutcome, run_organization_service},
-    spool::{OrganizationStore, SpoolError},
+    spool::{EventOrigin, OrganizationStore, SpoolError},
+    storage_guard::{MonitoredStore, OsSpaceMeter, StorageGuard, run_storage_monitor},
+    trusted_time::TrustedTimeGuard,
 };
 
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
@@ -31,6 +33,7 @@ const INITIAL_RESTART_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_RESTART_BACKOFF: Duration = Duration::from_secs(60);
 const HEALTHY_RUN: Duration = Duration::from_secs(60);
 const MAX_ROOT_CERTIFICATE_BYTES: u64 = 64 * 1024;
+const RESERVE_FILE: &str = "storage-reserve.bin";
 
 #[derive(Debug)]
 pub enum SupervisorError {
@@ -107,6 +110,14 @@ pub async fn run(
     }
     let client_identity = Arc::new(identity_store.load().map_err(SupervisorError::Identity)?);
 
+    // Um unico medidor por volume: todos os spools vivem sob `state_dir`.
+    let storage_guard = Arc::new(StorageGuard::new(
+        config.storage.policy.clone(),
+        Arc::new(OsSpaceMeter),
+        &config.state_dir,
+        &config.state_dir.join(RESERVE_FILE),
+        log.clone(),
+    ));
     let stores_root = config.state_dir.join("orgs");
     let mut stores = Vec::with_capacity(config.organizations.len());
     for organization in &config.organizations {
@@ -114,7 +125,10 @@ pub async fn run(
             .organization_key(&organization.id)
             .map_err(|error| SupervisorError::Identity(IdentityError::Key(error)))?;
         match OrganizationStore::open(&stores_root, organization.id.clone(), key).await {
-            Ok(store) => stores.push((organization.clone(), Arc::new(store))),
+            Ok(store) => stores.push((
+                organization.clone(),
+                Arc::new(store.with_storage_guard(Arc::clone(&storage_guard))),
+            )),
             Err(source) => {
                 for (_, opened) in stores {
                     if let Ok(opened) = Arc::try_unwrap(opened) {
@@ -178,6 +192,46 @@ pub async fn run(
             internal_receiver.clone(),
         ));
     }
+
+    // Monitor de disco: diagnosticos de episodios e retencao local pos-recibo.
+    let monitored = config
+        .organizations
+        .iter()
+        .zip(&stores)
+        .map(|(organization, (_, store))| {
+            Ok(MonitoredStore {
+                store: Arc::clone(store),
+                origin: EventOrigin::new(boot_id, organization.binding_revision).map_err(
+                    |source| SupervisorError::Store {
+                        organization: organization.id.as_str().to_owned(),
+                        source,
+                    },
+                )?,
+            })
+        })
+        .collect::<Result<Vec<_>, SupervisorError>>()?;
+    let time_guard = Arc::new(std::sync::Mutex::new(
+        TrustedTimeGuard::new(hex(&boot_id)).ok_or(SupervisorError::Random)?,
+    ));
+    let purge_source = Arc::clone(&context.time_source);
+    let purge_boot = hex(&boot_id);
+    tasks.spawn(run_storage_monitor(
+        Arc::clone(&storage_guard),
+        monitored,
+        move || {
+            let source = Arc::clone(&purge_source);
+            let guard = Arc::clone(&time_guard);
+            let boot = purge_boot.clone();
+            async move {
+                let evidence = source.sample(&boot).await.ok()?;
+                let accepted = guard.lock().ok()?.accept(Some(&evidence), Instant::now())?;
+                Some(accepted.earliest_unix_seconds())
+            }
+        },
+        config.storage.check_interval,
+        internal_receiver.clone(),
+        log.clone(),
+    ));
 
     let outcome = supervise(tasks, shutdown, internal_stop, &log).await;
     drop(context);
