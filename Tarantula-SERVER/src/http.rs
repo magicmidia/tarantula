@@ -65,8 +65,10 @@ pub fn router(state: AppState) -> Router {
         .nest("/api/v1", crate::agent_enrollment::routes())
         .nest("/api/v1", crate::assets::routes())
         .nest("/api/v1", crate::instance::routes())
+        .nest("/api/v1", crate::organizations::routes())
         .nest("/api/v1", crate::password_check::routes())
         .nest("/api/v1", crate::recovery_material::routes())
+        .nest("/api/v1", crate::roles::routes())
         .nest("/api/v1", crate::sessions::routes())
         .nest("/api/v1", crate::users::routes())
         .with_state(state)
@@ -261,6 +263,15 @@ impl Problem {
             "Membership already exists",
             "The account already has a membership in this organization.",
             "membership_exists",
+        )
+    }
+
+    pub(crate) fn organization_name_exists() -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "Organization name already exists",
+            "Another organization already uses this name (names are compared ignoring case).",
+            "organization_name_exists",
         )
     }
 

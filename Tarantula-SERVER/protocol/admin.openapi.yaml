@@ -495,6 +495,24 @@ paths:
         '401': { $ref: '#/components/responses/Problem' }
         '403': { $ref: '#/components/responses/Problem' }
         '404': { $ref: '#/components/responses/Problem' }
+  /roles:
+    get:
+      operationId: listRoles
+      summary: The fixed role catalog with its permissions (any signed-in account)
+      description: >-
+        The four system roles of the v1 (no custom roles, DEC-066/069), computed from the
+        authorization matrix the SERVER enforces. The same for every caller; it describes no
+        organization or account. `assignable` roles are the ones a membership accepts. Read only:
+        any other method answers 405.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The catalog.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RoleCatalog' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
   /instance:
     get:
       operationId: getInstanceSettings
@@ -722,6 +740,7 @@ paths:
     post:
       operationId: createOrganization
       summary: Create an organization (global administrator only)
+      description: A name already in use, regardless of case and surrounding spaces, answers 409 `organization_name_exists`.
       security: [{ bearerAuth: [] }]
       parameters:
         - name: Idempotency-Key
@@ -755,9 +774,34 @@ paths:
         in: path
         required: true
         schema: { type: string }
+    get:
+      operationId: getOrganization
+      summary: Read one organization (members and global administrators)
+      description: >-
+        An organization the caller has no active link to answers the same 404 as one that does
+        not exist. Only a global administrator reading WITHOUT an active link in an active
+        organization leaves an audit event (`organization.read`, DEC-105).
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The organization (a suspended one is still shown to its members).
+          headers:
+            ETag: { schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Organization' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
     patch:
-      operationId: changeOrganizationStatus
-      summary: Suspend or reactivate an organization (global administrator only)
+      operationId: updateOrganization
+      summary: Rename an organization and/or suspend or reactivate it (global administrator only)
+      description: >-
+        At least one of `name`, `status`; one request is one revision. Names are trimmed, 1 to 160
+        characters without control characters, and unique regardless of case and surrounding
+        spaces: a name already in use answers 409 `organization_name_exists` (changing only the
+        case of the organization's own name is allowed). Audit: `organization.renamed` (old and
+        new name) and/or `organization.status_changed`.
       security: [{ bearerAuth: [] }]
       parameters:
         - name: If-Match
@@ -774,12 +818,13 @@ paths:
           application/json:
             schema:
               type: object
-              required: [status]
+              minProperties: 1
               properties:
+                name: { type: string, minLength: 1, maxLength: 160 }
                 status: { type: string, enum: [active, suspended] }
       responses:
         '200':
-          description: Organization status changed; existing users retain access to other organizations.
+          description: Organization changed; existing users retain access to other organizations.
           headers:
             ETag: { schema: { type: string } }
           content:
@@ -1371,6 +1416,32 @@ components:
       properties:
         data: { type: array, items: { $ref: '#/components/schemas/Session' } }
         next_cursor: { type: [string, 'null'] }
+    Permission:
+      type: object
+      required: [id, label, access, audited]
+      properties:
+        id: { type: string, examples: [asset.read] }
+        label: { type: string, description: 'pt-BR text for screens and the CLI.' }
+        access:
+          type: string
+          enum: [allowed, grant_required]
+          description: '`grant_required`: only with an explicit grant of scope and validity (DEC-074/075).'
+        audited: { type: boolean, description: 'Use across organizations is audited (global administrator, DEC-060).' }
+    Role:
+      type: object
+      required: [id, name, description, scope, assignable, permissions]
+      properties:
+        id: { type: string, enum: [global_administrator, organization_administrator, operator, reader] }
+        name: { type: string }
+        description: { type: string }
+        scope: { type: string, enum: [installation, organization] }
+        assignable: { type: boolean, description: 'True for the roles a membership can take.' }
+        permissions: { type: array, items: { $ref: '#/components/schemas/Permission' } }
+    RoleCatalog:
+      type: object
+      required: [data]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/Role' } }
     LocalRole:
       type: string
       enum: [organization_administrator, operator, reader]

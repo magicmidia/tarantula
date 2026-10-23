@@ -56,10 +56,6 @@ pub fn routes() -> axum::Router<AppState> {
                 .layer(DefaultBodyLimit::max(16_384)),
         )
         .route(
-            "/organizations/{organization_id}",
-            axum::routing::patch(update_organization_status).layer(DefaultBodyLimit::max(4096)),
-        )
-        .route(
             "/organizations/{organization_id}/memberships",
             get(list_memberships)
                 .post(create_membership)
@@ -1059,90 +1055,6 @@ pub fn valid_username(value: &str) -> bool {
         })
 }
 
-#[derive(Deserialize)]
-struct UpdateStatusRequest {
-    status: String,
-}
-
-async fn update_organization_status(
-    State(state): State<AppState>,
-    organization_id: Result<Path<String>, PathRejection>,
-    headers: HeaderMap,
-    input: Result<Json<UpdateStatusRequest>, JsonRejection>,
-) -> Result<impl IntoResponse, Problem> {
-    let identity = authenticate(&state.database, &headers).await?;
-    let organization_id = path_param(organization_id)?;
-    let input = json_body(input)?;
-    if !identity.global {
-        return Err(Problem::forbidden());
-    }
-    if !matches!(input.status.as_str(), "active" | "suspended") {
-        return Err(Problem::invalid_field("status", "invalid_value"));
-    }
-    let expected_revision = if_match_revision(&headers)?;
-    let key = idempotency_key(&headers)?;
-    let token_hash = bearer_hash(&headers)?;
-    let request_hash = digest::digest(
-        &digest::SHA256,
-        format!("{organization_id}\0{}\0{expected_revision}", input.status).as_bytes(),
-    );
-    let mut transaction = state
-        .database
-        .begin()
-        .await
-        .map_err(|_| Problem::unavailable())?;
-    set_context(&mut transaction, &identity.id, true, &token_hash).await?;
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
-        .bind(format!(
-            "tarantula:organization-status:{}:{}",
-            identity.id, key
-        ))
-        .execute(&mut *transaction)
-        .await
-        .map_err(|_| Problem::unavailable())?;
-    if let Some((saved_hash, saved_body)) = sqlx::query_as::<_, (Vec<u8>, serde_json::Value)>(
-        "SELECT request_hash,response_body FROM tarantula.organization_idempotency WHERE actor_user_id=$1 AND scope_key='' AND operation='organizations.status' AND idempotency_key=$2")
-        .bind(&identity.id).bind(key).fetch_optional(&mut *transaction).await.map_err(|_| Problem::unavailable())? {
-        if saved_hash.as_slice() != request_hash.as_ref() { return Err(Problem::conflict()); }
-        let response: OrganizationResponse = serde_json::from_value(saved_body).map_err(|_| Problem::unavailable())?;
-        refresh_session(&mut transaction, &identity.id, &token_hash).await?;
-        transaction.commit().await.map_err(|_| Problem::unavailable())?;
-        let etag = format!("\"{}\"", response.revision);
-        return Ok((StatusCode::OK, [("ETag", etag)], Json(response)));
-    }
-    let current: i64 =
-        sqlx::query_scalar("SELECT revision FROM tarantula.organizations WHERE id=$1 FOR UPDATE")
-            .bind(&organization_id)
-            .fetch_optional(&mut *transaction)
-            .await
-            .map_err(|_| Problem::unavailable())?
-            .ok_or_else(Problem::not_found)?;
-    if current != expected_revision {
-        return Err(Problem::precondition_failed());
-    }
-    let row = sqlx::query_as::<_, (String, String, String, i64)>(
-        "UPDATE tarantula.organizations SET status=$2,revision=revision+1,updated_at=clock_timestamp() WHERE id=$1 AND revision=$3 RETURNING id,name,status,revision")
-        .bind(&organization_id).bind(&input.status).bind(expected_revision).fetch_optional(&mut *transaction).await.map_err(|_| Problem::unavailable())?.ok_or_else(Problem::precondition_failed)?;
-    let response = OrganizationResponse {
-        id: row.0,
-        name: row.1,
-        status: row.2,
-        revision: row.3,
-    };
-    let body = serde_json::to_value(&response).map_err(|_| Problem::unavailable())?;
-    sqlx::query("INSERT INTO tarantula.organization_idempotency(actor_user_id,scope_key,operation,idempotency_key,request_hash,response_status,response_body) VALUES ($1,'','organizations.status',$2,$3,200,$4)")
-        .bind(&identity.id).bind(key).bind(request_hash.as_ref()).bind(&body).execute(&mut *transaction).await.map_err(|_| Problem::unavailable())?;
-    sqlx::query("INSERT INTO tarantula.audit_events(actor_user_id,organization_id,action,outcome,correlation_id,details) VALUES ($1,$2,'organization.status_changed','completed',gen_random_uuid()::text,jsonb_build_object('status',$3,'revision',$4))")
-        .bind(&identity.id).bind(&organization_id).bind(&response.status).bind(response.revision).execute(&mut *transaction).await.map_err(|_| Problem::unavailable())?;
-    refresh_session(&mut transaction, &identity.id, &token_hash).await?;
-    transaction
-        .commit()
-        .await
-        .map_err(|_| Problem::unavailable())?;
-    let etag = format!("\"{}\"", response.revision);
-    Ok((StatusCode::OK, [("ETag", etag)], Json(response)))
-}
-
 async fn organizations(
     State(state): State<AppState>,
     query: Result<Query<ListQuery>, QueryRejection>,
@@ -1261,7 +1173,13 @@ async fn create_organization(
     .bind(name)
     .fetch_one(&mut *transaction)
     .await
-    .map_err(|_| Problem::unavailable())?;
+    .map_err(|error| {
+        if is_unique_violation(&error) {
+            Problem::organization_name_exists()
+        } else {
+            Problem::unavailable()
+        }
+    })?;
     let body = serde_json::json!({"id":id,"name":name,"status":status,"revision":revision});
     sqlx::query("INSERT INTO tarantula.organization_idempotency(actor_user_id,organization_id,operation,idempotency_key,request_hash,response_status,response_body) VALUES ($1,$2,'organizations.create',$3,$4,201,$5)")
         .bind(&identity.id).bind(&id).bind(idempotency_key).bind(request_hash.as_ref()).bind(&body)
@@ -1602,7 +1520,7 @@ async fn update_membership(
 }
 
 fn valid_local_role(role: &str) -> bool {
-    matches!(role, "organization_administrator" | "operator" | "reader")
+    crate::roles::assignable_local_role(role)
 }
 
 pub(crate) fn idempotency_key(headers: &HeaderMap) -> Result<&str, Problem> {

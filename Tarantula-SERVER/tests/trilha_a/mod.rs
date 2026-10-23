@@ -138,6 +138,20 @@ impl Ctx {
         id
     }
 
+    /// An organization with exactly this name (written as typed, spaces and case included).
+    pub async fn org_named(&self, name: &str) -> String {
+        let mut tx = owner_tx(&self.db.migration).await;
+        let id: String = sqlx::query_scalar(
+            "INSERT INTO tarantula.organizations(name) VALUES ($1) RETURNING id",
+        )
+        .bind(name)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("fixture organization");
+        tx.commit().await.expect("commit fixture organization");
+        id
+    }
+
     pub async fn link(&self, org: &str, user_id: &str, role: &str) {
         let mut tx = owner_tx(&self.db.migration).await;
         sqlx::query(

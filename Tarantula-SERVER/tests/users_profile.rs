@@ -851,3 +851,90 @@ async fn the_last_active_global_administrator_cannot_be_suspended() {
     tx.commit().await.unwrap();
     let _ = second_id;
 }
+
+/// Every route this track added authenticates first, answers malformed input as a Problem
+/// (`invalid_request`) and never echoes what was sent.
+#[tokio::test]
+async fn malformed_input_authenticates_first_and_is_never_echoed() {
+    use axum::{
+        body::Body,
+        http::{Request, header::CONTENT_TYPE},
+    };
+    const MARKER: &str = "zq9marker";
+    let Some(c) = ctx().await else { return };
+    let (_, admin) = c.user("pf-mal", true).await;
+    let token = c.session(&admin).await;
+    let (_, target) = c.user("pf-mal-target", false).await;
+    let org = c.org("pf-mal").await;
+    let json_bodies = [
+        format!("{{\"display_name\": \"{MARKER}\""),
+        format!(
+            "{{\"display_name\": 7, \"email\": {{\"x\": \"{MARKER}\"}}, \"name\": [\"{MARKER}\"], \"status\": 7, \"username\": 7}}"
+        ),
+    ];
+    let patches = [
+        format!("/api/v1/users/{target}"),
+        "/api/v1/auth/me".to_owned(),
+        format!("/api/v1/organizations/{org}"),
+    ];
+    for uri in &patches {
+        for body in &json_bodies {
+            for (bearer, expected) in [
+                (None, StatusCode::UNAUTHORIZED),
+                (Some(token.as_str()), StatusCode::BAD_REQUEST),
+            ] {
+                let mut builder = Request::builder()
+                    .method("PATCH")
+                    .uri(uri)
+                    .header(CONTENT_TYPE, "application/json");
+                if let Some(bearer) = bearer {
+                    builder = builder.header("Authorization", format!("Bearer {bearer}"));
+                }
+                let (status, headers, reply) =
+                    send(&c.app, builder.body(Body::from(body.clone())).unwrap()).await;
+                assert_eq!(status, expected, "{uri}: {reply}");
+                assert_eq!(
+                    headers.get(CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+                    Some("application/problem+json"),
+                    "{uri}"
+                );
+                let text = reply.to_string();
+                assert!(
+                    !text.contains(MARKER)
+                        && !text.contains("expected")
+                        && !text.contains("missing field"),
+                    "{uri}: {text}"
+                );
+            }
+        }
+    }
+    // Undecodable path parameters and query values, on every new route that has one.
+    let paths = [
+        ("GET", "/api/v1/users/%FFmarker".to_owned()),
+        ("GET", "/api/v1/users/%FFmarker/memberships".to_owned()),
+        ("GET", "/api/v1/users/%FFmarker/sessions".to_owned()),
+        ("DELETE", "/api/v1/users/%FFmarker/sessions".to_owned()),
+        (
+            "DELETE",
+            format!("/api/v1/users/{target}/sessions/%FFmarker"),
+        ),
+        ("DELETE", "/api/v1/auth/sessions/%FFmarker".to_owned()),
+        ("GET", "/api/v1/organizations/%FFmarker".to_owned()),
+        (
+            "GET",
+            format!("/api/v1/users/{target}/memberships?limit=abcmarker"),
+        ),
+        ("GET", "/api/v1/auth/sessions?limit=abcmarker".to_owned()),
+    ];
+    for (method, uri) in &paths {
+        let anonymous = c.call(method, uri, None, &[], Value::Null).await;
+        assert_problem(&anonymous, StatusCode::UNAUTHORIZED, "unauthorized");
+        let reply = c.call(method, uri, Some(&token), &[], Value::Null).await;
+        assert_problem(&reply, StatusCode::BAD_REQUEST, "invalid_request");
+        assert!(
+            !reply.2.to_string().contains("marker"),
+            "{uri}: {}",
+            reply.2
+        );
+    }
+}

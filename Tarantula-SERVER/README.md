@@ -12,6 +12,10 @@ Responsabilidades confirmadas em DEC-024/034/041: autoridade administrativa de u
 
 Ver [arquitetura](../docs/arquitetura/ARQUITETURA.md) e o [OpenAPI da fatia atualmente implementada](protocol/admin.openapi.yaml). O contrato não cobre ainda a API administrativa integral da v1. Contratos e crates reutilizáveis ficam dentro do SERVER, com workspace Cargo na raiz; não duplicar protocolo. Laragon/WSL auxiliam testes (DEC-042), sem substituir homologação Ubuntu Server/Windows Server.
 
+## Migração 0042 abortada (nomes de organização)
+
+A 0042 torna o nome da organização único sem distinção de caixa nem de espaços nas pontas e exige 1 a 160 caracteres. Se algum nome estiver vazio, passar de 160 caracteres ou colidir com outro depois de aparado e em minúsculas, a migração inteira é abortada (uma transação) com UMA mensagem que lista todos os casos, e nada é alterado ou apagado. Renomeie as organizações listadas como **dono do schema** (a RLS é forçada também para o dono: declare o contexto global na transação, `SELECT set_config('tarantula.global_administrator','true',true);`) e repita `tarantula-server migrate`. Nomes que só diferem por espaços nas pontas são aparados na própria migração (nova revisão).
+
 ## Migração 0025 abortada (nomes de login)
 
 A 0025 normaliza os logins (sem espaços nas pontas, minúsculas ASCII) e passa a exigir `^[a-z0-9][a-z0-9._-]{2,63}$`, único após a normalização. Se alguma conta não cumprir (vazia, com TAB/NBSP/outro espaço, não-ASCII, curta ou longa demais, começando por `.`, `_` ou `-`) ou duas contas colidirem (`Ana` e `ana`), a migração **aborta inteira**, sem alterar nem apagar nada, e a mensagem de erro lista TODAS as linhas problemáticas de uma vez (formato inválido e colisões).
