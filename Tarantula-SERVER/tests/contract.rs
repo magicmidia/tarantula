@@ -154,6 +154,12 @@ fn code_routes() -> (Operations, Operations, Vec<String>) {
     rust_sources(&root().join("src"), &mut files);
     for path in files {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if name == "agent_enroll_http.rs" {
+            // `POST /agent/v1/enroll` (02-T9) pertence a OUTRO listener (HTTPS proprio, sem sessao
+            // de usuario), nao ao roteador administrativo; o contrato dele esta em
+            // docs/desenvolvimento/ond02-contratos.md e e provado por tests/agent_pki.rs.
+            continue;
+        }
         let (routes, skipped) = routes_in(&fs::read_to_string(&path).expect("source"));
         for call in skipped {
             if !UNREADABLE_ALLOWED

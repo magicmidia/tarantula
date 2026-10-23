@@ -2243,6 +2243,7 @@ dependencies = [
  "prost",
  "ring",
  "rkik-nts",
+ "rustls",
  "serde",
  "serde_json",
  "sqlx",
@@ -2250,6 +2251,7 @@ dependencies = [
  "tarantula-server",
  "tempfile",
  "tokio",
+ "tokio-rustls",
  "tokio-stream",
  "toml",
  "tonic",
@@ -2296,6 +2298,7 @@ dependencies = [
  "tower",
  "unicode-normalization",
  "webpki-roots",
+ "x509-parser",
  "zeroize",
 ]
 

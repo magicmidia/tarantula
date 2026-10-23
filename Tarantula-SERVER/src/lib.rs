@@ -1,3 +1,4 @@
+pub mod agent_enroll_http;
 pub mod agent_enrollment;
 pub mod agents;
 pub mod artifacts;
@@ -17,6 +18,7 @@ pub mod operator_grants;
 pub mod organizations;
 pub mod password_check;
 pub mod password_policy;
+pub mod pki;
 pub mod protocol {
     pub use tarantula_contracts::agent_session;
 }

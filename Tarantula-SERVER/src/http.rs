@@ -35,6 +35,8 @@ pub struct AppState {
     pub(crate) password_blocklist: Option<SignedPasswordBlocklist>,
     pub(crate) outbound_checks: OutboundChecks,
     pub(crate) clock: Clock,
+    /// Modo de PKI desta instalacao; carimba os grants de enrollment emitidos (02-T9).
+    pub(crate) pki_mode: crate::pki::PkiMode,
     /// Open CSV exports (01R-T8): each holds a database connection while it streams.
     pub(crate) export_slots: Arc<tokio::sync::Semaphore>,
 }
@@ -50,6 +52,7 @@ impl AppState {
             password_blocklist: None,
             outbound_checks: OutboundChecks::production(),
             clock: system_clock(),
+            pki_mode: crate::pki::PkiMode::External,
             export_slots: Arc::new(tokio::sync::Semaphore::new(DEFAULT_EXPORT_SLOTS)),
         }
     }
@@ -61,6 +64,7 @@ impl AppState {
             password_blocklist: None,
             outbound_checks: OutboundChecks::production(),
             clock: system_clock(),
+            pki_mode: crate::pki::PkiMode::External,
             export_slots: Arc::new(tokio::sync::Semaphore::new(DEFAULT_EXPORT_SLOTS)),
         }
     }
@@ -75,6 +79,12 @@ impl AppState {
     /// the database clock; only grant validity follows this one.
     pub fn with_clock(mut self, clock: impl Fn() -> i64 + Send + Sync + 'static) -> Self {
         self.clock = Arc::new(clock);
+        self
+    }
+
+    /// Modo de PKI da instalacao (`serve` o escolhe pela configuracao).
+    pub fn with_pki_mode(mut self, mode: crate::pki::PkiMode) -> Self {
+        self.pki_mode = mode;
         self
     }
 

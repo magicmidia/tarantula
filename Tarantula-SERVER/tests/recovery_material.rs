@@ -1609,8 +1609,8 @@ async fn a_lock_set_far_in_the_future_reads_as_a_long_lock_and_the_documented_un
 // --- (h) catalog invariants ---------------------------------------------------------------------
 
 #[tokio::test]
-async fn no_security_definer_routine_is_executable_by_public_and_the_console_role_has_exactly_eight()
- {
+async fn no_security_definer_routine_is_executable_by_public_and_the_console_role_has_exactly_ten()
+{
     let _serial = SERIAL.lock().await;
     let Some(env) = env().await else { return };
     let public: Vec<(String,)> = sqlx::query_as(
@@ -1643,12 +1643,15 @@ async fn no_security_definer_routine_is_executable_by_public_and_the_console_rol
         [
             "consume_recovery_material",
             "issue_recovery_material",
+            // 0050 (02-T9): `tarantula-server pki revoke|status --export-revoked` roda no console.
+            "list_revoked_agent_certificates",
             "record_recovery_material_denial",
             "record_rotation_denial",
             "recovery_actor_identity",
             "recovery_material_console_status",
             "recovery_material_is_active",
-            "recovery_material_lock_status"
+            "recovery_material_lock_status",
+            "revoke_agent_certificate_console"
         ]
     );
     // ... and the privileges granted to that role directly (not through PUBLIC).

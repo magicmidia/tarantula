@@ -38,6 +38,8 @@ zeroize = { version = "=1.9.1", features = ["alloc"] }
 
 [dev-dependencies]
 tempfile = "=3.27.0"
+# Verificador independente dos certificados emitidos (DEC-126); ja no lockfile via AGENT.
+x509-parser = "=0.18.1"
 tokio = { version = "=1.53.3", features = ["io-util"] }
 tower = { version = "=0.5.3", features = ["util"] }
 

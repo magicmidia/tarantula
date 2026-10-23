@@ -9,6 +9,7 @@ use std::{
 };
 
 use crate::artifacts::{ArtifactError, ArtifactStore, MAX_EVENT_PAYLOAD_BYTES};
+use crate::pki::PkiMode;
 use ring::digest::{SHA256, digest};
 use sqlx::PgPool;
 use std::sync::Arc;
@@ -38,6 +39,8 @@ const OUTBOUND_CAPACITY: usize = 32;
 struct AgentSessionService {
     database: PgPool,
     artifacts: Arc<ArtifactStore>,
+    /// Modo de PKI da instalacao: so certificados deste modo autenticam (PKI-AGENT §1).
+    pki_mode: PkiMode,
 }
 
 type ResponseStream = Pin<Box<dyn tokio_stream::Stream<Item = Result<ServerFrame, Status>> + Send>>;
@@ -62,17 +65,33 @@ impl agent_session_server::AgentSession for AgentSessionService {
         };
         validate_hello(&hello.agent_instance_id, &hello)?;
         let agent = if hello.enrollment_token.is_empty() {
-            sqlx::query_as::<_, (Vec<u8>, i64)>(
-                "SELECT agent_instance_id, session_epoch FROM tarantula.resolve_agent_certificate($1)",
-            )
-            .bind(&certificate_hash)
-            .fetch_optional(&self.database)
-            .await
-            .map_err(|_| Status::unavailable("agent identity lookup failed"))?
-            .ok_or_else(|| {
-                Status::unauthenticated("agent certificate is not enrolled or has been revoked")
-            })?
+            let (id, epoch, not_after, certificate_mode) =
+                sqlx::query_as::<_, (Vec<u8>, i64, Option<i64>, String)>(
+                    "SELECT agent_instance_id, session_epoch, not_after_unix, certificate_pki_mode FROM tarantula.resolve_agent_certificate($1)",
+                )
+                .bind(&certificate_hash)
+                .fetch_optional(&self.database)
+                .await
+                .map_err(|_| Status::unavailable("agent identity lookup failed"))?
+                .ok_or_else(|| {
+                    Status::unauthenticated("agent certificate is not enrolled or has been revoked")
+                })?;
+            // Um certificado do outro modo de PKI nunca autentica, mesmo que a cadeia passe.
+            if certificate_mode != self.pki_mode.as_str() {
+                return Err(Status::unauthenticated(
+                    "agent certificate is not enrolled or has been revoked",
+                ));
+            }
+            (id, epoch, not_after)
         } else {
+            // Inscricao pelo hello (CA externa, DEC-091) so existe no modo `external`; no modo
+            // `managed` a inscricao passa por `/agent/v1/enroll`.
+            if self.pki_mode != PkiMode::External {
+                hello.enrollment_token.zeroize();
+                return Err(Status::unauthenticated(
+                    "agent enrollment grant is invalid or expired",
+                ));
+            }
             if hello.organizations.len() != 1 {
                 hello.enrollment_token.zeroize();
                 return Err(Status::invalid_argument(
@@ -108,7 +127,8 @@ impl agent_session_server::AgentSession for AgentSessionService {
                     "agent hello does not match the enrollment organization",
                 ));
             }
-            (enrolled.0, enrolled.1)
+            // O caminho do token (CA externa) nao carrega `not_after`: a cadeia e o handshake decidem.
+            (enrolled.0, enrolled.1, None)
         };
         validate_hello(&agent.0, &hello)?;
         // Pending references are hints, not grants. Each event is authorized
@@ -140,6 +160,7 @@ impl agent_session_server::AgentSession for AgentSessionService {
         let database = self.database.clone();
         let artifacts = Arc::clone(&self.artifacts);
         let agent_id = agent.0;
+        let certificate_not_after = agent.2;
         let boot_id = hello.boot_id;
         tokio::spawn(async move {
             while let Some(frame) = inbound.message().await.transpose() {
@@ -147,6 +168,15 @@ impl agent_session_server::AgentSession for AgentSessionService {
                     Ok(frame) => frame,
                     Err(_) => break,
                 };
+                // Folha gerenciada vencida: a sessao aberta nao a sobrevive (PKI-AGENT §5).
+                if certificate_expired(certificate_not_after, unix_time_checked()) {
+                    let _ = outbound
+                        .send(Err(Status::unauthenticated(
+                            "agent certificate has expired",
+                        )))
+                        .await;
+                    break;
+                }
                 let response = match frame.body {
                     Some(agent_frame::Body::Heartbeat(heartbeat)) => {
                         if heartbeat.boot_id.len() != 16 {
@@ -259,7 +289,7 @@ fn validate_hello(agent_id: &[u8], hello: &AgentHello) -> Result<(), Status> {
     Ok(())
 }
 
-fn enrollment_token_hash(token: &[u8]) -> Result<Vec<u8>, Status> {
+pub(crate) fn enrollment_token_hash(token: &[u8]) -> Result<Vec<u8>, Status> {
     if token.len() != 71
         || !token.starts_with(b"TARENR_")
         || !token[7..]
@@ -561,6 +591,24 @@ fn validate_event_boot_id(event_boot_id: &[u8], _session_boot_id: &[u8]) -> Resu
     }
 }
 
+/// Relogio do sistema; `None` se nao der para le-lo.
+fn unix_time_checked() -> Option<i64> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|duration| i64::try_from(duration.as_secs()).ok())
+}
+
+/// Folha com `not_after` vencida. Sem relogio legivel NAO ha como provar a validade: falha
+/// fechada (a sessao encerra), nunca "ainda vale".
+fn certificate_expired(not_after: Option<i64>, now: Option<i64>) -> bool {
+    match (not_after, now) {
+        (None, _) => false,
+        (Some(_), None) => true,
+        (Some(limit), Some(now)) => now >= limit,
+    }
+}
+
 fn unix_time_informational() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -578,14 +626,40 @@ pub async fn serve(
     client_ca_path: &Path,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
+    serve_in_mode(
+        database,
+        artifacts,
+        bind,
+        certificate_path,
+        private_key_path,
+        client_ca_path,
+        PkiMode::External,
+        shutdown,
+    )
+    .await
+}
+
+/// Como `serve`, para a instalacao no modo de PKI dado (so certificados desse modo autenticam).
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_in_mode(
+    database: PgPool,
+    artifacts: Arc<ArtifactStore>,
+    bind: SocketAddr,
+    certificate_path: &Path,
+    private_key_path: &Path,
+    client_ca_path: &Path,
+    pki_mode: PkiMode,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
     let listener = TcpListener::bind(bind).await?;
-    serve_with_listener(
+    serve_with_listener_in_mode(
         database,
         artifacts,
         listener,
         certificate_path,
         private_key_path,
         client_ca_path,
+        pki_mode,
         shutdown,
     )
     .await
@@ -598,6 +672,30 @@ pub async fn serve_with_listener(
     certificate_path: &Path,
     private_key_path: &Path,
     client_ca_path: &Path,
+    shutdown: impl Future<Output = ()> + Send + 'static,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    serve_with_listener_in_mode(
+        database,
+        artifacts,
+        listener,
+        certificate_path,
+        private_key_path,
+        client_ca_path,
+        PkiMode::External,
+        shutdown,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn serve_with_listener_in_mode(
+    database: PgPool,
+    artifacts: Arc<ArtifactStore>,
+    listener: TcpListener,
+    certificate_path: &Path,
+    private_key_path: &Path,
+    client_ca_path: &Path,
+    pki_mode: PkiMode,
     shutdown: impl Future<Output = ()> + Send + 'static,
 ) -> Result<(), Box<dyn Error + Send + Sync>> {
     let identity = Identity::from_pem(
@@ -614,6 +712,7 @@ pub async fn serve_with_listener(
             agent_session_server::AgentSessionServer::new(AgentSessionService {
                 database,
                 artifacts,
+                pki_mode,
             })
             .max_decoding_message_size(MAX_FRAME_BYTES),
         )
@@ -636,6 +735,23 @@ mod tests {
             organizations: Vec::new(),
             enrollment_token: Vec::new(),
         }
+    }
+
+    #[test]
+    fn a_certificate_without_a_readable_clock_is_treated_as_expired() {
+        assert!(
+            !certificate_expired(None, None),
+            "sem not_after nao ha prazo a vencer"
+        );
+        assert!(!certificate_expired(None, Some(10)));
+        assert!(
+            certificate_expired(Some(100), None),
+            "sem relogio: falha fechada"
+        );
+        assert!(!certificate_expired(Some(100), Some(99)));
+        assert!(certificate_expired(Some(100), Some(100)));
+        assert!(certificate_expired(Some(100), Some(101)));
+        assert!(unix_time_checked().is_some_and(|now| now > 1_700_000_000));
     }
 
     #[test]

@@ -164,6 +164,11 @@ pub fn load_artifact_key() -> Result<[u8; 32], Box<dyn std::error::Error>> {
     load_key_from_env("TARANTULA_ARTIFACT_KEY")
 }
 
+/// Chave mestra da PKI gerenciada (02-T9); independente de TOTP e de artefatos (DEC-082).
+pub fn load_pki_key() -> Result<[u8; 32], Box<dyn std::error::Error>> {
+    load_key_from_env("TARANTULA_PKI_KEY")
+}
+
 fn load_key_from_env(name: &str) -> Result<[u8; 32], Box<dyn std::error::Error>> {
     let encoded = Zeroizing::new(std::env::var(name)?);
     parse_key(name, &encoded)
