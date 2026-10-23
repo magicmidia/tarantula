@@ -97,7 +97,7 @@ fn operator_actions_need_their_own_grant_and_never_configuration_rights() {
 }
 
 #[test]
-fn organization_administrator_manages_the_local_scope_but_not_policies_or_organizations() {
+fn organization_administrator_manages_the_local_scope_policies_included_but_not_organizations() {
     let admin = OrganizationRole::OrganizationAdministrator;
     for allowed in [
         Capability::AssetRead,
@@ -110,13 +110,15 @@ fn organization_administrator_manages_the_local_scope_but_not_policies_or_organi
         Capability::StatusScheduleManage,
         Capability::OperatorGrantManage,
         Capability::MembershipManage,
+        Capability::PolicyManage,
     ] {
         assert_eq!(role_rule(admin, allowed), RoleRule::Allowed, "{allowed:?}");
     }
-    // DEC-073: no policies/automation (still undefined) and no organization lifecycle.
-    for denied in [Capability::PolicyManage, Capability::OrganizationManage] {
-        assert_eq!(role_rule(admin, denied), RoleRule::Denied, "{denied:?}");
-    }
+    // DEC-073: no creating, suspending or renaming organizations.
+    assert_eq!(
+        role_rule(admin, Capability::OrganizationManage),
+        RoleRule::Denied
+    );
     // Operational actions are NOT implied by the administrator role (DEC-074; matrix row TBD).
     for denied in [
         Capability::CollectionRun,

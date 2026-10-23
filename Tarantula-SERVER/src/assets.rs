@@ -6,7 +6,7 @@ use axum::{
     },
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
-    routing::get,
+    routing::{get, post},
 };
 use ring::{
     digest::{SHA256, digest},
@@ -23,7 +23,7 @@ use crate::{
         idempotency_key, if_match_revision, record_member_audit, refresh_session,
         set_organization_context,
     },
-    authorization::{Access, Capability, Subject, Target, require},
+    authorization::{Access, AssetFacts, Capability, Subject, Target, require},
     http::{AppState, FieldErrors, Problem, json_body, path_param, query_params},
 };
 
@@ -41,7 +41,14 @@ pub fn routes() -> Router<AppState> {
         )
         .route(
             "/organizations/{organization_id}/assets/{asset_id}",
-            axum::routing::patch(update_asset).layer(DefaultBodyLimit::max(32_768)),
+            get(get_asset)
+                .patch(update_asset)
+                .delete(delete_asset)
+                .layer(DefaultBodyLimit::max(32_768)),
+        )
+        .route(
+            "/organizations/{organization_id}/assets/{asset_id}/restore",
+            post(restore_asset).layer(DefaultBodyLimit::max(1_024)),
         )
         .route(
             "/organizations/{organization_id}/status-agents",
@@ -133,6 +140,15 @@ struct Asset {
     tags: Value,
     custom_fields: Value,
     revision: i64,
+    /// Set while the asset is logically deleted (P-11); null for every live asset.
+    deleted_at_unix_seconds: Option<i64>,
+}
+
+/// The columns of an asset, with the joined site name and the deletion time.
+macro_rules! asset_columns {
+    () => {
+        "a.id,a.organization_id,a.hostname,a.display_name,a.management_ip,a.vendor,a.platform,a.model,a.serial_number,a.os_version,s.name AS site,a.site_id,a.rack,a.tenant,a.asset_role,a.environment,a.criticality,a.status,a.observed_status,a.tags,a.custom_fields,a.revision,floor(extract(epoch FROM a.deleted_at))::bigint AS deleted_at_unix_seconds"
+    };
 }
 
 /// One projection for every read and for INSERT/UPDATE ... RETURNING (through a CTE named `a`):
@@ -141,7 +157,9 @@ macro_rules! asset_select {
     ($with:literal, $from:literal, $tail:literal) => {
         concat!(
             $with,
-            "SELECT a.id,a.organization_id,a.hostname,a.display_name,a.management_ip,a.vendor,a.platform,a.model,a.serial_number,a.os_version,s.name AS site,a.site_id,a.rack,a.tenant,a.asset_role,a.environment,a.criticality,a.status,a.observed_status,a.tags,a.custom_fields,a.revision ",
+            "SELECT ",
+            asset_columns!(),
+            " ",
             $from,
             " LEFT JOIN tarantula.sites s ON s.organization_id=a.organization_id AND s.id=a.site_id ",
             $tail
@@ -162,6 +180,135 @@ struct AssetListQuery {
     q: Option<String>,
     status: Option<String>,
     observed_status: Option<String>,
+    tag: Option<String>,
+    site_id: Option<String>,
+    vendor: Option<String>,
+    sort: Option<String>,
+    deleted: Option<String>,
+}
+
+#[derive(Clone, Copy)]
+enum SortKey {
+    Hostname,
+    Vendor,
+    Status,
+    UpdatedAt,
+}
+
+/// `sort`: a column, with a leading `-` for descending. The key of every sort is a text that the
+/// database computes, so the cursor holds exactly what ORDER BY compared (no Rust lowercasing).
+fn parse_sort(value: Option<&str>) -> Result<(SortKey, bool), &'static str> {
+    let (name, descending) = match value {
+        None => return Ok((SortKey::Hostname, false)),
+        Some(value) => match value.strip_prefix('-') {
+            Some(name) => (name, true),
+            None => (value, false),
+        },
+    };
+    let key = match name {
+        "hostname" => SortKey::Hostname,
+        "vendor" => SortKey::Vendor,
+        "status" => SortKey::Status,
+        "updated_at" => SortKey::UpdatedAt,
+        _ => return Err("invalid_value"),
+    };
+    Ok((key, descending))
+}
+
+fn sort_token(key: SortKey, descending: bool) -> &'static str {
+    match (key, descending) {
+        (SortKey::Hostname, false) => "hostname",
+        (SortKey::Hostname, true) => "-hostname",
+        (SortKey::Vendor, false) => "vendor",
+        (SortKey::Vendor, true) => "-vendor",
+        (SortKey::Status, false) => "status",
+        (SortKey::Status, true) => "-status",
+        (SortKey::UpdatedAt, false) => "updated_at",
+        (SortKey::UpdatedAt, true) => "-updated_at",
+    }
+}
+
+/// The listing statement for one ordering. Eight literal statements (key x direction) built from
+/// one template, so no SQL text ever depends on request data. `$1` organization, `$2/$3` cursor
+/// key and id, `$4` status, `$5` observed status, `$6` search, `$7` tag, `$8` site, `$9` vendor,
+/// `$10` deleted-only, `$11` limit.
+macro_rules! asset_list {
+    ($key:literal, $cmp:literal, $dir:literal) => {
+        concat!(
+            "SELECT ",
+            asset_columns!(),
+            ",",
+            $key,
+            " AS sort_key FROM tarantula.assets a LEFT JOIN tarantula.sites s ON s.organization_id=a.organization_id AND s.id=a.site_id WHERE a.organization_id=$1 AND ($2::text IS NULL OR (",
+            $key,
+            ",a.id) ",
+            $cmp,
+            " ($2,$3)) AND ($4::text IS NULL OR a.status=$4) AND ($5::text IS NULL OR a.observed_status=$5) AND ($6::text IS NULL OR position(lower($6) in lower(a.hostname))>0 OR position(lower($6) in lower(COALESCE(a.display_name,'')))>0 OR position(lower($6) in COALESCE(a.management_ip::text,''))>0 OR position(lower($6) in lower(COALESCE(a.vendor,'')))>0 OR position(lower($6) in lower(COALESCE(a.model,'')))>0 OR position(lower($6) in lower(COALESCE(s.name,'')))>0) AND ($7::text IS NULL OR a.tags @> jsonb_build_array($7::text)) AND ($8::text IS NULL OR a.site_id=$8) AND ($9::text IS NULL OR lower(a.vendor)=lower($9)) AND (CASE WHEN $10 THEN a.deleted_at IS NOT NULL ELSE a.deleted_at IS NULL END) ORDER BY ",
+            $key,
+            " ",
+            $dir,
+            ",a.id ",
+            $dir,
+            " LIMIT $11"
+        )
+    };
+}
+
+fn list_statement(key: SortKey, descending: bool) -> &'static str {
+    match (key, descending) {
+        (SortKey::Hostname, false) => asset_list!("lower(a.hostname)", ">", "ASC"),
+        (SortKey::Hostname, true) => asset_list!("lower(a.hostname)", "<", "DESC"),
+        (SortKey::Vendor, false) => asset_list!("lower(COALESCE(a.vendor,''))", ">", "ASC"),
+        (SortKey::Vendor, true) => asset_list!("lower(COALESCE(a.vendor,''))", "<", "DESC"),
+        (SortKey::Status, false) => asset_list!("a.status", ">", "ASC"),
+        (SortKey::Status, true) => asset_list!("a.status", "<", "DESC"),
+        (SortKey::UpdatedAt, false) => asset_list!(
+            "lpad(((extract(epoch FROM a.updated_at)*1000000)::bigint)::text,20,'0')",
+            ">",
+            "ASC"
+        ),
+        (SortKey::UpdatedAt, true) => asset_list!(
+            "lpad(((extract(epoch FROM a.updated_at)*1000000)::bigint)::text,20,'0')",
+            "<",
+            "DESC"
+        ),
+    }
+}
+
+#[derive(FromRow)]
+struct AssetListRow {
+    #[sqlx(flatten)]
+    asset: Asset,
+    sort_key: String,
+}
+
+/// Cursor of the asset listing: the ordering it belongs to, the sort key of the last row and its
+/// id. A cursor from another ordering is refused instead of silently skipping or repeating rows.
+fn encode_asset_cursor(token: &str, key: &str, id: &str) -> String {
+    hex(&serde_json::to_vec(&(token, key, id)).expect("cursor serialization"))
+}
+
+fn decode_asset_cursor(value: &str, token: &str) -> Result<(String, String), Problem> {
+    let invalid = || Problem::invalid_field("cursor", "invalid_format");
+    if value.len() > 2048 {
+        return Err(invalid());
+    }
+    let bytes = decode_hex(value).ok_or_else(invalid)?;
+    let (cursor_token, key, id): (String, String, String) =
+        serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    if cursor_token != token {
+        return Err(invalid());
+    }
+    Ok((key, id))
+}
+
+fn optional_filter(value: Option<&str>, maximum: usize) -> Result<Option<String>, &'static str> {
+    match value.map(str::trim) {
+        None | Some("") => Ok(None),
+        Some(text) if text.chars().count() > maximum => Err("too_long"),
+        Some(text) if text.chars().any(char::is_control) => Err("invalid_format"),
+        Some(text) => Ok(Some(text.to_owned())),
+    }
 }
 
 async fn list_assets(
@@ -175,13 +322,32 @@ async fn list_assets(
     let query = query_params(query)?;
     let token_hash = bearer_hash(&headers)?;
     let limit = query.limit.unwrap_or(50).clamp(1, 100) as i64;
-    let cursor = query.cursor.as_deref().map(decode_cursor).transpose()?;
+    let mut errors = FieldErrors::default();
+    let (sort, descending) = match parse_sort(query.sort.as_deref()) {
+        Ok(sorting) => sorting,
+        Err(code) => {
+            errors.add("sort", code);
+            (SortKey::Hostname, false)
+        }
+    };
+    let token = sort_token(sort, descending);
+    let cursor = match query
+        .cursor
+        .as_deref()
+        .map(|value| decode_asset_cursor(value, token))
+        .transpose()
+    {
+        Ok(cursor) => cursor,
+        Err(_) => {
+            errors.add("cursor", "invalid_format");
+            None
+        }
+    };
     let search = query
         .q
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    let mut errors = FieldErrors::default();
     if search.is_some_and(|value| value.chars().count() > 128) {
         errors.add("q", "too_long");
     } else if search.is_some_and(|value| value.chars().any(char::is_control)) {
@@ -209,6 +375,17 @@ async fn list_assets(
     }) {
         errors.add("observed_status", "invalid_value");
     }
+    let tag = errors.check("tag", optional_filter(query.tag.as_deref(), 64));
+    let vendor = errors.check("vendor", optional_filter(query.vendor.as_deref(), 160));
+    let site_id = errors.check("site_id", optional_id(query.site_id.clone()));
+    let deleted_only = match query.deleted.as_deref() {
+        None | Some("exclude") => false,
+        Some("only") => true,
+        Some(_) => {
+            errors.add("deleted", "invalid_value");
+            false
+        }
+    };
     errors.finish()?;
     let mut transaction = state
         .database
@@ -216,39 +393,44 @@ async fn list_assets(
         .await
         .map_err(|_| Problem::unavailable())?;
     set_organization_context(&mut transaction, &identity, &token_hash, &organization_id).await?;
+    // Seeing the deleted assets takes the same right as restoring them.
     let is_member = authorize(
         &state,
         &mut transaction,
         &identity,
-        Capability::AssetRead,
+        if deleted_only {
+            Capability::AssetRestore
+        } else {
+            Capability::AssetRead
+        },
         &organization_id,
     )
     .await?
     .member;
-    let cursor_hostname = cursor.as_ref().map(|value| value.0.as_str());
+    let cursor_key = cursor.as_ref().map(|value| value.0.as_str());
     let cursor_id = cursor.as_ref().map(|value| value.1.as_str());
-    let mut assets = sqlx::query_as::<_, Asset>(asset_select!(
-        "",
-        "FROM tarantula.assets a",
-        "WHERE a.organization_id=$1 AND ($2::text IS NULL OR (lower(a.hostname),a.id) > (lower($2),$3)) AND ($4::text IS NULL OR a.status=$4) AND ($5::text IS NULL OR a.observed_status=$5) AND ($6::text IS NULL OR position(lower($6) in lower(a.hostname))>0 OR position(lower($6) in lower(COALESCE(a.display_name,'')))>0 OR position(lower($6) in COALESCE(a.management_ip::text,''))>0 OR position(lower($6) in lower(COALESCE(a.vendor,'')))>0 OR position(lower($6) in lower(COALESCE(a.model,'')))>0 OR position(lower($6) in lower(COALESCE(s.name,'')))>0) ORDER BY lower(a.hostname),a.id LIMIT $7"
-    ))
-    .bind(&organization_id)
-    .bind(cursor_hostname)
-    .bind(cursor_id)
-    .bind(status)
-    .bind(observed_status)
-    .bind(search.map(str::to_lowercase))
-    .bind(limit + 1)
-    .fetch_all(&mut *transaction)
-    .await
-    .map_err(|_| Problem::unavailable())?;
-    let has_more = assets.len() as i64 > limit;
+    let mut rows = sqlx::query_as::<_, AssetListRow>(list_statement(sort, descending))
+        .bind(&organization_id)
+        .bind(cursor_key)
+        .bind(cursor_id)
+        .bind(status)
+        .bind(observed_status)
+        .bind(search.map(str::to_lowercase))
+        .bind(tag)
+        .bind(site_id)
+        .bind(vendor)
+        .bind(deleted_only)
+        .bind(limit + 1)
+        .fetch_all(&mut *transaction)
+        .await
+        .map_err(|_| Problem::unavailable())?;
+    let has_more = rows.len() as i64 > limit;
     if has_more {
-        assets.truncate(limit as usize);
+        rows.truncate(limit as usize);
     }
     let next_cursor = has_more.then(|| {
-        let last = assets.last().expect("non-empty page when has_more");
-        encode_cursor(&last.hostname, &last.id)
+        let last = rows.last().expect("non-empty page when has_more");
+        encode_asset_cursor(token, &last.sort_key, &last.asset.id)
     });
     // DEC-105: member reads are not audited; a global administrator without an active membership is.
     if !is_member {
@@ -257,7 +439,7 @@ async fn list_assets(
             &identity,
             &organization_id,
             "asset.listed",
-            serde_json::json!({"count":assets.len()}),
+            serde_json::json!({"count":rows.len()}),
         )
         .await?;
     }
@@ -267,9 +449,404 @@ async fn list_assets(
         .await
         .map_err(|_| Problem::unavailable())?;
     Ok(Json(AssetPage {
-        data: assets,
+        data: rows.into_iter().map(|row| row.asset).collect(),
         next_cursor,
     }))
+}
+
+/// What the lifecycle handlers need to know before deciding: it includes deleted assets, which
+/// no other read of the table returns.
+struct Lifecycle {
+    status: String,
+    revision: i64,
+    deleted: bool,
+    facts: AssetFacts,
+}
+
+async fn load_lifecycle(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    organization_id: &str,
+    asset_id: &str,
+) -> Result<Option<Lifecycle>, Problem> {
+    let row = sqlx::query_as::<_, (String, i64, bool, Option<String>, Value)>(
+        "SELECT status,revision,deleted_at IS NOT NULL,site_id,tags FROM tarantula.assets WHERE organization_id=$1 AND id=$2",
+    )
+    .bind(organization_id)
+    .bind(asset_id)
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(|_| Problem::unavailable())?;
+    Ok(
+        row.map(|(status, revision, deleted, site_id, tags)| Lifecycle {
+            status,
+            revision,
+            deleted,
+            facts: AssetFacts {
+                id: asset_id.to_owned(),
+                site_id,
+                tags: tags
+                    .as_array()
+                    .map(|tags| {
+                        tags.iter()
+                            .filter_map(|tag| tag.as_str().map(str::to_owned))
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+            },
+        }),
+    )
+}
+
+/// The right to act on one asset (delete or restore). A deleted asset is invisible to everyone who
+/// may not act on it: they get the same 404 as for an id that never existed, never a 403 that
+/// would confirm it is there. Nonexistent or invisible: the organization-level answer (403 for a
+/// suspended organization or a role that cannot even read, 404 for a stranger) comes first.
+async fn authorize_asset_action(
+    state: &AppState,
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    identity: &Identity,
+    capability: Capability,
+    organization_id: &str,
+    lifecycle: Option<&Lifecycle>,
+) -> Result<Access, Problem> {
+    let Some(lifecycle) = lifecycle else {
+        authorize(
+            state,
+            transaction,
+            identity,
+            Capability::AssetRead,
+            organization_id,
+        )
+        .await?;
+        return Err(Problem::not_found());
+    };
+    match require(
+        transaction,
+        &Subject::of(identity),
+        capability,
+        &Target::Asset {
+            organization_id,
+            asset: &lifecycle.facts,
+        },
+        state.now(),
+    )
+    .await
+    {
+        Ok(access) => Ok(access),
+        Err(denied) if lifecycle.deleted => {
+            authorize(
+                state,
+                transaction,
+                identity,
+                Capability::AssetRead,
+                organization_id,
+            )
+            .await?;
+            let _ = denied;
+            Err(Problem::not_found())
+        }
+        Err(denied) => Err(denied),
+    }
+}
+
+fn asset_not_decommissioned() -> Problem {
+    Problem::new(
+        StatusCode::CONFLICT,
+        "Asset is not decommissioned",
+        "Only a decommissioned asset can be deleted; change its status first.",
+        "asset_not_decommissioned",
+    )
+}
+
+fn asset_not_deleted() -> Problem {
+    Problem::new(
+        StatusCode::CONFLICT,
+        "Asset is not deleted",
+        "Only a deleted asset can be restored.",
+        "asset_not_deleted",
+    )
+}
+
+fn hostname_in_use() -> Problem {
+    Problem::new(
+        StatusCode::CONFLICT,
+        "Hostname already in use",
+        "Another asset of this organization now uses this hostname; rename it before restoring.",
+        "hostname_in_use",
+    )
+}
+
+async fn get_asset(
+    State(state): State<AppState>,
+    ids: Result<Path<(String, String)>, PathRejection>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, Problem> {
+    let identity = authenticate(&state.database, &headers).await?;
+    let (organization_id, asset_id) = path_param(ids)?;
+    let token_hash = bearer_hash(&headers)?;
+    let mut transaction = state
+        .database
+        .begin()
+        .await
+        .map_err(|_| Problem::unavailable())?;
+    set_organization_context(&mut transaction, &identity, &token_hash, &organization_id).await?;
+    let access = authorize(
+        &state,
+        &mut transaction,
+        &identity,
+        Capability::AssetRead,
+        &organization_id,
+    )
+    .await?;
+    let asset = sqlx::query_as::<_, Asset>(asset_select!(
+        "",
+        "FROM tarantula.assets a",
+        "WHERE a.organization_id=$1 AND a.id=$2 AND a.deleted_at IS NULL"
+    ))
+    .bind(&organization_id)
+    .bind(&asset_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|_| Problem::unavailable())?
+    .ok_or_else(Problem::not_found)?;
+    if !access.member {
+        record_member_audit(
+            &mut transaction,
+            &identity,
+            &organization_id,
+            "asset.read",
+            serde_json::json!({"asset_id":asset.id}),
+        )
+        .await?;
+    }
+    refresh_session(&mut transaction, &identity.id, &token_hash).await?;
+    transaction
+        .commit()
+        .await
+        .map_err(|_| Problem::unavailable())?;
+    Ok(([("ETag", format!("\"{}\"", asset.revision))], Json(asset)))
+}
+
+/// Logical deletion (DEC-075, P-11): needs `asset.delete` for an operator (a grant that covers
+/// THIS asset), the asset decommissioned and the current revision. The row stays for the retention
+/// period; its hostname is free again at once.
+async fn delete_asset(
+    State(state): State<AppState>,
+    ids: Result<Path<(String, String)>, PathRejection>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, Problem> {
+    let identity = authenticate(&state.database, &headers).await?;
+    let (organization_id, asset_id) = path_param(ids)?;
+    let token_hash = bearer_hash(&headers)?;
+    let key = idempotency_key(&headers)?;
+    let expected_revision = if_match_revision(&headers)?;
+    let request_hash = digest(
+        &SHA256,
+        format!("{asset_id}|{expected_revision}").as_bytes(),
+    );
+    let operation = format!("assets.delete:{asset_id}");
+    let mut transaction = state
+        .database
+        .begin()
+        .await
+        .map_err(|_| Problem::unavailable())?;
+    set_organization_context(&mut transaction, &identity, &token_hash, &organization_id).await?;
+    let lifecycle = load_lifecycle(&mut transaction, &organization_id, &asset_id).await?;
+    let access = authorize_asset_action(
+        &state,
+        &mut transaction,
+        &identity,
+        Capability::AssetDelete,
+        &organization_id,
+        lifecycle.as_ref(),
+    )
+    .await?;
+    let lifecycle = lifecycle.ok_or_else(Problem::not_found)?;
+    lock_idempotency(&mut transaction, &identity.id, &organization_id, key).await?;
+    if let Some(saved) = replay(
+        &mut transaction,
+        &identity.id,
+        &organization_id,
+        &operation,
+        key,
+        request_hash.as_ref(),
+    )
+    .await?
+    {
+        refresh_session(&mut transaction, &identity.id, &token_hash).await?;
+        transaction
+            .commit()
+            .await
+            .map_err(|_| Problem::unavailable())?;
+        return Ok(Json(saved.1));
+    }
+    if lifecycle.deleted {
+        return Err(Problem::not_found());
+    }
+    if lifecycle.revision != expected_revision {
+        return Err(Problem::precondition_failed());
+    }
+    if lifecycle.status != "decommissioned" {
+        return Err(asset_not_decommissioned());
+    }
+    // Conditional on the very revision and state that were authorized.
+    let deleted = sqlx::query_as::<_, Asset>(asset_select!(
+        "WITH a AS (UPDATE tarantula.assets SET deleted_at=clock_timestamp(),deleted_by=$3,revision=revision+1,updated_at=clock_timestamp() WHERE organization_id=$1 AND id=$2 AND revision=$4 AND deleted_at IS NULL AND status='decommissioned' RETURNING *) ",
+        "FROM a",
+        ""
+    ))
+    .bind(&organization_id)
+    .bind(&asset_id)
+    .bind(&identity.id)
+    .bind(expected_revision)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|_| Problem::unavailable())?
+    .ok_or_else(Problem::precondition_failed)?;
+    let body = serde_json::to_value(&deleted).map_err(|_| Problem::unavailable())?;
+    save_idempotency(
+        &mut transaction,
+        IdempotencyRecord {
+            actor_id: &identity.id,
+            organization_id: &organization_id,
+            operation: &operation,
+            key,
+            request_hash: request_hash.as_ref(),
+            status: 200,
+            body: &body,
+        },
+    )
+    .await?;
+    record_member_audit(
+        &mut transaction,
+        &identity,
+        &organization_id,
+        "asset.deleted",
+        serde_json::json!({"asset_id":asset_id,"revision":deleted.revision,"grant_id":access.grant_id}),
+    )
+    .await?;
+    refresh_session(&mut transaction, &identity.id, &token_hash).await?;
+    transaction
+        .commit()
+        .await
+        .map_err(|_| Problem::unavailable())?;
+    Ok(Json(body))
+}
+
+/// Undoes a logical deletion (the asset comes back decommissioned). Refused while another live
+/// asset uses the hostname.
+async fn restore_asset(
+    State(state): State<AppState>,
+    ids: Result<Path<(String, String)>, PathRejection>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, Problem> {
+    let identity = authenticate(&state.database, &headers).await?;
+    let (organization_id, asset_id) = path_param(ids)?;
+    let token_hash = bearer_hash(&headers)?;
+    let key = idempotency_key(&headers)?;
+    let expected_revision = if_match_revision(&headers)?;
+    let request_hash = digest(
+        &SHA256,
+        format!("{asset_id}|{expected_revision}").as_bytes(),
+    );
+    let operation = format!("assets.restore:{asset_id}");
+    let mut transaction = state
+        .database
+        .begin()
+        .await
+        .map_err(|_| Problem::unavailable())?;
+    set_organization_context(&mut transaction, &identity, &token_hash, &organization_id).await?;
+    let lifecycle = load_lifecycle(&mut transaction, &organization_id, &asset_id).await?;
+    let access = authorize_asset_action(
+        &state,
+        &mut transaction,
+        &identity,
+        Capability::AssetRestore,
+        &organization_id,
+        lifecycle.as_ref(),
+    )
+    .await?;
+    let lifecycle = lifecycle.ok_or_else(Problem::not_found)?;
+    lock_idempotency(&mut transaction, &identity.id, &organization_id, key).await?;
+    if let Some(saved) = replay(
+        &mut transaction,
+        &identity.id,
+        &organization_id,
+        &operation,
+        key,
+        request_hash.as_ref(),
+    )
+    .await?
+    {
+        refresh_session(&mut transaction, &identity.id, &token_hash).await?;
+        transaction
+            .commit()
+            .await
+            .map_err(|_| Problem::unavailable())?;
+        return Ok(Json(saved.1));
+    }
+    if !lifecycle.deleted {
+        return Err(asset_not_deleted());
+    }
+    if lifecycle.revision != expected_revision {
+        return Err(Problem::precondition_failed());
+    }
+    let restored = sqlx::query_as::<_, Asset>(asset_select!(
+        "WITH a AS (UPDATE tarantula.assets SET deleted_at=NULL,deleted_by=NULL,revision=revision+1,updated_at=clock_timestamp() WHERE organization_id=$1 AND id=$2 AND revision=$3 AND deleted_at IS NOT NULL RETURNING *) ",
+        "FROM a",
+        ""
+    ))
+    .bind(&organization_id)
+    .bind(&asset_id)
+    .bind(expected_revision)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|error| {
+        if is_unique_violation(&error) {
+            hostname_in_use()
+        } else {
+            Problem::unavailable()
+        }
+    })?
+    .ok_or_else(Problem::precondition_failed)?;
+    let body = serde_json::to_value(&restored).map_err(|_| Problem::unavailable())?;
+    save_idempotency(
+        &mut transaction,
+        IdempotencyRecord {
+            actor_id: &identity.id,
+            organization_id: &organization_id,
+            operation: &operation,
+            key,
+            request_hash: request_hash.as_ref(),
+            status: 200,
+            body: &body,
+        },
+    )
+    .await?;
+    record_member_audit(
+        &mut transaction,
+        &identity,
+        &organization_id,
+        "asset.restored",
+        serde_json::json!({"asset_id":asset_id,"revision":restored.revision,"grant_id":access.grant_id}),
+    )
+    .await?;
+    refresh_session(&mut transaction, &identity.id, &token_hash).await?;
+    transaction
+        .commit()
+        .await
+        .map_err(|_| Problem::unavailable())?;
+    Ok(Json(body))
+}
+
+/// Physically removes the assets deleted longer ago than the retention configured in
+/// `inventory_settings` (90 days by default, P-11), with their schedules, status events and
+/// asset-scoped grants, auditing each one (`asset.purged`). No scheduler calls it yet. Returns how
+/// many assets were purged.
+pub async fn purge_deleted_assets(database: &sqlx::PgPool) -> Result<i64, sqlx::Error> {
+    sqlx::query_scalar("SELECT tarantula.purge_deleted_assets()")
+        .fetch_one(database)
+        .await
 }
 
 const VENDOR_SUMMARY_LIMIT: i64 = 8;
@@ -346,7 +923,7 @@ async fn asset_summary(
     // ranking uses the "C" collation (same as Rust's byte ordering below) so it does not depend
     // on the database locale.
     let rows: Vec<(String, String, i64)> = sqlx::query_as(
-        "WITH scoped AS (SELECT status,observed_status,vendor FROM tarantula.assets WHERE organization_id=$1),          top_vendors AS (SELECT vendor,count(*) AS n FROM scoped WHERE vendor IS NOT NULL GROUP BY vendor ORDER BY count(*) DESC, vendor COLLATE \"C\" LIMIT $2)          SELECT 'status',status,count(*) FROM scoped GROUP BY status          UNION ALL SELECT 'observed',observed_status,count(*) FROM scoped GROUP BY observed_status          UNION ALL SELECT 'vendor',vendor,n FROM top_vendors          UNION ALL SELECT 'unspecified','',count(*) FROM scoped WHERE vendor IS NULL          UNION ALL SELECT 'specified','',count(*) FROM scoped WHERE vendor IS NOT NULL",
+        "WITH scoped AS (SELECT status,observed_status,vendor FROM tarantula.assets WHERE organization_id=$1 AND deleted_at IS NULL),          top_vendors AS (SELECT vendor,count(*) AS n FROM scoped WHERE vendor IS NOT NULL GROUP BY vendor ORDER BY count(*) DESC, vendor COLLATE \"C\" LIMIT $2)          SELECT 'status',status,count(*) FROM scoped GROUP BY status          UNION ALL SELECT 'observed',observed_status,count(*) FROM scoped GROUP BY observed_status          UNION ALL SELECT 'vendor',vendor,n FROM top_vendors          UNION ALL SELECT 'unspecified','',count(*) FROM scoped WHERE vendor IS NULL          UNION ALL SELECT 'specified','',count(*) FROM scoped WHERE vendor IS NOT NULL",
     )
     .bind(&organization_id)
     .bind(VENDOR_SUMMARY_LIMIT)
@@ -580,7 +1157,7 @@ async fn update_asset(
     )
     .await?;
     let updated = sqlx::query_as::<_, Asset>(asset_select!(
-        "WITH a AS (UPDATE tarantula.assets SET hostname=COALESCE($1,hostname), display_name=COALESCE($2,display_name), management_ip=CASE WHEN $20 @> '[\"management_ip\"]'::jsonb THEN NULL ELSE COALESCE($3,management_ip) END, vendor=CASE WHEN $20 @> '[\"vendor\"]'::jsonb THEN NULL ELSE COALESCE($4,vendor) END, platform=CASE WHEN $20 @> '[\"platform\"]'::jsonb THEN NULL ELSE COALESCE($5,platform) END, model=CASE WHEN $20 @> '[\"model\"]'::jsonb THEN NULL ELSE COALESCE($6,model) END, serial_number=CASE WHEN $20 @> '[\"serial_number\"]'::jsonb THEN NULL ELSE COALESCE($7,serial_number) END, os_version=CASE WHEN $20 @> '[\"os_version\"]'::jsonb THEN NULL ELSE COALESCE($8,os_version) END, site_id=CASE WHEN $20 @> '[\"site\"]'::jsonb OR $20 @> '[\"site_id\"]'::jsonb THEN NULL ELSE COALESCE($21,site_id) END, rack=CASE WHEN $20 @> '[\"rack\"]'::jsonb THEN NULL ELSE COALESCE($9,rack) END, tenant=CASE WHEN $20 @> '[\"tenant\"]'::jsonb THEN NULL ELSE COALESCE($10,tenant) END, asset_role=CASE WHEN $20 @> '[\"asset_role\"]'::jsonb THEN NULL ELSE COALESCE($11,asset_role) END, environment=CASE WHEN $20 @> '[\"environment\"]'::jsonb THEN NULL ELSE COALESCE($12,environment) END, criticality=CASE WHEN $20 @> '[\"criticality\"]'::jsonb THEN NULL ELSE COALESCE($13,criticality) END, status=COALESCE($14,status), tags=COALESCE($15,tags), custom_fields=COALESCE($16,custom_fields), revision=revision+1,updated_at=clock_timestamp() WHERE id=$17 AND organization_id=$18 AND revision=$19 RETURNING *) ",
+        "WITH a AS (UPDATE tarantula.assets SET hostname=COALESCE($1,hostname), display_name=COALESCE($2,display_name), management_ip=CASE WHEN $20 @> '[\"management_ip\"]'::jsonb THEN NULL ELSE COALESCE($3,management_ip) END, vendor=CASE WHEN $20 @> '[\"vendor\"]'::jsonb THEN NULL ELSE COALESCE($4,vendor) END, platform=CASE WHEN $20 @> '[\"platform\"]'::jsonb THEN NULL ELSE COALESCE($5,platform) END, model=CASE WHEN $20 @> '[\"model\"]'::jsonb THEN NULL ELSE COALESCE($6,model) END, serial_number=CASE WHEN $20 @> '[\"serial_number\"]'::jsonb THEN NULL ELSE COALESCE($7,serial_number) END, os_version=CASE WHEN $20 @> '[\"os_version\"]'::jsonb THEN NULL ELSE COALESCE($8,os_version) END, site_id=CASE WHEN $20 @> '[\"site\"]'::jsonb OR $20 @> '[\"site_id\"]'::jsonb THEN NULL ELSE COALESCE($21,site_id) END, rack=CASE WHEN $20 @> '[\"rack\"]'::jsonb THEN NULL ELSE COALESCE($9,rack) END, tenant=CASE WHEN $20 @> '[\"tenant\"]'::jsonb THEN NULL ELSE COALESCE($10,tenant) END, asset_role=CASE WHEN $20 @> '[\"asset_role\"]'::jsonb THEN NULL ELSE COALESCE($11,asset_role) END, environment=CASE WHEN $20 @> '[\"environment\"]'::jsonb THEN NULL ELSE COALESCE($12,environment) END, criticality=CASE WHEN $20 @> '[\"criticality\"]'::jsonb THEN NULL ELSE COALESCE($13,criticality) END, status=COALESCE($14,status), tags=COALESCE($15,tags), custom_fields=COALESCE($16,custom_fields), revision=revision+1,updated_at=clock_timestamp() WHERE id=$17 AND organization_id=$18 AND revision=$19 AND deleted_at IS NULL RETURNING *) ",
         "FROM a",
         ""
     ))
@@ -596,7 +1173,7 @@ async fn update_asset(
     })?;
     let Some(updated) = updated else {
         let exists: bool = sqlx::query_scalar(
-            "SELECT EXISTS(SELECT 1 FROM tarantula.assets WHERE id=$1 AND organization_id=$2)",
+            "SELECT EXISTS(SELECT 1 FROM tarantula.assets WHERE id=$1 AND organization_id=$2 AND deleted_at IS NULL)",
         )
         .bind(&asset_id)
         .bind(&organization_id)
@@ -848,7 +1425,7 @@ async fn create_status_schedule(
     }
     ensure_not_expired(&input)?;
     let asset = sqlx::query_as::<_, (Option<String>, String)>(
-        "SELECT management_ip,status FROM tarantula.assets WHERE organization_id=$1 AND id=$2",
+        "SELECT management_ip,status FROM tarantula.assets WHERE organization_id=$1 AND id=$2 AND deleted_at IS NULL",
     )
     .bind(&organization_id)
     .bind(&input.asset_id)
@@ -1060,7 +1637,7 @@ async fn update_status_schedule(
     }
     ensure_not_expired(&input)?;
     let asset = sqlx::query_as::<_, (Option<String>, String)>(
-        "SELECT management_ip,status FROM tarantula.assets WHERE organization_id=$1 AND id=$2",
+        "SELECT management_ip,status FROM tarantula.assets WHERE organization_id=$1 AND id=$2 AND deleted_at IS NULL",
     )
     .bind(&organization_id)
     .bind(&input.asset_id)

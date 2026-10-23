@@ -251,6 +251,29 @@ impl Env {
         id
     }
 
+    /// A logically deleted asset, deleted `age_days` ago by `deleted_by` (a user id).
+    pub async fn deleted_asset(
+        &self,
+        organization_id: &str,
+        deleted_by: &str,
+        age_days: i64,
+    ) -> String {
+        let hostname = format!("d{}.example.net", common::random_hex());
+        let mut tx = self.owner().await;
+        let id: String = sqlx::query_scalar(
+            "INSERT INTO tarantula.assets(organization_id,hostname,display_name,status,deleted_at,deleted_by) VALUES ($1,$2,$2,'decommissioned',clock_timestamp()-make_interval(days=>$3::int),$4) RETURNING id",
+        )
+        .bind(organization_id)
+        .bind(&hostname)
+        .bind(age_days as i32)
+        .bind(deleted_by)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("deleted asset fixture");
+        tx.commit().await.expect("commit deleted asset");
+        id
+    }
+
     /// A site inserted directly (name unique per call).
     pub async fn site(&self, organization_id: &str) -> String {
         let mut tx = self.owner().await;

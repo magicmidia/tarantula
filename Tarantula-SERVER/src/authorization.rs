@@ -57,6 +57,28 @@ pub enum Capability {
 }
 
 impl Capability {
+    /// Stable machine name, for catalogs such as `GET /roles`.
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::AssetRead => "asset.read",
+            Self::AssetCreate => "asset.create",
+            Self::AssetUpdate => "asset.update",
+            Self::AssetDelete => "asset.delete",
+            Self::AssetRestore => "asset.restore",
+            Self::SiteRead => "site.read",
+            Self::SiteManage => "site.manage",
+            Self::StatusScheduleManage => "status_schedule.manage",
+            Self::OperatorGrantManage => "operator_grant.manage",
+            Self::MembershipManage => "membership.manage",
+            Self::PolicyManage => "policy.manage",
+            Self::OrganizationManage => "organization.manage",
+            Self::CollectionRun => "collection.run",
+            Self::DiscoveryRun => "discovery.run",
+            Self::TerminalOpen => "terminal.open",
+            Self::ChangeApply => "change.apply",
+        }
+    }
+
     pub const ALL: [Capability; 16] = [
         Self::AssetRead,
         Self::AssetCreate,
@@ -129,7 +151,8 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
         (OrganizationAdministrator, AssetCreate | AssetUpdate | AssetDelete | AssetRestore)
         | (
             OrganizationAdministrator,
-            SiteManage | StatusScheduleManage | OperatorGrantManage | MembershipManage,
+            SiteManage | StatusScheduleManage | OperatorGrantManage | MembershipManage
+            | PolicyManage,
         )
         | (Operator, AssetCreate | AssetUpdate) => RoleRule::Allowed,
         (Operator, AssetDelete | AssetRestore) => {
@@ -140,8 +163,9 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
         (Operator, TerminalOpen) => RoleRule::NeedsGrant(GrantCapability::TerminalOpen),
         (Operator, ChangeApply) => RoleRule::NeedsGrant(GrantCapability::ChangeApply),
         // Reader never mutates. Administrators do not run operations by role (the matrix row is
-        // still TBD in CONTRATO-OND-01): fail closed. Policies and organization lifecycle belong to
-        // the global administrator alone (DEC-073).
+        // still TBD in CONTRATO-OND-01): fail closed. Creating, suspending or renaming organizations
+        // belongs to the global administrator alone (DEC-073); an administrator manages the policies
+        // of THEIR organization (Gerente decision on DEC-073/075).
         _ => RoleRule::Denied,
     }
 }

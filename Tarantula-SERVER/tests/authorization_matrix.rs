@@ -58,8 +58,9 @@ const CONDS: [Cond; 6] = [
 
 /// THE TABLE. Who may exercise a capability in their own, active organization. Written from the
 /// approved decisions, not derived from `role_rule`.
-///   - DEC-072/073: administrators manage their organization (members, inventory, sites, grants);
-///     policies and organization lifecycle are global-only;
+///   - DEC-072/073 and the Gerente's decision: administrators manage their organization (members,
+///     inventory incl. deletion, sites, status schedules, grants, policies); creating, suspending
+///     and renaming organizations is global-only;
 ///   - DEC-074/075: an operator creates/edits assets by role, but deleting/restoring and every
 ///     operation (collection, discovery, terminal, change) need an explicit grant;
 ///   - readers only read; organization administrators do NOT run operations by role (matrix row
@@ -74,7 +75,8 @@ fn allowed(role: Role, capability: Capability) -> bool {
         SiteManage | StatusScheduleManage | OperatorGrantManage | MembershipManage => {
             matches!(role, Global | OrgAdmin)
         }
-        PolicyManage | OrganizationManage => role == Global,
+        PolicyManage => matches!(role, Global | OrgAdmin),
+        OrganizationManage => role == Global,
         CollectionRun | DiscoveryRun | TerminalOpen | ChangeApply => {
             matches!(role, Global | OperatorGranted)
         }
@@ -82,6 +84,8 @@ fn allowed(role: Role, capability: Capability) -> bool {
 }
 
 struct World {
+    /// A user that deleted the fixture assets (any existing user will do).
+    actor: String,
     env: Env,
     org_a: String,
     org_b: String,
@@ -177,7 +181,9 @@ async fn world() -> Option<World> {
         }
     }
     env.set_org_status(&org_s, "suspended").await;
+    let actor = grantors[&org_a].clone();
     Some(World {
+        actor,
         env,
         org_a,
         org_b,
@@ -207,6 +213,9 @@ enum Endpoint {
     CreateSite,
     PatchSite,
     DeleteSite,
+    GetAsset,
+    DeleteAsset,
+    RestoreAsset,
 }
 
 const ENDPOINTS: &[Endpoint] = &[
@@ -229,6 +238,9 @@ const ENDPOINTS: &[Endpoint] = &[
     Endpoint::CreateSite,
     Endpoint::PatchSite,
     Endpoint::DeleteSite,
+    Endpoint::GetAsset,
+    Endpoint::DeleteAsset,
+    Endpoint::RestoreAsset,
 ];
 
 impl Endpoint {
@@ -237,7 +249,9 @@ impl Endpoint {
     /// table gives its allowed set explicitly instead.
     fn capability(self) -> Option<Capability> {
         Some(match self {
-            Self::ListAssets | Self::Summary => Capability::AssetRead,
+            Self::ListAssets | Self::Summary | Self::GetAsset => Capability::AssetRead,
+            Self::DeleteAsset => Capability::AssetDelete,
+            Self::RestoreAsset => Capability::AssetRestore,
             Self::CreateAsset => Capability::AssetCreate,
             Self::PatchAsset => Capability::AssetUpdate,
             Self::StatusAgents | Self::ListSchedules | Self::CreateSchedule => {
@@ -272,6 +286,18 @@ impl Endpoint {
                 | Self::ListEnrollmentGrants
                 | Self::IssueEnrollmentGrant
         )
+    }
+}
+
+impl Endpoint {
+    /// What a member of the organization who lacks the right gets. A deleted asset is hidden from
+    /// whoever may not restore it, so restoring answers 404 to them, never a 403 that would
+    /// confirm it exists.
+    fn denial_in_own_organization(self) -> StatusCode {
+        match self {
+            Self::RestoreAsset => StatusCode::NOT_FOUND,
+            _ => StatusCode::FORBIDDEN,
+        }
     }
 }
 
@@ -394,6 +420,33 @@ async fn call_for(world: &World, endpoint: Endpoint, org: &str) -> Call {
             headers: vec![],
             body: Value::Null,
         },
+        Endpoint::GetAsset => {
+            let id = env.asset(org, "active", &[]).await;
+            Call {
+                method: "GET",
+                uri: format!("{base}/assets/{id}"),
+                headers: vec![],
+                body: Value::Null,
+            }
+        }
+        Endpoint::DeleteAsset => {
+            let id = env.asset(org, "decommissioned", &[]).await;
+            Call {
+                method: "DELETE",
+                uri: format!("{base}/assets/{id}"),
+                headers: vec![idem("Idempotency-Key"), ("If-Match", "\"1\"".to_owned())],
+                body: Value::Null,
+            }
+        }
+        Endpoint::RestoreAsset => {
+            let id = env.deleted_asset(org, &world.actor, 1).await;
+            Call {
+                method: "POST",
+                uri: format!("{base}/assets/{id}/restore"),
+                headers: vec![idem("Idempotency-Key"), ("If-Match", "\"1\"".to_owned())],
+                body: Value::Null,
+            }
+        }
         Endpoint::ListSites => Call {
             method: "GET",
             uri: format!("{base}/sites"),
@@ -450,7 +503,7 @@ fn expected(endpoint: Endpoint, role: Role, cond: Cond) -> Expect {
             if endpoint.allowed(role) {
                 Expect::Pass
             } else {
-                Expect::Status(StatusCode::FORBIDDEN)
+                Expect::Status(endpoint.denial_in_own_organization())
             }
         }
         Cond::SuspendedOrganization => Expect::Status(StatusCode::FORBIDDEN),

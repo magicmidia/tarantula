@@ -694,7 +694,7 @@ paths:
       operationId: summarizeOrganizationAssets
       summary: Inventory aggregates for the overview
       description: >-
-        Counts computed in the database for the organization: total, per administrative status,
+        Counts computed in the database for the organization's live (not deleted) assets: total, per administrative status,
         per observed status and per vendor. Same authorization, row-level security and session
         refresh as the listing. Read audit (DEC-105): it records `asset.summarized` only when a global
         administrator reads an organization they have no active membership in (a membership in a
@@ -726,7 +726,7 @@ paths:
       operationId: listOrganizationAssets
       summary: List assets using organization-scoped keyset pagination
       description: >-
-        Read audit (DEC-105), same rule as the summary: it records `asset.listed` only when a global
+        Logically deleted assets never appear unless `deleted=only`. Read audit (DEC-105), same rule as the summary: it records `asset.listed` only when a global
         administrator reads an organization they have no active membership in (a membership in a
         suspended organization does not count); member reads leave
         no event.
@@ -753,6 +753,37 @@ paths:
           in: query
           required: false
           schema: { type: string, enum: [unknown, reachable, unreachable, degraded, auth_failed, collection_failed] }
+        - name: tag
+          in: query
+          required: false
+          description: An exact tag (case-sensitive), at most 64 characters.
+          schema: { type: string, maxLength: 64 }
+        - name: site_id
+          in: query
+          required: false
+          description: Assets of this site of the organization; a site of another organization matches nothing.
+          schema: { type: string }
+        - name: vendor
+          in: query
+          required: false
+          description: The vendor compared without regard to case (the spelling groups of the summary), at most 160 characters.
+          schema: { type: string, maxLength: 160 }
+        - name: sort
+          in: query
+          required: false
+          description: >-
+            Column, with a leading `-` for descending. Every ordering is total (ties are broken by id),
+            so descending is the exact reverse of ascending. The cursor belongs to the ordering it came
+            from: reusing it with another `sort` answers `400` (`errors.cursor = invalid_format`).
+          schema: { type: string, enum: [hostname, '-hostname', vendor, '-vendor', status, '-status', updated_at, '-updated_at'], default: hostname }
+        - name: deleted
+          in: query
+          required: false
+          description: >-
+            `exclude` (default) never returns a logically deleted asset; `only` lists the deleted ones
+            (P-11) and takes the same right as restoring: administrators, or an operator holding an
+            `asset.delete` grant; anyone else answers 403.
+          schema: { type: string, enum: [exclude, only], default: exclude }
       responses:
         '200':
           description: Assets and optional next-page cursor.
@@ -799,6 +830,57 @@ paths:
         in: path
         required: true
         schema: { type: string }
+    get:
+      operationId: getOrganizationAsset
+      summary: Read one asset
+      description: >-
+        Any member (Reader included). A logically deleted asset answers 404 here. Read audit
+        (DEC-105): `asset.read` only for a global administrator without an active vinculo.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The asset.
+          headers:
+            ETag: { schema: { type: string, example: '"3"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Asset' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    delete:
+      operationId: deleteOrganizationAsset
+      summary: Logically delete a decommissioned asset (DEC-075, P-11)
+      description: >-
+        Needs the capability `AssetDelete`: administrators by role; an operator only with an
+        `asset.delete` grant that covers THIS asset (organization, site, tag or asset scope, in its
+        window), otherwise 403; readers never. The asset must be in the `decommissioned` state
+        (`409 asset_not_decommissioned`) and the supplied revision must be the current one (412).
+        The row is kept (history, schedules) for the retention (90 days by default, then
+        `purge_deleted_assets()` removes it), it leaves every list, the summary, the detail and the
+        edit path, and its hostname can be used again at once. The audit event `asset.deleted` names
+        the grant that authorized an operator. Repeating the request with the same Idempotency-Key
+        returns the first answer. A deleted or missing asset answers 404 to whoever may not delete it
+        (a 403 would confirm that it exists).
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      responses:
+        '200':
+          description: The deleted asset (`deleted_at_unix_seconds` set, revision incremented).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Asset' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
     patch:
       operationId: updateOrganizationAsset
       summary: Edit an asset with optimistic revision and idempotency checks
@@ -831,6 +913,37 @@ paths:
         '412': { $ref: '#/components/responses/Problem' }
         '413': { $ref: '#/components/responses/Problem' }
         '428': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/assets/{assetId}/restore:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: assetId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: restoreOrganizationAsset
+      summary: Undo a logical deletion
+      description: >-
+        Needs `AssetRestore`: administrators by role; an operator with an `asset.delete` grant that
+        covers the asset. The asset returns `decommissioned` and visible. `409 asset_not_deleted` when
+        it is not deleted; `409 hostname_in_use` while another live asset has taken its hostname; 412
+        for a stale revision. To anyone who may not restore it, a deleted asset looks like an id that
+        never existed (404).
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      responses:
+        '200':
+          description: The restored asset (revision incremented).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Asset' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
   /organizations/{organizationId}/status-schedules:
     parameters:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
@@ -1498,7 +1611,7 @@ components:
         next_cursor: { type: [string, 'null'] }
     Asset:
       type: object
-      required: [id, organization_id, hostname, display_name, status, observed_status, tags, custom_fields, revision]
+      required: [id, organization_id, hostname, display_name, status, observed_status, tags, custom_fields, revision, deleted_at_unix_seconds]
       properties:
         id: { type: string }
         organization_id: { type: string }
@@ -1522,6 +1635,7 @@ components:
         tags: { type: array, maxItems: 32, items: { type: string, maxLength: 64 } }
         custom_fields: { type: object, maxProperties: 128 }
         revision: { type: integer, minimum: 1 }
+        deleted_at_unix_seconds: { type: [integer, 'null'], description: 'Set only while the asset is logically deleted (visible with `deleted=only`).' }
     AssetSummary:
       type: object
       required: [total, by_status, by_observed_status, by_vendor]
