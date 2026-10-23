@@ -452,8 +452,13 @@ async fn a_recovered_certificate_that_no_longer_verifies_is_never_delivered() {
     let (token, _) = grant(&db, &org, Grant::Active).await;
     let (agent_id, key) = (new_agent_id(), new_key());
     let csr = parse_csr(&csr_der(&key, "agent:stale")).unwrap();
-    let stale = authority.issue_leaf(&csr, &agent_id, now() - 300 * 86_400).unwrap();
-    assert!(authority.verify_leaf(&stale.der, now()).is_err(), "a folha de teste esta vencida");
+    let stale = authority
+        .issue_leaf(&csr, &agent_id, now() - 300 * 86_400)
+        .unwrap();
+    assert!(
+        authority.verify_leaf(&stale.der, now()).is_err(),
+        "a folha de teste esta vencida"
+    );
     let (outcome, _): (String, Option<Vec<u8>>) = sqlx::query_as(
         "SELECT * FROM tarantula.consume_managed_agent_enrollment($1,$2,$3,$4,$5,$6,$7,$8)",
     )
@@ -470,7 +475,11 @@ async fn a_recovered_certificate_that_no_longer_verifies_is_never_delivered() {
     .unwrap();
     assert_eq!(outcome, "issued");
     let app = router(EnrollState::new(db.runtime.clone(), authority).with_limits(generous()));
-    let (status, _, _) = send(&app, request(Some(&token), peer(1), enroll_body(&agent_id, &key), &[])).await;
+    let (status, _, _) = send(
+        &app,
+        request(Some(&token), peer(1), enroll_body(&agent_id, &key), &[]),
+    )
+    .await;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 }
 
