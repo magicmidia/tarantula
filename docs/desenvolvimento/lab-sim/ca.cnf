@@ -1,0 +1,115 @@
+# PKI de TESTE do laboratório de simuladores do Tarântula (roadmap §4.2 L1; DEC-113).
+#
+# Dados 100% sintéticos e NÃO CONFIÁVEIS fora do laboratório. Nenhuma chave privada é versionada:
+# pki-gen.sh gera tudo dentro de um contêiner efêmero e copia só para .local/lab-sim/pki (ignorado
+# pelo Git). Os caminhos usam ${ENV::TSIM_WORK}, definido por pki-gen.sh (diretório de trabalho do
+# contêiner). Identidades de AGENT aqui são convenções do laboratório (URI urn:tarantula:agent:<id>);
+# a regra real de identidade do SERVER ainda não está confirmada e não é declarada por este arquivo.
+
+[ req ]
+distinguished_name = req_dn
+prompt             = no
+default_md         = sha256
+
+[ req_dn ]
+O  = Tarantula Laboratorio (sintetico)
+CN = placeholder
+
+# ---- Política de assinatura -------------------------------------------------------------------
+[ policy_lab ]
+commonName       = supplied
+organizationName = optional
+
+# ---- Autoridades (cada uma com banco de emissão próprio) --------------------------------------
+# Raiz de teste (assina a intermediária).
+[ tsim_root_ca ]
+certificate   = ${ENV::TSIM_WORK}/root/root-ca.crt
+private_key   = ${ENV::TSIM_WORK}/root/root-ca.key
+database      = ${ENV::TSIM_WORK}/root/index.txt
+serial        = ${ENV::TSIM_WORK}/root/serial
+new_certs_dir = ${ENV::TSIM_WORK}/root/newcerts
+default_md    = sha256
+policy        = policy_lab
+unique_subject = no
+copy_extensions = none
+
+# Intermediária de teste (emite certificados de servidor e de AGENT).
+[ tsim_int_ca ]
+certificate   = ${ENV::TSIM_WORK}/int/int-ca.crt
+private_key   = ${ENV::TSIM_WORK}/int/int-ca.key
+database      = ${ENV::TSIM_WORK}/int/index.txt
+serial        = ${ENV::TSIM_WORK}/int/serial
+new_certs_dir = ${ENV::TSIM_WORK}/int/newcerts
+default_md    = sha256
+policy        = policy_lab
+unique_subject = no
+copy_extensions = none
+
+# CA NÃO confiável (outra cadeia): usada só para emitir o certificado de AGENT "CA errada".
+[ tsim_rogue_ca ]
+certificate   = ${ENV::TSIM_WORK}/rogue/rogue-ca.crt
+private_key   = ${ENV::TSIM_WORK}/rogue/rogue-ca.key
+database      = ${ENV::TSIM_WORK}/rogue/index.txt
+serial        = ${ENV::TSIM_WORK}/rogue/serial
+new_certs_dir = ${ENV::TSIM_WORK}/rogue/newcerts
+default_md    = sha256
+policy        = policy_lab
+unique_subject = no
+copy_extensions = none
+
+# ---- Extensões X.509 ---------------------------------------------------------------------------
+[ v3_root_ca ]
+basicConstraints       = critical, CA:TRUE, pathlen:1
+keyUsage               = critical, keyCertSign, cRLSign
+subjectKeyIdentifier   = hash
+authorityKeyIdentifier = keyid:always
+
+[ v3_int_ca ]
+basicConstraints       = critical, CA:TRUE, pathlen:0
+keyUsage               = critical, keyCertSign, cRLSign
+subjectKeyIdentifier   = hash
+authorityKeyIdentifier = keyid:always
+
+[ v3_server ]
+basicConstraints       = critical, CA:FALSE
+keyUsage               = critical, digitalSignature, keyEncipherment
+extendedKeyUsage       = serverAuth
+subjectKeyIdentifier   = hash
+authorityKeyIdentifier = keyid, issuer
+subjectAltName         = DNS:tarantula-sim.test, IP:127.0.0.1
+
+# AGENT de teste com identidade ESPERADA pelo laboratório (válido, 180 dias).
+[ v3_agent_valid ]
+basicConstraints       = critical, CA:FALSE
+keyUsage               = critical, digitalSignature
+extendedKeyUsage       = clientAuth
+subjectKeyIdentifier   = hash
+authorityKeyIdentifier = keyid, issuer
+subjectAltName         = URI:urn:tarantula:agent:lab-01
+
+# AGENT vencido (validade no passado; datas definidas em pki-gen.sh).
+[ v3_agent_expired ]
+basicConstraints       = critical, CA:FALSE
+keyUsage               = critical, digitalSignature
+extendedKeyUsage       = clientAuth
+subjectKeyIdentifier   = hash
+authorityKeyIdentifier = keyid, issuer
+subjectAltName         = URI:urn:tarantula:agent:lab-02
+
+# AGENT com SAN que NÃO corresponde à identidade esperada (lab-01).
+[ v3_agent_wrong_san ]
+basicConstraints       = critical, CA:FALSE
+keyUsage               = critical, digitalSignature
+extendedKeyUsage       = clientAuth
+subjectKeyIdentifier   = hash
+authorityKeyIdentifier = keyid, issuer
+subjectAltName         = URI:urn:tarantula:agent:lab-99
+
+# AGENT com a mesma identidade de lab-01, mas emitido pela CA NÃO confiável ("CA errada").
+[ v3_agent_wrong_ca ]
+basicConstraints       = critical, CA:FALSE
+keyUsage               = critical, digitalSignature
+extendedKeyUsage       = clientAuth
+subjectKeyIdentifier   = hash
+authorityKeyIdentifier = keyid, issuer
+subjectAltName         = URI:urn:tarantula:agent:lab-01
