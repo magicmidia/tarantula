@@ -1,0 +1,11 @@
+# Perfil "legacy": algoritmos antigos habilitados de propósito para o spike de compatibilidade SSH legada
+# (roadmap 03-T5; DEC-127). Lista exata: ver LAB-SIMULADORES.md (saída de `sshd -T` gravada na evidência).
+# Não representa um equipamento específico; é um teste de negociação com o cliente.
+HostKey /etc/ssh/ssh_host_rsa_key
+KexAlgorithms +diffie-hellman-group1-sha1,diffie-hellman-group14-sha1
+Ciphers +aes128-cbc,3des-cbc
+MACs +hmac-sha1
+HostKeyAlgorithms +ssh-rsa
+PubkeyAcceptedAlgorithms +ssh-rsa
+PasswordAuthentication yes
+PubkeyAuthentication no

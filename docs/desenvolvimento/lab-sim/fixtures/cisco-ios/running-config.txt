@@ -1,0 +1,107 @@
+Building configuration...
+
+Current configuration : 4096 bytes (simulado)
+!
+! Configuracao SINTETICA do simulador Tarantula (nao e de equipamento real).
+! Enderecos de documentacao: 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24.
+!
+version 17.9
+service timestamps debug datetime msec
+service timestamps log datetime msec
+service password-encryption
+!
+hostname SIM-IOS-01
+!
+boot-start-marker
+boot-end-marker
+!
+logging buffered 65536
+no logging console
+!
+aaa new-model
+!
+aaa authentication login default local
+aaa authorization exec default local
+!
+username tsim privilege 15 secret 9 REDACTED-SIM-TESTE
+!
+enable secret 9 REDACTED-SIM-TESTE
+!
+clock timezone UTC 0 0
+!
+ip domain name sim.tarantula.test
+ip name-server 192.0.2.53
+!
+ip cef
+no ipv6 cef
+!
+spanning-tree mode rapid-pvst
+spanning-tree extend system-id
+!
+interface Loopback0
+ description GERENCIA-SIMULADA
+ ip address 203.0.113.1 255.255.255.255
+!
+interface GigabitEthernet0/0/0
+ description LINK-CORE-01 (sintetico)
+ ip address 192.0.2.1 255.255.255.252
+ negotiation auto
+ cdp enable
+ lldp transmit
+ lldp receive
+!
+interface GigabitEthernet0/0/1
+ description RESERVA (sintetico)
+ ip address 198.51.100.1 255.255.255.0
+ shutdown
+ negotiation auto
+!
+interface GigabitEthernet0/0/2
+ switchport mode access
+ switchport access vlan 10
+ spanning-tree portfast
+!
+interface GigabitEthernet0/0/3
+ switchport mode trunk
+ switchport trunk allowed vlan 10,20,30
+!
+interface Vlan10
+ description USUARIOS (sintetico)
+ ip address 198.51.100.129 255.255.255.128
+ standby 10 ip 198.51.100.254
+!
+router ospf 1
+ router-id 203.0.113.1
+ network 192.0.2.0 0.0.0.3 area 0
+ network 203.0.113.1 0.0.0.0 area 0
+ passive-interface default
+ no passive-interface GigabitEthernet0/0/0
+!
+ip route 0.0.0.0 0.0.0.0 192.0.2.2
+ip route 10.255.0.0 255.255.0.0 Null0
+!
+ip access-list extended ACL-GERENCIA-SIM
+ remark Permite SSH e SNMP somente de redes de teste
+ permit tcp 198.51.100.0 0.0.0.255 any eq 22
+ permit udp 198.51.100.0 0.0.0.255 any eq snmp
+ deny   ip any any log
+!
+snmp-server community REDACTED-SIM-RO RO
+snmp-server location LABORATORIO-SIMULADO
+snmp-server contact equipe-teste@sim.tarantula.test
+!
+ip ssh version 2
+ip ssh time-out 60
+ip ssh authentication-retries 3
+!
+line con 0
+ logging synchronous
+line aux 0
+line vty 0 4
+ access-class ACL-GERENCIA-SIM in
+ transport input ssh
+ login local
+!
+ntp server 192.0.2.123
+!
+end

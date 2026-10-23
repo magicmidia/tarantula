@@ -1,0 +1,9 @@
+{
+  "versao_fixture": "1",
+  "origem": "sintetica; colunas de ifTable (RFC 2863) com valores fictícios",
+  "interfaces": [
+    {"ifIndex": 1, "ifDescr": "GigabitEthernet0/0/0", "ifType": 6, "ifMtu": 1500, "ifSpeed": 1000000000, "ifAdminStatus": 1, "ifOperStatus": 1},
+    {"ifIndex": 2, "ifDescr": "GigabitEthernet0/0/1", "ifType": 6, "ifMtu": 1500, "ifSpeed": 1000000000, "ifAdminStatus": 2, "ifOperStatus": 2},
+    {"ifIndex": 3, "ifDescr": "GigabitEthernet0/0/2", "ifType": 6, "ifMtu": 1500, "ifSpeed": 1000000000, "ifAdminStatus": 1, "ifOperStatus": 1}
+  ]
+}

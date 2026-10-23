@@ -1,0 +1,31 @@
+# Imagem única das personas do laboratório de simuladores (DEC-113/DEC-126; roadmap §4.2 L3).
+# Contexto de build: docs/desenvolvimento/lab-sim/ (ver .containerignore). Construída por lab_sim.py up.
+# Base Debian 12 (bookworm) fixada por digest. Pacotes fixados por versão exata (apt-cache policy em 23/10/2026).
+# Sem pacote Python de terceiros: só python3-minimal/libpython3.11-stdlib (biblioteca padrão).
+# Nenhum segredo entra na imagem: senhas, token, comunidade SNMP e chaves são montados em /run/tsim em tempo de execução.
+FROM docker.io/library/debian@sha256:7c7b2c966bc9ee8cedfeef67e0e279108992c77681fa595db4a9d65c06ccc587
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    LANG=C.UTF-8
+
+RUN apt-get update \
+ && apt-get install -y --no-install-recommends \
+      openssh-server=1:9.2p1-2+deb12u10 \
+      openssh-client=1:9.2p1-2+deb12u10 \
+      snmpd=5.9.3+dfsg-2+deb12u1 \
+      snmp=5.9.3+dfsg-2+deb12u1 \
+      python3-minimal=3.11.2-1+b1 \
+      python3.11-minimal=3.11.2-6+deb12u9 \
+      libpython3.11-stdlib=3.11.2-6+deb12u9 \
+ && rm -rf /var/lib/apt/lists/* /var/cache/apt/archives/*.deb \
+ && useradd -m -s /bin/sh tsim
+
+COPY personas/ /opt/tsim/personas/
+COPY images/debian/entrypoint.sh /usr/local/bin/tsim-entrypoint
+COPY images/debian/ssh/ /etc/tsim/ssh/
+
+RUN sed -i 's/\r$//' /usr/local/bin/tsim-entrypoint /opt/tsim/personas/*.sh /etc/tsim/ssh/* \
+ && printf '#!/bin/sh\nexec python3 -I /opt/tsim/personas/snmp_passpersist.py "$@"\n' > /usr/local/bin/tsim-passpersist \
+ && chmod 0755 /usr/local/bin/tsim-entrypoint /usr/local/bin/tsim-passpersist /opt/tsim/personas/*.sh
+
+ENTRYPOINT ["/usr/local/bin/tsim-entrypoint"]

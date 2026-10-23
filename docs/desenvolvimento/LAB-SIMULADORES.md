@@ -1,6 +1,6 @@
 # Laboratório de simuladores — relatório L3
 
-**Data:** 23/10/2026. **Escopo:** roadmap `docs/superpowers/plans/2026-10-22-roadmap-produto-completo.md` §4 (L1 e L2 implementados; L3 estudado, não implementado). **Base:** DEC-113 (simuladores em contêiner Podman em loopback; simulador não certifica suporte físico) e DEC-114/P-01 (política de dependências).
+**Data:** 23/10/2026. **Escopo:** roadmap `docs/superpowers/plans/2026-10-22-roadmap-produto-completo.md` §4 (L1 e L2 implementados; L3 implementado em 23/10/2026 para SSH, Telnet, REST e SNMP; ver §8). **Base:** DEC-113 (simuladores em contêiner Podman em loopback; simulador não certifica suporte físico) e DEC-114/P-01 (política de dependências).
 
 Nada aqui é E4 ou E5. Simulador não prova suporte a equipamento real (roadmap §0.2 e §4.3).
 
@@ -44,7 +44,7 @@ Rede interna `tarantula-sim-net` (`--internal`), volume `tarantula-sim-nats-data
 - `lab-sim.ps1` não foi executado: o ambiente de execução desta sessão bloqueou invocações de PowerShell. Só a lógica Python foi rodada. Precisa de execução real no Windows antes de ser tratado como pronto.
 - Persistência do JetStream após reinício do contêiner ou do host; ENOSPC; libfaketime; NTS (L2 do roadmap ficou parcial).
 - O cliente do teste é um socket mínimo; não prova o cliente Rust do produto.
-- Nenhuma persona de equipamento (L3/L4) existe ainda. Nenhum simulador SSH, Telnet, SNMP ou REST foi instalado ou executado.
+- (Histórico desta seção; superado pela §8.) Nesta data não havia persona de equipamento instalada ou executada.
 - Nenhuma afirmação de homologação de SO (matriz DEC-040).
 
 ## 5. Estudo de simuladores (sem instalação)
@@ -98,11 +98,53 @@ Observação: `telnetlib` foi removido da biblioteca padrão no Python 3.13 (PEP
 
 ## 6. Decisões pendentes (voltam ao responsável)
 
-1. Autorizar construir uma imagem com `sshd` (opção SSH-A), com rede somente para pacotes.
-2. Confirmar a classificação P-01 do pacote `snmpsim-lextudio` (ou escolher Net-SNMP).
-3. Confirmar que os simuladores ficam em Python stdlib (opções A de Telnet e REST), sem nova dependência.
-4. Aprovar a execução de `lab-sim.ps1` no Windows (não executado nesta sessão).
+1. **Resolvido por DEC-126** (imagem Debian 12 com OpenSSH `sshd`; versões exatas fixadas; construída em 23/10/2026).
+2. **Resolvido por DEC-126**: Net-SNMP (`snmpd`) em contêiner; `snmpsim` não foi usado.
+3. **Resolvido por DEC-126**: Telnet e REST em Python stdlib, sem dependência nova. O SSH usa OpenSSH e um motor de persona em Python stdlib (ver §8.1).
+4. **Pendente**: `lab-sim.ps1` não foi executado nesta sessão (a invocação de PowerShell foi bloqueada pelo guard do worktree); a lógica foi executada por `lab_sim.py`, que o wrapper chama.
 
 ## 7. Próximo passo sugerido
 
-Verificar licença, versão e manutenção das opções marcadas "a verificar"; depois, uma persona Telnet mínima (stdlib) como primeiro simulador de L3, com testes de negociação e de prompt.
+Revisão do Pleno e do Sênior do motor e das fixtures (§8); decisão sobre famílias sem persona (Aruba, Huawei VRP); spike de compatibilidade do cliente `russh` contra `tarantula-sim-ssh-cisco-legacy` (DEC-127, OND-03); validação do SNMP pelo host quando o WSL encaminhar UDP.
+
+## 8. Implementação L3 (23/10/2026; DEC-113, DEC-126)
+
+**Decidido (DEC-126):** SSH por imagem Debian com OpenSSH e personas por script; Telnet e REST em Python stdlib; SNMP com Net-SNMP em contêiner; sem pacote Python de terceiros e sem crate nova no workspace Rust.
+
+**Implementado** (`docs/desenvolvimento/lab-sim/`; detalhes e portas em `lab-sim/README.md`): imagem única `localhost/tarantula-sim-debian:1` (base `debian:bookworm-slim` fixada por digest; `openssh-server`/`openssh-client` 1:9.2p1-2+deb12u10; `snmpd`/`snmp` 5.9.3+dfsg-2+deb12u1; `python3-minimal` 3.11.2-1+b1; `python3.11-minimal` e `libpython3.11-stdlib` 3.11.2-6+deb12u9); personas SSH `cisco-ios` (modern e legacy), `fortios`, `junos` (somente chave pública), `mikrotik`; Telnet `cisco-ios` (só com `--telnet`); REST `fortios` (TLS com a PKI de teste); SNMP v2c e v3 (authPriv SHA/AES); cenário de falhas por toxiproxy; `run_evidence.py`.
+
+**Personas por script:** o motor de CLI é um script Python stdlib (`personas/engine.py`) que lê a fixture (`manifest.json` e arquivos). O mesmo motor atende SSH e Telnet, para que o roteiro seja idêntico nos dois. Não há shell de sistema nem execução de comandos do host. Se o responsável exigir shell no lugar de Python, isso é uma decisão nova.
+
+### 8.1 Perfil legado SSH (spike para o cliente russh, DEC-127)
+
+O perfil `legacy` soma (`+`) à lista padrão do OpenSSH 9.2p1: `KexAlgorithms` `diffie-hellman-group1-sha1` e `diffie-hellman-group14-sha1`; `Ciphers` `aes128-cbc` e `3des-cbc`; `MACs` `hmac-sha1`; `HostKeyAlgorithms` e `PubkeyAcceptedAlgorithms` `ssh-rsa`; chave de host RSA. Observado (`sshd -T` e `ssh -v`, na evidência): um cliente **somente** com esses algoritmos conecta a `tarantula-sim-ssh-cisco-legacy` e negocia `diffie-hellman-group1-sha1`, `ssh-rsa`, `aes128-cbc` e `hmac-sha1`; o mesmo cliente **não** conecta a `tarantula-sim-ssh-cisco-ios`. Limite: a lista efetiva do perfil inclui também os algoritmos modernos, porque o perfil é aditivo. Não representa um equipamento específico.
+
+### 8.2 Resultado observado
+
+- Smoke das personas, execução final (`run_evidence.py --telnet`): **51 aprovadas, 0 falhas, 1 não executada** (de 52). A não executada é `snmp:v2c` pelo host (ver §8.4).
+- Relatório final: `lab-sim/evidence/20261023T235433Z-sim.json`. Testes unitários do motor e do IAC **OK** (12 testes); imagem `eaed3b88f594400f4a1`, 190 119 148 bytes (≈181 MiB); daemon `SSH-2.0-OpenSSH_9.2p1 Debian-2+deb12u10`; hash SHA-256 de cada fixture usada. Os relatórios `20261023T234610Z`, `20261023T235001Z` e `20261023T235234Z` são execuções intermediárias, anteriores às últimas correções ou à verificação de `sysObjectID`.
+- Smoke NATS/toxiproxy (L2, `lab_sim.py smoke`): **22/22**, sem regressão.
+- PKI de teste (`lab_sim.py pki --verify`): todas as verificações passaram.
+- Tempos (e2e): `down --images` 35 s (23:47:23 a 23:47:58 UTC); `up --telnet` do zero 24 s (23:48:04 a 23:48:28 UTC), com as camadas de build em cache. Sem cache, o `apt` baixaria os pacotes; esse tempo não foi medido.
+- Idempotência: um segundo `up --telnet` não recriou nenhum contêiner (somente "running").
+
+### 8.3 Defeitos encontrados pelo teste e corrigidos (sem enfraquecer a verificação)
+
+1. `sshd` usa a **primeira** diretiva: a base aceitava senha e desabilitava chave, o que deixava o `junos` aceitar senha (teste: "senha é recusada no perfil de chave pública" devolveu código 0). Corrigido: diretivas de autenticação agora ficam só nos perfis.
+2. `secret.env` gravado com CRLF no Windows: a senha dentro do contêiner ganhava `\r` (login falhava). Corrigido: gravação em LF, `tr -d '\r'` no entrypoint, e a impressão digital do segredo entra na especificação do contêiner.
+3. `snmpd` com o módulo embutido `ifTable` colidia com o `pass_persist`. Corrigido com `-I -ifTable`.
+4. Porta recém-liberada após `podman rm` ainda ocupada (corrida). Corrigido: espera pela liberação.
+5. Teste de Telnet: a sequência de login não tinha tentativas suficientes para três erros (erro do teste, não do simulador). Corrigido o roteiro do teste.
+
+### 8.4 Limites e lacunas (não é E4/E5; simulador não certifica equipamento)
+
+- **SNMP v2c pelo host Windows não funciona no WSL**: o UDP publicado pelo Podman não alcança o host (`ConnectionResetError`, errno 10054, observado em 23/10/2026). A verificação v2c roda dentro da rede interna; o teste pelo host fica como "não executado". O v3 só tem teste pela rede interna (a sonda de host não tem AES).
+- Fixtures sintéticas, a partir de documentação pública; não são dumps de equipamento. "Validado em simulador" é o rótulo permitido.
+- Não há persona de Aruba nem Huawei VRP; as famílias cobertas são Cisco IOS, FortiOS, Junos e MikroTik (catálogo DEC-113).
+- Telnet: negociação RFC 854/855 mínima (recusa todas as opções; sem RFC 1143, NAWS nem TTYPE); senha em claro; sem eco.
+- SSH: `PermitTTY no`, então não há pseudo-terminal nem eco; o cenário é de sessão por pipe.
+- REST: reproduz apenas as rotas listadas e o cabeçalho de token; não reproduz a API real do FortiOS.
+- SNMP: `ifXTable` (ifName, ifAlias) não é servida; o Net-SNMP emite avisos "Cannot adopt OID" pela falta de MIBs (ruído, não erro).
+- Falhas: o teste exercita o proxy SSH; os proxies de Telnet e REST existem, mas não foram exercitados.
+- Não há mutação de configuração (`write memory`, alterações) nesta versão; isso pertence ao OND-04.
+- Commits e push: **não realizados** (ver relatório da trilha).

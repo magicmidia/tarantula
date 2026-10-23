@@ -1,0 +1,17 @@
+Cisco IOS XE Software, Version 17.09.04a (SIMULADO)
+Cisco IOS Software [Cupertino], SIMULADOR Tarantula (sintetico), Version 17.9.4a
+Copyright (c) 1986-2024 by Cisco Systems, Inc. (texto de exemplo, nao e firmware)
+Compiled Tue 13-Aug-24 10:00 by simulador
+
+ROM: IOS-XE ROMMON (simulado)
+SIM-IOS-01 uptime is 12 weeks, 3 days, 4 hours, 17 minutes
+Last reload reason: Reload Command (simulado)
+
+cisco C1111-8P (simulado) processor with 1801575K/6147K bytes of memory.
+Processor board ID FDO0000SIM1 (sintetico)
+4 Gigabit Ethernet interfaces
+2 Serial interfaces (simulado)
+8388608K bytes of non-volatile configuration memory.
+
+License Level: ipservices
+Configuration register is 0x2102
