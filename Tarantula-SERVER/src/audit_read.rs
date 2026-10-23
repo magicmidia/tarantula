@@ -4,9 +4,12 @@
 //! action prefix, outcome and time range.
 //!
 //! Three things make this safe to expose:
-//! - the organization of the URL is the ONLY scope an organization administrator reaches: the query
-//!   filters by it AND row-level security (`audit_events_read_scope`) limits the transaction to it,
-//!   two independent walls; an organization the caller cannot see is `404`, like every other route;
+//! - the organization of the URL is the ONLY scope an organization administrator reaches. The query
+//!   filters by it, and the database policy `audit_events_read_scope` (0043) lets a non-global
+//!   reader see only the events of an organization where it is an ACTIVE administrator in an ACTIVE
+//!   organization; the organization setting of the transaction is written from the URL by this
+//!   very handler, so it is NOT a barrier on its own. An organization the caller cannot see is
+//!   `404`, like every other route;
 //! - `details` is rebuilt from a closed list of keys (`redact`): whatever a writer of the trail put
 //!   there that is not on the list never leaves the SERVER, so a new action cannot leak by accident;
 //! - reading is itself audited when the access is not through a vinculo (DEC-105): `audit.read`,
@@ -25,7 +28,7 @@ use axum::{
 use ring::digest::{SHA256, digest};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use sqlx::{FromRow, Postgres, Transaction};
+use sqlx::{FromRow, Postgres, QueryBuilder, Transaction};
 
 use crate::{
     auth::{
@@ -47,7 +50,8 @@ pub fn routes() -> Router<AppState> {
 
 /// The keys of `details` that may leave the SERVER, with the actions that write them in
 /// parentheses. Everything else is dropped. Adding an action that writes a new key means adding it
-/// here on purpose.
+/// here on purpose. `target_login` and `claimed_operator` of a refused recovery are NOT on it: they
+/// are text typed into a login field, which may have been a password.
 const DETAIL_KEYS: &[&str] = &[
     "count",                    // *.listed
     "total",                    // asset.summarized
@@ -78,8 +82,6 @@ const DETAIL_KEYS: &[&str] = &[
     "material_revision",        // account.recovered_with_material
     "origin",                   // recovery_material.*
     "reason",                   // account.recovery_denied, password_change.denied_*
-    "target_login",             // account.recovery_denied (well-formed login, 0029)
-    "claimed_operator",         // account.recovery_denied (well-formed login, 0029)
     "scope",                    // audit.read
 ];
 
@@ -242,7 +244,14 @@ fn decode_cursor(value: &str, fingerprint: &str) -> Result<(i64, String), ()> {
     let bytes = decode_hex(value).ok_or(())?;
     let (issued_for, micros, id): (String, i64, String) =
         serde_json::from_slice(&bytes).map_err(|_| ())?;
-    if issued_for != fingerprint {
+    // The position is data the SERVER wrote, but a cursor is client text: whatever the fingerprint
+    // says, an instant outside the supported range or an id that is not one of ours is refused
+    // here instead of reaching the database.
+    let sane_id = (1..=64).contains(&id.len())
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_');
+    if issued_for != fingerprint || !(0..=MAX_SECONDS * 1_000_000).contains(&micros) || !sane_id {
         return Err(());
     }
     Ok((micros, id))
@@ -276,41 +285,63 @@ impl EventRow {
     }
 }
 
-/// The page statement for one scope (`$1` is the organization, or NULL for the installation).
-/// Keyset on `(occurred_at, id)` descending: `$2/$3` cursor position in microseconds and id,
-/// `$4` actor, `$5` action prefix, `$6` outcome, `$7/$8` time range in seconds (from inclusive, to
-/// exclusive), `$9` limit. Microseconds are computed by the database so the cursor holds exactly
-/// what ORDER BY compared.
-macro_rules! page_sql {
-    ($scope:literal) => {
-        concat!(
-            "SELECT e.id,e.organization_id,e.actor_user_id,e.action,e.outcome,e.correlation_id,floor(extract(epoch FROM e.occurred_at))::bigint AS occurred_at_unix_seconds,(extract(epoch FROM e.occurred_at)*1000000)::bigint AS occurred_micros,e.details FROM tarantula.audit_events e WHERE ",
-            $scope,
-            " AND ($2::bigint IS NULL OR (e.occurred_at,e.id) < ('epoch'::timestamptz+$2::double precision*interval '1 microsecond',$3::text)) AND ($4::text IS NULL OR e.actor_user_id=$4) AND ($5::text IS NULL OR starts_with(e.action,$5)) AND ($6::text IS NULL OR e.outcome=$6) AND ($7::bigint IS NULL OR e.occurred_at>='epoch'::timestamptz+$7::double precision*interval '1 second') AND ($8::bigint IS NULL OR e.occurred_at<'epoch'::timestamptz+$8::double precision*interval '1 second') ORDER BY e.occurred_at DESC,e.id DESC LIMIT $9"
-        )
-    };
-}
-
+/// One page. The statement holds only the predicates the request uses (organization, cursor
+/// position, actor, action prefix, outcome, time range), so the planner never sees a
+/// `$n IS NULL OR ...` branch it cannot fold; every value is a bound parameter. Keyset on
+/// `(occurred_at, id)` descending, with the instant compared in microseconds computed by the
+/// database so the cursor holds exactly what ORDER BY compared.
 async fn fetch(
     transaction: &mut Transaction<'_, Postgres>,
     organization_id: Option<&str>,
     page: &Page,
 ) -> Result<(Vec<EventRow>, Option<String>), Problem> {
-    let sql = if organization_id.is_some() {
-        page_sql!("e.organization_id=$1")
-    } else {
-        page_sql!("$1::text IS NULL")
-    };
-    let mut rows = sqlx::query_as::<_, EventRow>(sql)
-        .bind(organization_id)
-        .bind(page.after.as_ref().map(|(micros, _)| *micros))
-        .bind(page.after.as_ref().map(|(_, id)| id.as_str()))
-        .bind(page.actor.as_deref())
-        .bind(page.action.as_deref())
-        .bind(page.outcome.as_deref())
-        .bind(page.from)
-        .bind(page.to)
-        .bind(page.limit + 1)
+    let mut query = QueryBuilder::<Postgres>::new(
+        "SELECT e.id,e.organization_id,e.actor_user_id,e.action,e.outcome,e.correlation_id,floor(extract(epoch FROM e.occurred_at))::bigint AS occurred_at_unix_seconds,(extract(epoch FROM e.occurred_at)*1000000)::bigint AS occurred_micros,e.details FROM tarantula.audit_events e WHERE true",
+    );
+    if let Some(organization) = organization_id {
+        query
+            .push(" AND e.organization_id=")
+            .push_bind(organization);
+    }
+    if let Some((micros, id)) = &page.after {
+        query
+            .push(" AND (e.occurred_at,e.id) < ('epoch'::timestamptz+")
+            .push_bind(*micros as f64)
+            .push("*interval '1 microsecond',")
+            .push_bind(id.as_str())
+            .push(")");
+    }
+    if let Some(actor) = &page.actor {
+        query
+            .push(" AND e.actor_user_id=")
+            .push_bind(actor.as_str());
+    }
+    if let Some(prefix) = &page.action {
+        query
+            .push(" AND starts_with(e.action,")
+            .push_bind(prefix.as_str())
+            .push(")");
+    }
+    if let Some(outcome) = &page.outcome {
+        query.push(" AND e.outcome=").push_bind(outcome.as_str());
+    }
+    if let Some(from) = page.from {
+        query
+            .push(" AND e.occurred_at>='epoch'::timestamptz+")
+            .push_bind(from as f64)
+            .push("*interval '1 second'");
+    }
+    if let Some(to) = page.to {
+        query
+            .push(" AND e.occurred_at<'epoch'::timestamptz+")
+            .push_bind(to as f64)
+            .push("*interval '1 second'");
+    }
+    query
+        .push(" ORDER BY e.occurred_at DESC,e.id DESC LIMIT ")
+        .push_bind(page.limit + 1);
+    let mut rows = query
+        .build_query_as::<EventRow>()
         .fetch_all(&mut **transaction)
         .await
         .map_err(|_| Problem::unavailable())?;
@@ -325,6 +356,23 @@ async fn fetch(
         })
         .flatten();
     Ok((rows, next))
+}
+
+/// Whether the caller holds the vinculo that by itself grants `audit.read` (organization
+/// administrator, active, in the organization of the request).
+async fn administers(
+    transaction: &mut Transaction<'_, Postgres>,
+    identity: &Identity,
+    organization_id: &str,
+) -> Result<bool, Problem> {
+    sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM tarantula.memberships WHERE organization_id=$1 AND user_id=$2 AND status='active' AND role='organization_administrator')",
+    )
+    .bind(organization_id)
+    .bind(&identity.id)
+    .fetch_one(&mut **transaction)
+    .await
+    .map_err(|_| Problem::unavailable())
 }
 
 /// DEC-105: reading the trail without a vinculo is itself an auditable access.
@@ -373,7 +421,11 @@ async fn list_organization_events(
     )
     .await?;
     let (rows, next_cursor) = fetch(&mut transaction, Some(&organization_id), &page).await?;
-    if !access.member {
+    // A global administrator who is also, say, a Reader here reads with the GLOBAL privilege (the
+    // vinculo alone would not allow it): that is the use DEC-105 audits, as much as having no vinculo.
+    let by_vinculo = access.member
+        && (!identity.global || administers(&mut transaction, &identity, &organization_id).await?);
+    if !by_vinculo {
         record_read(
             &mut transaction,
             &identity,

@@ -854,7 +854,31 @@ async fn the_runtime_can_append_to_the_trail_but_never_change_or_erase_it() {
         .filter(|(_, g)| *g)
         .map(|(p, _)| p.as_str())
         .collect();
-    assert_eq!(allowed, ["INSERT", "SELECT"]);
+    // INSERT is granted by column only (below), so the table-level privilege is SELECT alone.
+    assert_eq!(allowed, ["SELECT"]);
+    let columns: Vec<(String, bool)> = sqlx::query_as(
+        "SELECT c, has_column_privilege('tarantula_runtime','tarantula.audit_events',c,'INSERT') FROM unnest(ARRAY['id','occurred_at','actor_user_id','organization_id','action','outcome','correlation_id','details']) c ORDER BY 1",
+    )
+    .fetch_all(runtime)
+    .await
+    .unwrap();
+    let insertable: Vec<&str> = columns
+        .iter()
+        .filter(|(_, g)| *g)
+        .map(|(c, _)| c.as_str())
+        .collect();
+    assert_eq!(
+        insertable,
+        [
+            "action",
+            "actor_user_id",
+            "correlation_id",
+            "details",
+            "organization_id",
+            "outcome"
+        ],
+        "the runtime never chooses the id or the instant of an event"
+    );
     let public_grants: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM pg_class c, aclexplode(c.relacl) a WHERE c.oid='tarantula.audit_events'::regclass AND a.grantee=0",
     )
@@ -888,8 +912,309 @@ async fn the_listings_have_their_indexes() {
         "{defs:?}"
     );
     assert!(has("(occurred_at DESC, id DESC)"), "{defs:?}");
+    // The older index by organization and time is a prefix of the first and was dropped.
+    assert!(
+        !indexes
+            .iter()
+            .any(|(name, _)| name == "audit_events_by_organization_time"),
+        "{defs:?}"
+    );
     assert!(
         has("(actor_user_id, occurred_at DESC, id DESC)"),
         "{defs:?}"
     );
+}
+
+// ---- Revisão Sênior da G1 ---------------------------------------------------------------------
+
+/// A runtime transaction whose RLS context is exactly what a handler would set (user, global flag,
+/// organization), including a FORGED organization: the handler takes it from the URL.
+async fn runtime_as(
+    c: &Ctx,
+    user: &str,
+    global: bool,
+    organization: &str,
+) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut tx = c.db.runtime.begin().await.expect("runtime transaction");
+    sqlx::query("SELECT set_config('tarantula.user_id',$1,true),set_config('tarantula.global_administrator',$2,true),set_config('tarantula.organization_id',$3,true)")
+        .bind(user)
+        .bind(if global { "true" } else { "false" })
+        .bind(organization)
+        .execute(&mut *tx)
+        .await
+        .expect("runtime context");
+    tx
+}
+
+async fn rows_visible(c: &Ctx, user: &str, global: bool, context_org: &str, of_org: &str) -> i64 {
+    let mut tx = runtime_as(c, user, global, context_org).await;
+    sqlx::query_scalar("SELECT count(*) FROM tarantula.audit_events WHERE organization_id=$1")
+        .bind(of_org)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("count")
+}
+
+fn db_code(error: &sqlx::Error) -> Option<String> {
+    error
+        .as_database_error()
+        .and_then(|e| e.code().map(|c| c.into_owned()))
+}
+
+#[tokio::test]
+async fn a_forged_organization_context_reads_nothing_without_an_administrator_vinculo() {
+    let Some(s) = scene().await else { return };
+    let c = &s.c;
+    seed(
+        c,
+        &s.global_id,
+        Some(&s.org),
+        "x.secret",
+        "completed",
+        SECOND,
+        json!({}),
+    )
+    .await;
+    // The administrator sees its organization through the policy ...
+    assert!(rows_visible(c, &s.admin_id, false, &s.org, &s.org).await >= 1);
+    // ... and nobody else does, even naming the organization in the context (the handler sets that
+    // GUC from the URL, so the database must not trust it alone).
+    let (_, operator) = c.user("audit-op-forger", false).await;
+    c.link(&s.org, &operator, "operator").await;
+    let (_, reader) = c.user("audit-rd-forger", false).await;
+    c.link(&s.org, &reader, "reader").await;
+    let (_, outsider) = c.user("audit-outsider-forger", false).await;
+    for (who, user) in [
+        ("operator", &operator),
+        ("reader", &reader),
+        ("outsider", &outsider),
+    ] {
+        assert_eq!(
+            rows_visible(c, user, false, &s.org, &s.org).await,
+            0,
+            "{who}"
+        );
+    }
+    // A revoked administrator, and the administrator of a suspended organization, see nothing.
+    let (_, revoked) = c.user("audit-revoked-forger", false).await;
+    c.link(&s.org, &revoked, "organization_administrator").await;
+    let mut tx = owner_tx(&c.db.migration).await;
+    sqlx::query("UPDATE tarantula.memberships SET status='revoked',revision=revision+1 WHERE organization_id=$1 AND user_id=$2")
+        .bind(&s.org)
+        .bind(&revoked)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        rows_visible(c, &revoked, false, &s.org, &s.org).await,
+        0,
+        "revoked"
+    );
+    let suspended = c.org("audit-suspended-forger").await;
+    let (_, suspended_admin) = c.user("audit-susp-admin", false).await;
+    c.link(&suspended, &suspended_admin, "organization_administrator")
+        .await;
+    seed(
+        c,
+        &s.global_id,
+        Some(&suspended),
+        "x.secret",
+        "completed",
+        SECOND,
+        json!({}),
+    )
+    .await;
+    assert!(rows_visible(c, &suspended_admin, false, &suspended, &suspended).await >= 1);
+    let mut tx = owner_tx(&c.db.migration).await;
+    sqlx::query(
+        "UPDATE tarantula.organizations SET status='suspended',revision=revision+1 WHERE id=$1",
+    )
+    .bind(&suspended)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        rows_visible(c, &suspended_admin, false, &suspended, &suspended).await,
+        0,
+        "suspended"
+    );
+    // The administrator's own context does not extend to another organization's events.
+    let other = c.org("audit-other-forger").await;
+    seed(
+        c,
+        &s.global_id,
+        Some(&other),
+        "x.secret",
+        "completed",
+        SECOND,
+        json!({}),
+    )
+    .await;
+    assert_eq!(rows_visible(c, &s.admin_id, false, &s.org, &other).await, 0);
+    // The global administrator keeps reading everything.
+    assert!(rows_visible(c, &s.global_id, true, &s.org, &other).await >= 1);
+}
+
+async fn forged_insert(
+    c: &Ctx,
+    user: &str,
+    context_org: &str,
+    target_org: &str,
+    extra_column: bool,
+) -> Result<(), sqlx::Error> {
+    let mut tx = runtime_as(c, user, false, context_org).await;
+    let sql = if extra_column {
+        "INSERT INTO tarantula.audit_events(actor_user_id,organization_id,action,outcome,correlation_id,details,occurred_at) VALUES ($1,$2,'x.forged','completed','c','{}'::jsonb,'epoch'::timestamptz)"
+    } else {
+        "INSERT INTO tarantula.audit_events(actor_user_id,organization_id,action,outcome,correlation_id,details) VALUES ($1,$2,'x.forged','completed','c','{}'::jsonb)"
+    };
+    sqlx::query(sql)
+        .bind(user)
+        .bind(target_org)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await
+}
+
+#[tokio::test]
+async fn only_a_member_writes_audit_rows_of_an_organization_and_never_a_past_one() {
+    let Some(s) = scene().await else { return };
+    let c = &s.c;
+    let (_, outsider) = c.user("audit-writer-outsider", false).await;
+    // A non-member who names the organization in the context cannot append to its trail.
+    let error = forged_insert(c, &outsider, &s.org, &s.org, false)
+        .await
+        .expect_err("outsider");
+    assert_eq!(db_code(&error).as_deref(), Some("42501"), "{error}");
+    // A member of another organization cannot write into this one either.
+    let other = c.org("audit-writer-other").await;
+    let (_, member) = c.user("audit-writer-member", false).await;
+    c.link(&other, &member, "reader").await;
+    let error = forged_insert(c, &member, &s.org, &s.org, false)
+        .await
+        .expect_err("foreign member");
+    assert_eq!(db_code(&error).as_deref(), Some("42501"), "{error}");
+    // A member writes into its own organization (what every mutation does) ...
+    forged_insert(c, &member, &other, &other, false)
+        .await
+        .expect("member appends");
+    // ... but cannot choose the instant: no retroactive events.
+    let error = forged_insert(c, &member, &other, &other, true)
+        .await
+        .expect_err("retroactive");
+    assert_eq!(db_code(&error).as_deref(), Some("42501"), "{error}");
+    let error = forged_insert(c, &s.global_id, &s.org, &s.org, true)
+        .await
+        .expect_err("global retroactive");
+    assert_eq!(db_code(&error).as_deref(), Some("42501"), "{error}");
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// A cursor with a VALID fingerprint (scope and no filters) and the given position.
+fn cursor_at(scope: &str, micros: i64, id: &str) -> String {
+    let fingerprint = hex(ring::digest::digest(
+        &ring::digest::SHA256,
+        json!([scope, null, null, null, null, null])
+            .to_string()
+            .as_bytes(),
+    )
+    .as_ref());
+    hex(&serde_json::to_vec(&(fingerprint, micros, id)).unwrap())
+}
+
+#[tokio::test]
+async fn a_forged_cursor_position_is_refused_not_executed() {
+    let Some(s) = scene().await else { return };
+    let uri = org_events(&s.org);
+    // Control: the same construction with a sane position is accepted.
+    let ok =
+        s.c.get(
+            &format!("{uri}?cursor={}", cursor_at(&s.org, 1_000_000_000_000, "x")),
+            &s.admin_token,
+        )
+        .await;
+    assert_eq!(ok.0, StatusCode::OK, "{}", ok.2);
+    let ok =
+        s.c.get(
+            &format!(
+                "{ALL_EVENTS}?cursor={}",
+                cursor_at("*", 1_000_000_000_000, "x")
+            ),
+            &s.global_token,
+        )
+        .await;
+    assert_eq!(ok.0, StatusCode::OK, "{}", ok.2);
+    let long_id = "a".repeat(65);
+    for (what, micros, id) in [
+        ("negative instant", -1, "x"),
+        ("instant past the year 2100", 4_102_444_801 * SECOND, "x"),
+        ("i64::MAX", i64::MAX, "x"),
+        ("i64::MIN", i64::MIN, "x"),
+        ("id too long", 1_000_000, long_id.as_str()),
+        ("id not ASCII", 1_000_000, "é"),
+        ("empty id", 1_000_000, ""),
+        ("id with quote", 1_000_000, "x'--"),
+    ] {
+        let reply =
+            s.c.get(
+                &format!("{uri}?cursor={}", cursor_at(&s.org, micros, id)),
+                &s.admin_token,
+            )
+            .await;
+        assert_problem(&reply, StatusCode::BAD_REQUEST, "invalid_request");
+        assert_eq!(reply.2["errors"]["cursor"], "invalid_format", "{what}");
+    }
+}
+
+#[tokio::test]
+async fn logins_typed_in_failed_recoveries_are_not_shown() {
+    let Some(s) = scene().await else { return };
+    let action = unique_action();
+    // A recovery denial records the login typed into the field; a person may have typed a
+    // password there, so the closed list does not include it. The stable `reason` stays.
+    seed(
+        &s.c,
+        &s.global_id,
+        None,
+        &format!("{action}recovery_denied"),
+        "denied",
+        5,
+        json!({"reason": "invalid_credentials", "target_login": "hunter2-typed-as-login", "claimed_operator": "another-typed-text"}),
+    )
+    .await;
+    let page =
+        s.c.get(&format!("{ALL_EVENTS}?action={action}"), &s.global_token)
+            .await;
+    assert_eq!(page.0, StatusCode::OK, "{}", page.2);
+    assert_eq!(
+        page.2["data"][0]["details"],
+        json!({"reason": "invalid_credentials"})
+    );
+    assert!(!page.2.to_string().contains("hunter2"));
+}
+
+#[tokio::test]
+async fn a_global_administrator_whose_vinculo_cannot_read_the_trail_is_audited() {
+    let Some(s) = scene().await else { return };
+    let uri = org_events(&s.org);
+    // A global administrator who is ALSO a reader or an operator of the organization reads the
+    // trail with the global privilege, not with the vinculo: that is audited (DEC-105).
+    for role in ["reader", "operator"] {
+        let (_, id) = s.c.user(&format!("audit-global-{role}"), true).await;
+        s.c.link(&s.org, &id, role).await;
+        let token = s.c.session(&id).await;
+        assert_eq!(s.c.get(&uri, &token).await.0, StatusCode::OK, "{role}");
+        assert_eq!(s.c.audit("audit.read", &id).await.len(), 1, "{role}");
+    }
+    // As an administrator of the organization it is the vinculo that reads: no event.
+    let (_, id) = s.c.user("audit-global-admin-member", true).await;
+    s.c.link(&s.org, &id, "organization_administrator").await;
+    let token = s.c.session(&id).await;
+    assert_eq!(s.c.get(&uri, &token).await.0, StatusCode::OK);
+    assert!(s.c.audit("audit.read", &id).await.is_empty());
 }

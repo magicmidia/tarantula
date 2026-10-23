@@ -73,8 +73,9 @@ fn described_operations() -> BTreeSet<(String, String)> {
 }
 
 /// (METHOD, path) of every `.route("path", get(..).post(..))` in one source file.
-fn routes_in(text: &str) -> BTreeSet<(String, String)> {
+fn routes_in(text: &str) -> (BTreeSet<(String, String)>, Vec<String>) {
     let mut found = BTreeSet::new();
+    let mut unreadable = Vec::new();
     let mut from = 0;
     while let Some(at) = text[from..].find(".route(") {
         let open = from + at + ".route(".len();
@@ -96,16 +97,20 @@ fn routes_in(text: &str) -> BTreeSet<(String, String)> {
             }
         }
         let call = &text[open..end];
-        let Some(first) = call.find('"') else {
+        // A route whose path is not a literal starting with "/" cannot be compared with the
+        // contract, so it is reported instead of silently skipped.
+        let literal = call
+            .trim_start()
+            .strip_prefix('"')
+            .and_then(|rest| rest.split_once('"'))
+            .map(|(path, _)| path)
+            .filter(|path| path.starts_with('/'));
+        let Some(path) = literal else {
+            unreadable.push(call.trim().chars().take(60).collect());
             continue;
         };
-        let Some(length) = call[first + 1..].find('"') else {
-            continue;
-        };
-        let path = &call[first + 1..first + 1 + length];
-        if !path.starts_with('/') {
-            continue; // `".route("` inside prose or an SQL string
-        }
+        let first = call.find('"').expect("literal found above");
+        let length = path.len();
         let handlers = &call[first + 1 + length + 1..];
         for method in METHODS {
             let token = format!("{method}(");
@@ -120,27 +125,51 @@ fn routes_in(text: &str) -> BTreeSet<(String, String)> {
             }
         }
     }
-    found
+    (found, unreadable)
 }
 
 type Operations = BTreeSet<(String, String)>;
 
-fn code_routes() -> (Operations, Operations) {
+/// Route calls the reader cannot read are failures, except these (file name, start of the call):
+/// none today. Add an entry only with a reason, and describe the route in the contract by hand.
+const UNREADABLE_ALLOWED: &[(&str, &str)] = &[];
+
+fn rust_sources(dir: &Path, into: &mut Vec<std::path::PathBuf>) {
+    for entry in fs::read_dir(dir).expect("source directory") {
+        let path = entry.expect("entry").path();
+        if path.is_dir() {
+            rust_sources(&path, into);
+        } else if path.extension().is_some_and(|e| e == "rs") {
+            into.push(path);
+        }
+    }
+}
+
+/// (routes under /api/v1, routes outside it, route calls that could not be read).
+fn code_routes() -> (Operations, Operations, Vec<String>) {
     let mut api = BTreeSet::new();
     let mut outside_api = BTreeSet::new();
-    for entry in fs::read_dir(root().join("src")).expect("src") {
-        let path = entry.expect("entry").path();
-        if path.extension().is_none_or(|e| e != "rs") {
-            continue;
+    let mut unreadable = Vec::new();
+    let mut files = Vec::new();
+    rust_sources(&root().join("src"), &mut files);
+    for path in files {
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        let (routes, skipped) = routes_in(&fs::read_to_string(&path).expect("source"));
+        for call in skipped {
+            if !UNREADABLE_ALLOWED
+                .iter()
+                .any(|(file, start)| *file == name && call.starts_with(start))
+            {
+                unreadable.push(format!("{name}: .route({call}"));
+            }
         }
-        let routes = routes_in(&fs::read_to_string(&path).expect("source"));
-        if path.file_name().is_some_and(|n| n == "http.rs") {
+        if name == "http.rs" {
             outside_api.extend(routes); // /healthz/*, /api/v1: not the administrative API
         } else {
             api.extend(routes);
         }
     }
-    (api, outside_api)
+    (api, outside_api, unreadable)
 }
 
 fn show(set: &BTreeSet<(String, String)>) -> Vec<String> {
@@ -150,7 +179,11 @@ fn show(set: &BTreeSet<(String, String)>) -> Vec<String> {
 #[test]
 fn every_route_of_the_router_is_described_and_every_description_has_a_route() {
     let described = described_operations();
-    let (in_code, outside_api) = code_routes();
+    let (in_code, outside_api, unreadable) = code_routes();
+    assert!(
+        unreadable.is_empty(),
+        "route calls whose path the reader cannot read (use a string literal starting with \"/\"): {unreadable:?}"
+    );
     assert!(
         described.len() >= 60 && in_code.len() >= 60,
         "the readers found {} described and {} routed operations: did a format change?",
@@ -402,7 +435,7 @@ async fn the_errors_of_the_router_and_of_malformed_input_are_all_problem_details
 
 #[test]
 fn the_route_reader_understands_every_shape_of_route_table_in_use() {
-    let routes = routes_in(
+    let (routes, skipped) = routes_in(
         r#"
         Router::new()
             .route("/a/{x}", get(list).post(create).layer(DefaultBodyLimit::max(8)))
@@ -416,6 +449,7 @@ fn the_route_reader_understands_every_shape_of_route_table_in_use() {
             .route("/e", get(budget(1)).post(getaway))
         "#,
     );
+    assert!(skipped.is_empty(), "{skipped:?}");
     let got: Vec<String> = show(&routes);
     assert_eq!(
         got,
@@ -431,4 +465,20 @@ fn the_route_reader_understands_every_shape_of_route_table_in_use() {
         ],
         "`budget(` and `getaway` must not count as get("
     );
+}
+
+#[test]
+fn a_route_the_reader_cannot_read_is_reported_not_skipped() {
+    let (routes, skipped) = routes_in(
+        r#"
+        Router::new()
+            .route(PATH, get(a))
+            .route("no-leading-slash", get(b))
+            .route(concat!("/x", "/y"), get(c))
+            .route("/ok", get(d))
+        "#,
+    );
+    assert_eq!(show(&routes), ["GET /ok"]);
+    assert_eq!(skipped.len(), 3, "{skipped:?}");
+    assert!(skipped[0].starts_with("PATH"));
 }

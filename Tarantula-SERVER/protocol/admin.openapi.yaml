@@ -1857,8 +1857,11 @@ paths:
         `400` with `errors.cursor = invalid_format`. `action` is a PREFIX (`site.` lists every site
         event); `from_unix_seconds` is inclusive and `to_unix_seconds` exclusive. `details` of every
         event is rebuilt from a closed list of keys with plain values: whatever else a writer put there
-        never leaves the SERVER. Read audit (DEC-105): a global administrator reading without an active
-        membership in an active organization leaves `audit.read` (`details.scope = organization`,
+        never leaves the SERVER; the logins typed into a refused recovery (`target_login`,
+        `claimed_operator`) are not on the list, since a person may have typed a password there. Read
+        audit (DEC-105): a global administrator reading without an active membership in an active
+        organization, or whose vinculo is not an organization administrator's (the global privilege is
+        what reads), leaves `audit.read` (`details.scope = organization`,
         `details.count`); the event is written after the page was read, so a listing never shows the
         read it causes.
       security: [{ bearerAuth: [] }]
@@ -2059,8 +2062,7 @@ components:
             user_id, session_id, current, role, status, revision, fields, capability, scope_kind,
             max_seconds, valid_from_unix_seconds, valid_until_unix_seconds, expires_at_unix_seconds,
             deleted_at_unix_seconds, retention_days, enabled, from, to, is_global_administrator,
-            password_changed, material_revision, origin, reason, target_login, claimed_operator,
-            scope) with a scalar value (or a short list of short scalars); everything else is dropped.
+            password_changed, material_revision, origin, reason, scope) with a scalar value (or a short list of short scalars); everything else is dropped.
           additionalProperties: true
     AuditEventPage:
       type: object
