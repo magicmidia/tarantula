@@ -2,16 +2,23 @@
 
 namespace App\Http\Controllers;
 
+use App\Http\Controllers\Concerns\SendsServerMutations;
 use App\Services\ServerApi;
+use App\Support\RoleCatalog;
+use App\Support\ServerPage;
+use Illuminate\Http\Client\Response as ServerResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Validator;
+use Illuminate\Support\Str;
 use Inertia\Inertia;
 use Inertia\Response;
 use Symfony\Component\HttpKernel\Exception\HttpExceptionInterface;
 
 class UserController extends Controller
 {
+    use SendsServerMutations;
+
     public function index(Request $request, ServerApi $api): Response|RedirectResponse
     {
         try {
@@ -38,9 +45,15 @@ class UserController extends Controller
             }
 
             $page = $users->successful() ? ($users->json() ?? []) : [];
+            try {
+                $roles = RoleCatalog::from($client->get('/api/v1/roles'));
+            } catch (\Throwable) {
+                $roles = RoleCatalog::from(null);
+            }
 
             return Inertia::render('Users/Index', [
                 'user' => $identity->json(),
+                'roles' => $roles,
                 'users' => $page['data'] ?? [],
                 'nextCursor' => $page['next_cursor'] ?? null,
                 // A contagem de administradores globais só vale quando esta página cobre todas as contas.
@@ -53,6 +66,7 @@ class UserController extends Controller
         } catch (\Throwable) {
             return Inertia::render('Users/Index', [
                 'user' => $request->session()->get('server_user'),
+                'roles' => RoleCatalog::from(null),
                 'users' => [],
                 'nextCursor' => null,
                 'listComplete' => false,
@@ -151,11 +165,122 @@ class UserController extends Controller
             return $this->expired($request);
         }
 
-        return redirect()->route('users.index')->with('success', 'Estado da conta atualizado pelo SERVER.');
+        return redirect($this->landing($userId))->with('success', 'Estado da conta atualizado pelo SERVER.');
+    }
+
+    // --- W1: tela da conta (detalhe, perfil, vínculos, último acesso e sessões; 01R-T11) ---
+
+    /**
+     * Detalhe de uma conta (só o administrador global; quem decide é o SERVER). As leituras saem em paralelo e cada
+     * lista falha sozinha: a conta continua legível quando só os vínculos ou as sessões não responderam.
+     */
+    public function show(Request $request, string $userId, ServerApi $api): Response|RedirectResponse
+    {
+        $token = (string) $request->session()->get('server_token');
+        $base = '/api/v1/users/'.rawurlencode($userId);
+        $list = fn (string $cursorParam): string => '?'.http_build_query(array_filter(['limit' => 50, 'cursor' => ServerPage::cursor($request->query($cursorParam))]));
+        try {
+            $results = $api->getMany($token, [
+                'me' => '/api/v1/auth/me',
+                'account' => $base,
+                'memberships' => $base.'/memberships'.$list('memberships_cursor'),
+                'sessions' => $base.'/sessions'.$list('sessions_cursor'),
+                'roles' => '/api/v1/roles',
+            ]);
+        } catch (\Throwable) {
+            $results = [];
+        }
+        foreach ($results as $result) {
+            if ($result instanceof ServerResponse && $result->unauthorized()) {
+                return $this->expired($request);
+            }
+        }
+        $account = $results['account'] ?? null;
+        if ($account instanceof ServerResponse && in_array($account->status(), [403, 404], true)) {
+            abort($account->status());
+        }
+        $me = $results['me'] ?? null;
+        $ready = $account instanceof ServerResponse && $account->successful() && is_array($account->json());
+        if ($me instanceof ServerResponse && $me->successful()) {
+            $request->session()->put('server_user', $me->json());
+        }
+
+        return Inertia::render('Users/Show', [
+            'user' => $me instanceof ServerResponse && $me->successful() ? $me->json() : $request->session()->get('server_user'),
+            'account' => $ready ? $account->json() : null,
+            'serverState' => $ready ? 'ready' : 'unavailable',
+            'memberships' => ServerPage::from($results['memberships'] ?? null),
+            'sessions' => ServerPage::from($results['sessions'] ?? null),
+            'roles' => RoleCatalog::from($results['roles'] ?? null),
+            'success' => $request->session()->get('success'),
+        ]);
+    }
+
+    /** Nome de exibição e e-mail (PATCH com If-Match). O login é imutável; só o que mudou chega aqui (o Vue o garante). */
+    public function updateProfile(Request $request, string $userId, ServerApi $api): RedirectResponse
+    {
+        $input = $request->validate([
+            'display_name' => ['sometimes', 'required', 'string', 'max:120'],
+            'email' => ['sometimes', 'nullable', 'string', 'max:254'],
+            'revision' => ['required', 'integer', 'min:1'],
+            'idempotency_key' => self::idempotencyKeyRules(),
+        ]);
+        // E-mail vazio chega como null (o Laravel converte): o campo presente com null LIMPA o e-mail no SERVER.
+        $body = array_intersect_key($input, ['display_name' => true, 'email' => true]);
+        if ($body === []) {
+            return back()->withErrors(['profile' => 'Nenhuma alteração para salvar.']);
+        }
+        $result = $this->mutate($request, $api, 'PATCH', '/api/v1/users/'.rawurlencode($userId), $body, [
+            'If-Match' => '"'.$input['revision'].'"',
+            'Idempotency-Key' => $input['idempotency_key'],
+        ], 'profile', ['display_name', 'email'], [
+            403 => ['profile', 'Somente um administrador global pode editar contas.'],
+            404 => ['profile', 'A conta não existe nesta instalação.'],
+            409 => ['profile', 'A chave de operação foi reutilizada com dados diferentes. Recarregue a página e tente de novo.'],
+            412 => ['profile', 'A conta foi alterada desde a leitura. Recarregue a página antes de tentar novamente.'],
+            428 => ['profile', 'A conta foi alterada desde a leitura. Recarregue a página antes de tentar novamente.'],
+        ]);
+
+        return $result instanceof RedirectResponse ? $result : redirect($this->landing($userId, always: true))->with('success', 'Perfil da conta atualizado pelo SERVER.');
+    }
+
+    /** Encerra uma sessão da conta (o par conta/sessão é conferido pelo SERVER). */
+    public function revokeSession(Request $request, string $userId, string $sessionId, ServerApi $api): RedirectResponse
+    {
+        $result = $this->mutate($request, $api, 'DELETE', '/api/v1/users/'.rawurlencode($userId).'/sessions/'.rawurlencode($sessionId), null,
+            ['Idempotency-Key' => (string) Str::uuid()], 'session', [], $this->sessionProblems(), sameKey: false);
+
+        return $result instanceof RedirectResponse ? $result : redirect($this->landing($userId, always: true))->with('success', 'Sessão encerrada pelo SERVER.');
+    }
+
+    /** Encerra todas as sessões da conta. */
+    public function revokeSessions(Request $request, string $userId, ServerApi $api): RedirectResponse
+    {
+        $result = $this->mutate($request, $api, 'DELETE', '/api/v1/users/'.rawurlencode($userId).'/sessions', null,
+            ['Idempotency-Key' => (string) Str::uuid()], 'session', [], $this->sessionProblems(), sameKey: false);
+
+        return $result instanceof RedirectResponse ? $result : redirect($this->landing($userId, always: true))->with('success', 'Todas as sessões da conta foram encerradas pelo SERVER.');
+    }
+
+    /** @return array<int,array{0:string,1:string}> */
+    private function sessionProblems(): array
+    {
+        return [
+            403 => ['session', 'Somente um administrador global pode encerrar sessões de outras contas.'],
+            404 => ['session', 'A sessão já não existe ou não pertence a esta conta.'],
+        ];
+    }
+
+    /** A mutação feita na tela da conta volta a ela; a feita na lista volta à lista. */
+    private function landing(string $userId, bool $always = false): string
+    {
+        $detail = route('users.show', $userId, absolute: false);
+
+        return $always || parse_url(url()->previous(), PHP_URL_PATH) === $detail ? $detail : route('users.index', absolute: false);
     }
 
     /** Problema do SERVER (400/403/409/422) -> campo da tela, em pt-BR: o membro `errors` do 400 e os códigos de domínio. */
-    private function createError(\Illuminate\Http\Client\Response $response): array
+    private function createError(ServerResponse $response): array
     {
         $status = $response->status();
         $code = $response->json('code');

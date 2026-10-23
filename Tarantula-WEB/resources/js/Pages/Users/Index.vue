@@ -3,10 +3,11 @@ import AppLayout from '../../Components/AppLayout.vue';
 import FieldError from '../../Components/FieldError.vue';
 import Dropdown from '../../Components/Dropdown.vue';
 import ModalDialog from '../../Components/ModalDialog.vue';
-import RoleCards from '../../Components/RoleCards.vue';
+import AccessRoleCards from '../../Components/AccessRoleCards.vue';
 import StatusPill from '../../Components/StatusPill.vue';
 import { computed, ref } from 'vue';
 import { Link, router, useForm } from '@inertiajs/vue3';
+import { roleName, type RoleCatalog } from '../../lib/accessCatalog';
 import { initials } from '../../lib/labels';
 import { forgetIdempotencyKey, idempotencyKey } from '../../lib/idempotency';
 import { useNavigating } from '../../lib/navigating';
@@ -14,7 +15,7 @@ import { generateTotpSecret, totpProvisioningUri } from '../../lib/totp';
 
 type User = { id: string; username: string; email: string | null; display_name: string; is_global_administrator: boolean; status: 'active' | 'suspended'; revision: number };
 const props = defineProps<{
-  user: { username: string; display_name: string; is_global_administrator: boolean } | null; users: User[];
+  user: { username: string; display_name: string; is_global_administrator: boolean } | null; roles: RoleCatalog; users: User[];
   nextCursor?: string | null; listComplete?: boolean; serverState: 'ready' | 'unavailable'; success?: string | null;
 }>();
 const createOpen = ref(false);
@@ -25,7 +26,11 @@ const errors = computed(() => form.errors as Record<string, string>);
 const provisioningUri = computed(() => totpProvisioningUri(form.username || 'novo-usuario', form.totp_secret_base32));
 // Só há número quando o dado existe: a lista é paginada, então a contagem de administradores globais
 // só aparece quando a página cobre todas as contas. Papéis locais dependem de cada organização e não são contados aqui.
-const counts = computed(() => (props.listComplete ? { global: props.users.filter((account) => account.is_global_administrator).length } : {}));
+const counts = computed(() => {
+  const result: Record<string, number> = {};
+  if (props.listComplete) result.global_administrator = props.users.filter((account) => account.is_global_administrator).length;
+  return result;
+});
 
 function newEnrollment(): void {
   form.reset('username', 'email', 'display_name', 'password', 'password_confirmation', 'totp_code');
@@ -60,7 +65,7 @@ function changeStatus(account: User): void {
 <template>
   <AppLayout title="Usuários e permissões" subtitle="Contas da instalação e papéis fixos" :user="user" :server-state="serverState">
     <div class="screen" data-screen-label="Usuários e permissões">
-      <RoleCards :counts="counts" count-hint="Administradores globais na instalação" />
+      <AccessRoleCards :roles="roles" :counts="counts" count-hint="Administradores globais na instalação" />
 
       <div class="section-head">
         <h2 class="section-title">Contas <span v-if="listComplete" class="section-count">· {{ users.length }}</span></h2>
@@ -88,13 +93,15 @@ function changeStatus(account: User): void {
             <div v-for="account in users" :key="account.id" class="row" role="row">
               <span class="person" role="cell">
                 <span class="person-avatar" aria-hidden="true">{{ initials(account.display_name) }}</span>
-                <span class="person-copy"><span class="person-name">{{ account.display_name }}</span><span class="person-sub">{{ account.username }}<template v-if="account.email"> · {{ account.email }}</template></span></span>
+                <span class="person-copy"><Link class="person-name" :href="`/users/${encodeURIComponent(account.id)}`">{{ account.display_name }}</Link><span class="person-sub">{{ account.username }}<template v-if="account.email"> · {{ account.email }}</template></span></span>
               </span>
-              <span class="c-role" role="cell"><span v-if="account.is_global_administrator" class="pill-role">Administrador global</span><span v-else class="pill-role muted">Sem acesso global</span></span>
+              <span class="c-role" role="cell"><span v-if="account.is_global_administrator" class="pill-role">{{ roleName(roles.data, 'global_administrator') }}</span><span v-else class="pill-role muted">Sem acesso global</span></span>
               <span class="c-state" role="cell"><StatusPill :tone="account.status === 'active' ? 'ok' : 'warn'" :label="account.status === 'active' ? 'Ativa' : 'Suspensa'" /></span>
               <span class="c-menu" role="cell">
                 <Dropdown :label="`Ações de ${account.username}`" menu>
-                  <template #default="{ close }"><button class="menu-item" type="button" role="menuitem" :data-danger="account.status === 'active' || undefined" @click="close(); changeStatus(account)">{{ account.status === 'active' ? 'Suspender conta' : 'Reativar conta' }}</button></template>
+                  <template #default="{ close }">
+                    <Link class="menu-item" role="menuitem" :href="`/users/${encodeURIComponent(account.id)}`" @click="close()">Ver detalhes e sessões</Link>
+                    <button class="menu-item" type="button" role="menuitem" :data-danger="account.status === 'active' || undefined" @click="close(); changeStatus(account)">{{ account.status === 'active' ? 'Suspender conta' : 'Reativar conta' }}</button></template>
                 </Dropdown>
               </span>
             </div>
@@ -125,7 +132,7 @@ function changeStatus(account: User): void {
             <FieldError id="account-totp_code-error" :message="errors.totp_code" />
             <details><summary>URI de configuração manual</summary><code class="enrollment-uri">{{ provisioningUri }}</code></details>
           </section>
-          <label class="check wide"><input v-model="form.is_global_administrator" type="checkbox"> Administrador global (acesso auditado a todas as organizações)</label>
+          <label class="check wide"><input v-model="form.is_global_administrator" type="checkbox"> {{ roleName(roles.data, 'global_administrator') }} (acesso auditado a todas as organizações)</label>
           <p class="field-hint wide">A senha e o segredo TOTP são enviados somente ao SERVER para validação e persistência cifrada. O formulário nunca os recupera do servidor.</p>
           <p v-if="errors.user" class="notice wide" data-tone="err" role="alert">{{ errors.user }}</p>
         </div>

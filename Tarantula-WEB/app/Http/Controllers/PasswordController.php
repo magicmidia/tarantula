@@ -3,6 +3,9 @@
 namespace App\Http\Controllers;
 
 use App\Services\ServerApi;
+use App\Support\RoleCatalog;
+use App\Support\ServerPage;
+use Illuminate\Http\Client\Response as ServerResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Validator;
@@ -22,6 +25,9 @@ class PasswordController extends Controller
                 'serverState' => 'unavailable',
                 'mustChangePassword' => $this->pendingChange($request),
                 'passwordCheck' => null,
+                'sessions' => ServerPage::from(null),
+                'ownGrants' => ServerPage::from(null) + ['more' => false],
+                'roles' => RoleCatalog::from(null),
                 'success' => $request->session()->get('success'),
             ]);
         }
@@ -37,7 +43,40 @@ class PasswordController extends Controller
             'mustChangePassword' => $user !== null ? ($user['must_change_password'] ?? false) === true : $this->pendingChange($request),
             'passwordCheck' => $user !== null ? $this->installationCheck($request, $api, $user) : null,
             'success' => $request->session()->get('success'),
-        ]);
+        ] + $this->ownAccess($request, $api, $user));
+    }
+
+    /**
+     * W1: sessões da própria conta, as próprias permissões de operação e o catálogo de papéis (para os rótulos). Com a troca
+     * de senha pendente o SERVER recusa tudo isto (403), então nem se pergunta e o estado diz `blocked`.
+     *
+     * @param  array<string,mixed>|null  $user
+     * @return array<string,mixed>
+     */
+    private function ownAccess(Request $request, ServerApi $api, ?array $user): array
+    {
+        $blocked = ['state' => 'blocked', 'data' => [], 'nextCursor' => null];
+        if ($user === null || ($user['must_change_password'] ?? false) === true) {
+            return ['sessions' => $blocked, 'ownGrants' => $blocked + ['more' => false], 'roles' => RoleCatalog::from(null)];
+        }
+        $sessionsQuery = http_build_query(array_filter(['limit' => 50, 'cursor' => ServerPage::cursor($request->query('sessions_cursor'))]));
+        try {
+            $results = $api->getMany((string) $request->session()->get('server_token'), [
+                'sessions' => '/api/v1/auth/sessions?'.$sessionsQuery,
+                'grants' => '/api/v1/auth/me/grants?limit=100',
+                'roles' => '/api/v1/roles',
+            ]);
+        } catch (\Throwable) {
+            $results = [];
+        }
+        $grants = $results['grants'] ?? null;
+
+        return [
+            'sessions' => ServerPage::from($results['sessions'] ?? null),
+            // ponytail: primeira página (100); `more` avisa que há outras. Paginar quando alguém acumular mais permissões.
+            'ownGrants' => ServerPage::from($grants) + ['more' => $grants instanceof ServerResponse && is_string($grants->json('next_cursor')) && $grants->json('next_cursor') !== ''],
+            'roles' => RoleCatalog::from($results['roles'] ?? null),
+        ];
     }
 
     private function pendingChange(Request $request): bool
