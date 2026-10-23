@@ -1,0 +1,25 @@
+{
+  "http_method": "GET",
+  "results": {
+    "version": "v7.4.0",
+    "build": 0,
+    "serial": "FGSIM0000000001",
+    "hostname": "SIM-FGT-01",
+    "model_name": "FortiGate-SIMULATED",
+    "model": "FortiGate-SIMULATED",
+    "ha_mode": "standalone",
+    "current_time": "2026-10-23 09:00:00",
+    "cpu": 3,
+    "mem": 41,
+    "disk_usage": 12
+  },
+  "vdom": "root",
+  "path": "system",
+  "name": "status",
+  "action": "",
+  "status": "success",
+  "serial": "FGSIM0000000001",
+  "version": "v7.4.0",
+  "build": 0,
+  "http_status": 200
+}

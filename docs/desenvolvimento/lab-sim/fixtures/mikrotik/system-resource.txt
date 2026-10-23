@@ -1,0 +1,10 @@
+                   uptime: 3w2d4h11m (simulado)
+                  version: 7.15 (simulado)
+               build-time: 2026-08-01 10:00:00 (sintetico)
+          factory-software: 7.1
+             free-memory: 512.0MiB
+            total-memory: 1024.0MiB
+                      cpu: x86_64 (simulado)
+                cpu-count: 2
+               board-name: SIM-CHR (sintetico)
+                 platform: MikroTik (simulado)
