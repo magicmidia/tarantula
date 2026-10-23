@@ -1,34 +1,16 @@
 //! 01R-T4: the fixed role catalog (DEC-066/069/122), served by the SERVER for the WEB and the
-//! CLI. It is computed from the matrix of the `authorization` module (not yet what every route
-//! checks, 01R-T5), so the two cannot drift apart. Real PostgreSQL for the HTTP part; the matrix check needs no database.
+//! CLI. It is computed from `authorization::role_rule`, the table `authorization::require` enforces,
+//! so the two cannot drift apart. Real PostgreSQL for the HTTP part.
 
 mod common;
 mod trilha_a;
 
 use axum::http::StatusCode;
 use serde_json::{Value, json};
-use tarantula_server::authorization::{Action, OrganizationRole, Principal, authorize};
+use tarantula_server::authorization::{Capability, OrganizationRole, RoleRule, role_rule};
 use trilha_a::{assert_problem, ctx, key};
 
 const ROLES: &str = "/api/v1/roles";
-
-/// The stable permission id of every `Action`, in the order of the catalog.
-const PERMISSIONS: [(Action, &str); 14] = [
-    (Action::ReadAssets, "asset.read"),
-    (Action::CreateAsset, "asset.create"),
-    (Action::UpdateAsset, "asset.update"),
-    (Action::DeleteAsset, "asset.delete"),
-    (Action::ManageMembership, "membership.manage"),
-    (Action::AssignLocalRole, "membership.assign_role"),
-    (Action::ManagePolicies, "policy.manage"),
-    (Action::ManageOrganization, "organization.manage"),
-    (Action::SuspendOrganization, "organization.suspend"),
-    (Action::Collect, "collection.run"),
-    (Action::OpenTerminal, "terminal.open"),
-    (Action::Discover, "discovery.run"),
-    (Action::RequestManualCorrection, "correction.request"),
-    (Action::ConfirmManualCorrection, "correction.confirm"),
-];
 
 fn permission<'a>(role: &'a Value, id: &str) -> Option<&'a Value> {
     role["permissions"]
@@ -142,7 +124,7 @@ async fn the_password_change_gate_closes_the_catalog_like_everything_else() {
 }
 
 #[tokio::test]
-async fn the_catalog_is_computed_from_the_authorization_matrix() {
+async fn the_catalog_is_computed_from_the_enforced_role_table() {
     let Some(c) = ctx().await else { return };
     let (_, id) = c.user("rl-matrix", true).await;
     let token = c.session(&id).await;
@@ -150,19 +132,20 @@ async fn the_catalog_is_computed_from_the_authorization_matrix() {
     let data = reply.2["data"].as_array().unwrap();
     let find = |id: &str| data.iter().find(|role| role["id"] == id).unwrap();
 
-    // Global administrator: every permission, always audited (DEC-060).
+    // Global administrator: every capability, always audited (DEC-060).
     let global = find("global_administrator");
     assert_eq!(
         global["permissions"].as_array().unwrap().len(),
-        PERMISSIONS.len()
+        Capability::ALL.len()
     );
-    for (action, id) in PERMISSIONS {
-        assert!(authorize(&Principal::global_administrator(), "x", action, false).is_ok());
-        let entry = permission(global, id).unwrap_or_else(|| panic!("{id} missing"));
+    for capability in Capability::ALL {
+        let entry = permission(global, capability.name())
+            .unwrap_or_else(|| panic!("{} missing", capability.name()));
         assert_eq!(
             (entry["access"].as_str(), entry["audited"].as_bool()),
             (Some("allowed"), Some(true)),
-            "{id}"
+            "{}",
+            capability.name()
         );
         assert!(
             entry["label"]
@@ -170,7 +153,7 @@ async fn the_catalog_is_computed_from_the_authorization_matrix() {
                 .is_some_and(|label| !label.is_empty())
         );
     }
-    // Organization roles: exactly what `authorize` allows, or allows with an explicit grant.
+    // Organization roles: exactly what `role_rule` allows, or allows with an explicit grant.
     for (role, catalog_id) in [
         (
             OrganizationRole::OrganizationAdministrator,
@@ -179,20 +162,17 @@ async fn the_catalog_is_computed_from_the_authorization_matrix() {
         (OrganizationRole::Operator, "operator"),
         (OrganizationRole::Reader, "reader"),
     ] {
-        let principal = Principal::organization_user(role, "x");
         let entry = find(catalog_id);
         let mut expected = Vec::new();
-        for (action, id) in PERMISSIONS {
-            let access = match (
-                authorize(&principal, "x", action, false).is_ok(),
-                authorize(&principal, "x", action, true).is_ok(),
-            ) {
-                (true, _) => Some("allowed"),
-                (false, true) => Some("grant_required"),
-                (false, false) => None,
-            };
-            if let Some(access) = access {
-                expected.push((id.to_owned(), access.to_owned()));
+        for capability in Capability::ALL {
+            match role_rule(role, capability) {
+                RoleRule::Allowed => {
+                    expected.push((capability.name().to_owned(), "allowed".to_owned()))
+                }
+                RoleRule::NeedsGrant(_) => {
+                    expected.push((capability.name().to_owned(), "grant_required".to_owned()))
+                }
+                RoleRule::Denied => {}
             }
         }
         let listed: Vec<(String, String)> = entry["permissions"]
@@ -229,11 +209,23 @@ async fn the_catalog_is_computed_from_the_authorization_matrix() {
         "operators configure no policies"
     );
     assert!(permission(find("reader"), "asset.create").is_none());
-    assert!(permission(find("organization_administrator"), "organization.suspend").is_none());
-    assert_eq!(
-        permission(find("organization_administrator"), "membership.assign_role").unwrap()["access"],
-        "allowed"
-    );
+    assert!(permission(find("organization_administrator"), "organization.manage").is_none());
+    for administrator_only in [
+        "asset.reclassify",
+        "asset.list_deleted",
+        "policy.manage",
+        "membership.manage",
+    ] {
+        assert_eq!(
+            permission(find("organization_administrator"), administrator_only).unwrap()["access"],
+            "allowed",
+            "{administrator_only}"
+        );
+        assert!(
+            permission(find("operator"), administrator_only).is_none(),
+            "{administrator_only}"
+        );
+    }
 }
 
 #[tokio::test]

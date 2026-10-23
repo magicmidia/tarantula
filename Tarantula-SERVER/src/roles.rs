@@ -1,20 +1,16 @@
 //! The fixed role catalog (01R-T4, DEC-066/069/122): `GET /roles`. The v1 has four system roles and
 //! no custom ones, so this is data, not configuration. The permissions of each role are COMPUTED
-//! from the matrix of the `authorization` module (`authorization::authorize`). That module is not
-//! yet what every route checks (each route still applies its own rule until the central
-//! authorization of 01R-T5), so the catalog describes the approved matrix, not a guarantee about
-//! each operation. `assignable_local_role` is also what a membership accepts, so there is one list
-//! of roles to assign.
-//!
-//! The only coupling to the matrix is `access`; when `authorization` is reworked (01R-T5) that
-//! function is the single place to adapt.
+//! from the very table the SERVER enforces (`authorization::role_rule`, used by
+//! `authorization::require`), so the catalog cannot drift from what the routes decide.
+//! `assignable_local_role` is also what a membership accepts, so there is one list of roles to
+//! assign.
 
 use axum::{Json, Router, extract::State, http::HeaderMap, routing::get};
 use serde::Serialize;
 
 use crate::{
     auth::{authenticate, bearer_hash, refresh_session, set_context},
-    authorization::{Action, OrganizationRole, Principal, authorize},
+    authorization::{Capability, OrganizationRole, RoleRule, role_rule},
     http::{AppState, Problem},
 };
 
@@ -63,55 +59,29 @@ const ROLES: [RoleDef; 4] = [
     },
 ];
 
-/// Stable permission ids and labels, in the order of the catalog.
-const PERMISSIONS: [(Action, &str, &str); 14] = [
-    (Action::ReadAssets, "asset.read", "Consultar ativos"),
-    (Action::CreateAsset, "asset.create", "Cadastrar ativos"),
-    (Action::UpdateAsset, "asset.update", "Editar ativos"),
-    (Action::DeleteAsset, "asset.delete", "Excluir ativos"),
-    (
-        Action::ManageMembership,
-        "membership.manage",
-        "Gerenciar membros",
-    ),
-    (
-        Action::AssignLocalRole,
-        "membership.assign_role",
-        "Atribuir papéis locais",
-    ),
-    (
-        Action::ManagePolicies,
-        "policy.manage",
-        "Gerenciar políticas",
-    ),
-    (
-        Action::ManageOrganization,
-        "organization.manage",
-        "Administrar a organização",
-    ),
-    (
-        Action::SuspendOrganization,
-        "organization.suspend",
-        "Suspender organizações",
-    ),
-    (Action::Collect, "collection.run", "Executar coletas"),
-    (
-        Action::OpenTerminal,
-        "terminal.open",
-        "Abrir terminal remoto",
-    ),
-    (Action::Discover, "discovery.run", "Iniciar descoberta"),
-    (
-        Action::RequestManualCorrection,
-        "correction.request",
-        "Solicitar correção manual",
-    ),
-    (
-        Action::ConfirmManualCorrection,
-        "correction.confirm",
-        "Confirmar correção manual",
-    ),
-];
+/// The Portuguese label of each capability; its stable id is `Capability::name`.
+fn label(capability: Capability) -> &'static str {
+    match capability {
+        Capability::AssetRead => "Consultar ativos",
+        Capability::AssetCreate => "Cadastrar ativos",
+        Capability::AssetUpdate => "Editar ativos",
+        Capability::AssetDelete => "Excluir ativos",
+        Capability::AssetRestore => "Restaurar ativos excluídos",
+        Capability::AssetReclassify => "Alterar tags e site de ativos existentes",
+        Capability::AssetListDeleted => "Listar ativos excluídos",
+        Capability::SiteRead => "Consultar sites",
+        Capability::SiteManage => "Gerenciar sites",
+        Capability::StatusScheduleManage => "Gerenciar agendas de status",
+        Capability::OperatorGrantManage => "Conceder permissões de operador",
+        Capability::MembershipManage => "Gerenciar membros e papéis locais",
+        Capability::PolicyManage => "Gerenciar políticas",
+        Capability::OrganizationManage => "Administrar organizações",
+        Capability::CollectionRun => "Executar coletas",
+        Capability::DiscoveryRun => "Iniciar descoberta",
+        Capability::TerminalOpen => "Abrir terminal remoto",
+        Capability::ChangeApply => "Aplicar mudanças",
+    }
+}
 
 /// Whether a membership may take this role: the roles of the catalog that are local.
 pub(crate) fn assignable_local_role(id: &str) -> bool {
@@ -145,16 +115,17 @@ struct Catalog {
     data: Vec<RoleView>,
 }
 
-/// What the matrix says about `principal` for `action`: allowed, allowed only with an explicit
-/// grant, or not at all.
-fn access(principal: &Principal, action: Action) -> Option<(&'static str, bool)> {
-    match (
-        authorize(principal, "catalog", action, false),
-        authorize(principal, "catalog", action, true),
-    ) {
-        (Ok(decision), _) => Some(("allowed", decision.audit_required)),
-        (Err(_), Ok(decision)) => Some(("grant_required", decision.audit_required)),
-        (Err(_), Err(_)) => None,
+/// What the SERVER enforces for `role` and `capability`: allowed, allowed only with an explicit
+/// grant, or not at all. The global administrator (`None`) is admitted for everything, and its
+/// cross-organization use is audited (DEC-060, `authorization::require`).
+fn access(role: Option<OrganizationRole>, capability: Capability) -> Option<(&'static str, bool)> {
+    match role {
+        None => Some(("allowed", true)),
+        Some(role) => match role_rule(role, capability) {
+            RoleRule::Allowed => Some(("allowed", false)),
+            RoleRule::NeedsGrant(_) => Some(("grant_required", false)),
+            RoleRule::Denied => None,
+        },
     }
 }
 
@@ -162,29 +133,23 @@ fn catalog() -> Catalog {
     Catalog {
         data: ROLES
             .iter()
-            .map(|role| {
-                let principal = match role.local {
-                    None => Principal::global_administrator(),
-                    Some(local) => Principal::organization_user(local, "catalog"),
-                };
-                RoleView {
-                    id: role.id,
-                    name: role.name,
-                    description: role.description,
-                    scope: role.scope,
-                    assignable: role.local.is_some(),
-                    permissions: PERMISSIONS
-                        .iter()
-                        .filter_map(|(action, id, label)| {
-                            access(&principal, *action).map(|(access, audited)| PermissionView {
-                                id,
-                                label,
-                                access,
-                                audited,
-                            })
+            .map(|role| RoleView {
+                id: role.id,
+                name: role.name,
+                description: role.description,
+                scope: role.scope,
+                assignable: role.local.is_some(),
+                permissions: Capability::ALL
+                    .iter()
+                    .filter_map(|capability| {
+                        access(role.local, *capability).map(|(access, audited)| PermissionView {
+                            id: capability.name(),
+                            label: label(*capability),
+                            access,
+                            audited,
                         })
-                        .collect(),
-                }
+                    })
+                    .collect(),
             })
             .collect(),
     }

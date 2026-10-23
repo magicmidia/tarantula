@@ -16,12 +16,25 @@ use serde::Serialize;
 use sqlx::PgPool;
 use std::{collections::BTreeMap, sync::Arc};
 
+/// Seconds since the Unix epoch used by authorization windows (operator grants, T-04). The
+/// production clock reads the system time; tests inject their own with `AppState::with_clock`.
+pub(crate) type Clock = Arc<dyn Fn() -> i64 + Send + Sync>;
+
+fn system_clock() -> Clock {
+    Arc::new(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_secs() as i64)
+    })
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub(crate) database: PgPool,
     pub(crate) totp_key: Option<[u8; 32]>,
     pub(crate) password_blocklist: Option<SignedPasswordBlocklist>,
     pub(crate) outbound_checks: OutboundChecks,
+    pub(crate) clock: Clock,
 }
 
 impl AppState {
@@ -31,6 +44,7 @@ impl AppState {
             totp_key: None,
             password_blocklist: None,
             outbound_checks: OutboundChecks::production(),
+            clock: system_clock(),
         }
     }
 
@@ -40,7 +54,19 @@ impl AppState {
             totp_key: Some(key),
             password_blocklist: None,
             outbound_checks: OutboundChecks::production(),
+            clock: system_clock(),
         }
+    }
+
+    /// Replaces the clock that decides authorization windows. Sessions and rate limits keep using
+    /// the database clock; only grant validity follows this one.
+    pub fn with_clock(mut self, clock: impl Fn() -> i64 + Send + Sync + 'static) -> Self {
+        self.clock = Arc::new(clock);
+        self
+    }
+
+    pub(crate) fn now(&self) -> i64 {
+        (self.clock)()
     }
 
     pub fn with_password_blocklist(mut self, blocklist: SignedPasswordBlocklist) -> Self {
@@ -65,11 +91,13 @@ pub fn router(state: AppState) -> Router {
         .nest("/api/v1", crate::agent_enrollment::routes())
         .nest("/api/v1", crate::assets::routes())
         .nest("/api/v1", crate::instance::routes())
+        .nest("/api/v1", crate::operator_grants::routes())
         .nest("/api/v1", crate::organizations::routes())
         .nest("/api/v1", crate::password_check::routes())
         .nest("/api/v1", crate::recovery_material::routes())
         .nest("/api/v1", crate::roles::routes())
         .nest("/api/v1", crate::sessions::routes())
+        .nest("/api/v1", crate::sites::routes())
         .nest("/api/v1", crate::users::routes())
         .with_state(state)
 }
@@ -382,7 +410,7 @@ impl Problem {
         Self::database_unavailable()
     }
 
-    fn new(
+    pub(crate) fn new(
         status: StatusCode,
         title: &'static str,
         detail: &'static str,

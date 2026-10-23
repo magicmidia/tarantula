@@ -982,7 +982,7 @@ paths:
       operationId: summarizeOrganizationAssets
       summary: Inventory aggregates for the overview
       description: >-
-        Counts computed in the database for the organization: total, per administrative status,
+        Counts computed in the database for the organization's live (not deleted) assets: total, per administrative status,
         per observed status and per vendor. Same authorization, row-level security and session
         refresh as the listing. Read audit (DEC-105): it records `asset.summarized` only when a global
         administrator reads an organization they have no active membership in (a membership in a
@@ -1014,7 +1014,7 @@ paths:
       operationId: listOrganizationAssets
       summary: List assets using organization-scoped keyset pagination
       description: >-
-        Read audit (DEC-105), same rule as the summary: it records `asset.listed` only when a global
+        Logically deleted assets never appear unless `deleted=only`. Read audit (DEC-105), same rule as the summary: it records `asset.listed` only when a global
         administrator reads an organization they have no active membership in (a membership in a
         suspended organization does not count); member reads leave
         no event.
@@ -1031,7 +1031,7 @@ paths:
         - name: q
           in: query
           required: false
-          description: Literal case-insensitive search in hostname, display name, management IP, vendor, model or site.
+          description: Literal case-insensitive search in hostname, display name, management IP, vendor, model or the NAME of the site.
           schema: { type: string, maxLength: 128 }
         - name: status
           in: query
@@ -1041,6 +1041,38 @@ paths:
           in: query
           required: false
           schema: { type: string, enum: [unknown, reachable, unreachable, degraded, auth_failed, collection_failed] }
+        - name: tag
+          in: query
+          required: false
+          description: An exact tag (case-sensitive), at most 64 characters.
+          schema: { type: string, maxLength: 64 }
+        - name: site_id
+          in: query
+          required: false
+          description: Assets of this site of the organization; a site of another organization matches nothing.
+          schema: { type: string }
+        - name: vendor
+          in: query
+          required: false
+          description: The vendor compared without regard to case (the spelling groups of the summary), at most 160 characters.
+          schema: { type: string, maxLength: 160 }
+        - name: sort
+          in: query
+          required: false
+          description: >-
+            Column, with a leading `-` for descending. Every ordering is total (ties are broken by id),
+            so descending is the exact reverse of ascending. The cursor belongs to the ordering it came
+            from: reusing it with another `sort` answers `400` (`errors.cursor = invalid_format`).
+          schema: { type: string, enum: [hostname, '-hostname', vendor, '-vendor', status, '-status', updated_at, '-updated_at'], default: hostname }
+        - name: deleted
+          in: query
+          required: false
+          description: >-
+            `exclude` (default) never returns a logically deleted asset; `only` lists the deleted ones
+            (P-11) and is the administrators' view: the organization administrator and the global
+            administrator. An operator (whatever grants they hold) and a reader answer 403: a narrow
+            grant could not be honoured by a listing that would show other people's deletions.
+          schema: { type: string, enum: [exclude, only], default: exclude }
       responses:
         '200':
           description: Assets and optional next-page cursor.
@@ -1087,9 +1119,70 @@ paths:
         in: path
         required: true
         schema: { type: string }
+    get:
+      operationId: getOrganizationAsset
+      summary: Read one asset
+      description: >-
+        Any member (Reader included). A logically deleted asset answers 404 here. Read audit
+        (DEC-105): `asset.read` only for a global administrator without an active vinculo.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The asset.
+          headers:
+            ETag: { schema: { type: string, example: '"3"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Asset' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    delete:
+      operationId: deleteOrganizationAsset
+      summary: Logically delete a decommissioned asset (DEC-075, P-11)
+      description: >-
+        Needs the capability `AssetDelete`: administrators by role; an operator only with an
+        `asset.delete` grant that covers THIS asset (organization, site, tag or asset scope, in its
+        window), otherwise 403; readers never. The asset must be in the `decommissioned` state
+        (`409 asset_not_decommissioned`) and the supplied revision must be the current one (412).
+        The row is kept (history, schedules) for the retention (90 days by default, then
+        `purge_deleted_assets()` removes it), it leaves every list, the summary, the detail and the
+        edit path, and its hostname can be used again at once. The audit event `asset.deleted` names
+        the grant that authorized an operator. Repeating the request with the same Idempotency-Key
+        returns the first answer. A deleted or missing asset answers 404 to whoever may not delete it
+        (a 403 would confirm that it exists).
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      responses:
+        '200':
+          description: The deleted asset (`deleted_at_unix_seconds` set, revision incremented).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Asset' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
     patch:
       operationId: updateOrganizationAsset
       summary: Edit an asset with optimistic revision and idempotency checks
+      description: >-
+        CHANGING the `tags`, the `site` or the `site_id` of an EXISTING asset (also by
+        `clear_fields`) takes the capability `AssetReclassify`: the organization and the global
+        administrator only. An operator who attempts it answers 403 and nothing in the request is
+        applied. Only a difference counts: sending the stored tags (in any order), the stored site,
+        or clearing a site the asset does not have changes nothing, so a form that always sends the
+        whole classification keeps working for an operator. Tags and site are what operator grants are scoped by, so an operator who could
+        change them could move an asset into their own grant. Every other field stays editable by an
+        operator, and on creation an operator may set both. A logically deleted asset answers 404.
       security: [{ bearerAuth: [] }]
       parameters:
         - name: If-Match
@@ -1119,6 +1212,37 @@ paths:
         '412': { $ref: '#/components/responses/Problem' }
         '413': { $ref: '#/components/responses/Problem' }
         '428': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/assets/{assetId}/restore:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: assetId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: restoreOrganizationAsset
+      summary: Undo a logical deletion
+      description: >-
+        Needs `AssetRestore`: administrators by role; an operator with an `asset.delete` grant that
+        covers the asset (the grant is held with a share lock until the request commits). The asset returns `decommissioned` and visible. `409 asset_not_deleted` when
+        it is not deleted; `409 hostname_in_use` while another live asset has taken its hostname; 412
+        for a stale revision. To anyone who may not restore it, a deleted asset looks like an id that
+        never existed (404).
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      responses:
+        '200':
+          description: The restored asset (revision incremented).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Asset' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
   /organizations/{organizationId}/status-schedules:
     parameters:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
@@ -1320,6 +1444,380 @@ paths:
         '412': { $ref: '#/components/responses/Problem' }
         '428': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
+  /auth/me/grants:
+    get:
+      operationId: listMyOperatorGrants
+      summary: The caller's own operator grants that can be used or will be
+      description: >-
+        "What may I do?" (01R-T5). Lists only grants of the authenticated user that are not revoked,
+        have not ended, and whose vinculo is still an active operator vinculo of an active
+        organization, so a grant of a suspended organization or of a lost vinculo is not shown. Own data
+        across organizations: not audited (DEC-105). `state` is `active` inside the window and
+        `scheduled` before it starts.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
+      responses:
+        '200':
+          description: Own grants, newest first.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OperatorGrantPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/operator-grants:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listOperatorGrants
+      summary: List the operator grants of an organization
+      description: >-
+        Global administrator or administrator of the organization (`authorization::require`,
+        capability OperatorGrantManage); operators and readers answer 403, an organization the caller
+        cannot see answers 404. Newest first with a keyset cursor. `state` is computed with the
+        SERVER clock: `scheduled`, `active`, `expired` or `revoked`. Read audit (DEC-105):
+        `operator_grant.listed` only for a global administrator without an active vinculo.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
+        - { name: user_id, in: query, required: false, schema: { type: string, maxLength: 64 } }
+        - { name: capability, in: query, required: false, schema: { $ref: '#/components/schemas/GrantCapability' } }
+        - { name: state, in: query, required: false, schema: { type: string, enum: [scheduled, active, expired, revoked] } }
+      responses:
+        '200':
+          description: Grants.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OperatorGrantPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: createOperatorGrant
+      summary: Give an operator an explicit, scoped, time-boxed permission
+      description: >-
+        DEC-074/075, P-10. The holder must be an ACTIVE OPERATOR vinculo of an active account of this
+        organization (`errors.user_id = not_operator` otherwise: readers, administrators, other
+        organizations, suspended accounts and unknown ids look the same). Nobody grants to themself
+        (403), not even a global administrator. `valid_until_unix_seconds` is mandatory and bounded:
+        in the future (`expired`), after the start (`before_start`), and both its length and its
+        horizon within the effective ceiling (`exceeds_ceiling`): the installation ceiling is 90 days
+        and the organization can only lower it per capability. `valid_from_unix_seconds` defaults to
+        now and may be at most 5 minutes in the past (`out_of_range`). A `site` scope needs an existing
+        site of this organization (`unknown_site`) and an `asset` scope an existing asset of it (`unknown_asset`).
+        The free-text `reason` is stored but never copied into audit details.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OperatorGrantInput' }
+      responses:
+        '201':
+          description: Grant created; a replay of the same key and content returns the same grant.
+          headers:
+            ETag: { schema: { type: string, example: '"1"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OperatorGrant' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/operator-grants/{grantId}:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: grantId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getOperatorGrant
+      summary: Read one operator grant
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The grant.
+          headers:
+            ETag: { schema: { type: string, example: '"2"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OperatorGrant' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    patch:
+      operationId: updateOperatorGrant
+      summary: Change the end or the reason of an unrevoked grant
+      description: >-
+        Capability, scope, holder and start never change (create a new grant instead). A new end is
+        checked like a creation, counting the length from the ORIGINAL start. A revoked grant answers
+        409 `grant_revoked`; nobody edits a grant that gives them permissions (403).
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/OperatorGrantPatch' }
+      responses:
+        '200':
+          description: Grant updated; the revision is incremented.
+          headers:
+            ETag: { schema: { type: string, example: '"3"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OperatorGrant' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    delete:
+      operationId: revokeOperatorGrant
+      summary: Revoke a grant (immediate and final)
+      description: >-
+        The very next authorization decision no longer finds the grant. The row stays as history
+        (`state: revoked`, `revoked_cause: administrator`). A grant is also revoked automatically,
+        with `revoked_cause: membership_changed`, when its holder's operator vinculo is revoked or
+        stops being an operator; reactivating the vinculo does not bring it back.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      responses:
+        '200':
+          description: Grant revoked.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OperatorGrant' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/operator-grant-limits:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listOperatorGrantLimits
+      summary: Ceilings and defaults of operator grants for the five capabilities
+      description: >-
+        P-10: installation ceiling 90 days; defaults 30 days for collection and discovery, 8 hours for
+        terminal, 24 hours for applying changes (and, conservatively, for deleting assets, which P-10
+        does not list). `default_seconds` is what a client proposes; the API still requires an explicit
+        end. `effective_max_seconds` is the installation ceiling lowered by the organization's own limit.
+        The catalog is fixed and tiny (exactly one row per grantable capability, five), so it is not
+        paginated: there is no cursor and no `data`/`next_cursor` envelope by design (PAG-01/02 do
+        not apply). The limits carry no revision: each is an absolute value set by `PUT`, which needs
+        no `If-Match`.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: One row per capability.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: { type: array, items: { $ref: '#/components/schemas/OperatorGrantLimit' } }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/operator-grant-limits/{capability}:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: capability, in: path, required: true, schema: { $ref: '#/components/schemas/GrantCapability' } }
+    put:
+      operationId: setOperatorGrantLimit
+      summary: Lower (or restore) the organization's ceiling for one capability
+      description: >-
+        An absolute replacement between 60 seconds and the installation ceiling (90 days): an
+        organization can lower the ceiling and never raise it (`errors.max_seconds = out_of_range`).
+        Idempotency-Key only (the value is absolute, so no If-Match). It bounds grants created or
+        extended afterwards; it does not shorten grants already issued, which are revoked explicitly.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [max_seconds]
+              properties:
+                max_seconds: { type: integer, minimum: 60, maximum: 7776000 }
+      responses:
+        '200':
+          description: The limit row after the change.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OperatorGrantLimit' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/sites:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listSites
+      summary: List the sites of an organization
+      description: >-
+        Any active member of an active organization (Reader, Operator, administrators); a global
+        administrator reading without a vinculo leaves `site.listed` (DEC-105). Ordered by
+        lower(name), id with a keyset cursor; `q` is a literal case-insensitive substring of the name.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
+        - { name: q, in: query, required: false, schema: { type: string, maxLength: 128 } }
+      responses:
+        '200':
+          description: Sites and optional next-page cursor.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SitePage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: createSite
+      summary: Create a site (global or organization administrator)
+      description: >-
+        The name is unique per organization without regard to case (`409 site_name_exists`). `cidrs`
+        are canonical networks without host bits, at most 32, no duplicates.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SiteInput' }
+      responses:
+        '201':
+          description: Site created; a replay of the same key and content returns the same site.
+          headers:
+            ETag: { schema: { type: string, example: '"1"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Site' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/sites/{siteId}:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: siteId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getSite
+      summary: Read one site
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The site.
+          headers:
+            ETag: { schema: { type: string, example: '"2"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Site' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    patch:
+      operationId: updateSite
+      summary: Rename a site or change its description or networks
+      description: >-
+        Omitted fields stay; `cidrs` replaces the whole list (`[]` clears it); the description is
+        cleared with `clear_fields: ["description"]` (setting and clearing it together is
+        `conflicts_with_clear`).
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SitePatch' }
+      responses:
+        '200':
+          description: Site updated; the revision is incremented.
+          headers:
+            ETag: { schema: { type: string, example: '"3"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Site' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    delete:
+      operationId: deleteSite
+      summary: Delete a site that nothing uses
+      description: >-
+        `409 site_in_use` while any asset (even a deleted one still within retention) points at the
+        site or an operator grant that is still usable is scoped to it. Ended and revoked grants of
+        the site are removed with it (their events stay in the audit trail).
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      responses:
+        '200':
+          description: The deleted site.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Site' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
 components:
   parameters:
     Cursor:
@@ -1489,7 +1987,7 @@ components:
         next_cursor: { type: [string, 'null'] }
     Asset:
       type: object
-      required: [id, organization_id, hostname, display_name, status, observed_status, tags, custom_fields, revision]
+      required: [id, organization_id, hostname, display_name, status, observed_status, tags, custom_fields, revision, deleted_at_unix_seconds]
       properties:
         id: { type: string }
         organization_id: { type: string }
@@ -1501,7 +1999,8 @@ components:
         model: { type: [string, 'null'], maxLength: 160 }
         serial_number: { type: [string, 'null'], maxLength: 160 }
         os_version: { type: [string, 'null'], maxLength: 160 }
-        site: { type: [string, 'null'], maxLength: 160 }
+        site: { type: [string, 'null'], maxLength: 160, description: 'Read-only mirror of the NAME of the site `site_id` points at (01R-T6).' }
+        site_id: { type: [string, 'null'], description: 'The site of the organization this asset belongs to; composite foreign key, never another organization.' }
         rack: { type: [string, 'null'], maxLength: 160 }
         tenant: { type: [string, 'null'], maxLength: 160 }
         asset_role: { type: [string, 'null'], maxLength: 160 }
@@ -1512,6 +2011,7 @@ components:
         tags: { type: array, maxItems: 32, items: { type: string, maxLength: 64 } }
         custom_fields: { type: object, maxProperties: 128 }
         revision: { type: integer, minimum: 1 }
+        deleted_at_unix_seconds: { type: [integer, 'null'], description: 'Set only while the asset is logically deleted (visible with `deleted=only`).' }
     AssetSummary:
       type: object
       required: [total, by_status, by_observed_status, by_vendor]
@@ -1569,7 +2069,8 @@ components:
         model: { type: [string, 'null'], maxLength: 160 }
         serial_number: { type: [string, 'null'], maxLength: 160 }
         os_version: { type: [string, 'null'], maxLength: 160 }
-        site: { type: [string, 'null'], maxLength: 160 }
+        site: { type: [string, 'null'], maxLength: 160, description: 'Legacy: the NAME of an existing site of the organization, matched without case (`errors.site = unknown_site` otherwise). Prefer `site_id`; both given must agree (`conflicts_with_site_id`).' }
+        site_id: { type: [string, 'null'], description: 'Id of a site of THIS organization (`errors.site_id = unknown_site` otherwise, also for another organization''s site).' }
         rack: { type: [string, 'null'], maxLength: 160 }
         tenant: { type: [string, 'null'], maxLength: 160 }
         asset_role: { type: [string, 'null'], maxLength: 160 }
@@ -1590,7 +2091,8 @@ components:
         model: { type: [string, 'null'], maxLength: 160 }
         serial_number: { type: [string, 'null'], maxLength: 160 }
         os_version: { type: [string, 'null'], maxLength: 160 }
-        site: { type: [string, 'null'], maxLength: 160 }
+        site: { type: [string, 'null'], maxLength: 160, description: 'Legacy: the NAME of an existing site (see AssetInput).' }
+        site_id: { type: [string, 'null'], description: 'Id of a site of this organization (see AssetInput).' }
         rack: { type: [string, 'null'], maxLength: 160 }
         tenant: { type: [string, 'null'], maxLength: 160 }
         asset_role: { type: [string, 'null'], maxLength: 160 }
@@ -1599,7 +2101,7 @@ components:
         status: { type: string, enum: [planned, active, maintenance, decommissioning, decommissioned] }
         tags: { type: array, maxItems: 32, items: { type: string, maxLength: 64 } }
         custom_fields: { type: object }
-        clear_fields: { type: array, items: { type: string, enum: [management_ip, vendor, platform, model, serial_number, os_version, site, rack, tenant, asset_role, environment, criticality] } }
+        clear_fields: { type: array, items: { type: string, enum: [management_ip, vendor, platform, model, serial_number, os_version, site, site_id, rack, tenant, asset_role, environment, criticality] } }
     InstanceSettings:
       type: object
       required: [instance_name, timezone, locale, revision, updated_at_unix_seconds]
@@ -1670,6 +2172,103 @@ components:
         timezone: { type: string, maxLength: 64, description: 'IANA name such as America/Sao_Paulo; unknown names answer 400 with `errors.timezone` = `unknown_timezone`.' }
         locale: { type: string, enum: [pt-BR] }
         clear_fields: { type: array, maxItems: 1, items: { type: string, enum: [public_url] } }
+    GrantCapability:
+      type: string
+      enum: [asset.delete, collection.run, discovery.run, terminal.open, change.apply]
+    GrantScope:
+      type: object
+      required: [kind]
+      additionalProperties: false
+      description: Exactly the id that matches `kind`; any other member is rejected.
+      properties:
+        kind: { type: string, enum: [organization, site, tag, asset] }
+        site_id: { type: string, maxLength: 64 }
+        tag: { type: string, maxLength: 64 }
+        asset_id: { type: string, maxLength: 64 }
+    OperatorGrant:
+      type: object
+      required: [id, organization_id, user_id, username, capability, scope, valid_from_unix_seconds, valid_until_unix_seconds, reason, granted_by, state, revoked_at_unix_seconds, revoked_cause, revision]
+      properties:
+        id: { type: string }
+        organization_id: { type: string }
+        user_id: { type: string }
+        username: { type: string }
+        capability: { $ref: '#/components/schemas/GrantCapability' }
+        scope: { $ref: '#/components/schemas/GrantScope' }
+        valid_from_unix_seconds: { type: integer }
+        valid_until_unix_seconds: { type: integer, description: 'First second WITHOUT the permission.' }
+        reason: { type: string, maxLength: 500 }
+        granted_by: { type: string }
+        state: { type: string, enum: [scheduled, active, expired, revoked] }
+        revoked_at_unix_seconds: { type: [integer, 'null'] }
+        revoked_cause: { type: [string, 'null'], enum: [administrator, membership_changed, null] }
+        revision: { type: integer, minimum: 1 }
+    OperatorGrantPage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/OperatorGrant' } }
+        next_cursor: { type: [string, 'null'] }
+    OperatorGrantInput:
+      type: object
+      additionalProperties: false
+      required: [user_id, capability, scope, valid_until_unix_seconds, reason]
+      properties:
+        user_id: { type: string, maxLength: 64 }
+        capability: { $ref: '#/components/schemas/GrantCapability' }
+        scope: { $ref: '#/components/schemas/GrantScope' }
+        valid_from_unix_seconds: { type: integer, description: 'Defaults to now; at most 5 minutes in the past.' }
+        valid_until_unix_seconds: { type: integer }
+        reason: { type: string, minLength: 1, maxLength: 500 }
+    OperatorGrantPatch:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        valid_until_unix_seconds: { type: integer }
+        reason: { type: string, minLength: 1, maxLength: 500 }
+    OperatorGrantLimit:
+      type: object
+      required: [capability, installation_max_seconds, organization_max_seconds, effective_max_seconds, default_seconds]
+      properties:
+        capability: { $ref: '#/components/schemas/GrantCapability' }
+        installation_max_seconds: { type: integer, const: 7776000 }
+        organization_max_seconds: { type: [integer, 'null'], description: 'The organization''s own lower limit, if it set one.' }
+        effective_max_seconds: { type: integer }
+        default_seconds: { type: integer }
+    Site:
+      type: object
+      required: [id, organization_id, name, description, cidrs, revision]
+      properties:
+        id: { type: string }
+        organization_id: { type: string }
+        name: { type: string, minLength: 1, maxLength: 160 }
+        description: { type: [string, 'null'], maxLength: 500 }
+        cidrs: { type: array, maxItems: 32, items: { type: string, description: 'Canonical network, for example 10.0.0.0/8 or 2001:db8::/32.' } }
+        revision: { type: integer, minimum: 1 }
+    SitePage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/Site' } }
+        next_cursor: { type: [string, 'null'] }
+    SiteInput:
+      type: object
+      additionalProperties: false
+      required: [name]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 160 }
+        description: { type: [string, 'null'], maxLength: 500 }
+        cidrs: { type: array, maxItems: 32, items: { type: string } }
+    SitePatch:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        name: { type: string, minLength: 1, maxLength: 160 }
+        description: { type: string, minLength: 1, maxLength: 500 }
+        cidrs: { type: array, maxItems: 32, items: { type: string } }
+        clear_fields: { type: array, maxItems: 1, items: { type: string, enum: [description] } }
     Problem:
       type: object
       required: [type, title, status, detail, code]
@@ -1711,6 +2310,12 @@ components:
               - not_active
               - immutable
               - not_editable
+              - before_start
+              - exceeds_ceiling
+              - not_operator
+              - unknown_asset
+              - unknown_site
+              - conflicts_with_site_id
           examples:
             - { management_ip: invalid_ip, tags: too_many }
       examples:
