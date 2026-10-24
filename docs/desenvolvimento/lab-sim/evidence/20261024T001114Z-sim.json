@@ -1,0 +1,835 @@
+{
+  "gerado_em_utc": "20261024T001114Z",
+  "nivel": "E3 (simulador de laboratório; não é E4/E5; DEC-113)",
+  "testes_unitarios": {
+    "executados": true,
+    "codigo": 0,
+    "resumo": "OK"
+  },
+  "podman": "6.1.0",
+  "imagem": {
+    "referencia": "localhost/tarantula-sim-debian:1",
+    "id": "7ba121d89f41d13e0b5",
+    "tamanho_bytes": 190126827,
+    "fonte_sha256_16": "5bf1f34dfc599602",
+    "base": "docker.io/library/debian@sha256:7c7b2c966bc9ee8cedfeef67e0e279108992c77681fa595db4a9d65c06ccc587",
+    "pacotes": {
+      "openssh-server": "1:9.2p1-2+deb12u10",
+      "openssh-client": "1:9.2p1-2+deb12u10",
+      "snmpd": "5.9.3+dfsg-2+deb12u1",
+      "snmp": "5.9.3+dfsg-2+deb12u1",
+      "python3-minimal": "3.11.2-1+b1",
+      "python3.11-minimal": "3.11.2-6+deb12u9",
+      "libpython3.11-stdlib": "3.11.2-6+deb12u9"
+    }
+  },
+  "personas": [
+    {
+      "nome": "tarantula-sim-ssh-cisco-ios",
+      "papel": "ssh",
+      "fixture": "cisco-ios",
+      "porta_host": 16230,
+      "protocolo": "tcp"
+    },
+    {
+      "nome": "tarantula-sim-ssh-cisco-legacy",
+      "papel": "ssh",
+      "fixture": "cisco-ios",
+      "porta_host": 16231,
+      "protocolo": "tcp"
+    },
+    {
+      "nome": "tarantula-sim-ssh-fortios",
+      "papel": "ssh",
+      "fixture": "fortios",
+      "porta_host": 16232,
+      "protocolo": "tcp"
+    },
+    {
+      "nome": "tarantula-sim-ssh-junos",
+      "papel": "ssh",
+      "fixture": "junos",
+      "porta_host": 16233,
+      "protocolo": "tcp"
+    },
+    {
+      "nome": "tarantula-sim-ssh-mikrotik",
+      "papel": "ssh",
+      "fixture": "mikrotik",
+      "porta_host": 16234,
+      "protocolo": "tcp"
+    },
+    {
+      "nome": "tarantula-sim-ssh-aruba-aoscx",
+      "papel": "ssh",
+      "fixture": "aruba-aoscx",
+      "porta_host": 16235,
+      "protocolo": "tcp"
+    },
+    {
+      "nome": "tarantula-sim-ssh-aruba-os-switch",
+      "papel": "ssh",
+      "fixture": "aruba-os-switch",
+      "porta_host": 16236,
+      "protocolo": "tcp"
+    },
+    {
+      "nome": "tarantula-sim-ssh-huawei-vrp",
+      "papel": "ssh",
+      "fixture": "huawei-vrp",
+      "porta_host": 16237,
+      "protocolo": "tcp"
+    },
+    {
+      "nome": "tarantula-sim-telnet-cisco-ios",
+      "papel": "telnet",
+      "fixture": "cisco-ios",
+      "porta_host": 16323,
+      "protocolo": "tcp"
+    },
+    {
+      "nome": "tarantula-sim-telnet-aruba-os-switch",
+      "papel": "telnet",
+      "fixture": "aruba-os-switch",
+      "porta_host": 16324,
+      "protocolo": "tcp"
+    },
+    {
+      "nome": "tarantula-sim-telnet-huawei-vrp",
+      "papel": "telnet",
+      "fixture": "huawei-vrp",
+      "porta_host": 16325,
+      "protocolo": "tcp"
+    },
+    {
+      "nome": "tarantula-sim-rest-fortios",
+      "papel": "rest",
+      "fixture": "fortios",
+      "porta_host": 16443,
+      "protocolo": "tcp"
+    },
+    {
+      "nome": "tarantula-sim-rest-aoscx",
+      "papel": "rest",
+      "fixture": "aruba-aoscx",
+      "porta_host": 16444,
+      "protocolo": "tcp"
+    },
+    {
+      "nome": "tarantula-sim-snmp-v2c",
+      "papel": "snmp",
+      "fixture": "snmp",
+      "porta_host": 16161,
+      "protocolo": "udp"
+    },
+    {
+      "nome": "tarantula-sim-snmp-v3",
+      "papel": "snmp",
+      "fixture": "snmp",
+      "porta_host": 16162,
+      "protocolo": "udp"
+    },
+    {
+      "nome": "tarantula-sim-snmp-aruba-v2c",
+      "papel": "snmp",
+      "fixture": "snmp-aruba",
+      "porta_host": 16163,
+      "protocolo": "udp"
+    },
+    {
+      "nome": "tarantula-sim-snmp-aruba-v3",
+      "papel": "snmp",
+      "fixture": "snmp-aruba",
+      "porta_host": 16164,
+      "protocolo": "udp"
+    },
+    {
+      "nome": "tarantula-sim-snmp-huawei-v2c",
+      "papel": "snmp",
+      "fixture": "snmp-huawei",
+      "porta_host": 16165,
+      "protocolo": "udp"
+    },
+    {
+      "nome": "tarantula-sim-snmp-huawei-v3",
+      "papel": "snmp",
+      "fixture": "snmp-huawei",
+      "porta_host": 16166,
+      "protocolo": "udp"
+    }
+  ],
+  "perfil_legado_sshd_T": {
+    "tarantula-sim-ssh-cisco-legacy": {
+      "pubkeyauthentication": "no",
+      "passwordauthentication": "yes",
+      "ciphers": "chacha20-poly1305@openssh.com,aes128-ctr,aes192-ctr,aes256-ctr,aes128-gcm@openssh.com,aes256-gcm@openssh.com,aes128-cbc,3des-cbc",
+      "macs": "umac-64-etm@openssh.com,umac-128-etm@openssh.com,hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com,hmac-sha1-etm@openssh.com,umac-64@openssh.com,umac-128@openssh.com,hmac-sha2-256,hmac-sha2-512,hmac-sha1",
+      "kexalgorithms": "sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com,curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp256,ecdh-sha2-nistp384,ecdh-sha2-nistp521,diffie-hellman-group-exchange-sha256,diffie-hellman-group16-sha512,diffie-hellman-group18-sha512,diffie-hellman-group14-sha256,diffie-hellman-group1-sha1,diffie-hellman-group14-sha1",
+      "hostkeyalgorithms": "ssh-ed25519-cert-v01@openssh.com,ecdsa-sha2-nistp256-cert-v01@openssh.com,ecdsa-sha2-nistp384-cert-v01@openssh.com,ecdsa-sha2-nistp521-cert-v01@openssh.com,sk-ssh-ed25519-cert-v01@openssh.com,sk-ecdsa-sha2-nistp256-cert-v01@openssh.com,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-256-cert-v01@openssh.com,ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,sk-ssh-ed25519@openssh.com,sk-ecdsa-sha2-nistp256@openssh.com,rsa-sha2-512,rsa-sha2-256,ssh-rsa",
+      "pubkeyacceptedalgorithms": "ssh-ed25519-cert-v01@openssh.com,ecdsa-sha2-nistp256-cert-v01@openssh.com,ecdsa-sha2-nistp384-cert-v01@openssh.com,ecdsa-sha2-nistp521-cert-v01@openssh.com,sk-ssh-ed25519-cert-v01@openssh.com,sk-ecdsa-sha2-nistp256-cert-v01@openssh.com,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-256-cert-v01@openssh.com,ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,sk-ssh-ed25519@openssh.com,sk-ecdsa-sha2-nistp256@openssh.com,rsa-sha2-512,rsa-sha2-256,ssh-rsa"
+    },
+    "tarantula-sim-ssh-aruba-os-switch": {
+      "pubkeyauthentication": "no",
+      "passwordauthentication": "yes",
+      "ciphers": "chacha20-poly1305@openssh.com,aes128-ctr,aes192-ctr,aes256-ctr,aes128-gcm@openssh.com,aes256-gcm@openssh.com,aes128-cbc,3des-cbc",
+      "macs": "umac-64-etm@openssh.com,umac-128-etm@openssh.com,hmac-sha2-256-etm@openssh.com,hmac-sha2-512-etm@openssh.com,hmac-sha1-etm@openssh.com,umac-64@openssh.com,umac-128@openssh.com,hmac-sha2-256,hmac-sha2-512,hmac-sha1",
+      "kexalgorithms": "sntrup761x25519-sha512,sntrup761x25519-sha512@openssh.com,curve25519-sha256,curve25519-sha256@libssh.org,ecdh-sha2-nistp256,ecdh-sha2-nistp384,ecdh-sha2-nistp521,diffie-hellman-group-exchange-sha256,diffie-hellman-group16-sha512,diffie-hellman-group18-sha512,diffie-hellman-group14-sha256,diffie-hellman-group1-sha1,diffie-hellman-group14-sha1",
+      "hostkeyalgorithms": "ssh-ed25519-cert-v01@openssh.com,ecdsa-sha2-nistp256-cert-v01@openssh.com,ecdsa-sha2-nistp384-cert-v01@openssh.com,ecdsa-sha2-nistp521-cert-v01@openssh.com,sk-ssh-ed25519-cert-v01@openssh.com,sk-ecdsa-sha2-nistp256-cert-v01@openssh.com,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-256-cert-v01@openssh.com,ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,sk-ssh-ed25519@openssh.com,sk-ecdsa-sha2-nistp256@openssh.com,rsa-sha2-512,rsa-sha2-256,ssh-rsa",
+      "pubkeyacceptedalgorithms": "ssh-ed25519-cert-v01@openssh.com,ecdsa-sha2-nistp256-cert-v01@openssh.com,ecdsa-sha2-nistp384-cert-v01@openssh.com,ecdsa-sha2-nistp521-cert-v01@openssh.com,sk-ssh-ed25519-cert-v01@openssh.com,sk-ecdsa-sha2-nistp256-cert-v01@openssh.com,rsa-sha2-512-cert-v01@openssh.com,rsa-sha2-256-cert-v01@openssh.com,ssh-ed25519,ecdsa-sha2-nistp256,ecdsa-sha2-nistp384,ecdsa-sha2-nistp521,sk-ssh-ed25519@openssh.com,sk-ecdsa-sha2-nistp256@openssh.com,rsa-sha2-512,rsa-sha2-256,ssh-rsa"
+    }
+  },
+  "verificacoes": [
+    {
+      "grupo": "ssh:host",
+      "nome": "porta 16230 no host responde o banner SSH do OpenSSH 9.2p1 Debian",
+      "status": "PASS",
+      "detalhe": "SSH-2.0-OpenSSH_9.2p1 Debian-2+deb12u10"
+    },
+    {
+      "grupo": "ssh:ssh-cisco-ios",
+      "nome": "senha errada é recusada (Permission denied)",
+      "status": "PASS",
+      "detalhe": "código 255"
+    },
+    {
+      "grupo": "ssh:ssh-cisco-ios",
+      "nome": "login por senha e sessão completa (transcrição exata)",
+      "status": "PASS",
+      "detalhe": "código 0; 4637 de 4637 caracteres; hash 164d2b0bda95"
+    },
+    {
+      "grupo": "ssh:ssh-cisco-ios",
+      "nome": "sessão encerra com código 0 após exit",
+      "status": "PASS",
+      "detalhe": "código 0"
+    },
+    {
+      "grupo": "ssh:ssh-cisco-ios",
+      "nome": "saída paginada: marcador --More-- presente no show interfaces",
+      "status": "PASS",
+      "detalhe": "marcador consumido por linha vazia"
+    },
+    {
+      "grupo": "ssh:ssh-cisco-legacy",
+      "nome": "senha errada é recusada (Permission denied)",
+      "status": "PASS",
+      "detalhe": "código 255"
+    },
+    {
+      "grupo": "ssh:ssh-cisco-legacy",
+      "nome": "login por senha e sessão completa (transcrição exata)",
+      "status": "PASS",
+      "detalhe": "código 0; 4637 de 4637 caracteres; hash 164d2b0bda95"
+    },
+    {
+      "grupo": "ssh:ssh-cisco-legacy",
+      "nome": "sessão encerra com código 0 após exit",
+      "status": "PASS",
+      "detalhe": "código 0"
+    },
+    {
+      "grupo": "ssh:ssh-cisco-legacy",
+      "nome": "saída paginada: marcador --More-- presente no show interfaces",
+      "status": "PASS",
+      "detalhe": "marcador consumido por linha vazia"
+    },
+    {
+      "grupo": "ssh:ssh-cisco-legacy",
+      "nome": "cliente só com algoritmos antigos conecta (perfil legado)",
+      "status": "PASS",
+      "detalhe": "código 0"
+    },
+    {
+      "grupo": "ssh:ssh-cisco-legacy",
+      "nome": "cliente só com algoritmos antigos NÃO conecta ao perfil moderno",
+      "status": "PASS",
+      "detalhe": "código 255"
+    },
+    {
+      "grupo": "ssh:ssh-fortios",
+      "nome": "senha errada é recusada",
+      "status": "PASS",
+      "detalhe": "código 255"
+    },
+    {
+      "grupo": "ssh:ssh-fortios",
+      "nome": "login por senha e sessão completa (transcrição exata)",
+      "status": "PASS",
+      "detalhe": "código 0; 3939 caracteres; hash ff26969fcc96"
+    },
+    {
+      "grupo": "ssh:ssh-junos",
+      "nome": "autenticação por chave pública e sessão completa (transcrição exata)",
+      "status": "PASS",
+      "detalhe": "código 0; 2296 caracteres"
+    },
+    {
+      "grupo": "ssh:ssh-junos",
+      "nome": "senha é recusada no perfil de chave pública",
+      "status": "PASS",
+      "detalhe": "código 255"
+    },
+    {
+      "grupo": "ssh:ssh-mikrotik",
+      "nome": "senha errada é recusada",
+      "status": "PASS",
+      "detalhe": "código 255"
+    },
+    {
+      "grupo": "ssh:ssh-mikrotik",
+      "nome": "login por senha e sessão completa (transcrição exata)",
+      "status": "PASS",
+      "detalhe": "código 0; 2116 caracteres; hash cb9070af1ab8"
+    },
+    {
+      "grupo": "ssh:ssh-aruba-aoscx",
+      "nome": "senha errada é recusada",
+      "status": "PASS",
+      "detalhe": "código 255"
+    },
+    {
+      "grupo": "ssh:ssh-aruba-aoscx",
+      "nome": "login por senha e sessão completa (transcrição exata)",
+      "status": "PASS",
+      "detalhe": "código 0; 3119 caracteres; hash fc4e8577b96a"
+    },
+    {
+      "grupo": "ssh:ssh-aruba-os-switch",
+      "nome": "senha errada é recusada",
+      "status": "PASS",
+      "detalhe": "código 255"
+    },
+    {
+      "grupo": "ssh:ssh-aruba-os-switch",
+      "nome": "login por senha e sessão completa (transcrição exata)",
+      "status": "PASS",
+      "detalhe": "código 0; 2039 caracteres; hash 9460721e9be7"
+    },
+    {
+      "grupo": "ssh:ssh-aruba-os-switch",
+      "nome": "cliente só com algoritmos antigos conecta (perfil legado)",
+      "status": "PASS",
+      "detalhe": "código 0"
+    },
+    {
+      "grupo": "ssh:ssh-aruba-os-switch",
+      "nome": "cliente só com algoritmos antigos NÃO conecta ao perfil moderno (aruba-aoscx)",
+      "status": "PASS",
+      "detalhe": "código 255"
+    },
+    {
+      "grupo": "ssh:ssh-huawei-vrp",
+      "nome": "senha errada é recusada",
+      "status": "PASS",
+      "detalhe": "código 255"
+    },
+    {
+      "grupo": "ssh:ssh-huawei-vrp",
+      "nome": "login por senha e sessão completa (transcrição exata)",
+      "status": "PASS",
+      "detalhe": "código 0; 2753 caracteres; hash b4b43bcfe1c8"
+    },
+    {
+      "grupo": "telnet:telnet-cisco-ios",
+      "nome": "login ok e sessão completa por Telnet (transcrição exata)",
+      "status": "PASS",
+      "detalhe": "4784 caracteres"
+    },
+    {
+      "grupo": "telnet:telnet-cisco-ios",
+      "nome": "senha errada: '% Login invalid' três vezes e encerramento",
+      "status": "PASS",
+      "detalhe": ""
+    },
+    {
+      "grupo": "telnet:telnet-aruba-os-switch",
+      "nome": "login ok e sessão completa por Telnet (transcrição exata)",
+      "status": "PASS",
+      "detalhe": "2202 caracteres"
+    },
+    {
+      "grupo": "telnet:telnet-aruba-os-switch",
+      "nome": "senha errada: '% Login invalid' três vezes e encerramento",
+      "status": "PASS",
+      "detalhe": ""
+    },
+    {
+      "grupo": "telnet:telnet-huawei-vrp",
+      "nome": "login ok e sessão completa por Telnet (transcrição exata)",
+      "status": "PASS",
+      "detalhe": "2900 caracteres"
+    },
+    {
+      "grupo": "telnet:telnet-huawei-vrp",
+      "nome": "senha errada: '% Login invalid' três vezes e encerramento",
+      "status": "PASS",
+      "detalhe": ""
+    },
+    {
+      "grupo": "rest:fortios",
+      "nome": "TLS com a CA de teste (certificado de servidor e IP 127.0.0.1)",
+      "status": "PASS",
+      "detalhe": "HTTP 200"
+    },
+    {
+      "grupo": "rest:fortios",
+      "nome": "GET /api/v2/monitor/system/status com token = fixture (bytes)",
+      "status": "PASS",
+      "detalhe": "537 bytes"
+    },
+    {
+      "grupo": "rest:fortios",
+      "nome": "GET /api/v2/cmdb/system/global com token = fixture (bytes)",
+      "status": "PASS",
+      "detalhe": "HTTP 200"
+    },
+    {
+      "grupo": "rest:fortios",
+      "nome": "sem token: 401",
+      "status": "PASS",
+      "detalhe": "HTTP 401"
+    },
+    {
+      "grupo": "rest:fortios",
+      "nome": "token errado: 401",
+      "status": "PASS",
+      "detalhe": "HTTP 401"
+    },
+    {
+      "grupo": "rest:fortios",
+      "nome": "redirecionamento 302 para outro host (cliente não segue)",
+      "status": "PASS",
+      "detalhe": "HTTP 302 -> outro-host.test"
+    },
+    {
+      "grupo": "rest:fortios",
+      "nome": "resposta enorme: 8 MiB anunciados e transmitidos (lidos 1 MiB e fechado)",
+      "status": "PASS",
+      "detalhe": "Content-Length 8388622"
+    },
+    {
+      "grupo": "rest:fortios",
+      "nome": "JSON profundo: 2000 níveis no corpo",
+      "status": "PASS",
+      "detalhe": "12001 bytes"
+    },
+    {
+      "grupo": "rest:fortios",
+      "nome": "caminho fora das rotas: 404",
+      "status": "PASS",
+      "detalhe": "HTTP 404"
+    },
+    {
+      "grupo": "rest:fortios",
+      "nome": "método POST: 405 com Allow: GET",
+      "status": "PASS",
+      "detalhe": "HTTP 405"
+    },
+    {
+      "grupo": "rest:fortios",
+      "nome": "sem a CA de teste o certificado é rejeitado",
+      "status": "PASS",
+      "detalhe": "CERTIFICATE_VERIFY_FAILED"
+    },
+    {
+      "grupo": "rest:aoscx",
+      "nome": "TLS com a CA de teste e login ok (cookie de sessão 'id')",
+      "status": "PASS",
+      "detalhe": "HTTP 200"
+    },
+    {
+      "grupo": "rest:aoscx",
+      "nome": "GET /rest/v10.08/system com cookie = fixture (bytes)",
+      "status": "PASS",
+      "detalhe": "HTTP 200; 425 bytes"
+    },
+    {
+      "grupo": "rest:aoscx",
+      "nome": "GET /rest/v10.08/system/interfaces com cookie = fixture (bytes)",
+      "status": "PASS",
+      "detalhe": "HTTP 200"
+    },
+    {
+      "grupo": "rest:aoscx",
+      "nome": "sem cookie: 401",
+      "status": "PASS",
+      "detalhe": "HTTP 401"
+    },
+    {
+      "grupo": "rest:aoscx",
+      "nome": "cookie inventado: 401",
+      "status": "PASS",
+      "detalhe": "HTTP 401"
+    },
+    {
+      "grupo": "rest:aoscx",
+      "nome": "senha errada no login: 401 e nenhum cookie",
+      "status": "PASS",
+      "detalhe": "HTTP 401"
+    },
+    {
+      "grupo": "rest:aoscx",
+      "nome": "logout com o cookie: 200",
+      "status": "PASS",
+      "detalhe": "HTTP 200"
+    },
+    {
+      "grupo": "rest:aoscx",
+      "nome": "cookie encerrado não autoriza mais: 401",
+      "status": "PASS",
+      "detalhe": "HTTP 401"
+    },
+    {
+      "grupo": "rest:aoscx",
+      "nome": "método POST em rota de leitura: 405 com Allow: GET",
+      "status": "PASS",
+      "detalhe": "HTTP 405"
+    },
+    {
+      "grupo": "rest:aoscx",
+      "nome": "caminho fora das rotas: 404",
+      "status": "PASS",
+      "detalhe": "HTTP 404"
+    },
+    {
+      "grupo": "rest:aoscx",
+      "nome": "sem a CA de teste o certificado é rejeitado",
+      "status": "PASS",
+      "detalhe": "CERTIFICATE_VERIFY_FAILED"
+    },
+    {
+      "grupo": "snmp:v2c",
+      "nome": "sysName.0 pelo host (UDP 127.0.0.1:16161)",
+      "status": "NAO_EXECUTADO",
+      "detalhe": "UDP publicado não alcança o host no WSL (ConnectionResetError, errno 10054); observado em 23/10/2026; validado na rede interna abaixo"
+    },
+    {
+      "grupo": "snmp:v2c",
+      "nome": "[rede interna] sysDescr.0 e sysName.0 = fixture (v2c)",
+      "status": "PASS",
+      "detalhe": ""
+    },
+    {
+      "grupo": "snmp:v2c",
+      "nome": "[rede interna] ifDescr.1 = GigabitEthernet0/0/0 (ifTable por pass_persist)",
+      "status": "PASS",
+      "detalhe": ""
+    },
+    {
+      "grupo": "snmp:v2c",
+      "nome": "[rede interna] lldpRemSysName do vizinho = SIM-CORE-01 (lldpRemTable)",
+      "status": "PASS",
+      "detalhe": ""
+    },
+    {
+      "grupo": "snmp:v2c",
+      "nome": "[rede interna] sysObjectID.0 = fixture (OID)",
+      "status": "PASS",
+      "detalhe": "1.3.6.1.4.1.9.1.2290"
+    },
+    {
+      "grupo": "snmp:v2c",
+      "nome": "[rede interna] comunidade errada: sem resposta (descarte silencioso)",
+      "status": "PASS",
+      "detalhe": ""
+    },
+    {
+      "grupo": "snmp:v3",
+      "nome": "authPriv SHA/AES: sysName.0 = fixture",
+      "status": "PASS",
+      "detalhe": "código 0"
+    },
+    {
+      "grupo": "snmp:v3",
+      "nome": "senha de privacidade errada: sem resposta válida",
+      "status": "PASS",
+      "detalhe": "código 1"
+    },
+    {
+      "grupo": "snmp:aruba:v2c",
+      "nome": "sysName.0 pelo host (UDP 127.0.0.1:16163)",
+      "status": "NAO_EXECUTADO",
+      "detalhe": "UDP publicado não alcança o host no WSL (ConnectionResetError, errno 10054); observado em 23/10/2026; validado na rede interna abaixo"
+    },
+    {
+      "grupo": "snmp:aruba:v2c",
+      "nome": "[rede interna] sysDescr.0 e sysName.0 = fixture (v2c)",
+      "status": "PASS",
+      "detalhe": ""
+    },
+    {
+      "grupo": "snmp:aruba:v2c",
+      "nome": "[rede interna] ifDescr.1 = 1/1/1 (ifTable por pass_persist)",
+      "status": "PASS",
+      "detalhe": ""
+    },
+    {
+      "grupo": "snmp:aruba:v2c",
+      "nome": "[rede interna] lldpRemSysName do vizinho = SIM-CORE-01 (lldpRemTable)",
+      "status": "PASS",
+      "detalhe": ""
+    },
+    {
+      "grupo": "snmp:aruba:v2c",
+      "nome": "[rede interna] sysObjectID.0 = fixture (OID)",
+      "status": "PASS",
+      "detalhe": "1.3.6.1.4.1.47196.4.1.1.3"
+    },
+    {
+      "grupo": "snmp:aruba:v2c",
+      "nome": "[rede interna] comunidade errada: sem resposta (descarte silencioso)",
+      "status": "PASS",
+      "detalhe": ""
+    },
+    {
+      "grupo": "snmp:aruba:v3",
+      "nome": "authPriv SHA/AES: sysName.0 = fixture",
+      "status": "PASS",
+      "detalhe": "código 0"
+    },
+    {
+      "grupo": "snmp:aruba:v3",
+      "nome": "senha de privacidade errada: sem resposta válida",
+      "status": "PASS",
+      "detalhe": "código 1"
+    },
+    {
+      "grupo": "snmp:huawei:v2c",
+      "nome": "sysName.0 pelo host (UDP 127.0.0.1:16165)",
+      "status": "NAO_EXECUTADO",
+      "detalhe": "UDP publicado não alcança o host no WSL (ConnectionResetError, errno 10054); observado em 23/10/2026; validado na rede interna abaixo"
+    },
+    {
+      "grupo": "snmp:huawei:v2c",
+      "nome": "[rede interna] sysDescr.0 e sysName.0 = fixture (v2c)",
+      "status": "PASS",
+      "detalhe": ""
+    },
+    {
+      "grupo": "snmp:huawei:v2c",
+      "nome": "[rede interna] ifDescr.1 = GigabitEthernet0/0/1 (ifTable por pass_persist)",
+      "status": "PASS",
+      "detalhe": ""
+    },
+    {
+      "grupo": "snmp:huawei:v2c",
+      "nome": "[rede interna] lldpRemSysName do vizinho = SIM-CORE-01 (lldpRemTable)",
+      "status": "PASS",
+      "detalhe": ""
+    },
+    {
+      "grupo": "snmp:huawei:v2c",
+      "nome": "[rede interna] sysObjectID.0 = fixture (OID)",
+      "status": "PASS",
+      "detalhe": "1.3.6.1.4.1.2011.2.239.5"
+    },
+    {
+      "grupo": "snmp:huawei:v2c",
+      "nome": "[rede interna] comunidade errada: sem resposta (descarte silencioso)",
+      "status": "PASS",
+      "detalhe": ""
+    },
+    {
+      "grupo": "snmp:huawei:v3",
+      "nome": "authPriv SHA/AES: sysName.0 = fixture",
+      "status": "PASS",
+      "detalhe": "código 0"
+    },
+    {
+      "grupo": "snmp:huawei:v3",
+      "nome": "senha de privacidade errada: sem resposta válida",
+      "status": "PASS",
+      "detalhe": "código 1"
+    },
+    {
+      "grupo": "falhas:toxiproxy",
+      "nome": "proxy sem falha repassa o banner SSH",
+      "status": "PASS",
+      "detalhe": "0.02 s"
+    },
+    {
+      "grupo": "falhas:toxiproxy",
+      "nome": "latência de 800 ms atrasa o banner (>= 0,7 s)",
+      "status": "PASS",
+      "detalhe": "0.82 s"
+    },
+    {
+      "grupo": "falhas:toxiproxy",
+      "nome": "corte: proxy desabilitado não entrega banner (EOF ou recusa)",
+      "status": "PASS",
+      "detalhe": ""
+    },
+    {
+      "grupo": "falhas:toxiproxy",
+      "nome": "restauração: banner volta após restore",
+      "status": "PASS",
+      "detalhe": ""
+    },
+    {
+      "grupo": "isolamento",
+      "nome": "tarantula-sim-ssh-cisco-ios: publicado somente em 127.0.0.1",
+      "status": "PASS",
+      "detalhe": "22/tcp -> 127.0.0.1:16230"
+    },
+    {
+      "grupo": "isolamento",
+      "nome": "tarantula-sim-ssh-cisco-legacy: publicado somente em 127.0.0.1",
+      "status": "PASS",
+      "detalhe": "22/tcp -> 127.0.0.1:16231"
+    },
+    {
+      "grupo": "isolamento",
+      "nome": "tarantula-sim-ssh-fortios: publicado somente em 127.0.0.1",
+      "status": "PASS",
+      "detalhe": "22/tcp -> 127.0.0.1:16232"
+    },
+    {
+      "grupo": "isolamento",
+      "nome": "tarantula-sim-ssh-junos: publicado somente em 127.0.0.1",
+      "status": "PASS",
+      "detalhe": "22/tcp -> 127.0.0.1:16233"
+    },
+    {
+      "grupo": "isolamento",
+      "nome": "tarantula-sim-ssh-mikrotik: publicado somente em 127.0.0.1",
+      "status": "PASS",
+      "detalhe": "22/tcp -> 127.0.0.1:16234"
+    },
+    {
+      "grupo": "isolamento",
+      "nome": "tarantula-sim-ssh-aruba-aoscx: publicado somente em 127.0.0.1",
+      "status": "PASS",
+      "detalhe": "22/tcp -> 127.0.0.1:16235"
+    },
+    {
+      "grupo": "isolamento",
+      "nome": "tarantula-sim-ssh-aruba-os-switch: publicado somente em 127.0.0.1",
+      "status": "PASS",
+      "detalhe": "22/tcp -> 127.0.0.1:16236"
+    },
+    {
+      "grupo": "isolamento",
+      "nome": "tarantula-sim-ssh-huawei-vrp: publicado somente em 127.0.0.1",
+      "status": "PASS",
+      "detalhe": "22/tcp -> 127.0.0.1:16237"
+    },
+    {
+      "grupo": "isolamento",
+      "nome": "tarantula-sim-telnet-cisco-ios: publicado somente em 127.0.0.1",
+      "status": "PASS",
+      "detalhe": "23/tcp -> 127.0.0.1:16323"
+    },
+    {
+      "grupo": "isolamento",
+      "nome": "tarantula-sim-telnet-aruba-os-switch: publicado somente em 127.0.0.1",
+      "status": "PASS",
+      "detalhe": "23/tcp -> 127.0.0.1:16324"
+    },
+    {
+      "grupo": "isolamento",
+      "nome": "tarantula-sim-telnet-huawei-vrp: publicado somente em 127.0.0.1",
+      "status": "PASS",
+      "detalhe": "23/tcp -> 127.0.0.1:16325"
+    },
+    {
+      "grupo": "isolamento",
+      "nome": "tarantula-sim-rest-fortios: publicado somente em 127.0.0.1",
+      "status": "PASS",
+      "detalhe": "443/tcp -> 127.0.0.1:16443"
+    },
+    {
+      "grupo": "isolamento",
+      "nome": "tarantula-sim-rest-aoscx: publicado somente em 127.0.0.1",
+      "status": "PASS",
+      "detalhe": "443/tcp -> 127.0.0.1:16444"
+    },
+    {
+      "grupo": "isolamento",
+      "nome": "tarantula-sim-snmp-v2c: publicado somente em 127.0.0.1",
+      "status": "PASS",
+      "detalhe": "161/udp -> 127.0.0.1:16161"
+    },
+    {
+      "grupo": "isolamento",
+      "nome": "tarantula-sim-snmp-v3: publicado somente em 127.0.0.1",
+      "status": "PASS",
+      "detalhe": "161/udp -> 127.0.0.1:16162"
+    },
+    {
+      "grupo": "isolamento",
+      "nome": "tarantula-sim-snmp-aruba-v2c: publicado somente em 127.0.0.1",
+      "status": "PASS",
+      "detalhe": "161/udp -> 127.0.0.1:16163"
+    },
+    {
+      "grupo": "isolamento",
+      "nome": "tarantula-sim-snmp-aruba-v3: publicado somente em 127.0.0.1",
+      "status": "PASS",
+      "detalhe": "161/udp -> 127.0.0.1:16164"
+    },
+    {
+      "grupo": "isolamento",
+      "nome": "tarantula-sim-snmp-huawei-v2c: publicado somente em 127.0.0.1",
+      "status": "PASS",
+      "detalhe": "161/udp -> 127.0.0.1:16165"
+    },
+    {
+      "grupo": "isolamento",
+      "nome": "tarantula-sim-snmp-huawei-v3: publicado somente em 127.0.0.1",
+      "status": "PASS",
+      "detalhe": "161/udp -> 127.0.0.1:16166"
+    },
+    {
+      "grupo": "isolamento",
+      "nome": "IP de rede local do host, porta 16230: não aceita conexão (somente loopback)",
+      "status": "PASS",
+      "detalhe": ""
+    }
+  ],
+  "aprovadas": 98,
+  "falhas": 0,
+  "nao_executadas": 3,
+  "fixtures_sha256": {
+    "cisco-ios/show-version.txt": "30b5c9093a38e4350fd51b2236d70471b049f63ae412582605c629e170e45a80",
+    "cisco-ios/show-interfaces.txt": "521e48d2cbb5ecc7d7578d516bdbb9eeb453172cd398c6a4fd9bd5e7be180293",
+    "cisco-ios/running-config.txt": "9c7fe461ab156719a945b94f0ca4752b8bdf99e5b4bb6dd9defe35eeaba78d96",
+    "fortios/system-status.txt": "24cb65c5ae1a0a88877940a0c46a0717702c0c3fd1074732f71a44b711d1d74e",
+    "fortios/full-configuration.txt": "f25e013bb5217950ec0b4d4cbc1a31418579fdcaa4aacd4bbd60819ce64d216e",
+    "junos/display-set.txt": "1b958852e8c3a1a3c7822b97681b92d3e44bd1117646a57ebc2373b2231b1329",
+    "junos/show-version.txt": "742d87be5d46fc4495eb8e5f9563f2973130d188259cfa5c0b689ebcc753bd09",
+    "mikrotik/system-resource.txt": "968fea97375caf89e6c33068a61c693c3df1ed6fb672ba9d4a22fcd882268c72",
+    "mikrotik/export.rsc": "2435549c803c7db6fc41b32c52a007f23812230ff39389e37ba826afec8d4234",
+    "aruba-aoscx/running-config.txt": "61687af3540ae70690eaa753f78b65afa23aca167cb75ae946235cb66327610f",
+    "aruba-aoscx/show-version.txt": "2e18dd65abc8ae988061f828f16587d03fb068d7bb4c10669d2f62e93f15bfde",
+    "aruba-aoscx/show-interface-brief.txt": "1b0af066993ccc00b55bfa6da3a2f2a358aa6428a9443dc6a81472199ae2affa",
+    "aruba-aoscx/show-lldp-neighbor-info.txt": "b32f8ced6682fc4e34542204b7be7af7e646b1eab5c28c0d9de2a976ac8ea6aa",
+    "aruba-os-switch/running-config.txt": "cc930fece7fcd2e050f94f0de8db2399553dde7b13b6b1f57271cc99cb5057ed",
+    "aruba-os-switch/show-system.txt": "ae83adab119bcaacaa6ae7b8477c98d1907baef21820320425a5eb6e4beb7dea",
+    "huawei-vrp/current-configuration.txt": "0657ba4a45a38e0f20f592fe8f6ea0b7c6c7359ae84adca707ebd647bf82f117",
+    "huawei-vrp/display-version.txt": "00b0b6fe2b8f3f8102f1a4374f35d428864e2b6b2cfd9c53af24f6682270283d",
+    "huawei-vrp/display-interface-brief.txt": "f91f07f91b743e60efd7749bf8afcaa5777ee93f64bab16f5b5260f48837a4c1",
+    "cisco-ios/banner.txt": "a43a05a52a340b6039f49e5c0c132f206b035a3f0fa22574882e62f38c3fa5c3",
+    "aruba-os-switch/banner.txt": "8d13e1703a59039adef164da61b531babc35dc10d1ba95b3c99e40b359ec41ea",
+    "huawei-vrp/banner.txt": "a43a05a52a340b6039f49e5c0c132f206b035a3f0fa22574882e62f38c3fa5c3",
+    "aruba-aoscx/rest/system.json": "3f1179b682d524d8e25e7bf6d6826979a1e9c7ba53a7d2958e49ec20e1935e39",
+    "aruba-aoscx/rest/system-interfaces.json": "83daf13f3d761bf7dcd36c81823ef3ef3bb3e6fdeb836c4c12fe6eca15e759b6",
+    "snmp/system.json": "b2b60a4a5772614542e0eb3babf9a3785b086d7d83bc871b794c8f4386414667",
+    "snmp/interfaces.json": "84e1ef3024c39f50066cd6d1750905670a588c29056164b4867c964dff281dcd",
+    "snmp/lldp.json": "e08dcd49749cf3279882793589f22bc4566cab48a70377fbb6f6c655040b9846",
+    "snmp-aruba/system.json": "9fb9073c0ac9885ba7d95cef84b6c50f20752149b25b60deb156d064bacebf69",
+    "snmp-aruba/interfaces.json": "1b12bf51ca8ccb43daff65dde625e189dda3099e9abb52794667aef44f878764",
+    "snmp-aruba/lldp.json": "92d514879b3da38e12e3c4f8c94d887086dae2e692a166327a8f10bbd32cf2d6",
+    "snmp-huawei/system.json": "21e49111399046c9e3a235db00fccf8d2311296ad50a1cacd50a8355ffe30c4d",
+    "snmp-huawei/interfaces.json": "ae26e687998e4516f74baffbdfcbfde71984f03d9168d547cad463f2711c3908",
+    "snmp-huawei/lldp.json": "129c63bcacd09e27dcf0709bda30c781e025feab8d4de9bfeac31c79c99ea1c4"
+  },
+  "meta_smoke": {
+    "daemon_ssh": "SSH-2.0-OpenSSH_9.2p1 Debian-2+deb12u10",
+    "algoritmos_negociados_legado": [
+      "kex: algorithm: diffie-hellman-group1-sha1",
+      "kex: host key algorithm: ssh-rsa",
+      "kex: server->client cipher: aes128-cbc MAC: hmac-sha1 compression: none",
+      "kex: client->server cipher: aes128-cbc MAC: hmac-sha1 compression: none"
+    ]
+  }
+}

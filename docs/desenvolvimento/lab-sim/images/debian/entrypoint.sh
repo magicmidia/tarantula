@@ -44,14 +44,20 @@ case "$ROLE" in
         exec python3 -I /opt/tsim/personas/telnet_server.py --fixture "/opt/tsim/fixtures/$FIXTURE" --port 23
         ;;
     rest)
-        : "${TSIM_API_TOKEN:?TSIM_API_TOKEN ausente}"
+        # TSIM_REST_API: fortios (token Bearer, padrão) | aoscx (login por cookie de sessão, usuário/senha).
+        API="${TSIM_REST_API:-fortios}"
+        case "$API" in
+            fortios) : "${TSIM_API_TOKEN:?TSIM_API_TOKEN ausente}"; MODULE=rest_fortios.py ;;
+            aoscx) MODULE=rest_aoscx.py ;;
+            *) echo "TSIM_REST_API desconhecido: $API" >&2; exit 2 ;;
+        esac
         cat /run/pki/server.crt /run/pki/int-ca.crt > /tmp/tsim-fullchain.pem
-        exec python3 -I /opt/tsim/personas/rest_fortios.py --fixture "/opt/tsim/fixtures/$FIXTURE" \
+        exec python3 -I "/opt/tsim/personas/$MODULE" --fixture "/opt/tsim/fixtures/$FIXTURE" \
             --cert /tmp/tsim-fullchain.pem --key /run/pki/server.key --port 443
         ;;
     snmp)
         : "${TSIM_SNMP_MODE:?TSIM_SNMP_MODE ausente (v2c|v3)}"
-        python3 -I /opt/tsim/personas/render_snmpd.py --fixture "/opt/tsim/fixtures/snmp" \
+        python3 -I /opt/tsim/personas/render_snmpd.py --fixture "/opt/tsim/fixtures/$FIXTURE" \
             --mode "$TSIM_SNMP_MODE" --out /etc/snmp/snmpd.conf
         # -ifTable: o módulo embutido de IF-MIB colidiria com o pass_persist (ifEntry vem das fixtures).
         exec /usr/sbin/snmpd -f -Lo -C -c /etc/snmp/snmpd.conf -I -ifTable

@@ -1,0 +1,10 @@
+{
+  "hostname": "SIM-CX-01",
+  "product_name": "SIM-AOS-CX-6300 (simulado)",
+  "software_version": "TL.10.08.0001 (simulado)",
+  "platform_name": "simulado",
+  "serial_number": "SIM0000CX01",
+  "domain_name": "sim.tarantula.test",
+  "mgmt_intf_status": "up",
+  "origem": "sintetico; campos com nomes segundo a documentacao publica da REST API v10.08 do ArubaOS-CX; NAO conferido contra a documentacao oficial nesta versao"
+}

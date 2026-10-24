@@ -3,7 +3,8 @@
 Só biblioteca padrão (Python 3.11 da imagem Debian). Dados sintéticos. Não executa nada do sistema:
 a saída de cada comando é o conteúdo de um arquivo da fixture (fixtures/<persona>/), casado pelo
 manifest.json. Comando desconhecido ou fora do modo recebe a mensagem de erro do manifest; no estilo
-IOS, com marcador '^' na coluna do primeiro token não reconhecido.
+IOS, com marcador '^' na coluna do primeiro token não reconhecido. Ação "mode" troca a visão
+(ex.: VRP system-view -> visão "config"); o prompt de cada visão vem de manifest["prompts"].
 
 Uso (dentro da imagem, via ssh-persona.sh):
   python3 -I engine.py --fixture DIR [--secret ARQ]      (stdin/stdout do sshd; login já feito pelo sshd)
@@ -111,12 +112,12 @@ class Session:
         if hit is None:
             return self.invalid(line, toks, words)
         cmd, form = hit
-        allowed = cmd.get("modes")
-        if allowed and self.mode not in allowed:
-            return self.invalid(line, toks, words)
         action = cmd["action"]
         if action == "exit":
             return EXIT
+        if action == "mode":  # troca de visão (VRP: system-view / return / quit)
+            self.mode = cmd["to"]
+            return None
         if action == "page_len":
             arg = toks[len(form):]
             if len(arg) != 1 or not arg[0].isdigit():
@@ -143,9 +144,13 @@ class Session:
         raise ValueError(f"ação desconhecida no manifest: {action}")
 
     def match(self, toks):
-        """Casa a linha com um formato de comando (o mais longo vence). Retorna (comando, tokens) ou None."""
+        """Casa a linha com um formato de comando do modo atual (o mais longo vence). Retorna (comando, tokens) ou None.
+        Comandos de outro modo não casam: assim 'quit' pode ser saída no modo usuário e volta no modo configuração."""
         best = None
         for cmd in self.p.m["commands"]:
+            allowed = cmd.get("modes")
+            if allowed and self.mode not in allowed:
+                continue
             for form in cmd["forms"]:
                 ft = form.split()
                 extra_ok = cmd["action"] == "page_len" and len(toks) == len(ft) + 1
@@ -166,13 +171,14 @@ class Session:
         return best
 
     def invalid(self, line, toks, words):
+        k = self.common_prefix(toks)
+        index = k if k < len(toks) else 0  # primeiro token que não casa com nenhum formato
         if self.p.m.get("caret"):
-            k = self.common_prefix(toks)
-            index = k if k < len(toks) else 0
             columns = [m.start() for m in WORD.finditer(line)]
             col = len(self.p.prompt(self.mode, self.user)) + (columns[index] if columns else 0)
             self.io.write(" " * col + "^\n")
-        self.io.write(self.p.m["errors"]["invalid"].format(word=words[0] if words else "") + "\n")
+        bad = words[index] if words else ""
+        self.io.write(self.p.m["errors"]["invalid"].format(word=bad) + "\n")
         return None
 
     def emit(self, text):

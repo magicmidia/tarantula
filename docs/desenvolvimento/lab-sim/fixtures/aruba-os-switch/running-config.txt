@@ -1,0 +1,56 @@
+; WB.16.10.0001 Configuration Editor; Created on 2026-09-01 (simulado)
+; Configuracao SINTETICA do simulador Tarantula (nao e de equipamento real).
+; Enderecos de documentacao: 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24.
+
+hostname "SIM-ASW-01"
+module 1 type jl000a
+snmp-server community "REDACTED-SIM-RO" unrestricted
+snmp-server contact "equipe-teste@sim.tarantula.test"
+snmp-server location "LABORATORIO-SIMULADO"
+time timezone 0
+timesync sntp
+sntp server priority 1 192.0.2.123
+ip default-gateway 198.51.100.254
+ip authorized-managers 198.51.100.0 255.255.255.0
+no telnet-server
+ip ssh
+no web-management
+password manager user-name "tsim" plaintext REDACTED-SIM-TESTE
+vlan 1
+   name "DEFAULT_VLAN"
+   untagged 1-4
+   ip address 198.51.100.2 255.255.255.0
+   exit
+vlan 10
+   name "USUARIOS-SIM"
+   untagged 5-12
+   tagged 1
+   ip address 198.51.100.129 255.255.255.128
+   exit
+vlan 20
+   name "SERVIDORES-SIM"
+   tagged 1
+   exit
+trunk 1 trk1 lacp
+spanning-tree
+spanning-tree 1 priority 8
+interface 1
+   name "LINK-CORE-01 (sintetico)"
+   speed-duplex auto
+   exit
+interface 2
+   name "RESERVA (sintetico)"
+   disable
+   exit
+interface 5
+   name "USUARIOS (sintetico)"
+   speed-duplex auto
+   exit
+lldp run
+lldp config 1 admin-status tx_and_rx
+router ospf
+   router-id 203.0.113.12
+   area 0 enable
+   exit
+ip route 0.0.0.0 0.0.0.0 198.51.100.254
+end

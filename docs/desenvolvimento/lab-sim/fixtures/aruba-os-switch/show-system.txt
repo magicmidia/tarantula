@@ -1,0 +1,12 @@
+Status and Counters - General System Information (SINTETICO; simulado pelo laboratorio Tarantula)
+
+  System Name       : SIM-ASW-01
+  System Contact    : equipe-teste@sim.tarantula.test
+  System Location   : LABORATORIO-SIMULADO
+  Software Revision : WB.16.10.0001 (simulado)
+  Base MAC Addr     : 00:00:5e:00:53:01 (ficticio)
+  Serial Number     : SIM0000ASW1 (ficticio)
+  Up Time           : 40 days, 3 hours, 11 minutes (simulado)
+  Memory - Total    : 262,144,000 bytes (simulado)
+  Memory - Free     : 131,072,000 bytes (simulado)
+  CPU Util (%)      : 3 (simulado)
