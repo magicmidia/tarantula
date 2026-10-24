@@ -838,6 +838,17 @@ async fn revoking_a_binding_stops_that_organization_at_the_next_event_and_keeps_
         "ja revogado"
     );
     tx.rollback().await.unwrap();
+    // Reconfirmar e so para vinculo suspenso: um revogado nao volta.
+    let mut tx = lab.as_person(&shared.admin_a, &shared.org_a).await;
+    assert_eq!(
+        reconfirm_binding(&mut tx, &shared.org_a, &id).await,
+        Ok(false)
+    );
+    tx.rollback().await.unwrap();
+    assert_eq!(
+        lab.binding_status(&id, &shared.org_a).await.as_deref(),
+        Some("revoked")
+    );
 
     // Efeito no proximo quadro: a organizacao revogada e recusada com a MESMA sessao; a outra segue.
     assert!(!lab.event_accepted(&id, epoch, &shared.org_a).await);
@@ -890,6 +901,7 @@ async fn revoking_an_identity_with_several_bindings_takes_a_global_administrator
     tx.rollback().await.unwrap();
 
     let global = lab.person("lifecycle-global", true).await;
+    let epoch = lab.identity_row(&id).await.1;
     let mut tx = lab.as_person(&global, &shared.org_a).await;
     assert_eq!(revoke_identity(&mut tx, &shared.org_a, &id).await, Ok(true));
     tx.commit().await.unwrap();
@@ -1492,6 +1504,26 @@ async fn the_grant_api_declares_the_binding_mode_and_the_mode_of_a_grant_cannot_
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
     // O modo, a finalidade e o alvo de um grant sao imutaveis, ate para o dono do schema.
+    let agent = lab.enroll(&org, "exclusive").await;
+    let reenrollment = lab
+        .grant(
+            &org,
+            GrantSpec {
+                target: Some(&agent.id),
+                ..GrantSpec::default()
+            },
+        )
+        .await;
+    let mut tx = trilha_a::owner_tx(&lab.ctx.db.migration).await;
+    assert!(
+        sqlx::query("UPDATE tarantula.agent_enrollment_grants SET purpose='initial', reenrollment_agent_id=NULL WHERE token_sha256=$1")
+            .bind(sha(reenrollment.as_bytes()))
+            .execute(&mut *tx)
+            .await
+            .is_err(),
+        "um grant de reenrollment nao vira inicial"
+    );
+    drop(tx);
     for statement in [
         "UPDATE tarantula.agent_enrollment_grants SET binding_mode='shared' WHERE grant_id=$1",
         "UPDATE tarantula.agent_enrollment_grants SET purpose='reenrollment' WHERE grant_id=$1",

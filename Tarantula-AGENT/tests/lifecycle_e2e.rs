@@ -23,8 +23,9 @@ use tarantula_agent::{
     identity::{IdentityState, IdentityStore},
     key_provider::{ClientTlsIdentity, MasterKeyProvider},
     protocol::{
-        AgentFrame, AgentHeartbeat, AgentHello, RenewalRequest, ServerFrame, SessionErrorCode,
-        SessionRejected, agent_frame, agent_session_client::AgentSessionClient, server_frame,
+        AgentEvent, AgentFrame, AgentHeartbeat, AgentHello, RenewalRequest, ServerFrame,
+        SessionErrorCode, SessionRejected, agent_frame, agent_session_client::AgentSessionClient,
+        server_frame,
     },
     session::AgentSyncClient,
     spool::{EventOrigin, OrganizationId, OrganizationStore},
@@ -884,7 +885,35 @@ async fn a_second_session_of_the_same_identity_replaces_the_first() {
         1,
         "{actions:?}"
     );
-    drop((first, second));
+    // Um EVENTO da sessao substituida tambem cai tipado: o banco o recusa como "vinculo/sessao
+    // inativos" e o diagnostico separa a sessao substituida de um vinculo revogado.
+    let mut third = open_session(&server, &agent.identity, id, &[], 1, Vec::new())
+        .await
+        .unwrap();
+    accepted(&mut third).await;
+    let payload = b"opaque event of a replaced session".to_vec();
+    second
+        .0
+        .send(AgentFrame {
+            body: Some(agent_frame::Body::Event(AgentEvent {
+                organization_id: fixture.organization_id.clone().into_bytes(),
+                event_id: random::<16>().to_vec(),
+                payload_sha256: sha(&payload),
+                payload,
+                boot_id: vec![0x73; 16],
+                observed_at_unix_seconds: now(),
+                binding_revision: 1,
+            })),
+        })
+        .await
+        .unwrap();
+    let rejection = rejected(&mut second).await;
+    assert_eq!(
+        rejection.code,
+        SessionErrorCode::SessionErrorSuperseded as i32
+    );
+    assert!(rejection.retryable);
+    drop((first, second, third));
     server.shutdown().await;
 }
 
