@@ -44,7 +44,8 @@ fn a_well_formed_chain_passes_with_and_without_the_expected_root() {
     let with_root = [chain.clone(), h.root_pem()].concat();
     assert_eq!(validate_chain(&with_root, Some(&anchor)).unwrap(), plain);
     assert_eq!(validate_chain(&with_root, None).unwrap(), plain);
-    // Folha sozinha: sem ancora nao ha o que verificar alem da propria folha.
+    // A validacao ESTRUTURAL generica aceita a folha sozinha (sem ancora nao ha o que
+    // verificar alem dela); o `enroll` NAO: usa `validate_enrollment_chain` (testes abaixo).
     assert!(validate_chain(&leaf, None).is_ok());
     invalid(validate_chain(&leaf, Some(&anchor)));
 }
@@ -138,11 +139,16 @@ fn a_broken_signature_anywhere_in_the_chain_is_refused() {
         &[tampered(&leaf), inter.clone()].concat(),
         None,
     ));
-    // A assinatura da intermediaria so e verificavel contra a raiz (a cadeia nao a traz):
-    // com a raiz esperada, adulterar a intermediaria e detectado.
+    // A assinatura da intermediaria so e verificavel contra o certificado SEGUINTE (a raiz):
+    // sem ele (cadeia folha + intermediaria, como o SERVER envia) so a folha e conferida;
+    // com a raiz na cadeia ou esperada, adulterar a intermediaria e detectado.
     let tampered_inter = [leaf.clone(), tampered(&inter)].concat();
     assert!(validate_chain(&tampered_inter, None).is_ok());
     invalid(validate_chain(&tampered_inter, Some(&h.root_der())));
+    invalid(validate_chain(
+        &[tampered_inter.clone(), h.root_pem()].concat(),
+        None,
+    ));
     invalid(validate_chain(
         &[leaf.clone(), inter.clone(), tampered(&h.root_pem())].concat(),
         None,

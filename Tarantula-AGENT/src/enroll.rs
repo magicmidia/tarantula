@@ -22,7 +22,7 @@ use std::{
     ffi::OsString,
     fmt,
     fs::{self, File},
-    io::Read,
+    io::{IsTerminal, Read},
     path::PathBuf,
     sync::Arc,
     time::Duration,
@@ -54,6 +54,8 @@ const TOKEN_LEN: usize = TOKEN_PREFIX.len() + 64;
 const MAX_TOKEN_INPUT: usize = 256;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const TOTAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// Espera curta por bytes que sobrem depois do corpo declarado.
+const TRAILING_PROBE: Duration = Duration::from_millis(100);
 const MAX_HEAD_BYTES: usize = 16 * 1024;
 const MAX_BODY_BYTES: usize = 32 * 1024;
 const ENROLL_PATH: &str = "/agent/v1/enroll";
@@ -88,6 +90,8 @@ pub enum TokenError {
     Malformed,
     /// O token chegou por variavel de ambiente.
     InEnvironment,
+    /// `--token-stdin` com a entrada ligada a um terminal: o token seria exibido.
+    Terminal,
 }
 
 impl fmt::Display for TokenError {
@@ -97,6 +101,9 @@ impl fmt::Display for TokenError {
             Self::Insecure => "enrollment token file must not be accessible to group or others",
             Self::Malformed => "enrollment token is malformed",
             Self::InEnvironment => "enrollment token must not be passed through the environment",
+            Self::Terminal => {
+                "stdin is a terminal and would display the enrollment token; pipe it or use --token-file"
+            }
         })
     }
 }
@@ -135,7 +142,14 @@ pub enum TokenSource {
 /// absoluto sem `.`/`..`, <= `MAX_TOKEN_INPUT` e (Unix) sem acesso de grupo/outros.
 pub fn read_token(source: &TokenSource) -> Result<EnrollToken, TokenError> {
     match source {
-        TokenSource::Stdin => read_token_from(std::io::stdin().lock()),
+        TokenSource::Stdin => {
+            let stdin = std::io::stdin();
+            // Digitado num terminal o token apareceria na tela e no historico de rolagem.
+            if stdin.is_terminal() {
+                return Err(TokenError::Terminal);
+            }
+            read_token_from(stdin.lock())
+        }
         TokenSource::File(path) => {
             let path = crate::config::checked_file(path).map_err(|_| TokenError::Unreadable)?;
             let metadata = fs::symlink_metadata(&path).map_err(|_| TokenError::Unreadable)?;
@@ -198,8 +212,10 @@ pub enum EnrollError {
     RootCertificate,
     /// Segredo mestre/armazenamento da identidade indisponivel.
     Identity(IdentityError),
-    /// O TLS recusou o certificado do SERVER: a ancora nao o reconhece.
-    Untrusted,
+    /// O TLS recusou o certificado do SERVER. O motivo distingue ancora desconhecida
+    /// (`unknown_issuer`), nome diferente de `server.name` (`name_mismatch`) e validade
+    /// (`clock_or_expired`: relogio local errado ou certificado vencido, NAO e indicio de MITM).
+    Untrusted(&'static str),
     /// Conexao, prazo, protocolo ou tamanho da resposta.
     Network(&'static str),
     /// 401: grant invalido, expirado, revogado, usado ou identidade ja inscrita (indistinguiveis).
@@ -227,7 +243,7 @@ impl EnrollError {
             Self::Denied => 10,
             Self::Network(_) | Self::Unavailable(_) | Self::UnexpectedStatus(_) => 11,
             Self::Rejected(_) | Self::InvalidResponse(_) => 12,
-            Self::Untrusted => 13,
+            Self::Untrusted(_) => 13,
         }
     }
 
@@ -235,7 +251,9 @@ impl EnrollError {
     pub fn detail(&self) -> &'static str {
         match self {
             Self::Rejected(code) | Self::Unavailable(code) => code,
-            Self::Network(reason) | Self::InvalidResponse(reason) => reason,
+            Self::Network(reason) | Self::InvalidResponse(reason) | Self::Untrusted(reason) => {
+                reason
+            }
             Self::Denied => "enrollment_denied",
             _ => "",
         }
@@ -261,7 +279,9 @@ impl fmt::Display for EnrollError {
             Self::Token(error) => return fmt::Display::fmt(error, formatter),
             Self::RootCertificate => "server root certificate is unusable",
             Self::Identity(_) => "AGENT identity storage unavailable",
-            Self::Untrusted => "the enrollment server is not trusted by server.root_certificate",
+            Self::Untrusted(_) => {
+                "the enrollment server certificate was refused (anchor, name or validity)"
+            }
             Self::Network(_) => "enrollment server unreachable or answered out of protocol",
             Self::Denied => "enrollment token refused by the server",
             Self::Rejected(_) => "the server rejected the enrollment request",
@@ -351,8 +371,8 @@ pub async fn enroll_with(
     let chain = accept_response(&granted, &id_hex)?;
     // Validacao completa ANTES de instalar: `install_certificate` a repete e so
     // depois grava a identidade e remove a chave pendente.
-    let info =
-        identity::validate_chain(chain.as_bytes(), None).map_err(EnrollError::from_identity)?;
+    let info = identity::validate_enrollment_chain(chain.as_bytes(), target.agent_instance_id)
+        .map_err(EnrollError::from_identity)?;
     if info.not_after_unix != granted.not_after_unix_seconds {
         return Err(EnrollError::InvalidResponse("not_after_mismatch"));
     }
@@ -436,16 +456,24 @@ async fn post(
     interpret(&response)
 }
 
-/// Falha de verificacao do certificado do SERVER = ancora nao o reconhece.
+/// Falha de verificacao do certificado do SERVER: ancora, nome ou validade. Validade
+/// (relogio local errado ou certificado vencido) nao e MITM e tem rotulo proprio.
 fn classify_tls_error(error: std::io::Error) -> EnrollError {
-    let untrusted = error
+    use rustls::CertificateError as Cert;
+    match error
         .get_ref()
         .and_then(|inner| inner.downcast_ref::<rustls::Error>())
-        .is_some_and(|inner| matches!(inner, rustls::Error::InvalidCertificate(_)));
-    if untrusted {
-        EnrollError::Untrusted
-    } else {
-        EnrollError::Network("tls_failed")
+    {
+        Some(rustls::Error::InvalidCertificate(reason)) => EnrollError::Untrusted(match reason {
+            Cert::UnknownIssuer => "unknown_issuer",
+            Cert::NotValidForName | Cert::NotValidForNameContext { .. } => "name_mismatch",
+            Cert::Expired
+            | Cert::ExpiredContext { .. }
+            | Cert::NotValidYet
+            | Cert::NotValidYetContext { .. } => "clock_or_expired",
+            _ => "invalid_certificate",
+        }),
+        _ => EnrollError::Network("tls_failed"),
     }
 }
 
@@ -497,6 +525,15 @@ async fn read_response(
         }
         buffer.extend_from_slice(&chunk[..read]);
     }
+    // Nada alem do `Content-Length`: nem no mesmo segmento nem logo depois (o SERVER fecha).
+    let trailing = buffer.len() > head_end + head.content_length
+        || matches!(
+            timeout(TRAILING_PROBE, stream.read(&mut chunk)).await,
+            Ok(Ok(read)) if read > 0
+        );
+    if trailing {
+        return Err(EnrollError::Network("response_trailing_bytes"));
+    }
     Ok(RawResponse {
         status: head.status,
         content_type: head.content_type,
@@ -522,7 +559,11 @@ fn parse_head(raw: &[u8]) -> Result<Head, EnrollError> {
     let status_line = lines.next().ok_or(BAD)?;
     let status = status_line
         .strip_prefix("HTTP/1.1 ")
-        .and_then(|rest| rest.get(..3))
+        .and_then(|rest| {
+            let (code, tail) = rest.split_at_checked(3)?;
+            // exatamente 3 digitos: `2000` ou `200OK` nao sao status
+            (tail.is_empty() || tail.starts_with(' ')).then_some(code)
+        })
         .filter(|code| code.bytes().all(|byte| byte.is_ascii_digit()))
         .and_then(|code| code.parse::<u16>().ok())
         .filter(|code| (100..=599).contains(code))
@@ -696,6 +737,7 @@ mod tests {
             TokenError::Insecure,
             TokenError::Malformed,
             TokenError::InEnvironment,
+            TokenError::Terminal,
         ] {
             assert!(!error.to_string().contains("TARENR_"));
         }
@@ -779,6 +821,9 @@ mod tests {
             "HTTP/2 200\r\nContent-Length: 1",
             "HTTP/1.1 2x0 OK\r\nContent-Length: 1",
             "HTTP/1.1 99 OK\r\nContent-Length: 1",
+            "HTTP/1.1 2000 OK\r\nContent-Length: 1",
+            "HTTP/1.1 200OK\r\nContent-Length: 1",
+            "HTTP/1.1 20\r\nContent-Length: 1",
             "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Length: 1",
             "HTTP/1.1 200 OK\r\nContent-Length: -1",
             "HTTP/1.1 200 OK\r\nContent-Length: 1000000",
@@ -888,6 +933,45 @@ mod tests {
     }
 
     #[test]
+    fn tls_certificate_failures_keep_their_reason_and_a_wrong_clock_is_not_a_mitm() {
+        use rustls::CertificateError as Cert;
+        let tls = |error: Cert| {
+            classify_tls_error(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                rustls::Error::InvalidCertificate(error),
+            ))
+        };
+        for (error, reason) in [
+            (Cert::UnknownIssuer, "unknown_issuer"),
+            (Cert::NotValidForName, "name_mismatch"),
+            (Cert::Expired, "clock_or_expired"),
+            (Cert::NotValidYet, "clock_or_expired"),
+            (Cert::BadEncoding, "invalid_certificate"),
+        ] {
+            let classified = tls(error);
+            assert!(
+                matches!(classified, EnrollError::Untrusted(found) if found == reason),
+                "{reason}: {classified:?}"
+            );
+            assert_eq!(classified.exit_code(), 13);
+            assert_eq!(classified.detail(), reason);
+        }
+        // Falha de TLS que nao e de certificado, ou erro de E/S comum: rede.
+        for error in [
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                rustls::Error::AlertReceived(rustls::AlertDescription::HandshakeFailure),
+            ),
+            std::io::Error::from(std::io::ErrorKind::ConnectionReset),
+        ] {
+            assert!(matches!(
+                classify_tls_error(error),
+                EnrollError::Network("tls_failed")
+            ));
+        }
+    }
+
+    #[test]
     fn exit_codes_are_distinct_per_class() {
         let codes = [
             EnrollError::Token(TokenError::Malformed).exit_code(),
@@ -898,7 +982,7 @@ mod tests {
             EnrollError::Denied.exit_code(),
             EnrollError::Network("x").exit_code(),
             EnrollError::InvalidResponse("x").exit_code(),
-            EnrollError::Untrusted.exit_code(),
+            EnrollError::Untrusted("unknown_issuer").exit_code(),
         ];
         assert_eq!(codes, [2, 3, 4, 6, 9, 10, 11, 12, 13]);
         assert_eq!(EnrollError::Rejected("x").exit_code(), 12);

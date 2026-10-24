@@ -18,9 +18,9 @@ use tarantula_agent::{
 mod enroll_support;
 use enroll_support::{
     FakeServer, Handler, Hierarchy, Home, INSTANCE_HEX, LeafKind, Reply, ServerPki,
-    assert_no_secrets, assert_not_on_disk, csr_spki, event, hex, http, instance, json_reply,
-    leaf_spki_and_not_after, problem, random_token, sha256_hex, signed_response, sync_handler,
-    text,
+    assert_no_secrets, assert_not_on_disk, csr_spki, event, hex, http, http_bytes, instance,
+    json_reply, leaf_spki_and_not_after, problem, random_token, sha256_hex, signed_response,
+    sync_handler, text,
 };
 
 const FIVE_SECONDS: Duration = Duration::from_secs(5);
@@ -66,6 +66,73 @@ fn fresh_csr_pem() -> String {
     let pkcs8 = csr::generate_pkcs8().unwrap();
     let der = csr::build_csr_der(&pkcs8, "agent:other").unwrap();
     String::from_utf8(csr::pem_encode("CERTIFICATE REQUEST", &der).to_vec()).unwrap()
+}
+
+/// Respostas 200 com a cadeia errada da forma indicada (assinaturas e chave corretas).
+enum Shape {
+    LeafOnly,
+    OtherAgent,
+    NoSan,
+}
+
+fn agent_reply(
+    hierarchy: &Hierarchy,
+    captured: &enroll_support::Captured,
+    stem: &str,
+    shape: Shape,
+) -> Reply {
+    let body = captured.json();
+    let csr = body["csr_pem"].as_str().unwrap();
+    let id = enroll_support::agent_id(&body);
+    let mut other = id;
+    other[0] ^= 0xff;
+    let leaf = match shape {
+        Shape::LeafOnly => hierarchy.issue_for_agent(csr, stem, LeafKind::Client, &id),
+        Shape::OtherAgent => hierarchy.issue_for_agent(csr, stem, LeafKind::Client, &other),
+        Shape::NoSan => hierarchy.issue_named(
+            csr,
+            stem,
+            LeafKind::Client,
+            Some(&format!("/CN=agent:{}", enroll_support::agent_uuid(&id))),
+            None,
+        ),
+    };
+    let chain = match shape {
+        Shape::LeafOnly => leaf,
+        _ => hierarchy.chain(&leaf),
+    };
+    let (_, not_after) = leaf_spki_and_not_after(&chain);
+    json_reply(
+        200,
+        &serde_json::json!({
+            "agent_instance_id": body["agent_instance_id"],
+            "certificate_chain_pem": String::from_utf8(chain).unwrap(),
+            "not_after_unix_seconds": not_after,
+        }),
+    )
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_server_certificate_valid_under_the_anchor_but_for_another_name_is_refused() {
+    // O certificado do servidor e valido sob a ancora e cobre 127.0.0.1 (o endereco usado para
+    // conectar), mas NAO `server.name` (localhost): o nome verificado tem de ser `server.name`.
+    let pki = ServerPki::with_san("operator", "IP:127.0.0.1");
+    let managed = Arc::new(Hierarchy::new("managed"));
+    let home = Home::new(&pki.ca_pem());
+    let leaves = Arc::new(Mutex::new(Vec::new()));
+    let server = FakeServer::start(&pki, signer(&managed, &leaves)).await;
+
+    let error = attempt(&home, &pki, server.port, &random_token(), FIVE_SECONDS)
+        .await
+        .unwrap_err();
+
+    assert!(
+        matches!(error, EnrollError::Untrusted("name_mismatch")),
+        "{error:?}"
+    );
+    assert_eq!(error.exit_code(), 13);
+    assert_eq!(server.request_count(), 0, "o token nao saiu da maquina");
+    assert!(!home.installed_exists());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -166,6 +233,79 @@ async fn hostile_or_broken_answers_install_nothing_and_keep_the_same_pending_key
             |e| matches!(e, EnrollError::UnexpectedStatus(302)),
         ),
         (
+            "status line with four digits",
+            sync_handler(|_| {
+                Reply::Bytes(b"HTTP/1.1 2000 OK\r\ncontent-length: 2\r\n\r\n{}".to_vec())
+            }),
+            |e| matches!(e, EnrollError::Network("response_malformed")),
+        ),
+        (
+            "bytes after the declared body in the same segment",
+            sync_handler(|_| {
+                let mut bytes = http_bytes(200, "application/json", b"{}");
+                bytes.extend_from_slice(b"EXTRA");
+                Reply::Bytes(bytes)
+            }),
+            |e| matches!(e, EnrollError::Network("response_trailing_bytes")),
+        ),
+        (
+            "bytes after the declared body that arrive later",
+            sync_handler(|_| {
+                Reply::Delayed(
+                    http_bytes(200, "application/json", b"{}"),
+                    b"EXTRA".to_vec(),
+                    Duration::from_millis(30),
+                )
+            }),
+            |e| matches!(e, EnrollError::Network("response_trailing_bytes")),
+        ),
+        (
+            "header that never ends",
+            sync_handler(|_| {
+                let mut bytes = b"HTTP/1.1 200 OK\r\n".to_vec();
+                bytes.extend_from_slice(
+                    &b"X-Pad: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n".repeat(2000),
+                );
+                Reply::Bytes(bytes)
+            }),
+            |e| matches!(e, EnrollError::Network("response_head_too_large")),
+        ),
+        (
+            "header over the limit that does end",
+            sync_handler(|_| {
+                let mut bytes = b"HTTP/1.1 200 OK\r\n".to_vec();
+                bytes
+                    .extend_from_slice(&b"X-Pad: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n".repeat(399));
+                bytes.extend_from_slice(b"content-length: 2\r\n\r\n{}");
+                Reply::Bytes(bytes)
+            }),
+            |e| matches!(e, EnrollError::Network("response_head_too_large")),
+        ),
+        (
+            "leaf alone, without the intermediate",
+            sync_handler({
+                let m = Arc::clone(&managed);
+                move |captured| agent_reply(&m, captured, "solo", Shape::LeafOnly)
+            }),
+            |e| matches!(e, EnrollError::InvalidResponse("certificate_chain_invalid")),
+        ),
+        (
+            "leaf naming another agent",
+            sync_handler({
+                let m = Arc::clone(&managed);
+                move |captured| agent_reply(&m, captured, "other", Shape::OtherAgent)
+            }),
+            |e| matches!(e, EnrollError::InvalidResponse("certificate_chain_invalid")),
+        ),
+        (
+            "leaf without the agent SAN",
+            sync_handler({
+                let m = Arc::clone(&managed);
+                move |captured| agent_reply(&m, captured, "nosan", Shape::NoSan)
+            }),
+            |e| matches!(e, EnrollError::InvalidResponse("certificate_chain_invalid")),
+        ),
+        (
             "chunked",
             sync_handler(|_| {
                 Reply::Bytes(
@@ -230,7 +370,9 @@ async fn hostile_or_broken_answers_install_nothing_and_keep_the_same_pending_key
             {
                 let m = Arc::clone(&managed);
                 sync_handler(move |captured| {
-                    let leaf = m.issue(&fresh_csr_pem(), "stranger", LeafKind::Client);
+                    let id = enroll_support::agent_id(&captured.json());
+                    let leaf =
+                        m.issue_for_agent(&fresh_csr_pem(), "stranger", LeafKind::Client, &id);
                     let chain = m.chain(&leaf);
                     let (_, not_after) = leaf_spki_and_not_after(&chain);
                     json_reply(
@@ -371,7 +513,10 @@ async fn a_server_certificate_outside_the_anchor_is_refused_before_the_token_is_
         .await
         .unwrap_err();
 
-    assert!(matches!(error, EnrollError::Untrusted), "{error:?}");
+    assert!(
+        matches!(error, EnrollError::Untrusted("unknown_issuer")),
+        "{error:?}"
+    );
     assert_eq!(error.exit_code(), 13);
     assert_eq!(
         server.request_count(),

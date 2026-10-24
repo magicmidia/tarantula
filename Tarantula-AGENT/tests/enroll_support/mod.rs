@@ -109,6 +109,8 @@ pub enum LeafKind {
     ServerOnly,
     /// Folha com `CA:TRUE`.
     Ca,
+    /// `keyUsage` sem `digitalSignature`.
+    NoDigitalSignature,
 }
 
 /// Raiz -> intermediaria (CA, pathlen 0, clientAuth), como a hierarquia gerenciada.
@@ -117,28 +119,46 @@ pub struct Hierarchy {
 }
 
 fn sign(dir: &Path, signer: &str, stem: &str, extensions: &str) {
+    sign_with(dir, signer, stem, extensions, &[]);
+}
+
+/// `extra`: argumentos adicionais do `openssl x509` (ex.: `-subj`).
+fn sign_with(dir: &Path, signer: &str, stem: &str, extensions: &str, extra: &[&str]) {
     fs::write(dir.join(format!("{stem}.ext")), extensions).unwrap();
-    openssl(
-        dir,
-        &[
-            "x509",
-            "-req",
-            "-sha256",
-            "-in",
-            &format!("{stem}.csr"),
-            "-CA",
-            &format!("{signer}.pem"),
-            "-CAkey",
-            &format!("{signer}.key"),
-            "-CAcreateserial",
-            "-out",
-            &format!("{stem}.pem"),
-            "-days",
-            "2",
-            "-extfile",
-            &format!("{stem}.ext"),
-        ],
-    );
+    let mut arguments = vec![
+        "x509".to_owned(),
+        "-req".to_owned(),
+        "-sha256".to_owned(),
+        "-in".to_owned(),
+        format!("{stem}.csr"),
+        "-CA".to_owned(),
+        format!("{signer}.pem"),
+        "-CAkey".to_owned(),
+        format!("{signer}.key"),
+        "-CAcreateserial".to_owned(),
+        "-out".to_owned(),
+        format!("{stem}.pem"),
+        "-days".to_owned(),
+        "2".to_owned(),
+        "-extfile".to_owned(),
+        format!("{stem}.ext"),
+    ];
+    arguments.extend(extra.iter().map(|argument| (*argument).to_owned()));
+    let arguments: Vec<&str> = arguments.iter().map(String::as_str).collect();
+    openssl(dir, &arguments);
+}
+
+/// UUID textual (8-4-4-4-12), como no assunto/SAN que o SERVER emite.
+pub fn agent_uuid(id: &[u8; 16]) -> String {
+    let hex = hex(id);
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
 }
 
 fn key_and_csr(dir: &Path, stem: &str, subject: &str) {
@@ -211,6 +231,11 @@ impl Hierarchy {
         self.read("inter.pem")
     }
 
+    /// Chave privada da intermediaria (PKCS#8 DER), para os testes que montam certificados a mao.
+    pub fn inter_pkcs8(&self) -> Vec<u8> {
+        pem_der(&self.read("inter.key"))
+    }
+
     /// Intermediaria extra assinada pela intermediaria (viola `pathlen:0` desta).
     pub fn add_sub_intermediate(&self) -> Vec<u8> {
         key_and_csr(self.dir.path(), "sub", "/CN=sub");
@@ -275,7 +300,48 @@ impl Hierarchy {
             LeafKind::Ca => {
                 "basicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign\nextendedKeyUsage=clientAuth\n"
             }
+            LeafKind::NoDigitalSignature => {
+                "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,keyEncipherment\nextendedKeyUsage=clientAuth\n"
+            }
         }
+    }
+
+    /// Folha com assunto e SAN definidos (`subject` no formato `/CN=...`, `san` como `URI:...`),
+    /// como o SERVER emite; `None` mantem o assunto do CSR e nao poe SAN.
+    pub fn issue_named(
+        &self,
+        csr_pem: &str,
+        stem: &str,
+        kind: LeafKind,
+        subject: Option<&str>,
+        san: Option<&str>,
+    ) -> Vec<u8> {
+        fs::write(self.dir.path().join(format!("{stem}.csr")), csr_pem).unwrap();
+        let mut extensions = Self::leaf_extensions(kind).to_owned();
+        if let Some(san) = san {
+            extensions.push_str(&format!("subjectAltName={san}\n"));
+        }
+        let extra: Vec<&str> = subject.map(|name| vec!["-subj", name]).unwrap_or_default();
+        sign_with(self.dir.path(), "inter", stem, &extensions, &extra);
+        self.read(&format!("{stem}.pem"))
+    }
+
+    /// Folha correta de AGENT: `CN=agent:<uuid>` e `URI:urn:tarantula:agent:<uuid>`.
+    pub fn issue_for_agent(
+        &self,
+        csr_pem: &str,
+        stem: &str,
+        kind: LeafKind,
+        id: &[u8; 16],
+    ) -> Vec<u8> {
+        let uuid = agent_uuid(id);
+        self.issue_named(
+            csr_pem,
+            stem,
+            kind,
+            Some(&format!("/CN=agent:{uuid}")),
+            Some(&format!("URI:urn:tarantula:agent:{uuid}")),
+        )
     }
 
     /// Folha (PEM) para o CSR, assinada pela intermediaria (ou por `signer`).
@@ -302,6 +368,11 @@ pub struct ServerPki {
 
 impl ServerPki {
     pub fn new(name: &str) -> Self {
+        Self::with_san(name, "DNS:localhost,IP:127.0.0.1")
+    }
+
+    /// Certificado de servidor valido sob a CA, mas com o SAN dado (ex.: so `IP:127.0.0.1`).
+    pub fn with_san(name: &str, san: &str) -> Self {
         let dir = tempfile::tempdir().unwrap();
         openssl(
             dir.path(),
@@ -332,7 +403,9 @@ impl ServerPki {
             dir.path(),
             "ca",
             "server",
-            "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n",
+            &format!(
+                "basicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName={san}\n"
+            ),
         );
         Self { dir }
     }
@@ -608,16 +681,22 @@ pub enum Reply {
     Hang,
     /// Le o pedido e fecha a conexao sem responder (resposta perdida).
     Drop,
+    /// Envia `first`, espera e envia `rest` (bytes depois do corpo declarado).
+    Delayed(Vec<u8>, Vec<u8>, Duration),
 }
 
-pub fn http(status: u16, content_type: &str, body: &[u8]) -> Reply {
+pub fn http_bytes(status: u16, content_type: &str, body: &[u8]) -> Vec<u8> {
     let mut out = format!(
         "HTTP/1.1 {status} X\r\ncontent-type: {content_type}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n",
         body.len()
     )
     .into_bytes();
     out.extend_from_slice(body);
-    Reply::Bytes(out)
+    out
+}
+
+pub fn http(status: u16, content_type: &str, body: &[u8]) -> Reply {
+    Reply::Bytes(http_bytes(status, content_type, body))
 }
 
 pub fn json_reply(status: u16, value: &serde_json::Value) -> Reply {
@@ -717,6 +796,13 @@ impl FakeServer {
                             let _ = stream.write_all(&bytes).await;
                             let _ = stream.shutdown().await;
                         }
+                        Reply::Delayed(first, rest, wait) => {
+                            let _ = stream.write_all(&first).await;
+                            let _ = stream.flush().await;
+                            tokio::time::sleep(wait).await;
+                            let _ = stream.write_all(&rest).await;
+                            let _ = stream.shutdown().await;
+                        }
                         Reply::Hang => tokio::time::sleep(Duration::from_secs(120)).await,
                         Reply::Drop => {}
                     }
@@ -768,6 +854,16 @@ async fn read_request<S: tokio::io::AsyncRead + Unpin>(stream: &mut S) -> Option
     })
 }
 
+/// Identificador do AGENT no corpo do pedido (`agent_instance_id`, 32 hex).
+pub fn agent_id(body: &serde_json::Value) -> [u8; 16] {
+    let text = body["agent_instance_id"].as_str().unwrap();
+    let mut id = [0_u8; 16];
+    for (index, byte) in id.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).unwrap();
+    }
+    id
+}
+
 /// Resposta 200 do SERVER para o pedido `captured`: `kind` define a folha assinada pela
 /// `hierarchy`. Devolve (JSON, folha PEM) para os testes adulterarem.
 pub fn signed_response(
@@ -777,7 +873,12 @@ pub fn signed_response(
     stem: &str,
 ) -> (serde_json::Value, Vec<u8>) {
     let body = captured.json();
-    let leaf = hierarchy.issue(body["csr_pem"].as_str().unwrap(), stem, kind);
+    let leaf = hierarchy.issue_for_agent(
+        body["csr_pem"].as_str().unwrap(),
+        stem,
+        kind,
+        &agent_id(&body),
+    );
     let chain = hierarchy.chain(&leaf);
     let (_, not_after) = leaf_spki_and_not_after(&chain);
     (

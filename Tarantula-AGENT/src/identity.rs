@@ -32,7 +32,8 @@ use ring::{
     signature::{ECDSA_P256_SHA256_ASN1, UnparsedPublicKey},
 };
 use x509_parser::{
-    asn1_rs::FromDer, certificate::X509Certificate, parse_x509_certificate, pem::Pem,
+    asn1_rs::FromDer, certificate::X509Certificate, extensions::GeneralName,
+    parse_x509_certificate, pem::Pem,
 };
 use zeroize::Zeroizing;
 
@@ -196,10 +197,10 @@ impl IdentityStore {
         &self,
         chain_pem: &[u8],
     ) -> Result<InstalledIdentity, IdentityError> {
-        let chain = parse_chain(chain_pem, None)?;
+        let chain = parse_chain(chain_pem, None, None)?;
         if let Some(installed) = self.read_installed()? {
             let (stored_chain, _) = split_installed(&installed)?;
-            return if parse_chain(stored_chain, None)?.leaf_der == chain.leaf_der {
+            return if parse_chain(stored_chain, None, None)?.leaf_der == chain.leaf_der {
                 Ok(chain.info())
             } else {
                 Err(IdentityError::AlreadyEnrolled)
@@ -368,7 +369,51 @@ pub fn validate_chain(
     chain_pem: &[u8],
     expected_root_der: Option<&[u8]>,
 ) -> Result<InstalledIdentity, IdentityError> {
-    parse_chain(chain_pem, expected_root_der).map(|chain| chain.info())
+    parse_chain(chain_pem, expected_root_der, None).map(|chain| chain.info())
+}
+
+/// Validacao da resposta do `enroll` (PKI-AGENT §2/§4): alem de `validate_chain`, a
+/// cadeia tem de trazer a folha E ao menos a intermediaria (folha sozinha e recusada) e a
+/// folha tem de nomear ESTE AGENT: `CN=agent:<uuid>` e o unico SAN
+/// `URI:urn:tarantula:agent:<uuid>`, com o uuid (8-4-4-4-12) do `agent_instance_id`.
+pub fn validate_enrollment_chain(
+    chain_pem: &[u8],
+    agent_instance_id: &[u8; 16],
+) -> Result<InstalledIdentity, IdentityError> {
+    parse_chain(chain_pem, None, Some(agent_instance_id)).map(|chain| chain.info())
+}
+
+fn agent_uuid(id: &[u8; 16]) -> String {
+    let hex: String = id.iter().map(|byte| format!("{byte:02x}")).collect();
+    format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32]
+    )
+}
+
+/// Assunto = exatamente um atributo, `CN=agent:<uuid>`; SAN = exatamente
+/// `URI:urn:tarantula:agent:<uuid>`.
+fn names_agent(certificate: &X509Certificate<'_>, id: &[u8; 16]) -> bool {
+    let uuid = agent_uuid(id);
+    let subject = certificate.subject();
+    let common_name_ok = subject.iter_attributes().count() == 1
+        && matches!(
+            subject.iter_common_name().next().map(|cn| cn.as_str()),
+            Some(Ok(name)) if name == format!("agent:{uuid}")
+        );
+    let uri = format!("urn:tarantula:agent:{uuid}");
+    let san_ok = matches!(
+        certificate.subject_alternative_name(),
+        Ok(Some(san)) if matches!(
+            san.value.general_names.as_slice(),
+            [GeneralName::URI(found)] if *found == uri
+        )
+    );
+    common_name_ok && san_ok
 }
 
 /// OID ecdsa-with-SHA256: unico algoritmo de assinatura aceito na v1 (PKI-AGENT §2).
@@ -436,7 +481,11 @@ fn is_client_leaf(certificate: &X509Certificate<'_>) -> bool {
 /// assinada por ela); sem ele o ultimo elo nao e ancorado (o SERVER recusa no
 /// handshake). So ECDSA P-256 + SHA-256. Nao avalia validade temporal: o relogio
 /// local nao e prova de tempo (DEC-036); a renovacao usa `not_after_unix`.
-fn parse_chain(chain_pem: &[u8], expected_root_der: Option<&[u8]>) -> Result<Chain, IdentityError> {
+fn parse_chain(
+    chain_pem: &[u8],
+    expected_root_der: Option<&[u8]>,
+    enrolling: Option<&[u8; 16]>,
+) -> Result<Chain, IdentityError> {
     if chain_pem.is_empty() || chain_pem.len() > MAX_CHAIN_PEM_BYTES {
         return Err(IdentityError::InvalidCertificate);
     }
@@ -459,6 +508,11 @@ fn parse_chain(chain_pem: &[u8], expected_root_der: Option<&[u8]>) -> Result<Cha
         return Err(IdentityError::InvalidCertificate);
     };
     if !is_client_leaf(leaf) {
+        return Err(IdentityError::InvalidCertificate);
+    }
+    if let Some(id) = enrolling
+        && (certificates.len() < 2 || !names_agent(leaf, id))
+    {
         return Err(IdentityError::InvalidCertificate);
     }
     for (index, pair) in certificates.windows(2).enumerate() {
