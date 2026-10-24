@@ -1,0 +1,17 @@
+{
+  "persona": "fortios",
+  "versao_fixture": "1",
+  "origem": "sintetica; comandos e formato segundo a documentação pública do FortiOS (CLI); não é dump de FortiGate real",
+  "hostname": "SIM-FGT-01",
+  "prompts": {"user": "{host} # "},
+  "page_size": 24,
+  "more": "--More--",
+  "banner": "banner.txt",
+  "caret": false,
+  "errors": {"invalid": "Unknown action 0"},
+  "commands": [
+    {"forms": ["get system status"], "action": "file", "file": "system-status.txt"},
+    {"forms": ["show full-configuration"], "action": "file", "file": "full-configuration.txt"},
+    {"forms": ["exit", "quit"], "action": "exit"}
+  ]
+}

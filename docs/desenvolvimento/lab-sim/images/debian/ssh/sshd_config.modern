@@ -1,0 +1,4 @@
+# Perfil "modern": OpenSSH 9.2p1 com os padrões do Debian 12 (sem algoritmos legados). Senha por PAM.
+HostKey /etc/ssh/ssh_host_ed25519_key
+PasswordAuthentication yes
+PubkeyAuthentication no

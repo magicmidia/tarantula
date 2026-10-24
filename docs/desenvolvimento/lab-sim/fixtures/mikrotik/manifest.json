@@ -1,0 +1,17 @@
+{
+  "persona": "mikrotik",
+  "versao_fixture": "1",
+  "origem": "sintetica; comandos segundo a documentação pública do RouterOS (/export); não é dump de equipamento real",
+  "hostname": "SIM-MT-01",
+  "prompts": {"user": "[{user}@{host}] > "},
+  "page_size": 0,
+  "more": "",
+  "banner": "banner.txt",
+  "caret": false,
+  "errors": {"invalid": "bad command name {word} (line 1 column 1)"},
+  "commands": [
+    {"forms": ["/export"], "action": "file", "file": "export.rsc"},
+    {"forms": ["/system resource print"], "action": "file", "file": "system-resource.txt"},
+    {"forms": ["/quit"], "action": "exit"}
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "persona": "junos",
+  "versao_fixture": "1",
+  "origem": "sintetica; comandos segundo a documentação pública do Junos (CLI); não é dump de equipamento real",
+  "hostname": "SIM-JNPR-01",
+  "prompts": {"user": "{user}@{host}> "},
+  "page_size": 24,
+  "more": "---(more)---",
+  "banner": "banner.txt",
+  "caret": false,
+  "errors": {"invalid": "unknown command."},
+  "commands": [
+    {"forms": ["show version"], "action": "file", "file": "show-version.txt"},
+    {"forms": ["show configuration"], "action": "file", "pipes": {"display set": "display-set.txt"}},
+    {"forms": ["exit", "quit"], "action": "exit"}
+  ]
+}

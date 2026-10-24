@@ -1,0 +1,5 @@
+# Perfil "pubkey": somente chave pública (persona junos, DEC-126/DEC-113). Senha desligada.
+HostKey /etc/ssh/ssh_host_ed25519_key
+PasswordAuthentication no
+PubkeyAuthentication yes
+AuthorizedKeysFile /etc/tsim/authorized_keys

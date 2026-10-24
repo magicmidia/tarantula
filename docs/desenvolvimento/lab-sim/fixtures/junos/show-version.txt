@@ -1,0 +1,4 @@
+Hostname: SIM-JNPR-01
+Model: simulated-srx (sintetico)
+Junos: 23.4R1-SIM (sintetico)
+JUNOS Software Release [23.4R1-SIM]

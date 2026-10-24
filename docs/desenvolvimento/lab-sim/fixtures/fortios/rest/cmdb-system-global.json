@@ -1,0 +1,20 @@
+{
+  "http_method": "GET",
+  "revision": "0000000000000000000000000000000000000000",
+  "results": {
+    "admintimeout": 15,
+    "alias": "SIM-FGT-01",
+    "hostname": "SIM-FGT-01",
+    "timezone": "04",
+    "gui-theme": "green"
+  },
+  "vdom": "root",
+  "path": "system",
+  "name": "global",
+  "action": "",
+  "status": "success",
+  "serial": "FGSIM0000000001",
+  "version": "v7.4.0",
+  "build": 0,
+  "http_status": 200
+}
