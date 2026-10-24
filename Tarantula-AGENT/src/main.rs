@@ -4,6 +4,7 @@
 //!   tarantula-agent check --config <arquivo.toml>   # valida a configuracao e sai
 //!   tarantula-agent init  --config <arquivo.toml>   # cria o diretorio de estado (e o segredo mestre no Windows)
 //!   tarantula-agent time reset-anchor --config <arquivo.toml>   # repoe a ancora de tempo (servico parado)
+//!   tarantula-agent enroll --config <arquivo.toml> (--token-stdin | --token-file <arquivo>)   # inscricao (02-T10)
 //!
 //! Nenhum segredo trafega por argumentos ou ambiente: a configuracao nao os
 //! contem e o segredo mestre vem do DPAPI (Windows) ou da credencial systemd.
@@ -11,6 +12,8 @@
 //! 3 configuracao invalida, 4 identidade/segredo ausente ou ilegivel,
 //! 5 store de organizacao, 6 certificado raiz do SERVER, 7 fonte de tempo,
 //! 8 outra instancia ja usa o diretorio de estado (trava `agent.lock`).
+//! Somente `enroll`: 9 ja inscrito, 10 token recusado, 11 rede/servidor indisponivel,
+//! 12 resposta ou pedido invalido, 13 servidor nao confiavel (ancora TLS).
 
 use std::{
     ffi::OsString,
@@ -20,23 +23,27 @@ use std::{
 
 use tarantula_agent::{
     config::Config,
+    enroll::{self, TokenSource},
     instance_lock::{InstanceLock, LockError},
     log::{Field, Logger},
     supervisor::{self, SupervisorError},
 };
 
-const USAGE: &str =
-    "usage: tarantula-agent <run|check|init|time reset-anchor> --config <file.toml>";
+const USAGE: &str = "usage: tarantula-agent <run|check|init|time reset-anchor> --config <file.toml> | tarantula-agent enroll --config <file.toml> (--token-stdin | --token-file <file>)";
 
-#[derive(Clone, Copy, Eq, PartialEq)]
+#[derive(Eq, PartialEq)]
 enum Command {
     Run,
     Check,
     Init,
     TimeResetAnchor,
+    Enroll(TokenSource),
 }
 
 fn parse_arguments(arguments: &[OsString]) -> Option<(Command, PathBuf)> {
+    if arguments.first()?.to_str()? == "enroll" {
+        return parse_enroll(arguments.get(1..)?);
+    }
     let (command, rest) = match arguments.first()?.to_str()? {
         "run" => (Command::Run, 1),
         "check" => (Command::Check, 1),
@@ -50,6 +57,24 @@ fn parse_arguments(arguments: &[OsString]) -> Option<(Command, PathBuf)> {
         _ => return None,
     };
     Some((command, path))
+}
+
+/// `--config <f>` e exatamente UMA fonte de token (`--token-stdin` ou `--token-file <f>`),
+/// em qualquer ordem. O token em si nunca e argumento: um valor `--token ...` nao parseia.
+fn parse_enroll(arguments: &[OsString]) -> Option<(Command, PathBuf)> {
+    let (mut config, mut source) = (None, None);
+    let mut rest = arguments.iter();
+    while let Some(flag) = rest.next() {
+        match flag.to_str()? {
+            "--config" if config.is_none() => config = Some(PathBuf::from(rest.next()?)),
+            "--token-stdin" if source.is_none() => source = Some(TokenSource::Stdin),
+            "--token-file" if source.is_none() => {
+                source = Some(TokenSource::File(PathBuf::from(rest.next()?)));
+            }
+            _ => return None,
+        }
+    }
+    Some((Command::Enroll(source?), config?))
 }
 
 fn main() -> ExitCode {
@@ -70,6 +95,7 @@ fn main() -> ExitCode {
         }
     };
     match command {
+        Command::Enroll(source) => enroll_command(&config, &source, &log),
         Command::Check => {
             log.info(
                 "config_valid",
@@ -120,6 +146,58 @@ fn reset_anchor(config: Config, log: Logger) -> ExitCode {
             ExitCode::SUCCESS
         }
         Err(error) => fail(&log, &error),
+    }
+}
+
+/// `enroll`: trava de instancia (servico parado), segredo mestre, POST e instalacao.
+/// Nada do token, da chave ou do PEM chega ao log; so o resultado e o SHA-256 da folha.
+fn enroll_command(config: &Config, source: &TokenSource, log: &Logger) -> ExitCode {
+    let refuse = |error: &enroll::EnrollError| {
+        log.error(
+            "enroll_failed",
+            &[
+                ("reason", Field::Str(&error.to_string())),
+                ("detail", Field::Str(error.detail())),
+            ],
+        );
+        ExitCode::from(error.exit_code())
+    };
+    if let Err(error) = enroll::reject_token_in_environment(std::env::vars_os()) {
+        return refuse(&error.into());
+    }
+    let _lock = match acquire_lock(config, log) {
+        Ok(lock) => lock,
+        Err(code) => return code,
+    };
+    let master = match supervisor::load_master_key(config) {
+        Ok(master) => master,
+        Err(error) => return fail(log, &error),
+    };
+    let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    else {
+        log.error("runtime_unavailable", &[]);
+        return ExitCode::from(1);
+    };
+    match runtime.block_on(enroll::run(config, source, &master)) {
+        Ok(installed) => {
+            log.info(
+                "enroll_complete",
+                &[
+                    (
+                        "leaf_sha256",
+                        Field::Str(&enroll::leaf_fingerprint(&installed)),
+                    ),
+                    (
+                        "not_after_unix",
+                        Field::Num(installed.not_after_unix.max(0) as u64),
+                    ),
+                ],
+            );
+            ExitCode::SUCCESS
+        }
+        Err(error) => refuse(&error),
     }
 }
 
@@ -300,8 +378,34 @@ mod tests {
             parse_arguments(&args(&["time", "reset-anchor", "--config=y"])),
             Some((Command::TimeResetAnchor, _))
         ));
+        assert!(matches!(
+            parse_arguments(&args(&["enroll", "--config", "c.toml", "--token-stdin"])),
+            Some((Command::Enroll(TokenSource::Stdin), path)) if path == Path::new("c.toml")
+        ));
+        assert!(matches!(
+            parse_arguments(&args(&["enroll", "--token-file", "/t", "--config", "c.toml"])),
+            Some((Command::Enroll(TokenSource::File(file)), _)) if file == Path::new("/t")
+        ));
         for bad in [
-            &[][..],
+            // O token NUNCA e argumento: nenhuma forma com valor, nem duas fontes, nem nenhuma.
+            &["enroll", "--config", "c", "--token", "TARENR_x"][..],
+            &["enroll", "--config", "c", "--token=TARENR_x"],
+            &["enroll", "--config", "c", "TARENR_x"],
+            &["enroll", "--config", "c"],
+            &["enroll", "--token-stdin"],
+            &[
+                "enroll",
+                "--config",
+                "c",
+                "--token-stdin",
+                "--token-file",
+                "f",
+            ],
+            &["enroll", "--config", "c", "--token-stdin", "--token-stdin"],
+            &["enroll", "--config", "c", "--token-file"],
+            &["enroll", "--config", "c", "--config", "d", "--token-stdin"],
+            &["run", "--config", "c", "--token-stdin"],
+            &[],
             &["run"],
             &["run", "--config"],
             &["run", "agent.toml"],
