@@ -164,7 +164,7 @@ fn write(value: &Value, out: &mut Vec<u8>, depth: usize) -> Result<(), ModelErro
             out.extend_from_slice(number.to_string().as_bytes());
         }
         Value::String(text) => {
-            serde_json::to_writer(&mut *out, text).map_err(|error| ModelError::parse(error))?;
+            serde_json::to_writer(&mut *out, text).map_err(ModelError::parse)?;
         }
         Value::Array(items) => {
             out.push(b'[');
@@ -184,7 +184,7 @@ fn write(value: &Value, out: &mut Vec<u8>, depth: usize) -> Result<(), ModelErro
                 if index > 0 {
                     out.push(b',');
                 }
-                serde_json::to_writer(&mut *out, key).map_err(|error| ModelError::parse(error))?;
+                serde_json::to_writer(&mut *out, key).map_err(ModelError::parse)?;
                 out.push(b':');
                 write(item, out, depth + 1)?;
             }
