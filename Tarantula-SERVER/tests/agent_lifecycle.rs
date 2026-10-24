@@ -552,6 +552,28 @@ async fn an_expired_or_revoked_identity_never_renews() {
         lab.session(&revoked).await,
         SessionStart::Refused(SessionState::IdentityRevoked)
     );
+
+    // Defesa em profundidade: mesmo sem o epoch andar, identidade ou folha revogadas nao renovam.
+    for statement in [
+        "UPDATE tarantula.agent_identities SET status='revoked', revoked_at=clock_timestamp() WHERE agent_instance_id=$1",
+        "UPDATE tarantula.agent_certificates SET status='revoked', revoked_at=clock_timestamp() WHERE agent_instance_id=$1",
+    ] {
+        let agent = lab.enroll(&org, "exclusive").await;
+        lab.set_not_after(&agent.fingerprint, "59 days").await;
+        let epoch = lab.epoch(&agent.fingerprint).await;
+        sqlx::query(statement)
+            .bind(agent.id.as_slice())
+            .execute(&lab.ctx.db.migration)
+            .await
+            .unwrap();
+        assert_eq!(
+            lab.renew(&agent, &agent.fingerprint, epoch, &new_key())
+                .await
+                .unwrap_err(),
+            RenewalError::Denied(RenewalDenial::SessionNotCurrent),
+            "{statement}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -1568,4 +1590,289 @@ async fn the_lifecycle_routines_are_closed_to_helpers_and_never_trust_the_settin
     );
     tx.rollback().await.unwrap();
     assert_eq!(lab.identity_row(&agent.id).await.0, "active");
+}
+
+// ---- caminho da CA externa (DEC-091): as mesmas regras de modo e o reenrollment por fingerprint ----
+
+async fn consume_external(
+    lab: &Lab,
+    token: &str,
+    id: &[u8; 16],
+    fingerprint: &[u8],
+    org: &str,
+) -> Result<(Vec<u8>, i64, String), sqlx::Error> {
+    sqlx::query_as(
+        "SELECT agent_instance_id, session_epoch, organization_id FROM tarantula.consume_agent_enrollment_grant($1,$2,$3,$4)",
+    )
+    .bind(sha(token.as_bytes()))
+    .bind(id.as_slice())
+    .bind(fingerprint)
+    .bind(org)
+    .fetch_one(lab.pool())
+    .await
+}
+
+#[tokio::test]
+async fn the_external_ca_path_applies_the_binding_mode_and_reenrolls_by_fingerprint() {
+    let Some(lab) = lab().await else { return };
+    let (org_a, _) = lab.org_with_admin().await;
+    let (org_b, _) = lab.org_with_admin().await;
+    let external = |binding_mode| GrantSpec {
+        pki_mode: "external",
+        binding_mode,
+        target: None,
+    };
+
+    // Exclusiva (padrao): o segundo vinculo e recusado, qualquer que seja o modo declarado no grant.
+    let (id, fp) = (random_bytes::<16>(), random_bytes::<32>());
+    let first = lab.grant(&org_a, external("exclusive")).await;
+    consume_external(&lab, &first, &id, &fp, &org_a)
+        .await
+        .unwrap();
+    assert_eq!(lab.identity_row(&id).await.2, "exclusive");
+    for mode in ["shared", "exclusive"] {
+        let token = lab.grant(&org_b, external(mode)).await;
+        assert!(
+            consume_external(&lab, &token, &id, &fp, &org_b)
+                .await
+                .is_err(),
+            "{mode} em identidade exclusiva"
+        );
+    }
+    assert_eq!(lab.binding_status(&id, &org_b).await, None);
+
+    // Compartilhada: o grant tambem precisa declarar `shared`.
+    let (id2, fp2) = (random_bytes::<16>(), random_bytes::<32>());
+    let first = lab.grant(&org_a, external("shared")).await;
+    consume_external(&lab, &first, &id2, &fp2, &org_a)
+        .await
+        .unwrap();
+    assert_eq!(lab.identity_row(&id2).await.2, "shared");
+    let exclusive_grant = lab.grant(&org_b, external("exclusive")).await;
+    assert!(
+        consume_external(&lab, &exclusive_grant, &id2, &fp2, &org_b)
+            .await
+            .is_err()
+    );
+    let shared_grant = lab.grant(&org_b, external("shared")).await;
+    consume_external(&lab, &shared_grant, &id2, &fp2, &org_b)
+        .await
+        .unwrap();
+    assert_eq!(
+        lab.binding_status(&id2, &org_b).await.as_deref(),
+        Some("active")
+    );
+
+    // Reenrollment: o certificado novo (outro fingerprint) assume a identidade; o antigo e revogado e a
+    // outra organizacao fica suspensa ate reconfirmar. O grant e dessa identidade e dessa organizacao.
+    let new_fp = random_bytes::<32>();
+    fn reenroll(target: &[u8; 16]) -> GrantSpec<'_> {
+        GrantSpec {
+            pki_mode: "external",
+            binding_mode: "exclusive",
+            target: Some(target),
+        }
+    }
+    let wrong_target = lab.grant(&org_a, reenroll(&id)).await;
+    assert!(
+        consume_external(&lab, &wrong_target, &id2, &new_fp, &org_a)
+            .await
+            .is_err(),
+        "grant de outra identidade"
+    );
+    let token = lab.grant(&org_a, reenroll(&id2)).await;
+    assert!(
+        consume_external(&lab, &token, &id2, &fp2, &org_a)
+            .await
+            .is_err(),
+        "o certificado antigo nao serve de certificado novo"
+    );
+    let before = lab.identity_row(&id2).await.1;
+    let (agent, epoch, organization) = consume_external(&lab, &token, &id2, &new_fp, &org_a)
+        .await
+        .unwrap();
+    assert_eq!(
+        (agent, organization.as_str()),
+        (id2.to_vec(), org_a.as_str())
+    );
+    assert!(epoch > before, "as sessoes do certificado antigo caem");
+    assert_eq!(lab.cert_row(&fp2).await.0, "revoked");
+    assert_eq!(lab.cert_row(&new_fp).await.0, "active");
+    assert_eq!(lab.cert_row(&new_fp).await.1, 2);
+    assert_eq!(lab.identity_row(&id2).await.3, new_fp);
+    assert_eq!(
+        lab.binding_status(&id2, &org_a).await.as_deref(),
+        Some("active")
+    );
+    assert_eq!(
+        lab.binding_status(&id2, &org_b).await.as_deref(),
+        Some("suspended")
+    );
+    // Resposta perdida: o mesmo certificado recupera; outro, nao.
+    consume_external(&lab, &token, &id2, &new_fp, &org_a)
+        .await
+        .unwrap();
+    assert!(
+        consume_external(&lab, &token, &id2, &random_bytes::<32>(), &org_a)
+            .await
+            .is_err()
+    );
+    // E a sessao desse caminho autentica pelo modo certo.
+    assert!(matches!(
+        begin_session(lab.pool(), &new_fp, PkiMode::External)
+            .await
+            .unwrap(),
+        SessionStart::Granted(_)
+    ));
+    assert_eq!(
+        begin_session(lab.pool(), &new_fp, PkiMode::Managed)
+            .await
+            .unwrap(),
+        SessionStart::Unknown,
+        "certificado de outro modo nao autentica nem muda nada"
+    );
+    // A renovacao e da PKI gerenciada: a folha da CA externa nao renova, nem com sessao viva.
+    let epoch = lab.identity_row(&id2).await.1;
+    let outcome: String = sqlx::query_scalar(
+        "SELECT renewal_outcome FROM tarantula.renew_agent_certificate($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+    )
+    .bind(&new_fp)
+    .bind(epoch)
+    .bind(random_bytes::<32>().as_slice())
+    .bind(random_bytes::<64>().as_slice())
+    .bind(random_bytes::<32>().as_slice())
+    .bind(random_bytes::<16>().as_slice())
+    .bind(now())
+    .bind(now() + 86_400)
+    .bind(WINDOW)
+    .fetch_one(lab.pool())
+    .await
+    .unwrap();
+    assert_eq!(outcome, "session_not_current");
+    assert_eq!(
+        begin_session(lab.pool(), &fp2, PkiMode::External)
+            .await
+            .unwrap(),
+        SessionStart::Refused(SessionState::CertificateRevoked)
+    );
+}
+
+// ---- mais recusas ---------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_reenrollment_grant_of_a_revoked_binding_or_identity_is_refused_and_changes_nothing() {
+    let Some(lab) = lab().await else { return };
+    let (org, _) = lab.org_with_admin().await;
+    for statement in [
+        "UPDATE tarantula.agent_organization_bindings SET status='revoked', revoked_at=clock_timestamp() WHERE agent_instance_id=$1",
+        "UPDATE tarantula.agent_identities SET status='revoked', revoked_at=clock_timestamp() WHERE agent_instance_id=$1",
+    ] {
+        let agent = lab.enroll(&org, "exclusive").await;
+        sqlx::query(statement)
+            .bind(agent.id.as_slice())
+            .execute(&lab.ctx.db.migration)
+            .await
+            .unwrap();
+        let token = lab
+            .grant(
+                &org,
+                GrantSpec {
+                    target: Some(&agent.id),
+                    ..GrantSpec::default()
+                },
+            )
+            .await;
+        let (status, _) = lab.reenroll(&token, &agent, &new_key()).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED, "{statement}");
+        assert_eq!(lab.cert_row(&agent.fingerprint).await.0, "active");
+        assert_eq!(
+            lab.cert_row(&agent.fingerprint).await.1,
+            1,
+            "nenhuma folha nova"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_suspended_organization_administrator_cannot_administer_agents() {
+    let Some(lab) = lab().await else { return };
+    let (org, admin) = lab.org_with_admin().await;
+    let agent = lab.enroll(&org, "exclusive").await;
+    let mut tx = trilha_a::owner_tx(&lab.ctx.db.migration).await;
+    sqlx::query("UPDATE tarantula.organizations SET status='suspended' WHERE id=$1")
+        .bind(&org)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = lab.as_person(&admin, &org).await;
+    assert_eq!(
+        revoke_identity(&mut tx, &org, &agent.id).await,
+        Err(LifecycleError::Denied)
+    );
+    tx.rollback().await.unwrap();
+    // O administrador global ainda alcanca a organizacao suspensa.
+    let global = lab.person("lifecycle-global", true).await;
+    let mut tx = lab.as_person(&global, &org).await;
+    assert_eq!(revoke_identity(&mut tx, &org, &agent.id).await, Ok(true));
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_binding_grant_belongs_to_its_organization_and_leaves_an_audit_trail() {
+    let Some(lab) = lab().await else { return };
+    let (org_a, _) = lab.org_with_admin().await;
+    let (org_b, _) = lab.org_with_admin().await;
+    let (org_c, _) = lab.org_with_admin().await;
+    let agent = lab.enroll(&org_a, "shared").await;
+    let token = lab
+        .grant(
+            &org_b,
+            GrantSpec {
+                binding_mode: "shared",
+                ..GrantSpec::default()
+            },
+        )
+        .await;
+    let hash = sha(token.as_bytes());
+    // O grant e da organizacao B: apresentado para C nao acrescenta nada.
+    assert!(
+        !consume_binding_grant(lab.pool(), &hash, &agent.id, &agent.fingerprint, &org_c)
+            .await
+            .unwrap()
+    );
+    assert_eq!(lab.binding_status(&agent.id, &org_c).await, None);
+    assert!(
+        consume_binding_grant(lab.pool(), &hash, &agent.id, &agent.fingerprint, &org_b)
+            .await
+            .unwrap()
+    );
+    assert!(
+        lab.audit(&org_b)
+            .await
+            .contains(&"agent.binding_added".to_owned())
+    );
+    // Folha vencida ou revogada nao acrescenta vinculo.
+    let token = lab
+        .grant(
+            &org_c,
+            GrantSpec {
+                binding_mode: "shared",
+                ..GrantSpec::default()
+            },
+        )
+        .await;
+    lab.set_not_after(&agent.fingerprint, "-1 second").await;
+    assert!(
+        !consume_binding_grant(
+            lab.pool(),
+            &sha(token.as_bytes()),
+            &agent.id,
+            &agent.fingerprint,
+            &org_c
+        )
+        .await
+        .unwrap()
+    );
+    assert_eq!(lab.binding_status(&agent.id, &org_c).await, None);
 }
