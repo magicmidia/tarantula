@@ -32,7 +32,8 @@ impl Check {
     fn bad(&mut self, path: &str, code: &'static str) {
         if self.issues.len() < 64 {
             self.issues.push(Issue {
-                path: path.to_owned(),
+                // Os caminhos carregam nomes escritos pelo autor do arquivo.
+                path: crate::error::printable(path, 200),
                 code,
             });
         }
@@ -90,6 +91,10 @@ pub fn is_sha256_hex(text: &str) -> bool {
 }
 
 /// Caracteres que disfarcam texto exibido a pessoas (controle, direcao, largura zero, tags).
+pub(crate) fn is_disguised(c: char) -> bool {
+    disguised(c)
+}
+
 fn disguised(c: char) -> bool {
     c.is_control()
         || matches!(

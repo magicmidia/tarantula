@@ -86,7 +86,7 @@ pub fn parse_model(bytes: &[u8]) -> Result<Model, ModelError> {
         }
         None => return Err(ModelError::UnsupportedSchema("<missing>".to_owned())),
     }
-    serde_json::from_value(value).map_err(|error| ModelError::Parse(error.to_string()))
+    serde_json::from_value(value).map_err(|error| ModelError::parse(error))
 }
 
 /// Forma de autoria: leitura estrita + validacao (pode ter `extends`).
@@ -98,8 +98,7 @@ pub fn parse_source(bytes: &[u8]) -> Result<Model, ModelError> {
 
 /// Bytes canonicos de um modelo.
 pub fn canonical_model(model: &Model) -> Result<Vec<u8>, ModelError> {
-    let value =
-        serde_json::to_value(model).map_err(|error| ModelError::Parse(error.to_string()))?;
+    let value = serde_json::to_value(model).map_err(|error| ModelError::parse(error))?;
     canonical_bytes(&value)
 }
 

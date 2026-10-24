@@ -173,6 +173,49 @@ fn unknown_keys_are_refused_at_every_level() {
 }
 
 #[test]
+fn text_taken_from_the_document_is_made_printable_before_it_reaches_a_terminal() {
+    // Uma chave desconhecida com sequencia de escape e um nome de fluxo com controle.
+    let hostile = edit(|v| {
+        v["identity"]["\u{1b}[2J\u{202e}evil"] = json!(1);
+    });
+    match build(&hostile) {
+        Err(ModelError::Parse(message)) => {
+            assert!(
+                !message.contains('\u{1b}') && !message.contains('\u{202e}'),
+                "{message:?}"
+            );
+            assert!(message.contains("\\u{1b}"), "{message:?}");
+        }
+        other => panic!("{other:?}"),
+    }
+    let long_key = "k".repeat(5000);
+    let hostile = edit(|v| {
+        v["identity"][long_key.as_str()] = json!(1);
+    });
+    match build(&hostile) {
+        Err(ModelError::Parse(message)) => {
+            assert!(message.chars().count() < 400, "{}", message.len())
+        }
+        other => panic!("{other:?}"),
+    }
+    let hostile = edit(|v| {
+        let flow = v["flows"]["version"].clone();
+        v["flows"]["bad\u{1b}[31mname"] = flow;
+    });
+    let found = issues(build(&hostile));
+    let issue = found
+        .iter()
+        .find(|i| i.code == "invalid_name")
+        .expect("invalid_name");
+    assert!(
+        !issue.path.contains('\u{1b}') && issue.path.contains("\\u{1b}"),
+        "{:?}",
+        issue.path
+    );
+    assert!(!issue.to_string().contains('\u{1b}'));
+}
+
+#[test]
 fn a_boolean_parameter_also_refuses_unknown_keys() {
     let with_flag = |extra: Option<(&str, Value)>| {
         edit(|v| {

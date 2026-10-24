@@ -120,7 +120,7 @@ fn classify(error: serde_json::Error) -> ModelError {
     } else if message.contains(LIMIT_FLOAT) {
         ModelError::FloatNotAllowed
     } else {
-        ModelError::Parse(message)
+        ModelError::parse(message)
     }
 }
 
@@ -164,8 +164,7 @@ fn write(value: &Value, out: &mut Vec<u8>, depth: usize) -> Result<(), ModelErro
             out.extend_from_slice(number.to_string().as_bytes());
         }
         Value::String(text) => {
-            serde_json::to_writer(&mut *out, text)
-                .map_err(|error| ModelError::Parse(error.to_string()))?;
+            serde_json::to_writer(&mut *out, text).map_err(|error| ModelError::parse(error))?;
         }
         Value::Array(items) => {
             out.push(b'[');
@@ -185,8 +184,7 @@ fn write(value: &Value, out: &mut Vec<u8>, depth: usize) -> Result<(), ModelErro
                 if index > 0 {
                     out.push(b',');
                 }
-                serde_json::to_writer(&mut *out, key)
-                    .map_err(|error| ModelError::Parse(error.to_string()))?;
+                serde_json::to_writer(&mut *out, key).map_err(|error| ModelError::parse(error))?;
                 out.push(b':');
                 write(item, out, depth + 1)?;
             }

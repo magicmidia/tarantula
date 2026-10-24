@@ -7,6 +7,25 @@ pub struct Issue {
     pub code: &'static str,
 }
 
+/// Texto que veio do documento (chave desconhecida, nome de fluxo) e vai a um terminal ou a um
+/// log: caracteres de controle e de direcao viram `\u{..}` e o tamanho e limitado, para que um
+/// arquivo de modelo nao injete sequencias de escape na tela de quem o valida.
+pub(crate) fn printable(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (index, c) in text.chars().enumerate() {
+        if index == max_chars {
+            out.push_str("...");
+            break;
+        }
+        if crate::validate::is_disguised(c) {
+            out.push_str(&format!("\\u{{{:x}}}", u32::from(c)));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
 impl fmt::Display for Issue {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{}: {}", self.path, self.code)
@@ -41,6 +60,13 @@ pub enum ModelError {
     HashMismatch,
     /// Os bytes publicados nao estao na forma canonica.
     NotCanonical,
+}
+
+impl ModelError {
+    /// Erro de leitura com a mensagem do `serde_json` tornada imprimivel e curta.
+    pub(crate) fn parse(message: impl fmt::Display) -> Self {
+        Self::Parse(printable(&message.to_string(), 300))
+    }
 }
 
 impl fmt::Display for ModelError {
