@@ -1,0 +1,9 @@
+{
+  "versao_fixture": "1",
+  "origem": "sintetica; valores de sistema segundo a MIB-II (RFC 3418); sysObjectID de teste (sintetico, NAO conferido contra a MIB do fabricante nesta versao)",
+  "sysDescr": "SIMULADOR TARANTULA (sintetico) - ArubaOS-CX TL.10.08.0001 (simulado)",
+  "sysObjectID": "1.3.6.1.4.1.47196.4.1.1.3",
+  "sysName": "SIM-CX-01",
+  "sysLocation": "LABORATORIO-SIMULADO",
+  "sysContact": "equipe-teste@sim.tarantula.test"
+}

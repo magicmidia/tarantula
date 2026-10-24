@@ -37,9 +37,12 @@ def image_info() -> dict:
             "base": lab_sim.SIM_BASE_DIGEST, "pacotes": lab_sim.SIM_PACKAGES}
 
 
-def legacy_algorithms() -> dict:
+LEGACY_CONTAINERS = ["tarantula-sim-ssh-cisco-legacy", "tarantula-sim-ssh-aruba-os-switch"]
+
+
+def legacy_algorithms(container: str) -> dict:
     """Algoritmos efetivos do perfil legado, pelo próprio sshd (sshd -T), sem chaves ou segredos."""
-    raw = podman_out("exec", "tarantula-sim-ssh-cisco-legacy", "/usr/sbin/sshd", "-T", "-f", "/etc/ssh/sshd_config")
+    raw = podman_out("exec", container, "/usr/sbin/sshd", "-T", "-f", "/etc/ssh/sshd_config")
     values = {}
     for line in raw.splitlines():
         key, _, value = line.partition(" ")
@@ -90,7 +93,7 @@ def main(argv=None) -> int:
         "imagem": image_info(),
         "personas": [{"nome": p["name"], "papel": p["role"], "fixture": p["fixture"], "porta_host": p["host_port"],
                       "protocolo": p["proto"]} for p in lab_sim.selected_personas(args.telnet)],
-        "perfil_legado_sshd_T": legacy_algorithms(),
+        "perfil_legado_sshd_T": {c: legacy_algorithms(c) for c in LEGACY_CONTAINERS if lab_sim.container_running(c)},
         "verificacoes": smoke["verificacoes"],
         "aprovadas": smoke["aprovadas"],
         "falhas": smoke["falhas"],

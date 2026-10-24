@@ -1,0 +1,80 @@
+!
+!Version ArubaOS-CX TL.10.08.0001 (simulado)
+!
+! Configuracao SINTETICA do simulador Tarantula (nao e de equipamento real).
+! Enderecos de documentacao: 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24.
+!
+hostname SIM-CX-01
+!
+user admin group administrators password ciphertext REDACTED-SIM-TESTE
+!
+ntp server 192.0.2.123
+ntp enable
+!
+vlan 1
+    name DEFAULT_VLAN_1
+vlan 10
+    name USUARIOS-SIM
+vlan 20
+    name SERVIDORES-SIM
+!
+interface 1/1/1
+    no shutdown
+    description LINK-CORE-01 (sintetico)
+    no routing
+    vlan trunk native 1
+    vlan trunk allowed 10,20
+    lldp receive
+    lldp transmit
+!
+interface 1/1/2
+    shutdown
+    description RESERVA (sintetico)
+    no routing
+    vlan access 1
+!
+interface 1/1/3
+    no shutdown
+    description USUARIOS (sintetico)
+    no routing
+    vlan access 10
+    spanning-tree port-type admin-edge
+!
+interface lag 1
+    no shutdown
+    description TRONCO-SIM (sintetico)
+    no routing
+    vlan trunk native 1
+    vlan trunk allowed 10,20
+!
+interface vlan 10
+    description GERENCIA-USUARIOS (sintetico)
+    ip address 198.51.100.129/25
+!
+router ospfv2 1
+    router-id 203.0.113.11
+    area 0.0.0.0
+        interface vlan 10
+!
+ip route 0.0.0.0/0 198.51.100.254
+!
+ssh server vrf default
+https-server vrf default
+https-server rest access-mode read-write
+!
+snmp-server vrf default
+snmp-server community REDACTED-SIM-RO
+snmp-server system-description "SIMULADOR TARANTULA (sintetico)"
+snmp-server system-location LABORATORIO-SIMULADO
+snmp-server system-contact equipe-teste@sim.tarantula.test
+!
+lldp enable
+lldp timer 30
+!
+spanning-tree mode rpvst
+!
+aaa authentication login ssh local
+!
+ntp enable
+!
+end

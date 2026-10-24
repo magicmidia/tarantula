@@ -1,0 +1,63 @@
+#
+ sysname SIM-VRP-01
+#
+ # Configuracao SINTETICA do simulador Tarantula (nao e de equipamento real).
+ # Enderecos de documentacao: 192.0.2.0/24, 198.51.100.0/24, 203.0.113.0/24.
+#
+ clock timezone UTC add 00:00:00
+#
+ vlan batch 10 20
+#
+ dhcp enable
+#
+ user-interface maximum-vty 15
+#
+ aaa
+  local-user tsim password irreversible-cipher REDACTED-SIM-TESTE
+  local-user tsim privilege level 15
+  local-user tsim service-type ssh telnet terminal
+#
+ interface Vlanif10
+  description GERENCIA-USUARIOS (sintetico)
+  ip address 198.51.100.129 255.255.255.128
+#
+ interface Eth-Trunk1
+  description TRONCO-SIM (sintetico)
+  port link-type trunk
+  port trunk allow-pass vlan 10 20
+#
+ interface GigabitEthernet0/0/1
+  description LINK-CORE-01 (sintetico)
+  port link-type trunk
+  port trunk allow-pass vlan 10 20
+  lldp enable
+#
+ interface GigabitEthernet0/0/2
+  description RESERVA (sintetico)
+  shutdown
+#
+ interface GigabitEthernet0/0/3
+  description USUARIOS (sintetico)
+  port link-type access
+  port default vlan 10
+  stp edged-port enable
+#
+ ospf 1 router-id 203.0.113.13
+  area 0.0.0.0
+   network 198.51.100.128 0.0.0.127
+#
+ ip route-static 0.0.0.0 0.0.0.0 198.51.100.254
+#
+ snmp-agent
+ snmp-agent community read cipher REDACTED-SIM-RO
+ snmp-agent sys-info location LABORATORIO-SIMULADO
+ snmp-agent sys-info contact equipe-teste@sim.tarantula.test
+#
+ ntp-service unicast-server 192.0.2.123
+#
+ stelnet server enable
+ telnet server enable
+#
+ lldp enable
+#
+ return

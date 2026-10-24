@@ -1,0 +1,19 @@
+{
+  "persona": "aruba-os-switch",
+  "versao_fixture": "1",
+  "origem": "sintetica; comandos e formato de erro segundo convencao da CLI do ArubaOS-Switch (legado, antigo ProCurve) em documentacao publica; NAO conferida contra a documentacao oficial nesta versao; nao e dump de equipamento real",
+  "hostname": "SIM-ASW-01",
+  "prompts": {"user": "{host}> ", "priv": "{host}# "},
+  "page_size": 24,
+  "more": "-- MORE --",
+  "banner": "banner.txt",
+  "caret": false,
+  "errors": {"invalid": "Invalid input: '{word}'"},
+  "commands": [
+    {"forms": ["show system"], "action": "file", "file": "show-system.txt", "modes": ["user", "priv"]},
+    {"forms": ["show running-config"], "action": "file", "file": "running-config.txt", "modes": ["priv"]},
+    {"forms": ["enable"], "action": "enable", "modes": ["user"], "secret_env": "TSIM_ENABLE_PASSWORD"},
+    {"forms": ["disable"], "action": "disable", "modes": ["priv"]},
+    {"forms": ["exit", "logout"], "action": "exit", "modes": ["user", "priv"]}
+  ]
+}

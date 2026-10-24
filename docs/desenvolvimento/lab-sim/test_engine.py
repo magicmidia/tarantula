@@ -3,13 +3,16 @@
 Executar: python -X utf8 -B docs/desenvolvimento/lab-sim/test_engine.py
 Cobre o que o teste de fumaça não isola bem: paginação e 'q', posição do '^', modo, pipes, enable, IAC.
 """
+import json
 import sys
 import unittest
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "personas"))
+sys.path.insert(0, str(HERE))
 import engine  # noqa: E402
+import lab_sim  # noqa: E402
 import telnet_server  # noqa: E402
 
 FIXTURES = HERE / "fixtures"
@@ -90,6 +93,85 @@ class EngineTests(unittest.TestCase):
         out = session("cisco-ios", ["x", "y", "x", "y", "x", "y"], login=True)
         self.assertEqual(out.count("% Login invalid"), 3)
         self.assertIn("% Bad passwords", out)
+
+
+def page_lines(fixture, name):
+    """Quantas linhas de paginação (marcador) a fixture produz com page_size 24, sem contar a primeira página."""
+    text = (FIXTURES / fixture / name).read_text(encoding="utf-8")
+    return (len(text.splitlines()) - 1) // 24
+
+
+class VendorTests(unittest.TestCase):
+    def test_aoscx_caret_and_message_name_the_unknown_token(self):
+        out = session("aruba-aoscx", ["show foo", "exit"])
+        self.assertIn(" " * (len("SIM-CX-01# ") + len("show ")) + "^\n% Invalid input: 'foo'\n", out)
+
+    def test_aoscx_running_config_pages_with_more_marker(self):
+        n = page_lines("aruba-aoscx", "running-config.txt")
+        self.assertGreater(n, 0, "a fixture precisa ter mais de uma página para testar a paginação")
+        out = session("aruba-aoscx", ["show running-config"] + [""] * n + ["exit"])
+        self.assertEqual(out.count("--More--\n"), n)
+        self.assertIn("hostname SIM-CX-01", out)
+
+    def test_procurve_enable_grants_priv_and_pages_with_dash_more(self):
+        n = page_lines("aruba-os-switch", "running-config.txt")
+        out = session("aruba-os-switch", ["enable", "enable-teste", "show running-config"] + [""] * n + ["exit"])
+        self.assertEqual(out.count("-- MORE --\n"), n)
+        self.assertIn('hostname "SIM-ASW-01"', out)
+
+    def test_procurve_wrong_enable_is_denied_and_user_mode_has_no_config(self):
+        out = session("aruba-os-switch", ["enable", "errada", "show running-config", "exit"])
+        self.assertIn("% Access denied", out)
+        self.assertNotIn('hostname "SIM-ASW-01"', out)
+
+    def test_vrp_system_view_changes_prompt_and_return_goes_back(self):
+        out = session("huawei-vrp", ["system-view", "display version", "return", "quit"])
+        self.assertEqual(out.count("[SIM-VRP-01]"), 2)  # após system-view e antes do return
+        self.assertEqual(out.count("<SIM-VRP-01>"), 2)  # prompt inicial e depois do return
+        self.assertIn("Huawei Versatile Routing Platform Software", out)
+
+    def test_vrp_quit_in_config_leaves_config_but_quit_in_user_view_ends_session(self):
+        out = session("huawei-vrp", ["system-view", "quit", "display version", "quit", "display version"])
+        self.assertEqual(out.count("Huawei Versatile Routing Platform Software"), 1)  # só depois do quit do modo config
+
+    def test_vrp_system_view_is_invalid_inside_config_mode(self):
+        out = session("huawei-vrp", ["system-view", "system-view", "quit"])
+        self.assertEqual(out.count("Error: Unrecognized command found at '^' position."), 1)
+
+    def test_vrp_current_configuration_pages_with_more_marker(self):
+        n = page_lines("huawei-vrp", "current-configuration.txt")
+        self.assertGreater(n, 0)
+        out = session("huawei-vrp", ["display current-configuration"] + [""] * n + ["quit"])
+        self.assertEqual(out.count("---- More ----\n"), n)
+        self.assertIn("sysname SIM-VRP-01", out)
+
+
+class FixtureRegistryTests(unittest.TestCase):
+    def test_every_file_named_by_a_manifest_exists(self):
+        for manifest in sorted(FIXTURES.glob("*/manifest.json")):
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            names = [data["banner"]]
+            for cmd in data["commands"]:
+                names += [cmd["file"]] if "file" in cmd else []
+                names += list(cmd.get("pipes", {}).values())
+            for name in names:
+                self.assertTrue((manifest.parent / name).is_file(), f"{manifest.parent.name}/{name}")
+
+    def test_every_mode_used_by_a_command_has_a_prompt(self):
+        for manifest in sorted(FIXTURES.glob("*/manifest.json")):
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+            used = {m for cmd in data["commands"] for m in cmd.get("modes", [])}
+            used |= {cmd["to"] for cmd in data["commands"] if cmd["action"] == "mode"}
+            for mode in used:
+                self.assertIn(mode, data["prompts"], f"{manifest.parent.name}: modo {mode} sem prompt")
+
+    def test_every_persona_points_to_an_existing_fixture_and_unique_loopback_port(self):
+        ports = [p["host_port"] for p in lab_sim.PERSONAS]
+        self.assertEqual(len(ports), len(set(ports)), "portas duplicadas")
+        for p in lab_sim.PERSONAS:
+            self.assertTrue((FIXTURES / p["fixture"]).is_dir(), p["name"])
+            self.assertTrue(16000 <= p["host_port"] <= 16999 and p["host_port"] not in lab_sim.RESERVED, p["name"])
+            self.assertTrue(p["name"].startswith(lab_sim.PREFIX), p["name"])
 
 
 class FakeSocket:

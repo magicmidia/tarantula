@@ -1,0 +1,4 @@
+Local Port  Chassis ID        Port ID   Port Description   System Name
+----------  ----------------  --------  -----------------  ------------
+1/1/1       0000.5e00.5399    Gi0/1     uplink-sim         SIM-CORE-01
+1/1/3       0000.5e00.5400    eth1      servidor-sim       SIM-SRV-01
