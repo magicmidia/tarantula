@@ -2,3 +2,4 @@
 *.py text eol=lf
 Containerfile text eol=lf
 images/debian/ssh/* text eol=lf
+fixtures/** text eol=lf
