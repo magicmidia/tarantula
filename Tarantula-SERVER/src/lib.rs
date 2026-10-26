@@ -3,6 +3,8 @@ pub mod agent_enroll_http;
 pub mod agent_enrollment;
 pub mod agent_lifecycle;
 pub mod agents;
+pub mod artifact_service;
+pub mod artifact_store;
 pub mod artifacts;
 pub mod assets;
 pub mod assets_csv;
