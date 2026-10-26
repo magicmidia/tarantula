@@ -14,6 +14,8 @@ pub mod bootstrap;
 pub mod changelog;
 pub mod console;
 pub mod credentials;
+pub mod diff;
+pub mod diff_api;
 pub mod http;
 pub mod instance;
 pub mod models;
