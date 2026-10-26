@@ -108,10 +108,31 @@ async fn serve() -> Result<(), Box<dyn Error>> {
             "Credential storage is disabled: set TARANTULA_CREDENTIAL_KEY (64 hex characters) to enable it."
         );
     }
-    let http_state = http_state.with_pki_mode(pki_mode).with_password_blocklist(
-        tarantula_server::blocked_passwords::SignedPasswordBlocklist::from_env()
-            .map_err(|_| "signed password blocklist is required to serve account provisioning")?,
-    );
+    // Message bus (03-T2): TARANTULA_NATS_URL present and invalid stops the service; absent, the
+    // SERVER runs with messaging "unavailable" and accepted work stays pending (DEC-071). The
+    // client connects in the background, so a broker that is down at start does not block it.
+    let messaging_health = tarantula_server::bus::Health::default();
+    let bus = match tarantula_server::bus::BusConfig::from_env()? {
+        None => {
+            eprintln!(
+                "Messaging is disabled: set TARANTULA_NATS_URL to enable the NATS publisher."
+            );
+            None
+        }
+        Some(config) => Some(
+            tarantula_server::bus::Bus::connect(&config, messaging_health.clone())
+                .await
+                .map_err(|_| "could not set up the NATS client (check TARANTULA_NATS_CA_FILE)")?,
+        ),
+    };
+    let http_state = http_state
+        .with_messaging(messaging_health)
+        .with_pki_mode(pki_mode)
+        .with_password_blocklist(
+            tarantula_server::blocked_passwords::SignedPasswordBlocklist::from_env().map_err(
+                |_| "signed password blocklist is required to serve account provisioning",
+            )?,
+        );
 
     let grpc_task = match &agent_tls {
         None => {
@@ -196,6 +217,18 @@ async fn serve() -> Result<(), Box<dyn Error>> {
             .await
             .map_err(|error| error.to_string())
     });
+    if let Some(bus) = bus {
+        let publisher = tarantula_server::outbox::Publisher::new(
+            database.clone(),
+            bus,
+            tarantula_server::outbox::PublisherOptions::default(),
+        );
+        let publisher_shutdown = shutdown_tx.subscribe();
+        tasks.spawn(async move {
+            publisher.run(publisher_shutdown).await;
+            Ok(())
+        });
+    }
     if let Some((grpc_database, grpc_artifacts, grpc_bind, certificate, key, client_ca)) = grpc_task
     {
         let grpc_shutdown = shutdown_tx.subscribe();

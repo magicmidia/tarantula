@@ -41,6 +41,8 @@ pub struct AppState {
     pub(crate) export_slots: Arc<tokio::sync::Semaphore>,
     /// Encryption of credential secrets (03-T9). Absent: secrets cannot be stored (fail closed).
     pub(crate) credential_vault: Option<Arc<crate::credential_profiles::CredentialVault>>,
+    /// Readiness of the message bus (03-T2); "unavailable" until `serve` configures one.
+    pub(crate) messaging: crate::bus::Health,
 }
 
 /// Simultaneous CSV exports (each keeps a database connection for the whole transfer).
@@ -57,6 +59,7 @@ impl AppState {
             pki_mode: crate::pki::PkiMode::External,
             export_slots: Arc::new(tokio::sync::Semaphore::new(DEFAULT_EXPORT_SLOTS)),
             credential_vault: None,
+            messaging: crate::bus::Health::default(),
         }
     }
 
@@ -70,7 +73,14 @@ impl AppState {
             pki_mode: crate::pki::PkiMode::External,
             export_slots: Arc::new(tokio::sync::Semaphore::new(DEFAULT_EXPORT_SLOTS)),
             credential_vault: None,
+            messaging: crate::bus::Health::default(),
         }
+    }
+
+    /// Shares the bus health that `/healthz/ready` reports as `messaging` (03-T2).
+    pub fn with_messaging(mut self, health: crate::bus::Health) -> Self {
+        self.messaging = health;
+        self
     }
 
     /// Enables the storage of credential secrets with `TARANTULA_CREDENTIAL_KEY` (03-T9).
@@ -189,13 +199,28 @@ async fn liveness() -> Json<HealthResponse> {
     Json(HealthResponse { status: "live" })
 }
 
-async fn readiness(State(state): State<AppState>) -> Result<Json<HealthResponse>, Problem> {
+/// `messaging` is a capability, not a gate: with the broker down or absent the SERVER is still
+/// ready (the database is) and accepted work stays pending (DEC-071). It never carries an address.
+#[derive(Serialize)]
+struct ReadyResponse {
+    status: &'static str,
+    messaging: &'static str,
+    /// Why messaging is degraded (a static code such as `stream_full`), when the publisher knows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    messaging_reason: Option<&'static str>,
+}
+
+async fn readiness(State(state): State<AppState>) -> Result<Json<ReadyResponse>, Problem> {
     sqlx::query("SELECT 1")
         .execute(&state.database)
         .await
         .map_err(|_| Problem::database_unavailable())?;
 
-    Ok(Json(HealthResponse { status: "ready" }))
+    Ok(Json(ReadyResponse {
+        status: "ready",
+        messaging: state.messaging.status().as_str(),
+        messaging_reason: state.messaging.reason(),
+    }))
 }
 
 async fn api_info() -> Json<ApiInfo> {
