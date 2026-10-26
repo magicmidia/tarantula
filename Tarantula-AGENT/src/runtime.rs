@@ -6,7 +6,8 @@ use zeroize::Zeroizing;
 use crate::{
     key_provider::ClientTlsIdentity,
     nts_time::NtsTimeSource,
-    session::{AgentSyncClient, SyncReport},
+    renewal::{IdentityManager, RENEWAL_RETRY},
+    session::{AgentSyncClient, AgentSyncError, RenewalReply, StoreSync, SyncReport},
     spool::{EventOrigin, OrganizationStore, SpoolError},
     status_scheduler::{StatusSchedulerError, run_status_scheduler_with_nts},
 };
@@ -159,12 +160,13 @@ where
         scheduler_interval,
         shutdown.clone(),
     );
+    let identity = IdentityManager::fixed(identity.clone());
     let sync = run_sync_service(
         vec![store],
         server_uri,
         server_name,
         root_certificate_pem,
-        identity,
+        &identity,
         agent_instance_id,
         boot_id,
         enrollment_token,
@@ -244,7 +246,7 @@ pub async fn run_sync_service<F>(
     server_uri: &str,
     server_name: &str,
     root_certificate_pem: &[u8],
-    identity: &ClientTlsIdentity,
+    identity: &IdentityManager,
     agent_instance_id: [u8; 16],
     boot_id: [u8; 16],
     mut enrollment_token: Option<Zeroizing<Vec<u8>>>,
@@ -301,12 +303,93 @@ async fn sync_round(
     server_uri: &str,
     server_name: &str,
     root_certificate_pem: &[u8],
-    identity: &ClientTlsIdentity,
+    identity: &IdentityManager,
     agent_instance_id: [u8; 16],
     boot_id: [u8; 16],
     enrollment_token: &mut Option<Zeroizing<Vec<u8>>>,
 ) -> Vec<(String, SyncOutcome)> {
-    let result = tokio::time::timeout(SYNC_TIMEOUT, async {
+    // Certificado de renovacao ja recebido: a primeira tentativa e com ELE. Aceito numa sessao, vira
+    // a identidade instalada; recusado, a antiga segue em uso na mesma rodada.
+    let mut result = None;
+    if let Some(candidate) = identity.candidate()
+        && let Ok(results) = attempt(
+            &candidate,
+            stores,
+            server_uri,
+            server_name,
+            root_certificate_pem,
+            agent_instance_id,
+            boot_id,
+            enrollment_token,
+        )
+        .await
+    {
+        identity.promote();
+        result = Some(Ok(results));
+    }
+    let result = match result {
+        Some(result) => result,
+        None => {
+            attempt(
+                &identity.current(),
+                stores,
+                server_uri,
+                server_name,
+                root_certificate_pem,
+                agent_instance_id,
+                boot_id,
+                enrollment_token,
+            )
+            .await
+        }
+    };
+
+    match result {
+        Ok(results) => {
+            // Sessao aceita: o grant (se havia) foi gasto.
+            enrollment_token.take();
+            if identity.renewal_due() {
+                request_renewal(
+                    identity,
+                    server_uri,
+                    server_name,
+                    root_certificate_pem,
+                    agent_instance_id,
+                    boot_id,
+                )
+                .await;
+            }
+            results
+                .into_iter()
+                .map(|sync| {
+                    let outcome = match sync.result {
+                        Ok(report) => SyncOutcome::Completed(report),
+                        Err(_) => SyncOutcome::Unavailable,
+                    };
+                    (sync.organization_id, outcome)
+                })
+                .collect()
+        }
+        Err(_) => stores
+            .iter()
+            .map(|store| (store.organization_id().to_owned(), SyncOutcome::Unavailable))
+            .collect(),
+    }
+}
+
+/// Uma sessao de sincronizacao de todos os stores com `identity` (com prazo).
+#[allow(clippy::too_many_arguments)]
+async fn attempt(
+    identity: &ClientTlsIdentity,
+    stores: &[Arc<OrganizationStore>],
+    server_uri: &str,
+    server_name: &str,
+    root_certificate_pem: &[u8],
+    agent_instance_id: [u8; 16],
+    boot_id: [u8; 16],
+    enrollment_token: &Option<Zeroizing<Vec<u8>>>,
+) -> Result<Vec<StoreSync>, AgentSyncError> {
+    tokio::time::timeout(SYNC_TIMEOUT, async {
         let mut client = AgentSyncClient::connect_mtls_with_identity(
             server_uri,
             root_certificate_pem,
@@ -322,27 +405,43 @@ async fn sync_round(
         let references: Vec<&OrganizationStore> = stores.iter().map(AsRef::as_ref).collect();
         client.sync_stores(&references).await
     })
-    .await;
+    .await
+    .unwrap_or(Err(AgentSyncError::UnexpectedFrame))
+}
 
-    match result {
-        Ok(Ok(results)) => {
-            // Sessao aceita: o grant (se havia) foi gasto.
-            enrollment_token.take();
-            results
-                .into_iter()
-                .map(|sync| {
-                    let outcome = match sync.result {
-                        Ok(report) => SyncOutcome::Completed(report),
-                        Err(_) => SyncOutcome::Unavailable,
-                    };
-                    (sync.organization_id, outcome)
-                })
-                .collect()
-        }
-        Ok(Err(_)) | Err(_) => stores
-            .iter()
-            .map(|store| (store.organization_id().to_owned(), SyncOutcome::Unavailable))
-            .collect(),
+/// Pede a folha nova (chave nova) numa sessao propria; a recebida fica em `identity.renewing`
+/// esperando a primeira sessao aceita. Qualquer falha so adia o proximo pedido.
+async fn request_renewal(
+    identity: &IdentityManager,
+    server_uri: &str,
+    server_name: &str,
+    root_certificate_pem: &[u8],
+    agent_instance_id: [u8; 16],
+    boot_id: [u8; 16],
+) {
+    identity.defer_renewal(RENEWAL_RETRY);
+    let Ok(csr_pem) = identity.begin_renewal() else {
+        return;
+    };
+    let current = identity.current();
+    let reply = tokio::time::timeout(SYNC_TIMEOUT, async {
+        let mut client = AgentSyncClient::connect_mtls_with_identity(
+            server_uri,
+            root_certificate_pem,
+            server_name,
+            &current,
+            agent_instance_id,
+            boot_id,
+        )
+        .await?;
+        client.request_renewal(&csr_pem).await
+    })
+    .await;
+    if let Ok(Ok(RenewalReply::Issued { chain_pem, .. })) = reply
+        && identity.accept_renewal(chain_pem.as_bytes()).is_ok()
+    {
+        // A folha chegou: a proxima rodada ja a experimenta.
+        identity.defer_renewal(Duration::ZERO);
     }
 }
 

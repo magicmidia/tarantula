@@ -276,11 +276,12 @@ Fonte normativa: [PKI-AGENT](../arquitetura/PKI-AGENT.md) §5 e §9 (como cada r
 
 **API HTTP.** Só o campo `binding_mode` em `POST .../agent-enrollment-grants` (OpenAPI). Revogar vínculo/identidade, grants de reenrollment e reconfirmar são rotinas de núcleo (`agent_lifecycle::{revoke_binding, revoke_identity, reconfirm_binding, issue_reenrollment_grant}`) para a trilha L3 ligar às rotas `.../agents/{id}/{revoke,re-enrollment-grants,...}`; elas exigem a transação já no contexto do ator (`set_organization_context`).
 
-**Verificação.** `cargo test -p tarantula-server --test agent_lifecycle` (banco descartável; 21 testes: renovação e suas recusas, resposta perdida, corrida, supersessão no primeiro uso, suspeita de clonagem, sessão única, revogação por papel, reenrollment (vencido, compartilhado, revogado), `binding_mode` nos dois modos, gatilhos de estado, privilégios) e `cargo test -p tarantula-agent --test lifecycle_e2e` (7 testes no protocolo real com o AGENT real). Os E2E existentes `managed_pki_e2e` e `server_mtls_e2e` passaram a esperar a rejeição tipada (antes `is_err()` do fluxo).
+**Verificação.** `cargo test -p tarantula-server --test agent_lifecycle` (banco descartável; 21 testes: renovação e suas recusas, resposta perdida, corrida, supersessão no primeiro uso, suspeita de clonagem, sessão única, revogação por papel, reenrollment (vencido, compartilhado, revogado), `binding_mode` nos dois modos, gatilhos de estado, privilégios) e `cargo test -p tarantula-agent --test lifecycle_e2e` (13 testes no protocolo real com o AGENT real, incluindo duas organizações numa sessão só e a renovação feita pelo próprio AGENT) e `--test identity` (renovação e quedas de `identity.renewing`). Os E2E existentes `managed_pki_e2e` e `server_mtls_e2e` passaram a esperar a rejeição tipada (antes `is_err()` do fluxo).
 
 **Dívida registrada (não feita).**
-- O cliente de renovação do AGENT (`identity.renewing`, troca atômica) e a sincronização serializada por identidade compartilhada (DEC-124 derruba sessões simultâneas de organizações diferentes do mesmo AGENT).
-- `active_session_epoch` fica velho depois de uma queda do SERVER (uma auditoria de substituição espúria).
+- (Feito após a revisão do Sênior) cliente de renovação do AGENT e sessão única por instância: ver PKI-AGENT §9.
+- `active_session_epoch` fica velho depois de uma queda do SERVER (uma auditoria de substituição espúria, no máximo uma por hora).
+- A antecedência da renovação do AGENT (60 dias) é constante; o SERVER pode ter janela menor (só atrasa o pedido); sem opção de configuração ainda.
 - No modo `external` o `not_after` do certificado da CA do operador não é lido: a sessão não é cortada por ele.
 - Revogar a folha ainda sem uso é o caminho para destravar a renovação de quem perdeu a chave nova; um comando administrativo dedicado fica para a API (L3).
 - A API de revogação de certificado individual por administrador (hoje só o console, `pki revoke`).

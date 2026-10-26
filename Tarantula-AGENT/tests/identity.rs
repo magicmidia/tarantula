@@ -12,7 +12,7 @@ use std::{
 
 use tarantula_agent::{
     csr,
-    identity::{IdentityError, IdentityState, IdentityStore},
+    identity::{IdentityError, IdentityState, IdentityStore, RenewalState},
     key_provider::MasterKeyProvider,
 };
 use zeroize::Zeroizing;
@@ -564,4 +564,168 @@ mod mtls_handshake {
         assert_eq!(state.sessions.load(Ordering::SeqCst), 1);
         let _ = stop.send(());
     }
+}
+
+// ---- renovacao do certificado (02-T12): `identity.renewing` --------------------------------------
+
+fn enrolled(ca: &TestCa, dir: &Path) -> (IdentityStore, Vec<u8>) {
+    let store = new_store(dir);
+    let request = store.begin_enrollment("agent:test").unwrap();
+    let chain = ca.issue(&request.pem, "first", false);
+    store.install_certificate(&chain).unwrap();
+    (store, chain)
+}
+
+#[test]
+fn renewal_keeps_the_installed_identity_until_the_new_one_is_promoted() {
+    let ca = TestCa::new();
+    let workspace = tempfile::tempdir().unwrap();
+    let dir = workspace.path().join("identity");
+    let (store, _) = enrolled(&ca, &dir);
+    let old = store.installed_info().unwrap();
+    assert_eq!(store.renewal_state().unwrap(), RenewalState::None);
+
+    // Chave NOVA; repetir o pedido (queda, resposta perdida) reaproveita a mesma.
+    let request = store.begin_renewal("agent:test").unwrap();
+    assert!(ca.csr_proves_possession(&request.pem));
+    assert_eq!(store.renewal_state().unwrap(), RenewalState::KeyPending);
+    assert_eq!(
+        spki(&store.begin_renewal("agent:test").unwrap().der),
+        spki(&request.der)
+    );
+    assert!(store.load_renewed().unwrap().is_none());
+
+    // Recebida a cadeia, NADA em uso muda: a identidade antiga segue instalada e carregavel.
+    let chain = ca.issue(&request.pem, "second", false);
+    let received = store.store_renewed_certificate(&chain).unwrap();
+    assert_ne!(received.leaf_sha256, old.leaf_sha256);
+    assert_eq!(
+        store.renewal_state().unwrap(),
+        RenewalState::CertificateReceived
+    );
+    assert_eq!(store.installed_info().unwrap(), old);
+    assert!(store.load().is_ok());
+    assert!(store.load_renewed().unwrap().is_some());
+    // Idempotente com a mesma folha; nao se pede outra renovacao por cima.
+    assert_eq!(store.store_renewed_certificate(&chain).unwrap(), received);
+    assert!(matches!(
+        store.begin_renewal("agent:test"),
+        Err(IdentityError::RenewalPending)
+    ));
+
+    // Aceita numa sessao: a nova passa a ser a instalada e a renovacao some.
+    assert_eq!(store.promote_renewed().unwrap(), received);
+    assert_eq!(store.installed_info().unwrap(), received);
+    assert_eq!(store.renewal_state().unwrap(), RenewalState::None);
+    assert!(store.load().is_ok());
+    assert!(matches!(
+        store.promote_renewed(),
+        Err(IdentityError::NotPending)
+    ));
+    let names: Vec<_> = files(&dir)
+        .iter()
+        .map(|path| path.file_name().unwrap().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(names, ["identity.installed"], "{names:?}");
+    // E a proxima renovacao nasce com outra chave.
+    assert_ne!(
+        spki(&store.begin_renewal("agent:test").unwrap().der),
+        spki(&request.der)
+    );
+}
+
+#[test]
+fn a_renewal_certificate_for_another_key_or_the_same_leaf_is_refused_and_changes_nothing() {
+    let ca = TestCa::new();
+    let workspace = tempfile::tempdir().unwrap();
+    let (store, first_chain) = enrolled(&ca, &workspace.path().join("identity"));
+    let old = store.installed_info().unwrap();
+    // Sem renovacao em curso nao ha onde guardar certificado.
+    assert!(matches!(
+        store.store_renewed_certificate(&first_chain),
+        Err(IdentityError::NotPending)
+    ));
+    let request = store.begin_renewal("agent:test").unwrap();
+
+    let other_key = csr::generate_pkcs8().unwrap();
+    let other_csr = csr::build_csr_der(&other_key, "agent:other").unwrap();
+    let other_pem =
+        String::from_utf8(csr::pem_encode("CERTIFICATE REQUEST", &other_csr).to_vec()).unwrap();
+    assert!(matches!(
+        store.store_renewed_certificate(&ca.issue(&other_pem, "foreign", false)),
+        Err(IdentityError::CertificateKeyMismatch)
+    ));
+    // A chave nova nao e a instalada: a folha antiga nao serve de folha nova.
+    assert!(matches!(
+        store.store_renewed_certificate(&first_chain),
+        Err(IdentityError::CertificateKeyMismatch)
+    ));
+    assert_eq!(store.renewal_state().unwrap(), RenewalState::KeyPending);
+    assert_eq!(store.installed_info().unwrap(), old);
+    store
+        .store_renewed_certificate(&ca.issue(&request.pem, "right", false))
+        .unwrap();
+}
+
+#[test]
+fn renewal_needs_an_installed_identity_and_a_corrupt_renewal_is_never_silently_replaced() {
+    let ca = TestCa::new();
+    let workspace = tempfile::tempdir().unwrap();
+    let dir = workspace.path().join("identity");
+    let empty = new_store(&dir);
+    assert!(matches!(
+        empty.begin_renewal("agent:test"),
+        Err(IdentityError::Missing)
+    ));
+    drop(empty);
+    let (store, _) = enrolled(&ca, &dir);
+    store.begin_renewal("agent:test").unwrap();
+    fs::write(
+        dir.join("identity.renewing"),
+        b"garbage that is not a sealed key",
+    )
+    .unwrap();
+    assert!(store.begin_renewal("agent:test").is_err());
+    assert!(store.renewal_state().is_err());
+    // A abertura NAO falha por causa disso: a identidade instalada segue servindo o AGENT.
+    let reopened = new_store(&dir);
+    assert!(reopened.load().is_ok());
+    // O operador abandona a renovacao explicitamente; so entao nasce outra chave.
+    reopened.discard_renewal().unwrap();
+    assert_eq!(reopened.renewal_state().unwrap(), RenewalState::None);
+    reopened.begin_renewal("agent:test").unwrap();
+}
+
+#[test]
+fn a_crash_between_replacing_the_installed_identity_and_removing_the_renewal_recovers() {
+    let ca = TestCa::new();
+    let workspace = tempfile::tempdir().unwrap();
+    let dir = workspace.path().join("identity");
+    let (store, _) = enrolled(&ca, &dir);
+    let request = store.begin_renewal("agent:test").unwrap();
+    store
+        .store_renewed_certificate(&ca.issue(&request.pem, "second", false))
+        .unwrap();
+    let backup = fs::read(dir.join("identity.renewing")).unwrap();
+    let promoted = store.promote_renewed().unwrap();
+    // Simula a queda: a instalada ja e a nova, mas a renovacao ficou no disco.
+    fs::write(dir.join("identity.renewing"), backup).unwrap();
+    let reopened = new_store(&dir);
+    assert_eq!(reopened.renewal_state().unwrap(), RenewalState::None);
+    assert_eq!(reopened.installed_info().unwrap(), promoted);
+    assert!(reopened.load().is_ok());
+
+    // Queda ANTES de trocar a instalada: a antiga continua valendo e a renovacao continua esperando.
+    let request = reopened.begin_renewal("agent:test").unwrap();
+    let second = reopened
+        .store_renewed_certificate(&ca.issue(&request.pem, "third", false))
+        .unwrap();
+    drop(reopened);
+    let reopened = new_store(&dir);
+    assert_eq!(reopened.installed_info().unwrap(), promoted);
+    assert_eq!(
+        reopened.renewal_state().unwrap(),
+        RenewalState::CertificateReceived
+    );
+    assert_eq!(reopened.promote_renewed().unwrap(), second);
 }

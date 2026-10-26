@@ -22,6 +22,7 @@ use crate::{
     key_provider::MasterKeyProvider,
     log::{Field, Logger},
     nts_time::{NtsTimeSource, NtsTimeSourceConfig},
+    renewal::IdentityManager,
     runtime::{SyncOutcome, run_scheduler_service, run_sync_service},
     spool::{EventOrigin, OrganizationStore, SpoolError},
     storage_guard::{MonitoredStore, OsSpaceMeter, StorageGuard, run_storage_monitor},
@@ -33,6 +34,8 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 const INITIAL_RESTART_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_RESTART_BACKOFF: Duration = Duration::from_secs(60);
 const HEALTHY_RUN: Duration = Duration::from_secs(60);
+/// A renovacao do certificado e pedida quando restam 60 dias ou menos (P-21); o SERVER confere.
+const RENEW_BEFORE: Duration = Duration::from_secs(60 * 24 * 60 * 60);
 const MAX_ROOT_CERTIFICATE_BYTES: u64 = 64 * 1024;
 const RESERVE_FILE: &str = "storage-reserve.bin";
 
@@ -109,7 +112,11 @@ pub async fn run(
     if identity_store.state().map_err(SupervisorError::Identity)? != IdentityState::Installed {
         return Err(SupervisorError::NotEnrolled);
     }
-    let client_identity = Arc::new(identity_store.load().map_err(SupervisorError::Identity)?);
+    // A identidade em uso e a renovacao do certificado (02-T12) ficam com o gerenciador.
+    let client_identity = Arc::new(
+        IdentityManager::from_store(Arc::new(identity_store), config.instance_id, RENEW_BEFORE)
+            .map_err(SupervisorError::Identity)?,
+    );
 
     // Um unico medidor por volume: todos os spools vivem sob `state_dir`.
     let storage_guard = Arc::new(StorageGuard::new(
@@ -333,7 +340,7 @@ struct Context {
     server_uri: String,
     server_name: String,
     root_pem: Arc<Vec<u8>>,
-    identity: Arc<crate::key_provider::ClientTlsIdentity>,
+    identity: Arc<IdentityManager>,
     instance_id: [u8; 16],
     boot_id: [u8; 16],
     time_source: Arc<NtsTimeSource>,

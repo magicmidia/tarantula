@@ -20,7 +20,7 @@ use ring::digest::{SHA256, digest};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use tarantula_agent::{
     csr,
-    identity::{IdentityState, IdentityStore},
+    identity::{IdentityState, IdentityStore, RenewalState},
     key_provider::{ClientTlsIdentity, MasterKeyProvider},
     protocol::{
         AgentEvent, AgentFrame, AgentHeartbeat, AgentHello, RenewalRequest, ServerFrame,
@@ -447,6 +447,7 @@ impl Running {
 }
 
 struct EnrolledAgent {
+    store: Arc<IdentityStore>,
     identity: ClientTlsIdentity,
     fingerprint: Vec<u8>,
     _workspace: tempfile::TempDir,
@@ -476,6 +477,7 @@ async fn enroll_agent(server: &Running, token: &str, id: [u8; 16]) -> EnrolledAg
     EnrolledAgent {
         identity: store.load().unwrap(),
         fingerprint: installed.leaf_sha256.to_vec(),
+        store: Arc::new(store),
         _workspace: workspace,
     }
 }
@@ -1523,7 +1525,7 @@ async fn the_sync_service_of_a_shared_agent_drains_both_spools_without_replacing
     let (seen_tx, mut seen_rx) = mpsc::unbounded_channel::<(String, SyncOutcome)>();
     let (store_a, store_b) = (Arc::clone(&shared.store_a), Arc::clone(&shared.store_b));
     let (loop_a, loop_b) = (Arc::clone(&store_a), Arc::clone(&store_b));
-    let identity = shared.identity;
+    let identity = tarantula_agent::renewal::IdentityManager::fixed(shared.identity);
     let id = shared.id;
     let service = tokio::spawn(async move {
         run_sync_service(
@@ -1570,6 +1572,267 @@ async fn the_sync_service_of_a_shared_agent_drains_both_spools_without_replacing
         !actions.contains(&"agent.session_replaced".to_owned()),
         "as organizacoes nao se derrubam: {actions:?}"
     );
+    server.shutdown().await;
+}
+
+async fn leaf_status(database: &TestDatabase, id: &[u8; 16], generation: i32) -> (String, bool) {
+    sqlx::query_as(
+        "SELECT status, first_used_at IS NOT NULL FROM tarantula.agent_certificates WHERE agent_instance_id=$1 AND generation=$2",
+    )
+    .bind(id.as_slice())
+    .bind(generation)
+    .fetch_one(&database.migration)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn the_agent_renews_its_own_certificate_and_switches_only_after_the_new_one_is_accepted() {
+    use tarantula_agent::{
+        renewal::IdentityManager,
+        runtime::{SyncOutcome, run_sync_service},
+    };
+    let Some(database) = test_database().await else {
+        return;
+    };
+    let fixture = fixture(&database).await;
+    let server = start_server(&database, true).await;
+    let id = random::<16>();
+    let token = new_grant(
+        &database,
+        &fixture,
+        GrantSpec {
+            organization_id: &fixture.organization_id,
+            binding_mode: "exclusive",
+            reenrollment_of: None,
+        },
+    )
+    .await;
+    let agent = enroll_agent(&server, &token, id).await;
+    let old = agent.store.installed_info().unwrap();
+    // Entra na janela de renovacao (restam 30 dias) no SERVER e no AGENT.
+    set_not_after(&database, &agent.fingerprint, "30 days").await;
+    let manager = Arc::new(
+        IdentityManager::from_store(
+            Arc::clone(&agent.store),
+            id,
+            std::time::Duration::from_secs(60 * 86_400),
+        )
+        .unwrap(),
+    );
+    // O certificado instalado vence em ~180 dias: o AGENT so pede quando RESTAM <= 60.
+    assert!(
+        !manager.renewal_due(),
+        "restam ~180 dias: ainda nao e a hora"
+    );
+    let near = IdentityManager::from_store(
+        Arc::clone(&agent.store),
+        id,
+        std::time::Duration::from_secs(400 * 86_400),
+    )
+    .unwrap();
+    assert!(
+        near.renewal_due(),
+        "com antecedencia maior que a validade restante, e a hora"
+    );
+
+    // O AGENT real, com a antecedencia ampliada para o teste, renova sozinho no laco de sincronizacao.
+    let manager = Arc::new(near);
+    let spool = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        OrganizationStore::open(
+            spool.path(),
+            OrganizationId::new(fixture.organization_id.clone()).unwrap(),
+            Zeroizing::new([0x28; 32]),
+        )
+        .await
+        .unwrap(),
+    );
+    enqueue(&store, "before the renewal").await;
+    let ca = std::fs::read(&server.ca_pem).unwrap();
+    let uri = format!("https://127.0.0.1:{}", server.grpc.port());
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let (service_store, service_manager) = (Arc::clone(&store), Arc::clone(&manager));
+    let service = tokio::spawn(async move {
+        run_sync_service(
+            vec![service_store],
+            &uri,
+            "localhost",
+            &ca,
+            &service_manager,
+            id,
+            [0x75; 16],
+            None,
+            std::time::Duration::from_millis(250),
+            stopped,
+            |_, outcome| assert!(matches!(outcome, SyncOutcome::Completed(_))),
+        )
+        .await
+    });
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+    loop {
+        if agent.store.installed_info().unwrap().leaf_sha256 != old.leaf_sha256 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "a renovacao nao terminou"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    // Depois do primeiro uso da folha nova: ela e a instalada, a antiga foi substituida no SERVER, a
+    // renovacao saiu do disco e o spool segue sincronizando com a identidade nova.
+    // (A antecedencia ampliada do teste faz o AGENT ja iniciar a PROXIMA renovacao: chave nova pendente.)
+    assert_ne!(
+        agent.store.renewal_state().unwrap(),
+        RenewalState::CertificateReceived
+    );
+    assert_eq!(leaf_status(&database, &id, 1).await.0, "superseded");
+    assert_eq!(
+        leaf_status(&database, &id, 2).await,
+        ("active".to_owned(), true)
+    );
+    enqueue(&store, "after the renewal").await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !store.pending().await.unwrap().is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "o spool nao esvaziou"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let _ = stop.send(true);
+    service.await.unwrap().unwrap();
+    let actions = audit(&database, &fixture.organization_id).await;
+    for action in ["agent.certificate_renewed", "agent.certificate_superseded"] {
+        assert!(
+            actions.contains(&action.to_owned()),
+            "{action}: {actions:?}"
+        );
+    }
+    assert!(
+        !actions.contains(&"agent.clone_suspected".to_owned()),
+        "o AGENT legitimo nunca apresenta a folha antiga depois da troca"
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_renewed_certificate_the_server_rejects_never_replaces_the_working_identity() {
+    use tarantula_agent::{
+        renewal::IdentityManager,
+        runtime::{SyncOutcome, run_sync_service},
+    };
+    let Some(database) = test_database().await else {
+        return;
+    };
+    let fixture = fixture(&database).await;
+    let server = start_server(&database, true).await;
+    let id = random::<16>();
+    let token = new_grant(
+        &database,
+        &fixture,
+        GrantSpec {
+            organization_id: &fixture.organization_id,
+            binding_mode: "exclusive",
+            reenrollment_of: None,
+        },
+    )
+    .await;
+    let agent = enroll_agent(&server, &token, id).await;
+    let old = agent.store.installed_info().unwrap();
+    set_not_after(&database, &agent.fingerprint, "30 days").await;
+    let manager = Arc::new(
+        IdentityManager::from_store(
+            Arc::clone(&agent.store),
+            id,
+            std::time::Duration::from_secs(400 * 86_400),
+        )
+        .unwrap(),
+    );
+    let ca = std::fs::read(&server.ca_pem).unwrap();
+    let uri = format!("https://127.0.0.1:{}", server.grpc.port());
+
+    // Pedido de renovacao pelo cliente real; a folha nova fica guardada, SEM trocar nada em uso.
+    let mut client = AgentSyncClient::connect_mtls_with_identity(
+        &uri,
+        &ca,
+        "localhost",
+        &manager.current(),
+        id,
+        [0x76; 16],
+    )
+    .await
+    .unwrap();
+    let csr_pem = manager.begin_renewal().unwrap();
+    let tarantula_agent::session::RenewalReply::Issued { chain_pem, .. } =
+        client.request_renewal(&csr_pem).await.unwrap()
+    else {
+        panic!("renovacao emitida");
+    };
+    manager.accept_renewal(chain_pem.as_bytes()).unwrap();
+    assert_eq!(
+        agent.store.renewal_state().unwrap(),
+        RenewalState::CertificateReceived
+    );
+    assert_eq!(agent.store.installed_info().unwrap(), old);
+
+    // O SERVER revoga a folha nova antes do primeiro uso: a tentativa com ela falha e a antiga
+    // continua sincronizando o spool; nada e promovido e a renovacao segue esperando.
+    sqlx::query("UPDATE tarantula.agent_certificates SET status='revoked', revoked_at=clock_timestamp() WHERE agent_instance_id=$1 AND generation=2")
+        .bind(id.as_slice())
+        .execute(&database.migration)
+        .await
+        .unwrap();
+    let spool = tempfile::tempdir().unwrap();
+    let store = Arc::new(
+        OrganizationStore::open(
+            spool.path(),
+            OrganizationId::new(fixture.organization_id.clone()).unwrap(),
+            Zeroizing::new([0x28; 32]),
+        )
+        .await
+        .unwrap(),
+    );
+    enqueue(&store, "must travel on the old identity").await;
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let (service_store, service_manager) = (Arc::clone(&store), Arc::clone(&manager));
+    let service = tokio::spawn(async move {
+        run_sync_service(
+            vec![service_store],
+            &uri,
+            "localhost",
+            &ca,
+            &service_manager,
+            id,
+            [0x76; 16],
+            None,
+            std::time::Duration::from_millis(250),
+            stopped,
+            |_, _: SyncOutcome| {},
+        )
+        .await
+    });
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !store.pending().await.unwrap().is_empty() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "o spool nao esvaziou"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let _ = stop.send(true);
+    service.await.unwrap().unwrap();
+    assert_eq!(
+        agent.store.installed_info().unwrap(),
+        old,
+        "a antiga segue instalada"
+    );
+    assert_eq!(
+        agent.store.renewal_state().unwrap(),
+        RenewalState::CertificateReceived
+    );
+    assert_eq!(leaf_status(&database, &id, 1).await.0, "active");
     server.shutdown().await;
 }
 

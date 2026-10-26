@@ -15,8 +15,8 @@ use zeroize::Zeroizing;
 use crate::{
     key_provider::{ClientTlsIdentity, KeyProviderError},
     protocol::{
-        AgentEvent, AgentFrame, AgentHello, PendingEventRef, SessionErrorCode, agent_frame,
-        agent_session_client::AgentSessionClient, server_frame,
+        AgentEvent, AgentFrame, AgentHello, PendingEventRef, RenewalRequest, SessionErrorCode,
+        agent_frame, agent_session_client::AgentSessionClient, server_frame,
     },
     spool::{OrganizationStore, PendingEvent, SpoolError},
     status_scheduler::StatusSchedule,
@@ -34,6 +34,17 @@ pub struct AgentSyncClient {
     current_boot_id: [u8; 16],
     enrollment_token: Option<Zeroizing<Vec<u8>>>,
     negotiated_minor: u32,
+}
+
+/// Resposta do SERVER a um pedido de renovacao.
+#[derive(Debug, Eq, PartialEq)]
+pub enum RenewalReply {
+    Issued {
+        chain_pem: String,
+        not_after_unix_seconds: i64,
+    },
+    /// Recusada (janela fechada, chave repetida, sessao antiga...): a identidade segue como esta.
+    Denied { message: String },
 }
 
 /// Resultado da sincronizacao de UM store dentro da sessao compartilhada.
@@ -390,6 +401,82 @@ impl AgentSyncClient {
             });
         }
         Ok(results)
+    }
+
+    /// Pede ao SERVER a renovacao do certificado numa sessao propria (sem eventos): `csr_pem` traz a
+    /// chave NOVA. A sessao e a da identidade corrente; o SERVER a encerra depois de emitir a folha.
+    pub async fn request_renewal(&mut self, csr_pem: &str) -> Result<RenewalReply, AgentSyncError> {
+        let (sender, receiver) = mpsc::channel(2);
+        sender
+            .send(AgentFrame {
+                body: Some(agent_frame::Body::Hello(AgentHello {
+                    protocol_major: PROTOCOL_MAJOR,
+                    protocol_minor: PROTOCOL_MINOR,
+                    agent_instance_id: self.agent_instance_id.to_vec(),
+                    boot_id: self.current_boot_id.to_vec(),
+                    pending: Vec::new(),
+                    organizations: Vec::new(),
+                    enrollment_token: Vec::new(),
+                })),
+            })
+            .await
+            .map_err(|_| AgentSyncError::UnexpectedFrame)?;
+        let mut response = self
+            .client
+            .stream_session(Request::new(ReceiverStream::new(receiver)))
+            .await?
+            .into_inner();
+        match response.message().await?.and_then(|frame| frame.body) {
+            // A renovacao e da 1.1: servidor mais antigo nao a entende.
+            Some(server_frame::Body::Accepted(accepted))
+                if accepted.protocol_major == PROTOCOL_MAJOR
+                    && accepted.protocol_minor >= 1
+                    && accepted.protocol_minor <= PROTOCOL_MINOR =>
+            {
+                self.negotiated_minor = accepted.protocol_minor;
+            }
+            Some(server_frame::Body::Rejected(rejection)) => {
+                return Err(AgentSyncError::Rejected {
+                    event_id: String::new(),
+                    code: rejection.code,
+                    retryable: rejection.retryable,
+                });
+            }
+            _ => return Err(AgentSyncError::InvalidAcceptance),
+        }
+        sender
+            .send(AgentFrame {
+                body: Some(agent_frame::Body::Renewal(RenewalRequest {
+                    csr_pem: csr_pem.to_owned(),
+                })),
+            })
+            .await
+            .map_err(|_| AgentSyncError::UnexpectedFrame)?;
+        let reply = match response.message().await?.and_then(|frame| frame.body) {
+            Some(server_frame::Body::Renewal(issued)) => RenewalReply::Issued {
+                chain_pem: issued.certificate_chain_pem,
+                not_after_unix_seconds: issued.not_after_unix_seconds,
+            },
+            Some(server_frame::Body::Rejected(rejection))
+                if rejection.code == SessionErrorCode::SessionErrorRenewalDenied as i32 =>
+            {
+                RenewalReply::Denied {
+                    message: rejection.safe_message,
+                }
+            }
+            Some(server_frame::Body::Rejected(rejection)) => {
+                return Err(AgentSyncError::Rejected {
+                    event_id: String::new(),
+                    code: rejection.code,
+                    retryable: rejection.retryable,
+                });
+            }
+            _ => return Err(AgentSyncError::UnexpectedFrame),
+        };
+        drop(sender);
+        // O SERVER encerra a sessao depois da emissao (ou de recusas demais): nada mais a ler.
+        while response.message().await?.is_some() {}
+        Ok(reply)
     }
 
     /// Versao menor negociada na ultima sessao aceita (a renovacao e da 1.1).
