@@ -336,9 +336,17 @@ enum Endpoint {
     /// 03-T10: whether a local copy of the credentials may be delivered. Administrators only.
     GetCredentialPolicy,
     PutCredentialPolicy,
+    /// 03-T12: the configuration history of an asset. Every member reads it (the sanitized side);
+    /// the content route and the version by id are in `config_ingest.rs` (they need real content).
+    ListAssetVersions,
+    GetAssetConfiguration,
+    ListAssetFacts,
 }
 
 const ENDPOINTS: &[Endpoint] = &[
+    Endpoint::ListAssetVersions,
+    Endpoint::GetAssetConfiguration,
+    Endpoint::ListAssetFacts,
     Endpoint::ListHostKeys,
     Endpoint::RegisterHostKey,
     Endpoint::DecideHostKey,
@@ -451,6 +459,8 @@ impl Endpoint {
             Self::GetCredentialPolicy | Self::PutCredentialPolicy => {
                 Capability::CredentialPolicyManage
             }
+            Self::ListAssetVersions | Self::GetAssetConfiguration => Capability::ArtifactRead,
+            Self::ListAssetFacts => Capability::AssetRead,
             Self::ListOperatorGrants
             | Self::CreateOperatorGrant
             | Self::ListGrantLimits
@@ -968,6 +978,22 @@ async fn call_for(world: &World, endpoint: Endpoint, org: &str) -> Call {
                 uri: format!("{base}/assets/{id}/transport-policy"),
                 headers: vec![idem("Idempotency-Key"), ("If-Match", "\"1\"".to_owned())],
                 body: json!({"telnet_enabled": true}),
+            }
+        }
+        Endpoint::ListAssetVersions
+        | Endpoint::GetAssetConfiguration
+        | Endpoint::ListAssetFacts => {
+            let asset = env.asset(org, "active", &[]).await;
+            let leaf = match endpoint {
+                Endpoint::ListAssetVersions => "versions",
+                Endpoint::GetAssetConfiguration => "configuration",
+                _ => "facts",
+            };
+            Call {
+                method: "GET",
+                uri: format!("{base}/assets/{asset}/{leaf}"),
+                headers: vec![],
+                body: Value::Null,
             }
         }
         Endpoint::ListHostKeys => {

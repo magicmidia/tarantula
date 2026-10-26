@@ -2681,6 +2681,157 @@ paths:
         '403': { $ref: '#/components/responses/Problem' }
         '404': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/assets/{assetId}/versions:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: assetId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listAssetVersions
+      summary: The configuration versions of an asset, newest first (03-T12)
+      description: >-
+        Any active member (`artifact.read`; a global administrator may read a suspended organization). A
+        version is one distinct normalized content of the asset; an identical collection creates none (it
+        is recorded as a collection that only refreshes `GET .../configuration`). The order is the
+        OBSERVED time of the collection, then arrival, so a late arrival sits where it happened and
+        never changes the position of another version. The cursor is the `id` of the last version of the
+        previous page (a version of the same asset; anything else is `400 cursor invalid_format`). The
+        `raw_sha256` and `normalized_sha256` appear only for administrators (`artifact.read_raw`): the
+        hash of a low-entropy configuration confirms a guess. A logically deleted asset is `404`. The weak
+        `ETag` changes whenever anything is ingested for the asset. Read audit (DEC-105):
+        `config.versions_listed` only for a global administrator without a vinculo.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
+      responses:
+        '200':
+          description: One page of versions.
+          headers:
+            ETag: { schema: { type: string, example: 'W/"3-1760000000000000-50"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ConfigVersionPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/assets/{assetId}/versions/{versionId}:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: assetId, in: path, required: true, schema: { type: string } }
+      - { name: versionId, in: path, required: true, schema: { type: string, pattern: '^[0-9a-f]{32}$' } }
+    get:
+      operationId: getAssetVersion
+      summary: One configuration version (03-T12)
+      description: >-
+        Same visibility as the list. A version is immutable: the strong `ETag` is its id (with the
+        suffix `-a` for the administrators' richer body). A version that does not exist, belongs to
+        another asset or to another organization is `404`, whatever the caller can see.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The version.
+          headers:
+            ETag: { schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ConfigVersion' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/assets/{assetId}/versions/{versionId}/content:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: assetId, in: path, required: true, schema: { type: string } }
+      - { name: versionId, in: path, required: true, schema: { type: string, pattern: '^[0-9a-f]{32}$' } }
+    get:
+      operationId: getAssetVersionContent
+      summary: The text of one representation of a version (03-T12)
+      description: >-
+        `representation` is `sanitized` (default; any active member), `normalized` or `raw`
+        (administrators only, `artifact.read_raw`, P-14: they may hold secrets the model's redaction does
+        not know; `403` to everybody else). EVERY read of `raw` or `normalized` is recorded in the audit
+        trail (`config.content_read`: asset, version and representation, never the text) BEFORE the
+        content is returned; the sanitized text is audited only for a global administrator without a
+        vinculo. The text is JSON (`text`, UTF-8; `422 content_not_text` otherwise) of at most 4 MiB
+        (`413 content_too_large`); the content is verified against its SHA-256 before it is served
+        (`503 artifact_corrupt`). `503 artifact_storage_unavailable` when the SERVER has no artifact
+        storage configured.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: representation, in: query, required: false, schema: { type: string, enum: [sanitized, normalized, raw], default: sanitized } }
+      responses:
+        '200':
+          description: The representation as text.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ConfigVersionContent' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/assets/{assetId}/configuration:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: assetId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getAssetConfiguration
+      summary: The configuration state of an asset (03-T12)
+      description: >-
+        Same visibility as the versions. The current version, the freshness (`last_collected_at`: the
+        newest OBSERVED instant of a successful collection, changed or not, so an unchanged device still
+        shows its backup), the freshest attempt and the last collection. None of them regresses when an
+        older report arrives late. An asset nothing was ever collected for answers `200` with nulls and
+        `versions_count` 0. The `ETag` changes whenever anything is ingested for the asset.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The state.
+          headers:
+            ETag: { schema: { type: string, example: '"1760000000000000"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ConfigState' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/assets/{assetId}/facts:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: assetId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listAssetFacts
+      x-bounded-list: "Hard LIMIT 256 rows per answer: the database keeps at most 256 distinct fact names per asset (the routine drops the names beyond it), so the answer is one bounded page."
+      summary: The latest observed facts of an asset (03-T12)
+      description: >-
+        Any active member (`asset.read`). Facts are what the collections observed (model, firmware,
+        interfaces, neighbors...), each with the instant it was observed; a fact keeps the value observed
+        LAST, so an older report arriving late never replaces a newer observation. They come from the
+        sanitized text. Observed values are not copied over the inventory fields of the asset.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The facts, ordered by name.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: { type: array, maxItems: 256, items: { $ref: '#/components/schemas/AssetFact' } }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
   /organizations/{organizationId}/diff:
     parameters:
       - name: organizationId
@@ -3791,6 +3942,74 @@ components:
       properties:
         data: { type: array, items: { $ref: '#/components/schemas/DeviceModelSummary' } }
         next_cursor: { type: [string, 'null'] }
+    ConfigVersion:
+      type: object
+      required: [id, asset_id, sequence_number, observed_at_unix_seconds, created_at_unix_seconds, previous_version_id, current, device_model_sha256, sanitized_sha256]
+      properties:
+        id: { type: string, pattern: '^[0-9a-f]{32}$' }
+        asset_id: { type: string }
+        sequence_number: { type: integer, minimum: 1, description: 'Arrival order of the version in the asset (a stamp, not the history order, which is the observed time).' }
+        observed_at_unix_seconds: { type: integer }
+        created_at_unix_seconds: { type: integer, description: 'Central confirmation instant (the age of a version counts from here, DEC-027).' }
+        previous_version_id: { type: [string, 'null'], description: 'The version in force at the observed instant when this one was recorded; null for the first.' }
+        current: { type: boolean }
+        device_model_sha256: { type: string, pattern: '^[0-9a-f]{64}$', description: 'The published model that produced the collection (GET /models/{modelSha256}).' }
+        sanitized_sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        raw_sha256: { type: string, pattern: '^[0-9a-f]{64}$', description: 'Administrators only (artifact.read_raw).' }
+        normalized_sha256: { type: string, pattern: '^[0-9a-f]{64}$', description: 'Administrators only (artifact.read_raw).' }
+    ConfigVersionPage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/ConfigVersion' } }
+        next_cursor: { type: [string, 'null'] }
+    ConfigVersionContent:
+      type: object
+      required: [version_id, representation, sha256, size_bytes, text]
+      properties:
+        version_id: { type: string }
+        representation: { type: string, enum: [sanitized, normalized, raw] }
+        sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        size_bytes: { type: integer }
+        text: { type: string }
+    ConfigState:
+      type: object
+      required: [asset_id, current_version, versions_count, last_collected_at_unix_seconds, last_attempt, last_collection]
+      properties:
+        asset_id: { type: string }
+        current_version:
+          type: [object, 'null']
+          properties:
+            id: { type: string }
+            sequence_number: { type: integer }
+            observed_at_unix_seconds: { type: integer }
+        versions_count: { type: integer, minimum: 0 }
+        last_collected_at_unix_seconds: { type: [integer, 'null'], description: 'Newest observed instant of a successful collection.' }
+        last_attempt:
+          type: [object, 'null']
+          description: 'The freshest attempt by observed time, and how it ended.'
+          properties:
+            observed_at_unix_seconds: { type: integer }
+            ok: { type: boolean }
+            error_code: { type: [string, 'null'] }
+        last_collection:
+          type: [object, 'null']
+          properties:
+            id: { type: string }
+            outcome: { type: string, enum: [changed, unchanged, failed] }
+            observed_at_unix_seconds: { type: integer }
+            received_at_unix_seconds: { type: integer }
+            duration_ms: { type: [integer, 'null'] }
+            version_id: { type: [string, 'null'] }
+            error_code: { type: [string, 'null'] }
+            late: { type: boolean }
+    AssetFact:
+      type: object
+      required: [name, value, observed_at_unix_seconds]
+      properties:
+        name: { type: string, pattern: '^[a-z][a-z0-9_.]{0,63}$' }
+        value: { description: 'Short text, an integer, a boolean or a bounded list or map of those.' }
+        observed_at_unix_seconds: { type: integer }
     DeviceModelEvidence:
       type: object
       required: [id, entry, kind, persona, image_digest, result_sha256, outcome, recorded_at_unix_seconds]

@@ -15,6 +15,8 @@ pub mod blocked_passwords;
 pub mod bootstrap;
 pub mod bus;
 pub mod changelog;
+pub mod config_ingest;
+pub mod config_versions;
 pub mod console;
 pub mod credential_delivery;
 pub mod credential_policy;

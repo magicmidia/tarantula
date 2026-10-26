@@ -95,6 +95,11 @@ const DETAIL_KEYS: &[&str] = &[
     "result_sha256",            // model.evidence_attached
     "actor",                    // model.* (the console, no user session)
     "transport",                // transport_policy.*
+    "version_id",               // config.version_created, config.version_read, config.content_read
+    "collection_id",            // config.version_created, config.collection_failed
+    "error_code",               // config.collection_failed
+    "sequence",                 // config.version_created
+    "late",                     // config.version_created, config.collection_failed
 ];
 
 /// A value that is safe to show: a scalar, or a short list of short scalars. Objects and long text
