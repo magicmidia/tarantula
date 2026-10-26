@@ -873,7 +873,7 @@ async fn revoking_an_identity_with_several_bindings_takes_a_global_administrator
     let Some(lab) = lab().await else { return };
     let shared = shared_agent(&lab).await;
     let (id, fp) = (shared.agent.id, shared.agent.fingerprint.clone());
-    let epoch = lab.epoch(&fp).await;
+    lab.epoch(&fp).await;
 
     // O administrador de UMA das organizacoes nao revoga a identidade compartilhada.
     let mut tx = lab.as_person(&shared.admin_a, &shared.org_a).await;
@@ -1768,7 +1768,7 @@ async fn the_external_ca_path_applies_the_binding_mode_and_reenrolls_by_fingerpr
     let outcome: String = sqlx::query_scalar(
         "SELECT renewal_outcome FROM tarantula.renew_agent_certificate($1,$2,$3,$4,$5,$6,$7,$8,$9)",
     )
-    .bind(&new_fp)
+    .bind(new_fp.as_slice())
     .bind(epoch)
     .bind(random_bytes::<32>().as_slice())
     .bind(random_bytes::<64>().as_slice())

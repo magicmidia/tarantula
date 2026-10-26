@@ -1003,8 +1003,8 @@ async fn a_hello_token_adds_a_binding_in_the_managed_mode_only_to_shared_identit
         grant_b.clone().into_bytes(),
     )
     .await
-    .err()
-    .expect("identidade exclusiva recusa o segundo vinculo");
+    .map(|_| ())
+    .expect_err("identidade exclusiva recusa o segundo vinculo");
     assert_eq!(error.code(), tonic::Code::Unauthenticated);
 
     // Identidade compartilhada (o primeiro grant declarou): o hello com token acrescenta o vinculo.
