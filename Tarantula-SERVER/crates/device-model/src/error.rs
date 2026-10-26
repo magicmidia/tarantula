@@ -10,7 +10,7 @@ pub struct Issue {
 /// Texto que veio do documento (chave desconhecida, nome de fluxo) e vai a um terminal ou a um
 /// log: caracteres de controle e de direcao viram `\u{..}` e o tamanho e limitado, para que um
 /// arquivo de modelo nao injete sequencias de escape na tela de quem o valida.
-pub(crate) fn printable(text: &str, max_chars: usize) -> String {
+pub fn printable(text: &str, max_chars: usize) -> String {
     let mut out = String::new();
     for (index, c) in text.chars().enumerate() {
         if index == max_chars {

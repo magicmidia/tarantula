@@ -409,7 +409,14 @@ fn patterns_that_need_a_backtracking_engine_or_blow_up_the_automaton_are_refused
         ),
         ("((a{100}){100}){100}", "pattern_too_complex"),
         (r"\w{1000}\w{1000}\w{1000}", "pattern_too_complex"),
+        // Tres classes Unicode `\w` ja passam de 128 KiB de programa; `(?-u)` ou `[A-Za-z0-9_]` cabem.
+        (r"\w+@\w+\.\w+", "pattern_too_complex"),
         ("a*", "pattern_matches_empty"),
+        (r"\b", "pattern_matches_empty"),
+        (r"\B", "pattern_matches_empty"),
+        (r"a|\b", "pattern_matches_empty"),
+        (r"(?m)$", "pattern_matches_empty"),
+        (r"x*|y", "pattern_matches_empty"),
         ("^$", "pattern_matches_empty"),
         ("", "pattern_empty"),
         ("a\nb", "pattern_control_character"),
@@ -419,6 +426,8 @@ fn patterns_that_need_a_backtracking_engine_or_blow_up_the_automaton_are_refused
     let long = "a".repeat(513);
     assert_eq!(pattern::compile(&long).err(), Some("pattern_too_long"));
     assert!(pattern::compile(&"a".repeat(512)).is_ok());
+    assert!(pattern::compile(r"(?-u)\w+@\w+\.\w+").is_ok());
+    assert!(pattern::compile(r"[A-Za-z0-9_]+@[A-Za-z0-9_]+\.[A-Za-z0-9_]+").is_ok());
 }
 
 #[test]
@@ -608,36 +617,199 @@ fn placeholders_are_a_closed_set_and_secrets_must_be_flagged() {
     );
 }
 
+fn text_param(pattern: &str) -> Value {
+    edit(|v| {
+        set(
+            v,
+            "/actions/set_description/params/text/pattern",
+            json!(pattern),
+        )
+    })
+}
+
+const TEXT_PARAM_PATH: &str = "actions.set_description.params.text.pattern";
+
+fn compiled_text_param(pattern: &str) -> tarantula_device_model::model::Param {
+    let published = build(&text_param(pattern)).expect("pattern accepted");
+    published.model.actions["set_description"].params["text"].clone()
+}
+
 #[test]
-fn typed_string_parameters_must_be_anchored_and_refuse_line_breaks() {
-    let param = |pattern: &str| {
-        edit(|v| {
-            set(
-                v,
-                "/actions/set_description/params/text/pattern",
-                json!(pattern),
-            )
-        })
+fn a_string_parameter_pattern_is_matched_as_a_whole_whatever_its_own_anchors_say() {
+    // Sem `^...$`: o validador a embrulha em \A(?:...)\z, entao a ancora textual deixou de ser
+    // requisito (e de ser enganavel).
+    let unanchored = compiled_text_param("[a-z]+");
+    assert!(unanchored.accepts("abc"));
+    assert!(!unanchored.accepts("abc def"), "whole value only");
+    assert!(!unanchored.accepts("abc\nreload"));
+    assert!(!unanchored.accepts(""));
+    // O padrao do Senior: `^ok|zz$` ancora so uma alternativa cada; embrulhado, so "ok" e "zz".
+    let alternation = compiled_text_param("^ok|zz$");
+    assert!(alternation.accepts("ok") && alternation.accepts("zz"));
+    for hostile in ["ok\nreload", "ok reload", "okx", "xzz", "zz\n", "\nok"] {
+        assert!(!alternation.accepts(hostile), "{hostile:?}");
+    }
+    // Um padrao que tenta fechar o embrulho e abrir outra alternativa nao compila sozinho.
+    assert_issue(
+        build(&text_param("a)|(b")),
+        TEXT_PARAM_PATH,
+        "pattern_invalid",
+    );
+    assert_issue(
+        build(&text_param("(?x) a # c")),
+        TEXT_PARAM_PATH,
+        "pattern_invalid",
+    );
+}
+
+#[test]
+fn parameter_patterns_that_admit_control_direction_or_invisible_characters_are_refused() {
+    for pattern in [
+        r"^[a-z\t\x7f]+$",
+        r"^[a-z\x{202E}\x{9b}]+$",
+        r"^[^;]+$",
+        r"^\s+$",
+        r"^(?s).+$",
+        r"^.+$",
+        r"[a-z\x{85}]+",
+        r"[a-z\x{2066}-\x{2069}]+",
+        r"[a-z\x{200b}]+",
+        r"[a-z\x{feff}]+",
+        r"[a-z\x{e0041}]+",
+        r"[a-z\x00]+",
+        r"[a-z\x1b]+",
+        r"[a-z\r]+",
+    ] {
+        assert_issue(
+            build(&text_param(pattern)),
+            TEXT_PARAM_PATH,
+            "pattern_accepts_control_characters",
+        );
+    }
+    assert!(build(&text_param("^[a-z]+$")).is_ok());
+    assert!(build(&text_param(r"[a-z0-9 _.-]+")).is_ok());
+}
+
+#[test]
+fn accepts_refuses_controls_length_and_foreign_values_even_for_a_legitimate_pattern() {
+    use tarantula_device_model::model::Param;
+    // Montado a mao, sem passar pela validacao: `accepts` e a ultima barreira e nao confia nela.
+    let loose = Param::String {
+        pattern: ".+".into(),
+        max_len: 8,
     };
-    let path = "actions.set_description.params.text.pattern";
-    assert_issue(build(&param("[a-z]+")), path, "pattern_not_anchored");
-    assert_issue(build(&param("^[a-z]+")), path, "pattern_not_anchored");
-    assert_issue(
-        build(&param("^[^;]+$")),
-        path,
-        "pattern_accepts_control_characters",
+    assert!(loose.accepts("abc"));
+    for hostile in [
+        "a\tb",
+        "a\u{7f}",
+        "a\u{1b}[2J",
+        "a\u{9b}",
+        "a\u{202e}b",
+        "a\nb",
+        "a\0",
+    ] {
+        assert!(!loose.accepts(hostile), "{hostile:?}");
+    }
+    assert!(
+        loose.accepts("12345678") && !loose.accepts("123456789"),
+        "max_len counts characters"
     );
-    assert_issue(
-        build(&param(r"^\s+$")),
-        path,
-        "pattern_accepts_control_characters",
+    assert!(
+        !Param::String {
+            pattern: "(".into(),
+            max_len: 8
+        }
+        .accepts("a"),
+        "a broken pattern accepts nothing"
     );
-    assert_issue(
-        build(&param(r"^(?s).+$")),
-        path,
-        "pattern_accepts_control_characters",
+    // Um padrao que tenta fechar o embrulho e abrir outra alternativa: nao aceita nada.
+    for escaping in ["a)|(b", "x)|(?s:.*"] {
+        assert!(
+            !Param::String {
+                pattern: escaping.into(),
+                max_len: 8
+            }
+            .accepts("axyz"),
+            "{escaping}"
+        );
+    }
+    assert!(
+        !Param::String {
+            pattern: "a".into(),
+            max_len: 0
+        }
+        .accepts("a")
     );
-    assert!(build(&param("^[a-z]+$")).is_ok());
+    let integer = Param::Integer { min: -5, max: 10 };
+    assert!(integer.accepts("0") && integer.accepts("-5") && integer.accepts("10"));
+    for bad in ["11", "-6", "", "1.5", "+3", "01x", "1\n", " 1", "٣"] {
+        assert!(!integer.accepts(bad), "{bad:?}");
+    }
+    let choice = Param::Enum {
+        values: vec!["up".into(), "down".into()],
+    };
+    assert!(
+        choice.accepts("up")
+            && !choice.accepts("UP")
+            && !choice.accepts("up\n")
+            && !choice.accepts("u")
+    );
+    let flag = Param::Boolean {};
+    assert!(
+        flag.accepts("true")
+            && flag.accepts("false")
+            && !flag.accepts("True")
+            && !flag.accepts("1")
+    );
+}
+
+#[test]
+fn a_boundary_pattern_cannot_be_used_to_redact() {
+    // `\b` casa o vazio entre palavras: com um texto de substituicao insere-o no meio do texto.
+    assert_issue(
+        build(&edit(|v| {
+            set(v, "/sanitization/enable_secret/pattern", json!(r"\b"));
+            set(v, "/sanitization/enable_secret/replacement", json!("X"));
+        })),
+        "sanitization.enable_secret.pattern",
+        "pattern_matches_empty",
+    );
+}
+
+#[test]
+fn a_model_at_the_regex_limit_still_compiles_with_realistic_heavy_patterns() {
+    // 64 + 64 expressoes (todas as listas somadas) com classes Unicode `\w` e `(?i)`: o pior caso
+    // de um modelo legitimo no teto de contagem tem de caber nos tetos por expressao.
+    let heavy = |n: usize| format!(r"(?i)[A-Za-z0-9_.-]+@\w+ line {n} [0-9]+ \s*(\w+)");
+    let volatile: Vec<Value> = (0..64).map(|n| json!(heavy(n))).collect();
+    let mut rules = serde_json::Map::new();
+    for n in 0..64 {
+        rules.insert(
+            format!("rule{n}"),
+            json!({"pattern": heavy(100 + n), "replacement": "${1}<redacted>"}),
+        );
+    }
+    let model = json!({
+        "schema": "tarantula.model/v1", "id": "limit.regexes",
+        "identity": {"vendor": "V", "platform": "P", "family": "F"},
+        "normalization": {"volatile_lines": volatile},
+        "sanitization": rules
+    });
+    let started = std::time::Instant::now();
+    build(&model).expect("128 heavy patterns fit");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(10),
+        "{:?}",
+        started.elapsed()
+    );
+    // Um a mais passa do teto de expressoes.
+    let mut over = model.clone();
+    over["detection"] = json!({"banner": ["one more"]});
+    let found = issues(build(&over));
+    assert!(
+        found.iter().any(|i| i.code == "too_many_regexes"),
+        "{found:?}"
+    );
 }
 
 // ---- referencias cruzadas ----------------------------------------------------------------------

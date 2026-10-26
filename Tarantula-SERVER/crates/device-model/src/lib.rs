@@ -25,7 +25,7 @@ pub mod schema;
 mod strict;
 mod validate;
 
-pub use error::{Issue, ModelError};
+pub use error::{Issue, ModelError, printable};
 pub use model::{Maturity, Model, SCHEMA_ID};
 pub use resolve::{Catalog, resolve};
 pub use strict::{canonical_bytes, parse_value};

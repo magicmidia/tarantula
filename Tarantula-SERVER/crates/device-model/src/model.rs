@@ -351,6 +351,39 @@ pub enum Param {
     Boolean {},
 }
 
+impl Param {
+    /// Unica porta para interpolar um valor num comando de acao (OND-04): o valor so entra se
+    /// `accepts` devolver `true`. Recusa SEMPRE caracteres de controle, de direcao, invisiveis
+    /// (`is_disguised`) e, para texto, mais de `max_len` caracteres; o padrao precisa casar o valor
+    /// INTEIRO (`\A(?:padrao)\z`). Nao confia na validacao do modelo: um padrao invalido nao
+    /// aceita nada. Compila o padrao a cada chamada (valores de parametro sao poucos e curtos).
+    pub fn accepts(&self, value: &str) -> bool {
+        if value.chars().any(crate::validate::is_disguised) {
+            return false;
+        }
+        match self {
+            Self::String { pattern, max_len } => {
+                let length = value.chars().count();
+                (1..=usize::from(*max_len)).contains(&length)
+                    && crate::pattern::whole(pattern).is_ok_and(|regex| regex.is_match(value))
+            }
+            Self::Integer { min, max } => {
+                let digits = value.strip_prefix('-').unwrap_or(value);
+                let canonical = !digits.is_empty()
+                    && digits.bytes().all(|b| b.is_ascii_digit())
+                    && (digits.len() == 1 || !digits.starts_with('0'))
+                    && value != "-0";
+                canonical
+                    && value
+                        .parse::<i64>()
+                        .is_ok_and(|number| (*min..=*max).contains(&number))
+            }
+            Self::Enum { values } => values.iter().any(|allowed| allowed == value),
+            Self::Boolean {} => value == "true" || value == "false",
+        }
+    }
+}
+
 #[derive(Serialize, Deserialize, Debug, Clone, Copy, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PreconditionOp {

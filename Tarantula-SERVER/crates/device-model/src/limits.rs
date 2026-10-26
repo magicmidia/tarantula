@@ -8,7 +8,7 @@ pub const MAX_DEPTH: usize = 10;
 /// Valores JSON no documento todo (campos, itens, textos).
 pub const MAX_NODES: usize = 20_000;
 /// Expressoes regulares compiladas por modelo (todas as listas somadas).
-pub const MAX_REGEXES: usize = 256;
+pub const MAX_REGEXES: usize = 128;
 pub const MAX_EXTENDS: usize = 4;
 /// Profundidade da cadeia de heranca (o modelo-base direto conta 1).
 pub const MAX_INHERITANCE_DEPTH: usize = 4;
@@ -33,9 +33,9 @@ pub const MAX_ENUM_VALUES: usize = 32;
 
 pub const MAX_PATTERN_BYTES: usize = 512;
 /// Tamanho do programa compilado de UMA expressao (o `regex` recusa acima disto).
-pub const REGEX_SIZE_LIMIT: usize = 512 * 1024;
+pub const REGEX_SIZE_LIMIT: usize = 128 * 1024;
 /// Cache do DFA preguicoso de UMA expressao em execucao.
-pub const REGEX_DFA_SIZE_LIMIT: usize = 2 * 1024 * 1024;
+pub const REGEX_DFA_SIZE_LIMIT: usize = 256 * 1024;
 pub const REGEX_NEST_LIMIT: u32 = 16;
 
 pub const MAX_COMMAND_CHARS: usize = 512;

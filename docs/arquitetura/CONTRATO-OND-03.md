@@ -22,7 +22,7 @@ Fontes: [DECISOES](../DECISOES.md) DEC-016, 017, 038, 113, 114, 126, 127; [ARQUI
 - a única interpolação é `{{nome}}` (nome `[a-z][a-z0-9_]{0,47}`). Em fluxos e `session_init` o conjunto é fechado: `username`, `password`, `enable_secret`; um passo que usa `password` ou `enable_secret` **precisa** de `"secret": true` (o motor não registra nem ecoa esse envio). Em ações, os nomes são os parâmetros tipados declarados;
 - um transporte futuro que entregue comandos como argv exigirá **nova versão do esquema** com a proibição de metacaracteres naquele campo.
 
-Parâmetros de ação (`params`) são tipados: `string` (obrigatoriamente com `pattern` **ancorado** `^...$`, `max_len` ≤ 256 e que **não aceite** quebra de linha nem controle; o validador testa o padrão contra `\n`, `x\n`, `\nx`, `x\r`, `\r\n`, NUL, ESC), `integer` (`min`/`max` dentro de `i32`), `enum` (valores únicos) e `boolean`. O AGENT da OND-04 deve **repetir** a conferência do valor interpolado em execução; o teste do padrão no modelo é uma barreira a mais, não a única. Ações são apenas **declaradas** nesta onda (sem execução); só `ssh` e `telnet` podem ter ações.
+Parâmetros de ação (`params`) são tipados: `string` (`pattern`, `max_len` ≤ 256), `integer` (`min`/`max` dentro de `i32`), `enum` (valores únicos) e `boolean`. O padrão de uma `string` é exigido sobre o **valor inteiro**: o validador e o AGENT o compilam como `\A(?:padrão)\z`, então ancorar com `^...$` é opcional e não muda o resultado (um `^ok|zz$` casa só `ok` ou `zz`). O padrão precisa compilar sozinho (um `a)|(b` que tentasse fechar o embrulho é recusado) e **não pode admitir** nenhum caractere de controle (C0, DEL, C1 inclusive o CSI de 8 bits U+009B), de direção (U+202A–202E, U+2066–2069, U+061C), de largura zero, de formatação invisível nem de "tag" (U+E0000–E007F): o validador testa o padrão contra cada um deles, sozinho e entre letras (`pattern_accepts_control_characters`). **A OND-04 só interpola um valor num comando se `Param::accepts(valor)` devolver `true`.** `accepts` recusa sempre qualquer caractere disfarçado (o mesmo conjunto), texto acima de `max_len` caracteres ou vazio, valor que não case o padrão inteiro, inteiro fora do intervalo ou com forma não canônica (`+3`, `01`, `-0`, dígitos não ASCII), valor fora do `enum` e booleano diferente de `true`/`false`; não confia na validação do modelo (um padrão inválido não aceita nada). Ações são apenas **declaradas** nesta onda (sem execução); só `ssh` e `telnet` podem ter ações.
 
 ### 1.3 Estrutura do documento
 
@@ -62,20 +62,24 @@ Exemplo mínimo (não é um fabricante real): [`models/examples/cli-minimal.json
 | bytes do documento (autoria ou publicado) | 256 KiB |
 | aninhamento JSON | 10 níveis |
 | valores JSON (nós) | 20 000 |
-| expressões regulares por modelo (todas as listas) | 256 |
+| expressões regulares por modelo (todas as listas) | 128 |
 | `extends` / profundidade da cadeia de herança | 4 / 4 |
 | fluxos / passos por fluxo / `session_init` | 32 / 64 / 32 |
 | fatos / ações / parâmetros por ação / comandos por ação | 128 / 32 / 16 / 32 |
 | redações / linhas voláteis / fixtures / entradas de maturidade | 64 / 64 / 64 / 64 |
 | comando (`send.text`, `commands[]`) | 512 caracteres |
-| regex (fonte) | 512 bytes |
+| regex (fonte) / programa compilado / cache do DFA | 512 bytes / 128 KiB / 256 KiB |
 | tetos dos limites do modelo | 64 MiB, 2 000 000 linhas, 3 600 000 ms por fluxo, 300 000 ms por passo (mínimo 100 ms), 10 000 páginas, 1 000 000 linhas SNMP |
 
 Os valores estão em [`limits.rs`](../../Tarantula-SERVER/crates/device-model/src/limits.rs); mudar um valor é mudar este contrato.
 
 ### 1.5 Expressões regulares
 
-Todas passam por `pattern::compile` (o AGENT usa a mesma função). O crate `regex` usa autômatos finitos: o tempo de uma busca é **linear** no texto; não há retrocesso catastrófico (`(a+)+$` é aceita e inofensiva) e **lookaround e backreference são sintaxe recusada**. O que se controla é o tamanho: fonte ≤ 512 bytes, programa compilado ≤ 512 KiB, cache do DFA ≤ 2 MiB, aninhamento ≤ 16. Também se recusa: padrão vazio, com caractere de controle, ou que **casa o texto vazio** (um `expect` instantâneo, uma paginação sem fim, uma redação que insere texto entre todos os caracteres).
+Todas passam por `pattern::compile` (o AGENT usa a mesma função). O crate `regex` usa autômatos finitos: o tempo de uma busca é **linear** no texto; não há retrocesso catastrófico (`(a+)+$` é aceita e inofensiva) e **lookaround e backreference são sintaxe recusada**. O que se controla é o tamanho: fonte ≤ 512 bytes, programa compilado ≤ 128 KiB, cache do DFA ≤ 256 KiB, aninhamento ≤ 16, no máximo 128 expressões por modelo.
+
+**Pior caso de memória por modelo:** 128 × (128 KiB de programa + 256 KiB de cache de DFA preguiçoso) = 48 MiB, só enquanto todas as expressões do modelo estão compiladas (o AGENT mantém as de um fluxo em uso; o validador compila uma por vez e descarta). Cada classe Unicode `\w` custa de 64 a 128 KiB de programa: duas cabem, **três (`\w+@\w+\.\w+`) já não**. Para padrões com várias classes use `(?-u)` ou classes ASCII (`[A-Za-z0-9_]`); um conjunto de 128 expressões com duas classes `\w` cada compila (teste `a_model_at_the_regex_limit_still_compiles_with_realistic_heavy_patterns`).
+
+Também se recusa: padrão vazio, com caractere de controle, ou que **devolve casamento vazio** em `""`, `"a"`, `" a "` ou `"a\nb"` (`find_iter`): `a*`, `\b`, `\B`, `(?m)$`, `x*|y`. Um casamento vazio casaria em qualquer posição: um `expect` instantâneo, uma paginação sem fim, uma redação que insere o texto novo entre os caracteres. **É uma heurística por sondas curtas**, não prova que nenhum texto produz casamento vazio.
 
 Redação (`sanitization.*.replacement`): só `${N}` com N ≥ 1 existente no padrão e `$$`; `${0}` (o trecho inteiro) e as formas `$1`/`$nome` são recusadas. A semântica de **onde** cada padrão é aplicado (por linha ou no buffer acumulado da sessão) é do motor da 03-T4 e será congelada ali.
 
@@ -97,7 +101,7 @@ Estados por entrada: `required`, `in_development`, `validated_simulator`, `valid
 
 - No **documento** só valem `required`, `in_development`, `known_failure` e `not_applicable`. Declarar `validated_*` é recusado (`validated_requires_registry_evidence`): compatibilidade sem evidência não existe (DEC-016/017). O estado declarado é o ponto de partida gravado no registro.
 - No **registro**, `validated_simulator` exige uma evidência `simulator` com resultado `passed` para o mesmo modelo e a mesma entrada; `validated_device` exige uma evidência `device` (equipamento físico) `passed`. Uma evidência `failed`, de outra entrada, de outro modelo ou do outro tipo é recusada (gatilho do banco, `23514`). Reduzir o estado não exige evidência. Nenhuma ferramenta desta versão produz evidência `device`: simulador não certifica suporte físico (DEC-113) e equipamento real está fora do escopo autorizado.
-- Evidência (somente anexação, nunca alterada): `persona` (≤ 120), `image_digest` SHA-256 da imagem do simulador (obrigatório para `simulator`, proibido para `device`), `result_sha256` do registro sanitizado da execução e `outcome` (`passed`/`failed`). Anexar evidência **não** muda a maturidade; `set-maturity` é um passo separado e auditado.
+- Evidência (somente anexação, nunca alterada): `persona` (≤ 120), `image_digest` SHA-256 da imagem do simulador (obrigatório para `simulator`, proibido para `device`), `result_sha256` do registro sanitizado da execução e `outcome` (`passed`/`failed`). Anexar evidência **não** muda a maturidade; `set-maturity` é um passo separado e auditado. **Retirar um modelo é marcar `known_failure`** nas entradas afetadas (com `set-maturity`): não existe exclusão nem versão "retirada"; o histórico e as evidências permanecem.
 
 ### 1.8 Forma canônica e hash
 
@@ -113,9 +117,9 @@ Forma canônica: UTF-8 sem BOM, sem espaços, chaves de cada objeto em ordem de 
 | `device_model_maturity` | estado por (modelo, entrada), com a evidência que o sustenta | `publish...` (inicial) e `set_device_model_maturity_console` |
 | `device_model_evidence` | evidências (identity, somente anexação) | `attach_device_model_evidence_console` |
 
-- **Imutabilidade.** `UPDATE`, `DELETE` e `TRUNCATE` de modelos e evidências são recusados por gatilho **mesmo para o dono ou um superusuário**; não há política de RLS de escrita. Mesmo hash = idempotente (`created = false`, nenhum evento de auditoria novo); mesmo identificador com outros bytes = próxima versão; nada é sobrescrito. Serialização por identificador (trava consultiva), então publicações concorrentes não duplicam hash nem versão.
+- **Imutabilidade.** `UPDATE`, `DELETE` e `TRUNCATE` de modelos e evidências são recusados por gatilho para **todo papel que a aplicação usa**: o login do runtime, o do console e as rotinas (que rodam como dono). Quem detém a **credencial de manutenção** (o dono do schema ou um superusuário) ainda pode desligar um gatilho: a garantia é contra os papéis da aplicação, e o `CHECK` do hash junto com `Published::open` denunciam adulteração. Mesmo hash = idempotente (`created = false`, nenhum evento de auditoria novo); mesmo identificador com outros bytes = próxima versão; nada é sobrescrito. Serialização por identificador (trava consultiva), então publicações concorrentes não duplicam hash nem versão.
 - **RLS (todas com `FORCE`).** `tarantula_runtime` só tem `SELECT`, sob a política `runtime_session_context_matches()`: **qualquer sessão viva** lê, nenhuma outra leitura vê linhas. Nenhum privilégio de escrita ao runtime. `tarantula_recovery` (console) **não tem privilégio de tabela**: usa só as rotinas `SECURITY DEFINER` (`publish_/attach_…_evidence_/set_…_maturity_/list_/latest_device_model(s)_console`), às quais o runtime não tem `EXECUTE`.
-- **O banco confere de novo** o que pode: hash dos bytes e o hash esperado, UTF-8/JSON, `schema`, ausência de `extends`, `identity`, formato do `id`, estados de maturidade declaráveis. A validação de conteúdo (regex, referências, limites) é do crate, executada pelo CLI antes de publicar.
+- **O banco confere de novo** o que pode: hash dos bytes e o hash esperado, UTF-8/JSON, `schema`, ausência de `extends`, `identity`, formato do `id`, estados de maturidade declaráveis. A validação de conteúdo (regex, referências, limites) é do crate, executada pelo CLI antes de publicar. **Bytes publicados direto pela rotina SQL** (por quem tem o papel de console) que passem pelas conferências do banco, mas não pelas do crate, são **recusados na abertura pelo AGENT** (`Published::open`): o registro não os transforma em suporte. `models list` em texto passa vendor, plataforma e família por `printable` antes de escrever no terminal (esses nomes podem ter chegado pela rotina).
 - **Auditoria** (ator nulo, `actor: console`): `model.published`, `model.evidence_attached`, `model.maturity_changed` com hash, identificador, versão, entrada, estados e `evidence_id`.
 
 ### 1.10 Linha de comando
@@ -143,7 +147,7 @@ Não há escrita pela API: publicar é ato do console (a WEB não publica modelo
 
 ### 1.12 Códigos de defeito (`Issue.code`)
 
-Estáveis; aparecem com o caminho do campo. Estrutura: `invalid_id`, `invalid_text`, `invalid_name`, `invalid_version`, `invalid_oid`, `invalid_pointer`, `invalid_path`, `invalid_key`, `invalid_count`, `invalid_parent`, `invalid_entry`, `invalid_integer_range`, `empty`, `duplicate`, `range_without_bounds`, `too_many_items`, `too_many_regexes`, `out_of_range`, `exceeds_max_duration`. Regex: `pattern_empty`, `pattern_too_long`, `pattern_control_character`, `pattern_invalid`, `pattern_too_complex`, `pattern_matches_empty`, `pattern_not_anchored`, `pattern_accepts_control_characters`. Redação: `replacement_too_long`, `replacement_control_character`, `replacement_invalid_reference`, `replacement_whole_match`, `replacement_unknown_group`. Comandos: `command_empty`, `command_too_long`, `command_control_character`, `placeholder_unterminated`, `placeholder_invalid_name`, `placeholder_unknown`, `secret_flag_required`. Fluxos e referências: `step_not_allowed_for_transport`, `transport_not_declared`, `capability_not_declared`, `duplicate_transport`, `duplicate_capture`, `no_session_transport`, `required_for_rest`, `only_for_rest`, `required_for_snmp`, `only_for_snmp`, `path_outside_allowed_prefixes`, `unknown_capture`, `unknown_group`, `unknown_fact`, `extract_does_not_fit_capture`, `value_required`, `value_not_allowed`, `actions_need_session_transport`, `no_flow_for_entry`, `validated_requires_registry_evidence`. Herança: `extends_self`, `extends_unresolved`, `resolved_forbidden_in_source`. Erros de documento (não são `Issue`): `TooLarge`, `TooDeep`, `TooManyNodes`, `DuplicateKey`, `FloatNotAllowed`, `Parse`, `UnsupportedSchema`, `InheritanceCycle`, `InheritanceTooDeep`, `MissingParent`, `HashMismatch`, `NotCanonical`.
+Estáveis; aparecem com o caminho do campo. Estrutura: `invalid_id`, `invalid_text`, `invalid_name`, `invalid_version`, `invalid_oid`, `invalid_pointer`, `invalid_path`, `invalid_key`, `invalid_count`, `invalid_parent`, `invalid_entry`, `invalid_integer_range`, `empty`, `duplicate`, `range_without_bounds`, `too_many_items`, `too_many_regexes`, `out_of_range`, `exceeds_max_duration`. Regex: `pattern_empty`, `pattern_too_long`, `pattern_control_character`, `pattern_invalid`, `pattern_too_complex`, `pattern_matches_empty`, `pattern_accepts_control_characters`. Redação: `replacement_too_long`, `replacement_control_character`, `replacement_invalid_reference`, `replacement_whole_match`, `replacement_unknown_group`. Comandos: `command_empty`, `command_too_long`, `command_control_character`, `placeholder_unterminated`, `placeholder_invalid_name`, `placeholder_unknown`, `secret_flag_required`. Fluxos e referências: `step_not_allowed_for_transport`, `transport_not_declared`, `capability_not_declared`, `duplicate_transport`, `duplicate_capture`, `no_session_transport`, `required_for_rest`, `only_for_rest`, `required_for_snmp`, `only_for_snmp`, `path_outside_allowed_prefixes`, `unknown_capture`, `unknown_group`, `unknown_fact`, `extract_does_not_fit_capture`, `value_required`, `value_not_allowed`, `actions_need_session_transport`, `no_flow_for_entry`, `validated_requires_registry_evidence`. Herança: `extends_self`, `extends_unresolved`, `resolved_forbidden_in_source`. Erros de documento (não são `Issue`): `TooLarge`, `TooDeep`, `TooManyNodes`, `DuplicateKey`, `FloatNotAllowed`, `Parse`, `UnsupportedSchema`, `InheritanceCycle`, `InheritanceTooDeep`, `MissingParent`, `HashMismatch`, `NotCanonical`.
 
 ### 1.13 Esquema JSON e deriva
 
@@ -155,7 +159,7 @@ Estáveis; aparecem com o caminho do campo. Estrutura: `invalid_id`, `invalid_te
 
 | Crate | Versão | Licença | Uso |
 |---|---|---|---|
-| `regex` | 1.13.1 | MIT OR Apache-2.0 | expressões regulares em tempo linear (recursos padrão) |
+| `regex` | 1.13.1 | MIT OR Apache-2.0 | expressões regulares em tempo linear (recursos padrão). **Dependência direta nova**: já estava fixada no `Cargo.lock` como transitiva |
 | `ring` | 0.17.14 | Apache-2.0 AND ISC | SHA-256 (já dependência direta do SERVER/AGENT) |
 | `serde` | 1.0.229 | MIT OR Apache-2.0 | tipos |
 | `serde_json` | 1.0.154 | MIT OR Apache-2.0 | leitura/escrita JSON |
@@ -164,7 +168,7 @@ Transitivas (todas já resolvidas no lock): `regex-automata` 0.4.18, `regex-synt
 
 ### 1.15 Provas
 
-Sem banco: `cargo test -p tarantula-device-model` (34 testes de modelo, 5 de fuzz determinístico com semente fixa e gerador próprio, 4 de esquema). Com o PostgreSQL descartável (`TARANTULA_TEST_REQUIRE_DB=1`, dono NOSUPERUSER NOBYPASSRLS, `TARANTULA_TEST_MIGRATION_DATABASE_URL`, `TARANTULA_TEST_DATABASE_URL`, `TARANTULA_TEST_RECOVERY_DATABASE_URL` e, para dois testes, `TARANTULA_TEST_SUPERUSER_DATABASE_URL`): `cargo test -p tarantula-server --test models` (15 testes). As suítes `contract` e `migrations_checksums` cobrem a rota↔OpenAPI e a linha da 0070 no manifesto. Cada regra de proteção foi provada por mutação (quebrar a regra, ver o teste falhar, restaurar); a lista consta do relatório da tarefa.
+Sem banco: `cargo test -p tarantula-device-model` (39 testes de modelo, 5 de fuzz determinístico com semente fixa e gerador próprio, 4 de esquema). Com o PostgreSQL descartável (`TARANTULA_TEST_REQUIRE_DB=1`, dono NOSUPERUSER NOBYPASSRLS, `TARANTULA_TEST_MIGRATION_DATABASE_URL`, `TARANTULA_TEST_DATABASE_URL`, `TARANTULA_TEST_RECOVERY_DATABASE_URL` e, para dois testes, `TARANTULA_TEST_SUPERUSER_DATABASE_URL`): `cargo test -p tarantula-server --test models` (17 testes). As suítes `contract` e `migrations_checksums` cobrem a rota↔OpenAPI e a linha da 0070 no manifesto. Cada regra de proteção foi provada por mutação (quebrar a regra, ver o teste falhar, restaurar); a lista consta do relatório da tarefa.
 
 ### 1.16 Limites conhecidos
 
@@ -173,4 +177,3 @@ Sem banco: `cargo test -p tarantula-device-model` (34 testes de modelo, 5 de fuz
 - `detection` é declarada mas ainda não há um detector.
 - Um modelo-base é sempre a versão mais recente do registro no instante da publicação do filho; não há fixação por hash na autoria.
 - O validador do banco é uma segunda barreira parcial; a validação de conteúdo roda no CLI. Quem tiver o papel de console e chamar a rotina SQL diretamente com bytes que passem as verificações do banco, mas não as do crate, publica um modelo que o AGENT (`Published::open`) recusará: o consumo valida de novo, e o registro não transforma isso em suporte.
-- Os `details` dos eventos `model.*` não passam pela lista de redação de `audit_read` (que ainda não os lista): aparecerão sem os campos extras até a leitura de auditoria ser estendida.

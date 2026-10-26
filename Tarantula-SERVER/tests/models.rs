@@ -611,7 +611,61 @@ async fn evidence_is_only_for_declared_entries_and_has_the_required_identity() {
     assert_eq!(code(&error).as_deref(), Some("22023"));
 }
 
-// ---- API --------------------------------------------------------------------------------------
+#[tokio::test]
+async fn the_audit_trail_shows_what_the_model_events_recorded() {
+    let Some(scene) = scene().await else { return };
+    let id = unique("audited");
+    let model = compile(&model_json(&id, "auditado"));
+    models::publish(&scene.console, &model)
+        .await
+        .expect("publish");
+    let evidence_id = models::attach_evidence(
+        &scene.console,
+        &evidence(model.sha256, "ssh", "simulator", "passed"),
+    )
+    .await
+    .expect("evidence");
+    models::set_maturity(
+        &scene.console,
+        &model.sha256,
+        "ssh",
+        "validated_simulator",
+        Some(evidence_id),
+    )
+    .await
+    .expect("maturity");
+    // The installation trail (global administrator) lists the events with the model keys visible:
+    // `audit_read` rebuilds `details` from a closed list, and these keys are on it.
+    let (_, admin) = scene.ctx.user("models-audit-admin", true).await;
+    let token = scene.ctx.session(&admin).await;
+    let (status, _, page) = scene
+        .ctx
+        .get("/api/v1/audit-events?action=model.&limit=100", &token)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let events = page["data"].as_array().expect("data");
+    let find = |action: &str| {
+        events
+            .iter()
+            .find(|e| e["action"] == action && e["details"]["model_sha256"] == model.sha256_hex())
+            .unwrap_or_else(|| panic!("no {action} event for the model in {page}"))
+    };
+    let published = find("model.published");
+    assert_eq!(published["details"]["model_id"], id.as_str());
+    assert_eq!(published["details"]["version"], 1);
+    assert_eq!(published["details"]["actor"], "console");
+    assert!(published["actor_user_id"].is_null());
+    let attached = find("model.evidence_attached");
+    assert_eq!(attached["details"]["entry"], "ssh");
+    assert_eq!(attached["details"]["kind"], "simulator");
+    assert_eq!(attached["details"]["outcome"], "passed");
+    assert_eq!(attached["details"]["evidence_id"], evidence_id);
+    assert_eq!(attached["details"]["result_sha256"], dm::hex(&[9; 32]));
+    let changed = find("model.maturity_changed");
+    assert_eq!(changed["details"]["to"], "validated_simulator");
+}
+
+// ---- API ---------------------------------------------------------------------------------------
 
 #[tokio::test]
 async fn the_api_requires_a_live_session_and_the_password_change_gate_before_anything_else() {
@@ -1072,6 +1126,39 @@ async fn publish_and_list_need_the_console_role_and_refuse_every_other_login() {
             .iter()
             .any(|m| m["model_id"] == id.as_str() && m["version"] == 1)
     );
+}
+
+#[tokio::test]
+async fn list_prints_names_that_reached_the_registry_by_the_sql_routine_without_raw_direction_characters()
+ {
+    let Some(scene) = scene().await else { return };
+    let Ok(console_url) = env::var("TARANTULA_TEST_RECOVERY_DATABASE_URL") else {
+        common::skip("console login not configured");
+        return;
+    };
+    // The routine is the console's own door: it does not know the crate's rules. A bidi override in
+    // the vendor name must still not reach the operator's terminal as itself.
+    let id = unique("bidi");
+    let document = json!({
+        "schema": "tarantula.model/v1", "id": id,
+        "identity": {"vendor": "Acme\u{202e}evil", "platform": "P\u{2066}x", "family": "F"}
+    });
+    let bytes = serde_json::to_vec(&document).expect("json");
+    sqlx::query("SELECT * FROM tarantula.publish_device_model_console($1, NULL)")
+        .bind(bytes)
+        .execute(&scene.console)
+        .await
+        .expect("the routine accepts what the crate would refuse");
+    let (success, text) = tokio::task::spawn_blocking(move || cli(&["list"], Some(&console_url)))
+        .await
+        .expect("join");
+    assert!(success, "{text}");
+    let line = text.lines().find(|l| l.contains(&id)).expect("listed");
+    assert!(
+        !line.contains('\u{202e}') && !line.contains('\u{2066}'),
+        "{line:?}"
+    );
+    assert!(line.contains("Acme\\u{202e}evil"), "{line:?}");
 }
 
 #[tokio::test]

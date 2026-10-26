@@ -533,9 +533,11 @@ pub mod cli {
                             m.model_id,
                             m.version,
                             dm::hex(&m.model_sha256),
-                            m.vendor,
-                            m.platform,
-                            m.family
+                            // Names are database text: the routine does not apply the crate's
+                            // rules, so they are made printable before reaching the terminal.
+                            dm::printable(&m.vendor, 64),
+                            dm::printable(&m.platform, 64),
+                            dm::printable(&m.family, 64)
                         );
                     }
                 }

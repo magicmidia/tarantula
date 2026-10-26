@@ -919,9 +919,30 @@ fn check_action(
     }
 }
 
-/// Valores que um parametro de string NUNCA pode aceitar: quebra de linha e controles. O AGENT
-/// confere de novo na execucao; aqui o modelo e recusado se o proprio padrao as admite.
-const CONTROL_PROBES: [&str; 8] = ["\n", "x\n", "\nx", "x\r", "\r\n", "\0", "x\0", "\u{1b}["];
+/// Caracteres que um parametro de string NUNCA pode aceitar: todos os de controle (C0, DEL, C1,
+/// inclusive o CSI de 8 bits U+009B), de direcao, de largura zero e de "tag". `Param::accepts`
+/// os recusa sempre; aqui o modelo e recusado se o proprio padrao admite algum deles.
+fn forbidden_value_chars() -> impl Iterator<Item = char> {
+    const RANGES: [(u32, u32); 12] = [
+        (0x00, 0x9f),
+        (0xad, 0xad),
+        (0x61c, 0x61c),
+        (0x115f, 0x115f),
+        (0x180e, 0x180e),
+        (0x200b, 0x2064),
+        (0x2066, 0x2069),
+        (0x3164, 0x3164),
+        (0xfeff, 0xfeff),
+        (0xfff9, 0xfffb),
+        (0xe0000, 0xe007f),
+        (0x2028, 0x2029),
+    ];
+    RANGES
+        .into_iter()
+        .flat_map(|(from, to)| from..=to)
+        .filter_map(char::from_u32)
+        .filter(|c| disguised(*c))
+}
 
 fn check_param(check: &mut Check, path: &str, param: &Param) {
     match param {
@@ -929,16 +950,24 @@ fn check_param(check: &mut Check, path: &str, param: &Param) {
             if *max_len == 0 || *max_len > limits::MAX_PARAM_VALUE_CHARS {
                 check.bad(&format!("{path}.max_len"), "out_of_range");
             }
-            if !(pattern.starts_with('^') && pattern.ends_with('$') && !pattern.ends_with("\\$")) {
-                check.bad(&format!("{path}.pattern"), "pattern_not_anchored");
-            }
-            if let Some(regex) = check.regex(&format!("{path}.pattern"), pattern)
-                && CONTROL_PROBES.iter().any(|probe| regex.is_match(probe))
-            {
-                check.bad(
-                    &format!("{path}.pattern"),
-                    "pattern_accepts_control_characters",
-                );
+            // O padrao e exigido sobre o valor INTEIRO (`\A(?:...)\z`), entao nao importa se o
+            // autor ancorou. Ele compila sozinho e embrulhado.
+            if check.regex(&format!("{path}.pattern"), pattern).is_some() {
+                match pattern::whole(pattern) {
+                    Err(code) => check.bad(&format!("{path}.pattern"), code),
+                    Ok(whole) => {
+                        // Sondas por classe: cada caractere proibido, so e entre letras.
+                        let admits = forbidden_value_chars().any(|c| {
+                            whole.is_match(&c.to_string()) || whole.is_match(&format!("x{c}x"))
+                        });
+                        if admits {
+                            check.bad(
+                                &format!("{path}.pattern"),
+                                "pattern_accepts_control_characters",
+                            );
+                        }
+                    }
+                }
             }
         }
         Param::Integer { min, max } => {

@@ -4,8 +4,11 @@
 --     through the SECURITY DEFINER routines below) writes. The runtime role has SELECT and nothing else.
 --   * A published model is immutable: rows are keyed by the SHA-256 of the canonical bytes, the
 --     hash is checked by a CHECK against the stored bytes, and UPDATE/DELETE/TRUNCATE are refused
---     by triggers even for the table owner. The same hash is idempotent; the same model id with
---     other bytes is the next version; nothing is overwritten.
+--     by triggers for every role the application uses (the runtime login, the console login and
+--     the routines below, which run as the owner). Whoever holds the maintenance credential (the
+--     owner or a superuser) can still disable a trigger: the guarantee is against the application
+--     roles, and the hash CHECK plus `Published::open` expose tampering. The same hash is
+--     idempotent; the same model id with other bytes is the next version; nothing is overwritten.
 --   * Evidence (persona, image digest, result hash) is its own append-only table. Maturity per
 --     entry starts as declared in the document and may only become `validated_*` through an
 --     evidence of the matching kind that passed (DEC-016/017: no compatibility without evidence).
@@ -62,7 +65,8 @@ CREATE INDEX device_models_by_identity ON tarantula.device_models (model_id, ver
 
 -- ---- guards -------------------------------------------------------------------------------------
 
--- Immutability holds for the owner too: a published model and an evidence are never rewritten.
+-- A published model and an evidence are never rewritten by the application roles or the routines
+-- (the owner's maintenance credential could still disable these triggers; see the header).
 CREATE FUNCTION tarantula.refuse_device_model_rewrite() RETURNS trigger
 LANGUAGE plpgsql SET search_path = pg_catalog, tarantula AS $$
 BEGIN
