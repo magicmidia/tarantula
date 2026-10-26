@@ -11,13 +11,16 @@ mod org_fixture;
 use org_fixture::{Env, random_bytes};
 use ring::signature::{ED25519, UnparsedPublicKey};
 use sqlx::Row;
+use tarantula_contracts::operation_package::{
+    MAX_BODY_BYTES, MAX_ENVELOPE_OVERHEAD_BYTES, MAX_SERVER_MESSAGE_BYTES,
+};
 use tarantula_contracts::{
     agent_session::{ExpirationPolicy, OperationPackage, OperationPackageBody, PackageAck},
     operation_package::{codec::decode_body, signing_input},
 };
 use tarantula_server::{
     credential_delivery::PackageSigner,
-    operation_package::{OperationPackages, PackageError, record_ack},
+    operation_package::{OperationPackages, PackageError, key_id_of, record_ack},
 };
 
 const SEED: [u8; 32] = [0x52; 32];
@@ -665,7 +668,7 @@ fn sqlstate(error: &sqlx::Error) -> Option<String> {
 }
 
 #[tokio::test]
-async fn a_state_too_large_for_one_package_issues_nothing() {
+async fn a_state_too_large_for_one_package_issues_nothing_and_is_audited_once_per_revision() {
     let Some(scene) = scene().await else { return };
     let env = &scene.env;
     let packages = packages();
@@ -684,10 +687,43 @@ async fn a_state_too_large_for_one_package_issues_nothing() {
         .await
         .expect("schedules");
     tx.commit().await.expect("commit fixtures");
-    let outcome = packages
-        .package_for(&env.db.runtime, &scene.agent, 1, &scene.org, 0)
-        .await;
-    assert_eq!(outcome.err(), Some(PackageError::TooLarge));
+    let ask = |held: u64| {
+        let packages = &packages;
+        let scene = &scene;
+        async move {
+            packages
+                .package_for(&scene.env.db.runtime, &scene.agent, 1, &scene.org, held)
+                .await
+        }
+    };
+    // The AGENT keeps asking at every session: nothing is issued and the audit trail does not grow.
+    for _ in 0..3 {
+        assert_eq!(ask(0).await.err(), Some(PackageError::TooLarge));
+    }
+    let too_large = |audit: &[(String, serde_json::Value)]| {
+        audit
+            .iter()
+            .filter(|(action, _)| action == "operation_package.too_large")
+            .map(|(_, details)| details.clone())
+            .collect::<Vec<_>>()
+    };
+    let audit = env.audit(&scene.org).await;
+    let rows = too_large(&audit);
+    assert_eq!(rows.len(), 1, "once per (AGENT, organization, revision)");
+    assert_eq!(rows[0]["revision"], 1);
+    assert_eq!(rows[0]["reason"], "items");
+    assert_eq!(rows[0]["assets"], 5002);
+    assert!(
+        audit
+            .iter()
+            .all(|(action, _)| action != "operation_package.issued")
+    );
+    // Another revision (the AGENT now says it holds one) is a new condition, audited again.
+    assert_eq!(ask(5).await.err(), Some(PackageError::TooLarge));
+    assert_eq!(ask(5).await.err(), Some(PackageError::TooLarge));
+    let rows = too_large(&env.audit(&scene.org).await);
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[1]["revision"], 6);
     assert_eq!(
         count(
             env,
@@ -697,4 +733,133 @@ async fn a_state_too_large_for_one_package_issues_nothing() {
         .await,
         0
     );
+    // The runtime reaches neither the oversize record nor the audit insert directly.
+    let denied = sqlx::query("SELECT count(*) FROM tarantula.operation_package_oversize")
+        .fetch_one(&env.db.runtime)
+        .await
+        .expect_err("denied");
+    assert_eq!(sqlstate(&denied), Some("42501".to_owned()));
+}
+
+#[tokio::test]
+async fn the_package_names_its_signing_key_and_a_key_rotation_signs_it_again() {
+    let Some(scene) = scene().await else { return };
+    let current = packages();
+    let (first, one) = issue(&scene, &current, &scene.org, 0).await.expect("first");
+    assert_eq!(first.key_id, key_id_of(&current.public_key()));
+    assert_eq!(current.key_id().to_vec(), first.key_id);
+    // The same key serves the stored package again.
+    let (_, same) = issue(&scene, &current, &scene.org, one)
+        .await
+        .expect("again");
+    assert_eq!(same, one);
+    // Another key (rotation) is new content: a new revision, signed and named by the new key.
+    let rotated = OperationPackages::new(PackageSigner::from_seed(&[0x53; 32]).expect("signer"));
+    let (second, two) = issue(&scene, &rotated, &scene.org, one)
+        .await
+        .expect("rotated");
+    assert_eq!(two, one + 1);
+    assert_ne!(second.key_id, first.key_id);
+    assert_eq!(second.key_id, key_id_of(&rotated.public_key()));
+    assert!(
+        UnparsedPublicKey::new(&ED25519, &rotated.public_key())
+            .verify(&signing_input(&second.body), &second.signature)
+            .is_ok()
+    );
+    assert!(
+        UnparsedPublicKey::new(&ED25519, &current.public_key())
+            .verify(&signing_input(&second.body), &second.signature)
+            .is_err()
+    );
+}
+
+/// An organization with `assets` assets, each with one status schedule, one approved host key and one
+/// credential reference, with the identifier formats the SERVER really issues (UUID assets, sites and
+/// credential profiles, 32-hex schedule ids).
+async fn bulk_scene(env: &Env, assets: i64) -> (String, Vec<u8>) {
+    let org = env.org("bulk").await;
+    let agent = env.agent(&org).await;
+    let user = common::insert_user(
+        &env.db.migration,
+        &format!("bulk-{}", common::random_hex()),
+        true,
+    )
+    .await;
+    let site = env.site(&org).await;
+    let credential = env.credential(&org).await;
+    let mut tx = env.owner_as(&user).await;
+    sqlx::query("INSERT INTO tarantula.assets(organization_id,hostname,display_name,status,management_ip,site_id) SELECT $1, 'b'||g||'.example.net', 'b'||g, 'active', '192.0.2.9', $3 FROM generate_series(1,$2::bigint) g")
+        .bind(&org)
+        .bind(assets)
+        .bind(&site)
+        .execute(&mut *tx)
+        .await
+        .expect("assets");
+    sqlx::query("INSERT INTO tarantula.agent_status_schedules(schedule_id,organization_id,agent_instance_id,asset_id,port,interval_seconds,next_due_at,expires_at,timeout_millis,created_by) SELECT replace(gen_random_uuid()::text,'-',''), a.organization_id, $2, a.id, 443, 60, clock_timestamp()+interval '1 minute', clock_timestamp()+interval '30 days', 2000, $3 FROM tarantula.assets a WHERE a.organization_id=$1")
+        .bind(&org)
+        .bind(&agent)
+        .bind(&user)
+        .execute(&mut *tx)
+        .await
+        .expect("schedules");
+    sqlx::query("INSERT INTO tarantula.asset_credentials(organization_id,asset_id,credential_id,priority) SELECT $1, a.id, $2, 1 FROM tarantula.assets a WHERE a.organization_id=$1")
+        .bind(&org)
+        .bind(&credential)
+        .execute(&mut *tx)
+        .await
+        .expect("links");
+    sqlx::query("INSERT INTO tarantula.asset_host_keys(organization_id,asset_id,algorithm,fingerprint) SELECT $1, a.id, 'ssh-ed25519', 'SHA256:' || left(encode(sha256(convert_to(a.id, 'UTF8')), 'base64'), 43) FROM tarantula.assets a WHERE a.organization_id=$1")
+        .bind(&org)
+        .execute(&mut *tx)
+        .await
+        .expect("host keys");
+    sqlx::query("UPDATE tarantula.asset_host_keys SET state='approved',approved_by=$2,approved_at=clock_timestamp(),revision=revision+1 WHERE organization_id=$1")
+        .bind(&org)
+        .bind(&user)
+        .execute(&mut *tx)
+        .await
+        .expect("approve");
+    tx.commit().await.expect("commit bulk");
+    (org, agent)
+}
+
+#[tokio::test]
+async fn the_measured_package_of_1000_2500_and_5000_assets_fits_the_ceilings_and_the_client_message()
+ {
+    let Some(env) = Env::new().await else { return };
+    let packages = packages();
+    let mut previous = 0;
+    for assets in [1_000_i64, 2_500, 5_000] {
+        let (org, agent) = bulk_scene(&env, assets).await;
+        let started = std::time::Instant::now();
+        let issued = packages
+            .package_for(&env.db.runtime, &agent, 1, &org, 0)
+            .await
+            .expect("package_for")
+            .expect("a package");
+        let elapsed = started.elapsed();
+        let body = open(&issued.package);
+        assert_eq!(body.assets.len() as i64, assets);
+        assert_eq!(body.status_schedules.len() as i64, assets);
+        assert_eq!(body.host_keys.len() as i64, assets);
+        assert_eq!(body.credentials.len() as i64, assets);
+        let frame = issued.package.body.len()
+            + issued.package.signature.len()
+            + issued.package.key_id.len()
+            + 16;
+        // The numbers recorded in CONTRATO-OND-03 ("Tamanho medido").
+        eprintln!(
+            "MEASURED assets={assets} body_bytes={} frame_bytes={frame} bytes_per_asset={} issue_ms={}",
+            issued.package.body.len(),
+            issued.package.body.len() as i64 / assets,
+            elapsed.as_millis()
+        );
+        assert!(issued.package.body.len() < MAX_BODY_BYTES);
+        assert!(frame + MAX_ENVELOPE_OVERHEAD_BYTES <= MAX_SERVER_MESSAGE_BYTES);
+        assert!(
+            issued.package.body.len() > previous,
+            "size grows with the assets"
+        );
+        previous = issued.package.body.len();
+    }
 }

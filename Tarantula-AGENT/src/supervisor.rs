@@ -201,20 +201,20 @@ pub async fn run(
 
     // Pacote de operacao assinado (02-T13): so com a chave publica do SERVER configurada. O relogio da
     // verificacao e o da decisao de operar sao o mesmo, alimentado por amostras NTS autenticadas.
-    let package_clock = match config.server.package_signing_key {
-        Some(_) => Some(Arc::new(
+    let package_clock = if config.server.package_signing_keys.is_empty() {
+        None
+    } else {
+        Some(Arc::new(
             SampledClock::new(hex(&boot_id)).ok_or(SupervisorError::Random)?,
-        )),
-        None => None,
+        ))
     };
-    let packages = config
-        .server
-        .package_signing_key
-        .zip(package_clock.clone())
-        .map(|(key, clock)| PackageSync {
-            verifier: PackageVerifier::new(key, config.instance_id),
-            time: clock,
-        });
+    let packages =
+        PackageVerifier::with_keys(&config.server.package_signing_keys, config.instance_id)
+            .zip(package_clock.clone())
+            .map(|(verifier, clock)| PackageSync {
+                verifier,
+                time: clock,
+            });
     let context = Arc::new(Context {
         server_uri: config.server.uri.clone(),
         server_name: config.server.name.clone(),
@@ -478,6 +478,8 @@ async fn sync_loop(
         let started = Instant::now();
         let observer_log = context.log.clone();
         let mut unavailable: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut withheld: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
         let result = run_sync_service_with_packages(
             stores.clone(),
             &context.server_uri,
@@ -502,13 +504,37 @@ async fn sync_loop(
                         Some(PackageOutcome::Installed {
                             revision,
                             already_current: false,
-                        }) => observer_log.info(
-                            "package_installed",
-                            &[
-                                ("organization", Field::Str(organization)),
-                                ("revision", Field::Num(*revision)),
-                            ],
-                        ),
+                            schedules_rejected,
+                            host_keys_dropped,
+                        }) => {
+                            observer_log.info(
+                                "package_installed",
+                                &[
+                                    ("organization", Field::Str(organization)),
+                                    ("revision", Field::Num(*revision)),
+                                ],
+                            );
+                            // Erro isolado numa secao: o resto foi instalado, mas o que ela
+                            // autorizava deixou de valer (falha fechada).
+                            if *schedules_rejected > 0 || *host_keys_dropped {
+                                observer_log.warn(
+                                    "package_sections_dropped",
+                                    &[
+                                        ("organization", Field::Str(organization)),
+                                        ("revision", Field::Num(*revision)),
+                                        ("schedules", Field::Num(*schedules_rejected as u64)),
+                                        (
+                                            "host_keys",
+                                            Field::Str(if *host_keys_dropped {
+                                                "dropped"
+                                            } else {
+                                                "kept"
+                                            }),
+                                        ),
+                                    ],
+                                );
+                            }
+                        }
                         Some(PackageOutcome::Rejected(error)) => observer_log.warn(
                             "package_rejected",
                             &[
@@ -516,7 +542,24 @@ async fn sync_loop(
                                 ("reason", Field::Str(error.code())),
                             ],
                         ),
+                        // O SERVER nao pode emitir o pacote desta organizacao (acima dos tetos,
+                        // por exemplo): o AGENT segue com o que tem. Logado so quando o motivo muda.
+                        Some(PackageOutcome::Withheld { reason })
+                            if withheld.get(organization) != Some(reason) =>
+                        {
+                            withheld.insert(organization.to_owned(), reason.clone());
+                            observer_log.warn(
+                                "package_withheld",
+                                &[
+                                    ("organization", Field::Str(organization)),
+                                    ("reason", Field::Str(reason)),
+                                ],
+                            );
+                        }
                         _ => {}
+                    }
+                    if !matches!(&report.package, Some(PackageOutcome::Withheld { .. })) {
+                        withheld.remove(organization);
                     }
                     if report.attempted > 0
                         || report.unsendable > 0

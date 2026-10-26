@@ -190,7 +190,7 @@ struct CachedSample {
 /// Por quanto tempo uma amostra aceita atende outras chamadas (alargando o intervalo).
 const EVIDENCE_REUSE: Duration = Duration::from_secs(15);
 /// Deriva assumida entre o relogio da fonte e o monotonico local (500 ppm).
-const CLOCK_DRIFT_PPM: u128 = 500;
+pub(crate) const CLOCK_DRIFT_PPM: u128 = 500;
 
 struct Session<E> {
     last: Option<CachedSample>,

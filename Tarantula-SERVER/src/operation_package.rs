@@ -6,9 +6,10 @@
 //!
 //! 1. reads the state the package is made of through `operation_package_snapshot` (authorizes the
 //!    AGENT's current session, its active binding and the active organization; one jsonb document);
-//! 2. hashes that content and asks `reserve_operation_package` for the revision: the package already
-//!    signed is served again while its content is unchanged and recent; otherwise the next revision is
-//!    allocated (never below what the AGENT says it holds);
+//! 2. hashes that content (and the id of the signing key, so a key rotation re-signs) and asks
+//!    `reserve_operation_package` for the revision: the package already signed is served again while its
+//!    content is unchanged and recent; otherwise the next revision is allocated (never below what the
+//!    AGENT says it holds);
 //! 3. serializes the body (AGENT, organization, revision, binding revision, validity, policy and the
 //!    sections), signs EXACTLY those bytes with the dedicated Ed25519 package-signing key and stores
 //!    them (`store_operation_package`), all in one transaction under an advisory lock.
@@ -18,6 +19,9 @@
 //! two Telnet switches and the credential profiles each asset uses (ids and revisions, never a secret).
 //! What the SERVER has no source of truth for yet is NOT in it (see CONTRATO-OND-03): device models by
 //! hash, operator grants and the offline write authorizations.
+//!
+//! A package over a ceiling is NOT issued: it is audited once per (AGENT, organization, revision)
+//! (`operation_package.too_large`) and logged once, and the AGENT is told so it can report the reason.
 //!
 //! The AGENT verifies the signature, the destination, the validity (with trusted time) and the revision
 //! before it stores anything (`Tarantula-AGENT/src/package.rs`). Nothing here prints, logs or returns a
@@ -34,19 +38,20 @@ use tarantula_contracts::{
         OperationPackageBody, PackageAck, StatusScheduleAssignment,
     },
     operation_package::{
-        AGENT_ID_LEN, MAX_ASSETS, MAX_BODY_BYTES, MAX_CREDENTIAL_REFERENCES, MAX_HOST_KEYS,
-        MAX_STATUS_SCHEDULES, codec::encode_body, signing_input,
+        AGENT_ID_LEN, KEY_ID_LEN, MAX_ASSETS, MAX_BODY_BYTES, MAX_CREDENTIAL_REFERENCES,
+        MAX_HOST_KEYS, MAX_STATUS_SCHEDULES, codec::encode_body, signing_input,
     },
 };
 
 use crate::credential_delivery::{PackageSigner, valid_id};
 
 /// Validity of a package from its issue. Longer than the 30 days of offline autonomy (DEC-014) so a
-/// package issued just before an isolation outlives it. Provisional: DEC-035 leaves the numbers open.
-pub const DEFAULT_VALIDITY_SECONDS: i64 = 45 * 86_400;
+/// package issued just before an isolation outlives it, with a margin. Provisional: DEC-035 leaves the
+/// numbers open. A constant, not a knob: a shorter validity would defeat the offline autonomy.
+pub const VALIDITY_SECONDS: i64 = 45 * 86_400;
 /// An unchanged package is signed again (a new revision) once it is this old, so an AGENT that stays
 /// online always holds a package with almost all of its validity left.
-pub const DEFAULT_REISSUE_AFTER_SECONDS: i64 = 86_400;
+pub const REISSUE_AFTER_SECONDS: i64 = 86_400;
 /// Rows the snapshot returns per section: ABOVE the largest cap, so an overflow is seen (and refused)
 /// instead of being cut silently by the query.
 const SNAPSHOT_LIMIT: usize = MAX_HOST_KEYS;
@@ -55,8 +60,9 @@ const SNAPSHOT_LIMIT: usize = MAX_HOST_KEYS;
 pub enum PackageError {
     /// The request itself is malformed (sizes, characters).
     InvalidRequest,
-    /// The organization has more assigned items than one package carries: nothing is issued and the
-    /// AGENT keeps the package it has (a paginated package is a later design).
+    /// The organization has more assigned items (or bytes) than one package carries: nothing is
+    /// issued, it is audited and logged once, and the AGENT keeps the package it has (a paginated
+    /// package is a later design).
     TooLarge,
     /// The database or the signing failed: the next session retries.
     Unavailable,
@@ -76,29 +82,30 @@ impl std::error::Error for PackageError {}
 
 pub struct OperationPackages {
     signer: PackageSigner,
-    validity_seconds: i64,
-    reissue_after_seconds: i64,
+    key_id: [u8; KEY_ID_LEN],
+}
+
+/// The id of a signing key: the first bytes of the SHA-256 of its PUBLIC key. The AGENT uses it only to
+/// SELECT which configured key verifies a package (rotation); a wrong id never makes a package valid.
+pub fn key_id_of(public_key: &[u8; 32]) -> [u8; KEY_ID_LEN] {
+    let mut id = [0_u8; KEY_ID_LEN];
+    id.copy_from_slice(&digest(&SHA256, public_key).as_ref()[..KEY_ID_LEN]);
+    id
 }
 
 impl OperationPackages {
     pub fn new(signer: PackageSigner) -> Self {
-        Self {
-            signer,
-            validity_seconds: DEFAULT_VALIDITY_SECONDS,
-            reissue_after_seconds: DEFAULT_REISSUE_AFTER_SECONDS,
-        }
-    }
-
-    /// Validity and re-issue interval (`3600 s ..= 400 days`; re-issue at most half the validity).
-    pub fn with_timing(mut self, validity_seconds: i64, reissue_after_seconds: i64) -> Self {
-        self.validity_seconds = validity_seconds.clamp(3_600, 34_560_000);
-        self.reissue_after_seconds = reissue_after_seconds.clamp(60, self.validity_seconds / 2);
-        self
+        let key_id = key_id_of(&signer.public_key());
+        Self { signer, key_id }
     }
 
     /// The key the AGENTs are configured to trust (public).
     pub fn public_key(&self) -> [u8; 32] {
         self.signer.public_key()
+    }
+
+    pub fn key_id(&self) -> [u8; KEY_ID_LEN] {
+        self.key_id
     }
 
     /// The package of one organization for the AGENT of the current session, or `None` when the
@@ -138,11 +145,12 @@ impl OperationPackages {
         };
         let snapshot: Snapshot =
             serde_json::from_str(&snapshot).map_err(|_| PackageError::Unavailable)?;
-        snapshot.check_limits()?;
-        let content_sha256 = digest(
-            &SHA256,
-            &serde_json::to_vec(&snapshot).map_err(|_| PackageError::Unavailable)?,
-        );
+        let counts = snapshot.counts();
+        // The key id is part of the content: a key rotation is a new content, so the stored package
+        // (signed with the previous key) is not served again.
+        let mut hashed = serde_json::to_vec(&snapshot).map_err(|_| PackageError::Unavailable)?;
+        hashed.extend_from_slice(&self.key_id);
+        let content_sha256 = digest(&SHA256, &hashed);
         let reservation: Reservation = sqlx::query_as(
             "SELECT outcome,revision,issued_at_unix,valid_until_unix,body,signature FROM tarantula.reserve_operation_package($1,$2,$3,$4,$5,$6,$7)",
         )
@@ -151,8 +159,8 @@ impl OperationPackages {
         .bind(organization_id)
         .bind(content_sha256.as_ref())
         .bind(held)
-        .bind(self.validity_seconds)
-        .bind(self.reissue_after_seconds)
+        .bind(VALIDITY_SECONDS)
+        .bind(REISSUE_AFTER_SECONDS)
         .fetch_one(&mut *transaction)
         .await
         .map_err(unavailable)?;
@@ -162,7 +170,11 @@ impl OperationPackages {
         let package = match reservation.outcome.as_str() {
             "refused" => return Ok(None),
             "reused" => match (reservation.body, reservation.signature) {
-                (Some(body), Some(signature)) => OperationPackage { body, signature },
+                (Some(body), Some(signature)) => OperationPackage {
+                    body,
+                    signature,
+                    key_id: self.key_id.to_vec(),
+                },
                 _ => return Err(PackageError::Unavailable),
             },
             "issue" => {
@@ -173,8 +185,42 @@ impl OperationPackages {
                 ) else {
                     return Err(PackageError::Unavailable);
                 };
-                let body =
-                    snapshot.into_body(agent, organization_id, revision, issued, valid_until)?;
+                let sized = snapshot.check_limits().and_then(|()| {
+                    snapshot.into_body(agent, organization_id, revision, issued, valid_until)
+                });
+                let body = match sized {
+                    Ok(body) => body,
+                    Err(SizeError::Other(error)) => return Err(error),
+                    Err(SizeError::TooLarge { kind, body_bytes }) => {
+                        // Nothing is issued, but the condition is recorded (once per revision) so an
+                        // operator can see why this AGENT stopped receiving updates.
+                        let first: bool = sqlx::query_scalar(
+                            "SELECT tarantula.record_operation_package_too_large($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)",
+                        )
+                        .bind(agent.as_slice())
+                        .bind(session_epoch)
+                        .bind(organization_id)
+                        .bind(i64::try_from(revision).map_err(|_| PackageError::Unavailable)?)
+                        .bind(content_sha256.as_ref())
+                        .bind(kind)
+                        .bind(counts.assets)
+                        .bind(counts.status_schedules)
+                        .bind(counts.host_keys)
+                        .bind(counts.credentials)
+                        .bind(i64::try_from(body_bytes).unwrap_or(i64::MAX))
+                        .fetch_one(&mut *transaction)
+                        .await
+                        .map_err(unavailable)?;
+                        transaction.commit().await.map_err(unavailable)?;
+                        if first {
+                            eprintln!(
+                                "operation package withheld: too large (ceiling: {kind}) agent={} organization={organization_id} revision={revision}",
+                                hex(agent)
+                            );
+                        }
+                        return Err(PackageError::TooLarge);
+                    }
+                };
                 let signature = self.signer.sign(&signing_input(&body));
                 let stored: bool = sqlx::query_scalar(
                     "SELECT tarantula.store_operation_package($1,$2,$3,$4,$5,$6,$7,$8,$9)",
@@ -194,7 +240,11 @@ impl OperationPackages {
                 if !stored {
                     return Ok(None);
                 }
-                OperationPackage { body, signature }
+                OperationPackage {
+                    body,
+                    signature,
+                    key_id: self.key_id.to_vec(),
+                }
             }
             _ => return Err(PackageError::Unavailable),
         };
@@ -202,6 +252,10 @@ impl OperationPackages {
         let revision = revision.ok_or(PackageError::Unavailable)?;
         Ok(Some(IssuedPackage { package, revision }))
     }
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
 }
 
 /// A signed package and its revision (the AGENT's `packages_held` is compared against it).
@@ -244,9 +298,10 @@ pub async fn record_ack(
 /// The reasons an AGENT may report for not storing a package: a closed list, anything else is
 /// recorded as `unspecified`.
 fn ack_reason(code: &str) -> Option<&'static str> {
-    const KNOWN: [&str; 8] = [
+    const KNOWN: [&str; 9] = [
         "malformed",
         "bad_signature",
+        "unknown_key",
         "wrong_destination",
         "expired",
         "time_unproven",
@@ -327,14 +382,46 @@ struct SnapshotCredential {
     expires_at_unix_seconds: i64,
 }
 
+/// Why a snapshot did not become a body.
+#[derive(Debug)]
+enum SizeError {
+    /// Over a ceiling: `kind` is `items` (a section cap) or `bytes` (the serialized body).
+    TooLarge {
+        kind: &'static str,
+        body_bytes: usize,
+    },
+    Other(PackageError),
+}
+
+/// How many rows each section of the snapshot carries (for the audit of a package withheld).
+struct Counts {
+    assets: i32,
+    status_schedules: i32,
+    host_keys: i32,
+    credentials: i32,
+}
+
 impl Snapshot {
-    fn check_limits(&self) -> Result<(), PackageError> {
+    fn counts(&self) -> Counts {
+        let count = |length: usize| i32::try_from(length).unwrap_or(i32::MAX);
+        Counts {
+            assets: count(self.assets.len()),
+            status_schedules: count(self.status_schedules.len()),
+            host_keys: count(self.host_keys.len()),
+            credentials: count(self.credentials.len()),
+        }
+    }
+
+    fn check_limits(&self) -> Result<(), SizeError> {
         if self.assets.len() > MAX_ASSETS
             || self.status_schedules.len() > MAX_STATUS_SCHEDULES
             || self.host_keys.len() > MAX_HOST_KEYS
             || self.credentials.len() > MAX_CREDENTIAL_REFERENCES
         {
-            return Err(PackageError::TooLarge);
+            return Err(SizeError::TooLarge {
+                kind: "items",
+                body_bytes: 0,
+            });
         }
         Ok(())
     }
@@ -346,12 +433,12 @@ impl Snapshot {
         revision: u64,
         issued_at: i64,
         valid_until: i64,
-    ) -> Result<Vec<u8>, PackageError> {
-        let invalid = |_| PackageError::Unavailable;
+    ) -> Result<Vec<u8>, SizeError> {
+        let invalid = |_| SizeError::Other(PackageError::Unavailable);
         let expiration_policy = match self.expiration_policy.as_str() {
             "affected_operations" => ExpirationPolicy::AffectedOperations,
             "organization" => ExpirationPolicy::Organization,
-            _ => return Err(PackageError::Unavailable),
+            _ => return Err(SizeError::Other(PackageError::Unavailable)),
         };
         let body = OperationPackageBody {
             agent_instance_id: agent.to_vec(),
@@ -390,7 +477,7 @@ impl Snapshot {
                         status: schedule.status,
                     })
                 })
-                .collect::<Result<Vec<_>, PackageError>>()?,
+                .collect::<Result<Vec<_>, SizeError>>()?,
             host_keys: self
                 .host_keys
                 .into_iter()
@@ -403,7 +490,7 @@ impl Snapshot {
                         revision: u64::try_from(key.revision).map_err(invalid)?,
                     })
                 })
-                .collect::<Result<Vec<_>, PackageError>>()?,
+                .collect::<Result<Vec<_>, SizeError>>()?,
             credentials: self
                 .credentials
                 .into_iter()
@@ -417,11 +504,14 @@ impl Snapshot {
                         expires_at_unix_seconds: credential.expires_at_unix_seconds,
                     })
                 })
-                .collect::<Result<Vec<_>, PackageError>>()?,
+                .collect::<Result<Vec<_>, SizeError>>()?,
         };
         let bytes = encode_body(&body);
         if bytes.len() > MAX_BODY_BYTES {
-            return Err(PackageError::TooLarge);
+            return Err(SizeError::TooLarge {
+                kind: "bytes",
+                body_bytes: bytes.len(),
+            });
         }
         Ok(bytes)
     }
@@ -486,6 +576,69 @@ mod tests {
                 telnet_asset_enabled: false,
             })
             .collect();
-        assert_eq!(big.check_limits(), Err(PackageError::TooLarge));
+        assert!(matches!(
+            big.check_limits(),
+            Err(SizeError::TooLarge { kind: "items", .. })
+        ));
+    }
+
+    #[test]
+    fn a_snapshot_within_every_item_cap_but_over_the_byte_ceiling_is_too_large() {
+        // Every section exactly at its cap, with identifiers of the maximum length: the item caps pass
+        // and the BYTE ceiling is what refuses (the body is never signed or stored).
+        let id = "a".repeat(64);
+        let full = Snapshot {
+            binding_revision: 1,
+            expiration_policy: "organization".to_owned(),
+            telnet_organization_enabled: true,
+            assets: (0..MAX_ASSETS)
+                .map(|_| SnapshotAsset {
+                    asset_id: id.clone(),
+                    site_id: id.clone(),
+                    telnet_asset_enabled: true,
+                })
+                .collect(),
+            status_schedules: (0..MAX_STATUS_SCHEDULES)
+                .map(|_| SnapshotSchedule {
+                    schedule_id: id.clone(),
+                    revision: 1,
+                    asset_id: id.clone(),
+                    host: "255.255.255.255".to_owned(),
+                    port: 65_535,
+                    interval_seconds: 60,
+                    next_due_at_unix_seconds: 1_800_000_000,
+                    expires_at_unix_seconds: 1_900_000_000,
+                    timeout_millis: 2_000,
+                    status: "active".to_owned(),
+                })
+                .collect(),
+            host_keys: (0..MAX_HOST_KEYS)
+                .map(|_| SnapshotHostKey {
+                    asset_id: id.clone(),
+                    algorithm: "ecdsa-sha2-nistp256".to_owned(),
+                    fingerprint: format!("SHA256:{}", "A".repeat(43)),
+                    state: "approved".to_owned(),
+                    revision: 1,
+                })
+                .collect(),
+            credentials: (0..MAX_CREDENTIAL_REFERENCES)
+                .map(|_| SnapshotCredential {
+                    asset_id: id.clone(),
+                    credential_id: id.clone(),
+                    priority: 1,
+                    secret_revision: 1,
+                    expires_at_unix_seconds: 1_900_000_000,
+                })
+                .collect(),
+        };
+        assert!(full.check_limits().is_ok());
+        let agent = [7_u8; AGENT_ID_LEN];
+        match full.into_body(&agent, &id, 1, 100, 200) {
+            Err(SizeError::TooLarge { kind, body_bytes }) => {
+                assert_eq!(kind, "bytes");
+                assert!(body_bytes > MAX_BODY_BYTES);
+            }
+            other => panic!("expected the byte ceiling, got {other:?}"),
+        }
     }
 }

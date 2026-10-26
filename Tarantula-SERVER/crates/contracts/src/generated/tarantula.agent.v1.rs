@@ -101,7 +101,7 @@ pub struct AgentHeartbeat {
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ServerFrame {
-    #[prost(oneof = "server_frame::Body", tags = "1, 2, 3, 4, 5, 6")]
+    #[prost(oneof = "server_frame::Body", tags = "1, 2, 3, 4, 5, 6, 7, 8")]
     pub body: ::core::option::Option<server_frame::Body>,
 }
 /// Nested message and enum types in `ServerFrame`.
@@ -122,6 +122,12 @@ pub mod server_frame {
         /// v1.2: answers a CredentialRequest.
         #[prost(message, tag = "6")]
         CredentialBundle(super::CredentialBundle),
+        /// v1.3: right after Accepted, one frame per organization whose package changed.
+        #[prost(message, tag = "7")]
+        OperationPackage(super::OperationPackage),
+        /// v1.3: right after Accepted, an organization whose package the SERVER could not issue.
+        #[prost(message, tag = "8")]
+        PackageWithheld(super::PackageWithheld),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -140,9 +146,10 @@ pub struct SessionAccepted {
     /// travel INSIDE the signed package and this list is empty.
     #[prost(message, repeated, tag = "5")]
     pub status_schedules: ::prost::alloc::vec::Vec<StatusScheduleAssignment>,
-    /// v1.3: at most one per organization of the hello.
-    #[prost(message, repeated, tag = "6")]
-    pub operation_packages: ::prost::alloc::vec::Vec<OperationPackage>,
+    /// v1.3: how many ServerFrames (operation_package or package_withheld) follow this one, before any
+    /// reply to the AGENT's events. At most one per organization of the hello.
+    #[prost(uint32, tag = "7")]
+    pub package_frames: u32,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct StatusScheduleAssignment {
@@ -298,6 +305,20 @@ pub struct OperationPackage {
     /// Ed25519, 64 bytes.
     #[prost(bytes = "vec", tag = "2")]
     pub signature: ::prost::alloc::vec::Vec<u8>,
+    /// The first 16 bytes of the SHA-256 of the signing PUBLIC key. The AGENT trusts up to two keys (key
+    /// rotation); the id only SELECTS which one verifies: a wrong id never makes a package valid.
+    #[prost(bytes = "vec", tag = "3")]
+    pub key_id: ::prost::alloc::vec::Vec<u8>,
+}
+/// v1.3. The SERVER has a package for the organization but cannot issue it (it exceeds the ceilings of
+/// tarantula-contracts). The AGENT keeps the package it holds and reports the reason locally.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PackageWithheld {
+    #[prost(bytes = "vec", tag = "1")]
+    pub organization_id: ::prost::alloc::vec::Vec<u8>,
+    /// Closed list: too_large.
+    #[prost(string, tag = "2")]
+    pub reason_code: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct OperationPackageBody {

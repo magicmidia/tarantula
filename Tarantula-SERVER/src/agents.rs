@@ -27,12 +27,14 @@ use std::sync::{
 };
 use tarantula_contracts::agent_session::{
     AgentEvent, AgentFrame, AgentHello, CredentialAck, CredentialRequest, DurableReceipt,
-    HeartbeatResponse, OperationPackage, PackageAck, RenewalRequest, RenewalResponse, ServerFrame,
+    HeartbeatResponse, PackageAck, PackageWithheld, RenewalRequest, RenewalResponse, ServerFrame,
     SessionAccepted, SessionErrorCode, SessionRejected, StatusScheduleAssignment, agent_frame,
     agent_session_server, server_frame,
 };
 use tarantula_contracts::credential_bundle::MIN_PROTOCOL_MINOR as CREDENTIAL_MIN_MINOR;
-use tarantula_contracts::operation_package::MIN_PROTOCOL_MINOR as PACKAGE_MIN_MINOR;
+use tarantula_contracts::operation_package::{
+    MAX_SERVER_MESSAGE_BYTES, MIN_PROTOCOL_MINOR as PACKAGE_MIN_MINOR,
+};
 use tarantula_contracts::status_event::AgentStatusEvent;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -47,7 +49,8 @@ use zeroize::Zeroizing;
 const PROTOCOL_MAJOR: u32 = 1;
 /// 1.1: renovacao do certificado na sessao e rejeicoes tipadas (aditivo sobre 1.0).
 /// 1.2: entrega de credenciais (`CredentialRequest`/`CredentialBundle`/`CredentialAck`, 03-T10).
-/// 1.3: pacote de operacao assinado em `SessionAccepted` e `PackageAck` (02-T13).
+/// 1.3: pacote de operacao assinado, um `ServerFrame` por organizacao logo apos `SessionAccepted`, e
+/// `PackageAck` (02-T13).
 const PROTOCOL_MINOR: u32 = 3;
 const MAX_PENDING_REFS: usize = 10_000;
 const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
@@ -125,12 +128,18 @@ struct SessionContext {
     renewals_refused: AtomicU32,
     /// Pedidos de credencial desta sessao (cada um custa uma consulta, uma auditoria e uma assinatura).
     credentials_requested: AtomicU32,
+    /// (organizacao, revisao) de pacote ja confirmados nesta sessao: o primeiro ACK de cada par e o
+    /// unico registrado (um AGENT nao alterna `stored` para escrever na auditoria).
+    package_acks: std::sync::Mutex<HashSet<(Vec<u8>, u64)>>,
 }
 
 /// Recusas de renovacao toleradas por sessao (cada pedido recusado ainda custa uma assinatura).
 const MAX_RENEWAL_REFUSALS: u32 = 3;
 /// Pedidos de credencial por sessao: acima disso o SERVER responde "tente depois" sem consultar nada.
 const MAX_CREDENTIAL_REQUESTS: u32 = 64;
+/// Confirmacoes de pacote distintas (organizacao, revisao) registradas por sessao: uma por organizacao
+/// do hello em uso normal; o resto e ignorado.
+const MAX_PACKAGE_ACKS: usize = 256;
 
 enum Step {
     /// Nada a responder (confirmacao recebida).
@@ -188,7 +197,7 @@ impl agent_session_server::AgentSession for AgentSessionService {
             .map_err(|_| Status::internal("invalid session epoch in agent registry"))?;
         // Protocolo 1.3 com chave de assinatura: as agendas viajam DENTRO do pacote assinado de cada
         // organizacao e a lista sem selo fica vazia; senao, como na 1.2.
-        let (status_schedules, operation_packages) = match &self.options.operation_packages {
+        let (status_schedules, package_frames) = match &self.options.operation_packages {
             Some(packages) if negotiated_minor >= PACKAGE_MIN_MINOR => (
                 Vec::new(),
                 load_operation_packages(
@@ -220,7 +229,7 @@ impl agent_session_server::AgentSession for AgentSessionService {
                     session_epoch: session_epoch.to_be_bytes().to_vec(),
                     server_time_unix_seconds: unix_time_informational(),
                     status_schedules,
-                    operation_packages,
+                    package_frames: u32::try_from(package_frames.len()).unwrap_or(u32::MAX),
                 })),
             }))
             .await
@@ -238,9 +247,20 @@ impl agent_session_server::AgentSession for AgentSessionService {
             negotiated_minor,
             renewals_refused: AtomicU32::new(0),
             credentials_requested: AtomicU32::new(0),
+            package_acks: std::sync::Mutex::new(HashSet::new()),
         };
         tokio::spawn(async move {
-            while let Some(frame) = inbound.message().await.transpose() {
+            // Each package in its own frame, right after `Accepted` (the AGENT reads exactly
+            // `package_frames` of them before it sends anything). Sent from here, not before the
+            // response is returned: more organizations than the queue holds must not block the handler.
+            let mut open = true;
+            for frame in package_frames {
+                if outbound.send(Ok(frame)).await.is_err() {
+                    open = false;
+                    break;
+                }
+            }
+            while open && let Some(frame) = inbound.message().await.transpose() {
                 let frame = match frame {
                     Ok(frame) => frame,
                     Err(_) => break,
@@ -619,7 +639,12 @@ impl SessionContext {
 impl SessionContext {
     /// `PackageAck` (v1.3): so o registro auditavel do desfecho; nao ha resposta.
     async fn package_ack_step(&self, ack: PackageAck) -> Step {
-        if self.negotiated_minor >= PACKAGE_MIN_MINOR
+        let first = self.package_acks.lock().is_ok_and(|mut seen| {
+            seen.len() < MAX_PACKAGE_ACKS
+                && seen.insert((ack.organization_id.clone(), ack.package_revision))
+        });
+        if first
+            && self.negotiated_minor >= PACKAGE_MIN_MINOR
             && self.options.operation_packages.is_some()
             && let Ok(epoch) = i64::try_from(self.epoch)
         {
@@ -629,19 +654,20 @@ impl SessionContext {
     }
 }
 
-/// Os pacotes de operacao das organizacoes do hello: um por organizacao que o banco reconhece, e so
-/// o que o AGENT ainda nao tem (`packages_held`). Um pacote grande demais de UMA organizacao nao
-/// derruba a sessao: o AGENT segue com o pacote que tem dela.
+/// Os pacotes de operacao das organizacoes do hello, UM quadro por organizacao: o pacote, quando o banco
+/// o reconhece e o AGENT ainda nao o tem (`packages_held`), ou `PackageWithheld` quando o SERVER nao
+/// pode emiti-lo (acima dos tetos, ou indisponivel). O erro de UMA organizacao nao derruba a sessao nem
+/// as outras: o AGENT segue com o pacote que tem dela e tenta de novo na proxima sessao.
 async fn load_operation_packages(
     packages: &OperationPackages,
     database: &PgPool,
     agent_id: &[u8],
     session_epoch: u64,
     hello: &AgentHello,
-) -> Result<Vec<OperationPackage>, Status> {
+) -> Result<Vec<ServerFrame>, Status> {
     let epoch = i64::try_from(session_epoch)
         .map_err(|_| Status::internal("invalid agent session epoch"))?;
-    let mut issued = Vec::with_capacity(hello.organizations.len());
+    let mut frames = Vec::with_capacity(hello.organizations.len());
     for organization in &hello.organizations {
         let organization_id = validate_organization_id(organization)?;
         let held = hello
@@ -649,16 +675,31 @@ async fn load_operation_packages(
             .iter()
             .find(|held| held.organization_id == *organization)
             .map_or(0, |held| held.revision);
+        let withheld = |reason_code: &str| ServerFrame {
+            body: Some(server_frame::Body::PackageWithheld(PackageWithheld {
+                organization_id: organization.clone(),
+                reason_code: reason_code.to_owned(),
+            })),
+        };
         match packages
             .package_for(database, agent_id, epoch, organization_id, held)
             .await
         {
-            Ok(Some(package)) if package.revision != held => issued.push(package.package),
-            Ok(_) | Err(PackageError::TooLarge) => {}
-            Err(_) => return Err(Status::unavailable("operation package is unavailable")),
+            Ok(Some(package)) if package.revision != held => frames.push(ServerFrame {
+                body: Some(server_frame::Body::OperationPackage(package.package)),
+            }),
+            Ok(_) => {}
+            // Already audited and logged by `package_for` (once per revision).
+            Err(PackageError::TooLarge) => frames.push(withheld("too_large")),
+            Err(_) => {
+                eprintln!(
+                    "operation package unavailable for organization {organization_id}; the AGENT keeps the package it holds"
+                );
+                frames.push(withheld("unavailable"));
+            }
         }
     }
-    Ok(issued)
+    Ok(frames)
 }
 
 fn retryable_renewal_rejection() -> ServerFrame {
@@ -1230,7 +1271,8 @@ pub async fn serve_with_listener_options(
             artifacts,
             options,
         })
-        .max_decoding_message_size(MAX_FRAME_BYTES),
+        .max_decoding_message_size(MAX_FRAME_BYTES)
+        .max_encoding_message_size(MAX_SERVER_MESSAGE_BYTES),
     );
     if let Some(uploads) = uploads {
         router = router.add_service(uploads);

@@ -59,6 +59,21 @@ impl TrustedTime {
         self.earliest_utc_ms.div_euclid(1_000)
     }
 
+    /// The same instant seen `elapsed` (monotonic) after the sample was taken: the lower bound stays
+    /// (time only advances) and the upper bound grows with the elapsed time plus the assumed clock drift,
+    /// as `NtsTimeSource::sample` does for a cached sample. Without it a sample up to
+    /// `MAX_EVIDENCE_AGE` old would claim an upper bound that has already passed.
+    pub(crate) fn widened_by(self, elapsed: Duration) -> Self {
+        let elapsed_ms = elapsed.as_millis();
+        let growth = elapsed_ms + elapsed_ms * crate::nts_time::CLOCK_DRIFT_PPM / 1_000_000 + 1;
+        Self {
+            earliest_utc_ms: self.earliest_utc_ms,
+            latest_utc_ms: self
+                .latest_utc_ms
+                .saturating_add(i64::try_from(growth).unwrap_or(i64::MAX)),
+        }
+    }
+
     pub(crate) fn status_window(self, maximum_probe_seconds: i64) -> Option<(i64, i64, i64)> {
         if maximum_probe_seconds < 0 || self.earliest_utc_ms > self.latest_utc_ms {
             return None;
