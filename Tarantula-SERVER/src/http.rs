@@ -205,6 +205,9 @@ async fn liveness() -> Json<HealthResponse> {
 struct ReadyResponse {
     status: &'static str,
     messaging: &'static str,
+    /// Why messaging is degraded (a static code such as `stream_full`), when the publisher knows.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    messaging_reason: Option<&'static str>,
 }
 
 async fn readiness(State(state): State<AppState>) -> Result<Json<ReadyResponse>, Problem> {
@@ -216,6 +219,7 @@ async fn readiness(State(state): State<AppState>) -> Result<Json<ReadyResponse>,
     Ok(Json(ReadyResponse {
         status: "ready",
         messaging: state.messaging.status().as_str(),
+        messaging_reason: state.messaging.reason(),
     }))
 }
 

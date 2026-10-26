@@ -108,14 +108,19 @@ REVOKE ALL ON tarantula.outbox, tarantula.inbox FROM PUBLIC, tarantula_runtime;
 GRANT SELECT, INSERT ON tarantula.outbox TO tarantula_runtime;
 GRANT SELECT, INSERT ON tarantula.inbox TO tarantula_runtime;
 
--- System events of the messaging layer and of jobs have no human actor. The first policy of the
--- table demands `actor_user_id = current_user_id()`, which a NULL actor never satisfies; this one
--- admits only the NULL actor, inside the organization of the context, for these action families.
+-- The two system events without a human actor: a poison message (messaging) and a job that became
+-- uncertain (the holder's report or an expired lease). The first policy of the table demands
+-- `actor_user_id = current_user_id()`, which a NULL actor never satisfies; this one admits only the
+-- NULL actor, in the organization of the context, for exactly these actions and the outcome each
+-- one is recorded with. Anything a person does (accept, cancel, resolve) must carry its actor.
 CREATE POLICY audit_events_insert_system ON tarantula.audit_events FOR INSERT
     WITH CHECK (
         actor_user_id IS NULL
         AND organization_id = tarantula.current_organization_id()
-        AND action ~ '^(messaging|job)\.[a-z_]{1,48}$'
+        AND (
+            (action = 'messaging.message_failed' AND outcome = 'failed')
+            OR (action = 'job.uncertain' AND outcome = 'completed')
+        )
     );
 
 -- Takes up to `batch_size` pending events that are due, oldest first, and leases them: the claim
@@ -148,18 +153,22 @@ BEGIN
 END
 $$;
 
-CREATE FUNCTION tarantula.outbox_mark_published(event_id bigint) RETURNS boolean
+-- Both marks name the attempt number the caller received from the claim: a publisher whose lease
+-- was taken over (the row was claimed again, so `attempts` moved) changes nothing and gets false.
+-- Limit: any caller of these routines can still mark a row it never claimed, as long as it names
+-- the right attempt; a separate `tarantula_publisher` role is a future decision (CONTRATO-OND-03).
+CREATE FUNCTION tarantula.outbox_mark_published(event_id bigint, claimed_attempts integer) RETURNS boolean
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, tarantula AS $$
 DECLARE changed integer;
 BEGIN
     UPDATE tarantula.outbox SET state = 'published', published_at = clock_timestamp(), last_error = NULL
-    WHERE id = event_id AND state = 'pending';
+    WHERE id = event_id AND state = 'pending' AND attempts = claimed_attempts;
     GET DIAGNOSTICS changed = ROW_COUNT;
     RETURN changed = 1;
 END
 $$;
 
-CREATE FUNCTION tarantula.outbox_mark_retry(event_id bigint, reason_code text, delay_seconds integer) RETURNS boolean
+CREATE FUNCTION tarantula.outbox_mark_retry(event_id bigint, claimed_attempts integer, reason_code text, delay_seconds integer) RETURNS boolean
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, tarantula AS $$
 DECLARE changed integer;
 BEGIN
@@ -168,7 +177,7 @@ BEGIN
     END IF;
     UPDATE tarantula.outbox
     SET next_attempt_at = clock_timestamp() + make_interval(secs => delay_seconds), last_error = reason_code
-    WHERE id = event_id AND state = 'pending';
+    WHERE id = event_id AND state = 'pending' AND attempts = claimed_attempts;
     GET DIAGNOSTICS changed = ROW_COUNT;
     RETURN changed = 1;
 END
@@ -189,14 +198,14 @@ BEGIN
 END
 $$;
 
--- The inbox must outlive the broker's redelivery horizon, or a very late duplicate would apply
--- twice: the caller picks the age, the routine refuses anything under a day.
+-- The inbox must outlive the broker's redelivery horizon (the stream keeps messages for 30 days),
+-- or a very late duplicate would apply twice: the routine itself refuses anything under 35 days.
 CREATE FUNCTION tarantula.inbox_purge(older_than_seconds integer) RETURNS integer
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, tarantula AS $$
 DECLARE removed integer;
 BEGIN
-    IF older_than_seconds IS NULL OR older_than_seconds < 86400 THEN
-        RAISE EXCEPTION 'the inbox keeps handled messages for at least one day' USING ERRCODE = '22023';
+    IF older_than_seconds IS NULL OR older_than_seconds < 3024000 THEN
+        RAISE EXCEPTION 'the inbox keeps handled messages for at least 35 days' USING ERRCODE = '22023';
     END IF;
     DELETE FROM tarantula.inbox WHERE created_at < clock_timestamp() - make_interval(secs => older_than_seconds);
     GET DIAGNOSTICS removed = ROW_COUNT;
@@ -205,12 +214,12 @@ END
 $$;
 
 REVOKE ALL ON FUNCTION tarantula.outbox_claim(integer, integer),
-    tarantula.outbox_mark_published(bigint),
-    tarantula.outbox_mark_retry(bigint, text, integer),
+    tarantula.outbox_mark_published(bigint, integer),
+    tarantula.outbox_mark_retry(bigint, integer, text, integer),
     tarantula.outbox_purge_published(integer),
     tarantula.inbox_purge(integer) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION tarantula.outbox_claim(integer, integer),
-    tarantula.outbox_mark_published(bigint),
-    tarantula.outbox_mark_retry(bigint, text, integer),
+    tarantula.outbox_mark_published(bigint, integer),
+    tarantula.outbox_mark_retry(bigint, integer, text, integer),
     tarantula.outbox_purge_published(integer),
     tarantula.inbox_purge(integer) TO tarantula_runtime;

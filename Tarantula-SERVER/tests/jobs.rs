@@ -14,9 +14,21 @@ use std::time::Duration;
 use org_fixture::{Env, Person};
 use serde_json::{Value, json};
 use sqlx::{Postgres, Transaction};
+use tarantula_server::authorization::Access;
 use tarantula_server::jobs::{
-    self, CancelOutcome, Job, JobError, Lease, NewJob, Receipt, Resolution, State,
+    self, CancelOutcome, Granted, Job, JobError, Lease, NewJob, Receipt, Resolution, State,
 };
+
+const LEASE_SECONDS: i32 = 2;
+/// Longer than `LEASE_SECONDS`: after it, a retry of an uncertain job is allowed.
+const LEASE_WAIT: Duration = Duration::from_millis(2_300);
+
+fn granted() -> Granted {
+    Granted::by(&Access {
+        member: true,
+        grant_id: None,
+    })
+}
 
 struct Scene {
     env: Env,
@@ -61,6 +73,7 @@ impl Scene {
         self.run(async |tx| {
             jobs::accept(
                 tx,
+                &granted(),
                 &self.org,
                 &self.actor.id,
                 &NewJob {
@@ -109,6 +122,7 @@ impl Scene {
         self.run(async |tx| {
             jobs::resolve_uncertain(
                 tx,
+                &granted(),
                 &self.org,
                 id,
                 &self.actor.id,
@@ -137,7 +151,16 @@ impl Scene {
             self.cancel(&id).await.expect("cancel");
             return (id, None);
         }
-        let lease = self.dispatch(&id, "worker-a", 60).await.expect("dispatch");
+        // A job that will be uncertain holds a short lease: a retry must wait for it (LEASE_WAIT).
+        let seconds = if state == State::Uncertain {
+            LEASE_SECONDS
+        } else {
+            60
+        };
+        let lease = self
+            .dispatch(&id, "worker-a", seconds)
+            .await
+            .expect("dispatch");
         if state == State::Dispatched {
             return (id, Some(lease));
         }
@@ -208,6 +231,7 @@ async fn accepting_is_one_durable_transaction_of_job_audit_and_event() {
     let mut tx = s.env.runtime_tx(&s.actor, false, &s.org).await;
     let ghost = jobs::accept(
         &mut tx,
+        &granted(),
         &s.org,
         &s.actor.id,
         &NewJob {
@@ -240,6 +264,7 @@ async fn accepting_is_one_durable_transaction_of_job_audit_and_event() {
         .run(async |tx| {
             jobs::accept(
                 tx,
+                &granted(),
                 &s.org,
                 &s.actor.id,
                 &NewJob {
@@ -283,6 +308,7 @@ async fn accept_refuses_malformed_jobs() {
             s.run(async |tx| {
                 jobs::accept(
                     tx,
+                    &granted(),
                     &s.org,
                     &s.actor.id,
                     &NewJob {
@@ -441,6 +467,9 @@ async fn every_legal_edge_is_reachable_through_the_api() {
         (Resolution::Retry, State::Accepted),
     ] {
         let (id, _) = s.job_in(State::Uncertain).await;
+        if resolution == Resolution::Retry {
+            tokio::time::sleep(LEASE_WAIT).await;
+        }
         s.resolve(&id, resolution).await.expect("resolve");
         assert_eq!(s.get(&id).await.state, target);
     }
@@ -632,6 +661,7 @@ async fn an_uncertain_job_is_not_repeated_without_an_explicit_decision() {
     let mut tx = s.env.runtime_tx(&other, false, &s.org).await;
     let impersonated = jobs::resolve_uncertain(
         &mut tx,
+        &granted(),
         &s.org,
         &id,
         &s.actor.id,
@@ -657,7 +687,16 @@ async fn an_uncertain_job_is_not_repeated_without_an_explicit_decision() {
     assert_eq!(code(&error), "42501");
     let silent = s
         .run(async |tx| {
-            jobs::resolve_uncertain(tx, &s.org, &id, &s.actor.id, Resolution::Retry, "  ").await
+            jobs::resolve_uncertain(
+                tx,
+                &granted(),
+                &s.org,
+                &id,
+                &s.actor.id,
+                Resolution::Retry,
+                "  ",
+            )
+            .await
         })
         .await;
     assert_eq!(silent, Err(JobError::Invalid("note")));
@@ -684,6 +723,7 @@ async fn an_uncertain_job_is_not_repeated_without_an_explicit_decision() {
                 && details["job_id"] == json!(id)
                 && details["decision"] == "retry")
     );
+    // The row starts the new attempt clean; the decision stays in the audit trail.
     let resolved: (Option<String>, Option<String>) = {
         let mut owner = s.env.owner().await;
         sqlx::query_as("SELECT resolved_by,resolution_note FROM tarantula.jobs WHERE id=$1")
@@ -692,13 +732,7 @@ async fn an_uncertain_job_is_not_repeated_without_an_explicit_decision() {
             .await
             .expect("resolution")
     };
-    assert_eq!(
-        resolved,
-        (
-            Some(s.actor.id.clone()),
-            Some("checked the device by hand".to_owned())
-        )
-    );
+    assert_eq!(resolved, (None, None));
     // Resolving a job that is not uncertain is refused.
     assert_eq!(
         s.resolve(&id, Resolution::Completed).await,
@@ -864,6 +898,7 @@ async fn organizations_cannot_reach_each_others_jobs() {
     assert_eq!(
         jobs::resolve_uncertain(
             &mut tx,
+            &granted(),
             &other_org,
             &id,
             &intruder.id,
@@ -886,6 +921,7 @@ async fn organizations_cannot_reach_each_others_jobs() {
     // And the intruder cannot create a job in the victim's organization.
     let forged = jobs::accept(
         &mut tx,
+        &granted(),
         &s.org,
         &intruder.id,
         &NewJob {
@@ -966,4 +1002,115 @@ async fn the_runtime_cannot_forge_a_job_or_rewrite_what_it_is() {
         .await
         .expect_err("a finished job is frozen");
     assert_eq!(code(&error), "42501");
+}
+
+// ----------------------------------------------------------------------------------------------
+// Review hardening (Senior): requester, retry after the lease, renewal limits
+// ----------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_requester_cannot_be_forged() {
+    let Some(s) = scene().await else { return };
+    let other = s
+        .env
+        .person("jobs-requester", Some((&s.org, "operator")))
+        .await;
+    // By API: the actor named must be the user of the context.
+    let forged = s
+        .run(async |tx| {
+            jobs::accept(
+                tx,
+                &granted(),
+                &s.org,
+                &other.id,
+                &NewJob {
+                    kind: "config.collect",
+                    payload: &json!({}),
+                },
+            )
+            .await
+        })
+        .await;
+    assert_eq!(forged, Err(JobError::Refused));
+    // By SQL ($1 is the requester): somebody else is refused; nobody or oneself is not.
+    let insert = format!(
+        "INSERT INTO tarantula.jobs(organization_id,kind,payload,requested_by) VALUES ('{}','config.collect','{{}}',NULLIF($1,'nobody'))",
+        s.org
+    );
+    let error = s
+        .raw(&insert, &other.id)
+        .await
+        .expect_err("a forged requester");
+    assert_eq!(code(&error), "42501");
+    s.raw(&insert, "nobody").await.expect("no requester");
+    s.raw(&insert, &s.actor.id).await.expect("oneself");
+}
+
+#[tokio::test]
+async fn a_retry_waits_for_the_lease_of_the_previous_holder() {
+    let Some(s) = scene().await else { return };
+    let id = s.accept().await;
+    let lease = s
+        .dispatch(&id, "worker-a", LEASE_SECONDS)
+        .await
+        .expect("dispatch");
+    s.start(&id, &lease).await.expect("start");
+    // The holder reports it cannot tell, but its lease is still running: it may still be acting.
+    s.uncertain(&id, &lease).await.expect("uncertain");
+    assert_eq!(
+        s.resolve(&id, Resolution::Retry).await,
+        Err(JobError::Refused)
+    );
+    assert_eq!(s.get(&id).await.state, State::Uncertain);
+    let mut owner = s.env.owner().await;
+    let (since, not_before): (bool, bool) = sqlx::query_as(
+        "SELECT uncertain_since IS NOT NULL, retry_not_before > uncertain_since FROM tarantula.jobs WHERE id=$1",
+    )
+    .bind(&id)
+    .fetch_one(&mut *owner)
+    .await
+    .expect("columns");
+    drop(owner);
+    assert!(since && not_before);
+    // Deciding that it finished, failed or was cancelled does not depend on the lease.
+    tokio::time::sleep(LEASE_WAIT).await;
+    s.resolve(&id, Resolution::Retry)
+        .await
+        .expect("the lease is over");
+    assert_eq!(s.get(&id).await.state, State::Accepted);
+}
+
+#[tokio::test]
+async fn a_lease_is_renewed_only_while_alive_and_for_at_most_an_hour() {
+    let Some(s) = scene().await else { return };
+    // A dispatch is not renewed by hand: only `running` is.
+    let (id, _) = s.job_in(State::Dispatched).await;
+    let longer = "UPDATE tarantula.jobs SET lease_expires_at=clock_timestamp()+interval '30 minutes' WHERE id=$1";
+    assert_eq!(
+        code(&s.raw(longer, &id).await.expect_err("dispatched")),
+        "42501"
+    );
+    // Running with a live lease: ten minutes is fine, two hours is not.
+    let (id, _) = s.job_in(State::Running).await;
+    s.raw(
+        "UPDATE tarantula.jobs SET lease_expires_at=clock_timestamp()+interval '10 minutes' WHERE id=$1",
+        &id,
+    )
+    .await
+    .expect("a renewal");
+    let hours = "UPDATE tarantula.jobs SET lease_expires_at=clock_timestamp()+interval '2 hours' WHERE id=$1";
+    assert_eq!(
+        code(&s.raw(hours, &id).await.expect_err("too long")),
+        "42501"
+    );
+    // A lease that already ran out cannot be revived.
+    let id = s.accept().await;
+    let lease = s.dispatch(&id, "worker-a", 1).await.expect("dispatch");
+    s.start(&id, &lease).await.expect("start");
+    tokio::time::sleep(Duration::from_millis(1_300)).await;
+    let revive = "UPDATE tarantula.jobs SET lease_expires_at=clock_timestamp()+interval '1 minute' WHERE id=$1";
+    assert_eq!(
+        code(&s.raw(revive, &id).await.expect_err("expired")),
+        "42501"
+    );
 }

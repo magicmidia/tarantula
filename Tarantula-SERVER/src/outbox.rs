@@ -31,7 +31,7 @@ use serde_json::Value;
 use sqlx::{PgPool, Postgres, Transaction};
 use tokio::sync::watch;
 
-use crate::bus::{self, Bus, Event, Incoming, Outgoing, PublishFailure};
+use crate::bus::{self, Bus, BusError, Event, Incoming, Outgoing, PublishFailure};
 
 /// Event payloads are limited to 64 KiB (DEC-082, T-07). Larger content goes through the artifact
 /// channel and the event carries its reference.
@@ -193,16 +193,29 @@ async fn stopped(shutdown: &mut watch::Receiver<bool>) {
 pub enum CycleError {
     /// The broker (or its stream) is not usable: the reason code.
     Broker(&'static str),
-    /// At least one event could not be published; they were rescheduled.
-    Publish,
+    /// At least one event could not be published (the reason code of the last one); they were
+    /// rescheduled.
+    Publish(&'static str),
     Database,
+}
+
+impl CycleError {
+    fn reason(self) -> &'static str {
+        match self {
+            Self::Broker(reason) | Self::Publish(reason) => reason,
+            Self::Database => "database_unavailable",
+        }
+    }
 }
 
 impl std::fmt::Display for CycleError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Broker(reason) => write!(f, "message broker unavailable: {reason}"),
-            Self::Publish => write!(f, "some events were not published and were rescheduled"),
+            Self::Publish(reason) => write!(
+                f,
+                "some events were not published ({reason}) and were rescheduled"
+            ),
             Self::Database => write!(f, "the outbox could not be read or updated"),
         }
     }
@@ -289,7 +302,9 @@ impl Publisher {
     /// many events were published. The readiness reflects the outcome.
     pub async fn cycle(&self) -> Result<usize, CycleError> {
         let outcome = self.cycle_inner().await;
-        self.bus.health().set_working(outcome.is_ok());
+        self.bus
+            .health()
+            .set_working(outcome.is_ok(), outcome.err().map(CycleError::reason));
         outcome
     }
 
@@ -297,10 +312,12 @@ impl Publisher {
         if !self.bus.is_connected() {
             return Err(CycleError::Broker("broker_unreachable"));
         }
-        self.bus
-            .ensure_stream()
-            .await
-            .map_err(|_| CycleError::Broker("stream_unavailable"))?;
+        self.bus.ensure_stream().await.map_err(|error| {
+            CycleError::Broker(match error {
+                BusError::Misconfigured => "stream_misconfigured",
+                _ => "stream_unavailable",
+            })
+        })?;
         let rows: Vec<ClaimedRow> = sqlx::query_as(
             "SELECT claimed_id,claimed_organization_id,claimed_event_type,claimed_dedupe_key,claimed_payload,claimed_attempts FROM tarantula.outbox_claim($1,$2)",
         )
@@ -340,8 +357,11 @@ impl Publisher {
             match result {
                 Ok(()) => {
                     published += 1;
-                    let marked = sqlx::query("SELECT tarantula.outbox_mark_published($1)")
+                    // The mark names the attempt this publisher claimed: if the lease ran out and
+                    // another publisher took the row, the mark changes nothing.
+                    let marked = sqlx::query("SELECT tarantula.outbox_mark_published($1,$2)")
                         .bind(id)
+                        .bind(attempts)
                         .execute(&self.pool)
                         .await;
                     // Unmarked: the lease runs out and the event is sent again; the broker
@@ -358,8 +378,9 @@ impl Publisher {
                     failure = Some(reason);
                     // Whole seconds, rounded up: half a second must not become "retry now".
                     let delay = backoff(attempts, random_unit()).as_secs_f64().ceil();
-                    let marked = sqlx::query("SELECT tarantula.outbox_mark_retry($1,$2,$3)")
+                    let marked = sqlx::query("SELECT tarantula.outbox_mark_retry($1,$2,$3,$4)")
                         .bind(id)
+                        .bind(attempts)
                         .bind(reason.0)
                         .bind(delay as i32)
                         .execute(&self.pool)
@@ -370,8 +391,8 @@ impl Publisher {
         }
         if database_error {
             Err(CycleError::Database)
-        } else if failure.is_some() {
-            Err(CycleError::Publish)
+        } else if let Some(reason) = failure {
+            Err(CycleError::Publish(reason.0))
         } else {
             Ok(published)
         }

@@ -75,6 +75,13 @@ impl Broker {
     }
 }
 
+fn granted() -> tarantula_server::jobs::Granted {
+    tarantula_server::jobs::Granted::by(&tarantula_server::authorization::Access {
+        member: true,
+        grant_id: None,
+    })
+}
+
 async fn connected(bus: &Bus) {
     for _ in 0..400 {
         if bus.is_connected() {
@@ -410,7 +417,7 @@ async fn published_events_and_the_identity_of_pending_ones_are_frozen() {
             .expect_err(statement);
         assert_eq!(code(&error), "42501", "{statement}");
     }
-    sqlx::query("SELECT tarantula.outbox_mark_published(id) FROM tarantula.outbox WHERE organization_id=$1 AND dedupe_key='frozen'")
+    sqlx::query("SELECT tarantula.outbox_mark_published(id, attempts) FROM tarantula.outbox WHERE organization_id=$1 AND dedupe_key='frozen'")
         .bind(&org)
         .execute(pool)
         .await
@@ -590,7 +597,10 @@ async fn a_failed_publish_reschedules_with_a_reason_code_and_recovers() {
         .await
         .expect("delete stream");
     enqueue_committed(&env, &org, "second", &json!({})).await;
-    assert_eq!(publisher.cycle().await, Err(CycleError::Publish));
+    assert_eq!(
+        publisher.cycle().await,
+        Err(CycleError::Publish("stream_unavailable"))
+    );
     assert_eq!(health.status(), Status::Degraded);
     let (state, attempts, reason) = outbox_state(&env, &org, "second").await.expect("row");
     assert_eq!(
@@ -733,6 +743,7 @@ async fn a_broker_outage_keeps_work_pending_and_delivery_resumes() {
     let mut tx = env.runtime_tx(&person, false, &org).await;
     let receipt = tarantula_server::jobs::accept(
         &mut tx,
+        &granted(),
         &org,
         &person.id,
         &tarantula_server::jobs::NewJob {
@@ -838,7 +849,7 @@ async fn readiness_reports_messaging_by_capability_without_an_address() {
     assert_eq!(status, 200);
     assert_eq!(body, json!({"status": "ready", "messaging": "degraded"}));
 
-    health.set_working(true);
+    health.set_working(true, None);
     // `connected` is a fact of the client; with the broker unreachable it stays false.
     assert_eq!(health.status(), Status::Degraded);
 }
@@ -847,7 +858,7 @@ async fn readiness_reports_messaging_by_capability_without_an_address() {
 // Inbox
 // ----------------------------------------------------------------------------------------------
 
-/// Writes one audit row as its effect and checks that its transaction carries the message's
+/// Writes one outbox event as its effect and checks that its transaction carries the message's
 /// organization.
 struct Effect;
 
@@ -865,12 +876,24 @@ impl Handler for Effect {
         if context.as_deref() != Some(event.organization_id.as_str()) {
             return Err(HandlerError("wrong_context"));
         }
-        sqlx::query("INSERT INTO tarantula.audit_events(actor_user_id,organization_id,action,outcome,correlation_id,details) VALUES (NULL,$1,'messaging.test_effect','completed',gen_random_uuid()::text,jsonb_build_object('message_id',$2::text))")
-            .bind(&event.organization_id)
-            .bind(&event.message_id)
-            .execute(&mut **transaction)
-            .await
-            .map_err(|_| HandlerError("effect_failed"))?;
+        // The effect: an event of its own (it can be counted, and it rolls back with the handler).
+        // Only `thing.changed` has one, so that the effects do not feed themselves.
+        if event.event_type != "thing.changed" {
+            return Ok(());
+        }
+        outbox::enqueue(
+            transaction,
+            &NewEvent {
+                organization_id: &event.organization_id,
+                aggregate_type: "effect",
+                aggregate_id: &event.message_id,
+                event_type: "effect.applied",
+                dedupe_key: &format!("eff-{}", common::random_hex()),
+                payload: &json!({}),
+            },
+        )
+        .await
+        .map_err(|_| HandlerError("effect_failed"))?;
         Ok(())
     }
 }
@@ -900,13 +923,15 @@ fn event(org: &str, key: &str, delivered: i64) -> Event {
 }
 
 async fn effects(env: &Env, org: &str, key: &str) -> usize {
-    env.audit(org)
-        .await
-        .iter()
-        .filter(|(action, details)| {
-            action == "messaging.test_effect" && details["message_id"] == format!("{org}:{key}")
-        })
-        .count()
+    usize::try_from(
+        org_fixture::count(
+            &env.db.migration,
+            "SELECT count(*) FROM tarantula.outbox WHERE organization_id=$1 AND aggregate_type='effect' AND aggregate_id=$2",
+            &[org, &format!("{org}:{key}")],
+        )
+        .await,
+    )
+    .expect("count")
 }
 
 #[tokio::test]
@@ -1200,4 +1225,287 @@ async fn a_consumer_name_that_is_not_snake_case_is_refused() {
     )
     .await;
     assert!(outcome.is_err());
+}
+
+// ----------------------------------------------------------------------------------------------
+// Review hardening (Senior)
+// ----------------------------------------------------------------------------------------------
+
+async fn audit_as_system(
+    env: &Env,
+    context_org: &str,
+    row_org: &str,
+    action: &str,
+    outcome: &str,
+) -> Result<(), sqlx::Error> {
+    let mut tx = org_tx(&env.db.runtime, context_org).await;
+    sqlx::query("INSERT INTO tarantula.audit_events(actor_user_id,organization_id,action,outcome,correlation_id) VALUES (NULL,$1,$2,$3,gen_random_uuid()::text)")
+        .bind(row_org)
+        .bind(action)
+        .bind(outcome)
+        .execute(&mut *tx)
+        .await
+        .map(|_| ())
+}
+
+#[tokio::test]
+async fn an_audit_event_without_an_actor_is_only_for_the_two_system_events() {
+    let Some(env) = Env::new().await else { return };
+    let (org, other) = (env.org("audit-sys").await, env.org("audit-sys2").await);
+    // What a person does carries its actor: a null actor is refused, whatever the outcome.
+    for action in [
+        "job.accepted",
+        "job.cancelled",
+        "job.resolved",
+        "job.cancel_requested",
+        "auth.login",
+        "organization.created",
+    ] {
+        for outcome in ["accepted", "completed", "failed"] {
+            let error = audit_as_system(&env, &org, &org, action, outcome)
+                .await
+                .expect_err(action);
+            assert_eq!(code(&error), "42501", "{action}/{outcome}");
+        }
+    }
+    // The two system events are admitted with the outcome each is recorded with, no other.
+    audit_as_system(&env, &org, &org, "messaging.message_failed", "failed")
+        .await
+        .expect("poison");
+    audit_as_system(&env, &org, &org, "job.uncertain", "completed")
+        .await
+        .expect("uncertain");
+    for (action, outcome) in [
+        ("messaging.message_failed", "completed"),
+        ("job.uncertain", "failed"),
+        ("job.uncertain", "accepted"),
+    ] {
+        let error = audit_as_system(&env, &org, &org, action, outcome)
+            .await
+            .expect_err(action);
+        assert_eq!(code(&error), "42501", "{action}/{outcome}");
+    }
+    // And only inside the organization of the context.
+    let error = audit_as_system(&env, &other, &org, "job.uncertain", "completed")
+        .await
+        .expect_err("cross-tenant");
+    assert_eq!(code(&error), "42501");
+}
+
+#[tokio::test]
+async fn the_inbox_is_never_purged_before_the_stream_forgets_the_message() {
+    let Some(env) = Env::new().await else { return };
+    for seconds in [0, 86_400, 3_023_999] {
+        let error = sqlx::query("SELECT tarantula.inbox_purge($1)")
+            .bind(seconds)
+            .execute(&env.db.runtime)
+            .await
+            .expect_err("under 35 days");
+        assert_eq!(code(&error), "22023", "{seconds}");
+    }
+    sqlx::query("SELECT tarantula.inbox_purge($1)")
+        .bind(3_024_000)
+        .execute(&env.db.runtime)
+        .await
+        .expect("35 days");
+}
+
+#[tokio::test]
+async fn a_mark_names_the_attempt_it_claimed() {
+    let Some(env) = Env::new().await else { return };
+    let org = env.org("mark-attempt").await;
+    enqueue_committed(&env, &org, "claimed-twice", &json!({})).await;
+    // Two claims happened (the first publisher's lease ran out): the row is at attempt 2.
+    sqlx::query("UPDATE tarantula.outbox SET attempts=2 WHERE organization_id=$1")
+        .bind(&org)
+        .execute(&env.db.migration)
+        .await
+        .expect("two claims");
+    let id: i64 = sqlx::query_scalar("SELECT id FROM tarantula.outbox WHERE organization_id=$1")
+        .bind(&org)
+        .fetch_one(&env.db.migration)
+        .await
+        .expect("id");
+    let call = |sql: &'static str, attempt: i32| {
+        let (pool, id) = (env.db.runtime.clone(), id);
+        async move {
+            sqlx::query_scalar::<_, bool>(sql)
+                .bind(id)
+                .bind(attempt)
+                .fetch_one(&pool)
+                .await
+                .expect("call")
+        }
+    };
+    // The publisher of attempt 1 neither publishes nor reschedules what attempt 2 now owns.
+    assert!(!call("SELECT tarantula.outbox_mark_published($1,$2)", 1).await);
+    assert!(
+        !call(
+            "SELECT tarantula.outbox_mark_retry($1,$2,'ack_timeout',30)",
+            1
+        )
+        .await
+    );
+    let row = outbox_state(&env, &org, "claimed-twice")
+        .await
+        .expect("row");
+    assert_eq!((row.0.as_str(), row.2), ("pending", None));
+    assert!(
+        call(
+            "SELECT tarantula.outbox_mark_retry($1,$2,'ack_timeout',30)",
+            2
+        )
+        .await
+    );
+    assert!(call("SELECT tarantula.outbox_mark_published($1,$2)", 2).await);
+    assert_eq!(
+        outbox_state(&env, &org, "claimed-twice")
+            .await
+            .expect("row")
+            .0,
+        "published"
+    );
+}
+
+async fn raw_stream(
+    url: &str,
+    broker: &Broker,
+    tweak: impl FnOnce(&mut async_nats::jetstream::stream::Config),
+) {
+    use async_nats::jetstream::stream::{Config, DiscardPolicy, RetentionPolicy, StorageType};
+    let mut config = Config {
+        name: broker.stream.clone(),
+        subjects: vec![format!("{}.>", broker.prefix)],
+        retention: RetentionPolicy::Limits,
+        discard: DiscardPolicy::New,
+        storage: StorageType::File,
+        duplicate_window: Duration::from_secs(2 * 3600),
+        ..Default::default()
+    };
+    tweak(&mut config);
+    let client = async_nats::connect(url).await.expect("raw client");
+    async_nats::jetstream::new(client)
+        .create_stream(config)
+        .await
+        .expect("raw stream");
+}
+
+#[tokio::test]
+async fn a_full_stream_is_reported_as_stream_full_and_the_events_wait() {
+    let Some(url) = nats_url() else { return };
+    let Some(env) = Env::new().await else { return };
+    let _one = ONE_PUBLISHER.lock().await;
+    let org = env.org("pub-full").await;
+    let broker = Broker::new(url.clone());
+    raw_stream(&url, &broker, |config| config.max_bytes = 8_192).await;
+    let health = Health::default();
+    let bus = broker.bus(&health).await;
+    connected(&bus).await;
+    let publisher = Publisher::new(env.db.runtime.clone(), bus.clone(), options());
+    for index in 0..30 {
+        enqueue_committed(
+            &env,
+            &org,
+            &format!("f{index}"),
+            &json!({"pad": "x".repeat(1_000)}),
+        )
+        .await;
+    }
+    let outcome = publisher.cycle().await;
+    assert_eq!(outcome, Err(CycleError::Publish("stream_full")));
+    assert_eq!(health.status(), Status::Degraded);
+    assert_eq!(health.reason(), Some("stream_full"));
+    // Some went in before the limit; the rest are PENDING with the code, never failed.
+    let rows: Vec<(String, Option<String>)> =
+        sqlx::query_as("SELECT state,last_error FROM tarantula.outbox WHERE organization_id=$1")
+            .bind(&org)
+            .fetch_all(&env.db.migration)
+            .await
+            .expect("rows");
+    let waiting: Vec<_> = rows.iter().filter(|row| row.0 == "pending").collect();
+    assert!(
+        !waiting.is_empty() && waiting.len() < 30,
+        "{} waiting",
+        waiting.len()
+    );
+    assert!(
+        waiting
+            .iter()
+            .all(|row| row.1.as_deref() == Some("stream_full"))
+    );
+    // The readiness says why, and nothing else.
+    let app = router(
+        AppState::with_totp_key(env.db.runtime.clone(), common::TOTP_KEY)
+            .with_messaging(health.clone()),
+    );
+    let (status, _, body) = common::send(
+        &app,
+        common::request("GET", "/healthz/ready", None, &[], Value::Null),
+    )
+    .await;
+    assert_eq!(status, 200);
+    assert_eq!(
+        body,
+        json!({"status": "ready", "messaging": "degraded", "messaging_reason": "stream_full"})
+    );
+    bus.delete_stream().await;
+}
+
+#[tokio::test]
+async fn a_stream_configured_differently_is_not_used() {
+    let Some(url) = nats_url() else { return };
+    let Some(env) = Env::new().await else { return };
+    let _one = ONE_PUBLISHER.lock().await;
+    let org = env.org("pub-misconf").await;
+    type Tweak = fn(&mut async_nats::jetstream::stream::Config);
+    let variants: [(&str, Tweak); 4] = [
+        ("discard old", |c| {
+            c.discard = async_nats::jetstream::stream::DiscardPolicy::Old
+        }),
+        ("short duplicate window", |c| {
+            c.duplicate_window = Duration::from_secs(60)
+        }),
+        ("work queue", |c| {
+            c.retention = async_nats::jetstream::stream::RetentionPolicy::WorkQueue
+        }),
+        ("memory storage", |c| {
+            c.storage = async_nats::jetstream::stream::StorageType::Memory
+        }),
+    ];
+    for (index, (name, tweak)) in variants.into_iter().enumerate() {
+        let broker = Broker::new(url.clone());
+        raw_stream(&url, &broker, tweak).await;
+        let health = Health::default();
+        let bus = broker.bus(&health).await;
+        connected(&bus).await;
+        let publisher = Publisher::new(env.db.runtime.clone(), bus.clone(), options());
+        let key = format!("m{index}");
+        enqueue_committed(&env, &org, &key, &json!({})).await;
+        assert_eq!(
+            publisher.cycle().await,
+            Err(CycleError::Broker("stream_misconfigured")),
+            "{name}"
+        );
+        assert_eq!(health.reason(), Some("stream_misconfigured"), "{name}");
+        assert_eq!(
+            outbox_state(&env, &org, &key).await.expect("row").0,
+            "pending",
+            "{name}"
+        );
+        assert!(
+            bus.consumer("probe").await.is_err(),
+            "{name}: nobody reads from it either"
+        );
+        let raw = async_nats::connect(&url).await.expect("raw client");
+        async_nats::jetstream::new(raw)
+            .delete_stream(&broker.stream)
+            .await
+            .expect("cleanup");
+        // The next events are not held back by this one: it stays pending for the next stream.
+        sqlx::query("UPDATE tarantula.outbox SET next_attempt_at=clock_timestamp() WHERE organization_id=$1")
+            .bind(&org)
+            .execute(&env.db.migration)
+            .await
+            .expect("due");
+    }
 }

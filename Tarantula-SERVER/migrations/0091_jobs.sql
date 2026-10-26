@@ -16,8 +16,14 @@
 --     (`resolved_by` = the acting user, a note), and the guard refuses anything else, whoever asks.
 --   * Cancelling an accepted job is immediate. Once a worker may be running it, the cancel is only
 --     REQUESTED (`cancel_requested_at`); the holder (or the expired lease) closes it.
---   * The runtime cannot insert the state, the token or the lease, and cannot touch identity or
---     payload; the guard also rejects them for the owner.
+--   * The runtime cannot insert the state, the token or the lease (INSERT is granted by column, and
+--     everything else takes its default), cannot name another user as the requester (restrictive
+--     policy below) and cannot touch identity or payload (UPDATE by column); the guard, which runs
+--     BEFORE UPDATE only, also rejects identity changes by the owner.
+--   * An uncertain job records `uncertain_since` and `retry_not_before` (the end of the lease it
+--     was running under): a retry before that instant is refused, because the previous holder may
+--     still be acting until its lease is over. The AGENT must stop by itself when its own
+--     monotonic clock passes the lease (CONTRATO-OND-03, "autofencing").
 
 CREATE TABLE tarantula.jobs (
     id text PRIMARY KEY DEFAULT gen_random_uuid()::text,
@@ -41,6 +47,8 @@ CREATE TABLE tarantula.jobs (
     resolved_at timestamptz,
     resolution_note text CHECK (resolution_note IS NULL OR (
         char_length(resolution_note) BETWEEN 1 AND 500 AND resolution_note !~ '[[:cntrl:]]')),
+    uncertain_since timestamptz,
+    retry_not_before timestamptz,
     accepted_at timestamptz NOT NULL DEFAULT clock_timestamp(),
     dispatched_at timestamptz,
     started_at timestamptz,
@@ -52,6 +60,7 @@ CREATE TABLE tarantula.jobs (
     CONSTRAINT jobs_lease_by_state CHECK (
         (state IN ('dispatched', 'running')) = (lease_holder IS NOT NULL AND lease_expires_at IS NOT NULL)
         AND (lease_holder IS NULL) = (lease_expires_at IS NULL)),
+    CONSTRAINT jobs_uncertain_marked CHECK (state <> 'uncertain' OR (uncertain_since IS NOT NULL AND retry_not_before IS NOT NULL)),
     CONSTRAINT jobs_finished_marked CHECK ((state IN ('completed', 'failed', 'cancelled')) = (finished_at IS NOT NULL)),
     UNIQUE (organization_id, id)
 );
@@ -106,6 +115,13 @@ BEGIN
         RAISE EXCEPTION 'a dispatch advances the fencing token' USING ERRCODE = '42501';
     ELSIF NEW.lease_holder IS DISTINCT FROM OLD.lease_holder AND NEW.lease_holder IS NOT NULL THEN
         RAISE EXCEPTION 'the lease changes hands only with a new fencing token' USING ERRCODE = '42501';
+    ELSIF NEW.lease_expires_at IS DISTINCT FROM OLD.lease_expires_at AND NEW.lease_expires_at IS NOT NULL THEN
+        -- Same token, same holder: the only legitimate change is a renewal of a RUNNING job whose
+        -- lease is still alive, by at most an hour from now.
+        IF moved OR OLD.state <> 'running' OR OLD.lease_expires_at <= instant
+            OR NEW.lease_expires_at > instant + interval '3600 seconds' THEN
+            RAISE EXCEPTION 'a lease is renewed only while it is alive, for at most an hour' USING ERRCODE = '42501';
+        END IF;
     END IF;
 
     -- Starting needs the dispatch lease still alive and no pending cancellation.
@@ -159,9 +175,18 @@ BEGIN
             IF OLD.cancel_requested_at IS NOT NULL THEN
                 RAISE EXCEPTION 'a job whose cancellation was requested cannot be retried' USING ERRCODE = '42501';
             END IF;
+            IF instant < OLD.retry_not_before THEN
+                RAISE EXCEPTION 'the previous holder may still be acting: retry only after its lease' USING ERRCODE = '42501';
+            END IF;
             NEW.progress := 0;
             NEW.dispatched_at := NULL;
             NEW.started_at := NULL;
+            NEW.uncertain_since := NULL;
+            NEW.retry_not_before := NULL;
+            -- The decision stays in the audit trail; the row starts the new attempt clean.
+            NEW.resolved_by := NULL;
+            NEW.resolved_at := NULL;
+            NEW.resolution_note := NULL;
         ELSIF NEW.attempt <> OLD.attempt THEN
             RAISE EXCEPTION 'only a retry changes the attempt' USING ERRCODE = '42501';
         END IF;
@@ -171,6 +196,8 @@ BEGIN
             RAISE EXCEPTION 'only the resolution of an uncertain job changes these fields' USING ERRCODE = '42501';
         END IF;
         IF NEW.state = 'uncertain' THEN
+            NEW.uncertain_since := instant;
+            NEW.retry_not_before := GREATEST(instant, OLD.lease_expires_at);
             NEW.resolved_by := NULL;
             NEW.resolved_at := NULL;
             NEW.resolution_note := NULL;
@@ -193,6 +220,9 @@ ALTER TABLE tarantula.jobs FORCE ROW LEVEL SECURITY;
 CREATE POLICY jobs_scope ON tarantula.jobs
     USING (organization_id = tarantula.current_organization_id() OR tarantula.is_global_administrator())
     WITH CHECK (organization_id = tarantula.current_organization_id() OR tarantula.is_global_administrator());
+-- Restrictive: on top of the policy above, a new job names no requester or the acting user itself.
+CREATE POLICY jobs_insert_requester ON tarantula.jobs AS RESTRICTIVE FOR INSERT
+    WITH CHECK (requested_by IS NULL OR requested_by = tarantula.current_user_id());
 
 REVOKE ALL ON tarantula.jobs FROM PUBLIC, tarantula_runtime;
 GRANT SELECT ON tarantula.jobs TO tarantula_runtime;

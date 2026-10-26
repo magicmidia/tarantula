@@ -27,7 +27,7 @@ use async_nats::{
     jetstream::{
         self,
         consumer::{self, AckPolicy, DeliverPolicy},
-        context::{PublishAckFuture, PublishErrorKind},
+        context::{PublishAckFuture, PublishError, PublishErrorKind},
         stream::{self, DiscardPolicy, RetentionPolicy, StorageType},
     },
 };
@@ -77,6 +77,8 @@ struct HealthState {
     configured: AtomicBool,
     connected: AtomicBool,
     working: AtomicBool,
+    /// Why the last cycle failed (a static code), for the readiness; cleared by a good cycle.
+    reason: std::sync::Mutex<Option<&'static str>>,
 }
 
 /// Shared, lock-free view of the bus for the readiness probe. The default is "not configured".
@@ -103,9 +105,22 @@ impl Health {
         self.0.connected.store(connected, Ordering::Relaxed);
     }
 
-    /// The publisher reports whether its last cycle (stream check, claim, publish) worked.
-    pub fn set_working(&self, working: bool) {
+    /// The publisher reports whether its last cycle (stream check, claim, publish) worked and,
+    /// when it did not, the reason code.
+    pub fn set_working(&self, working: bool, reason: Option<&'static str>) {
         self.0.working.store(working, Ordering::Relaxed);
+        if let Ok(mut slot) = self.0.reason.lock() {
+            *slot = if working { None } else { reason };
+        }
+    }
+
+    /// The code of the last failure while degraded (`stream_full`, `ack_timeout`, ...), if known.
+    pub fn reason(&self) -> Option<&'static str> {
+        if self.status() == Status::Degraded {
+            self.0.reason.lock().ok().and_then(|slot| *slot)
+        } else {
+            None
+        }
     }
 }
 
@@ -347,6 +362,9 @@ pub enum BusError {
     Connect,
     /// The broker or JetStream is not answering right now.
     Unavailable,
+    /// The stream exists with a retention, discard policy, duplicate window or subjects that are
+    /// not the ones the delivery guarantees depend on: nothing is published into it.
+    Misconfigured,
 }
 
 impl fmt::Display for BusError {
@@ -354,6 +372,7 @@ impl fmt::Display for BusError {
         match self {
             Self::Connect => write!(f, "could not set up the NATS client"),
             Self::Unavailable => write!(f, "the message broker is unavailable"),
+            Self::Misconfigured => write!(f, "the event stream is configured differently"),
         }
     }
 }
@@ -364,15 +383,40 @@ impl std::error::Error for BusError {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PublishFailure(pub &'static str);
 
-fn classify(kind: &PublishErrorKind) -> PublishFailure {
-    PublishFailure(match kind {
+fn classify(error: &PublishError) -> PublishFailure {
+    PublishFailure(match error.kind() {
         PublishErrorKind::StreamNotFound => "stream_unavailable",
         PublishErrorKind::TimedOut => "ack_timeout",
         PublishErrorKind::BrokenPipe => "broker_unreachable",
         PublishErrorKind::MaxAckPending => "broker_busy",
         PublishErrorKind::MaxPayloadExceeded => "payload_too_large",
-        _ => "publish_rejected",
+        _ => server_refusal(error),
     })
+}
+
+/// What the broker itself answered: a stream at its byte/message limit (`discard = new` refuses
+/// instead of dropping) is `stream_full`, so that the operator sees WHY the work is waiting.
+fn server_refusal(error: &PublishError) -> &'static str {
+    use std::error::Error as _;
+    let Some(server) = error
+        .source()
+        .and_then(|source| source.downcast_ref::<jetstream::Error>())
+    else {
+        return "publish_rejected";
+    };
+    let code = server.error_code();
+    if code == jetstream::ErrorCode::STREAM_STORE_FAILED
+        || code == jetstream::ErrorCode::INSUFFICIENT_RESOURCES
+        || code == jetstream::ErrorCode::STREAM_LIMITS
+    {
+        "stream_full"
+    } else if code == jetstream::ErrorCode::STREAM_MESSAGE_EXCEEDS_MAXIMUM
+        || code == jetstream::ErrorCode::STREAM_HEADER_EXCEEDS_MAXIMUM
+    {
+        "payload_too_large"
+    } else {
+        "publish_rejected"
+    }
 }
 
 pub struct Outgoing<'a> {
@@ -388,10 +432,7 @@ pub struct PendingAck(PublishAckFuture);
 impl PendingAck {
     /// The broker's acknowledgement. A `duplicate` ack counts: the stream already has the event.
     pub async fn confirm(self) -> Result<(), PublishFailure> {
-        self.0
-            .await
-            .map(|_| ())
-            .map_err(|error| classify(&error.kind()))
+        self.0.await.map(|_| ()).map_err(|error| classify(&error))
     }
 }
 
@@ -419,6 +460,9 @@ impl Bus {
         }
         .name("tarantula-server")
         .retry_on_initial_connect()
+        // Explicit: never give up reconnecting. A SERVER that outlives a long broker outage must
+        // resume by itself (the library default is also "unlimited", pinned here on purpose).
+        .max_reconnects(None)
         .connection_timeout(Duration::from_secs(5))
         .require_tls(config.tls);
         if let Some(ca) = &config.ca_file {
@@ -472,7 +516,8 @@ impl Bus {
         if self.stream_ready.load(Ordering::Relaxed) {
             return Ok(());
         }
-        self.js
+        let existing = self
+            .js
             .get_or_create_stream(stream::Config {
                 name: self.stream.clone(),
                 subjects: vec![format!("{}.>", self.prefix)],
@@ -488,6 +533,18 @@ impl Bus {
             })
             .await
             .map_err(|_| BusError::Unavailable)?;
+        // A stream that already exists is not rewritten, but it must still give the guarantees the
+        // outbox relies on: nothing dropped when full, no early expiry of the dedupe window.
+        let found = &existing.cached_info().config;
+        let wanted_subjects = [format!("{}.>", self.prefix)];
+        let faithful = found.retention == RetentionPolicy::Limits
+            && found.discard == DiscardPolicy::New
+            && found.duplicate_window == DUPLICATE_WINDOW
+            && found.storage == StorageType::File
+            && found.subjects == wanted_subjects;
+        if !faithful {
+            return Err(BusError::Misconfigured);
+        }
         self.stream_ready.store(true, Ordering::Relaxed);
         Ok(())
     }
@@ -516,7 +573,7 @@ impl Bus {
             )
             .await
             .map(PendingAck)
-            .map_err(|error| classify(&error.kind()))
+            .map_err(|error| classify(&error))
     }
 
     /// A durable pull consumer with explicit acknowledgement. Redelivery is unlimited on the
@@ -567,7 +624,7 @@ impl Bus {
 // ---------------------------------------------------------------------------------------------
 
 /// What a handler sees of a delivered message.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Event {
     pub organization_id: String,
     pub event_type: String,
@@ -576,6 +633,19 @@ pub struct Event {
     pub payload: Vec<u8>,
     /// How many times the broker has delivered this message (1 on the first delivery).
     pub delivered: i64,
+}
+
+/// The payload is not shown: it may carry data of the organization, and a `{:?}` ends in logs.
+impl fmt::Debug for Event {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Event")
+            .field("organization_id", &self.organization_id)
+            .field("event_type", &self.event_type)
+            .field("message_id", &self.message_id)
+            .field("payload_bytes", &self.payload.len())
+            .field("delivered", &self.delivered)
+            .finish()
+    }
 }
 
 pub struct Incoming {
@@ -781,6 +851,22 @@ mod tests {
     }
 
     #[test]
+    fn an_event_never_shows_its_payload_when_printed() {
+        let event = Event {
+            organization_id: "org-1".into(),
+            event_type: "thing.changed".into(),
+            message_id: "org-1:k".into(),
+            payload: b"{\"secret\":\"SENTINEL-payload\"}".to_vec(),
+            delivered: 1,
+        };
+        let shown = format!("{event:?}");
+        assert!(
+            !shown.contains("SENTINEL") && shown.contains("payload_bytes"),
+            "{shown}"
+        );
+    }
+
+    #[test]
     fn names_that_reach_the_subject_are_restricted() {
         assert!(is_event_type("job.accepted"));
         assert!(is_event_type("a"));
@@ -812,10 +898,14 @@ mod tests {
         assert_eq!(health.status(), Status::Degraded);
         health.set_connected(true);
         assert_eq!(health.status(), Status::Degraded);
-        health.set_working(true);
+        health.set_working(true, None);
         assert_eq!(health.status(), Status::Ok);
+        assert_eq!(health.reason(), None);
         health.set_connected(false);
         assert_eq!(health.status(), Status::Degraded);
+        health.set_connected(true);
+        health.set_working(false, Some("stream_full"));
+        assert_eq!(health.reason(), Some("stream_full"));
         assert_eq!(Status::Unavailable.as_str(), "unavailable");
     }
 }

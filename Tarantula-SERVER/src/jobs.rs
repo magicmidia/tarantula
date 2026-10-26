@@ -135,6 +135,19 @@ pub struct Receipt {
     pub accepted_at: i64,
 }
 
+/// Witness that the caller holds the answer of `authorization::require` for this action. The two
+/// entries that put work in motion (`accept`, `resolve_uncertain`) ask for it, so that no route
+/// can expose them without going through the authorization. It proves nothing by itself (an
+/// `Access` can be built by hand): it makes the omission visible in review and at compile time.
+#[derive(Debug, Clone, Copy)]
+pub struct Granted(());
+
+impl Granted {
+    pub fn by(_access: &crate::authorization::Access) -> Self {
+        Self(())
+    }
+}
+
 pub struct NewJob<'a> {
     /// Dotted lower-case tokens, up to three (`config.collect`).
     pub kind: &'a str,
@@ -268,6 +281,7 @@ type Moved = (i32, i64);
 /// user context, `tarantula.user_id`, must be set: it is the audited actor). Returns the receipt.
 pub async fn accept(
     transaction: &mut Transaction<'_, Postgres>,
+    _granted: &Granted,
     organization_id: &str,
     actor_user_id: &str,
     job: &NewJob<'_>,
@@ -809,6 +823,7 @@ pub async fn cancel(
 /// context (`tarantula.user_id`) must be `actor_user_id`; the database checks it.
 pub async fn resolve_uncertain(
     transaction: &mut Transaction<'_, Postgres>,
+    _granted: &Granted,
     organization_id: &str,
     job_id: &str,
     actor_user_id: &str,
