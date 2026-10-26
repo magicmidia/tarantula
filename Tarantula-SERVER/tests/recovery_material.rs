@@ -1641,17 +1641,23 @@ async fn no_security_definer_routine_is_executable_by_public_and_the_console_rol
     assert_eq!(
         names,
         [
+            // 0070 (03-T3): `tarantula-server models ...` roda no console.
+            "attach_device_model_evidence_console",
             "consume_recovery_material",
             "issue_recovery_material",
+            "latest_device_model_console",
+            "list_device_models_console",
             // 0050 (02-T9): `tarantula-server pki revoke|status --export-revoked` roda no console.
             "list_revoked_agent_certificates",
+            "publish_device_model_console",
             "record_recovery_material_denial",
             "record_rotation_denial",
             "recovery_actor_identity",
             "recovery_material_console_status",
             "recovery_material_is_active",
             "recovery_material_lock_status",
-            "revoke_agent_certificate_console"
+            "revoke_agent_certificate_console",
+            "set_device_model_maturity_console"
         ]
     );
     // ... and the privileges granted to that role directly (not through PUBLIC).
