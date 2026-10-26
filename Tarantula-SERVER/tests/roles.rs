@@ -268,6 +268,25 @@ async fn the_catalog_is_computed_from_the_enforced_role_table() {
             );
         }
     }
+    // Transport policy (03-T6, DEC-038): every member reads the Telnet switches, administrators
+    // alone change them; enabling a transport is never a grantable permission.
+    for catalog_id in ["organization_administrator", "operator", "reader"] {
+        assert_eq!(
+            permission(find(catalog_id), "transport_policy.read").unwrap()["access"],
+            "allowed",
+            "{catalog_id}"
+        );
+    }
+    assert_eq!(
+        permission(
+            find("organization_administrator"),
+            "transport_policy.manage"
+        )
+        .unwrap()["access"],
+        "allowed"
+    );
+    assert!(permission(find("operator"), "transport_policy.manage").is_none());
+    assert!(permission(find("reader"), "transport_policy.manage").is_none());
     assert!(permission(find("reader"), "asset.create").is_none());
     assert!(permission(find("organization_administrator"), "organization.manage").is_none());
     for administrator_only in [
