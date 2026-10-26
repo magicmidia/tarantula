@@ -1075,6 +1075,69 @@ async fn the_purge_removes_expired_deletions_with_their_dependents_and_nothing_e
     tx.commit().await.unwrap();
 }
 
+/// 03-T12 review: an asset that still has configuration history is skipped by the purge (the
+/// history leaves by retention, 03-T16), and the others of the batch are purged; before, the first
+/// such asset failed the whole call on a foreign key and the installation could never purge again.
+#[tokio::test]
+async fn the_purge_skips_assets_with_configuration_history_instead_of_failing_the_batch() {
+    let _turn = PURGE_TURN.lock().await;
+    let Some(s) = scene().await else { return };
+    let other_org = s.env.org("lifecycle-other").await;
+    let with_state = s.env.deleted_asset(&s.org, &s.admin.id, 91).await;
+    let with_facts = s.env.deleted_asset(&s.org, &s.admin.id, 91).await;
+    let plain = s.env.deleted_asset(&s.org, &s.admin.id, 91).await;
+    let other_with_state = s.env.deleted_asset(&other_org, &s.admin.id, 91).await;
+    let other_plain = s.env.deleted_asset(&other_org, &s.admin.id, 91).await;
+    let mut tx = s.env.owner().await;
+    for (org, asset) in [(&s.org, &with_state), (&other_org, &other_with_state)] {
+        sqlx::query("INSERT INTO tarantula.asset_configuration_state(organization_id,asset_id) VALUES ($1,$2)")
+            .bind(org)
+            .bind(asset)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    sqlx::query("INSERT INTO tarantula.asset_facts(organization_id,asset_id,name,value,observed_at,collection_id) VALUES ($1,$2,'model','\"x\"'::jsonb,now(),$3)")
+        .bind(&s.org)
+        .bind(&with_facts)
+        .bind(vec![0x71_u8; 16])
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+
+    let purged = tarantula_server::assets::purge_deleted_assets(&s.env.db.runtime)
+        .await
+        .expect("history of one asset never fails the purge of the others");
+    assert_eq!(purged, 2, "only the two without history");
+    let remaining = |id: String| {
+        let env = &s.env;
+        async move {
+            let mut tx = env.owner().await;
+            let n: i64 = sqlx::query_scalar("SELECT count(*) FROM tarantula.assets WHERE id=$1")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+            tx.commit().await.unwrap();
+            n
+        }
+    };
+    for gone in [plain, other_plain] {
+        assert_eq!(remaining(gone).await, 0);
+    }
+    for kept in [with_state, with_facts, other_with_state] {
+        assert_eq!(remaining(kept).await, 1, "history keeps the asset");
+    }
+    assert_eq!(
+        tarantula_server::assets::purge_deleted_assets(&s.env.db.runtime)
+            .await
+            .unwrap(),
+        0,
+        "and the next call does not stumble on them either"
+    );
+}
+
 /// Revisão Sênior B1: a grant scoped to a tag must not be escapable by retagging. The operator
 /// cannot change `tags`, `site_id` or `site` of an EXISTING asset (only an administrator can); the
 /// rest of the edit stays open to them, and on creation they may set both.

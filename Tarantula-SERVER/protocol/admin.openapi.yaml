@@ -2697,7 +2697,8 @@ paths:
         previous page (a version of the same asset; anything else is `400 cursor invalid_format`). The
         `raw_sha256` and `normalized_sha256` appear only for administrators (`artifact.read_raw`): the
         hash of a low-entropy configuration confirms a guess. A logically deleted asset is `404`. The weak
-        `ETag` changes whenever anything is ingested for the asset. Read audit (DEC-105):
+        `ETag` changes whenever anything is ingested for the asset, and also with the cursor, the limit
+        and the reader's variant (`a` administrator, `m` member). Read audit (DEC-105):
         `config.versions_listed` only for a global administrator without a vinculo.
       security: [{ bearerAuth: [] }]
       parameters:
@@ -2707,7 +2708,7 @@ paths:
         '200':
           description: One page of versions.
           headers:
-            ETag: { schema: { type: string, example: 'W/"3-1760000000000000-50"' } }
+            ETag: { schema: { type: string, example: 'W/"3-1760000000000000-50-0-m"' } }
           content:
             application/json:
               schema: { $ref: '#/components/schemas/ConfigVersionPage' }
@@ -2725,8 +2726,10 @@ paths:
       operationId: getAssetVersion
       summary: One configuration version (03-T12)
       description: >-
-        Same visibility as the list. A version is immutable: the strong `ETag` is its id (with the
-        suffix `-a` for the administrators' richer body). A version that does not exist, belongs to
+        Same visibility as the list. A version is immutable, but its body is not constant: `current`
+        moves when a newer version takes over and administrators see more. The strong `ETag` is the
+        id of the version with the suffix `-a` for the administrators' richer body and `-c` while it is
+        the current version. A version that does not exist, belongs to
         another asset or to another organization is `404`, whatever the caller can see.
       security: [{ bearerAuth: [] }]
       responses:

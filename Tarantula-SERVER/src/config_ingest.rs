@@ -7,16 +7,22 @@
 //! and, in that ONE transaction, records the collection, the version if there is a new one, the
 //! facts, the projection of the asset, the observed status, the audit and the outbox event.
 //!
-//! Rules (all of them also enforced by the database, `ingest_config_collection`, migration 0150):
+//! Rules (all of them also enforced by the database, `ingest_config_collection`, migrations 0150 and
+//! 0151):
 //! * **Same content, no version.** A success whose normalized SHA-256 equals that of the version in
 //!   force at its observed instant is recorded as a collection (`unchanged`) and only refreshes the
 //!   freshness (`last_collected_at`); the backup happened, nothing new exists (REQ-018).
 //! * **Late arrival never regresses.** Versions are ordered by observed time (then arrival). A
 //!   report observed before the newest recorded one is stored (history is never lost) but cannot
 //!   replace the current version, the freshness, the last-attempt status, a newer fact or the
-//!   observed status of the asset.
+//!   observed status of the asset. The current version moves only when the report is observed at
+//!   or after the freshest SUCCESSFUL collection.
+//! * **The AGENT is the receipt's, not the payload's.** `agent_id` is mandatory and comes from the
+//!   authenticated session / event receipt; a payload that names another one is refused. A report
+//!   is identified by `(organization, AGENT, report_id)`.
 //! * **Replay is one effect.** `report_id` identifies the report: the same id and content returns the
-//!   first result (`replayed`), the same id with other content is `ReportConflict`.
+//!   first result (`replayed`), the same id with other content (or for another asset) is
+//!   `ReportConflict`.
 //! * **A failure is visible.** It is recorded, degrades the observed status (`auth_failed` for
 //!   credential problems, `collection_failed` otherwise), is audited and queued; it is never a
 //!   success. Results are accepted for a suspended organization too (DEC-070/071: accepted work
@@ -63,7 +69,8 @@ pub struct CollectionReport {
     pub asset_id: String,
     /// Identity of the report (the AGENT event id in hex, or `<job>:<attempt>`).
     pub report_id: String,
-    pub agent_id: Option<[u8; 16]>,
+    /// The AGENT of the authenticated session / event receipt (never read from a payload).
+    pub agent_id: [u8; 16],
     pub job_id: Option<String>,
     pub observed_at_unix_seconds: i64,
     pub duration_ms: Option<u32>,
@@ -96,8 +103,12 @@ pub enum IngestError {
     Invalid(&'static str),
     /// The asset does not exist in the organization.
     AssetNotFound,
-    /// The AGENT identity or its binding to the organization is not active.
+    /// The AGENT identity or its binding to the organization is not active (or no receipt names it).
     AgentNotBound,
+    /// The job the report names is not a job of the organization.
+    JobNotFound,
+    /// The asset is logically deleted: it takes no new result.
+    AssetDeleted,
     /// The transaction's organization context is not the organization of the report.
     ContextMismatch,
     /// A representation the new version needs is not committed yet: retry after the upload.
@@ -115,6 +126,8 @@ impl IngestError {
             Self::Invalid(_) => "invalid_report",
             Self::AssetNotFound => "asset_not_found",
             Self::AgentNotBound => "agent_not_bound",
+            Self::JobNotFound => "job_not_found",
+            Self::AssetDeleted => "asset_deleted",
             Self::ContextMismatch => "context_mismatch",
             Self::ArtifactsPending => "artifact_pending",
             Self::UnknownModel => "unknown_model",
@@ -263,6 +276,13 @@ impl CollectionReport {
         if !(0..=4_102_444_800).contains(&self.observed_at_unix_seconds) {
             return Err(IngestError::Invalid("observed_at_unix_seconds"));
         }
+        // The column is a 32-bit integer: a larger value is refused, never stored as NULL.
+        if self
+            .duration_ms
+            .is_some_and(|ms| i32::try_from(ms).is_err())
+        {
+            return Err(IngestError::Invalid("duration_ms"));
+        }
         match &self.result {
             CollectionResult::Failed { error_code } if !is_code(error_code) => {
                 Err(IngestError::Invalid("error_code"))
@@ -315,7 +335,7 @@ impl CollectionReport {
             self.organization_id,
             self.asset_id,
             self.report_id,
-            self.agent_id.map(|id| hex(&id)),
+            hex(&self.agent_id),
             self.job_id,
             self.observed_at_unix_seconds,
             self.duration_ms,
@@ -380,8 +400,13 @@ fn decode_agent(text: &str) -> Option<[u8; 16]> {
 }
 
 impl CollectionReport {
-    /// The event payload for the organization `organization_id` established by the receipt.
-    pub fn from_payload(organization_id: &str, payload: &[u8]) -> Result<Self, IngestError> {
+    /// The event payload for the organization and the AGENT established by the receipt. A payload
+    /// that names another AGENT is refused: the sender does not choose who it is.
+    pub fn from_payload(
+        organization_id: &str,
+        agent_id: [u8; 16],
+        payload: &[u8],
+    ) -> Result<Self, IngestError> {
         let json = payload
             .strip_prefix(PAYLOAD_PREFIX)
             .ok_or(IngestError::Invalid("payload"))?;
@@ -393,10 +418,11 @@ impl CollectionReport {
                 .and_then(decode_sha256)
                 .ok_or(IngestError::Invalid(field))
         };
-        let agent_id = match wire.agent_id.as_deref() {
-            None => None,
-            Some(text) => Some(decode_agent(text).ok_or(IngestError::Invalid("agent_id"))?),
-        };
+        if let Some(text) = wire.agent_id.as_deref()
+            && decode_agent(text) != Some(agent_id)
+        {
+            return Err(IngestError::Invalid("agent_id"));
+        }
         let result = match wire.outcome.as_str() {
             "succeeded" => {
                 if wire.error_code.is_some() {
@@ -439,6 +465,20 @@ impl CollectionReport {
         Ok(report)
     }
 
+    /// The `report_id` of a payload, before the AGENT is known (the consumer looks the AGENT up by it).
+    pub fn report_id_of(payload: &[u8]) -> Result<String, IngestError> {
+        #[derive(Deserialize)]
+        struct Head {
+            report_id: String,
+        }
+        let json = payload
+            .strip_prefix(PAYLOAD_PREFIX)
+            .ok_or(IngestError::Invalid("payload"))?;
+        serde_json::from_slice::<Head>(json)
+            .map(|head| head.report_id)
+            .map_err(|_| IngestError::Invalid("payload"))
+    }
+
     pub fn to_payload(&self) -> Vec<u8> {
         let (outcome, error_code, collected) = match &self.result {
             CollectionResult::Failed { error_code } => ("failed", Some(error_code.clone()), None),
@@ -447,7 +487,7 @@ impl CollectionReport {
         let wire = Wire {
             asset_id: self.asset_id.clone(),
             report_id: self.report_id.clone(),
-            agent_id: self.agent_id.map(|id| hex(&id)),
+            agent_id: Some(hex(&self.agent_id)),
             job_id: self.job_id.clone(),
             observed_at_unix_seconds: self.observed_at_unix_seconds,
             duration_ms: self.duration_ms,
@@ -484,7 +524,10 @@ fn map_database(error: &sqlx::Error) -> IngestError {
         Some("PTA20") => IngestError::ContextMismatch,
         Some("PTA23") => IngestError::ArtifactsPending,
         Some("PTA24") => IngestError::UnknownModel,
-        Some("PTA25") => IngestError::ReportConflict,
+        // The report id of this AGENT is taken (the unique key decided a race between two assets).
+        Some("PTA25" | "23505") => IngestError::ReportConflict,
+        Some("PTA26") => IngestError::JobNotFound,
+        Some("PTA27") => IngestError::AssetDeleted,
         _ => IngestError::Database,
     }
 }
@@ -524,10 +567,10 @@ pub async fn ingest(
     .bind(&report.asset_id)
     .bind(&report.report_id)
     .bind(report.digest().as_slice())
-    .bind(report.agent_id.as_ref().map(|id| id.as_slice()))
+    .bind(report.agent_id.as_slice())
     .bind(report.job_id.as_deref())
     .bind(report.observed_at_unix_seconds)
-    .bind(report.duration_ms.and_then(|ms| i32::try_from(ms).ok()))
+    .bind(report.duration_ms.and_then(|ms| i32::try_from(ms).ok())) // validated above
     .bind(error_code)
     .bind(collected.map(|c| c.model_sha256.as_slice()))
     .bind(collected.map(|c| c.raw_sha256.as_slice()))
@@ -553,25 +596,19 @@ pub async fn ingest(
     Ok(ingested)
 }
 
-/// Audit and outbox event of what changed, in the same transaction as the change. A collection that
-/// found nothing new is neither audited nor announced: it is the collection row itself.
+/// Outbox event of what changed, in the same transaction as the change (the audit is written by the
+/// routine itself). A collection that found nothing new is neither audited nor announced: it is the
+/// collection row itself.
 async fn announce(
     transaction: &mut Transaction<'_, Postgres>,
     report: &CollectionReport,
     ingested: &Ingested,
 ) -> Result<(), IngestError> {
     let collection = hex(&ingested.collection_id);
-    let (action, outcome, details, event_type, dedupe_key, payload) =
+    let (event_type, dedupe_key, payload) =
         match (ingested.outcome, ingested.version_id, &report.result) {
             (Outcome::Changed, Some(version), _) => {
                 let version = hex(&version);
-                let details = json!({
-                    "asset_id": report.asset_id,
-                    "version_id": version,
-                    "collection_id": collection,
-                    "sequence": ingested.sequence_number,
-                    "late": ingested.late,
-                });
                 // Identifiers and state only: never the raw or the normalized hash (B7, 03-T11).
                 let payload = json!({
                     "asset_id": report.asset_id,
@@ -584,20 +621,11 @@ async fn announce(
                 });
                 (
                     "config.version_created",
-                    "completed",
-                    details,
-                    "config.version_created",
                     format!("config_version:{version}"),
                     payload,
                 )
             }
             (Outcome::Failed, _, CollectionResult::Failed { error_code }) => {
-                let details = json!({
-                    "asset_id": report.asset_id,
-                    "collection_id": collection,
-                    "error_code": error_code,
-                    "late": ingested.late,
-                });
                 let payload = json!({
                     "asset_id": report.asset_id,
                     "collection_id": collection,
@@ -607,23 +635,12 @@ async fn announce(
                 });
                 (
                     "config.collection_failed",
-                    "failed",
-                    details,
-                    "config.collection_failed",
                     format!("config_collection:{collection}"),
                     payload,
                 )
             }
             _ => return Ok(()),
         };
-    sqlx::query("INSERT INTO tarantula.audit_events(actor_user_id,organization_id,action,outcome,correlation_id,details) VALUES (NULL,$1,$2,$3,gen_random_uuid()::text,$4)")
-        .bind(&report.organization_id)
-        .bind(action)
-        .bind(outcome)
-        .bind(details)
-        .execute(&mut **transaction)
-        .await
-        .map_err(|_| IngestError::Database)?;
     outbox::enqueue(
         transaction,
         &NewEvent {
@@ -647,7 +664,10 @@ async fn announce(
 /// Inbox handler for `TARANTULA_AGENT_COLLECTION_V1` events: with `outbox::apply` (consumer
 /// [`CONSUMER`]) a redelivered message produces no second effect, and the report id protects the
 /// replay of the same report that arrives under another message id. The organization is the one of
-/// the message (the subject the broker wrote), never a field of the payload.
+/// the message (the subject the broker wrote), never a field of the payload; the AGENT is the one
+/// of the durable receipt of the AGENT event whose id is the `report_id` (a message with no such
+/// receipt names nobody and is refused). Reports of the other form (`<job>:<attempt>`) travel the
+/// AGENT session, which knows its own identity.
 pub struct CollectionConsumer;
 
 impl Handler for CollectionConsumer {
@@ -656,7 +676,19 @@ impl Handler for CollectionConsumer {
         transaction: &mut Transaction<'_, Postgres>,
         event: &Event,
     ) -> Result<(), HandlerError> {
-        let report = CollectionReport::from_payload(&event.organization_id, &event.payload)
+        let report_id = CollectionReport::report_id_of(&event.payload)
+            .map_err(|error| HandlerError(error.code()))?;
+        let agent: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT tarantula.collection_event_agent($1,$2)")
+                .bind(&event.organization_id)
+                .bind(&report_id)
+                .fetch_one(&mut **transaction)
+                .await
+                .map_err(|error| HandlerError(map_database(&error).code()))?;
+        let agent = agent
+            .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok())
+            .ok_or(HandlerError(IngestError::AgentNotBound.code()))?;
+        let report = CollectionReport::from_payload(&event.organization_id, agent, &event.payload)
             .map_err(|error| HandlerError(error.code()))?;
         ingest(transaction, &report)
             .await
@@ -684,7 +716,7 @@ mod tests {
             organization_id: "org-1".to_owned(),
             asset_id: "asset-1".to_owned(),
             report_id: "event:1".to_owned(),
-            agent_id: Some([9; 16]),
+            agent_id: [9; 16],
             job_id: Some("job-1".to_owned()),
             observed_at_unix_seconds: 1_700_000_000,
             duration_ms: Some(1200),
@@ -697,17 +729,18 @@ mod tests {
         let original = report(CollectionResult::Succeeded(collected()));
         let payload = original.to_payload();
         assert!(payload.starts_with(PAYLOAD_PREFIX));
-        let decoded = CollectionReport::from_payload("org-1", &payload).expect("decodes");
+        let decoded = CollectionReport::from_payload("org-1", [9; 16], &payload).expect("decodes");
         assert_eq!(decoded, original);
         // The same payload under another organization is another report: the digest follows it.
-        let other = CollectionReport::from_payload("org-2", &payload).expect("decodes");
+        let other = CollectionReport::from_payload("org-2", [9; 16], &payload).expect("decodes");
         assert_eq!(other.organization_id, "org-2");
         assert_ne!(other.digest(), original.digest());
         let failed = report(CollectionResult::Failed {
             error_code: "auth_failed".to_owned(),
         });
         assert_eq!(
-            CollectionReport::from_payload("org-1", &failed.to_payload()).expect("decodes"),
+            CollectionReport::from_payload("org-1", [9; 16], &failed.to_payload())
+                .expect("decodes"),
             failed
         );
     }
@@ -715,7 +748,7 @@ mod tests {
     #[test]
     fn malformed_payloads_fail_closed() {
         let good = report(CollectionResult::Succeeded(collected())).to_payload();
-        assert!(CollectionReport::from_payload("org-1", b"{}").is_err());
+        assert!(CollectionReport::from_payload("org-1", [9; 16], b"{}").is_err());
         // An unknown field, a missing hash, a failure carrying content, a success carrying an error.
         let json = |text: &str| {
             let mut payload = PAYLOAD_PREFIX.to_vec();
@@ -725,6 +758,7 @@ mod tests {
         assert!(
             CollectionReport::from_payload(
                 "org-1",
+                [9; 16],
                 &json(r#"{"asset_id":"a","report_id":"r","observed_at_unix_seconds":1,"outcome":"failed","error_code":"x","organization_id":"other"}"#)
             )
             .is_err(),
@@ -733,6 +767,7 @@ mod tests {
         assert!(
             CollectionReport::from_payload(
                 "org-1",
+                [9; 16],
                 &json(r#"{"asset_id":"a","report_id":"r","observed_at_unix_seconds":1,"outcome":"succeeded"}"#)
             )
             .is_err()
@@ -740,6 +775,7 @@ mod tests {
         assert!(
             CollectionReport::from_payload(
                 "org-1",
+                [9; 16],
                 &json(&format!(
                     r#"{{"asset_id":"a","report_id":"r","observed_at_unix_seconds":1,"outcome":"failed","error_code":"x","raw_sha256":"{}"}}"#,
                     "0".repeat(64)
@@ -747,7 +783,7 @@ mod tests {
             )
             .is_err()
         );
-        assert!(CollectionReport::from_payload("org-1", &good).is_ok());
+        assert!(CollectionReport::from_payload("org-1", [9; 16], &good).is_ok());
     }
 
     #[test]
@@ -780,6 +816,38 @@ mod tests {
         assert!(with("model", json!([[[[1]]]])).is_err(), "depth");
         let many: Vec<Value> = (0..=MAX_FACT_ITEMS).map(|n| json!(n)).collect();
         assert!(with("model", Value::Array(many)).is_err());
+    }
+
+    #[test]
+    fn the_agent_is_the_receipts_and_a_payload_cannot_choose_another() {
+        let payload = report(CollectionResult::Failed {
+            error_code: "x".to_owned(),
+        })
+        .to_payload();
+        // The payload names [9; 16]: another receipt agent refuses it.
+        assert_eq!(
+            CollectionReport::from_payload("org-1", [8; 16], &payload),
+            Err(IngestError::Invalid("agent_id"))
+        );
+        // Without the field the receipt's agent is the report's.
+        let mut json = PAYLOAD_PREFIX.to_vec();
+        json.extend_from_slice(
+            br#"{"asset_id":"a","report_id":"r","observed_at_unix_seconds":1,"outcome":"failed","error_code":"x"}"#,
+        );
+        let decoded = CollectionReport::from_payload("org-1", [8; 16], &json).expect("decodes");
+        assert_eq!(decoded.agent_id, [8; 16]);
+        assert_eq!(CollectionReport::report_id_of(&json).as_deref(), Ok("r"));
+    }
+
+    #[test]
+    fn a_duration_that_does_not_fit_the_column_is_refused_not_dropped() {
+        let mut long = report(CollectionResult::Failed {
+            error_code: "x".to_owned(),
+        });
+        long.duration_ms = Some(i32::MAX as u32);
+        assert!(long.validate().is_ok());
+        long.duration_ms = Some(i32::MAX as u32 + 1);
+        assert_eq!(long.validate(), Err(IngestError::Invalid("duration_ms")));
     }
 
     #[test]
