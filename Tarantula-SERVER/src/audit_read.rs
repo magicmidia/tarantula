@@ -84,6 +84,15 @@ const DETAIL_KEYS: &[&str] = &[
     "origin",                   // recovery_material.*
     "reason",                   // account.recovery_denied, password_change.denied_*
     "scope",                    // audit.read
+    "model_id",                 // model.*
+    "version",                  // model.published
+    "model_sha256",             // model.*
+    "entry",                    // model.evidence_attached, model.maturity_changed
+    "kind",                     // model.evidence_attached
+    "outcome",                  // model.evidence_attached
+    "evidence_id",              // model.evidence_attached, model.maturity_changed
+    "result_sha256",            // model.evidence_attached
+    "actor",                    // model.* (the console, no user session)
 ];
 
 /// A value that is safe to show: a scalar, or a short list of short scalars. Objects and long text

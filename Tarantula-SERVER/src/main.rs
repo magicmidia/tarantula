@@ -27,10 +27,14 @@ async fn run() -> Result<(), Box<dyn Error>> {
             let args: Vec<String> = env::args().skip(2).collect();
             tarantula_server::pki::cli::run(&args).await
         }
+        Some("models") => {
+            let args: Vec<String> = env::args().skip(2).collect();
+            tarantula_server::models::cli::run(&args).await
+        }
         Some("serve") => serve().await,
         _ => {
             eprintln!(
-                "Usage: tarantula-server <migrate|bootstrap|recover-account|recover-with-material|rotate-recovery-material|pki|serve>"
+                "Usage: tarantula-server <migrate|bootstrap|recover-account|recover-with-material|rotate-recovery-material|pki|models|serve>"
             );
             process::exit(2);
         }
