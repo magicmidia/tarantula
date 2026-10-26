@@ -31,6 +31,8 @@ tokio = { version = "=1.53.3", features = ["rt-multi-thread", "macros", "net", "
 rustls = { version = "=0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
 zeroize = { version = "=1.9.1", features = ["alloc"] }
+# 03-T8 (P-01): bloco AES para o CFB-128 do SNMPv3/RFC 3826. Mesma versao ja no lockfile (via aes-siv/rkik-nts); `ring` nao expoe AES cru.
+aes = { version = "=0.8.4", features = ["zeroize"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.190"

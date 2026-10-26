@@ -16,6 +16,7 @@ mod expect;
 mod facts;
 mod normalize;
 mod sanitize;
+pub mod snmp;
 
 use std::{
     collections::{BTreeMap, VecDeque},
