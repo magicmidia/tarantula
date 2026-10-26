@@ -1,0 +1,7 @@
+{
+  "versao_fixture": "1",
+  "origem": "sintetica; colunas de lldpRemTable (IEEE 802.1AB, MIB LLDP-MIB) com vizinhos ficticios",
+  "neighbors": [
+    {"localPortNum": 1, "index": 1, "chassisId": "0000.5e00.5401", "portId": "Gi0/2", "portDesc": "uplink-sim", "sysName": "SIM-CORE-01"}
+  ]
+}

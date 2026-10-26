@@ -1,0 +1,16 @@
+Version: FortiGate-SIMULATED v7.4.0 build0000 (sintetico)
+Virus-DB: 1.00000(2026-10-01 00:00)
+Extended DB: 1.00000(2026-10-01 00:00)
+Hostname: SIM-FGT-01
+Serial-Number: FGSIM0000000001 (sintetico)
+Operation Mode: NAT
+Current virtual domain: root
+Max number of virtual domains: 10
+Virtual domains status: 1 in NAT mode, 0 in TP mode
+Virtual domain configuration: disable
+FIPS-CC mode: disable
+Current HA mode: standalone
+Branch point: 0000
+Release Version Information: GA (simulado)
+System time: Fri Oct 23 09:00:00 2026 (sintetico)
+Last reboot: Thu Oct 22 18:30:00 2026 (sintetico)

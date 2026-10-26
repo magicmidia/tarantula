@@ -1,3 +1,4 @@
+pub mod agent_admin;
 pub mod agent_enroll_http;
 pub mod agent_enrollment;
 pub mod agents;

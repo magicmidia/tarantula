@@ -111,6 +111,7 @@ pub fn router(state: AppState) -> Router {
         .route("/healthz/ready", get(readiness))
         .route("/api/v1", get(api_info))
         .nest("/api/v1", crate::auth::routes())
+        .nest("/api/v1", crate::agent_admin::routes())
         .nest("/api/v1", crate::agent_enrollment::routes())
         .nest("/api/v1", crate::assets::routes())
         .nest("/api/v1", crate::assets_csv::routes())

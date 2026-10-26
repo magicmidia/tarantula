@@ -1,0 +1,37 @@
+set version 23.4R1-SIM
+set system host-name SIM-JNPR-01
+set system domain-name sim.tarantula.test
+set system name-server 192.0.2.53
+set system time-zone UTC
+set system login user tsim class super-user
+set system login user tsim authentication ssh-rsa "REDACTED-SIM-CHAVE-PUBLICA"
+set system services ssh protocol-version v2
+set system services ssh root-login deny
+set system services netconf ssh
+set system services snmp
+set system syslog user * any emergency
+set system ntp server 192.0.2.123
+set interfaces ge-0/0/0 description "LINK-CORE-01 (sintetico)"
+set interfaces ge-0/0/0 unit 0 family inet address 192.0.2.2/30
+set interfaces ge-0/0/1 description "LAN-SIM"
+set interfaces ge-0/0/1 unit 0 family inet address 198.51.100.2/24
+set interfaces lo0 unit 0 family inet address 203.0.113.2/32
+set routing-options router-id 203.0.113.2
+set routing-options static route 0.0.0.0/0 next-hop 192.0.2.1
+set protocols ospf area 0.0.0.0 interface lo0.0 passive
+set protocols ospf area 0.0.0.0 interface ge-0/0/0.0
+set protocols lldp interface all
+set protocols lldp-med interface all
+set policy-options prefix-list REDE-TESTE 198.51.100.0/24
+set policy-options policy-statement EXPORTA-TESTE term 1 from prefix-list REDE-TESTE
+set policy-options policy-statement EXPORTA-TESTE term 1 then accept
+set firewall family inet filter PROTEGE-GERENCIA term permite-ssh from source-address 198.51.100.0/24
+set firewall family inet filter PROTEGE-GERENCIA term permite-ssh from protocol tcp
+set firewall family inet filter PROTEGE-GERENCIA term permite-ssh from destination-port ssh
+set firewall family inet filter PROTEGE-GERENCIA term permite-ssh then accept
+set firewall family inet filter PROTEGE-GERENCIA term resto then discard
+set security zones security-zone TRUST interfaces ge-0/0/1.0 host-inbound-traffic system-services ssh
+set security zones security-zone UNTRUST interfaces ge-0/0/0.0 host-inbound-traffic system-services ping
+set snmp community REDACTED-SIM-RO authorization read-only
+set snmp location LABORATORIO-SIMULADO
+set snmp contact equipe-teste@sim.tarantula.test

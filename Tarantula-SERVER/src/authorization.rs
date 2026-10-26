@@ -9,9 +9,14 @@
 //! Observable outcomes, identical for every capability:
 //! - organization the caller cannot see (no active vinculo, RLS) or nonexistent: `404`;
 //! - organization suspended (DEC-067), no permission for the role, or no covering grant: `403`;
-//! - global administrator: always allowed (DEC-060/067); `Access::member` tells the handler whether
-//!   the access came through an active vinculo, because only vinculo-less access is audited on
-//!   reads (DEC-105).
+//! - global administrator: allowed for every ADMINISTRATIVE capability (DEC-060/067);
+//!   `Access::member` tells the handler whether the access came through an active vinculo, because
+//!   only vinculo-less access is audited on reads (DEC-105);
+//! - operations on equipment (`Capability::is_operation`: collection, discovery, terminal, change)
+//!   need an explicit grant from EVERY role, the global administrator and the organization
+//!   administrator included (DEC-074, DEC-126 #4). A grant belongs to an active vinculo of an
+//!   operator or of an organization administrator (the global administrator needs one of its own in
+//!   that organization), is issued by ANOTHER administrator, and dies with the vinculo or the role.
 
 use sqlx::{Postgres, Transaction};
 
@@ -58,6 +63,12 @@ pub enum Capability {
     OrganizationManage,
     /// Reading the audit trail of an organization (01R-T9, DEC-121): administrators only.
     AuditRead,
+    /// Listing and reading the AGENTs bound to the organization, with their presence (02-T16):
+    /// every member, readers included.
+    AgentRead,
+    /// Changing what the organization records about its AGENTs (the label; revocation and the
+    /// lifecycle follow on this capability): administrators only.
+    AgentManage,
     CollectionRun,
     DiscoveryRun,
     TerminalOpen,
@@ -77,8 +88,10 @@ impl Capability {
         }
     }
 
-    /// Operations on equipment (as opposed to administering records). Even the global
-    /// administrator does not run them in a suspended organization (DEC-067, Revisão Sênior M3).
+    /// Operations on equipment (as opposed to administering records). DEC-126 #4: they need an
+    /// explicit grant (capability, scope, validity, active vinculo, active organization) from EVERY
+    /// role, the global administrator and the organization administrator included; and not even
+    /// that in a suspended organization (DEC-067, Revisão Sênior M3).
     pub fn is_operation(self) -> bool {
         matches!(
             self,
@@ -104,6 +117,8 @@ impl Capability {
             Self::PolicyManage => "policy.manage",
             Self::OrganizationManage => "organization.manage",
             Self::AuditRead => "audit.read",
+            Self::AgentRead => "agent.read",
+            Self::AgentManage => "agent.manage",
             Self::CollectionRun => "collection.run",
             Self::DiscoveryRun => "discovery.run",
             Self::TerminalOpen => "terminal.open",
@@ -111,7 +126,7 @@ impl Capability {
         }
     }
 
-    pub const ALL: [Capability; 19] = [
+    pub const ALL: [Capability; 21] = [
         Self::AssetRead,
         Self::AssetCreate,
         Self::AssetUpdate,
@@ -127,6 +142,8 @@ impl Capability {
         Self::PolicyManage,
         Self::OrganizationManage,
         Self::AuditRead,
+        Self::AgentRead,
+        Self::AgentManage,
         Self::CollectionRun,
         Self::DiscoveryRun,
         Self::TerminalOpen,
@@ -176,13 +193,14 @@ pub enum RoleRule {
     Denied,
 }
 
-/// The role table for members of an organization. The global administrator is not a row here:
-/// `require` admits it for everything (audited when it acts without a vinculo).
+/// The role table for members of an organization. For administrative (non-operation) capabilities
+/// the global administrator is not a row here: `require` admits it (audited when it acts without a
+/// vinculo). For operations it IS subject to this table through its own vinculo (DEC-126 #4).
 pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
     use Capability::*;
     use OrganizationRole::*;
     match (role, capability) {
-        (_, AssetRead | SiteRead) => RoleRule::Allowed,
+        (_, AssetRead | SiteRead | AgentRead) => RoleRule::Allowed,
         (
             OrganizationAdministrator,
             AssetCreate | AssetUpdate | AssetDelete | AssetRestore | AssetReclassify
@@ -191,20 +209,30 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
         | (
             OrganizationAdministrator,
             SiteManage | StatusScheduleManage | OperatorGrantManage | MembershipManage
-            | PolicyManage | AuditRead,
+            | PolicyManage | AuditRead | AgentManage,
         )
         | (Operator, AssetCreate | AssetUpdate) => RoleRule::Allowed,
         (Operator, AssetDelete | AssetRestore) => {
             RoleRule::NeedsGrant(GrantCapability::AssetDelete)
         }
-        (Operator, CollectionRun) => RoleRule::NeedsGrant(GrantCapability::CollectionRun),
-        (Operator, DiscoveryRun) => RoleRule::NeedsGrant(GrantCapability::DiscoveryRun),
-        (Operator, TerminalOpen) => RoleRule::NeedsGrant(GrantCapability::TerminalOpen),
-        (Operator, ChangeApply) => RoleRule::NeedsGrant(GrantCapability::ChangeApply),
-        // Reader never mutates. Administrators do not run operations by role (the matrix row is
-        // still TBD in CONTRATO-OND-01): fail closed. Creating, suspending or renaming organizations
-        // belongs to the global administrator alone (DEC-073); an administrator manages the policies
-        // of THEIR organization (Gerente decision on DEC-073/075).
+        // DEC-126 #4 (reverts the administrator shortcut): operating equipment needs an explicit
+        // grant from the operator AND from the organization administrator. Nobody grants to
+        // themself, so a second administrator decides.
+        (Operator | OrganizationAdministrator, CollectionRun) => {
+            RoleRule::NeedsGrant(GrantCapability::CollectionRun)
+        }
+        (Operator | OrganizationAdministrator, DiscoveryRun) => {
+            RoleRule::NeedsGrant(GrantCapability::DiscoveryRun)
+        }
+        (Operator | OrganizationAdministrator, TerminalOpen) => {
+            RoleRule::NeedsGrant(GrantCapability::TerminalOpen)
+        }
+        (Operator | OrganizationAdministrator, ChangeApply) => {
+            RoleRule::NeedsGrant(GrantCapability::ChangeApply)
+        }
+        // Reader never mutates. Creating, suspending or renaming organizations belongs to the
+        // global administrator alone (DEC-073); an administrator manages the policies of THEIR
+        // organization (Gerente decision on DEC-073/075).
         _ => RoleRule::Denied,
     }
 }
@@ -331,19 +359,18 @@ pub async fn require(
     let Some((status, role)) = row else {
         return Err(Problem::not_found());
     };
-    if subject.global {
+    if subject.global && !capability.is_operation() {
         // The global administrator keeps administrative access to a suspended organization
-        // (DEC-060/067) but runs no operation on equipment there. Whether the global administrator
-        // may run operations without a grant at all is an open product question (CONTRATO-OND-01).
-        if status != "active" && capability.is_operation() {
-            return Err(Problem::forbidden());
-        }
-        // A suspended organization does not make the grant an active membership (DEC-060/067).
+        // (DEC-060/067). A suspended organization does not make the grant an active membership.
         return Ok(Access {
             member: role.is_some() && status == "active",
             grant_id: None,
         });
     }
+    // From here on there is no shortcut, for the global administrator either (DEC-126 #4): an
+    // operation on equipment needs an active organization, an active vinculo of the subject in it
+    // whose role can hold grants, and a grant that covers the target. Without a vinculo the answer
+    // is 403 (the organization is visible to a global administrator, so it is not a 404).
     if status != "active" {
         return Err(Problem::forbidden());
     }

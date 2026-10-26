@@ -1,109 +1,144 @@
-# Laboratório de simuladores (L1 PKI de teste, L2 NATS JetStream e toxiproxy)
+# Laboratório de simuladores (L1 PKI de teste, L2 NATS/toxiproxy, L3 personas de equipamento)
 
-Infraestrutura de **teste descartável** do roadmap (§4.2, L1 e L2; DEC-113). Dados sintéticos, somente
+Infraestrutura de **teste descartável** do roadmap (§4.2; DEC-113; DEC-126). Dados sintéticos, somente
 `127.0.0.1`, nenhum acesso à rede real, a ativos reais ou a equipamentos. Não produz evidência E4/E5
 (`docs/superpowers/plans/2026-10-22-roadmap-produto-completo.md`, §0.2) e não substitui a matriz de plataformas.
-Os simuladores de equipamento (SSH, Telnet, SNMP, REST) não estão aqui: ver `docs/desenvolvimento/LAB-SIMULADORES.md`.
+Simulador **não certifica** suporte a equipamento real: o resultado é "validado em simulador", nunca "suportado".
+Fixtures (`fixtures/<persona>/`) são texto sintético; ao comparar no Windows, a comparação usa fim de linha LF
+(ver LAB-SIMULADORES.md §8.5).
+Decisões e resultados do L3: `docs/desenvolvimento/LAB-SIMULADORES.md`.
 
 ## Arquivos (versionados em `docs/desenvolvimento/lab-sim/`)
 
 | Arquivo | Função |
 |---|---|
-| `lab-sim.ps1` | Wrapper PowerShell fino; delega a `lab_sim.py` com `python -X utf8`. |
-| `lab_sim.py` | Biblioteca padrão. Comandos `up`, `down [--purge]`, `status`, `pki [--regenerate \| --verify]`, `smoke`. |
-| `smoke_test.py` | Teste de fumaça (stdlib, só 127.0.0.1): NATS/JetStream e toxiproxy. |
-| `pki-gen.sh` | Roda **dentro** do contêiner openssl: gera e verifica a PKI de teste. Sem rede (`--network none`). |
-| `ca.cnf` | Configuração openssl da PKI de teste (CAs, extensões, identidades de AGENT). |
+| `lab-sim.ps1` | Wrapper PowerShell fino; delega a `lab_sim.py` com `python -X utf8 -B`. |
+| `lab_sim.py` | Biblioteca padrão: `up [--telnet]`, `down [--purge] [--images]`, `status`, `pki [--regenerate \| --verify]`, `smoke`, `smoke-sim [--telnet]`, `fault latency\|cut\|restore\|status --proxy NOME [--ms N]`, `evidence [--telnet]`. |
+| `smoke_test.py` | Teste de fumaça de NATS/JetStream e toxiproxy (L2). |
+| `smoke_sim.py` | Teste de fumaça das personas (SSH, Telnet, REST, SNMP, falhas, isolamento). `--json` para relatório. |
+| `run_evidence.py` | Roda `test_engine.py` e `smoke_sim.py --json` e grava `evidence/<UTC>-sim.json` (sem segredos). |
+| `test_engine.py` | Autoteste do motor de persona e do IAC do Telnet, sem contêiner. |
+| `pki-gen.sh`, `ca.cnf` | PKI de teste gerada dentro de contêiner openssl, sem rede. |
+| `images/debian/` | `Containerfile` (imagem única, base e pacotes fixados), `entrypoint.sh`, `ssh/sshd_config.{base,modern,legacy,pubkey}`. |
+| `personas/` | `engine.py` (motor de CLI compartilhado por SSH e Telnet), `ssh-persona.sh`, `telnet_server.py`, `rest_fortios.py`, `rest_aoscx.py`, `render_snmpd.py`, `snmp_passpersist.py`. |
+| `clientes/snmp_v2c_probe.py` | Sonda SNMP v2c (BER próprio, stdlib) executada dentro da rede interna. |
+| `fixtures/<persona>/` | Saídas esperadas (manifest JSON + arquivos de texto/JSON). Sintéticas, a partir de documentação pública. |
+| `evidence/` | Relatórios JSON das execuções de `run_evidence.py`. |
+
+Segredos de teste ficam em `.local\lab-sim\sim\<persona>\secret.env` (gerados por `lab_sim.py`, ignorados pelo Git;
+regra `/.local/`). Chave de cliente de teste em `.local\lab-sim\sim\clients\`. Nada disso entra na imagem.
 
 ## Uso (raiz do repositório)
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File docs\desenvolvimento\lab-sim\lab-sim.ps1 up
+powershell -NoProfile -ExecutionPolicy Bypass -File docs\desenvolvimento\lab-sim\lab-sim.ps1 up -Telnet
 powershell -NoProfile -ExecutionPolicy Bypass -File docs\desenvolvimento\lab-sim\lab-sim.ps1 smoke
-powershell -NoProfile -ExecutionPolicy Bypass -File docs\desenvolvimento\lab-sim\lab-sim.ps1 pki
-powershell -NoProfile -ExecutionPolicy Bypass -File docs\desenvolvimento\lab-sim\lab-sim.ps1 status
+powershell -NoProfile -ExecutionPolicy Bypass -File docs\desenvolvimento\lab-sim\lab-sim.ps1 smoke-sim
 powershell -NoProfile -ExecutionPolicy Bypass -File docs\desenvolvimento\lab-sim\lab-sim.ps1 down
 ```
 
-Equivalente direto: `python -X utf8 docs\desenvolvimento\lab-sim\lab_sim.py <comando>`.
+Equivalente direto: `python -X utf8 -B docs\desenvolvimento\lab-sim\lab_sim.py <comando>`.
 
-- `up` é idempotente: cria o que falta, reinicia o que estiver parado e não recria o que existe. Não inicia a
-  máquina Podman (se estiver desligada, o comando para e pede `podman machine start`). Se a imagem não existir
-  localmente, tenta `podman pull` (única ação de rede permitida).
-- `pki` reaproveita a PKI existente (marcador `.local\lab-sim\pki\.gerado`). `--regenerate` apaga e gera de novo;
-  `--verify` só roda as verificações.
-- `down` remove **somente** contêineres/volumes/rede com prefixo `tarantula-sim-` e rótulo `tarantula.lab=sim`.
-  Não toca em `tarantula-ond01-visual-*`, `tarantula-ond00-*` nem em outros recursos. `--purge` apaga também
-  `.local\lab-sim` (PKI de teste). Sem `--purge`, a PKI é preservada.
+- `up` é idempotente: cria o que falta, inicia o que está parado e recria só o que mudou (especificação, código das
+  personas ou segredos, medido por hash). Não inicia a máquina Podman (se estiver desligada, para e pede
+  `podman machine start`). Constrói a imagem `localhost/tarantula-sim-debian:1` quando ela falta ou quando o código
+  de `personas/` ou `images/debian/` muda. Gera a PKI de teste se faltar e usa `podman pull` só para imagens ausentes.
+- `up` sem `--telnet` **não sobe Telnet**. Com `--telnet`, sobe as três personas Telnet: `tarantula-sim-telnet-cisco-ios`
+  (16323), `tarantula-sim-telnet-aruba-os-switch` (16324) e `tarantula-sim-telnet-huawei-vrp` (16325).
+- `down` remove **somente** contêineres, rede e volume com prefixo `tarantula-sim-` e rótulo `tarantula.lab=sim`.
+  `--images` remove também as imagens `localhost/tarantula-sim-*`. `--purge` apaga `.local\lab-sim` (PKI e segredos).
+  Nunca toca em `tarantula-ond01-visual-*`, `tarantula-ond00-*` nem em outros recursos.
+- `fault` altera só os proxies `tsim-*` do toxiproxy (latência, corte, restauração).
 
-## Recursos e portas
+## Recursos e portas (somente 127.0.0.1; faixa 16000–16999)
 
-| Recurso | Nome | Endereço no host | Imagem (tag fixada; digest observado) |
-|---|---|---|---|
-| NATS 2.15.1, JetStream em arquivo (`/data`, volume `tarantula-sim-nats-data`) | `tarantula-sim-nats` | cliente `127.0.0.1:16422`; monitoramento `127.0.0.1:16822` | `docker.io/library/nats:2.15.1` (`sha256:fa1b31eb…9a209b5`) |
-| toxiproxy 2.12.0 (API) | `tarantula-sim-toxiproxy` | API `127.0.0.1:16474` | `ghcr.io/shopify/toxiproxy:2.12.0` (`sha256:a3e24437…2fef8`) |
-| Proxy de teste `tarantula-sim-nats` (criado pelo smoke) | — | `127.0.0.1:16520` → `tarantula-sim-nats:4222` | — |
-| Rede interna sem saída | `tarantula-sim-net` | — (`podman network create --internal`) | — |
-| Contêiner openssl efêmero (só PKI) | `tarantula-sim-pki-<pid>` | nenhum (`--network none`) | `docker.io/library/rust:1.97.1-bookworm` (`sha256:408fe880…a46f6`), openssl 3.0.20 |
+| Persona (contêiner) | Host | Interna | Protocolo | Autenticação | Fixture |
+|---|---|---|---|---|---|
+| `tarantula-sim-ssh-cisco-ios` | 16230 | 22 | SSH (OpenSSH 9.2p1, perfil `modern`) | senha | `cisco-ios` |
+| `tarantula-sim-ssh-cisco-legacy` | 16231 | 22 | SSH (perfil `legacy`) | senha | `cisco-ios` |
+| `tarantula-sim-ssh-fortios` | 16232 | 22 | SSH | senha | `fortios` |
+| `tarantula-sim-ssh-junos` | 16233 | 22 | SSH (perfil `pubkey`) | **chave pública** (senha recusada) | `junos` |
+| `tarantula-sim-ssh-mikrotik` | 16234 | 22 | SSH | senha | `mikrotik` |
+| `tarantula-sim-ssh-aruba-aoscx` | 16235 | 22 | SSH (perfil `modern`), CLI AOS-CX | senha | `aruba-aoscx` |
+| `tarantula-sim-ssh-aruba-os-switch` | 16236 | 22 | SSH (perfil `legacy`), CLI ArubaOS-Switch | senha; `enable` com senha | `aruba-os-switch` |
+| `tarantula-sim-ssh-huawei-vrp` | 16237 | 22 | SSH (perfil `modern`), CLI Huawei VRP | senha | `huawei-vrp` |
+| `tarantula-sim-telnet-cisco-ios` (`--telnet`) | 16323 | 23 | Telnet legado (RFC 854/855 mínimo) | Username/Password | `cisco-ios` |
+| `tarantula-sim-telnet-aruba-os-switch` (`--telnet`) | 16324 | 23 | Telnet legado (mesmo motor) | Username/Password; `enable` | `aruba-os-switch` |
+| `tarantula-sim-telnet-huawei-vrp` (`--telnet`) | 16325 | 23 | Telnet legado (mesmo motor) | Username/Password | `huawei-vrp` |
+| `tarantula-sim-rest-fortios` | 16443 | 443 | HTTPS (TLS 1.2+, PKI de teste) | `Authorization: Bearer` | `fortios/rest` |
+| `tarantula-sim-rest-aoscx` | 16444 | 443 | HTTPS (TLS 1.2+, PKI de teste), REST v10.08 | login `POST /rest/v10.08/login` e cookie `id` | `aruba-aoscx/rest` |
+| `tarantula-sim-snmp-v2c` | 16161/udp | 161 | SNMP v2c (comunidade só leitura) | comunidade | `snmp` |
+| `tarantula-sim-snmp-v3` | 16162/udp | 161 | SNMP v3 authPriv SHA/AES | usuário/senha | `snmp` |
+| `tarantula-sim-snmp-aruba-v2c` | 16163/udp | 161 | SNMP v2c (sysObjectID de teste, família Aruba) | comunidade | `snmp-aruba` |
+| `tarantula-sim-snmp-aruba-v3` | 16164/udp | 161 | SNMP v3 authPriv SHA/AES (família Aruba) | usuário/senha | `snmp-aruba` |
+| `tarantula-sim-snmp-huawei-v2c` | 16165/udp | 161 | SNMP v2c (sysObjectID de teste, família Huawei) | comunidade | `snmp-huawei` |
+| `tarantula-sim-snmp-huawei-v3` | 16166/udp | 161 | SNMP v3 authPriv SHA/AES (família Huawei) | usuário/senha | `snmp-huawei` |
+| `tarantula-sim-nats` (L2) | 16422, 16822 | 4222, 8222 | NATS 2.15.1 com JetStream | — | — |
+| `tarantula-sim-toxiproxy` (L2) | 16474 (API); 16520, 16530–16532 (proxies) | — | toxiproxy 2.12.0 | — | — |
 
-Portas em uso em outros laboratórios e proibidas aqui: 15432, 15433, 18080, 18100, 8989, 14222, 14460, 12123.
-`lab_sim.py` recusa portas fora de 16000–16999 e portas reservadas, e verifica se a porta está livre antes de criar.
+Proxies de falha: `tsim-ssh-cisco-ios` (16530), `tsim-telnet-cisco-ios` (16531, só com `--telnet`) e `tsim-rest-fortios`
+(16532). Rede interna `tarantula-sim-net` (`--internal`). Portas 15432, 15433, 18080, 18100, 8989, 14222, 14460 e 12123
+são recusadas pelo script.
 
-Os digests são os observados com `podman image inspect` em 23/10/2026; o `run` usa a tag com `--pull=never`.
+Personas REST de cenário negativo (mesmo token): `/api/v2/monitor/redirect` (302 para `outro-host.test`),
+`/api/v2/monitor/huge` (8 MiB), `/api/v2/monitor/deep` (2000 níveis). Caminhos fora das rotas: 404; POST: 405.
 
-## PKI de teste (L1)
+## O que cada persona prova (e o que não prova)
 
-Gerada em `.local\lab-sim\pki\` (ignorado pelo Git: regra `/.local/` em `.gitignore`). Nada é versionado.
-A geração e a verificação ocorrem no contêiner openssl; o resultado fica em `verificacao.txt`.
-
-| Arquivo | Conteúdo | Resultado esperado de `openssl verify` (CA raiz `root-ca.crt`) |
-|---|---|---|
-| `root-ca.crt/.key` | raiz de teste, 10 anos | — |
-| `int-ca.crt/.key` | intermediária de teste (pathlen 0), 5 anos | — |
-| `ca-chain.pem` | intermediária + raiz | — |
-| `server.crt/.key` | servidor (`tarantula-sim.test`, IP 127.0.0.1), 365 dias | OK |
-| `agent-lab-01.crt/.key` | AGENT válido, **180 dias**, URI `urn:tarantula:agent:lab-01` | OK |
-| `agent-lab-02-expired.crt/.key` | AGENT **vencido** (2023-01-01 a 2023-06-01) | rejeitado: `certificate has expired` |
-| `agent-lab-99-wrong-san.crt/.key` | AGENT com **SAN errado** (`lab-99`), cadeia válida | OK na cadeia; identidade difere de `lab-01` |
-| `agent-lab-01-wrong-ca.crt/.key` | AGENT com identidade `lab-01`, emitido pela **CA errada** | rejeitado: `unable to get local issuer certificate` |
-| `rogue-ca.crt/.key` | CA não confiável (controle do caso acima) | valida apenas contra si mesma |
-| `verificacao.txt` | saída das verificações | — |
-
-A identidade `urn:tarantula:agent:<id>` é convenção **deste laboratório**; a regra de identidade do SERVER
-ainda não está confirmada e este material não a declara.
-
-Chaves privadas existem apenas em `.local\lab-sim\pki\`. Não copiar para o repositório, para logs ou para MCP
-remoto. Não são segredos reais: são sintéticas e descartáveis, mas seguem a regra de não versionar chaves.
-
-## Teste de fumaça (`smoke`)
-
-`smoke_test.py` prova:
-1. NATS: `/healthz`, `/varz` (versão 2.15.1, `jetstream`), `/jsz` (`store_dir` em `/data`); pelo protocolo cliente,
-   a API `$JS.API` responde, cria um stream em arquivo, publica com PubAck, confere 1 mensagem armazenada e remove.
-2. toxiproxy: repassa INFO e PING/PONG do NATS; latência de 800 ms aplicada (handshake ≥ 700 ms); ao desabilitar o
-   proxy, a conexão aberta é encerrada e novas conexões recebem EOF ou recusa; ao reabilitar, o repasse volta.
-
-Saída 0 somente com todas as verificações aprovadas. Cada falha aparece como `FAIL` e o código de saída é 1.
-
-## Limpeza e estado
-
-- Após o teste, rode `down`. Ele remove os contêineres `tarantula-sim-*`, a rede e o volume de dados do NATS.
-- A PKI permanece em `.local\lab-sim` até `down --purge`.
-- Ausência de contêineres do laboratório não indica falha da PKI, e vice-versa.
-
-## O que este laboratório prova e o que não prova
-
-Prova (E3 para simuladores, ou E2 para as ferramentas de teste):
-- imagens fixadas por tag e digest; JetStream habilitado e operacional em arquivo no NATS 2.15.1;
-- toxiproxy 2.12.0 repassa, adiciona latência e corta conexões TCP reais ao NATS;
-- PKI de teste com os cinco casos listados, verificada por `openssl verify` no contêiner.
+Prova (E3, "validado em simulador"), com a transcrição **inteira** comparada byte a byte com a fixture:
+- SSH: conexão, autenticação ok e errada (`Permission denied`), prompts de modo (`>`/`#`/`[user@host] >`/`<host>`/
+  `[host]`), `terminal length`, `enable` com senha, paginação com marcador (`--More--`, `---(more)---`,
+  `-- MORE --`, `---- More ----`), erro de comando no formato do alvo (caret e `% Invalid input detected`,
+  `Unknown action 0`, `unknown command.`, `bad command name`, `Invalid input: '<token>'`,
+  `Error: Unrecognized command found at '^' position.`), `show full-configuration`,
+  `show configuration | display set`, `/export`, `show version`/`display version`, `show interface brief`,
+  `show lldp neighbor-info`, `display current-configuration`, `system-view` e `return` (troca de visão),
+  saída de fixtures; chave pública no perfil junos; negociação legada (ver LAB-SIMULADORES.md §8.2 e §8.5).
+- Telnet: negociação IAC mínima, login ok e três tentativas erradas, mesma sessão do IOS (cisco-ios,
+  aruba-os-switch e huawei-vrp, com o mesmo roteiro do SSH).
+- REST fortios: TLS com a CA de teste (rejeita a CA do sistema), 401 sem/ com token errado, fixtures de
+  `monitor/system/status` e `cmdb/system/global`, 302 não seguido, resposta grande transmitida, JSON profundo,
+  404 e 405.
+- REST aoscx: TLS com a CA de teste; login por cookie (senha errada sem cookie; cookie inventado, sem cookie ou
+  encerrado por `logout` recebem 401); `GET /rest/v10.08/system` e `.../system/interfaces` iguais às fixtures
+  (bytes); POST em rota de leitura 405 com `Allow: GET`; caminho fora das rotas 404.
+- SNMP: `sysDescr`, `sysName`, `ifDescr`, `lldpRemSysName` e `sysObjectID` servidos de fixtures (famílias
+  cisco, aruba e huawei); comunidade errada sem resposta; authPriv SHA/AES funciona e senha de privacidade errada
+  não responde.
+- Falhas: latência de 800 ms no banner SSH, corte (EOF ou recusa) e restauração pelo toxiproxy.
+- Isolamento: portas publicadas somente em 127.0.0.1.
 
 Não prova:
-- persistência do JetStream após reinício do contêiner ou do host;
-- comportamento de clientes Rust do produto (o cliente do smoke é um socket mínimo de teste);
-- cobertura de fabricantes, personas de equipamento, SNMP, SSH, Telnet ou REST (ver `LAB-SIMULADORES.md`);
-- falta de espaço (ENOSPC), libfaketime, NTS ou volume pequeno (L2 da roadmap, não cobertos aqui);
-- qualquer homologação em Ubuntu Server, Windows Server ou Windows 11 (matriz DEC-040).
+- que o firmware ou o software real se comporta assim; as fixtures seguem documentação pública e são sintéticas;
+- E4 (VM ou host dedicado) nem E5 (equipamento físico);
+- cobertura de modelos, versões ou quirks de firmware; configuração gravada (`write memory`) e mutação de
+  configuração não existem nesta versão;
+- o cliente Rust do produto (os testes usam `ssh`/`snmpget` do OpenSSH/Net-SNMP e sondas stdlib);
+- SNMP v2c pelo **host** Windows: o UDP publicado pelo Podman no WSL não alcança o host (ICMP inalcançável, observado
+  em 23/10/2026); a verificação v2c roda dentro da rede interna e o teste pelo host fica como "não executado";
+- ifXTable (ifName, ifAlias), chaves de host DSA e algoritmos fora do perfil legado;
+- que os comandos, prompts, mensagens de erro, marcadores de paginação, OIDs (`sysObjectID`) e rotas REST de
+  Aruba (AOS-CX, ArubaOS-Switch) e Huawei VRP correspondem ao equipamento real: são **sintéticos**, escritos segundo
+  convenções gerais de documentação pública, e **não foram conferidos** contra a documentação oficial dos fabricantes
+  nesta versão (ver LAB-SIMULADORES.md §8.5);
+- demais famílias do catálogo (DEC-113) além de Cisco IOS, FortiOS, Junos, MikroTik, Aruba e Huawei VRP.
 
-Verificação de regressão: com o NATS parado (`podman stop tarantula-sim-nats`), o `smoke_test.py` retorna código 1
-com 2 de 5 verificações aprovadas (controle negativo executado em 23/10/2026; o contêiner foi reiniciado em seguida).
+## Limpeza e disco
+
+- `down` remove contêineres, rede e volume do laboratório. `down --images` remove as imagens `tarantula-sim-*`.
+- Ao reconstruir a imagem, `lab_sim.py` remove só imagens penduradas com rótulo `tarantula.lab=sim`.
+- Não há `podman image prune` global: o script não apaga imagens de outros projetos.
+- `down --purge` apaga a PKI e os segredos de teste em `.local\lab-sim`; o `up` seguinte gera tudo de novo.
+
+## Segurança e limites
+
+- Sem rede real além do `apt` (na construção da imagem) e de `podman pull` de imagens ausentes. A rede
+  `tarantula-sim-net` é criada com `--internal` (sem rota para fora); esse efeito não tem teste próprio nesta versão.
+- Senhas de teste são geradas por `secrets.token_urlsafe`, ficam em `.local` e são passadas aos contêineres por montagem
+  somente leitura, nunca na imagem. A evidência grava hashes e nunca segredos (`run_evidence.py` recusa gravar se
+  encontrar um valor de segredo no relatório).
+- Telnet e a senha de `enable` trafegam em claro; é aceitável apenas por ser simulador local (DEC-038 exige a
+  opção explícita na organização e no ativo em produção).
+- Versões de pacote fixadas em `images/debian/Containerfile`. Se a Debian retirar uma versão, o build falha de forma
+  explícita e a versão deve ser reavaliada e registrada na evidência.

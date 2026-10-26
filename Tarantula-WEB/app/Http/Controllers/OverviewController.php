@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Services\ServerApi;
+use App\Support\ServerPage;
 use Illuminate\Http\Client\Response as HttpResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -83,7 +84,40 @@ class OverviewController extends Controller
             return $this->render($request, $scope, $problem, user: $user);
         }
 
-        return $this->render($request, $scope, null, $this->merge($summaries), $selected ? [] : $organizations->all(), $truncated ? $listing->json('next_cursor') : null, $user);
+        $activity = $this->activity($request, $api, $token, $user, $selected);
+        if ($activity['state'] === 'expired') {
+            return $this->expired($request);
+        }
+
+        return $this->render($request, $scope, null, $this->merge($summaries), $selected ? [] : $organizations->all(), $truncated ? $listing->json('next_cursor') : null, $user, $activity);
+    }
+
+    /**
+     * Cartão “Atividade recente” (W3): os 5 eventos mais novos da auditoria, quando o SERVER deixa a conta ler (administrador da
+     * organização ou global; operador e leitor recebem 403 e a tela explica). Para o administrador global a leitura só acontece
+     * a pedido (`?activity=1`): cada leitura dele sem vínculo ativo na organização deixa um `audit.read` na própria auditoria
+     * (DEC-105), e abrir a Visão geral não deve encher a trilha.
+     *
+     * @return array{state:string,events:list<array<string,mixed>>,href:string}
+     */
+    private function activity(Request $request, ServerApi $api, string $token, array $user, ?array $selected): array
+    {
+        $href = $selected ? '/organizations/'.rawurlencode($selected['id']).'/activity' : '/activity';
+        if (($user['is_global_administrator'] ?? false) === true && $request->query('activity') !== '1') {
+            return ['state' => 'not_loaded', 'events' => [], 'href' => $href];
+        }
+        $path = $selected ? '/api/v1/organizations/'.rawurlencode($selected['id']).'/audit-events' : '/api/v1/audit-events';
+        try {
+            $response = $api->request($token)->get($path.'?limit=5');
+        } catch (\Throwable) {
+            return ['state' => 'unavailable', 'events' => [], 'href' => $href];
+        }
+        if ($response->unauthorized()) {
+            return ['state' => 'expired', 'events' => [], 'href' => $href];
+        }
+        $page = ServerPage::from($response);
+
+        return ['state' => $page['state'], 'events' => array_slice(AuditController::events($page['data']), 0, 5), 'href' => $href];
     }
 
     private function summaryPath(string $organizationId): string
@@ -91,7 +125,7 @@ class OverviewController extends Controller
         return '/api/v1/organizations/'.rawurlencode($organizationId).'/assets/summary';
     }
 
-    private function render(Request $request, ?array $scope, ?string $problem, ?array $summary = null, array $organizations = [], ?string $nextCursor = null, ?array $user = null): Response
+    private function render(Request $request, ?array $scope, ?string $problem, ?array $summary = null, array $organizations = [], ?string $nextCursor = null, ?array $user = null, ?array $activity = null): Response
     {
         return Inertia::render('Overview/Index', [
             'user' => $user ?? $request->session()->get('server_user'),
@@ -102,6 +136,7 @@ class OverviewController extends Controller
             'problem' => $problem,
             'organizations' => $organizations,
             'nextCursor' => $nextCursor,
+            'activity' => $activity,
             'success' => $request->session()->get('success'),
         ]);
     }

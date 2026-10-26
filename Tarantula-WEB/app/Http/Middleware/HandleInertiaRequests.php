@@ -3,6 +3,7 @@
 namespace App\Http\Middleware;
 
 use App\Services\ServerApi;
+use App\Support\RoleCatalog;
 use Illuminate\Http\Request;
 use Inertia\Middleware;
 use Symfony\Component\HttpFoundation\Response;
@@ -50,7 +51,7 @@ class HandleInertiaRequests extends Middleware
 
     private function shell(Request $request): array
     {
-        $shell = ['organizations' => null, 'activeOrganizationId' => null, 'instanceName' => null, 'version' => (string) config('app.version')];
+        $shell = ['organizations' => null, 'activeOrganizationId' => null, 'instanceName' => null, 'version' => (string) config('app.version'), 'roles' => []];
         $token = $request->hasSession() ? $request->session()->get('server_token') : null;
         // Com a troca de senha pendente o SERVER recusa a lista (403): nada a pedir, e o seletor fica vazio.
         if (! is_string($token) || $token === '' || $request->session()->get('must_change_password') === true) {
@@ -71,10 +72,28 @@ class HandleInertiaRequests extends Middleware
             ->values();
         $shell['organizations'] = $organizations->all();
         $shell['instanceName'] = $this->instanceName($token);
+        $shell['roles'] = $this->roles($token);
         $active = $request->session()->get('active_organization_id');
         $shell['activeOrganizationId'] = $organizations->contains('id', $active) ? $active : null;
 
         return $shell;
+    }
+
+    /**
+     * Nomes dos papéis do catálogo do SERVER (`GET /roles`, DEC-122), só id e nome: o rótulo do papel no perfil do shell não
+     * é texto fixo da WEB. Sem catálogo (falha, forma inesperada) a lista é vazia e o shell não afirma papel nenhum.
+     *
+     * @return list<array{id:string,name:string}>
+     */
+    private function roles(string $token): array
+    {
+        try {
+            $catalog = RoleCatalog::from(app(ServerApi::class)->getOnce($token, '/api/v1/roles'));
+        } catch (\Throwable) {
+            return [];
+        }
+
+        return array_map(fn (array $role): array => ['id' => $role['id'], 'name' => $role['name']], $catalog['data']);
     }
 
     /** Nome da instância (DEC-094) só para o título da página; qualquer falha cai no padrão. */

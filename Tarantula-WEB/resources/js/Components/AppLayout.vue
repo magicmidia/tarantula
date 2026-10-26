@@ -3,8 +3,9 @@ import { Head, Link, router, usePage } from '@inertiajs/vue3';
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
 import BrandMark from './BrandMark.vue';
 import { applyDensity, applyTheme, currentDensity, currentTheme } from '../theme';
+import { initials as initialsOf } from '../lib/labels';
 
-type Shell = { organizations: { id: string; name: string; status: string }[] | null; activeOrganizationId: string | null; instanceName: string | null; version: string };
+type Shell = { organizations: { id: string; name: string; status: string }[] | null; activeOrganizationId: string | null; instanceName: string | null; version: string; roles?: { id: string; name: string }[] };
 type NavKey = 'overview' | 'devices' | 'topology' | 'compliance' | 'credentials' | 'schedules' | 'tools' | 'alerts' | 'users' | 'settings';
 
 const props = defineProps<{
@@ -68,12 +69,13 @@ const activeKey = computed<NavKey | null>(() => {
   if (p.startsWith('/users') || /^\/organizations\/[^/]+\/members(\/|$)/.test(p)) return 'users';
   if (p.startsWith('/settings') || p === '/organizations' || p.startsWith('/account') || /^\/organizations\/[^/]+\/agent-enrollment-grants(\/|$)/.test(p)) return 'settings';
   if (/^\/organizations\/[^/]+\/sites(\/|$)/.test(p)) return 'settings'; // W2
+  if (p === '/activity' || /^\/organizations\/[^/]+\/activity(\/|$)/.test(p)) return 'settings'; // W3: Atividade é uma seção de Configurações
   return null;
 });
 
 function switchOrganization(event: Event) {
   const value = (event.target as HTMLSelectElement).value;
-  const section = path.value.match(/^\/organizations\/[^/]+\/(assets|status-schedules|members|agent-enrollment-grants|sites)(\/|$)/)?.[1]; // W2: sites
+  const section = path.value.match(/^\/organizations\/[^/]+\/(assets|status-schedules|members|agent-enrollment-grants|sites|activity)(\/|$)/)?.[1]; // W2: sites; W3: activity
   const query = `active_organization=${encodeURIComponent(value)}`;
   if (section && value !== 'all') router.visit(`/organizations/${encodeURIComponent(value)}/${section}`);
   else router.visit(section ? `/?${query}` : `${path.value}?${query}`);
@@ -88,13 +90,12 @@ const serverStatus = computed(() => props.serverState === 'unavailable'
 
 const accountLabel = computed(() => activeOrganization.value ? `Conta e organização (ativa: ${activeOrganization.value.name})` : 'Conta e organização');
 const displayName = computed(() => props.user?.display_name || props.user?.username || 'Conta Tarantula');
-const initials = computed(() => {
-  const words = (props.user?.display_name || props.user?.username || '').trim().split(/\s+/).filter(Boolean);
-  if (words.length === 0) return '?';
-  return (words.length > 1 ? words[0][0] + words[words.length - 1][0] : words[0].slice(0, 2)).toUpperCase();
-});
-// /auth/me só informa o papel global; o papel por organização ainda não chega à WEB.
-const roleText = computed(() => props.user?.is_global_administrator ? 'Administrador global' : 'Conta Tarantula');
+const initials = computed(() => initialsOf(props.user?.display_name || props.user?.username || ''));
+// /auth/me só informa o papel global (o papel por organização ainda não chega à WEB); o NOME do papel é o do catálogo do SERVER
+// (GET /roles, no shell), nunca um texto fixo daqui. Sem catálogo, o rodapé do perfil não afirma papel nenhum.
+const roleText = computed(() => (props.user?.is_global_administrator
+  ? shell.value?.roles?.find((role) => role.id === 'global_administrator')?.name
+  : undefined) ?? 'Conta Tarantula');
 
 const theme = ref(currentTheme());
 const density = ref(currentDensity());
@@ -220,7 +221,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
 
       <footer class="app-footer">
         <span :title="copyright">{{ copyright }}</span>
-        <span v-if="shell?.version" class="footer-version" title="Versão do build">v{{ shell.version }}</span>
+        <Link v-if="shell?.version" class="footer-version" href="/changelog" title="Versão do build. Abre as notas da versão" :aria-label="`v${shell.version}, abrir as notas da versão`">v{{ shell.version }}</Link>
       </footer>
 
       <nav class="mobile-nav" aria-label="Principal (móvel)">

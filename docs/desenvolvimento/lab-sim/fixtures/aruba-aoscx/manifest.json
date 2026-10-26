@@ -1,0 +1,19 @@
+{
+  "persona": "aruba-aoscx",
+  "versao_fixture": "1",
+  "origem": "sintetica; comandos e formato de erro segundo convencao da CLI do ArubaOS-CX (AOS-CX) em documentacao publica; NAO conferida contra a documentacao oficial nesta versao; nao e dump de equipamento real",
+  "hostname": "SIM-CX-01",
+  "prompts": {"user": "{host}# "},
+  "page_size": 24,
+  "more": "--More--",
+  "banner": "banner.txt",
+  "caret": true,
+  "errors": {"invalid": "% Invalid input: '{word}'"},
+  "commands": [
+    {"forms": ["show version"], "action": "file", "file": "show-version.txt", "modes": ["user"]},
+    {"forms": ["show running-config"], "action": "file", "file": "running-config.txt", "modes": ["user"]},
+    {"forms": ["show interface brief"], "action": "file", "file": "show-interface-brief.txt", "modes": ["user"]},
+    {"forms": ["show lldp neighbor-info"], "action": "file", "file": "show-lldp-neighbor-info.txt", "modes": ["user"]},
+    {"forms": ["exit", "logout"], "action": "exit", "modes": ["user"]}
+  ]
+}
