@@ -3163,6 +3163,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sqlx",
+ "tarantula-agent",
  "tarantula-contracts",
  "tarantula-device-model",
  "tarantula-server",

@@ -9,8 +9,8 @@ use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use ssh_support::{ASSET, NOW};
 use tarantula_agent::{
     collector::host_keys::{
-        Fingerprint, HostKeyError, HostKeyPolicy, HostKeyReject, KeyState, SeenKey, check, install,
-        known_keys, mark_reported, pending_reports,
+        Fingerprint, HostKeyError, HostKeyPolicy, HostKeyReject, KeyState, SeenKey,
+        approved_algorithms, check, install, known_keys, mark_reported, pending_reports,
     },
     spool::{OrganizationId, OrganizationStore},
 };
@@ -297,5 +297,154 @@ async fn a_broken_store_refuses_the_connection() {
     assert_eq!(
         verdict(&store, ASSET, 'a').await,
         Err(HostKeyReject::Unavailable)
+    );
+}
+
+#[tokio::test]
+async fn only_the_canonical_key_types_are_accepted_and_a_synonym_never_aliases_a_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(dir.path(), "org-a").await;
+    // Assinaturas e extensoes nao sao tipos de chave: "rsa-sha2-512" descreve a assinatura de uma
+    // chave "ssh-rsa" e abriria uma segunda aprovada para a mesma chave.
+    for algorithm in [
+        "rsa-sha2-512",
+        "rsa-sha2-256",
+        "ssh-dss",
+        "sk-ssh-ed25519@openssh.com",
+        "SSH-RSA",
+        "",
+    ] {
+        assert_eq!(
+            install(&store, ASSET, algorithm, &fp('a'), KeyState::Approved, NOW).await,
+            Err(HostKeyError::InvalidInput),
+            "{algorithm:?}"
+        );
+    }
+    for algorithm in [
+        "ssh-ed25519",
+        "ecdsa-sha2-nistp256",
+        "ecdsa-sha2-nistp384",
+        "ecdsa-sha2-nistp521",
+        "ssh-rsa",
+    ] {
+        install(&store, ASSET, algorithm, &fp('b'), KeyState::Candidate, NOW)
+            .await
+            .unwrap_or_else(|error| panic!("{algorithm}: {error:?}"));
+        sqlx::query("DELETE FROM host_keys")
+            .execute(&raw(&store).await)
+            .await
+            .unwrap();
+    }
+    // O banco repete a regra (a primeira barreira nao e a unica).
+    let direct = sqlx::query("INSERT INTO host_keys (asset_id, algorithm, fingerprint, state, first_seen_unix, last_seen_unix, seen_count, sealed) VALUES (?, 'rsa-sha2-512', ?, 'candidate', 1, 1, 0, zeroblob(64))")
+        .bind(ASSET)
+        .bind(fp('c').as_str())
+        .execute(&raw(&store).await)
+        .await;
+    assert!(direct.is_err(), "o CHECK da tabela recusa o sinonimo");
+    // Uma chave vista com tipo fora da lista nao e confiavel nem vira candidata.
+    let odd = SeenKey {
+        algorithm: "rsa-sha2-512".to_owned(),
+        fingerprint: fp('d'),
+    };
+    assert_eq!(
+        check(&store, ASSET, odd, HostKeyPolicy::Deny, NOW).await,
+        Err(HostKeyReject::UnsupportedKey)
+    );
+    assert!(known_keys(&store, ASSET).await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_same_fingerprint_cannot_change_algorithm_on_install() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(dir.path(), "org-a").await;
+    install(
+        &store,
+        ASSET,
+        "ssh-ed25519",
+        &fp('a'),
+        KeyState::Candidate,
+        NOW,
+    )
+    .await
+    .unwrap();
+    // Mesma impressao digital com outro tipo: relato inconsistente, como o SERVER recusa.
+    assert_eq!(
+        install(&store, ASSET, "ssh-rsa", &fp('a'), KeyState::Approved, NOW).await,
+        Err(HostKeyError::InvalidInput)
+    );
+    assert_eq!(
+        verdict(&store, ASSET, 'a').await,
+        Err(HostKeyReject::PendingApproval)
+    );
+    let kept = known_keys(&store, ASSET).await.unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].algorithm, "ssh-ed25519");
+    assert_eq!(kept[0].state, KeyState::Candidate);
+}
+
+#[tokio::test]
+async fn installing_a_candidate_never_demotes_an_approved_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(dir.path(), "org-a").await;
+    install(
+        &store,
+        ASSET,
+        "ssh-ed25519",
+        &fp('a'),
+        KeyState::Approved,
+        NOW,
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        install(
+            &store,
+            ASSET,
+            "ssh-ed25519",
+            &fp('a'),
+            KeyState::Candidate,
+            NOW
+        )
+        .await,
+        Err(HostKeyError::CannotDowngrade)
+    );
+    assert_eq!(verdict(&store, ASSET, 'a').await, Ok(()));
+    // Reinstalar a mesma aprovada e inofensivo.
+    install(
+        &store,
+        ASSET,
+        "ssh-ed25519",
+        &fp('a'),
+        KeyState::Approved,
+        NOW,
+    )
+    .await
+    .unwrap();
+}
+
+#[tokio::test]
+async fn the_algorithms_of_the_approved_keys_are_listed_for_the_negotiation() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(dir.path(), "org-a").await;
+    assert!(approved_algorithms(&store, ASSET).await.unwrap().is_empty());
+    for (algorithm, seed, state) in [
+        ("ssh-rsa", 'a', KeyState::Approved),
+        ("ssh-ed25519", 'b', KeyState::Approved),
+        ("ecdsa-sha2-nistp256", 'c', KeyState::Candidate),
+        ("ecdsa-sha2-nistp384", 'd', KeyState::Revoked),
+    ] {
+        install(&store, ASSET, algorithm, &fp(seed), state, NOW)
+            .await
+            .unwrap();
+    }
+    let mut listed = approved_algorithms(&store, ASSET).await.unwrap();
+    listed.sort();
+    assert_eq!(listed, ["ssh-ed25519", "ssh-rsa"]);
+    assert!(
+        approved_algorithms(&store, "asset-2")
+            .await
+            .unwrap()
+            .is_empty()
     );
 }

@@ -3424,7 +3424,7 @@ components:
       properties:
         id: { type: string }
         asset_id: { type: string }
-        algorithm: { type: string, pattern: '^[a-z0-9][a-z0-9@._-]{0,63}$', example: ssh-ed25519 }
+        algorithm: { type: string, enum: [ssh-ed25519, ecdsa-sha2-nistp256, ecdsa-sha2-nistp384, ecdsa-sha2-nistp521, ssh-rsa], example: ssh-ed25519 }
         fingerprint: { type: string, pattern: '^SHA256:[A-Za-z0-9+/]{43}$', description: 'SHA-256 of the public key in the shape of ssh-keygen -lf. The public key itself is not stored.' }
         state: { type: string, enum: [candidate, approved, revoked] }
         approved_by: { type: [string, 'null'], description: 'User id of the administrator who approved.' }
@@ -3447,7 +3447,7 @@ components:
       additionalProperties: false
       required: [algorithm, fingerprint]
       properties:
-        algorithm: { type: string, pattern: '^[a-z0-9][a-z0-9@._-]{0,63}$' }
+        algorithm: { type: string, enum: [ssh-ed25519, ecdsa-sha2-nistp256, ecdsa-sha2-nistp384, ecdsa-sha2-nistp521, ssh-rsa], description: 'Key TYPE; a signature name such as rsa-sha2-512 is refused (errors.algorithm = invalid_value).' }
         fingerprint: { type: string, pattern: '^SHA256:[A-Za-z0-9+/]{43}$' }
     AssetHostKeyDecision:
       type: object

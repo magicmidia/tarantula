@@ -58,6 +58,89 @@ fn short(address: std::net::SocketAddr) -> SshConfig {
     config
 }
 
+fn rsa_auth() -> SshAuth {
+    SshAuth::PublicKey {
+        username: Zeroizing::new("tsim".to_owned()),
+        private_key: Zeroizing::new(ssh_support::RSA_TEST_KEY.to_owned()),
+        passphrase: None,
+    }
+}
+
+async fn closed_address() -> std::net::SocketAddr {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    listener.local_addr().unwrap()
+}
+
+#[tokio::test]
+async fn an_rsa_client_key_is_refused_by_default_before_any_network_or_count() {
+    let address = closed_address().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_store(dir.path()).await;
+    let config = short(address);
+    assert!(!config.allow_rsa_client_key, "o padrao recusa RSA");
+    let error = SshTransport::connect(
+        &config,
+        &rsa_auth(),
+        Box::new(MustNotBeAsked),
+        &attempts(&store, ASSET, 3, NOW),
+    )
+    .await
+    .err()
+    .expect("deve recusar");
+    assert_eq!(error, SshError::RsaClientKeyNotAllowed);
+    // Mensagem clara para o operador, sem qualquer dado da chave.
+    let shown = error.to_string();
+    assert!(
+        shown.contains("RUSTSEC-2023-0071") && shown.contains("Ed25519"),
+        "{shown}"
+    );
+    assert!(!shown.contains("BEGIN") && !shown.contains("b3Blbn"));
+    assert_eq!(attempts(&store, ASSET, 3, NOW).failures().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn the_rsa_opt_in_lets_the_connection_go_on_to_the_network() {
+    let address = closed_address().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_store(dir.path()).await;
+    let mut config = short(address);
+    config.connect_timeout = Duration::from_secs(8);
+    config.allow_rsa_client_key = true;
+    let error = SshTransport::connect(
+        &config,
+        &rsa_auth(),
+        Box::new(MustNotBeAsked),
+        &attempts(&store, ASSET, 3, NOW),
+    )
+    .await
+    .err()
+    .expect("a porta esta fechada");
+    assert_eq!(error, SshError::Connect("connect_refused"));
+}
+
+#[tokio::test]
+async fn a_zero_failure_limit_blocks_everything_even_with_a_valid_login() {
+    let address = closed_address().await;
+    let dir = tempfile::tempdir().unwrap();
+    let store = open_store(dir.path()).await;
+    // Bloqueio antes de abrir a chave privada e antes da rede: mesmo com porta fechada e chave RSA.
+    for (auth, allow) in [(auth(), false), (rsa_auth(), true), (rsa_auth(), false)] {
+        let mut config = short(address);
+        config.allow_rsa_client_key = allow;
+        let error = SshTransport::connect(
+            &config,
+            &auth,
+            Box::new(MustNotBeAsked),
+            &attempts(&store, ASSET, 0, NOW),
+        )
+        .await
+        .err()
+        .expect("limite zero bloqueia");
+        assert_eq!(error, SshError::AuthBlocked);
+    }
+    assert_eq!(attempts(&store, ASSET, 0, NOW).failures().await.unwrap(), 0);
+}
+
 #[tokio::test]
 async fn a_closed_port_is_refused_with_a_stable_code() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();

@@ -173,22 +173,22 @@ pub(crate) fn check_fingerprint(value: &str) -> Result<String, &'static str> {
     }
 }
 
-/// An SSH public key algorithm name (`ssh-ed25519`, `ecdsa-sha2-nistp256`, `ssh-rsa`, ...).
+/// The SSH host KEY TYPES the system knows (the same list as the AGENT and as the CHECK of
+/// `asset_host_keys.algorithm`). Signature names such as `rsa-sha2-512` are not key types: they
+/// would open a second approved key for the same `ssh-rsa` key.
+pub(crate) const CANONICAL_ALGORITHMS: [&str; 5] = [
+    "ssh-ed25519",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+    "ssh-rsa",
+];
+
 pub(crate) fn check_algorithm(value: &str) -> Result<String, &'static str> {
-    let mut bytes = value.bytes();
-    let valid = value.len() <= 64
-        && bytes
-            .next()
-            .is_some_and(|first| first.is_ascii_lowercase() || first.is_ascii_digit())
-        && bytes.all(|byte| {
-            byte.is_ascii_lowercase()
-                || byte.is_ascii_digit()
-                || matches!(byte, b'@' | b'.' | b'_' | b'-')
-        });
-    if valid {
+    if CANONICAL_ALGORITHMS.contains(&value) {
         Ok(value.to_owned())
     } else {
-        Err("invalid_format")
+        Err("invalid_value")
     }
 }
 
@@ -656,26 +656,25 @@ mod tests {
     }
 
     #[test]
-    fn algorithm_names_are_the_protocol_ones() {
-        for good in [
-            "ssh-ed25519",
-            "ssh-rsa",
-            "rsa-sha2-512",
-            "ecdsa-sha2-nistp256",
-            "sk-ssh-ed25519@openssh.com",
-        ] {
+    fn only_the_canonical_key_types_are_accepted() {
+        for good in CANONICAL_ALGORITHMS {
             assert_eq!(check_algorithm(good), Ok(good.to_owned()), "{good}");
         }
         for bad in [
             "",
+            "rsa-sha2-512",
+            "rsa-sha2-256",
+            "ssh-dss",
+            "sk-ssh-ed25519@openssh.com",
             "SSH-RSA",
             "-ssh",
             "ssh rsa",
             "ssh-rsa\n",
+            "ssh-rsa ",
             "ssh;rsa",
             &"a".repeat(65),
         ] {
-            assert_eq!(check_algorithm(bad), Err("invalid_format"), "{bad:?}");
+            assert_eq!(check_algorithm(bad), Err("invalid_value"), "{bad:?}");
         }
     }
 }

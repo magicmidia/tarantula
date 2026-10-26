@@ -57,13 +57,49 @@ pub enum AlgorithmProfile {
     /// algo moderno continua negociando o moderno.
     Legacy,
     /// Diagnostico: SOMENTE os algoritmos legados. Prova que o cliente negocia o conjunto antigo
-    /// (uma persona aditiva negociaria o moderno com `Legacy`). Nao e perfil de producao.
+    /// (uma persona aditiva negociaria o moderno com `Legacy`). Nao e perfil de producao: so existe
+    /// em testes e com a feature `diagnostics` (desligada por padrao).
+    #[cfg(any(test, feature = "diagnostics"))]
     LegacyOnly,
 }
 
+/// Nome do TIPO de chave de host de um algoritmo de assinatura (`rsa-sha2-512` e `ssh-rsa` sao a
+/// mesma chave `ssh-rsa`).
+fn key_type_name(algorithm: &Algorithm) -> String {
+    match algorithm {
+        Algorithm::Rsa { .. } => "ssh-rsa".to_owned(),
+        other => other.to_string(),
+    }
+}
+
+/// Assinatura RSA com SHA-1 (`ssh-rsa`) so no perfil legado; o moderno a recusa (B3).
+fn rsa_signature_allowed(profile: AlgorithmProfile, hash: Option<HashAlg>) -> bool {
+    hash.is_some() || profile != AlgorithmProfile::Modern
+}
+
 impl AlgorithmProfile {
+    fn legacy_only(self) -> bool {
+        #[cfg(any(test, feature = "diagnostics"))]
+        {
+            self == Self::LegacyOnly
+        }
+        #[cfg(not(any(test, feature = "diagnostics")))]
+        {
+            let _ = self;
+            false
+        }
+    }
+
     pub fn preferred(self) -> Preferred {
-        let modern = self != Self::LegacyOnly;
+        self.preferred_for(&[])
+    }
+
+    /// Como `preferred`, mas com os tipos de chave de host JA APROVADOS para o ativo
+    /// (`known`, como em `host_keys::approved_algorithms`) na frente da lista, como o OpenSSH faz
+    /// com `known_hosts`: o equipamento que tem varias chaves apresenta a que o AGENT conhece, e nao
+    /// a primeira da preferencia geral. A ordem relativa do resto e mantida.
+    pub fn preferred_for(self, known: &[String]) -> Preferred {
+        let modern = !self.legacy_only();
         let legacy = self != Self::Modern;
         let mut kex_list = Vec::new();
         let mut ciphers = Vec::new();
@@ -128,6 +164,11 @@ impl AlgorithmProfile {
             kex::EXTENSION_SUPPORT_AS_CLIENT,
             kex::EXTENSION_OPENSSH_STRICT_KEX_AS_CLIENT,
         ]);
+        let (mut first, rest): (Vec<Algorithm>, Vec<Algorithm>) = host_keys
+            .into_iter()
+            .partition(|algorithm| known.contains(&key_type_name(algorithm)));
+        first.extend(rest);
+        let host_keys = first;
         Preferred {
             kex: kex_list.into(),
             key: host_keys.into(),
@@ -151,6 +192,13 @@ pub struct SshConfig {
     pub idle_timeout: Duration,
     pub keepalive: Duration,
     pub profile: AlgorithmProfile,
+    /// Tipos de chave de host ja aprovados para o ativo (`HostKeyBinding::approved_algorithms`):
+    /// vao primeiro na negociacao. Vazio = ordem geral do perfil.
+    pub known_host_key_algorithms: Vec<String>,
+    /// Aceita chave RSA do CLIENTE (perfil `ssh_key` com chave RSA). Padrao `false`: a assinatura
+    /// com chave privada RSA usa a crate `rsa` (RUSTSEC-2023-0071, sem correcao); prefira
+    /// Ed25519 ou ECDSA. Habilitar e uma decisao explicita por credencial/ativo.
+    pub allow_rsa_client_key: bool,
 }
 
 impl SshConfig {
@@ -162,6 +210,8 @@ impl SshConfig {
             idle_timeout: Duration::from_secs(300),
             keepalive: Duration::from_secs(30),
             profile: AlgorithmProfile::Modern,
+            known_host_key_algorithms: Vec::new(),
+            allow_rsa_client_key: false,
         }
     }
 }
@@ -232,6 +282,10 @@ pub enum SshError {
     MissingCredential,
     /// A chave privada nao abre (formato, frase ou tamanho).
     InvalidKey(&'static str),
+    /// Chave RSA de cliente recusada por padrao (RUSTSEC-2023-0071): ver `allow_rsa_client_key`.
+    RsaClientKeyNotAllowed,
+    /// O servidor so aceita `ssh-rsa` com SHA-1 e o perfil e o moderno.
+    RsaSha1Refused,
     /// O equipamento recusou a credencial.
     AuthRejected,
     /// Limite local de falhas atingido: nenhuma credencial foi enviada.
@@ -249,6 +303,8 @@ impl SshError {
             Self::NoCommonAlgorithm => "no_common_algorithm",
             Self::HostKey(reject) => reject.code(),
             Self::MissingCredential => "missing_credential",
+            Self::RsaClientKeyNotAllowed => "rsa_client_key_not_allowed",
+            Self::RsaSha1Refused => "rsa_sha1_refused",
             Self::AuthRejected => "auth_rejected",
             Self::AuthBlocked => "auth_blocked",
             Self::Store => "ssh_store_error",
@@ -258,7 +314,15 @@ impl SshError {
 
 impl fmt::Display for SshError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.code())
+        match self {
+            Self::RsaClientKeyNotAllowed => formatter.write_str(
+                "rsa_client_key_not_allowed: RSA client keys are refused by default (RUSTSEC-2023-0071 in the rsa crate, no fix); use an Ed25519 or ECDSA key, or set allow_rsa_client_key for this credential",
+            ),
+            Self::RsaSha1Refused => formatter.write_str(
+                "rsa_sha1_refused: the device accepts only ssh-rsa with SHA-1 and the profile is Modern; use the Legacy profile for this asset or an Ed25519/ECDSA key",
+            ),
+            _ => formatter.write_str(self.code()),
+        }
     }
 }
 
@@ -280,8 +344,10 @@ pub struct AuthAttempts<'a> {
 
 impl AuthAttempts<'_> {
     fn blocked(&self, failures: i64, last_attempt: i64) -> bool {
-        failures >= i64::from(self.max_failures)
-            && self.now_unix < last_attempt.saturating_add(self.cooldown_secs)
+        // Limite zero nao e "sem limite": e "nenhuma tentativa" (falha fechada), com ou sem linha.
+        self.max_failures == 0
+            || (failures >= i64::from(self.max_failures)
+                && self.now_unix < last_attempt.saturating_add(self.cooldown_secs))
     }
 
     async fn row(&self) -> Result<Option<(i64, i64)>, SshError> {
@@ -305,7 +371,13 @@ impl AuthAttempts<'_> {
     /// Sem efeito: `Err(AuthBlocked)` se o limite ja foi atingido (antes de abrir a conexao).
     async fn ensure_open(&self) -> Result<(), SshError> {
         match self.row().await? {
-            Some((failures, last)) if self.blocked(failures, last) => Err(SshError::AuthBlocked),
+            row if self.blocked(
+                row.map_or(0, |(failures, _)| failures),
+                row.map_or(0, |(_, last)| last),
+            ) =>
+            {
+                Err(SshError::AuthBlocked)
+            }
             _ => Ok(()),
         }
     }
@@ -326,9 +398,8 @@ impl AuthAttempts<'_> {
         .fetch_optional(&mut *transaction)
         .await
         .map_err(|_| SshError::Store)?;
-        if let Some((failures, last)) = current
-            && self.blocked(failures, last)
-        {
+        let (failures, last) = current.unwrap_or((0, 0));
+        if self.blocked(failures, last) {
             return Err(SshError::AuthBlocked);
         }
         sqlx::query(
@@ -462,6 +533,9 @@ impl SshTransport {
         host_check: Box<dyn HostKeyCheck>,
         attempts: &AuthAttempts<'_>,
     ) -> Result<Self, SshError> {
+        // Bloqueio local primeiro: com o limite atingido (ou zero) nada mais acontece, nem abrir a
+        // chave privada, nem rede.
+        attempts.ensure_open().await?;
         if auth.username().is_empty() || auth.username().len() > 256 {
             return Err(SshError::MissingCredential);
         }
@@ -484,7 +558,12 @@ impl SshTransport {
             }
             SshAuth::Password { .. } => None,
         };
-        attempts.ensure_open().await?;
+        let rsa_client_key = private_key
+            .as_ref()
+            .is_some_and(|key| matches!(key.algorithm(), Algorithm::Rsa { .. }));
+        if rsa_client_key && !config.allow_rsa_client_key {
+            return Err(SshError::RsaClientKeyNotAllowed);
+        }
 
         let stream = match tokio::time::timeout(
             config.connect_timeout,
@@ -502,7 +581,9 @@ impl SshTransport {
         let _ = stream.set_nodelay(true);
         let russh_config = Arc::new(client::Config {
             client_id: SshId::Standard("SSH-2.0-Tarantula-AGENT".into()),
-            preferred: config.profile.preferred(),
+            preferred: config
+                .profile
+                .preferred_for(&config.known_host_key_algorithms),
             keepalive_interval: Some(config.keepalive),
             keepalive_max: 3,
             inactivity_timeout: Some(config.idle_timeout),
@@ -521,6 +602,25 @@ impl SshTransport {
         .map_err(|_| SshError::Handshake("handshake_timeout"))?
         .map_err(map_handler)?;
 
+        // Assinatura RSA: o hash e escolhido ANTES de contar a tentativa; SHA-1 so no perfil legado.
+        let rsa_hash = if rsa_client_key {
+            let hash = tokio::time::timeout(config.auth_timeout, handle.best_supported_rsa_hash())
+                .await
+                .map_err(|_| SshError::Handshake("auth_timeout"))?
+                .map_err(|error| map_russh(&error))?
+                .flatten();
+            if !rsa_signature_allowed(config.profile, hash) {
+                let _ = tokio::time::timeout(
+                    CLOSE_GRACE,
+                    handle.disconnect(Disconnect::ByApplication, "", "en"),
+                )
+                .await;
+                return Err(SshError::RsaSha1Refused);
+            }
+            hash
+        } else {
+            None
+        };
         // A partir daqui a credencial vai ao equipamento: a tentativa e contada ANTES.
         attempts.begin_attempt().await?;
         let username = auth.username().to_owned();
@@ -532,11 +632,10 @@ impl SshTransport {
                         .await
                 }
                 (SshAuth::PublicKey { .. }, Some(key)) => {
-                    let hash = handle.best_supported_rsa_hash().await?.flatten();
                     handle
                         .authenticate_publickey(
                             username,
-                            PrivateKeyWithHashAlg::new(key.clone(), hash),
+                            PrivateKeyWithHashAlg::new(key.clone(), rsa_hash),
                         )
                         .await
                 }
@@ -755,6 +854,146 @@ mod tests {
         let only = names(&AlgorithmProfile::LegacyOnly.preferred());
         assert!(!only.iter().any(|name| name == "curve25519-sha256"));
         assert!(!only.iter().any(|name| name.starts_with("chacha20")));
+    }
+
+    fn host_key_names(preferred: &Preferred) -> Vec<String> {
+        preferred.key.iter().map(ToString::to_string).collect()
+    }
+
+    #[test]
+    fn approved_key_types_are_offered_first_without_widening_the_profile() {
+        let general = host_key_names(&AlgorithmProfile::Modern.preferred());
+        assert_eq!(general[0], "ssh-ed25519");
+        let rsa_first =
+            host_key_names(&AlgorithmProfile::Modern.preferred_for(&["ssh-rsa".to_owned()]));
+        assert_eq!(rsa_first[..2], ["rsa-sha2-512", "rsa-sha2-256"]);
+        assert_eq!(rsa_first[2], "ssh-ed25519", "a ordem do resto se mantem");
+        assert_eq!(rsa_first.len(), general.len());
+        // Um tipo aprovado que o perfil nao oferece nao entra, e o SHA-1 nunca entra no moderno.
+        for known in [vec!["ssh-dss".to_owned()], vec!["ssh-rsa".to_owned()]] {
+            let offered = host_key_names(&AlgorithmProfile::Modern.preferred_for(&known));
+            assert!(
+                !offered
+                    .iter()
+                    .any(|name| name == "ssh-dss" || name == "ssh-rsa"),
+                "{offered:?}"
+            );
+        }
+        let legacy =
+            host_key_names(&AlgorithmProfile::Legacy.preferred_for(&["ssh-rsa".to_owned()]));
+        assert_eq!(legacy[..3], ["rsa-sha2-512", "rsa-sha2-256", "ssh-rsa"]);
+    }
+
+    #[test]
+    fn rsa_signatures_with_sha1_exist_only_in_the_legacy_profile() {
+        assert!(!rsa_signature_allowed(AlgorithmProfile::Modern, None));
+        assert!(rsa_signature_allowed(
+            AlgorithmProfile::Modern,
+            Some(HashAlg::Sha256)
+        ));
+        assert!(rsa_signature_allowed(AlgorithmProfile::Legacy, None));
+    }
+
+    async fn attempts_store(dir: &std::path::Path) -> OrganizationStore {
+        OrganizationStore::open(
+            dir,
+            crate::spool::OrganizationId::new("org-t").expect("org"),
+            Zeroizing::new([3; 32]),
+        )
+        .await
+        .expect("store")
+    }
+
+    fn counter<'a>(
+        store: &'a OrganizationStore,
+        credential_ref: &'a str,
+        max_failures: u32,
+        now_unix: i64,
+    ) -> AuthAttempts<'a> {
+        AuthAttempts {
+            store,
+            asset_id: "asset-1",
+            credential_ref,
+            max_failures,
+            cooldown_secs: 600,
+            now_unix,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_zero_limit_blocks_with_or_without_a_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = attempts_store(dir.path()).await;
+        let zero = counter(&store, "cred", 0, 1_000);
+        assert_eq!(zero.ensure_open().await, Err(SshError::AuthBlocked));
+        assert_eq!(zero.begin_attempt().await, Err(SshError::AuthBlocked));
+        assert_eq!(zero.failures().await, Ok(0), "nada foi contado nem enviado");
+        // Com uma linha de falhas anteriores e o resfriamento ja vencido, zero continua bloqueando.
+        counter(&store, "cred", 5, 1_000)
+            .begin_attempt()
+            .await
+            .unwrap();
+        assert_eq!(
+            counter(&store, "cred", 0, 1_000_000).ensure_open().await,
+            Err(SshError::AuthBlocked)
+        );
+    }
+
+    #[tokio::test]
+    async fn attempts_are_counted_before_sending_block_at_the_limit_and_resume_after_cooldown() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = attempts_store(dir.path()).await;
+        counter(&store, "cred", 2, 1_000)
+            .begin_attempt()
+            .await
+            .unwrap();
+        counter(&store, "cred", 2, 1_001)
+            .begin_attempt()
+            .await
+            .unwrap();
+        assert_eq!(counter(&store, "cred", 2, 1_002).failures().await, Ok(2));
+        // No limite: nem a verificacao nem a tentativa passam, e nada e contado.
+        let blocked = counter(&store, "cred", 2, 1_002);
+        assert_eq!(blocked.ensure_open().await, Err(SshError::AuthBlocked));
+        assert_eq!(blocked.begin_attempt().await, Err(SshError::AuthBlocked));
+        assert_eq!(blocked.failures().await, Ok(2));
+        // Um relogio que volta nao libera.
+        assert_eq!(
+            counter(&store, "cred", 2, 10).ensure_open().await,
+            Err(SshError::AuthBlocked)
+        );
+        // O resfriamento conta desde a ULTIMA tentativa e e exclusivo no fim: 1_001 + 600.
+        assert_eq!(
+            counter(&store, "cred", 2, 1_600).ensure_open().await,
+            Err(SshError::AuthBlocked)
+        );
+        counter(&store, "cred", 2, 1_601)
+            .ensure_open()
+            .await
+            .unwrap();
+        // Liberado uma vez: a proxima falha bloqueia de novo (a contagem nao foi zerada).
+        counter(&store, "cred", 2, 1_601)
+            .begin_attempt()
+            .await
+            .unwrap();
+        assert_eq!(
+            counter(&store, "cred", 2, 1_602).ensure_open().await,
+            Err(SshError::AuthBlocked)
+        );
+        // Outra credencial do mesmo ativo tem a sua propria contagem; o sucesso zera so a dela.
+        counter(&store, "other", 2, 1_602)
+            .ensure_open()
+            .await
+            .unwrap();
+        counter(&store, "cred", 2, 1_602)
+            .record_success()
+            .await
+            .unwrap();
+        assert_eq!(counter(&store, "cred", 2, 1_602).failures().await, Ok(0));
+        counter(&store, "cred", 2, 1_602)
+            .ensure_open()
+            .await
+            .unwrap();
     }
 
     #[test]

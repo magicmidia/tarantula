@@ -7,14 +7,23 @@
 //!   publica). Chave de outro algoritmo, candidata, revogada ou desconhecida nunca e confiavel.
 //! * Chave diferente da aprovada (ou da candidata fixada, na politica `accept_first_report`) e
 //!   `Changed`: falha, vira candidata para o administrador decidir e gera um alerta.
-//! * As linhas ficam no SQLite da organizacao com selo AEAD (`OrganizationStore::seal`): linha
-//!   adulterada fora do AGENT e ignorada, o que so pode tirar confianca, nunca dar.
+//! * As linhas ficam no SQLite da organizacao com selo AEAD (`OrganizationStore::seal`): o selo
+//!   IMPEDE FORJAR (editar uma linha, promover uma candidata, copiar uma linha de outra organizacao
+//!   ou ativo) e a linha que nao abre e ignorada, o que so tira confianca. Ele NAO IMPEDE REVERTER:
+//!   quem restaura uma copia antiga do arquivo, ou devolve uma linha antiga que tinha selo valido
+//!   (por exemplo uma chave aprovada depois revogada), recoloca um estado que ja foi legitimo; apagar
+//!   linhas tambem nao e detectado. O selo nao tem contador: a defesa contra reversao e do SERVER,
+//!   que deve entregar o estado com `revision` dentro do que o selo autentica e um piso por ativo
+//!   (CONTRATO-OND-03, "SSH e chaves de host", entrega 02-T13/03-T13).
 //! * Qualquer erro de armazenamento recusa a conexao (falha fechada).
+//! * Tipos de chave: so a lista canonica (`CANONICAL_ALGORITHMS`), a mesma do SERVER; sinonimos de
+//!   assinatura como `rsa-sha2-512` nao sao tipos de chave.
 //!
 //! Lacuna conhecida (02-T13/03-T13): a chave aprovada chega ao AGENT pelo pacote assinado do SERVER;
 //! ate la `install` e a unica porta de entrada de chaves aprovadas e quem a chama deve ter
 //! verificado a origem. O envio de candidatas e alertas ao SERVER (`pending_reports`) tambem
-//! depende dessa sessao; aqui so ficam persistidos e prontos para entrega.
+//! depende dessa sessao; aqui so ficam persistidos e prontos para entrega. Ate la o SSH NAO e
+//! utilizavel de ponta a ponta.
 
 use std::{future::Future, pin::Pin, sync::Arc};
 
@@ -23,6 +32,19 @@ use crate::spool::OrganizationStore;
 /// Candidatas por ativo guardadas ao mesmo tempo; as demais so recusam a conexao (um equipamento
 /// hostil nao enche o banco apresentando uma chave nova a cada tentativa).
 pub const MAX_CANDIDATES_PER_ASSET: usize = 8;
+/// Tipos de chave de host que o AGENT e o SERVER aceitam (o CHECK das migrações repete a lista).
+pub const CANONICAL_ALGORITHMS: [&str; 5] = [
+    "ssh-ed25519",
+    "ecdsa-sha2-nistp256",
+    "ecdsa-sha2-nistp384",
+    "ecdsa-sha2-nistp521",
+    "ssh-rsa",
+];
+
+pub fn is_canonical_algorithm(algorithm: &str) -> bool {
+    CANONICAL_ALGORITHMS.contains(&algorithm)
+}
+
 const FINGERPRINT_LEN: usize = 50;
 const FINGERPRINT_PREFIX: &str = "SHA256:";
 
@@ -229,6 +251,8 @@ pub enum HostKeyError {
     InvalidInput,
     /// Uma chave revogada nao volta a outro estado.
     RevokedIsFinal,
+    /// Uma chave aprovada nao volta a candidata (como no SERVER).
+    CannotDowngrade,
     Store,
 }
 
@@ -237,6 +261,7 @@ impl HostKeyError {
         match self {
             Self::InvalidInput => "host_key_invalid_input",
             Self::RevokedIsFinal => "host_key_revoked_is_final",
+            Self::CannotDowngrade => "host_key_cannot_downgrade",
             Self::Store => "host_key_store_error",
         }
     }
@@ -284,6 +309,12 @@ impl HostKeyBinding {
             policy,
             now_unix,
         })
+    }
+
+    /// Tipos de chave aprovados do ativo: vao para `SshConfig::known_host_key_algorithms`, para a
+    /// negociacao oferecer primeiro o que o AGENT conhece (como o OpenSSH com `known_hosts`).
+    pub async fn approved_algorithms(&self) -> Result<Vec<String>, HostKeyError> {
+        approved_algorithms(&self.store, &self.asset_id).await
     }
 }
 
@@ -353,6 +384,20 @@ pub async fn known_keys(
         .collect())
 }
 
+/// Tipos de chave com chave aprovada no ativo, sem repeticao, na ordem de gravacao.
+pub async fn approved_algorithms(
+    store: &OrganizationStore,
+    asset_id: &str,
+) -> Result<Vec<String>, HostKeyError> {
+    let mut algorithms: Vec<String> = Vec::new();
+    for key in known_keys(store, asset_id).await? {
+        if key.state == KeyState::Approved && !algorithms.contains(&key.algorithm) {
+            algorithms.push(key.algorithm);
+        }
+    }
+    Ok(algorithms)
+}
+
 /// Avalia, persiste o que a avaliacao manda (candidata, contagem, alerta) e devolve o veredito.
 pub async fn check(
     store: &OrganizationStore,
@@ -361,6 +406,9 @@ pub async fn check(
     policy: HostKeyPolicy,
     now_unix: i64,
 ) -> Result<(), HostKeyReject> {
+    if !is_canonical_algorithm(&seen.algorithm) {
+        return Err(HostKeyReject::UnsupportedKey);
+    }
     let persisted = async {
         let known = known_keys(store, asset_id).await?;
         let evaluation = evaluate(&known, &seen, policy);
@@ -449,24 +497,28 @@ pub async fn install(
     now_unix: i64,
 ) -> Result<(), HostKeyError> {
     valid_asset_id(asset_id)?;
-    if algorithm.is_empty()
-        || algorithm.len() > 64
-        || !algorithm.bytes().all(|byte| byte.is_ascii_graphic())
-    {
+    if !is_canonical_algorithm(algorithm) {
         return Err(HostKeyError::InvalidInput);
     }
     let mut transaction = store.pool().begin().await?;
-    let current: Option<(String,)> =
-        sqlx::query_as("SELECT state FROM host_keys WHERE asset_id = ? AND fingerprint = ?")
-            .bind(asset_id)
-            .bind(fingerprint.as_str())
-            .fetch_optional(&mut *transaction)
-            .await?;
-    if let Some((current,)) = &current
-        && current == "revoked"
-        && state != KeyState::Revoked
-    {
-        return Err(HostKeyError::RevokedIsFinal);
+    let current: Option<(String, String)> = sqlx::query_as(
+        "SELECT state, algorithm FROM host_keys WHERE asset_id = ? AND fingerprint = ?",
+    )
+    .bind(asset_id)
+    .bind(fingerprint.as_str())
+    .fetch_optional(&mut *transaction)
+    .await?;
+    if let Some((current_state, current_algorithm)) = &current {
+        // A mesma impressao digital nao pertence a dois tipos de chave (o SERVER recusa igual).
+        if current_algorithm != algorithm {
+            return Err(HostKeyError::InvalidInput);
+        }
+        if current_state == "revoked" && state != KeyState::Revoked {
+            return Err(HostKeyError::RevokedIsFinal);
+        }
+        if current_state == "approved" && state == KeyState::Candidate {
+            return Err(HostKeyError::CannotDowngrade);
+        }
     }
     if state == KeyState::Approved {
         let displaced: Vec<(String,)> = sqlx::query_as(

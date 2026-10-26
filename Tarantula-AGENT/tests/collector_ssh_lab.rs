@@ -110,8 +110,14 @@ async fn an_approved_key_collects_the_running_config_equal_to_the_fixture() {
     let _serial = serial().await;
     let dir = tempfile::tempdir().expect("dir");
     let store = open_store(dir.path()).await;
-    let config = config(PORT_CISCO_IOS);
+    let mut config = config(PORT_CISCO_IOS);
     learn_and_approve(&store, ASSET, &config).await;
+    // Com a chave aprovada, a negociacao oferece primeiro o tipo que o AGENT conhece.
+    config.known_host_key_algorithms = binding(&store, ASSET, HostKeyPolicy::Deny)
+        .approved_algorithms()
+        .await
+        .unwrap();
+    assert_eq!(config.known_host_key_algorithms, ["ssh-ed25519"]);
 
     let credentials = credentials(&lab, "ssh-cisco-ios");
     let auth = SshAuth::password_from(&credentials).expect("credenciais");

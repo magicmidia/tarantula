@@ -304,6 +304,10 @@ provas: [agent-ssh.md](../desenvolvimento/agent-ssh.md). Dependência nova (P-01
 | Política sem chave aprovada (por ativo) | `deny` (padrão): recusa e reporta a chave vista. `accept_first_report`: guarda a primeira como candidata FIXADA e reporta; também não coleta até um administrador aprovar |
 | API | `GET/POST /organizations/{o}/assets/{a}/host-keys` e `PATCH .../host-keys/{k}` (`If-Match`); `HostKeyRead`/`HostKeyManage` = somente administrador da organização e administrador global (acesso sem vínculo auditado); operador e leitor recebem `403`, administrador de outra organização `404` |
 | Auditoria (sem segredo) | `asset_host_key.candidate_registered`, `.changed`, `.approved`, `.revoked`, `.replaced`, `.revoked_seen`; leitura sem vínculo: `.listed` |
+| Tipos de chave | Lista canônica nos dois lados e nos CHECKs (0008 e 0100): `ssh-ed25519`, `ecdsa-sha2-nistp256\|384\|521`, `ssh-rsa`; nomes de assinatura (`rsa-sha2-512`) são recusados; a mesma impressão digital não muda de tipo |
+| Chave RSA de cliente | Recusada por padrão (`allow_rsa_client_key = false`, RUSTSEC-2023-0071 na crate `rsa`, sem correção); prefira Ed25519/ECDSA. SHA-1 em assinatura RSA só no perfil `Legacy` |
+| Entrega ao AGENT (requisito para 02-T13/03-T13) | O selo do SQLite do AGENT impede forjar, **não impede reverter** (linha antiga com selo válido, cópia antiga do arquivo, linhas apagadas). A entrega deve levar a `revision` da chave do SERVER para dentro do que o selo autentica (AAD) e um **piso de `revision` por ativo** que o AGENT nunca aceita rebaixar; sem isso uma chave revogada pode ser reinstalada |
+| **Estado** | **O SSH não é utilizável de ponta a ponta até 02-T13/03-T13**: falta a entrega da chave aprovada por pacote assinado (com `revision`) e um caminho gRPC próprio para o AGENT registrar candidatas e alertas (o `POST` REST é de administrador, não do AGENT) |
 | Lacuna | A chave aprovada chega ao AGENT pelo pacote assinado e o AGENT reporta candidatas/alertas pela sessão: 02-T13/03-T13. Até lá o SQLite do AGENT é alimentado por `host_keys::install` e o que falta entregar fica em `pending_reports` |
 
 ## Diff de texto (03-T15)

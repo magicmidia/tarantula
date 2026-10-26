@@ -17,7 +17,9 @@ CREATE TABLE tarantula.asset_host_keys (
     id text PRIMARY KEY DEFAULT gen_random_uuid()::text,
     organization_id text NOT NULL,
     asset_id text NOT NULL,
-    algorithm text NOT NULL CHECK (algorithm ~ '^[a-z0-9][a-z0-9@._-]{0,63}$'),
+    -- Key TYPES only (the AGENT's list, 0008): `rsa-sha2-512` is a signature, not a key type.
+    algorithm text NOT NULL CHECK (algorithm IN (
+        'ssh-ed25519', 'ecdsa-sha2-nistp256', 'ecdsa-sha2-nistp384', 'ecdsa-sha2-nistp521', 'ssh-rsa')),
     fingerprint text NOT NULL CHECK (fingerprint ~ '^SHA256:[A-Za-z0-9+/]{43}$'),
     state text NOT NULL DEFAULT 'candidate' CHECK (state IN ('candidate', 'approved', 'revoked')),
     approved_by text REFERENCES tarantula.users(id),

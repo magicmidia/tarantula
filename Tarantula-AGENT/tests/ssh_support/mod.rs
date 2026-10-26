@@ -202,6 +202,37 @@ pub async fn learn_and_approve(
     key.fingerprint.clone()
 }
 
+/// Chave RSA de 2048 bits gerada so para estes testes (sem uso fora deles; nao autentica em lugar
+/// nenhum): serve para provar que chave RSA de CLIENTE e recusada por padrao.
+pub const RSA_TEST_KEY: &str = "-----BEGIN OPENSSH PRIVATE KEY-----
+b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAABFwAAAAdzc2gtcn
+NhAAAAAwEAAQAAAQEAxIbS/JF+NixT9Xhh4sEp2b7jAMici0q51K0+wUPnllc/rq6SGnPD
+5K7CAnz9/BGo/YUSG1KNbd6Dil++wJjLeW1oEKcI2o3zLEh24RQhMAUSIHQiVi9kqshu5z
+0v3Owr5OSJeq8e1RihR7yYOsH9ZjlEa7YFkuvlCilu0duA/RPeylTPdTcqWccqHoOSWFXx
+fscjF+ulaFy+0qmsHSmsGSm/nAMhLzIRAT6ei3LNCTSFITxYHwYbbvpLJKW3m/fAxfCKRU
+72gZuwStLQyWu3uiFHZBs2BZuvdZemmL/Uxk+7IKBfb5irw1xOBDw6JXj0DFcwzoF0SdDx
+cjSRzy0wuwAAA8gIiK6VCIiulQAAAAdzc2gtcnNhAAABAQDEhtL8kX42LFP1eGHiwSnZvu
+MAyJyLSrnUrT7BQ+eWVz+urpIac8PkrsICfP38Eaj9hRIbUo1t3oOKX77AmMt5bWgQpwja
+jfMsSHbhFCEwBRIgdCJWL2SqyG7nPS/c7Cvk5Il6rx7VGKFHvJg6wf1mOURrtgWS6+UKKW
+7R24D9E97KVM91NypZxyoeg5JYVfF+xyMX66VoXL7SqawdKawZKb+cAyEvMhEBPp6Lcs0J
+NIUhPFgfBhtu+kskpbeb98DF8IpFTvaBm7BK0tDJa7e6IUdkGzYFm691l6aYv9TGT7sgoF
+9vmKvDXE4EPDolePQMVzDOgXRJ0PFyNJHPLTC7AAAAAwEAAQAAAQEAq8jGSGvNDQF2ak1O
+Eu2R7XnD5310CPXKtjKxdjIrDuk5CzIhF+o1Q4HWqGIliN7O/rwA9c0VPwKPrLbAgI2O3p
+dZraS0QoZuFzlIYLo9wEHOdHvPP9Kxhe8psgtz+QKf47Y4zfqhUtfyskgSMNo868wHGLfE
+64YzcMyCyAG9IHlitZcrMKVnllzVFDRi4/QsYEItaqAZKJdZAS65hRiN+81h2ywukUq3wa
+az6wi+M35WLcM8Dr93LM/1+8vZnzEIRcrAPqyaP4JeuSJJBomnj92LIDoD/JzIVIORz9M+
+xFOxKIEU5TLd3nOL6ypzUAjbgN+h29YbpBp+Pfgl52NhEQAAAIBhfBRep+MN/boEqVjYVQ
+QvCyLCqC9b3vwukqUqELBNEf6Ki8gp3J9EtRVhuwDBBnrEbXBcTaAwsXP2cr4U7vVnhfdn
+H271S0gS8W9ei/7U5WD9QMwa0x9jUJrwOCCvFvb4TpDmSaxHgqZzl1lSSZuVCV4S5SBSiq
+ir6syen8RkXwAAAIEA8fZq0NPlul+qmV7YNYcpYjx50AzEcJIUFy37TbUJZi6ekjXq1D0Z
+5CgFXFJPhP/RFCY1JhTQTcabAb43k6sEPDMhieBtn/CSjxzGBvMYPMswIcz6WLIJC4Vn+i
+RLKucIwC+m8ku2/MXPk5K320QwIC6MICmYii8S+i8GieboF28AAACBAM/tme2T+LsG8/tz
+QVSurdc2ubHCwrsRZRicwTJ6q9jSdaqBSHCQfW8DE5IZjKHnPo6pdQfT3yK7zClAq2kKy7
+91r28JCuBEkAz99gqfTZlL7IfVZoqNbCsvcCp+7QYTEZSPYis7o4kbYIxLnGtq1WQ4DJDE
+Z/cG/UT5Dvbdh7V1AAAADHgxLXRlc3Qtb25seQECAwQFBg==
+-----END OPENSSH PRIVATE KEY-----
+";
+
 pub fn modern(config: SshConfig) -> SshConfig {
     SshConfig {
         profile: AlgorithmProfile::Modern,

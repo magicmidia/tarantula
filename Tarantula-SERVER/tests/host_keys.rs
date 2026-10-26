@@ -393,6 +393,19 @@ async fn malformed_input_is_a_400_problem_with_the_field() {
             json!({"algorithm": "ssh rsa", "fingerprint": good}),
             "algorithm",
         ),
+        // Signature names and unknown types are not key types (the canonical list).
+        (
+            json!({"algorithm": "rsa-sha2-512", "fingerprint": good}),
+            "algorithm",
+        ),
+        (
+            json!({"algorithm": "sk-ssh-ed25519@openssh.com", "fingerprint": good}),
+            "algorithm",
+        ),
+        (
+            json!({"algorithm": "ssh-dss", "fingerprint": good}),
+            "algorithm",
+        ),
         (
             json!({"algorithm": "ssh-ed25519", "fingerprint": "SHA256:short"}),
             "fingerprint",
@@ -650,6 +663,35 @@ async fn the_database_refuses_what_the_application_would_never_do() {
         .execute(&mut *owner)
         .await;
     assert!(clash.is_err(), "one approved key per asset and algorithm");
+}
+
+#[tokio::test]
+async fn the_database_repeats_the_canonical_key_type_list() {
+    let Some(w) = world().await else { return };
+    for algorithm in ["rsa-sha2-512", "ssh-dss", "SSH-RSA", ""] {
+        let mut tx = w.env.owner().await;
+        let refused = sqlx::query("INSERT INTO tarantula.asset_host_keys(organization_id,asset_id,algorithm,fingerprint) VALUES ($1,$2,$3,$4)")
+            .bind(&w.org)
+            .bind(&w.asset)
+            .bind(algorithm)
+            .bind(w.env.fingerprint())
+            .execute(&mut *tx)
+            .await;
+        assert!(refused.is_err(), "{algorithm:?}");
+    }
+    for algorithm in [
+        "ssh-ed25519",
+        "ecdsa-sha2-nistp256",
+        "ecdsa-sha2-nistp384",
+        "ecdsa-sha2-nistp521",
+        "ssh-rsa",
+    ] {
+        assert_eq!(
+            w.register(algorithm, &w.env.fingerprint()).await.0,
+            StatusCode::CREATED,
+            "{algorithm}"
+        );
+    }
 }
 
 #[tokio::test]
