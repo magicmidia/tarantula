@@ -43,6 +43,9 @@ pub struct AppState {
     pub(crate) credential_vault: Option<Arc<crate::credential_profiles::CredentialVault>>,
     /// Readiness of the message bus (03-T2); "unavailable" until `serve` configures one.
     pub(crate) messaging: crate::bus::Health,
+    /// Storage of the configuration artifacts, for reading a version's content (03-T12). Absent:
+    /// the content route answers 503 (nothing could have been uploaded without it).
+    pub(crate) artifacts: Option<Arc<dyn crate::artifact_store::ArtifactBackend>>,
 }
 
 /// Simultaneous CSV exports (each keeps a database connection for the whole transfer).
@@ -60,6 +63,7 @@ impl AppState {
             export_slots: Arc::new(tokio::sync::Semaphore::new(DEFAULT_EXPORT_SLOTS)),
             credential_vault: None,
             messaging: crate::bus::Health::default(),
+            artifacts: None,
         }
     }
 
@@ -74,7 +78,17 @@ impl AppState {
             export_slots: Arc::new(tokio::sync::Semaphore::new(DEFAULT_EXPORT_SLOTS)),
             credential_vault: None,
             messaging: crate::bus::Health::default(),
+            artifacts: None,
         }
+    }
+
+    /// Gives the content route the storage the artifacts were committed to (03-T12).
+    pub fn with_artifact_backend(
+        mut self,
+        backend: Arc<dyn crate::artifact_store::ArtifactBackend>,
+    ) -> Self {
+        self.artifacts = Some(backend);
+        self
     }
 
     /// Shares the bus health that `/healthz/ready` reports as `messaging` (03-T2).
@@ -142,6 +156,7 @@ pub fn router(state: AppState) -> Router {
         .nest("/api/v1", crate::assets_csv::routes())
         .nest("/api/v1", crate::audit_read::routes())
         .nest("/api/v1", crate::changelog::routes())
+        .nest("/api/v1", crate::config_versions::routes())
         .nest("/api/v1", crate::credential_profiles::routes())
         .nest("/api/v1", crate::diff_api::routes())
         .nest("/api/v1", crate::host_keys::routes())
@@ -325,6 +340,10 @@ pub struct Problem {
 }
 
 impl Problem {
+    pub(crate) fn status(&self) -> StatusCode {
+        self.status
+    }
+
     pub(crate) fn unauthorized() -> Self {
         Self::new(
             StatusCode::UNAUTHORIZED,

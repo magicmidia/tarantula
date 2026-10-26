@@ -157,7 +157,7 @@ async fn serve() -> Result<(), Box<dyn Error>> {
                 .map_err(|_| "could not set up the NATS client (check TARANTULA_NATS_CA_FILE)")?,
         ),
     };
-    let http_state = http_state
+    let mut http_state = http_state
         .with_messaging(messaging_health)
         .with_pki_mode(pki_mode)
         .with_password_blocklist(
@@ -193,6 +193,8 @@ async fn serve() -> Result<(), Box<dyn Error>> {
                 artifact_root,
                 &artifact_key,
             )?);
+            // 03-T12: a leitura do conteudo de uma versao (HTTP) abre o mesmo armazenamento.
+            http_state = http_state.with_artifact_backend(std::sync::Arc::clone(&config_artifacts));
             let grpc_bind: SocketAddr = env::var("TARANTULA_AGENT_BIND")
                 .unwrap_or_else(|_| "127.0.0.1:7443".to_owned())
                 .parse()?;
