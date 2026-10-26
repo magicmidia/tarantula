@@ -117,6 +117,7 @@ pub fn router(state: AppState) -> Router {
         .nest("/api/v1", crate::assets_csv::routes())
         .nest("/api/v1", crate::audit_read::routes())
         .nest("/api/v1", crate::changelog::routes())
+        .nest("/api/v1", crate::diff_api::routes())
         .nest("/api/v1", crate::instance::routes())
         .nest("/api/v1", crate::models::routes())
         .nest("/api/v1", crate::operator_grants::routes())

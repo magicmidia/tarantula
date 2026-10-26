@@ -2246,6 +2246,65 @@ paths:
         '403': { $ref: '#/components/responses/Problem' }
         '404': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/diff:
+    parameters:
+      - name: organizationId
+        in: path
+        required: true
+        schema: { type: string }
+    post:
+      operationId: compareTexts
+      summary: Line diff of two texts sent in the body (no storage involved)
+      description: >-
+        Pure comparison (03-T15): nothing is read from or written to the version store, so it also
+        proves the engine the version comparison will call. Same authorization as reading the
+        inventory (`asset.read`, every member; a global administrator without a membership is
+        audited as `diff.compared`, DEC-105). Only the `normalized` and `sanitized` representations
+        are comparable: `raw` answers `403 raw_not_allowed` to every role until the permission of
+        P-14 exists. Authentication (401), then organization and role (404/403), come before any
+        validation of the body. Lines end at LF or CRLF (a difference of line ending alone is not a
+        change; `line_endings` reports it); a missing final newline IS a difference. Lines matching
+        any `volatile_patterns` regex (the regex dialect of the device model: linear time, searched
+        anywhere in the line) are removed from BOTH texts first; numbers, hunks, counters and the
+        patch refer to the filtered texts and `hidden` counts the removed lines. Limits: 2 MiB and
+        50,000 lines per text (413 `diff_input_too_large`), body 4 MiB, `context` 0 to 100 (default 3),
+        64 patterns, labels 120 characters. A comparison that cannot finish within its time budget
+        answers 422 `diff_budget_exceeded`: an incomplete diff is never returned as complete. At
+        most four comparisons run at once (429 `diff_busy`). Every character of control, direction,
+        zero width or tag in the output is escaped as a `\u{..}` sequence (`display_escaped` says
+        whether any was), so the patch of such lines is for display, not for byte-exact application.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [representation, left, right]
+              properties:
+                representation: { type: string, enum: [normalized, sanitized, raw] }
+                left: { type: string, description: 'UTF-8 text, at most 2 MiB and 50,000 lines.' }
+                right: { type: string, description: 'UTF-8 text, at most 2 MiB and 50,000 lines.' }
+                context: { type: integer, minimum: 0, maximum: 100, default: 3 }
+                volatile_patterns: { type: array, maxItems: 64, items: { type: string, minLength: 1, maxLength: 512 } }
+                include_patch: { type: boolean, default: false }
+                left_label: { type: string, maxLength: 120, default: left }
+                right_label: { type: string, maxLength: 120, default: right }
+      responses:
+        '200':
+          description: The comparison.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TextDiff' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '429': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
 components:
   parameters:
     Cursor:
@@ -3001,6 +3060,55 @@ components:
               type: object
               description: 'The canonical document, `tarantula.model/v1` (see protocol/schemas/device-model.v1.schema.json).'
             evidence: { type: array, items: { $ref: '#/components/schemas/DeviceModelEvidence' } }
+    TextDiff:
+      type: object
+      required: [representation, identical, summary, hidden, line_endings, display_escaped, hunks]
+      properties:
+        representation: { type: string, enum: [normalized, sanitized] }
+        identical: { type: boolean, description: 'No hunk. A difference of line ending alone is identical.' }
+        summary:
+          type: object
+          description: '`changed` counts modified lines (the removed+added pair of a replaced block); `added` and `removed` count the surplus only.'
+          required: [added, removed, changed]
+          properties:
+            added: { type: integer }
+            removed: { type: integer }
+            changed: { type: integer }
+        hidden:
+          type: object
+          required: [left, right]
+          properties:
+            left: { type: integer }
+            right: { type: integer }
+        line_endings:
+          type: object
+          required: [left, right]
+          properties:
+            left: { type: string, enum: [none, lf, crlf, mixed] }
+            right: { type: string, enum: [none, lf, crlf, mixed] }
+        display_escaped: { type: boolean }
+        hunks:
+          type: array
+          items:
+            type: object
+            required: [old_start, old_lines, new_start, new_lines, lines]
+            properties:
+              old_start: { type: integer }
+              old_lines: { type: integer }
+              new_start: { type: integer }
+              new_lines: { type: integer }
+              lines:
+                type: array
+                items:
+                  type: object
+                  required: [kind, text]
+                  properties:
+                    kind: { type: string, enum: [context, removed, added] }
+                    old_line: { type: integer, minimum: 1 }
+                    new_line: { type: integer, minimum: 1 }
+                    text: { type: string, description: 'Escaped for display.' }
+                    no_newline: { type: boolean, description: 'Last line of the file, without a line terminator.' }
+        patch: { type: string, description: 'Unified patch of the filtered, escaped texts; only when `include_patch` is true. Empty when identical.' }
   responses:
     Problem:
       description: >-
