@@ -95,14 +95,14 @@ fn allowed(role: Role, capability: Capability) -> bool {
     use Role::*;
     let administrator = matches!(role, Global | GlobalGranted | OrgAdmin | OrgAdminGranted);
     match capability {
-        AssetRead | SiteRead | AgentRead => true,
+        AssetRead | SiteRead | AgentRead | TransportPolicyRead => true,
         AssetCreate | AssetUpdate => role != Reader,
         AssetDelete | AssetRestore => administrator || role == OperatorGranted,
         // Tags and site are what grants are scoped by, and the recycle bin lists everybody's
         // deletions: administrators only, whatever grants an operator holds.
         AssetReclassify | AssetListDeleted => administrator,
         SiteManage | StatusScheduleManage | OperatorGrantManage | MembershipManage => administrator,
-        PolicyManage | AuditRead | AgentManage => administrator,
+        PolicyManage | AuditRead | AgentManage | TransportPolicyManage => administrator,
         // 03-T9: credential profiles are the administrators' to see and to change.
         CredentialRead | CredentialManage => administrator,
         OrganizationManage => role.is_global(),
@@ -320,6 +320,11 @@ enum Endpoint {
     DeleteCredential,
     ListAssetCredentials,
     LinkAssetCredential,
+    /// 03-T6: the Telnet switches. Every member reads; only administrators write.
+    GetOrgTransportPolicy,
+    PutOrgTransportPolicy,
+    GetAssetTransportPolicy,
+    PatchAssetTransportPolicy,
 }
 
 const ENDPOINTS: &[Endpoint] = &[
@@ -331,6 +336,10 @@ const ENDPOINTS: &[Endpoint] = &[
     Endpoint::DeleteCredential,
     Endpoint::ListAssetCredentials,
     Endpoint::LinkAssetCredential,
+    Endpoint::GetOrgTransportPolicy,
+    Endpoint::PutOrgTransportPolicy,
+    Endpoint::GetAssetTransportPolicy,
+    Endpoint::PatchAssetTransportPolicy,
     Endpoint::ListAgents,
     Endpoint::GetAgent,
     Endpoint::ListAgentBindings,
@@ -415,6 +424,12 @@ impl Endpoint {
             | Self::DeleteCredential
             | Self::LinkAssetCredential => Capability::CredentialManage,
             Self::CreateSite | Self::PatchSite | Self::DeleteSite => Capability::SiteManage,
+            Self::GetOrgTransportPolicy | Self::GetAssetTransportPolicy => {
+                Capability::TransportPolicyRead
+            }
+            Self::PutOrgTransportPolicy | Self::PatchAssetTransportPolicy => {
+                Capability::TransportPolicyManage
+            }
             Self::ListOperatorGrants
             | Self::CreateOperatorGrant
             | Self::ListGrantLimits
@@ -866,6 +881,49 @@ async fn call_for(world: &World, endpoint: Endpoint, org: &str) -> Call {
                 uri: format!("{base}/assets/{asset}/credentials"),
                 headers: vec![idem("Idempotency-Key")],
                 body: json!({"credential_id": credential, "priority": 1}),
+            }
+        }
+        Endpoint::GetOrgTransportPolicy => Call {
+            method: "GET",
+            uri: format!("{base}/transport-policy"),
+            headers: vec![],
+            body: Value::Null,
+        },
+        Endpoint::PutOrgTransportPolicy => {
+            // The revision the server holds now (1 until the first write): cells run in sequence
+            // and each successful write moves it.
+            let mut tx = env.owner().await;
+            let revision: i64 = sqlx::query_scalar("SELECT COALESCE((SELECT revision FROM tarantula.organization_transport_policy WHERE organization_id=$1),1)")
+                .bind(org)
+                .fetch_one(&mut *tx)
+                .await
+                .expect("policy revision");
+            Call {
+                method: "PUT",
+                uri: format!("{base}/transport-policy"),
+                headers: vec![
+                    idem("Idempotency-Key"),
+                    ("If-Match", format!("\"{revision}\"")),
+                ],
+                body: json!({"telnet_enabled": true}),
+            }
+        }
+        Endpoint::GetAssetTransportPolicy => {
+            let id = env.asset(org, "active", &[]).await;
+            Call {
+                method: "GET",
+                uri: format!("{base}/assets/{id}/transport-policy"),
+                headers: vec![],
+                body: Value::Null,
+            }
+        }
+        Endpoint::PatchAssetTransportPolicy => {
+            let id = env.asset(org, "active", &[]).await;
+            Call {
+                method: "PATCH",
+                uri: format!("{base}/assets/{id}/transport-policy"),
+                headers: vec![idem("Idempotency-Key"), ("If-Match", "\"1\"".to_owned())],
+                body: json!({"telnet_enabled": true}),
             }
         }
         Endpoint::GetAgent | Endpoint::ListAgentBindings | Endpoint::PatchAgent => {
