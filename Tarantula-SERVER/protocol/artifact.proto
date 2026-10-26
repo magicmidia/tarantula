@@ -1,0 +1,123 @@
+syntax = "proto3";
+
+package tarantula.artifact.v1;
+
+// Configuration artifacts (03-T11). A SEPARATE channel from the control stream (`AgentSession`):
+// the same mTLS listener and the same certificate-to-identity resolution, but a call of its own, so
+// a large upload never competes with heartbeats, receipts and schedules.
+//
+// Flow: the SERVER issues a ticket (organization, expected SHA-256 and size, AGENT, validity); the
+// AGENT asks `Resume` where to continue, then opens `Upload` and sends numbered blocks from there.
+// Only the `UploadCommitted` answer (after the SERVER's durable commit) lets the AGENT release its
+// local copy. Every refusal is a typed `UploadRejected`, never a transport error with free text.
+service ArtifactService {
+  // Client streaming: `UploadOpen`, then `UploadBlock` frames in ascending index order, then
+  // `UploadFinalize`. The single answer comes after the commit (or at the first refusal).
+  rpc Upload(stream UploadFrame) returns (UploadResult);
+  // Where the SERVER's durable staging stands for this ticket (or the commit receipt, if done).
+  rpc Resume(ResumeRequest) returns (ResumeState);
+  // The ticket's state recorded centrally, without touching the staging area.
+  rpc Status(StatusRequest) returns (StatusResponse);
+}
+
+message UploadFrame {
+  oneof body {
+    UploadOpen open = 1;
+    UploadBlock block = 2;
+    UploadFinalize finalize = 3;
+  }
+}
+
+message UploadOpen {
+  bytes organization_id = 1; // The organization the ticket was issued for (UTF-8, at most 64 bytes).
+  bytes ticket = 2; // 32-byte secret ticket; the SERVER stores only its SHA-256.
+}
+
+message UploadBlock {
+  uint64 index = 1; // Zero-based. Every block but the last has exactly `block_size` bytes.
+  bytes data = 2;
+  bytes sha256 = 3; // SHA-256 of `data` (32 bytes).
+}
+
+message UploadFinalize {
+  uint64 total_blocks = 1;
+  uint64 total_size = 2;
+  bytes sha256 = 3; // SHA-256 of the whole artifact (32 bytes).
+}
+
+message UploadCommitted {
+  bytes artifact_id = 1; // 16 bytes: the central artifact (an existing one when deduplicated).
+  bytes central_commit_id = 2; // 16 bytes
+  int64 committed_at_unix_seconds = 3;
+  bytes sha256 = 4;
+  uint64 size = 5;
+  bool deduplicated = 6; // The same content already existed for this asset and organization.
+}
+
+enum UploadErrorCode {
+  UPLOAD_ERROR_UNSPECIFIED = 0;
+  UPLOAD_ERROR_TICKET_INVALID = 1; // Unknown, expired, used, issued to another AGENT or organization: one answer for all.
+  UPLOAD_ERROR_OUT_OF_ORDER = 2; // `next_block` says where to continue.
+  UPLOAD_ERROR_BLOCK_CORRUPT = 3; // The block does not match its own hash or has the wrong length.
+  UPLOAD_ERROR_TOO_LARGE = 4;
+  UPLOAD_ERROR_HASH_MISMATCH = 5; // The whole artifact differs from the ticket; staging was discarded.
+  UPLOAD_ERROR_STORAGE_FULL = 6; // The SERVER's storage is full; the AGENT keeps its copy and retries later.
+  UPLOAD_ERROR_TEMPORARY = 7;
+  UPLOAD_ERROR_IN_PROGRESS = 8; // Another stream holds this ticket.
+  UPLOAD_ERROR_MALFORMED = 9; // Frames in the wrong sequence or with invalid fields.
+}
+
+message UploadRejected {
+  UploadErrorCode code = 1;
+  bool retryable = 2;
+  string safe_message = 3;
+  uint64 next_block = 4; // Valid for OUT_OF_ORDER (and informational for the retryable codes).
+}
+
+message UploadResult {
+  oneof body {
+    UploadCommitted committed = 1;
+    UploadRejected rejected = 2;
+  }
+}
+
+message ResumeRequest {
+  bytes organization_id = 1;
+  bytes ticket = 2;
+}
+
+message UploadProgress {
+  uint64 next_block = 1; // First block the SERVER does not hold durably.
+  uint64 received_bytes = 2;
+  uint64 total_blocks = 3;
+  uint32 block_size = 4;
+  uint64 size = 5; // Expected total size.
+  bytes sha256 = 6; // Expected whole-artifact SHA-256.
+}
+
+message ResumeState {
+  oneof body {
+    UploadProgress progress = 1;
+    UploadCommitted committed = 2;
+    UploadRejected rejected = 3;
+  }
+}
+
+message StatusRequest {
+  bytes organization_id = 1;
+  bytes ticket = 2;
+}
+
+enum TicketState {
+  TICKET_STATE_UNSPECIFIED = 0;
+  TICKET_STATE_ISSUED = 1;
+  TICKET_STATE_COMMITTED = 2;
+  TICKET_STATE_EXPIRED = 3;
+  TICKET_STATE_FAILED = 4;
+}
+
+message StatusResponse {
+  TicketState state = 1;
+  UploadCommitted committed = 2; // Present when COMMITTED.
+  UploadRejected rejected = 3; // Present when the ticket is not known to this AGENT.
+}

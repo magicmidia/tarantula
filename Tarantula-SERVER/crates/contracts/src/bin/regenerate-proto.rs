@@ -13,6 +13,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     tonic_prost_build::configure()
         .out_dir(output)
-        .compile_protos(&[proto_root.join("agent_session.proto")], &[proto_root])?;
+        .compile_protos(
+            &[
+                proto_root.join("agent_session.proto"),
+                proto_root.join("artifact.proto"),
+            ],
+            &[proto_root],
+        )?;
     Ok(())
 }
