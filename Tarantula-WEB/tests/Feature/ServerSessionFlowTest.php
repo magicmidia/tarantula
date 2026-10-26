@@ -380,9 +380,9 @@ class ServerSessionFlowTest extends TestCase
     {
         Http::fake([
             '*/api/v1/auth/me' => Http::response(['id' => 'admin-1', 'username' => 'root', 'display_name' => 'Root', 'is_global_administrator' => true]),
-            '*/api/v1/organizations/org-1/status-agents' => Http::response(['data' => [
+            '*/api/v1/organizations/org-1/status-agents?limit=100' => Http::response(['data' => [
                 ['agent_instance_id' => str_repeat('a', 32), 'last_seen_at_unix_seconds' => 1_800_000_000],
-            ]]),
+            ], 'next_cursor' => null]),
             '*/api/v1/organizations/org-1/status-schedules?limit=100' => Http::response(['data' => [
                 ['schedule_id' => 'schedule-1', 'asset_id' => 'asset-1', 'status' => 'active', 'revision' => 2],
             ], 'next_cursor' => null]),

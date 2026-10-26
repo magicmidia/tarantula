@@ -46,11 +46,11 @@ REGRAS = {
     "REF-01": ("ALTA", "todo $ref resolve dentro do documento; todo esquema de segurança citado existe em components.securitySchemes."),
     "RES-01": ("MÉDIA", "operação tem ao menos uma resposta 2xx."),
     "RES-02": ("MÉDIA", "resposta 200/201 declara corpo com schema application/json (ou text/csv, a exportação de ativos; 204 não tem corpo)."),
-    "IDEM-01": ("MÉDIA", "mutação autenticada (POST/PUT/PATCH/DELETE) declara Idempotency-Key obrigatório. DEC-064 aprova a repetição protegida; a abrangência por operação é TBD (CONTRATO-OND-01)."),
+    "IDEM-01": ("MÉDIA", "mutação autenticada (POST/PUT/PATCH/DELETE) declara Idempotency-Key obrigatório. DEC-064 aprova a repetição protegida; a abrangência por operação é TBD (CONTRATO-OND-01). Isenção: x-read-only: true ou x-idempotent-by-nature com o motivo em texto não vazio."),
     "CONC-01": ("ALTA", "mutação de recurso com revisão (resposta 200/201 com campo revision, ou ETag no caminho) declara If-Match obrigatório (DEC-064: concorrência otimista)."),
     "CONC-02": ("MÉDIA", "operação com If-Match declara 412 e 428."),
     "CONC-03": ("MÉDIA", "operação com If-Match tem revisão legível no caminho: ETag em alguma resposta do caminho ou campo revision num schema de resposta."),
-    "PAG-01": ("MÉDIA", "listagem (operationId list*) declara os parâmetros cursor e limit (DEC-064: paginação por cursor)."),
+    "PAG-01": ("MÉDIA", "listagem (operationId list*) declara os parâmetros cursor e limit (DEC-064: paginação por cursor). Isenção: x-bounded-list com o limite e o motivo em texto não vazio (PAG-01 e PAG-02)."),
     "PAG-02": ("MÉDIA", "resposta 200 de listagem tem schema com data e next_cursor (envelope de página)."),
 }
 
@@ -449,6 +449,12 @@ def _caminho_tem_revisao(doc, caminho):
     return False
 
 
+def _motivo(op, chave):
+    """Isenção documentada: só vale com o motivo escrito (texto não vazio)."""
+    valor = op.get(chave)
+    return isinstance(valor, str) and bool(valor.strip())
+
+
 def _eh_problem(resposta):
     return isinstance(resposta, dict) and resposta.get("$ref") == "#/components/responses/Problem"
 
@@ -567,7 +573,7 @@ def verificar(doc, avisos=()):
             if (nome, "path") not in params:
                 add("PAR-01", rotulo, f"parâmetro de caminho {{{nome}}} não declarado com in: path", linha)
 
-        if auth and metodo in MUTACOES and not op.get("x-read-only") and not (
+        if auth and metodo in MUTACOES and not op.get("x-read-only") and not _motivo(op, "x-idempotent-by-nature") and not (
             ("Idempotency-Key", "header") in params and params[("Idempotency-Key", "header")].get("required") is True
         ):
             add("IDEM-01", rotulo, "mutação autenticada sem Idempotency-Key obrigatório", linha)
@@ -580,7 +586,7 @@ def verificar(doc, avisos=()):
             if not _caminho_tem_revisao(doc, caminho):
                 add("CONC-03", rotulo, "If-Match sem revisão legível (ETag ou revision) no caminho", linha)
 
-        if oid.startswith("list") and metodo == "get":
+        if oid.startswith("list") and metodo == "get" and not _motivo(op, "x-bounded-list"):
             tem_cursor = ("cursor", "query") in params
             tem_limite = ("limit", "query") in params
             if not (tem_cursor and tem_limite):
@@ -797,6 +803,60 @@ components:
 """
 
 
+_ISENCAO = """
+openapi: 3.1.1
+info: {title: t, version: 1.0.0}
+servers:
+  - url: /api/v1
+security: []
+paths:
+  /sair:
+    post:
+      operationId: sair
+      %(idem)s
+      security: [{bearerAuth: []}]
+      responses:
+        '204': {description: ok}
+        '401': {$ref: '#/components/responses/Problem'}
+  /itens:
+    get:
+      operationId: listItens
+      %(lista)s
+      security: [{bearerAuth: []}]
+      responses:
+        '200': {description: ok, content: {application/json: {schema: {type: object, properties: {data: {type: array}}}}}}
+        '401': {$ref: '#/components/responses/Problem'}
+        '403': {$ref: '#/components/responses/Problem'}
+components:
+  securitySchemes:
+    bearerAuth: {type: http, scheme: bearer}
+  responses:
+    Problem:
+      description: problema
+      content:
+        application/problem+json:
+          schema: {type: object, required: [type, title, status]}
+"""
+
+
+def _isencoes(erros):
+    """Isenção só vale com motivo escrito: com texto passa; ausente, vazio ou não textual falha."""
+    alvo = {"IDEM-01", "PAG-01", "PAG-02"}
+    casos = [
+        ("com motivo", 'x-idempotent-by-nature: "revoga a própria sessão"', 'x-bounded-list: "5 linhas fixas"', set()),
+        ("sem extensão", "", "", alvo),
+        ("motivo vazio", 'x-idempotent-by-nature: ""', 'x-bounded-list: ""', alvo),
+        ("só espaços", 'x-idempotent-by-nature: "   "', 'x-bounded-list: "   "', alvo),
+        ("booleano", "x-idempotent-by-nature: true", "x-bounded-list: true", alvo),
+    ]
+    for nome, idem, lista, esperado in casos:
+        doc, av = ler_contrato(_ISENCAO % {"idem": idem, "lista": lista})
+        obtido = {regra for regra, _a, _m, _l in verificar(doc, av)} & alvo
+        if obtido != esperado:
+            erros.append(f"isenção '{nome}': disparou {sorted(obtido)}, esperado {sorted(esperado)}")
+    print(f"autoteste: isenções com motivo, {len(casos)} casos")
+
+
 def _autoteste():
     erros = []
     casos = [
@@ -844,6 +904,7 @@ def _autoteste():
     if faltam:
         erros.append(f"regras que deveriam disparar e não dispararam: {faltam}")
     print(f"autoteste: documento com violações, {len(disparadas & esperadas)}/{len(esperadas)} regras disparadas")
+    _isencoes(erros)
     for e in erros:
         print("FALHA:", e)
     print("autoteste:", "OK" if not erros else f"{len(erros)} falha(s)")

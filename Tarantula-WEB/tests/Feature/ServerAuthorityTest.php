@@ -110,7 +110,7 @@ class ServerAuthorityTest extends TestCase
     {
         Http::fake([
             '*auth/me' => Http::response(['id' => 'u', 'username' => 'root', 'display_name' => 'R', 'is_global_administrator' => true]),
-            '*status-agents' => Http::response(['data' => []]),
+            '*status-agents*' => Http::response(['data' => [], 'next_cursor' => null]),
             '*/assets*' => Http::response(['data' => [], 'next_cursor' => null]),
             '*status-schedules*' => function (Request $request) use ($pages) {
                 parse_str((string) parse_url($request->url(), PHP_URL_QUERY), $query);
@@ -143,11 +143,54 @@ class ServerAuthorityTest extends TestCase
             ->has('schedules', 10));
     }
 
+    public function test_every_agent_page_is_loaded_and_the_cap_is_flagged(): void
+    {
+        $pages = 3;
+        Http::fake([
+            '*auth/me' => Http::response(['id' => 'u', 'username' => 'root', 'display_name' => 'R', 'is_global_administrator' => true]),
+            '*/assets*' => Http::response(['data' => [], 'next_cursor' => null]),
+            '*status-schedules*' => Http::response(['data' => [], 'next_cursor' => null]),
+            '*status-agents*' => function (Request $request) use (&$pages) {
+                parse_str((string) parse_url($request->url(), PHP_URL_QUERY), $query);
+                $page = isset($query['cursor']) ? (int) substr($query['cursor'], 1) : 1;
+
+                return Http::response([
+                    'data' => [['agent_instance_id' => str_pad((string) $page, 32, '0', STR_PAD_LEFT), 'last_seen_at_unix_seconds' => null]],
+                    'next_cursor' => $page < $pages ? 'c'.($page + 1) : null,
+                ]);
+            },
+        ]);
+
+        $this->authed()->get('/organizations/o1/status-schedules')->assertInertia(fn (Assert $page) => $page
+            ->where('agentsTruncated', false)
+            ->has('agents', 3)
+            ->where('agents.2.agent_instance_id', str_pad('3', 32, '0', STR_PAD_LEFT)));
+
+        $pages = 50;
+        $this->authed()->get('/organizations/o1/status-schedules')->assertInertia(fn (Assert $page) => $page
+            ->where('agentsTruncated', true)
+            ->has('agents', 10));
+    }
+
+    public function test_a_failing_later_agent_page_is_an_unavailable_state_not_a_short_list(): void
+    {
+        Http::fake([
+            '*auth/me' => Http::response(['id' => 'u', 'username' => 'root', 'display_name' => 'R', 'is_global_administrator' => true]),
+            '*/assets*' => Http::response(['data' => [], 'next_cursor' => null]),
+            '*status-schedules*' => Http::response(['data' => [], 'next_cursor' => null]),
+            '*status-agents?limit=100' => Http::response(['data' => [['agent_instance_id' => str_repeat('a', 32)]], 'next_cursor' => 'c2']),
+            '*status-agents*cursor*' => Http::response(['code' => 'database_unavailable'], 503),
+        ]);
+
+        $this->authed()->get('/organizations/o1/status-schedules')->assertInertia(fn (Assert $page) => $page
+            ->where('serverState', 'unavailable')->where('agents', []));
+    }
+
     public function test_a_failing_later_schedule_page_is_an_unavailable_state_not_a_short_list(): void
     {
         Http::fake([
             '*auth/me' => Http::response(['id' => 'u', 'username' => 'root', 'display_name' => 'R', 'is_global_administrator' => true]),
-            '*status-agents' => Http::response(['data' => []]),
+            '*status-agents*' => Http::response(['data' => [], 'next_cursor' => null]),
             '*/assets*' => Http::response(['data' => [], 'next_cursor' => null]),
             '*status-schedules?limit=100' => Http::response(['data' => [['schedule_id' => 's1']], 'next_cursor' => 'c2']),
             '*status-schedules*cursor*' => Http::response(['code' => 'database_unavailable'], 503),
