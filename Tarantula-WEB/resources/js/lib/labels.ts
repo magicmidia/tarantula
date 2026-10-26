@@ -25,8 +25,10 @@ export function statusLabel(map: Record<string, Label>, code: string): Label {
 
 // W1: a lista de papéis saiu daqui; nomes e papéis vêm de GET /roles (lib/accessCatalog.ts).
 
-// Iniciais como no mockup: primeiras letras das palavras (separadas por espaço ou hífen), no máximo duas.
+// Iniciais como no mockup: primeiras letras das palavras (separadas por espaço ou hífen), no máximo duas. Trechos entre
+// parênteses não contam ("Administrador Global (sintético)" => "AG") e pontuação solta não vira inicial.
 export function initials(name: string): string {
-  const letters = name.split(/[\s-]+/).filter(Boolean).map((word) => word[0]).join('').slice(0, 2).toUpperCase();
+  const letters = name.replace(/\([^)]*\)?/g, ' ').split(/[\s-]+/)
+    .map((word) => /[\p{L}\p{N}]/u.exec(word)?.[0] ?? '').filter(Boolean).join('').slice(0, 2).toUpperCase();
   return letters || '?';
 }

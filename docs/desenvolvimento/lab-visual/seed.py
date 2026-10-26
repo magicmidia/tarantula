@@ -139,6 +139,15 @@ def main():
                  {"If-Match": f'"{suspended["revision"]}"', "Idempotency-Key": idem("lab-seed-suspend-suspenso")}, token),
              what="suspender conta")
 
+    # Sites antes dos ativos: o SERVER resolve `site` pelo nome de um site existente (400 `unknown_site` senão).
+    for org_name in (ORG_A, ORG_B):
+        have_sites = {x["name"] for x in listing(token, f"/api/v1/organizations/{orgs[org_name]}/sites")}
+        for site_name in sorted({row[8] for row in ASSETS if row[0] == org_name and row[8]}):
+            if site_name not in have_sites:
+                must(api("POST", f"/api/v1/organizations/{orgs[org_name]}/sites", {"name": site_name},
+                         {"Idempotency-Key": idem(f"lab-seed-site-{orgs[org_name]}-{site_name}")}, token),
+                     what=f"criar site {site_name}")
+
     asset_ids = {}
     for org_name in (ORG_A, ORG_B):
         existing = {a["hostname"]: a["id"] for a in listing(token, f"/api/v1/organizations/{orgs[org_name]}/assets")}

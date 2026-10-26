@@ -1,0 +1,6 @@
+Port        Native VLAN  Mode    Type      Enabled Status  Reason  Speed    Description
+----------  -----------  ------  --------  ------- ------- ------- -------- -------------------------
+1/1/1       1            access  1G-Copper yes     up      -       1000     LINK-CORE-01 (sintetico)
+1/1/2       1            access  1G-Copper no      down    -       -        RESERVA (sintetico)
+1/1/3       10           access  1G-Copper yes     up      -       1000     USUARIOS (sintetico)
+lag1        1            trunk   -         yes     up      -       2000     TRONCO-SIM (sintetico)

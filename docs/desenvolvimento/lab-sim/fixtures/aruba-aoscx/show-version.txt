@@ -1,0 +1,8 @@
+ArubaOS-CX (SINTETICO - simulado pelo laboratorio Tarantula; nao e equipamento real)
+     Product Name            : SIM-AOS-CX-6300 (simulado)
+     Software Version        : TL.10.08.0001 (simulado)
+     Build Date              : 2026-09-01 00:00:00 UTC (simulado)
+     Hostname                : SIM-CX-01
+     Platform Name           : simulado
+     Serial Number           : SIM0000CX01 (ficticio)
+     Uptime                  : 12 days, 4 hours, 22 minutes (simulado)

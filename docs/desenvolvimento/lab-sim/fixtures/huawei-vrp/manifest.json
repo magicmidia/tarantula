@@ -1,0 +1,21 @@
+{
+  "persona": "huawei-vrp",
+  "versao_fixture": "1",
+  "origem": "sintetica; comandos, visoes (<host> e [host]) e formato de erro segundo convencao do Huawei VRP em documentacao publica; NAO conferida contra a documentacao oficial nesta versao; nao e dump de equipamento real",
+  "hostname": "SIM-VRP-01",
+  "prompts": {"user": "<{host}>", "config": "[{host}]"},
+  "page_size": 24,
+  "more": "---- More ----",
+  "banner": "banner.txt",
+  "caret": false,
+  "errors": {"invalid": "Error: Unrecognized command found at '^' position."},
+  "commands": [
+    {"forms": ["display version"], "action": "file", "file": "display-version.txt", "modes": ["user", "config"]},
+    {"forms": ["display interface brief"], "action": "file", "file": "display-interface-brief.txt", "modes": ["user", "config"]},
+    {"forms": ["display current-configuration"], "action": "file", "file": "current-configuration.txt", "modes": ["user", "config"]},
+    {"forms": ["system-view"], "action": "mode", "to": "config", "modes": ["user"]},
+    {"forms": ["return"], "action": "mode", "to": "user", "modes": ["config"]},
+    {"forms": ["quit"], "action": "mode", "to": "user", "modes": ["config"]},
+    {"forms": ["quit"], "action": "exit", "modes": ["user"]}
+  ]
+}

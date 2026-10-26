@@ -1,0 +1,10 @@
+Huawei Versatile Routing Platform Software
+VRP (R) software, Version 8.180 (SINTETICO - simulado pelo laboratorio Tarantula; nao e equipamento real)
+Copyright (C) 2012-2026 Simulacao Tarantula (texto ficticio)
+HUAWEI SIM-VRP-01 uptime is 25 days, 6 hours, 14 minutes (simulado)
+
+HUAWEI S5735-S48T4X (simulado)
+BKP version information:
+PCB Version : SIM-PCB-1
+Board Type  : S5735-S48T4X (simulado)
+Serial No.  : SIM0000VRP1 (ficticio)

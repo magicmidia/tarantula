@@ -5,9 +5,18 @@ namespace Tests;
 use Illuminate\Foundation\Testing\TestCase as BaseTestCase;
 use Illuminate\Http\Middleware\TrustProxies;
 use Illuminate\Support\Env;
+use Illuminate\Support\Facades\Http;
 
 abstract class TestCase extends BaseTestCase
 {
+    protected function setUp(): void
+    {
+        parent::setUp();
+        // Chamada ao SERVER que o teste não simulou falha na hora (a WEB trata como SERVER fora), em vez de esperar a recusa de
+        // conexão do sistema (~2 s por requisição no Windows). Só vale depois de um `Http::fake()`.
+        Http::preventStrayRequests();
+    }
+
     /**
      * Roda `$test` com variáveis de ambiente trocadas e a aplicação recriada: o caminho inteiro env -> config -> boot().
      * Troca $_ENV, $_SERVER e putenv (o leitor do Laravel consulta os três) e restaura tudo ao fim.

@@ -9,6 +9,7 @@ use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Inertia\Inertia;
 use Inertia\Response;
+use Symfony\Component\HttpFoundation\StreamedResponse;
 
 class AssetController extends Controller
 {
@@ -187,6 +188,241 @@ class AssetController extends Controller
         }
 
         return redirect($this->returnUrl($request, $organizationId, $assetId))->with('success', 'Ativo atualizado no SERVER.');
+    }
+
+    // --- W3: exportar e importar CSV (01R-T8/T11). O formato, os limites, a neutralização de fórmulas e a decisão de cada linha
+    // são do SERVER; aqui ficam o repasse (a exportação sem carregar o arquivo na memória) e as mensagens. ---
+
+    /** Filtros que a exportação aceita (os da lista, menos `sort` e `deleted`, que o SERVER recusa com 400). */
+    private const EXPORT_FILTER_KEYS = ['q', 'status', 'observed_status', 'tag', 'site_id', 'vendor'];
+
+    /** Mesmo teto do SERVER (2 MiB), em KiB para a regra `max` do Laravel; é conveniência, quem decide é o SERVER (413). */
+    private const IMPORT_MAX_KIB = 2048;
+
+    /** Linhas do relatório que seguem para a tela: as rejeitadas primeiro, o resto até este total (o relatório pode ter 5.000). */
+    private const IMPORT_ROWS_SHOWN = 200;
+
+    /**
+     * Baixa o CSV do SERVER repassando o fluxo em blocos (a exportação pode ter milhares de linhas). Falha antes do primeiro
+     * byte volta à lista com a mensagem; o navegador só baixa quando o SERVER respondeu 200.
+     */
+    public function export(Request $request, string $organizationId, ServerApi $api): StreamedResponse|RedirectResponse
+    {
+        $query = [];
+        foreach (self::EXPORT_FILTER_KEYS as $key) {
+            $value = $request->query($key);
+            if (is_string($value) && trim($value) !== '') {
+                $query[$key] = $key === 'q' ? trim($value) : $value;
+            }
+        }
+        $url = '/api/v1/organizations/'.rawurlencode($organizationId).'/assets/export'.($query === [] ? '' : '?'.http_build_query($query));
+        try {
+            // timeout: com `stream` vale a espera por dados entre leituras, não o total; o SERVER abandona quem para por 30 s.
+            $response = $api->request((string) $request->session()->get('server_token'))
+                ->timeout(30)->withOptions(['stream' => true])->withHeaders(['Accept' => 'text/csv'])->get($url);
+        } catch (\Throwable) {
+            return $this->exportFailed($organizationId, $query, 'Não foi possível consultar o SERVER. Nenhum arquivo foi gerado; tente de novo.');
+        }
+        if ($response->unauthorized()) {
+            return $this->expired($request);
+        }
+        if (! $response->successful()) {
+            return $this->exportFailed($organizationId, $query, $this->exportMessage($response));
+        }
+        $body = $response->toPsrResponse()->getBody();
+
+        // ponytail: falha no meio do fluxo interrompe a resposta (exceção), mas o PHP não consegue garantir que o cliente
+        // perceba o corte; o SERVER também aborta a transferência. Quem conferir o arquivo vê o fim sem a última linha completa.
+        return response()->stream(function () use ($body): void {
+            while (! $body->eof()) {
+                echo $body->read(8192);
+                flush();
+            }
+        }, 200, [
+            'Content-Type' => 'text/csv; charset=utf-8',
+            'Content-Disposition' => 'attachment; filename="assets.csv"',
+            'Cache-Control' => 'no-store',
+            'X-Content-Type-Options' => 'nosniff',
+        ]);
+    }
+
+    /** @param array<string,string> $query */
+    private function exportFailed(string $organizationId, array $query, string $message): RedirectResponse
+    {
+        $index = '/organizations/'.rawurlencode($organizationId).'/assets';
+
+        return redirect($index.($query === [] ? '' : '?'.http_build_query($query)))->with('export_error', $message);
+    }
+
+    private function exportMessage(ServerResponse $response): string
+    {
+        $retry = (int) $response->header('Retry-After');
+
+        return match (true) {
+            $response->status() === 503 && $response->json('code') === 'export_busy' => 'Há exportações demais em andamento no SERVER. Tente de novo '
+                .($retry > 0 ? "em cerca de $retry s." : 'em instantes.'),
+            $response->status() === 400 => 'Um dos filtros não é válido para exportar. Revise a busca e os estados selecionados.',
+            $response->status() === 403 => 'O SERVER não permitiu a exportação para a sua conta nesta organização.',
+            $response->status() === 404 => 'A organização não foi encontrada ou não está visível para a sua conta.',
+            default => 'O SERVER não conseguiu gerar o arquivo agora. Nenhum arquivo foi baixado; tente de novo.',
+        };
+    }
+
+    /** Texto por código curto de `errors.file` e `errors.header` do 400 do SERVER (o arquivo todo é recusado). */
+    private const IMPORT_FILE_MESSAGES = [
+        'empty' => 'O arquivo está vazio.',
+        'no_rows' => 'O arquivo tem só o cabeçalho; não há linhas de dados.',
+        'too_many_rows' => 'O arquivo passa de 5.000 linhas de dados, o limite do SERVER. Divida em arquivos menores.',
+        'too_many_columns' => 'Alguma linha tem mais células do que as 16 colunas do arquivo de exportação.',
+        'invalid_encoding' => 'O arquivo não está em UTF-8. Salve-o como CSV UTF-8 e envie de novo.',
+        'contains_nul' => 'O arquivo contém caracteres nulos e não parece um CSV de texto.',
+        'malformed_csv' => 'O CSV está mal formado (aspas sem fechar ou fora de lugar).',
+        'unknown_column' => 'O cabeçalho tem uma coluna que o SERVER não conhece. Use as 16 colunas do arquivo de exportação.',
+        'duplicate_column' => 'O cabeçalho repete uma coluna.',
+        'missing_column' => 'Falta uma coluna no cabeçalho. O arquivo precisa das 16 colunas do arquivo de exportação.',
+    ];
+
+    /**
+     * Importação por CSV: `mode=dry-run` simula (nada é gravado) e `mode=commit` aplica tudo ou nada. O arquivo chega como
+     * upload (bytes intactos: a codificação é decidida pelo SERVER) e segue com `Idempotency-Key`. O relatório volta como
+     * dado da próxima página (`import_result`), nunca como texto de erro.
+     */
+    public function import(Request $request, string $organizationId, ServerApi $api): RedirectResponse
+    {
+        $input = $request->validate([
+            'file' => ['required', 'file', 'max:'.self::IMPORT_MAX_KIB],
+            'mode' => ['required', 'in:dry-run,commit'],
+            'idempotency_key' => self::idempotencyKeyRules(),
+        ], [
+            'file.required' => 'Escolha um arquivo CSV de até 2 MiB.',
+            'file.file' => 'Escolha um arquivo CSV de até 2 MiB.',
+            'file.uploaded' => 'O arquivo não chegou inteiro ao servidor da WEB. Ele passa do limite de 2 MiB ou o envio falhou.',
+            'file.max' => 'O arquivo passa de 2 MiB, o limite do SERVER.',
+        ]);
+        $commit = $input['mode'] === 'commit';
+        $url = '/api/v1/organizations/'.rawurlencode($organizationId).'/assets/import?'.http_build_query(['mode' => $input['mode']]);
+        try {
+            $response = $api->request((string) $request->session()->get('server_token'))
+                ->timeout(60)->withHeaders(['Idempotency-Key' => $input['idempotency_key']])
+                ->withBody($input['file']->getContent(), 'text/csv; charset=utf-8')->post($url);
+        } catch (\Throwable) {
+            return $this->importUncertain($commit);
+        }
+        if ($response->unauthorized()) {
+            return $this->expired($request);
+        }
+        if ($response->serverError()) {
+            return $this->importUncertain($commit);
+        }
+        if ($response->status() === 422 && $response->json('code') === 'import_rejected') {
+            return $this->importResult($request, $organizationId, [
+                'kind' => 'rejected', 'total' => (int) $response->json('total'), 'reject' => (int) $response->json('reject'),
+                'rows' => self::importRows($response->json('rows')), 'rowsTruncated' => $response->json('rows_truncated') === true,
+            ]);
+        }
+        if ($response->successful()) {
+            return $this->importSuccess($request, $organizationId, $response, $commit);
+        }
+
+        return back()->withErrors($this->importError($response));
+    }
+
+    private function importUncertain(bool $commit): RedirectResponse
+    {
+        return $commit
+            ? $this->uncertain('import')
+            : back()->withErrors(['import' => 'O SERVER não respondeu à simulação. Nada foi gravado (a simulação não grava); tente de novo.']);
+    }
+
+    private function importSuccess(Request $request, string $organizationId, ServerResponse $response, bool $commit): RedirectResponse
+    {
+        $count = fn (string $key): ?int => is_int($response->json($key)) && $response->json($key) >= 0 ? $response->json($key) : null;
+        if (! $commit) {
+            $counts = [$count('total'), $count('create'), $count('update'), $count('unchanged'), $count('reject')];
+            if ($response->json('mode') !== 'dry-run' || in_array(null, $counts, true) || ! is_array($response->json('rows'))) {
+                return back()->withErrors(['import' => 'O SERVER devolveu um relatório que a WEB não reconheceu. Nada foi gravado; tente de novo.']);
+            }
+            $rows = $response->json('rows');
+
+            return $this->importResult($request, $organizationId, [
+                'kind' => 'dry-run', 'total' => $counts[0], 'create' => $counts[1], 'update' => $counts[2], 'unchanged' => $counts[3], 'reject' => $counts[4],
+                'rows' => self::importRows($rows, self::IMPORT_ROWS_SHOWN), 'rowsTruncated' => count($rows) > self::IMPORT_ROWS_SHOWN,
+            ]);
+        }
+        $counts = [$count('total'), $count('created'), $count('updated'), $count('unchanged')];
+        if ($response->json('mode') !== 'commit' || in_array(null, $counts, true)) {
+            // O SERVER respondeu 200 a um commit, mas sem o recibo esperado: pode ter gravado.
+            return $this->uncertain('import');
+        }
+        [$total, $created, $updated, $unchanged] = $counts;
+
+        return $this->importResult($request, $organizationId, ['kind' => 'commit', 'total' => $total, 'created' => $created, 'updated' => $updated, 'unchanged' => $unchanged])
+            ->with('success', "Importação concluída no SERVER: $created criados, $updated atualizados, $unchanged sem mudança.");
+    }
+
+    /** @param array<string,mixed> $result */
+    private function importResult(Request $request, string $organizationId, array $result): RedirectResponse
+    {
+        return redirect($this->returnUrl($request, $organizationId))->with('import_result', $result);
+    }
+
+    /**
+     * Linhas `{line, hostname, action, errors}` com a forma do contrato (AssetImportRow). Com `$limit`, as rejeitadas vêm
+     * primeiro (são o que a pessoa precisa corrigir) e depois as demais, até o limite, na ordem do arquivo.
+     *
+     * @return list<array{line:int,hostname:string,action:string,errors:array<string,string>}>
+     */
+    private static function importRows(mixed $rows, ?int $limit = null): array
+    {
+        $clean = [];
+        foreach (is_array($rows) ? $rows : [] as $row) {
+            if (! is_array($row) || ! is_int($row['line'] ?? null) || ! is_string($row['hostname'] ?? null)
+                || ! in_array($row['action'] ?? null, ['create', 'update', 'unchanged', 'reject'], true)) {
+                continue;
+            }
+            $errors = [];
+            foreach (is_array($row['errors'] ?? null) ? $row['errors'] : [] as $field => $code) {
+                if (is_string($field) && is_string($code) && preg_match('/^[a-z0-9_]{1,64}$/D', $field) === 1 && preg_match('/^[a-z0-9_]{1,64}$/D', $code) === 1) {
+                    $errors[$field] = $code;
+                }
+            }
+            $clean[] = ['line' => $row['line'], 'hostname' => mb_substr($row['hostname'], 0, 253), 'action' => $row['action'], 'errors' => $errors];
+        }
+        if ($limit === null || count($clean) <= $limit) {
+            return $clean;
+        }
+        $rejected = array_values(array_filter($clean, fn (array $row): bool => $row['action'] === 'reject'));
+        $others = array_values(array_filter($clean, fn (array $row): bool => $row['action'] !== 'reject'));
+        $shown = array_merge($rejected, array_slice($others, 0, max(0, $limit - count($rejected))));
+        usort($shown, fn (array $a, array $b): int => $a['line'] <=> $b['line']);
+
+        return $shown;
+    }
+
+    /** @return array<string,string> */
+    private function importError(ServerResponse $response): array
+    {
+        $code = $response->json('code');
+        if ($response->status() === 400) {
+            foreach (['file', 'header'] as $field) {
+                $reason = $response->json("errors.$field");
+                if (is_string($reason)) {
+                    return ['file' => self::IMPORT_FILE_MESSAGES[$reason] ?? 'O SERVER recusou o arquivo.'];
+                }
+            }
+        }
+
+        return ['import' => match (true) {
+            $response->status() === 400 => 'O SERVER recusou o arquivo. Use o arquivo de exportação como modelo.',
+            $response->status() === 403 => 'Seu papel não permite importar dispositivos nesta organização. A importação exige poder criar e editar dispositivos.',
+            $response->status() === 404 => 'A organização não foi encontrada ou não está visível para a sua conta.',
+            $response->status() === 409 && $code === 'hostname_in_use' => 'Outra pessoa cadastrou um hostname deste arquivo depois da simulação. Nada foi gravado; simule de novo.',
+            $response->status() === 409 && $code === 'try_again' => 'O SERVER teve um conflito momentâneo e não gravou nada. Envie o arquivo de novo.',
+            $response->status() === 409 => 'A chave de operação foi reutilizada com outro arquivo. Escolha o arquivo de novo e repita.',
+            $response->status() === 413 => 'O arquivo passa de 2 MiB, o limite do SERVER.',
+            $response->status() === 415 => 'O SERVER só aceita CSV de texto (UTF-8).',
+            default => 'O SERVER recusou a importação. Nada foi gravado.',
+        }];
     }
 
     /** Exclusão lógica (DEC-075, P-11): o SERVER exige o estado `decommissioned`, a capacidade e a revisão atual. */
@@ -384,6 +620,9 @@ class AssetController extends Controller
             'sitesTruncated' => false,
             'canViewDeleted' => false,
             'deletedForbidden' => false,
+            // W3: relatório da importação (simulação, recibo ou rejeição) e falha da exportação, ambos de uma só exibição.
+            'importResult' => $request->session()->get('import_result'),
+            'exportError' => $request->session()->get('export_error'),
         ]);
     }
 

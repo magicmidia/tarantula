@@ -48,7 +48,7 @@ function changeStatus(): void {
   <AppLayout title="Conta" :subtitle="account?.username" :user="user" :server-state="serverState">
     <div class="screen" data-screen-label="Conta" :aria-busy="loading">
       <div class="section-head">
-        <Link class="page-btn" href="/users"><span aria-hidden="true">‹&nbsp;</span>Contas</Link>
+        <Link class="page-btn" href="/users">‹ Contas</Link>
       </div>
 
       <p v-if="success" class="notice" data-tone="ok" role="status">{{ success }}</p>

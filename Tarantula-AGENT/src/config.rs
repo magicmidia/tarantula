@@ -102,6 +102,8 @@ struct RawServer {
     uri: String,
     name: String,
     root_certificate: String,
+    /// Endpoint HTTPS de inscricao (`POST /agent/v1/enroll`); so o comando `enroll` o exige.
+    enroll_url: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -149,6 +151,32 @@ pub struct ServerConfig {
     pub uri: String,
     pub name: String,
     pub root_certificate: PathBuf,
+    /// Destino do `enroll` (02-T10); ausente = o comando recusa.
+    pub enroll: Option<HttpsEndpoint>,
+}
+
+/// `https://host[:porta]` ja validado (sem credenciais, caminho, consulta ou fragmento).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct HttpsEndpoint {
+    /// Nome DNS, IPv4 ou literal IPv6 sem colchetes.
+    pub host: String,
+    pub port: u16,
+}
+
+impl HttpsEndpoint {
+    /// Valor do cabecalho `Host` (IPv6 entre colchetes; porta omitida quando 443).
+    pub fn authority(&self) -> String {
+        let host = if self.host.contains(':') {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        if self.port == 443 {
+            host
+        } else {
+            format!("{host}:{}", self.port)
+        }
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -188,7 +216,13 @@ impl Config {
             &raw.server.root_certificate,
             PathKind::File,
         )?;
-        validate_https_uri(&raw.server.uri)?;
+        validate_https_uri("server.uri", &raw.server.uri)?;
+        let enroll = raw
+            .server
+            .enroll_url
+            .as_deref()
+            .map(|url| validate_https_uri("server.enroll_url", url))
+            .transpose()?;
         validate_host("server.name", &raw.server.name)?;
         validate_host("time.nts_ke_server", &raw.time.nts_ke_server)?;
         if raw.time.nts_ke_port == Some(0) {
@@ -233,6 +267,7 @@ impl Config {
                 uri: raw.server.uri,
                 name: raw.server.name,
                 root_certificate,
+                enroll,
             },
             sync_interval: interval("sync.interval_seconds", raw.sync, DEFAULT_SYNC_SECONDS)?,
             scheduler_interval: interval(
@@ -343,22 +378,21 @@ fn parse_instance_id(value: &str) -> Result<[u8; 16], ConfigError> {
 
 /// Aceita somente `https://host[:porta][/]`: sem credenciais embutidas, query,
 /// fragmento ou caminho. O transporte ainda exige mTLS (`session`).
-fn validate_https_uri(uri: &str) -> Result<(), ConfigError> {
-    const FIELD: &str = "server.uri";
+fn validate_https_uri(field: &'static str, uri: &str) -> Result<HttpsEndpoint, ConfigError> {
     if uri.len() > 300
         || uri
             .bytes()
             .any(|byte| byte.is_ascii_control() || byte == b' ')
     {
-        return Err(invalid(FIELD, "invalid characters or length"));
+        return Err(invalid(field, "invalid characters or length"));
     }
     let Some(rest) = uri.strip_prefix("https://") else {
-        return Err(invalid(FIELD, "must start with https://"));
+        return Err(invalid(field, "must start with https://"));
     };
     let authority = rest.strip_suffix('/').unwrap_or(rest);
     if authority.contains(['/', '?', '#', '@', '\\']) {
         return Err(invalid(
-            FIELD,
+            field,
             "must be https://host[:port] without credentials, path, query or fragment",
         ));
     }
@@ -366,9 +400,9 @@ fn validate_https_uri(uri: &str) -> Result<(), ConfigError> {
         Some(inner) => {
             let (address, after) = inner
                 .split_once(']')
-                .ok_or_else(|| invalid(FIELD, "unterminated IPv6 literal"))?;
+                .ok_or_else(|| invalid(field, "unterminated IPv6 literal"))?;
             if address.is_empty() || !address.bytes().all(|b| b.is_ascii_hexdigit() || b == b':') {
-                return Err(invalid(FIELD, "invalid IPv6 literal"));
+                return Err(invalid(field, "invalid IPv6 literal"));
             }
             match after {
                 "" => (address, None),
@@ -377,7 +411,7 @@ fn validate_https_uri(uri: &str) -> Result<(), ConfigError> {
                     Some(
                         after
                             .strip_prefix(':')
-                            .ok_or_else(|| invalid(FIELD, "unexpected text after IPv6 literal"))?,
+                            .ok_or_else(|| invalid(field, "unexpected text after IPv6 literal"))?,
                     ),
                 ),
             }
@@ -388,14 +422,19 @@ fn validate_https_uri(uri: &str) -> Result<(), ConfigError> {
         },
     };
     if !authority.starts_with('[') {
-        validate_host(FIELD, host)?;
+        validate_host(field, host)?;
     }
-    if let Some(port) = port
-        && port.parse::<u16>().ok().is_none_or(|value| value == 0)
-    {
-        return Err(invalid(FIELD, "invalid port"));
-    }
-    Ok(())
+    let port = match port {
+        None => 443,
+        Some(port) => match port.parse::<u16>() {
+            Ok(value) if value != 0 => value,
+            _ => return Err(invalid(field, "invalid port")),
+        },
+    };
+    Ok(HttpsEndpoint {
+        host: host.to_owned(),
+        port,
+    })
 }
 
 fn validate_host(field: &'static str, host: &str) -> Result<(), ConfigError> {
@@ -461,6 +500,12 @@ fn checked_path(field: &'static str, value: &str, kind: PathKind) -> Result<Path
         }
     }
     Ok(path)
+}
+
+/// Mesma regra dos caminhos da configuracao (absoluto, sem `.`/`..`, sem link em
+/// componente existente, arquivo regular) para arquivos de segredo da linha de comando.
+pub fn checked_file(path: &Path) -> Result<PathBuf, ConfigError> {
+    checked_path("path", path.to_str().unwrap_or_default(), PathKind::File)
 }
 
 fn read_config_file(path: &Path) -> Result<String, ConfigError> {
@@ -548,6 +593,74 @@ binding_revision = 7
         assert_eq!(config.storage.check_interval, Duration::from_secs(10));
         assert_eq!(config.instance_id[0], 0x00);
         assert_eq!(config.instance_id[15], 0xff);
+    }
+
+    #[test]
+    fn enroll_url_is_optional_and_validated_like_the_server_uri() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = valid_with(dir.path());
+        assert_eq!(Config::parse(&base).unwrap().server.enroll, None);
+        let with = |url: &str| {
+            replaced(
+                &base,
+                "name = \"server.example\"",
+                &format!(
+                    "name = \"server.example\"
+enroll_url = \"{url}\""
+                ),
+            )
+        };
+        let endpoint = Config::parse(&with("https://server.example:7444"))
+            .unwrap()
+            .server
+            .enroll
+            .unwrap();
+        assert_eq!(
+            (endpoint.host.as_str(), endpoint.port),
+            ("server.example", 7444)
+        );
+        assert_eq!(endpoint.authority(), "server.example:7444");
+        let default_port = Config::parse(&with("https://server.example/"))
+            .unwrap()
+            .server
+            .enroll
+            .unwrap();
+        assert_eq!(default_port.port, 443);
+        assert_eq!(default_port.authority(), "server.example");
+        let v6 = Config::parse(&with("https://[::1]:7444"))
+            .unwrap()
+            .server
+            .enroll
+            .unwrap();
+        assert_eq!((v6.host.as_str(), v6.port), ("::1", 7444));
+        assert_eq!(v6.authority(), "[::1]:7444");
+        for bad in [
+            "http://server.example:7444",
+            "https://user:pw@server.example",
+            "https://server.example/agent/v1/enroll",
+            "https://server.example?x=1",
+            "https://server.example:0",
+            "https://server.example:99999",
+            "https://",
+            "server.example:7444",
+        ] {
+            assert_eq!(
+                Config::parse(&with(bad)).unwrap_err(),
+                ConfigError::Invalid {
+                    field: "server.enroll_url",
+                    reason: match bad {
+                        "http://server.example:7444" | "server.example:7444" =>
+                            "must start with https://",
+                        "https://server.example:0" | "https://server.example:99999" =>
+                            "invalid port",
+                        "https://" => "must be a DNS name or IPv4 address",
+                        _ =>
+                            "must be https://host[:port] without credentials, path, query or fragment",
+                    }
+                },
+                "{bad}"
+            );
+        }
     }
 
     #[test]
