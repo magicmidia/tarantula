@@ -14,8 +14,10 @@
 mod engine;
 mod expect;
 mod facts;
+pub mod host_keys;
 mod normalize;
 mod sanitize;
+pub mod ssh;
 
 use std::{
     collections::{BTreeMap, VecDeque},

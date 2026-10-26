@@ -31,6 +31,8 @@ tokio = { version = "=1.53.3", features = ["rt-multi-thread", "macros", "net", "
 rustls = { version = "=0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
 zeroize = { version = "=1.9.1", features = ["alloc"] }
+# 03-T5 (DEC-127, P-01): cliente SSH. Backend de cripto `ring` (ja no lockfile); sem `aws-lc-rs` (C/cmake), sem compressao.
+russh = { version = "=0.63.3", default-features = false, features = ["ring", "rsa"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "=0.2.190"

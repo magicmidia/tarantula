@@ -27,6 +27,7 @@ use crate::{
 static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
 const NONCE_LEN: usize = 12;
 const KEY_CHECK: &[u8] = b"tarantula-agent-organization-key-check-v1";
+const SEAL_PLAINTEXT: &[u8] = b"tarantula-agent-seal-v1";
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct OrganizationId(String);
@@ -286,6 +287,21 @@ impl OrganizationStore {
 
     pub fn organization_id(&self) -> &str {
         self.organization.as_str()
+    }
+
+    /// Banco da organizacao para os modulos do coletor (03-T5: chaves de host, falhas de login).
+    pub(crate) fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
+    /// Selo que autentica `aad` com a chave da organizacao (sem guardar segredo no selo).
+    pub(crate) fn seal(&self, aad: &[u8]) -> Result<Vec<u8>, SpoolError> {
+        self.encrypt_with_aad(aad, SEAL_PLAINTEXT)
+    }
+
+    pub(crate) fn verify_seal(&self, aad: &[u8], sealed: &[u8]) -> bool {
+        self.decrypt_with_aad(aad, sealed)
+            .is_ok_and(|opened| opened == SEAL_PLAINTEXT)
     }
 
     pub async fn close(self) {
