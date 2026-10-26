@@ -28,6 +28,7 @@ pub struct MasterKeyProvider {
 
 /// Public client certificate and zeroizing private key held only in memory.
 /// Platform loaders below source the private key from an OS-protected store.
+#[derive(Clone)]
 pub struct ClientTlsIdentity {
     certificate_pem: Vec<u8>,
     private_key_pem: Zeroizing<Vec<u8>>,

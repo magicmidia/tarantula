@@ -11,6 +11,12 @@
 //! * `identity.installed`: chave + cadeia emitida. So nasce se o certificado
 //!   assina a chave publica pendente; a pendente e removida depois.
 //!
+//! * `identity.renewing` (02-T12): a renovacao do certificado. Primeiro so a chave NOVA (o CSR sai
+//!   dela e o pedido pode ser repetido com a mesma chave); depois, tambem a cadeia recebida. A
+//!   identidade instalada (chave e folha antigas) NAO e tocada ate a nova abrir uma sessao: so entao
+//!   `promote_renewed` a substitui, atomicamente (arquivo temporario + `rename` por cima), e a
+//!   renovacao e removida. Queda entre as duas etapas e recuperada na abertura.
+//!
 //! Escritas usam arquivo temporario + `hard_link` (nao substitui nada existente,
 //! atomico em NTFS e POSIX); leituras recusam symlink, tipo inesperado, excesso
 //! de tamanho, permissao de grupo/outros (Unix) e troca do arquivo entre a
@@ -50,7 +56,10 @@ const TAG_LEN: usize = 16;
 const MAX_SEALED_BYTES: u64 = 128 * 1024;
 const MAX_CHAIN_PEM_BYTES: usize = 64 * 1024;
 const MAX_CHAIN_CERTIFICATES: usize = 8;
+const KIND_RENEWING: u8 = 3;
+const KIND_RENEWED: u8 = 4;
 const PENDING_FILE: &str = "identity.pending";
+const RENEWING_FILE: &str = "identity.renewing";
 const INSTALLED_FILE: &str = "identity.installed";
 #[cfg(windows)]
 const MASTER_KEY_FILE: &str = "master-key.dpapi";
@@ -67,6 +76,8 @@ pub enum IdentityError {
     Unreadable,
     AlreadyEnrolled,
     NotPending,
+    /// Ja ha um certificado de renovacao recebido, esperando ser aceito numa sessao.
+    RenewalPending,
     InvalidCertificate,
     /// O certificado nao certifica a chave privada guardada.
     CertificateKeyMismatch,
@@ -86,6 +97,7 @@ impl fmt::Display for IdentityError {
             }
             Self::AlreadyEnrolled => "an identity is already installed",
             Self::NotPending => "no enrollment key is pending",
+            Self::RenewalPending => "a renewed certificate is already waiting to be accepted",
             Self::InvalidCertificate => "invalid certificate chain",
             Self::CertificateKeyMismatch => "certificate does not match the stored private key",
             Self::Io => "identity storage I/O failed",
@@ -114,6 +126,24 @@ pub enum IdentityState {
     NotEnrolled,
     PendingCertificate,
     Installed,
+}
+
+/// Etapa da renovacao do certificado (`identity.renewing`).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum RenewalState {
+    None,
+    /// Chave nova gerada e CSR possivel; o certificado ainda nao chegou.
+    KeyPending,
+    /// Cadeia recebida, ainda nao provada numa sessao: a identidade instalada segue valendo.
+    CertificateReceived,
+}
+
+enum Renewing {
+    Key(Zeroizing<Vec<u8>>),
+    Received {
+        chain_pem: Vec<u8>,
+        pkcs8: Zeroizing<Vec<u8>>,
+    },
 }
 
 /// Pedido a enviar ao SERVER (publico; sem segredo).
@@ -154,6 +184,7 @@ impl IdentityStore {
         };
         store.remove_stale_temporaries()?;
         store.finish_interrupted_install()?;
+        store.finish_interrupted_promotion()?;
         Ok(store)
     }
 
@@ -239,6 +270,155 @@ impl IdentityStore {
             return Err(IdentityError::AlreadyEnrolled);
         }
         remove_if_exists(&self.dir.join(PENDING_FILE))
+    }
+
+    /// Dados publicos do certificado INSTALADO (o que esta em uso).
+    pub fn installed_info(&self) -> Result<InstalledIdentity, IdentityError> {
+        let installed = self.read_installed()?.ok_or(IdentityError::Missing)?;
+        let (chain_pem, _) = split_installed(&installed)?;
+        Ok(parse_chain(chain_pem, None, None)?.info())
+    }
+
+    pub fn renewal_state(&self) -> Result<RenewalState, IdentityError> {
+        Ok(match self.read_renewing()? {
+            None => RenewalState::None,
+            Some(Renewing::Key(_)) => RenewalState::KeyPending,
+            Some(Renewing::Received { .. }) => RenewalState::CertificateReceived,
+        })
+    }
+
+    /// Chave NOVA (nunca a instalada) e o CSR dela. Repetir apos queda reaproveita a mesma chave; so
+    /// existe com identidade instalada e sem certificado de renovacao ja recebido.
+    pub fn begin_renewal(&self, common_name: &str) -> Result<CertificateRequest, IdentityError> {
+        if !exists(&self.dir.join(INSTALLED_FILE))? {
+            return Err(IdentityError::Missing);
+        }
+        let pkcs8 = match self.read_renewing()? {
+            Some(Renewing::Key(existing)) => existing,
+            Some(Renewing::Received { .. }) => return Err(IdentityError::RenewalPending),
+            None => {
+                let fresh = csr::generate_pkcs8()?;
+                let sealed = self.seal(KIND_RENEWING, &fresh)?;
+                match write_new(&self.dir, RENEWING_FILE, &sealed)? {
+                    Written::Created => fresh,
+                    Written::AlreadyExists => match self.read_renewing()? {
+                        Some(Renewing::Key(existing)) => existing,
+                        _ => return Err(IdentityError::RenewalPending),
+                    },
+                }
+            }
+        };
+        let der = csr::build_csr_der(&pkcs8, common_name)?;
+        let pem = String::from_utf8(csr::pem_encode("CERTIFICATE REQUEST", &der).to_vec())
+            .map_err(|_| IdentityError::Io)?;
+        Ok(CertificateRequest { der, pem })
+    }
+
+    /// Guarda a cadeia da renovacao se a folha certifica a chave nova (e e outra folha). Nao troca
+    /// nada em uso. Repetir com a mesma folha e idempotente.
+    pub fn store_renewed_certificate(
+        &self,
+        chain_pem: &[u8],
+    ) -> Result<InstalledIdentity, IdentityError> {
+        let chain = parse_chain(chain_pem, None, None)?;
+        let pkcs8 = match self.read_renewing()? {
+            Some(Renewing::Key(pkcs8)) => pkcs8,
+            Some(Renewing::Received {
+                chain_pem: stored, ..
+            }) => {
+                return if parse_chain(&stored, None, None)?.leaf_der == chain.leaf_der {
+                    Ok(chain.info())
+                } else {
+                    Err(IdentityError::RenewalPending)
+                };
+            }
+            None => return Err(IdentityError::NotPending),
+        };
+        if !leaf_certifies(&chain.leaf_der, &pkcs8)? {
+            return Err(IdentityError::CertificateKeyMismatch);
+        }
+        let installed = self.read_installed()?.ok_or(IdentityError::Missing)?;
+        let (installed_chain, _) = split_installed(&installed)?;
+        if parse_chain(installed_chain, None, None)?.leaf_der == chain.leaf_der {
+            return Err(IdentityError::InvalidCertificate);
+        }
+        let sealed = self.seal(KIND_RENEWED, &bundle(chain_pem, &pkcs8))?;
+        write_replace(&self.dir, RENEWING_FILE, &sealed)?;
+        Ok(chain.info())
+    }
+
+    /// A identidade da renovacao (chave nova + cadeia recebida), para tentar uma sessao com ela.
+    pub fn load_renewed(&self) -> Result<Option<ClientTlsIdentity>, IdentityError> {
+        match self.read_renewing()? {
+            Some(Renewing::Received { chain_pem, pkcs8 }) => {
+                let key_pem = csr::pem_encode("PRIVATE KEY", &pkcs8);
+                Ok(Some(
+                    ClientTlsIdentity::from_pem(chain_pem, key_pem).map_err(IdentityError::from)?,
+                ))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    /// A nova identidade foi aceita numa sessao: ela passa a ser a instalada (substituicao atomica
+    /// por `rename`; a antiga so some nesse instante) e a renovacao e removida.
+    pub fn promote_renewed(&self) -> Result<InstalledIdentity, IdentityError> {
+        let Some(Renewing::Received { chain_pem, pkcs8 }) = self.read_renewing()? else {
+            return Err(IdentityError::NotPending);
+        };
+        let info = parse_chain(&chain_pem, None, None)?.info();
+        let sealed = self.seal(KIND_INSTALLED, &bundle(&chain_pem, &pkcs8))?;
+        write_replace(&self.dir, INSTALLED_FILE, &sealed)?;
+        remove_if_exists(&self.dir.join(RENEWING_FILE))?;
+        sync_dir(&self.dir)?;
+        Ok(info)
+    }
+
+    /// Abandona a renovacao em curso (a identidade instalada nao muda).
+    pub fn discard_renewal(&self) -> Result<(), IdentityError> {
+        remove_if_exists(&self.dir.join(RENEWING_FILE))?;
+        sync_dir(&self.dir)
+    }
+
+    fn read_renewing(&self) -> Result<Option<Renewing>, IdentityError> {
+        let Some(bytes) = read_regular(&self.dir.join(RENEWING_FILE))? else {
+            return Ok(None);
+        };
+        match bytes.get(MAGIC.len()) {
+            Some(&KIND_RENEWING) => {
+                let pkcs8 = self.unseal(KIND_RENEWING, &bytes)?;
+                csr::public_key(&pkcs8).map_err(|_| IdentityError::Unreadable)?;
+                Ok(Some(Renewing::Key(pkcs8)))
+            }
+            Some(&KIND_RENEWED) => {
+                let plaintext = self.unseal(KIND_RENEWED, &bytes)?;
+                let (chain_pem, pkcs8) = split_installed(&plaintext)?;
+                csr::public_key(pkcs8).map_err(|_| IdentityError::Unreadable)?;
+                Ok(Some(Renewing::Received {
+                    chain_pem: chain_pem.to_vec(),
+                    pkcs8: Zeroizing::new(pkcs8.to_vec()),
+                }))
+            }
+            _ => Err(IdentityError::Unreadable),
+        }
+    }
+
+    /// Queda entre trocar a instalada e remover a renovacao: se a instalada JA e a da renovacao, a
+    /// renovacao e resto e sai; qualquer outro caso fica como esta.
+    fn finish_interrupted_promotion(&self) -> Result<(), IdentityError> {
+        // Renovacao ilegivel nao impede o AGENT de abrir com a identidade instalada.
+        let Some(Renewing::Received { chain_pem, .. }) = self.read_renewing().ok().flatten() else {
+            return Ok(());
+        };
+        let installed = self.read_installed()?.ok_or(IdentityError::Missing)?;
+        let (installed_chain, _) = split_installed(&installed)?;
+        if parse_chain(installed_chain, None, None)?.leaf_der
+            == parse_chain(&chain_pem, None, None)?.leaf_der
+        {
+            remove_if_exists(&self.dir.join(RENEWING_FILE))?;
+            sync_dir(&self.dir)?;
+        }
+        Ok(())
     }
 
     fn read_pending(&self) -> Result<Option<Zeroizing<Vec<u8>>>, IdentityError> {
@@ -557,6 +737,14 @@ fn leaf_certifies(leaf_der: &[u8], pkcs8: &[u8]) -> Result<bool, IdentityError> 
     Ok(certificate.public_key().subject_public_key.data.as_ref() == public.as_slice())
 }
 
+fn bundle(chain_pem: &[u8], pkcs8: &[u8]) -> Zeroizing<Vec<u8>> {
+    let mut plaintext = Zeroizing::new(Vec::with_capacity(4 + chain_pem.len() + pkcs8.len()));
+    plaintext.extend_from_slice(&(chain_pem.len() as u32).to_be_bytes());
+    plaintext.extend_from_slice(chain_pem);
+    plaintext.extend_from_slice(pkcs8);
+    plaintext
+}
+
 fn split_installed(plaintext: &[u8]) -> Result<(&[u8], &[u8]), IdentityError> {
     let length = plaintext
         .get(..4)
@@ -683,6 +871,32 @@ fn write_new(dir: &Path, name: &str, bytes: &[u8]) -> Result<Written, IdentityEr
         }
         Err(_) => Err(IdentityError::Io),
     }
+}
+
+/// Grava `bytes` como `name` SUBSTITUINDO o existente de forma atomica (`rename` por cima): ou fica o
+/// conteudo antigo ou o novo, nunca um arquivo pela metade.
+fn write_replace(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), IdentityError> {
+    let mut suffix = [0_u8; 8];
+    SystemRandom::new()
+        .fill(&mut suffix)
+        .map_err(|_| IdentityError::Io)?;
+    let suffix: String = suffix.iter().map(|byte| format!("{byte:02x}")).collect();
+    let temporary = dir.join(format!(".{name}.{suffix}.tmp"));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let result = (|| {
+        let mut file = options.open(&temporary)?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        fs::rename(&temporary, dir.join(name))
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temporary);
+        return Err(IdentityError::Io);
+    }
+    sync_dir(dir)
 }
 
 fn remove_if_exists(path: &Path) -> Result<(), IdentityError> {

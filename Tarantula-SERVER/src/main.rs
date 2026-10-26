@@ -165,6 +165,13 @@ async fn serve() -> Result<(), Box<dyn Error>> {
             ))
         }
     };
+    let renewal_window_seconds = agent_tls
+        .as_ref()
+        .and_then(|tls| tls.managed.as_ref())
+        .map_or(
+            tarantula_server::agent_lifecycle::DEFAULT_RENEWAL_WINDOW_SECONDS,
+            |managed| managed.renewal_window_seconds,
+        );
     println!("Tarantula SERVER listening on {bind}");
     let (shutdown_tx, _) = tokio::sync::watch::channel(false);
     let mut tasks = tokio::task::JoinSet::new();
@@ -178,15 +185,23 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     if let Some((grpc_database, grpc_artifacts, grpc_bind, certificate, key, client_ca)) = grpc_task
     {
         let grpc_shutdown = shutdown_tx.subscribe();
+        // No modo managed a sessao tambem renova a folha: precisa da autoridade e da janela.
+        let renewal =
+            enroll_task
+                .as_ref()
+                .map(|(authority, ..)| tarantula_server::agents::RenewalPolicy {
+                    authority: std::sync::Arc::clone(authority),
+                    window_seconds: renewal_window_seconds,
+                });
         tasks.spawn(async move {
-            tarantula_server::agents::serve_in_mode(
+            tarantula_server::agents::serve_with_options(
                 grpc_database,
                 grpc_artifacts,
                 grpc_bind,
                 std::path::Path::new(&certificate),
                 std::path::Path::new(&key),
                 std::path::Path::new(&client_ca),
-                pki_mode,
+                tarantula_server::agents::SessionOptions { pki_mode, renewal },
                 wait_for_shutdown(grpc_shutdown),
             )
             .await

@@ -24,6 +24,7 @@ rpassword = "=7.5.4"
 rustls = { version = "=0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
+similar = { version = "=2.7.0", default-features = false }
 sqlx = { version = "=0.9.0", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "migrate", "macros"] }
 tonic = { version = "=0.14.6", default-features = false, features = ["transport", "tls-ring", "tls-connect-info", "router", "codegen"] }
 tarantula-contracts = { path = "crates/contracts" }
