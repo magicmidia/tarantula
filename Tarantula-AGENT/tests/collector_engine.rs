@@ -522,6 +522,25 @@ async fn unknown_non_text_flows_and_aborted_sessions_fail_closed() {
 }
 
 #[tokio::test]
+async fn facts_are_extracted_from_the_sanitized_text_never_from_what_redaction_removed() {
+    let model = with(
+        base_model(),
+        json!({"facts": {"enable_hash": {"from": "version.output",
+            "extract": {"by": "regex", "pattern": "^enable secret \\d+ (\\S+)", "group": 1}}}}),
+    );
+    let published = publish(&model);
+    let (result, _) = run(
+        &published,
+        version_script("hostname x\nenable secret 9 TOPSECRETHASH"),
+        "version",
+    )
+    .await;
+    let outcome = result.expect("coleta");
+    assert_eq!(outcome.facts["enable_hash"], "<redacted>");
+    assert!(!format!("{:?}", outcome.facts).contains("TOPSECRETHASH"));
+}
+
+#[tokio::test]
 async fn a_finished_line_that_equals_the_prompt_is_output_even_if_the_device_pauses() {
     let published = publish(&base_model());
     let mut script = login_script();
