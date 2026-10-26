@@ -63,7 +63,13 @@ pub enum CredentialReply {
     /// O SERVER entregou o pacote; `stored` diz se o AGENT o gravou (o motivo foi no ack).
     Delivered { stored: bool },
     /// O SERVER recusou (perfil indisponivel para este AGENT) ou esta temporariamente sem entregar.
-    Unavailable { retryable: bool, code: i32 },
+    /// `reason` e o codigo fechado do motivo (`credential_expired`, `not_linked`,
+    /// `local_copy_not_authorized`, ...), vazio quando o SERVER nao o informou.
+    Unavailable {
+        retryable: bool,
+        code: i32,
+        reason: String,
+    },
 }
 
 /// Resultado da sincronizacao de UM store dentro da sessao compartilhada.
@@ -647,6 +653,7 @@ impl AgentSyncClient {
             Some(server_frame::Body::Rejected(rejection)) => CredentialReply::Unavailable {
                 retryable: rejection.retryable,
                 code: rejection.code,
+                reason: rejection.safe_message,
             },
             _ => return Err(AgentSyncError::UnexpectedFrame),
         };

@@ -20,9 +20,9 @@ use tarantula_agent::{
 };
 use tokio::net::TcpListener;
 use vault_support::{
-    AGENT_ID, NOW, SENTINEL, Spec, TestServer,
+    AGENT_ID, NOW, SENTINEL, Spec, TestServer, at,
     fake_vault::{Behavior, FakeVault, SSH, TOKEN, Token, config, external, http, kv_body, org},
-    organization_key, trusted, trusted_now,
+    no_time, organization_key, trusted, trusted_now,
 };
 
 // ---- o cliente KV v2 ---------------------------------------------------------------------------
@@ -238,7 +238,7 @@ async fn local_with(
     let bundle = server.bundle(&spec, &pending.message());
     let verifier = BundleVerifier::new(server.public_key(), AGENT_ID);
     assert!(
-        accept_into_vault(&verifier, pending, &bundle, Some(trusted_now()), &vault)
+        accept_into_vault(&verifier, pending, &bundle, &at(trusted_now()), &vault)
             .await
             .stored
     );
@@ -284,7 +284,7 @@ async fn external_only_has_no_local_fallback_and_a_dead_vault_blocks_the_operati
         Some(external(&fake, &token, "org-a")),
     )
     .unwrap();
-    let ok = source.resolve("cred-1", Some(trusted_now())).await.unwrap();
+    let ok = source.resolve("cred-1", &at(trusted_now())).await.unwrap();
     assert_eq!(
         (ok.origin, ok.material.field("password")),
         (CredentialOrigin::External, Some(SENTINEL))
@@ -309,13 +309,13 @@ async fn external_only_has_no_local_fallback_and_a_dead_vault_blocks_the_operati
     ] {
         fake.set(Behavior::Raw(raw));
         assert_eq!(
-            source.resolve("cred-1", Some(trusted_now())).await.err(),
+            source.resolve("cred-1", &at(trusted_now())).await.err(),
             Some(expected)
         );
     }
     drop(fake);
     assert_eq!(
-        source.resolve("cred-1", Some(trusted_now())).await.err(),
+        source.resolve("cred-1", &at(trusted_now())).await.err(),
         Some(CredentialUnavailable::ExternalUnreachable),
         "the server is gone: blocked, never served from a copy"
     );
@@ -334,7 +334,7 @@ async fn combined_falls_back_to_the_authorized_local_copy_only_when_the_vault_is
         Some(external(&fake, &token, "org-a")),
     )
     .unwrap();
-    let time = Some(trusted_now());
+    let time = &at(trusted_now());
 
     // The external vault answers: it wins, even though a local copy exists.
     let resolved = source.resolve("cred-1", time).await.unwrap();
@@ -379,13 +379,13 @@ async fn combined_falls_back_to_the_authorized_local_copy_only_when_the_vault_is
     )));
     assert_eq!(
         source
-            .resolve("cred-1", Some(trusted(NOW + 500, NOW + 500)))
+            .resolve("cred-1", &at(trusted(NOW + 500, NOW + 500)))
             .await
             .err(),
         Some(CredentialUnavailable::Expired)
     );
     assert_eq!(
-        source.resolve("cred-1", None).await.err(),
+        source.resolve("cred-1", &no_time()).await.err(),
         Some(CredentialUnavailable::TimeUnproven)
     );
 }
@@ -404,19 +404,19 @@ async fn an_external_secret_with_its_own_expiry_is_never_used_after_it() {
     .unwrap();
     assert!(
         source
-            .resolve("cred-1", Some(trusted(NOW + 50, NOW + 50)))
+            .resolve("cred-1", &at(trusted(NOW + 50, NOW + 50)))
             .await
             .is_ok()
     );
     assert_eq!(
         source
-            .resolve("cred-1", Some(trusted(NOW + 100, NOW + 100)))
+            .resolve("cred-1", &at(trusted(NOW + 100, NOW + 100)))
             .await
             .err(),
         Some(CredentialUnavailable::Expired)
     );
     assert_eq!(
-        source.resolve("cred-1", None).await.err(),
+        source.resolve("cred-1", &no_time()).await.err(),
         Some(CredentialUnavailable::TimeUnproven)
     );
 }
@@ -441,7 +441,7 @@ async fn organizations_a_and_b_never_see_each_others_credentials() {
         Some(external(&fake, &token, "org-b")),
     )
     .unwrap();
-    let time = Some(trusted_now());
+    let time = &at(trusted_now());
     assert_eq!(
         a.resolve("cred-1", time)
             .await

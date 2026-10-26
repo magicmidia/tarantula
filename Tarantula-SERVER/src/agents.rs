@@ -552,10 +552,17 @@ impl SessionContext {
                 SessionErrorCode::SessionErrorTemporary,
                 "Credential delivery is temporarily unavailable.",
             ),
-            Err(DeliveryError::InvalidRequest | DeliveryError::Refused(_)) => unavailable(
+            // Revisao Senior M2: the reason is a CLOSED code (the AGENT needs it to drop a copy that
+            // can no longer be renewed); it says nothing a bound AGENT could not already know.
+            Err(DeliveryError::Refused(code)) => unavailable(
                 false,
                 SessionErrorCode::SessionErrorCredentialUnavailable,
-                "The credential is not available to this agent.",
+                code,
+            ),
+            Err(DeliveryError::InvalidRequest) => unavailable(
+                false,
+                SessionErrorCode::SessionErrorCredentialUnavailable,
+                "invalid_request",
             ),
         }
     }

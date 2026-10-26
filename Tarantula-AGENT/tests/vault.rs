@@ -24,7 +24,7 @@ use tarantula_agent::{
     },
 };
 use vault_support::{
-    AGENT_ID, NOW, SENTINEL, Spec, TestServer, organization_key, trusted, trusted_now,
+    AGENT_ID, NOW, SENTINEL, Spec, TestServer, at, no_time, organization_key, trusted, trusted_now,
 };
 
 fn org(id: &str) -> OrganizationId {
@@ -45,7 +45,7 @@ async fn deliver(
     verifier: &BundleVerifier,
     vault: &LocalVault,
     spec: &Spec,
-    time: Option<tarantula_agent::trusted_time::TrustedTime>,
+    time: &dyn tarantula_agent::vault::TimeSource,
 ) -> tarantula_agent::protocol::CredentialAck {
     let pending = PendingRequest::new(vault.organization(), &spec.credential_id).unwrap();
     let bundle = server.bundle(spec, &pending.message());
@@ -93,7 +93,7 @@ async fn a_delivered_credential_is_stored_encrypted_and_resolved() {
         &verifier(&server),
         &vault,
         &Spec::password("org-a", "cred-1", 1),
-        Some(trusted_now()),
+        &at(trusted_now()),
     )
     .await;
     assert!(ack.stored, "{ack:?}");
@@ -109,7 +109,7 @@ async fn a_delivered_credential_is_stored_encrypted_and_resolved() {
         None,
     )
     .unwrap();
-    let resolved = source.resolve("cred-1", Some(trusted_now())).await.unwrap();
+    let resolved = source.resolve("cred-1", &at(trusted_now())).await.unwrap();
     assert_eq!(resolved.material.kind(), "ssh_password");
     assert_eq!(resolved.material.username(), Some("admin"));
     assert_eq!(resolved.material.field("password"), Some(SENTINEL));
@@ -133,7 +133,7 @@ async fn every_way_a_bundle_can_be_wrong_is_refused_before_anything_is_stored() 
     let vault = open(root.path(), "org-a", 7).await.unwrap();
     let verifier = verifier(&server);
     let good = Spec::password("org-a", "cred-1", 1);
-    let time = Some(trusted_now());
+    let time = &at(trusted_now());
     let expect = |label: &str, ack: tarantula_agent::protocol::CredentialAck, code: &str| {
         assert!(!ack.stored, "{label}: stored");
         assert_eq!(ack.reason_code, code, "{label}");
@@ -185,7 +185,7 @@ async fn every_way_a_bundle_can_be_wrong_is_refused_before_anything_is_stored() 
     );
     expect(
         "time unproven",
-        deliver(&server, &verifier, &vault, &good, None).await,
+        deliver(&server, &verifier, &vault, &good, &no_time()).await,
         "time_unproven",
     );
     let mut other = good.clone();
@@ -281,7 +281,7 @@ async fn the_revision_only_moves_forward_and_a_stale_bundle_changes_nothing() {
     let server = TestServer::new(1);
     let vault = open(root.path(), "org-a", 7).await.unwrap();
     let verifier = verifier(&server);
-    let time = Some(trusted_now());
+    let time = &at(trusted_now());
     let mut spec = Spec::password("org-a", "cred-1", 5);
     assert!(
         deliver(&server, &verifier, &vault, &spec, time)
@@ -297,12 +297,13 @@ async fn the_revision_only_moves_forward_and_a_stale_bundle_changes_nothing() {
     let ack = deliver(&server, &verifier, &vault, &spec, time).await;
     assert!(!ack.stored);
     assert_eq!(ack.reason_code, "stale_revision");
-    // Mesma revisao e mesma validade (replay do que ja temos): recusada.
+    // Mesma revisao e mesma emissao (replay do que ja temos): recusada.
     spec.revision = 5;
     let ack = deliver(&server, &verifier, &vault, &spec, time).await;
     assert_eq!(ack.reason_code, "stale_revision");
-    // Mesma revisao com validade MENOR: recusada.
-    spec.valid_until -= 1;
+    // Mesma revisao, emissao ANTERIOR (um pacote velho que reapareceu), mesmo com validade maior: recusada.
+    spec.issued_at -= 1;
+    spec.valid_until += 86_400;
     assert_eq!(
         deliver(&server, &verifier, &vault, &spec, time)
             .await
@@ -311,18 +312,26 @@ async fn the_revision_only_moves_forward_and_a_stale_bundle_changes_nothing() {
     );
     let still = vault.load("cred-1").await.unwrap().unwrap();
     assert_eq!(
-        still.material.field("password"),
-        Some(SENTINEL),
+        (still.material.field("password"), still.valid_until),
+        (Some(SENTINEL), stored.valid_until),
         "a stale bundle must not change the entry"
     );
-    // Mesma revisao com validade MAIOR (renovacao do prazo) e revisao nova: aceitas.
-    spec.valid_until += 10;
+    // Mesma revisao com emissao MAIOR vale, inclusive para ENCURTAR a validade (M2): o pacote mais
+    // novo do SERVER prevalece.
+    spec.issued_at += 2;
+    spec.valid_until = stored.valid_until - 3_600;
     assert!(
         deliver(&server, &verifier, &vault, &spec, time)
             .await
             .stored
     );
+    assert_eq!(
+        vault.load("cred-1").await.unwrap().unwrap().valid_until,
+        stored.valid_until - 3_600
+    );
+    // Revisao nova: aceita.
     spec.revision = 6;
+    spec.issued_at += 1;
     spec.secret_json = r#"{"password":"newer"}"#.into();
     assert!(
         deliver(&server, &verifier, &vault, &spec, time)
@@ -343,7 +352,7 @@ async fn a_bundle_for_another_organization_never_lands_in_this_vault() {
     let vault_a = open(root.path(), "org-a", 7).await.unwrap();
     let vault_b = open(root.path(), "org-b", 8).await.unwrap();
     let verifier = verifier(&server);
-    let time = Some(trusted_now());
+    let time = &at(trusted_now());
     // Pedido da organizacao A, pacote de A, mas entregue ao cofre de B.
     let pending = PendingRequest::new(vault_a.organization(), "cred-1").unwrap();
     let bundle = server.bundle(&Spec::password("org-a", "cred-1", 1), &pending.message());
@@ -408,7 +417,7 @@ async fn a_copy_of_the_file_does_not_open_without_the_right_key_or_organization(
             &verifier(&server),
             &vault,
             &Spec::password("org-a", "cred-1", 1),
-            Some(trusted_now())
+            &at(trusted_now())
         )
         .await
         .stored
@@ -467,7 +476,7 @@ async fn editing_the_file_cannot_extend_a_validity_or_swap_a_credential() {
     let root = tempfile::tempdir().unwrap();
     let server = TestServer::new(1);
     let vault = open(root.path(), "org-a", 7).await.unwrap();
-    let time = Some(trusted_now());
+    let time = &at(trusted_now());
     let verifier = verifier(&server);
     assert!(
         deliver(
@@ -500,6 +509,21 @@ async fn editing_the_file_cannot_extend_a_validity_or_swap_a_credential() {
         vault.load("cred-1").await.unwrap().is_some(),
         "the control: undoing the edit restores it"
     );
+    // Adiantar a emissao em claro (para ganhar de um pacote mais novo): idem.
+    pool.execute(
+        "UPDATE credential_entries SET issued_at = issued_at + 1 WHERE credential_id='cred-1'",
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        vault.load("cred-1").await,
+        Err(VaultError::Corrupt)
+    ));
+    pool.execute(
+        "UPDATE credential_entries SET issued_at = issued_at - 1 WHERE credential_id='cred-1'",
+    )
+    .await
+    .unwrap();
     // Subir a revisao em claro (para aceitar mais tarde um replay): idem.
     pool.execute(
         "UPDATE credential_entries SET revision = revision + 1 WHERE credential_id='cred-1'",
@@ -543,7 +567,7 @@ async fn concurrent_deliveries_leave_the_highest_revision() {
         tasks.push(tokio::spawn(async move {
             let mut spec = Spec::password("org-a", "cred-1", revision);
             spec.secret_json = format!(r#"{{"password":"rev-{revision}"}}"#);
-            deliver(&server, &verifier, &vault, &spec, Some(trusted_now()))
+            deliver(&server, &verifier, &vault, &spec, &at(trusted_now()))
                 .await
                 .stored
         }));
@@ -573,7 +597,7 @@ async fn an_expired_credential_is_never_used_and_unproven_time_suspends_the_read
             &verifier(&server),
             &vault,
             &spec,
-            Some(trusted_now())
+            &at(trusted_now())
         )
         .await
         .stored
@@ -587,29 +611,32 @@ async fn an_expired_credential_is_never_used_and_unproven_time_suspends_the_read
 
     assert!(
         source
-            .resolve("cred-1", Some(trusted(NOW + 50, NOW + 50)))
+            .resolve("cred-1", &at(trusted(NOW + 50, NOW + 50)))
             .await
             .is_ok()
     );
     // O limite exato ja nao vale; depois dele, menos ainda.
-    for at in [NOW + 100, NOW + 101, NOW + 10_000_000] {
-        let error = source.resolve("cred-1", Some(trusted(at, at))).await.err();
-        assert_eq!(error, Some(CredentialUnavailable::Expired), "at {at}");
+    for instant in [NOW + 100, NOW + 101, NOW + 10_000_000] {
+        let error = source
+            .resolve("cred-1", &at(trusted(instant, instant)))
+            .await
+            .err();
+        assert_eq!(error, Some(CredentialUnavailable::Expired), "at {instant}");
     }
     // Sem tempo confiavel, ou com um intervalo que atravessa o limite, a validade nao se prova.
     assert_eq!(
-        source.resolve("cred-1", None).await.err(),
+        source.resolve("cred-1", &no_time()).await.err(),
         Some(CredentialUnavailable::TimeUnproven)
     );
     assert_eq!(
         source
-            .resolve("cred-1", Some(trusted(NOW + 99, NOW + 101)))
+            .resolve("cred-1", &at(trusted(NOW + 99, NOW + 101)))
             .await
             .err(),
         Some(CredentialUnavailable::TimeUnproven)
     );
     assert_eq!(
-        source.resolve("nope", Some(trusted_now())).await.err(),
+        source.resolve("nope", &at(trusted_now())).await.err(),
         Some(CredentialUnavailable::NotFound)
     );
     // A recusa leva um codigo estavel e nenhum segredo.
@@ -635,7 +662,7 @@ async fn two_credentials(
     let long = Spec::password("org-a", "long", 1);
     for spec in [&short, &long] {
         assert!(
-            deliver(server, &verifier, &vault, spec, Some(trusted_now()))
+            deliver(server, &verifier, &vault, spec, &at(trusted_now()))
                 .await
                 .stored
         );
@@ -648,7 +675,7 @@ async fn two_credentials(
 #[tokio::test]
 async fn the_expiration_policy_suspends_only_the_affected_operations_or_the_whole_organization() {
     let server = TestServer::new(1);
-    let later = Some(trusted(NOW + 200, NOW + 200));
+    let later = &at(trusted(NOW + 200, NOW + 200));
 
     let (_keep, source) = two_credentials(&server, ExpirationScope::AffectedOperations).await;
     assert_eq!(
@@ -786,9 +813,7 @@ async fn no_error_debug_or_display_carries_the_secret() {
     let pending = PendingRequest::new(vault.organization(), "cred-1").unwrap();
     let bundle = server.bundle(&spec, &pending.message());
     let mut texts = vec![format!("{pending:?}"), format!("{vault:?}")];
-    let verified = verifier
-        .open(pending, &bundle, Some(trusted_now()))
-        .unwrap();
+    let verified = verifier.open(pending, &bundle, &at(trusted_now())).unwrap();
     texts.push(format!("{verified:?}"));
     verified.store(&vault).await.unwrap();
     let entry = vault.load("cred-1").await.unwrap().unwrap();
@@ -823,4 +848,128 @@ async fn no_error_debug_or_display_carries_the_secret() {
     }
     // The material is the only place that holds it, and it is reachable only by name.
     assert_eq!(entry.material.field("password"), Some(SENTINEL));
+}
+
+// ---- revisao Senior: recusa remove a copia, tempo pedido a cada operacao, host IPv6 -------------
+
+#[tokio::test]
+async fn a_refusal_that_will_not_be_lifted_removes_the_copy_and_unblocks_the_organization() {
+    use tarantula_agent::{credential_bundle::apply_refusal, session::CredentialReply};
+    let server = TestServer::new(1);
+    let (root, source) = two_credentials(&server, ExpirationScope::Organization).await;
+    let later = &at(trusted(NOW + 200, NOW + 200));
+    // `short` expired and nobody renewed it: the whole organization is suspended.
+    assert_eq!(
+        source.resolve("long", later).await.err(),
+        Some(CredentialUnavailable::OrganizationSuspended)
+    );
+    let local = source.local().unwrap();
+    let refusal = |retryable: bool, reason: &str| CredentialReply::Unavailable {
+        retryable,
+        code: 14,
+        reason: reason.to_owned(),
+    };
+    // A temporary refusal, or a reason about the AGENT instead of the profile, changes nothing.
+    for reply in [
+        refusal(true, "credential_expired"),
+        refusal(false, "binding_inactive"),
+        refusal(false, "agent_not_current"),
+        refusal(false, ""),
+        refusal(false, "password=anything"),
+    ] {
+        assert!(
+            !apply_refusal(local, "short", &reply).await.unwrap(),
+            "{reply:?}"
+        );
+    }
+    assert!(local.load("short").await.unwrap().is_some());
+    // The SERVER says the profile is gone / expired / unlinked / not authorized: the copy goes away.
+    assert!(
+        apply_refusal(local, "short", &refusal(false, "credential_expired"))
+            .await
+            .unwrap()
+    );
+    assert!(local.load("short").await.unwrap().is_none());
+    assert!(
+        !apply_refusal(local, "short", &refusal(false, "credential_expired"))
+            .await
+            .unwrap(),
+        "nothing left to remove"
+    );
+    // The dead entry no longer holds the organization hostage.
+    assert!(source.resolve("long", later).await.is_ok());
+    assert_eq!(
+        source.resolve("short", later).await.err(),
+        Some(CredentialUnavailable::NotFound)
+    );
+    let verifier = verifier(&server);
+    for (index, reason) in [
+        "credential_unavailable",
+        "not_linked",
+        "local_copy_not_authorized",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // Put a newer copy back, then let the SERVER take it away again for each closed reason.
+        let mut again = Spec::password("org-a", "long", 1);
+        again.issued_at = NOW + 1_000 + index as i64;
+        again.valid_until = NOW + 10_000_000;
+        assert!(
+            deliver(&server, &verifier, local, &again, &at(trusted_now()))
+                .await
+                .stored
+        );
+        assert!(
+            apply_refusal(local, "long", &refusal(false, reason))
+                .await
+                .unwrap(),
+            "{reason}"
+        );
+        assert!(local.load("long").await.unwrap().is_none());
+    }
+    drop(root);
+}
+
+#[tokio::test]
+async fn the_validity_is_judged_at_the_instant_of_each_operation_not_at_a_stored_one() {
+    use std::{
+        sync::Mutex,
+        time::{Duration, Instant},
+    };
+    use tarantula_agent::{
+        trusted_time::{TimeEvidence, TrustedTimeGuard},
+        vault::GuardedTime,
+    };
+    let server = TestServer::new(1);
+    let (_root, source) = two_credentials(&server, ExpirationScope::AffectedOperations).await;
+    // The clock the test moves: the evidence says "now is `clock`" and was observed `age` ago.
+    let clock = Mutex::new((NOW + 50, Duration::ZERO));
+    let evidence = || {
+        let (seconds, age) = *clock.lock().unwrap();
+        let observed = Instant::now().checked_sub(age)?;
+        TimeEvidence::authenticated_sample(seconds * 1_000, seconds * 1_000, "boot-vault", observed)
+    };
+    let guarded = GuardedTime::new(TrustedTimeGuard::new("boot-vault").unwrap(), evidence);
+    // Fresh evidence inside the validity: usable.
+    assert!(source.resolve("short", &guarded).await.is_ok());
+    // The SAME source, later: the evidence is now older than the guard accepts, so it proves
+    // nothing, instead of staying "valid" forever (a frozen snapshot would still say yes).
+    clock.lock().unwrap().1 = Duration::from_secs(31);
+    assert_eq!(
+        source.resolve("short", &guarded).await.err(),
+        Some(CredentialUnavailable::TimeUnproven)
+    );
+    // Fresh evidence past the validity: expired, on the very next call.
+    *clock.lock().unwrap() = (NOW + 150, Duration::ZERO);
+    assert_eq!(
+        source.resolve("short", &guarded).await.err(),
+        Some(CredentialUnavailable::Expired)
+    );
+    // A regression of the clock is not accepted by the guard either.
+    *clock.lock().unwrap() = (NOW + 60, Duration::ZERO);
+    assert_eq!(
+        source.resolve("long", &guarded).await.err(),
+        Some(CredentialUnavailable::TimeUnproven)
+    );
 }

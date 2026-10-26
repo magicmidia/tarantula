@@ -34,6 +34,17 @@ pub fn trusted(earliest: i64, latest: i64) -> TrustedTime {
         .expect("trusted time")
 }
 
+/// Uma fonte de tempo de teste que sempre devolve a mesma amostra (o contrato pede a fonte, nao
+/// uma amostra guardada: aqui a amostra e fixa de proposito).
+pub fn at(time: TrustedTime) -> impl Fn() -> Option<TrustedTime> {
+    move || Some(time)
+}
+
+/// Uma fonte sem tempo confiavel.
+pub fn no_time() -> impl Fn() -> Option<TrustedTime> {
+    || None
+}
+
 pub fn trusted_now() -> TrustedTime {
     trusted(NOW, NOW)
 }

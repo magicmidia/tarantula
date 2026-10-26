@@ -1,6 +1,8 @@
 -- 03-T10 (DEC-021): cofre local de credenciais de UMA organizacao, em arquivo proprio
 -- (`vault.sqlite`), separado do spool (`state.sqlite`) e com migracoes proprias.
 --
+-- `issued_at` e o instante de emissao do pacote pelo SERVER: o pacote MAIS NOVO prevalece
+-- (revisao, depois emissao), inclusive para ENCURTAR a validade.
 -- O que vale como segredo ou como identificador de equipamento (tipo, usuario, campos) vive
 -- SO dentro de `ciphertext` (AES-256-GCM). Em claro ficam `credential_id`, `revision` e
 -- `valid_until`, porque o cofre precisa ordenar revisoes e achar vencimentos sem abrir tudo;
@@ -19,6 +21,7 @@ CREATE TABLE vault_meta (
 CREATE TABLE credential_entries (
     credential_id TEXT PRIMARY KEY CHECK (length(credential_id) BETWEEN 1 AND 64),
     revision INTEGER NOT NULL CHECK (revision > 0),
+    issued_at INTEGER NOT NULL,
     valid_until INTEGER NOT NULL,
     nonce BLOB NOT NULL CHECK (length(nonce) = 12),
     ciphertext BLOB NOT NULL CHECK (length(ciphertext) BETWEEN 17 AND 65536)

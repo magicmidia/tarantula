@@ -18,7 +18,7 @@ use std::{
 use ring::digest::{SHA256, digest};
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use tarantula_agent::{
-    credential_bundle::{BundleVerifier, PendingRequest, accept_into_vault},
+    credential_bundle::{BundleVerifier, PendingRequest, accept_into_vault, apply_refusal},
     key_provider::ClientTlsIdentity,
     protocol::{
         AgentFrame, AgentHello, ServerFrame, SessionErrorCode, agent_frame,
@@ -43,9 +43,9 @@ use tokio::{
     sync::{mpsc, oneshot},
 };
 use vault_support::{
-    SENTINEL,
+    SENTINEL, at,
     fake_vault::{Behavior, FakeVault, SSH, Token, external, http},
-    organization_key, trusted,
+    no_time, organization_key, trusted,
 };
 use zeroize::Zeroizing;
 
@@ -403,6 +403,7 @@ async fn the_real_server_delivers_credentials_to_the_real_agent_in_every_mode() 
     let creator: String = sqlx::query_scalar("INSERT INTO tarantula.users(username,display_name,password_hash,encrypted_totp_secret,is_global_administrator) VALUES ($1,'creator','test-hash',$2,true) RETURNING id").bind(format!("y2-{unique}")).bind([0x44_u8; 32].as_slice()).fetch_one(&db.migration).await.unwrap();
     sqlx::query("INSERT INTO tarantula.agent_enrollment_grants(grant_id,organization_id,token_sha256,issued_by,expires_at) VALUES ($1,$2,$3,$4,clock_timestamp()+interval '10 minutes')")
         .bind(hex(&agent_id)).bind(&org_a).bind(digest(&SHA256, token.as_bytes()).as_ref()).bind(&creator).execute(&db.migration).await.unwrap();
+    sqlx::query("INSERT INTO tarantula.credential_delivery_policy(organization_id,local_copy_allowed) VALUES ($1,true)").bind(&org_a).execute(&db.migration).await.unwrap();
     let cred = profile(
         &db,
         &org_a,
@@ -486,7 +487,7 @@ async fn the_real_server_delivers_credentials_to_the_real_agent_in_every_mode() 
     )
     .await
     .unwrap();
-    let time = Some(trusted(now(), now()));
+    let time = &at(trusted(now(), now()));
     let request = |credential: &str| PendingRequest::new(vault.organization(), credential).unwrap();
     let fetch = |credential: String| {
         let (connect, verifier, vault) = (&connect, &verifier, &vault);
@@ -576,14 +577,19 @@ async fn the_real_server_delivers_credentials_to_the_real_agent_in_every_mode() 
 
     // 3. The SERVER refuses what the AGENT may not have: another organization's profile (with the
     // organization claimed or not), an unknown id; the answer says nothing about which.
-    let unavailable = CredentialReply::Unavailable {
+    let unavailable = |reason: &str| CredentialReply::Unavailable {
         retryable: false,
         code: SessionErrorCode::SessionErrorCredentialUnavailable as i32,
+        reason: reason.to_owned(),
     };
-    for (organization, credential) in [
-        (&org_b, &cred_b),
-        (&org_a, &cred_b),
-        (&org_a, &"not-a-profile".to_owned()),
+    for (organization, credential, reason) in [
+        (&org_b, &cred_b, "binding_inactive"),
+        (&org_a, &cred_b, "credential_unavailable"),
+        (
+            &org_a,
+            &"not-a-profile".to_owned(),
+            "credential_unavailable",
+        ),
     ] {
         let pending = PendingRequest::new(
             &OrganizationId::new(organization.clone()).unwrap(),
@@ -596,7 +602,7 @@ async fn the_real_server_delivers_credentials_to_the_real_agent_in_every_mode() 
             .request_credential(message, |_| async { panic!("nothing may be delivered") })
             .await
             .unwrap();
-        assert_eq!(reply, unavailable, "{organization}/{credential}");
+        assert_eq!(reply, unavailable(reason), "{organization}/{credential}");
         drop(pending);
     }
     // A profile that expired cannot be delivered either.
@@ -608,7 +614,7 @@ async fn the_real_server_delivers_credentials_to_the_real_agent_in_every_mode() 
         .request_credential(message, |_| async { panic!("nothing may be delivered") })
         .await
         .unwrap();
-    assert_eq!(reply, unavailable);
+    assert_eq!(reply, unavailable("credential_expired"));
     drop(pending);
 
     // 4. Audit: delivered, acknowledged, refused; never the secret.
@@ -632,13 +638,13 @@ async fn the_real_server_delivers_credentials_to_the_real_agent_in_every_mode() 
     }
 
     // 5. Expiry on the AGENT: long after the validity, the copy is not used and the reason is typed.
-    let future = Some(trusted(valid_until + 10, valid_until + 10));
+    let future = &at(trusted(valid_until + 10, valid_until + 10));
     assert_eq!(
         local_only.resolve(&cred, future).await.err(),
         Some(CredentialUnavailable::Expired)
     );
     assert_eq!(
-        local_only.resolve(&cred, None).await.err(),
+        local_only.resolve(&cred, &no_time()).await.err(),
         Some(CredentialUnavailable::TimeUnproven)
     );
 
@@ -772,6 +778,70 @@ async fn the_real_server_delivers_credentials_to_the_real_agent_in_every_mode() 
         .request_credential(message, |_| async { panic!("nothing may be delivered") })
         .await
         .unwrap();
-    assert_eq!(reply, unavailable);
+    assert_eq!(
+        reply,
+        unavailable("Credential delivery is not available on this session.")
+    );
     bare.shutdown().await;
+
+    // 9. Revisao Senior M2: the newest package wins, even to SHORTEN the validity, and a refusal that
+    // will not be lifted removes the copy. The server is back, with the policy it had.
+    let again = start_server(&db, scratch.path(), &paths, Some(delivery.clone())).await;
+    let again_uri = format!("https://127.0.0.1:{}", again.port);
+    let fetch_again = |credential: &str| {
+        let (uri, ca_pem, identity) = (again_uri.clone(), ca.ca_pem(), identity.clone());
+        let pending = PendingRequest::new(local.organization(), credential).unwrap();
+        let (verifier, local) = (&verifier, local);
+        async move {
+            let message = pending.message();
+            let mut client = AgentSyncClient::connect_mtls_with_identity(
+                &uri,
+                &ca_pem,
+                "localhost",
+                &identity,
+                agent_id,
+                [0x73; 16],
+            )
+            .await
+            .unwrap();
+            client
+                .request_credential(message, |bundle| async move {
+                    accept_into_vault(
+                        verifier,
+                        pending,
+                        &bundle,
+                        &at(trusted(now(), now())),
+                        local,
+                    )
+                    .await
+                })
+                .await
+                .unwrap()
+        }
+    };
+    let (_, before) = local.stored_version(&cred).await.unwrap().unwrap();
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    sqlx::query("UPDATE tarantula.credential_profiles SET expires_at=clock_timestamp()+interval '2 hours' WHERE id=$1").bind(&cred).execute(&db.migration).await.unwrap();
+    assert_eq!(
+        fetch_again(&cred).await,
+        CredentialReply::Delivered { stored: true }
+    );
+    let (_, after) = local.stored_version(&cred).await.unwrap().unwrap();
+    assert!(
+        after < before && after - now() <= 7_200,
+        "the newer package shortened the validity: {before} -> {after}"
+    );
+    // The administrator withdraws the authorization: the SERVER says why, the AGENT drops its copy.
+    sqlx::query("UPDATE tarantula.credential_delivery_policy SET local_copy_allowed=false,revision=revision+1 WHERE organization_id=$1").bind(&org_a).execute(&db.migration).await.unwrap();
+    let reply = fetch_again(&cred).await;
+    assert_eq!(reply, unavailable("local_copy_not_authorized"));
+    assert!(apply_refusal(local, &cred, &reply).await.unwrap());
+    assert_eq!(
+        local_only
+            .resolve(&cred, &at(trusted(now(), now())))
+            .await
+            .err(),
+        Some(CredentialUnavailable::NotFound)
+    );
+    again.shutdown().await;
 }

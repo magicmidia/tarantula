@@ -32,9 +32,9 @@ use zeroize::Zeroizing;
 
 use crate::{
     protocol::{CredentialAck, CredentialBundle, CredentialRequest},
+    session::CredentialReply,
     spool::OrganizationId,
-    trusted_time::TrustedTime,
-    vault::{CredentialMaterial, LocalVault, Validity, VaultError, judge},
+    vault::{CredentialMaterial, LocalVault, TimeSource, Validity, VaultError, judge},
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -191,7 +191,7 @@ impl BundleVerifier {
         &self,
         pending: PendingRequest,
         bundle: &CredentialBundle,
-        time: Option<TrustedTime>,
+        time: &dyn TimeSource,
     ) -> Result<VerifiedBundle, BundleError> {
         if bundle.signature.len() != SIGNATURE_LEN
             || bundle.server_public_key.len() != X25519_LEN
@@ -232,7 +232,7 @@ impl BundleVerifier {
             .checked_sub(bundle.issued_at_unix_seconds)
             .filter(|lifetime| (1..=MAX_BUNDLE_VALIDITY_SECONDS).contains(lifetime))
             .ok_or(BundleError::Malformed)?;
-        match judge(bundle.valid_until_unix_seconds, time) {
+        match judge(bundle.valid_until_unix_seconds, time.now()) {
             Validity::Valid => {}
             Validity::Expired => return Err(BundleError::Expired),
             Validity::Unproven => return Err(BundleError::TimeUnproven),
@@ -296,6 +296,7 @@ impl VerifiedBundle {
             .store(
                 &self.credential_id,
                 self.secret_revision,
+                self.issued_at_unix_seconds,
                 self.valid_until_unix_seconds,
                 &self.plaintext,
             )
@@ -333,7 +334,7 @@ pub async fn accept_into_vault(
     verifier: &BundleVerifier,
     pending: PendingRequest,
     bundle: &CredentialBundle,
-    time: Option<TrustedTime>,
+    time: &dyn TimeSource,
     vault: &LocalVault,
 ) -> CredentialAck {
     let request_id = *pending.request_id();
@@ -344,4 +345,32 @@ pub async fn accept_into_vault(
         Err(error) => Err(error),
     };
     ack_for(&request_id, &credential_id, revision, outcome)
+}
+
+/// Os motivos de recusa do SERVER depois dos quais a copia local nao sera mais renovada: perfil
+/// excluido ou inexistente, vencido, desvinculado de todo ativo, ou copia local nao autorizada
+/// (DEC-021). Qualquer outro codigo (vinculo, sessao, indisponibilidade) nao diz nada sobre o perfil.
+const DROPS_THE_COPY: [&str; 4] = [
+    "credential_unavailable",
+    "credential_expired",
+    "not_linked",
+    "local_copy_not_authorized",
+];
+
+/// Aplica a resposta do SERVER a um pedido: uma recusa NAO retentavel por um dos motivos acima apaga
+/// a copia local desse perfil (assim ela nao e usada ate vencer, e a politica "toda a organizacao"
+/// nao fica suspensa por uma entrada morta). `true`: a copia foi apagada.
+pub async fn apply_refusal(
+    vault: &LocalVault,
+    credential_id: &str,
+    reply: &CredentialReply,
+) -> Result<bool, VaultError> {
+    match reply {
+        CredentialReply::Unavailable {
+            retryable: false,
+            reason,
+            ..
+        } if DROPS_THE_COPY.contains(&reason.as_str()) => vault.remove(credential_id).await,
+        _ => Ok(false),
+    }
 }

@@ -656,6 +656,10 @@ mod tests {
             ("path_prefix", |c| c.path_prefix = "/x".into()),
             ("host", |c| c.host = "vault.example/evil".into()),
             ("host", |c| c.host = "a b".into()),
+            // L5: an IPv6 literal would break the Host header; the configuration names a DNS name or an IPv4.
+            ("host", |c| c.host = "::1".into()),
+            ("host", |c| c.host = "[::1]".into()),
+            ("host", |c| c.host = "fe80::1%eth0".into()),
             ("host", |c| c.port = 0),
             ("token_file", |c| c.token_file = "relative/token".into()),
             ("timeout", |c| {

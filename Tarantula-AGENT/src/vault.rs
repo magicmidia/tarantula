@@ -38,7 +38,7 @@ use zeroize::Zeroizing;
 use crate::{
     collector::Credentials,
     spool::OrganizationId,
-    trusted_time::TrustedTime,
+    trusted_time::{TimeEvidence, TrustedTime, TrustedTimeGuard},
     vault_external::{ExternalError, ExternalVault},
 };
 
@@ -48,7 +48,48 @@ const TAG_LEN: usize = 16;
 const KEY_CHECK_PLAINTEXT: &[u8] = b"tarantula-agent-credential-vault-key-check-v1";
 const MAX_FIELD_BYTES: usize = 16 * 1024;
 
-// ---- validade ----------------------------------------------------------------------------------
+// ---- validade ----
+
+/// De onde vem o instante de CADA verificacao de validade. Quem chama entrega a fonte (o guard de
+/// tempo do AGENT), nao um `TrustedTime` guardado: o instante e pedido na hora de cada operacao, e
+/// uma amostra velha (acima do limite de idade do guard) deixa de provar qualquer coisa.
+pub trait TimeSource: Sync {
+    fn now(&self) -> Option<TrustedTime>;
+}
+
+impl<F: Fn() -> Option<TrustedTime> + Sync> TimeSource for F {
+    fn now(&self) -> Option<TrustedTime> {
+        self()
+    }
+}
+
+/// O guard monotonico do AGENT (`TrustedTimeGuard`) ligado ao produtor de amostras autenticadas
+/// (NTS): a cada `now()` ele pede uma amostra e a submete ao guard com o relogio monotonico DE AGORA.
+pub struct GuardedTime<F> {
+    guard: std::sync::Mutex<TrustedTimeGuard>,
+    evidence: F,
+}
+
+impl<F: Fn() -> Option<TimeEvidence>> GuardedTime<F> {
+    pub fn new(guard: TrustedTimeGuard, evidence: F) -> Self {
+        Self {
+            guard: std::sync::Mutex::new(guard),
+            evidence,
+        }
+    }
+}
+
+impl<F: Fn() -> Option<TimeEvidence> + Sync> TimeSource for GuardedTime<F> {
+    fn now(&self) -> Option<TrustedTime> {
+        let evidence = (self.evidence)();
+        self.guard
+            .lock()
+            .ok()?
+            .accept(evidence.as_ref(), std::time::Instant::now())
+    }
+}
+
+// ---- validade (continua) ----
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Validity {
@@ -335,13 +376,20 @@ impl hkdf::KeyType for OutputLength {
     }
 }
 
-fn entry_aad(organization: &str, credential_id: &str, revision: i64, valid_until: i64) -> Vec<u8> {
+fn entry_aad(
+    organization: &str,
+    credential_id: &str,
+    revision: i64,
+    issued_at: i64,
+    valid_until: i64,
+) -> Vec<u8> {
     let mut out = b"tarantula-agent/vault-entry/v1\0".to_vec();
     for part in [organization.as_bytes(), credential_id.as_bytes()] {
         out.extend_from_slice(&(part.len() as u32).to_be_bytes());
         out.extend_from_slice(part);
     }
     out.extend_from_slice(&revision.to_be_bytes());
+    out.extend_from_slice(&issued_at.to_be_bytes());
     out.extend_from_slice(&valid_until.to_be_bytes());
     out
 }
@@ -498,12 +546,14 @@ impl LocalVault {
         &self.organization
     }
 
-    /// Grava uma credencial entregue e ja verificada. So avanca: `(revisao, validade)` precisa ser
-    /// estritamente maior que a guardada (`Stale` caso contrario), numa unica instrucao SQL.
+    /// Grava uma credencial entregue e ja verificada. So avanca: `(revisao, emissao)` precisa ser
+    /// estritamente maior que a guardada (`Stale` caso contrario), numa unica instrucao SQL. O pacote
+    /// mais novo do SERVER prevalece, inclusive para ENCURTAR a validade.
     pub async fn store(
         &self,
         credential_id: &str,
         revision: u64,
+        issued_at: i64,
         valid_until: i64,
         plaintext: &[u8],
     ) -> Result<(), VaultError> {
@@ -520,16 +570,18 @@ impl LocalVault {
             self.organization.as_str(),
             credential_id,
             revision,
+            issued_at,
             valid_until,
         );
         let (nonce, sealed) = self.seal_bytes(&aad, plaintext)?;
         let result = sqlx::query(
-            "INSERT INTO credential_entries (credential_id,revision,valid_until,nonce,ciphertext) VALUES (?1,?2,?3,?4,?5) \
-             ON CONFLICT(credential_id) DO UPDATE SET revision=excluded.revision,valid_until=excluded.valid_until,nonce=excluded.nonce,ciphertext=excluded.ciphertext \
-             WHERE excluded.revision > credential_entries.revision OR (excluded.revision = credential_entries.revision AND excluded.valid_until > credential_entries.valid_until)",
+            "INSERT INTO credential_entries (credential_id,revision,issued_at,valid_until,nonce,ciphertext) VALUES (?1,?2,?3,?4,?5,?6) \
+             ON CONFLICT(credential_id) DO UPDATE SET revision=excluded.revision,issued_at=excluded.issued_at,valid_until=excluded.valid_until,nonce=excluded.nonce,ciphertext=excluded.ciphertext \
+             WHERE excluded.revision > credential_entries.revision OR (excluded.revision = credential_entries.revision AND excluded.issued_at > credential_entries.issued_at)",
         )
         .bind(credential_id)
         .bind(revision)
+        .bind(issued_at)
         .bind(valid_until)
         .bind(nonce.as_slice())
         .bind(sealed)
@@ -559,7 +611,7 @@ impl LocalVault {
     /// Abre a entrada. `Ok(None)`: nao ha. `Corrupt`: adulterada ou de outra credencial.
     pub async fn load(&self, credential_id: &str) -> Result<Option<StoredCredential>, VaultError> {
         let row = sqlx::query(
-            "SELECT revision,valid_until,nonce,ciphertext FROM credential_entries WHERE credential_id=?",
+            "SELECT revision,issued_at,valid_until,nonce,ciphertext FROM credential_entries WHERE credential_id=?",
         )
         .bind(credential_id)
         .fetch_optional(&self.pool)
@@ -567,13 +619,15 @@ impl LocalVault {
         let Some(row) = row else {
             return Ok(None);
         };
-        let (revision, valid_until): (i64, i64) = (row.get(0), row.get(1));
-        let nonce: Vec<u8> = row.get(2);
-        let ciphertext: Vec<u8> = row.get(3);
+        let (revision, issued_at, valid_until): (i64, i64, i64) =
+            (row.get(0), row.get(1), row.get(2));
+        let nonce: Vec<u8> = row.get(3);
+        let ciphertext: Vec<u8> = row.get(4);
         let aad = entry_aad(
             self.organization.as_str(),
             credential_id,
             revision,
+            issued_at,
             valid_until,
         );
         let plaintext = self.open_bytes(&nonce, &aad, &ciphertext)?;
@@ -587,8 +641,8 @@ impl LocalVault {
     /// Alguma entrada ja venceu, comprovadamente? (politica "toda a organizacao", DEC-026). So a
     /// coluna em claro e consultada: alterar a validade em claro nao deixa usar uma entrada vencida
     /// (a leitura confere a AAD), so pode esconder/forcar a suspensao.
-    pub async fn any_expired(&self, time: Option<TrustedTime>) -> Result<bool, VaultError> {
-        let Some((earliest, _, _)) = time.and_then(|time| time.status_window(0)) else {
+    pub async fn any_expired(&self, time: &dyn TimeSource) -> Result<bool, VaultError> {
+        let Some((earliest, _, _)) = time.now().and_then(|time| time.status_window(0)) else {
             return Ok(false);
         };
         let expired: Option<i64> =
@@ -597,6 +651,16 @@ impl LocalVault {
                 .fetch_optional(&self.pool)
                 .await?;
         Ok(expired.is_some())
+    }
+
+    /// Apaga a copia (o SERVER disse que ela nao sera mais renovada: perfil excluido, desvinculado,
+    /// vencido ou copia local nao autorizada). `true`: havia o que apagar.
+    pub async fn remove(&self, credential_id: &str) -> Result<bool, VaultError> {
+        let result = sqlx::query("DELETE FROM credential_entries WHERE credential_id=?")
+            .bind(credential_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(result.rows_affected() == 1)
     }
 
     pub async fn close(self) {
@@ -767,7 +831,7 @@ impl CredentialSource {
     pub async fn resolve(
         &self,
         credential_id: &str,
-        time: Option<TrustedTime>,
+        time: &dyn TimeSource,
     ) -> Result<Resolved, CredentialUnavailable> {
         match self.policy.mode {
             VaultMode::LocalOnly => self.resolve_local(credential_id, time).await,
@@ -784,7 +848,7 @@ impl CredentialSource {
     async fn resolve_external(
         &self,
         credential_id: &str,
-        time: Option<TrustedTime>,
+        time: &dyn TimeSource,
     ) -> Result<Resolved, CredentialUnavailable> {
         let external = self
             .external
@@ -813,7 +877,7 @@ impl CredentialSource {
     async fn resolve_local(
         &self,
         credential_id: &str,
-        time: Option<TrustedTime>,
+        time: &dyn TimeSource,
     ) -> Result<Resolved, CredentialUnavailable> {
         let local = self
             .local
@@ -840,11 +904,9 @@ impl CredentialSource {
     }
 }
 
-fn check_validity(
-    valid_until: i64,
-    time: Option<TrustedTime>,
-) -> Result<(), CredentialUnavailable> {
-    match judge(valid_until, time) {
+/// O instante e pedido AGORA a `time`, a cada verificacao.
+fn check_validity(valid_until: i64, time: &dyn TimeSource) -> Result<(), CredentialUnavailable> {
+    match judge(valid_until, time.now()) {
         Validity::Valid => Ok(()),
         Validity::Expired => Err(CredentialUnavailable::Expired),
         Validity::Unproven => Err(CredentialUnavailable::TimeUnproven),
