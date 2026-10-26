@@ -729,3 +729,44 @@ fn a_crash_between_replacing_the_installed_identity_and_removing_the_renewal_rec
     );
     assert_eq!(reopened.promote_renewed().unwrap(), second);
 }
+
+#[test]
+fn an_unreadable_renewal_file_is_logged_discarded_and_the_renewal_starts_over() {
+    use tarantula_agent::{log::Logger, renewal::IdentityManager};
+    let ca = TestCa::new();
+    let workspace = tempfile::tempdir().unwrap();
+    let dir = workspace.path().join("identity");
+    let (store, _) = enrolled(&ca, &dir);
+    let store = Arc::new(store);
+    store.begin_renewal("agent:test").unwrap();
+    fs::write(
+        dir.join("identity.renewing"),
+        b"garbage that is not a sealed key",
+    )
+    .unwrap();
+    let (logger, buffer) = Logger::memory();
+    // Antecedencia maior que a validade restante: a renovacao esta sempre "na hora".
+    let manager = IdentityManager::from_store(
+        Arc::clone(&store),
+        INSTANCE,
+        Duration::from_secs(400 * 86_400),
+    )
+    .unwrap()
+    .with_logger(logger);
+    assert!(
+        manager.renewal_due(),
+        "o arquivo ilegivel nao desliga a renovacao em silencio"
+    );
+    let log = String::from_utf8(buffer.lock().unwrap().clone()).unwrap();
+    for event in ["renewal_state_unreadable", "renewal_discarded"] {
+        assert!(log.contains(event), "{event}: {log}");
+    }
+    assert_eq!(store.renewal_state().unwrap(), RenewalState::None);
+    assert!(
+        store.load().is_ok(),
+        "a identidade instalada nao foi tocada"
+    );
+    // Recomeca com chave nova.
+    assert!(manager.begin_renewal().is_ok());
+    assert_eq!(store.renewal_state().unwrap(), RenewalState::KeyPending);
+}

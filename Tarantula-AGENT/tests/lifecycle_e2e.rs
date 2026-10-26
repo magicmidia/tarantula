@@ -1718,7 +1718,7 @@ async fn the_agent_renews_its_own_certificate_and_switches_only_after_the_new_on
 }
 
 #[tokio::test]
-async fn a_renewed_certificate_the_server_rejects_never_replaces_the_working_identity() {
+async fn a_renewed_certificate_the_server_refuses_is_discarded_and_a_new_renewal_takes_its_place() {
     use tarantula_agent::{
         renewal::IdentityManager,
         runtime::{SyncOutcome, run_sync_service},
@@ -1742,13 +1742,15 @@ async fn a_renewed_certificate_the_server_rejects_never_replaces_the_working_ide
     let agent = enroll_agent(&server, &token, id).await;
     let old = agent.store.installed_info().unwrap();
     set_not_after(&database, &agent.fingerprint, "30 days").await;
+    let (logger, log_buffer) = tarantula_agent::log::Logger::memory();
     let manager = Arc::new(
         IdentityManager::from_store(
             Arc::clone(&agent.store),
             id,
             std::time::Duration::from_secs(400 * 86_400),
         )
-        .unwrap(),
+        .unwrap()
+        .with_logger(logger),
     );
     let ca = std::fs::read(&server.ca_pem).unwrap();
     let uri = format!("https://127.0.0.1:{}", server.grpc.port());
@@ -1813,26 +1815,97 @@ async fn a_renewed_certificate_the_server_rejects_never_replaces_the_working_ide
         )
         .await
     });
-    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
-    while !store.pending().await.unwrap().is_empty() {
+    // O spool esvazia (a antiga segue servindo) e a folha recusada e DESCARTADA: o AGENT pede outra,
+    // com chave NOVA, e essa e promovida depois de aceita numa sessao.
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(40);
+    loop {
+        if agent.store.installed_info().unwrap() != old && store.pending().await.unwrap().is_empty()
+        {
+            break;
+        }
         assert!(
             tokio::time::Instant::now() < deadline,
-            "o spool nao esvaziou"
+            "a segunda renovacao nao foi promovida"
         );
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     let _ = stop.send(true);
     service.await.unwrap().unwrap();
+    assert_eq!(leaf_status(&database, &id, 1).await.0, "superseded");
+    assert_eq!(leaf_status(&database, &id, 2).await.0, "revoked");
     assert_eq!(
-        agent.store.installed_info().unwrap(),
-        old,
-        "a antiga segue instalada"
+        leaf_status(&database, &id, 3).await,
+        ("active".to_owned(), true),
+        "a terceira folha, de chave nova, foi aceita e usada"
     );
-    assert_eq!(
-        agent.store.renewal_state().unwrap(),
-        RenewalState::CertificateReceived
-    );
-    assert_eq!(leaf_status(&database, &id, 1).await.0, "active");
+    // O que aconteceu fica no log estruturado, sem segredo.
+    let log = String::from_utf8(log_buffer.lock().unwrap().clone()).unwrap();
+    for event in ["renewal_certificate_refused", "renewal_discarded"] {
+        assert!(log.contains(event), "{event}: {log}");
+    }
+    for secret in ["PRIVATE KEY", "TARENR_", "BEGIN CERTIFICATE"] {
+        assert!(!log.contains(secret), "{secret} no log");
+    }
+    server.shutdown().await;
+}
+
+#[test]
+fn the_agent_recognizes_the_denials_that_need_a_new_key_by_the_servers_own_messages() {
+    use tarantula_agent::renewal::denial_needs_a_new_key;
+    use tarantula_server::agent_lifecycle::RenewalDenial::*;
+    for (denial, needs_new_key) in [
+        (KeyReused, true),
+        (NotLatest, true),
+        (Unverifiable, true),
+        (WindowNotOpen, false),
+        (SessionNotCurrent, false),
+        (CertificateExpired, false),
+        (Malformed, false),
+        (Unsupported, false),
+        (InvalidValidity, false),
+    ] {
+        assert_eq!(
+            denial_needs_a_new_key(denial.message()),
+            needs_new_key,
+            "{denial:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_pending_budget_is_shared_so_an_overflowing_organization_does_not_starve_the_others() {
+    let Some(database) = test_database().await else {
+        return;
+    };
+    let fixture = fixture(&database).await;
+    let server = start_server(&database, true).await;
+    let shared = shared_agent(&database, &fixture, &server).await;
+    for index in 0..10 {
+        enqueue(&shared.store_a, &format!("A backlog {index}")).await;
+    }
+    enqueue(&shared.store_b, "B small").await;
+    let ca = std::fs::read(&server.ca_pem).unwrap();
+    let uri = format!("https://127.0.0.1:{}", server.grpc.port());
+    let mut client = AgentSyncClient::connect_mtls_with_identity(
+        &uri,
+        &ca,
+        "localhost",
+        &shared.identity,
+        shared.id,
+        [0x77; 16],
+    )
+    .await
+    .unwrap()
+    .with_pending_budget(4);
+    let results = client
+        .sync_stores(&[shared.store_a.as_ref(), shared.store_b.as_ref()])
+        .await
+        .unwrap();
+    let confirmed = |index: usize| results[index].result.as_ref().unwrap().confirmed;
+    assert_eq!(confirmed(1), 1, "a organizacao pequena sincroniza inteira");
+    assert_eq!(confirmed(0), 3, "a grande leva o que sobrou do teto");
+    assert_eq!(shared.store_a.pending().await.unwrap().len(), 7);
+    assert!(shared.store_b.pending().await.unwrap().is_empty());
     server.shutdown().await;
 }
 

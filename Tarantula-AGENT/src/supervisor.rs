@@ -115,7 +115,8 @@ pub async fn run(
     // A identidade em uso e a renovacao do certificado (02-T12) ficam com o gerenciador.
     let client_identity = Arc::new(
         IdentityManager::from_store(Arc::new(identity_store), config.instance_id, RENEW_BEFORE)
-            .map_err(SupervisorError::Identity)?,
+            .map_err(SupervisorError::Identity)?
+            .with_logger(log.clone()),
     );
 
     // Um unico medidor por volume: todos os spools vivem sob `state_dir`.
