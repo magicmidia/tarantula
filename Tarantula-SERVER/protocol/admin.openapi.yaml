@@ -2194,6 +2194,58 @@ paths:
         '401': { $ref: '#/components/responses/Problem' }
         '403': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
+  /models:
+    get:
+      operationId: listDeviceModels
+      summary: List the published device models (any signed-in account)
+      description: >-
+        Device models (`tarantula.model/v1`, OND-03) belong to the installation, not to an
+        organization: any signed-in account reads them, and only the console publishes them
+        (`tarantula-server models publish`). Every published version is listed, ordered by
+        (`model_id`, `version`) with a keyset cursor; `model_id` narrows to one model. Only metadata
+        and the maturity per entry are returned; the document is read one version at a time
+        (`GET /models/{modelSha256}`). A session that owes a password change gets
+        `403 password_change_required`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
+        - { name: model_id, in: query, required: false, schema: { type: string, maxLength: 63, pattern: '^[a-z0-9][a-z0-9._-]*$' } }
+      responses:
+        '200':
+          description: Published versions and optional next-page cursor.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DeviceModelPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /models/{modelSha256}:
+    parameters:
+      - { name: modelSha256, in: path, required: true, schema: { type: string, pattern: '^[0-9a-f]{64}$' } }
+    get:
+      operationId: getDeviceModel
+      summary: Read one immutable device model version by the SHA-256 of its canonical bytes
+      description: >-
+        The response carries the model document (`model`, JSON schema
+        `protocol/schemas/device-model.v1.schema.json`), the maturity per entry and the evidence
+        attached so far. The content never changes for a hash, so the strong `ETag` is the hash.
+        `404` when no such version exists, `400` when the path is not 64 lowercase hexadecimal digits.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The model version with its maturity and evidence.
+          headers:
+            ETag: { schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DeviceModel' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
 components:
   parameters:
     Cursor:
@@ -2903,6 +2955,52 @@ components:
           detail: The request is missing required or valid fields.
           code: invalid_request
           errors: { management_ip: invalid_ip, tags: too_many }
+    DeviceModelSummary:
+      type: object
+      required: [model_sha256, model_id, version, title, vendor, platform, family, published_at_unix_seconds, maturity]
+      properties:
+        model_sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        model_id: { type: string, maxLength: 63 }
+        version: { type: integer, minimum: 1, description: 'Assigned by the registry, one more than the previous version of the same model_id.' }
+        title: { type: [string, 'null'], maxLength: 120 }
+        vendor: { type: string, maxLength: 64 }
+        platform: { type: string, maxLength: 64 }
+        family: { type: string, maxLength: 64 }
+        published_at_unix_seconds: { type: integer }
+        maturity:
+          type: object
+          description: 'State per entry (`<transport>` or `<transport>/<capability>`). `validated_*` appears only with evidence attached.'
+          additionalProperties:
+            type: string
+            enum: [required, in_development, validated_simulator, validated_device, known_failure, not_applicable]
+    DeviceModelPage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/DeviceModelSummary' } }
+        next_cursor: { type: [string, 'null'] }
+    DeviceModelEvidence:
+      type: object
+      required: [id, entry, kind, persona, image_digest, result_sha256, outcome, recorded_at_unix_seconds]
+      properties:
+        id: { type: integer }
+        entry: { type: string }
+        kind: { type: string, enum: [simulator, device] }
+        persona: { type: string, maxLength: 120 }
+        image_digest: { type: [string, 'null'], pattern: '^[0-9a-f]{64}$' }
+        result_sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        outcome: { type: string, enum: [passed, failed] }
+        recorded_at_unix_seconds: { type: integer }
+    DeviceModel:
+      allOf:
+        - { $ref: '#/components/schemas/DeviceModelSummary' }
+        - type: object
+          required: [model, evidence]
+          properties:
+            model:
+              type: object
+              description: 'The canonical document, `tarantula.model/v1` (see protocol/schemas/device-model.v1.schema.json).'
+            evidence: { type: array, items: { $ref: '#/components/schemas/DeviceModelEvidence' } }
   responses:
     Problem:
       description: >-

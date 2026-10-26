@@ -1,0 +1,179 @@
+# OND-03 — Contrato de coleta, versionamento e modelos
+
+**Estado: contrato parcial.** Esta página nasce com a seção **1. Modelos de equipamento** (tarefa 03-T3, trilha D1). As demais seções da onda (mensageria, credenciais, artefatos, diff, retenção, Git/S3, agendas) serão acrescentadas pelas respectivas tarefas; o que não estiver aqui não tem contrato executável. A execução de modelos pelo AGENT (03-T4 em diante) ainda não existe: tudo abaixo descreve o esquema, a publicação e a leitura. **Nada neste documento declara compatibilidade com algum equipamento** (DEC-016/017/113): um modelo descreve como coletar; "validado" só nasce de evidência anexada no registro.
+
+Fontes: [DECISOES](../DECISOES.md) DEC-016, 017, 038, 113, 114, 126, 127; [ARQUITETURA](ARQUITETURA.md) (seção DeviceModel); [roadmap](../superpowers/plans/2026-10-22-roadmap-produto-completo.md) 3.3 (03-T3, 03-T19). Código: [`crates/device-model`](../../Tarantula-SERVER/crates/device-model), [`src/models.rs`](../../Tarantula-SERVER/src/models.rs), migração [`0070_device_models.sql`](../../Tarantula-SERVER/migrations/0070_device_models.sql). Esquema JSON gerado: [`protocol/schemas/device-model.v1.schema.json`](../../Tarantula-SERVER/protocol/schemas/device-model.v1.schema.json).
+
+## 1. Modelos de equipamento (`tarantula.model/v1`)
+
+### 1.1 Princípios
+
+- **Declarativo, sem código.** O modelo é JSON; não há script, plugin nem biblioteca nativa carregada em execução (DEC-017). Comportamentos fora do que o esquema expressa exigem um conector Rust compilado, não um campo novo.
+- **O mesmo código no SERVER e no AGENT.** O crate `tarantula-device-model` faz leitura estrita, validação, herança, forma canônica e hash; o SERVER valida/publica e o AGENT (03-T4) abrirá o modelo publicado pelo mesmo caminho (`Published::open`).
+- **Falha fechada.** Chave desconhecida, versão de esquema diferente, hash divergente, expressão regular fora dos tetos, comando com caractere de controle: o modelo é recusado inteiro. Nunca se lê "o que dá".
+- **Modelos pertencem à instalação**, não a uma organização.
+
+### 1.2 Semântica dos comandos
+
+`send.text` e os `commands` de uma ação são **texto enviado à sessão do equipamento** (SSH/Telnet) seguido do fim de linha escolhido pelo motor. Nunca são argumento de processo, linha de um shell local nem interpolados por um shell do hospedeiro. Não existe transporte `argv` nesta versão; por isso:
+
+- metacaracteres de shell (`|`, `;`, `>`, `$(`...) **são texto comum** (`show running-config | include ^hostname` é um comando legítimo) e **não** são recusados;
+- o que se recusa é o que altera a **fronteira** do comando: NUL, `\n`, `\r`, `\t`, ESC e qualquer caractere de controle (inclusive C1 e DEL), além de caracteres de direção/largura zero/tag Unicode;
+- a única interpolação é `{{nome}}` (nome `[a-z][a-z0-9_]{0,47}`). Em fluxos e `session_init` o conjunto é fechado: `username`, `password`, `enable_secret`; um passo que usa `password` ou `enable_secret` **precisa** de `"secret": true` (o motor não registra nem ecoa esse envio). Em ações, os nomes são os parâmetros tipados declarados;
+- um transporte futuro que entregue comandos como argv exigirá **nova versão do esquema** com a proibição de metacaracteres naquele campo.
+
+Parâmetros de ação (`params`) são tipados: `string` (`pattern`, `max_len` ≤ 256), `integer` (`min`/`max` dentro de `i32`), `enum` (valores únicos) e `boolean`. O padrão de uma `string` é exigido sobre o **valor inteiro**: o validador e o AGENT o compilam como `\A(?:padrão)\z`, então ancorar com `^...$` é opcional e não muda o resultado (um `^ok|zz$` casa só `ok` ou `zz`). O padrão precisa compilar sozinho (um `a)|(b` que tentasse fechar o embrulho é recusado) e **não pode admitir** nenhum caractere de controle (C0, DEL, C1 inclusive o CSI de 8 bits U+009B), de direção (U+202A–202E, U+2066–2069, U+061C), de largura zero, de formatação invisível nem de "tag" (U+E0000–E007F): o validador testa o padrão contra cada um deles, sozinho e entre letras (`pattern_accepts_control_characters`). **A OND-04 só interpola um valor num comando se `Param::accepts(valor)` devolver `true`.** `accepts` recusa sempre qualquer caractere disfarçado (o mesmo conjunto), texto acima de `max_len` caracteres ou vazio, valor que não case o padrão inteiro, inteiro fora do intervalo ou com forma não canônica (`+3`, `01`, `-0`, dígitos não ASCII), valor fora do `enum` e booleano diferente de `true`/`false`; não confia na validação do modelo (um padrão inválido não aceita nada). Ações são apenas **declaradas** nesta onda (sem execução); só `ssh` e `telnet` podem ter ações.
+
+### 1.3 Estrutura do documento
+
+Todas as estruturas recusam chave desconhecida. Campos opcionais ausentes e vazios têm a mesma forma canônica.
+
+| Campo | Obrig. | Conteúdo |
+|---|---|---|
+| `schema` | sim | exatamente `tarantula.model/v1` (outra coisa: `UnsupportedSchema`, antes de qualquer outra leitura) |
+| `id` | sim | `[a-z0-9][a-z0-9._-]{0,62}` (nunca 64 caracteres: não se confunde com um hash) |
+| `title` | não | texto exibível ≤ 120 caracteres |
+| `extends` | não | até 4 identificadores de modelos-base (só na autoria; ver 1.6) |
+| `identity` | sim | `vendor`, `platform`, `family` (≤ 64) e `firmware`: faixas `{min?, max?}` (texto opaco; ≥ 1 limite) |
+| `detection` | não | `banner`, `prompt`, `sys_descr` (regex) e `sys_object_id` (prefixos OID numéricos), até 16 por lista |
+| `transports` | não | lista **ordenada** (a ordem é a preferência), até 4, sem repetir `kind`: `ssh`, `telnet`, `rest`, `snmp`. `rest` exige `allowed_path_prefixes`; `snmp` exige `snmp_versions` (`v2c`/`v3`) |
+| `session_init` | não | passos `send`/`expect` de login/enable/paginação, até 32 |
+| `flows` | não | mapa nome → `{transport, capability, steps}`; até 32 fluxos, 1 a 64 passos |
+| `facts` | não | mapa nome → `{from: "<fluxo>.<captura>", extract}`; extração `regex{pattern, group}` (sessão de texto), `json_pointer{pointer}` (REST), `oid{oid}` (SNMP) |
+| `normalization` | não | `volatile_lines`: regex de linhas ocultadas na representação normalizada |
+| `sanitization` | não | mapa nome → `{pattern, replacement}` (redação de segredos) |
+| `actions` | não | mapa nome → `{transport, description?, params, preconditions, commands}` (OND-04) |
+| `capabilities` | não | `config.collect`, `facts.collect`, `status.probe`, `interfaces.collect`, `neighbors.collect`, `config.restore` |
+| `limits` | não | `max_bytes` (8 MiB), `max_lines` (200 000), `max_duration_ms` (120 000), `step_timeout_ms` (15 000); entre parênteses o padrão |
+| `fixtures` | não | referências `{id, sha256}` a fixtures sanitizadas (o conteúdo não vai no modelo) |
+| `maturity` | não | mapa entrada → estado (1.7) |
+| `resolved` | não | proveniência da herança, **gravada pela publicação**; o autor não pode fornecê-la |
+
+Passos (`op`): `send{text, secret?}`, `expect{pattern, timeout_ms?}`, `capture{name, until, max_bytes?, max_lines?, timeout_ms?, paginate?{pattern, send, max_pages}}` (sessão de texto, só em fluxos), `request{path, capture, max_bytes?, timeout_ms?}` (REST, sempre GET), `snmp_get{oid, capture}`, `snmp_walk{oid, capture, max_rows?, max_bytes?, timeout_ms?}`. Cada passo só vale para o transporte do fluxo. Limites por passo não podem exceder os do modelo (`out_of_range`). `request.path` é um caminho relativo (sem esquema, host, `..`, `//`, `%`, `\`, `#`; consulta opcional com `[A-Za-z0-9=&_.,-]`) e precisa começar por um dos `allowed_path_prefixes`: **nenhuma URL vem do conteúdo coletado**.
+
+Referências cruzadas conferidas na forma plana: transporte do fluxo/ação declarado; capacidade do fluxo declarada; `facts.*.from` aponta para uma captura existente e a extração serve ao transporte dela; pré-condições apontam para fatos; chaves de `maturity` apontam para transporte declarado e, com capacidade, para um fluxo (ou ação `config.restore`) existente.
+
+Exemplo mínimo (não é um fabricante real): [`models/examples/cli-minimal.json`](../../Tarantula-SERVER/models/examples/cli-minimal.json). O catálogo inicial vem na 03-T19.
+
+### 1.4 Limites
+
+| Limite | Valor |
+|---|---|
+| bytes do documento (autoria ou publicado) | 256 KiB |
+| aninhamento JSON | 10 níveis |
+| valores JSON (nós) | 20 000 |
+| expressões regulares por modelo (todas as listas) | 128 |
+| `extends` / profundidade da cadeia de herança | 4 / 4 |
+| fluxos / passos por fluxo / `session_init` | 32 / 64 / 32 |
+| fatos / ações / parâmetros por ação / comandos por ação | 128 / 32 / 16 / 32 |
+| redações / linhas voláteis / fixtures / entradas de maturidade | 64 / 64 / 64 / 64 |
+| comando (`send.text`, `commands[]`) | 512 caracteres |
+| regex (fonte) / programa compilado / cache do DFA | 512 bytes / 128 KiB / 256 KiB |
+| tetos dos limites do modelo | 64 MiB, 2 000 000 linhas, 3 600 000 ms por fluxo, 300 000 ms por passo (mínimo 100 ms), 10 000 páginas, 1 000 000 linhas SNMP |
+
+Os valores estão em [`limits.rs`](../../Tarantula-SERVER/crates/device-model/src/limits.rs); mudar um valor é mudar este contrato.
+
+### 1.5 Expressões regulares
+
+Todas passam por `pattern::compile` (o AGENT usa a mesma função). O crate `regex` usa autômatos finitos: o tempo de uma busca é **linear** no texto; não há retrocesso catastrófico (`(a+)+$` é aceita e inofensiva) e **lookaround e backreference são sintaxe recusada**. O que se controla é o tamanho: fonte ≤ 512 bytes, programa compilado ≤ 128 KiB, cache do DFA ≤ 256 KiB, aninhamento ≤ 16, no máximo 128 expressões por modelo.
+
+**Pior caso de memória por modelo:** 128 × (128 KiB de programa + 256 KiB de cache de DFA preguiçoso) = 48 MiB, só enquanto todas as expressões do modelo estão compiladas (o AGENT mantém as de um fluxo em uso; o validador compila uma por vez e descarta). Cada classe Unicode `\w` custa de 64 a 128 KiB de programa: duas cabem, **três (`\w+@\w+\.\w+`) já não**. Para padrões com várias classes use `(?-u)` ou classes ASCII (`[A-Za-z0-9_]`); um conjunto de 128 expressões com duas classes `\w` cada compila (teste `a_model_at_the_regex_limit_still_compiles_with_realistic_heavy_patterns`).
+
+Também se recusa: padrão vazio, com caractere de controle, ou que **devolve casamento vazio** em `""`, `"a"`, `" a "` ou `"a\nb"` (`find_iter`): `a*`, `\b`, `\B`, `(?m)$`, `x*|y`. Um casamento vazio casaria em qualquer posição: um `expect` instantâneo, uma paginação sem fim, uma redação que insere o texto novo entre os caracteres. **É uma heurística por sondas curtas**, não prova que nenhum texto produz casamento vazio.
+
+Redação (`sanitization.*.replacement`): só `${N}` com N ≥ 1 existente no padrão e `$$`; `${0}` (o trecho inteiro) e as formas `$1`/`$nome` são recusadas. A semântica de **onde** cada padrão é aplicado (por linha ou no buffer acumulado da sessão) é do motor da 03-T4 e será congelada ali.
+
+### 1.6 Herança
+
+Resolvida **na publicação**; o modelo publicado é plano e imutável.
+
+- Ordem: os modelos de `extends`, na ordem da lista (o último sobrepõe o anterior), e por cima o próprio modelo.
+- Mapas nomeados (`flows`, `facts`, `actions`, `sanitization`): união por nome, o de cima vence. **Uma redação herdada pode ser sobrescrita, nunca removida.**
+- Listas ordenadas (`transports`, `session_init`, `detection.*`, `normalization.volatile_lines`): a lista de cima substitui a de baixo quando não é vazia.
+- `capabilities` e `fixtures`: união; `limits`: campo a campo; `identity`, `id`, `title`, `maturity`: sempre os do próprio modelo (**maturidade não é herdada**).
+- Recusados: ciclo (`InheritanceCycle`, com o caminho), o modelo estender a si mesmo, cadeia acima de 4, modelo-base ausente. O resultado grava `resolved: {from: [{id, sha256}], depth}` com o hash exato de cada base usada.
+- No registro o modelo-base é a **versão mais recente publicada** do identificador no momento da publicação do filho; republicar o mesmo filho depois que a base ganhou versão gera outros bytes (outro hash, próxima versão do filho), como deve ser.
+- `tarantula-server models validate ARQ --lib DIR` resolve a herança por uma pasta de modelos de autoria, sem banco.
+
+### 1.7 Maturidade e evidência
+
+Estados por entrada: `required`, `in_development`, `validated_simulator`, `validated_device`, `known_failure`, `not_applicable`. A chave da entrada é `<transporte>` ou `<transporte>/<capacidade>`.
+
+- No **documento** só valem `required`, `in_development`, `known_failure` e `not_applicable`. Declarar `validated_*` é recusado (`validated_requires_registry_evidence`): compatibilidade sem evidência não existe (DEC-016/017). O estado declarado é o ponto de partida gravado no registro.
+- No **registro**, `validated_simulator` exige uma evidência `simulator` com resultado `passed` para o mesmo modelo e a mesma entrada; `validated_device` exige uma evidência `device` (equipamento físico) `passed`. Uma evidência `failed`, de outra entrada, de outro modelo ou do outro tipo é recusada (gatilho do banco, `23514`). Reduzir o estado não exige evidência. Nenhuma ferramenta desta versão produz evidência `device`: simulador não certifica suporte físico (DEC-113) e equipamento real está fora do escopo autorizado.
+- Evidência (somente anexação, nunca alterada): `persona` (≤ 120), `image_digest` SHA-256 da imagem do simulador (obrigatório para `simulator`, proibido para `device`), `result_sha256` do registro sanitizado da execução e `outcome` (`passed`/`failed`). Anexar evidência **não** muda a maturidade; `set-maturity` é um passo separado e auditado. **Retirar um modelo é marcar `known_failure`** nas entradas afetadas (com `set-maturity`): não existe exclusão nem versão "retirada"; o histórico e as evidências permanecem.
+
+### 1.8 Forma canônica e hash
+
+Forma canônica: UTF-8 sem BOM, sem espaços, chaves de cada objeto em ordem de bytes UTF-8 (as chaves do modelo são ASCII), somente inteiros (ponto flutuante é recusado), strings na escape mínima do `serde_json`. O **hash** é o SHA-256 desses bytes (64 hexadecimais minúsculos) e é o identificador imutável do modelo publicado. A ordem das chaves e os espaços do arquivo de autoria não mudam o hash. Chave repetida no mesmo objeto é **recusada** (`DuplicateKey`): "vale a última" esconderia uma regra de redação de quem revisa o arquivo.
+
+`Published::open(bytes, hash)` (consumo): confere tamanho, **hash**, leitura estrita, validação da forma plana e que os bytes **são** a forma canônica (um mesmo hash identifica uma única sequência de bytes).
+
+### 1.9 Registro (banco; migração 0070)
+
+| Tabela | Conteúdo | Escrita |
+|---|---|---|
+| `device_models` | `model_sha256` (PK, `CHECK = sha256(canonical)`), `model_id`, `version` (atribuída: 1, 2, ...; `UNIQUE (model_id, version)`), `canonical`, metadados | só `publish_device_model_console` |
+| `device_model_maturity` | estado por (modelo, entrada), com a evidência que o sustenta | `publish...` (inicial) e `set_device_model_maturity_console` |
+| `device_model_evidence` | evidências (identity, somente anexação) | `attach_device_model_evidence_console` |
+
+- **Imutabilidade.** `UPDATE`, `DELETE` e `TRUNCATE` de modelos e evidências são recusados por gatilho para **todo papel que a aplicação usa**: o login do runtime, o do console e as rotinas (que rodam como dono). Quem detém a **credencial de manutenção** (o dono do schema ou um superusuário) ainda pode desligar um gatilho: a garantia é contra os papéis da aplicação, e o `CHECK` do hash junto com `Published::open` denunciam adulteração. Mesmo hash = idempotente (`created = false`, nenhum evento de auditoria novo); mesmo identificador com outros bytes = próxima versão; nada é sobrescrito. Serialização por identificador (trava consultiva), então publicações concorrentes não duplicam hash nem versão.
+- **RLS (todas com `FORCE`).** `tarantula_runtime` só tem `SELECT`, sob a política `runtime_session_context_matches()`: **qualquer sessão viva** lê, nenhuma outra leitura vê linhas. Nenhum privilégio de escrita ao runtime. `tarantula_recovery` (console) **não tem privilégio de tabela**: usa só as rotinas `SECURITY DEFINER` (`publish_/attach_…_evidence_/set_…_maturity_/list_/latest_device_model(s)_console`), às quais o runtime não tem `EXECUTE`.
+- **O banco confere de novo** o que pode: hash dos bytes e o hash esperado, UTF-8/JSON, `schema`, ausência de `extends`, `identity`, formato do `id`, estados de maturidade declaráveis. A validação de conteúdo (regex, referências, limites) é do crate, executada pelo CLI antes de publicar. **Bytes publicados direto pela rotina SQL** (por quem tem o papel de console) que passem pelas conferências do banco, mas não pelas do crate, são **recusados na abertura pelo AGENT** (`Published::open`): o registro não os transforma em suporte. `models list` em texto passa vendor, plataforma e família por `printable` antes de escrever no terminal (esses nomes podem ter chegado pela rotina).
+- **Auditoria** (ator nulo, `actor: console`): `model.published`, `model.evidence_attached`, `model.maturity_changed` com hash, identificador, versão, entrada, estados e `evidence_id`.
+
+### 1.10 Linha de comando
+
+`tarantula-server models` (papel de console, como `pki`; sem rede):
+
+| Comando | Banco | Efeito |
+|---|---|---|
+| `validate ARQ [--lib DIR]` | não | lê, valida, resolve a herança e imprime identificador, hash e tamanho canônico; erros por caminho (`flows.x.steps[1].until: pattern_invalid`) |
+| `publish ARQ` | sim (console) | resolve `extends` pelas últimas versões do registro, valida, publica; imprime `publicado` ou `ja publicado (sem alteracao)` |
+| `list [--json]` | sim (console) | todas as versões, ordenadas por (identificador, versão) |
+| `attach-evidence HASH --entry E --kind simulator\|device --persona T [--image-digest H] --result H --outcome passed\|failed` | sim | anexa evidência; não altera maturidade |
+| `set-maturity HASH --entry E --state S [--evidence-id N]` | sim | altera a maturidade (regras de 1.7) |
+
+O banco vem de `TARANTULA_RECOVERY_DATABASE_URL` pelo mesmo guarda de papel do console (`runtime_guard::connect_recovery`): login superusuário, com BYPASSRLS, dono do schema, ou que não seja membro de `tarantula_recovery`, é recusado. Mensagens de erro nunca carregam a cadeia de conexão.
+
+### 1.11 API de leitura
+
+Qualquer conta autenticada (sem vínculo com organização; sessão com troca de senha pendente recebe `403 password_change_required`). `401` vem antes de qualquer validação da consulta. Descrita em [`admin.openapi.yaml`](../../Tarantula-SERVER/protocol/admin.openapi.yaml).
+
+- `GET /api/v1/models?cursor&limit&model_id` — metadados e maturidade de cada versão, ordenados por (`model_id`, `version`), cursor por chave (`limit` 1–100, padrão 50). **Não** traz o documento.
+- `GET /api/v1/models/{modelSha256}` — uma versão imutável: metadados, `model` (o documento canônico), maturidade e evidências. `ETag` é o hash. O servidor confere o hash dos bytes antes de servi-los (`503` se divergir). `400` para hash que não seja 64 hexadecimais minúsculos; `404` se não existe.
+
+Não há escrita pela API: publicar é ato do console (a WEB não publica modelos nesta onda).
+
+### 1.12 Códigos de defeito (`Issue.code`)
+
+Estáveis; aparecem com o caminho do campo. Estrutura: `invalid_id`, `invalid_text`, `invalid_name`, `invalid_version`, `invalid_oid`, `invalid_pointer`, `invalid_path`, `invalid_key`, `invalid_count`, `invalid_parent`, `invalid_entry`, `invalid_integer_range`, `empty`, `duplicate`, `range_without_bounds`, `too_many_items`, `too_many_regexes`, `out_of_range`, `exceeds_max_duration`. Regex: `pattern_empty`, `pattern_too_long`, `pattern_control_character`, `pattern_invalid`, `pattern_too_complex`, `pattern_matches_empty`, `pattern_accepts_control_characters`. Redação: `replacement_too_long`, `replacement_control_character`, `replacement_invalid_reference`, `replacement_whole_match`, `replacement_unknown_group`. Comandos: `command_empty`, `command_too_long`, `command_control_character`, `placeholder_unterminated`, `placeholder_invalid_name`, `placeholder_unknown`, `secret_flag_required`. Fluxos e referências: `step_not_allowed_for_transport`, `transport_not_declared`, `capability_not_declared`, `duplicate_transport`, `duplicate_capture`, `no_session_transport`, `required_for_rest`, `only_for_rest`, `required_for_snmp`, `only_for_snmp`, `path_outside_allowed_prefixes`, `unknown_capture`, `unknown_group`, `unknown_fact`, `extract_does_not_fit_capture`, `value_required`, `value_not_allowed`, `actions_need_session_transport`, `no_flow_for_entry`, `validated_requires_registry_evidence`. Herança: `extends_self`, `extends_unresolved`, `resolved_forbidden_in_source`. Erros de documento (não são `Issue`): `TooLarge`, `TooDeep`, `TooManyNodes`, `DuplicateKey`, `FloatNotAllowed`, `Parse`, `UnsupportedSchema`, `InheritanceCycle`, `InheritanceTooDeep`, `MissingParent`, `HashMismatch`, `NotCanonical`.
+
+### 1.13 Esquema JSON e deriva
+
+`protocol/schemas/device-model.v1.schema.json` é a saída de `schema::json_schema()` (rodar com `TARANTULA_UPDATE_GOLDEN=1 cargo test -p tarantula-device-model --test schema` regera o arquivo). `schemars` não foi adotada (a derivação exigiria baixar `schemars_derive`, ausente do cache offline): o esquema é montado com os mesmos vocabulários e tetos do validador, e o teste `tests/schema.rs` falha (a) se o arquivo comitado divergir da saída, (b) se qualquer estrutura divergir, nos dois sentidos, das propriedades aceitas pelo tipo Rust (lidas da mensagem de erro de "campo desconhecido" do `serde`), (c) se o modelo de exemplo não satisfizer o esquema. O esquema descreve a **forma**; as regras de conteúdo (1.2–1.6) são do validador.
+
+### 1.14 Relatório de dependências (P-01)
+
+`tarantula-device-model` declara 4 dependências, **todas já no `Cargo.lock`** (nenhuma crate nova foi baixada; o lock ganhou apenas a entrada do crate novo). Versões exatas fixadas.
+
+| Crate | Versão | Licença | Uso |
+|---|---|---|---|
+| `regex` | 1.13.1 | MIT OR Apache-2.0 | expressões regulares em tempo linear (recursos padrão). **Dependência direta nova**: já estava fixada no `Cargo.lock` como transitiva |
+| `ring` | 0.17.14 | Apache-2.0 AND ISC | SHA-256 (já dependência direta do SERVER/AGENT) |
+| `serde` | 1.0.229 | MIT OR Apache-2.0 | tipos |
+| `serde_json` | 1.0.154 | MIT OR Apache-2.0 | leitura/escrita JSON |
+
+Transitivas (todas já resolvidas no lock): `regex-automata` 0.4.18, `regex-syntax` 0.8.11, `aho-corasick` 1.1.5 (Unlicense OR MIT), `memchr` 2.8.3 (Unlicense OR MIT), `serde_core`/`serde_derive` 1.0.229, `itoa` 1.0.18, `zmij` 1.0.23 (MIT), `untrusted` 0.9.0 (ISC), `cc` 1.8.0, `find-msvc-tools` 0.1.14, `shlex` 2.0.1, `getrandom` 0.2.17, `cfg-if` 1.0.5, `proc-macro2` 1.0.107, `quote` 1.0.47, `syn` 3.0.9, `unicode-ident` 1.0.27 ((MIT OR Apache-2.0) AND Unicode-3.0). Nenhuma de criptografia ou rede nova; nenhuma licença copyleft. `schemars` (candidata) **não** foi adicionada, pelo motivo da 1.13. O SERVER ganhou a dependência de caminho `tarantula-device-model`.
+
+### 1.15 Provas
+
+Sem banco: `cargo test -p tarantula-device-model` (39 testes de modelo, 5 de fuzz determinístico com semente fixa e gerador próprio, 4 de esquema). Com o PostgreSQL descartável (`TARANTULA_TEST_REQUIRE_DB=1`, dono NOSUPERUSER NOBYPASSRLS, `TARANTULA_TEST_MIGRATION_DATABASE_URL`, `TARANTULA_TEST_DATABASE_URL`, `TARANTULA_TEST_RECOVERY_DATABASE_URL` e, para dois testes, `TARANTULA_TEST_SUPERUSER_DATABASE_URL`): `cargo test -p tarantula-server --test models` (17 testes). As suítes `contract` e `migrations_checksums` cobrem a rota↔OpenAPI e a linha da 0070 no manifesto. Cada regra de proteção foi provada por mutação (quebrar a regra, ver o teste falhar, restaurar); a lista consta do relatório da tarefa.
+
+### 1.16 Limites conhecidos
+
+- A semântica de execução (onde cada padrão se aplica, eco/mascaramento de `secret`, fim de linha, paginação) é da 03-T4 e ainda não existe.
+- `firmware` é texto opaco; não há ordem de versões por fabricante.
+- `detection` é declarada mas ainda não há um detector.
+- Um modelo-base é sempre a versão mais recente do registro no instante da publicação do filho; não há fixação por hash na autoria.
+- O validador do banco é uma segunda barreira parcial; a validação de conteúdo roda no CLI. Quem tiver o papel de console e chamar a rotina SQL diretamente com bytes que passem as verificações do banco, mas não as do crate, publica um modelo que o AGENT (`Published::open`) recusará: o consumo valida de novo, e o registro não transforma isso em suporte.

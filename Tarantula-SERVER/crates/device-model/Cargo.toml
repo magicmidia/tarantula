@@ -1,0 +1,15 @@
+[package]
+name = "tarantula-device-model"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+description = "Modelo declarativo de equipamento tarantula.model/v1: parse estrito, validacao, heranca, forma canonica e hash (03-T3)."
+
+[dependencies]
+# Versoes exatas (P-01); todas ja estao no Cargo.lock (regex via dependencia transitiva, ring e serde
+# pelo SERVER/AGENT). `regex` garante tempo linear: sem retrocesso, sem lookaround, sem backreference.
+regex = "=1.13.1"
+ring = "=0.17.14"
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
