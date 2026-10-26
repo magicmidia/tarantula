@@ -39,6 +39,8 @@ pub struct AppState {
     pub(crate) pki_mode: crate::pki::PkiMode,
     /// Open CSV exports (01R-T8): each holds a database connection while it streams.
     pub(crate) export_slots: Arc<tokio::sync::Semaphore>,
+    /// Encryption of credential secrets (03-T9). Absent: secrets cannot be stored (fail closed).
+    pub(crate) credential_vault: Option<Arc<crate::credential_profiles::CredentialVault>>,
 }
 
 /// Simultaneous CSV exports (each keeps a database connection for the whole transfer).
@@ -54,6 +56,7 @@ impl AppState {
             clock: system_clock(),
             pki_mode: crate::pki::PkiMode::External,
             export_slots: Arc::new(tokio::sync::Semaphore::new(DEFAULT_EXPORT_SLOTS)),
+            credential_vault: None,
         }
     }
 
@@ -66,7 +69,19 @@ impl AppState {
             clock: system_clock(),
             pki_mode: crate::pki::PkiMode::External,
             export_slots: Arc::new(tokio::sync::Semaphore::new(DEFAULT_EXPORT_SLOTS)),
+            credential_vault: None,
         }
+    }
+
+    /// Enables the storage of credential secrets with `TARANTULA_CREDENTIAL_KEY` (03-T9).
+    pub fn with_credential_key(
+        mut self,
+        key: &[u8; 32],
+    ) -> Result<Self, crate::credential_profiles::VaultError> {
+        self.credential_vault = Some(Arc::new(crate::credential_profiles::CredentialVault::new(
+            key,
+        )?));
+        Ok(self)
     }
 
     /// Replaces how many CSV exports may stream at the same time.
@@ -117,6 +132,8 @@ pub fn router(state: AppState) -> Router {
         .nest("/api/v1", crate::assets_csv::routes())
         .nest("/api/v1", crate::audit_read::routes())
         .nest("/api/v1", crate::changelog::routes())
+        .nest("/api/v1", crate::credential_profiles::routes())
+        .nest("/api/v1", crate::diff_api::routes())
         .nest("/api/v1", crate::instance::routes())
         .nest("/api/v1", crate::models::routes())
         .nest("/api/v1", crate::operator_grants::routes())
@@ -206,7 +223,16 @@ struct ProblemBody {
     /// request text can never be echoed back.
     #[serde(skip_serializing_if = "Option::is_none")]
     errors: Option<BTreeMap<&'static str, &'static str>>,
+    /// RFC 9457 extension members that are COUNTS (never text): `credential_in_use` says how many
+    /// assets still link to the profile.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    counts: Option<Box<Counts>>,
 }
+
+/// Boxed so that `Problem`, returned by almost every function, stays small.
+#[derive(Serialize)]
+#[serde(transparent)]
+struct Counts(BTreeMap<&'static str, i64>);
 
 /// Validation failures collected per field, reported as the `errors` member of a 400 problem.
 #[derive(Default)]
@@ -323,6 +349,12 @@ impl Problem {
             "The request body exceeds the limit for this operation.",
             "payload_too_large",
         )
+    }
+
+    /// Adds numeric extension members (counts) to the problem.
+    pub(crate) fn with_counts(mut self, counts: &[(&'static str, i64)]) -> Self {
+        self.body.counts = Some(Box::new(Counts(counts.iter().copied().collect())));
+        self
     }
 
     pub(crate) fn invalid_fields(errors: FieldErrors) -> Self {
@@ -486,6 +518,7 @@ impl Problem {
                 detail,
                 code,
                 errors: None,
+                counts: None,
             },
         }
     }
@@ -500,6 +533,7 @@ impl Problem {
                 detail: "A required service is currently unavailable.",
                 code: "database_unavailable",
                 errors: None,
+                counts: None,
             },
         }
     }

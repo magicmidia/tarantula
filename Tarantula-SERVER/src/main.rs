@@ -70,13 +70,48 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     let pki_mode = agent_tls
         .as_ref()
         .map_or(tarantula_server::pki::PkiMode::External, |tls| tls.mode);
-    let http_state = AppState::with_totp_key(database.clone(), totp_key)
-        .with_pki_mode(pki_mode)
-        .with_password_blocklist(
-            tarantula_server::blocked_passwords::SignedPasswordBlocklist::from_env().map_err(
-                |_| "signed password blocklist is required to serve account provisioning",
-            )?,
+    // Credential secrets (03-T9): a key that is set and invalid, or equal to another key of the
+    // installation, stops the service; an absent key only disables storing secrets.
+    let credential_key = tarantula_server::bootstrap::load_credential_key()?;
+    let mut http_state = AppState::with_totp_key(database.clone(), totp_key);
+    if let Some(key) = credential_key {
+        let others = [
+            Some(totp_key),
+            tarantula_server::bootstrap::load_artifact_key().ok(),
+            tarantula_server::bootstrap::load_pki_key().ok(),
+        ];
+        if !tarantula_server::bootstrap::credential_key_is_independent(&key, &others) {
+            return Err(
+                "TARANTULA_CREDENTIAL_KEY must be independent from TARANTULA_TOTP_KEY, TARANTULA_ARTIFACT_KEY and TARANTULA_PKI_KEY"
+                    .into(),
+            );
+        }
+        match tarantula_server::credential_profiles::verify_credential_key(&database, &key).await {
+            Ok(()) => {}
+            Err(tarantula_server::credential_profiles::KeyCheckError::Mismatch) => {
+                return Err(
+                    "TARANTULA_CREDENTIAL_KEY does not match the key this installation registered at its first start; refusing to start (restore the original key: secrets sealed with it cannot be opened with another)"
+                        .into(),
+                );
+            }
+            Err(tarantula_server::credential_profiles::KeyCheckError::Unavailable) => {
+                return Err(
+                    "could not verify TARANTULA_CREDENTIAL_KEY against the database".into(),
+                );
+            }
+        }
+        http_state = http_state
+            .with_credential_key(&key)
+            .map_err(|_| "TARANTULA_CREDENTIAL_KEY could not be used")?;
+    } else {
+        eprintln!(
+            "Credential storage is disabled: set TARANTULA_CREDENTIAL_KEY (64 hex characters) to enable it."
         );
+    }
+    let http_state = http_state.with_pki_mode(pki_mode).with_password_blocklist(
+        tarantula_server::blocked_passwords::SignedPasswordBlocklist::from_env()
+            .map_err(|_| "signed password blocklist is required to serve account provisioning")?,
+    );
 
     let grpc_task = match &agent_tls {
         None => {
@@ -144,6 +179,13 @@ async fn serve() -> Result<(), Box<dyn Error>> {
             ))
         }
     };
+    let renewal_window_seconds = agent_tls
+        .as_ref()
+        .and_then(|tls| tls.managed.as_ref())
+        .map_or(
+            tarantula_server::agent_lifecycle::DEFAULT_RENEWAL_WINDOW_SECONDS,
+            |managed| managed.renewal_window_seconds,
+        );
     println!("Tarantula SERVER listening on {bind}");
     let (shutdown_tx, _) = tokio::sync::watch::channel(false);
     let mut tasks = tokio::task::JoinSet::new();
@@ -157,15 +199,23 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     if let Some((grpc_database, grpc_artifacts, grpc_bind, certificate, key, client_ca)) = grpc_task
     {
         let grpc_shutdown = shutdown_tx.subscribe();
+        // No modo managed a sessao tambem renova a folha: precisa da autoridade e da janela.
+        let renewal =
+            enroll_task
+                .as_ref()
+                .map(|(authority, ..)| tarantula_server::agents::RenewalPolicy {
+                    authority: std::sync::Arc::clone(authority),
+                    window_seconds: renewal_window_seconds,
+                });
         tasks.spawn(async move {
-            tarantula_server::agents::serve_in_mode(
+            tarantula_server::agents::serve_with_options(
                 grpc_database,
                 grpc_artifacts,
                 grpc_bind,
                 std::path::Path::new(&certificate),
                 std::path::Path::new(&key),
                 std::path::Path::new(&client_ca),
-                pki_mode,
+                tarantula_server::agents::SessionOptions { pki_mode, renewal },
                 wait_for_shutdown(grpc_shutdown),
             )
             .await

@@ -103,6 +103,8 @@ fn allowed(role: Role, capability: Capability) -> bool {
         AssetReclassify | AssetListDeleted => administrator,
         SiteManage | StatusScheduleManage | OperatorGrantManage | MembershipManage => administrator,
         PolicyManage | AuditRead | AgentManage => administrator,
+        // 03-T9: credential profiles are the administrators' to see and to change.
+        CredentialRead | CredentialManage => administrator,
         OrganizationManage => role.is_global(),
         CollectionRun | DiscoveryRun | TerminalOpen | ChangeApply => role.holds_grants(),
     }
@@ -309,9 +311,26 @@ enum Endpoint {
     GetAgent,
     ListAgentBindings,
     PatchAgent,
+    /// 03-T9: credential profiles and their links to assets. Administrators only, for reading too.
+    ListCredentials,
+    GetCredential,
+    CreateCredential,
+    PatchCredential,
+    ReplaceCredentialSecret,
+    DeleteCredential,
+    ListAssetCredentials,
+    LinkAssetCredential,
 }
 
 const ENDPOINTS: &[Endpoint] = &[
+    Endpoint::ListCredentials,
+    Endpoint::GetCredential,
+    Endpoint::CreateCredential,
+    Endpoint::PatchCredential,
+    Endpoint::ReplaceCredentialSecret,
+    Endpoint::DeleteCredential,
+    Endpoint::ListAssetCredentials,
+    Endpoint::LinkAssetCredential,
     Endpoint::ListAgents,
     Endpoint::GetAgent,
     Endpoint::ListAgentBindings,
@@ -387,6 +406,14 @@ impl Endpoint {
             Self::ListSites => Capability::SiteRead,
             Self::ListAgents | Self::GetAgent | Self::ListAgentBindings => Capability::AgentRead,
             Self::PatchAgent => Capability::AgentManage,
+            Self::ListCredentials | Self::GetCredential | Self::ListAssetCredentials => {
+                Capability::CredentialRead
+            }
+            Self::CreateCredential
+            | Self::PatchCredential
+            | Self::ReplaceCredentialSecret
+            | Self::DeleteCredential
+            | Self::LinkAssetCredential => Capability::CredentialManage,
             Self::CreateSite | Self::PatchSite | Self::DeleteSite => Capability::SiteManage,
             Self::ListOperatorGrants
             | Self::CreateOperatorGrant
@@ -772,6 +799,75 @@ async fn call_for(world: &World, endpoint: Endpoint, org: &str) -> Call {
             headers: vec![],
             body: Value::Null,
         },
+        Endpoint::ListCredentials => Call {
+            method: "GET",
+            uri: format!("{base}/credentials"),
+            headers: vec![],
+            body: Value::Null,
+        },
+        Endpoint::CreateCredential => Call {
+            method: "POST",
+            uri: format!("{base}/credentials"),
+            headers: vec![idem("Idempotency-Key")],
+            body: json!({
+                "name": format!("matrix-{}", common::random_hex()),
+                "type": "snmp_v2c",
+                "secret": {"community": "matrix-community"}
+            }),
+        },
+        Endpoint::GetCredential
+        | Endpoint::PatchCredential
+        | Endpoint::ReplaceCredentialSecret
+        | Endpoint::DeleteCredential => {
+            let id = env.credential(org).await;
+            let uri = format!("{base}/credentials/{id}");
+            let with_revision = vec![idem("Idempotency-Key"), ("If-Match", "\"1\"".to_owned())];
+            match endpoint {
+                Endpoint::GetCredential => Call {
+                    method: "GET",
+                    uri,
+                    headers: vec![],
+                    body: Value::Null,
+                },
+                Endpoint::PatchCredential => Call {
+                    method: "PATCH",
+                    uri,
+                    headers: with_revision,
+                    body: json!({"description": "matrix"}),
+                },
+                Endpoint::ReplaceCredentialSecret => Call {
+                    method: "PUT",
+                    uri: format!("{uri}/secret"),
+                    headers: with_revision,
+                    body: json!({"secret": {"community": "matrix-rotated"}}),
+                },
+                _ => Call {
+                    method: "DELETE",
+                    uri,
+                    headers: with_revision,
+                    body: Value::Null,
+                },
+            }
+        }
+        Endpoint::ListAssetCredentials => {
+            let asset = env.asset(org, "active", &[]).await;
+            Call {
+                method: "GET",
+                uri: format!("{base}/assets/{asset}/credentials"),
+                headers: vec![],
+                body: Value::Null,
+            }
+        }
+        Endpoint::LinkAssetCredential => {
+            let asset = env.asset(org, "active", &[]).await;
+            let credential = env.credential(org).await;
+            Call {
+                method: "POST",
+                uri: format!("{base}/assets/{asset}/credentials"),
+                headers: vec![idem("Idempotency-Key")],
+                body: json!({"credential_id": credential, "priority": 1}),
+            }
+        }
         Endpoint::GetAgent | Endpoint::ListAgentBindings | Endpoint::PatchAgent => {
             // A fresh agent per call: the label change below moves its revision.
             let agent = env.agent(org).await;

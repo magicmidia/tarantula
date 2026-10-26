@@ -1,6 +1,7 @@
 pub mod agent_admin;
 pub mod agent_enroll_http;
 pub mod agent_enrollment;
+pub mod agent_lifecycle;
 pub mod agents;
 pub mod artifacts;
 pub mod assets;
@@ -12,7 +13,10 @@ pub mod blocked_passwords;
 pub mod bootstrap;
 pub mod changelog;
 pub mod console;
+pub mod credential_profiles;
 pub mod credentials;
+pub mod diff;
+pub mod diff_api;
 pub mod http;
 pub mod instance;
 pub mod models;

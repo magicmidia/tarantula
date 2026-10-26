@@ -32,6 +32,8 @@ use tower::ServiceExt;
 
 pub const PASSWORD: &str = "correct horse battery staple";
 pub const TOTP_KEY: [u8; 32] = [0x42; 32];
+/// `TARANTULA_CREDENTIAL_KEY` of the test applications (03-T9): independent of `TOTP_KEY`.
+pub const CREDENTIAL_KEY: [u8; 32] = [0x43; 32];
 pub const SECRET: [u8; 20] = [0x24; 20];
 
 pub fn assert_disposable(url: &str, database: &str) {
@@ -240,7 +242,12 @@ pub fn test_blocklist() -> SignedPasswordBlocklist {
 
 /// Application router with a throwaway signed password blocklist.
 pub fn app(runtime: PgPool) -> Router {
-    router(AppState::with_totp_key(runtime, TOTP_KEY).with_password_blocklist(test_blocklist()))
+    router(
+        AppState::with_totp_key(runtime, TOTP_KEY)
+            .with_credential_key(&CREDENTIAL_KEY)
+            .expect("credential key")
+            .with_password_blocklist(test_blocklist()),
+    )
 }
 
 /// Application router whose remote password check (DEC-098) is the given fake.

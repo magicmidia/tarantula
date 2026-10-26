@@ -14,6 +14,7 @@ message AgentFrame {
     AgentHello hello = 1;
     AgentEvent event = 2;
     AgentHeartbeat heartbeat = 3;
+    RenewalRequest renewal = 4; // v1.1: only after the session negotiated protocol_minor >= 1.
   }
 }
 
@@ -54,6 +55,7 @@ message ServerFrame {
     DurableReceipt receipt = 2;
     SessionRejected rejected = 3;
     HeartbeatResponse heartbeat = 4;
+    RenewalResponse renewal = 5; // v1.1: answers a RenewalRequest.
   }
 }
 
@@ -97,6 +99,13 @@ enum SessionErrorCode {
   SESSION_ERROR_TEMPORARY = 6;
   SESSION_ERROR_INVALID_EVENT = 7;
   SESSION_ERROR_ASSET_NOT_FOUND = 8;
+  // v1.1 (additive). Revocation keeps the v1.0 codes: CERTIFICATE_REVOKED (certificate), AGENT_DISABLED
+  // (identity) and BINDING_REVOKED (organization binding).
+  SESSION_ERROR_ENROLLMENT_REQUIRED = 9; // The certificate is expired or no longer valid: re-enroll with a new grant (ID and spool are kept).
+  SESSION_ERROR_PACKAGE_EXPIRED = 10; // Reserved for the signed operation package (02-T13).
+  SESSION_ERROR_TIME_UNTRUSTED = 11; // Reserved for the trusted-time state (02-T14).
+  SESSION_ERROR_SUPERSEDED = 12; // A newer session (retryable) or a newer certificate (not retryable) replaced this one.
+  SESSION_ERROR_RENEWAL_DENIED = 13; // The RenewalRequest was refused; safe_message names the reason.
 }
 
 message SessionRejected {
@@ -109,4 +118,17 @@ message HeartbeatResponse {
   bytes boot_id = 1;
   uint64 sequence = 2;
   int64 server_time_unix_seconds = 3;
+}
+
+// v1.1. The CSR carries a NEW key (never any SPKI already issued to the identity). It is accepted only
+// on a session authenticated by the identity's most recent active certificate, once the remaining
+// validity is within the renewal window. The new certificate authenticates only after it is first used
+// to open a session; the previous ones are then superseded and rejected.
+message RenewalRequest {
+  string csr_pem = 1; // PKCS#10 PEM, at most 4 KiB, ECDSA P-256 with SHA-256, signed by the new key.
+}
+
+message RenewalResponse {
+  string certificate_chain_pem = 1; // Leaf first, then the issuing intermediate.
+  int64 not_after_unix_seconds = 2;
 }

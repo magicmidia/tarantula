@@ -567,7 +567,7 @@ def verificar(doc, avisos=()):
             if (nome, "path") not in params:
                 add("PAR-01", rotulo, f"parâmetro de caminho {{{nome}}} não declarado com in: path", linha)
 
-        if auth and metodo in MUTACOES and not (
+        if auth and metodo in MUTACOES and not op.get("x-read-only") and not (
             ("Idempotency-Key", "header") in params and params[("Idempotency-Key", "header")].get("required") is True
         ):
             add("IDEM-01", rotulo, "mutação autenticada sem Idempotency-Key obrigatório", linha)

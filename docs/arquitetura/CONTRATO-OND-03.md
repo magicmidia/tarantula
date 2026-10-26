@@ -1,6 +1,6 @@
 # OND-03 — Contrato de coleta, versionamento e modelos
 
-**Estado: contrato parcial.** Esta página nasce com a seção **1. Modelos de equipamento** (tarefa 03-T3, trilha D1). As demais seções da onda (mensageria, credenciais, artefatos, diff, retenção, Git/S3, agendas) serão acrescentadas pelas respectivas tarefas; o que não estiver aqui não tem contrato executável. A execução de modelos pelo AGENT (03-T4 em diante) ainda não existe: tudo abaixo descreve o esquema, a publicação e a leitura. **Nada neste documento declara compatibilidade com algum equipamento** (DEC-016/017/113): um modelo descreve como coletar; "validado" só nasce de evidência anexada no registro.
+**Estado: contrato parcial.** Esta página nasce com a seção **1. Modelos de equipamento** (tarefa 03-T3, trilha D1) e ganhou **Diff de texto** (03-T15, trilha F1). As demais seções da onda (mensageria, credenciais, artefatos, retenção, Git/S3, agendas) serão acrescentadas pelas respectivas tarefas; o que não estiver aqui não tem contrato executável. A execução de modelos pelo AGENT (03-T4 em diante) ainda não existe: tudo abaixo descreve o esquema, a publicação e a leitura. **Nada neste documento declara compatibilidade com algum equipamento** (DEC-016/017/113): um modelo descreve como coletar; "validado" só nasce de evidência anexada no registro.
 
 Fontes: [DECISOES](../DECISOES.md) DEC-016, 017, 038, 113, 114, 126, 127; [ARQUITETURA](ARQUITETURA.md) (seção DeviceModel); [roadmap](../superpowers/plans/2026-10-22-roadmap-produto-completo.md) 3.3 (03-T3, 03-T19). Código: [`crates/device-model`](../../Tarantula-SERVER/crates/device-model), [`src/models.rs`](../../Tarantula-SERVER/src/models.rs), migração [`0070_device_models.sql`](../../Tarantula-SERVER/migrations/0070_device_models.sql). Esquema JSON gerado: [`protocol/schemas/device-model.v1.schema.json`](../../Tarantula-SERVER/protocol/schemas/device-model.v1.schema.json).
 
@@ -177,3 +177,175 @@ Sem banco: `cargo test -p tarantula-device-model` (39 testes de modelo, 5 de fuz
 - `detection` é declarada mas ainda não há um detector.
 - Um modelo-base é sempre a versão mais recente do registro no instante da publicação do filho; não há fixação por hash na autoria.
 - O validador do banco é uma segunda barreira parcial; a validação de conteúdo roda no CLI. Quem tiver o papel de console e chamar a rotina SQL diretamente com bytes que passem as verificações do banco, mas não as do crate, publica um modelo que o AGENT (`Published::open`) recusará: o consumo valida de novo, e o registro não transforma isso em suporte.
+
+## Credenciais (03-T9)
+
+Escopo: perfis de credencial por organização e vínculo ativo↔credencial no SERVER (`src/credential_profiles.rs`, migração
+`0080_credential_profiles.sql`, `Tarantula-SERVER/protocol/admin.openapi.yaml`). **Fora daqui (03-T10):** entrega ao AGENT
+(`CredentialBundle`), cofre local do AGENT, cofre externo, política de expiração DEC-026 em execução.
+
+### Tipos e dados
+
+| Tipo | Identificador (não secreto, `username`) | Segredo (somente-escrita) |
+|---|---|---|
+| `ssh_password` | obrigatório | `password` |
+| `ssh_key` | obrigatório | `private_key` (texto PEM/OpenSSH, até 16 KiB); `passphrase` opcional |
+| `telnet_password` | opcional (DEC-038: o transporte continua exigindo os dois interruptores) | `password` |
+| `snmp_v2c` | ausente | `community` |
+| `snmp_v3` | obrigatório (nome de segurança USM) | `auth_password`, `priv_password` (ambos opcionais; `priv` só com `auth`) |
+| `https_token` | ausente | `token` (até 4 KiB) |
+| `https_basic` | obrigatório | `password` |
+
+Metadados visíveis: `id`, `name` (único por organização sem caixa, entre os perfis não excluídos), `type` (imutável), `description`,
+`username`, `expires_at_unix_seconds` (opcional; primeiro segundo sem validade), `state` (`active`/`expired`, calculado), `revision`
+(ETag, move a cada mudança, inclusive do segredo), `secret_revision` (move só na troca do segredo). Protocolos SNMPv3 (SHA/AES) e outros
+parâmetros não secretos de transporte viajam com o transporte em 03-T10, não aqui.
+
+### Segredo: invariantes
+
+1. **Somente-escrita.** Nenhuma resposta (criação, leitura, lista, rotação, exclusão), evento de auditoria, registro de idempotência,
+   Problem Details ou tabela em claro contém o segredo, o seu tamanho ou um resumo dele (varredura por marcador sentinela em
+   `tests/credential_profiles.rs`, com controle positivo).
+2. **Cifra.** AES-256-GCM (`ring`), nonce aleatório de 96 bits por gravação, chave dedicada `TARANTULA_CREDENTIAL_KEY` (64 hex)
+   derivada por HKDF-SHA256 com sal e rótulos próprios (`tarantula/server/credentials/v1`); independente de `TARANTULA_TOTP_KEY`,
+   `TARANTULA_ARTIFACT_KEY` e `TARANTULA_PKI_KEY` (o `serve` recusa chave igual a qualquer outra definida). Ausente: o SERVER sobe, a
+   leitura de metadados funciona e toda gravação de segredo responde `503 credential_encryption_unavailable` sem gravar nada (falha
+   fechada); definida e inválida: não sobe.
+   **Valor de verificação da chave:** o primeiro `serve` com a chave grava `HMAC(subchave, "kcv")` em `credential_key_check` (uma linha,
+   migração 0080) pela rotina `register_credential_key_check` (SECURITY DEFINER, fechada a `PUBLIC`, executável pelo runtime; a tabela
+   não é legível nem gravável pelo runtime, e a rotina só insere se a linha não existe, então uma chave errada nunca substitui a
+   registrada). Todo início seguinte compara em tempo constante e **recusa subir** se `TARANTULA_CREDENTIAL_KEY` estiver definida e
+   diferir (mensagem fixa, sem chave nem valor). Sem chave definida: sobe como antes. Escolha: gravar pelo próprio `serve` (credencial de
+   runtime, via rotina) em vez de um comando de console, porque é o único caminho que existe em toda instalação e a rotina não permite
+   troca; quem tem a credencial de manutenção ainda pode editar a linha. **Rotação futura:** coluna `scheme` (hoje 1) nomeia a derivação;
+   trocar a chave exige um comando de manutenção que reabre cada segredo com a chave antiga, recifra com a nova (nova `secret_revision`) e
+   só então troca a linha, numa transação, tudo fora da aplicação em execução; não implementado.
+3. **AAD** = rótulo de versão + organização + perfil (cada parte com prefixo de comprimento) + `secret_revision` (8 bytes). Abrir com
+   outra organização, outro perfil ou outra revisão falha; um texto cifrado copiado para outro perfil não abre.
+4. **Rotação.** `PUT .../secret` (If-Match) avança `revision` e `secret_revision` em 1 e regrava o texto cifrado para a revisão nova; nada
+   selado para a revisão anterior vale para o perfil. A entrega futura (03-T10) deve cifrar/assinar para `(perfil, secret_revision)` e
+   recusar o que não bater.
+5. **Idempotência.** O resumo do pedido que carrega segredo é HMAC-SHA256 com subchave derivada (não um hash simples do segredo, que seria
+   oráculo de adivinhação para quem lê a tabela); a resposta guardada é só metadados. Mesma chave e mesmo corpo repete a resposta sem
+   rotacionar duas vezes; mesma chave com outro segredo é `409 idempotency_conflict`.
+6. **Privilégios.** O papel de runtime grava o texto cifrado mas só lê as colunas-chave de `credential_secrets` (`SELECT` por coluna); não
+   há `DELETE` em perfis nem `UPDATE` de organização, tipo ou id. **03-T10 deve conceder `SELECT (nonce, ciphertext)` na própria
+   migração** (decisão visível).
+   **Preenchimento (padding).** O JSON do segredo é completado com bytes NUL até múltiplo de 64 antes de cifrar (mínimo 64), então o
+   comprimento do texto cifrado revela o tamanho só até 64 bytes (o tamanho exato nunca está em resposta nenhuma). Formato inequívoco: o
+   JSON nunca termina em NUL (o `seal` recusa um texto claro que termina em NUL; os valores não têm caracteres de controle), e `open`
+   remove os NULs do fim.
+7. **Limites herdados.** O corpo da requisição (até 32 KiB) e o `String` decodificado pelo serde passam pela memória do processo antes da
+   cifra; o campo é `Zeroizing` e o texto claro a cifrar é montado em buffer com capacidade fixa e zerado, mas cópias do corpo no buffer
+   do axum não são zeradas (melhor esforço, não garantia).
+
+### Acesso (T-04, CONTRATO-OND-01 §6)
+
+`Capability::CredentialRead` e `Capability::CredentialManage`: **somente administrador da organização e administrador global**
+(acesso global sem vínculo é auditado em leituras, DEC-105). Operador e leitor recebem `403`, inclusive para os nomes (e inclusive onde a chave não está configurada: a checagem da chave vem DEPOIS da autorização, então quem não
+administra recebe 403 e não 503); administrador de
+outra organização recebe `404` (a organização não existe para ele) e, na própria organização, `404` para o id de um perfil alheio. Não
+há grant de operador para credenciais.
+
+### API (todas sob `/api/v1`, autenticação antes de validação, Problem Details com `errors`, `Idempotency-Key` nas mutações, `If-Match` nas que alteram recurso)
+
+| Operação | Rota | Resultado |
+|---|---|---|
+| listar / criar | `GET`, `POST /organizations/{o}/credentials` | cursor por `lower(name), id`; criação `201` + ETag |
+| ler / mudar metadados / excluir | `GET`, `PATCH`, `DELETE /organizations/{o}/credentials/{c}` | `PATCH` não troca tipo nem segredo; `clear_fields` limpa `description`, `username`, `expires_at_unix_seconds`; `DELETE` é lógico (`409 credential_in_use` com vínculo; destrói o texto cifrado; libera o nome) |
+| trocar o segredo | `PUT /organizations/{o}/credentials/{c}/secret` | rotação (acima) |
+| vínculos do ativo | `GET`, `POST /organizations/{o}/assets/{a}/credentials` | lista ordenada por `priority` (1 primeiro), desempate pela ordem de vínculo; no máximo 8 por ativo (cada tentativa falha contra um equipamento pode contar para bloqueio), sem paginação |
+| prioridade / desvincular | `PATCH`, `DELETE /organizations/{o}/assets/{a}/credentials/{c}` | If-Match na revisão do vínculo |
+
+Vínculo: referências compostas `(organization_id, id)` para ativo e perfil (nunca cruza organização); o perfil precisa existir, não estar
+excluído nem vencido (`409 credential_expired`); duplicado é `409 credential_already_linked`; o ativo precisa existir na organização e,
+para NOVO vínculo, não estar excluído. O administrador **lista** (`GET`) e **remove** (`DELETE`) os vínculos de um ativo excluído
+logicamente, para poder liberar o perfil que ele ainda segura; o `409 credential_in_use` da exclusão do perfil traz as contagens
+`linked_assets` e `deleted_linked_assets` (nunca quais ativos). O expurgo definitivo do ativo leva os vínculos. Perfil de outra organização é indistinguível de inexistente
+(`400 errors.credential_id = not_found`). Corrida entre excluir o perfil e vinculá-lo: o vínculo toma trava compartilhada no perfil, a
+exclusão toma trava exclusiva e confere os vínculos; gatilhos no banco recusam, independentemente do código, marcar como excluído um perfil
+com vínculo e vincular perfil excluído. Vincular não habilita transporte (Telnet segue DEC-038) nem concede operação (DEC-126).
+
+### Auditoria (DEC-105, sem segredo)
+
+Mutações: `credential.created|updated|secret_replaced|deleted`, `asset_credential.linked|updated|unlinked` (detalhes: ids, tipo, revisões,
+prioridade). Leituras só quando o administrador global age sem vínculo: `credential.listed`, `credential.read`, `asset_credential.listed`.
+
+### Pendências para 03-T10
+
+Entrega cifrada ao AGENT (chave de agreement X25519 do AGENT, assinatura), cofre local/externo, combinação por organização, expiração em
+execução (DEC-026), rotação da `TARANTULA_CREDENTIAL_KEY` (hoje `scheme = 1` e um único segredo por perfil; trocar a chave exige
+recifrar em manutenção, não implementado), concessão de leitura do texto cifrado, preenchimento de `ssh_key` com validação real do formato
+da chave.
+
+### Dívidas e observações da revisão do Sênior (03-T9)
+
+- **B4.** Validação (400) vem antes da autorização (403) nos pedidos com corpo, como em `sites`: um leitor com corpo inválido recebe 400.
+  Convenção do SERVER, não corrigida aqui; vale revisar junto com os demais recursos.
+- **B5.** `ssh_key` valida só a forma (`-----BEGIN … PRIVATE KEY-----`), não faz análise real da chave nem do tipo; erros de chave inválida
+  aparecem na coleta (03-T5), não no cadastro.
+- **B6.** A zeragem de memória é de melhor esforço: o corpo bruto no buffer do axum e cópias internas do serde fora de `Secret` não são
+  zeradas; a corrida excluir/vincular é provada por teste probabilístico (8 rodadas) sobre travas e gatilhos determinísticos.
+- (Os textos originais de B4 a B6 da revisão não estavam à mão de quem os registrou: se o Sênior os redigiu de outro modo, esta lista deve
+  ser conferida contra o relatório dela.)
+
+## Diff de texto (03-T15)
+
+Fontes: [DECISOES](../DECISOES.md) DEC-027, 105, 114 (P-01), 118, 126 (#4), 127 (P-14); [roadmap](../superpowers/plans/2026-10-22-roadmap-produto-completo.md) 3.3 (Diff). Código: [`src/diff.rs`](../../Tarantula-SERVER/src/diff.rs) (motor puro), [`src/diff_api.rs`](../../Tarantula-SERVER/src/diff_api.rs) (rota). Contrato HTTP: [`admin.openapi.yaml`](../../Tarantula-SERVER/protocol/admin.openapi.yaml), `POST /organizations/{organizationId}/diff`. **Esta etapa não toca o armazenamento de versões** (03-T12 ainda não existe): os dois textos vão no corpo. A comparação de versões e entre equipamentos (`/assets/{a}/versions[/{v}]`, `/diff` com referências) chamará a mesma função e acrescentará o contrato de referência a versões depois.
+
+### Semântica
+
+- **Unidade: a linha.** `\n` e `\r\n` terminam linha; um `\r` solto é conteúdo. Uma diferença só de fim de linha (CRLF×LF) **não** é mudança (`identical: true`), mas `line_endings` informa `none|lf|crlf|mixed` de cada lado. A **falta de quebra na última linha é diferença** (`"a"` × `"a\n"`): a linha sai removida/incluída e o patch leva `\ No newline at end of file`.
+- **Contexto** de 0 a 100 linhas (padrão 3). Hunks na convenção do patch unificado (um lado sem linhas aponta para a linha anterior; o cabeçalho sempre traz `,n`).
+- **Contadores.** `changed` (~) conta linhas **modificadas** (o par removida+incluída de um bloco substituído); `added` (+) e `removed` (−) contam só o excedente. Total incluído = `added + changed`; removido = `removed + changed`. O emparelhamento depende do alinhamento: trocar os lados preserva os totais, não necessariamente `changed`.
+- **Voláteis.** `volatile_patterns` (até 64; a mesma regex do modelo, `tarantula_device_model::pattern::compile`: tempo linear, tetos de tamanho, sem lookaround/backreference, recusa casamento vazio) escolhem linhas que saem das **duas** entradas **antes** de comparar (busca em qualquer posição da linha). Números de linha, hunks, contadores e patch referem-se aos **textos filtrados**; `hidden.left/right` contam o que saiu. O patch assim gerado aplica-se ao texto filtrado, não ao original.
+- **Algoritmo.** Myers (`similar`) com prazo; resultado determinístico. Os hunks e o `changed` podem diferir entre `diff(a,b)` e `diff(b,a)` quando há mais de um alinhamento mínimo.
+- **Estouro é erro, nunca diff parcial.** Com o prazo vencido a `similar` devolve um diff correto porém **não mínimo**; o motor compara o relógio ao fim e responde `TooLarge(Time)` em vez de apresentá-lo como completo.
+- **Saída segura.** Todo caractere de controle (inclusive tabulação), de direção, de largura zero, de formatação invisível e de "tag" vira `\u{..}` (`tarantula_device_model::printable`), no texto das linhas, no patch e nos rótulos. `display_escaped: true` avisa que o que se mostra deixou de ser byte a byte igual ao original (o patch dessas linhas é para leitura, não para `patch(1)`). O conteúdo nunca vira cabeçalho: uma linha `+++ x` sai como `++++ x`. Entrada em UTF-8 (JSON); NFC e NFD são bytes diferentes e comparam como diferentes.
+
+### Limites
+
+| Limite | Valor | Resposta |
+|---|---|---|
+| corpo da requisição | 4 MiB | `413 payload_too_large` |
+| texto de cada lado | 2 MiB | `413 diff_input_too_large` |
+| linhas de cada lado (antes de ocultar voláteis) | 50.000 | `413 diff_input_too_large` |
+| orçamento de tempo (divisão, filtro, algoritmo) | 2 s | `422 diff_budget_exceeded` |
+| contexto | 0 a 100 | `400` (`errors.context: out_of_range`) |
+| padrões voláteis | 64, 512 bytes cada | `400` (`errors.volatile_patterns: too_many` ou `pattern_*`) |
+| rótulos do patch | 120 caracteres | `400` (`errors.*_label: too_long`) |
+| comparações simultâneas (por processo) | 4 | `429 diff_busy` |
+
+O cálculo roda em `spawn_blocking`, com a vaga presa à tarefa (se o cliente desistir, a vaga só volta quando a tarefa termina). Os valores estão em [`diff.rs`](../../Tarantula-SERVER/src/diff.rs) e `diff_api.rs`; mudar um valor é mudar este contrato. Em compilação de depuração o algoritmo é muito mais lento: o orçamento de 2 s vale igual e estoura antes.
+
+### Representações e autorização
+
+- Capacidade `AssetRead` (todo membro, leitor inclusive; administrador global sem vínculo entra, DEC-105). Ordem das decisões: `401` (antes de tudo, inclusive de um corpo inválido) → organização invisível ou inexistente `404` → organização suspensa ou sem permissão `403` → só então o corpo (`400`/`413`) e a representação.
+- `representation` é obrigatória: `normalized` e `sanitized` comparam. **`raw` é recusada a TODOS os papéis com `403 raw_not_allowed`** (a configuração bruta carrega segredos) até existir a permissão de P-14 (administrador da organização e global, com auditoria); valor desconhecido é `400` (`errors.representation: invalid_value`), nunca um padrão silencioso. Esta rota não sabe se o texto recebido é de fato sanitizado: quem a chamar com um texto que contenha segredos só recebe de volta os segredos que ele mesmo enviou. A garantia de que `sanitized` é sanitizada passa a ser do armazenamento de versões (03-T12), que escolherá o texto pela representação e aplicará a permissão de P-14 à bruta.
+- **Auditoria (DEC-105):** só o administrador global **sem vínculo ativo** na organização gera `diff.compared` (detalhe: `representation`; nunca o texto); leituras de membro não. Pedidos recusados (`raw_not_allowed`, validação, limites) não geram evento. Sem persistência: a rota não grava nada além desse evento.
+
+### Códigos
+
+`raw_not_allowed` (403), `diff_input_too_large` (413), `diff_budget_exceeded` (422), `diff_busy` (429), além dos comuns (`unauthorized`, `forbidden`, `not_found`, `invalid_request`, `payload_too_large`, `database_unavailable`).
+
+### Dependência (P-01)
+
+| Crate | Versão | Licença | Recursos | Transitivas |
+|---|---|---|---|---|
+| `similar` | 2.7.0 (exata) | Apache-2.0 | `default-features = false` (sem `text`, `bytes`, `inline`, `unicode`, `serde`, `wasm32_web_time`) | nenhuma (as opcionais `bstr`, `serde`, `unicode-segmentation`, `web-time` não entram) |
+
+A entrada nova do `Cargo.lock` é só a do `similar`. Nenhuma crate de criptografia ou rede; nenhuma licença copyleft. Já estava no cache offline (nenhum download).
+
+### Provas
+
+Sem banco: `cargo test -p tarantula-server --test diff` (16 testes: contexto, contadores, vazio/idêntico, CRLF×LF, quebra final, unicode, voláteis, validação dos padrões, limites exatos de bytes e linhas, prazo, entrada hostil, determinismo e a propriedade "reaplicar o patch reconstrói o lado direito" com semente fixa, contra um aplicador de patch independente que também confere o contexto e a quebra final). Com o PostgreSQL descartável (`TARANTULA_TEST_REQUIRE_DB=1`): `--test diff_api` (9 testes: 401 primeiro, papéis, 404/403, raw recusada a todos, auditoria só do global sem vínculo, opções/patch, corpo inválido sem eco, limites 413/422, 429, saída hostil). Cada proteção foi provada por mutação (desligar a regra, ver o teste falhar, restaurar): limite de bytes, de linhas, conferência do prazo, filtro de voláteis, escape, quebra final, teto do contexto, recusa do bruto, inversão da auditoria e teto de concorrência.
+
+### Limites conhecidos
+
+- A rota recebe os textos; não há referência a versões, IDOR de versão nem comparação entre equipamentos até a 03-T12.
+- O orçamento de 2 s e as quatro vagas são constantes do código, não configuração por organização.
+- A checagem do prazo do filtro de voláteis é entre linhas: uma única linha de 2 MiB com 64 padrões não é interrompida no meio (o custo é linear e limitado pelo teto de 2 MiB por lado).
+- Os padrões são compilados a cada pedido (até 64, cada um dentro dos tetos de tamanho do modelo), dentro da tarefa que consome o orçamento; não há cache entre pedidos.
+- `audit_read.rs` (`DETAIL_KEYS`) ainda não lista `representation`: o detalhe é gravado, mas a leitura da trilha o omite até a chave ser acrescentada.
+- O linter `tools/openapi_lint.py` aponta `IDEM-01` na rota (POST autenticado sem `Idempotency-Key`): ela não muda estado e, portanto, não o exige; a regra ainda não distingue POST de leitura.
+- Não há diff por palavra/caractere dentro de uma linha; o `~` é por linha.

@@ -178,6 +178,25 @@ fn agents_are_visible_to_every_member_and_labelled_only_by_administrators() {
 }
 
 #[test]
+fn credential_profiles_belong_to_organization_administrators_alone() {
+    for capability in [Capability::CredentialRead, Capability::CredentialManage] {
+        assert_eq!(
+            role_rule(OrganizationRole::OrganizationAdministrator, capability),
+            RoleRule::Allowed
+        );
+        for role in [OrganizationRole::Operator, OrganizationRole::Reader] {
+            assert_eq!(
+                role_rule(role, capability),
+                RoleRule::Denied,
+                "{capability:?}"
+            );
+        }
+        assert!(!capability.is_operation());
+        assert_eq!(capability.grant_capability(), None);
+    }
+}
+
+#[test]
 fn grant_window_starts_inclusive_and_ends_exclusive() {
     let g = grant(
         GrantCapability::TerminalOpen,

@@ -310,6 +310,30 @@ impl Env {
         id
     }
 
+    /// A credential profile (SNMPv2c) with a placeholder ciphertext inserted directly: for the
+    /// suites that only need one to exist. Name unique per call.
+    pub async fn credential(&self, organization_id: &str) -> String {
+        let mut tx = self.owner().await;
+        let id: String = sqlx::query_scalar(
+            "INSERT INTO tarantula.credential_profiles(organization_id,name,kind) VALUES ($1,$2,'snmp_v2c') RETURNING id",
+        )
+        .bind(organization_id)
+        .bind(format!("credential-{}", common::random_hex()))
+        .fetch_one(&mut *tx)
+        .await
+        .expect("credential fixture");
+        sqlx::query("INSERT INTO tarantula.credential_secrets(organization_id,credential_id,nonce,ciphertext) VALUES ($1,$2,$3,$4)")
+            .bind(organization_id)
+            .bind(&id)
+            .bind(random_bytes(12))
+            .bind(random_bytes(32))
+            .execute(&mut *tx)
+            .await
+            .expect("credential secret fixture");
+        tx.commit().await.expect("commit credential");
+        id
+    }
+
     /// A site inserted directly (name unique per call).
     pub async fn site(&self, organization_id: &str) -> String {
         let mut tx = self.owner().await;

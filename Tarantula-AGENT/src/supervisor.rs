@@ -1,5 +1,5 @@
 //! Supervisor do AGENT (02-T11): abre a identidade e um store por organizacao
-//! (tudo-ou-nada), inicia `run_organization_service` para cada uma, reinicia com
+//! (tudo-ou-nada), inicia o escalonador de cada uma e UMA sessao de sincronizacao para todas, reinicia com
 //! recuo exponencial o servico que falhar sem derrubar as demais e propaga o
 //! desligamento. Pendencias vivem no SQLite com `synchronous=FULL`; abortar uma
 //! sincronizacao no meio e seguro (recibos sao idempotentes), por isso o
@@ -22,7 +22,8 @@ use crate::{
     key_provider::MasterKeyProvider,
     log::{Field, Logger},
     nts_time::{NtsTimeSource, NtsTimeSourceConfig},
-    runtime::{SyncOutcome, run_organization_service},
+    renewal::IdentityManager,
+    runtime::{SyncOutcome, run_scheduler_service, run_sync_service},
     spool::{EventOrigin, OrganizationStore, SpoolError},
     storage_guard::{MonitoredStore, OsSpaceMeter, StorageGuard, run_storage_monitor},
     time_anchor::{SystemWallClock, TimeAnchor},
@@ -33,6 +34,8 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 const INITIAL_RESTART_BACKOFF: Duration = Duration::from_secs(1);
 const MAX_RESTART_BACKOFF: Duration = Duration::from_secs(60);
 const HEALTHY_RUN: Duration = Duration::from_secs(60);
+/// A renovacao do certificado e pedida quando restam 60 dias ou menos (P-21); o SERVER confere.
+const RENEW_BEFORE: Duration = Duration::from_secs(60 * 24 * 60 * 60);
 const MAX_ROOT_CERTIFICATE_BYTES: u64 = 64 * 1024;
 const RESERVE_FILE: &str = "storage-reserve.bin";
 
@@ -109,7 +112,12 @@ pub async fn run(
     if identity_store.state().map_err(SupervisorError::Identity)? != IdentityState::Installed {
         return Err(SupervisorError::NotEnrolled);
     }
-    let client_identity = Arc::new(identity_store.load().map_err(SupervisorError::Identity)?);
+    // A identidade em uso e a renovacao do certificado (02-T12) ficam com o gerenciador.
+    let client_identity = Arc::new(
+        IdentityManager::from_store(Arc::new(identity_store), config.instance_id, RENEW_BEFORE)
+            .map_err(SupervisorError::Identity)?
+            .with_logger(log.clone()),
+    );
 
     // Um unico medidor por volume: todos os spools vivem sob `state_dir`.
     let storage_guard = Arc::new(StorageGuard::new(
@@ -206,13 +214,19 @@ pub async fn run(
     let (internal_stop, internal_receiver) = watch::channel(false);
     let mut tasks = JoinSet::new();
     for (organization, store) in &stores {
-        tasks.spawn(organization_loop(
+        tasks.spawn(scheduler_loop(
             Arc::clone(&context),
             organization.clone(),
             Arc::clone(store),
             internal_receiver.clone(),
         ));
     }
+    // Uma unica sessao por identidade cobre todas as organizacoes (DEC-124).
+    tasks.spawn(sync_loop(
+        Arc::clone(&context),
+        stores.iter().map(|(_, store)| Arc::clone(store)).collect(),
+        internal_receiver.clone(),
+    ));
 
     // Monitor de disco: diagnosticos de episodios e retencao local pos-recibo.
     let monitored = config
@@ -327,7 +341,7 @@ struct Context {
     server_uri: String,
     server_name: String,
     root_pem: Arc<Vec<u8>>,
-    identity: Arc<crate::key_provider::ClientTlsIdentity>,
+    identity: Arc<IdentityManager>,
     instance_id: [u8; 16],
     boot_id: [u8; 16],
     time_source: Arc<NtsTimeSource>,
@@ -336,7 +350,9 @@ struct Context {
     log: Logger,
 }
 
-async fn organization_loop(
+/// Escalonador local de UMA organizacao, reiniciado com recuo exponencial: a falha dele nao para as
+/// outras organizacoes nem a sincronizacao.
+async fn scheduler_loop(
     context: Arc<Context>,
     organization: OrganizationConfig,
     store: Arc<OrganizationStore>,
@@ -349,30 +365,72 @@ async fn organization_loop(
             return;
         }
         let started = Instant::now();
-        let observer_log = context.log.clone();
-        let observed_name = name.clone();
-        let mut was_unavailable = false;
-        let result = run_organization_service(
+        let result = run_scheduler_service(
             Arc::clone(&store),
+            context.boot_id,
+            organization.binding_revision,
+            Arc::clone(&context.time_source),
+            context.scheduler_interval,
+            shutdown.clone(),
+        )
+        .await;
+        match result {
+            Ok(()) => return,
+            Err(error) => {
+                backoff = delay_after_failure(backoff, started.elapsed());
+                context.log.error(
+                    "organization_service_stopped",
+                    &[
+                        ("organization", Field::Str(&name)),
+                        ("reason", Field::Str(&error.to_string())),
+                        ("restart_in_seconds", Field::Num(backoff.as_secs())),
+                    ],
+                );
+                let mut watcher = shutdown.clone();
+                tokio::select! {
+                    _ = tokio::time::sleep(backoff) => {}
+                    _ = watcher.wait_for(|stop| *stop) => return,
+                }
+                backoff = doubled(backoff);
+            }
+        }
+    }
+}
+
+/// Sincronizacao de TODAS as organizacoes vinculadas numa unica sessao por intervalo (DEC-124: a
+/// sessao e por identidade). O resultado de cada organizacao e registrado separadamente: o vinculo
+/// revogado ou suspenso de uma nao atrapalha as outras.
+async fn sync_loop(
+    context: Arc<Context>,
+    stores: Vec<Arc<OrganizationStore>>,
+    shutdown: watch::Receiver<bool>,
+) {
+    let mut backoff = INITIAL_RESTART_BACKOFF;
+    loop {
+        if *shutdown.borrow() {
+            return;
+        }
+        let started = Instant::now();
+        let observer_log = context.log.clone();
+        let mut unavailable: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let result = run_sync_service(
+            stores.clone(),
             &context.server_uri,
             &context.server_name,
             &context.root_pem,
             &context.identity,
             context.instance_id,
             context.boot_id,
-            organization.binding_revision,
-            Arc::clone(&context.time_source),
+            None,
             context.sync_interval,
-            context.scheduler_interval,
             shutdown.clone(),
-            move |outcome| match outcome {
+            move |organization, outcome| match outcome {
                 SyncOutcome::Completed(report) => {
-                    if was_unavailable {
+                    if unavailable.remove(organization) {
                         observer_log.info(
                             "sync_restored",
-                            &[("organization", Field::Str(&observed_name))],
+                            &[("organization", Field::Str(organization))],
                         );
-                        was_unavailable = false;
                     }
                     if report.attempted > 0
                         || report.unsendable > 0
@@ -381,7 +439,7 @@ async fn organization_loop(
                         observer_log.info(
                             "sync_completed",
                             &[
-                                ("organization", Field::Str(&observed_name)),
+                                ("organization", Field::Str(organization)),
                                 ("attempted", Field::Num(report.attempted as u64)),
                                 ("confirmed", Field::Num(report.confirmed as u64)),
                                 ("unsendable", Field::Num(report.unsendable as u64)),
@@ -395,12 +453,11 @@ async fn organization_loop(
                     }
                 }
                 SyncOutcome::Unavailable => {
-                    if !was_unavailable {
+                    if unavailable.insert(organization.to_owned()) {
                         observer_log.warn(
                             "sync_unavailable",
-                            &[("organization", Field::Str(&observed_name))],
+                            &[("organization", Field::Str(organization))],
                         );
-                        was_unavailable = true;
                     }
                 }
             },
@@ -411,9 +468,8 @@ async fn organization_loop(
             Err(error) => {
                 backoff = delay_after_failure(backoff, started.elapsed());
                 context.log.error(
-                    "organization_service_stopped",
+                    "sync_service_stopped",
                     &[
-                        ("organization", Field::Str(&name)),
                         ("reason", Field::Str(&error.to_string())),
                         ("restart_in_seconds", Field::Num(backoff.as_secs())),
                     ],

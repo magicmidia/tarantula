@@ -79,6 +79,8 @@ fn label(capability: Capability) -> &'static str {
         Capability::AuditRead => "Consultar a auditoria",
         Capability::AgentRead => "Consultar AGENTs e presença",
         Capability::AgentManage => "Gerenciar AGENTs (rótulo)",
+        Capability::CredentialRead => "Consultar perfis de credencial e vínculos",
+        Capability::CredentialManage => "Gerenciar perfis de credencial e vínculos",
         Capability::CollectionRun => "Executar coletas",
         Capability::DiscoveryRun => "Iniciar descoberta",
         Capability::TerminalOpen => "Abrir terminal remoto",
