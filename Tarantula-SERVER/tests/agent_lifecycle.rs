@@ -1908,3 +1908,95 @@ async fn a_binding_grant_belongs_to_its_organization_and_leaves_an_audit_trail()
     );
     assert_eq!(lab.binding_status(&agent.id, &org_c).await, None);
 }
+
+#[tokio::test]
+async fn session_replacements_are_audited_at_most_once_an_hour_per_identity() {
+    let Some(lab) = lab().await else { return };
+    let (org, _) = lab.org_with_admin().await;
+    let agent = lab.enroll(&org, "exclusive").await;
+    // Dez sessoes seguidas sem encerrar nenhuma: nove substituicoes, uma linha de auditoria.
+    for _ in 0..10 {
+        lab.epoch(&agent.fingerprint).await;
+    }
+    let audit = lab.audit(&org).await;
+    assert_eq!(
+        audit
+            .iter()
+            .filter(|a| *a == "agent.session_replaced")
+            .count(),
+        1,
+        "{audit:?}"
+    );
+    // Passada a hora, a proxima substituicao volta a ser auditada.
+    sqlx::query("UPDATE tarantula.agent_identities SET session_replaced_audited_at = clock_timestamp() - interval '2 hours' WHERE agent_instance_id=$1")
+        .bind(agent.id.as_slice())
+        .execute(&lab.ctx.db.migration)
+        .await
+        .unwrap();
+    lab.epoch(&agent.fingerprint).await;
+    let audit = lab.audit(&org).await;
+    assert_eq!(
+        audit
+            .iter()
+            .filter(|a| *a == "agent.session_replaced")
+            .count(),
+        2,
+        "{audit:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_console_revocation_locks_the_identity_first_and_clears_the_session() {
+    let Some(lab) = lab().await else { return };
+    let (org, _) = lab.org_with_admin().await;
+    let agent = lab.enroll(&org, "exclusive").await;
+    lab.epoch(&agent.fingerprint).await;
+    let active: Option<i64> = sqlx::query_scalar(
+        "SELECT active_session_epoch FROM tarantula.agent_identities WHERE agent_instance_id=$1",
+    )
+    .bind(agent.id.as_slice())
+    .fetch_one(&lab.ctx.db.migration)
+    .await
+    .unwrap();
+    assert!(active.is_some());
+
+    // Uma conexao segura a identidade (como uma renovacao ou um primeiro uso fariam); a revogacao
+    // do console espera por ela SEM ter travado o certificado antes (mesma ordem das demais
+    // rotinas): outra conexao ainda consegue travar o certificado.
+    let mut holder = lab.ctx.db.migration.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM tarantula.agent_identities WHERE agent_instance_id=$1 FOR UPDATE")
+        .bind(agent.id.as_slice())
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let (pool, fingerprint) = (lab.ctx.db.migration.clone(), agent.fingerprint.clone());
+    let revoke = tokio::spawn(async move {
+        sqlx::query_scalar::<_, bool>("SELECT tarantula.revoke_agent_certificate_console($1)")
+            .bind(fingerprint)
+            .fetch_one(&pool)
+            .await
+    });
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(!revoke.is_finished(), "espera a identidade");
+    let mut probe = lab.ctx.db.migration.begin().await.unwrap();
+    sqlx::query(
+        "SELECT 1 FROM tarantula.agent_certificates WHERE cert_sha256=$1 FOR UPDATE NOWAIT",
+    )
+    .bind(&agent.fingerprint)
+    .execute(&mut *probe)
+    .await
+    .expect("o certificado nao foi travado antes da identidade");
+    probe.rollback().await.unwrap();
+    holder.commit().await.unwrap();
+    assert!(revoke.await.unwrap().unwrap());
+
+    let active: Option<i64> = sqlx::query_scalar(
+        "SELECT active_session_epoch FROM tarantula.agent_identities WHERE agent_instance_id=$1",
+    )
+    .bind(agent.id.as_slice())
+    .fetch_one(&lab.ctx.db.migration)
+    .await
+    .unwrap();
+    assert_eq!(active, None, "a sessao em andamento foi limpa");
+    assert_eq!(lab.cert_row(&agent.fingerprint).await.0, "revoked");
+}

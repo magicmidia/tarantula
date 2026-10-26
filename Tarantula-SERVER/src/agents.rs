@@ -9,14 +9,17 @@ use std::{
 };
 
 use crate::agent_lifecycle::{
-    GrantedSession, RenewalError, RenewingSession, SessionStart, SessionState, begin_session,
-    consume_binding_grant, diagnose_session, end_session, renew_certificate,
+    GrantedSession, RenewalDenial, RenewalError, RenewingSession, SessionStart, SessionState,
+    begin_session, consume_binding_grant, diagnose_session, end_session, renew_certificate,
 };
 use crate::artifacts::{ArtifactError, ArtifactStore, MAX_EVENT_PAYLOAD_BYTES};
 use crate::pki::{PkiAuthority, PkiMode};
 use ring::digest::{SHA256, digest};
 use sqlx::PgPool;
-use std::sync::Arc;
+use std::sync::{
+    Arc,
+    atomic::{AtomicU32, Ordering},
+};
 use tarantula_contracts::agent_session::{
     AgentEvent, AgentFrame, AgentHello, DurableReceipt, HeartbeatResponse, RenewalRequest,
     RenewalResponse, ServerFrame, SessionAccepted, SessionErrorCode, SessionRejected,
@@ -98,10 +101,17 @@ struct SessionContext {
     boot_id: Vec<u8>,
     /// Versao menor negociada: a renovacao (v1.1) so existe a partir da 1.
     negotiated_minor: u32,
+    /// Pedidos de renovacao recusados nesta sessao: a terceira recusa encerra a sessao.
+    renewals_refused: AtomicU32,
 }
+
+/// Recusas de renovacao toleradas por sessao (cada pedido recusado ainda custa uma assinatura).
+const MAX_RENEWAL_REFUSALS: u32 = 3;
 
 enum Step {
     Reply(Result<ServerFrame, Status>),
+    /// Responde e encerra o fluxo (renovacao emitida: o AGENT volta com a folha nova; ou recusas demais).
+    ReplyThenEnd(ServerFrame),
     /// A sessao nao vale mais: rejeicao tipada e fim do fluxo.
     End(SessionState),
 }
@@ -125,9 +135,16 @@ impl agent_session_server::AgentSession for AgentSessionService {
             ));
         };
         validate_hello(&hello.agent_instance_id, &hello)?;
+        let negotiated_minor = hello.protocol_minor.min(PROTOCOL_MINOR);
         let session = match self.open_session(&certificate_hash, &mut hello).await {
             Ok(session) => session,
             Err(OpenFailure::Status(status)) => return Err(status),
+            // Cliente 1.0 nao conhece quadros tipados de encerramento: mantem o erro gRPC da 1.0.
+            Err(OpenFailure::Rejected(_)) if negotiated_minor == 0 => {
+                return Err(Status::unauthenticated(
+                    "agent certificate is not enrolled or has been revoked",
+                ));
+            }
             Err(OpenFailure::Rejected(state)) => return rejected_stream(state),
         };
         validate_hello(&session.agent_id, &hello)?;
@@ -136,7 +153,6 @@ impl agent_session_server::AgentSession for AgentSessionService {
 
         let session_epoch = u64::try_from(session.epoch)
             .map_err(|_| Status::internal("invalid session epoch in agent registry"))?;
-        let negotiated_minor = hello.protocol_minor.min(PROTOCOL_MINOR);
         let status_schedules = load_assigned_status_schedules(
             &self.database,
             &session.agent_id,
@@ -168,6 +184,7 @@ impl agent_session_server::AgentSession for AgentSessionService {
             certificate_not_after: session.not_after_unix,
             boot_id: hello.boot_id,
             negotiated_minor,
+            renewals_refused: AtomicU32::new(0),
         };
         tokio::spawn(async move {
             while let Some(frame) = inbound.message().await.transpose() {
@@ -189,8 +206,19 @@ impl agent_session_server::AgentSession for AgentSessionService {
                             break;
                         }
                     }
+                    Step::ReplyThenEnd(frame) => {
+                        let _ = outbound.send(Ok(frame)).await;
+                        break;
+                    }
                     Step::End(state) => {
-                        if let Some((code, retryable, message)) = state.rejection() {
+                        if context.negotiated_minor == 0 {
+                            // Sessao 1.0: o encerramento e o erro gRPC que ela sempre teve.
+                            let _ = outbound
+                                .send(Err(Status::unauthenticated(
+                                    "agent session is no longer valid",
+                                )))
+                                .await;
+                        } else if let Some((code, retryable, message)) = state.rejection() {
                             let _ = outbound
                                 .send(Ok(rejected_event(code, retryable, message)))
                                 .await;
@@ -262,21 +290,21 @@ impl AgentSessionService {
                 self.authenticate(certificate_hash).await
             }
             PkiMode::Managed => {
-                let session = self.authenticate(certificate_hash).await?;
+                // O grant e conferido ANTES de tomar o epoch: um token errado nao derruba a sessao
+                // que o proprio AGENT ja tem aberta (a rotina confere identidade, folha e modo).
                 let added = consume_binding_grant(
                     &self.database,
                     &token_hash,
-                    &session.agent_id,
+                    &hello.agent_instance_id,
                     certificate_hash,
                     &organization_id,
                 )
                 .await
                 .map_err(|_| Status::unavailable("agent enrollment could not be committed"))?;
-                if added {
-                    Ok(session)
-                } else {
-                    Err(grant_denied().into())
+                if !added {
+                    return Err(grant_denied().into());
                 }
+                self.authenticate(certificate_hash).await
             }
         }
     }
@@ -338,7 +366,7 @@ impl SessionContext {
                 }
                 Step::Reply(response)
             }
-            Some(agent_frame::Body::Renewal(request)) => Step::Reply(self.renew(request).await),
+            Some(agent_frame::Body::Renewal(request)) => self.renew_step(request).await,
             Some(agent_frame::Body::Hello(_)) | None => Step::Reply(Err(Status::invalid_argument(
                 "hello is valid only as the first frame",
             ))),
@@ -362,6 +390,29 @@ impl SessionContext {
             None => Step::Reply(Err(Status::unavailable("agent session check failed"))),
             Some(SessionState::Current) => Step::End(SessionState::SessionReplaced),
             Some(state) => Step::End(state),
+        }
+    }
+
+    /// Aplica a regra de sessao ao resultado da renovacao: emitida encerra a sessao (o AGENT volta
+    /// com a folha nova); a terceira recusa tambem.
+    async fn renew_step(&self, request: RenewalRequest) -> Step {
+        let reply = self.renew(request).await;
+        let Ok(frame) = reply else {
+            return Step::Reply(reply);
+        };
+        match &frame.body {
+            Some(server_frame::Body::Renewal(_)) => Step::ReplyThenEnd(frame),
+            Some(server_frame::Body::Rejected(rejected))
+                if rejected.code == SessionErrorCode::SessionErrorRenewalDenied as i32 =>
+            {
+                let refused = self.renewals_refused.fetch_add(1, Ordering::SeqCst) + 1;
+                if refused >= MAX_RENEWAL_REFUSALS {
+                    Step::ReplyThenEnd(frame)
+                } else {
+                    Step::Reply(Ok(frame))
+                }
+            }
+            _ => Step::Reply(Ok(frame)),
         }
     }
 
@@ -389,6 +440,13 @@ impl SessionContext {
         ) else {
             return Ok(retryable_renewal_rejection());
         };
+        // Janela fechada: recusa na memoria, sem assinar nada nem tocar o banco.
+        if self
+            .certificate_not_after
+            .is_some_and(|not_after| not_after - now > policy.window_seconds)
+        {
+            return denied(RenewalDenial::WindowNotOpen.message());
+        }
         match renew_certificate(
             &self.database,
             &policy.authority,

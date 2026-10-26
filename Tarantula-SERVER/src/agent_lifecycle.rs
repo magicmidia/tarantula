@@ -192,6 +192,8 @@ pub enum RenewalDenial {
     /// A chave ja foi emitida (para esta ou outra identidade) ou e a da propria sessao.
     KeyReused,
     InvalidValidity,
+    /// A folha guardada (resposta perdida) deixou de passar no verificador do handshake.
+    Unverifiable,
 }
 
 impl RenewalDenial {
@@ -207,6 +209,7 @@ impl RenewalDenial {
             Self::WindowNotOpen => "The renewal window is not open yet.",
             Self::KeyReused => "The renewal needs a new key pair.",
             Self::InvalidValidity => "The issued validity is outside the policy.",
+            Self::Unverifiable => "The stored certificate no longer verifies: request another one.",
         }
     }
 
@@ -279,7 +282,7 @@ pub async fn renew_certificate(
                         // recuperada que venceu nao e entregue.
                         authority
                             .verify_leaf(&der, now_unix)
-                            .map_err(|_| RenewalError::Denied(RenewalDenial::CertificateExpired))?;
+                            .map_err(|_| RenewalError::Denied(RenewalDenial::Unverifiable))?;
                         let parsed = cert::parse(&der).map_err(|_| RenewalError::Unavailable)?;
                         Ok(RenewedLeaf {
                             chain_pem: authority.chain_pem(&der),

@@ -638,7 +638,16 @@ async fn a_session_renews_the_leaf_with_a_new_key_and_only_its_first_use_superse
         .unwrap();
     assert_eq!((status.as_str(), used), ("active", false));
 
-    // Ate a folha nova ser usada, a antiga e a sessao dela seguem valendo.
+    // Emitida a renovacao, o SERVER encerra a sessao (o AGENT volta com a folha nova); ate a nova ser
+    // usada, a antiga segue autenticando e abre outra sessao.
+    assert!(
+        old_session.1.message().await.unwrap().is_none(),
+        "a sessao termina depois da renovacao emitida"
+    );
+    let mut old_session = open_session(&server, &agent.identity, id, &[], 1, Vec::new())
+        .await
+        .unwrap();
+    accepted(&mut old_session).await;
     old_session.0.send(heartbeat(1)).await.unwrap();
     assert!(matches!(
         old_session.1.message().await.unwrap().unwrap().body,
@@ -742,7 +751,8 @@ async fn renewal_is_denied_when_not_negotiated_outside_the_window_or_malformed_a
     .await;
     let agent = enroll_agent(&server, &token, id).await;
 
-    // Janela fechada (~180 dias restantes).
+    // Janela fechada (~180 dias restantes): a recusa vem da memoria, ANTES de olhar o pedido (um CSR
+    // ilegivel tambem recebe a resposta da janela, o que prova que nada foi lido nem assinado).
     let mut session = open_session(&server, &agent.identity, id, &[], 1, Vec::new())
         .await
         .unwrap();
@@ -757,25 +767,43 @@ async fn renewal_is_denied_when_not_negotiated_outside_the_window_or_malformed_a
         }
         other => panic!("RENEWAL_DENIED esperado, veio {other:?}"),
     };
-    let (_, csr_pem) = new_key_and_csr();
-    session.0.send(renewal(csr_pem)).await.unwrap();
-    assert!(denied(session.1.message().await.unwrap().unwrap().body).contains("window"));
-
-    // CSR grande demais e ilegivel: negados, sem derrubar a sessao.
-    set_not_after(&database, &agent.fingerprint, "30 days").await;
-    session.0.send(renewal("A".repeat(9_000))).await.unwrap();
-    denied(session.1.message().await.unwrap().unwrap().body);
     session
         .0
         .send(renewal("not a csr".to_owned()))
         .await
         .unwrap();
+    assert!(denied(session.1.message().await.unwrap().unwrap().body).contains("window"));
+    let (_, csr_pem) = new_key_and_csr();
+    session.0.send(renewal(csr_pem)).await.unwrap();
+    assert!(denied(session.1.message().await.unwrap().unwrap().body).contains("window"));
+
+    // Dentro da janela: CSR grande demais e ilegivel sao negados sem derrubar a sessao ...
+    set_not_after(&database, &agent.fingerprint, "30 days").await;
+    drop(session);
+    let mut session = open_session(&server, &agent.identity, id, &[], 1, Vec::new())
+        .await
+        .unwrap();
+    accepted(&mut session).await;
+    session.0.send(renewal("A".repeat(9_000))).await.unwrap();
     denied(session.1.message().await.unwrap().unwrap().body);
     session.0.send(heartbeat(1)).await.unwrap();
     assert!(matches!(
         session.1.message().await.unwrap().unwrap().body,
         Some(server_frame::Body::Heartbeat(_))
     ));
+    session
+        .0
+        .send(renewal("not a csr".to_owned()))
+        .await
+        .unwrap();
+    denied(session.1.message().await.unwrap().unwrap().body);
+    // ... mas a terceira recusa da sessao a encerra (cada pedido recusado custa uma assinatura).
+    session.0.send(renewal("garbage".to_owned())).await.unwrap();
+    denied(session.1.message().await.unwrap().unwrap().body);
+    assert!(
+        session.1.message().await.unwrap().is_none(),
+        "tres recusas encerram a sessao"
+    );
     let generations: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM tarantula.agent_certificates WHERE agent_instance_id=$1",
     )
@@ -1170,6 +1198,102 @@ async fn an_expired_certificate_needs_reenrollment_and_the_id_and_spool_survive_
         rejected(&mut old).await.code,
         SessionErrorCode::SessionErrorCertificateRevoked as i32
     );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_protocol_1_0_client_keeps_the_grpc_errors_it_always_had() {
+    let Some(database) = test_database().await else {
+        return;
+    };
+    let fixture = fixture(&database).await;
+    let server = start_server(&database, true).await;
+    let id = random::<16>();
+    let token = new_grant(
+        &database,
+        &fixture,
+        GrantSpec {
+            organization_id: &fixture.organization_id,
+            binding_mode: "exclusive",
+            reenrollment_of: None,
+        },
+    )
+    .await;
+    let agent = enroll_agent(&server, &token, id).await;
+    let mut session = open_session(&server, &agent.identity, id, &[], 0, Vec::new())
+        .await
+        .unwrap();
+    assert_eq!(accepted(&mut session).await, 0);
+    // Revogada a folha, a sessao 1.0 cai com erro gRPC (sem quadro tipado que ela nao entende) ...
+    sqlx::query("UPDATE tarantula.agent_certificates SET status='revoked', revoked_at=clock_timestamp() WHERE cert_sha256=$1")
+        .bind(&agent.fingerprint)
+        .execute(&database.migration)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tarantula.agent_identities SET session_epoch=session_epoch+1 WHERE agent_instance_id=$1")
+        .bind(id.as_slice())
+        .execute(&database.migration)
+        .await
+        .unwrap();
+    session.0.send(heartbeat(1)).await.unwrap();
+    assert!(session.1.message().await.is_err());
+    // ... e a abertura com a folha revogada e o erro de autenticacao da 1.0.
+    let error = open_session(&server, &agent.identity, id, &[], 0, Vec::new())
+        .await
+        .map(|_| ())
+        .expect_err("folha revogada nao abre sessao 1.0");
+    assert_eq!(error.code(), tonic::Code::Unauthenticated);
+    drop(session);
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_wrong_hello_token_does_not_drop_the_agents_own_open_session() {
+    let Some(database) = test_database().await else {
+        return;
+    };
+    let fixture = fixture(&database).await;
+    let organization_b = another_organization(&database).await;
+    let server = start_server(&database, true).await;
+    let id = random::<16>();
+    let token = new_grant(
+        &database,
+        &fixture,
+        GrantSpec {
+            organization_id: &fixture.organization_id,
+            binding_mode: "shared",
+            reenrollment_of: None,
+        },
+    )
+    .await;
+    let agent = enroll_agent(&server, &token, id).await;
+    let mut session = open_session(&server, &agent.identity, id, &[], 1, Vec::new())
+        .await
+        .unwrap();
+    accepted(&mut session).await;
+    // Um token bem formado mas desconhecido: recusado antes de tomar o epoch.
+    let bogus = format!("TARENR_{}", hex(&random::<32>()));
+    let error = open_session(
+        &server,
+        &agent.identity,
+        id,
+        &[&organization_b],
+        1,
+        bogus.into_bytes(),
+    )
+    .await
+    .map(|_| ())
+    .expect_err("token desconhecido");
+    assert_eq!(error.code(), tonic::Code::Unauthenticated);
+    session.0.send(heartbeat(1)).await.unwrap();
+    assert!(
+        matches!(
+            session.1.message().await.unwrap().unwrap().body,
+            Some(server_frame::Body::Heartbeat(_))
+        ),
+        "a sessao do proprio AGENT segue valendo"
+    );
+    drop(session);
     server.shutdown().await;
 }
 

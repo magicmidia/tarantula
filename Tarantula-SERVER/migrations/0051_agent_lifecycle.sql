@@ -14,7 +14,10 @@ ALTER TABLE tarantula.agent_identities
     ADD COLUMN binding_mode text NOT NULL DEFAULT 'exclusive'
         CONSTRAINT agent_identities_binding_mode CHECK (binding_mode IN ('exclusive', 'shared')),
     -- Epoch of the session in progress (NULL when none): lets a new session audit that it replaced one.
-    ADD COLUMN active_session_epoch bigint;
+    ADD COLUMN active_session_epoch bigint,
+    -- Last time a session replacement was audited: at most one audit per hour per identity, so a
+    -- flapping or hostile client cannot flood the trail (nor, on a shared AGENT, N rows per hello).
+    ADD COLUMN session_replaced_audited_at timestamptz;
 
 -- An identity that already serves more than one organization is shared (DEC-091 allowed it).
 UPDATE tarantula.agent_identities identity
@@ -376,10 +379,15 @@ BEGIN
         UPDATE tarantula.agent_identities identity
         SET session_epoch = next_epoch, active_session_epoch = next_epoch, last_seen_at = clock_timestamp()
         WHERE identity.agent_instance_id = identity_row.agent_instance_id;
-        IF identity_row.active_session_epoch IS NOT NULL THEN
+        IF identity_row.active_session_epoch IS NOT NULL AND (
+               identity_row.session_replaced_audited_at IS NULL
+               OR identity_row.session_replaced_audited_at < clock_timestamp() - interval '1 hour') THEN
             PERFORM tarantula.audit_agent_lifecycle(identity_row.agent_instance_id, 'agent.session_replaced', 'completed', NULL,
                 jsonb_build_object('previous_epoch', identity_row.active_session_epoch, 'epoch', next_epoch,
                                    'cert_sha256', encode(target_fingerprint, 'hex')));
+            UPDATE tarantula.agent_identities identity
+            SET session_replaced_audited_at = clock_timestamp()
+            WHERE identity.agent_instance_id = identity_row.agent_instance_id;
         END IF;
         session_outcome := 'ok';
         new_session_epoch := next_epoch;
@@ -1194,3 +1202,50 @@ END
 $$;
 REVOKE ALL ON FUNCTION tarantula.consume_managed_binding_grant(bytea, bytea, bytea, text) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION tarantula.consume_managed_binding_grant(bytea, bytea, bytea, text) TO tarantula_runtime;
+
+-- ---------------------------------------------------------------------------------------------
+-- 8. Console revocation of one certificate (`tarantula-server pki revoke`)
+-- ---------------------------------------------------------------------------------------------
+
+-- Same contract as 0050, plus the lock order of every other routine of the lifecycle: the IDENTITY row
+-- is locked FIRST (from the owner of the certificate), then the certificate is changed. Without it a
+-- console revocation racing a renewal or a first use (which lock the identity and then touch the
+-- certificates) could deadlock. The session in progress is also cleared.
+CREATE OR REPLACE FUNCTION tarantula.revoke_agent_certificate_console(target_fingerprint bytea)
+RETURNS boolean
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, tarantula AS $$
+DECLARE
+    prior_global text := current_setting('tarantula.global_administrator', true);
+    owner_agent bytea;
+    revoked_row tarantula.agent_certificates%ROWTYPE;
+    revoked boolean;
+BEGIN
+    IF target_fingerprint IS NULL OR octet_length(target_fingerprint) <> 32 THEN
+        RAISE EXCEPTION 'invalid certificate fingerprint' USING ERRCODE = '22023';
+    END IF;
+    PERFORM set_config('tarantula.global_administrator', 'true', true);
+    SELECT certificate.agent_instance_id INTO owner_agent
+    FROM tarantula.agent_certificates certificate WHERE certificate.cert_sha256 = target_fingerprint;
+    IF owner_agent IS NOT NULL THEN
+        PERFORM 1 FROM tarantula.agent_identities identity
+        WHERE identity.agent_instance_id = owner_agent FOR UPDATE;
+    END IF;
+    UPDATE tarantula.agent_certificates certificate
+    SET status = 'revoked', revoked_at = clock_timestamp()
+    WHERE certificate.cert_sha256 = target_fingerprint AND certificate.status <> 'revoked'
+    RETURNING certificate.* INTO revoked_row;
+    revoked := FOUND;
+    IF revoked THEN
+        UPDATE tarantula.agent_identities identity
+        SET session_epoch = identity.session_epoch + 1, active_session_epoch = NULL
+        WHERE identity.agent_instance_id = revoked_row.agent_instance_id;
+        INSERT INTO tarantula.audit_events(actor_user_id, organization_id, action, outcome, correlation_id, details)
+        VALUES (NULL, NULL, 'agent.certificate_revoked', 'completed', gen_random_uuid()::text,
+                jsonb_build_object('actor', 'console',
+                                   'cert_sha256', encode(revoked_row.cert_sha256, 'hex'),
+                                   'agent_instance_id', encode(revoked_row.agent_instance_id, 'hex')));
+    END IF;
+    PERFORM set_config('tarantula.global_administrator', COALESCE(prior_global, ''), true);
+    RETURN revoked;
+END
+$$;
