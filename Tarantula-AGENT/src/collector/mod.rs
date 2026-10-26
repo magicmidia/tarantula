@@ -16,6 +16,7 @@ mod expect;
 mod facts;
 pub mod host_keys;
 mod normalize;
+pub mod rest;
 mod sanitize;
 pub mod snmp;
 pub mod ssh;
