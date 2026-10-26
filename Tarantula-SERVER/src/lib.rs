@@ -17,6 +17,7 @@ pub mod credential_profiles;
 pub mod credentials;
 pub mod diff;
 pub mod diff_api;
+pub mod host_keys;
 pub mod http;
 pub mod instance;
 pub mod models;

@@ -77,6 +77,7 @@ async fn an_unknown_host_key_is_refused_before_any_credential_and_reported() {
     let Some(lab) = lab(&[PORT_CISCO_IOS]) else {
         return;
     };
+    let _serial = serial().await;
     let dir = tempfile::tempdir().expect("dir");
     let store = open_store(dir.path()).await;
     let config = config(PORT_CISCO_IOS);
@@ -106,6 +107,7 @@ async fn an_approved_key_collects_the_running_config_equal_to_the_fixture() {
     let Some(lab) = lab(&[PORT_CISCO_IOS]) else {
         return;
     };
+    let _serial = serial().await;
     let dir = tempfile::tempdir().expect("dir");
     let store = open_store(dir.path()).await;
     let config = config(PORT_CISCO_IOS);
@@ -151,6 +153,7 @@ async fn wrong_passwords_are_counted_and_stop_at_the_limit_without_locking_the_d
     let Some(lab) = lab(&[PORT_CISCO_IOS]) else {
         return;
     };
+    let _serial = serial().await;
     let dir = tempfile::tempdir().expect("dir");
     let store = open_store(dir.path()).await;
     let config = config(PORT_CISCO_IOS);
@@ -235,6 +238,7 @@ async fn a_changed_host_key_is_refused_alerted_and_never_authenticates() {
     let Some(lab) = lab(&[PORT_CISCO_IOS, PORT_FORTIOS]) else {
         return;
     };
+    let _serial = serial().await;
     let dir = tempfile::tempdir().expect("dir");
     let store = open_store(dir.path()).await;
     // A chave aprovada do ativo e a da persona IOS; "o equipamento" passa a apresentar a da FortiOS
@@ -297,6 +301,7 @@ async fn accept_first_report_pins_a_candidate_but_never_collects() {
     let Some(lab) = lab(&[PORT_CISCO_IOS, PORT_FORTIOS]) else {
         return;
     };
+    let _serial = serial().await;
     let dir = tempfile::tempdir().expect("dir");
     let store = open_store(dir.path()).await;
     let policy = HostKeyPolicy::AcceptFirstReport;
@@ -338,6 +343,7 @@ async fn a_revoked_key_is_refused_even_though_it_was_once_approved() {
     let Some(lab) = lab(&[PORT_CISCO_IOS]) else {
         return;
     };
+    let _serial = serial().await;
     let dir = tempfile::tempdir().expect("dir");
     let store = open_store(dir.path()).await;
     let config = config(PORT_CISCO_IOS);
@@ -372,6 +378,7 @@ async fn algorithms_outside_the_list_are_refused_and_legacy_needs_the_opt_in() {
     let Some(lab) = lab(&[PORT_CISCO_IOS, PORT_CISCO_LEGACY]) else {
         return;
     };
+    let _serial = serial().await;
     let dir = tempfile::tempdir().expect("dir");
     let store = open_store(dir.path()).await;
 
@@ -445,6 +452,7 @@ async fn public_key_authentication_works_and_the_password_is_refused_by_the_key_
     let Some(lab) = lab(&[PORT_JUNOS]) else {
         return;
     };
+    let _serial = serial().await;
     let dir = tempfile::tempdir().expect("dir");
     let store = open_store(dir.path()).await;
     let config = config(PORT_JUNOS);
@@ -495,6 +503,7 @@ async fn reads_are_cancel_safe_bounded_and_end_with_closed() {
     let Some(lab) = lab(&[PORT_CISCO_IOS]) else {
         return;
     };
+    let _serial = serial().await;
     let dir = tempfile::tempdir().expect("dir");
     let store = open_store(dir.path()).await;
     let config = config(PORT_CISCO_IOS);

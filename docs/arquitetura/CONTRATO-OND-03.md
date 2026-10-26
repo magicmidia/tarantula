@@ -289,6 +289,23 @@ da chave.
 - (Os textos originais de B4 a B6 da revisão não estavam à mão de quem os registrou: se o Sênior os redigiu de outro modo, esta lista deve
   ser conferida contra o relatório dela.)
 
+## SSH e chaves de host (03-T5)
+
+Escopo: transporte SSH do coletor no AGENT (`Tarantula-AGENT/src/collector/{ssh,host_keys}.rs`, migração SQLite `0008_ssh_host_keys.sql`) e o
+registro das chaves de host no SERVER (`src/host_keys.rs`, migração `0100_asset_host_keys.sql`, `protocol/admin.openapi.yaml`). Detalhes, limites e
+provas: [agent-ssh.md](../desenvolvimento/agent-ssh.md). Dependência nova (P-01, DEC-127): `russh` 0.63.3 com o backend `ring`.
+
+| Ponto | Contrato |
+|---|---|
+| Identidade da chave | Impressão digital SHA-256 da chave pública no formato do OpenSSH (`SHA256:` + 43 caracteres base64); a chave pública não é guardada |
+| Estados | `candidate` (vista, sem decisão), `approved`, `revoked` (final). No máximo uma aprovada por ativo e algoritmo; aprovar outra do mesmo algoritmo revoga a anterior na mesma transação; no máximo 8 candidatas por ativo |
+| Confiança no AGENT | Só chave `approved` com a MESMA impressão digital; qualquer outra (candidata, revogada, de outro algoritmo, desconhecida) é recusada ANTES da autenticação, então a credencial nunca sai |
+| Mudança | Chave diferente da aprovada (ou da candidata fixada, política `accept_first_report`) = mudança: a conexão falha, a chave nova vira candidata e há alerta (AGENT: `host_key_alerts`; SERVER: auditoria `asset_host_key.changed`) |
+| Política sem chave aprovada (por ativo) | `deny` (padrão): recusa e reporta a chave vista. `accept_first_report`: guarda a primeira como candidata FIXADA e reporta; também não coleta até um administrador aprovar |
+| API | `GET/POST /organizations/{o}/assets/{a}/host-keys` e `PATCH .../host-keys/{k}` (`If-Match`); `HostKeyRead`/`HostKeyManage` = somente administrador da organização e administrador global (acesso sem vínculo auditado); operador e leitor recebem `403`, administrador de outra organização `404` |
+| Auditoria (sem segredo) | `asset_host_key.candidate_registered`, `.changed`, `.approved`, `.revoked`, `.replaced`, `.revoked_seen`; leitura sem vínculo: `.listed` |
+| Lacuna | A chave aprovada chega ao AGENT pelo pacote assinado e o AGENT reporta candidatas/alertas pela sessão: 02-T13/03-T13. Até lá o SQLite do AGENT é alimentado por `host_keys::install` e o que falta entregar fica em `pending_reports` |
+
 ## Diff de texto (03-T15)
 
 Fontes: [DECISOES](../DECISOES.md) DEC-027, 105, 114 (P-01), 118, 126 (#4), 127 (P-14); [roadmap](../superpowers/plans/2026-10-22-roadmap-produto-completo.md) 3.3 (Diff). Código: [`src/diff.rs`](../../Tarantula-SERVER/src/diff.rs) (motor puro), [`src/diff_api.rs`](../../Tarantula-SERVER/src/diff_api.rs) (rota). Contrato HTTP: [`admin.openapi.yaml`](../../Tarantula-SERVER/protocol/admin.openapi.yaml), `POST /organizations/{organizationId}/diff`. **Esta etapa não toca o armazenamento de versões** (03-T12 ainda não existe): os dois textos vão no corpo. A comparação de versões e entre equipamentos (`/assets/{a}/versions[/{v}]`, `/diff` com referências) chamará a mesma função e acrescentará o contrato de referência a versões depois.

@@ -24,6 +24,14 @@ use tarantula_agent::{
 };
 use zeroize::Zeroizing;
 
+/// Os testes de laboratorio rodam um de cada vez: o `sshd` das personas limita conexoes simultaneas
+/// ainda sem autenticar (`MaxStartups`) e as personas sao compartilhadas com outras suites.
+static LAB_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+pub async fn serial() -> tokio::sync::MutexGuard<'static, ()> {
+    LAB_LOCK.lock().await
+}
+
 pub const ORG: &str = "org-ssh";
 pub const ASSET: &str = "asset-1";
 pub const NOW: i64 = 1_800_000_000;

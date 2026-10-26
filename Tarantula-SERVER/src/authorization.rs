@@ -75,6 +75,12 @@ pub enum Capability {
     CredentialRead,
     /// Creating, editing, rotating the secret of, deleting and linking credential profiles.
     CredentialManage,
+    /// Seeing the SSH host keys the AGENTs reported for an asset and which one is approved
+    /// (03-T5): administrators only.
+    HostKeyRead,
+    /// Registering a candidate key and approving or revoking one: the decision that lets the AGENT
+    /// hand a credential to a device. Administrators only.
+    HostKeyManage,
     CollectionRun,
     DiscoveryRun,
     TerminalOpen,
@@ -127,6 +133,8 @@ impl Capability {
             Self::AgentManage => "agent.manage",
             Self::CredentialRead => "credential.read",
             Self::CredentialManage => "credential.manage",
+            Self::HostKeyRead => "host_key.read",
+            Self::HostKeyManage => "host_key.manage",
             Self::CollectionRun => "collection.run",
             Self::DiscoveryRun => "discovery.run",
             Self::TerminalOpen => "terminal.open",
@@ -134,7 +142,7 @@ impl Capability {
         }
     }
 
-    pub const ALL: [Capability; 23] = [
+    pub const ALL: [Capability; 25] = [
         Self::AssetRead,
         Self::AssetCreate,
         Self::AssetUpdate,
@@ -154,6 +162,8 @@ impl Capability {
         Self::AgentManage,
         Self::CredentialRead,
         Self::CredentialManage,
+        Self::HostKeyRead,
+        Self::HostKeyManage,
         Self::CollectionRun,
         Self::DiscoveryRun,
         Self::TerminalOpen,
@@ -219,7 +229,8 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
         | (
             OrganizationAdministrator,
             SiteManage | StatusScheduleManage | OperatorGrantManage | MembershipManage
-            | PolicyManage | AuditRead | AgentManage | CredentialRead | CredentialManage,
+            | PolicyManage | AuditRead | AgentManage | CredentialRead | CredentialManage
+            | HostKeyRead | HostKeyManage,
         )
         | (Operator, AssetCreate | AssetUpdate) => RoleRule::Allowed,
         (Operator, AssetDelete | AssetRestore) => {

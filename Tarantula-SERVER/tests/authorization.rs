@@ -179,7 +179,12 @@ fn agents_are_visible_to_every_member_and_labelled_only_by_administrators() {
 
 #[test]
 fn credential_profiles_belong_to_organization_administrators_alone() {
-    for capability in [Capability::CredentialRead, Capability::CredentialManage] {
+    for capability in [
+        Capability::CredentialRead,
+        Capability::CredentialManage,
+        Capability::HostKeyRead,
+        Capability::HostKeyManage,
+    ] {
         assert_eq!(
             role_rule(OrganizationRole::OrganizationAdministrator, capability),
             RoleRule::Allowed

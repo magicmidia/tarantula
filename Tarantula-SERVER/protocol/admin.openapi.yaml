@@ -2289,6 +2289,119 @@ paths:
         '412': { $ref: '#/components/responses/Problem' }
         '428': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/assets/{assetId}/host-keys:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: assetId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listAssetHostKeys
+      summary: The SSH host keys seen for an asset (03-T5)
+      description: >-
+        Administrators only (`host_key.read`). `state` filters (`candidate`, `approved`, `revoked`). Ordered
+        by first sight; candidates are capped at 8 per asset and there is one approved key per algorithm, so
+        the answer is not paginated (200 at most). A logically deleted asset still lists its keys. A global
+        administrator reading without a vinculo leaves `asset_host_key.listed` (DEC-105). The AGENT trusts a
+        device only when the key it presents is `approved` here and copied to it (the signed package that
+        carries it is 02-T13/03-T13).
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: state, in: query, required: false, schema: { type: string, enum: [candidate, approved, revoked] } }
+      responses:
+        '200':
+          description: The keys.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: { type: array, maxItems: 200, items: { $ref: '#/components/schemas/AssetHostKey' } }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: registerAssetHostKey
+      summary: Register a host key seen on an asset as a candidate (03-T5)
+      description: >-
+        Administrators only (`host_key.manage`). The key is never trusted by being registered: it starts as
+        `candidate` and an administrator approves it. Registering a key that is already known only counts it
+        as seen again (`200`; the revision does not move). A key DIFFERENT from the approved one of the asset
+        (any algorithm) is a change: the response carries `changed_from` (the approved fingerprint) and the
+        audit trail gets `asset_host_key.changed`. A revoked key seen again leaves `asset_host_key.revoked_seen`.
+        The asset must exist and not be deleted (`404`). `409 too_many_host_keys`: 8 candidates are already
+        waiting. `errors.algorithm = mismatch`: the fingerprint is known with another algorithm.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AssetHostKeyInput' }
+      responses:
+        '200':
+          description: The key was already known; its sight counters moved.
+          headers:
+            ETag: { schema: { type: string, example: '"1"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AssetHostKeyRegistered' }
+        '201':
+          description: New candidate.
+          headers:
+            ETag: { schema: { type: string, example: '"1"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AssetHostKeyRegistered' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/assets/{assetId}/host-keys/{hostKeyId}:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: assetId, in: path, required: true, schema: { type: string } }
+      - { name: hostKeyId, in: path, required: true, schema: { type: string } }
+    patch:
+      operationId: decideAssetHostKey
+      summary: Approve or revoke a host key (03-T5)
+      description: >-
+        Administrators only (`host_key.manage`). `candidate` to `approved` or `revoked`, `approved` to
+        `revoked`; `revoked` is final and a repeated state is `409 host_key_invalid_transition`. Approving a
+        key revokes, in the same transaction, the approved key of the same algorithm (audit
+        `asset_host_key.replaced`). The acting administrator is recorded from the session, never from the
+        request. Approving needs an asset that is not deleted; revoking does not.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AssetHostKeyDecision' }
+      responses:
+        '200':
+          description: Decision recorded; the revision is incremented.
+          headers:
+            ETag: { schema: { type: string, example: '"2"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AssetHostKey' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
   /organizations/{organizationId}/agents:
     parameters:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
@@ -3305,6 +3418,43 @@ components:
       required: [priority]
       properties:
         priority: { type: integer, minimum: 1, maximum: 100 }
+    AssetHostKey:
+      type: object
+      required: [id, asset_id, algorithm, fingerprint, state, approved_by, approved_at_unix_seconds, revoked_by, revoked_at_unix_seconds, first_seen_at_unix_seconds, last_seen_at_unix_seconds, seen_count, revision]
+      properties:
+        id: { type: string }
+        asset_id: { type: string }
+        algorithm: { type: string, pattern: '^[a-z0-9][a-z0-9@._-]{0,63}$', example: ssh-ed25519 }
+        fingerprint: { type: string, pattern: '^SHA256:[A-Za-z0-9+/]{43}$', description: 'SHA-256 of the public key in the shape of ssh-keygen -lf. The public key itself is not stored.' }
+        state: { type: string, enum: [candidate, approved, revoked] }
+        approved_by: { type: [string, 'null'], description: 'User id of the administrator who approved.' }
+        approved_at_unix_seconds: { type: [integer, 'null'] }
+        revoked_by: { type: [string, 'null'] }
+        revoked_at_unix_seconds: { type: [integer, 'null'] }
+        first_seen_at_unix_seconds: { type: integer }
+        last_seen_at_unix_seconds: { type: integer }
+        seen_count: { type: integer, minimum: 1 }
+        revision: { type: integer, description: 'Moves on decisions only (ETag), never on sightings.' }
+    AssetHostKeyRegistered:
+      allOf:
+        - { $ref: '#/components/schemas/AssetHostKey' }
+        - type: object
+          required: [changed_from]
+          properties:
+            changed_from: { type: [string, 'null'], description: 'The approved fingerprint this key differs from, when it is a change; null otherwise.' }
+    AssetHostKeyInput:
+      type: object
+      additionalProperties: false
+      required: [algorithm, fingerprint]
+      properties:
+        algorithm: { type: string, pattern: '^[a-z0-9][a-z0-9@._-]{0,63}$' }
+        fingerprint: { type: string, pattern: '^SHA256:[A-Za-z0-9+/]{43}$' }
+    AssetHostKeyDecision:
+      type: object
+      additionalProperties: false
+      required: [state]
+      properties:
+        state: { type: string, enum: [approved, revoked] }
     Agent:
       type: object
       required: [id, organization_id, label, binding_status, identity_status, bound_at_unix_seconds, binding_revoked_at_unix_seconds, presence, reported, revision]
