@@ -2274,6 +2274,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tarantula-device-model"
+version = "0.1.0"
+dependencies = [
+ "regex",
+ "ring",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "tarantula-server"
 version = "0.1.0"
 dependencies = [
@@ -2289,6 +2299,7 @@ dependencies = [
  "serde_json",
  "sqlx",
  "tarantula-contracts",
+ "tarantula-device-model",
  "tempfile",
  "tokio",
  "tokio-rustls",

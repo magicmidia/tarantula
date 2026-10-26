@@ -27,6 +27,7 @@ serde_json = "=1.0.154"
 sqlx = { version = "=0.9.0", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "migrate", "macros"] }
 tonic = { version = "=0.14.6", default-features = false, features = ["transport", "tls-ring", "tls-connect-info", "router", "codegen"] }
 tarantula-contracts = { path = "crates/contracts" }
+tarantula-device-model = { path = "crates/device-model" }
 tokio = { version = "=1.53.3", features = ["macros", "rt-multi-thread", "net", "signal", "sync", "time"] }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
 tokio-stream = "=0.1.19"
