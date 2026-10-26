@@ -96,7 +96,12 @@ fn compare_body(left: &str, right: &str) -> Value {
     json!({"representation":"normalized","left":left,"right":right})
 }
 
+// The server caps simultaneous comparisons process-wide (4 slots); the 429 test saturates them,
+// so every test of this file runs one at a time.
+static SERIAL: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 struct World {
+    _serial: tokio::sync::MutexGuard<'static, ()>,
     app: axum::Router,
     db: Db,
     org_a: String,
@@ -109,6 +114,7 @@ struct World {
 }
 
 async fn world() -> Option<World> {
+    let serial = SERIAL.lock().await;
     let db = database().await?;
     let app = app(db.runtime.clone());
     let mut users = Vec::new();
@@ -137,6 +143,7 @@ async fn world() -> Option<World> {
     member(&db.migration, &org_b, &users[4].0, "reader").await;
     let mut users = users.into_iter();
     Some(World {
+        _serial: serial,
         app,
         db,
         org_a,
