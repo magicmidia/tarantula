@@ -1481,6 +1481,14 @@ paths:
               additionalProperties: false
               properties:
                 expires_in_seconds: { type: integer, minimum: 60, maximum: 86400, default: 1800 }
+                binding_mode:
+                  type: string
+                  enum: [exclusive, shared]
+                  default: exclusive
+                  description: >-
+                    `shared` only when the grant declares it (P-24). The FIRST grant of an AGENT identity fixes its mode; a grant of
+                    another organization never changes it, and a second organization is added only when both the identity and the
+                    grant are `shared`.
       responses:
         '201':
           description: Grant created. The secret is present only in this response.

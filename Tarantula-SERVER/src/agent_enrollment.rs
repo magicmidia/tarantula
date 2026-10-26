@@ -42,10 +42,40 @@ pub fn routes() -> Router<AppState> {
         )
 }
 
+/// `shared` so se o grant declarar (P-24); o primeiro grant de uma identidade fixa o modo.
+#[derive(Clone, Copy, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum BindingMode {
+    Exclusive,
+    Shared,
+}
+
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct IssueGrantRequest {
     expires_in_seconds: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    binding_mode: Option<BindingMode>,
+}
+
+/// Segredo, identificador e hash de um grant novo (256 bits de segredo, DEC-089).
+pub(crate) struct GrantSecret {
+    pub(crate) grant_id: String,
+    pub(crate) token: Zeroizing<String>,
+    pub(crate) token_hash: Vec<u8>,
+}
+
+impl GrantSecret {
+    pub(crate) fn generate() -> Option<Self> {
+        let mut entropy = Zeroizing::new([0_u8; 48]);
+        SystemRandom::new().fill(&mut entropy[..]).ok()?;
+        let token = Zeroizing::new(format!("TARENR_{}", encode_hex(&entropy[..32])));
+        Some(Self {
+            grant_id: encode_hex(&entropy[32..]),
+            token_hash: digest(&SHA256, token.as_bytes()).as_ref().to_vec(),
+            token,
+        })
+    }
 }
 
 #[derive(Serialize)]
@@ -110,13 +140,11 @@ async fn issue_grant(
         &SHA256,
         &serde_json::to_vec(&request).map_err(|_| Problem::invalid_request())?,
     );
-    let mut entropy = Zeroizing::new([0_u8; 48]);
-    SystemRandom::new()
-        .fill(&mut entropy[..])
-        .map_err(|_| Problem::unavailable())?;
-    let grant_id = encode_hex(&entropy[32..]);
-    let secret = Zeroizing::new(format!("TARENR_{}", encode_hex(&entropy[..32])));
-    let secret_hash = digest(&SHA256, secret.as_bytes());
+    let GrantSecret {
+        grant_id,
+        token: secret,
+        token_hash: secret_hash,
+    } = GrantSecret::generate().ok_or_else(Problem::unavailable)?;
 
     let mut transaction = state
         .database
@@ -131,12 +159,23 @@ async fn issue_grant(
         .execute(&mut *transaction)
         .await
         .map_err(|_| Problem::unavailable())?;
+    if let Some(mode) = request.binding_mode {
+        // O modo declarado pelo grant (gatilho da 0051); sem ele vale `exclusive`.
+        sqlx::query("SELECT set_config('tarantula.binding_mode', $1, true)")
+            .bind(match mode {
+                BindingMode::Exclusive => "exclusive",
+                BindingMode::Shared => "shared",
+            })
+            .execute(&mut *transaction)
+            .await
+            .map_err(|_| Problem::unavailable())?;
+    }
     let result = sqlx::query_as::<_, (Option<String>, Option<i64>, Option<String>, bool, bool)>(
         "SELECT grant_id,expires_at_unix_seconds,current_status,created,request_conflict FROM tarantula.issue_agent_enrollment_grant($1,$2,$3,$4,$5,$6)",
     )
     .bind(&organization_id)
     .bind(&grant_id)
-    .bind(secret_hash.as_ref())
+    .bind(&secret_hash)
     .bind(i32::try_from(ttl).map_err(|_| Problem::invalid_request())?)
     .bind(key)
     .bind(request_hash.as_ref())
