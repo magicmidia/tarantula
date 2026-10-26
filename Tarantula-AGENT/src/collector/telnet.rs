@@ -501,6 +501,7 @@ mod tests {
         for _ in 0..3 {
             input.extend_from_slice(&[IAC, WILL, OPT_ECHO, IAC, WILL, OPT_SGA, IAC, DO, OPT_SGA]);
             input.extend_from_slice(&[IAC, DO, 31, IAC, DO, 24, IAC, WILL, 200, IAC, DO, 0]);
+            input.extend_from_slice(&[IAC, WILL, 31, IAC, WILL, 24, IAC, WILL, 0]);
         }
         let (result, data, replies) = feed_all(&input);
         assert_eq!(result, Ok(()));
@@ -511,6 +512,8 @@ mod tests {
                 IAC, DO, OPT_ECHO, IAC, DO, OPT_SGA, IAC, WILL, OPT_SGA, // aceitas
                 IAC, WONT, 31, IAC, WONT, 24, IAC, DONT, 200, IAC, WONT,
                 0, // recusadas, uma vez
+                IAC, DONT, 31, IAC, DONT, 24, IAC, DONT,
+                0, // o equipamento oferecendo NAWS/TTYPE/binario
             ]
         );
     }

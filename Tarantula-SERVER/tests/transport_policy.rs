@@ -210,9 +210,37 @@ async fn telnet_is_allowed_only_with_the_organization_and_the_asset_both_on() {
         .runtime_tx_with_session(&s.other_admin, false, &s.other_org)
         .await;
     assert!(!decide(&mut tx, &s.other_org, &foreign).await);
-    // Asking about an asset of org B inside org A never finds it either.
-    let mut tx = s.env.runtime_tx_with_session(&s.admin, false, &s.org).await;
-    assert!(!decide(&mut tx, &s.org, &foreign).await);
+    // Asking about an asset of org B inside org A never finds it either, not even for a global
+    // administrator (who sees every row) when the OTHER organization has both switches on.
+    for (person, global) in [(&s.admin, false), (&s.global, true)] {
+        let mut tx = s.env.runtime_tx_with_session(person, global, &s.org).await;
+        assert!(!decide(&mut tx, &s.org, &foreign).await);
+    }
+    let mut owner = s.env.owner().await;
+    sqlx::query("INSERT INTO tarantula.organization_transport_policy(organization_id,telnet_enabled) VALUES ($1,true)")
+        .bind(&s.other_org)
+        .execute(&mut *owner)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO tarantula.asset_transport_policy(organization_id,asset_id,telnet_enabled) VALUES ($1,$2,true)")
+        .bind(&s.other_org)
+        .bind(&foreign)
+        .execute(&mut *owner)
+        .await
+        .unwrap();
+    owner.commit().await.unwrap();
+    let mut tx = s
+        .env
+        .runtime_tx_with_session(&s.global, true, &s.other_org)
+        .await;
+    assert!(
+        decide(&mut tx, &s.other_org, &foreign).await,
+        "control: it is on in its own organization"
+    );
+    assert!(
+        !decide(&mut tx, &s.org, &foreign).await,
+        "but never through another organization"
+    );
 }
 
 #[tokio::test]
@@ -466,6 +494,12 @@ async fn revisions_and_idempotency_follow_the_house_rules() {
     assert_eq!((one.0, two.0), (StatusCode::OK, StatusCode::OK));
     assert_eq!(one.2, two.2);
     assert_eq!(s.get(&s.admin, &s.org_url()).await.2["revision"], 4);
+    // A stored record is only changed by the revision it holds (3 is stale now).
+    let stale_stored = s
+        .write("PUT", &s.org_url(), &s.admin, "\"3\"", on.clone())
+        .await;
+    assert_eq!(stale_stored.0, StatusCode::PRECONDITION_FAILED);
+    assert_eq!(s.get(&s.admin, &s.org_url()).await.2["revision"], 4);
     assert_eq!(
         send(json!({"telnet_enabled": false})).await.0,
         StatusCode::CONFLICT
@@ -479,9 +513,30 @@ async fn revisions_and_idempotency_follow_the_house_rules() {
         (StatusCode::OK, Some(2))
     );
     let stale = s
-        .write("PATCH", &s.asset_url(), &s.admin, "\"1\"", on)
+        .write("PATCH", &s.asset_url(), &s.admin, "\"1\"", on.clone())
         .await;
     assert_eq!(stale.0, StatusCode::PRECONDITION_FAILED);
+    let third = s
+        .write(
+            "PATCH",
+            &s.asset_url(),
+            &s.admin,
+            "\"2\"",
+            json!({"telnet_enabled": false}),
+        )
+        .await;
+    assert_eq!(
+        (third.0, third.2["revision"].as_i64()),
+        (StatusCode::OK, Some(3))
+    );
+    let stale_stored = s
+        .write("PATCH", &s.asset_url(), &s.admin, "\"2\"", on)
+        .await;
+    assert_eq!(stale_stored.0, StatusCode::PRECONDITION_FAILED);
+    assert_eq!(
+        s.get(&s.admin, &s.asset_url()).await.2["telnet_enabled"],
+        false
+    );
 }
 
 #[tokio::test]

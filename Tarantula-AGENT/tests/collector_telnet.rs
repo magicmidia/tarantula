@@ -546,6 +546,26 @@ async fn cancelling_reads_over_and_over_loses_no_byte_and_answers_each_option_on
 }
 
 #[tokio::test(start_paused = true)]
+async fn what_does_not_fit_the_requested_size_waits_in_the_transport_for_the_next_read() {
+    let (mut transport, mut peer) = memory_transport(1024);
+    peer.write_all(b"0123456789\xff\xffab").await.unwrap();
+    let mut data = Vec::new();
+    for _ in 0..5 {
+        data.extend(
+            transport
+                .read_chunk(3, Duration::from_secs(1))
+                .await
+                .unwrap(),
+        );
+    }
+    assert_eq!(data, b"0123456789\xffab");
+    assert_eq!(
+        transport.read_chunk(3, Duration::from_millis(10)).await,
+        Err(TransportError::Timeout)
+    );
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_cancelled_send_keeps_the_rest_queued_and_the_stream_stays_intact() {
     let (mut transport, mut peer) = memory_transport(8);
     // O par nao le: a escrita trava depois de 8 bytes e o futuro e descartado.
