@@ -132,7 +132,8 @@ async fn the_catalog_is_computed_from_the_enforced_role_table() {
     let data = reply.2["data"].as_array().unwrap();
     let find = |id: &str| data.iter().find(|role| role["id"] == id).unwrap();
 
-    // Global administrator: every capability, always audited (DEC-060).
+    // Global administrator: every capability, always audited (DEC-060); the four operations on
+    // equipment need an explicit grant from it too (DEC-126 #4), written out by hand here.
     let global = find("global_administrator");
     assert_eq!(
         global["permissions"].as_array().unwrap().len(),
@@ -141,9 +142,20 @@ async fn the_catalog_is_computed_from_the_enforced_role_table() {
     for capability in Capability::ALL {
         let entry = permission(global, capability.name())
             .unwrap_or_else(|| panic!("{} missing", capability.name()));
+        let operation = matches!(
+            capability.name(),
+            "collection.run" | "discovery.run" | "terminal.open" | "change.apply"
+        );
         assert_eq!(
             (entry["access"].as_str(), entry["audited"].as_bool()),
-            (Some("allowed"), Some(true)),
+            (
+                Some(if operation {
+                    "grant_required"
+                } else {
+                    "allowed"
+                }),
+                Some(true)
+            ),
             "{}",
             capability.name()
         );
@@ -208,6 +220,40 @@ async fn the_catalog_is_computed_from_the_enforced_role_table() {
         permission(operator, "policy.manage").is_none(),
         "operators configure no policies"
     );
+    // DEC-126 #4: the organization administrator operates equipment only with a grant, like the
+    // operator; nothing about operations is `allowed` for any role.
+    for operation in [
+        "collection.run",
+        "discovery.run",
+        "terminal.open",
+        "change.apply",
+    ] {
+        for catalog_id in ["organization_administrator", "operator"] {
+            assert_eq!(
+                permission(find(catalog_id), operation).unwrap()["access"],
+                "grant_required",
+                "{catalog_id} {operation}"
+            );
+        }
+        assert!(
+            permission(find("reader"), operation).is_none(),
+            "{operation}"
+        );
+    }
+    // Agents (02-T16): everybody reads, only administrators label.
+    for catalog_id in ["organization_administrator", "operator", "reader"] {
+        assert_eq!(
+            permission(find(catalog_id), "agent.read").unwrap()["access"],
+            "allowed",
+            "{catalog_id}"
+        );
+    }
+    assert_eq!(
+        permission(find("organization_administrator"), "agent.manage").unwrap()["access"],
+        "allowed"
+    );
+    assert!(permission(find("operator"), "agent.manage").is_none());
+    assert!(permission(find("reader"), "agent.manage").is_none());
     assert!(permission(find("reader"), "asset.create").is_none());
     assert!(permission(find("organization_administrator"), "organization.manage").is_none());
     for administrator_only in [

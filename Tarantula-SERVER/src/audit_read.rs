@@ -58,6 +58,7 @@ const DETAIL_KEYS: &[&str] = &[
     "asset_id",                 // asset.*, status_schedule.*
     "site_id",                  // site.*
     "schedule_id",              // status_schedule.*
+    "agent_id",                 // agent.read, agent.bindings_listed, agent.label_changed
     "grant_id",                 // operator_grant.*, agent_enrollment_grant.*, asset.deleted
     "user_id",                  // membership.*, user.*, operator_grant.*, account.recovered_*
     "session_id",               // auth.session_revoked, user.session_revoked

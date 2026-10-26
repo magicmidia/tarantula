@@ -612,9 +612,11 @@ async fn create_grant(
             Json(saved.1),
         ));
     }
-    // Only an active operator vinculo of an active account can hold a grant. FOR SHARE keeps a
-    // concurrent revocation of that vinculo from slipping between this check and the insert (its
-    // trigger then sees and revokes the new grant).
+    // Only an active vinculo of an operator or of an organization administrator, of an active
+    // account, can hold a grant (DEC-126 #4: administrators operate equipment through grants too;
+    // a global administrator needs such a vinculo of its own). Self-grant was refused above.
+    // FOR SHARE keeps a concurrent revocation of that vinculo from slipping between this check and
+    // the insert (its trigger then sees and revokes the new grant).
     let holder: Option<String> = sqlx::query_scalar(
         "SELECT membership.role FROM tarantula.memberships membership JOIN tarantula.users account ON account.id=membership.user_id WHERE membership.organization_id=$1 AND membership.user_id=$2 AND membership.status='active' AND account.status='active' FOR SHARE OF membership",
     )
@@ -623,7 +625,12 @@ async fn create_grant(
     .fetch_optional(&mut *transaction)
     .await
     .map_err(|_| Problem::unavailable())?;
-    if holder.as_deref() != Some("operator") {
+    // `not_operator` keeps its name for the WEB/CLI contract: the holder is neither an operator
+    // nor an organization administrator of this organization.
+    if !matches!(
+        holder.as_deref(),
+        Some("operator" | "organization_administrator")
+    ) {
         return Err(Problem::invalid_field("user_id", "not_operator"));
     }
     match scope.kind {
@@ -1152,7 +1159,8 @@ async fn set_limit(
 }
 
 /// "What may I do?": the caller's own grants that are in force or scheduled AND still usable,
-/// that is, whose vinculo is an active operator one in an active organization. Own data, so it is
+/// that is, whose vinculo is an active operator or administrator one in an active organization.
+/// Own data, so it is
 /// not audited (DEC-105) and needs no organization context.
 async fn my_grants(
     State(state): State<AppState>,
@@ -1177,7 +1185,7 @@ async fn my_grants(
     let rows = sqlx::query_as::<_, GrantRow>(grant_select!(
         "",
         "FROM tarantula.operator_grants g",
-        "JOIN tarantula.memberships m ON m.organization_id=g.organization_id AND m.user_id=g.user_id AND m.status='active' AND m.role='operator' JOIN tarantula.organizations o ON o.id=g.organization_id AND o.status='active' WHERE g.user_id=$1 AND g.status='active' AND g.valid_until>to_timestamp($2::double precision) AND ($3::bigint IS NULL OR ((extract(epoch FROM g.created_at)*1000000)::bigint,g.id) < ($3,$4)) ORDER BY g.created_at DESC,g.id DESC LIMIT $5"
+        "JOIN tarantula.memberships m ON m.organization_id=g.organization_id AND m.user_id=g.user_id AND m.status='active' AND m.role IN ('operator','organization_administrator') JOIN tarantula.organizations o ON o.id=g.organization_id AND o.status='active' WHERE g.user_id=$1 AND g.status='active' AND g.valid_until>to_timestamp($2::double precision) AND ($3::bigint IS NULL OR ((extract(epoch FROM g.created_at)*1000000)::bigint,g.id) < ($3,$4)) ORDER BY g.created_at DESC,g.id DESC LIMIT $5"
     ))
     .bind(&identity.id)
     .bind(now as f64)

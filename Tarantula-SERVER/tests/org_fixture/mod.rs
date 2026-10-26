@@ -289,6 +289,27 @@ impl Env {
         id
     }
 
+    /// An AGENT identity bound to the organization, inserted directly (02-T16 suites). Returns its
+    /// 16-byte instance id; `last_seen_at` is unset.
+    pub async fn agent(&self, organization_id: &str) -> Vec<u8> {
+        let id = random_bytes(16);
+        let mut tx = self.owner().await;
+        sqlx::query("INSERT INTO tarantula.agent_identities(agent_instance_id,certificate_sha256) VALUES ($1,$2)")
+            .bind(&id)
+            .bind(random_bytes(32))
+            .execute(&mut *tx)
+            .await
+            .expect("agent fixture");
+        sqlx::query("INSERT INTO tarantula.agent_organization_bindings(agent_instance_id,organization_id) VALUES ($1,$2)")
+            .bind(&id)
+            .bind(organization_id)
+            .execute(&mut *tx)
+            .await
+            .expect("agent binding fixture");
+        tx.commit().await.expect("commit agent");
+        id
+    }
+
     /// A site inserted directly (name unique per call).
     pub async fn site(&self, organization_id: &str) -> String {
         let mut tx = self.owner().await;
@@ -330,6 +351,33 @@ impl Env {
         rows
     }
 
+    /// `runtime_tx` plus the LIVE session of the person: `tarantula.session_token_hash` is written
+    /// from the real token exactly as `auth::set_context` does (hex of the SHA-256 of the raw
+    /// token), so the routines that call `runtime_session_context_matches()` see a valid session.
+    /// `runtime_tx` alone carries no session, so such routines refuse it.
+    pub async fn runtime_tx_with_session(
+        &self,
+        person: &Person,
+        global: bool,
+        organization_id: &str,
+    ) -> sqlx::Transaction<'static, sqlx::Postgres> {
+        let raw: Vec<u8> = (0..32)
+            .map(|i| u8::from_str_radix(&person.token[i * 2..i * 2 + 2], 16).expect("hex token"))
+            .collect();
+        let hash: String = digest(&SHA256, &raw)
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let mut tx = self.runtime_tx(person, global, organization_id).await;
+        sqlx::query("SELECT set_config('tarantula.session_token_hash',$1,true)")
+            .bind(hash)
+            .execute(&mut *tx)
+            .await
+            .expect("session context");
+        tx
+    }
+
     /// A runtime-role transaction whose RLS context is the given person and organization, exactly
     /// as the handlers' `set_organization_context` sets it. Dropping it rolls it back.
     pub async fn runtime_tx(
@@ -364,6 +412,12 @@ pub async fn call_on(
 /// Unique idempotency key.
 pub fn key() -> String {
     format!("key-{}", common::random_hex())
+}
+
+pub fn random_bytes(length: usize) -> Vec<u8> {
+    let mut bytes = vec![0_u8; length];
+    SystemRandom::new().fill(&mut bytes).expect("secure random");
+    bytes
 }
 
 pub async fn count(pool: &PgPool, sql: &str, binds: &[&str]) -> i64 {
