@@ -152,6 +152,11 @@ impl ArtifactUploader {
         ticket: &UploadTicket,
         now_unix: i64,
     ) -> Result<Receipt, UploadError> {
+        // O ticket e da organizacao do artefato: nunca se envia um artefato com o ticket de outra
+        // (o SERVER tambem recusaria; aqui nem sai da maquina).
+        if ticket.organization_id != artifact.organization_id {
+            return Err(UploadError::TicketMismatch);
+        }
         let mut last = UploadError::Exhausted;
         let mut attempt = 0_u32;
         while attempt < self.max_attempts {

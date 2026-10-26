@@ -361,6 +361,29 @@ fn store_rejection(error: &StoreError, next_block: u64) -> UploadRejected {
     }
 }
 
+/// Roda uma operacao sincrona da sessao FORA das threads do runtime (revisao do Senior, M2):
+/// `put_block`, `validate` e `finalize` fazem E/S de disco (a validacao le o artefato inteiro, a
+/// finalizacao faz `fsync`) e, no runtime, atrasariam heartbeats e recibos de todo o SERVER.
+/// `None` = a tarefa morreu (panico): a sessao se perdeu e a resposta e temporaria.
+async fn on_session<R: Send + 'static>(
+    session: Box<dyn UploadSession>,
+    work: impl FnOnce(&mut dyn UploadSession) -> R + Send + 'static,
+) -> Option<(Box<dyn UploadSession>, R)> {
+    tokio::task::spawn_blocking(move || {
+        let mut session = session;
+        let result = work(&mut *session);
+        (session, result)
+    })
+    .await
+    .ok()
+}
+
+fn lost_task() -> UploadResult {
+    UploadResult {
+        body: Some(upload_result::Body::Rejected(temporary())),
+    }
+}
+
 fn valid_organization(bytes: &[u8]) -> Option<&str> {
     let text = std::str::from_utf8(bytes).ok()?;
     (!text.is_empty() && text.len() <= 64 && !text.chars().any(char::is_control)).then_some(text)
@@ -479,6 +502,14 @@ impl ArtifactGrpc {
         })
     }
 
+    /// `open_upload` recupera o staging (le e reautentica o arquivo): tambem fora do runtime.
+    async fn open_session(&self, spec: &UploadSpec) -> Result<Box<dyn UploadSession>, StoreError> {
+        let (backend, spec) = (Arc::clone(&self.backend), spec.clone());
+        tokio::task::spawn_blocking(move || backend.open_upload(&spec))
+            .await
+            .unwrap_or_else(|_| Err(StoreError::Io(std::io::Error::other("storage task failed"))))
+    }
+
     fn spec(&self, organization_id: &str, ticket: &Ticket) -> UploadSpec {
         UploadSpec {
             organization_id: organization_id.to_owned(),
@@ -561,7 +592,7 @@ impl ArtifactGrpc {
             };
         };
         let spec = self.spec(organization_id, &ticket);
-        let mut session = match self.backend.open_upload(&spec) {
+        let mut session = match self.open_session(&spec).await {
             Ok(session) => session,
             Err(error) => {
                 return UploadResult {
@@ -573,10 +604,16 @@ impl ArtifactGrpc {
             match self.next_frame(&mut inbound).await {
                 Inbound::Frame(upload_frame::Body::Block(block)) => {
                     let sent = array::<32>(&block.sha256);
-                    let outcome = match sent {
-                        Some(sha) => session.put_block(block.index, &block.data, &sha),
+                    let (index, data) = (block.index, block.data);
+                    let Some((back, outcome)) = on_session(session, move |session| match sent {
+                        Some(sha) => session.put_block(index, &data, &sha),
                         None => Err(StoreError::BlockCorrupt),
+                    })
+                    .await
+                    else {
+                        return lost_task();
                     };
+                    session = back;
                     if let Err(error) = outcome {
                         let next = session.progress().next_block;
                         return UploadResult {
@@ -646,19 +683,45 @@ impl ArtifactGrpc {
             );
         }
         // Validado.
-        match session.validate() {
+        let Some((back, validated)) = on_session(session, |session| session.validate()).await
+        else {
+            return lost_task();
+        };
+        session = back;
+        match validated {
             Ok(()) => {}
             Err(StoreError::HashMismatch) => {
-                let ticket_id = spec.ticket_id;
-                let _ = session.discard();
-                let attempts =
+                let discarded = tokio::task::spawn_blocking(move || session.discard()).await;
+                if !matches!(discarded, Ok(Ok(()))) {
+                    return lost_task();
+                }
+                let counted =
                     sqlx::query_scalar::<_, i32>("SELECT tarantula.fail_artifact_upload($1,$2,$3)")
                         .bind(agent_id)
                         .bind(organization_id)
-                        .bind(ticket_id.as_slice())
+                        .bind(spec.ticket_id.as_slice())
                         .fetch_one(&self.database)
-                        .await
-                        .unwrap_or(MAX_FINALIZE_ATTEMPTS);
+                        .await;
+                let attempts = match counted {
+                    Ok(attempts) => attempts,
+                    // O ticket nao vale mais (falhou ou foi comitado por outro caminho).
+                    Err(error)
+                        if matches!(
+                            error
+                                .as_database_error()
+                                .and_then(|db| db.code())
+                                .as_deref(),
+                            Some("PTA12")
+                        ) =>
+                    {
+                        return UploadResult {
+                            body: Some(upload_result::Body::Rejected(ticket_invalid())),
+                        };
+                    }
+                    // Falha do BANCO nao e falha do conteudo (revisao do Senior, M3): nada foi
+                    // contado, o staging ja foi descartado e o AGENT recomeca. Nunca definitivo.
+                    Err(_) => return lost_task(),
+                };
                 let mut result = store_rejection(&StoreError::HashMismatch, 0);
                 result.retryable = attempts < MAX_FINALIZE_ATTEMPTS;
                 return UploadResult {
@@ -675,7 +738,11 @@ impl ArtifactGrpc {
             }
         }
         // Finalizado.
-        if let Err(error) = session.finalize() {
+        let Some((session, finalized)) = on_session(session, |session| session.finalize()).await
+        else {
+            return lost_task();
+        };
+        if let Err(error) = finalized {
             return UploadResult {
                 body: Some(upload_result::Body::Rejected(store_rejection(
                     &error,
@@ -697,7 +764,15 @@ impl ArtifactGrpc {
             Ok((artifact_id, central_commit_id, committed_at, deduplicated, sha256, size)) => {
                 if deduplicated && artifact_id != spec.artifact_id {
                     // Perdeu a corrida contra o mesmo conteudo do mesmo ativo: guarda uma copia so.
-                    let _ = self.backend.remove(organization_id, &spec.artifact_id);
+                    let (backend, organization, artifact) = (
+                        Arc::clone(&self.backend),
+                        organization_id.to_owned(),
+                        spec.artifact_id,
+                    );
+                    let _ = tokio::task::spawn_blocking(move || {
+                        backend.remove(&organization, &artifact)
+                    })
+                    .await;
                 }
                 UploadResult {
                     body: Some(upload_result::Body::Committed(UploadCommitted {
@@ -783,7 +858,7 @@ impl ArtifactGrpc {
                             body: Some(resume_state::Body::Rejected(ticket_invalid())),
                         };
                     };
-                    match self.backend.open_upload(&self.spec(organization, &ticket)) {
+                    match self.open_session(&self.spec(organization, &ticket)).await {
                         Ok(session) => {
                             let progress = session.progress();
                             resume_state::Body::Progress(UploadProgress {

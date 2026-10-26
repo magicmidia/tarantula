@@ -721,7 +721,8 @@ async fn identities_and_tickets_that_do_not_match_upload_nothing() {
         Err(UploadError::InsecureEndpoint)
     ));
 
-    // O ticket de outra organizacao (e de outro conteudo) nao serve a este AGENT.
+    // O ticket de outra organizacao nem sai da maquina (B6); e, se saisse, o SERVER o recusaria
+    // com uma resposta so (provado em tests/artifacts.rs do SERVER).
     let mut agent = scene
         .uploader("agent", scene.address)
         .await
@@ -731,7 +732,16 @@ async fn identities_and_tickets_that_do_not_match_upload_nothing() {
         organization_id: scene.other_organization.clone(),
         token: Zeroizing::new(*ticket.token),
     };
-    match agent.upload(&store, &artifact, &wrong_org, NOW).await {
+    assert!(matches!(
+        agent.upload(&store, &artifact, &wrong_org, NOW).await,
+        Err(UploadError::TicketMismatch)
+    ));
+    // Um token inventado, da organizacao certa: a recusa tipada do SERVER, sem oraculo.
+    let invented = UploadTicket {
+        organization_id: scene.organization.clone(),
+        token: Zeroizing::new([7; 32]),
+    };
+    match agent.upload(&store, &artifact, &invented, NOW).await {
         Err(UploadError::Rejected {
             code, retryable, ..
         }) => {

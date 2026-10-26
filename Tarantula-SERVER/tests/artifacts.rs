@@ -62,11 +62,14 @@ fn now() -> i64 {
 struct Flaky {
     inner: LocalBackend,
     full: Arc<AtomicBool>,
+    /// A validacao (a operacao mais pesada) leva 400 ms: prova que ela nao prende o runtime.
+    slow_validate: Arc<AtomicBool>,
 }
 
 struct FlakySession {
     inner: Box<dyn UploadSession>,
     full: Arc<AtomicBool>,
+    slow_validate: Arc<AtomicBool>,
 }
 
 impl UploadSession for FlakySession {
@@ -85,6 +88,9 @@ impl UploadSession for FlakySession {
         self.inner.put_block(index, bytes, sha256)
     }
     fn validate(&mut self) -> Result<(), StoreError> {
+        if self.slow_validate.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(400));
+        }
         self.inner.validate()
     }
     fn finalize(&mut self) -> Result<(), StoreError> {
@@ -100,6 +106,7 @@ impl ArtifactBackend for Flaky {
         Ok(Box::new(FlakySession {
             inner: self.inner.open_upload(spec)?,
             full: Arc::clone(&self.full),
+            slow_validate: Arc::clone(&self.slow_validate),
         }))
     }
     fn open_read(
@@ -142,6 +149,7 @@ impl Scene {
         let backend = Arc::new(Flaky {
             inner: LocalBackend::open(root.path().join("artifacts"), &[0x5A; 32]).unwrap(),
             full: Arc::new(AtomicBool::new(false)),
+            slow_validate: Arc::new(AtomicBool::new(false)),
         });
         let config = ArtifactConfig {
             block_size: BLOCK,
@@ -1390,4 +1398,156 @@ fn walk(path: &std::path::Path) -> Vec<std::path::PathBuf> {
         }
     }
     found
+}
+
+// -------------------------------------------------------------------------------------------------
+// Revisao do Senior (M1, M2, M3).
+// -------------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_suspended_organization_issues_no_new_ticket_but_an_accepted_one_completes() {
+    let Some(scene) = Scene::new().await else {
+        return;
+    };
+    let content = data(2 * BLOCK as usize, 20);
+    let accepted = scene.ticket(&content).await;
+    scene
+        .env
+        .set_org_status(&scene.org.clone(), "suspended")
+        .await;
+
+    // Trabalho novo: nao. A emissao e o ponto de decisao (DEC-067).
+    let refused = issue_ticket(
+        &scene.env.db.runtime,
+        &scene.config,
+        &TicketRequest {
+            agent_id: &scene.agent,
+            organization_id: &scene.org,
+            asset_id: None,
+            representation: Representation::Sanitized,
+            sha256: sha(b"new work"),
+            size: 8,
+        },
+    )
+    .await;
+    assert_eq!(refused.err(), Some(IssueError::AgentNotBound));
+
+    // Trabalho aceito antes da suspensao conclui com a autorizacao e a validade originais
+    // (DEC-070/071): Resume, Upload e commit.
+    let state = scene
+        .resume(&scene.agent.clone(), &scene.org, &accepted.token[..])
+        .await;
+    assert_eq!(progress(state).next_block, 0);
+    let receipt = committed(scene.upload(&accepted, &scene.org.clone(), &content).await);
+    assert_eq!(receipt.size, content.len() as u64);
+}
+
+#[tokio::test]
+async fn a_database_failure_while_counting_a_bad_attempt_is_retryable_and_never_final() {
+    let Some(scene) = Scene::new().await else {
+        return;
+    };
+    let expected = data(2 * BLOCK as usize, 21);
+    let sent = data(2 * BLOCK as usize, 22);
+    let ticket = scene.ticket(&expected).await;
+
+    // Um runtime cujas esperas por trava expiram depressa: a contagem da tentativa falha por
+    // falha do BANCO (55P03), nao por conteudo.
+    let url = std::env::var("TARANTULA_TEST_DATABASE_URL").expect("runtime url");
+    let impatient = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(2)
+        .after_connect(|connection, _| {
+            Box::pin(async move {
+                sqlx::query("SET ROLE tarantula_runtime")
+                    .execute(&mut *connection)
+                    .await?;
+                sqlx::query("SET lock_timeout = '300ms'")
+                    .execute(connection)
+                    .await?;
+                Ok(())
+            })
+        })
+        .connect(&url)
+        .await
+        .unwrap();
+    let grpc = ArtifactGrpc::new(
+        impatient,
+        scene.backend.clone(),
+        PkiMode::External,
+        scene.config.clone(),
+    );
+    let mut holder = scene.env.owner().await;
+    sqlx::query("SELECT 1 FROM tarantula.artifact_upload_tickets WHERE id = $1 FOR UPDATE")
+        .bind(ticket.ticket_id.as_slice())
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+
+    // Cada bloco confere com o proprio hash; o Finalize declara o hash certo; o CONTEUDO e outro.
+    let mut frames = vec![open_frame(&scene.org, &ticket.token[..])];
+    frames.extend(blocks(&sent, 0, usize::MAX));
+    frames.push(finalize_frame(&expected));
+    let outcome = rejected(
+        grpc.upload_frames(
+            &scene.agent,
+            tokio_stream::iter(frames.into_iter().map(Ok::<_, Status>)),
+        )
+        .await,
+    );
+    assert!(
+        is(&outcome, UploadErrorCode::UploadErrorTemporary) && outcome.retryable,
+        "a database failure is temporary, not a definitive hash failure: {outcome:?}"
+    );
+    holder.rollback().await.unwrap();
+
+    // Nada foi contado e o ticket continua utilizavel com o conteudo certo.
+    let mut reader = scene.env.owner().await;
+    let attempts: i32 =
+        sqlx::query_scalar("SELECT attempts FROM tarantula.artifact_upload_tickets WHERE id = $1")
+            .bind(ticket.ticket_id.as_slice())
+            .fetch_one(&mut *reader)
+            .await
+            .unwrap();
+    assert_eq!(attempts, 0);
+    committed(scene.upload(&ticket, &scene.org.clone(), &expected).await);
+}
+
+#[tokio::test]
+async fn a_slow_validation_does_not_stall_the_runtime_that_serves_everyone_else() {
+    let Some(scene) = Scene::new().await else {
+        return;
+    };
+    scene.backend.slow_validate.store(true, Ordering::SeqCst);
+    let content = data(3 * BLOCK as usize, 23);
+    let ticket = scene.ticket(&content).await;
+
+    // O runtime do teste tem UMA thread (como o das demais suites): se a validacao rodasse nela,
+    // o "heartbeat" abaixo ficaria parado durante os 400 ms.
+    let worst = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let beat = {
+        let (worst, stop) = (worst.clone(), stop.clone());
+        tokio::spawn(async move {
+            let mut last = std::time::Instant::now();
+            while !stop.load(Ordering::SeqCst) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+                let now = std::time::Instant::now();
+                worst.fetch_max((now - last).as_millis() as u64, Ordering::SeqCst);
+                last = now;
+            }
+        })
+    };
+    let started = std::time::Instant::now();
+    committed(scene.upload(&ticket, &scene.org.clone(), &content).await);
+    stop.store(true, Ordering::SeqCst);
+    beat.await.unwrap();
+    assert!(
+        started.elapsed() >= Duration::from_millis(400),
+        "the slow validation really ran"
+    );
+    assert!(
+        worst.load(Ordering::SeqCst) < 200,
+        "the heartbeat stalled for {} ms while the upload validated",
+        worst.load(Ordering::SeqCst)
+    );
 }

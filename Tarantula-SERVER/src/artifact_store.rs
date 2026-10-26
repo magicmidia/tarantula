@@ -7,8 +7,8 @@
 //!   artefato deriva (HKDF-SHA-256) da chave-mestra de artefatos, da organizacao e do ID do
 //!   artefato, e o AAD fixa organizacao, artefato, indice, tamanho e tamanho de bloco. Mover um
 //!   arquivo para outra organizacao/nome, reordenar blocos ou abrir sem a chave nao autentica.
-//! * **Etapas.** `staging/<ticket>.part` recebe blocos em ordem (cada um e verificado e sincronizado
-//!   antes de ser confirmado); `validate` autentica tudo e confere o SHA-256 final; `finalize` move
+//! * **Etapas.** `staging/<ticket>.part` recebe blocos em ordem (cada um e verificado antes de ser
+//!   gravado; o `fsync` e do arquivo inteiro, em `finalize`, nao por bloco); `validate` autentica tudo e confere o SHA-256 final; `finalize` move
 //!   o arquivo, atomicamente, para `blobs/<organizacao>/<artefato>.tab`. Quem decide o *commit* e o
 //!   banco (`artifact_service`); o armazenamento nao sabe de tickets alem do que o contrato diz.
 //! * **Retomada.** A posicao confirmada e derivada do proprio arquivo: o fim de um registro
@@ -160,7 +160,8 @@ pub struct Candidate {
 /// Uma sessao de upload em andamento (um escritor por ticket).
 pub trait UploadSession: Send {
     fn progress(&self) -> Progress;
-    /// Confirma o bloco SOMENTE depois de verifica-lo e sincroniza-lo.
+    /// Confirma o bloco SOMENTE depois de verifica-lo (tamanho, hash, ordem) e grava-lo inteiro;
+    /// a durabilidade em disco vem de `finalize` (ver o comentario em `put_block`).
     fn put_block(&mut self, index: u64, data: &[u8], sha256: &[u8; 32]) -> Result<Put, StoreError>;
     /// Autentica todos os blocos e confere contagem, tamanho e SHA-256 final contra o ticket.
     fn validate(&mut self) -> Result<(), StoreError>;
@@ -385,6 +386,16 @@ impl LocalBackend {
         let blobs = root.join("blobs");
         create_private_dir_all(&staging)?;
         create_private_dir_all(&blobs)?;
+        // A raiz e TODA pasta que ja existia (staging, blobs, uma por organizacao): uma subpasta
+        // aberta por um instalador ou por engano contornaria a raiz.
+        ensure_private_root(&staging)?;
+        ensure_private_root(&blobs)?;
+        for entry in fs::read_dir(&blobs)? {
+            let path = entry?.path();
+            if path.is_dir() {
+                ensure_private_root(&path)?;
+            }
+        }
         sync_dir(&root)?;
         Ok(Self {
             root,
@@ -753,10 +764,14 @@ impl UploadSession for LocalUpload {
         }
         let record = self.sealer.seal(index, data)?;
         let position = self.end;
+        // Sem `sync_data` por bloco (revisao do Senior, M2): um fsync por bloco de 256 KiB custa
+        // dezenas de ms cada e nao compra seguranca. A durabilidade que importa e a do artefato
+        // INTEIRO: `finalize` faz `sync_all` antes do renome e `validate` autentica tudo antes
+        // disso. Se o SO cair no meio, `recover_staging` reautentica o prefixo do arquivo e corta o
+        // que nao autentica; o que se perdeu, o AGENT reenvia (ele guarda a copia ate o commit).
         let written = (|| -> io::Result<()> {
             self.file.seek(SeekFrom::Start(position))?;
-            self.file.write_all(&record)?;
-            self.file.sync_data()
+            self.file.write_all(&record)
         })();
         if let Err(error) = written {
             // Nada foi confirmado: devolve o arquivo ao ultimo bloco bom (melhor esforco).
@@ -823,11 +838,14 @@ impl UploadSession for LocalUpload {
             finalized,
             ..
         } = *self;
-        drop(file);
         if finalized {
             return Err(StoreError::InvalidSpec);
         }
-        match fs::remove_file(&staging_path) {
+        // Remove ANTES de soltar o handle: enquanto a trava existe, nenhuma outra sessao do
+        // ticket abre o arquivo entre a liberacao e a remocao (B4).
+        let removed = fs::remove_file(&staging_path);
+        drop(file);
+        match removed {
             Ok(()) => Ok(sync_dir(&staging_dir)?),
             Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
             Err(error) => Err(error.into()),
@@ -934,14 +952,6 @@ pub fn acl_allows_broad_write(acl: &[u8]) -> bool {
         | 0x0008_0000
         | 0x1000_0000
         | 0x4000_0000;
-    const BROAD_SIDS: [&[u8]; 3] = [
-        // S-1-1-0 Everyone
-        &[1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0],
-        // S-1-5-32-545 BUILTIN\Users
-        &[1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x21, 0x02, 0, 0],
-        // S-1-5-11 NT AUTHORITY\Authenticated Users
-        &[1, 1, 0, 0, 0, 0, 0, 5, 11, 0, 0, 0],
-    ];
     if acl.len() < 8 {
         return true;
     }
@@ -960,6 +970,14 @@ pub fn acl_allows_broad_write(acl: &[u8]) -> bool {
         if size < 8 || offset + size > acl_size {
             return true;
         }
+        // Permissoes de tipo que nao sabemos ler (compostas, de objeto, desconhecidas) contam como
+        // inseguras; so as negacoes conhecidas sao ignoradas.
+        if !matches!(
+            kind,
+            ACCESS_ALLOWED | ACCESS_ALLOWED_CALLBACK | 1 | 6 | 10 | 12
+        ) {
+            return true;
+        }
         if kind == ACCESS_ALLOWED || kind == ACCESS_ALLOWED_CALLBACK {
             let mask = u32::from_le_bytes([
                 acl[offset + 4],
@@ -973,10 +991,7 @@ pub fn acl_allows_broad_write(acl: &[u8]) -> bool {
                     return true;
                 }
                 let sid_len = 8 + 4 * usize::from(sid[1]);
-                if sid_len > sid.len() {
-                    return true;
-                }
-                if BROAD_SIDS.contains(&&sid[..sid_len]) {
+                if sid_len > sid.len() || sid_is_broad(&sid[..sid_len]) {
                     return true;
                 }
             }
@@ -984,6 +999,28 @@ pub fn acl_allows_broad_write(acl: &[u8]) -> bool {
         offset += size;
     }
     false
+}
+
+/// SIDs de grupos amplos demais para possuirem ou escreverem no armazenamento: Everyone,
+/// BUILTIN\Users, Authenticated Users, INTERACTIVE, ANONYMOUS LOGON, BUILTIN\Guests e NETWORK.
+pub fn sid_is_broad(sid: &[u8]) -> bool {
+    const BROAD_SIDS: [&[u8]; 7] = [
+        // S-1-1-0 Everyone
+        &[1, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0, 0],
+        // S-1-5-32-545 BUILTIN\Users
+        &[1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x21, 0x02, 0, 0],
+        // S-1-5-11 NT AUTHORITY\Authenticated Users
+        &[1, 1, 0, 0, 0, 0, 0, 5, 11, 0, 0, 0],
+        // S-1-5-4 INTERACTIVE
+        &[1, 1, 0, 0, 0, 0, 0, 5, 4, 0, 0, 0],
+        // S-1-5-7 ANONYMOUS LOGON
+        &[1, 1, 0, 0, 0, 0, 0, 5, 7, 0, 0, 0],
+        // S-1-5-32-546 BUILTIN\Guests
+        &[1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x22, 0x02, 0, 0],
+        // S-1-5-2 NETWORK
+        &[1, 1, 0, 0, 0, 0, 0, 5, 2, 0, 0, 0],
+    ];
+    BROAD_SIDS.contains(&sid)
 }
 
 #[cfg(windows)]
@@ -1013,6 +1050,7 @@ mod windows_acl {
     }
 
     const SE_FILE_OBJECT: u32 = 1;
+    const OWNER_SECURITY_INFORMATION: u32 = 1;
     const DACL_SECURITY_INFORMATION: u32 = 4;
     const MOVEFILE_REPLACE_EXISTING: u32 = 1;
     const MOVEFILE_WRITE_THROUGH: u32 = 8;
@@ -1041,6 +1079,7 @@ mod windows_acl {
     /// DACL nula (acesso total a todos) e falha ao ler contam como inseguras.
     pub fn root_is_private(root: &Path) -> io::Result<bool> {
         let name = wide(root);
+        let mut owner: *mut c_void = ptr::null_mut();
         let mut dacl: *mut c_void = ptr::null_mut();
         let mut descriptor: *mut c_void = ptr::null_mut();
         // SAFETY: `name` e terminado em NUL; os ponteiros de saida sao validos e `descriptor`
@@ -1049,8 +1088,8 @@ mod windows_acl {
             GetNamedSecurityInfoW(
                 name.as_ptr(),
                 SE_FILE_OBJECT,
-                DACL_SECURITY_INFORMATION,
-                ptr::null_mut(),
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner,
                 ptr::null_mut(),
                 &mut dacl,
                 ptr::null_mut(),
@@ -1060,7 +1099,17 @@ mod windows_acl {
         if status != 0 {
             return Err(io::Error::from_raw_os_error(status as i32));
         }
-        let private = if dacl.is_null() {
+        // O dono pode reescrever a DACL: um grupo amplo como dono equivale a escrita para todos.
+        let owner_is_broad = if owner.is_null() {
+            true
+        } else {
+            // SAFETY: um SID comeca por revisao, contagem de subautoridades e autoridade (8 bytes) e
+            // tem 4 bytes por subautoridade, tudo dentro do descritor vivo.
+            let count = usize::from(unsafe { *owner.cast::<u8>().add(1) });
+            let sid = unsafe { std::slice::from_raw_parts(owner.cast::<u8>(), 8 + 4 * count) };
+            super::sid_is_broad(sid)
+        };
+        let private = if dacl.is_null() || owner_is_broad {
             false
         } else {
             // SAFETY: a ACL comeca por um cabecalho de 8 bytes cujo AclSize (u16 em 2..4) diz o
@@ -1428,11 +1477,59 @@ mod tests {
                 "a deny entry is not a grant"
             );
         }
+        // Outros grupos amplos, e tipos de permissao que nao sabemos ler.
+        for (sid, name) in [
+            (&[1_u8, 1, 0, 0, 0, 0, 0, 5, 4, 0, 0, 0][..], "INTERACTIVE"),
+            (&[1, 1, 0, 0, 0, 0, 0, 5, 7, 0, 0, 0][..], "ANONYMOUS LOGON"),
+            (
+                &[1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x22, 0x02, 0, 0][..],
+                "Guests",
+            ),
+            (&[1, 1, 0, 0, 0, 0, 0, 5, 2, 0, 0, 0][..], "NETWORK"),
+        ] {
+            assert!(acl_allows_broad_write(&acl(&[(0, 0x2, sid)])), "{name}");
+            assert!(sid_is_broad(sid), "{name} owning the folder");
+        }
+        assert!(!sid_is_broad(system), "SYSTEM may own the folder");
+        for kind in [4_u8, 5, 11, 0x33] {
+            assert!(
+                acl_allows_broad_write(&acl(&[(kind, FULL, system)])),
+                "ace type {kind} is not understood and counts as unsafe"
+            );
+        }
         // Falha fechada: ACL truncada ou com tamanhos incoerentes.
         let mut broken = acl(&[(0, FULL, system)]);
         broken.truncate(12);
         assert!(acl_allows_broad_write(&broken));
         assert!(acl_allows_broad_write(&[]));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_unix_subfolder_that_already_existed_open_to_others_is_refused() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("artifacts");
+        LocalBackend::open(&root, &MASTER).unwrap();
+        for sub in ["staging", "blobs"] {
+            let path = root.join(sub);
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(
+                matches!(
+                    LocalBackend::open(&root, &MASTER),
+                    Err(StoreError::UnsafeRoot)
+                ),
+                "{sub}"
+            );
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let organization = root.join("blobs").join("a".repeat(64));
+        fs::create_dir(&organization).unwrap();
+        fs::set_permissions(&organization, fs::Permissions::from_mode(0o750)).unwrap();
+        assert!(matches!(
+            LocalBackend::open(&root, &MASTER),
+            Err(StoreError::UnsafeRoot)
+        ));
     }
 
     #[cfg(unix)]
@@ -1449,6 +1546,25 @@ mod tests {
         ));
         fs::set_permissions(&root, fs::Permissions::from_mode(0o700)).unwrap();
         assert!(LocalBackend::open(&root, &MASTER).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_windows_subfolder_that_already_existed_open_to_users_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path().join("artifacts");
+        LocalBackend::open(&root, &MASTER).unwrap();
+        let staging = fs::canonicalize(&root).unwrap().join("staging");
+        let granted = std::process::Command::new("icacls")
+            .arg(&staging)
+            .args(["/grant", "*S-1-5-32-545:(OI)(CI)(W)"])
+            .output()
+            .unwrap();
+        assert!(granted.status.success(), "icacls failed: {granted:?}");
+        assert!(matches!(
+            LocalBackend::open(&root, &MASTER),
+            Err(StoreError::UnsafeRoot)
+        ));
     }
 
     #[cfg(windows)]
