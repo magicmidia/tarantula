@@ -2262,6 +2262,7 @@ paths:
         schema: { type: string }
     post:
       operationId: compareTexts
+      x-read-only: true # POST por causa do corpo; não muda estado (o lint dispensa Idempotency-Key)
       summary: Line diff of two texts sent in the body (no storage involved)
       description: >-
         Pure comparison (03-T15): nothing is read from or written to the version store, so it also
