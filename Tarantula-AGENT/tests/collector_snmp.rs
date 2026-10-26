@@ -10,6 +10,7 @@ use collector_snmp_support::*;
 use tarantula_agent::collector::snmp::{
     self, Limits, Policy, Profile, SnmpClient, SnmpError, WalkError, WalkLimits,
     ber::Oid,
+    client::MIN_DATAGRAM,
     pdu::Value,
     usm::{AuthProto, SecurityLevel, UsmCredentials, UsmError},
     walk,
@@ -182,7 +183,12 @@ async fn secrets_never_appear_in_debug_or_errors() {
         Limits::default()
     );
     for secret in [COMMUNITY, AUTH_PW, PRIV_PW, "outra-senha-777"] {
-        assert!(!shown.contains(secret), "{secret} vazou em: {shown}");
+        assert!(!shown.contains(secret), "segredo vazou em: {shown}");
+        // `Debug` de Vec<u8>/Zeroizing mostraria os bytes como lista de numeros
+        assert!(
+            !shown.contains(&format!("{:?}", secret.as_bytes())),
+            "bytes do segredo vazaram em: {shown}"
+        );
     }
 }
 
@@ -282,6 +288,24 @@ async fn oversized_datagram_is_refused_not_truncated() {
         &agent,
         Limits {
             max_datagram: 2048,
+            ..fast()
+        },
+    )
+    .await;
+    assert_eq!(
+        sys_name(&mut client).await.unwrap_err(),
+        SnmpError::ResponseTooLarge
+    );
+}
+
+#[tokio::test]
+async fn datagram_one_byte_over_the_limit_is_refused() {
+    let agent = v2c_agent().await;
+    agent.knobs.pad_to.store(MIN_DATAGRAM + 1, SeqCst);
+    let mut client = v2c_client(
+        &agent,
+        Limits {
+            max_datagram: MIN_DATAGRAM,
             ..fast()
         },
     )
@@ -417,6 +441,20 @@ async fn unauthenticated_response_to_auth_priv_request_is_a_downgrade_and_ignore
     .await;
     assert_eq!(sys_name(&mut client).await.unwrap(), name_value());
     agent.knobs.downgrade.store(true, SeqCst);
+    assert_eq!(sys_name(&mut client).await.unwrap_err(), SnmpError::Timeout);
+}
+
+#[tokio::test]
+async fn authenticated_but_unencrypted_response_to_auth_priv_request_is_ignored() {
+    let agent = v3_agent(SecurityLevel::AuthPriv, AuthProto::Sha1).await;
+    let mut client = v3_client(
+        &agent,
+        creds(SecurityLevel::AuthPriv, AuthProto::Sha1),
+        fast(),
+    )
+    .await;
+    assert_eq!(sys_name(&mut client).await.unwrap(), name_value());
+    agent.knobs.downgrade_privacy.store(true, SeqCst);
     assert_eq!(sys_name(&mut client).await.unwrap_err(), SnmpError::Timeout);
 }
 

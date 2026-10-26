@@ -53,7 +53,10 @@ pub struct Knobs {
     pub time_skew: AtomicI64,
     pub other_source: AtomicBool,
     pub pad_bytes: AtomicUsize,
+    /// Completa a resposta com zeros ate este tamanho total (0 = desligado).
+    pub pad_to: AtomicUsize,
     pub downgrade: AtomicBool,
+    pub downgrade_privacy: AtomicBool,
     pub loop_mode: AtomicBool,
     pub drop_all: AtomicBool,
     /// Somado so ao `engineBoots` das RESPOSTAS.
@@ -132,6 +135,10 @@ impl FakeAgent {
                     continue;
                 };
                 reply.extend(vec![0u8; worker.knobs.pad_bytes.load(SeqCst)]);
+                let pad_to = worker.knobs.pad_to.load(SeqCst);
+                if reply.len() < pad_to {
+                    reply.resize(pad_to, 0);
+                }
                 if worker.knobs.other_source.load(SeqCst) {
                     let _ = other.send_to(&reply, from).await;
                 } else {
@@ -388,6 +395,11 @@ impl Inner {
         };
         if self.knobs.downgrade.load(SeqCst) {
             return Some(self.pack(msg_id, 0, &response, config.user.as_bytes(), false, false));
+        }
+        if self.knobs.downgrade_privacy.load(SeqCst) {
+            // autenticada (MAC correto) mas SEM cifrar: o atacante/agente defeituoso tira so a privacidade
+            let user = config.user.as_bytes();
+            return Some(self.pack(msg_id, FLAG_AUTH, &response, user, true, false));
         }
         Some(self.pack(
             msg_id,
