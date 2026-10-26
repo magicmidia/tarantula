@@ -710,6 +710,12 @@ fn a_crash_between_replacing_the_installed_identity_and_removing_the_renewal_rec
     let promoted = store.promote_renewed().unwrap();
     // Simula a queda: a instalada ja e a nova, mas a renovacao ficou no disco.
     fs::write(dir.join("identity.renewing"), backup).unwrap();
+    #[cfg(unix)]
+    fs::set_permissions(
+        dir.join("identity.renewing"),
+        std::os::unix::fs::PermissionsExt::from_mode(0o600),
+    )
+    .unwrap(); // fs::write recria com o umask (0644) e a abertura recusa modo de grupo/outros
     let reopened = new_store(&dir);
     assert_eq!(reopened.renewal_state().unwrap(), RenewalState::None);
     assert_eq!(reopened.installed_info().unwrap(), promoted);
