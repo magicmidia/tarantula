@@ -12,6 +12,7 @@ pub mod blocked_passwords;
 pub mod bootstrap;
 pub mod changelog;
 pub mod console;
+pub mod credential_profiles;
 pub mod credentials;
 pub mod http;
 pub mod instance;

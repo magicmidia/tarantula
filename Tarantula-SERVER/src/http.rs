@@ -39,6 +39,8 @@ pub struct AppState {
     pub(crate) pki_mode: crate::pki::PkiMode,
     /// Open CSV exports (01R-T8): each holds a database connection while it streams.
     pub(crate) export_slots: Arc<tokio::sync::Semaphore>,
+    /// Encryption of credential secrets (03-T9). Absent: secrets cannot be stored (fail closed).
+    pub(crate) credential_vault: Option<Arc<crate::credential_profiles::CredentialVault>>,
 }
 
 /// Simultaneous CSV exports (each keeps a database connection for the whole transfer).
@@ -54,6 +56,7 @@ impl AppState {
             clock: system_clock(),
             pki_mode: crate::pki::PkiMode::External,
             export_slots: Arc::new(tokio::sync::Semaphore::new(DEFAULT_EXPORT_SLOTS)),
+            credential_vault: None,
         }
     }
 
@@ -66,7 +69,19 @@ impl AppState {
             clock: system_clock(),
             pki_mode: crate::pki::PkiMode::External,
             export_slots: Arc::new(tokio::sync::Semaphore::new(DEFAULT_EXPORT_SLOTS)),
+            credential_vault: None,
         }
+    }
+
+    /// Enables the storage of credential secrets with `TARANTULA_CREDENTIAL_KEY` (03-T9).
+    pub fn with_credential_key(
+        mut self,
+        key: &[u8; 32],
+    ) -> Result<Self, crate::credential_profiles::VaultError> {
+        self.credential_vault = Some(Arc::new(crate::credential_profiles::CredentialVault::new(
+            key,
+        )?));
+        Ok(self)
     }
 
     /// Replaces how many CSV exports may stream at the same time.
@@ -117,6 +132,7 @@ pub fn router(state: AppState) -> Router {
         .nest("/api/v1", crate::assets_csv::routes())
         .nest("/api/v1", crate::audit_read::routes())
         .nest("/api/v1", crate::changelog::routes())
+        .nest("/api/v1", crate::credential_profiles::routes())
         .nest("/api/v1", crate::instance::routes())
         .nest("/api/v1", crate::operator_grants::routes())
         .nest("/api/v1", crate::organizations::routes())

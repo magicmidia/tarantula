@@ -254,6 +254,20 @@ async fn the_catalog_is_computed_from_the_enforced_role_table() {
     );
     assert!(permission(find("operator"), "agent.manage").is_none());
     assert!(permission(find("reader"), "agent.manage").is_none());
+    // Credential profiles (03-T9): administrators only, not even the names for the others.
+    for capability in ["credential.read", "credential.manage"] {
+        assert_eq!(
+            permission(find("organization_administrator"), capability).unwrap()["access"],
+            "allowed",
+            "{capability}"
+        );
+        for catalog_id in ["operator", "reader"] {
+            assert!(
+                permission(find(catalog_id), capability).is_none(),
+                "{catalog_id} {capability}"
+            );
+        }
+    }
     assert!(permission(find("reader"), "asset.create").is_none());
     assert!(permission(find("organization_administrator"), "organization.manage").is_none());
     for administrator_only in [

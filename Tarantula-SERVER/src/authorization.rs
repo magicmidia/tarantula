@@ -69,6 +69,12 @@ pub enum Capability {
     /// Changing what the organization records about its AGENTs (the label; revocation and the
     /// lifecycle follow on this capability): administrators only.
     AgentManage,
+    /// Seeing the credential profiles of an organization and which assets use them (03-T9). Never
+    /// the secret, which no capability reads: administrators only, operators and readers do not see
+    /// even the names.
+    CredentialRead,
+    /// Creating, editing, rotating the secret of, deleting and linking credential profiles.
+    CredentialManage,
     CollectionRun,
     DiscoveryRun,
     TerminalOpen,
@@ -119,6 +125,8 @@ impl Capability {
             Self::AuditRead => "audit.read",
             Self::AgentRead => "agent.read",
             Self::AgentManage => "agent.manage",
+            Self::CredentialRead => "credential.read",
+            Self::CredentialManage => "credential.manage",
             Self::CollectionRun => "collection.run",
             Self::DiscoveryRun => "discovery.run",
             Self::TerminalOpen => "terminal.open",
@@ -126,7 +134,7 @@ impl Capability {
         }
     }
 
-    pub const ALL: [Capability; 21] = [
+    pub const ALL: [Capability; 23] = [
         Self::AssetRead,
         Self::AssetCreate,
         Self::AssetUpdate,
@@ -144,6 +152,8 @@ impl Capability {
         Self::AuditRead,
         Self::AgentRead,
         Self::AgentManage,
+        Self::CredentialRead,
+        Self::CredentialManage,
         Self::CollectionRun,
         Self::DiscoveryRun,
         Self::TerminalOpen,
@@ -209,7 +219,7 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
         | (
             OrganizationAdministrator,
             SiteManage | StatusScheduleManage | OperatorGrantManage | MembershipManage
-            | PolicyManage | AuditRead | AgentManage,
+            | PolicyManage | AuditRead | AgentManage | CredentialRead | CredentialManage,
         )
         | (Operator, AssetCreate | AssetUpdate) => RoleRule::Allowed,
         (Operator, AssetDelete | AssetRestore) => {

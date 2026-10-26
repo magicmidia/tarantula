@@ -169,6 +169,21 @@ pub fn load_pki_key() -> Result<[u8; 32], Box<dyn std::error::Error>> {
     load_key_from_env("TARANTULA_PKI_KEY")
 }
 
+/// Chave das credenciais de ativos (03-T9); independente de TOTP, artefatos e PKI. Ausente: o
+/// SERVER sobe, mas nao grava segredos (o endpoint responde 503); presente e invalida: nao sobe.
+pub fn load_credential_key() -> Result<Option<[u8; 32]>, Box<dyn std::error::Error>> {
+    match std::env::var("TARANTULA_CREDENTIAL_KEY") {
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(error) => Err(error.into()),
+        Ok(encoded) => parse_key("TARANTULA_CREDENTIAL_KEY", &Zeroizing::new(encoded)).map(Some),
+    }
+}
+
+/// `TARANTULA_CREDENTIAL_KEY` must not equal any other key of the installation that is set.
+pub fn credential_key_is_independent(credential: &[u8; 32], others: &[Option<[u8; 32]>]) -> bool {
+    others.iter().flatten().all(|other| other != credential)
+}
+
 fn load_key_from_env(name: &str) -> Result<[u8; 32], Box<dyn std::error::Error>> {
     let encoded = Zeroizing::new(std::env::var(name)?);
     parse_key(name, &encoded)
@@ -184,7 +199,21 @@ fn parse_key(name: &str, encoded: &str) -> Result<[u8; 32], Box<dyn std::error::
 
 #[cfg(test)]
 mod tests {
-    use super::parse_key;
+    use super::{credential_key_is_independent, parse_key};
+
+    #[test]
+    fn the_credential_key_must_differ_from_every_other_key_that_is_set() {
+        let credential = [1_u8; 32];
+        assert!(credential_key_is_independent(&credential, &[]));
+        assert!(credential_key_is_independent(
+            &credential,
+            &[None, Some([2; 32]), Some([3; 32])]
+        ));
+        assert!(!credential_key_is_independent(
+            &credential,
+            &[Some([2; 32]), Some([1; 32])]
+        ));
+    }
 
     #[test]
     fn key_parsing_accepts_only_64_ascii_hex_digits_and_never_panics() {
