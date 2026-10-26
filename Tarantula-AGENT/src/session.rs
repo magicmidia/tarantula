@@ -1,6 +1,10 @@
 use std::{
     collections::HashMap,
     net::{IpAddr, SocketAddr},
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
@@ -34,6 +38,10 @@ pub struct AgentSyncClient {
     current_boot_id: [u8; 16],
     enrollment_token: Option<Zeroizing<Vec<u8>>>,
     negotiated_minor: u32,
+    /// Limite de referencias pendentes por hello, dividido entre as organizacoes.
+    pending_budget: usize,
+    /// Marcado quando o SERVER aceita a sessao (mesmo que o resto da sincronizacao falhe).
+    accepted: Arc<AtomicBool>,
 }
 
 /// Resposta do SERVER a um pedido de renovacao.
@@ -59,6 +67,44 @@ struct StorePlan<'a> {
     events: Vec<(PendingEvent, AgentEvent)>,
     report: SyncReport,
     failure: Option<AgentSyncError>,
+}
+
+/// Divide `budget` entre as organizacoes que tem `needs[i]` eventos: quem precisa de menos que a parte
+/// justa fica com o que precisa e o resto e repartido entre as demais (nenhuma fica sem nada enquanto
+/// houver orcamento).
+fn fair_shares(needs: &[usize], budget: usize) -> Vec<usize> {
+    let mut shares = vec![0; needs.len()];
+    let mut open: Vec<usize> = (0..needs.len()).filter(|&index| needs[index] > 0).collect();
+    let mut left = budget;
+    while !open.is_empty() {
+        let share = left / open.len();
+        if share == 0 {
+            for &index in &open {
+                if left == 0 {
+                    break;
+                }
+                shares[index] += 1;
+                left -= 1;
+            }
+            break;
+        }
+        let (satisfied, rest): (Vec<usize>, Vec<usize>) = open
+            .iter()
+            .copied()
+            .partition(|&index| needs[index] - shares[index] <= share);
+        if satisfied.is_empty() {
+            for &index in &open {
+                shares[index] += share;
+            }
+            break;
+        }
+        for &index in &satisfied {
+            left -= needs[index] - shares[index];
+            shares[index] = needs[index];
+        }
+        open = rest;
+    }
+    shares
 }
 
 /// Codigos que valem para a SESSAO inteira (certificado, identidade, versao, substituicao...);
@@ -164,12 +210,32 @@ impl AgentSyncClient {
             current_boot_id,
             enrollment_token: None,
             negotiated_minor: 0,
+            pending_budget: MAX_PENDING_REFERENCES,
+            accepted: Arc::new(AtomicBool::new(false)),
         })
     }
 
     /// Adds a one-time enrollment grant for an identity whose mTLS certificate
     /// is already trusted by the SERVER. The token is held only until a session
     /// is accepted and is never included in logs or persistent spool data.
+    /// Ajusta o teto de referencias pendentes por hello (padrao 10 000, o limite do SERVER).
+    pub fn with_pending_budget(mut self, budget: usize) -> Self {
+        self.pending_budget = budget.max(1);
+        self
+    }
+
+    /// Usa `flag` como a marca de sessao aceita (para quem precisa le-la mesmo se a chamada for
+    /// cancelada por prazo).
+    pub fn share_accepted_flag(&mut self, flag: Arc<AtomicBool>) {
+        self.accepted = flag;
+    }
+
+    /// Marca que passa a `true` assim que o SERVER aceita a sessao: quem tentou uma identidade nova
+    /// sabe que ela JA foi usada, mesmo se a sincronizacao falhar depois.
+    pub fn accepted_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.accepted)
+    }
+
     pub fn with_enrollment_token(
         mut self,
         token: Zeroizing<Vec<u8>>,
@@ -210,7 +276,6 @@ impl AgentSyncClient {
         stores: &[&OrganizationStore],
     ) -> Result<Vec<StoreSync>, AgentSyncError> {
         let mut plans: Vec<StorePlan<'_>> = Vec::with_capacity(stores.len());
-        let mut budget = MAX_PENDING_REFERENCES;
         for store in stores {
             let mut plan = StorePlan {
                 store,
@@ -224,33 +289,38 @@ impl AgentSyncClient {
                 },
                 failure: None,
             };
-            let pending = store.pending().await?;
-            let mut truncated = false;
-            for event in pending {
-                if event.origin.is_none() {
-                    plan.report.unsendable += 1;
-                    continue;
-                }
-                let wire = match event.to_protocol_event() {
-                    Ok(wire) if wire.payload.len() <= MAX_EVENT_PAYLOAD_BYTES => wire,
-                    _ => {
-                        // Uma pendencia invalida e problema dessa organizacao, nao das outras.
-                        plan.failure = Some(AgentSyncError::InvalidEvent(event.event_id));
-                        plan.events.clear();
-                        break;
+            // Erro de spool de uma organizacao e dela: as outras seguem na sessao.
+            match store.pending().await {
+                Err(error) => plan.failure = Some(AgentSyncError::Store(error)),
+                Ok(pending) => {
+                    for event in pending {
+                        if event.origin.is_none() {
+                            plan.report.unsendable += 1;
+                            continue;
+                        }
+                        match event.to_protocol_event() {
+                            Ok(wire) if wire.payload.len() <= MAX_EVENT_PAYLOAD_BYTES => {
+                                plan.events.push((event, wire));
+                            }
+                            _ => {
+                                plan.failure = Some(AgentSyncError::InvalidEvent(event.event_id));
+                                plan.events.clear();
+                                break;
+                            }
+                        }
                     }
-                };
-                if budget == 0 {
-                    truncated = true;
-                    break;
                 }
-                budget -= 1;
-                plan.events.push((event, wire));
-            }
-            if truncated {
-                plan.report.remaining = store.pending().await?.len();
             }
             plans.push(plan);
+        }
+        // O teto do hello e dividido entre as organizacoes: uma com dezenas de milhares de pendencias
+        // (vinculo revogado ou suspenso durante dias offline) nao deixa as outras sem referencias.
+        let needs: Vec<usize> = plans.iter().map(|plan| plan.events.len()).collect();
+        for (plan, share) in plans
+            .iter_mut()
+            .zip(fair_shares(&needs, self.pending_budget))
+        {
+            plan.events.truncate(share);
         }
 
         let references = plans
@@ -298,6 +368,7 @@ impl AgentSyncClient {
                 {
                     self.enrollment_token = None;
                     self.negotiated_minor = accepted.protocol_minor;
+                    self.accepted.store(true, Ordering::SeqCst);
                     let mut by_organization: HashMap<Vec<u8>, Vec<_>> = HashMap::new();
                     if accepted.status_schedules.len() > MAX_PENDING_REFERENCES {
                         return Err(AgentSyncError::InvalidAcceptance);
@@ -312,8 +383,11 @@ impl AgentSyncClient {
                         let assignments = by_organization
                             .remove(plan.store.organization_id().as_bytes())
                             .unwrap_or_default();
-                        plan.report.schedules_received =
-                            install_schedules(plan.store, assignments).await?;
+                        match install_schedules(plan.store, assignments).await {
+                            Ok(installed) => plan.report.schedules_received = installed,
+                            // Agenda ruim ou falha do spool de UMA organizacao: so ela deixa de sincronizar.
+                            Err(error) => plan.failure = Some(error),
+                        }
                     }
                     // Agenda de organizacao que este AGENT nao declarou: resposta invalida.
                     if !by_organization.is_empty() {
@@ -358,7 +432,12 @@ impl AgentSyncClient {
                         {
                             return Err(AgentSyncError::InvalidEvent(pending.event_id.clone()));
                         }
-                        plan.store.apply_receipt(receipt).await?;
+                        if let Err(error) = plan.store.apply_receipt(receipt).await {
+                            // O SERVER ja confirmou (idempotente): o evento segue pendente aqui e o
+                            // proximo ciclo reaplica o recibo; as outras organizacoes nao sao afetadas.
+                            plan.failure = Some(AgentSyncError::Store(error));
+                            break;
+                        }
                         plan.report.confirmed += 1;
                     }
                     Some(server_frame::Body::Rejected(rejection)) => {
@@ -391,8 +470,13 @@ impl AgentSyncClient {
                 Some(error) => Err(error),
                 None => {
                     let mut report = plan.report;
-                    report.remaining = plan.store.pending().await?.len();
-                    Ok(report)
+                    match plan.store.pending().await {
+                        Ok(pending) => {
+                            report.remaining = pending.len();
+                            Ok(report)
+                        }
+                        Err(error) => Err(AgentSyncError::Store(error)),
+                    }
                 }
             };
             results.push(StoreSync {
@@ -475,7 +559,8 @@ impl AgentSyncClient {
         };
         drop(sender);
         // O SERVER encerra a sessao depois da emissao (ou de recusas demais): nada mais a ler.
-        while response.message().await?.is_some() {}
+        // A emissao ja foi decidida: queda do fluxo depois dela NAO pode descartar a folha.
+        while matches!(response.message().await, Ok(Some(_))) {}
         Ok(reply)
     }
 
@@ -496,6 +581,8 @@ impl AgentSyncClient {
             current_boot_id,
             enrollment_token: None,
             negotiated_minor: 0,
+            pending_budget: MAX_PENDING_REFERENCES,
+            accepted: Arc::new(AtomicBool::new(false)),
         }
     }
 }
@@ -550,6 +637,26 @@ async fn install_schedules(
 
 #[cfg(test)]
 mod tests {
+    use super::fair_shares;
+
+    #[test]
+    fn the_pending_budget_is_shared_fairly_and_never_exceeded() {
+        // Uma organizacao estourada nao deixa a pequena sem nada.
+        assert_eq!(fair_shares(&[50_000, 3], 10_000), [9_997, 3]);
+        assert_eq!(fair_shares(&[10, 1], 4), [3, 1]);
+        // Todas cabem: cada uma leva o que tem.
+        assert_eq!(fair_shares(&[2, 3, 0], 100), [2, 3, 0]);
+        // Todas estouradas: partes iguais; o resto do inteiro fica sem uso.
+        assert_eq!(fair_shares(&[100, 100, 100], 10), [3, 3, 3]);
+        // Orcamento menor que o numero de organizacoes: um para cada, em ordem, ate acabar.
+        assert_eq!(fair_shares(&[5, 5, 5], 2), [1, 1, 0]);
+        assert_eq!(fair_shares(&[], 10), Vec::<usize>::new());
+        for needs in [[7_usize, 0, 20, 1], [30, 30, 30, 30]] {
+            let shares = fair_shares(&needs, 25);
+            assert!(shares.iter().sum::<usize>() <= 25);
+            assert!(shares.iter().zip(needs).all(|(share, need)| *share <= need));
+        }
+    }
     use std::{
         path::Path,
         pin::Pin,

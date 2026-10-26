@@ -9,14 +9,51 @@
 //! folha mais recente, chave nova); relogio errado atrasa ou antecipa o pedido, nunca o autoriza.
 
 use std::{
-    sync::{Arc, Mutex, MutexGuard},
+    sync::{
+        Arc, Mutex, MutexGuard,
+        atomic::{AtomicU32, Ordering},
+    },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use crate::{
     identity::{IdentityError, IdentityStore, RenewalState},
     key_provider::ClientTlsIdentity,
+    log::{Field, Logger},
+    protocol::SessionErrorCode,
+    session::AgentSyncError,
 };
+
+/// Tentativas seguidas com a identidade da renovacao recusadas por motivo que o AGENT nao sabe
+/// classificar (rede, handshake) enquanto a antiga funciona: depois delas a folha nova e descartada.
+const CANDIDATE_FAILURES_BEFORE_DISCARD: u32 = 3;
+
+/// A recusa do SERVER diz que a CHAVE do pedido nao serve mais (ja emitida, folha mais nova sem uso
+/// que nao e esta, folha guardada que nao verifica): tentar de novo com a mesma chave nao adianta.
+/// As frases sao as de `RenewalDenial::message` do SERVER; o teste `lifecycle_e2e` as fixa.
+pub fn denial_needs_a_new_key(message: &str) -> bool {
+    [
+        "needs a new key pair",
+        "newer certificate was already issued",
+        "no longer verifies",
+    ]
+    .iter()
+    .any(|phrase| message.contains(phrase))
+}
+
+/// O SERVER recusou a SESSAO aberta com a folha nova (revogada, vencida, substituida).
+fn certificate_refused(error: &AgentSyncError) -> bool {
+    matches!(
+        error,
+        AgentSyncError::Rejected { code, .. }
+            if [
+                SessionErrorCode::SessionErrorCertificateRevoked as i32,
+                SessionErrorCode::SessionErrorEnrollmentRequired as i32,
+                SessionErrorCode::SessionErrorSuperseded as i32,
+            ]
+            .contains(code)
+    )
+}
 
 /// Espera entre pedidos de renovacao que nao resultaram em folha (recusa ou rede).
 pub const RENEWAL_RETRY: Duration = Duration::from_secs(60 * 60);
@@ -27,6 +64,8 @@ pub struct IdentityManager {
     renew_before_seconds: i64,
     common_name: String,
     next_attempt: Mutex<Instant>,
+    candidate_failures: AtomicU32,
+    log: Option<Logger>,
 }
 
 fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -44,6 +83,8 @@ impl IdentityManager {
             renew_before_seconds: 0,
             common_name: String::new(),
             next_attempt: Mutex::new(Instant::now()),
+            candidate_failures: AtomicU32::new(0),
+            log: None,
         }
     }
 
@@ -64,7 +105,111 @@ impl IdentityManager {
             renew_before_seconds: i64::try_from(renew_before.as_secs()).unwrap_or(i64::MAX),
             common_name: format!("agent:{hex}"),
             next_attempt: Mutex::new(Instant::now()),
+            candidate_failures: AtomicU32::new(0),
+            log: None,
         })
+    }
+
+    /// Registra (sem segredo) o que acontece com a renovacao.
+    pub fn with_logger(mut self, log: Logger) -> Self {
+        self.log = Some(log);
+        self
+    }
+
+    fn warn(&self, event: &'static str, fields: &[(&'static str, Field<'_>)]) {
+        if let Some(log) = &self.log {
+            log.warn(event, fields);
+        }
+    }
+
+    fn info(&self, event: &'static str, fields: &[(&'static str, Field<'_>)]) {
+        if let Some(log) = &self.log {
+            log.info(event, fields);
+        }
+    }
+
+    /// Descarta `identity.renewing` (NUNCA a identidade instalada): a proxima renovacao nasce com
+    /// chave nova e pode ser pedida logo.
+    pub fn discard_renewal(&self, reason: &'static str) {
+        if let Some(store) = self.store.as_ref() {
+            match store.discard_renewal() {
+                Ok(()) => self.warn("renewal_discarded", &[("reason", Field::Str(reason))]),
+                Err(error) => self.warn(
+                    "renewal_discard_failed",
+                    &[
+                        ("reason", Field::Str(reason)),
+                        ("error", Field::Str(&error.to_string())),
+                    ],
+                ),
+            }
+        }
+        self.candidate_failures.store(0, Ordering::SeqCst);
+        self.defer_renewal(Duration::ZERO);
+    }
+
+    /// Estado da renovacao; arquivo ilegivel gera aviso, e descartado, e a renovacao recomeca.
+    fn renewal_state(&self) -> Option<RenewalState> {
+        let store = self.store.as_ref()?;
+        match store.renewal_state() {
+            Ok(state) => Some(state),
+            Err(error) => {
+                self.warn(
+                    "renewal_state_unreadable",
+                    &[("error", Field::Str(&error.to_string()))],
+                );
+                self.discard_renewal("unreadable");
+                store.renewal_state().ok()
+            }
+        }
+    }
+
+    /// A tentativa com a identidade da renovacao falhou ENQUANTO a antiga funcionou: se o SERVER
+    /// recusou o certificado (revogado, vencido, substituido) ou a falha se repete, a folha recebida
+    /// e abandonada para que a proxima renovacao use outra chave.
+    pub fn candidate_refused(&self, error: &AgentSyncError) {
+        if certificate_refused(error) {
+            self.warn(
+                "renewal_certificate_refused",
+                &[(
+                    "detail",
+                    Field::Str("the server refused the renewed certificate"),
+                )],
+            );
+            self.discard_renewal("certificate_refused");
+            return;
+        }
+        let failures = self.candidate_failures.fetch_add(1, Ordering::SeqCst) + 1;
+        self.warn(
+            "renewal_candidate_failed",
+            &[("failures", Field::Num(u64::from(failures)))],
+        );
+        if failures >= CANDIDATE_FAILURES_BEFORE_DISCARD {
+            self.discard_renewal("candidate_keeps_failing");
+        }
+    }
+
+    /// O SERVER recusou o pedido de renovacao (`message` e a `safe_message`, sem segredo).
+    pub fn renewal_denied(&self, message: &str) {
+        self.warn("renewal_denied", &[("message", Field::Str(message))]);
+        if denial_needs_a_new_key(message) {
+            self.discard_renewal("key_not_usable");
+        }
+    }
+
+    /// Falha ao pedir a renovacao (rede, protocolo): so registra; o proximo pedido e adiado.
+    pub fn renewal_failed(&self, error: &AgentSyncError) {
+        let code = match error {
+            AgentSyncError::Rejected { code, .. } => i64::from(*code),
+            _ => -1,
+        };
+        self.warn(
+            "renewal_request_failed",
+            &[("code", Field::Num(code.max(0) as u64))],
+        );
+    }
+
+    pub fn renewal_stored(&self) {
+        self.info("renewal_certificate_received", &[]);
     }
 
     pub fn current(&self) -> Arc<ClientTlsIdentity> {
@@ -76,7 +221,15 @@ impl IdentityManager {
         let store = self.store.as_ref()?;
         match store.load_renewed() {
             Ok(Some(identity)) => Some(Arc::new(identity)),
-            _ => None,
+            Ok(None) => None,
+            Err(error) => {
+                self.warn(
+                    "renewal_state_unreadable",
+                    &[("error", Field::Str(&error.to_string()))],
+                );
+                self.discard_renewal("unreadable");
+                None
+            }
         }
     }
 
@@ -108,8 +261,8 @@ impl IdentityManager {
             return false;
         }
         if !matches!(
-            store.renewal_state(),
-            Ok(RenewalState::None | RenewalState::KeyPending)
+            self.renewal_state(),
+            Some(RenewalState::None | RenewalState::KeyPending)
         ) {
             return false;
         }

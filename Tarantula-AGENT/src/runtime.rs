@@ -311,8 +311,9 @@ async fn sync_round(
     // Certificado de renovacao ja recebido: a primeira tentativa e com ELE. Aceito numa sessao, vira
     // a identidade instalada; recusado, a antiga segue em uso na mesma rodada.
     let mut result = None;
-    if let Some(candidate) = identity.candidate()
-        && let Ok(results) = attempt(
+    let mut candidate_error = None;
+    if let Some(candidate) = identity.candidate() {
+        let (attempted, accepted) = attempt(
             &candidate,
             stores,
             server_uri,
@@ -322,10 +323,17 @@ async fn sync_round(
             boot_id,
             enrollment_token,
         )
-        .await
-    {
-        identity.promote();
-        result = Some(Ok(results));
+        .await;
+        // Aceita pelo SERVER, a folha nova JA foi usada (a antiga passa a `superseded` la): troca
+        // agora, mesmo que a sincronizacao falhe depois, para nao reapresentar a antiga.
+        if accepted {
+            identity.promote();
+        }
+        match attempted {
+            Ok(results) => result = Some(Ok(results)),
+            Err(error) if !accepted => candidate_error = Some(error),
+            Err(_) => {}
+        }
     }
     let result = match result {
         Some(result) => result,
@@ -341,8 +349,12 @@ async fn sync_round(
                 enrollment_token,
             )
             .await
+            .0
         }
     };
+    if let (Some(error), Ok(_)) = (&candidate_error, &result) {
+        identity.candidate_refused(error);
+    }
 
     match result {
         Ok(results) => {
@@ -388,8 +400,10 @@ async fn attempt(
     agent_instance_id: [u8; 16],
     boot_id: [u8; 16],
     enrollment_token: &Option<Zeroizing<Vec<u8>>>,
-) -> Result<Vec<StoreSync>, AgentSyncError> {
-    tokio::time::timeout(SYNC_TIMEOUT, async {
+) -> (Result<Vec<StoreSync>, AgentSyncError>, bool) {
+    let accepted = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = Arc::clone(&accepted);
+    let result = tokio::time::timeout(SYNC_TIMEOUT, async move {
         let mut client = AgentSyncClient::connect_mtls_with_identity(
             server_uri,
             root_certificate_pem,
@@ -399,6 +413,7 @@ async fn attempt(
             boot_id,
         )
         .await?;
+        client.share_accepted_flag(flag);
         if let Some(token) = enrollment_token.as_ref() {
             client = client.with_enrollment_token(Zeroizing::new(token.to_vec()))?;
         }
@@ -406,7 +421,8 @@ async fn attempt(
         client.sync_stores(&references).await
     })
     .await
-    .unwrap_or(Err(AgentSyncError::UnexpectedFrame))
+    .unwrap_or(Err(AgentSyncError::UnexpectedFrame));
+    (result, accepted.load(std::sync::atomic::Ordering::SeqCst))
 }
 
 /// Pede a folha nova (chave nova) numa sessao propria; a recebida fica em `identity.renewing`
@@ -437,11 +453,19 @@ async fn request_renewal(
         client.request_renewal(&csr_pem).await
     })
     .await;
-    if let Ok(Ok(RenewalReply::Issued { chain_pem, .. })) = reply
-        && identity.accept_renewal(chain_pem.as_bytes()).is_ok()
-    {
-        // A folha chegou: a proxima rodada ja a experimenta.
-        identity.defer_renewal(Duration::ZERO);
+    match reply {
+        Ok(Ok(RenewalReply::Issued { chain_pem, .. })) => {
+            if identity.accept_renewal(chain_pem.as_bytes()).is_ok() {
+                // A folha chegou: a proxima rodada ja a experimenta.
+                identity.renewal_stored();
+                identity.defer_renewal(Duration::ZERO);
+            } else {
+                identity.renewal_failed(&AgentSyncError::InvalidAcceptance);
+            }
+        }
+        Ok(Ok(RenewalReply::Denied { message })) => identity.renewal_denied(&message),
+        Ok(Err(error)) => identity.renewal_failed(&error),
+        Err(_) => identity.renewal_failed(&AgentSyncError::UnexpectedFrame),
     }
 }
 
