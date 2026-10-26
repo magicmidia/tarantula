@@ -1,3 +1,4 @@
+pub mod collector;
 pub mod config;
 pub mod csr;
 pub mod enroll;
