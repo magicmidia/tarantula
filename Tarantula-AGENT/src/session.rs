@@ -1,4 +1,5 @@
 use std::{
+    collections::HashMap,
     net::{IpAddr, SocketAddr},
     time::Duration,
 };
@@ -14,15 +15,16 @@ use zeroize::Zeroizing;
 use crate::{
     key_provider::{ClientTlsIdentity, KeyProviderError},
     protocol::{
-        AgentEvent, AgentFrame, AgentHello, PendingEventRef, SessionErrorCode, agent_frame,
-        agent_session_client::AgentSessionClient, server_frame,
+        AgentEvent, AgentFrame, AgentHello, PendingEventRef, RenewalRequest, SessionErrorCode,
+        agent_frame, agent_session_client::AgentSessionClient, server_frame,
     },
     spool::{OrganizationStore, PendingEvent, SpoolError},
     status_scheduler::StatusSchedule,
 };
 
 const PROTOCOL_MAJOR: u32 = 1;
-const PROTOCOL_MINOR: u32 = 0;
+/// 1.1: o AGENT entende os encerramentos tipados do SERVER e a renovacao do certificado.
+const PROTOCOL_MINOR: u32 = 1;
 const MAX_PENDING_REFERENCES: usize = 10_000;
 const MAX_EVENT_PAYLOAD_BYTES: usize = 64 * 1024;
 
@@ -31,6 +33,48 @@ pub struct AgentSyncClient {
     agent_instance_id: [u8; 16],
     current_boot_id: [u8; 16],
     enrollment_token: Option<Zeroizing<Vec<u8>>>,
+    negotiated_minor: u32,
+}
+
+/// Resposta do SERVER a um pedido de renovacao.
+#[derive(Debug, Eq, PartialEq)]
+pub enum RenewalReply {
+    Issued {
+        chain_pem: String,
+        not_after_unix_seconds: i64,
+    },
+    /// Recusada (janela fechada, chave repetida, sessao antiga...): a identidade segue como esta.
+    Denied { message: String },
+}
+
+/// Resultado da sincronizacao de UM store dentro da sessao compartilhada.
+#[derive(Debug)]
+pub struct StoreSync {
+    pub organization_id: String,
+    pub result: Result<SyncReport, AgentSyncError>,
+}
+
+struct StorePlan<'a> {
+    store: &'a OrganizationStore,
+    events: Vec<(PendingEvent, AgentEvent)>,
+    report: SyncReport,
+    failure: Option<AgentSyncError>,
+}
+
+/// Codigos que valem para a SESSAO inteira (certificado, identidade, versao, substituicao...);
+/// os demais dizem respeito ao evento e, portanto, a sua organizacao.
+fn ends_the_session(code: i32) -> bool {
+    use SessionErrorCode::*;
+    matches!(
+        SessionErrorCode::try_from(code),
+        Ok(SessionErrorProtocolVersion
+            | SessionErrorCertificateRevoked
+            | SessionErrorAgentDisabled
+            | SessionErrorEnrollmentRequired
+            | SessionErrorPackageExpired
+            | SessionErrorTimeUntrusted
+            | SessionErrorSuperseded)
+    )
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]
@@ -119,6 +163,7 @@ impl AgentSyncClient {
             agent_instance_id,
             current_boot_id,
             enrollment_token: None,
+            negotiated_minor: 0,
         })
     }
 
@@ -141,41 +186,76 @@ impl AgentSyncClient {
         Ok(self)
     }
 
+    /// Sincroniza UMA organizacao (uma sessao so para ela). Para um AGENT que serve varias, use
+    /// `sync_stores`: a identidade tem uma unica sessao por vez (DEC-124).
     pub async fn sync_pending(
         &mut self,
         store: &OrganizationStore,
     ) -> Result<SyncReport, AgentSyncError> {
-        let pending = store.pending().await?;
-        let mut events: Vec<(PendingEvent, AgentEvent)> = Vec::new();
-        let mut unsendable = 0;
-        for event in pending {
-            if event.origin.is_none() {
-                unsendable += 1;
-                continue;
+        match self.sync_stores(&[store]).await?.pop() {
+            Some(StoreSync { result, .. }) => result,
+            None => Err(AgentSyncError::UnexpectedFrame),
+        }
+    }
+
+    /// UMA sessao para TODAS as organizacoes vinculadas desta instancia (DEC-124: a sessao e por
+    /// identidade). O hello lista todas; os eventos de cada organizacao seguem pelo mesmo fluxo e
+    /// cada um continua autorizado pelo vinculo da SUA organizacao: a recusa de uma organizacao
+    /// (vinculo revogado ou suspenso, conflito de evento) para so os eventos dela, e as outras seguem.
+    /// Uma rejeicao de SESSAO (certificado, identidade, substituicao...) ou um quadro inesperado
+    /// encerra tudo (`Err`). Spool e chaves continuam por organizacao: cada recibo e aplicado no
+    /// store do dono.
+    pub async fn sync_stores(
+        &mut self,
+        stores: &[&OrganizationStore],
+    ) -> Result<Vec<StoreSync>, AgentSyncError> {
+        let mut plans: Vec<StorePlan<'_>> = Vec::with_capacity(stores.len());
+        let mut budget = MAX_PENDING_REFERENCES;
+        for store in stores {
+            let mut plan = StorePlan {
+                store,
+                events: Vec::new(),
+                report: SyncReport {
+                    attempted: 0,
+                    confirmed: 0,
+                    unsendable: 0,
+                    remaining: 0,
+                    schedules_received: 0,
+                },
+                failure: None,
+            };
+            let pending = store.pending().await?;
+            let mut truncated = false;
+            for event in pending {
+                if event.origin.is_none() {
+                    plan.report.unsendable += 1;
+                    continue;
+                }
+                let wire = match event.to_protocol_event() {
+                    Ok(wire) if wire.payload.len() <= MAX_EVENT_PAYLOAD_BYTES => wire,
+                    _ => {
+                        // Uma pendencia invalida e problema dessa organizacao, nao das outras.
+                        plan.failure = Some(AgentSyncError::InvalidEvent(event.event_id));
+                        plan.events.clear();
+                        break;
+                    }
+                };
+                if budget == 0 {
+                    truncated = true;
+                    break;
+                }
+                budget -= 1;
+                plan.events.push((event, wire));
             }
-            let wire = event
-                .to_protocol_event()
-                .map_err(|_| AgentSyncError::InvalidEvent(event.event_id.clone()))?;
-            if wire.payload.len() > MAX_EVENT_PAYLOAD_BYTES {
-                return Err(AgentSyncError::InvalidEvent(event.event_id));
+            if truncated {
+                plan.report.remaining = store.pending().await?.len();
             }
-            events.push((event, wire));
+            plans.push(plan);
         }
 
-        let mut report = SyncReport {
-            attempted: 0,
-            confirmed: 0,
-            unsendable,
-            remaining: 0,
-            schedules_received: 0,
-        };
-        if events.len() > MAX_PENDING_REFERENCES {
-            events.truncate(MAX_PENDING_REFERENCES);
-            report.remaining = store.pending().await?.len();
-        }
-
-        let references = events
+        let references = plans
             .iter()
+            .flat_map(|plan| plan.events.iter())
             .map(|(_, event)| PendingEventRef {
                 organization_id: event.organization_id.clone(),
                 event_id: event.event_id.clone(),
@@ -191,7 +271,10 @@ impl AgentSyncClient {
                     agent_instance_id: self.agent_instance_id.to_vec(),
                     boot_id: self.current_boot_id.to_vec(),
                     pending: references,
-                    organizations: vec![store.organization_id().as_bytes().to_vec()],
+                    organizations: stores
+                        .iter()
+                        .map(|store| store.organization_id().as_bytes().to_vec())
+                        .collect(),
                     enrollment_token: self
                         .enrollment_token
                         .as_ref()
@@ -210,59 +293,195 @@ impl AgentSyncClient {
             Some(frame) => match frame.body {
                 Some(server_frame::Body::Accepted(accepted))
                     if accepted.protocol_major == PROTOCOL_MAJOR
-                        && accepted.protocol_minor == PROTOCOL_MINOR
+                        && accepted.protocol_minor <= PROTOCOL_MINOR
                         && accepted.session_epoch.len() == 8 =>
                 {
                     self.enrollment_token = None;
-                    report.schedules_received =
-                        install_schedules(store, accepted.status_schedules).await?;
+                    self.negotiated_minor = accepted.protocol_minor;
+                    let mut by_organization: HashMap<Vec<u8>, Vec<_>> = HashMap::new();
+                    if accepted.status_schedules.len() > MAX_PENDING_REFERENCES {
+                        return Err(AgentSyncError::InvalidAcceptance);
+                    }
+                    for assignment in accepted.status_schedules {
+                        by_organization
+                            .entry(assignment.organization_id.clone())
+                            .or_default()
+                            .push(assignment);
+                    }
+                    for plan in &mut plans {
+                        let assignments = by_organization
+                            .remove(plan.store.organization_id().as_bytes())
+                            .unwrap_or_default();
+                        plan.report.schedules_received =
+                            install_schedules(plan.store, assignments).await?;
+                    }
+                    // Agenda de organizacao que este AGENT nao declarou: resposta invalida.
+                    if !by_organization.is_empty() {
+                        return Err(AgentSyncError::InvalidAcceptance);
+                    }
+                }
+                // Recusa na abertura (1.1): o motivo tipado, sem evento associado.
+                Some(server_frame::Body::Rejected(rejection)) => {
+                    return Err(AgentSyncError::Rejected {
+                        event_id: String::new(),
+                        code: rejection.code,
+                        retryable: rejection.retryable
+                            || rejection.code == SessionErrorCode::SessionErrorTemporary as i32,
+                    });
                 }
                 _ => return Err(AgentSyncError::InvalidAcceptance),
             },
             None => return Err(AgentSyncError::InvalidAcceptance),
         }
 
-        for (pending, event) in &events {
-            sender
-                .send(AgentFrame {
-                    body: Some(agent_frame::Body::Event(event.clone())),
-                })
-                .await
-                .map_err(|_| AgentSyncError::UnexpectedFrame)?;
-            report.attempted += 1;
-            let frame = response
-                .message()
-                .await?
-                .ok_or(AgentSyncError::UnexpectedFrame)?;
-            match frame.body {
-                Some(server_frame::Body::Receipt(receipt)) => {
-                    if receipt.organization_id != event.organization_id
-                        || receipt.event_id != event.event_id
-                        || receipt.payload_sha256 != event.payload_sha256
-                    {
-                        return Err(AgentSyncError::InvalidEvent(pending.event_id.clone()));
+        for plan in &mut plans {
+            if plan.failure.is_some() {
+                continue;
+            }
+            for (pending, event) in &plan.events {
+                sender
+                    .send(AgentFrame {
+                        body: Some(agent_frame::Body::Event(event.clone())),
+                    })
+                    .await
+                    .map_err(|_| AgentSyncError::UnexpectedFrame)?;
+                plan.report.attempted += 1;
+                let frame = response
+                    .message()
+                    .await?
+                    .ok_or(AgentSyncError::UnexpectedFrame)?;
+                match frame.body {
+                    Some(server_frame::Body::Receipt(receipt)) => {
+                        if receipt.organization_id != event.organization_id
+                            || receipt.event_id != event.event_id
+                            || receipt.payload_sha256 != event.payload_sha256
+                        {
+                            return Err(AgentSyncError::InvalidEvent(pending.event_id.clone()));
+                        }
+                        plan.store.apply_receipt(receipt).await?;
+                        plan.report.confirmed += 1;
                     }
-                    store.apply_receipt(receipt).await?;
-                    report.confirmed += 1;
+                    Some(server_frame::Body::Rejected(rejection)) => {
+                        let retryable = rejection.retryable
+                            || rejection.code == SessionErrorCode::SessionErrorTemporary as i32;
+                        let error = AgentSyncError::Rejected {
+                            event_id: pending.event_id.clone(),
+                            code: rejection.code,
+                            retryable,
+                        };
+                        if ends_the_session(rejection.code) {
+                            return Err(error);
+                        }
+                        // So esta organizacao para; as demais seguem no mesmo fluxo.
+                        plan.failure = Some(error);
+                        break;
+                    }
+                    _ => return Err(AgentSyncError::UnexpectedFrame),
                 }
-                Some(server_frame::Body::Rejected(rejection)) => {
-                    let retryable = rejection.retryable
-                        || rejection.code == SessionErrorCode::SessionErrorTemporary as i32;
-                    return Err(AgentSyncError::Rejected {
-                        event_id: pending.event_id.clone(),
-                        code: rejection.code,
-                        retryable,
-                    });
-                }
-                _ => return Err(AgentSyncError::UnexpectedFrame),
             }
         }
         drop(sender);
         if response.message().await?.is_some() {
             return Err(AgentSyncError::UnexpectedFrame);
         }
-        report.remaining = store.pending().await?.len();
-        Ok(report)
+        let mut results = Vec::with_capacity(plans.len());
+        for plan in plans {
+            let organization_id = plan.store.organization_id().to_owned();
+            let result = match plan.failure {
+                Some(error) => Err(error),
+                None => {
+                    let mut report = plan.report;
+                    report.remaining = plan.store.pending().await?.len();
+                    Ok(report)
+                }
+            };
+            results.push(StoreSync {
+                organization_id,
+                result,
+            });
+        }
+        Ok(results)
+    }
+
+    /// Pede ao SERVER a renovacao do certificado numa sessao propria (sem eventos): `csr_pem` traz a
+    /// chave NOVA. A sessao e a da identidade corrente; o SERVER a encerra depois de emitir a folha.
+    pub async fn request_renewal(&mut self, csr_pem: &str) -> Result<RenewalReply, AgentSyncError> {
+        let (sender, receiver) = mpsc::channel(2);
+        sender
+            .send(AgentFrame {
+                body: Some(agent_frame::Body::Hello(AgentHello {
+                    protocol_major: PROTOCOL_MAJOR,
+                    protocol_minor: PROTOCOL_MINOR,
+                    agent_instance_id: self.agent_instance_id.to_vec(),
+                    boot_id: self.current_boot_id.to_vec(),
+                    pending: Vec::new(),
+                    organizations: Vec::new(),
+                    enrollment_token: Vec::new(),
+                })),
+            })
+            .await
+            .map_err(|_| AgentSyncError::UnexpectedFrame)?;
+        let mut response = self
+            .client
+            .stream_session(Request::new(ReceiverStream::new(receiver)))
+            .await?
+            .into_inner();
+        match response.message().await?.and_then(|frame| frame.body) {
+            // A renovacao e da 1.1: servidor mais antigo nao a entende.
+            Some(server_frame::Body::Accepted(accepted))
+                if accepted.protocol_major == PROTOCOL_MAJOR
+                    && accepted.protocol_minor >= 1
+                    && accepted.protocol_minor <= PROTOCOL_MINOR =>
+            {
+                self.negotiated_minor = accepted.protocol_minor;
+            }
+            Some(server_frame::Body::Rejected(rejection)) => {
+                return Err(AgentSyncError::Rejected {
+                    event_id: String::new(),
+                    code: rejection.code,
+                    retryable: rejection.retryable,
+                });
+            }
+            _ => return Err(AgentSyncError::InvalidAcceptance),
+        }
+        sender
+            .send(AgentFrame {
+                body: Some(agent_frame::Body::Renewal(RenewalRequest {
+                    csr_pem: csr_pem.to_owned(),
+                })),
+            })
+            .await
+            .map_err(|_| AgentSyncError::UnexpectedFrame)?;
+        let reply = match response.message().await?.and_then(|frame| frame.body) {
+            Some(server_frame::Body::Renewal(issued)) => RenewalReply::Issued {
+                chain_pem: issued.certificate_chain_pem,
+                not_after_unix_seconds: issued.not_after_unix_seconds,
+            },
+            Some(server_frame::Body::Rejected(rejection))
+                if rejection.code == SessionErrorCode::SessionErrorRenewalDenied as i32 =>
+            {
+                RenewalReply::Denied {
+                    message: rejection.safe_message,
+                }
+            }
+            Some(server_frame::Body::Rejected(rejection)) => {
+                return Err(AgentSyncError::Rejected {
+                    event_id: String::new(),
+                    code: rejection.code,
+                    retryable: rejection.retryable,
+                });
+            }
+            _ => return Err(AgentSyncError::UnexpectedFrame),
+        };
+        drop(sender);
+        // O SERVER encerra a sessao depois da emissao (ou de recusas demais): nada mais a ler.
+        while response.message().await?.is_some() {}
+        Ok(reply)
+    }
+
+    /// Versao menor negociada na ultima sessao aceita (a renovacao e da 1.1).
+    pub fn negotiated_minor(&self) -> u32 {
+        self.negotiated_minor
     }
 
     #[cfg(test)]
@@ -276,6 +495,7 @@ impl AgentSyncClient {
             agent_instance_id,
             current_boot_id,
             enrollment_token: None,
+            negotiated_minor: 0,
         }
     }
 }

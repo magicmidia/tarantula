@@ -1,6 +1,7 @@
 pub mod agent_admin;
 pub mod agent_enroll_http;
 pub mod agent_enrollment;
+pub mod agent_lifecycle;
 pub mod agents;
 pub mod artifacts;
 pub mod assets;

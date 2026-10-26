@@ -6,7 +6,8 @@ use zeroize::Zeroizing;
 use crate::{
     key_provider::ClientTlsIdentity,
     nts_time::NtsTimeSource,
-    session::{AgentSyncClient, SyncReport},
+    renewal::{IdentityManager, RENEWAL_RETRY},
+    session::{AgentSyncClient, AgentSyncError, RenewalReply, StoreSync, SyncReport},
     spool::{EventOrigin, OrganizationStore, SpoolError},
     status_scheduler::{StatusSchedulerError, run_status_scheduler_with_nts},
 };
@@ -139,22 +140,61 @@ async fn run_organization_service_inner<F>(
     agent_instance_id: [u8; 16],
     boot_id: [u8; 16],
     binding_revision: u64,
-    mut enrollment_token: Option<Zeroizing<Vec<u8>>>,
+    enrollment_token: Option<Zeroizing<Vec<u8>>>,
     time_source: Arc<NtsTimeSource>,
     sync_interval: Duration,
     scheduler_interval: Duration,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
     mut observe_sync: F,
 ) -> Result<(), AgentRuntimeError>
 where
     F: FnMut(SyncOutcome) + Send,
 {
-    if sync_interval.is_zero()
-        || scheduler_interval.is_zero()
-        || server_uri.trim().is_empty()
-        || server_name.trim().is_empty()
-        || root_certificate_pem.is_empty()
-    {
+    // Uma organizacao e o caso particular do AGENT de varias: o escalonador local e o laco de
+    // sincronizacao (uma sessao so) rodam juntos e param juntos.
+    let scheduler = run_scheduler_service(
+        Arc::clone(&store),
+        boot_id,
+        binding_revision,
+        time_source,
+        scheduler_interval,
+        shutdown.clone(),
+    );
+    let identity = IdentityManager::fixed(identity.clone());
+    let sync = run_sync_service(
+        vec![store],
+        server_uri,
+        server_name,
+        root_certificate_pem,
+        &identity,
+        agent_instance_id,
+        boot_id,
+        enrollment_token,
+        sync_interval,
+        shutdown,
+        move |_, outcome| observe_sync(outcome),
+    );
+    tokio::pin!(scheduler, sync);
+    tokio::select! {
+        result = &mut scheduler => result,
+        result = &mut sync => {
+            result?;
+            scheduler.await
+        }
+    }
+}
+
+/// Escalonador local de status de UMA organizacao (sem rede): roda ate o desligamento ou ate falhar.
+/// O supervisor o reinicia por organizacao, de modo que a falha de uma nao para as outras.
+pub async fn run_scheduler_service(
+    store: Arc<OrganizationStore>,
+    boot_id: [u8; 16],
+    binding_revision: u64,
+    time_source: Arc<NtsTimeSource>,
+    scheduler_interval: Duration,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), AgentRuntimeError> {
+    if scheduler_interval.is_zero() {
         return Err(AgentRuntimeError::InvalidConfiguration);
     }
     let origin =
@@ -162,13 +202,11 @@ where
     if *shutdown.borrow() {
         return Ok(());
     }
-
-    let scheduler_store = Arc::clone(&store);
     let scheduler_boot_id = hex_boot_id(boot_id);
     let (scheduler_shutdown_tx, scheduler_shutdown_rx) = tokio::sync::watch::channel(false);
     let mut scheduler = tokio::spawn(async move {
         run_status_scheduler_with_nts(
-            &scheduler_store,
+            &store,
             &scheduler_boot_id,
             &time_source,
             origin,
@@ -177,9 +215,6 @@ where
         )
         .await
     });
-
-    let mut sync_ticks = tokio::time::interval(sync_interval);
-    sync_ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             biased;
@@ -197,9 +232,55 @@ where
                     Err(_) => Err(AgentRuntimeError::Scheduler(StatusSchedulerError::InvalidSchedule)),
                 };
             }
+        }
+    }
+}
+
+/// Laco de sincronizacao do AGENT: a cada intervalo, UMA sessao para TODAS as organizacoes
+/// (DEC-124: a sessao e por identidade; varios lacos por organizacao se derrubariam). `observe`
+/// recebe o resultado de cada organizacao: a recusa de uma (vinculo revogado ou suspenso) nao
+/// impede as outras.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_sync_service<F>(
+    stores: Vec<Arc<OrganizationStore>>,
+    server_uri: &str,
+    server_name: &str,
+    root_certificate_pem: &[u8],
+    identity: &IdentityManager,
+    agent_instance_id: [u8; 16],
+    boot_id: [u8; 16],
+    mut enrollment_token: Option<Zeroizing<Vec<u8>>>,
+    sync_interval: Duration,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    mut observe: F,
+) -> Result<(), AgentRuntimeError>
+where
+    F: FnMut(&str, SyncOutcome) + Send,
+{
+    if sync_interval.is_zero()
+        || stores.is_empty()
+        || server_uri.trim().is_empty()
+        || server_name.trim().is_empty()
+        || root_certificate_pem.is_empty()
+    {
+        return Err(AgentRuntimeError::InvalidConfiguration);
+    }
+    if *shutdown.borrow() {
+        return Ok(());
+    }
+    let mut sync_ticks = tokio::time::interval(sync_interval);
+    sync_ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow_and_update() {
+                    return Ok(());
+                }
+            }
             _ = sync_ticks.tick() => {
-                let outcome = sync_once(
-                    &store,
+                let outcomes = sync_round(
+                    &stores,
                     server_uri,
                     server_name,
                     root_certificate_pem,
@@ -208,24 +289,107 @@ where
                     boot_id,
                     &mut enrollment_token,
                 ).await;
-                observe_sync(outcome);
+                for (organization, outcome) in outcomes {
+                    observe(&organization, outcome);
+                }
             }
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn sync_once(
-    store: &OrganizationStore,
+async fn sync_round(
+    stores: &[Arc<OrganizationStore>],
     server_uri: &str,
     server_name: &str,
     root_certificate_pem: &[u8],
-    identity: &ClientTlsIdentity,
+    identity: &IdentityManager,
     agent_instance_id: [u8; 16],
     boot_id: [u8; 16],
     enrollment_token: &mut Option<Zeroizing<Vec<u8>>>,
-) -> SyncOutcome {
-    let result = tokio::time::timeout(SYNC_TIMEOUT, async {
+) -> Vec<(String, SyncOutcome)> {
+    // Certificado de renovacao ja recebido: a primeira tentativa e com ELE. Aceito numa sessao, vira
+    // a identidade instalada; recusado, a antiga segue em uso na mesma rodada.
+    let mut result = None;
+    if let Some(candidate) = identity.candidate()
+        && let Ok(results) = attempt(
+            &candidate,
+            stores,
+            server_uri,
+            server_name,
+            root_certificate_pem,
+            agent_instance_id,
+            boot_id,
+            enrollment_token,
+        )
+        .await
+    {
+        identity.promote();
+        result = Some(Ok(results));
+    }
+    let result = match result {
+        Some(result) => result,
+        None => {
+            attempt(
+                &identity.current(),
+                stores,
+                server_uri,
+                server_name,
+                root_certificate_pem,
+                agent_instance_id,
+                boot_id,
+                enrollment_token,
+            )
+            .await
+        }
+    };
+
+    match result {
+        Ok(results) => {
+            // Sessao aceita: o grant (se havia) foi gasto.
+            enrollment_token.take();
+            if identity.renewal_due() {
+                request_renewal(
+                    identity,
+                    server_uri,
+                    server_name,
+                    root_certificate_pem,
+                    agent_instance_id,
+                    boot_id,
+                )
+                .await;
+            }
+            results
+                .into_iter()
+                .map(|sync| {
+                    let outcome = match sync.result {
+                        Ok(report) => SyncOutcome::Completed(report),
+                        Err(_) => SyncOutcome::Unavailable,
+                    };
+                    (sync.organization_id, outcome)
+                })
+                .collect()
+        }
+        Err(_) => stores
+            .iter()
+            .map(|store| (store.organization_id().to_owned(), SyncOutcome::Unavailable))
+            .collect(),
+    }
+}
+
+/// Uma sessao de sincronizacao de todos os stores com `identity` (com prazo).
+#[allow(clippy::too_many_arguments)]
+async fn attempt(
+    identity: &ClientTlsIdentity,
+    stores: &[Arc<OrganizationStore>],
+    server_uri: &str,
+    server_name: &str,
+    root_certificate_pem: &[u8],
+    agent_instance_id: [u8; 16],
+    boot_id: [u8; 16],
+    enrollment_token: &Option<Zeroizing<Vec<u8>>>,
+) -> Result<Vec<StoreSync>, AgentSyncError> {
+    tokio::time::timeout(SYNC_TIMEOUT, async {
         let mut client = AgentSyncClient::connect_mtls_with_identity(
             server_uri,
             root_certificate_pem,
@@ -238,15 +402,46 @@ async fn sync_once(
         if let Some(token) = enrollment_token.as_ref() {
             client = client.with_enrollment_token(Zeroizing::new(token.to_vec()))?;
         }
-        let report = client.sync_pending(store).await?;
-        enrollment_token.take();
-        Ok::<SyncReport, crate::session::AgentSyncError>(report)
+        let references: Vec<&OrganizationStore> = stores.iter().map(AsRef::as_ref).collect();
+        client.sync_stores(&references).await
+    })
+    .await
+    .unwrap_or(Err(AgentSyncError::UnexpectedFrame))
+}
+
+/// Pede a folha nova (chave nova) numa sessao propria; a recebida fica em `identity.renewing`
+/// esperando a primeira sessao aceita. Qualquer falha so adia o proximo pedido.
+async fn request_renewal(
+    identity: &IdentityManager,
+    server_uri: &str,
+    server_name: &str,
+    root_certificate_pem: &[u8],
+    agent_instance_id: [u8; 16],
+    boot_id: [u8; 16],
+) {
+    identity.defer_renewal(RENEWAL_RETRY);
+    let Ok(csr_pem) = identity.begin_renewal() else {
+        return;
+    };
+    let current = identity.current();
+    let reply = tokio::time::timeout(SYNC_TIMEOUT, async {
+        let mut client = AgentSyncClient::connect_mtls_with_identity(
+            server_uri,
+            root_certificate_pem,
+            server_name,
+            &current,
+            agent_instance_id,
+            boot_id,
+        )
+        .await?;
+        client.request_renewal(&csr_pem).await
     })
     .await;
-
-    match result {
-        Ok(Ok(report)) => SyncOutcome::Completed(report),
-        Ok(Err(_)) | Err(_) => SyncOutcome::Unavailable,
+    if let Ok(Ok(RenewalReply::Issued { chain_pem, .. })) = reply
+        && identity.accept_renewal(chain_pem.as_bytes()).is_ok()
+    {
+        // A folha chegou: a proxima rodada ja a experimenta.
+        identity.defer_renewal(Duration::ZERO);
     }
 }
 
