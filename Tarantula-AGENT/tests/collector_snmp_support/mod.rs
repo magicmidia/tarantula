@@ -57,6 +57,15 @@ pub struct Knobs {
     pub pad_to: AtomicUsize,
     pub downgrade: AtomicBool,
     pub downgrade_privacy: AtomicBool,
+    /// 1 = Report SEM MAC `usmStatsNotInTimeWindows` com boots/tempo falsos; 2 = Report SEM MAC
+    /// `usmStatsUnknownEngineIDs` com outro engine ID. Substitui a resposta real.
+    pub forge: AtomicU32,
+    /// Responde a todo pedido autenticado com Report AUTENTICADO `notInTimeWindows`.
+    pub always_resync: AtomicBool,
+    /// Respostas autenticas (MAC valido) anunciando outro engine ID.
+    pub claim_other_engine: AtomicBool,
+    /// Respostas autenticas com outro nome de usuario no cabecalho USM.
+    pub reply_user: AtomicBool,
     pub loop_mode: AtomicBool,
     pub drop_all: AtomicBool,
     /// Somado so ao `engineBoots` das RESPOSTAS.
@@ -90,6 +99,7 @@ struct Inner {
     salt: AtomicU64,
 }
 
+pub const OTHER_ENGINE_ID: [u8; 12] = [0x80, 0, 0x1f, 0x88, 0x80, 9, 9, 9, 9, 9, 9, 9];
 pub const ENGINE_ID: [u8; 12] = [0x80, 0, 0x1f, 0x88, 0x80, 1, 2, 3, 4, 5, 6, 7];
 
 impl FakeAgent {
@@ -99,9 +109,9 @@ impl FakeAgent {
         let knobs = Arc::new(Knobs::default());
         let (mut auth_key, mut priv_key) = (Vec::new(), [0u8; 16]);
         if let Security::V3(config) = &security {
-            let ku = usm::password_to_key(config.proto, config.auth_pw.as_bytes());
+            let ku = usm::password_to_key(config.proto, config.auth_pw.as_bytes()).unwrap();
             auth_key = usm::localize(config.proto, &ku, &ENGINE_ID).to_vec();
-            let pku = usm::password_to_key(config.proto, config.priv_pw.as_bytes());
+            let pku = usm::password_to_key(config.proto, config.priv_pw.as_bytes()).unwrap();
             priv_key.copy_from_slice(&usm::localize(config.proto, &pku, &ENGINE_ID)[..16]);
         }
         let inner = Arc::new(Inner {
@@ -280,6 +290,45 @@ impl Inner {
         )
     }
 
+    /// Report SEM autenticacao com engine/boots/tempo escolhidos pelo "atacante".
+    fn forged_report(
+        &self,
+        msg_id: i32,
+        which: u32,
+        engine: &[u8],
+        boots: u32,
+        time: u32,
+    ) -> Vec<u8> {
+        let counter = Oid::parse(&format!("1.3.6.1.6.3.15.1.1.{which}.0")).unwrap();
+        let pdu = Pdu {
+            kind: PduKind::Report,
+            request_id: 0,
+            second: 0,
+            third: 0,
+            varbinds: vec![VarBind {
+                oid: counter,
+                value: Value::Counter32(1),
+            }],
+        };
+        let scoped = ScopedPdu {
+            context_engine_id: engine.to_vec(),
+            context_name: Vec::new(),
+            pdu,
+        };
+        let usm_params = UsmParams {
+            engine_id: engine.to_vec(),
+            boots,
+            time,
+            ..UsmParams::default()
+        };
+        let header = V3Header {
+            msg_id,
+            max_size: 65_000,
+            flags: 0,
+        };
+        pdu::encode_v3(&header, &usm_params, &scoped.encode()).0
+    }
+
     fn pack(
         &self,
         msg_id: i32,
@@ -302,10 +351,18 @@ impl Inner {
             unreachable!()
         };
         let mut usm_params = UsmParams {
-            engine_id: self.engine_id.clone(),
+            engine_id: if self.knobs.claim_other_engine.load(SeqCst) {
+                OTHER_ENGINE_ID.to_vec()
+            } else {
+                self.engine_id.clone()
+            },
             boots,
             time,
-            user: user.to_vec(),
+            user: if self.knobs.reply_user.load(SeqCst) {
+                b"outro-usuario".to_vec()
+            } else {
+                user.to_vec()
+            },
             auth: Vec::new(),
             privacy: Vec::new(),
         };
@@ -348,6 +405,11 @@ impl Inner {
         if message.usm.engine_id.is_empty() || message.usm.engine_id != self.engine_id {
             return Some(self.report(msg_id, 4, false, None)); // unknownEngineIDs
         }
+        match self.knobs.forge.load(SeqCst) {
+            1 => return Some(self.forged_report(msg_id, 2, &self.engine_id, 99, 50_000)),
+            2 => return Some(self.forged_report(msg_id, 4, &OTHER_ENGINE_ID, 1, 1)),
+            _ => {}
+        }
         if message.usm.user != config.user.as_bytes() {
             return Some(self.report(msg_id, 3, false, None));
         }
@@ -358,6 +420,9 @@ impl Inner {
         };
         if flags & (FLAG_AUTH | FLAG_PRIV) != expected {
             return Some(self.report(msg_id, 1, false, None));
+        }
+        if flags & FLAG_AUTH != 0 && self.knobs.always_resync.load(SeqCst) {
+            return Some(self.report(msg_id, 2, true, Some(config)));
         }
         if flags & FLAG_AUTH != 0 {
             let mut zeroed = datagram.to_vec();

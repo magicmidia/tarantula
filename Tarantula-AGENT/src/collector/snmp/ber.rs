@@ -282,7 +282,7 @@ impl Oid {
         self.0.starts_with(&prefix.0)
     }
 
-    /// `self` com um arco a mais (nao valida o teto; usado com `.0` e indices).
+    /// `self` com um arco a mais; falha se passar de `MAX_OID_ARCS` (valida como `from_arcs`).
     pub fn child(&self, arc: u32) -> Result<Self, BerError> {
         let mut arcs = self.0.clone();
         arcs.push(arc);

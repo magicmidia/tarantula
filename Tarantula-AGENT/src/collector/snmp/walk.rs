@@ -14,6 +14,9 @@ use super::{
     pdu::{Value, VarBind},
 };
 
+/// Teto do prazo total do walk (valores maiores sao reduzidos, sem panico).
+pub const MAX_WALK_DEADLINE: Duration = Duration::from_secs(600);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WalkLimits {
     pub max_varbinds: usize,
@@ -55,7 +58,7 @@ pub async fn walk(
     root: &Oid,
     limits: &WalkLimits,
 ) -> Result<Vec<VarBind>, WalkFailure> {
-    let deadline = Instant::now() + limits.deadline;
+    let deadline = Instant::now() + limits.deadline.min(MAX_WALK_DEADLINE);
     let repetitions = limits.max_repetitions.max(1);
     let mut rows: Vec<VarBind> = Vec::new();
     let mut cursor = root.clone();

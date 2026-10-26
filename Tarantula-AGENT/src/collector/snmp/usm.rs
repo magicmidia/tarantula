@@ -176,12 +176,9 @@ fn check_user(user: &str) -> Result<(), UsmError> {
 }
 
 fn secret(proto: AuthProto, password: &str) -> Result<UsmSecret, UsmError> {
-    if password.len() < MIN_PASSWORD_LEN {
-        return Err(UsmError::PasswordTooShort);
-    }
     Ok(UsmSecret {
         proto,
-        ku: password_to_key(proto, password.as_bytes()),
+        ku: password_to_key(proto, password.as_bytes())?,
     })
 }
 
@@ -217,7 +214,11 @@ impl Localized {
 }
 
 /// RFC 3414 A.2: `Ku` = hash de 1 MiB da senha repetida ciclicamente.
-pub fn password_to_key(proto: AuthProto, password: &[u8]) -> Zeroizing<Vec<u8>> {
+pub fn password_to_key(proto: AuthProto, password: &[u8]) -> Result<Zeroizing<Vec<u8>>, UsmError> {
+    // senha curta e recusada aqui tambem: a expansao cicla sobre a senha (vazia = divisao por zero)
+    if password.len() < MIN_PASSWORD_LEN {
+        return Err(UsmError::PasswordTooShort);
+    }
     let mut context = digest::Context::new(proto.digest());
     let mut block = Zeroizing::new([0u8; 64]);
     let mut index = 0;
@@ -228,7 +229,7 @@ pub fn password_to_key(proto: AuthProto, password: &[u8]) -> Zeroizing<Vec<u8>> 
         }
         context.update(&block[..]);
     }
-    Zeroizing::new(context.finish().as_ref().to_vec())
+    Ok(Zeroizing::new(context.finish().as_ref().to_vec()))
 }
 
 /// RFC 3414 A.2.2: `Kul` = hash(Ku || engineID || Ku).
@@ -340,7 +341,7 @@ mod tests {
     /// RFC 3414 A.3.2: senha "maplesyrup", engine ID 00..00 02, SHA-1.
     #[test]
     fn rfc3414_sha1_key_localization_vector() {
-        let ku = password_to_key(AuthProto::Sha1, b"maplesyrup");
+        let ku = password_to_key(AuthProto::Sha1, b"maplesyrup").unwrap();
         assert_eq!(
             &ku[..],
             hex("9f b5 cc 03 81 49 7b 37 93 52 89 39 ff 78 8d 5d 79 14 52 11")
@@ -418,6 +419,17 @@ mod tests {
             Window::Outside
         );
         assert_eq!(check_window(0, 10, 0, 0), Window::Inside { advance: false });
+    }
+
+    #[test]
+    fn key_derivation_refuses_short_or_empty_passwords_instead_of_panicking() {
+        for password in [&b""[..], b"1234567"] {
+            assert_eq!(
+                password_to_key(AuthProto::Sha1, password).unwrap_err(),
+                UsmError::PasswordTooShort
+            );
+        }
+        assert!(password_to_key(AuthProto::Sha256, b"12345678").is_ok());
     }
 
     #[test]

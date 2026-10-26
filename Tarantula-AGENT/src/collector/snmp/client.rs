@@ -35,6 +35,8 @@ pub const MAX_REPETITIONS_CEILING: u32 = 100;
 pub const MAX_OIDS_PER_REQUEST: usize = 16;
 /// Reajustes de tempo/engine por pedido (uma resposta de "fora da janela" ou "engine desconhecido").
 const MAX_RESYNC: usize = 2;
+/// Teto da espera por tentativa (evita `Instant + Duration::MAX`).
+pub const MAX_TIMEOUT: Duration = Duration::from_secs(60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SnmpError {
@@ -160,6 +162,9 @@ struct V3State {
     time: u32,
     synced: Instant,
     keys: Localized,
+    /// Engine confirmado por uma resposta autenticada (ou de dados em noAuthNoPriv): a partir
+    /// daqui nenhum Report sem MAC o troca.
+    pinned: bool,
 }
 
 impl V3State {
@@ -207,6 +212,7 @@ impl SnmpClient {
         limits.max_datagram = limits.max_datagram.clamp(MIN_DATAGRAM, MAX_DATAGRAM);
         limits.max_repetitions = limits.max_repetitions.clamp(1, MAX_REPETITIONS_CEILING);
         limits.retries = limits.retries.min(5);
+        limits.timeout = limits.timeout.min(MAX_TIMEOUT);
         if limits.timeout.is_zero() {
             return Err(SnmpError::InvalidRequest("timeout"));
         }
@@ -230,6 +236,13 @@ impl SnmpClient {
 
     pub fn limits(&self) -> &Limits {
         &self.limits
+    }
+
+    /// Engine ID do agente (v3), `None` em v2c ou antes do primeiro pedido. Depois da primeira
+    /// resposta autenticada o engine fica FIXO na sessao; o chamador deve guardar/comparar este
+    /// valor por ativo (a descoberta e nao autenticada, RFC 3414; ver agent-snmp.md).
+    pub fn engine_id(&self) -> Option<&[u8]> {
+        self.v3.as_ref().map(|state| state.engine_id.as_slice())
     }
 
     pub async fn get(&mut self, oids: &[Oid]) -> Result<Vec<VarBind>, SnmpError> {
@@ -413,9 +426,9 @@ impl SnmpClient {
         let Profile::V3(credentials) = &self.profile else {
             return;
         };
-        let keys = match self.v3.take() {
-            Some(state) if state.engine_id == engine_id => state.keys,
-            _ => credentials.localize(&engine_id),
+        let (keys, pinned) = match self.v3.take() {
+            Some(state) if state.engine_id == engine_id => (state.keys, state.pinned),
+            _ => (credentials.localize(&engine_id), false),
         };
         self.v3 = Some(V3State {
             engine_id,
@@ -423,6 +436,7 @@ impl SnmpClient {
             time,
             synced: Instant::now(),
             keys,
+            pinned,
         });
     }
     /// RFC 3414 §4: pedido sem autenticacao e sem engine ID; o agente responde com Report e o seu
@@ -466,6 +480,7 @@ impl SnmpClient {
             time: found.2,
             synced: Instant::now(),
             keys,
+            pinned: false,
         });
         Ok(())
     }
@@ -558,15 +573,20 @@ fn interpret_v3(
                 && scoped.pdu.kind == PduKind::Response
                 && scoped.pdu.request_id == expected.request_id
                 && message.usm.engine_id == state.engine_id
+                && message.usm.user == credentials.user
             {
+                state.pinned = true;
                 Step::Done(Outcome::Pdu(scoped.pdu.clone()))
             } else {
                 Step::Ignore
             };
         }
         return match classify_report(&scoped.pdu) {
+            // Ate a primeira resposta autenticada o engine ainda pode ser trocado (RFC 3414 §4);
+            // depois, um Report sem MAC com outro engine e so erro.
             Some(Report::UnknownEngineIds)
-                if (1..=MAX_ENGINE_ID).contains(&message.usm.engine_id.len())
+                if !state.pinned
+                    && (1..=MAX_ENGINE_ID).contains(&message.usm.engine_id.len())
                     && message.usm.engine_id != state.engine_id =>
             {
                 Step::Done(Outcome::Adopt {
@@ -575,15 +595,9 @@ fn interpret_v3(
                     time: message.usm.time,
                 })
             }
-            Some(Report::NotInTimeWindow) if message.usm.engine_id == state.engine_id => {
-                Step::Done(Outcome::Adopt {
-                    engine_id: message.usm.engine_id,
-                    boots: message.usm.boots,
-                    time: message.usm.time,
-                })
-            }
             Some(Report::UnknownEngineIds) => Step::Fail(SnmpError::UnknownEngineId),
-            Some(Report::NotInTimeWindow) => Step::Fail(SnmpError::NotInTimeWindow),
+            // Sem MAC o tempo do Report nao e confiavel: espera o Report autenticado.
+            Some(Report::NotInTimeWindow) => Step::Ignore,
             Some(Report::UnsupportedSecLevel) => Step::Fail(SnmpError::UnsupportedSecurityLevel),
             Some(Report::UnknownUserName) => Step::Fail(SnmpError::UnknownUserName),
             Some(Report::WrongDigest) => Step::Fail(SnmpError::WrongDigest),
@@ -595,10 +609,12 @@ fn interpret_v3(
     // Autenticada: exige que tenhamos pedido autenticacao, o mesmo engine e MAC correto.
     if credentials.level() == SecurityLevel::NoAuthNoPriv
         || message.usm.engine_id != state.engine_id
+        || message.usm.user != credentials.user
         || !state.keys.verify(bytes, &message.auth_range)
     {
         return Step::Ignore;
     }
+    state.pinned = true; // MAC valido com a chave localizada para este engine
     // Janela de tempo (RFC 3414 3.2 passo 7) so para mensagem autenticada.
     let window = usm::check_window(
         state.boots,

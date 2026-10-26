@@ -458,6 +458,132 @@ async fn authenticated_but_unencrypted_response_to_auth_priv_request_is_ignored(
     assert_eq!(sys_name(&mut client).await.unwrap_err(), SnmpError::Timeout);
 }
 
+/// authPriv/SHA-1 com UM pedido autenticado ja feito (engine fixado, estado sincronizado).
+async fn synced_v3() -> (FakeAgent, SnmpClient) {
+    let agent = v3_agent(SecurityLevel::AuthPriv, AuthProto::Sha1).await;
+    let mut client = v3_client(
+        &agent,
+        creds(SecurityLevel::AuthPriv, AuthProto::Sha1),
+        fast(),
+    )
+    .await;
+    assert_eq!(
+        client.engine_id(),
+        None,
+        "nada descoberto antes do primeiro pedido"
+    );
+    assert_eq!(sys_name(&mut client).await.unwrap(), name_value());
+    assert_eq!(client.engine_id(), Some(&ENGINE_ID[..]));
+    (agent, client)
+}
+
+#[tokio::test]
+async fn unauthenticated_not_in_time_window_report_is_ignored_and_changes_no_state() {
+    let (agent, mut client) = synced_v3().await;
+    agent.knobs.forge.store(1, SeqCst); // boots 99 / tempo 50 000, sem MAC
+    assert_eq!(sys_name(&mut client).await.unwrap_err(), SnmpError::Timeout);
+    agent.knobs.forge.store(0, SeqCst);
+    agent.knobs.requests.store(0, SeqCst);
+    assert_eq!(sys_name(&mut client).await.unwrap(), name_value());
+    assert_eq!(
+        agent.knobs.requests.load(SeqCst),
+        1,
+        "estado intacto: nenhum reajuste necessario"
+    );
+}
+
+#[tokio::test]
+async fn unauthenticated_report_with_another_engine_id_cannot_replace_the_pinned_engine() {
+    let (agent, mut client) = synced_v3().await;
+    agent.knobs.forge.store(2, SeqCst);
+    assert_eq!(
+        sys_name(&mut client).await.unwrap_err(),
+        SnmpError::UnknownEngineId
+    );
+    assert_eq!(client.engine_id(), Some(&ENGINE_ID[..]));
+    agent.knobs.forge.store(0, SeqCst);
+    agent.knobs.requests.store(0, SeqCst);
+    assert_eq!(sys_name(&mut client).await.unwrap(), name_value());
+    assert_eq!(agent.knobs.requests.load(SeqCst), 1);
+}
+
+#[tokio::test]
+async fn resync_is_bounded_when_the_agent_never_accepts_our_time() {
+    let (agent, mut client) = synced_v3().await;
+    agent.knobs.always_resync.store(true, SeqCst);
+    agent.knobs.requests.store(0, SeqCst);
+    assert_eq!(
+        sys_name(&mut client).await.unwrap_err(),
+        SnmpError::NotInTimeWindow
+    );
+    assert_eq!(
+        agent.knobs.requests.load(SeqCst),
+        3,
+        "pedido + 2 reajustes, nao mais"
+    );
+}
+
+#[tokio::test]
+async fn authentic_response_claiming_another_engine_or_user_is_ignored() {
+    for other_engine in [true, false] {
+        let (agent, mut client) = synced_v3().await;
+        if other_engine {
+            agent.knobs.claim_other_engine.store(true, SeqCst);
+        } else {
+            agent.knobs.reply_user.store(true, SeqCst);
+        }
+        assert_eq!(
+            sys_name(&mut client).await.unwrap_err(),
+            SnmpError::Timeout,
+            "outro engine: {other_engine}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn icmp_port_unreachable_is_not_an_io_error_just_no_answer() {
+    let closed = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+    let addr = closed.local_addr().unwrap();
+    drop(closed);
+    let mut client = SnmpClient::connect(addr, Profile::v2c(COMMUNITY).unwrap(), open(), fast())
+        .await
+        .unwrap();
+    assert_eq!(sys_name(&mut client).await.unwrap_err(), SnmpError::Timeout);
+}
+
+#[tokio::test]
+async fn extreme_durations_are_clamped_without_panic() {
+    let agent = FakeAgent::start(Security::V2c(COMMUNITY.into()), long_mib(3)).await;
+    let mut client = v2c_client(
+        &agent,
+        Limits {
+            timeout: Duration::MAX,
+            ..fast()
+        },
+    )
+    .await;
+    assert_eq!(client.limits().timeout, Duration::from_secs(60));
+    let limits = WalkLimits {
+        deadline: Duration::MAX,
+        ..WalkLimits::default()
+    };
+    assert_eq!(
+        walk(&mut client, &oid("1.3.6.1.4.1.99999.1"), &limits)
+            .await
+            .unwrap()
+            .len(),
+        3
+    );
+}
+
+#[tokio::test]
+async fn v2c_session_has_no_engine_id() {
+    let agent = v2c_agent().await;
+    let mut client = v2c_client(&agent, fast()).await;
+    sys_name(&mut client).await.unwrap();
+    assert_eq!(client.engine_id(), None);
+}
+
 #[tokio::test]
 async fn response_outside_the_150s_window_is_refused_inside_is_accepted() {
     let agent = v3_agent(SecurityLevel::AuthPriv, AuthProto::Sha1).await;
