@@ -4,6 +4,7 @@ import Dropdown from '../../Components/Dropdown.vue';
 import StatusPill from '../../Components/StatusPill.vue';
 import W2AssetDeleteDialog from '../../Components/W2AssetDeleteDialog.vue';
 import W2AssetFormDialog from '../../Components/W2AssetFormDialog.vue';
+import W3AssetImportDialog from '../../Components/W3AssetImportDialog.vue';
 import { computed, nextTick, ref, watch } from 'vue';
 import { Link, router, usePage } from '@inertiajs/vue3';
 import { ASSET_ADMIN_STATUS, ASSET_OBSERVED_STATUS, statusLabel } from '../../lib/labels';
@@ -18,6 +19,8 @@ const props = defineProps<{
   serverState: 'ready' | 'unavailable'; success?: string | null;
   filters: Filters; filterError?: string | null;
   sites: Site[]; sitesTruncated: boolean; canViewDeleted: boolean; deletedForbidden: boolean;
+  exportError?: string | null;
+  importResult?: unknown; // só de uma exibição; quem o lê é o diálogo de importação (no onSuccess da visita)
 }>();
 
 const page = usePage<{ errors: Record<string, string> }>();
@@ -91,6 +94,15 @@ const activeFilters = computed(() => [
 ].filter((item): item is { key: 'status' | 'site_id' | 'tag' | 'vendor'; text: string } => Boolean(item)));
 const filtered = computed(() => Boolean(props.filters.q || props.filters.status || props.filters.observed_status || props.filters.tag || props.filters.site_id || props.filters.vendor));
 
+// W3: a exportação leva os filtros ativos (os da lista, menos ordem e “excluídos”, que o SERVER recusa na exportação).
+const importOpen = ref(false);
+const exportHref = computed(() => {
+  const query = new URLSearchParams();
+  for (const key of ['q', 'status', 'observed_status', 'tag', 'site_id', 'vendor'] as const) if (props.filters[key]) query.set(key, props.filters[key]);
+  const text = query.toString();
+  return `${base.value}/export${text ? `?${text}` : ''}`;
+});
+
 function pageUrl(cursor?: string): string {
   const query = new URLSearchParams();
   if (cursor) query.set('cursor', cursor);
@@ -139,6 +151,14 @@ function pageUrl(cursor?: string): string {
           <span class="ui-select"><select v-model="filters.sort" class="ui-input" aria-label="Ordenar por" @change="applyFilters"><option v-for="option in SORT_OPTIONS" :key="option.value" :value="option.value">{{ option.label }}</option></select></span>
         </label>
         <span class="spacer"></span>
+        <!-- W3: exportar e importar CSV num só menu, para a barra manter a altura do mockup -->
+        <Dropdown v-if="serverState === 'ready' && !deletedView" label="Importar ou exportar CSV" trigger-class="ui-btn ui-btn-outline" menu>
+          <template #trigger><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11M8 11l4 4 4-4M5 20h14" /></svg>CSV</template>
+          <template #default="{ close }">
+            <a class="menu-item" role="menuitem" :href="exportHref" title="Baixa os dispositivos com os filtros atuais" @click="close(false)">Exportar CSV</a>
+            <button class="menu-item" type="button" role="menuitem" @click="close(); importOpen = true">Importar CSV…</button>
+          </template>
+        </Dropdown>
         <button v-if="serverState === 'ready' && !deletedView" class="ui-btn ui-btn-primary" type="button" @click="startCreate">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true"><path d="M12 5v14M5 12h14" /></svg>Novo
         </button>
@@ -160,6 +180,7 @@ function pageUrl(cursor?: string): string {
       <p v-if="success" class="notice" data-tone="ok" role="status">{{ success }}</p>
       <p v-if="filterError" class="notice" data-tone="err" role="alert">{{ filterError }}</p>
       <p v-if="pageError" class="notice" data-tone="err" role="alert">{{ pageError }}</p>
+      <p v-if="exportError" class="notice" data-tone="err" role="alert">{{ exportError }}</p>
       <p v-if="serverState === 'ready' && !deletedView && sites.length === 0" class="notice" data-tone="warn" role="status">
         Esta organização ainda não tem sites. <Link :href="sitesHref">Crie um site em Configurações → Sites</Link> para classificar os dispositivos por local.
       </p>
@@ -230,6 +251,7 @@ function pageUrl(cursor?: string): string {
     </div>
 
     <W2AssetFormDialog v-if="formOpen" :organization-id="organizationId" :asset="formAsset" :sites="sites" :sites-truncated="sitesTruncated" :notice="staleNotice" @close="closeForm" @stale="reloadStale" />
-    <W2AssetDeleteDialog v-if="deleteTarget" :organization-id="organizationId" :asset="deleteTarget" @close="deleteTarget = null" @edit="deleteTarget && editFromDelete(deleteTarget)" />
+    <W3AssetImportDialog v-if="importOpen" :organization-id="organizationId" @close="importOpen = false" />
+    <W2AssetDeleteDialog v-if="deleteTarget":organization-id="organizationId" :asset="deleteTarget" @close="deleteTarget = null" @edit="deleteTarget && editFromDelete(deleteTarget)" />
   </AppLayout>
 </template>

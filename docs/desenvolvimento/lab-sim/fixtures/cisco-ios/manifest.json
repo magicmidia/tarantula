@@ -1,0 +1,21 @@
+{
+  "persona": "cisco-ios",
+  "versao_fixture": "1",
+  "origem": "sintetica; formato dos comandos segundo a documentação pública do Cisco IOS-XE; não é dump de equipamento real",
+  "hostname": "SIM-IOS-01",
+  "prompts": {"user": "{host}> ", "priv": "{host}# "},
+  "page_size": 24,
+  "more": "--More--",
+  "banner": "banner.txt",
+  "caret": true,
+  "errors": {"invalid": "% Invalid input detected at '^' marker."},
+  "commands": [
+    {"forms": ["terminal length"], "action": "page_len", "modes": ["user", "priv"]},
+    {"forms": ["show version", "sh ver"], "action": "file", "file": "show-version.txt", "modes": ["user", "priv"]},
+    {"forms": ["show interfaces", "sh int"], "action": "file", "file": "show-interfaces.txt", "modes": ["user", "priv"]},
+    {"forms": ["show running-config", "show run", "sh run"], "action": "file", "file": "running-config.txt", "modes": ["priv"]},
+    {"forms": ["enable", "en"], "action": "enable", "modes": ["user"], "secret_env": "TSIM_ENABLE_PASSWORD"},
+    {"forms": ["disable"], "action": "disable", "modes": ["priv"]},
+    {"forms": ["exit", "logout"], "action": "exit", "modes": ["user", "priv"]}
+  ]
+}

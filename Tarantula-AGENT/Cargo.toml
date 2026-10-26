@@ -23,7 +23,10 @@ tokio-stream = "=0.1.19"
 tonic = { version = "=0.14.6", default-features = false, features = ["transport", "tls-ring", "codegen"] }
 sqlx = { version = "=0.9.0", default-features = false, features = ["runtime-tokio", "sqlite", "migrate", "macros"] }
 tarantula-contracts = { path = "../Tarantula-SERVER/crates/contracts" }
-tokio = { version = "=1.53.3", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time"] }
+tokio = { version = "=1.53.3", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "io-util"] }
+# 02-T10 (P-01): cliente HTTPS do `enroll`. Mesmas versoes ja fixadas no SERVER e no lockfile; sem crate nova.
+rustls = { version = "=0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
 zeroize = { version = "=1.9.1", features = ["alloc"] }
 
 [target.'cfg(unix)'.dependencies]
@@ -37,7 +40,3 @@ tempfile = "=3.27.0"
 tarantula-server = { path = "../Tarantula-SERVER" }
 tokio-stream = { version = "=0.1.19", features = ["net"] }
 tonic = { version = "=0.14.6", default-features = false, features = ["transport", "tls-ring", "router", "codegen"] }
-# 02-T9: cliente HTTPS minimo do E2E de enrollment (as mesmas versoes ja fixadas no SERVER).
-rustls = { version = "=0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
-tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
-tokio = { version = "=1.53.3", features = ["io-util"] }
