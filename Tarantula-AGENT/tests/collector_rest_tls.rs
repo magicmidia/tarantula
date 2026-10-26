@@ -4,12 +4,19 @@
 
 mod collector_rest_support;
 
-use std::time::Duration;
+use std::{
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use collector_rest_support::*;
 use tarantula_agent::{
     collector::rest::{RestAuth, RestClient, RestError, TlsTrust},
     log::Logger,
+    trusted_time::TrustedTime,
 };
 use tokio::net::TcpListener;
 
@@ -44,6 +51,110 @@ async fn the_pinned_ca_accepts_its_leaf_for_the_right_name_only() {
         fetch(&client(wrong_name, &credentials())).await,
         Err(RestError::UntrustedCertificate("name_mismatch"))
     );
+}
+
+#[tokio::test]
+async fn ca_mode_validates_the_certificate_against_the_trusted_time_and_fails_closed_without_it() {
+    let pki = pki();
+    let ca = || TlsTrust::ca_pem(&pki.ca_pem).unwrap();
+    for tls12_only in [false, true] {
+        let server = Server::start_with(&pki.signed, tls12_only, |_| json(OK)).await;
+        let with_clock = |clock| {
+            let mut config = config(server.addr, ca());
+            config.auth = RestAuth::Bearer;
+            config.time = clock;
+            client(config, &token_credentials())
+        };
+
+        // tempo confiavel: funciona
+        assert_eq!(
+            fetch(&with_clock(Some(trusted_clock(0)))).await,
+            Ok(OK.as_bytes().to_vec()),
+            "tls12={tls12_only}"
+        );
+        let served = server.requests().len();
+
+        // sem tempo confiavel (DEC-036): recusa ANTES de qualquer byte do pedido
+        let error = fetch(&with_clock(Some(untrusted_clock()))).await;
+        assert_eq!(error, Err(RestError::TimeUntrusted), "tls12={tls12_only}");
+        assert_eq!(error.unwrap_err().to_string(), "rest_time_untrusted");
+        assert_eq!(
+            server.requests().len(),
+            served,
+            "o token foi enviado sem tempo confiavel"
+        );
+
+        // o instante da validacao e o confiavel, nao o do sistema: 10 dias a frente o certificado
+        // (2 dias) esta vencido e 10 dias atras ainda nao vale
+        for offset in [10 * 86_400, -10 * 86_400] {
+            assert_eq!(
+                fetch(&with_clock(Some(trusted_clock(offset)))).await,
+                Err(RestError::UntrustedCertificate("expired_or_not_yet_valid")),
+                "offset={offset} tls12={tls12_only}"
+            );
+        }
+        assert_eq!(server.requests().len(), served);
+    }
+}
+
+#[tokio::test]
+async fn the_trusted_time_is_asked_again_at_every_request() {
+    let pki = pki();
+    let server = ok_server(&pki.signed).await;
+    let trusted = Arc::new(AtomicBool::new(true));
+    let (switch, inner) = (Arc::clone(&trusted), trusted_clock(0));
+    let mut config = config(server.addr, TlsTrust::ca_pem(&pki.ca_pem).unwrap());
+    config.time = Some(Arc::new(move || -> Option<TrustedTime> {
+        switch.load(Ordering::SeqCst).then(|| inner.now()).flatten()
+    }));
+    let client = client(config, &credentials());
+    assert!(fetch(&client).await.is_ok());
+    // o relogio deixa de ser confiavel entre dois pedidos do MESMO cliente
+    trusted.store(false, Ordering::SeqCst);
+    assert_eq!(fetch(&client).await, Err(RestError::TimeUntrusted));
+    trusted.store(true, Ordering::SeqCst);
+    assert!(fetch(&client).await.is_ok());
+}
+
+#[tokio::test]
+async fn fingerprint_mode_has_no_temporal_semantics_so_untrusted_time_does_not_matter() {
+    let pki = pki();
+    let server = ok_server(&pki.self_signed).await;
+    for clock in [
+        None,
+        Some(untrusted_clock()),
+        Some(trusted_clock(10 * 86_400)),
+    ] {
+        let mut config = config_for(&server, &pki.self_signed);
+        config.time = clock;
+        assert_eq!(
+            fetch(&client(config, &credentials())).await,
+            Ok(OK.as_bytes().to_vec())
+        );
+    }
+}
+
+#[test]
+fn a_ca_without_a_time_source_builds_no_client_and_a_pin_alone_does_not_need_one() {
+    let pki = pki();
+    let prefixes = [PREFIX.to_owned()];
+    let addr = "127.0.0.1:1".parse().unwrap();
+    for trust in [
+        TlsTrust::ca_pem(&pki.ca_pem).unwrap(),
+        TlsTrust::ca_pem(&pki.ca_pem)
+            .unwrap()
+            .and_fingerprint(pki.signed.fingerprint()),
+    ] {
+        let mut config = config(addr, trust);
+        config.time = None;
+        assert_eq!(
+            RestClient::new(config, &prefixes, &credentials(), &Logger::stderr()).err(),
+            Some(RestError::InvalidConfig("time_source_required"))
+        );
+    }
+    let mut config = config(addr, pin(&pki.self_signed));
+    config.time = None;
+    assert!(RestClient::new(config, &prefixes, &credentials(), &Logger::stderr()).is_ok());
 }
 
 #[tokio::test]
