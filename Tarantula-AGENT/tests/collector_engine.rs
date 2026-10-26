@@ -563,6 +563,24 @@ fn config_with_settle(settle_ms: u64) -> EngineConfig {
     }
 }
 
+#[tokio::test(start_paused = true)]
+async fn a_line_longer_than_the_window_is_never_taken_for_a_prompt() {
+    // O fim da linha longa ("aaaa...# ") caberia inteiro na janela e casaria o padrao.
+    let published = publish(&without_init_model());
+    let long = "a".repeat(2000);
+    let script = vec![
+        Event::Data(crlf(&format!("show version\n{long}# "))),
+        Event::Delay(Duration::from_millis(100)),
+        Event::Data(crlf(&format!("more\n{PROMPT}"))),
+        Event::Quiet,
+    ];
+    let (result, _) = run(&published, script, "version").await;
+    assert_eq!(
+        result.expect("coleta").captures[0].normalized,
+        format!("{long}# more\n")
+    );
+}
+
 #[test]
 fn the_default_settle_is_300_ms() {
     assert_eq!(EngineConfig::default().settle, Duration::from_millis(300));
