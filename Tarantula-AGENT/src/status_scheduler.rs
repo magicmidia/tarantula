@@ -148,6 +148,15 @@ pub async fn run_due_tcp_statuses(
     trusted_time: TrustedTime,
     origin: EventOrigin,
 ) -> Result<Vec<PersistedEvent>, StatusSchedulerError> {
+    // 02-T13: com um pacote de operacao instalado, nada e reivindicado se ele venceu, se a validade nao
+    // se prova ou se a politica `organization` (DEC-026) suspende a organizacao por um item vencido.
+    // Os resultados ja guardados nao sao tocados; o motivo e `Suspension::code()`.
+    if crate::package::gate(store, Some(trusted_time))
+        .await
+        .is_err()
+    {
+        return Ok(Vec::new());
+    }
     let maximum_probe_seconds = i64::try_from(MAX_PROBE_TIMEOUT.as_secs())
         .map_err(|_| StatusSchedulerError::InvalidSchedule)?;
     let (due_as_of, valid_through, advance_from) = trusted_time

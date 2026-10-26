@@ -828,6 +828,7 @@ async fn enrolled_mtls_agent_commits_event_and_unenrolled_identity_is_rejected()
                 pending: Vec::new(),
                 organizations: vec![organization_id.as_bytes().to_vec()],
                 enrollment_token: Vec::new(),
+                packages_held: Vec::new(),
             })),
         })
         .await

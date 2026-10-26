@@ -324,6 +324,20 @@ impl OrganizationStore {
         &self,
         schedule: &StatusSchedule,
     ) -> Result<(), SpoolError> {
+        let mut transaction = self.pool.begin().await?;
+        self.install_status_schedule_in(&mut transaction, schedule)
+            .await?;
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    /// `install_status_schedule` inside a transaction of the caller (the operation package installs
+    /// everything it carries atomically, 02-T13). Nothing is committed here.
+    pub(crate) async fn install_status_schedule_in(
+        &self,
+        transaction: &mut sqlx::SqliteConnection,
+        schedule: &StatusSchedule,
+    ) -> Result<(), SpoolError> {
         let revision =
             i64::try_from(schedule.revision).map_err(|_| SpoolError::InvalidStatusSchedule)?;
         let interval = i64::try_from(schedule.interval_seconds)
@@ -340,7 +354,6 @@ impl OrganizationStore {
             ),
             &config,
         )?;
-        let mut transaction = self.pool.begin().await?;
         let revoked_revision = sqlx::query_scalar::<_, Option<i64>>(
             "SELECT revision FROM status_schedule_revocations WHERE schedule_id = ?",
         )
@@ -382,7 +395,6 @@ impl OrganizationStore {
                     {
                         return Err(SpoolError::StatusScheduleConflict);
                     }
-                    transaction.commit().await?;
                     return Ok(());
                 }
                 sqlx::query(
@@ -428,7 +440,6 @@ impl OrganizationStore {
                     .await?;
             }
         }
-        transaction.commit().await?;
         Ok(())
     }
 
@@ -440,6 +451,20 @@ impl OrganizationStore {
         schedule_id: &str,
         revision: u64,
     ) -> Result<(), SpoolError> {
+        let mut transaction = self.pool.begin().await?;
+        self.revoke_status_schedule_in(&mut transaction, schedule_id, revision)
+            .await?;
+        transaction.commit().await?;
+        Ok(())
+    }
+
+    /// `revoke_status_schedule` inside a transaction of the caller (02-T13). Nothing is committed here.
+    pub(crate) async fn revoke_status_schedule_in(
+        &self,
+        transaction: &mut sqlx::SqliteConnection,
+        schedule_id: &str,
+        revision: u64,
+    ) -> Result<(), SpoolError> {
         if !valid_store_id(schedule_id) {
             return Err(SpoolError::InvalidStatusSchedule);
         }
@@ -447,7 +472,6 @@ impl OrganizationStore {
         if revision <= 0 {
             return Err(SpoolError::InvalidStatusSchedule);
         }
-        let mut transaction = self.pool.begin().await?;
         let known = sqlx::query_scalar::<_, Option<i64>>(
             "SELECT MAX(revision) FROM (SELECT revision FROM status_schedules WHERE schedule_id = ? UNION ALL SELECT revision FROM status_schedule_revocations WHERE schedule_id = ?)",
         )
@@ -456,7 +480,6 @@ impl OrganizationStore {
         .fetch_one(&mut *transaction)
         .await?;
         if known.is_some_and(|known_revision| revision < known_revision) {
-            transaction.commit().await?;
             return Ok(());
         }
         sqlx::query(
@@ -480,7 +503,6 @@ impl OrganizationStore {
         .bind(revision)
         .execute(&mut *transaction)
         .await?;
-        transaction.commit().await?;
         Ok(())
     }
 
@@ -1600,10 +1622,10 @@ mod storage_capacity_tests {
             .await
             .unwrap();
         assert!(
-            page_count < 32,
+            page_count < 64,
             "test database unexpectedly exceeds page cap"
         );
-        let _: i64 = sqlx::query_scalar("PRAGMA max_page_count = 32")
+        let _: i64 = sqlx::query_scalar("PRAGMA max_page_count = 64")
             .fetch_one(&store.pool)
             .await
             .unwrap();

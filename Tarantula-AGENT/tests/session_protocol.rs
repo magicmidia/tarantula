@@ -16,6 +16,7 @@ fn hello_round_trips_through_the_shared_protocol_schema() {
             }],
             organizations: vec![b"org-a".to_vec()],
             enrollment_token: b"TARENR_example-grant-token".to_vec(),
+            packages_held: Vec::new(),
         })),
     };
     let encoded = frame.encode_to_vec();

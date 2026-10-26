@@ -22,8 +22,10 @@ use crate::{
     key_provider::MasterKeyProvider,
     log::{Field, Logger},
     nts_time::{NtsTimeSource, NtsTimeSourceConfig},
+    package::{PackageVerifier, SampledClock, run_suspension_monitor},
     renewal::IdentityManager,
-    runtime::{SyncOutcome, run_scheduler_service, run_sync_service},
+    runtime::{SyncOutcome, run_scheduler_service, run_sync_service_with_packages},
+    session::{PackageOutcome, PackageSync},
     spool::{EventOrigin, OrganizationStore, SpoolError},
     storage_guard::{MonitoredStore, OsSpaceMeter, StorageGuard, run_storage_monitor},
     time_anchor::{SystemWallClock, TimeAnchor},
@@ -197,6 +199,22 @@ pub async fn run(
         ],
     );
 
+    // Pacote de operacao assinado (02-T13): so com a chave publica do SERVER configurada. O relogio da
+    // verificacao e o da decisao de operar sao o mesmo, alimentado por amostras NTS autenticadas.
+    let package_clock = match config.server.package_signing_key {
+        Some(_) => Some(Arc::new(
+            SampledClock::new(hex(&boot_id)).ok_or(SupervisorError::Random)?,
+        )),
+        None => None,
+    };
+    let packages = config
+        .server
+        .package_signing_key
+        .zip(package_clock.clone())
+        .map(|(key, clock)| PackageSync {
+            verifier: PackageVerifier::new(key, config.instance_id),
+            time: clock,
+        });
     let context = Arc::new(Context {
         server_uri: config.server.uri.clone(),
         server_name: config.server.name.clone(),
@@ -207,12 +225,29 @@ pub async fn run(
         time_source,
         sync_interval: config.sync_interval,
         scheduler_interval: config.scheduler_interval,
+        packages,
         log: log.clone(),
     });
     // Os servicos obedecem ao canal interno: o supervisor o aciona tanto no
     // pedido externo de desligamento quanto ao detectar falha fatal de uma tarefa.
     let (internal_stop, internal_receiver) = watch::channel(false);
     let mut tasks = JoinSet::new();
+    if let Some(clock) = package_clock {
+        tasks.spawn(clock_refresh_loop(
+            Arc::clone(&context),
+            Arc::clone(&clock),
+            internal_receiver.clone(),
+        ));
+        for (_, store) in &stores {
+            tasks.spawn(run_suspension_monitor(
+                Arc::clone(store),
+                Arc::clone(&clock),
+                log.clone(),
+                config.scheduler_interval,
+                internal_receiver.clone(),
+            ));
+        }
+    }
     for (organization, store) in &stores {
         tasks.spawn(scheduler_loop(
             Arc::clone(&context),
@@ -347,7 +382,37 @@ struct Context {
     time_source: Arc<NtsTimeSource>,
     sync_interval: Duration,
     scheduler_interval: Duration,
+    packages: Option<PackageSync>,
     log: Logger,
+}
+
+/// Quanto tempo uma amostra NTS vale para o relogio dos pacotes: bem abaixo do limite de idade do
+/// `TrustedTimeGuard` (30 s), para sempre haver amostra fresca enquanto a fonte responde.
+const CLOCK_REFRESH: Duration = Duration::from_secs(10);
+
+/// Colhe amostras NTS autenticadas para o relogio dos pacotes. Falha da fonte apaga a amostra: o
+/// tempo deixa de ser comprovado (DEC-036) em vez de ficar com um valor velho.
+async fn clock_refresh_loop(
+    context: Arc<Context>,
+    clock: Arc<SampledClock>,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let boot = hex(&context.boot_id);
+    let mut ticks = tokio::time::interval(CLOCK_REFRESH);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow_and_update() {
+                    return;
+                }
+            }
+            _ = ticks.tick() => {
+                clock.offer(context.time_source.sample(&boot).await.ok());
+            }
+        }
+    }
 }
 
 /// Escalonador local de UMA organizacao, reiniciado com recuo exponencial: a falha dele nao para as
@@ -413,7 +478,7 @@ async fn sync_loop(
         let started = Instant::now();
         let observer_log = context.log.clone();
         let mut unavailable: std::collections::HashSet<String> = std::collections::HashSet::new();
-        let result = run_sync_service(
+        let result = run_sync_service_with_packages(
             stores.clone(),
             &context.server_uri,
             &context.server_name,
@@ -422,6 +487,7 @@ async fn sync_loop(
             context.instance_id,
             context.boot_id,
             None,
+            context.packages.clone(),
             context.sync_interval,
             shutdown.clone(),
             move |organization, outcome| match outcome {
@@ -431,6 +497,26 @@ async fn sync_loop(
                             "sync_restored",
                             &[("organization", Field::Str(organization))],
                         );
+                    }
+                    match &report.package {
+                        Some(PackageOutcome::Installed {
+                            revision,
+                            already_current: false,
+                        }) => observer_log.info(
+                            "package_installed",
+                            &[
+                                ("organization", Field::Str(organization)),
+                                ("revision", Field::Num(*revision)),
+                            ],
+                        ),
+                        Some(PackageOutcome::Rejected(error)) => observer_log.warn(
+                            "package_rejected",
+                            &[
+                                ("organization", Field::Str(organization)),
+                                ("reason", Field::Str(error.code())),
+                            ],
+                        ),
+                        _ => {}
                     }
                     if report.attempted > 0
                         || report.unsendable > 0

@@ -705,3 +705,81 @@ SERVER: `cargo test -p tarantula-server --lib artifact_store` (15), `--test arti
 - **Épocas e auditoria de certificado (B5).** O canal de artefatos **não usa** o `session_epoch` e **não grava** `clone_suspected` / `agent.clone_suspected`: um certificado `superseded` simplesmente não autentica o upload (`authenticate_artifact_agent` é só leitura). A auditoria de uso de um certificado substituído continua sendo feita pelo canal de controle (`begin_agent_session`); gravá-la aqui exigiria uma rotina com escrita no caminho de autenticação (limitada a 1 por hora, como lá) e foi deixada de fora por não ser barata.
 - **Leitura futura por HTTP (B7).** O handler HTTP que expuser `open_artifact` deve **auditar toda leitura de `raw` e `normalized`** (DEC-105; `OpenedArtifact.member == false` marca o administrador global sem vínculo) e uma listagem futura **não** pode expor o SHA-256 de `raw`/`normalized` a quem não é administrador (o hash de uma configuração de baixa entropia confirma um palpite). `open_artifact` responde `403` (sem a capacidade) versus `404` (inexistente ou de outra organização): oráculo de existência desprezível, aceito.
 - **Varredura de órfãos (B1).** `sweep_orphans` não tem agendador (o 03-T14/operação deve chamá-la); use `older_than` **maior ou igual ao prazo máximo de ticket (7 dias) mais folga**, para nunca apagar o staging ou o arquivo final de um ticket ainda vivo.
+
+## Pacote de operação (02-T13)
+
+Fontes: [DECISOES](../DECISOES.md) DEC-014, 020, 021, 026, 030, 035, 036, 041, 124, 126; [ARQUITETURA](ARQUITETURA.md) "Agenda, credenciais e tempo — DEC-041". Código: SERVER [`src/operation_package.rs`](../../Tarantula-SERVER/src/operation_package.rs), migração [`0140_operation_packages.sql`](../../Tarantula-SERVER/migrations/0140_operation_packages.sql), bytes assinados e tetos em [`crates/contracts/src/operation_package.rs`](../../Tarantula-SERVER/crates/contracts/src/operation_package.rs), protocolo 1.3 em [`protocol/agent_session.proto`](../../Tarantula-SERVER/protocol/agent_session.proto); AGENT [`src/package.rs`](../../Tarantula-AGENT/src/package.rs), migração `0010_operation_package.sql`, `src/collector/host_keys.rs` (selo v2), `src/session.rs`, `src/runtime.rs`, `src/supervisor.rs`, `src/status_scheduler.rs`, `src/config.rs` (`server.package_signing_key`). Provas: `Tarantula-SERVER/tests/operation_package.rs`, `Tarantula-AGENT/tests/package.rs`, `tests/package_e2e.rs` (SERVER real, PostgreSQL, mTLS) e os testes de `session::` no AGENT.
+
+### Canal e versão (1.3, aditivo)
+
+O pacote viaja pelo stream de sessão que já existe: **não há multiplexação nova do `request_credential`** (o bloqueio de ativação da 03-T10 continua separado). `SessionAccepted.operation_packages` (um por organização do hello), `AgentHello.packages_held` (a revisão que o AGENT já tem por organização) e `AgentFrame.package_ack` (AGENT→SERVER, sem resposta). `PROTOCOL_MINOR = 3` nos dois lados.
+
+| Situação | Comportamento |
+|---|---|
+| SERVER com `TARANTULA_PACKAGE_SIGNING_KEY` e AGENT com `server.package_signing_key` | sessão 1.3: as agendas de status vão **dentro** do pacote assinado e `status_schedules` fica vazio; o AGENT recusa a sessão se vier lista não vazia ou pacote que não pediu (`InvalidAcceptance`) |
+| SERVER sem a chave | negocia no máximo 1.2 (um AGENT que verifica pacotes recebe as agendas sem selo, não uma sessão 1.3 sem pacote) |
+| AGENT sem `server.package_signing_key` | anuncia 1.2, nunca recebe pacote, segue com as agendas sem selo (regime anterior) |
+| AGENT que já instalou um pacote recebe a lista sem selo (SERVER antigo, chave removida, intruso) | a lista é **ignorada** (sem retorno ao regime sem selo) |
+
+### Assinatura
+
+`OperationPackage{body, signature}`: `body` é a `OperationPackageBody` serializada e a assinatura Ed25519 (64 bytes, a chave dedicada `TARANTULA_PACKAGE_SIGNING_KEY` da 03-T10) cobre `"tarantula/operation-package/signature/v1\0"` + `u32` BE do comprimento + os **bytes exatos** do corpo (domínio separado da assinatura de credenciais). O AGENT verifica antes de decodificar qualquer campo: não há reserialização canônica a manter igual nos dois lados e nenhum campo é confiado sem o selo.
+
+### Conteúdo (por AGENT e organização, mesmo em AGENT compartilhado)
+
+| Campo | Fonte no SERVER |
+|---|---|
+| `agent_instance_id`, `organization_id` | destino: o AGENT confere os dois |
+| `package_revision` | por (AGENT, organização), só cresce; é o **piso** do AGENT |
+| `binding_revision` | revisão do vínculo AGENT↔organização (a "época de atribuição") |
+| `issued_at`, `valid_until` | relógio do banco; padrão 45 dias (provisório, DEC-035 deixa os valores abertos) |
+| `expiration_policy` | `organization_package_policy` (DEC-026): `affected_operations` (padrão, também sem linha) ou `organization` |
+| `telnet_organization_enabled`, `assets[].telnet_asset_enabled` | `organization_transport_policy` / `asset_transport_policy` (03-T6): os **dois** interruptores separados (DEC-038) |
+| `assets[]` (atribuições: ativo e site) | ativos não excluídos das agendas **ativas** do AGENT (ver "Atribuição" abaixo) |
+| `status_schedules[]` | as de `assigned_agent_status_schedules` (ativas e as revogadas/vencidas como marca com a revisão) |
+| `host_keys[]` | chaves `approved` dos ativos atribuídos e as 8 `revoked` mais recentes por ativo, com a `revision` da chave no SERVER; candidatas nunca |
+| `credentials[]` | perfis vinculados aos ativos atribuídos: id, prioridade, `secret_revision`, vencimento do perfil; **nunca segredo, nome ou texto cifrado** |
+
+**Não está no pacote (sem fonte de verdade ainda):** versões de modelo por hash (não há ligação ativo→modelo), ações permitidas e grants de operação (os grants são de usuários e o despachante é a 03-T13), autorizações de escrita offline com teto por tipo de ação (DEC-035/020, 02-T14) e limites por ativo/site/AGENT (hoje configuração do AGENT). O formato é protobuf aditivo: acrescentar campos não quebra a assinatura nem os AGENTs atuais.
+
+**Atribuição.** Não existe tabela de atribuição ativo↔AGENT (a 03-T10 a registra como dívida da 03-T13). Até lá, **o AGENT serve os ativos das suas agendas de status ativas**; chaves, interruptores e referências de credencial só vão para esses ativos. Quando a 03-T13 criar a atribuição explícita, só muda a consulta do snapshot.
+
+### SERVER (migração 0140)
+
+- `operation_package_snapshot(agent, epoch, organização, limite)` (`SECURITY DEFINER`, `search_path` fixo) é o **único** caminho do processo até esse estado: exige a sessão corrente de uma identidade ativa com vínculo à organização e devolve um documento jsonb; vínculo ou organização **inativos** dão um pacote **vazio** (autoriza nada: o AGENT cancela o que tinha, como faziam as agendas sem selo); sessão antiga ou sem vínculo: `NULL`.
+- `reserve_operation_package` / `store_operation_package`, na **mesma transação** sob trava consultiva por (AGENT, organização): um pacote de conteúdo inalterado (mesmo SHA-256 do snapshot) e emitido há menos de 1 dia é servido **de novo** (mesma revisão e mesmos bytes); conteúdo novo, ou emissão velha (mantém a validade restante alta para quem fica online), aloca `GREATEST(revisão atual, revisão que o AGENT diz ter) + 1`. Um SERVER restaurado de um backup antigo alcança o piso do AGENT em vez de ser recusado para sempre.
+- `operation_packages` (uma linha por AGENT e organização: corpo, assinatura, revisão, hash do conteúdo, validade, última confirmação): só o dono (as rotinas); **o runtime não lê nem escreve**; gatilho recusa baixar a revisão ou reescrever os bytes de uma revisão (vale para o dono também).
+- `record_operation_package_ack` (só a sessão corrente do AGENT, só a revisão corrente); auditoria sem ator e sem segredo: `operation_package.issued|acked|rejected_by_agent` (a recusa repetida a cada sessão é auditada **uma vez por mudança**). Motivos: lista fechada (`malformed`, `bad_signature`, `wrong_destination`, `expired`, `time_unproven`, `not_yet_valid`, `stale_revision`, `storage_failed`; outro texto vira `unspecified`).
+- Tetos: 5 000 ativos, 10 000 agendas, 20 000 chaves, 20 000 referências e 1 MiB de corpo; acima, **nada é emitido** (o AGENT segue com o pacote que tem) e a sessão não cai. **Paginar o pacote é um desenho futuro**, necessário para atribuições acima disso (DEC-015).
+- Sem chave de assinatura o SERVER sobe e opera como antes (aviso no arranque); chave presente e igual a outra chave da instalação não sobe (a verificação de independência vale agora também sem a chave de credenciais).
+
+### AGENT (`package.rs`, migração 0010)
+
+1. **Verificação** (`PackageVerifier::verify`, nada é gravado): tamanhos → assinatura → destino (AGENT **e** organização do store) → campos (revisão 1..2^62, validade de 1 s a 400 dias) → **tempo comprovado** (`TimeSource`; a validade inteira tem de estar no futuro do intervalo comprovado, sem tempo ou com intervalo que cruza o limite é `time_unproven`; emissão além do tempo comprovado + 5 min é `not_yet_valid`) → seções (tetos, ativos únicos, agenda só de ativo atribuído, tipo de chave canônico, no máximo uma aprovada por ativo e tipo, no máximo 8 revogadas por ativo, prioridade 1..100). Uma entrada ruim recusa o pacote inteiro.
+2. **Instalação atômica** (`install`): **uma** transação do SQLite da organização grava o piso/pacote, as chaves de host (`replace_delivered`) e as agendas (`install_status_schedule_in`/`revoke_status_schedule_in`, as mesmas regras de antes). Qualquer falha desfaz tudo e o pacote válido anterior segue valendo; a mesma revisão com os mesmos bytes é idempotente; revisão menor, ou igual com outros bytes, é `stale_revision`. O pacote é o **retrato completo**: agenda ativa que ele não menciona sai (ocorrências em andamento canceladas, concluídas preservadas, sem marca que impeça atribuí-la de novo), chave aprovada que ele não lista deixa de existir.
+3. **Piso** = `operation_package.revision` (por AGENT e organização, porque há um SQLite por organização); a linha nunca é apagada. **ACK** só depois de a transação fechar, antes dos eventos da sessão.
+4. **Chaves de host (fecha a dívida M1 da 03-T5).** `host_keys` ganha `server_revision` e `package_revision`; a AAD do selo passa a ser `host-key/v2` e inclui as duas. Uma chave **aprovada ou revogada só vale se `package_revision` for a do pacote corrente** (o piso): uma linha antiga devolvida ao arquivo (aprovada que o SERVER depois revogou) tem a revisão de um pacote anterior e é ignorada; editar as colunas para parecerem atuais invalida o selo. Candidatas nunca decidem confiança e valem com qualquer revisão. `host_keys::install` segue como porta local de laboratório e grava com o piso corrente. **Linhas antigas (selo v1) deixam de abrir** (só tiram confiança; o SSH ainda não é utilizável de ponta a ponta).
+5. **Linha do pacote selada**: AEAD da chave da organização sobre (organização, revisão, validade, política, primeiro vencimento, SHA-256 do corpo e da assinatura). O portão do escalonador lê só o resumo e confere o selo; quem lê o corpo (`load_view`) confere também o hash.
+6. **Decisão local** (`gate`, `PackageView::authorize`; DEC-026/036): pacote vencido → tudo da organização para; sem tempo comprovado → para (sem renovar prazo); política `organization`: um item vencido sem renovação (agenda ativa, referência de credencial) suspende **todas** as operações da organização; política padrão: só o que depende do item (todas as credenciais do ativo vencidas suspendem aquele ativo; um ativo não atribuído nunca é autorizado). Resultados já coletados não são tocados. `run_due_tcp_statuses` chama `gate` antes de reivindicar ocorrências; `PackageView::transport_policy` devolve os dois interruptores do Telnet no formato do coletor (`TransportPolicy`) e `credential_references` a ordem de prioridade (o despachante da 03-T13 deve consultar os dois e `authorize` antes de abrir o soquete).
+7. **Tempo**: `SampledClock` (amostras NTS autenticadas passadas pelo `TrustedTimeGuard` a cada leitura; amostra velha, de outro boot ou que regride não prova nada) alimenta a verificação e o monitor `run_suspension_monitor`, que registra no log, só quando muda, `operations_suspended` (motivo) / `operations_resumed`. O supervisor colhe amostras a cada 10 s; sem `server.package_signing_key` nada disso é ligado.
+
+### Decisões de segurança para a revisão do Sênior
+
+1. Assinatura sobre os bytes exatos do corpo com rótulo próprio, **mesma chave** Ed25519 dos pacotes de credenciais; sem identificador de chave nem rotação (uma chave por instalação, como na 03-T10).
+2. O corpo é decodificado **sem autenticação** uma vez, só para rotear o pacote ao store da organização declarada (`routing_organization`); a verificação real (assinatura e destino) acontece no store de destino.
+3. O SERVER confia em `held_revision` do hello (autenticado por mTLS e sessão) para alcançar o piso; o valor é limitado (2^61) e só move a revisão **daquele** AGENT naquela organização.
+4. O piso e a linha do pacote ficam no SQLite do AGENT: **restaurar o arquivo inteiro** (piso, pacote e linhas de chave juntos) não é detectado (mesmo limite do cofre e da âncora de tempo); restaurar **linhas isoladas** é.
+5. Pacote vazio para vínculo/organização inativos, em vez de ausência: o AGENT cancela as agendas e as chaves que tinha, como as agendas sem selo já faziam (agenda efetiva `revoked` quando o vínculo ou a organização não estão ativos). O trabalho **aceito** por job (DEC-070/071: segue com a autorização e a validade originais) é do despachante (03-T13) e não passa por este pacote.
+6. Instalação exige validade **comprovada**: um AGENT que acabou de iniciar e ainda não tem amostra NTS recusa o pacote (`time_unproven`, o SERVER reenvia na sessão seguinte); sem pacote instalado o escalonador segue o regime anterior, com pacote instalado e sem tempo para.
+7. Validade padrão 45 dias e reemissão após 1 dia: valores **provisórios** (DEC-035/036 não fixaram números).
+8. As rotinas `SECURITY DEFINER` confiam no corpo assinado que o runtime do SERVER lhes entrega (um runtime comprometido que também tenha a chave de assinatura emite qualquer pacote para os AGENTs vinculados à organização; a auditoria é melhor esforço, como na 0130).
+9. Um pacote acima dos tetos não é emitido **sem** auditoria própria (o AGENT só deixa de receber atualização); só um log do SERVER ajudaria, e ele ainda não existe para a sessão.
+
+### Limites e dívidas
+
+- **Sem API de escrita** para `organization_package_policy` (escopo de expiração DEC-026): hoje só manutenção (credencial do dono do schema); falta capacidade, rota OpenAPI e tela. **Sem API de leitura** do pacote vigente (opcional no escopo; o teste lê a tabela como dono).
+- O AGENT ainda **não aplica** `credential_references` (a entrega e o cofre seguem pedido a pedido da 03-T10, bloqueados pela multiplexação) nem `PackageView::authorize` no despacho (não há despachante); só o escalonador de status e as chaves de host consomem o pacote hoje.
+- Candidatas e alertas de chave de host ainda não sobem pela sessão (03-T13): o SSH **não** é utilizável de ponta a ponta; o item (a) da lacuna de 03-T5 (entrega da chave aprovada por pacote assinado, com `revision` no selo e piso) está fechado aqui.
+- Pacotes por organização somam no mesmo quadro `SessionAccepted` (cliente tonic: 4 MiB por mensagem): um AGENT com muitas organizações grandes pode estourar; paginar/transmitir por organização é desenho futuro.
+- Sem rotação da chave de assinatura nem mais de uma chave confiável; sem retenção definida para `operation_packages` (uma linha por AGENT e organização, sem crescimento).
+- Mudança de tamanho do banco do AGENT: a migração 0010 acrescenta uma tabela e o teste de capacidade `sqlite_full_is_classified…` (em `spool.rs`) passou de 32 para 64 páginas de teto.

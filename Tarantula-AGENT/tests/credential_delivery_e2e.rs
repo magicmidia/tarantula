@@ -243,6 +243,7 @@ async fn raw_session(
                 pending: Vec::new(),
                 organizations: Vec::new(),
                 enrollment_token: Vec::new(),
+                packages_held: Vec::new(),
             })),
         })
         .await
@@ -318,6 +319,7 @@ async fn start_server(
                 renewal: None,
                 credential_delivery: delivery,
                 artifacts: None,
+                operation_packages: None,
             },
             async move {
                 let _ = rx.await;

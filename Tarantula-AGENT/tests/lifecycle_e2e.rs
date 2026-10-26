@@ -412,6 +412,7 @@ async fn start_server(database: &TestDatabase, renewal: bool) -> Running {
         }),
         credential_delivery: None,
         artifacts: None,
+        operation_packages: None,
     };
     let grpc_task = tokio::spawn(async move {
         agents::serve_with_listener_options(
@@ -522,6 +523,7 @@ async fn open_session(
                     .map(|o| o.as_bytes().to_vec())
                     .collect(),
                 enrollment_token: token,
+                packages_held: Vec::new(),
             })),
         })
         .await

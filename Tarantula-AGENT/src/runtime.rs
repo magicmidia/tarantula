@@ -7,7 +7,7 @@ use crate::{
     key_provider::ClientTlsIdentity,
     nts_time::NtsTimeSource,
     renewal::{IdentityManager, RENEWAL_RETRY},
-    session::{AgentSyncClient, AgentSyncError, RenewalReply, StoreSync, SyncReport},
+    session::{AgentSyncClient, AgentSyncError, PackageSync, RenewalReply, StoreSync, SyncReport},
     spool::{EventOrigin, OrganizationStore, SpoolError},
     status_scheduler::{StatusSchedulerError, run_status_scheduler_with_nts},
 };
@@ -249,7 +249,45 @@ pub async fn run_sync_service<F>(
     identity: &IdentityManager,
     agent_instance_id: [u8; 16],
     boot_id: [u8; 16],
+    enrollment_token: Option<Zeroizing<Vec<u8>>>,
+    sync_interval: Duration,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+    observe: F,
+) -> Result<(), AgentRuntimeError>
+where
+    F: FnMut(&str, SyncOutcome) + Send,
+{
+    run_sync_service_with_packages(
+        stores,
+        server_uri,
+        server_name,
+        root_certificate_pem,
+        identity,
+        agent_instance_id,
+        boot_id,
+        enrollment_token,
+        None,
+        sync_interval,
+        shutdown,
+        observe,
+    )
+    .await
+}
+
+/// `run_sync_service` que tambem aceita o pacote de operacao assinado (02-T13): com `packages`, a
+/// sessao anuncia a 1.3, informa a revisao que cada organizacao ja tem, verifica e instala o pacote
+/// recebido e o confirma ao SERVER.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_sync_service_with_packages<F>(
+    stores: Vec<Arc<OrganizationStore>>,
+    server_uri: &str,
+    server_name: &str,
+    root_certificate_pem: &[u8],
+    identity: &IdentityManager,
+    agent_instance_id: [u8; 16],
+    boot_id: [u8; 16],
     mut enrollment_token: Option<Zeroizing<Vec<u8>>>,
+    packages: Option<PackageSync>,
     sync_interval: Duration,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
     mut observe: F,
@@ -288,6 +326,7 @@ where
                     agent_instance_id,
                     boot_id,
                     &mut enrollment_token,
+                    &packages,
                 ).await;
                 for (organization, outcome) in outcomes {
                     observe(&organization, outcome);
@@ -307,6 +346,7 @@ async fn sync_round(
     agent_instance_id: [u8; 16],
     boot_id: [u8; 16],
     enrollment_token: &mut Option<Zeroizing<Vec<u8>>>,
+    packages: &Option<PackageSync>,
 ) -> Vec<(String, SyncOutcome)> {
     // Certificado de renovacao ja recebido: a primeira tentativa e com ELE. Aceito numa sessao, vira
     // a identidade instalada; recusado, a antiga segue em uso na mesma rodada.
@@ -322,6 +362,7 @@ async fn sync_round(
             agent_instance_id,
             boot_id,
             enrollment_token,
+            packages,
         )
         .await;
         // Aceita pelo SERVER, a folha nova JA foi usada (a antiga passa a `superseded` la): troca
@@ -347,6 +388,7 @@ async fn sync_round(
                 agent_instance_id,
                 boot_id,
                 enrollment_token,
+                packages,
             )
             .await
             .0
@@ -400,6 +442,7 @@ async fn attempt(
     agent_instance_id: [u8; 16],
     boot_id: [u8; 16],
     enrollment_token: &Option<Zeroizing<Vec<u8>>>,
+    packages: &Option<PackageSync>,
 ) -> (Result<Vec<StoreSync>, AgentSyncError>, bool) {
     let accepted = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = Arc::clone(&accepted);
@@ -416,6 +459,9 @@ async fn attempt(
         client.share_accepted_flag(flag);
         if let Some(token) = enrollment_token.as_ref() {
             client = client.with_enrollment_token(Zeroizing::new(token.to_vec()))?;
+        }
+        if let Some(packages) = packages {
+            client = client.with_package_sync(packages.clone());
         }
         let references: Vec<&OrganizationStore> = stores.iter().map(AsRef::as_ref).collect();
         client.sync_stores(&references).await
