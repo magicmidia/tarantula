@@ -334,6 +334,30 @@ impl Env {
         id
     }
 
+    /// A fingerprint in the OpenSSH shape (`SHA256:` + 43 characters), unique per call.
+    pub fn fingerprint(&self) -> String {
+        format!(
+            "SHA256:{}",
+            format!("{}{}", common::random_hex(), common::random_hex())[..43].to_owned()
+        )
+    }
+
+    /// An SSH host key (candidate) of an asset inserted directly (03-T5). Returns its id.
+    pub async fn host_key(&self, organization_id: &str, asset_id: &str) -> String {
+        let mut tx = self.owner().await;
+        let id: String = sqlx::query_scalar(
+            "INSERT INTO tarantula.asset_host_keys(organization_id,asset_id,algorithm,fingerprint) VALUES ($1,$2,'ssh-ed25519',$3) RETURNING id",
+        )
+        .bind(organization_id)
+        .bind(asset_id)
+        .bind(self.fingerprint())
+        .fetch_one(&mut *tx)
+        .await
+        .expect("host key fixture");
+        tx.commit().await.expect("commit host key");
+        id
+    }
+
     /// A site inserted directly (name unique per call).
     pub async fn site(&self, organization_id: &str) -> String {
         let mut tx = self.owner().await;

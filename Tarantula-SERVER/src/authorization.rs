@@ -75,6 +75,12 @@ pub enum Capability {
     CredentialRead,
     /// Creating, editing, rotating the secret of, deleting and linking credential profiles.
     CredentialManage,
+    /// Seeing the SSH host keys the AGENTs reported for an asset and which one is approved
+    /// (03-T5): administrators only.
+    HostKeyRead,
+    /// Registering a candidate key and approving or revoking one: the decision that lets the AGENT
+    /// hand a credential to a device. Administrators only.
+    HostKeyManage,
     /// Seeing the transport switches (Telnet) of an organization and of its assets (03-T6): every
     /// member, so an operator can tell why a collection was refused.
     TransportPolicyRead,
@@ -138,6 +144,8 @@ impl Capability {
             Self::AgentManage => "agent.manage",
             Self::CredentialRead => "credential.read",
             Self::CredentialManage => "credential.manage",
+            Self::HostKeyRead => "host_key.read",
+            Self::HostKeyManage => "host_key.manage",
             Self::TransportPolicyRead => "transport_policy.read",
             Self::TransportPolicyManage => "transport_policy.manage",
             Self::ArtifactRead => "artifact.read",
@@ -149,7 +157,7 @@ impl Capability {
         }
     }
 
-    pub const ALL: [Capability; 27] = [
+    pub const ALL: [Capability; 29] = [
         Self::AssetRead,
         Self::AssetCreate,
         Self::AssetUpdate,
@@ -169,6 +177,8 @@ impl Capability {
         Self::AgentManage,
         Self::CredentialRead,
         Self::CredentialManage,
+        Self::HostKeyRead,
+        Self::HostKeyManage,
         Self::TransportPolicyRead,
         Self::TransportPolicyManage,
         Self::ArtifactRead,
@@ -248,6 +258,8 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
             | AgentManage
             | CredentialRead
             | CredentialManage
+            | HostKeyRead
+            | HostKeyManage
             | TransportPolicyManage
             | ArtifactReadRaw,
         )

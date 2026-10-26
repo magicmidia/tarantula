@@ -257,3 +257,10 @@ Decisões: DEC-092–DEC-102 em `docs/DECISOES.md`; plano em `docs/superpowers/p
 - **Contrato OpenAPI:** 38 caminhos, 60 operações; lint 22 violações (ALTA 6, MÉDIA 16), todas anteriores às trilhas, a corrigir (YAML do 204 de enrollment; 403 em `/auth/totp`, `/instance`, `/organizations`; 400 em `password-check`).
 - **Não executado / impedido:** WEB das novas telas e contratos (sites, grants, sessões, perfil, `X-Client-Info`, edição de ativo com site por id): o `AssetController.php` ainda envia site como texto livre; serviço Windows/systemd real; `enroll` e endpoint 02-T9; coleta real; simuladores SSH/Telnet/SNMP/REST (decisões de dependência pendentes); `lab-sim.ps1` não executado no Windows; reinício/purga sem agendador; E2E de navegador.
 - **Não homologado:** nada desta seção é prova em plataforma da matriz, em escala ou em ativo real.
+
+### OND-03 / 03-T5: transporte SSH e chaves de host (revisão do Sênior aplicada)
+
+- **Implementado:** `SshTransport` (russh 0.63.3, backend ring) e chaves de host aprovadas/candidatas/revogadas no AGENT (migração SQLite 0008) e no SERVER (migração 0100, rotas `.../assets/{a}/host-keys`, capacidades `HostKeyRead`/`HostKeyManage`). Detalhes, provas e mutação em `docs/desenvolvimento/agent-ssh.md`; contrato em CONTRATO-OND-03 ("SSH e chaves de host").
+- **SSH NÃO é utilizável de ponta a ponta até 02-T13/03-T13:** falta (a) a entrega da chave aprovada ao AGENT por pacote assinado, com `revision` dentro do que o selo autentica e piso por ativo (o selo do SQLite impede forjar, não impede reverter), e (b) um caminho gRPC próprio para o AGENT registrar candidatas e alertas (o `POST` REST é de administrador). Hoje só `host_keys::install` alimenta o AGENT.
+- **Decisão pendente do responsável (cripto):** crates transitivas novas da `russh` (dalek, `rsa` 0.10.0-rc.18 e `ssh-key` 0.7.0-rc.11 pré-lançamento) e RUSTSEC-2023-0071 (rsa sem correção). Mitigado: chave RSA de cliente recusada por padrão; Ed25519/ECDSA recomendadas.
+- **Não homologado:** nenhum equipamento real; legado exercitado só em parte (ver agent-ssh.md §4).

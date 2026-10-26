@@ -107,6 +107,8 @@ fn allowed(role: Role, capability: Capability) -> bool {
         ArtifactReadRaw => administrator,
         // 03-T9: credential profiles are the administrators' to see and to change.
         CredentialRead | CredentialManage => administrator,
+        // 03-T5: the SSH host keys decide which device receives a credential: administrators only.
+        HostKeyRead | HostKeyManage => administrator,
         OrganizationManage => role.is_global(),
         CollectionRun | DiscoveryRun | TerminalOpen | ChangeApply => role.holds_grants(),
     }
@@ -322,6 +324,10 @@ enum Endpoint {
     DeleteCredential,
     ListAssetCredentials,
     LinkAssetCredential,
+    /// 03-T5: SSH host keys of an asset. Administrators only, for reading too.
+    ListHostKeys,
+    RegisterHostKey,
+    DecideHostKey,
     /// 03-T6: the Telnet switches. Every member reads; only administrators write.
     GetOrgTransportPolicy,
     PutOrgTransportPolicy,
@@ -330,6 +336,9 @@ enum Endpoint {
 }
 
 const ENDPOINTS: &[Endpoint] = &[
+    Endpoint::ListHostKeys,
+    Endpoint::RegisterHostKey,
+    Endpoint::DecideHostKey,
     Endpoint::ListCredentials,
     Endpoint::GetCredential,
     Endpoint::CreateCredential,
@@ -425,6 +434,8 @@ impl Endpoint {
             | Self::ReplaceCredentialSecret
             | Self::DeleteCredential
             | Self::LinkAssetCredential => Capability::CredentialManage,
+            Self::ListHostKeys => Capability::HostKeyRead,
+            Self::RegisterHostKey | Self::DecideHostKey => Capability::HostKeyManage,
             Self::CreateSite | Self::PatchSite | Self::DeleteSite => Capability::SiteManage,
             Self::GetOrgTransportPolicy | Self::GetAssetTransportPolicy => {
                 Capability::TransportPolicyRead
@@ -926,6 +937,34 @@ async fn call_for(world: &World, endpoint: Endpoint, org: &str) -> Call {
                 uri: format!("{base}/assets/{id}/transport-policy"),
                 headers: vec![idem("Idempotency-Key"), ("If-Match", "\"1\"".to_owned())],
                 body: json!({"telnet_enabled": true}),
+            }
+        }
+        Endpoint::ListHostKeys => {
+            let asset = env.asset(org, "active", &[]).await;
+            Call {
+                method: "GET",
+                uri: format!("{base}/assets/{asset}/host-keys"),
+                headers: vec![],
+                body: Value::Null,
+            }
+        }
+        Endpoint::RegisterHostKey => {
+            let asset = env.asset(org, "active", &[]).await;
+            Call {
+                method: "POST",
+                uri: format!("{base}/assets/{asset}/host-keys"),
+                headers: vec![idem("Idempotency-Key")],
+                body: json!({"algorithm": "ssh-ed25519", "fingerprint": env.fingerprint()}),
+            }
+        }
+        Endpoint::DecideHostKey => {
+            let asset = env.asset(org, "active", &[]).await;
+            let id = env.host_key(org, &asset).await;
+            Call {
+                method: "PATCH",
+                uri: format!("{base}/assets/{asset}/host-keys/{id}"),
+                headers: vec![idem("Idempotency-Key"), ("If-Match", "\"1\"".to_owned())],
+                body: json!({"state": "approved"}),
             }
         }
         Endpoint::GetAgent | Endpoint::ListAgentBindings | Endpoint::PatchAgent => {

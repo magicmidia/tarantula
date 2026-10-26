@@ -9,6 +9,10 @@ rust-version.workspace = true
 name = "tarantula_agent"
 path = "src/lib.rs"
 
+[features]
+# Perfis e utilidades so de diagnostico/teste (ex.: `AlgorithmProfile::LegacyOnly`). Fora do binario.
+diagnostics = []
+
 [dependencies]
 chrono = { version = "=0.4.45", default-features = false, features = ["std"] }
 ring = "=0.17.14"
@@ -31,6 +35,8 @@ tokio = { version = "=1.53.3", features = ["rt-multi-thread", "macros", "net", "
 rustls = { version = "=0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
 zeroize = { version = "=1.9.1", features = ["alloc"] }
+# 03-T5 (DEC-127, P-01): cliente SSH. Backend de cripto `ring` (ja no lockfile); sem `aws-lc-rs` (C/cmake), sem compressao.
+russh = { version = "=0.63.3", default-features = false, features = ["ring", "rsa"] }
 # 03-T8 (P-01): bloco AES para o CFB-128 do SNMPv3/RFC 3826. Mesma versao ja no lockfile (via aes-siv/rkik-nts); `ring` nao expoe AES cru.
 aes = { version = "=0.8.4", features = ["zeroize"] }
 
@@ -41,6 +47,8 @@ libc = "=0.2.190"
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Console"] }
 
 [dev-dependencies]
+# Os testes de integracao enxergam os itens de diagnostico (feature ligada so aqui).
+tarantula-agent = { path = ".", features = ["diagnostics"] }
 tempfile = "=3.27.0"
 # 03-T4: `start_paused` torna os testes de prazo deterministas e instantaneos.
 tokio = { version = "=1.53.3", features = ["test-util"] }

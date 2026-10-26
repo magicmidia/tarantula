@@ -2,7 +2,7 @@
 
 Código: `Tarantula-AGENT/src/collector/{mod,engine,expect,normalize,sanitize,facts}.rs`. Testes: unitários dos módulos e `Tarantula-AGENT/tests/collector_{engine,fixtures,inject,fuzz}.rs` (apoio em `tests/collector_support/`). Modelo executado: `tarantula.model/v1` do crate `tarantula-device-model` ([CONTRATO-OND-03](../arquitetura/CONTRATO-OND-03.md) seção 1), aberto pelo AGENT com `Published::open`.
 
-**Estado em uma linha:** o motor está implementado e testado contra um transporte **roteirizado em memória** (`FakeTransport`) e fixtures sintéticas do laboratório. **Nada foi homologado contra SSH, Telnet ou equipamento** (não existem transportes reais: 03-T5..T8) e nenhuma compatibilidade com fabricante é declarada (DEC-016/017/113).
+**Estado em uma linha:** o motor está implementado e testado contra um transporte **roteirizado em memória** (`FakeTransport`) e fixtures sintéticas do laboratório. **Nada foi homologado contra SSH, Telnet ou equipamento** (não existem transportes reais: 03-T5..T8) e nenhuma compatibilidade com fabricante é declarada (DEC-016/017/113). (Atualização 03-T5: o transporte SSH existe e foi exercitado contra as personas SSH do laboratório; ver [agent-ssh.md](agent-ssh.md). A frase acima descreve o estado da 03-T4.)
 
 ## 1. Decidido (semântica congelada aqui)
 
