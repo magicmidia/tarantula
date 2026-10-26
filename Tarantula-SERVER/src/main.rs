@@ -70,13 +70,48 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     let pki_mode = agent_tls
         .as_ref()
         .map_or(tarantula_server::pki::PkiMode::External, |tls| tls.mode);
-    let http_state = AppState::with_totp_key(database.clone(), totp_key)
-        .with_pki_mode(pki_mode)
-        .with_password_blocklist(
-            tarantula_server::blocked_passwords::SignedPasswordBlocklist::from_env().map_err(
-                |_| "signed password blocklist is required to serve account provisioning",
-            )?,
+    // Credential secrets (03-T9): a key that is set and invalid, or equal to another key of the
+    // installation, stops the service; an absent key only disables storing secrets.
+    let credential_key = tarantula_server::bootstrap::load_credential_key()?;
+    let mut http_state = AppState::with_totp_key(database.clone(), totp_key);
+    if let Some(key) = credential_key {
+        let others = [
+            Some(totp_key),
+            tarantula_server::bootstrap::load_artifact_key().ok(),
+            tarantula_server::bootstrap::load_pki_key().ok(),
+        ];
+        if !tarantula_server::bootstrap::credential_key_is_independent(&key, &others) {
+            return Err(
+                "TARANTULA_CREDENTIAL_KEY must be independent from TARANTULA_TOTP_KEY, TARANTULA_ARTIFACT_KEY and TARANTULA_PKI_KEY"
+                    .into(),
+            );
+        }
+        match tarantula_server::credential_profiles::verify_credential_key(&database, &key).await {
+            Ok(()) => {}
+            Err(tarantula_server::credential_profiles::KeyCheckError::Mismatch) => {
+                return Err(
+                    "TARANTULA_CREDENTIAL_KEY does not match the key this installation registered at its first start; refusing to start (restore the original key: secrets sealed with it cannot be opened with another)"
+                        .into(),
+                );
+            }
+            Err(tarantula_server::credential_profiles::KeyCheckError::Unavailable) => {
+                return Err(
+                    "could not verify TARANTULA_CREDENTIAL_KEY against the database".into(),
+                );
+            }
+        }
+        http_state = http_state
+            .with_credential_key(&key)
+            .map_err(|_| "TARANTULA_CREDENTIAL_KEY could not be used")?;
+    } else {
+        eprintln!(
+            "Credential storage is disabled: set TARANTULA_CREDENTIAL_KEY (64 hex characters) to enable it."
         );
+    }
+    let http_state = http_state.with_pki_mode(pki_mode).with_password_blocklist(
+        tarantula_server::blocked_passwords::SignedPasswordBlocklist::from_env()
+            .map_err(|_| "signed password blocklist is required to serve account provisioning")?,
+    );
 
     let grpc_task = match &agent_tls {
         None => {

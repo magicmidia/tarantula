@@ -1986,6 +1986,309 @@ paths:
         '412': { $ref: '#/components/responses/Problem' }
         '428': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/credentials:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listCredentials
+      summary: List the credential profiles of an organization (administrators)
+      description: >-
+        Global and organization administrators only (`credential.read`; operators and readers get
+        `403`, they do not see even the names). Metadata only: the secret is write-only and no member
+        of any answer carries it or its size. Deleted profiles are not listed. Ordered by
+        lower(name), id with a keyset cursor; `q` is a literal case-insensitive substring of the name.
+        A global administrator reading without a vinculo leaves `credential.listed` (DEC-105).
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
+        - { name: q, in: query, required: false, schema: { type: string, maxLength: 128 } }
+      responses:
+        '200':
+          description: Credential profiles and optional next-page cursor.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CredentialPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: createCredential
+      summary: Create a credential profile with its secret (administrators)
+      description: >-
+        The secret is encrypted by the SERVER (AES-256-GCM, bound to organization, profile and secret
+        revision) and is never returned. The name is unique per organization without regard to case
+        (`409 credential_name_exists`). `username` is the NON-secret identifier: required for
+        `ssh_password`, `ssh_key`, `snmp_v3` and `https_basic`, optional for `telnet_password`, absent
+        for `snmp_v2c` and `https_token` (`errors.username = required | not_allowed`). The `secret`
+        members each type takes are in `CredentialSecretInput`; a missing, unexpected or malformed one
+        is reported per field as `errors["secret.<member>"]` (`required`, `not_allowed`, `too_long`,
+        `invalid_format`, `requires_auth_password`) and the value is never echoed. `expires_at_unix_seconds`
+        must lie in the future. The request hash kept for the idempotency key is keyed (HMAC), not a plain
+        hash of the secret. Without `TARANTULA_CREDENTIAL_KEY` on the installation: `503
+        credential_encryption_unavailable` and nothing is stored.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CredentialInput' }
+      responses:
+        '201':
+          description: Profile created; a replay of the same key and content returns the same answer.
+          headers:
+            ETag: { schema: { type: string, example: '"1"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Credential' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/credentials/{credentialId}:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: credentialId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getCredential
+      summary: Read one credential profile (metadata only)
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The profile; never its secret.
+          headers:
+            ETag: { schema: { type: string, example: '"2"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Credential' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    patch:
+      operationId: updateCredential
+      summary: Change the metadata of a credential profile (not the secret, not the type)
+      description: >-
+        Omitted fields stay. `description`, `username` and `expires_at_unix_seconds` are cleared with
+        `clear_fields` (setting and clearing the same field is `conflicts_with_clear`; a username the
+        type requires cannot be cleared, one it does not take cannot be set). The type is fixed: to change
+        it, create another profile. The secret is replaced only by `PUT .../secret`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CredentialPatch' }
+      responses:
+        '200':
+          description: Profile updated; the revision is incremented, the secret revision is not.
+          headers:
+            ETag: { schema: { type: string, example: '"3"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Credential' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    delete:
+      operationId: deleteCredential
+      summary: Delete a credential profile that no asset uses (logical deletion)
+      description: >-
+        `409 credential_in_use` while any asset links to it, with the numeric members `linked_assets`
+        and `deleted_linked_assets` (how many links hold it, how many of those are on assets already
+        deleted; never which assets). Links on a deleted asset are listed and removed through that
+        asset's own routes. The profile disappears from every read, its name becomes free again and its
+        ciphertext is destroyed; the audit trail keeps the events.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      responses:
+        '200':
+          description: The deleted profile (metadata).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Credential' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/credentials/{credentialId}/secret:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: credentialId, in: path, required: true, schema: { type: string } }
+    put:
+      operationId: replaceCredentialSecret
+      summary: Replace the secret of a credential profile (rotation)
+      description: >-
+        Write-only. Encrypts the new secret for the next secret revision (`revision` and
+        `secret_revision` both advance by one), so nothing sealed for the old revision is valid for the
+        profile any more. The same key and body is answered again without rotating twice; the same key
+        with another secret is `409 idempotency_conflict`. Validation is the one of `createCredential`
+        for the type of the profile. Without `TARANTULA_CREDENTIAL_KEY`: `503
+        credential_encryption_unavailable`, the old secret stays.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CredentialSecretReplacement' }
+      responses:
+        '200':
+          description: The profile with its new revisions; never the secret.
+          headers:
+            ETag: { schema: { type: string, example: '"4"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Credential' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/assets/{assetId}/credentials:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: assetId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getAssetCredentials
+      summary: The credential profiles an asset uses, in the order they are tried
+      description: >-
+        Administrators only (`credential.read`). Ordered by `priority` (1 is tried first), then by who was
+        linked first. An asset has at most 8 links, so the answer is not paginated. The asset must exist in
+        the organization (`404`); a logically DELETED asset is listed too, so the administrator can free
+        the profiles it still holds. A global administrator reading without a vinculo leaves
+        `asset_credential.listed` (DEC-105).
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The links with the metadata of each profile.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: { type: array, maxItems: 8, items: { $ref: '#/components/schemas/AssetCredential' } }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: linkAssetCredential
+      summary: Link a credential profile to an asset
+      description: >-
+        The profile must belong to the same organization, not be deleted and not be expired; a profile of
+        another organization is indistinguishable from one that does not exist
+        (`errors.credential_id = not_found`). `409` codes: `credential_already_linked`, `credential_expired`,
+        `too_many_credentials` (8 per asset). Linking is not enabling a transport: Telnet still needs its own
+        switches (DEC-038) and operating the asset still needs a grant (DEC-126).
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AssetCredentialInput' }
+      responses:
+        '201':
+          description: Link created.
+          headers:
+            ETag: { schema: { type: string, example: '"1"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AssetCredential' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/assets/{assetId}/credentials/{credentialId}:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: assetId, in: path, required: true, schema: { type: string } }
+      - { name: credentialId, in: path, required: true, schema: { type: string } }
+    patch:
+      operationId: updateAssetCredential
+      summary: Change the priority of a link
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AssetCredentialPatch' }
+      responses:
+        '200':
+          description: Link updated; the revision is incremented.
+          headers:
+            ETag: { schema: { type: string, example: '"2"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AssetCredential' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    delete:
+      operationId: unlinkAssetCredential
+      summary: Remove the link between an asset and a credential profile
+      description: The profile itself stays; unlinking the last asset is what lets it be deleted.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      responses:
+        '200':
+          description: The removed link.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AssetCredential' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
   /organizations/{organizationId}/agents:
     parameters:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
@@ -2906,6 +3209,102 @@ components:
         description: { type: string, minLength: 1, maxLength: 500 }
         cidrs: { type: array, maxItems: 32, items: { type: string } }
         clear_fields: { type: array, maxItems: 1, items: { type: string, enum: [description] } }
+    CredentialType:
+      type: string
+      enum: [ssh_password, ssh_key, telnet_password, snmp_v2c, snmp_v3, https_token, https_basic]
+    Credential:
+      type: object
+      description: Metadata of a credential profile. There is no member that holds the secret, its size or a digest of it.
+      required: [id, organization_id, name, type, description, username, expires_at_unix_seconds, state, revision, secret_revision, created_at_unix_seconds, updated_at_unix_seconds]
+      properties:
+        id: { type: string }
+        organization_id: { type: string }
+        name: { type: string, minLength: 1, maxLength: 160 }
+        type: { $ref: '#/components/schemas/CredentialType' }
+        description: { type: [string, 'null'], maxLength: 500 }
+        username: { type: [string, 'null'], maxLength: 128, description: 'The identifier that is not secret (login, SNMPv3 security name).' }
+        expires_at_unix_seconds: { type: [integer, 'null'], description: 'First second without validity; null never expires.' }
+        state: { type: string, enum: [active, expired], description: 'Computed against the clock of the SERVER when the answer is made.' }
+        revision: { type: integer, minimum: 1, description: 'Moves with every change of the profile, the secret included (ETag / If-Match).' }
+        secret_revision: { type: integer, minimum: 1, description: 'Moves only when the secret is replaced.' }
+        created_at_unix_seconds: { type: integer }
+        updated_at_unix_seconds: { type: integer }
+    CredentialPage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/Credential' } }
+        next_cursor: { type: [string, 'null'] }
+    CredentialSecretInput:
+      type: object
+      additionalProperties: false
+      writeOnly: true
+      description: >-
+        Write-only. What each type takes: `ssh_password`, `telnet_password` and `https_basic` take `password`;
+        `ssh_key` takes `private_key` (PEM/OpenSSH text, up to 16 KiB) and optionally `passphrase`; `snmp_v2c`
+        takes `community`; `https_token` takes `token` (up to 4 KiB); `snmp_v3` takes `auth_password` and
+        `priv_password`, both optional, the latter only with the former (its protocols, non-secret, travel with
+        the transport in 03-T10). Text values: 1 to 1024 bytes, no control characters.
+      properties:
+        password: { type: string, minLength: 1, maxLength: 1024 }
+        private_key: { type: string, minLength: 1, maxLength: 16384 }
+        passphrase: { type: string, minLength: 1, maxLength: 1024 }
+        community: { type: string, minLength: 1, maxLength: 1024 }
+        token: { type: string, minLength: 1, maxLength: 4096 }
+        auth_password: { type: string, minLength: 1, maxLength: 1024 }
+        priv_password: { type: string, minLength: 1, maxLength: 1024 }
+    CredentialInput:
+      type: object
+      additionalProperties: false
+      required: [name, type, secret]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 160 }
+        type: { $ref: '#/components/schemas/CredentialType' }
+        description: { type: [string, 'null'], maxLength: 500 }
+        username: { type: [string, 'null'], maxLength: 128 }
+        expires_at_unix_seconds: { type: [integer, 'null'], minimum: 1, maximum: 4102444800 }
+        secret: { $ref: '#/components/schemas/CredentialSecretInput' }
+    CredentialPatch:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      properties:
+        name: { type: string, minLength: 1, maxLength: 160 }
+        description: { type: string, minLength: 1, maxLength: 500 }
+        username: { type: string, minLength: 1, maxLength: 128 }
+        expires_at_unix_seconds: { type: integer, minimum: 1, maximum: 4102444800 }
+        clear_fields: { type: array, maxItems: 3, uniqueItems: true, items: { type: string, enum: [description, username, expires_at_unix_seconds] } }
+    CredentialSecretReplacement:
+      type: object
+      additionalProperties: false
+      required: [secret]
+      properties:
+        secret: { $ref: '#/components/schemas/CredentialSecretInput' }
+    AssetCredential:
+      type: object
+      required: [asset_id, credential_id, priority, revision, name, type, state, expires_at_unix_seconds]
+      properties:
+        asset_id: { type: string }
+        credential_id: { type: string }
+        priority: { type: integer, minimum: 1, maximum: 100, description: '1 is tried first; equal priorities keep the order of linking.' }
+        revision: { type: integer, minimum: 1 }
+        name: { type: string }
+        type: { $ref: '#/components/schemas/CredentialType' }
+        state: { type: string, enum: [active, expired] }
+        expires_at_unix_seconds: { type: [integer, 'null'] }
+    AssetCredentialInput:
+      type: object
+      additionalProperties: false
+      required: [credential_id, priority]
+      properties:
+        credential_id: { type: string, maxLength: 64 }
+        priority: { type: integer, minimum: 1, maximum: 100 }
+    AssetCredentialPatch:
+      type: object
+      additionalProperties: false
+      required: [priority]
+      properties:
+        priority: { type: integer, minimum: 1, maximum: 100 }
     Agent:
       type: object
       required: [id, organization_id, label, binding_status, identity_status, bound_at_unix_seconds, binding_revoked_at_unix_seconds, presence, reported, revision]
