@@ -108,6 +108,38 @@ async fn serve() -> Result<(), Box<dyn Error>> {
             "Credential storage is disabled: set TARANTULA_CREDENTIAL_KEY (64 hex characters) to enable it."
         );
     }
+    // Credential delivery to AGENTs (03-T10): needs the credential key (to open the secrets) and the
+    // dedicated Ed25519 package-signing key, independent from every other key. Either absent only
+    // turns delivery off (the AGENT gets "unavailable"); present and invalid stops the service.
+    let credential_delivery = match (
+        credential_key,
+        tarantula_server::credential_delivery::PackageSigner::seed_from_env()?,
+    ) {
+        (Some(key), Some(seed)) => {
+            let others = [
+                Some(totp_key),
+                Some(key),
+                tarantula_server::bootstrap::load_artifact_key().ok(),
+                tarantula_server::bootstrap::load_pki_key().ok(),
+            ];
+            if !tarantula_server::bootstrap::credential_key_is_independent(&seed, &others) {
+                return Err("TARANTULA_PACKAGE_SIGNING_KEY must be independent from TARANTULA_TOTP_KEY, TARANTULA_CREDENTIAL_KEY, TARANTULA_ARTIFACT_KEY and TARANTULA_PKI_KEY".into());
+            }
+            let vault = tarantula_server::credential_profiles::CredentialVault::new(&key)
+                .map_err(|_| "TARANTULA_CREDENTIAL_KEY could not be used")?;
+            let signer = tarantula_server::credential_delivery::PackageSigner::from_seed(&seed)
+                .map_err(|_| "TARANTULA_PACKAGE_SIGNING_KEY could not be used")?;
+            Some(std::sync::Arc::new(
+                tarantula_server::credential_delivery::CredentialDelivery::new(vault, signer),
+            ))
+        }
+        _ => {
+            eprintln!(
+                "Credential delivery to agents is disabled: set TARANTULA_CREDENTIAL_KEY and TARANTULA_PACKAGE_SIGNING_KEY (64 hex characters each)."
+            );
+            None
+        }
+    };
     // Message bus (03-T2): TARANTULA_NATS_URL present and invalid stops the service; absent, the
     // SERVER runs with messaging "unavailable" and accepted work stays pending (DEC-071). The
     // client connects in the background, so a broker that is down at start does not block it.
@@ -248,7 +280,11 @@ async fn serve() -> Result<(), Box<dyn Error>> {
                 std::path::Path::new(&certificate),
                 std::path::Path::new(&key),
                 std::path::Path::new(&client_ca),
-                tarantula_server::agents::SessionOptions { pki_mode, renewal },
+                tarantula_server::agents::SessionOptions {
+                    pki_mode,
+                    renewal,
+                    credential_delivery,
+                },
                 wait_for_shutdown(grpc_shutdown),
             )
             .await

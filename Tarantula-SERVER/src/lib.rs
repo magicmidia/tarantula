@@ -14,6 +14,7 @@ pub mod bootstrap;
 pub mod bus;
 pub mod changelog;
 pub mod console;
+pub mod credential_delivery;
 pub mod credential_profiles;
 pub mod credentials;
 pub mod diff;
