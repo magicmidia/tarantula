@@ -139,22 +139,60 @@ async fn run_organization_service_inner<F>(
     agent_instance_id: [u8; 16],
     boot_id: [u8; 16],
     binding_revision: u64,
-    mut enrollment_token: Option<Zeroizing<Vec<u8>>>,
+    enrollment_token: Option<Zeroizing<Vec<u8>>>,
     time_source: Arc<NtsTimeSource>,
     sync_interval: Duration,
     scheduler_interval: Duration,
-    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    shutdown: tokio::sync::watch::Receiver<bool>,
     mut observe_sync: F,
 ) -> Result<(), AgentRuntimeError>
 where
     F: FnMut(SyncOutcome) + Send,
 {
-    if sync_interval.is_zero()
-        || scheduler_interval.is_zero()
-        || server_uri.trim().is_empty()
-        || server_name.trim().is_empty()
-        || root_certificate_pem.is_empty()
-    {
+    // Uma organizacao e o caso particular do AGENT de varias: o escalonador local e o laco de
+    // sincronizacao (uma sessao so) rodam juntos e param juntos.
+    let scheduler = run_scheduler_service(
+        Arc::clone(&store),
+        boot_id,
+        binding_revision,
+        time_source,
+        scheduler_interval,
+        shutdown.clone(),
+    );
+    let sync = run_sync_service(
+        vec![store],
+        server_uri,
+        server_name,
+        root_certificate_pem,
+        identity,
+        agent_instance_id,
+        boot_id,
+        enrollment_token,
+        sync_interval,
+        shutdown,
+        move |_, outcome| observe_sync(outcome),
+    );
+    tokio::pin!(scheduler, sync);
+    tokio::select! {
+        result = &mut scheduler => result,
+        result = &mut sync => {
+            result?;
+            scheduler.await
+        }
+    }
+}
+
+/// Escalonador local de status de UMA organizacao (sem rede): roda ate o desligamento ou ate falhar.
+/// O supervisor o reinicia por organizacao, de modo que a falha de uma nao para as outras.
+pub async fn run_scheduler_service(
+    store: Arc<OrganizationStore>,
+    boot_id: [u8; 16],
+    binding_revision: u64,
+    time_source: Arc<NtsTimeSource>,
+    scheduler_interval: Duration,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) -> Result<(), AgentRuntimeError> {
+    if scheduler_interval.is_zero() {
         return Err(AgentRuntimeError::InvalidConfiguration);
     }
     let origin =
@@ -162,13 +200,11 @@ where
     if *shutdown.borrow() {
         return Ok(());
     }
-
-    let scheduler_store = Arc::clone(&store);
     let scheduler_boot_id = hex_boot_id(boot_id);
     let (scheduler_shutdown_tx, scheduler_shutdown_rx) = tokio::sync::watch::channel(false);
     let mut scheduler = tokio::spawn(async move {
         run_status_scheduler_with_nts(
-            &scheduler_store,
+            &store,
             &scheduler_boot_id,
             &time_source,
             origin,
@@ -177,9 +213,6 @@ where
         )
         .await
     });
-
-    let mut sync_ticks = tokio::time::interval(sync_interval);
-    sync_ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
     loop {
         tokio::select! {
             biased;
@@ -197,9 +230,55 @@ where
                     Err(_) => Err(AgentRuntimeError::Scheduler(StatusSchedulerError::InvalidSchedule)),
                 };
             }
+        }
+    }
+}
+
+/// Laco de sincronizacao do AGENT: a cada intervalo, UMA sessao para TODAS as organizacoes
+/// (DEC-124: a sessao e por identidade; varios lacos por organizacao se derrubariam). `observe`
+/// recebe o resultado de cada organizacao: a recusa de uma (vinculo revogado ou suspenso) nao
+/// impede as outras.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_sync_service<F>(
+    stores: Vec<Arc<OrganizationStore>>,
+    server_uri: &str,
+    server_name: &str,
+    root_certificate_pem: &[u8],
+    identity: &ClientTlsIdentity,
+    agent_instance_id: [u8; 16],
+    boot_id: [u8; 16],
+    mut enrollment_token: Option<Zeroizing<Vec<u8>>>,
+    sync_interval: Duration,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+    mut observe: F,
+) -> Result<(), AgentRuntimeError>
+where
+    F: FnMut(&str, SyncOutcome) + Send,
+{
+    if sync_interval.is_zero()
+        || stores.is_empty()
+        || server_uri.trim().is_empty()
+        || server_name.trim().is_empty()
+        || root_certificate_pem.is_empty()
+    {
+        return Err(AgentRuntimeError::InvalidConfiguration);
+    }
+    if *shutdown.borrow() {
+        return Ok(());
+    }
+    let mut sync_ticks = tokio::time::interval(sync_interval);
+    sync_ticks.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow_and_update() {
+                    return Ok(());
+                }
+            }
             _ = sync_ticks.tick() => {
-                let outcome = sync_once(
-                    &store,
+                let outcomes = sync_round(
+                    &stores,
                     server_uri,
                     server_name,
                     root_certificate_pem,
@@ -208,15 +287,17 @@ where
                     boot_id,
                     &mut enrollment_token,
                 ).await;
-                observe_sync(outcome);
+                for (organization, outcome) in outcomes {
+                    observe(&organization, outcome);
+                }
             }
         }
     }
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn sync_once(
-    store: &OrganizationStore,
+async fn sync_round(
+    stores: &[Arc<OrganizationStore>],
     server_uri: &str,
     server_name: &str,
     root_certificate_pem: &[u8],
@@ -224,7 +305,7 @@ async fn sync_once(
     agent_instance_id: [u8; 16],
     boot_id: [u8; 16],
     enrollment_token: &mut Option<Zeroizing<Vec<u8>>>,
-) -> SyncOutcome {
+) -> Vec<(String, SyncOutcome)> {
     let result = tokio::time::timeout(SYNC_TIMEOUT, async {
         let mut client = AgentSyncClient::connect_mtls_with_identity(
             server_uri,
@@ -238,15 +319,30 @@ async fn sync_once(
         if let Some(token) = enrollment_token.as_ref() {
             client = client.with_enrollment_token(Zeroizing::new(token.to_vec()))?;
         }
-        let report = client.sync_pending(store).await?;
-        enrollment_token.take();
-        Ok::<SyncReport, crate::session::AgentSyncError>(report)
+        let references: Vec<&OrganizationStore> = stores.iter().map(AsRef::as_ref).collect();
+        client.sync_stores(&references).await
     })
     .await;
 
     match result {
-        Ok(Ok(report)) => SyncOutcome::Completed(report),
-        Ok(Err(_)) | Err(_) => SyncOutcome::Unavailable,
+        Ok(Ok(results)) => {
+            // Sessao aceita: o grant (se havia) foi gasto.
+            enrollment_token.take();
+            results
+                .into_iter()
+                .map(|sync| {
+                    let outcome = match sync.result {
+                        Ok(report) => SyncOutcome::Completed(report),
+                        Err(_) => SyncOutcome::Unavailable,
+                    };
+                    (sync.organization_id, outcome)
+                })
+                .collect()
+        }
+        Ok(Err(_)) | Err(_) => stores
+            .iter()
+            .map(|store| (store.organization_id().to_owned(), SyncOutcome::Unavailable))
+            .collect(),
     }
 }
 

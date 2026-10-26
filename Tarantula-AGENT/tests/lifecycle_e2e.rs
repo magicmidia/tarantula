@@ -1297,6 +1297,282 @@ async fn a_wrong_hello_token_does_not_drop_the_agents_own_open_session() {
     server.shutdown().await;
 }
 
+/// Um AGENT compartilhado por duas organizacoes, com um spool por organizacao.
+struct SharedAgent {
+    id: [u8; 16],
+    identity: ClientTlsIdentity,
+    organization_a: String,
+    organization_b: String,
+    store_a: Arc<OrganizationStore>,
+    store_b: Arc<OrganizationStore>,
+    _spools: (tempfile::TempDir, tempfile::TempDir),
+}
+
+async fn shared_agent(database: &TestDatabase, fixture: &Fixture, server: &Running) -> SharedAgent {
+    let organization_b = another_organization(database).await;
+    let id = random::<16>();
+    let token = new_grant(
+        database,
+        fixture,
+        GrantSpec {
+            organization_id: &fixture.organization_id,
+            binding_mode: "shared",
+            reenrollment_of: None,
+        },
+    )
+    .await;
+    let agent = enroll_agent(server, &token, id).await;
+    let grant_b = new_grant(
+        database,
+        fixture,
+        GrantSpec {
+            organization_id: &organization_b,
+            binding_mode: "shared",
+            reenrollment_of: None,
+        },
+    )
+    .await;
+    let mut session = open_session(
+        server,
+        &agent.identity,
+        id,
+        &[&organization_b],
+        1,
+        grant_b.into_bytes(),
+    )
+    .await
+    .unwrap();
+    accepted(&mut session).await;
+    drop(session);
+    let spool_a = tempfile::tempdir().unwrap();
+    let spool_b = tempfile::tempdir().unwrap();
+    SharedAgent {
+        id,
+        identity: agent.identity,
+        store_a: Arc::new(open_store(&spool_a, &fixture.organization_id, 0x28).await),
+        store_b: Arc::new(open_store(&spool_b, &organization_b, 0x29).await),
+        organization_a: fixture.organization_id.clone(),
+        organization_b,
+        _spools: (spool_a, spool_b),
+    }
+}
+
+async fn open_store(dir: &tempfile::TempDir, organization: &str, key: u8) -> OrganizationStore {
+    OrganizationStore::open(
+        dir.path(),
+        OrganizationId::new(organization.to_owned()).unwrap(),
+        Zeroizing::new([key; 32]),
+    )
+    .await
+    .unwrap()
+}
+
+async fn enqueue(store: &OrganizationStore, text: &str) {
+    store
+        .enqueue(
+            text.as_bytes(),
+            now(),
+            EventOrigin::new([0x73; 16], 1).unwrap(),
+        )
+        .await
+        .unwrap();
+}
+
+async fn epoch_of(database: &TestDatabase, id: &[u8; 16]) -> i64 {
+    sqlx::query_scalar(
+        "SELECT session_epoch FROM tarantula.agent_identities WHERE agent_instance_id=$1",
+    )
+    .bind(id.as_slice())
+    .fetch_one(&database.migration)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn one_session_serves_every_organization_of_a_shared_agent_and_a_refusal_stops_only_that_one()
+{
+    let Some(database) = test_database().await else {
+        return;
+    };
+    let fixture = fixture(&database).await;
+    let server = start_server(&database, true).await;
+    let shared = shared_agent(&database, &fixture, &server).await;
+    let ca = std::fs::read(&server.ca_pem).unwrap();
+    let uri = format!("https://127.0.0.1:{}", server.grpc.port());
+    let sync = |boot: u8| {
+        let (uri, ca) = (uri.clone(), ca.clone());
+        let (identity, id) = (&shared.identity, shared.id);
+        async move {
+            AgentSyncClient::connect_mtls_with_identity(
+                &uri,
+                &ca,
+                "localhost",
+                identity,
+                id,
+                [boot; 16],
+            )
+            .await
+            .unwrap()
+        }
+    };
+
+    // Uma sessao so: o epoch anda UMA vez e os dois spools esvaziam, cada recibo no store do dono.
+    enqueue(&shared.store_a, "event of A").await;
+    enqueue(&shared.store_b, "event of B").await;
+    let before = epoch_of(&database, &shared.id).await;
+    let results = sync(0x73)
+        .await
+        .sync_stores(&[shared.store_a.as_ref(), shared.store_b.as_ref()])
+        .await
+        .unwrap();
+    assert_eq!(results.len(), 2);
+    for result in &results {
+        assert_eq!(result.result.as_ref().unwrap().confirmed, 1, "{result:?}");
+    }
+    assert_eq!(epoch_of(&database, &shared.id).await, before + 1);
+    assert!(shared.store_a.pending().await.unwrap().is_empty());
+    assert!(shared.store_b.pending().await.unwrap().is_empty());
+
+    // Vinculo de B revogado OU suspenso: B recebe a recusa tipada do evento, A segue na MESMA sessao.
+    for status in ["revoked", "suspended"] {
+        sqlx::query("UPDATE tarantula.agent_organization_bindings SET status=$3, revoked_at = CASE WHEN $3='revoked' THEN clock_timestamp() END WHERE agent_instance_id=$1 AND organization_id=$2")
+            .bind(shared.id.as_slice())
+            .bind(&shared.organization_b)
+            .bind(status)
+            .execute(&database.migration)
+            .await
+            .unwrap();
+        enqueue(&shared.store_a, &format!("A while B is {status}")).await;
+        enqueue(&shared.store_b, &format!("B while {status}")).await;
+        let results = sync(0x73)
+            .await
+            .sync_stores(&[shared.store_a.as_ref(), shared.store_b.as_ref()])
+            .await
+            .unwrap();
+        let by_org = |organization: &str| {
+            results
+                .iter()
+                .find(|result| result.organization_id == organization)
+                .unwrap()
+        };
+        assert_eq!(
+            by_org(&shared.organization_a)
+                .result
+                .as_ref()
+                .unwrap()
+                .confirmed,
+            1
+        );
+        assert!(
+            matches!(
+                by_org(&shared.organization_b).result,
+                Err(tarantula_agent::session::AgentSyncError::Rejected { code, .. })
+                    if code == SessionErrorCode::SessionErrorBindingRevoked as i32
+            ),
+            "{status}"
+        );
+        assert!(shared.store_a.pending().await.unwrap().is_empty());
+        assert_eq!(
+            shared.store_b.pending().await.unwrap().len(),
+            1,
+            "o evento de B continua no spool dele"
+        );
+        // Volta ao normal: o evento pendente de B segue e e confirmado.
+        sqlx::query("UPDATE tarantula.agent_organization_bindings SET status='active', revoked_at=NULL WHERE agent_instance_id=$1 AND organization_id=$2")
+            .bind(shared.id.as_slice())
+            .bind(&shared.organization_b)
+            .execute(&database.migration)
+            .await
+            .unwrap();
+        if status == "suspended" {
+            continue;
+        }
+        let results = sync(0x73)
+            .await
+            .sync_stores(&[shared.store_a.as_ref(), shared.store_b.as_ref()])
+            .await
+            .unwrap();
+        assert_eq!(results[1].result.as_ref().unwrap().confirmed, 1);
+    }
+    // A auditoria nao registrou nenhuma substituicao: nunca houve duas sessoes ao mesmo tempo.
+    let actions = audit(&database, &fixture.organization_id).await;
+    assert!(
+        !actions.contains(&"agent.session_replaced".to_owned()),
+        "{actions:?}"
+    );
+    server.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_sync_service_of_a_shared_agent_drains_both_spools_without_replacing_its_own_sessions()
+{
+    use tarantula_agent::runtime::{SyncOutcome, run_sync_service};
+    let Some(database) = test_database().await else {
+        return;
+    };
+    let fixture = fixture(&database).await;
+    let server = start_server(&database, true).await;
+    let shared = shared_agent(&database, &fixture, &server).await;
+    let ca = std::fs::read(&server.ca_pem).unwrap();
+    let uri = format!("https://127.0.0.1:{}", server.grpc.port());
+    for index in 0..3 {
+        enqueue(&shared.store_a, &format!("A {index}")).await;
+        enqueue(&shared.store_b, &format!("B {index}")).await;
+    }
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let (seen_tx, mut seen_rx) = mpsc::unbounded_channel::<(String, SyncOutcome)>();
+    let (store_a, store_b) = (Arc::clone(&shared.store_a), Arc::clone(&shared.store_b));
+    let (loop_a, loop_b) = (Arc::clone(&store_a), Arc::clone(&store_b));
+    let identity = shared.identity;
+    let id = shared.id;
+    let service = tokio::spawn(async move {
+        run_sync_service(
+            vec![loop_a, loop_b],
+            &uri,
+            "localhost",
+            &ca,
+            &identity,
+            id,
+            [0x74; 16],
+            None,
+            std::time::Duration::from_millis(250),
+            stopped,
+            move |organization, outcome| {
+                let _ = seen_tx.send((organization.to_owned(), outcome));
+            },
+        )
+        .await
+    });
+    // Ate os dois spools esvaziarem (varias rodadas com a MESMA identidade, uma sessao por rodada).
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(20);
+    let mut rounds = 0;
+    loop {
+        let (organization, outcome) = tokio::time::timeout_at(deadline, seen_rx.recv())
+            .await
+            .expect("o servico sincroniza")
+            .unwrap();
+        assert!(
+            matches!(outcome, SyncOutcome::Completed(_)),
+            "{organization}: {outcome:?}"
+        );
+        rounds += 1;
+        if store_a.pending().await.unwrap().is_empty()
+            && store_b.pending().await.unwrap().is_empty()
+            && rounds >= 4
+        {
+            break;
+        }
+    }
+    let _ = stop.send(true);
+    service.await.unwrap().unwrap();
+    let actions = audit(&database, &fixture.organization_id).await;
+    assert!(
+        !actions.contains(&"agent.session_replaced".to_owned()),
+        "as organizacoes nao se derrubam: {actions:?}"
+    );
+    server.shutdown().await;
+}
+
 fn hex_decode(text: &str) -> Vec<u8> {
     (0..text.len() / 2)
         .map(|index| u8::from_str_radix(&text[index * 2..index * 2 + 2], 16).unwrap())
