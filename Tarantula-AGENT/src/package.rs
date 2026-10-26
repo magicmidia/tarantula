@@ -5,15 +5,23 @@
 //! dois interruptores do Telnet e as referencias de credencial por ativo. Aqui, ANTES de gravar
 //! qualquer coisa ([`PackageVerifier::verify`]):
 //!
-//! 1. tamanhos; 2. a assinatura Ed25519 do SERVER sobre os bytes EXATOS do corpo (so entao o corpo e
-//!    decodificado); 3. destino: este AGENT e esta organizacao; 4. campos bem formados e tetos; 5. a
-//!    validade COMPROVADA no futuro com tempo confiavel (DEC-036: sem ele nada se instala e a validade
-//!    nunca e estendida) e uma emissao que nao esta no futuro.
+//! 1. tamanhos; 2. a assinatura Ed25519 do SERVER sobre os bytes EXATOS do corpo, com uma das ate DUAS
+//!    chaves publicas configuradas (rotacao; o `key_id` so ESCOLHE a chave, nunca valida nada) e so
+//!    entao o corpo e decodificado; 3. destino: este AGENT e esta organizacao; 4. campos bem formados e
+//!    tetos; 5. a validade COMPROVADA no futuro com tempo confiavel (DEC-036: sem ele nada se instala e
+//!    a validade nunca e estendida) e uma emissao que nao esta no futuro.
 //!
 //! So entao [`install`] grava, numa UNICA transacao do SQLite da organizacao: o piso (a revisao do
 //! pacote, que so cresce), as chaves de host (com a revisao do SERVER e a do pacote no selo), as
-//! agendas e o proprio pacote. Falhou algo no meio, nada muda: o pacote valido anterior segue
-//! valendo (nunca se troca um pacote valido por um incompleto). O ACK ao SERVER so sai depois.
+//! agendas (o pacote e AUTORITATIVO para elas: substitui a configuracao na mesma revisao, porque o
+//! SERVER nao muda a revisao quando o endereco do ativo muda) e o proprio pacote. Falhou algo no meio,
+//! nada muda: o pacote valido anterior segue valendo (nunca se troca um pacote valido por um
+//! incompleto). O ACK ao SERVER so sai depois.
+//!
+//! Erro isolado por secao (revisao A1): uma agenda ruim, ou a secao de chaves de host, e DESCARTADA e
+//! contada (`Installed::schedules_rejected`, `host_keys_dropped`), sem recusar as demais secoes; o que a
+//! secao descartada autorizava deixa de valer (falha fechada). Os ativos e as referencias de credencial
+//! definem o que o AGENT pode operar e o corpo assinado e guardado inteiro: erro neles recusa o pacote.
 //!
 //! Decisao local de operar ([`gate`], [`PackageView::authorize`]): pacote vencido ou sem tempo
 //! confiavel suspende tudo da organizacao; com a politica `organization` (DEC-026) um item vencido
@@ -41,9 +49,10 @@ use tarantula_contracts::{
         CredentialReference, ExpirationPolicy, OperationPackage, OperationPackageBody, PackageAck,
     },
     operation_package::{
-        AGENT_ID_LEN, MAX_ASSETS, MAX_BODY_BYTES, MAX_CREDENTIAL_REFERENCES, MAX_HOST_KEYS,
-        MAX_ISSUE_SKEW_SECONDS, MAX_PACKAGE_VALIDITY_SECONDS, MAX_REVOKED_KEYS_PER_ASSET,
-        MAX_STATUS_SCHEDULES, SIGNATURE_LEN, codec::decode_body, signing_input,
+        AGENT_ID_LEN, KEY_ID_LEN, MAX_ASSETS, MAX_BODY_BYTES, MAX_CREDENTIAL_REFERENCES,
+        MAX_HOST_KEYS, MAX_ISSUE_SKEW_SECONDS, MAX_PACKAGE_VALIDITY_SECONDS,
+        MAX_REVOKED_KEYS_PER_ASSET, MAX_STATUS_SCHEDULES, MIN_PACKAGE_VALIDITY_SECONDS,
+        SIGNATURE_LEN, codec::decode_body, signing_input,
     },
 };
 
@@ -54,7 +63,7 @@ use crate::{
         },
         telnet::TransportPolicy,
     },
-    spool::{OrganizationId, OrganizationStore},
+    spool::{OrganizationId, OrganizationStore, ScheduleSource, SpoolError},
     status_scheduler::StatusSchedule,
     trusted_time::{TimeEvidence, TrustedTime, TrustedTimeGuard},
     vault::{ExpirationScope, TimeSource, Validity, judge},
@@ -66,6 +75,8 @@ pub enum PackageError {
     /// Tamanho, formato, campo fora do teto ou inconsistente com o proprio pacote ou com o estado local.
     Malformed,
     BadSignature,
+    /// O `key_id` do pacote nao e o de nenhuma das chaves configuradas (rotacao nao concluida).
+    UnknownKey,
     /// Outro AGENT ou outra organizacao.
     WrongDestination,
     /// A validade ja passou.
@@ -84,6 +95,7 @@ impl PackageError {
         match self {
             Self::Malformed => "malformed",
             Self::BadSignature => "bad_signature",
+            Self::UnknownKey => "unknown_key",
             Self::WrongDestination => "wrong_destination",
             Self::Expired => "expired",
             Self::TimeUnproven => "time_unproven",
@@ -108,9 +120,8 @@ impl From<sqlx::Error> for PackageError {
     }
 }
 
-impl From<crate::spool::SpoolError> for PackageError {
-    fn from(error: crate::spool::SpoolError) -> Self {
-        use crate::spool::SpoolError;
+impl From<SpoolError> for PackageError {
+    fn from(error: SpoolError) -> Self {
         match error {
             // O pacote contradiz o que o AGENT ja sabe das agendas (revisao menor, conflito).
             SpoolError::InvalidStatusSchedule | SpoolError::StatusScheduleConflict => {
@@ -171,10 +182,22 @@ impl std::error::Error for Suspension {}
 
 // ---- verificacao -------------------------------------------------------------------------------
 
-/// O que o AGENT confia: a chave publica Ed25519 do SERVER (configurada) e a propria identidade.
+/// Chaves publicas do SERVER que o AGENT aceita ao mesmo tempo: a atual e a proxima (rotacao).
+pub const MAX_TRUSTED_KEYS: usize = 2;
+
+/// O identificador de uma chave: os primeiros bytes do SHA-256 da chave PUBLICA. So ESCOLHE qual das
+/// chaves configuradas verifica o pacote; um identificador errado nunca torna um pacote valido.
+pub fn key_id_of(public_key: &[u8; 32]) -> [u8; KEY_ID_LEN] {
+    let mut id = [0_u8; KEY_ID_LEN];
+    id.copy_from_slice(&digest(&SHA256, public_key).as_ref()[..KEY_ID_LEN]);
+    id
+}
+
+/// O que o AGENT confia: as chaves publicas Ed25519 do SERVER (configuradas, uma ou duas) e a propria
+/// identidade.
 #[derive(Clone)]
 pub struct PackageVerifier {
-    server_signing_key: [u8; 32],
+    server_signing_keys: Vec<[u8; 32]>,
     agent_instance_id: [u8; AGENT_ID_LEN],
 }
 
@@ -194,6 +217,8 @@ pub struct VerifiedPackage {
     schedules: Vec<ScheduleEntry>,
     host_keys: Vec<DeliveredKey>,
     earliest_item_expiry: Option<i64>,
+    schedules_rejected: usize,
+    host_keys_dropped: bool,
 }
 
 impl fmt::Debug for VerifiedPackage {
@@ -219,9 +244,22 @@ impl VerifiedPackage {
 impl PackageVerifier {
     pub fn new(server_signing_key: [u8; 32], agent_instance_id: [u8; AGENT_ID_LEN]) -> Self {
         Self {
-            server_signing_key,
+            server_signing_keys: vec![server_signing_key],
             agent_instance_id,
         }
+    }
+
+    /// Com ate `MAX_TRUSTED_KEYS` chaves (a atual e a proxima, na rotacao). `None`: nenhuma, ou mais.
+    pub fn with_keys(
+        server_signing_keys: &[[u8; 32]],
+        agent_instance_id: [u8; AGENT_ID_LEN],
+    ) -> Option<Self> {
+        (1..=MAX_TRUSTED_KEYS)
+            .contains(&server_signing_keys.len())
+            .then(|| Self {
+                server_signing_keys: server_signing_keys.to_vec(),
+                agent_instance_id,
+            })
     }
 
     /// Verifica o pacote recebido para `organization`. Nada e gravado.
@@ -238,8 +276,17 @@ impl PackageVerifier {
         {
             return Err(PackageError::Malformed);
         }
-        // 2. Autenticidade, antes de decodificar qualquer campo.
-        signature::UnparsedPublicKey::new(&ED25519, &self.server_signing_key)
+        // 2. Autenticidade, antes de decodificar qualquer campo. O `key_id` escolhe a chave; quem valida
+        // e a assinatura (um `key_id` que aponta para uma chave que nao assinou da `bad_signature`).
+        if package.key_id.len() != KEY_ID_LEN {
+            return Err(PackageError::Malformed);
+        }
+        let key = self
+            .server_signing_keys
+            .iter()
+            .find(|key| key_id_of(key).as_slice() == package.key_id.as_slice())
+            .ok_or(PackageError::UnknownKey)?;
+        signature::UnparsedPublicKey::new(&ED25519, key)
             .verify(&signing_input(&package.body), &package.signature)
             .map_err(|_| PackageError::BadSignature)?;
         let body = decode_body(&package.body).map_err(|_| PackageError::Malformed)?;
@@ -258,7 +305,9 @@ impl PackageVerifier {
         }
         body.valid_until_unix_seconds
             .checked_sub(body.issued_at_unix_seconds)
-            .filter(|lifetime| (1..=MAX_PACKAGE_VALIDITY_SECONDS).contains(lifetime))
+            .filter(|lifetime| {
+                (MIN_PACKAGE_VALIDITY_SECONDS..=MAX_PACKAGE_VALIDITY_SECONDS).contains(lifetime)
+            })
             .filter(|_| body.issued_at_unix_seconds >= 0)
             .ok_or(PackageError::Malformed)?;
         let policy = match ExpirationPolicy::try_from(body.expiration_policy) {
@@ -290,6 +339,8 @@ impl PackageVerifier {
             schedules: sections.schedules,
             host_keys: sections.host_keys,
             earliest_item_expiry: sections.earliest_item_expiry,
+            schedules_rejected: sections.schedules_rejected,
+            host_keys_dropped: sections.host_keys_dropped,
         })
     }
 }
@@ -298,6 +349,8 @@ struct Sections {
     schedules: Vec<ScheduleEntry>,
     host_keys: Vec<DeliveredKey>,
     earliest_item_expiry: Option<i64>,
+    schedules_rejected: usize,
+    host_keys_dropped: bool,
 }
 
 fn valid_id(value: &str) -> bool {
@@ -308,7 +361,83 @@ fn valid_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
-/// Valida e tipa cada secao. Tudo ou nada: uma entrada ruim recusa o pacote inteiro.
+/// Uma agenda ativa do pacote, tipada; `None` se alguma regra falha.
+fn parse_active_schedule(
+    assignment: &tarantula_contracts::agent_session::StatusScheduleAssignment,
+    assets: &HashSet<&str>,
+) -> Option<StatusSchedule> {
+    let ip: IpAddr = assignment.host.parse().ok()?;
+    let port = u16::try_from(assignment.port)
+        .ok()
+        .filter(|port| *port != 0)?;
+    if !assets.contains(assignment.asset_id.as_str()) {
+        return None;
+    }
+    StatusSchedule::new(
+        assignment.schedule_id.clone(),
+        assignment.revision,
+        assignment.asset_id.clone(),
+        SocketAddr::new(ip, port),
+        assignment.interval_seconds,
+        assignment.next_due_at_unix_seconds,
+        assignment.expires_at_unix_seconds,
+        Duration::from_millis(u64::from(assignment.timeout_millis)),
+    )
+    .ok()
+}
+
+/// As chaves de host do pacote, tipadas. Tudo ou nada: `None` se UMA entrada falha (quem chama
+/// descarta a secao inteira: sem chave aprovada nao ha confianca, a falha e fechada).
+fn parse_host_keys(
+    keys: &[tarantula_contracts::agent_session::HostKeyEntry],
+    assets: &HashSet<&str>,
+) -> Option<Vec<DeliveredKey>> {
+    let mut parsed = Vec::with_capacity(keys.len());
+    let mut seen_fingerprints = HashSet::with_capacity(keys.len());
+    let mut approved = HashSet::new();
+    let mut revoked_per_asset: HashMap<&str, usize> = HashMap::new();
+    for key in keys {
+        let state = match key.state.as_str() {
+            "approved" => KeyState::Approved,
+            "revoked" => KeyState::Revoked,
+            _ => return None,
+        };
+        let fingerprint = Fingerprint::parse(&key.fingerprint)?;
+        if !assets.contains(key.asset_id.as_str())
+            || !is_canonical_algorithm(&key.algorithm)
+            || key.revision == 0
+            || key.revision > i64::MAX as u64
+            || !seen_fingerprints.insert((key.asset_id.as_str(), key.fingerprint.as_str()))
+        {
+            return None;
+        }
+        match state {
+            KeyState::Approved => {
+                if !approved.insert((key.asset_id.as_str(), key.algorithm.as_str())) {
+                    return None;
+                }
+            }
+            _ => {
+                let count = revoked_per_asset.entry(key.asset_id.as_str()).or_default();
+                *count += 1;
+                if *count > MAX_REVOKED_KEYS_PER_ASSET {
+                    return None;
+                }
+            }
+        }
+        parsed.push(DeliveredKey {
+            asset_id: key.asset_id.clone(),
+            algorithm: key.algorithm.clone(),
+            fingerprint,
+            state,
+            revision: key.revision,
+        });
+    }
+    Some(parsed)
+}
+
+/// Valida e tipa cada secao. Ativos e credenciais: uma entrada ruim recusa o pacote inteiro. Agendas e
+/// chaves de host: o erro e isolado (ver o topo do modulo).
 fn parse_sections(
     body: &OperationPackageBody,
     organization: &OrganizationId,
@@ -331,7 +460,17 @@ fn parse_sections(
         }
     }
 
+    // Um vencimento anterior a emissao ja estava vencido quando o pacote saiu: nao conta para a
+    // politica `organization` (senao um perfil esquecido suspenderia a organizacao para sempre). O
+    // filtro e do AGENT, nao do SERVER: uma lista vazia la seria falha aberta.
+    let issued_at = body.issued_at_unix_seconds;
     let mut earliest: Option<i64> = None;
+    let mut count_expiry = |expires_at: i64| {
+        if expires_at > issued_at {
+            earliest = Some(earliest.map_or(expires_at, |first| first.min(expires_at)));
+        }
+    };
+    let mut schedules_rejected = 0_usize;
     let mut seen_schedules = HashSet::with_capacity(body.status_schedules.len());
     let mut schedules = Vec::with_capacity(body.status_schedules.len());
     for assignment in &body.status_schedules {
@@ -339,90 +478,35 @@ fn parse_sections(
             || !valid_id(&assignment.schedule_id)
             || !seen_schedules.insert(assignment.schedule_id.as_str())
         {
-            return Err(malformed());
+            schedules_rejected += 1;
+            continue;
         }
         match assignment.status.as_str() {
             "revoked" => {
                 if assignment.revision == 0 || assignment.revision > i64::MAX as u64 {
-                    return Err(malformed());
+                    schedules_rejected += 1;
+                    continue;
                 }
                 schedules.push(ScheduleEntry::Revoked {
                     schedule_id: assignment.schedule_id.clone(),
                     revision: assignment.revision,
                 });
             }
-            "active" => {
-                let ip: IpAddr = assignment.host.parse().map_err(|_| malformed())?;
-                let port = u16::try_from(assignment.port)
-                    .ok()
-                    .filter(|port| *port != 0)
-                    .ok_or_else(malformed)?;
-                if !assets.contains(assignment.asset_id.as_str()) {
-                    return Err(malformed());
+            "active" => match parse_active_schedule(assignment, &assets) {
+                Some(schedule) => {
+                    count_expiry(assignment.expires_at_unix_seconds);
+                    schedules.push(ScheduleEntry::Active(schedule));
                 }
-                let schedule = StatusSchedule::new(
-                    assignment.schedule_id.clone(),
-                    assignment.revision,
-                    assignment.asset_id.clone(),
-                    SocketAddr::new(ip, port),
-                    assignment.interval_seconds,
-                    assignment.next_due_at_unix_seconds,
-                    assignment.expires_at_unix_seconds,
-                    Duration::from_millis(u64::from(assignment.timeout_millis)),
-                )
-                .map_err(|_| malformed())?;
-                earliest = Some(
-                    earliest.map_or(assignment.expires_at_unix_seconds, |first| {
-                        first.min(assignment.expires_at_unix_seconds)
-                    }),
-                );
-                schedules.push(ScheduleEntry::Active(schedule));
-            }
-            _ => return Err(malformed()),
+                None => schedules_rejected += 1,
+            },
+            _ => schedules_rejected += 1,
         }
     }
 
-    let mut host_keys = Vec::with_capacity(body.host_keys.len());
-    let mut seen_fingerprints = HashSet::with_capacity(body.host_keys.len());
-    let mut approved = HashSet::new();
-    let mut revoked_per_asset: HashMap<&str, usize> = HashMap::new();
-    for key in &body.host_keys {
-        let state = match key.state.as_str() {
-            "approved" => KeyState::Approved,
-            "revoked" => KeyState::Revoked,
-            _ => return Err(malformed()),
-        };
-        let fingerprint = Fingerprint::parse(&key.fingerprint).ok_or_else(malformed)?;
-        if !assets.contains(key.asset_id.as_str())
-            || !is_canonical_algorithm(&key.algorithm)
-            || key.revision == 0
-            || key.revision > i64::MAX as u64
-            || !seen_fingerprints.insert((key.asset_id.as_str(), key.fingerprint.as_str()))
-        {
-            return Err(malformed());
-        }
-        match state {
-            KeyState::Approved => {
-                if !approved.insert((key.asset_id.as_str(), key.algorithm.as_str())) {
-                    return Err(malformed());
-                }
-            }
-            _ => {
-                let count = revoked_per_asset.entry(key.asset_id.as_str()).or_default();
-                *count += 1;
-                if *count > MAX_REVOKED_KEYS_PER_ASSET {
-                    return Err(malformed());
-                }
-            }
-        }
-        host_keys.push(DeliveredKey {
-            asset_id: key.asset_id.clone(),
-            algorithm: key.algorithm.clone(),
-            fingerprint,
-            state,
-            revision: key.revision,
-        });
-    }
+    let (host_keys, host_keys_dropped) = match parse_host_keys(&body.host_keys, &assets) {
+        Some(keys) => (keys, false),
+        None => (Vec::new(), true),
+    };
 
     let mut seen_references = HashSet::with_capacity(body.credentials.len());
     for reference in &body.credentials {
@@ -440,15 +524,15 @@ fn parse_sections(
             return Err(malformed());
         }
         if reference.expires_at_unix_seconds > 0 {
-            earliest = Some(earliest.map_or(reference.expires_at_unix_seconds, |first| {
-                first.min(reference.expires_at_unix_seconds)
-            }));
+            count_expiry(reference.expires_at_unix_seconds);
         }
     }
     Ok(Sections {
         schedules,
         host_keys,
         earliest_item_expiry: earliest,
+        schedules_rejected,
+        host_keys_dropped,
     })
 }
 
@@ -460,6 +544,11 @@ pub struct Installed {
     pub revision: u64,
     /// Agendas gravadas ou revogadas pelo pacote.
     pub schedules_applied: usize,
+    /// Agendas do pacote descartadas (mal formadas, ou que contradizem uma revisao mais nova ou uma
+    /// revogacao mais nova que o AGENT ja tem): o que cada uma autorizava deixou de valer.
+    pub schedules_rejected: usize,
+    /// A secao de chaves de host era invalida e foi descartada: nenhuma chave de host e confiavel.
+    pub host_keys_dropped: bool,
     /// O pacote ja era o corrente (mesma revisao e mesmos bytes): nada foi regravado.
     pub already_current: bool,
 }
@@ -542,6 +631,8 @@ pub async fn install(
                 return Ok(Installed {
                     revision: package.revision,
                     schedules_applied: 0,
+                    schedules_rejected: 0,
+                    host_keys_dropped: false,
                     already_current: true,
                 });
             }
@@ -559,31 +650,59 @@ pub async fn install(
     .await?;
 
     let mut schedules_applied = 0;
+    let mut schedules_rejected = package.schedules_rejected;
     let mut mentioned: BTreeSet<&str> = BTreeSet::new();
     for entry in &package.schedules {
-        match entry {
-            ScheduleEntry::Active(schedule) => {
+        // Cada agenda num ponto de salvamento: uma que o armazenamento local recusa (revisao mais
+        // velha que a conhecida, revogacao mais nova) desfaz so a si mesma, nao o pacote.
+        sqlx::query("SAVEPOINT package_schedule")
+            .execute(&mut *transaction)
+            .await?;
+        let (schedule_id, applied) = match entry {
+            ScheduleEntry::Active(schedule) => (
+                schedule.schedule_id.as_str(),
                 store
-                    .install_status_schedule_in(&mut transaction, schedule)
-                    .await?;
-                mentioned.insert(schedule.schedule_id.as_str());
-            }
+                    .install_status_schedule_in(
+                        &mut transaction,
+                        schedule,
+                        ScheduleSource::Package(package.revision),
+                    )
+                    .await,
+            ),
             ScheduleEntry::Revoked {
                 schedule_id,
                 revision,
-            } => {
+            } => (
+                schedule_id.as_str(),
                 store
                     .revoke_status_schedule_in(&mut transaction, schedule_id, *revision)
+                    .await,
+            ),
+        };
+        match applied {
+            Ok(()) => {
+                sqlx::query("RELEASE SAVEPOINT package_schedule")
+                    .execute(&mut *transaction)
                     .await?;
-                mentioned.insert(schedule_id.as_str());
+                mentioned.insert(schedule_id);
+                schedules_applied += 1;
             }
+            Err(SpoolError::InvalidStatusSchedule | SpoolError::StatusScheduleConflict) => {
+                sqlx::query("ROLLBACK TO SAVEPOINT package_schedule")
+                    .execute(&mut *transaction)
+                    .await?;
+                sqlx::query("RELEASE SAVEPOINT package_schedule")
+                    .execute(&mut *transaction)
+                    .await?;
+                schedules_rejected += 1;
+            }
+            Err(other) => return Err(other.into()),
         }
-        schedules_applied += 1;
     }
-    // O pacote e o retrato completo: uma agenda ativa que ele nao menciona deixou de ser atribuida
-    // (ex.: o vinculo foi revogado). As ocorrencias em andamento sao canceladas e a agenda sai; as
-    // ocorrencias ja concluidas ficam (identidade deterministica) e nenhuma marca de revogacao e
-    // criada, porque o SERVER pode atribui-la de novo na mesma revisao.
+    // O pacote e o retrato completo: uma agenda ativa que ele nao menciona (ou que foi descartada acima)
+    // deixou de ser atribuida (ex.: o vinculo foi revogado). As ocorrencias em andamento sao canceladas
+    // e a agenda sai; as ocorrencias ja concluidas ficam (identidade deterministica) e nenhuma marca de
+    // revogacao e criada, porque o SERVER pode atribui-la de novo na mesma revisao.
     let active_locally: Vec<String> =
         sqlx::query_scalar("SELECT schedule_id FROM status_schedules WHERE status = 'active'")
             .fetch_all(&mut *transaction)
@@ -604,7 +723,7 @@ pub async fn install(
             .await?;
     }
 
-    sqlx::query(
+    let stored = sqlx::query(
         "INSERT INTO operation_package (singleton, revision, valid_until_unix, expiration_policy, earliest_item_expiry_unix, body, body_sha256, signature, sealed) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT (singleton) DO UPDATE SET revision = ?1, valid_until_unix = ?2, expiration_policy = ?3, earliest_item_expiry_unix = ?4, body = ?5, body_sha256 = ?6, signature = ?7, sealed = ?8 WHERE operation_package.revision < ?1",
     )
     .bind(revision)
@@ -617,10 +736,16 @@ pub async fn install(
     .bind(sealed)
     .execute(&mut *transaction)
     .await?;
+    // O piso so sobe: nenhuma linha afetada e uma revisao que nao avancou (outra instalacao ganhou).
+    if stored.rows_affected() != 1 {
+        return Err(PackageError::Stale);
+    }
     transaction.commit().await?;
     Ok(Installed {
         revision: package.revision,
         schedules_applied,
+        schedules_rejected,
+        host_keys_dropped: package.host_keys_dropped,
         already_current: false,
     })
 }
@@ -890,13 +1015,24 @@ impl SampledClock {
     }
 }
 
-impl TimeSource for SampledClock {
-    fn now(&self) -> Option<TrustedTime> {
-        let evidence = self.latest.lock().ok()?.clone();
-        self.guard
+impl SampledClock {
+    /// O tempo comprovado em `monotonic_now`. O limite superior e ALARGADO pelo tempo monotonico
+    /// decorrido desde a amostra mais a deriva (como `NtsTimeSource::sample` faz com uma amostra em
+    /// cache): sem isso uma amostra de ate 30 s afirmaria um limite superior que ja passou.
+    fn time_at(&self, monotonic_now: std::time::Instant) -> Option<TrustedTime> {
+        let evidence = self.latest.lock().ok()?.clone()?;
+        let accepted = self
+            .guard
             .lock()
             .ok()?
-            .accept(evidence.as_ref(), std::time::Instant::now())
+            .accept(Some(&evidence), monotonic_now)?;
+        Some(accepted.widened_by(monotonic_now.duration_since(evidence.observed_at())))
+    }
+}
+
+impl TimeSource for SampledClock {
+    fn now(&self) -> Option<TrustedTime> {
+        self.time_at(std::time::Instant::now())
     }
 }
 
@@ -954,6 +1090,7 @@ mod tests {
         for error in [
             PackageError::Malformed,
             PackageError::BadSignature,
+            PackageError::UnknownKey,
             PackageError::WrongDestination,
             PackageError::Expired,
             PackageError::TimeUnproven,
@@ -965,6 +1102,7 @@ mod tests {
                 [
                     "malformed",
                     "bad_signature",
+                    "unknown_key",
                     "wrong_destination",
                     "expired",
                     "time_unproven",
@@ -975,6 +1113,37 @@ mod tests {
                 .contains(&error.code())
             );
         }
+    }
+
+    #[test]
+    fn the_sampled_clock_widens_the_upper_bound_by_the_monotonic_time_since_the_sample() {
+        // Review M2: a sample up to MAX_EVIDENCE_AGE old would otherwise claim an upper bound that has
+        // already passed (the lower bound stays: time only advances).
+        const NOW_SECONDS: i64 = 1_800_000_000;
+        let clock = SampledClock::new("boot").unwrap();
+        let now = std::time::Instant::now();
+        let sample = |age: Duration| {
+            TimeEvidence::authenticated_sample(
+                NOW_SECONDS * 1_000,
+                NOW_SECONDS * 1_000,
+                "boot",
+                now - age,
+            )
+        };
+        clock.offer(sample(Duration::ZERO));
+        let fresh = clock.time_at(now).expect("fresh sample");
+        let (earliest, _, latest) = fresh.status_window(0).unwrap();
+        assert_eq!((earliest, latest), (NOW_SECONDS, NOW_SECONDS + 1));
+        // The same instant of proof, seen 20 s later, is a 20 s wide interval (plus drift).
+        let later = clock
+            .time_at(now + Duration::from_secs(20))
+            .expect("still fresh");
+        let (earliest, _, latest) = later.status_window(0).unwrap();
+        assert_eq!(earliest, NOW_SECONDS, "the lower bound does not move");
+        assert!(
+            (NOW_SECONDS + 20..=NOW_SECONDS + 22).contains(&latest),
+            "{latest}"
+        );
     }
 
     #[test]

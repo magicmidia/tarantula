@@ -221,7 +221,7 @@ impl AgentSession for SyntheticServer {
                 session_epoch: vec![1; 8],
                 server_time_unix_seconds: 1_700_000_000,
                 status_schedules: vec![],
-                operation_packages: vec![],
+                package_frames: 0,
             })),
         }))
         .await

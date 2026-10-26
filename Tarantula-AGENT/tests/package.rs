@@ -21,8 +21,8 @@ use tarantula_agent::{
         Fingerprint, HostKeyPolicy, HostKeyReject, KeyState, SeenKey, check, install,
     },
     package::{
-        PackageError, PackageVerifier, SampledClock, Suspension, accept, gate, held_revision,
-        load_view, run_suspension_monitor,
+        Installed, PackageError, PackageVerifier, SampledClock, Suspension, accept, gate,
+        held_revision, key_id_of, load_view, run_suspension_monitor,
     },
     protocol::{
         AssetAssignment, CredentialReference, ExpirationPolicy, HostKeyEntry, OperationPackage,
@@ -165,7 +165,11 @@ impl Spec {
             .sign(&signing_input(&body))
             .as_ref()
             .to_vec();
-        OperationPackage { body, signature }
+        OperationPackage {
+            body,
+            signature,
+            key_id: key_id_of(&public(self.seed)).to_vec(),
+        }
     }
 }
 
@@ -193,6 +197,14 @@ async fn deliver(store: &OrganizationStore, spec: &Spec) -> Result<(), PackageEr
 }
 
 async fn deliver_at(store: &OrganizationStore, spec: &Spec, now: i64) -> Result<(), PackageError> {
+    deliver_installed(store, spec, now).await.map(|_| ())
+}
+
+async fn deliver_installed(
+    store: &OrganizationStore,
+    spec: &Spec,
+    now: i64,
+) -> Result<Installed, PackageError> {
     let time = at(trusted(now, now));
     let (ack, outcome) = accept(store, &verifier(), &spec.sign(), &time).await;
     // The ACK always names the revision and carries the closed reason code of a rejection.
@@ -203,7 +215,26 @@ async fn deliver_at(store: &OrganizationStore, spec: &Spec, now: i64) -> Result<
         ack.reason_code,
         outcome.as_ref().err().map(|e| e.code()).unwrap_or("")
     );
-    outcome.map(|_| ())
+    outcome
+}
+
+/// A tombstone as the SERVER sends it: revoked, at a revision, with the rest blanked.
+fn tombstone(id: &str, revision: u64) -> StatusScheduleAssignment {
+    StatusScheduleAssignment {
+        organization_id: ORG.as_bytes().to_vec(),
+        schedule_id: id.into(),
+        revision,
+        status: "revoked".into(),
+        ..Default::default()
+    }
+}
+
+/// Did the scheduler connect to this listener since it was bound? (A connection that completed the
+/// handshake waits in the backlog until `accept`.)
+async fn probed(listener: &TcpListener) -> bool {
+    tokio::time::timeout(Duration::from_millis(300), listener.accept())
+        .await
+        .is_ok()
 }
 
 async fn verdict(store: &OrganizationStore, asset: &str, seed: char) -> Result<(), HostKeyReject> {
@@ -317,14 +348,19 @@ async fn an_altered_unsigned_or_wrongly_signed_package_installs_nothing() {
     // A signature of another key (a different SERVER, or a forger) does not verify.
     let mut forged = spec.clone();
     forged.seed = 2;
+    // Naming its own key, the forger is not among the trusted keys...
     assert_eq!(
         reject(forged.sign()).await.err(),
-        Some(PackageError::BadSignature)
+        Some(PackageError::UnknownKey)
     );
+    // ...and naming the trusted key does not make its signature valid: the id only selects.
+    let mut posing = forged.sign();
+    posing.key_id = key_id_of(&public(1)).to_vec();
+    assert_eq!(reject(posing).await.err(), Some(PackageError::BadSignature));
     // Signature of the right key over the right bytes WITHOUT the domain label: refused.
     let unlabelled = OperationPackage {
         signature: signer(1).sign(&good.body).as_ref().to_vec(),
-        body: good.body.clone(),
+        ..good.clone()
     };
     assert_eq!(
         reject(unlabelled).await.err(),
@@ -333,20 +369,29 @@ async fn an_altered_unsigned_or_wrongly_signed_package_installs_nothing() {
     // Malformed envelopes: no signature, a short one, no body, a body over the ceiling.
     for malformed in [
         OperationPackage {
-            body: good.body.clone(),
             signature: Vec::new(),
+            ..good.clone()
         },
         OperationPackage {
-            body: good.body.clone(),
             signature: vec![0; 63],
+            ..good.clone()
         },
         OperationPackage {
             body: Vec::new(),
-            signature: good.signature.clone(),
+            ..good.clone()
         },
         OperationPackage {
             body: vec![0; MAX_BODY_BYTES + 1],
-            signature: good.signature.clone(),
+            ..good.clone()
+        },
+        // No key id at all: the SERVER always names the key.
+        OperationPackage {
+            key_id: Vec::new(),
+            ..good.clone()
+        },
+        OperationPackage {
+            key_id: vec![0; 15],
+            ..good.clone()
         },
     ] {
         assert_eq!(reject(malformed).await.err(), Some(PackageError::Malformed));
@@ -402,7 +447,7 @@ async fn expiry_and_unproven_or_regressive_time_install_nothing_and_never_extend
     let dir = tempfile::tempdir().unwrap();
     let store = store(dir.path(), ORG).await;
     let mut expired = Spec::new(1);
-    expired.issued = NOW - 100;
+    expired.issued = NOW - 2 * DAY;
     expired.valid_until = NOW; // the first second WITHOUT validity
     assert_eq!(deliver(&store, &expired).await, Err(PackageError::Expired));
     expired.valid_until = NOW - 1;
@@ -423,8 +468,14 @@ async fn expiry_and_unproven_or_regressive_time_install_nothing_and_never_extend
         deliver(&store, &future).await,
         Err(PackageError::NotYetValid)
     );
-    // Lifetime out of bounds (zero, negative, over the ceiling) is malformed.
-    for (issued, valid_until) in [(NOW, NOW), (NOW, NOW - 5), (NOW - 10, NOW + 401 * DAY)] {
+    // Lifetime out of bounds (zero, negative, under the SERVER's own floor of an hour, over the
+    // ceiling) is malformed (review B7: the AGENT accepts what the SERVER can issue, no less).
+    for (issued, valid_until) in [
+        (NOW, NOW),
+        (NOW, NOW - 5),
+        (NOW, NOW + 3_599),
+        (NOW - 10, NOW + 401 * DAY),
+    ] {
         let spec = Spec {
             issued,
             valid_until,
@@ -454,10 +505,21 @@ async fn expiry_and_unproven_or_regressive_time_install_nothing_and_never_extend
             .err(),
         Some(PackageError::TimeUnproven)
     );
+    // The floor itself (one hour) is a valid lifetime.
+    deliver(
+        &store,
+        &Spec {
+            issued: NOW,
+            valid_until: NOW + 3_600,
+            ..Spec::new(2)
+        },
+    )
+    .await
+    .expect("an hour is the shortest validity");
     assert_eq!(
         held_revision(&store).await.unwrap(),
-        1,
-        "only the first, valid package was installed"
+        2,
+        "only the valid packages were installed"
     );
 
     // The clock that feeds the verifier: a sample that regresses (or goes stale) proves nothing.
@@ -480,7 +542,7 @@ async fn expiry_and_unproven_or_regressive_time_install_nothing_and_never_extend
         "time that goes backwards is not trusted"
     );
     assert_eq!(
-        accept(&store, &verifier(), &Spec::new(2).sign(), &clock)
+        accept(&store, &verifier(), &Spec::new(3).sign(), &clock)
             .await
             .1
             .err(),
@@ -557,40 +619,75 @@ async fn a_failure_in_the_middle_of_a_replacement_keeps_the_previous_valid_packa
     first.schedules = vec![schedule("sched-1", 3, "asset-1", endpoint, NOW + 30 * DAY)];
     first.keys = vec![key("asset-1", 'a', "approved", 2)];
     deliver(&store, &first).await.expect("revision 1");
-    // Revision 2 swaps the approved key (applied BEFORE the schedules) and then lists the schedule
-    // at a revision LOWER than the one the AGENT already holds: the schedule step fails after the
-    // host keys were already rewritten inside the transaction. Everything must roll back.
+    // Revision 2 swaps the approved key and the schedule; the LAST statement of the installation (the
+    // package row itself) then fails, after both were rewritten inside the transaction. A trigger on
+    // the package row makes the storage fail at exactly that point (a local attacker, a full disk).
     let mut second = Spec::new(2);
-    second.schedules = vec![schedule("sched-1", 2, "asset-1", endpoint, NOW + 30 * DAY)];
+    second.schedules = vec![schedule("sched-1", 4, "asset-1", endpoint, NOW + 30 * DAY)];
     second.keys = vec![key("asset-1", 'b', "approved", 5)];
-    assert_eq!(deliver(&store, &second).await, Err(PackageError::Malformed));
-    assert_eq!(held_revision(&store).await.unwrap(), 1);
-    assert_eq!(
-        verdict(&store, "asset-1", 'a').await,
-        Ok(()),
-        "the old approved key is still trusted"
-    );
-    assert!(
-        verdict(&store, "asset-1", 'b').await.is_err(),
-        "the new one never became trusted"
-    );
+    let raw = raw(&store).await;
+    for (name, body, expected) in [
+        (
+            "the storage fails",
+            "SELECT RAISE(ABORT, 'disk')",
+            PackageError::StorageFailed,
+        ),
+        // Review B5: an UPSERT that touched no row (the floor did not advance) is a failure too, not
+        // a silent success after the keys and schedules were already rewritten.
+        (
+            "the floor does not advance",
+            "SELECT RAISE(IGNORE)",
+            PackageError::Stale,
+        ),
+    ] {
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE TRIGGER block_package BEFORE UPDATE ON operation_package BEGIN {body}; END"
+        )))
+        .execute(&raw)
+        .await
+        .unwrap();
+        assert_eq!(deliver(&store, &second).await, Err(expected), "{name}");
+        sqlx::query("DROP TRIGGER block_package")
+            .execute(&raw)
+            .await
+            .unwrap();
+        assert_eq!(held_revision(&store).await.unwrap(), 1, "{name}");
+        assert_eq!(
+            verdict(&store, "asset-1", 'a').await,
+            Ok(()),
+            "{name}: the old approved key is still trusted"
+        );
+        assert!(
+            verdict(&store, "asset-1", 'b').await.is_err(),
+            "{name}: the new one never became trusted"
+        );
+        let revision: i64 = sqlx::query_scalar(
+            "SELECT revision FROM status_schedules WHERE schedule_id = 'sched-1'",
+        )
+        .fetch_one(&raw)
+        .await
+        .unwrap();
+        assert_eq!(revision, 3, "{name}: the schedule was not replaced");
+    }
     let events = run_due_tcp_statuses(&store, trusted(NOW, NOW), origin())
         .await
         .unwrap();
     assert_eq!(events.len(), 1, "the old schedule still runs");
+    // Without the failure the same package installs.
+    deliver(&store, &second).await.expect("revision 2");
+    assert_eq!(held_revision(&store).await.unwrap(), 2);
     // A package that does not even pass verification (an entry for an asset it does not assign)
     // changes nothing either.
     let mut bad = Spec::new(3);
-    bad.keys = vec![key("asset-9", 'c', "approved", 1)];
+    bad.credentials = vec![reference("asset-9", "c", 0)];
     assert_eq!(deliver(&store, &bad).await, Err(PackageError::Malformed));
-    assert_eq!(held_revision(&store).await.unwrap(), 1);
+    assert_eq!(held_revision(&store).await.unwrap(), 2);
 }
 
 #[tokio::test]
 async fn malformed_content_inside_a_valid_signature_is_refused_whole() {
     let dir = tempfile::tempdir().unwrap();
     let store = store(dir.path(), ORG).await;
-    let addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
     let cases: Vec<(&str, Spec)> = vec![
         (
             "unspecified policy",
@@ -621,87 +718,6 @@ async fn malformed_content_inside_a_valid_signature_is_refused_whole() {
             },
         ),
         (
-            "schedule for an unassigned asset",
-            Spec {
-                schedules: vec![schedule("s", 1, "asset-9", addr, NOW + DAY)],
-                ..Spec::new(1)
-            },
-        ),
-        (
-            "schedule of another organization",
-            Spec {
-                schedules: vec![StatusScheduleAssignment {
-                    organization_id: b"org-b".to_vec(),
-                    ..schedule("s", 1, "asset-1", addr, NOW + DAY)
-                }],
-                ..Spec::new(1)
-            },
-        ),
-        (
-            "schedule with a hostname",
-            Spec {
-                schedules: vec![StatusScheduleAssignment {
-                    host: "device.example.test".into(),
-                    ..schedule("s", 1, "asset-1", addr, NOW + DAY)
-                }],
-                ..Spec::new(1)
-            },
-        ),
-        (
-            "duplicate schedule",
-            Spec {
-                schedules: vec![
-                    schedule("s", 1, "asset-1", addr, NOW + DAY),
-                    schedule("s", 2, "asset-1", addr, NOW + DAY),
-                ],
-                ..Spec::new(1)
-            },
-        ),
-        (
-            "a signature algorithm as key type",
-            Spec {
-                keys: vec![HostKeyEntry {
-                    algorithm: "rsa-sha2-512".into(),
-                    ..key("asset-1", 'a', "approved", 1)
-                }],
-                ..Spec::new(1)
-            },
-        ),
-        (
-            "a candidate key",
-            Spec {
-                keys: vec![key("asset-1", 'a', "candidate", 1)],
-                ..Spec::new(1)
-            },
-        ),
-        (
-            "two approved keys of one algorithm",
-            Spec {
-                keys: vec![
-                    key("asset-1", 'a', "approved", 1),
-                    key("asset-1", 'b', "approved", 1),
-                ],
-                ..Spec::new(1)
-            },
-        ),
-        (
-            "a fingerprint of the wrong shape",
-            Spec {
-                keys: vec![HostKeyEntry {
-                    fingerprint: "SHA256:short".into(),
-                    ..key("asset-1", 'a', "approved", 1)
-                }],
-                ..Spec::new(1)
-            },
-        ),
-        (
-            "key revision zero",
-            Spec {
-                keys: vec![key("asset-1", 'a', "approved", 0)],
-                ..Spec::new(1)
-            },
-        ),
-        (
             "credential priority zero",
             Spec {
                 credentials: vec![CredentialReference {
@@ -726,12 +742,9 @@ async fn malformed_content_inside_a_valid_signature_is_refused_whole() {
             },
         ),
         (
-            "too many revoked keys on one asset",
+            "credential with a negative expiry",
             Spec {
-                keys: "abcdefghi"
-                    .chars()
-                    .map(|seed| key("asset-1", seed, "revoked", 1))
-                    .collect(),
+                credentials: vec![reference("asset-1", "c", -5)],
                 ..Spec::new(1)
             },
         ),
@@ -1021,12 +1034,26 @@ async fn schedules_the_package_no_longer_lists_stop_and_a_tombstone_cancels_the_
             .len(),
         1
     );
+    // An OLDER revision than the tombstone's is dropped alone (the package still installs)...
     let mut stale = Spec::new(4);
-    stale.schedules = vec![schedule("s1", 2, "asset-1", endpoint, NOW + 30 * DAY)];
+    stale.schedules = vec![
+        schedule("s1", 1, "asset-1", endpoint, NOW + 30 * DAY),
+        schedule("s2", 1, "asset-1", endpoint, NOW + 30 * DAY),
+    ];
+    let installed = deliver_installed(&store, &stale, NOW)
+        .await
+        .expect("the package installs");
     assert_eq!(
-        deliver(&store, &stale).await,
-        Err(PackageError::Malformed),
-        "a tombstone blocks the same revision"
+        installed.schedules_rejected, 1,
+        "s1 older than its tombstone"
+    );
+    // ...and s2 keeps running while s1 does not.
+    assert_eq!(
+        run_due_tcp_statuses(&store, trusted(NOW + 120, NOW + 120), origin())
+            .await
+            .unwrap()
+            .len(),
+        1
     );
 }
 
@@ -1081,4 +1108,390 @@ async fn the_monitor_logs_a_suspension_and_its_reason_only_when_it_changes() {
     assert_eq!(text.matches("operations_resumed").count(), 1, "{text}");
     stop.send(true).unwrap();
     monitor.await.unwrap();
+}
+
+// ---- review of the Senior (02-T13) -----------------------------------------------------------------
+
+#[tokio::test]
+async fn the_package_is_authoritative_for_a_schedule_whose_address_changes_without_a_new_revision()
+{
+    // Review A1: the SERVER does not bump a schedule's revision when its asset's address changes.
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(dir.path(), ORG).await;
+    let old = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let new = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut first = Spec::new(1);
+    first.schedules = vec![schedule(
+        "s1",
+        1,
+        "asset-1",
+        old.local_addr().unwrap(),
+        NOW + 30 * DAY,
+    )];
+    first.keys = vec![key("asset-1", 'a', "approved", 2)];
+    first.telnet_org = true;
+    deliver(&store, &first).await.expect("revision 1");
+    // It runs once against the old address (and its next occurrence moves on).
+    assert_eq!(
+        run_due_tcp_statuses(&store, trusted(NOW, NOW), origin())
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(probed(&old).await && !probed(&new).await);
+    // The address changes: SAME schedule revision, a new package. It installs (it used to be refused
+    // whole as `malformed`) together with everything else it carries.
+    let mut second = Spec::new(2);
+    second.schedules = vec![schedule(
+        "s1",
+        1,
+        "asset-1",
+        new.local_addr().unwrap(),
+        NOW + 30 * DAY,
+    )];
+    second.keys = vec![key("asset-1", 'b', "approved", 3)];
+    second.telnet_org = false;
+    let installed = deliver_installed(&store, &second, NOW)
+        .await
+        .expect("revision 2");
+    assert_eq!(
+        (installed.schedules_rejected, installed.host_keys_dropped),
+        (0, false)
+    );
+    assert_eq!(held_revision(&store).await.unwrap(), 2);
+    assert_eq!(verdict(&store, "asset-1", 'b').await, Ok(()));
+    assert!(
+        !load_view(&store)
+            .await
+            .unwrap()
+            .unwrap()
+            .transport_policy("asset-1")
+            .telnet_allowed()
+    );
+    // From now on the schedule probes ONLY the new address.
+    let events = run_due_tcp_statuses(&store, trusted(NOW, NOW), origin())
+        .await
+        .unwrap();
+    assert_eq!(events.len(), 1);
+    assert!(probed(&new).await, "the new address is probed");
+    assert!(!probed(&old).await, "the old address is never probed again");
+    // An older package carrying the old address is stale: the floor stops the rollback.
+    assert_eq!(deliver(&store, &first).await, Err(PackageError::Stale));
+}
+
+#[tokio::test]
+async fn an_address_that_is_removed_and_comes_back_or_an_asset_that_is_deactivated_and_reactivated_resumes_at_the_same_revision()
+ {
+    // Review A1: the SERVER revokes (the asset lost its address, or was decommissioned) and later
+    // assigns again WITHOUT changing the revision; the tombstone must not block the return.
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(dir.path(), ORG).await;
+    let first = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let second = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let run = |seconds: i64| {
+        let store = &store;
+        async move {
+            run_due_tcp_statuses(store, trusted(NOW + seconds, NOW + seconds), origin())
+                .await
+                .unwrap()
+                .len()
+        }
+    };
+    let mut one = Spec::new(1);
+    one.schedules = vec![schedule(
+        "s1",
+        1,
+        "asset-1",
+        first.local_addr().unwrap(),
+        NOW + 30 * DAY,
+    )];
+    deliver(&store, &one).await.expect("assigned");
+    assert_eq!(run(0).await, 1);
+    // The address is removed: a tombstone at the SAME revision. Nothing runs.
+    let mut two = Spec::new(2);
+    two.schedules = vec![tombstone("s1", 1)];
+    deliver(&store, &two).await.expect("revoked");
+    assert_eq!(run(120).await, 0);
+    // The address returns (the same one): the schedule runs again.
+    let mut three = Spec::new(3);
+    three.schedules = vec![schedule(
+        "s1",
+        1,
+        "asset-1",
+        first.local_addr().unwrap(),
+        NOW + 30 * DAY,
+    )];
+    let installed = deliver_installed(&store, &three, NOW)
+        .await
+        .expect("assigned again");
+    assert_eq!(installed.schedules_rejected, 0);
+    assert_eq!(run(240).await, 1, "the schedule resumed");
+    // The asset is deactivated and reactivated with ANOTHER address, still the same revision.
+    let mut four = Spec::new(4);
+    four.schedules = vec![tombstone("s1", 1)];
+    deliver(&store, &four).await.expect("deactivated");
+    assert_eq!(run(360).await, 0);
+    let mut five = Spec::new(5);
+    five.schedules = vec![schedule(
+        "s1",
+        1,
+        "asset-1",
+        second.local_addr().unwrap(),
+        NOW + 30 * DAY,
+    )];
+    deliver(&store, &five).await.expect("reactivated");
+    // Drain what the first listener already saw, then check where the next run goes.
+    while tokio::time::timeout(Duration::from_millis(50), first.accept())
+        .await
+        .is_ok()
+    {}
+    assert_eq!(run(480).await, 1);
+    assert!(probed(&second).await && !probed(&first).await);
+    // A tombstone still wins over an OLDER revision of the schedule (the package is authoritative
+    // only for the revision the SERVER currently holds, never backwards).
+    let mut six = Spec::new(6);
+    six.schedules = vec![tombstone("s1", 7)];
+    deliver(&store, &six).await.expect("revoked at 7");
+    let mut seven = Spec::new(7);
+    seven.schedules = vec![schedule(
+        "s1",
+        6,
+        "asset-1",
+        first.local_addr().unwrap(),
+        NOW + 30 * DAY,
+    )];
+    let installed = deliver_installed(&store, &seven, NOW)
+        .await
+        .expect("installs without it");
+    assert_eq!(installed.schedules_rejected, 1);
+    assert_eq!(run(600).await, 0);
+}
+
+#[tokio::test]
+async fn a_bad_schedule_or_a_bad_key_section_never_rejects_the_rest_of_the_package() {
+    // Review A1: one error in a schedule never costs the keys, the Telnet switches, the policy or the
+    // other schedules; what an unreadable section authorized stops (fail closed) and is reported.
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(dir.path(), ORG).await;
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = listener.local_addr().unwrap();
+    let mut first = Spec::new(1);
+    first.schedules = vec![
+        schedule("good", 1, "asset-1", endpoint, NOW + 30 * DAY),
+        schedule("doomed", 1, "asset-1", endpoint, NOW + 30 * DAY),
+    ];
+    first.keys = vec![key("asset-1", 'a', "approved", 2)];
+    deliver(&store, &first).await.expect("revision 1");
+    let addr: SocketAddr = "127.0.0.1:9".parse().unwrap();
+    let mut second = Spec::new(2);
+    second.telnet_org = true;
+    second.assets = vec![AssetAssignment {
+        telnet_asset_enabled: true,
+        ..asset("asset-1")
+    }];
+    second.schedules = vec![
+        schedule("good", 1, "asset-1", endpoint, NOW + 30 * DAY),
+        // Each of these alone used to refuse the whole package.
+        schedule("unassigned", 1, "asset-9", addr, NOW + DAY),
+        StatusScheduleAssignment {
+            organization_id: b"org-b".to_vec(),
+            ..schedule("elsewhere", 1, "asset-1", addr, NOW + DAY)
+        },
+        StatusScheduleAssignment {
+            host: "device.example.test".into(),
+            ..schedule("hostname", 1, "asset-1", addr, NOW + DAY)
+        },
+        StatusScheduleAssignment {
+            port: 0,
+            ..schedule("noport", 1, "asset-1", addr, NOW + DAY)
+        },
+        schedule("good", 5, "asset-1", addr, NOW + DAY), // a duplicate id
+        StatusScheduleAssignment {
+            status: "paused".into(),
+            ..schedule("odd", 1, "asset-1", addr, NOW + DAY)
+        },
+    ];
+    // ...and a key section with one invalid entry (a candidate is not something a package carries).
+    second.keys = vec![
+        key("asset-1", 'b', "approved", 3),
+        key("asset-1", 'c', "candidate", 3),
+    ];
+    let installed = deliver_installed(&store, &second, NOW)
+        .await
+        .expect("it installs");
+    assert_eq!(installed.schedules_rejected, 6);
+    assert!(installed.host_keys_dropped);
+    assert_eq!(held_revision(&store).await.unwrap(), 2);
+    // The policy and the Telnet switches arrived.
+    let view = load_view(&store).await.unwrap().unwrap();
+    assert!(view.transport_policy("asset-1").telnet_allowed());
+    // The valid schedule runs; the one the package no longer lists ("doomed") does not.
+    assert_eq!(
+        run_due_tcp_statuses(&store, trusted(NOW, NOW), origin())
+            .await
+            .unwrap()
+            .len(),
+        1
+    );
+    // The key section was dropped as a whole: nothing is trusted, the old key included (fail closed).
+    assert!(verdict(&store, "asset-1", 'a').await.is_err());
+    assert!(verdict(&store, "asset-1", 'b').await.is_err());
+    // The next valid package restores the keys.
+    let mut third = Spec::new(3);
+    third.keys = vec![key("asset-1", 'b', "approved", 3)];
+    deliver(&store, &third).await.expect("revision 3");
+    assert_eq!(verdict(&store, "asset-1", 'b').await, Ok(()));
+    // Assets and credentials define what the AGENT may operate and the body is stored whole: an error
+    // there still refuses the package.
+    let mut broken = Spec::new(4);
+    broken.assets = vec![asset("asset-1"), asset("asset-1")];
+    assert_eq!(deliver(&store, &broken).await, Err(PackageError::Malformed));
+}
+
+#[tokio::test]
+async fn a_schedule_row_put_back_from_an_older_package_never_runs() {
+    // Review B1: the package revision is in the seal of the schedule and only rows sealed by the
+    // package that is installed NOW are claimed.
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(dir.path(), ORG).await;
+    let old = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let new = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut first = Spec::new(1);
+    first.schedules = vec![schedule(
+        "s1",
+        1,
+        "asset-1",
+        old.local_addr().unwrap(),
+        NOW + 30 * DAY,
+    )];
+    deliver(&store, &first).await.expect("revision 1");
+    // The attacker copies the row while it points at the old address...
+    let raw = raw(&store).await;
+    let (ciphertext, due, package): (Vec<u8>, i64, i64) = sqlx::query_as(
+        "SELECT config_ciphertext, next_due_at_unix, package_revision FROM status_schedules WHERE schedule_id = 's1'",
+    )
+    .fetch_one(&raw)
+    .await
+    .unwrap();
+    assert_eq!(package, 1);
+    // ...the SERVER moves the asset (same schedule revision, package 2)...
+    let mut second = Spec::new(2);
+    second.schedules = vec![schedule(
+        "s1",
+        1,
+        "asset-1",
+        new.local_addr().unwrap(),
+        NOW + 30 * DAY,
+    )];
+    deliver(&store, &second).await.expect("revision 2");
+    let (package_now,): (i64,) =
+        sqlx::query_as("SELECT package_revision FROM status_schedules WHERE schedule_id = 's1'")
+            .fetch_one(&raw)
+            .await
+            .unwrap();
+    assert_eq!(package_now, 2);
+    // ...and the old row is put back, as it was and with the package revision edited to look current.
+    for (name, edited) in [("as it was", package), ("edited to look current", 2)] {
+        sqlx::query("UPDATE status_schedules SET config_ciphertext = ?, next_due_at_unix = ?, package_revision = ? WHERE schedule_id = 's1'")
+            .bind(&ciphertext)
+            .bind(due)
+            .bind(edited)
+            .execute(&raw)
+            .await
+            .unwrap();
+        // Either nothing is claimed or the scheduler refuses the row: never a probe of the old address.
+        let _ = run_due_tcp_statuses(&store, trusted(NOW, NOW), origin()).await;
+        assert!(!probed(&old).await, "{name}: the old address was probed");
+    }
+}
+
+#[tokio::test]
+async fn an_already_expired_reference_does_not_suspend_an_organization_under_the_organization_policy()
+ {
+    // Review M1: only credential expiries LATER than the package's issue count for the earliest item.
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(dir.path(), ORG).await;
+    let mut spec = Spec::new(1);
+    spec.policy = ExpirationPolicy::Organization as i32;
+    spec.assets = vec![asset("a1"), asset("a2")];
+    // c1 was expired long before the package was issued; c2 never expires.
+    spec.credentials = vec![
+        reference("a1", "c1", NOW - 5 * DAY),
+        reference("a2", "c2", 0),
+    ];
+    deliver(&store, &spec).await.expect("install");
+    let view = load_view(&store).await.unwrap().unwrap();
+    let fresh = Some(trusted(NOW, NOW));
+    assert_eq!(
+        gate(&store, fresh).await,
+        Ok(()),
+        "the organization keeps operating"
+    );
+    assert_eq!(view.authorize("a2", fresh), Ok(()));
+    // The asset that depends ONLY on the expired reference is still stopped.
+    assert_eq!(
+        view.authorize("a1", fresh),
+        Err(Suspension::CredentialExpired)
+    );
+    // A reference that expires AFTER the issue still suspends the organization when it passes.
+    let mut later = Spec::new(2);
+    later.policy = ExpirationPolicy::Organization as i32;
+    later.assets = vec![asset("a1"), asset("a2")];
+    later.credentials = vec![reference("a1", "c1", NOW + 500), reference("a2", "c2", 0)];
+    deliver(&store, &later).await.expect("install");
+    assert_eq!(gate(&store, fresh).await, Ok(()));
+    assert_eq!(
+        gate(&store, Some(trusted(NOW + 600, NOW + 600))).await,
+        Err(Suspension::OrganizationSuspended)
+    );
+}
+
+#[tokio::test]
+async fn up_to_two_server_keys_verify_packages_and_the_key_id_only_selects_never_validates() {
+    // Review M3: key rotation. Keys 1 (current) and 2 (next) are trusted; 3 is not.
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(dir.path(), ORG).await;
+    let both = PackageVerifier::with_keys(&[public(1), public(2)], AGENT).expect("two keys");
+    let time = at(trusted(NOW, NOW));
+    let verify = |package: OperationPackage| {
+        let (store, both, time) = (&store, &both, &time);
+        async move { accept(store, both, &package, time).await.1.map(|_| ()) }
+    };
+    // The old key and the new key both verify (the SERVER signs with the new one from some moment).
+    verify(Spec::new(1).sign())
+        .await
+        .expect("signed by the current key");
+    let mut by_new = Spec::new(2);
+    by_new.seed = 2;
+    verify(by_new.sign()).await.expect("signed by the next key");
+    assert_eq!(held_revision(&store).await.unwrap(), 2);
+    // A key that is not in the list: its id names no configured key.
+    let mut stranger = Spec::new(3);
+    stranger.seed = 3;
+    assert_eq!(verify(stranger.sign()).await, Err(PackageError::UnknownKey));
+    // The id points at a configured key that did NOT sign: the signature decides.
+    let mut mislabelled = stranger.sign();
+    mislabelled.key_id = key_id_of(&public(1)).to_vec();
+    assert_eq!(verify(mislabelled).await, Err(PackageError::BadSignature));
+    let mut crossed = Spec::new(3).sign(); // signed by 1, labelled 2
+    crossed.key_id = key_id_of(&public(2)).to_vec();
+    assert_eq!(verify(crossed).await, Err(PackageError::BadSignature));
+    // A package whose body claims one key and the envelope another cannot be moved to a key that
+    // would verify it differently: tampering the id to an unconfigured one is also refused.
+    let mut unknown = Spec::new(3).sign();
+    unknown.key_id = vec![0xee; 16];
+    assert_eq!(verify(unknown).await, Err(PackageError::UnknownKey));
+    assert_eq!(
+        held_revision(&store).await.unwrap(),
+        2,
+        "nothing else installed"
+    );
+    // After the rotation the old key leaves the configuration: its packages are no longer accepted.
+    let only_new = PackageVerifier::with_keys(&[public(2)], AGENT).expect("one key");
+    let (_, outcome) = accept(&store, &only_new, &Spec::new(3).sign(), &time).await;
+    assert_eq!(outcome.err(), Some(PackageError::UnknownKey));
+    // Zero or three keys is not a configuration.
+    assert!(PackageVerifier::with_keys(&[], AGENT).is_none());
+    assert!(PackageVerifier::with_keys(&[public(1), public(2), public(3)], AGENT).is_none());
 }

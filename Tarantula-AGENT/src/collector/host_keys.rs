@@ -31,7 +31,7 @@
 
 use std::{future::Future, pin::Pin, sync::Arc};
 
-use crate::spool::OrganizationStore;
+use crate::spool::{OrganizationStore, package_floor};
 
 /// Candidatas por ativo guardadas ao mesmo tempo; as demais so recusam a conexao (um equipamento
 /// hostil nao enche o banco apresentando uma chave nova a cada tentativa).
@@ -373,22 +373,14 @@ fn seal_aad(
     aad
 }
 
-/// O piso: a revisao do pacote de operacao corrente (0 enquanto nenhum foi instalado).
-async fn package_floor(connection: &mut sqlx::SqliteConnection) -> Result<i64, HostKeyError> {
-    Ok(
-        sqlx::query_scalar::<_, i64>("SELECT revision FROM operation_package WHERE singleton = 1")
-            .fetch_optional(&mut *connection)
-            .await?
-            .unwrap_or(0),
-    )
-}
-
 /// Chaves do ativo cujo selo confere (as demais sao ignoradas: adulteracao so remove confianca).
+/// O piso e as linhas saem da MESMA transacao de leitura: um pacote instalado entre as duas leituras
+/// nao pode misturar o piso novo com as linhas antigas.
 pub async fn known_keys(
     store: &OrganizationStore,
     asset_id: &str,
 ) -> Result<Vec<KnownKey>, HostKeyError> {
-    let mut connection = store.pool().acquire().await?;
+    let mut connection = store.pool().begin().await?;
     let floor = package_floor(&mut connection).await?;
     let rows = sqlx::query_as::<_, (String, String, String, Vec<u8>, i64, i64)>(
         "SELECT algorithm, fingerprint, state, sealed, server_revision, package_revision FROM host_keys WHERE asset_id = ?",

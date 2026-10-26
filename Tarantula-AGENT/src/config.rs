@@ -104,9 +104,13 @@ struct RawServer {
     root_certificate: String,
     /// Endpoint HTTPS de inscricao (`POST /agent/v1/enroll`); so o comando `enroll` o exige.
     enroll_url: Option<String>,
-    /// Chave PUBLICA Ed25519 que assina os pacotes de operacao do SERVER (64 hexadecimais). Ausente:
-    /// o AGENT nao pede pacotes (protocolo 1.2) e segue com as agendas sem selo.
+    /// Chave PUBLICA Ed25519 que assina os pacotes de operacao do SERVER (64 hexadecimais). Ausente
+    /// (e sem `package_signing_keys`): o AGENT nao pede pacotes (protocolo 1.2) e segue com as agendas
+    /// sem selo.
     package_signing_key: Option<String>,
+    /// Ate DUAS chaves publicas aceitas ao mesmo tempo (rotacao da chave de assinatura, M3); soma-se a
+    /// `package_signing_key` (no total, no maximo duas, sem repeticao).
+    package_signing_keys: Option<Vec<String>>,
 }
 
 #[derive(Default, Deserialize)]
@@ -156,8 +160,9 @@ pub struct ServerConfig {
     pub root_certificate: PathBuf,
     /// Destino do `enroll` (02-T10); ausente = o comando recusa.
     pub enroll: Option<HttpsEndpoint>,
-    /// Chave publica que verifica os pacotes de operacao assinados (02-T13); ausente = sem pacotes.
-    pub package_signing_key: Option<[u8; 32]>,
+    /// Chaves publicas que verificam os pacotes de operacao assinados (02-T13): uma, ou duas durante a
+    /// rotacao; vazio = sem pacotes.
+    pub package_signing_keys: Vec<[u8; 32]>,
 }
 
 /// `https://host[:porta]` ja validado (sem credenciais, caminho, consulta ou fragmento).
@@ -228,12 +233,22 @@ impl Config {
             .as_deref()
             .map(|url| validate_https_uri("server.enroll_url", url))
             .transpose()?;
-        let package_signing_key = raw
-            .server
-            .package_signing_key
-            .as_deref()
-            .map(parse_signing_key)
-            .transpose()?;
+        let mut package_signing_keys = Vec::new();
+        if let Some(text) = raw.server.package_signing_key.as_deref() {
+            package_signing_keys.push(parse_signing_key("server.package_signing_key", text)?);
+        }
+        for text in raw.server.package_signing_keys.iter().flatten() {
+            package_signing_keys.push(parse_signing_key("server.package_signing_keys", text)?);
+        }
+        if package_signing_keys.len() > crate::package::MAX_TRUSTED_KEYS
+            || (1..package_signing_keys.len())
+                .any(|index| package_signing_keys[..index].contains(&package_signing_keys[index]))
+        {
+            return Err(invalid(
+                "server.package_signing_keys",
+                "at most two different keys",
+            ));
+        }
         validate_host("server.name", &raw.server.name)?;
         validate_host("time.nts_ke_server", &raw.time.nts_ke_server)?;
         if raw.time.nts_ke_port == Some(0) {
@@ -279,7 +294,7 @@ impl Config {
                 name: raw.server.name,
                 root_certificate,
                 enroll,
-                package_signing_key,
+                package_signing_keys,
             },
             sync_interval: interval("sync.interval_seconds", raw.sync, DEFAULT_SYNC_SECONDS)?,
             scheduler_interval: interval(
@@ -302,13 +317,8 @@ impl Config {
 }
 
 /// 64 hexadecimais ASCII (a chave publica Ed25519, nao um segredo); nao tudo zero.
-fn parse_signing_key(text: &str) -> Result<[u8; 32], ConfigError> {
-    let invalid_key = || {
-        invalid(
-            "server.package_signing_key",
-            "must be 64 hexadecimal characters",
-        )
-    };
+fn parse_signing_key(field: &'static str, text: &str) -> Result<[u8; 32], ConfigError> {
+    let invalid_key = || invalid(field, "must be 64 hexadecimal characters");
     if text.len() != 64 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
         return Err(invalid_key());
     }
@@ -635,9 +645,12 @@ binding_revision = 7
     fn the_package_signing_key_is_an_optional_public_key_of_64_hex_characters() {
         let dir = tempfile::tempdir().unwrap();
         let base = valid_with(dir.path());
-        assert_eq!(
-            Config::parse(&base).unwrap().server.package_signing_key,
-            None
+        assert!(
+            Config::parse(&base)
+                .unwrap()
+                .server
+                .package_signing_keys
+                .is_empty()
         );
         let with = |key: &str| {
             replaced(
@@ -646,12 +659,11 @@ binding_revision = 7
                 &format!("name = \"server.example\"\npackage_signing_key = \"{key}\""),
             )
         };
-        let key = Config::parse(&with(&"ab".repeat(32)))
+        let keys = Config::parse(&with(&"ab".repeat(32)))
             .unwrap()
             .server
-            .package_signing_key
-            .unwrap();
-        assert_eq!(key, [0xab; 32]);
+            .package_signing_keys;
+        assert_eq!(keys, [[0xab; 32]]);
         for bad in [
             "".to_owned(),
             "ab".repeat(31),
@@ -669,6 +681,59 @@ binding_revision = 7
                 "{bad}"
             );
         }
+    }
+
+    #[test]
+    fn up_to_two_different_signing_keys_are_accepted_for_the_rotation_and_never_more() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = valid_with(dir.path());
+        let with = |lines: &str| {
+            replaced(
+                &base,
+                "name = \"server.example\"",
+                &format!("name = \"server.example\"\n{lines}"),
+            )
+        };
+        let (a, b, c) = ("aa".repeat(32), "bb".repeat(32), "cc".repeat(32));
+        // The single key keeps working and the list adds the next key: order is the config order.
+        let keys =
+            |text: String| Config::parse(&text).map(|config| config.server.package_signing_keys);
+        assert_eq!(
+            keys(with(&format!(
+                "package_signing_key = \"{a}\"\npackage_signing_keys = [\"{b}\"]"
+            )))
+            .unwrap(),
+            [[0xaa; 32], [0xbb; 32]]
+        );
+        assert_eq!(
+            keys(with(&format!("package_signing_keys = [\"{a}\", \"{b}\"]"))).unwrap(),
+            [[0xaa; 32], [0xbb; 32]]
+        );
+        let too_many = ConfigError::Invalid {
+            field: "server.package_signing_keys",
+            reason: "at most two different keys",
+        };
+        assert_eq!(
+            keys(with(&format!(
+                "package_signing_keys = [\"{a}\", \"{b}\", \"{c}\"]"
+            )))
+            .unwrap_err(),
+            too_many
+        );
+        assert_eq!(
+            keys(with(&format!(
+                "package_signing_key = \"{a}\"\npackage_signing_keys = [\"{a}\"]"
+            )))
+            .unwrap_err(),
+            too_many
+        );
+        assert_eq!(
+            keys(with("package_signing_keys = [\"nothex\"]")).unwrap_err(),
+            ConfigError::Invalid {
+                field: "server.package_signing_keys",
+                reason: "must be 64 hexadecimal characters"
+            }
+        );
     }
 
     #[test]

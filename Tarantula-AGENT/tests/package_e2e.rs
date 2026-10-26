@@ -309,12 +309,20 @@ impl World {
         key: Option<[u8; 32]>,
         time: Arc<dyn tarantula_agent::vault::TimeSource + Send>,
     ) -> Vec<StoreSync> {
+        let keys: Vec<[u8; 32]> = key.into_iter().collect();
+        self.sync_keys(stores, &keys, time).await
+    }
+
+    /// The same with up to two trusted keys (rotation); none: the AGENT does not verify packages.
+    async fn sync_keys(
+        &self,
+        stores: &[&OrganizationStore],
+        keys: &[[u8; 32]],
+        time: Arc<dyn tarantula_agent::vault::TimeSource + Send>,
+    ) -> Vec<StoreSync> {
         let mut client = self.connect().await;
-        if let Some(key) = key {
-            client = client.with_package_sync(PackageSync {
-                verifier: PackageVerifier::new(key, self.agent_id),
-                time,
-            });
+        if let Some(verifier) = PackageVerifier::with_keys(keys, self.agent_id) {
+            client = client.with_package_sync(PackageSync { verifier, time });
         }
         client.sync_stores(stores).await.expect("session")
     }
@@ -366,6 +374,22 @@ async fn schedule(world: &World, organization: &str, asset: &str, port: u16) -> 
         .await
         .unwrap();
     id
+}
+
+/// A scalar count read from the organization's SQLite file through a separate connection.
+async fn local_count(store: &OrganizationStore, sql: &str) -> i64 {
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(store.directory().join("state.sqlite")),
+        )
+        .await
+        .expect("raw connection");
+    sqlx::query_scalar(sqlx::AssertSqlSafe(sql.to_owned()))
+        .fetch_one(&pool)
+        .await
+        .expect("count")
 }
 
 fn fp(seed: char) -> String {
@@ -463,7 +487,9 @@ async fn the_real_server_delivers_a_signed_package_and_the_real_agent_installs_a
         first.package,
         Some(PackageOutcome::Installed {
             revision: 1,
-            already_current: false
+            already_current: false,
+            schedules_rejected: 0,
+            host_keys_dropped: false
         })
     );
     assert_eq!(first.schedules_received, 1);
@@ -518,7 +544,9 @@ async fn the_real_server_delivers_a_signed_package_and_the_real_agent_installs_a
         report(&syncs, &world.org).package,
         Some(PackageOutcome::Installed {
             revision: 2,
-            already_current: false
+            already_current: false,
+            schedules_rejected: 0,
+            host_keys_dropped: false
         })
     );
     // A revoked schedule assigns no asset any more, and its tombstone cancelled the local copy.
@@ -540,8 +568,9 @@ async fn the_real_server_delivers_a_signed_package_and_the_real_agent_installs_a
         (2, Some(2), Some(true), None)
     );
 
-    // 4. The session carried the schedules INSIDE the package: the unsigned list is empty.
-    let (sender, mut stream) = raw_session(&world, std::slice::from_ref(&world.org), 3).await;
+    // 4. The session carried the schedules INSIDE the package: the unsigned list is empty, and the
+    // package follows `Accepted` in a frame of its own.
+    let (sender, mut stream) = raw_session(&world, std::slice::from_ref(&world.org), 3, &[]).await;
     let Some(server_frame::Body::Accepted(accepted)) =
         stream.message().await.unwrap().and_then(|f| f.body)
     else {
@@ -549,17 +578,59 @@ async fn the_real_server_delivers_a_signed_package_and_the_real_agent_installs_a
     };
     assert_eq!(accepted.protocol_minor, 3);
     assert!(accepted.status_schedules.is_empty());
-    assert_eq!(accepted.operation_packages.len(), 1);
+    assert_eq!(accepted.package_frames, 1);
+    let Some(server_frame::Body::OperationPackage(package)) =
+        stream.message().await.unwrap().and_then(|f| f.body)
+    else {
+        panic!("the package frame follows Accepted");
+    };
+    assert_eq!(package.key_id.len(), 16);
+    drop(sender);
+    drop(stream);
+
+    // 5. An AGENT that already holds the current revision is sent NOTHING: no package frame at all
+    // (a SERVER that resends what the AGENT holds would also make it re-verify and re-install daily).
+    let (sender, mut stream) = raw_session(
+        &world,
+        std::slice::from_ref(&world.org),
+        3,
+        &[(&world.org, 2)],
+    )
+    .await;
+    let Some(server_frame::Body::Accepted(accepted)) =
+        stream.message().await.unwrap().and_then(|f| f.body)
+    else {
+        panic!("not accepted");
+    };
+    assert_eq!(accepted.package_frames, 0, "revision 2 is already held");
+    // An AGENT that holds an older revision is sent the current one.
+    drop(sender);
+    drop(stream);
+    let (sender, mut stream) = raw_session(
+        &world,
+        std::slice::from_ref(&world.org),
+        3,
+        &[(&world.org, 1)],
+    )
+    .await;
+    let Some(server_frame::Body::Accepted(accepted)) =
+        stream.message().await.unwrap().and_then(|f| f.body)
+    else {
+        panic!("not accepted");
+    };
+    assert_eq!(accepted.package_frames, 1, "revision 1 is older than 2");
     drop(sender);
     drop(stream);
     world.shutdown().await;
 }
 
-/// A bare session at protocol minor `minor` declaring `organizations`.
+/// A bare session at protocol minor `minor` declaring `organizations`, holding the given package
+/// revisions.
 async fn raw_session(
     world: &World,
     organizations: &[String],
     minor: u32,
+    held: &[(&String, u64)],
 ) -> (mpsc::Sender<AgentFrame>, tonic::Streaming<ServerFrame>) {
     let tls = world
         .identity
@@ -572,7 +643,7 @@ async fn raw_session(
         .connect()
         .await
         .unwrap();
-    let (sender, receiver) = mpsc::channel(4);
+    let (sender, receiver) = mpsc::channel(8);
     sender
         .send(AgentFrame {
             body: Some(agent_frame::Body::Hello(AgentHello {
@@ -586,7 +657,15 @@ async fn raw_session(
                     .map(|o| o.as_bytes().to_vec())
                     .collect(),
                 enrollment_token: Vec::new(),
-                packages_held: Vec::new(),
+                packages_held: held
+                    .iter()
+                    .map(
+                        |(organization, revision)| tarantula_agent::protocol::PackageHeld {
+                            organization_id: organization.as_bytes().to_vec(),
+                            revision: *revision,
+                        },
+                    )
+                    .collect(),
             })),
         })
         .await
@@ -612,18 +691,19 @@ async fn a_package_the_agent_cannot_verify_or_prove_is_rejected_acknowledged_and
     let spool = tempfile::tempdir().unwrap();
     let store = open_store(spool.path(), &world.org).await;
 
-    // The AGENT trusts ANOTHER key (a forged or foreign SERVER): bad signature, nothing installed.
+    // The AGENT trusts ANOTHER key (a foreign SERVER, or a rotation that did not reach it): the id of
+    // the key that signed names none of its keys, nothing is installed.
     let other_key = PackageSigner::from_seed(&[0x99; 32]).unwrap().public_key();
     let syncs = world.sync(&[&store], Some(other_key), clock_now()).await;
     assert_eq!(
         report(&syncs, &world.org).package,
-        Some(PackageOutcome::Rejected(PackageError::BadSignature))
+        Some(PackageOutcome::Rejected(PackageError::UnknownKey))
     );
     assert_eq!(held_revision(&store).await.unwrap(), 0);
     assert!(verdict(&store, &asset, 'a').await.is_err());
     assert_eq!(
         server_row(&world, &world.org).await,
-        (1, Some(1), Some(false), Some("bad_signature".into()))
+        (1, Some(1), Some(false), Some("unknown_key".into()))
     );
 
     // No trusted time: the validity cannot be proven, so nothing is installed either (DEC-036).
@@ -663,7 +743,7 @@ async fn a_package_the_agent_cannot_verify_or_prove_is_rejected_acknowledged_and
         .iter()
         .map(|d| d["reason"].as_str().unwrap())
         .collect();
-    assert_eq!(reasons, ["bad_signature", "time_unproven", "expired"]);
+    assert_eq!(reasons, ["unknown_key", "time_unproven", "expired"]);
 
     // With the right key and a proven time, the SAME revision (it was never held) installs.
     let syncs = world.sync(&[&store], key(), clock_now()).await;
@@ -671,7 +751,9 @@ async fn a_package_the_agent_cannot_verify_or_prove_is_rejected_acknowledged_and
         report(&syncs, &world.org).package,
         Some(PackageOutcome::Installed {
             revision: 1,
-            already_current: false
+            already_current: false,
+            schedules_rejected: 0,
+            host_keys_dropped: false
         })
     );
     assert_eq!(verdict(&store, &asset, 'a').await, Ok(()));
@@ -714,7 +796,9 @@ async fn a_server_restored_from_an_old_backup_catches_up_to_the_floor_the_agent_
         report(&syncs, &world.org).package,
         Some(PackageOutcome::Installed {
             revision: 5,
-            already_current: false
+            already_current: false,
+            schedules_rejected: 0,
+            host_keys_dropped: false
         })
     );
     assert_eq!(held_revision(&store).await.unwrap(), 5);
@@ -757,7 +841,9 @@ async fn a_shared_agent_receives_one_package_per_organization_in_one_session_and
             report(&syncs, organization).package,
             Some(PackageOutcome::Installed {
                 revision: 1,
-                already_current: false
+                already_current: false,
+                schedules_rejected: 0,
+                host_keys_dropped: false
             })
         );
     }
@@ -822,8 +908,9 @@ async fn an_agent_that_does_not_verify_packages_and_a_server_that_does_not_sign_
     assert_eq!(issued, 0);
     world_signing.shutdown().await;
 
-    // (b) A SERVER without the signing key, an AGENT that verifies: the SERVER negotiates 1.2 and the
-    // AGENT keeps receiving the unsigned schedules (and never a half-signed 1.3 session).
+    // (b) A SERVER without the signing key, an AGENT that verifies: the SERVER negotiates 1.2 (never a
+    // half-signed 1.3 session) and the AGENT, which has the key configured, takes NO schedule without
+    // the seal (review B2): the unsigned list is ignored and nothing is installed.
     let Some(world_plain) = world(None).await else {
         return;
     };
@@ -833,6 +920,266 @@ async fn an_agent_that_does_not_verify_packages_and_a_server_that_does_not_sign_
     let store = open_store(spool.path(), &world_plain.org).await;
     let syncs = world_plain.sync(&[&store], key(), clock_now()).await;
     let legacy = report(&syncs, &world_plain.org);
-    assert_eq!((legacy.schedules_received, legacy.package), (1, None));
+    assert_eq!((legacy.schedules_received, legacy.package), (0, None));
+    let known: i64 = local_count(&store, "SELECT count(*) FROM status_schedules").await;
+    assert_eq!(known, 0);
     world_plain.shutdown().await;
+}
+
+// ---- review of the Senior (02-T13) -----------------------------------------------------------------
+
+/// `assets` assets of the organization, each with a status schedule of this AGENT and an approved host
+/// key (UUID identifiers, as the SERVER issues them).
+async fn bulk(world: &World, organization: &str, assets: i64) {
+    let mut tx = world.db.migration.begin().await.unwrap();
+    sqlx::query("SELECT set_config('tarantula.user_id',$1,true)")
+        .bind(&world.user)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO tarantula.assets(organization_id,hostname,display_name,status,management_ip) SELECT $1, 'bulk'||g||'.example.test', 'bulk'||g, 'active', '127.0.0.1' FROM generate_series(1,$2::bigint) g")
+        .bind(organization)
+        .bind(assets)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO tarantula.agent_status_schedules(schedule_id,organization_id,agent_instance_id,asset_id,port,interval_seconds,next_due_at,expires_at,timeout_millis,created_by) SELECT replace(gen_random_uuid()::text,'-',''), a.organization_id, $2, a.id, 9, 60, clock_timestamp()-interval '1 minute', clock_timestamp()+interval '30 days', 2000, $3 FROM tarantula.assets a WHERE a.organization_id=$1")
+        .bind(organization)
+        .bind(world.agent_id.as_slice())
+        .bind(&world.user)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO tarantula.asset_host_keys(organization_id,asset_id,algorithm,fingerprint) SELECT $1, a.id, 'ssh-ed25519', 'SHA256:' || left(encode(sha256(convert_to(a.id, 'UTF8')), 'base64'), 43) FROM tarantula.assets a WHERE a.organization_id=$1")
+        .bind(organization)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tarantula.asset_host_keys SET state='approved',approved_by=$2,approved_at=clock_timestamp(),revision=revision+1 WHERE organization_id=$1")
+        .bind(organization)
+        .bind(&world.user)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
+async fn second_organization(world: &World, label: &str) -> String {
+    let id: String =
+        sqlx::query_scalar("INSERT INTO tarantula.organizations(name) VALUES ($1) RETURNING id")
+            .bind(format!("z1-{label}-{}", random_hex()))
+            .fetch_one(&world.db.migration)
+            .await
+            .unwrap();
+    sqlx::query("INSERT INTO tarantula.agent_organization_bindings(agent_instance_id,organization_id) VALUES ($1,$2)")
+        .bind(world.agent_id.as_slice())
+        .bind(&id)
+        .execute(&world.db.migration)
+        .await
+        .unwrap();
+    id
+}
+
+async fn audit_count(world: &World, organization: &str, action: &str) -> i64 {
+    sqlx::query_scalar(
+        "SELECT count(*) FROM tarantula.audit_events WHERE organization_id=$1 AND action=$2",
+    )
+    .bind(organization)
+    .bind(action)
+    .fetch_one(&world.db.migration)
+    .await
+    .unwrap()
+}
+
+#[tokio::test]
+async fn three_organizations_of_5000_assets_each_travel_in_one_session_one_frame_per_organization()
+{
+    // Review A2: each package has its own frame, so the client's message ceiling bounds ONE
+    // organization, not the sum of the organizations of a shared AGENT (3 x ~2.1 MiB here, which the old
+    // single `SessionAccepted` could not carry).
+    let Some(world) = world(Some(server_packages())).await else {
+        return;
+    };
+    let orgs = [
+        world.org.clone(),
+        second_organization(&world, "big-b").await,
+        second_organization(&world, "big-c").await,
+    ];
+    for organization in &orgs {
+        bulk(&world, organization, 5_000).await;
+    }
+    let dirs: Vec<_> = orgs.iter().map(|_| tempfile::tempdir().unwrap()).collect();
+    let mut stores = Vec::new();
+    for (dir, organization) in dirs.iter().zip(&orgs) {
+        stores.push(open_store(dir.path(), organization).await);
+    }
+    let refs: Vec<&OrganizationStore> = stores.iter().collect();
+    let syncs = world.sync(&refs, key(), clock_now()).await;
+    for (store, organization) in stores.iter().zip(&orgs) {
+        assert_eq!(
+            report(&syncs, organization).package,
+            Some(PackageOutcome::Installed {
+                revision: 1,
+                already_current: false,
+                schedules_rejected: 0,
+                host_keys_dropped: false,
+            }),
+            "{organization}"
+        );
+        let schedules: i64 = local_count(store, "SELECT count(*) FROM status_schedules").await;
+        assert_eq!(schedules, 5_000);
+        let keys: i64 = local_count(
+            store,
+            "SELECT count(*) FROM host_keys WHERE state = 'approved'",
+        )
+        .await;
+        assert_eq!(keys, 5_000);
+        assert_eq!(
+            server_row(&world, organization).await,
+            (1, Some(1), Some(true), None)
+        );
+    }
+    world.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_organization_over_the_ceiling_is_withheld_audited_once_and_never_stops_the_others() {
+    // Review A2 + B4: one organization too large for a package is announced (not silently skipped),
+    // audited once per revision and logged; the session and the other organization are unaffected.
+    let Some(world) = world(Some(server_packages())).await else {
+        return;
+    };
+    let big = second_organization(&world, "over").await;
+    // 5 001 assets with a schedule each: one more than a package carries.
+    bulk(&world, &big, 5_001).await;
+    let asset_a = asset(&world.db, &world.org).await;
+    schedule(&world, &world.org, &asset_a, 9).await;
+    let (dir_a, dir_big) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+    let store_a = open_store(dir_a.path(), &world.org).await;
+    let store_big = open_store(dir_big.path(), &big).await;
+    for session in 0..3 {
+        let syncs = world
+            .sync(&[&store_a, &store_big], key(), clock_now())
+            .await;
+        assert_eq!(
+            report(&syncs, &big).package,
+            Some(PackageOutcome::Withheld {
+                reason: "too_large".to_owned()
+            }),
+            "session {session}: the AGENT is told why it gets no package"
+        );
+        if session == 0 {
+            assert!(matches!(
+                report(&syncs, &world.org).package,
+                Some(PackageOutcome::Installed { revision: 1, .. })
+            ));
+        } else {
+            assert_eq!(report(&syncs, &world.org).package, None, "A did not change");
+        }
+    }
+    assert_eq!(held_revision(&store_big).await.unwrap(), 0);
+    assert_eq!(held_revision(&store_a).await.unwrap(), 1);
+    // Three sessions, ONE audit row, and nothing issued for the oversized organization.
+    assert_eq!(
+        audit_count(&world, &big, "operation_package.too_large").await,
+        1
+    );
+    assert_eq!(
+        audit_count(&world, &big, "operation_package.issued").await,
+        0
+    );
+    assert_eq!(
+        audit_count(&world, &world.org, "operation_package.too_large").await,
+        0
+    );
+    world.shutdown().await;
+}
+
+#[tokio::test]
+async fn only_the_first_acknowledgement_of_a_package_in_a_session_is_recorded() {
+    // Review B3: an AGENT (or an intruder holding its certificate) cannot alternate `stored` true/false
+    // for the same (organization, revision) to write a line to the audit trail on every flip.
+    let Some(world) = world(Some(server_packages())).await else {
+        return;
+    };
+    let asset = asset(&world.db, &world.org).await;
+    schedule(&world, &world.org, &asset, 9).await;
+    let (sender, mut stream) = raw_session(&world, std::slice::from_ref(&world.org), 3, &[]).await;
+    let Some(server_frame::Body::Accepted(accepted)) =
+        stream.message().await.unwrap().and_then(|f| f.body)
+    else {
+        panic!("not accepted");
+    };
+    assert_eq!(accepted.package_frames, 1);
+    let Some(server_frame::Body::OperationPackage(_)) =
+        stream.message().await.unwrap().and_then(|f| f.body)
+    else {
+        panic!("a package frame");
+    };
+    let ack = |stored: bool, reason: &str| AgentFrame {
+        body: Some(agent_frame::Body::PackageAck(
+            tarantula_agent::protocol::PackageAck {
+                organization_id: world.org.as_bytes().to_vec(),
+                package_revision: 1,
+                stored,
+                reason_code: reason.to_owned(),
+            },
+        )),
+    };
+    for frame in [
+        ack(false, "malformed"),
+        ack(true, ""),
+        ack(false, "expired"),
+        ack(true, ""),
+    ] {
+        sender.send(frame).await.unwrap();
+    }
+    drop(sender);
+    while stream.message().await.ok().flatten().is_some() {}
+    // The first one (a rejection) is what the SERVER recorded; the flips left no trace.
+    assert_eq!(
+        server_row(&world, &world.org).await,
+        (1, Some(1), Some(false), Some("malformed".into()))
+    );
+    assert_eq!(
+        audit_count(&world, &world.org, "operation_package.rejected_by_agent").await,
+        1
+    );
+    assert_eq!(
+        audit_count(&world, &world.org, "operation_package.acked").await,
+        0
+    );
+    world.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_agent_with_the_current_and_the_next_server_key_installs_and_one_with_neither_does_not()
+{
+    // Review M3 end to end: the real SERVER names its key and the real AGENT selects among its keys.
+    let Some(world) = world(Some(server_packages())).await else {
+        return;
+    };
+    let asset = asset(&world.db, &world.org).await;
+    schedule(&world, &world.org, &asset, 9).await;
+    let spool = tempfile::tempdir().unwrap();
+    let store = open_store(spool.path(), &world.org).await;
+    let next = PackageSigner::from_seed(&[0x98; 32]).unwrap().public_key();
+    let server_key = key().unwrap();
+    // Neither key is the SERVER's: refused with the dedicated reason.
+    let syncs = world
+        .sync_keys(&[&store], &[next, [0x01; 32]], clock_now())
+        .await;
+    assert_eq!(
+        report(&syncs, &world.org).package,
+        Some(PackageOutcome::Rejected(PackageError::UnknownKey))
+    );
+    // The SERVER's key is the SECOND of two configured keys (the rotation in progress): installed.
+    let syncs = world
+        .sync_keys(&[&store], &[next, server_key], clock_now())
+        .await;
+    assert!(matches!(
+        report(&syncs, &world.org).package,
+        Some(PackageOutcome::Installed { revision: 1, .. })
+    ));
+    world.shutdown().await;
 }

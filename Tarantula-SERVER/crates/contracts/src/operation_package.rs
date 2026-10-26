@@ -10,20 +10,35 @@
 pub const MIN_PROTOCOL_MINOR: u32 = 3;
 pub const SIGNATURE_LEN: usize = 64;
 pub const AGENT_ID_LEN: usize = 16;
-/// Teto do corpo serializado. O quadro da sessao aceita 2 MiB e o cliente 4 MiB por mensagem; um
-/// pacote acima disto nao e emitido (o AGENT segue com o que tem) e pede paginacao no desenho.
-pub const MAX_BODY_BYTES: usize = 1024 * 1024;
-/// Validade maxima aceita pelo AGENT, a partir da emissao.
+/// Teto do corpo serializado. Medido (CONTRATO-OND-03, "Pacote de operacao"): um ativo com 1 agenda,
+/// 1 chave e 1 referencia pesa ~450 bytes com identificadores UUID, entao 5 000 ativos ocupam ~2,2 MiB;
+/// todas as secoes cheias ao mesmo tempo (tetos de itens abaixo) ocupam ~3,4 MiB.
+pub const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+/// Teto de UMA mensagem do SERVER que o AGENT aceita (`max_decoding_message_size` do cliente tonic,
+/// configurado explicitamente: o padrao do tonic nao e uma decisao do produto) e que o SERVER emite
+/// (`max_encoding_message_size`). Cada pacote vai no seu proprio quadro, entao o teto vale por
+/// organizacao e nao pela soma delas.
+pub const MAX_SERVER_MESSAGE_BYTES: usize = 5 * 1024 * 1024;
+/// Margem do envelope (assinatura, identificador de chave, quadro) sobre o corpo.
+pub const MAX_ENVELOPE_OVERHEAD_BYTES: usize = 64 * 1024;
+const _: () = assert!(MAX_BODY_BYTES + MAX_ENVELOPE_OVERHEAD_BYTES <= MAX_SERVER_MESSAGE_BYTES);
+/// Validade minima e maxima aceita pelo AGENT, a partir da emissao. A minima e a que o SERVER sabe
+/// emitir (as rotinas SQL recusam menos).
+pub const MIN_PACKAGE_VALIDITY_SECONDS: i64 = 3_600;
 pub const MAX_PACKAGE_VALIDITY_SECONDS: i64 = 400 * 86_400;
 /// Tolerancia entre o relogio do SERVER e o tempo comprovado do AGENT para uma emissao "no futuro".
 pub const MAX_ISSUE_SKEW_SECONDS: i64 = 300;
-/// Tetos de itens por secao (o corpo tambem e limitado em bytes).
+/// Tetos de itens por secao (o corpo tambem e limitado em bytes). Coerentes com o teto de bytes:
+/// com identificadores UUID, TODAS as secoes cheias ao mesmo tempo cabem em `MAX_BODY_BYTES` (teste
+/// `the_item_ceilings_fit_the_byte_ceiling`); com identificadores maiores vale o teto de bytes.
 pub const MAX_ASSETS: usize = 5_000;
-pub const MAX_STATUS_SCHEDULES: usize = 10_000;
-pub const MAX_HOST_KEYS: usize = 20_000;
-pub const MAX_CREDENTIAL_REFERENCES: usize = 20_000;
+pub const MAX_STATUS_SCHEDULES: usize = 6_000;
+pub const MAX_HOST_KEYS: usize = 10_000;
+pub const MAX_CREDENTIAL_REFERENCES: usize = 10_000;
 /// Chaves revogadas entregues por ativo (as mais recentes): as aprovadas sao uma por algoritmo.
 pub const MAX_REVOKED_KEYS_PER_ASSET: usize = 8;
+/// Tamanho do identificador de chave (`key_id`): os primeiros bytes do SHA-256 da chave PUBLICA.
+pub const KEY_ID_LEN: usize = 16;
 
 const SIGNING_LABEL: &[u8] = b"tarantula/operation-package/signature/v1\0";
 
@@ -52,6 +67,82 @@ pub mod codec {
     /// como pacote malformado).
     pub fn decode_body(bytes: &[u8]) -> Result<OperationPackageBody, prost::DecodeError> {
         OperationPackageBody::decode(bytes)
+    }
+}
+
+#[cfg(all(test, not(feature = "proto-gen")))]
+mod ceiling_tests {
+    use super::*;
+    use crate::agent_session::{
+        AssetAssignment, CredentialReference, HostKeyEntry, OperationPackageBody,
+        StatusScheduleAssignment,
+    };
+
+    const UUID: &str = "0b0e7a52-6c1f-4d3e-9a47-2f8c5d1b7e90";
+
+    fn full_body(id: &str) -> OperationPackageBody {
+        OperationPackageBody {
+            agent_instance_id: vec![7; AGENT_ID_LEN],
+            organization_id: id.as_bytes().to_vec(),
+            package_revision: 1_000_000,
+            binding_revision: 1_000,
+            issued_at_unix_seconds: 1_800_000_000,
+            valid_until_unix_seconds: 1_803_888_000,
+            expiration_policy: 2,
+            telnet_organization_enabled: true,
+            assets: (0..MAX_ASSETS)
+                .map(|_| AssetAssignment {
+                    asset_id: id.to_owned(),
+                    site_id: id.to_owned(),
+                    telnet_asset_enabled: true,
+                })
+                .collect(),
+            status_schedules: (0..MAX_STATUS_SCHEDULES)
+                .map(|_| StatusScheduleAssignment {
+                    organization_id: id.as_bytes().to_vec(),
+                    schedule_id: id.to_owned(),
+                    revision: 1_000_000,
+                    asset_id: id.to_owned(),
+                    host: "255.255.255.255".to_owned(),
+                    port: 65_535,
+                    interval_seconds: 86_400,
+                    next_due_at_unix_seconds: 1_800_000_000,
+                    expires_at_unix_seconds: 1_803_888_000,
+                    timeout_millis: 30_000,
+                    status: "active".to_owned(),
+                })
+                .collect(),
+            host_keys: (0..MAX_HOST_KEYS)
+                .map(|_| HostKeyEntry {
+                    asset_id: id.to_owned(),
+                    algorithm: "ecdsa-sha2-nistp256".to_owned(),
+                    fingerprint: format!("SHA256:{}", "A".repeat(43)),
+                    state: "approved".to_owned(),
+                    revision: 1_000_000,
+                })
+                .collect(),
+            credentials: (0..MAX_CREDENTIAL_REFERENCES)
+                .map(|_| CredentialReference {
+                    asset_id: id.to_owned(),
+                    credential_id: id.to_owned(),
+                    priority: 100,
+                    secret_revision: 1_000_000,
+                    expires_at_unix_seconds: 1_803_888_000,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn the_item_ceilings_fit_the_byte_ceiling_for_the_identifiers_the_server_issues() {
+        // Every section at its cap AT THE SAME TIME, with UUID identifiers (the format of assets,
+        // sites, organizations and credential profiles) and worst-case numbers.
+        let size = codec::encode_body(&full_body(UUID)).len();
+        assert!(size < MAX_BODY_BYTES, "{size} bytes");
+        // And with the identifiers at their maximum length the BYTE ceiling is what binds, which is
+        // the point of having both.
+        let long = "a".repeat(64);
+        assert!(codec::encode_body(&full_body(&long)).len() > MAX_BODY_BYTES);
     }
 }
 

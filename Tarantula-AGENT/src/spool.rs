@@ -325,7 +325,7 @@ impl OrganizationStore {
         schedule: &StatusSchedule,
     ) -> Result<(), SpoolError> {
         let mut transaction = self.pool.begin().await?;
-        self.install_status_schedule_in(&mut transaction, schedule)
+        self.install_status_schedule_in(&mut transaction, schedule, ScheduleSource::Unsigned)
             .await?;
         transaction.commit().await?;
         Ok(())
@@ -333,27 +333,44 @@ impl OrganizationStore {
 
     /// `install_status_schedule` inside a transaction of the caller (the operation package installs
     /// everything it carries atomically, 02-T13). Nothing is committed here.
+    ///
+    /// `ScheduleSource::Package` is AUTHORITATIVE (review A1): the SERVER does not change a schedule's
+    /// revision when the asset's address or status changes, so the signed package replaces the
+    /// configuration at the SAME revision and may reactivate a schedule over a revocation mark of that
+    /// same revision (the address was removed and came back). Rolling back to an older package is
+    /// stopped by the package floor, and an older SCHEDULE revision is still refused.
     pub(crate) async fn install_status_schedule_in(
         &self,
         transaction: &mut sqlx::SqliteConnection,
         schedule: &StatusSchedule,
+        source: ScheduleSource,
     ) -> Result<(), SpoolError> {
         let revision =
             i64::try_from(schedule.revision).map_err(|_| SpoolError::InvalidStatusSchedule)?;
         let interval = i64::try_from(schedule.interval_seconds)
             .map_err(|_| SpoolError::InvalidStatusSchedule)?;
-        let config = Zeroizing::new(schedule.encrypted_config());
-        let ciphertext = self.encrypt_with_aad(
-            &status_schedule_aad(
-                &self.organization.0,
-                &schedule.schedule_id,
-                revision,
-                interval,
-                schedule.expires_at_unix,
-                schedule.next_due_at_unix,
+        let (authoritative, package_revision) = match source {
+            ScheduleSource::Unsigned => (false, package_floor(&mut *transaction).await?),
+            ScheduleSource::Package(package_revision) => (
+                true,
+                i64::try_from(package_revision).map_err(|_| SpoolError::InvalidStatusSchedule)?,
             ),
-            &config,
-        )?;
+        };
+        let config = Zeroizing::new(schedule.encrypted_config());
+        let seal = |due: i64| {
+            self.encrypt_with_aad(
+                &status_schedule_aad(
+                    &self.organization.0,
+                    &schedule.schedule_id,
+                    revision,
+                    interval,
+                    schedule.expires_at_unix,
+                    due,
+                    package_revision,
+                ),
+                &config,
+            )
+        };
         let revoked_revision = sqlx::query_scalar::<_, Option<i64>>(
             "SELECT revision FROM status_schedule_revocations WHERE schedule_id = ?",
         )
@@ -361,17 +378,59 @@ impl OrganizationStore {
         .fetch_optional(&mut *transaction)
         .await?
         .flatten();
-        if revoked_revision.is_some_and(|revoked_revision| revision <= revoked_revision) {
+        let refused = |marked: i64| {
+            if authoritative {
+                revision < marked
+            } else {
+                revision <= marked
+            }
+        };
+        if revoked_revision.is_some_and(refused) {
             return Err(SpoolError::InvalidStatusSchedule);
         }
-        let existing = sqlx::query_as::<_, (i64, i64, i64, i64, Vec<u8>, String)>(
-            "SELECT revision, interval_seconds, next_due_at_unix, expires_at_unix, config_ciphertext, status FROM status_schedules WHERE schedule_id = ?",
+        let existing = sqlx::query_as::<_, (i64, i64, i64, i64, Vec<u8>, String, i64)>(
+            "SELECT revision, interval_seconds, next_due_at_unix, expires_at_unix, config_ciphertext, status, package_revision FROM status_schedules WHERE schedule_id = ?",
         )
         .bind(&schedule.schedule_id)
         .fetch_optional(&mut *transaction)
         .await?;
+        // A mark of the same revision is dropped when the package reactivates over it; otherwise only
+        // the marks of older revisions go.
+        let marks_below = if authoritative {
+            revision + 1
+        } else {
+            revision
+        };
+        // The SERVER sends the same `next_due_at` for as long as the schedule lives (the AGENT moves it
+        // on locally), and an occurrence is identified by (schedule, revision, due date): a schedule
+        // replaced or brought back at the SAME revision must not start at a date whose occurrence
+        // already exists (it would be claimed and skipped forever), so it starts right after the last
+        // occurrence of that revision, or at the SERVER's date when there is none.
+        let due = if authoritative {
+            let last_occurrence: Option<i64> = sqlx::query_scalar(
+                "SELECT MAX(scheduled_at_unix) FROM status_schedule_runs WHERE schedule_id = ? AND revision = ?",
+            )
+            .bind(&schedule.schedule_id)
+            .bind(revision)
+            .fetch_one(&mut *transaction)
+            .await?;
+            last_occurrence.map_or(schedule.next_due_at_unix, |last| {
+                schedule.next_due_at_unix.max(last.saturating_add(1))
+            })
+        } else {
+            schedule.next_due_at_unix
+        };
+        let ciphertext = seal(due)?;
         match existing {
-            Some((old_revision, old_interval, old_due, old_expiry, old_ciphertext, old_status)) => {
+            Some((
+                old_revision,
+                old_interval,
+                old_due,
+                old_expiry,
+                old_ciphertext,
+                old_status,
+                old_package_revision,
+            )) => {
                 if revision < old_revision {
                     return Err(SpoolError::InvalidStatusSchedule);
                 }
@@ -384,58 +443,98 @@ impl OrganizationStore {
                             old_interval,
                             old_expiry,
                             old_due,
+                            old_package_revision,
                         ),
                         &old_ciphertext,
-                    )?;
-                    if old_status != "active"
-                        || old_interval != interval
-                        || old_expiry != schedule.expires_at_unix
-                        || old_due < schedule.next_due_at_unix
-                        || old_config != *config
-                    {
-                        return Err(SpoolError::StatusScheduleConflict);
+                    );
+                    if !authoritative {
+                        let old_config = old_config?;
+                        if old_status != "active"
+                            || old_interval != interval
+                            || old_expiry != schedule.expires_at_unix
+                            || old_due < schedule.next_due_at_unix
+                            || old_config != *config
+                        {
+                            return Err(SpoolError::StatusScheduleConflict);
+                        }
+                        return Ok(());
                     }
-                    return Ok(());
+                    // A row that does not open (tampered, or sealed under another package) is replaced.
+                    let unchanged = old_status == "active"
+                        && old_interval == interval
+                        && old_expiry == schedule.expires_at_unix
+                        && old_config.is_ok_and(|old| old == *config);
+                    if unchanged {
+                        if old_package_revision != package_revision {
+                            // Same schedule, new package: seal it again for this package and keep the
+                            // local due date (the local clock may have advanced it).
+                            let resealed = self.encrypt_with_aad(
+                                &status_schedule_aad(
+                                    &self.organization.0,
+                                    &schedule.schedule_id,
+                                    revision,
+                                    interval,
+                                    schedule.expires_at_unix,
+                                    old_due,
+                                    package_revision,
+                                ),
+                                &config,
+                            )?;
+                            sqlx::query(
+                                "UPDATE status_schedules SET config_ciphertext = ?, package_revision = ? WHERE schedule_id = ?",
+                            )
+                            .bind(resealed)
+                            .bind(package_revision)
+                            .bind(&schedule.schedule_id)
+                            .execute(&mut *transaction)
+                            .await?;
+                        }
+                        return Ok(());
+                    }
                 }
                 sqlx::query(
-                    "UPDATE status_schedules SET revision = ?, interval_seconds = ?, next_due_at_unix = ?, expires_at_unix = ?, config_ciphertext = ?, status = 'active' WHERE schedule_id = ?",
+                    "UPDATE status_schedules SET revision = ?, interval_seconds = ?, next_due_at_unix = ?, expires_at_unix = ?, config_ciphertext = ?, status = 'active', package_revision = ? WHERE schedule_id = ?",
                 )
                 .bind(revision)
                 .bind(interval)
-                .bind(schedule.next_due_at_unix)
+                .bind(due)
                 .bind(schedule.expires_at_unix)
                 .bind(ciphertext)
+                .bind(package_revision)
                 .bind(&schedule.schedule_id)
                 .execute(&mut *transaction)
                 .await?;
                 sqlx::query("DELETE FROM status_schedule_revocations WHERE schedule_id = ? AND revision < ?")
                     .bind(&schedule.schedule_id)
-                    .bind(revision)
+                    .bind(marks_below)
                     .execute(&mut *transaction)
                     .await?;
+                // The occurrences of the old configuration (an older revision, or the old address at
+                // the same revision) never run against the new one.
                 sqlx::query(
                     "UPDATE status_schedule_runs SET state = 'cancelled', runner_id = NULL WHERE schedule_id = ? AND revision < ? AND state = 'running'",
                 )
                 .bind(&schedule.schedule_id)
-                .bind(revision)
+                .bind(marks_below)
                 .execute(&mut *transaction)
                 .await?;
             }
             None => {
                 sqlx::query(
-                    "INSERT INTO status_schedules (schedule_id, revision, interval_seconds, next_due_at_unix, expires_at_unix, config_ciphertext, status) VALUES (?, ?, ?, ?, ?, ?, 'active')",
+                    "INSERT INTO status_schedules (schedule_id, revision, interval_seconds, next_due_at_unix, expires_at_unix, config_ciphertext, status, package_revision) VALUES (?, ?, ?, ?, ?, ?, 'active', ?)",
                 )
                 .bind(&schedule.schedule_id)
                 .bind(revision)
                 .bind(interval)
-                .bind(schedule.next_due_at_unix)
+                .bind(due)
                 .bind(schedule.expires_at_unix)
                 .bind(ciphertext)
+                .bind(package_revision)
                 .execute(&mut *transaction)
                 .await?;
                 sqlx::query("DELETE FROM status_schedule_revocations WHERE schedule_id = ? AND revision < ?")
                     .bind(&schedule.schedule_id)
-                    .bind(revision)
+                    .bind(marks_below)
                     .execute(&mut *transaction)
                     .await?;
             }
@@ -527,14 +626,16 @@ impl OrganizationStore {
             .is_none_or(|guard| guard.allows_new_work());
         let mut transaction = self.pool.begin().await?;
         let mut claimed = Vec::new();
-        let stale_runs = sqlx::query_as::<_, (String, i64, i64, i64, i64, Vec<u8>)>(
-            "SELECT run.schedule_id, run.revision, run.scheduled_at_unix, run.interval_seconds, run.expires_at_unix, run.config_ciphertext FROM status_schedule_runs run JOIN status_schedules schedule ON schedule.schedule_id = run.schedule_id AND schedule.revision = run.revision AND schedule.status = 'active' WHERE run.state = 'running' AND (run.runner_id IS NULL OR run.runner_id <> ?) AND run.expires_at_unix > ? ORDER BY run.scheduled_at_unix LIMIT 256",
+        let stale_runs = sqlx::query_as::<_, (String, i64, i64, i64, i64, Vec<u8>, i64)>(
+            "SELECT run.schedule_id, run.revision, run.scheduled_at_unix, run.interval_seconds, run.expires_at_unix, run.config_ciphertext, run.package_revision FROM status_schedule_runs run JOIN status_schedules schedule ON schedule.schedule_id = run.schedule_id AND schedule.revision = run.revision AND schedule.status = 'active' AND schedule.package_revision = COALESCE((SELECT revision FROM operation_package WHERE singleton = 1), 0) WHERE run.state = 'running' AND (run.runner_id IS NULL OR run.runner_id <> ?) AND run.expires_at_unix > ? ORDER BY run.scheduled_at_unix LIMIT 256",
         )
         .bind(runner_id)
         .bind(valid_through_unix)
         .fetch_all(&mut *transaction)
         .await?;
-        for (schedule_id, revision, scheduled_at, interval, expiry, ciphertext) in stale_runs {
+        for (schedule_id, revision, scheduled_at, interval, expiry, ciphertext, run_package) in
+            stale_runs
+        {
             let updated = sqlx::query(
                 "UPDATE status_schedule_runs SET runner_id = ? WHERE schedule_id = ? AND revision = ? AND scheduled_at_unix = ? AND state = 'running' AND (runner_id IS NULL OR runner_id <> ?)",
             )
@@ -554,6 +655,7 @@ impl OrganizationStore {
                         interval,
                         expiry,
                         scheduled_at,
+                        run_package,
                     ),
                     &ciphertext,
                 )?;
@@ -581,8 +683,10 @@ impl OrganizationStore {
         let due = if remaining == 0 || !admit_new {
             Vec::new()
         } else {
-            sqlx::query_as::<_, (String, i64, i64, i64, i64, Vec<u8>)>(
-                "SELECT schedule_id, revision, interval_seconds, next_due_at_unix, expires_at_unix, config_ciphertext FROM status_schedules WHERE status = 'active' AND next_due_at_unix <= ? AND expires_at_unix > ? ORDER BY next_due_at_unix, schedule_id LIMIT ?",
+            // Only rows sealed under the package that is installed NOW run (an old row put back over a
+            // newer one carries an older package revision).
+            sqlx::query_as::<_, (String, i64, i64, i64, i64, Vec<u8>, i64)>(
+                "SELECT schedule_id, revision, interval_seconds, next_due_at_unix, expires_at_unix, config_ciphertext, package_revision FROM status_schedules WHERE status = 'active' AND package_revision = COALESCE((SELECT revision FROM operation_package WHERE singleton = 1), 0) AND next_due_at_unix <= ? AND expires_at_unix > ? ORDER BY next_due_at_unix, schedule_id LIMIT ?",
             )
             .bind(due_as_of_unix)
             .bind(valid_through_unix)
@@ -590,7 +694,7 @@ impl OrganizationStore {
             .fetch_all(&mut *transaction)
             .await?
         };
-        for (schedule_id, revision, interval, due_at, expiry, ciphertext) in due {
+        for (schedule_id, revision, interval, due_at, expiry, ciphertext, package_revision) in due {
             let next_due = advance_from_unix
                 .checked_add(interval)
                 .ok_or(SpoolError::InvalidStatusSchedule)?
@@ -603,6 +707,7 @@ impl OrganizationStore {
                     interval,
                     expiry,
                     due_at,
+                    package_revision,
                 ),
                 &ciphertext,
             )?;
@@ -614,11 +719,12 @@ impl OrganizationStore {
                     interval,
                     expiry,
                     next_due,
+                    package_revision,
                 ),
                 &config,
             )?;
             let inserted = sqlx::query(
-                "INSERT INTO status_schedule_runs (schedule_id, revision, scheduled_at_unix, interval_seconds, expires_at_unix, state, runner_id, config_ciphertext) VALUES (?, ?, ?, ?, ?, 'running', ?, ?) ON CONFLICT (schedule_id, revision, scheduled_at_unix) DO NOTHING",
+                "INSERT INTO status_schedule_runs (schedule_id, revision, scheduled_at_unix, interval_seconds, expires_at_unix, state, runner_id, config_ciphertext, package_revision) VALUES (?, ?, ?, ?, ?, 'running', ?, ?, ?) ON CONFLICT (schedule_id, revision, scheduled_at_unix) DO NOTHING",
             )
             .bind(&schedule_id)
             .bind(revision)
@@ -627,6 +733,7 @@ impl OrganizationStore {
             .bind(expiry)
             .bind(runner_id)
             .bind(&ciphertext)
+            .bind(package_revision)
             .execute(&mut *transaction)
             .await?;
             if inserted.rows_affected() == 0 {
@@ -1183,14 +1290,14 @@ impl OrganizationStore {
         &self,
         threshold_unix: i64,
     ) -> Result<usize, SpoolError> {
-        let rows = sqlx::query_as::<_, (String, i64, i64, i64, i64, Vec<u8>)>(
-            "SELECT schedule_id, revision, interval_seconds, next_due_at_unix, expires_at_unix, config_ciphertext FROM status_schedules WHERE status = 'active' AND next_due_at_unix >= ?",
+        let rows = sqlx::query_as::<_, (String, i64, i64, i64, i64, Vec<u8>, i64)>(
+            "SELECT schedule_id, revision, interval_seconds, next_due_at_unix, expires_at_unix, config_ciphertext, package_revision FROM status_schedules WHERE status = 'active' AND next_due_at_unix >= ?",
         )
         .bind(threshold_unix)
         .fetch_all(&self.pool)
         .await?;
         let mut rewound = 0;
-        for (schedule_id, revision, interval, due, expiry, ciphertext) in rows {
+        for (schedule_id, revision, interval, due, expiry, ciphertext, package_revision) in rows {
             let config = self.decrypt_with_aad(
                 &status_schedule_aad(
                     &self.organization.0,
@@ -1199,6 +1306,7 @@ impl OrganizationStore {
                     interval,
                     expiry,
                     due,
+                    package_revision,
                 ),
                 &ciphertext,
             )?;
@@ -1210,6 +1318,7 @@ impl OrganizationStore {
                     interval,
                     expiry,
                     0,
+                    package_revision,
                 ),
                 &config,
             )?;
@@ -1420,6 +1529,9 @@ fn aad(organization: &str, event_id: &str, hash: &[u8; 32]) -> Vec<u8> {
     aad
 }
 
+/// The seal of a schedule. `package_revision` is the revision of the operation package that sealed it
+/// (review B1); 0 (no package yet, and every row of the unsigned regime) leaves the bytes exactly as they
+/// were, so those rows keep opening.
 fn status_schedule_aad(
     organization: &str,
     schedule_id: &str,
@@ -1427,6 +1539,7 @@ fn status_schedule_aad(
     interval_seconds: i64,
     expires_at_unix: i64,
     due_at_unix: i64,
+    package_revision: i64,
 ) -> Vec<u8> {
     let mut aad = b"tarantula-agent/status-schedule/v1\0".to_vec();
     aad.extend_from_slice(organization.as_bytes());
@@ -1437,7 +1550,32 @@ fn status_schedule_aad(
     aad.extend_from_slice(&interval_seconds.to_be_bytes());
     aad.extend_from_slice(&expires_at_unix.to_be_bytes());
     aad.extend_from_slice(&due_at_unix.to_be_bytes());
+    if package_revision != 0 {
+        aad.extend_from_slice(&package_revision.to_be_bytes());
+    }
     aad
+}
+
+/// Where a schedule being installed comes from (see `install_status_schedule_in`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum ScheduleSource {
+    /// The unsigned regime (protocol 1.2) or the local lab door: a schedule never replaces another of
+    /// the same revision. Sealed under the current package floor.
+    Unsigned,
+    /// The signed operation package of this revision: authoritative for the schedules it carries.
+    Package(u64),
+}
+
+/// The package floor: the revision of the installed operation package (0 while none was installed).
+pub(crate) async fn package_floor(
+    connection: &mut sqlx::SqliteConnection,
+) -> Result<i64, SpoolError> {
+    Ok(
+        sqlx::query_scalar::<_, i64>("SELECT revision FROM operation_package WHERE singleton = 1")
+            .fetch_optional(&mut *connection)
+            .await?
+            .unwrap_or(0),
+    )
 }
 
 fn valid_store_id(value: &str) -> bool {

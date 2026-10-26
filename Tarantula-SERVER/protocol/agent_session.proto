@@ -68,6 +68,8 @@ message ServerFrame {
     HeartbeatResponse heartbeat = 4;
     RenewalResponse renewal = 5; // v1.1: answers a RenewalRequest.
     CredentialBundle credential_bundle = 6; // v1.2: answers a CredentialRequest.
+    OperationPackage operation_package = 7; // v1.3: right after Accepted, one frame per organization whose package changed.
+    PackageWithheld package_withheld = 8; // v1.3: right after Accepted, an organization whose package the SERVER could not issue.
   }
 }
 
@@ -79,7 +81,13 @@ message SessionAccepted {
   // v1.0-1.2, and 1.3 when the SERVER does not sign packages. From 1.3 with signing the schedules
   // travel INSIDE the signed package and this list is empty.
   repeated StatusScheduleAssignment status_schedules = 5;
-  repeated OperationPackage operation_packages = 6; // v1.3: at most one per organization of the hello.
+  // Field 6 carried every organization's package in this one frame (the client's message ceiling then
+  // limited the SUM of the organizations). Packages now follow in their own ServerFrame.
+  reserved 6;
+  reserved "operation_packages";
+  // v1.3: how many ServerFrames (operation_package or package_withheld) follow this one, before any
+  // reply to the AGENT's events. At most one per organization of the hello.
+  uint32 package_frames = 7;
 }
 
 message StatusScheduleAssignment {
@@ -193,6 +201,16 @@ message CredentialAck {
 message OperationPackage {
   bytes body = 1;
   bytes signature = 2; // Ed25519, 64 bytes.
+  // The first 16 bytes of the SHA-256 of the signing PUBLIC key. The AGENT trusts up to two keys (key
+  // rotation); the id only SELECTS which one verifies: a wrong id never makes a package valid.
+  bytes key_id = 3;
+}
+
+// v1.3. The SERVER has a package for the organization but cannot issue it (it exceeds the ceilings of
+// tarantula-contracts). The AGENT keeps the package it holds and reports the reason locally.
+message PackageWithheld {
+  bytes organization_id = 1;
+  string reason_code = 2; // Closed list: too_large.
 }
 
 enum ExpirationPolicy {

@@ -9,7 +9,8 @@ use std::{
 };
 
 use tarantula_contracts::operation_package::{
-    MAX_BODY_BYTES, MIN_PROTOCOL_MINOR as PACKAGE_MIN_MINOR, codec::decode_body,
+    MAX_BODY_BYTES, MAX_SERVER_MESSAGE_BYTES, MIN_PROTOCOL_MINOR as PACKAGE_MIN_MINOR,
+    codec::decode_body,
 };
 use tokio::sync::mpsc;
 use tokio_stream::wrappers::ReceiverStream;
@@ -35,7 +36,8 @@ use crate::{
 const PROTOCOL_MAJOR: u32 = 1;
 /// 1.1: o AGENT entende os encerramentos tipados do SERVER e a renovacao do certificado.
 /// 1.2: recebe credenciais entregues pelo SERVER (03-T10).
-/// 1.3: recebe o pacote de operacao assinado e o confirma (02-T13).
+/// 1.3: recebe o pacote de operacao assinado, um quadro por organizacao logo apos `SessionAccepted`, e
+/// o confirma (02-T13).
 const PROTOCOL_MINOR: u32 = 3;
 /// O que a sincronizacao anuncia quando o AGENT NAO esta configurado para verificar pacotes: o
 /// SERVER segue entregando as agendas sem selo (1.2).
@@ -71,9 +73,16 @@ pub enum PackageOutcome {
     Installed {
         revision: u64,
         already_current: bool,
+        /// Agendas do pacote descartadas por erro isolado (o resto do pacote foi instalado).
+        schedules_rejected: usize,
+        /// A secao de chaves de host era invalida e foi descartada (nenhuma chave de host vale).
+        host_keys_dropped: bool,
     },
     /// Recusado (o AGENT segue com o pacote que tinha; o `code()` foi no `PackageAck`).
     Rejected(PackageError),
+    /// O SERVER nao pode emitir o pacote desta organizacao (`too_large`: acima dos tetos;
+    /// `unavailable`): o AGENT segue com o que tem e o motivo e este.
+    Withheld { reason: String },
 }
 
 /// Resposta do SERVER a um pedido de renovacao.
@@ -254,7 +263,7 @@ impl AgentSyncClient {
             .tls_config(tls)?;
         let channel = endpoint.connect().await?;
         Ok(Self {
-            client: AgentSessionClient::new(channel),
+            client: session_client(channel),
             agent_instance_id,
             current_boot_id,
             enrollment_token: None,
@@ -447,8 +456,10 @@ impl AgentSyncClient {
                     self.negotiated_minor = accepted.protocol_minor;
                     self.accepted.store(true, Ordering::SeqCst);
                     let mut by_organization: HashMap<Vec<u8>, Vec<_>> = HashMap::new();
+                    let announced_frames =
+                        usize::try_from(accepted.package_frames).unwrap_or(usize::MAX);
                     if accepted.status_schedules.len() > MAX_PENDING_REFERENCES
-                        || accepted.operation_packages.len() > plans.len()
+                        || announced_frames > plans.len()
                     {
                         return Err(AgentSyncError::InvalidAcceptance);
                     }
@@ -461,23 +472,55 @@ impl AgentSyncClient {
                     if signed.is_some() && !accepted.status_schedules.is_empty() {
                         return Err(AgentSyncError::InvalidAcceptance);
                     }
-                    if signed.is_none() && !accepted.operation_packages.is_empty() {
+                    if signed.is_none() && announced_frames > 0 {
                         return Err(AgentSyncError::InvalidAcceptance);
                     }
+                    // Um quadro por organizacao, logo apos `Accepted`: o pacote, ou o aviso de que o
+                    // SERVER nao pode emiti-lo. Sao lidos TODOS antes de qualquer envio nosso.
                     let mut package_by_organization: HashMap<Vec<u8>, OperationPackage> =
                         HashMap::new();
+                    let mut withheld: HashMap<Vec<u8>, String> = HashMap::new();
                     let mut package_acks = Vec::new();
-                    for package in accepted.operation_packages {
-                        // O corpo so e lido depois da assinatura: a organizacao do pacote e a que o
-                        // `verify` do store de destino confere; aqui so se roteia por quem declarou.
-                        let Some(organization) = routing_organization(&package, &plans) else {
-                            return Err(AgentSyncError::InvalidAcceptance);
-                        };
-                        if package_by_organization
-                            .insert(organization, package)
-                            .is_some()
-                        {
-                            return Err(AgentSyncError::InvalidAcceptance);
+                    for _ in 0..announced_frames {
+                        match response.message().await?.and_then(|frame| frame.body) {
+                            Some(server_frame::Body::OperationPackage(package)) => {
+                                // O corpo so e lido depois da assinatura: a organizacao do pacote e a
+                                // que o `verify` do store de destino confere; aqui so se roteia por
+                                // quem declarou.
+                                let Some(organization) = routing_organization(&package, &plans)
+                                else {
+                                    return Err(AgentSyncError::InvalidAcceptance);
+                                };
+                                if withheld.contains_key(&organization)
+                                    || package_by_organization
+                                        .insert(organization, package)
+                                        .is_some()
+                                {
+                                    return Err(AgentSyncError::InvalidAcceptance);
+                                }
+                            }
+                            Some(server_frame::Body::PackageWithheld(notice)) => {
+                                let declared = plans.iter().any(|plan| {
+                                    plan.store.organization_id().as_bytes()
+                                        == notice.organization_id.as_slice()
+                                });
+                                let reason_ok = !notice.reason_code.is_empty()
+                                    && notice.reason_code.len() <= 32
+                                    && notice
+                                        .reason_code
+                                        .bytes()
+                                        .all(|b| b.is_ascii_lowercase() || b == b'_');
+                                if !declared
+                                    || !reason_ok
+                                    || package_by_organization.contains_key(&notice.organization_id)
+                                    || withheld
+                                        .insert(notice.organization_id, notice.reason_code)
+                                        .is_some()
+                                {
+                                    return Err(AgentSyncError::InvalidAcceptance);
+                                }
+                            }
+                            _ => return Err(AgentSyncError::InvalidAcceptance),
                         }
                     }
                     for assignment in accepted.status_schedules {
@@ -488,6 +531,12 @@ impl AgentSyncClient {
                     }
                     for plan in &mut plans {
                         if let Some(sync) = signed {
+                            if let Some(reason) =
+                                withheld.remove(plan.store.organization_id().as_bytes())
+                            {
+                                plan.report.package = Some(PackageOutcome::Withheld { reason });
+                                continue;
+                            }
                             let Some(package) = package_by_organization
                                 .remove(plan.store.organization_id().as_bytes())
                             else {
@@ -502,6 +551,8 @@ impl AgentSyncClient {
                                     PackageOutcome::Installed {
                                         revision: installed.revision,
                                         already_current: installed.already_current,
+                                        schedules_rejected: installed.schedules_rejected,
+                                        host_keys_dropped: installed.host_keys_dropped,
                                     }
                                 }
                                 Err(error) => PackageOutcome::Rejected(error),
@@ -512,8 +563,13 @@ impl AgentSyncClient {
                         let assignments = by_organization
                             .remove(plan.store.organization_id().as_bytes())
                             .unwrap_or_default();
-                        // Quem ja entrou no regime assinado nunca volta a aceitar agenda sem selo.
-                        if package::has_installed(plan.store).await.unwrap_or(true) {
+                        // Com a chave do SERVER configurada o AGENT so aceita agenda dentro do pacote
+                        // assinado (review B2): uma sessao 1.2 (SERVER sem a chave, ou rebaixado) nao
+                        // traz agenda que valha, e o que o AGENT ja tem segue ate o pacote vencer. E
+                        // quem ja entrou no regime assinado nunca volta a aceitar agenda sem selo.
+                        if self.packages.is_some()
+                            || package::has_installed(plan.store).await.unwrap_or(true)
+                        {
                             continue;
                         }
                         match install_schedules(plan.store, assignments).await {
@@ -523,7 +579,10 @@ impl AgentSyncClient {
                         }
                     }
                     // Agenda ou pacote de organizacao que este AGENT nao declarou: resposta invalida.
-                    if !by_organization.is_empty() || !package_by_organization.is_empty() {
+                    if !by_organization.is_empty()
+                        || !package_by_organization.is_empty()
+                        || !withheld.is_empty()
+                    {
                         return Err(AgentSyncError::InvalidAcceptance);
                     }
                     // So agora, com os pacotes ja gravados, os ACKs saem (antes dos eventos).
@@ -802,7 +861,7 @@ impl AgentSyncClient {
         current_boot_id: [u8; 16],
     ) -> Self {
         Self {
-            client: AgentSessionClient::new(channel),
+            client: session_client(channel),
             agent_instance_id,
             current_boot_id,
             enrollment_token: None,
@@ -812,6 +871,12 @@ impl AgentSyncClient {
             packages: None,
         }
     }
+}
+
+/// O cliente da sessao, com o teto de mensagem do SERVER configurado de forma explicita (um quadro de
+/// pacote no teto do corpo passa de 4 MiB, o padrao do tonic): os dois construtores usam esta funcao.
+fn session_client(channel: Channel) -> AgentSessionClient<Channel> {
+    AgentSessionClient::new(channel).max_decoding_message_size(MAX_SERVER_MESSAGE_BYTES)
 }
 
 /// A que organizacao (das declaradas) o pacote se destina, lida do corpo AINDA NAO AUTENTICADO: serve
@@ -960,7 +1025,7 @@ mod tests {
                     session_epoch: vec![1; 8],
                     server_time_unix_seconds: 1_700_000_000,
                     status_schedules: vec![],
-                    operation_packages: vec![],
+                    package_frames: 0,
                 })),
             }))
             .await
@@ -1537,14 +1602,18 @@ mod tests {
     use tarantula_contracts::operation_package::{codec::encode_body, signing_input};
 
     use crate::{
-        package::PackageVerifier,
-        protocol::{AssetAssignment, ExpirationPolicy, OperationPackageBody, PackageAck},
+        package::{PackageVerifier, key_id_of},
+        protocol::{
+            AssetAssignment, ExpirationPolicy, OperationPackageBody, PackageAck, PackageWithheld,
+        },
         trusted_time::{TimeEvidence, TrustedTimeGuard},
     };
 
-    /// Um SERVER que aceita com uma resposta FIXA e guarda o que o AGENT mandou.
+    /// Um SERVER que aceita com uma resposta FIXA (e os quadros de pacote que a seguem) e guarda o
+    /// que o AGENT mandou.
     struct FixedAccept {
         accepted: SessionAccepted,
+        frames: Vec<ServerFrame>,
         hellos: Arc<Mutex<Vec<AgentHello>>>,
         acks: Arc<Mutex<Vec<PackageAck>>>,
     }
@@ -1564,12 +1633,17 @@ mod tests {
                 return Err(Status::invalid_argument("hello must be first"));
             };
             self.hellos.lock().unwrap().push(hello);
-            let (tx, rx) = tokio::sync::mpsc::channel(4);
+            let (tx, rx) = tokio::sync::mpsc::channel(8);
             tx.send(Ok(ServerFrame {
                 body: Some(server_frame::Body::Accepted(self.accepted.clone())),
             }))
             .await
             .map_err(|_| Status::unavailable("closed"))?;
+            for frame in &self.frames {
+                tx.send(Ok(frame.clone()))
+                    .await
+                    .map_err(|_| Status::unavailable("closed"))?;
+            }
             let acks = Arc::clone(&self.acks);
             tokio::spawn(async move {
                 let _keep_open = tx;
@@ -1591,6 +1665,15 @@ mod tests {
     async fn fixed_client(
         accepted: SessionAccepted,
     ) -> (AgentSyncClient, Hellos, Acks, oneshot::Sender<()>) {
+        fixed_client_with(accepted, vec![]).await
+    }
+
+    /// `frames` follow `Accepted`; it announces exactly that many (`package_frames`).
+    async fn fixed_client_with(
+        mut accepted: SessionAccepted,
+        frames: Vec<ServerFrame>,
+    ) -> (AgentSyncClient, Hellos, Acks, oneshot::Sender<()>) {
+        accepted.package_frames = frames.len() as u32;
         let hellos: Hellos = Arc::new(Mutex::new(Vec::new()));
         let acks: Acks = Arc::new(Mutex::new(Vec::new()));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1598,6 +1681,7 @@ mod tests {
         let (shutdown_tx, shutdown_rx) = oneshot::channel();
         let service = FixedAccept {
             accepted,
+            frames,
             hellos: Arc::clone(&hellos),
             acks: Arc::clone(&acks),
         };
@@ -1660,7 +1744,27 @@ mod tests {
             ..Default::default()
         });
         let signature = signing_pair().sign(&signing_input(&body)).as_ref().to_vec();
-        OperationPackage { body, signature }
+        let public: [u8; 32] = signing_pair().public_key().as_ref().try_into().unwrap();
+        OperationPackage {
+            body,
+            signature,
+            key_id: key_id_of(&public).to_vec(),
+        }
+    }
+
+    fn package_frame(package: OperationPackage) -> ServerFrame {
+        ServerFrame {
+            body: Some(server_frame::Body::OperationPackage(package)),
+        }
+    }
+
+    fn withheld_frame(organization: &str, reason: &str) -> ServerFrame {
+        ServerFrame {
+            body: Some(server_frame::Body::PackageWithheld(PackageWithheld {
+                organization_id: organization.as_bytes().to_vec(),
+                reason_code: reason.to_owned(),
+            })),
+        }
     }
 
     fn accepted(minor: u32) -> SessionAccepted {
@@ -1670,7 +1774,7 @@ mod tests {
             session_epoch: vec![1; 8],
             server_time_unix_seconds: NOW,
             status_schedules: vec![],
-            operation_packages: vec![],
+            package_frames: 0,
         }
     }
 
@@ -1713,16 +1817,20 @@ mod tests {
         }
         let _ = stop.send(());
         // With package sync: 1.3, the package installs and is acknowledged with its revision.
-        let mut accepted_three = accepted(3);
-        accepted_three.operation_packages = vec![signed_package("org-hello", 4)];
-        let (client, hellos, acks, stop) = fixed_client(accepted_three).await;
+        let (client, hellos, acks, stop) = fixed_client_with(
+            accepted(3),
+            vec![package_frame(signed_package("org-hello", 4))],
+        )
+        .await;
         let mut client = client.with_package_sync(package_sync());
         let report = client.sync_pending(&store).await.unwrap();
         assert_eq!(
             report.package,
             Some(PackageOutcome::Installed {
                 revision: 4,
-                already_current: false
+                already_current: false,
+                schedules_rejected: 0,
+                host_keys_dropped: false,
             })
         );
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -1756,9 +1864,11 @@ mod tests {
         ));
         let _ = stop.send(());
         // A package of an organization this AGENT did not declare.
-        let mut stray = accepted(3);
-        stray.operation_packages = vec![signed_package("org-other", 1)];
-        let (client, _, _, stop) = fixed_client(stray).await;
+        let (client, _, _, stop) = fixed_client_with(
+            accepted(3),
+            vec![package_frame(signed_package("org-other", 1))],
+        )
+        .await;
         let mut client = client.with_package_sync(package_sync());
         assert!(matches!(
             client.sync_pending(&store).await,
@@ -1766,28 +1876,188 @@ mod tests {
         ));
         let _ = stop.send(());
         // Two packages for the same organization.
-        let mut twice = accepted(3);
-        twice.operation_packages = vec![
-            signed_package("org-strict", 1),
-            signed_package("org-strict", 2),
-        ];
-        let (client, _, _, stop) = fixed_client(twice).await;
+        // (More frames than organizations is invalid before any is read; two for ONE organization is
+        // invalid with two organizations declared.)
+        let second = organization(dir.path(), "org-strict-b").await;
+        let two_frames = |first: ServerFrame, second: ServerFrame| vec![first, second];
+        let (client, _, _, stop) = fixed_client_with(
+            accepted(3),
+            two_frames(
+                package_frame(signed_package("org-strict", 1)),
+                package_frame(signed_package("org-strict", 2)),
+            ),
+        )
+        .await;
+        let mut client = client.with_package_sync(package_sync());
+        assert!(matches!(
+            client.sync_stores(&[&store, &second]).await,
+            Err(AgentSyncError::InvalidAcceptance)
+        ));
+        let _ = stop.send(());
+        // More frames than the organizations declared.
+        let (client, _, _, stop) = fixed_client_with(
+            accepted(3),
+            two_frames(
+                package_frame(signed_package("org-strict", 1)),
+                package_frame(signed_package("org-strict-b", 1)),
+            ),
+        )
+        .await;
         let mut client = client.with_package_sync(package_sync());
         assert!(matches!(
             client.sync_pending(&store).await,
             Err(AgentSyncError::InvalidAcceptance)
         ));
         let _ = stop.send(());
+        // A frame that is neither a package nor a withheld notice where one is announced.
+        let (client, _, _, stop) = fixed_client_with(
+            accepted(3),
+            vec![ServerFrame {
+                body: Some(server_frame::Body::Heartbeat(Default::default())),
+            }],
+        )
+        .await;
+        let mut client = client.with_package_sync(package_sync());
+        assert!(matches!(
+            client.sync_pending(&store).await,
+            Err(AgentSyncError::InvalidAcceptance)
+        ));
+        let _ = stop.send(());
+        // A package AND a withheld notice for the same organization contradict each other.
+        let (client, _, _, stop) = fixed_client_with(
+            accepted(3),
+            two_frames(
+                package_frame(signed_package("org-strict", 1)),
+                withheld_frame("org-strict", "too_large"),
+            ),
+        )
+        .await;
+        let mut client = client.with_package_sync(package_sync());
+        assert!(matches!(
+            client.sync_stores(&[&store, &second]).await,
+            Err(AgentSyncError::InvalidAcceptance)
+        ));
+        let _ = stop.send(());
         // An AGENT that does not verify packages gets none: a package in its session is invalid.
-        let mut unexpected = accepted(2);
-        unexpected.operation_packages = vec![signed_package("org-strict", 1)];
-        let (mut client, _, _, stop) = fixed_client(unexpected).await;
+        let (mut client, _, _, stop) = fixed_client_with(
+            accepted(2),
+            vec![package_frame(signed_package("org-strict", 1))],
+        )
+        .await;
         assert!(matches!(
             client.sync_pending(&store).await,
             Err(AgentSyncError::InvalidAcceptance)
         ));
         let _ = stop.send(());
         assert_eq!(crate::package::held_revision(&store).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_withheld_notice_is_reported_locally_without_touching_the_installed_package() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = organization(dir.path(), "org-withheld").await;
+        let (client, _, acks, stop) = fixed_client_with(
+            accepted(3),
+            vec![package_frame(signed_package("org-withheld", 4))],
+        )
+        .await;
+        let mut client = client.with_package_sync(package_sync());
+        client.sync_pending(&store).await.unwrap();
+        let _ = stop.send(());
+        // The SERVER can no longer issue the package (too large): the AGENT keeps revision 4 and says why.
+        let (client, _, withheld_acks, stop) = fixed_client_with(
+            accepted(3),
+            vec![withheld_frame("org-withheld", "too_large")],
+        )
+        .await;
+        let mut client = client.with_package_sync(package_sync());
+        let report = client.sync_pending(&store).await.unwrap();
+        assert_eq!(
+            report.package,
+            Some(PackageOutcome::Withheld {
+                reason: "too_large".to_owned()
+            })
+        );
+        assert_eq!(crate::package::held_revision(&store).await.unwrap(), 4);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(
+            acks.lock().unwrap().len(),
+            1,
+            "only the install was acknowledged"
+        );
+        assert!(
+            withheld_acks.lock().unwrap().is_empty(),
+            "a notice is not acknowledged"
+        );
+        let _ = stop.send(());
+        // A reason that is not a short code, or an organization that was not declared, is invalid.
+        for notice in [
+            withheld_frame("org-withheld", "Too Large!"),
+            withheld_frame("org-withheld", ""),
+            withheld_frame("org-other", "too_large"),
+        ] {
+            let (client, _, _, stop) = fixed_client_with(accepted(3), vec![notice]).await;
+            let mut client = client.with_package_sync(package_sync());
+            assert!(matches!(
+                client.sync_pending(&store).await,
+                Err(AgentSyncError::InvalidAcceptance)
+            ));
+            let _ = stop.send(());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_package_frame_of_the_largest_body_reaches_the_agent_through_the_explicit_message_ceiling()
+     {
+        // Review A2: the client's decoding limit is configured, not left at tonic's default (4 MiB): a
+        // package at the body ceiling plus its envelope is a little over 4 MiB. The body here is not a
+        // valid package, so the AGENT refuses the ACCEPTANCE (`InvalidAcceptance`); what must not happen is
+        // the transport refusing the frame (`Rpc`, "message length too large").
+        let dir = tempfile::tempdir().unwrap();
+        let store = organization(dir.path(), "org-large").await;
+        let huge = OperationPackage {
+            body: vec![0; tarantula_contracts::operation_package::MAX_BODY_BYTES],
+            signature: vec![0; 64],
+            key_id: vec![0; 16],
+        };
+        let (client, _, _, stop) = fixed_client_with(accepted(3), vec![package_frame(huge)]).await;
+        let mut client = client.with_package_sync(package_sync());
+        assert!(matches!(
+            client.sync_pending(&store).await,
+            Err(AgentSyncError::InvalidAcceptance)
+        ));
+        let _ = stop.send(());
+    }
+
+    #[tokio::test]
+    async fn with_a_server_key_configured_unsigned_schedules_are_never_accepted_even_before_a_package()
+     {
+        // Review B2: a package-capable AGENT that gets a 1.2 session (a SERVER without the signing
+        // key, or downgraded) ignores the unsigned list; an AGENT WITHOUT a key keeps the 1.2 regime.
+        let dir = tempfile::tempdir().unwrap();
+        let store = organization(dir.path(), "org-b2").await;
+        let mut unsigned = accepted(2);
+        unsigned.status_schedules = vec![assignment("org-b2")];
+        let (client, _, _, stop) = fixed_client(unsigned.clone()).await;
+        let mut client = client.with_package_sync(package_sync());
+        let report = client.sync_pending(&store).await.unwrap();
+        assert_eq!(report.schedules_received, 0);
+        let known: i64 = sqlx::query_scalar("SELECT count(*) FROM status_schedules")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(known, 0);
+        let _ = stop.send(());
+        let (mut client, _, _, stop) = fixed_client(unsigned).await;
+        assert_eq!(
+            client
+                .sync_pending(&store)
+                .await
+                .unwrap()
+                .schedules_received,
+            1
+        );
+        let _ = stop.send(());
     }
 
     #[tokio::test]
@@ -1808,9 +2078,11 @@ mod tests {
         );
         let _ = stop.send(());
         // The AGENT enters the signed regime...
-        let mut signed = accepted(3);
-        signed.operation_packages = vec![signed_package("org-signed", 1)];
-        let (client, _, _, stop) = fixed_client(signed).await;
+        let (client, _, _, stop) = fixed_client_with(
+            accepted(3),
+            vec![package_frame(signed_package("org-signed", 1))],
+        )
+        .await;
         let mut client = client.with_package_sync(package_sync());
         client.sync_pending(&store).await.unwrap();
         let _ = stop.send(());
