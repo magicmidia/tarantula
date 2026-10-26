@@ -239,6 +239,26 @@ fn transport_policy_is_read_by_every_member_and_changed_by_administrators_alone(
 }
 
 #[test]
+fn the_credential_delivery_policy_is_the_administrators_alone_and_not_an_operation() {
+    assert_eq!(
+        role_rule(
+            OrganizationRole::OrganizationAdministrator,
+            Capability::CredentialPolicyManage
+        ),
+        RoleRule::Allowed
+    );
+    for role in [OrganizationRole::Operator, OrganizationRole::Reader] {
+        assert_eq!(
+            role_rule(role, Capability::CredentialPolicyManage),
+            RoleRule::Denied,
+            "{role:?}"
+        );
+    }
+    assert!(!Capability::CredentialPolicyManage.is_operation());
+    assert_eq!(Capability::CredentialPolicyManage.grant_capability(), None);
+}
+
+#[test]
 fn grant_window_starts_inclusive_and_ends_exclusive() {
     let g = grant(
         GrantCapability::TerminalOpen,

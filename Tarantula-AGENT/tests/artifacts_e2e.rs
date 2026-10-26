@@ -348,6 +348,7 @@ impl Scene {
                 SessionOptions {
                     pki_mode: PkiMode::External,
                     renewal: None,
+                    credential_delivery: None,
                     artifacts: Some(ArtifactUploads {
                         backend: backend_for_server as Arc<dyn ArtifactBackend>,
                         config: config_for_server,

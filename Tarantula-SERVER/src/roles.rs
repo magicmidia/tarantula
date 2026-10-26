@@ -83,6 +83,7 @@ fn label(capability: Capability) -> &'static str {
         Capability::CredentialManage => "Gerenciar perfis de credencial e vínculos",
         Capability::HostKeyRead => "Consultar chaves de host SSH dos ativos",
         Capability::HostKeyManage => "Aprovar e revogar chaves de host SSH dos ativos",
+        Capability::CredentialPolicyManage => "Autorizar a cópia local de credenciais nos AGENTs",
         Capability::TransportPolicyRead => "Consultar a política de transporte (Telnet)",
         Capability::TransportPolicyManage => "Gerenciar a política de transporte (Telnet)",
         Capability::ArtifactRead => "Consultar configurações coletadas (versão sanitizada)",

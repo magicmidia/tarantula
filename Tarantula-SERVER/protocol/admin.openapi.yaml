@@ -2791,6 +2791,68 @@ paths:
         '413': { $ref: '#/components/responses/Problem' }
         '428': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/credential-policy:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getCredentialDeliveryPolicy
+      summary: Read whether the SERVER may deliver a local copy of the credentials to the AGENTs
+      description: >-
+        Global and organization administrators only (`credential_policy.manage`). DEC-021: a local
+        copy at the AGENT is never presumed. With no stored row the answer is the default
+        (`local_copy_allowed: false`, `revision: 1`), and with it NO credential is delivered to any
+        AGENT of the organization. A global administrator reading without a vinculo leaves
+        `credential_policy.read` (DEC-105).
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The delivery policy.
+          headers:
+            ETag: { schema: { type: string, example: '"1"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CredentialDeliveryPolicy' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    put:
+      operationId: putCredentialDeliveryPolicy
+      summary: Authorize or forbid the delivery of a local copy of the credentials (administrators)
+      description: >-
+        Global and organization administrators only (`credential_policy.manage`); authorization is
+        decided before the body is read. The first write names revision 1 (the default) in
+        `If-Match` and creates the record at revision 2. Forbidding stops further deliveries and makes
+        the AGENT drop the copies it holds when it next asks (the SERVER answers
+        `local_copy_not_authorized`). Audited as `credential_policy.updated` (the boolean and the
+        revision only).
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CredentialDeliveryPolicyInput' }
+      responses:
+        '200':
+          description: The policy after the change; a replay of the same key and content returns the same answer.
+          headers:
+            ETag: { schema: { type: string, example: '"2"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CredentialDeliveryPolicy' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
   /organizations/{organizationId}/assets/{assetId}/transport-policy:
     parameters:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
@@ -3800,6 +3862,19 @@ components:
       properties:
         organization_id: { type: string }
         telnet_enabled: { type: boolean, description: 'Default false. Cleartext transport (DEC-038).' }
+        revision: { type: integer, minimum: 1, description: '1 until the first write.' }
+    CredentialDeliveryPolicyInput:
+      type: object
+      additionalProperties: false
+      required: [local_copy_allowed]
+      properties:
+        local_copy_allowed: { type: boolean }
+    CredentialDeliveryPolicy:
+      type: object
+      required: [organization_id, local_copy_allowed, revision]
+      properties:
+        organization_id: { type: string }
+        local_copy_allowed: { type: boolean, description: 'Default false (DEC-021). While false no credential is delivered to any AGENT.' }
         revision: { type: integer, minimum: 1, description: '1 until the first write.' }
     AssetTransportPolicy:
       type: object

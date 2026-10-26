@@ -15,6 +15,8 @@ message AgentFrame {
     AgentEvent event = 2;
     AgentHeartbeat heartbeat = 3;
     RenewalRequest renewal = 4; // v1.1: only after the session negotiated protocol_minor >= 1.
+    CredentialRequest credential_request = 5; // v1.2: only after protocol_minor >= 2.
+    CredentialAck credential_ack = 6; // v1.2: only after protocol_minor >= 2.
   }
 }
 
@@ -56,6 +58,7 @@ message ServerFrame {
     SessionRejected rejected = 3;
     HeartbeatResponse heartbeat = 4;
     RenewalResponse renewal = 5; // v1.1: answers a RenewalRequest.
+    CredentialBundle credential_bundle = 6; // v1.2: answers a CredentialRequest.
   }
 }
 
@@ -106,6 +109,7 @@ enum SessionErrorCode {
   SESSION_ERROR_TIME_UNTRUSTED = 11; // Reserved for the trusted-time state (02-T14).
   SESSION_ERROR_SUPERSEDED = 12; // A newer session (retryable) or a newer certificate (not retryable) replaced this one.
   SESSION_ERROR_RENEWAL_DENIED = 13; // The RenewalRequest was refused; safe_message names the reason.
+  SESSION_ERROR_CREDENTIAL_UNAVAILABLE = 14; // v1.2: the CredentialRequest was refused (not linked, expired, deleted, or the key is not configured).
 }
 
 message SessionRejected {
@@ -131,4 +135,40 @@ message RenewalRequest {
 message RenewalResponse {
   string certificate_chain_pem = 1; // Leaf first, then the issuing intermediate.
   int64 not_after_unix_seconds = 2;
+}
+
+// v1.2 (additive). The AGENT asks for one credential profile of one organization. The key
+// agreement key is EPHEMERAL (X25519, one per request, held only in the AGENT's memory): the SERVER
+// seals the secret to it (ECIES: X25519 + HKDF-SHA256 + AES-256-GCM) and signs the bundle with its
+// dedicated Ed25519 package-signing key. The canonical bytes of the signature and of the AAD are
+// fixed in tarantula-contracts (credential_bundle); the AGENT verifies the signature, organization,
+// destination, request, validity and revision BEFORE it opens or stores anything.
+message CredentialRequest {
+  bytes organization_id = 1;
+  string credential_id = 2;
+  bytes request_id = 3; // 16 random bytes, fresh per request; a bundle answers exactly one.
+  bytes agreement_public_key = 4; // 32-byte X25519 public key, ephemeral.
+}
+
+message CredentialBundle {
+  bytes organization_id = 1;
+  string credential_id = 2;
+  bytes request_id = 3;
+  bytes agent_instance_id = 4; // 16 bytes: the only AGENT that may use this bundle.
+  uint64 secret_revision = 5; // Monotonic per profile: the AGENT refuses to go back.
+  int64 issued_at_unix_seconds = 6;
+  int64 valid_until_unix_seconds = 7; // Never beyond the profile's own expiry.
+  bytes server_public_key = 8; // 32-byte X25519 ephemeral public key of the SERVER.
+  bytes nonce = 9; // 12 bytes.
+  bytes ciphertext = 10; // AES-256-GCM of the credential JSON (with tag).
+  bytes signature = 11; // Ed25519 (64 bytes) over the canonical bytes of fields 1-10 and the AGENT's key.
+}
+
+// The outcome of storing a bundle, for the audit trail; it carries no secret.
+message CredentialAck {
+  bytes request_id = 1;
+  string credential_id = 2;
+  uint64 secret_revision = 3;
+  bool stored = 4;
+  string reason_code = 5; // Closed list of stable codes when stored is false.
 }

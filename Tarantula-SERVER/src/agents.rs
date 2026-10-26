@@ -14,6 +14,9 @@ use crate::agent_lifecycle::{
 };
 use crate::artifact_service::{ArtifactGrpc, ArtifactUploads};
 use crate::artifacts::{ArtifactError, ArtifactStore, MAX_EVENT_PAYLOAD_BYTES};
+use crate::credential_delivery::{
+    CredentialDelivery, DeliveryError, DeliveryRequest, record_ack as record_delivery_ack,
+};
 use crate::pki::{PkiAuthority, PkiMode};
 use ring::digest::{SHA256, digest};
 use sqlx::PgPool;
@@ -22,10 +25,12 @@ use std::sync::{
     atomic::{AtomicU32, Ordering},
 };
 use tarantula_contracts::agent_session::{
-    AgentEvent, AgentFrame, AgentHello, DurableReceipt, HeartbeatResponse, RenewalRequest,
-    RenewalResponse, ServerFrame, SessionAccepted, SessionErrorCode, SessionRejected,
-    StatusScheduleAssignment, agent_frame, agent_session_server, server_frame,
+    AgentEvent, AgentFrame, AgentHello, CredentialAck, CredentialRequest, DurableReceipt,
+    HeartbeatResponse, RenewalRequest, RenewalResponse, ServerFrame, SessionAccepted,
+    SessionErrorCode, SessionRejected, StatusScheduleAssignment, agent_frame, agent_session_server,
+    server_frame,
 };
+use tarantula_contracts::credential_bundle::MIN_PROTOCOL_MINOR as CREDENTIAL_MIN_MINOR;
 use tarantula_contracts::status_event::AgentStatusEvent;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -39,7 +44,8 @@ use zeroize::Zeroizing;
 
 const PROTOCOL_MAJOR: u32 = 1;
 /// 1.1: renovacao do certificado na sessao e rejeicoes tipadas (aditivo sobre 1.0).
-const PROTOCOL_MINOR: u32 = 1;
+/// 1.2: entrega de credenciais (`CredentialRequest`/`CredentialBundle`/`CredentialAck`, 03-T10).
+const PROTOCOL_MINOR: u32 = 2;
 const MAX_PENDING_REFS: usize = 10_000;
 const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
 const OUTBOUND_CAPACITY: usize = 32;
@@ -56,6 +62,8 @@ pub struct RenewalPolicy {
 pub struct SessionOptions {
     pub pki_mode: PkiMode,
     pub renewal: Option<RenewalPolicy>,
+    /// Entrega de credenciais (03-T10): ausente, todo `CredentialRequest` e recusado.
+    pub credential_delivery: Option<Arc<CredentialDelivery>>,
     /// Canal de artefatos (03-T11): no mesmo listener e com a mesma identidade, em chamada propria.
     pub artifacts: Option<ArtifactUploads>,
 }
@@ -65,6 +73,7 @@ impl SessionOptions {
         Self {
             pki_mode,
             renewal: None,
+            credential_delivery: None,
             artifacts: None,
         }
     }
@@ -107,12 +116,18 @@ struct SessionContext {
     negotiated_minor: u32,
     /// Pedidos de renovacao recusados nesta sessao: a terceira recusa encerra a sessao.
     renewals_refused: AtomicU32,
+    /// Pedidos de credencial desta sessao (cada um custa uma consulta, uma auditoria e uma assinatura).
+    credentials_requested: AtomicU32,
 }
 
 /// Recusas de renovacao toleradas por sessao (cada pedido recusado ainda custa uma assinatura).
 const MAX_RENEWAL_REFUSALS: u32 = 3;
+/// Pedidos de credencial por sessao: acima disso o SERVER responde "tente depois" sem consultar nada.
+const MAX_CREDENTIAL_REQUESTS: u32 = 64;
 
 enum Step {
+    /// Nada a responder (confirmacao recebida).
+    Continue,
     Reply(Result<ServerFrame, Status>),
     /// Responde e encerra o fluxo (renovacao emitida: o AGENT volta com a folha nova; ou recusas demais).
     ReplyThenEnd(ServerFrame),
@@ -189,6 +204,7 @@ impl agent_session_server::AgentSession for AgentSessionService {
             boot_id: hello.boot_id,
             negotiated_minor,
             renewals_refused: AtomicU32::new(0),
+            credentials_requested: AtomicU32::new(0),
         };
         tokio::spawn(async move {
             while let Some(frame) = inbound.message().await.transpose() {
@@ -204,6 +220,7 @@ impl agent_session_server::AgentSession for AgentSessionService {
                         context.handle(frame.body).await
                     };
                 match step {
+                    Step::Continue => {}
                     Step::Reply(response) => {
                         let stop = response.is_err();
                         if outbound.send(response).await.is_err() || stop {
@@ -371,6 +388,10 @@ impl SessionContext {
                 Step::Reply(response)
             }
             Some(agent_frame::Body::Renewal(request)) => self.renew_step(request).await,
+            Some(agent_frame::Body::CredentialRequest(request)) => {
+                self.credential_step(request).await
+            }
+            Some(agent_frame::Body::CredentialAck(ack)) => self.credential_ack_step(ack).await,
             Some(agent_frame::Body::Hello(_)) | None => Step::Reply(Err(Status::invalid_argument(
                 "hello is valid only as the first frame",
             ))),
@@ -474,6 +495,90 @@ impl SessionContext {
             Err(RenewalError::Denied(reason)) => denied(reason.message()),
             Err(RenewalError::Unavailable) => Ok(retryable_renewal_rejection()),
         }
+    }
+}
+
+impl SessionContext {
+    /// `CredentialRequest` (v1.2, 03-T10). A recusa nao diz por que: o motivo fica na auditoria
+    /// (o AGENT nao precisa de um oraculo sobre perfis de outras organizacoes).
+    async fn credential_step(&self, request: CredentialRequest) -> Step {
+        let unavailable = |retryable: bool, code: SessionErrorCode, message: &str| {
+            Step::Reply(Ok(rejected_event(code, retryable, message)))
+        };
+        let Some(delivery) = self
+            .options
+            .credential_delivery
+            .as_ref()
+            .filter(|_| self.negotiated_minor >= CREDENTIAL_MIN_MINOR)
+        else {
+            return unavailable(
+                false,
+                SessionErrorCode::SessionErrorCredentialUnavailable,
+                "Credential delivery is not available on this session.",
+            );
+        };
+        if self.credentials_requested.fetch_add(1, Ordering::SeqCst) >= MAX_CREDENTIAL_REQUESTS {
+            return unavailable(
+                true,
+                SessionErrorCode::SessionErrorTemporary,
+                "Too many credential requests on this session; open a new one later.",
+            );
+        }
+        let (Ok(organization_id), Ok(epoch)) = (
+            validate_organization_id(&request.organization_id),
+            i64::try_from(self.epoch),
+        ) else {
+            return unavailable(
+                false,
+                SessionErrorCode::SessionErrorCredentialUnavailable,
+                "The credential is not available to this agent.",
+            );
+        };
+        let result = delivery
+            .bundle_for(
+                &self.database,
+                &DeliveryRequest {
+                    agent_instance_id: &self.agent_id,
+                    session_epoch: epoch,
+                    organization_id,
+                    credential_id: &request.credential_id,
+                    request_id: &request.request_id,
+                    agent_public_key: &request.agreement_public_key,
+                },
+            )
+            .await;
+        match result {
+            Ok(bundle) => Step::Reply(Ok(ServerFrame {
+                body: Some(server_frame::Body::CredentialBundle(bundle)),
+            })),
+            Err(DeliveryError::Unavailable) => unavailable(
+                true,
+                SessionErrorCode::SessionErrorTemporary,
+                "Credential delivery is temporarily unavailable.",
+            ),
+            // Revisao Senior M2: the reason is a CLOSED code (the AGENT needs it to drop a copy that
+            // can no longer be renewed); it says nothing a bound AGENT could not already know.
+            Err(DeliveryError::Refused(code)) => unavailable(
+                false,
+                SessionErrorCode::SessionErrorCredentialUnavailable,
+                code,
+            ),
+            Err(DeliveryError::InvalidRequest) => unavailable(
+                false,
+                SessionErrorCode::SessionErrorCredentialUnavailable,
+                "invalid_request",
+            ),
+        }
+    }
+
+    /// `CredentialAck`: so o registro auditavel do desfecho; nao ha resposta.
+    async fn credential_ack_step(&self, ack: CredentialAck) -> Step {
+        if self.negotiated_minor >= CREDENTIAL_MIN_MINOR
+            && let Ok(epoch) = i64::try_from(self.epoch)
+        {
+            let _ = record_delivery_ack(&self.database, &self.agent_id, epoch, &ack).await;
+        }
+        Step::Continue
     }
 }
 

@@ -19,8 +19,9 @@ use zeroize::Zeroizing;
 use crate::{
     key_provider::{ClientTlsIdentity, KeyProviderError},
     protocol::{
-        AgentEvent, AgentFrame, AgentHello, PendingEventRef, RenewalRequest, SessionErrorCode,
-        agent_frame, agent_session_client::AgentSessionClient, server_frame,
+        AgentEvent, AgentFrame, AgentHello, CredentialAck, CredentialBundle, CredentialRequest,
+        PendingEventRef, RenewalRequest, SessionErrorCode, agent_frame,
+        agent_session_client::AgentSessionClient, server_frame,
     },
     spool::{OrganizationStore, PendingEvent, SpoolError},
     status_scheduler::StatusSchedule,
@@ -28,7 +29,8 @@ use crate::{
 
 const PROTOCOL_MAJOR: u32 = 1;
 /// 1.1: o AGENT entende os encerramentos tipados do SERVER e a renovacao do certificado.
-const PROTOCOL_MINOR: u32 = 1;
+/// 1.2: recebe credenciais entregues pelo SERVER (03-T10).
+const PROTOCOL_MINOR: u32 = 2;
 const MAX_PENDING_REFERENCES: usize = 10_000;
 const MAX_EVENT_PAYLOAD_BYTES: usize = 64 * 1024;
 
@@ -53,6 +55,21 @@ pub enum RenewalReply {
     },
     /// Recusada (janela fechada, chave repetida, sessao antiga...): a identidade segue como esta.
     Denied { message: String },
+}
+
+/// Desfecho de um pedido de credencial (o conteudo ja foi verificado e gravado por quem o tratou).
+#[derive(Debug, Eq, PartialEq)]
+pub enum CredentialReply {
+    /// O SERVER entregou o pacote; `stored` diz se o AGENT o gravou (o motivo foi no ack).
+    Delivered { stored: bool },
+    /// O SERVER recusou (perfil indisponivel para este AGENT) ou esta temporariamente sem entregar.
+    /// `reason` e o codigo fechado do motivo (`credential_expired`, `not_linked`,
+    /// `local_copy_not_authorized`, ...), vazio quando o SERVER nao o informou.
+    Unavailable {
+        retryable: bool,
+        code: i32,
+        reason: String,
+    },
 }
 
 /// Resultado da sincronizacao de UM store dentro da sessao compartilhada.
@@ -560,6 +577,88 @@ impl AgentSyncClient {
         drop(sender);
         // O SERVER encerra a sessao depois da emissao (ou de recusas demais): nada mais a ler.
         // A emissao ja foi decidida: queda do fluxo depois dela NAO pode descartar a folha.
+        while matches!(response.message().await, Ok(Some(_))) {}
+        Ok(reply)
+    }
+
+    /// Pede UMA credencial ao SERVER numa sessao propria (sem eventos). `handle` recebe o pacote
+    /// (ja entregue pelo SERVER, ainda nao verificado), o verifica, o grava e devolve o
+    /// `CredentialAck` que o SERVER registra; o ack segue pela mesma sessao. Entregar o pacote so ao
+    /// `handle` mantem o segredo fora de qualquer estrutura de vida longa deste cliente.
+    pub async fn request_credential<F, Fut>(
+        &mut self,
+        request: CredentialRequest,
+        handle: F,
+    ) -> Result<CredentialReply, AgentSyncError>
+    where
+        F: FnOnce(CredentialBundle) -> Fut,
+        Fut: std::future::Future<Output = CredentialAck>,
+    {
+        let (sender, receiver) = mpsc::channel(2);
+        sender
+            .send(AgentFrame {
+                body: Some(agent_frame::Body::Hello(AgentHello {
+                    protocol_major: PROTOCOL_MAJOR,
+                    protocol_minor: PROTOCOL_MINOR,
+                    agent_instance_id: self.agent_instance_id.to_vec(),
+                    boot_id: self.current_boot_id.to_vec(),
+                    pending: Vec::new(),
+                    organizations: Vec::new(),
+                    enrollment_token: Vec::new(),
+                })),
+            })
+            .await
+            .map_err(|_| AgentSyncError::UnexpectedFrame)?;
+        let mut response = self
+            .client
+            .stream_session(Request::new(ReceiverStream::new(receiver)))
+            .await?
+            .into_inner();
+        match response.message().await?.and_then(|frame| frame.body) {
+            Some(server_frame::Body::Accepted(accepted))
+                if accepted.protocol_major == PROTOCOL_MAJOR
+                    && accepted.protocol_minor
+                        >= tarantula_contracts::credential_bundle::MIN_PROTOCOL_MINOR
+                    && accepted.protocol_minor <= PROTOCOL_MINOR =>
+            {
+                self.negotiated_minor = accepted.protocol_minor;
+            }
+            Some(server_frame::Body::Rejected(rejection)) => {
+                return Err(AgentSyncError::Rejected {
+                    event_id: String::new(),
+                    code: rejection.code,
+                    retryable: rejection.retryable,
+                });
+            }
+            _ => return Err(AgentSyncError::InvalidAcceptance),
+        }
+        sender
+            .send(AgentFrame {
+                body: Some(agent_frame::Body::CredentialRequest(request)),
+            })
+            .await
+            .map_err(|_| AgentSyncError::UnexpectedFrame)?;
+        let reply = match response.message().await?.and_then(|frame| frame.body) {
+            Some(server_frame::Body::CredentialBundle(bundle)) => {
+                let ack = handle(bundle).await;
+                let stored = ack.stored;
+                sender
+                    .send(AgentFrame {
+                        body: Some(agent_frame::Body::CredentialAck(ack)),
+                    })
+                    .await
+                    .map_err(|_| AgentSyncError::UnexpectedFrame)?;
+                CredentialReply::Delivered { stored }
+            }
+            Some(server_frame::Body::Rejected(rejection)) => CredentialReply::Unavailable {
+                retryable: rejection.retryable,
+                code: rejection.code,
+                reason: rejection.safe_message,
+            },
+            _ => return Err(AgentSyncError::UnexpectedFrame),
+        };
+        drop(sender);
+        // Fechar o fluxo deixa o SERVER processar o ack antes de encerrar a sessao.
         while matches!(response.message().await, Ok(Some(_))) {}
         Ok(reply)
     }
