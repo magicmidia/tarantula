@@ -410,6 +410,7 @@ async fn start_server(database: &TestDatabase, renewal: bool) -> Running {
             authority: Arc::clone(&authority),
             window_seconds: WINDOW,
         }),
+        credential_delivery: None,
     };
     let grpc_task = tokio::spawn(async move {
         agents::serve_with_listener_options(
