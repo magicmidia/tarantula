@@ -182,6 +182,7 @@ RETURNS TABLE (ticket_id bytea, artifact_id bytea, expires_at_unix bigint, alrea
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, tarantula AS $$
 DECLARE
     prior_global text;
+    organization_active boolean;
     asset_present boolean := TRUE;
     existing bytea;
     new_ticket bytea := decode(replace(gen_random_uuid()::text, '-', ''), 'hex');
@@ -205,16 +206,30 @@ BEGIN
     IF NOT tarantula.artifact_agent_bound(target_agent_id, target_organization_id) THEN
         RAISE EXCEPTION 'agent identity or organization binding is inactive' USING ERRCODE = 'PTA01';
     END IF;
+    -- New work needs an ACTIVE organization (DEC-067). A ticket that already exists is accepted work
+    -- (DEC-070/071): `open_artifact_ticket` and `commit_artifact_upload` do not look at the status.
+    --
+    -- Local elevation: `organizations` and `assets` are FORCE-RLS tables whose policies admit only a
+    -- member acting as a user or the global administrator; this routine acts for no user (the AGENT
+    -- is authenticated by certificate), so it raises `tarantula.global_administrator` for the two
+    -- read-only lookups below and restores the previous value BEFORE any write. The setting is
+    -- transaction-local, nothing the caller passes decides it, and the lookups are keyed only by
+    -- the organization and asset ids already validated above.
+    prior_global := current_setting('tarantula.global_administrator', true);
+    PERFORM set_config('tarantula.global_administrator', 'true', true);
+    SELECT organization.status = 'active' INTO organization_active
+    FROM tarantula.organizations organization WHERE organization.id = target_organization_id;
     IF target_asset_id IS NOT NULL THEN
-        prior_global := current_setting('tarantula.global_administrator', true);
-        PERFORM set_config('tarantula.global_administrator', 'true', true);
         SELECT TRUE INTO asset_present FROM tarantula.assets asset
         WHERE asset.organization_id = target_organization_id AND asset.id = target_asset_id
             AND asset.deleted_at IS NULL;
-        PERFORM set_config('tarantula.global_administrator', COALESCE(prior_global, ''), true);
-        IF asset_present IS DISTINCT FROM TRUE THEN
-            RAISE EXCEPTION 'the asset is not available in the organization' USING ERRCODE = 'PTA03';
-        END IF;
+    END IF;
+    PERFORM set_config('tarantula.global_administrator', COALESCE(prior_global, ''), true);
+    IF organization_active IS DISTINCT FROM TRUE THEN
+        RAISE EXCEPTION 'the organization is not active' USING ERRCODE = 'PTA01';
+    END IF;
+    IF target_asset_id IS NOT NULL AND asset_present IS DISTINCT FROM TRUE THEN
+        RAISE EXCEPTION 'the asset is not available in the organization' USING ERRCODE = 'PTA03';
     END IF;
 
     expires := clock_timestamp() + make_interval(secs => target_ttl_seconds);
