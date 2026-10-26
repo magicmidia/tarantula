@@ -57,6 +57,7 @@ async fn scene() -> Option<Scene> {
     let agent = env.agent(&org).await;
     let asset = env.asset(&org, "active", &[]).await;
     let profile = profile_in(&env, &org, &asset, None).await;
+    set_policy(&env, &org, true).await;
     Some(Scene {
         env,
         org,
@@ -64,6 +65,18 @@ async fn scene() -> Option<Scene> {
         asset,
         profile,
     })
+}
+
+/// The organization's authorization of local copies (DEC-021): the default is none.
+async fn set_policy(env: &Env, org: &str, allowed: bool) {
+    let mut tx = env.owner().await;
+    sqlx::query("INSERT INTO tarantula.credential_delivery_policy(organization_id,local_copy_allowed) VALUES ($1,$2) ON CONFLICT (organization_id) DO UPDATE SET local_copy_allowed=$2,revision=credential_delivery_policy.revision+1")
+        .bind(org)
+        .bind(allowed)
+        .execute(&mut *tx)
+        .await
+        .expect("policy fixture");
+    tx.commit().await.expect("commit policy");
 }
 
 async fn profile_in(env: &Env, org: &str, asset: &str, expires_in_seconds: Option<i64>) -> String {
@@ -469,13 +482,23 @@ async fn the_database_refuses_everything_that_is_not_a_current_bound_linked_live
         "not_linked",
         "agent_not_current",
         "duplicate_request",
-        "binding_inactive",
     ] {
         assert!(
             reasons.contains(&expected),
             "{expected} missing from {reasons:?}"
         );
     }
+    // A refusal because the AGENT is not bound to the organization (L2) is written under NO
+    // organization, never under the one that was asked about.
+    let mut tx = scene.env.owner().await;
+    let unbound: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM tarantula.audit_events WHERE organization_id IS NULL AND action='credential.delivery_refused' AND details->>'reason'='binding_inactive' AND details->>'agent_instance_id'=encode($1,'hex')",
+    )
+    .bind(&scene.agent)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert!(unbound >= 2, "{unbound}");
     no_secret(
         &audit
             .iter()
@@ -741,4 +764,152 @@ async fn an_acknowledgement_counts_once_and_only_from_the_agent_that_received_th
         record_ack(runtime, &scene.agent, 1, &bad).await,
         Err(DeliveryError::InvalidRequest)
     );
+}
+
+// ---- politica da organizacao (A1), chave invalida (M1), ordem das recusas (L1/L2) ---------------
+
+#[tokio::test]
+async fn nothing_is_delivered_until_an_administrator_authorizes_a_local_copy() {
+    let Some(scene) = scene().await else { return };
+    let delivery = delivery();
+    // A fresh organization has no policy row: the default is "no copy", and the AGENT is refused.
+    let org = scene.env.org("deliver-nopolicy").await;
+    let agent = scene.env.agent(&org).await;
+    let asset = scene.env.asset(&org, "active", &[]).await;
+    let profile = profile_in(&scene.env, &org, &asset, None).await;
+    let other = Scene {
+        env: scene.env,
+        org: org.clone(),
+        agent,
+        asset,
+        profile: profile.clone(),
+    };
+    let refused = Some(DeliveryError::Refused("local_copy_not_authorized"));
+    assert_eq!(
+        ask(&other, &delivery, &asking(), &org, &profile)
+            .await
+            .err(),
+        refused
+    );
+    // Authorizing opens it; forbidding closes it again, for every profile of the organization.
+    set_policy(&other.env, &org, true).await;
+    assert!(
+        ask(&other, &delivery, &asking(), &org, &profile)
+            .await
+            .is_ok()
+    );
+    set_policy(&other.env, &org, false).await;
+    assert_eq!(
+        ask(&other, &delivery, &asking(), &org, &profile)
+            .await
+            .err(),
+        refused
+    );
+    // The refusal is audited with its reason, under the organization the AGENT is bound to.
+    let reasons: Vec<String> = other
+        .env
+        .audit(&org)
+        .await
+        .into_iter()
+        .filter(|(action, _)| action == "credential.delivery_refused")
+        .filter_map(|(_, details)| details["reason"].as_str().map(str::to_owned))
+        .collect();
+    assert_eq!(
+        reasons,
+        ["local_copy_not_authorized", "local_copy_not_authorized"]
+    );
+}
+
+async fn count_rows(env: &Env, sql: &str, org: &str) -> i64 {
+    let mut tx = env.owner().await;
+    sqlx::query_scalar(sqlx::AssertSqlSafe(sql.to_owned()))
+        .bind(org)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn a_key_the_agreement_refuses_consumes_no_request_id_and_leaves_no_trace() {
+    let Some(scene) = scene().await else { return };
+    let delivery = delivery();
+    let request = asking();
+    let ledger = "SELECT count(*) FROM tarantula.credential_deliveries WHERE organization_id=$1";
+    let audit = "SELECT count(*) FROM tarantula.audit_events WHERE organization_id=$1 AND action LIKE 'credential.deliver%'";
+    let (ledger_before, audit_before) = (
+        count_rows(&scene.env, ledger, &scene.org).await,
+        count_rows(&scene.env, audit, &scene.org).await,
+    );
+    // The all-zero point has low order: the agreement fails before the database is touched.
+    let low_order = delivery
+        .bundle_for(
+            &scene.env.db.runtime,
+            &DeliveryRequest {
+                agent_instance_id: &scene.agent,
+                session_epoch: 1,
+                organization_id: &scene.org,
+                credential_id: &scene.profile,
+                request_id: &request.request_id,
+                agent_public_key: &[0_u8; 32],
+            },
+        )
+        .await;
+    assert_eq!(low_order.err(), Some(DeliveryError::InvalidRequest));
+    assert_eq!(
+        (
+            count_rows(&scene.env, ledger, &scene.org).await,
+            count_rows(&scene.env, audit, &scene.org).await
+        ),
+        (ledger_before, audit_before)
+    );
+    // The same request id is still free for a real key.
+    assert!(
+        ask(&scene, &delivery, &request, &scene.org, &scene.profile)
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn an_expired_profile_is_reported_expired_even_when_it_is_also_unlinked() {
+    let Some(scene) = scene().await else { return };
+    let delivery = delivery();
+    let asset = scene.env.asset(&scene.org, "active", &[]).await;
+    let profile = profile_in(&scene.env, &scene.org, &asset, Some(3_600)).await;
+    let mut tx = scene.env.owner().await;
+    sqlx::query("DELETE FROM tarantula.asset_credentials WHERE credential_id=$1")
+        .bind(&profile)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tarantula.credential_profiles SET expires_at=clock_timestamp()-interval '1 second' WHERE id=$1").bind(&profile).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        ask(&scene, &delivery, &asking(), &scene.org, &profile)
+            .await
+            .err(),
+        Some(DeliveryError::Refused("credential_expired"))
+    );
+}
+
+#[tokio::test]
+async fn a_refusal_about_another_organization_is_not_written_into_that_organizations_trail() {
+    let Some(scene) = scene().await else { return };
+    let delivery = delivery();
+    let other_org = scene.env.org("deliver-foreign").await;
+    let other_asset = scene.env.asset(&other_org, "active", &[]).await;
+    let other_profile = profile_in(&scene.env, &other_org, &other_asset, None).await;
+    assert!(
+        ask(&scene, &delivery, &asking(), &other_org, &other_profile)
+            .await
+            .is_err()
+    );
+    let foreign: Vec<_> = scene
+        .env
+        .audit(&other_org)
+        .await
+        .into_iter()
+        .filter(|(a, _)| a.starts_with("credential.deliver"))
+        .collect();
+    assert!(foreign.is_empty(), "{foreign:?}");
 }

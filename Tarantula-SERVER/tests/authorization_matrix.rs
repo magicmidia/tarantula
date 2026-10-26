@@ -104,7 +104,7 @@ fn allowed(role: Role, capability: Capability) -> bool {
         SiteManage | StatusScheduleManage | OperatorGrantManage | MembershipManage => administrator,
         PolicyManage | AuditRead | AgentManage | TransportPolicyManage => administrator,
         // 03-T9: credential profiles are the administrators' to see and to change.
-        CredentialRead | CredentialManage => administrator,
+        CredentialRead | CredentialManage | CredentialPolicyManage => administrator,
         OrganizationManage => role.is_global(),
         CollectionRun | DiscoveryRun | TerminalOpen | ChangeApply => role.holds_grants(),
     }
@@ -325,6 +325,9 @@ enum Endpoint {
     PutOrgTransportPolicy,
     GetAssetTransportPolicy,
     PatchAssetTransportPolicy,
+    /// 03-T10: whether a local copy of the credentials may be delivered. Administrators only.
+    GetCredentialPolicy,
+    PutCredentialPolicy,
 }
 
 const ENDPOINTS: &[Endpoint] = &[
@@ -340,6 +343,8 @@ const ENDPOINTS: &[Endpoint] = &[
     Endpoint::PutOrgTransportPolicy,
     Endpoint::GetAssetTransportPolicy,
     Endpoint::PatchAssetTransportPolicy,
+    Endpoint::GetCredentialPolicy,
+    Endpoint::PutCredentialPolicy,
     Endpoint::ListAgents,
     Endpoint::GetAgent,
     Endpoint::ListAgentBindings,
@@ -429,6 +434,9 @@ impl Endpoint {
             }
             Self::PutOrgTransportPolicy | Self::PatchAssetTransportPolicy => {
                 Capability::TransportPolicyManage
+            }
+            Self::GetCredentialPolicy | Self::PutCredentialPolicy => {
+                Capability::CredentialPolicyManage
             }
             Self::ListOperatorGrants
             | Self::CreateOperatorGrant
@@ -906,6 +914,29 @@ async fn call_for(world: &World, endpoint: Endpoint, org: &str) -> Call {
                     ("If-Match", format!("\"{revision}\"")),
                 ],
                 body: json!({"telnet_enabled": true}),
+            }
+        }
+        Endpoint::GetCredentialPolicy => Call {
+            method: "GET",
+            uri: format!("{base}/credential-policy"),
+            headers: vec![],
+            body: Value::Null,
+        },
+        Endpoint::PutCredentialPolicy => {
+            let mut tx = env.owner().await;
+            let revision: i64 = sqlx::query_scalar("SELECT COALESCE((SELECT revision FROM tarantula.credential_delivery_policy WHERE organization_id=$1),1)")
+                .bind(org)
+                .fetch_one(&mut *tx)
+                .await
+                .expect("credential policy revision");
+            Call {
+                method: "PUT",
+                uri: format!("{base}/credential-policy"),
+                headers: vec![
+                    idem("Idempotency-Key"),
+                    ("If-Match", format!("\"{revision}\"")),
+                ],
+                body: json!({"local_copy_allowed": true}),
             }
         }
         Endpoint::GetAssetTransportPolicy => {

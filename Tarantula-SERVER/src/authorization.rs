@@ -75,6 +75,9 @@ pub enum Capability {
     CredentialRead,
     /// Creating, editing, rotating the secret of, deleting and linking credential profiles.
     CredentialManage,
+    /// Reading and changing whether the SERVER may deliver a local copy of the organization's
+    /// credentials to its AGENTs (03-T10, DEC-021): administrators only.
+    CredentialPolicyManage,
     /// Seeing the transport switches (Telnet) of an organization and of its assets (03-T6): every
     /// member, so an operator can tell why a collection was refused.
     TransportPolicyRead,
@@ -133,6 +136,7 @@ impl Capability {
             Self::AgentManage => "agent.manage",
             Self::CredentialRead => "credential.read",
             Self::CredentialManage => "credential.manage",
+            Self::CredentialPolicyManage => "credential_policy.manage",
             Self::TransportPolicyRead => "transport_policy.read",
             Self::TransportPolicyManage => "transport_policy.manage",
             Self::CollectionRun => "collection.run",
@@ -142,7 +146,7 @@ impl Capability {
         }
     }
 
-    pub const ALL: [Capability; 25] = [
+    pub const ALL: [Capability; 26] = [
         Self::AssetRead,
         Self::AssetCreate,
         Self::AssetUpdate,
@@ -162,6 +166,7 @@ impl Capability {
         Self::AgentManage,
         Self::CredentialRead,
         Self::CredentialManage,
+        Self::CredentialPolicyManage,
         Self::TransportPolicyRead,
         Self::TransportPolicyManage,
         Self::CollectionRun,
@@ -237,6 +242,7 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
             | AgentManage
             | CredentialRead
             | CredentialManage
+            | CredentialPolicyManage
             | TransportPolicyManage,
         )
         | (Operator, AssetCreate | AssetUpdate) => RoleRule::Allowed,

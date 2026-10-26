@@ -81,6 +81,7 @@ fn label(capability: Capability) -> &'static str {
         Capability::AgentManage => "Gerenciar AGENTs (rótulo)",
         Capability::CredentialRead => "Consultar perfis de credencial e vínculos",
         Capability::CredentialManage => "Gerenciar perfis de credencial e vínculos",
+        Capability::CredentialPolicyManage => "Autorizar a cópia local de credenciais nos AGENTs",
         Capability::TransportPolicyRead => "Consultar a política de transporte (Telnet)",
         Capability::TransportPolicyManage => "Gerenciar a política de transporte (Telnet)",
         Capability::CollectionRun => "Executar coletas",

@@ -175,6 +175,10 @@ impl CredentialDelivery {
         {
             return Err(DeliveryError::InvalidRequest);
         }
+        // Revisao Senior M1: the key agreement happens BEFORE the database is touched. An AGENT key
+        // of low order or otherwise invalid is refused here, so it consumes no request id and
+        // leaves no "delivered" row or audit entry behind.
+        let agreement = Agreement::with(request.agent_public_key)?;
         let row: IssueRow = sqlx::query_as(
             "SELECT outcome,kind,username,expires_at_unix,secret_revision,nonce,ciphertext,issued_at_unix,valid_until_unix FROM tarantula.issue_credential_delivery($1,$2,$3,$4,$5,$6)",
         )
@@ -230,7 +234,7 @@ impl CredentialDelivery {
             valid_until_unix_seconds: valid_until,
             ..CredentialBundle::default()
         };
-        self.seal_bundle(&mut bundle, request.agent_public_key, plaintext)?;
+        self.seal_with(agreement, &mut bundle, request.agent_public_key, plaintext)?;
         Ok(bundle)
     }
 
@@ -241,23 +245,22 @@ impl CredentialDelivery {
         &self,
         bundle: &mut CredentialBundle,
         agent_public: &[u8],
+        plaintext: Zeroizing<Vec<u8>>,
+    ) -> Result<(), DeliveryError> {
+        let agreement = Agreement::with(agent_public)?;
+        self.seal_with(agreement, bundle, agent_public, plaintext)
+    }
+
+    fn seal_with(
+        &self,
+        agreement: Agreement,
+        bundle: &mut CredentialBundle,
+        agent_public: &[u8],
         mut plaintext: Zeroizing<Vec<u8>>,
     ) -> Result<(), DeliveryError> {
         let rng = SystemRandom::new();
-        let private =
-            EphemeralPrivateKey::generate(&X25519, &rng).map_err(|_| DeliveryError::Unavailable)?;
-        let server_public = private
-            .compute_public_key()
-            .map_err(|_| DeliveryError::Unavailable)?;
-        bundle.server_public_key = server_public.as_ref().to_vec();
-        let info = kdf_info(&bundle.server_public_key, agent_public);
-        let key = agreement::agree_ephemeral(
-            private,
-            &UnparsedPublicKey::new(&X25519, agent_public),
-            |shared| derive_key(shared, &info),
-        )
-        // A low-order or malformed AGENT key makes the agreement fail: nothing is sealed.
-        .map_err(|_| DeliveryError::InvalidRequest)??;
+        bundle.server_public_key = agreement.server_public;
+        let key = agreement.key;
         let mut nonce = [0_u8; NONCE_LEN];
         rng.fill(&mut nonce)
             .map_err(|_| DeliveryError::Unavailable)?;
@@ -280,6 +283,33 @@ impl CredentialDelivery {
             &bundle.ciphertext,
         ));
         Ok(())
+    }
+}
+
+/// The key agreement of one delivery: the SERVER's ephemeral key pair against the AGENT's key, and
+/// the AES key derived from it. A malformed or low-order AGENT key fails here.
+struct Agreement {
+    server_public: Vec<u8>,
+    key: LessSafeKey,
+}
+
+impl Agreement {
+    fn with(agent_public: &[u8]) -> Result<Self, DeliveryError> {
+        let private = EphemeralPrivateKey::generate(&X25519, &SystemRandom::new())
+            .map_err(|_| DeliveryError::Unavailable)?;
+        let server_public = private
+            .compute_public_key()
+            .map_err(|_| DeliveryError::Unavailable)?
+            .as_ref()
+            .to_vec();
+        let info = kdf_info(&server_public, agent_public);
+        let key = agreement::agree_ephemeral(
+            private,
+            &UnparsedPublicKey::new(&X25519, agent_public),
+            |shared| derive_key(shared, &info),
+        )
+        .map_err(|_| DeliveryError::InvalidRequest)??;
+        Ok(Self { server_public, key })
     }
 }
 
@@ -339,6 +369,7 @@ fn refusal_code(outcome: &str) -> &'static str {
     match outcome {
         "agent_not_current" => "agent_not_current",
         "binding_inactive" => "binding_inactive",
+        "local_copy_not_authorized" => "local_copy_not_authorized",
         "credential_unavailable" => "credential_unavailable",
         "credential_expired" => "credential_expired",
         "not_linked" => "not_linked",

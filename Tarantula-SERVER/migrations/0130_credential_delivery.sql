@@ -4,19 +4,76 @@
 --     (a request id is used once). It records WHO got WHAT revision and until when, and later the
 --     AGENT's acknowledgement. It never holds a secret, a key or a ciphertext. Only the owner role
 --     (the routines below, never `tarantula_runtime`) reaches it.
+--   * `credential_delivery_policy`: what the organization authorized (DEC-021: a local copy is never
+--     presumed). One row per organization, created by the first write; no row means the default
+--     `local_copy_allowed = false` at revision 1, and with it NO delivery happens. Read by members,
+--     written by administrators only (the API is `credential_policy.rs`).
 --   * `issue_credential_delivery`: the ONLY path by which the SERVER process reads the ciphertext
 --     of a secret for delivery. It refuses (and audits the refusal) unless the AGENT is the current
 --     session of an active identity, bound to the organization, the organization is active, the
---     profile exists, is not deleted, not expired, and some asset that is not deleted links to it.
---     The ciphertext is opened by the SERVER with the credential key AFTER this returns; the database
---     never sees a plaintext. The contract of 03-T9 foresaw `SELECT (nonce, ciphertext)` for the
---     runtime role; a definer routine is narrower (the runtime still cannot read the column, and
---     every read is bound to an authorized delivery and an audit row), so no column grant is made.
+--     organization authorized local copies, the profile exists, is not deleted, not expired, and
+--     some asset that is not deleted links to it. The ciphertext is opened by the SERVER with the
+--     credential key AFTER this returns; the database never sees a plaintext. The contract of 03-T9
+--     foresaw `SELECT (nonce, ciphertext)` for the runtime role; a definer routine is narrower
+--     (the runtime still cannot read the column), so no column grant is made.
+--     LIMITS (assumed, Revisao Senior M3): the audit and the ledger are best effort evidence written by
+--     the SERVER's own runtime; they do not resist a rollback or a rewrite by that same runtime. A
+--     runtime that is compromised AND holds the credential key and the signing key, and presents a
+--     valid agent id and session epoch, obtains the secrets of the organizations that agent is
+--     actively bound to (inside those organizations every linked profile is reachable: there is no
+--     agent-to-asset relation yet, see the contract).
 --   * `record_credential_delivery_ack`: the AGENT's report of the outcome, accepted only from the
 --     AGENT the bundle was issued to, once.
 --   * Audit rows (no user actor, DEC-105): `credential.delivered`, `credential.delivery_refused`,
 --     `credential.delivery_acked`, `credential.delivery_rejected_by_agent`. Details: ids, revision,
 --     validity and a reason CODE; never a secret.
+
+CREATE TABLE tarantula.credential_delivery_policy (
+    organization_id text PRIMARY KEY REFERENCES tarantula.organizations(id),
+    local_copy_allowed boolean NOT NULL DEFAULT false,
+    -- 1 is the virtual default; a stored row starts at 2 (the same convention as the transport policy).
+    revision bigint NOT NULL DEFAULT 2 CHECK (revision > 1),
+    updated_by text REFERENCES tarantula.users(id),
+    updated_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+
+CREATE FUNCTION tarantula.credential_delivery_policy_guard() RETURNS trigger
+LANGUAGE plpgsql SET search_path = pg_catalog, tarantula AS $$
+BEGIN
+    IF NEW.revision <> OLD.revision + 1 THEN
+        RAISE EXCEPTION 'the policy revision only advances by one' USING ERRCODE = '42501';
+    END IF;
+    RETURN NEW;
+END
+$$;
+CREATE TRIGGER credential_delivery_policy_guard BEFORE UPDATE ON tarantula.credential_delivery_policy
+    FOR EACH ROW EXECUTE FUNCTION tarantula.credential_delivery_policy_guard();
+
+ALTER TABLE tarantula.credential_delivery_policy ENABLE ROW LEVEL SECURITY;
+ALTER TABLE tarantula.credential_delivery_policy FORCE ROW LEVEL SECURITY;
+CREATE POLICY credential_delivery_policy_read ON tarantula.credential_delivery_policy FOR SELECT USING (
+    tarantula.is_global_administrator()
+    OR (
+        organization_id = tarantula.current_organization_id()
+        AND EXISTS (
+            SELECT 1 FROM tarantula.organizations organization
+            JOIN tarantula.memberships membership ON membership.organization_id = organization.id
+            WHERE organization.id = credential_delivery_policy.organization_id
+                AND organization.status = 'active'
+                AND membership.user_id = tarantula.current_user_id()
+                AND membership.status = 'active'
+        )
+    )
+);
+CREATE POLICY credential_delivery_policy_insert ON tarantula.credential_delivery_policy FOR INSERT
+    WITH CHECK (tarantula.is_organization_administrator(organization_id));
+CREATE POLICY credential_delivery_policy_update ON tarantula.credential_delivery_policy FOR UPDATE
+    USING (tarantula.is_organization_administrator(organization_id))
+    WITH CHECK (tarantula.is_organization_administrator(organization_id));
+REVOKE ALL ON tarantula.credential_delivery_policy FROM PUBLIC, tarantula_runtime;
+GRANT SELECT, INSERT ON tarantula.credential_delivery_policy TO tarantula_runtime;
+GRANT UPDATE (local_copy_allowed, revision, updated_by, updated_at)
+    ON tarantula.credential_delivery_policy TO tarantula_runtime;
 
 CREATE TABLE tarantula.credential_deliveries (
     request_id bytea PRIMARY KEY CHECK (octet_length(request_id) = 16),
@@ -78,7 +135,7 @@ DECLARE
     moment timestamptz := clock_timestamp();
     agent_ok boolean;
     binding_ok boolean;
-    organization_known boolean;
+    copy_allowed boolean;
     profile record;
     verdict text;
     until_ts timestamptz;
@@ -103,8 +160,9 @@ BEGIN
                    WHERE binding.agent_instance_id = target_agent_id
                        AND binding.organization_id = target_organization_id
                        AND binding.status = 'active' AND organization.status = 'active'),
-           EXISTS (SELECT 1 FROM tarantula.organizations organization WHERE organization.id = target_organization_id)
-    INTO agent_ok, binding_ok, organization_known;
+           COALESCE((SELECT policy.local_copy_allowed FROM tarantula.credential_delivery_policy policy
+                     WHERE policy.organization_id = target_organization_id), false)
+    INTO agent_ok, binding_ok, copy_allowed;
     SELECT p.kind AS kind, p.username AS username, p.expires_at AS expires_at, p.secret_revision AS secret_revision,
            s.nonce AS nonce, s.ciphertext AS ciphertext,
            EXISTS (SELECT 1 FROM tarantula.asset_credentials link
@@ -124,6 +182,8 @@ BEGIN
         verdict := 'agent_not_current';
     ELSIF NOT binding_ok THEN
         verdict := 'binding_inactive';
+    ELSIF NOT copy_allowed THEN
+        verdict := 'local_copy_not_authorized';
     ELSIF profile.kind IS NULL THEN
         verdict := 'credential_unavailable';
     ELSIF profile.expires_at IS NOT NULL AND profile.expires_at <= moment THEN
@@ -142,7 +202,7 @@ BEGIN
 
     IF verdict IS NOT NULL THEN
         INSERT INTO tarantula.audit_events (actor_user_id, organization_id, action, outcome, correlation_id, details)
-        VALUES (NULL, CASE WHEN organization_known THEN target_organization_id END,
+        VALUES (NULL, CASE WHEN binding_ok THEN target_organization_id END,
                 'credential.delivery_refused', 'denied', encode(target_request_id, 'hex'),
                 jsonb_build_object('agent_instance_id', encode(target_agent_id, 'hex'),
                                    'organization_id', target_organization_id,

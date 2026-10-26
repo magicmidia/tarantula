@@ -154,6 +154,7 @@ pub fn router(state: AppState) -> Router {
         .nest("/api/v1", crate::sessions::routes())
         .nest("/api/v1", crate::sites::routes())
         .nest("/api/v1", crate::transport_policy::routes())
+        .nest("/api/v1", crate::credential_policy::routes())
         .nest("/api/v1", crate::users::routes())
         // Keep these two LAST: `method_not_allowed_fallback` applies only to the routes registered
         // before it, so a route added below this line would answer 405 with an empty body.
