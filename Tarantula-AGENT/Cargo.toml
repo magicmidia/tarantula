@@ -40,6 +40,8 @@ windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Secu
 
 [dev-dependencies]
 tempfile = "=3.27.0"
+# 03-T4: `start_paused` torna os testes de prazo deterministas e instantaneos.
+tokio = { version = "=1.53.3", features = ["test-util"] }
 tarantula-server = { path = "../Tarantula-SERVER" }
 tokio-stream = { version = "=0.1.19", features = ["net"] }
 tonic = { version = "=0.14.6", default-features = false, features = ["transport", "tls-ring", "router", "codegen"] }

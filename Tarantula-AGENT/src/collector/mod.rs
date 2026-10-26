@@ -6,7 +6,8 @@
 //! * todo teto e finito: bytes, linhas, paginas, tempo do passo e do fluxo; estouro e erro tipado
 //!   (`CollectError`) e o resultado parcial volta DENTRO de `CollectFailure`, nunca como sucesso;
 //! * nenhuma credencial entra em erro, log de passos ou `Debug`; valores de `password` e
-//!   `enable_secret` sao apagados (`*`) de TODA saida retida, inclusive a bruta;
+//!   `enable_secret` (6 caracteres ou mais) sao trocados por `********` de TODA saida retida,
+//!   inclusive a bruta;
 //! * so se interpola `{{nome}}`: credenciais em fluxos, parametros tipados (via `Param::accepts`)
 //!   em comandos de acao; o resultado nunca contem controle nem quebra de linha.
 
@@ -41,6 +42,12 @@ pub enum TransportError {
 
 /// Sessao de texto (SSH ou Telnet) vista pelo motor. Quem implementa NUNCA registra os argumentos
 /// de `send_line` (podem ser senhas) e acrescenta o fim de linha proprio do protocolo.
+///
+/// **Cancel-safety (obrigatoria):** o motor impoe os prazos por conta propria e descarta (`drop`)
+/// o futuro de qualquer metodo que passe do prazo; cancelar `read_chunk` nunca pode perder bytes
+/// ja recebidos do equipamento (eles tem de ficar no transporte para a leitura seguinte) e
+/// cancelar `send_line`/`send_key` nao pode deixar a sessao em estado inconsistente. Depois de
+/// qualquer erro o motor abandona a sessao.
 pub trait Transport: Send {
     /// Envia `line` seguida do fim de linha do transporte.
     fn send_line(&mut self, line: &str) -> impl Future<Output = Result<(), TransportError>> + Send;
@@ -50,6 +57,9 @@ pub trait Transport: Send {
 
     /// Devolve ate `max_bytes` bytes (pelo menos 1) ou `Timeout` depois de `timeout`; `Closed` no
     /// fim da sessao. A busca por prompt/padrao e do motor (ele precisa ver bytes parciais).
+    /// **Deve ser cancel-safe** (ver o trait). O motor nao confia no relogio do transporte: um
+    /// `Timeout` devolvido antes de `timeout` ter passado (no relogio do motor) e tratado como
+    /// leitura perdida e a leitura e repetida com o tempo restante.
     fn read_chunk(
         &mut self,
         max_bytes: usize,
@@ -177,8 +187,13 @@ pub struct Capture {
     pub name: String,
     /// `false` na captura interrompida por um erro (saida PARCIAL).
     pub complete: bool,
-    /// Bytes recebidos na captura (eco, prompt, marcas de pagina, ANSI), com credenciais apagadas.
+    /// Bytes recebidos na captura (eco, prompt, marcas de pagina, ANSI), com credenciais trocadas
+    /// por `********` e, se a captura foi interrompida, tambem o sufixo que seja prefixo delas.
     pub raw: Vec<u8>,
+    /// Quantos trechos de credencial conhecida foram trocados (bruta, normalizada e sanitizada).
+    /// Diferente de zero = o texto retido NAO e o que o equipamento enviou (a restauracao futura,
+    /// OND-04, deve recusar uma captura alterada).
+    pub scrubbed: u32,
     /// Sem ANSI/controles, fim de linha unico, sem eco/prompt/marcas de pagina, sem espaco final,
     /// sem linhas volateis e sem linhas em branco nas pontas. Cada linha termina em `\n`.
     pub normalized: String,
@@ -191,9 +206,10 @@ impl fmt::Debug for Capture {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
             formatter,
-            "Capture({} complete={} raw={}B normalized={}B sanitized={}B {:?})",
+            "Capture({} complete={} scrubbed={} raw={}B normalized={}B sanitized={}B {:?})",
             self.name,
             self.complete,
+            self.scrubbed,
             self.raw.len(),
             self.normalized.len(),
             self.sanitized.len(),
@@ -222,6 +238,9 @@ pub struct StepRecord {
     pub pages: u32,
     pub elapsed_ms: u64,
     pub error: Option<&'static str>,
+    /// Aviso sem dado sensivel (`short_secret_not_scrubbed`: ha credencial curta demais para ser
+    /// apagada por valor; so as regras `sanitization` do modelo a protegem).
+    pub note: Option<&'static str>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -267,28 +286,32 @@ pub enum Sent {
     Key(String),
 }
 
-/// Passo do roteiro de um `FakeTransport`.
+/// Passo do roteiro de um `FakeTransport`. O tempo e o do runtime do tokio (nos testes,
+/// `start_paused`: sleeps instantaneos e deterministicos).
 #[derive(Debug, Clone)]
 pub enum Event {
     /// Bytes que o "equipamento" envia (quebrados conforme `max_bytes` do pedido de leitura).
     Data(Vec<u8>),
-    /// Uma leitura expira (silencio) e o roteiro segue.
+    /// Silencio: a leitura espera o `timeout` PEDIDO e expira (como um transporte correto).
     Quiet,
+    /// Transporte defeituoso: devolve `Timeout` na hora, sem esperar o prazo pedido.
+    EarlyTimeout,
     /// A sessao e encerrada.
     Eof,
     /// A leitura nunca retorna (prova que o motor impoe o prazo sozinho).
     Stall,
     /// O mesmo bloco para sempre (prova dos tetos).
     Endless(Vec<u8>),
-    /// Espera real antes de seguir (prova do tempo total).
+    /// Pausa do equipamento (ignora o prazo pedido; o motor a cancela se passar do dele).
     Delay(Duration),
-    /// Nada mais e entregue ate o motor ter enviado `n` itens (linhas + teclas) no total.
+    /// Nada mais e entregue ate o motor ter enviado `n` itens (linhas + teclas) no total; ate la
+    /// as leituras esperam o prazo e expiram.
     AfterSends(usize),
 }
 
 /// Transporte roteirizado para testes. Fica no crate (e nao em `cfg(test)`) para os testes de
-/// integracao e para os testes dos transportes reais reusarem. Esgotado o roteiro, toda leitura
-/// expira (`Timeout`) sem esperar.
+/// integracao e para os testes dos transportes reais reusarem. Esgotado o roteiro, o equipamento
+/// fica em silencio (cada leitura espera o prazo pedido e expira).
 #[derive(Debug, Default)]
 pub struct FakeTransport {
     script: VecDeque<Event>,
@@ -305,7 +328,11 @@ impl FakeTransport {
         }
     }
 
-    async fn next_read(&mut self, max: usize) -> Result<Vec<u8>, TransportError> {
+    async fn next_read(
+        &mut self,
+        max: usize,
+        timeout: Duration,
+    ) -> Result<Vec<u8>, TransportError> {
         if !self.pending.is_empty() {
             let mut pending = std::mem::take(&mut self.pending);
             let out = take(&mut pending, max);
@@ -314,7 +341,16 @@ impl FakeTransport {
         }
         loop {
             match self.script.front().cloned() {
-                None | Some(Event::Quiet) => {
+                None => {
+                    tokio::time::sleep(timeout).await;
+                    return Err(TransportError::Timeout);
+                }
+                Some(Event::Quiet) => {
+                    tokio::time::sleep(timeout).await;
+                    self.script.pop_front();
+                    return Err(TransportError::Timeout);
+                }
+                Some(Event::EarlyTimeout) => {
                     self.script.pop_front();
                     return Err(TransportError::Timeout);
                 }
@@ -325,11 +361,12 @@ impl FakeTransport {
                     return Ok(take(&mut block, max));
                 }
                 Some(Event::Delay(wait)) => {
-                    self.script.pop_front();
                     tokio::time::sleep(wait).await;
+                    self.script.pop_front();
                 }
                 Some(Event::AfterSends(n)) => {
                     if self.sent.len() < n {
+                        tokio::time::sleep(timeout).await;
                         return Err(TransportError::Timeout);
                     }
                     self.script.pop_front();
@@ -367,9 +404,9 @@ impl Transport for FakeTransport {
     async fn read_chunk(
         &mut self,
         max_bytes: usize,
-        _timeout: Duration,
+        timeout: Duration,
     ) -> Result<Vec<u8>, TransportError> {
-        self.next_read(max_bytes).await
+        self.next_read(max_bytes, timeout).await
     }
 
     async fn close(&mut self) {

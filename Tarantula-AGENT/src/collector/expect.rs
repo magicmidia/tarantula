@@ -3,10 +3,11 @@
 //! Regras (a saida do equipamento e hostil):
 //! * so a LINHA EM ANDAMENTO (depois do ultimo `\n`) pode ser prompt: texto parecido com o prompt
 //!   no meio de uma linha, ou numa linha ja terminada, nunca encerra o passo;
-//! * o padrao do modelo e exigido ATE O FIM da linha em andamento (`(?:fonte)\z`), renderizada
-//!   como um terminal a mostraria (sem ANSI; `\r`/`\b` aplicados) e limitada a `TAIL_WINDOW` bytes;
-//! * um casamento e apenas provisorio: o motor espera `settle` sem novos bytes antes de aceitar
-//!   (um prompt falso partido entre duas leituras e seguido de mais texto continua o passo).
+//! * o padrao do modelo precisa casar a linha em andamento INTEIRA (`\A(?:fonte)\z`), renderizada
+//!   como um terminal a mostraria (sem ANSI; `\r`/`\b` aplicados). Uma linha mais longa que
+//!   `TAIL_WINDOW` bytes nunca e prompt;
+//! * um casamento e apenas provisorio: o motor espera `settle` (relogio do proprio motor) sem novos
+//!   bytes antes de aceitar.
 
 use regex::{Regex, RegexBuilder};
 use tarantula_device_model::limits;
@@ -16,9 +17,14 @@ use super::{CollectError, normalize};
 /// Bytes da linha em andamento examinados a cada leitura (um prompt tem dezenas de bytes).
 pub(crate) const TAIL_WINDOW: usize = 1024;
 
-/// Padrao do modelo exigido no fim da linha em andamento, com os mesmos tetos do contrato.
-pub(crate) fn anchored_end(source: &str) -> Result<Regex, CollectError> {
-    RegexBuilder::new(&format!("(?:{source})\\z"))
+/// Substituto de um segredo apagado: tamanho FIXO (o comprimento da senha nao vaza).
+pub(crate) const SCRUB_MARK: &[u8] = b"********";
+/// Segredos menores nao sao apagados por valor (apagariam trechos comuns do texto).
+pub(crate) const MIN_SCRUB_CHARS: usize = 6;
+
+/// Padrao do modelo exigido sobre a linha em andamento inteira, com os tetos do contrato.
+pub(crate) fn anchored_line(source: &str) -> Result<Regex, CollectError> {
+    RegexBuilder::new(&format!("\\A(?:{source})\\z"))
         .size_limit(limits::REGEX_SIZE_LIMIT)
         .dfa_size_limit(limits::REGEX_DFA_SIZE_LIMIT)
         .nest_limit(limits::REGEX_NEST_LIMIT)
@@ -70,10 +76,18 @@ impl Reader {
         }
     }
 
+    fn line_begin(&self) -> usize {
+        self.line_start.max(self.scan_from)
+    }
+
     fn tail_start(&self) -> usize {
-        self.line_start
-            .max(self.scan_from)
+        self.line_begin()
             .max(self.buf.len().saturating_sub(TAIL_WINDOW))
+    }
+
+    /// A linha em andamento nao cabe na janela: so o fim dela seria examinado.
+    pub(crate) fn tail_truncated(&self) -> bool {
+        self.tail_start() > self.line_begin()
     }
 
     /// Linha em andamento como o terminal a mostraria.
@@ -81,27 +95,22 @@ impl Reader {
         normalize::render_tail(&self.buf[self.tail_start()..])
     }
 
-    /// Registra que uma tecla de pagina foi enviada: a area examinada recomeca depois dela. Se a
-    /// linha em andamento e SO a marca, o trecho sai da representacao normalizada.
-    pub(crate) fn page_sent(&mut self, marker: &Regex) {
-        let start = self.tail_start();
-        let tail = self.tail_text();
-        let shown = tail.trim_start();
-        if marker
-            .find(shown)
-            .is_some_and(|found| found.start() == 0 && found.end() == shown.len())
-        {
-            self.cuts.push((start, self.buf.len()));
-        }
+    /// Registra que uma tecla de pagina foi enviada para a marca que ocupa a linha em andamento
+    /// inteira: o trecho sai da representacao normalizada e a area examinada recomeca depois dele.
+    pub(crate) fn page_sent(&mut self) {
+        self.cuts.push((self.tail_start(), self.buf.len()));
         self.scan_from = self.buf.len();
     }
 }
 
-/// Apaga (`*`, mesmo tamanho) cada ocorrencia de `needle` em `buf`; KMP: linear, sem copiar o
-/// segredo para estruturas auxiliares.
-pub(crate) fn scrub_in_place(buf: &mut [u8], needle: &[u8]) {
+/// Troca cada ocorrencia de `needle` em `buf` por `SCRUB_MARK` (ocorrencias que se tocam ou se
+/// sobrepoem viram uma so marca). Com `partial_suffix`, o sufixo de `buf` que seja prefixo de
+/// `needle` tambem sai (uma saida interrompida pode ter cortado o segredo no meio). KMP: linear e
+/// sem copiar o segredo para estruturas auxiliares. Devolve o novo texto e quantos trechos foram
+/// trocados.
+pub(crate) fn scrub(buf: Vec<u8>, needle: &[u8], partial_suffix: bool) -> (Vec<u8>, u32) {
     if needle.is_empty() {
-        return;
+        return (buf, 0);
     }
     let mut fail = vec![0_usize; needle.len()];
     let mut k = 0;
@@ -114,9 +123,16 @@ pub(crate) fn scrub_in_place(buf: &mut [u8], needle: &[u8]) {
         }
         fail[i] = k;
     }
+    let mut spans: Vec<(usize, usize)> = Vec::new();
+    let mut count = 0_u32;
+    fn add(start: usize, end: usize, spans: &mut Vec<(usize, usize)>) {
+        match spans.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => spans.push((start, end)),
+        }
+    }
     k = 0;
-    for i in 0..buf.len() {
-        let byte = buf[i];
+    for (i, &byte) in buf.iter().enumerate() {
         while k > 0 && needle[k] != byte {
             k = fail[k - 1];
         }
@@ -124,10 +140,27 @@ pub(crate) fn scrub_in_place(buf: &mut [u8], needle: &[u8]) {
             k += 1;
         }
         if k == needle.len() {
-            buf[i + 1 - k..=i].fill(b'*');
+            add(i + 1 - k, i + 1, &mut spans);
+            count = count.saturating_add(1);
             k = fail[k - 1];
         }
     }
+    if partial_suffix && k > 0 {
+        add(buf.len() - k, buf.len(), &mut spans);
+        count = count.saturating_add(1);
+    }
+    if spans.is_empty() {
+        return (buf, 0);
+    }
+    let mut out = Vec::with_capacity(buf.len() + SCRUB_MARK.len());
+    let mut from = 0;
+    for (start, end) in spans {
+        out.extend_from_slice(&buf[from..start]);
+        out.extend_from_slice(SCRUB_MARK);
+        from = end;
+    }
+    out.extend_from_slice(&buf[from..]);
+    (out, count)
 }
 
 #[cfg(test)]
@@ -136,7 +169,7 @@ mod tests {
 
     #[test]
     fn only_the_unfinished_line_can_be_a_prompt() {
-        let prompt = anchored_end("[A-Za-z0-9_-]+# ?$").expect("regex");
+        let prompt = anchored_line("[A-Za-z0-9_-]+# ?$").expect("regex");
         let mut reader = Reader::new(true);
         reader.push(b"line with SW1# inside\r\nSW1#\r\n");
         assert!(!prompt.is_match(&reader.tail_text()));
@@ -147,20 +180,40 @@ mod tests {
     }
 
     #[test]
-    fn the_pattern_must_reach_the_end_of_the_line() {
-        let more = anchored_end("--More--").expect("regex");
+    fn the_pattern_must_cover_the_whole_unfinished_line() {
+        let more = anchored_line("--More--").expect("regex");
+        let prompt = anchored_line("[A-Za-z0-9_-]+# ?$").expect("regex");
         let mut reader = Reader::new(true);
         reader.push(b"--More-- and then text");
-        assert!(!more.is_match(&reader.tail_text()));
+        assert!(!more.is_match(&reader.tail_text()), "texto depois da marca");
+        let mut reader = Reader::new(true);
+        reader.push(b"interface description SW1#");
+        assert!(
+            !prompt.is_match(&reader.tail_text()),
+            "texto antes do prompt: nao e o prompt"
+        );
+        reader.push(b"\r\nSW1# ");
+        assert!(prompt.is_match(&reader.tail_text()));
     }
 
     #[test]
-    fn page_markers_alone_on_their_line_are_cut_and_scanning_restarts() {
-        let more = anchored_end("--More--").expect("regex");
+    fn a_line_longer_than_the_window_is_never_a_prompt_candidate() {
+        let mut reader = Reader::new(true);
+        reader.push(&vec![b'a'; TAIL_WINDOW * 2]);
+        reader.push(b"# ");
+        assert!(reader.tail_truncated());
+        let mut reader = Reader::new(true);
+        reader.push(&vec![b'a'; TAIL_WINDOW - 10]);
+        assert!(!reader.tail_truncated());
+    }
+
+    #[test]
+    fn page_markers_are_cut_and_scanning_restarts() {
+        let more = anchored_line("--More--").expect("regex");
         let mut reader = Reader::new(true);
         reader.push(b"a\r\n--More--");
         assert!(more.is_match(&reader.tail_text()));
-        reader.page_sent(&more);
+        reader.page_sent();
         assert_eq!(reader.cuts, vec![(3, 11)]);
         assert_eq!(reader.tail_text(), "");
         reader.push(b"\x08\x08b\r\n");
@@ -177,16 +230,42 @@ mod tests {
         assert_eq!(reader.bytes, 50_000);
     }
 
+    fn scrubbed(text: &[u8], needle: &[u8], partial: bool) -> (String, u32) {
+        let (out, count) = scrub(text.to_vec(), needle, partial);
+        (String::from_utf8(out).expect("utf8"), count)
+    }
+
     #[test]
-    fn scrub_covers_overlaps_chunks_and_nothing_else() {
-        let mut buf = b"xxsecretsecretyy aaa".to_vec();
-        scrub_in_place(&mut buf, b"secret");
-        assert_eq!(buf, b"xx************yy aaa");
-        let mut buf = b"aaaa".to_vec();
-        scrub_in_place(&mut buf, b"aa");
-        assert_eq!(buf, b"****");
-        let mut buf = b"abc".to_vec();
-        scrub_in_place(&mut buf, b"");
-        assert_eq!(buf, b"abc");
+    fn scrub_uses_a_fixed_mark_and_merges_touching_matches() {
+        assert_eq!(
+            scrubbed(b"xxsecretsecretyy aaa", b"secret", false),
+            ("xx********yy aaa".to_owned(), 2)
+        );
+        assert_eq!(
+            scrubbed(b"a secret b", b"secret", false).0,
+            "a ******** b",
+            "o tamanho da marca nao depende do segredo"
+        );
+        assert_eq!(
+            scrubbed(b"aaaaaaa", b"aaaa", false),
+            ("********".to_owned(), 4)
+        );
+        assert_eq!(scrubbed(b"abc", b"", false), ("abc".to_owned(), 0));
+        assert_eq!(
+            scrubbed(b"nothing", b"secret", true),
+            ("nothing".to_owned(), 0)
+        );
+    }
+
+    #[test]
+    fn a_cut_off_secret_at_the_end_is_scrubbed_only_when_asked() {
+        assert_eq!(
+            scrubbed(b"ok pw-S3c", b"pw-S3cr3t", true),
+            ("ok ********".to_owned(), 1)
+        );
+        assert_eq!(scrubbed(b"ok pw-S3c", b"pw-S3cr3t", false).0, "ok pw-S3c");
+        assert_eq!(scrubbed(b"ok p", b"pw-S3cr3t", true).0, "ok ********");
+        // sufixo que NAO e prefixo do segredo
+        assert_eq!(scrubbed(b"ok S3c", b"pw-S3cr3t", true).0, "ok S3c");
     }
 }

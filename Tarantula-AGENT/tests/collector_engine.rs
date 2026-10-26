@@ -8,7 +8,7 @@ use std::time::Duration;
 use collector_support::*;
 use serde_json::{Value, json};
 use tarantula_agent::collector::{
-    CollectError, Credentials, Event, LimitKind, Phase, Sent, Status, TransportError,
+    CollectError, Credentials, EngineConfig, Event, LimitKind, Phase, Sent, Status, TransportError,
 };
 
 fn show_version_fixture() -> String {
@@ -21,7 +21,7 @@ fn version_script(output: &str) -> Vec<Event> {
     script
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_full_flow_yields_three_representations_facts_and_a_clean_log() {
     let published = publish(&base_model());
     let (result, sent) = run(
@@ -65,6 +65,8 @@ async fn a_full_flow_yields_three_representations_facts_and_a_clean_log() {
     assert_eq!(ops[0], (Phase::SessionInit, "send"));
     assert_eq!(ops[7], (Phase::Flow, "capture"));
     assert_eq!(outcome.steps_log[2].detail, "<secret>");
+    assert_eq!(capture.scrubbed, 0, "nada foi trocado numa coleta limpa");
+    assert!(outcome.steps_log.iter().all(|r| r.note.is_none()));
     assert!(outcome.steps_log.iter().all(|r| r.error.is_none()));
     assert_no_secret("Debug do resultado", &format!("{outcome:?}"));
     assert_eq!(
@@ -79,7 +81,7 @@ async fn a_full_flow_yields_three_representations_facts_and_a_clean_log() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn session_init_runs_once_per_session() {
     let published = publish(&base_model());
     let mut script = version_script(&show_version_fixture());
@@ -100,7 +102,7 @@ async fn session_init_runs_once_per_session() {
     assert_eq!(second.facts["firmware"], "9.9");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_same_output_always_has_the_same_hashes_whatever_the_line_endings_or_ansi() {
     let published = publish(&base_model());
     let body = "alpha\nbeta  \n\ngamma";
@@ -148,7 +150,7 @@ fn variants_first(body: &str) -> Vec<u8> {
         .into_bytes()
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_partial_result_is_an_error_never_a_complete_collection() {
     let published = publish(&base_model());
     // O equipamento fecha a sessao no meio da saida.
@@ -186,7 +188,7 @@ async fn a_partial_result_is_an_error_never_a_complete_collection() {
     assert!(!failure.partial.captures[0].complete);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn text_that_looks_like_the_prompt_in_the_middle_of_a_line_does_not_end_the_step() {
     let published = publish(&base_model());
     let mut script = login_script();
@@ -205,7 +207,7 @@ async fn text_that_looks_like_the_prompt_in_the_middle_of_a_line_does_not_end_th
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_prompt_pattern_must_reach_the_end_of_the_line() {
     let published = publish(&base_model());
     let mut script = login_script();
@@ -222,7 +224,7 @@ async fn the_prompt_pattern_must_reach_the_end_of_the_line() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn pagination_sends_the_key_per_page_and_leaves_no_trace_in_the_normalized_text() {
     let published = publish(&without_init_model());
     let paged = vec![
@@ -257,7 +259,7 @@ fn without_init_model() -> Value {
     without_init(base_model())
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_marker_inside_a_longer_line_is_not_a_page_prompt() {
     let published = publish(&without_init_model());
     let script = vec![
@@ -274,7 +276,7 @@ async fn a_marker_inside_a_longer_line_is_not_a_page_prompt() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn too_many_pages_is_limit_exceeded_not_a_long_collection() {
     let published = publish(&without_init_model());
     let mut script = vec![
@@ -300,7 +302,7 @@ async fn too_many_pages_is_limit_exceeded_not_a_long_collection() {
     assert!(!failure.partial.captures[0].complete);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn byte_line_and_model_limits_are_typed_errors_with_bounded_partial_data() {
     // bytes do passo
     let published = single(json!({"max_bytes": 1000}), limits(json!({})));
@@ -357,7 +359,7 @@ async fn byte_line_and_model_limits_are_typed_errors_with_bounded_partial_data()
     assert!(failure.partial.captures[0].raw.len() <= 2001);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn exactly_at_the_byte_limit_still_completes() {
     let body = "x".repeat(100);
     let exact = format!("show x\r\n{body}\r\n{PROMPT}").len();
@@ -381,7 +383,7 @@ async fn exactly_at_the_byte_limit_still_completes() {
     ));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_engine_enforces_step_and_flow_deadlines_even_if_the_transport_ignores_them() {
     // Passo: o transporte nunca retorna.
     let published = single(json!({}), limits(json!({"step_timeout_ms": 150})));
@@ -425,7 +427,7 @@ async fn the_engine_enforces_step_and_flow_deadlines_even_if_the_transport_ignor
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn secrets_never_survive_in_any_retained_representation() {
     let published = publish(&without_init_model());
     // O equipamento ecoa a senha (inteira e depois partida por ANSI) e a repete na saida.
@@ -441,11 +443,12 @@ async fn secrets_never_survive_in_any_retained_representation() {
     assert_no_secret("sanitizada", &capture.sanitized);
     assert_no_secret("Debug", &format!("{outcome:?}"));
     assert_eq!(outcome.steps_log[0].detail, "<secret>");
+    assert!(capture.normalized.contains("auth ok ********"));
     assert!(
-        capture
-            .normalized
-            .contains(&format!("auth ok {}", "*".repeat(PASSWORD.len())))
+        !capture.normalized.contains(&"*".repeat(PASSWORD.len())),
+        "a marca nao revela o tamanho"
     );
+    assert!(capture.scrubbed >= 4, "{}", capture.scrubbed);
     // Mesmo na falha.
     let published = publish(&without_init_model());
     let script = vec![
@@ -461,7 +464,7 @@ async fn secrets_never_survive_in_any_retained_representation() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn credentials_that_could_break_the_command_are_refused_before_anything_is_sent() {
     let published = publish(&without_init_model());
     for bad in ["bad\nreload", "bad\r", "bad\u{1b}[0m", "bad\u{202e}x", ""] {
@@ -497,7 +500,7 @@ async fn credentials_that_could_break_the_command_are_refused_before_anything_is
     assert_eq!(format!("{:?}", credentials()), "Credentials(<redacted>)");
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn unknown_non_text_flows_and_aborted_sessions_fail_closed() {
     let published = publish(&base_model());
     let (result, sent) = run(&published, vec![], "nope").await;
@@ -521,7 +524,7 @@ async fn unknown_non_text_flows_and_aborted_sessions_fail_closed() {
     assert_eq!(collector.transport().sent.len(), before);
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn facts_are_extracted_from_the_sanitized_text_never_from_what_redaction_removed() {
     let model = with(
         base_model(),
@@ -540,7 +543,7 @@ async fn facts_are_extracted_from_the_sanitized_text_never_from_what_redaction_r
     assert!(!format!("{:?}", outcome.facts).contains("TOPSECRETHASH"));
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn a_finished_line_that_equals_the_prompt_is_output_even_if_the_device_pauses() {
     let published = publish(&base_model());
     let mut script = login_script();
@@ -551,4 +554,195 @@ async fn a_finished_line_that_equals_the_prompt_is_output_even_if_the_device_pau
     let (result, _) = run(&published, script, "version").await;
     let outcome = result.expect("coleta");
     assert_eq!(outcome.captures[0].normalized, "SIM-IOS-01#\nreal\n");
+}
+
+fn config_with_settle(settle_ms: u64) -> EngineConfig {
+    EngineConfig {
+        settle: Duration::from_millis(settle_ms),
+        ..config()
+    }
+}
+
+#[test]
+fn the_default_settle_is_300_ms() {
+    assert_eq!(EngineConfig::default().settle, Duration::from_millis(300));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_line_that_only_ends_like_a_prompt_does_not_end_the_step_whatever_the_pause() {
+    // A1(a): o padrao precisa casar a linha INTEIRA; "interface description SW1#" nao e prompt,
+    // mesmo com o equipamento calado por 500 ms (muito mais que o `settle` de 5 ms do teste).
+    let published = publish(&base_model());
+    let mut script = login_script();
+    script.push(Event::Data(crlf(
+        "show version\ninterface description SW1#",
+    )));
+    script.push(Event::Delay(Duration::from_millis(500)));
+    script.push(Event::Data(crlf(&format!(" uplink\nreal\n{PROMPT}"))));
+    script.push(Event::Quiet);
+    let (result, _) = run(&published, script, "version").await;
+    assert_eq!(
+        result.expect("coleta").captures[0].normalized,
+        "interface description SW1# uplink\nreal\n"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_end_of_a_capture_must_equal_the_prompt_learned_in_session_init() {
+    // A1(b): o login terminou em "SIM-IOS-01# "; outro texto que tambem casa o padrao (um
+    // equipamento que "fala" como prompt) nao encerra a captura.
+    let published = publish(&base_model());
+    let mut script = login_script();
+    script.extend(screen(crlf("show version\nout\nOTHER-HOST# ")));
+    let (result, _) = run(&published, script, "version").await;
+    let failure = result.expect_err("prompt diferente do aprendido");
+    assert_eq!(failure.error, CollectError::Timeout { step: 1 });
+    assert!(!failure.partial.captures[0].complete);
+
+    // O prompt aprendido so vale se for do mesmo tipo do `until`: um `session_init` que termina
+    // em "Password: " nao impede capturas que terminam em "#".
+    let model = with(
+        base_model(),
+        json!({"session_init": [
+            {"op": "send", "text": "enable"},
+            {"op": "expect", "pattern": "Password: ?$", "timeout_ms": 1000}
+        ]}),
+    );
+    let published = publish(&model);
+    let mut script = screen(crlf("Password: ")).to_vec();
+    script.extend(screen(crlf("show version\nout\nANY-HOST# ")));
+    let (result, _) = run(&published, script, "version").await;
+    assert_eq!(result.expect("coleta").captures[0].normalized, "out\n");
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_engine_measures_the_silence_itself_and_never_trusts_an_early_timeout() {
+    // M1: um transporte que devolve `Timeout` NA HORA nao conclui o prompt antes de `settle`.
+    let published = publish(&without_init_model());
+    let script = vec![
+        Event::Data(crlf(&format!("show version\nout\n{PROMPT}"))),
+        Event::EarlyTimeout,
+        Event::EarlyTimeout,
+        Event::EarlyTimeout,
+    ];
+    let mut collector = collector_with(&published, script, config_with_settle(200));
+    let started = tokio::time::Instant::now();
+    let outcome = collector.run_flow("version").await.expect("coleta");
+    assert!(
+        started.elapsed() >= Duration::from_millis(200),
+        "concluiu em {:?}",
+        started.elapsed()
+    );
+    assert_eq!(outcome.captures[0].normalized, "out\n");
+}
+
+#[tokio::test(start_paused = true)]
+async fn data_arriving_inside_the_settle_window_continues_the_step() {
+    let published = publish(&without_init_model());
+    let script = vec![
+        Event::Data(crlf("show version\nSIM-IOS-01# ")),
+        Event::EarlyTimeout,
+        Event::Delay(Duration::from_millis(50)),
+        Event::Data(crlf(&format!("comment\nreal\n{PROMPT}"))),
+        Event::Quiet,
+    ];
+    let mut collector = collector_with(&published, script, config_with_settle(200));
+    let outcome = collector.run_flow("version").await.expect("coleta");
+    assert_eq!(
+        outcome.captures[0].normalized,
+        "SIM-IOS-01# comment\nreal\n"
+    );
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_closed_session_never_confirms_a_prompt() {
+    let published = publish(&without_init_model());
+    let script = vec![
+        Event::Data(crlf(&format!("show version\nout\n{PROMPT}"))),
+        Event::Eof,
+    ];
+    let (result, _) = run(&published, script, "version").await;
+    let failure = result.expect_err("sessao encerrada");
+    assert_eq!(
+        failure.error,
+        CollectError::Transport(TransportError::Closed)
+    );
+    assert!(!failure.partial.captures[0].complete);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_short_credential_is_not_scrubbed_by_value_and_the_log_says_so() {
+    let published = publish(&without_init_model());
+    let mut short = credentials();
+    short.password = Some(zeroize::Zeroizing::new("abc12".to_owned()));
+    let mut collector = tarantula_agent::collector::Collector::new(
+        &published,
+        tarantula_agent::collector::FakeTransport::new(screen(crlf(&format!(
+            "abc12\nstill abc12\n{PROMPT}"
+        )))),
+        short,
+        config(),
+    )
+    .expect("collector");
+    let outcome = collector.run_flow("probe").await.expect("coleta");
+    let capture = &outcome.captures[0];
+    assert!(
+        capture.normalized.contains("still abc12"),
+        "abaixo do minimo nao e apagada"
+    );
+    assert_eq!(capture.scrubbed, 0);
+    let record = outcome.steps_log.last().expect("registro");
+    assert_eq!(record.note, Some("short_secret_not_scrubbed"));
+    assert_eq!(outcome.steps_log[0].note, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_secret_cut_off_at_the_end_of_a_partial_capture_is_erased() {
+    // M4: a saida foi interrompida no meio do segredo.
+    let published = publish(&without_init_model());
+    let script = vec![
+        Event::Data(crlf("ok\nvalue pw-S3cr3t-Alpha\nnext pw-S3c")),
+        Event::Eof,
+    ];
+    let (result, _) = run(&published, script, "probe").await;
+    let failure = result.expect_err("interrompida");
+    let raw = String::from_utf8_lossy(&failure.partial.captures[0].raw).into_owned();
+    assert!(raw.ends_with("next ********"), "{raw:?}");
+    assert!(!raw.contains("pw-S3c"));
+    assert!(!failure.partial.captures[0].normalized.contains("pw-S3c"));
+    assert!(failure.partial.captures[0].scrubbed >= 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_redaction_that_overflows_keeps_the_capture_and_the_original_error() {
+    // B2: o estouro da redacao nao perde a captura nem troca o erro da leitura.
+    let model = with(
+        single_model(json!({}), limits(json!({"max_bytes": 1000}))),
+        json!({"sanitization": {"grow": {"pattern": "(a)", "replacement": "${1}${1}${1}${1}"}}}),
+    );
+    let published = publish(&model);
+    let mut data = b"show x\r\n".to_vec();
+    data.extend(std::iter::repeat_n(b'a', 600));
+    let script = vec![Event::Data(data.clone()), Event::Eof];
+    let (result, _) = run(&published, script, "run").await;
+    let failure = result.expect_err("sessao encerrada");
+    assert_eq!(
+        failure.error,
+        CollectError::Transport(TransportError::Closed)
+    );
+    let capture = &failure.partial.captures[0];
+    assert!(!capture.complete && capture.sanitized.is_empty() && capture.raw.len() == data.len());
+
+    // Sem erro de leitura, o erro e o do estouro e a captura continua la.
+    data.extend_from_slice(format!("\r\n{PROMPT}").as_bytes());
+    let (result, _) = run(&published, screen(data).to_vec(), "run").await;
+    let failure = result.expect_err("redacao estourou");
+    assert_eq!(
+        failure.error,
+        CollectError::LimitExceeded {
+            limit: LimitKind::Bytes,
+            step: 1
+        }
+    );
+    assert!(!failure.partial.captures[0].complete);
 }

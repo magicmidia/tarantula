@@ -52,7 +52,7 @@ fn script(body: &str) -> Vec<tarantula_agent::collector::Event> {
     screen(crlf(&format!("show running-config\n{body}\n{PROMPT}"))).to_vec()
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn known_secrets_of_every_fixture_disappear_from_the_sanitized_text_only() {
     let published = model(redaction_rules());
     for path in FIXTURES {
@@ -86,7 +86,7 @@ async fn known_secrets_of_every_fixture_disappear_from_the_sanitized_text_only()
     }
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn without_redaction_rules_the_fixture_secret_would_leak() {
     // Controle do teste acima: sem regras o segredo passa, entao a ausencia la e mérito da redacao.
     let published = model(json!({}));
@@ -98,7 +98,7 @@ async fn without_redaction_rules_the_fixture_secret_would_leak() {
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn volatile_lines_do_not_change_the_normalized_hash_and_chunking_does_not_matter() {
     let published = model(redaction_rules());
     let body = fixture("cisco-ios/running-config.txt");
@@ -145,7 +145,7 @@ async fn volatile_lines_do_not_change_the_normalized_hash_and_chunking_does_not_
     );
 }
 
-#[tokio::test]
+#[tokio::test(start_paused = true)]
 async fn the_example_model_runs_end_to_end_on_a_text_flow() {
     let bytes = std::fs::read(format!(
         "{}/../Tarantula-SERVER/models/examples/cli-minimal.json",

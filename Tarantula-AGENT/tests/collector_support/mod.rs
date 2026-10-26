@@ -84,12 +84,12 @@ pub fn base_model() -> Value {
 }
 
 /// Modelo sem `session_init` com o fluxo `run` = `send` + `capture` (campos extras em `capture`).
-pub fn single(capture: Value, limits: Value) -> tarantula_device_model::Published {
+pub fn single_model(capture: Value, limits: Value) -> Value {
     let mut step = json!({"op": "capture", "name": "out", "until": UNTIL});
     step.as_object_mut()
         .expect("objeto")
         .extend(capture.as_object().expect("objeto").clone());
-    publish(&with(
+    with(
         without_init(base_model()),
         json!({
             "flows": {"run": {"transport": "ssh", "capability": "facts.collect", "steps": [
@@ -98,7 +98,11 @@ pub fn single(capture: Value, limits: Value) -> tarantula_device_model::Publishe
             "facts": {},
             "limits": limits,
         }),
-    ))
+    )
+}
+
+pub fn single(capture: Value, limits: Value) -> Published {
+    publish(&single_model(capture, limits))
 }
 
 pub fn limits(extra: Value) -> Value {
@@ -162,6 +166,14 @@ pub fn fixture(relative: &str) -> String {
         env!("CARGO_MANIFEST_DIR")
     );
     std::fs::read_to_string(&path).unwrap_or_else(|error| panic!("fixture {path}: {error}"))
+}
+
+pub fn collector_with<'m>(
+    published: &'m Published,
+    script: Vec<Event>,
+    config: EngineConfig,
+) -> Collector<'m, FakeTransport> {
+    Collector::new(published, FakeTransport::new(script), credentials(), config).expect("collector")
 }
 
 pub fn collector<'m>(published: &'m Published, script: Vec<Event>) -> Collector<'m, FakeTransport> {
