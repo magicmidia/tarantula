@@ -20,7 +20,7 @@ use axum::{
         DefaultBodyLimit, Path, Query, State,
         rejection::{JsonRejection, PathRejection, QueryRejection},
     },
-    http::HeaderMap,
+    http::{HeaderMap, StatusCode},
     response::IntoResponse,
     routing::get,
 };
@@ -82,13 +82,23 @@ impl Presence {
     }
 }
 
+/// How far ahead of the SERVER clock a last contact may be and still count as heard "just now"
+/// (clock skew between the database and this process).
+pub const FUTURE_TOLERANCE_SECONDS: i64 = 5;
+
 /// Presence from the last time the SERVER heard the AGENT (epoch seconds) and the injected clock.
-/// A `last_seen` in the future (clock moved back) counts as just heard; never heard is `offline`.
+/// A `last_seen` ahead of the clock by no more than the tolerance counts as just heard; further
+/// ahead it cannot be trusted, so it is at best `delayed` and never `online` (Revisão Sênior B2).
+/// Never heard is `offline`.
 pub fn presence(last_seen: Option<i64>, now: i64) -> Presence {
     let Some(last_seen) = last_seen else {
         return Presence::Offline;
     };
-    let age = now.saturating_sub(last_seen).max(0);
+    let age = now.saturating_sub(last_seen);
+    if age < -FUTURE_TOLERANCE_SECONDS {
+        return Presence::Delayed;
+    }
+    let age = age.max(0);
     if age <= ONLINE_WITHIN_SECONDS {
         Presence::Online
     } else if age <= DELAYED_WITHIN_SECONDS {
@@ -171,6 +181,16 @@ impl AgentRow {
             "revision": self.binding_revision,
         })
     }
+}
+
+/// A revoked (or suspended) vinculo is history: it is not labelled (Revisão Sênior B3).
+fn binding_not_active() -> Problem {
+    Problem::new(
+        StatusCode::CONFLICT,
+        "Agent binding not active",
+        "The vinculo of this AGENT with the organization is not active; its label cannot change.",
+        "agent_binding_not_active",
+    )
 }
 
 fn etag(revision: i64) -> [(&'static str, String); 1] {
@@ -502,6 +522,7 @@ async fn update_agent(
     match outcome.as_str() {
         "updated" => {}
         "not_found" => return Err(Problem::not_found()),
+        "binding_not_active" => return Err(binding_not_active()),
         "revision_conflict" => return Err(Problem::precondition_failed()),
         _ => return Err(Problem::unavailable()),
     }
@@ -554,9 +575,12 @@ mod tests {
         assert_eq!(at(30 * 86_400), Presence::Offline);
         // Never heard from: offline, not "unknown but probably fine".
         assert_eq!(presence(None, now), Presence::Offline);
-        // The clock moved back (last contact "in the future"): just heard, not an overflow.
-        assert_eq!(presence(Some(now + 10), now), Presence::Online);
-        assert_eq!(presence(Some(i64::MAX), i64::MIN), Presence::Online);
+        // A contact a few seconds ahead of the clock is skew: just heard. Further ahead (B2) it
+        // cannot be trusted: delayed, never online, and never an arithmetic accident.
+        assert_eq!(presence(Some(now + 5), now), Presence::Online);
+        assert_eq!(presence(Some(now + 6), now), Presence::Delayed);
+        assert_eq!(presence(Some(now + 86_400), now), Presence::Delayed);
+        assert_eq!(presence(Some(i64::MAX), i64::MIN), Presence::Delayed);
         assert_eq!(presence(Some(i64::MIN), i64::MAX), Presence::Offline);
     }
 

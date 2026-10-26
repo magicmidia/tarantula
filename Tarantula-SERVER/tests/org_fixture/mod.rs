@@ -351,6 +351,33 @@ impl Env {
         rows
     }
 
+    /// `runtime_tx` plus the LIVE session of the person: `tarantula.session_token_hash` is written
+    /// from the real token exactly as `auth::set_context` does (hex of the SHA-256 of the raw
+    /// token), so the routines that call `runtime_session_context_matches()` see a valid session.
+    /// `runtime_tx` alone carries no session, so such routines refuse it.
+    pub async fn runtime_tx_with_session(
+        &self,
+        person: &Person,
+        global: bool,
+        organization_id: &str,
+    ) -> sqlx::Transaction<'static, sqlx::Postgres> {
+        let raw: Vec<u8> = (0..32)
+            .map(|i| u8::from_str_radix(&person.token[i * 2..i * 2 + 2], 16).expect("hex token"))
+            .collect();
+        let hash: String = digest(&SHA256, &raw)
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        let mut tx = self.runtime_tx(person, global, organization_id).await;
+        sqlx::query("SELECT set_config('tarantula.session_token_hash',$1,true)")
+            .bind(hash)
+            .execute(&mut *tx)
+            .await
+            .expect("session context");
+        tx
+    }
+
     /// A runtime-role transaction whose RLS context is the given person and organization, exactly
     /// as the handlers' `set_organization_context` sets it. Dropping it rolls it back.
     pub async fn runtime_tx(

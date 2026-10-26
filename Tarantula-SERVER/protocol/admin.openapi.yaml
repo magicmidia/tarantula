@@ -1996,7 +1996,11 @@ paths:
         identity is revoked. It says only whether the AGENT is talking to the SERVER: an `offline` AGENT
         may be collecting in isolation (DEC-014) and `online` says nothing about any asset.
         `reported.*` is what the AGENT itself says (version, platform) and is null until the session
-        protocol carries it. Read audit (DEC-105): `agent.listed` only for a global administrator
+        protocol carries it. The last contact belongs to the AGENT process, which is ONE and shared by
+        every organization it is bound to: while the vinculo is active it is shown as it is; once the
+        vinculo is not active the SERVER shows the earlier of the last contact and the end of the
+        vinculo (null when the end is not recorded) and no `reported.*`, so an organization that left
+        never learns what the AGENT does for the others afterwards. Read audit (DEC-105): `agent.listed` only for a global administrator
         without an active membership in an active organization.
       security: [{ bearerAuth: [] }]
       parameters:
@@ -2046,8 +2050,9 @@ paths:
         belongs to the vinculo, so one organization never sees or changes another's. Set it with
         `label` (trimmed, NFC, 1 to 80 characters, no control or invisible characters) or clear it with
         `clear_fields: ["label"]`; both together is `conflicts_with_clear`, neither is `400`. Requires
-        the current revision through If-Match (`412` when stale, `428` when absent); a successful
-        change moves the revision and leaves `agent.label_changed` in the audit trail. Revoking an
+        the current revision through If-Match (`412` when stale, `428` when absent); a vinculo that is
+        not active (revoked, suspended) is history and is refused with `409 agent_binding_not_active`;
+        a successful change moves the revision and leaves `agent.label_changed` in the audit trail. Revoking an
         AGENT, renewing its certificate and its lifecycle are not here.
       security: [{ bearerAuth: [] }]
       parameters:
@@ -2788,7 +2793,7 @@ components:
         id: { type: string, pattern: '^[0-9a-f]{32}$', description: 'The AGENT instance identifier.' }
         organization_id: { type: string }
         label: { type: [string, 'null'], minLength: 1, maxLength: 80, description: 'What THIS organization calls the AGENT.' }
-        binding_status: { type: string, enum: [active, revoked] }
+        binding_status: { type: string, enum: [active, revoked, suspended], description: 'Anything but `active` is history for the organization: presence is `offline` and the label cannot change.' }
         identity_status: { type: string, enum: [active, revoked] }
         bound_at_unix_seconds: { type: integer }
         binding_revoked_at_unix_seconds: { type: [integer, 'null'] }
@@ -2831,7 +2836,7 @@ components:
       properties:
         organization_id: { type: string }
         agent_id: { type: string, pattern: '^[0-9a-f]{32}$' }
-        status: { type: string, enum: [active, revoked] }
+        status: { type: string, enum: [active, revoked, suspended] }
         label: { type: [string, 'null'], maxLength: 80 }
         bound_at_unix_seconds: { type: integer }
         revoked_at_unix_seconds: { type: [integer, 'null'] }

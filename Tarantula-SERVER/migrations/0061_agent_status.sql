@@ -9,6 +9,11 @@
 --     privilege on them, 0017). Each one re-checks the caller INSIDE the database from the session
 --     context (live session, global administrator or an active vinculo in the organization of the
 --     request), so the rule does not rest on the handler alone.
+-- `last_seen_at` belongs to the AGENT process, which is one and shared by every organization it is
+-- bound to. While the vinculo is ACTIVE the organization sees it as it is. Once the vinculo is not
+-- active (revoked, or suspended by the lifecycle) the routines show LEAST(last contact, end of the
+-- vinculo), or NULL when the end is not recorded, and nothing the AGENT reported: an organization
+-- that left does not learn what the AGENT does for the others afterwards (Revisão Sênior M3).
 -- Presence (online / delayed / offline) is NOT stored: it is derived from `last_seen_at` by the
 -- SERVER with the injected clock. It says whether the AGENT is talking to the SERVER, nothing
 -- about the state of any asset.
@@ -84,10 +89,13 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, tarantula AS 
            floor(extract(epoch FROM binding.created_at))::bigint,
            floor(extract(epoch FROM binding.revoked_at))::bigint,
            identity.status,
-           floor(extract(epoch FROM identity.last_seen_at))::bigint,
-           identity.reported_version,
-           identity.reported_platform,
-           floor(extract(epoch FROM identity.reported_at))::bigint
+           CASE WHEN binding.status = 'active' THEN floor(extract(epoch FROM identity.last_seen_at))::bigint
+                WHEN identity.last_seen_at IS NULL OR binding.revoked_at IS NULL THEN NULL
+                ELSE floor(extract(epoch FROM LEAST(identity.last_seen_at, binding.revoked_at)))::bigint
+           END,
+           CASE WHEN binding.status = 'active' THEN identity.reported_version END,
+           CASE WHEN binding.status = 'active' THEN identity.reported_platform END,
+           CASE WHEN binding.status = 'active' THEN floor(extract(epoch FROM identity.reported_at))::bigint END
     FROM tarantula.agent_organization_bindings binding
     JOIN tarantula.agent_identities identity ON identity.agent_instance_id = binding.agent_instance_id
     WHERE binding.organization_id = target_organization_id
@@ -121,10 +129,13 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, tarantula AS 
            floor(extract(epoch FROM binding.created_at))::bigint,
            floor(extract(epoch FROM binding.revoked_at))::bigint,
            identity.status,
-           floor(extract(epoch FROM identity.last_seen_at))::bigint,
-           identity.reported_version,
-           identity.reported_platform,
-           floor(extract(epoch FROM identity.reported_at))::bigint
+           CASE WHEN binding.status = 'active' THEN floor(extract(epoch FROM identity.last_seen_at))::bigint
+                WHEN identity.last_seen_at IS NULL OR binding.revoked_at IS NULL THEN NULL
+                ELSE floor(extract(epoch FROM LEAST(identity.last_seen_at, binding.revoked_at)))::bigint
+           END,
+           CASE WHEN binding.status = 'active' THEN identity.reported_version END,
+           CASE WHEN binding.status = 'active' THEN identity.reported_platform END,
+           CASE WHEN binding.status = 'active' THEN floor(extract(epoch FROM identity.reported_at))::bigint END
     FROM tarantula.agent_organization_bindings binding
     JOIN tarantula.agent_identities identity ON identity.agent_instance_id = binding.agent_instance_id
     WHERE binding.organization_id = target_organization_id
@@ -133,7 +144,8 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, tarantula AS 
 $$;
 
 -- Sets (or, with NULL, clears) the label of the binding and moves its revision, if the caller's
--- revision is the current one. Returns `updated`, `not_found` or `revision_conflict`; a caller that
+-- revision is the current one. Returns `updated`, `not_found`, `binding_not_active` or
+-- `revision_conflict`; a caller that
 -- is not an administrator of the organization (or the global administrator) gets an error (42501),
 -- never a hint about the row. The row is locked first, so two concurrent changes cannot both pass.
 CREATE FUNCTION tarantula.set_agent_binding_label(
@@ -146,6 +158,7 @@ RETURNS text
 LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, tarantula AS $$
 DECLARE
     current_revision bigint;
+    current_status text;
 BEGIN
     IF NOT tarantula.agent_admin_access(target_organization_id, true) THEN
         RAISE EXCEPTION 'agent administration denied' USING ERRCODE = '42501';
@@ -155,13 +168,17 @@ BEGIN
        OR (new_label IS NOT NULL AND char_length(new_label) NOT BETWEEN 1 AND 80) THEN
         RAISE EXCEPTION 'invalid agent label request' USING ERRCODE = '22023';
     END IF;
-    SELECT binding.revision INTO current_revision
+    SELECT binding.revision, binding.status INTO current_revision, current_status
     FROM tarantula.agent_organization_bindings binding
     WHERE binding.organization_id = target_organization_id
       AND binding.agent_instance_id = target_agent_instance_id
     FOR UPDATE;
     IF NOT FOUND THEN
         RETURN 'not_found';
+    END IF;
+    -- A vinculo that is not active (revoked, or suspended by the lifecycle) is history: no label.
+    IF current_status <> 'active' THEN
+        RETURN 'binding_not_active';
     END IF;
     IF current_revision <> expected_revision THEN
         RETURN 'revision_conflict';

@@ -831,6 +831,17 @@ fn expected(endpoint: Endpoint, role: Role, cond: Cond) -> Expect {
         {
             Expect::Status(StatusCode::SERVICE_UNAVAILABLE)
         }
+        // DEC-126 #4 (Revisão Sênior B1): the global shortcut is for ADMINISTRATIVE capabilities
+        // only. An endpoint that operates equipment applies the same table to the global
+        // administrator as to everybody: it needs its own grant through its own vinculo. Where
+        // it has none the organization is still visible to it, so the answer is 403, never 404.
+        _ if role.is_global() && endpoint.capability().is_some_and(Capability::is_operation) => {
+            if cond == Cond::Own && endpoint.allowed(role) {
+                Expect::Success
+            } else {
+                Expect::Status(StatusCode::FORBIDDEN)
+            }
+        }
         _ if role.is_global() => Expect::Success,
         Cond::Own => {
             if endpoint.allowed(role) {

@@ -559,3 +559,125 @@ async fn my_grants_lists_an_administrators_usable_grants() {
         .await;
     assert_eq!(none["data"].as_array().unwrap().len(), 0, "{none}");
 }
+
+fn sqlstate(error: sqlx::Error) -> Option<String> {
+    error
+        .as_database_error()
+        .and_then(|database| database.code().map(|code| code.to_string()))
+}
+
+const REVIVE: &str = "UPDATE tarantula.operator_grants SET status='active',revoked_at=NULL,revoked_by=NULL,revoked_cause=NULL WHERE id=$1";
+
+/// Revisão Sênior M1 (probe P4): a revoked grant never comes back. The runtime may update the
+/// revocation columns of a grant of its organization (that is how an administrator revokes), so
+/// the database itself must refuse to LEAVE the revoked state: after an administrator's
+/// revocation (the holder is still a valid holder, so only the guard can refuse), after a lost
+/// vinculo (the holder is a reader now), and when rewriting the record while staying revoked.
+#[tokio::test]
+async fn a_revoked_grant_cannot_be_brought_back_to_life_by_the_runtime() {
+    let Some(s) = scene().await else { return };
+    // 1. Revoked by an administrator.
+    let (status, grant) = s
+        .create(
+            &s.admin,
+            body(
+                &s.operator.id,
+                "terminal.open",
+                json!({"kind": "organization"}),
+                now() + HOUR,
+            ),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{grant}");
+    let id = grant["id"].as_str().unwrap().to_owned();
+    let (status, ..) = s
+        .env
+        .call(
+            "DELETE",
+            &format!("{}/{id}", grants_url(&s.org)),
+            Some(&s.admin.token),
+            &[("If-Match", "\"1\""), ("Idempotency-Key", &key())],
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    let mut tx = s.env.runtime_tx(&s.admin, false, &s.org).await;
+    let error = sqlx::query(REVIVE)
+        .bind(&id)
+        .execute(&mut *tx)
+        .await
+        .unwrap_err();
+    assert_eq!(
+        sqlstate(error).as_deref(),
+        Some("42501"),
+        "administrator revocation"
+    );
+    drop(tx);
+    let mut tx = s.env.runtime_tx(&s.admin, false, &s.org).await;
+    let error = sqlx::query(
+        "UPDATE tarantula.operator_grants SET revoked_cause='membership_changed' WHERE id=$1",
+    )
+    .bind(&id)
+    .execute(&mut *tx)
+    .await
+    .unwrap_err();
+    assert_eq!(
+        sqlstate(error).as_deref(),
+        Some("42501"),
+        "rewrite of the record"
+    );
+    drop(tx);
+
+    // 2. Revoked by a lost vinculo; the holder is a reader now (probe P4).
+    let holder = s.env.person("opg-p4", Some((&s.org, "operator"))).await;
+    let (status, grant) = s
+        .create(
+            &s.admin,
+            body(
+                &holder.id,
+                "collection.run",
+                json!({"kind": "organization"}),
+                now() + HOUR,
+            ),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{grant}");
+    let id = grant["id"].as_str().unwrap().to_owned();
+    s.env
+        .change_link(&holder.id, &s.org, "reader", "active")
+        .await;
+    let mut tx = s.env.runtime_tx(&s.admin, false, &s.org).await;
+    let error = sqlx::query(REVIVE)
+        .bind(&id)
+        .execute(&mut *tx)
+        .await
+        .unwrap_err();
+    assert_eq!(sqlstate(error).as_deref(), Some("42501"), "lost vinculo");
+    drop(tx);
+
+    // 3. An ACTIVE grant is still extended as before (the guard only closes the way out).
+    let (status, grant) = s
+        .create(
+            &s.admin,
+            body(
+                &s.operator.id,
+                "discovery.run",
+                json!({"kind": "organization"}),
+                now() + HOUR,
+            ),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{grant}");
+    let item = format!("{}/{}", grants_url(&s.org), grant["id"].as_str().unwrap());
+    let (status, ..) = s
+        .env
+        .call(
+            "PATCH",
+            &item,
+            Some(&s.admin.token),
+            &[("If-Match", "\"1\""), ("Idempotency-Key", &key())],
+            json!({"valid_until_unix_seconds": now() + 2 * HOUR}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+}

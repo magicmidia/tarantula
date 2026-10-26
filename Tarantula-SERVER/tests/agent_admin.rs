@@ -190,8 +190,9 @@ async fn presence_is_derived_from_the_last_contact_with_exact_boundaries() {
         s.set_last_seen(id, Some(t)).await;
     }
     let mut tx = s.env.owner().await;
-    sqlx::query("UPDATE tarantula.agent_organization_bindings SET status='revoked',revoked_at=clock_timestamp() WHERE agent_instance_id=$1")
+    sqlx::query("UPDATE tarantula.agent_organization_bindings SET status='revoked',revoked_at=to_timestamp($2::double precision) WHERE agent_instance_id=$1")
         .bind(&revoked)
+        .bind((t - 100) as f64)
         .execute(&mut *tx)
         .await
         .unwrap();
@@ -224,6 +225,9 @@ async fn presence_is_derived_from_the_last_contact_with_exact_boundaries() {
         (30 * 86_400, "offline"),
         // The SERVER clock behind the last contact: heard just now, never an arithmetic accident.
         (-5, "online"),
+        // Further ahead than the short tolerance it cannot be heard "just now": never `online`.
+        (-6, "delayed"),
+        (-3_600, "delayed"),
     ] {
         clock.set(t + offset);
         let body = read(agent.clone()).await;
@@ -236,11 +240,13 @@ async fn presence_is_derived_from_the_last_contact_with_exact_boundaries() {
     assert_eq!(presence_of(&body), "offline");
     assert_eq!(body["presence"]["last_seen_at_unix_seconds"], Value::Null);
     // A revoked vinculo or identity cannot hold a session: offline although heard a second ago.
-    for revoked_one in [&revoked, &identity_revoked] {
-        let body = read(revoked_one.clone()).await;
-        assert_eq!(presence_of(&body), "offline");
-        assert_eq!(body["presence"]["last_seen_at_unix_seconds"], t);
-    }
+    let body = read(identity_revoked.clone()).await;
+    assert_eq!(presence_of(&body), "offline");
+    assert_eq!(body["presence"]["last_seen_at_unix_seconds"], t);
+    // A revoked vinculo shows nothing that happened after it ended (M3): LEAST(last contact, end).
+    let body = read(revoked.clone()).await;
+    assert_eq!(presence_of(&body), "offline");
+    assert_eq!(body["presence"]["last_seen_at_unix_seconds"], t - 100);
     let body = read(revoked).await;
     assert_eq!(body["binding_status"], "revoked");
     assert!(body["binding_revoked_at_unix_seconds"].is_i64());
@@ -727,4 +733,236 @@ async fn the_runtime_reaches_the_agent_tables_only_through_the_checked_routines(
         error.as_database_error().and_then(|e| e.code()).as_deref(),
         Some("42501")
     );
+}
+
+/// M3: the last contact is a property of the (single, shared) AGENT process. A vinculo that is no
+/// longer active must not learn what the AGENT did for the others after it ended.
+#[tokio::test]
+async fn a_vinculo_that_ended_does_not_see_what_the_shared_agent_did_afterwards() {
+    let Some(s) = scene().await else { return };
+    let t = 1_900_000_000_i64;
+    let shared = s.env.agent(&s.org).await;
+    s.bind(&shared, &s.other).await;
+    s.set_last_seen(&shared, Some(t + 500)).await;
+    let mut tx = s.env.owner().await;
+    sqlx::query("UPDATE tarantula.agent_identities SET reported_version='1.4.2',reported_platform='linux-x86_64',reported_at=to_timestamp($2::double precision) WHERE agent_instance_id=$1")
+        .bind(&shared)
+        .bind((t + 400) as f64)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    // `s.org` ended its vinculo at `t`; `s.other` keeps it.
+    sqlx::query("UPDATE tarantula.agent_organization_bindings SET status='revoked',revoked_at=to_timestamp($3::double precision) WHERE agent_instance_id=$1 AND organization_id=$2")
+        .bind(&shared)
+        .bind(&s.org)
+        .bind(t as f64)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let clock = TestClock::at(t + 510);
+    let app = s.env.app_with_clock(&clock);
+    let read = |org: String, who: String| {
+        let app = app.clone();
+        let uri = agent_url(&org, &shared);
+        async move {
+            let (status, _, body) = call_on(&app, "GET", &uri, Some(&who), &[], Value::Null).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body
+        }
+    };
+    // The active vinculo sees the activity, the reported version and platform.
+    let active = read(s.other.clone(), s.other_admin.token.clone()).await;
+    assert_eq!(active["presence"]["last_seen_at_unix_seconds"], t + 500);
+    assert_eq!(active["presence"]["state"], "online");
+    assert_eq!(active["reported"]["version"], "1.4.2");
+    assert_eq!(active["reported"]["platform"], "linux-x86_64");
+    // The ended one sees nothing after `t`, and nothing the AGENT reported.
+    let ended = read(s.org.clone(), s.admin.token.clone()).await;
+    assert_eq!(ended["presence"]["last_seen_at_unix_seconds"], t);
+    assert_eq!(ended["presence"]["state"], "offline");
+    assert_eq!(
+        ended["reported"],
+        json!({"version": null, "platform": null, "reported_at_unix_seconds": null})
+    );
+    // The same in the listing.
+    let (_, _, page) = call_on(
+        &app,
+        "GET",
+        &agents_url(&s.org),
+        Some(&s.admin.token),
+        &[],
+        Value::Null,
+    )
+    .await;
+    let row = page["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["id"] == hex(&shared))
+        .unwrap();
+    assert_eq!(row["presence"]["last_seen_at_unix_seconds"], t);
+    assert_eq!(row["reported"]["version"], Value::Null);
+    // Contact BEFORE the end stays visible; a revoked vinculo with no recorded end shows none;
+    // an agent never heard from stays unheard (LEAST ignores NULL, the routine must not).
+    let before = s.env.agent(&s.org).await;
+    let no_end = s.env.agent(&s.org).await;
+    let never = s.env.agent(&s.org).await;
+    s.set_last_seen(&before, Some(t - 50)).await;
+    s.set_last_seen(&no_end, Some(t - 50)).await;
+    let mut tx = s.env.owner().await;
+    for (agent, ended_at) in [(&before, Some(t)), (&no_end, None), (&never, Some(t))] {
+        sqlx::query("UPDATE tarantula.agent_organization_bindings SET status='revoked',revoked_at=to_timestamp($2::double precision) WHERE agent_instance_id=$1")
+            .bind(agent)
+            .bind(ended_at.map(|v| v as f64))
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+    tx.commit().await.unwrap();
+    for (agent, want) in [
+        (&before, json!(t - 50)),
+        (&no_end, Value::Null),
+        (&never, Value::Null),
+    ] {
+        let (_, _, body) = call_on(
+            &app,
+            "GET",
+            &agent_url(&s.org, agent),
+            Some(&s.admin.token),
+            &[],
+            Value::Null,
+        )
+        .await;
+        assert_eq!(
+            body["presence"]["last_seen_at_unix_seconds"], want,
+            "{body}"
+        );
+    }
+}
+
+/// B3: the label belongs to a vinculo that exists; a revoked one is history and is not edited.
+#[tokio::test]
+async fn a_revoked_vinculo_cannot_be_labelled() {
+    let Some(s) = scene().await else { return };
+    let agent = s.env.agent(&s.org).await;
+    let mut tx = s.env.owner().await;
+    sqlx::query("UPDATE tarantula.agent_organization_bindings SET status='revoked',revoked_at=clock_timestamp() WHERE agent_instance_id=$1")
+        .bind(&agent)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let uri = agent_url(&s.org, &agent);
+    for who in [&s.admin, &s.global] {
+        let (status, _, problem) = s.patch(&uri, who, "\"1\"", json!({"label": "x"})).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+        assert_eq!(problem["code"], "agent_binding_not_active");
+    }
+    let (_, _, body) = s.get(&uri, &s.admin).await;
+    assert_eq!(body["label"], Value::Null);
+    assert_eq!(body["revision"], 1);
+}
+
+async fn listed(s: &Scene, who: &Person, global: bool, context_org: &str, target_org: &str) -> i64 {
+    let mut tx = s
+        .env
+        .runtime_tx_with_session(who, global, context_org)
+        .await;
+    sqlx::query_scalar("SELECT count(*) FROM tarantula.list_organization_agents($1,NULL,10)")
+        .bind(target_org)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap()
+}
+
+async fn labelled(
+    s: &Scene,
+    who: &Person,
+    context_org: &str,
+    target_org: &str,
+    agent: &[u8],
+) -> Result<String, Option<String>> {
+    let mut tx = s.env.runtime_tx_with_session(who, false, context_org).await;
+    sqlx::query_scalar("SELECT tarantula.set_agent_binding_label($1,$2,1,'probe')")
+        .bind(target_org)
+        .bind(agent)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|e| {
+            e.as_database_error()
+                .and_then(|d| d.code().map(|c| c.to_string()))
+        })
+}
+
+/// M2: the access routine is proved with a LIVE session (the fixture writes the real token's
+/// hash into the context), so each refusal below is the routine's own rule, not the lack of a
+/// session. A positive control opens the same door for an administrator.
+#[tokio::test]
+async fn the_access_routine_decides_by_session_membership_role_organization_and_context() {
+    let Some(s) = scene().await else { return };
+    let agent = s.env.agent(&s.org).await;
+    let suspended_org = s.env.org("agents-suspended").await;
+    let suspended_admin = s
+        .env
+        .person(
+            "ag-susp-admin",
+            Some((&suspended_org, "organization_administrator")),
+        )
+        .await;
+    let suspended_agent = s.env.agent(&suspended_org).await;
+    s.env.set_org_status(&suspended_org, "suspended").await;
+
+    // Control: members and the global administrator, live session, right context.
+    assert_eq!(listed(&s, &s.admin, false, &s.org, &s.org).await, 1);
+    assert_eq!(listed(&s, &s.reader, false, &s.org, &s.org).await, 1);
+    assert_eq!(listed(&s, &s.global, true, &s.org, &s.org).await, 1);
+    // Readers and operators read, but the label is refused by the routine itself.
+    for who in [&s.reader, &s.operator] {
+        assert_eq!(
+            labelled(&s, who, &s.org, &s.org, &agent).await,
+            Err(Some("42501".to_owned()))
+        );
+    }
+    // A non-member whose context POINTS at the target organization sees nothing, changes nothing.
+    assert_eq!(listed(&s, &s.other_admin, false, &s.org, &s.org).await, 0);
+    assert_eq!(
+        labelled(&s, &s.other_admin, &s.org, &s.org, &agent).await,
+        Err(Some("42501".to_owned()))
+    );
+    // A member whose context names ANOTHER organization than the target sees nothing there.
+    assert_eq!(listed(&s, &s.admin, false, &s.other, &s.org).await, 0);
+    assert_eq!(
+        labelled(&s, &s.admin, &s.other, &s.org, &agent).await,
+        Err(Some("42501".to_owned()))
+    );
+    // The administrator of a suspended organization is closed out.
+    assert_eq!(
+        listed(&s, &suspended_admin, false, &suspended_org, &suspended_org).await,
+        0
+    );
+    assert_eq!(
+        labelled(
+            &s,
+            &suspended_admin,
+            &suspended_org,
+            &suspended_org,
+            &suspended_agent
+        )
+        .await,
+        Err(Some("42501".to_owned()))
+    );
+    // ...while the global administrator keeps reading it (administrative access, DEC-060/067).
+    assert_eq!(
+        listed(&s, &s.global, true, &suspended_org, &suspended_org).await,
+        1
+    );
+    // Positive control of the label: an administrator with a live session changes it.
+    assert_eq!(
+        labelled(&s, &s.admin, &s.org, &s.org, &agent).await,
+        Ok("updated".to_owned())
+    );
+    // A revoked session opens nothing, whatever the membership.
+    s.env.revoke_session(&s.admin.token).await;
+    assert_eq!(listed(&s, &s.admin, false, &s.org, &s.org).await, 0);
 }
