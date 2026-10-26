@@ -540,7 +540,7 @@ async fn no_secret_reaches_errors_debug_output_or_logs() {
     let mut cfg = config(server.addr, pin(&pki.self_signed));
     cfg.auth = RestAuth::Basic;
     cfg.extra_headers.push((
-        "X-Api-Key".to_owned(),
+        "X-Tenant".to_owned(),
         Zeroizing::new("apikey-Zz9-extra-secret".to_owned()),
     ));
     let rendered_config = format!("{cfg:?}");

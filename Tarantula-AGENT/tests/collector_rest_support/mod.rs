@@ -11,7 +11,7 @@ use std::{
         Arc, Mutex, OnceLock,
         atomic::{AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, pem::PemObject};
@@ -21,6 +21,8 @@ use tarantula_agent::{
         rest::{RestAuth, RestClient, RestConfig, TlsTrust},
     },
     log::Logger,
+    trusted_time::{TimeEvidence, TrustedTime, TrustedTimeGuard},
+    vault::{GuardedTime, TimeSource},
 };
 use tarantula_device_model::{Published, compile, sha256};
 use tokio::{
@@ -449,9 +451,33 @@ pub fn token_credentials() -> Credentials {
     }
 }
 
-/// Configuracao de teste: alvo `addr`, nome `127.0.0.1`, prazos curtos.
+/// Tempo confiavel de teste (o do sistema deslocado de `offset_secs`), pelo mesmo `TrustedTimeGuard`
+/// do AGENT: a amostra e autenticada, do mesmo boot e recem-colhida a cada `now()`.
+pub fn trusted_clock(offset_secs: i64) -> Arc<dyn TimeSource + Send> {
+    let guard = TrustedTimeGuard::new("rest-test-boot").unwrap();
+    Arc::new(GuardedTime::new(guard, move || {
+        let now = i64::try_from(
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis(),
+        )
+        .unwrap()
+            + offset_secs * 1000;
+        TimeEvidence::authenticated_sample(now, now, "rest-test-boot", Instant::now())
+    }))
+}
+
+/// Sem tempo confiavel (relogio nao comprovado, DEC-036).
+pub fn untrusted_clock() -> Arc<dyn TimeSource + Send> {
+    Arc::new(|| -> Option<TrustedTime> { None })
+}
+
+/// Configuracao de teste: alvo `addr`, nome `127.0.0.1`, prazos curtos, tempo confiavel (so o modo
+/// CA o usa).
 pub fn config(addr: SocketAddr, trust: TlsTrust) -> RestConfig {
     let mut config = RestConfig::new(addr, "127.0.0.1", trust);
+    config.time = Some(trusted_clock(0));
     config.connect_timeout = Duration::from_secs(5);
     config.read_timeout = Duration::from_secs(5);
     config

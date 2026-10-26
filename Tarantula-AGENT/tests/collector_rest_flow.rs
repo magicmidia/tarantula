@@ -23,6 +23,7 @@ use tarantula_agent::{
 };
 use tarantula_device_model::sha256;
 use tokio::net::TcpListener;
+use zeroize::Zeroizing;
 
 fn model(limits: Value) -> Value {
     json!({
@@ -191,7 +192,109 @@ async fn credentials_echoed_by_the_device_are_scrubbed_from_every_retained_repre
             );
             assert!(!capture.sanitized.contains(&encoded));
         }
-        assert!(!format!("{capture:?} {outcome:?}").contains(TOKEN));
+        // o texto retido tem a marca no lugar do segredo (a verificacao e sobre o conteudo, nao
+        // sobre o `Debug`, que so mostra tamanhos e hashes)
+        assert!(String::from_utf8_lossy(&capture.raw).contains("********"));
+        assert!(capture.sanitized.contains("********"));
+        assert_eq!(outcome.steps_log[0].note, Some("credential_scrubbed"));
+        assert!(!format!("{outcome:?}").contains(secret));
+    }
+}
+
+const TENANT: &str = "tenant-S3cr3t-Value-42";
+
+fn echoing(header: &'static str) -> impl Fn(&Req) -> Vec<Piece> + Send + Sync + 'static {
+    move |request| {
+        let echoed = request.header(header).unwrap_or("").to_owned();
+        json(&format!(
+            r#"{{"results":{{"version":"v1","hostname":"{echoed}"}}}}"#
+        ))
+    }
+}
+
+#[tokio::test]
+async fn extra_header_values_are_secrets_and_credential_header_names_are_refused() {
+    let published = publish(&model(limits()));
+    let server = Server::start(&pki().self_signed, echoing("X-Tenant")).await;
+    let mut config = rest_config(&server, RestAuth::None);
+    config.extra_headers = vec![("X-Tenant".to_owned(), Zeroizing::new(TENANT.to_owned()))];
+    let mut collector = RestCollector::new(
+        &published,
+        config,
+        Credentials::default(),
+        &Logger::stderr(),
+    )
+    .unwrap();
+    let outcome = collector.run_flow("status").await.expect("fluxo");
+    assert_eq!(
+        server.requests()[0].header("X-Tenant"),
+        Some(TENANT),
+        "o cabecalho extra precisa ter sido enviado"
+    );
+    let capture = &outcome.captures[0];
+    assert!(capture.scrubbed > 0, "o eco precisava ser apagado");
+    assert!(!String::from_utf8_lossy(&capture.raw).contains(TENANT));
+    assert!(!capture.normalized.contains(TENANT));
+    assert!(!capture.sanitized.contains(TENANT));
+    assert!(capture.sanitized.contains("********"));
+
+    // a credencial vai por `RestAuth`: `Authorization`/`X-Api-Key` como extra nao constroi o coletor
+    for name in ["Authorization", "X-Api-Key"] {
+        let mut config = rest_config(&server, RestAuth::None);
+        config.extra_headers = vec![(name.to_owned(), Zeroizing::new(TENANT.to_owned()))];
+        let error = RestCollector::new(
+            &published,
+            config,
+            Credentials::default(),
+            &Logger::stderr(),
+        )
+        .err();
+        assert_eq!(
+            error,
+            Some(CollectError::Transport(TransportError::Io(
+                "rest_invalid_config"
+            ))),
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_secret_too_short_to_be_scrubbed_by_value_is_flagged_in_the_step_log() {
+    let published = publish(&model(limits()));
+    // credencial curta (abaixo do minimo de troca por valor) e cabecalho extra curto
+    for (auth, credentials, extra, header, short) in [
+        (
+            RestAuth::Bearer,
+            Credentials {
+                password: Some(Zeroizing::new("abc12".to_owned())),
+                ..Credentials::default()
+            },
+            None,
+            "Authorization",
+            "Bearer abc12",
+        ),
+        (
+            RestAuth::None,
+            Credentials::default(),
+            Some(("X-Tenant".to_owned(), Zeroizing::new("t1".to_owned()))),
+            "X-Tenant",
+            "t1",
+        ),
+    ] {
+        let server = Server::start(&pki().self_signed, echoing(header)).await;
+        let mut config = rest_config(&server, auth);
+        config.extra_headers.extend(extra);
+        let mut collector =
+            RestCollector::new(&published, config, credentials, &Logger::stderr()).unwrap();
+        let outcome = collector.run_flow("status").await.expect("fluxo");
+        assert!(
+            outcome.captures[0].normalized.contains(short),
+            "abaixo do minimo nao e apagado: {short}"
+        );
+        for record in &outcome.steps_log {
+            assert_eq!(record.note, Some("short_secret_not_scrubbed"), "{short}");
+        }
     }
 }
 

@@ -10,10 +10,12 @@
 //! * **fixacao de confianca obrigatoria** (`TlsTrust`): CA e/ou impressao digital SHA-256 do
 //!   certificado do equipamento. Nao existe modo "aceitar qualquer certificado" nem "sem
 //!   verificacao": sem ancora o cliente nem e construido. So impressao digital (certificado
-//!   autoassinado, tipico de equipamento): o certificado exato e a ancora; validade e nome nao
-//!   sao conferidos (o relogio do AGENT pode nao ser confiavel, DEC-036), mas a assinatura do
-//!   handshake e sempre verificada (posse da chave). Com CA: cadeia, nome e validade pela webpki;
-//!   com CA e impressao digital, as duas condicoes;
+//!   autoassinado, tipico de equipamento): a fixacao por impressao digital nao tem semantica
+//!   temporal; o certificado exato e a ancora (validade e nome nao sao conferidos), mas a
+//!   assinatura do handshake e sempre verificada (posse da chave). Com CA: cadeia, nome e validade
+//!   pela webpki, e a validade usa o tempo CONFIAVEL do AGENT (`TimeSource`, DEC-036): fora de
+//!   `Trusted` a conexao falha fechada (`rest_time_untrusted`) e CA sem fonte de tempo nem e
+//!   construida; com CA e impressao digital, as duas condicoes;
 //! * **caminho**: so GET; o caminho precisa casar com um `allowed_path_prefixes` do modelo NO
 //!   LIMITE DE SEGMENTO (`/api/v2/monitor` nao libera `/api/v2/monitorx`), sem `..`, `//`, `%`,
 //!   `\`, `#` nem controle; consulta so com `[A-Za-z0-9=&_.,-]`. Repetido no cliente (nao confia
@@ -31,8 +33,9 @@
 //!   o conteudo da resposta e os valores de credencial sao trocados por `********` de TODA saida
 //!   retida (como o motor);
 //! * **cabecalhos extras** (a configuracao do AGENT, nao o modelo: o esquema nao tem campo de
-//!   cabecalho): nomes `token`, sem os de enquadramento/hop-by-hop, sem duplicata; valores ASCII
-//!   imprimiveis.
+//!   cabecalho): nomes `token`, sem os de enquadramento/hop-by-hop, sem os de credencial
+//!   (`Authorization`, `X-Api-Key`...: a credencial vai por `RestAuth`), sem duplicata; valores
+//!   ASCII imprimiveis, tratados como segredo (apagados das saidas retidas se ecoados).
 //!
 //! Limites conhecidos: uma conexao por pedido (sem reuso), so GET (o `request` do modelo e
 //! sempre GET), sem login por cookie (AOS-CX exige POST), sem proxy, sem HTTP/2, sem compressao.
@@ -48,6 +51,7 @@ use rustls::{
     },
     crypto::CryptoProvider,
     pki_types::{CertificateDer, ServerName, UnixTime, pem::PemObject},
+    time_provider::TimeProvider,
 };
 use serde::de::IgnoredAny;
 use tarantula_device_model::{
@@ -71,7 +75,10 @@ use super::{
     normalize::{is_hidden, normalize_lines, render},
     sanitize::Redactor,
 };
-use crate::log::{Field, Logger};
+use crate::{
+    log::{Field, Logger},
+    vault::TimeSource,
+};
 
 const MAX_HEAD_BYTES: usize = 16 * 1024;
 const MAX_HEADERS: usize = 64;
@@ -101,6 +108,8 @@ pub enum RestError {
     UntrustedCertificate(&'static str),
     /// Handshake TLS falhou por outro motivo (protocolo, alerta, nao e TLS).
     Tls,
+    /// Modo CA sem tempo confiavel (DEC-036): a validade do certificado nao se prova.
+    TimeUntrusted,
     Timeout,
     Io(&'static str),
     BadResponse(&'static str),
@@ -123,6 +132,7 @@ impl RestError {
             Self::PinMismatch => "rest_pin_mismatch",
             Self::UntrustedCertificate(_) => "rest_untrusted_certificate",
             Self::Tls => "rest_tls_failed",
+            Self::TimeUntrusted => "rest_time_untrusted",
             Self::Timeout => "rest_timeout",
             Self::Io(code) => code,
             Self::BadResponse(_) => "rest_bad_response",
@@ -220,7 +230,11 @@ impl TlsTrust {
         self
     }
 
-    fn connector(&self, provider: &Arc<CryptoProvider>) -> Result<TlsConnector, RestError> {
+    fn connector(
+        &self,
+        provider: &Arc<CryptoProvider>,
+        time: Option<&Arc<dyn TimeSource + Send>>,
+    ) -> Result<TlsConnector, RestError> {
         let chain = if self.roots.is_empty() {
             None
         } else {
@@ -244,7 +258,18 @@ impl TlsTrust {
             fingerprint: self.fingerprint,
             provider: provider.clone(),
         };
-        let mut config = ClientConfig::builder_with_provider(provider.clone())
+        // Modo CA: o instante da validacao e o tempo CONFIAVEL do AGENT (DEC-036), nunca o relogio
+        // do sistema; sem fonte de tempo nao ha cliente. So impressao digital: sem semantica
+        // temporal (o instante que o rustls pede e ignorado pelo verificador).
+        let builder = match (&verifier.chain, time) {
+            (Some(_), Some(time)) => ClientConfig::builder_with_details(
+                provider.clone(),
+                Arc::new(TrustedClock(Arc::clone(time))),
+            ),
+            (Some(_), None) => return Err(RestError::InvalidConfig("time_source_required")),
+            (None, _) => ClientConfig::builder_with_provider(provider.clone()),
+        };
+        let mut config = builder
             .with_protocol_versions(&[&rustls::version::TLS13, &rustls::version::TLS12])
             .map_err(|_| RestError::InvalidConfig("tls"))?
             .dangerous()
@@ -252,6 +277,23 @@ impl TlsTrust {
             .with_no_client_auth();
         config.alpn_protocols = vec![b"http/1.1".to_vec()];
         Ok(TlsConnector::from(Arc::new(config)))
+    }
+}
+
+/// O `TimeSource` do AGENT como relogio do rustls: limite inferior COMPROVADO do instante atual, ou
+/// `None` (o handshake falha com `FailedToGetCurrentTime` = `rest_time_untrusted`).
+struct TrustedClock(Arc<dyn TimeSource + Send>);
+
+impl fmt::Debug for TrustedClock {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("TrustedClock")
+    }
+}
+
+impl TimeProvider for TrustedClock {
+    fn current_time(&self) -> Option<UnixTime> {
+        let seconds = u64::try_from(self.0.now()?.earliest_unix_seconds()).ok()?;
+        Some(UnixTime::since_unix_epoch(Duration::from_secs(seconds)))
     }
 }
 
@@ -345,6 +387,7 @@ fn classify_tls(error: std::io::Error) -> RestError {
                 _ => "invalid_certificate",
             })
         }
+        Some(rustls::Error::FailedToGetCurrentTime) => RestError::TimeUntrusted,
         _ => RestError::Tls,
     }
 }
@@ -371,8 +414,12 @@ pub struct RestConfig {
     pub tls_name: String,
     pub trust: TlsTrust,
     pub auth: RestAuth,
-    /// Cabecalhos extras (nome, valor). Valores nunca aparecem em `Debug`.
+    /// Cabecalhos extras (nome, valor). Valores nunca aparecem em `Debug` e sao apagados das
+    /// saidas retidas se o equipamento os ecoar; nomes de credencial sao recusados (use `auth`).
     pub extra_headers: Vec<(String, Zeroizing<String>)>,
+    /// Tempo confiavel do AGENT (DEC-036). OBRIGATORIO com `TlsTrust::ca_pem` (validade do
+    /// certificado); ignorado so com impressao digital.
+    pub time: Option<Arc<dyn TimeSource + Send>>,
     /// TCP + handshake TLS.
     pub connect_timeout: Duration,
     /// Silencio maximo entre leituras/escritas (o prazo TOTAL e do pedido).
@@ -389,6 +436,7 @@ impl RestConfig {
             trust,
             auth: RestAuth::None,
             extra_headers: Vec::new(),
+            time: None,
             connect_timeout: Duration::from_secs(10),
             read_timeout: Duration::from_secs(10),
             max_json_depth: 32,
@@ -456,6 +504,27 @@ fn header_name(name: &str) -> Result<(), RestError> {
             .any(|f| name.eq_ignore_ascii_case(f))
     {
         return Err(RestError::InvalidConfig("header_name"));
+    }
+    Ok(())
+}
+
+/// Nomes que carregam credencial: a credencial vai por `RestAuth`, nunca por cabecalho extra.
+const CREDENTIAL_HEADERS: [&str; 6] = [
+    "authorization",
+    "cookie",
+    "x-api-key",
+    "api-key",
+    "x-auth-token",
+    "x-access-token",
+];
+
+fn extra_header_name(name: &str) -> Result<(), RestError> {
+    header_name(name)?;
+    if CREDENTIAL_HEADERS
+        .iter()
+        .any(|credential| name.eq_ignore_ascii_case(credential))
+    {
+        return Err(RestError::InvalidConfig("header_credential"));
     }
     Ok(())
 }
@@ -570,8 +639,10 @@ pub struct RestClient {
     authority: String,
     connector: TlsConnector,
     prefixes: Vec<String>,
-    /// `(nome, valor)` ja montados, em ordem.
+    /// `(nome, valor)` ja montados, em ordem: o de autenticacao (se houver) e depois os extras.
     headers: Vec<(String, Zeroizing<String>)>,
+    /// Quantos de `headers` sao de autenticacao (os demais sao os extras da configuracao).
+    auth_headers: usize,
     /// O que o Basic codifica em base64: tambem apagado das saidas retidas se a resposta o ecoar.
     derived_secret: Option<Zeroizing<String>>,
     connect_timeout: Duration,
@@ -609,7 +680,7 @@ impl RestClient {
             check_prefix(prefix)?;
         }
         let provider = Arc::new(rustls::crypto::ring::default_provider());
-        let connector = config.trust.connector(&provider)?;
+        let connector = config.trust.connector(&provider, config.time.as_ref())?;
         let server_name = ServerName::try_from(config.tls_name.clone())
             .map_err(|_| RestError::InvalidConfig("tls_name"))?;
         let authority = if config.tls_name.contains(':') {
@@ -645,11 +716,12 @@ impl RestClient {
                 headers.push((name.clone(), Zeroizing::new(value.to_owned())));
             }
         }
+        let auth_headers = headers.len();
         if config.extra_headers.len() > MAX_EXTRA_HEADERS {
             return Err(RestError::InvalidConfig("header_count"));
         }
         for (name, value) in &config.extra_headers {
-            header_name(name)?;
+            extra_header_name(name)?;
             header_value(value)?;
             headers.push((name.clone(), value.clone()));
         }
@@ -668,6 +740,7 @@ impl RestClient {
             connector,
             prefixes: prefixes.to_vec(),
             headers,
+            auth_headers,
             derived_secret,
             connect_timeout: config.connect_timeout,
             read_timeout: config.read_timeout,
@@ -679,6 +752,13 @@ impl RestClient {
 
     pub(crate) fn derived_secret(&self) -> Option<&str> {
         self.derived_secret.as_ref().map(|secret| secret.as_str())
+    }
+
+    /// Valores dos cabecalhos extras: tratados como segredo nas saidas retidas.
+    pub(crate) fn extra_values(&self) -> impl Iterator<Item = &str> {
+        self.headers[self.auth_headers..]
+            .iter()
+            .map(|(_, value)| value.as_str())
     }
 
     /// GET em `path` (caminho, nunca URL). Devolve o corpo de uma resposta 2xx. Qualquer 3xx e erro
@@ -789,11 +869,26 @@ struct Head {
 
 struct Conn<'a, S> {
     stream: &'a mut S,
+    /// So `buf[pos..]` esta por consumir. Consumir avanca `pos` (sem copia por linha/chunk); a
+    /// compactacao ocorre UMA vez por leitura, em `fill` (sem custo quadratico em chunks de 1 byte).
     buf: Vec<u8>,
+    pos: usize,
     idle: Duration,
 }
 
 impl<S: AsyncRead + Unpin> Conn<'_, S> {
+    fn avail(&self) -> &[u8] {
+        &self.buf[self.pos..]
+    }
+
+    /// Entrega os primeiros `length` bytes por consumir e descarta o resto (nada alem do enquadrado).
+    fn take(&mut self, length: usize) -> Vec<u8> {
+        self.buf.drain(..self.pos);
+        self.pos = 0;
+        self.buf.truncate(length);
+        std::mem::take(&mut self.buf)
+    }
+
     /// Le mais bytes para `buf`. `Ok(0)` = fim LIMPO (`close_notify`); fim abrupto e truncamento.
     async fn fill(&mut self) -> Result<usize, RestError> {
         let mut chunk = [0_u8; READ_BUF];
@@ -804,23 +899,28 @@ impl<S: AsyncRead + Unpin> Conn<'_, S> {
             }
             Ok(Err(_)) => Err(RestError::Io("rest_read_failed")),
             Ok(Ok(read)) => {
+                self.buf.drain(..self.pos);
+                self.pos = 0;
                 self.buf.extend_from_slice(&chunk[..read]);
                 Ok(read)
             }
         }
     }
 
-    /// Posicao (a partir de `from`) do primeiro `\r\n`, lendo o que faltar (linha de ate `max`).
-    async fn line_end(&mut self, from: usize, max: usize) -> Result<usize, RestError> {
-        let mut scanned = from;
+    /// Posicao (relativa ao que falta consumir) do primeiro `\r\n`, lendo o que faltar. Sem
+    /// `\r\n` em mais de `max` bytes a linha e recusada (nao espera o fim da conexao); uma linha
+    /// com `\r\n` alem de `max` e recusada pelo chamador (digitos do chunk, total dos trailers).
+    async fn line_end(&mut self, max: usize) -> Result<usize, RestError> {
+        let mut scanned = 0;
         loop {
-            if let Some(index) = self.buf[scanned..].windows(2).position(|w| w == b"\r\n") {
+            let avail = self.avail();
+            if let Some(index) = avail[scanned..].windows(2).position(|w| w == b"\r\n") {
                 return Ok(scanned + index);
             }
-            if self.buf.len() - from > max {
+            if avail.len() > max {
                 return Err(RestError::BadResponse("chunk_framing"));
             }
-            scanned = self.buf.len().saturating_sub(1).max(from);
+            scanned = avail.len().saturating_sub(1);
             if self.fill().await? == 0 {
                 return Err(RestError::BadResponse("truncated"));
             }
@@ -837,34 +937,34 @@ async fn read_response<S: AsyncRead + Unpin>(
     let mut conn = Conn {
         stream,
         buf: Vec::with_capacity(4096),
+        pos: 0,
         idle,
     };
     let mut scanned = 0;
     let head_end = loop {
-        if let Some(index) = conn.buf[scanned..]
-            .windows(4)
-            .position(|w| w == b"\r\n\r\n")
-        {
-            break scanned + index + 4;
+        let avail = conn.avail();
+        if let Some(index) = avail[scanned..].windows(4).position(|w| w == b"\r\n\r\n") {
+            let end = scanned + index + 4;
+            if end > MAX_HEAD_BYTES {
+                return Err(RestError::BadResponse("head_too_large"));
+            }
+            break end;
         }
-        if conn.buf.len() > MAX_HEAD_BYTES {
+        if avail.len() > MAX_HEAD_BYTES {
             return Err(RestError::BadResponse("head_too_large"));
         }
-        scanned = conn.buf.len().saturating_sub(3);
+        scanned = avail.len().saturating_sub(3);
         if conn.fill().await? == 0 {
             return Err(RestError::BadResponse("truncated"));
         }
     };
-    if head_end > MAX_HEAD_BYTES {
-        return Err(RestError::BadResponse("head_too_large"));
-    }
-    let head = parse_head(&conn.buf[..head_end])?;
+    let head = parse_head(&conn.avail()[..head_end])?;
     match head.status {
         200..=299 => {}
         300..=399 => return Err(RestError::Redirect(head.status)),
         status => return Err(RestError::Status(status)),
     }
-    conn.buf.drain(..head_end);
+    conn.pos += head_end;
     let body = match head.framing {
         Framing::Empty => Vec::new(),
         Framing::Length(length) => {
@@ -872,28 +972,27 @@ async fn read_response<S: AsyncRead + Unpin>(
                 .ok()
                 .filter(|length| *length <= max_bytes)
                 .ok_or(RestError::ResponseTooLarge)?;
-            while conn.buf.len() < length {
+            while conn.avail().len() < length {
                 if conn.fill().await? == 0 {
                     return Err(RestError::BadResponse("truncated"));
                 }
             }
-            conn.buf.truncate(length);
-            std::mem::take(&mut conn.buf)
+            conn.take(length)
         }
         Framing::Chunked => read_chunked(&mut conn, max_bytes).await?,
         Framing::UntilClose => {
             loop {
-                if conn.buf.len() > max_bytes {
+                if conn.avail().len() > max_bytes {
                     return Err(RestError::ResponseTooLarge);
                 }
                 if conn.fill().await? == 0 {
                     break;
                 }
             }
-            if conn.buf.len() > max_bytes {
+            if conn.avail().len() > max_bytes {
                 return Err(RestError::ResponseTooLarge);
             }
-            std::mem::take(&mut conn.buf)
+            conn.take(usize::MAX)
         }
     };
     check_json(&body, head.json, json_limits)?;
@@ -907,21 +1006,21 @@ async fn read_chunked<S: AsyncRead + Unpin>(
     const BAD: RestError = RestError::BadResponse("chunk_framing");
     let mut body = Vec::new();
     loop {
-        let end = conn.line_end(0, MAX_CHUNK_LINE).await?;
-        let digits = &conn.buf[..end];
+        let end = conn.line_end(MAX_CHUNK_LINE).await?;
+        let digits = &conn.avail()[..end];
         if digits.is_empty() || digits.len() > 8 || !digits.iter().all(u8::is_ascii_hexdigit) {
             return Err(BAD);
         }
         let size = usize::from_str_radix(std::str::from_utf8(digits).map_err(|_| BAD)?, 16)
             .map_err(|_| BAD)?;
-        conn.buf.drain(..end + 2);
+        conn.pos += end + 2;
         if size == 0 {
             // Trailers: ignorados, mas a lista precisa terminar (linha vazia) dentro do teto.
             let mut total = 0;
             loop {
-                let end = conn.line_end(0, MAX_TRAILER_BYTES).await?;
+                let end = conn.line_end(MAX_TRAILER_BYTES).await?;
                 total += end + 2;
-                conn.buf.drain(..end + 2);
+                conn.pos += end + 2;
                 if end == 0 {
                     return Ok(body);
                 }
@@ -933,17 +1032,21 @@ async fn read_chunked<S: AsyncRead + Unpin>(
         if size > max_bytes.saturating_sub(body.len()) {
             return Err(RestError::ResponseTooLarge);
         }
-        while conn.buf.len() < size + 2 {
+        while conn.avail().len() < size + 2 {
             if conn.fill().await? == 0 {
                 return Err(RestError::BadResponse("truncated"));
             }
         }
-        if &conn.buf[size..size + 2] != b"\r\n" {
+        if &conn.avail()[size..size + 2] != b"\r\n" {
             return Err(BAD);
         }
-        body.extend_from_slice(&conn.buf[..size]);
-        conn.buf.drain(..size + 2);
+        body.extend_from_slice(&conn.avail()[..size]);
+        conn.pos += size + 2;
     }
+}
+
+fn has_control(line: &str) -> bool {
+    line.bytes().any(|b| b < 0x20 && b != b'\t' || b == 0x7f)
 }
 
 /// Cabecalho estrito (ver o contrato do modulo).
@@ -955,6 +1058,9 @@ fn parse_head(raw: &[u8]) -> Result<Head, RestError> {
         .ok_or(BAD)?;
     let mut lines = text.strip_suffix("\r\n\r\n").ok_or(BAD)?.split("\r\n");
     let status_line = lines.next().ok_or(BAD)?;
+    if has_control(status_line) {
+        return Err(BAD);
+    }
     let rest = status_line
         .strip_prefix("HTTP/1.1 ")
         .or_else(|| status_line.strip_prefix("HTTP/1.0 "))
@@ -972,10 +1078,11 @@ fn parse_head(raw: &[u8]) -> Result<Head, RestError> {
     let mut chunked = false;
     let mut json = false;
     let mut seen_type = false;
+    let mut seen_encoding = false;
     let mut count = 0;
     for line in lines {
         count += 1;
-        if count > MAX_HEADERS || line.bytes().any(|b| b < 0x20 && b != b'\t' || b == 0x7f) {
+        if count > MAX_HEADERS || has_control(line) {
             return Err(BAD);
         }
         let (name, value) = line.split_once(':').ok_or(BAD)?;
@@ -991,17 +1098,25 @@ fn parse_head(raw: &[u8]) -> Result<Head, RestError> {
             {
                 return Err(RestError::BadResponse("content_length"));
             }
-            length = value.parse().ok();
+            length = Some(
+                value
+                    .parse()
+                    .map_err(|_| RestError::BadResponse("content_length"))?,
+            );
         } else if name.eq_ignore_ascii_case("transfer-encoding") {
             if chunked || !value.eq_ignore_ascii_case("chunked") {
                 return Err(RestError::BadResponse("transfer_encoding"));
             }
             chunked = true;
         } else if name.eq_ignore_ascii_case("content-encoding") {
-            if !value.eq_ignore_ascii_case("identity") {
+            if seen_encoding || !value.eq_ignore_ascii_case("identity") {
                 return Err(RestError::BadResponse("content_encoding"));
             }
-        } else if name.eq_ignore_ascii_case("content-type") && !seen_type {
+            seen_encoding = true;
+        } else if name.eq_ignore_ascii_case("content-type") {
+            if seen_type {
+                return Err(RestError::BadResponse("content_type"));
+            }
             seen_type = true;
             let media = value.split(';').next().unwrap_or("").trim();
             json = media.eq_ignore_ascii_case("application/json")
@@ -1105,7 +1220,17 @@ impl<'m> RestCollector<'m> {
                 |error| match error {
                     RestError::MissingCredential(name) => CollectError::MissingCredential(name),
                     RestError::InvalidCredential(name) => CollectError::InvalidCredential(name),
-                    other => CollectError::Transport(TransportError::Io(other.code())),
+                    other => {
+                        // o `CollectError` so leva o codigo; o motivo (estatico) vai ao log
+                        logger.warn(
+                            "rest_invalid_config",
+                            &[
+                                ("code", Field::Str(other.code())),
+                                ("why", Field::Str(other.detail().unwrap_or(""))),
+                            ],
+                        );
+                        CollectError::Transport(TransportError::Io(other.code()))
+                    }
                 },
             )?;
         let volatile = model
@@ -1290,7 +1415,11 @@ impl<'m> RestCollector<'m> {
             });
         }
         let (capture, error) = self.finish_capture(capture, body, eff.max_bytes, index);
-        record.note = (capture.scrubbed > 0).then_some("credential_scrubbed");
+        record.note = if self.has_short_secret() {
+            Some("short_secret_not_scrubbed")
+        } else {
+            (capture.scrubbed > 0).then_some("credential_scrubbed")
+        };
         match error {
             Some(error) => Err(error),
             None => Ok(capture),
@@ -1339,17 +1468,30 @@ impl<'m> RestCollector<'m> {
         (capture, error)
     }
 
-    /// Credenciais com tamanho para serem trocadas por valor (mesma regra do motor), mais o valor
-    /// que o Basic codifica.
-    fn secrets(&self) -> Vec<&[u8]> {
+    /// Tudo que e segredo nas saidas retidas: credenciais, o valor que o Basic codifica e os
+    /// valores dos cabecalhos extras.
+    fn secret_values(&self) -> impl Iterator<Item = &str> {
         [&self.credentials.password, &self.credentials.enable_secret]
             .into_iter()
             .flatten()
             .map(|secret| secret.as_str())
             .chain(self.client.derived_secret())
+            .chain(self.client.extra_values())
+    }
+
+    /// Segredos com tamanho para serem trocados por valor (mesma regra do motor).
+    fn secrets(&self) -> Vec<&[u8]> {
+        self.secret_values()
             .filter(|secret| secret.chars().count() >= MIN_SCRUB_CHARS)
             .map(str::as_bytes)
             .collect()
+    }
+
+    /// Ha segredo curto demais para ser apagado por valor: so as regras `sanitization` do modelo o
+    /// protegem (mesmo aviso do motor).
+    fn has_short_secret(&self) -> bool {
+        self.secret_values()
+            .any(|secret| secret.chars().count() < MIN_SCRUB_CHARS)
     }
 
     fn collect_facts(
@@ -1400,6 +1542,8 @@ fn scrub_text(text: String, secrets: &[&[u8]]) -> (String, u32) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const LINEAR_LIMIT_SECS: u64 = 5;
 
     fn prefixes(list: &[&str]) -> Vec<String> {
         list.iter().map(|p| (*p).to_owned()).collect()
@@ -1505,8 +1649,29 @@ mod tests {
             "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nno-colon",
             "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nX: caf\u{e9}",
             "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nX: a\u{1b}b",
+            // a linha de status passa pelo mesmo filtro de controle
+            "HTTP/1.1 200 O\u{1}K\r\nContent-Length: 1",
+            "HTTP/1.1 200 O\u{7f}K\r\nContent-Length: 1",
+            // campos duplicados que mudam a leitura do corpo
+            "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Type: text/plain\r\nContent-Type: application/json",
+            "HTTP/1.1 200 OK\r\nContent-Length: 1\r\nContent-Encoding: identity\r\nContent-Encoding: identity",
         ] {
             assert!(ok(bad).is_err(), "{bad:?}");
+        }
+        // `Content-Length` nao numerico ou longo (inclusive com zeros a esquerda) e sempre
+        // `content_length`, nunca um enquadramento escolhido em silencio
+        for bad in [
+            "Content-Length: 1111111111111111111111111\r\nTransfer-Encoding: chunked",
+            "Transfer-Encoding: chunked\r\nContent-Length: 000000000000000000000005",
+            "Content-Length: 1e3",
+            "Content-Length: 0x10",
+            "Content-Length: 1 2",
+        ] {
+            assert_eq!(
+                ok(&format!("HTTP/1.1 200 OK\r\n{bad}")).map(|_| ()),
+                Err(RestError::BadResponse("content_length")),
+                "{bad:?}"
+            );
         }
         assert!(parse_head(b"HTTP/1.1 200 OK\nContent-Length: 1\n\n").is_err());
         let many = (0..=MAX_HEADERS).fold(String::from("HTTP/1.1 200 OK"), |mut s, i| {
@@ -1561,6 +1726,19 @@ mod tests {
             assert!(header_name(bad).is_err(), "{bad:?}");
         }
         assert!(header_name("X-Auth-Token").is_ok());
+        // a credencial vai por `RestAuth`: nomes de credencial sao recusados como extras
+        for bad in [
+            "Authorization",
+            "authorization",
+            "Proxy-Authorization",
+            "X-Api-Key",
+            "api-key",
+            "X-Auth-Token",
+            "Cookie",
+        ] {
+            assert!(extra_header_name(bad).is_err(), "{bad:?}");
+        }
+        assert!(extra_header_name("X-Tenant").is_ok());
         for bad in ["", "a\r\nb", "caf\u{e9}", "a\u{1b}b"] {
             assert!(header_value(bad).is_err(), "{bad:?}");
         }
@@ -1571,6 +1749,77 @@ mod tests {
         assert_eq!(
             credential(&None, "password", true),
             Err(RestError::MissingCredential("password"))
+        );
+    }
+
+    async fn run_wire(wire: Vec<u8>, max: usize) -> Result<Vec<u8>, RestError> {
+        let (mut near, mut far) = tokio::io::duplex(1 << 16);
+        let writer = tokio::spawn(async move {
+            let _ = far.write_all(&wire).await;
+        });
+        let limits = JsonLimits { depth: 8, keys: 8 };
+        let result = read_response(&mut near, Duration::from_secs(5), max, limits).await;
+        writer.abort();
+        result
+    }
+
+    #[tokio::test]
+    async fn lines_without_a_terminator_hit_a_ceiling_instead_of_waiting_for_the_close() {
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n";
+        // tamanho de chunk de 20 KiB sem CRLF
+        let wire = [&chunked[..], &vec![b'a'; 20 * 1024]].concat();
+        assert_eq!(
+            run_wire(wire, 1 << 20).await,
+            Err(RestError::BadResponse("chunk_framing"))
+        );
+        // trailer de 20 KiB sem CRLF
+        let wire = [&chunked[..], b"0\r\n", &vec![b'x'; 20 * 1024]].concat();
+        assert_eq!(
+            run_wire(wire, 1 << 20).await,
+            Err(RestError::BadResponse("chunk_framing"))
+        );
+        // cabecalho de 20 KiB sem a linha em branco final
+        let wire = [&b"HTTP/1.1 200 OK\r\nX: "[..], &vec![b'y'; 20 * 1024]].concat();
+        assert_eq!(
+            run_wire(wire, 1 << 20).await,
+            Err(RestError::BadResponse("head_too_large"))
+        );
+        // a linha ate acha o CRLF, mas depois do teto: tambem recusada
+        let wire = [&chunked[..], &vec![b'a'; 20 * 1024], b"\r\n"].concat();
+        assert_eq!(
+            run_wire(wire, 1 << 20).await,
+            Err(RestError::BadResponse("chunk_framing"))
+        );
+    }
+
+    #[tokio::test]
+    async fn the_body_is_cut_at_content_length_and_extra_bytes_are_dropped() {
+        assert_eq!(
+            run_wire(
+                b"HTTP/1.1 200 OK\r\nContent-Length: 3\r\n\r\nabcdefgh".to_vec(),
+                100
+            )
+            .await,
+            Ok(b"abc".to_vec())
+        );
+    }
+
+    #[tokio::test]
+    async fn one_byte_chunks_are_parsed_in_linear_time() {
+        // 1 Mi chunks de 1 byte (6 MiB no fio): sem copia por chunk isso leva centenas de ms
+        const COUNT: usize = 1 << 20;
+        let mut wire = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".to_vec();
+        for _ in 0..COUNT {
+            wire.extend_from_slice(b"1\r\nx\r\n");
+        }
+        wire.extend_from_slice(b"0\r\n\r\n");
+        let started = std::time::Instant::now();
+        let body = run_wire(wire, COUNT).await.expect("corpo");
+        assert_eq!(body.len(), COUNT);
+        assert!(
+            started.elapsed() < Duration::from_secs(LINEAR_LIMIT_SECS),
+            "leitura chunked lenta: {:?}",
+            started.elapsed()
         );
     }
 

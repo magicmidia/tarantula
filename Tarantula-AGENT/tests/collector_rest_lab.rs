@@ -11,7 +11,7 @@ use std::{
     time::Duration,
 };
 
-use collector_rest_support::{MIB, TOTAL, publish};
+use collector_rest_support::{MIB, TOTAL, publish, trusted_clock};
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 use serde_json::json;
 use tarantula_agent::{
@@ -78,6 +78,7 @@ impl Lab {
     fn client(&self, trust: TlsTrust, prefixes: &[&str], credentials: &Credentials) -> RestClient {
         let mut config = RestConfig::new(addr(), "tarantula-sim.test", trust);
         config.auth = RestAuth::Bearer;
+        config.time = Some(trusted_clock(0));
         config.connect_timeout = Duration::from_secs(10);
         config.read_timeout = Duration::from_secs(10);
         let prefixes: Vec<String> = prefixes.iter().map(|p| (*p).to_owned()).collect();
@@ -233,6 +234,7 @@ async fn a_model_flow_collects_the_persona_status_with_facts() {
     }));
     let mut config = RestConfig::new(addr(), "tarantula-sim.test", lab.ca());
     config.auth = RestAuth::Bearer;
+    config.time = Some(trusted_clock(0));
     let mut collector =
         RestCollector::new(&published, config, lab.token(), &Logger::stderr()).expect("coletor");
     let outcome = collector.run_flow("status").await.expect("fluxo");
