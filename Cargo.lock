@@ -2243,6 +2243,7 @@ dependencies = [
 name = "tarantula-agent"
 version = "0.1.0"
 dependencies = [
+ "aes",
  "chrono",
  "futures-util",
  "libc",
