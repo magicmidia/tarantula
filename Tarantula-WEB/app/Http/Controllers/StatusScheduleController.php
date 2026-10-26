@@ -3,6 +3,7 @@
 namespace App\Http\Controllers;
 
 use App\Services\ServerApi;
+use Illuminate\Http\Client\Response as ServerReply;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
 use Inertia\Inertia;
@@ -22,7 +23,7 @@ class StatusScheduleController extends Controller
         $base = '/api/v1/organizations/'.rawurlencode($organizationId);
         try {
             $identity = $api->request($token)->get('/api/v1/auth/me');
-            $agents = $api->request($token)->get($base.'/status-agents');
+            $agents = $api->request($token)->get($base.'/status-agents?limit='.self::PAGE_SIZE);
             $schedules = $api->request($token)->get($base.'/status-schedules?limit='.self::PAGE_SIZE);
             $assets = $api->request($token)->get($base.'/assets?'.http_build_query(array_filter([
                 'limit' => 100,
@@ -44,30 +45,28 @@ class StatusScheduleController extends Controller
         }
 
         // Nunca descartar next_cursor: segue as páginas até o teto e, se ainda sobrar, avisa na tela.
-        $items = $schedules->json('data') ?? [];
-        $next = $schedules->json('next_cursor');
         try {
-            for ($page = 1; is_string($next) && $next !== '' && $page < self::MAX_PAGES; $page++) {
-                $more = $api->request($token)->get($base.'/status-schedules?'.http_build_query(['limit' => self::PAGE_SIZE, 'cursor' => $next]));
-                if ($more->unauthorized()) {
-                    return $this->expired($request);
-                }
-                if (! $more->successful()) {
-                    return $this->unavailable($request, $organizationId, $assetQuery, $identity->json());
-                }
-                $items = [...$items, ...($more->json('data') ?? [])];
-                $next = $more->json('next_cursor');
-            }
+            $schedulePages = $this->followPages($api, $token, $base.'/status-schedules', $schedules);
+            $agentPages = $this->followPages($api, $token, $base.'/status-agents', $agents);
         } catch (\Throwable) {
             return $this->unavailable($request, $organizationId, $assetQuery, $identity->json());
         }
+        if ($schedulePages === 'expired' || $agentPages === 'expired') {
+            return $this->expired($request);
+        }
+        if ($schedulePages === null || $agentPages === null) {
+            return $this->unavailable($request, $organizationId, $assetQuery, $identity->json());
+        }
+        [$items, $next] = $schedulePages;
+        [$agentItems, $agentNext] = $agentPages;
 
         $request->session()->put('server_user', $identity->json());
 
         return Inertia::render('StatusSchedules/Index', [
             'user' => $identity->json(),
             'organizationId' => $organizationId,
-            'agents' => $agents->json('data') ?? [],
+            'agents' => $agentItems,
+            'agentsTruncated' => is_string($agentNext) && $agentNext !== '',
             'schedules' => $items,
             'schedulesTruncated' => is_string($next) && $next !== '',
             'assets' => $assets->json('data') ?? [],
@@ -76,6 +75,30 @@ class StatusScheduleController extends Controller
             'serverState' => 'ready',
             'success' => $request->session()->get('success'),
         ]);
+    }
+
+    /**
+     * Segue `next_cursor` de uma lista do SERVER até o teto de páginas.
+     *
+     * @return array{0: array<int, mixed>, 1: mixed}|'expired'|null itens e cursor restante; null se uma página falhou
+     */
+    private function followPages(ServerApi $api, string $token, string $path, ServerReply $first): array|string|null
+    {
+        $items = $first->json('data') ?? [];
+        $next = $first->json('next_cursor');
+        for ($page = 1; is_string($next) && $next !== '' && $page < self::MAX_PAGES; $page++) {
+            $more = $api->request($token)->get($path.'?'.http_build_query(['limit' => self::PAGE_SIZE, 'cursor' => $next]));
+            if ($more->unauthorized()) {
+                return 'expired';
+            }
+            if (! $more->successful()) {
+                return null;
+            }
+            $items = [...$items, ...($more->json('data') ?? [])];
+            $next = $more->json('next_cursor');
+        }
+
+        return [$items, $next];
     }
 
     public function store(Request $request, string $organizationId, ServerApi $api): RedirectResponse
@@ -190,7 +213,7 @@ class StatusScheduleController extends Controller
     }
 
     /** O 400 traz `errors` (campo => código): erro do campo da tela. Sem ele, e nos demais status, mensagem geral. */
-    private function errorFor(\Illuminate\Http\Client\Response $response): array
+    private function errorFor(ServerReply $response): array
     {
         if ($response->status() === 400) {
             $fields = self::serverFieldErrors($response, ['agent_instance_id', 'asset_id', 'port', 'interval_seconds', 'next_due_at_unix_seconds',
@@ -221,6 +244,7 @@ class StatusScheduleController extends Controller
             'user' => $user ?? $request->session()->get('server_user'),
             'organizationId' => $organizationId,
             'agents' => [],
+            'agentsTruncated' => false,
             'schedules' => [],
             'schedulesTruncated' => false,
             'assets' => [],

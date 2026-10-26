@@ -18,7 +18,7 @@ type Schedule = {
   timeout_millis: number; status: 'active' | 'revoked';
 };
 const props = defineProps<{
-  user: User | null; organizationId: string; agents: Agent[]; schedules: Schedule[]; schedulesTruncated?: boolean; assets: Asset[];
+  user: User | null; organizationId: string; agents: Agent[]; agentsTruncated?: boolean; schedules: Schedule[]; schedulesTruncated?: boolean; assets: Asset[];
   assetQuery: string; assetNextCursor: string | null; serverState: 'ready' | 'unavailable'; success?: string | null;
 }>();
 
@@ -138,6 +138,7 @@ function agentLastSeen(agent: Agent): string {
       </form>
 
       <p v-if="success" class="notice" data-tone="ok" role="status">{{ success }}</p>
+      <p v-if="agentsTruncated" class="notice" data-tone="warn" role="status">Há mais agentes no SERVER do que esta tela carrega ({{ agents.length }} exibidos). A lista de agentes está incompleta: um agente ausente aqui pode existir.</p>
       <p v-if="schedulesTruncated" class="notice" data-tone="warn" role="status">Há mais agendas no SERVER do que esta tela carrega ({{ schedules.length }} exibidas). A lista está incompleta: não use a ausência de uma agenda aqui como prova de que ela não existe.</p>
       <p class="notice">A sonda mede apenas a conexão TCP ao IP de gerenciamento e à porta configurada; não autentica no dispositivo nem executa comandos. O estado “Ativa” representa a autorização central e a entrega configurada, não a execução contínua do scheduler local do AGENT nesta versão.</p>
 

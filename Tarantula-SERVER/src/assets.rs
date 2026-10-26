@@ -1393,6 +1393,7 @@ struct StatusAgent {
 #[derive(Serialize)]
 struct StatusAgentPage {
     data: Vec<StatusAgent>,
+    next_cursor: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1464,11 +1465,22 @@ async fn list_status_schedules(
 async fn list_status_agents(
     State(state): State<AppState>,
     organization_id: Result<Path<String>, PathRejection>,
+    query: Result<Query<StatusScheduleListQuery>, QueryRejection>,
     headers: HeaderMap,
 ) -> Result<Json<StatusAgentPage>, Problem> {
     let identity = authenticate(&state.database, &headers).await?;
     let organization_id = path_param(organization_id)?;
+    let query = query_params(query)?;
     let token_hash = bearer_hash(&headers)?;
+    let limit = query.limit.unwrap_or(50).clamp(1, 100) as i64;
+    // Keyset on the raw bytes of the instance id (what the function orders by): a cursor that is
+    // not the hex of an id is a 400, never a text comparison that depends on the collation.
+    let after = match query.cursor.as_deref().map(decode_cursor).transpose()? {
+        Some((_, id)) => Some(
+            decode_hex(&id).ok_or_else(|| Problem::invalid_field("cursor", "invalid_format"))?,
+        ),
+        None => None,
+    };
     let mut transaction = state
         .database
         .begin()
@@ -1483,13 +1495,25 @@ async fn list_status_agents(
         &organization_id,
     )
     .await?;
-    let data = sqlx::query_as::<_, StatusAgent>(
-        "SELECT encode(agent_instance_id,'hex') AS agent_instance_id,last_seen_at_unix_seconds FROM tarantula.list_active_agent_bindings($1)",
+    let mut data = sqlx::query_as::<_, StatusAgent>(
+        "SELECT encode(agent_instance_id,'hex') AS agent_instance_id,last_seen_at_unix_seconds FROM tarantula.list_active_agent_bindings($1) WHERE ($2::bytea IS NULL OR agent_instance_id>$2) ORDER BY agent_instance_id LIMIT $3",
     )
     .bind(&organization_id)
+    .bind(after)
+    .bind(limit + 1)
     .fetch_all(&mut *transaction)
     .await
     .map_err(|_| Problem::unavailable())?;
+    let has_more = data.len() as i64 > limit;
+    if has_more {
+        data.truncate(limit as usize);
+    }
+    let next_cursor = has_more.then(|| {
+        encode_cursor(
+            "",
+            &data.last().expect("page is non-empty").agent_instance_id,
+        )
+    });
     if global_access_without_membership(&mut transaction, &identity, &organization_id).await? {
         record_member_audit(
             &mut transaction,
@@ -1505,7 +1529,7 @@ async fn list_status_agents(
         .commit()
         .await
         .map_err(|_| Problem::unavailable())?;
-    Ok(Json(StatusAgentPage { data }))
+    Ok(Json(StatusAgentPage { data, next_cursor }))
 }
 
 async fn create_status_schedule(

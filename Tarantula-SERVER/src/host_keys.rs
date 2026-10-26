@@ -58,6 +58,8 @@ pub fn routes() -> Router<AppState> {
 /// Candidates kept per asset (the same number as the database trigger and the AGENT).
 const MAX_CANDIDATES: i64 = 8;
 /// A list answer is never paginated: candidates are capped and approved keys are one per algorithm.
+/// Revoked keys are not capped, so the answer is ordered approved, candidates, revoked (most
+/// recently revoked first): the cut at this limit can only ever drop the oldest revoked keys.
 const LIST_LIMIT: i64 = 200;
 
 #[derive(Deserialize)]
@@ -284,7 +286,7 @@ async fn list_host_keys(
     let rows = sqlx::query_as::<_, KeyRow>(key_select!(
         "",
         "FROM tarantula.asset_host_keys k",
-        "WHERE k.organization_id=$1 AND k.asset_id=$2 AND ($3::text IS NULL OR k.state=$3) ORDER BY k.created_at,k.id LIMIT $4"
+        "WHERE k.organization_id=$1 AND k.asset_id=$2 AND ($3::text IS NULL OR k.state=$3) ORDER BY (CASE k.state WHEN 'approved' THEN 0 WHEN 'candidate' THEN 1 ELSE 2 END),k.revoked_at DESC NULLS LAST,k.created_at,k.id LIMIT $4"
     ))
     .bind(&organization_id)
     .bind(&asset_id)

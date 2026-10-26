@@ -1533,14 +1533,18 @@ paths:
       summary: List active agents that can receive status schedules
       description: >-
         Restricted to the global administrator or an organization administrator. Includes only active identity and organization bindings; last_seen_at_unix_seconds is null until the agent connects.
+        Keyset pagination ordered by `agent_instance_id` (default 50, at most 100 per page); `next_cursor` is null on the last page and a cursor that is not the hex of an instance id answers 400.
         Read audit (DEC-105): `status_agents.listed` only for a global administrator without an active membership in an active organization.
       security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
       responses:
         '200':
-          description: Active agent bindings for the organization (not paginated).
+          description: Current page of active agent bindings for the organization.
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/StatusAgentList' }
+              schema: { $ref: '#/components/schemas/StatusAgentPage' }
         '400': { $ref: '#/components/responses/Problem' }
         '401': { $ref: '#/components/responses/Problem' }
         '403': { $ref: '#/components/responses/Problem' }
@@ -2300,12 +2304,13 @@ paths:
       - { name: assetId, in: path, required: true, schema: { type: string } }
     get:
       operationId: listAssetHostKeys
-      x-bounded-list: "Hard LIMIT 200 rows per answer (LIST_LIMIT in src/host_keys.rs): candidates are capped at 8 per asset and approved keys at one per algorithm (5); revoked keys are not capped by the schema, so beyond 200 the answer is cut at the first 200 by first sight."
+      x-bounded-list: "Hard LIMIT 200 rows per answer (LIST_LIMIT in src/host_keys.rs): candidates are capped at 8 per asset and approved keys at one per algorithm (5); revoked keys are not capped by the schema, but the order is approved, candidates, then revoked (most recently revoked first), so beyond 200 rows the cut only drops the oldest revoked keys, never the approved key or a candidate."
       summary: The SSH host keys seen for an asset (03-T5)
       description: >-
         Administrators only (`host_key.read`). `state` filters (`candidate`, `approved`, `revoked`). Ordered
-        by first sight; candidates are capped at 8 per asset and there is one approved key per algorithm, so
-        the answer is not paginated (200 at most). A logically deleted asset still lists its keys. A global
+        approved first, then candidates (by first sight), then revoked (most recently revoked first);
+        candidates are capped at 8 per asset and there is one approved key per algorithm, so the answer is
+        not paginated (200 at most; only the oldest revoked keys can fall past the cut). A logically deleted asset still lists its keys. A global
         administrator reading without a vinculo leaves `asset_host_key.listed` (DEC-105). The AGENT trusts a
         device only when the key it presents is `approved` here and copied to it (the signed package that
         carries it is 02-T13/03-T13).
@@ -2999,10 +3004,11 @@ components:
       properties:
         data: { type: array, items: { $ref: '#/components/schemas/StatusSchedule' } }
         next_cursor: { type: [string, 'null'] }
-    StatusAgentList:
+    StatusAgentPage:
       type: object
-      required: [data]
+      required: [data, next_cursor]
       properties:
+        next_cursor: { type: [string, 'null'] }
         data:
           type: array
           items:

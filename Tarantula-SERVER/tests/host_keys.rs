@@ -695,6 +695,40 @@ async fn the_database_repeats_the_canonical_key_type_list() {
 }
 
 #[tokio::test]
+async fn the_cut_at_two_hundred_never_hides_the_approved_key_or_the_candidates() {
+    let Some(w) = world().await else { return };
+    // 205 revoked keys come FIRST (older), so an order by first sight would push the approved key
+    // and the candidate past the 200-row cut.
+    let mut revoked = Vec::new();
+    for _ in 0..205 {
+        let (_, created) = w.register("ssh-ed25519", &w.env.fingerprint()).await;
+        let id = created["id"].as_str().unwrap().to_owned();
+        assert_eq!(w.decide(&id, 1, "revoked").await.0, StatusCode::OK);
+        revoked.push(id);
+    }
+    let (_, approved) = w.register("ssh-ed25519", &w.env.fingerprint()).await;
+    let approved = approved["id"].as_str().unwrap().to_owned();
+    assert_eq!(w.decide(&approved, 1, "approved").await.0, StatusCode::OK);
+    let (_, candidate) = w.register("ssh-rsa", &w.env.fingerprint()).await;
+    let candidate = candidate["id"].as_str().unwrap().to_owned();
+
+    let listed = w.list("").await;
+    let order: Vec<&str> = listed.iter().map(|k| k["id"].as_str().unwrap()).collect();
+    assert_eq!(order.len(), 200, "the cut is at 200 rows");
+    assert_eq!(order[0], approved, "approved first");
+    assert_eq!(order[1], candidate, "then candidates");
+    assert_eq!(
+        order[2], revoked[204],
+        "then revoked, most recently revoked first"
+    );
+    assert_eq!(order[199], revoked[7], "the 198 most recently revoked fit");
+    assert!(
+        !order.contains(&revoked[0].as_str()),
+        "only the oldest revoked are cut"
+    );
+}
+
+#[tokio::test]
 async fn the_table_is_row_level_secured_for_the_owner_too() {
     let Some(w) = world().await else { return };
     let (forced,): (bool,) = sqlx::query_as(
