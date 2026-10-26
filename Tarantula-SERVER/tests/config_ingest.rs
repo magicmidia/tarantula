@@ -255,7 +255,7 @@ impl Lab {
             organization_id: self.org.clone(),
             asset_id: asset.to_owned(),
             report_id: id.to_owned(),
-            agent_id: Some(self.agent.clone().try_into().unwrap()),
+            agent_id: self.agent.clone().try_into().unwrap(),
             job_id: None,
             observed_at_unix_seconds: at,
             duration_ms: Some(1500),
@@ -347,6 +347,27 @@ impl Lab {
         .fetch_one(&self.env.db.migration)
         .await
         .expect("state")
+    }
+
+    /// A durable receipt of an AGENT event (what the SERVER wrote when it accepted the event) and its
+    /// id in hexadecimal: the `report_id` of a report that travels the broker.
+    async fn receipt(&self, agent: &[u8]) -> String {
+        let event = org_fixture::random_bytes(16);
+        let payload = org_fixture::random_bytes(32);
+        let mut tx = self.env.owner().await;
+        sqlx::query("INSERT INTO tarantula.agent_event_receipts(organization_id,agent_instance_id,event_id,payload_sha256,origin_boot_id,observed_at_unix_seconds,binding_revision,artifact_key,central_commit_id) VALUES ($1,$2,$3,$4,$5,$6,1,encode(sha256(convert_to($1,'UTF8')),'hex')||encode($3,'hex')||encode($4,'hex'),$7)")
+            .bind(&self.org)
+            .bind(agent)
+            .bind(&event)
+            .bind(&payload)
+            .bind(org_fixture::random_bytes(16))
+            .bind(t0())
+            .bind(org_fixture::random_bytes(16))
+            .execute(&mut *tx)
+            .await
+            .expect("receipt");
+        tx.commit().await.expect("commit receipt");
+        hex(&event)
     }
 
     async fn observed_status(&self, asset: &str) -> String {
@@ -637,7 +658,8 @@ async fn a_replayed_report_is_one_effect_and_a_conflicting_one_is_refused() {
     assert_eq!(lab.state(&asset).await.0, 1);
 
     // The same replay through the inbox consumer: the message id and the report id both protect.
-    let payload = lab.success(&asset, "r-bus", t0() + 10, &b).to_payload();
+    let bus_id = lab.receipt(&lab.agent).await;
+    let payload = lab.success(&asset, &bus_id, t0() + 10, &b).to_payload();
     let event = |key: &str, delivered: i64| Event {
         organization_id: lab.org.clone(),
         event_type: "agent.collection".to_owned(),
@@ -661,7 +683,31 @@ async fn a_replayed_report_is_one_effect_and_a_conflicting_one_is_refused() {
     );
     let (versions, ..) = lab.state(&asset).await;
     assert_eq!(versions, 2, "the second content became one version, once");
-    assert_eq!(lab.count("SELECT count(*) FROM tarantula.config_collections WHERE organization_id=$1 AND asset_id=$2 AND report_id='r-bus'", &[&lab.org, &asset]).await, 1);
+    assert_eq!(lab.count("SELECT count(*) FROM tarantula.config_collections WHERE organization_id=$1 AND asset_id=$2 AND report_id=$3", &[&lab.org, &asset, &bus_id]).await, 1);
+    // The AGENT is the receipt's: a report whose id has no receipt names nobody, and a payload that
+    // names another AGENT than the receipt's is refused. Neither leaves a trace.
+    let before = lab.state(&asset).await.0;
+    let orphan = lab.success(&asset, &hex(&org_fixture::random_bytes(16)), t0() + 20, &a);
+    let orphan = Event {
+        payload: orphan.to_payload(),
+        ..event("m-4", 1)
+    };
+    assert_eq!(
+        outbox::apply(pool, CONSUMER, &orphan, &CollectionConsumer).await,
+        Err(outbox::ApplyError::Handler("agent_not_bound"))
+    );
+    let second_agent = lab.env.agent(&lab.org).await;
+    let mut forged = lab.success(&asset, &lab.receipt(&lab.agent).await, t0() + 30, &a);
+    forged.agent_id = second_agent.try_into().unwrap();
+    let forged = Event {
+        payload: forged.to_payload(),
+        ..event("m-5", 1)
+    };
+    assert_eq!(
+        outbox::apply(pool, CONSUMER, &forged, &CollectionConsumer).await,
+        Err(outbox::ApplyError::Handler("invalid_report"))
+    );
+    assert_eq!(lab.state(&asset).await.0, before);
     // A payload that does not decode is a handler failure with a code, not an effect.
     let bad = Event {
         payload: b"nonsense".to_vec(),
@@ -767,7 +813,7 @@ async fn a_report_that_cannot_be_trusted_is_refused_without_writing_anything() {
     };
     // An AGENT of another organization.
     let mut foreign = lab.success(&asset, "r-agent", t0(), &a);
-    foreign.agent_id = Some(lab.other_agent.clone().try_into().unwrap());
+    foreign.agent_id = lab.other_agent.clone().try_into().unwrap();
     assert_eq!(lab.ingest(&foreign).await, Err(IngestError::AgentNotBound));
     // A model that was never published.
     let mut unknown = a.clone();
@@ -825,15 +871,24 @@ async fn a_report_that_cannot_be_trusted_is_refused_without_writing_anything() {
         .execute(&mut *tx)
         .await
         .unwrap();
-    let direct = sqlx::query("SELECT * FROM tarantula.ingest_config_collection($1,$2,'r-direct',$3,NULL,NULL,$4,NULL,'step_timeout',$5,NULL,NULL,NULL,'{}'::jsonb)")
+    let direct = sqlx::query("SELECT * FROM tarantula.ingest_config_collection($1,$2,'r-direct',$3,$6,NULL,$4,NULL,'step_timeout',$5,NULL,NULL,NULL,'{}'::jsonb)")
         .bind(&lab.org)
         .bind(&asset)
         .bind(vec![0_u8; 32])
         .bind(t0())
         .bind(vec![0_u8; 32])
+        .bind(&lab.agent)
         .execute(&mut *tx)
         .await;
-    assert!(direct.is_err(), "a failed collection carries no content");
+    assert_eq!(
+        direct
+            .unwrap_err()
+            .as_database_error()
+            .and_then(|e| e.code())
+            .as_deref(),
+        Some("22023"),
+        "a failed collection carries no content"
+    );
 }
 
 #[tokio::test]
@@ -858,7 +913,7 @@ async fn organizations_never_see_each_other() {
     // ...and the other organization cannot report on this asset, nor point at this content.
     let mut theirs = report.clone();
     theirs.organization_id = lab.other_org.clone();
-    theirs.agent_id = Some(lab.other_agent.clone().try_into().unwrap());
+    theirs.agent_id = lab.other_agent.clone().try_into().unwrap();
     assert_eq!(lab.ingest(&theirs).await, Err(IngestError::AssetNotFound));
     let own_asset = lab.env.asset(&lab.other_org, "active", &[]).await;
     theirs.asset_id = own_asset.clone();
@@ -1525,4 +1580,352 @@ async fn history_and_the_projection_are_protected_by_the_database_itself() {
         lab.count("SELECT count(*) FROM tarantula.config_collections WHERE organization_id=$1 AND asset_id=$2 AND report_id LIKE 'bulk-%'", &[&lab.org, &asset]).await,
         5
     );
+}
+
+// -------------------------------------------------------------------------------------------------
+// Review of 03-T12 (Sênior): late arrival, identity of the AGENT and of the report, job, deleted
+// asset, audit written by the routine, ETags, indexes.
+// -------------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_late_report_with_other_content_never_becomes_current_over_a_newer_success() {
+    let Some(lab) = Lab::new().await else { return };
+    let asset = lab.asset().await;
+    let a = lab.collected(&asset, &doc("a"), &[]).await;
+    let b = lab.collected(&asset, &doc("b"), &[]).await;
+    let c = lab.collected(&asset, &doc("c"), &[]).await;
+    let v1 = lab
+        .ingest(&lab.success(&asset, "r-1", t0() + 100, &a))
+        .await
+        .unwrap();
+    assert!(v1.became_current);
+    // A is collected again later and confirmed: the freshest successful collection is at +500.
+    let again = lab
+        .ingest(&lab.success(&asset, "r-2", t0() + 500, &a))
+        .await
+        .unwrap();
+    assert_eq!(again.outcome, Outcome::Unchanged);
+    // B, observed at +300, arrives afterwards: it is history, not the present.
+    let late = lab
+        .ingest(&lab.success(&asset, "r-3", t0() + 300, &b))
+        .await
+        .unwrap();
+    assert_eq!(late.outcome, Outcome::Changed);
+    assert!(late.late && !late.became_current);
+    let (versions, current_at, collected_at, _, _, current) = lab.state(&asset).await;
+    assert_eq!(versions, 2);
+    assert_eq!(
+        current,
+        Some(hex(&v1.version_id.unwrap())),
+        "A stays in force"
+    );
+    assert_eq!(
+        (current_at, collected_at),
+        (Some(t0() + 100), Some(t0() + 500))
+    );
+    let (status, _, body) = lab
+        .get(&lab.reader, &format!("{}/configuration", lab.base(&asset)))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        body["current_version"]["id"],
+        json!(hex(&v1.version_id.unwrap()))
+    );
+    // At exactly the freshest instant the new report IS the present (arrival breaks the tie).
+    let tie = lab
+        .ingest(&lab.success(&asset, "r-4", t0() + 500, &c))
+        .await
+        .unwrap();
+    assert!(tie.became_current && !tie.late);
+    assert_eq!(
+        lab.state(&asset).await.5,
+        Some(hex(&tie.version_id.unwrap()))
+    );
+}
+
+#[tokio::test]
+async fn the_report_id_belongs_to_its_agent_and_a_race_between_assets_is_a_conflict() {
+    let Some(lab) = Lab::new().await else { return };
+    let asset = lab.asset().await;
+    let a = lab.collected(&asset, &doc("a"), &[]).await;
+    let b = lab.collected(&asset, &doc("b"), &[]).await;
+    let second: [u8; 16] = lab.env.agent(&lab.org).await.try_into().unwrap();
+    lab.ingest(&lab.success(&asset, "r-x", t0(), &a))
+        .await
+        .unwrap();
+    // Another AGENT of the organization using the same id is another report, not a conflict and
+    // not a replay: one AGENT cannot occupy (or read the result of) the id of another.
+    let mut theirs = lab.success(&asset, "r-x", t0() + 10, &b);
+    theirs.agent_id = second;
+    let done = lab.ingest(&theirs).await.unwrap();
+    assert!(!done.replayed);
+    assert_eq!(done.outcome, Outcome::Changed);
+    assert_eq!(
+        lab.count("SELECT count(*) FROM tarantula.config_collections WHERE organization_id=$1 AND asset_id=$2 AND report_id='r-x'", &[&lab.org, &asset]).await,
+        2
+    );
+    // The same AGENT with the same id: other content, or another asset, is a conflict.
+    assert_eq!(
+        lab.ingest(&lab.success(&asset, "r-x", t0(), &b)).await,
+        Err(IngestError::ReportConflict)
+    );
+    let other_asset = lab.asset().await;
+    let c = lab.collected(&other_asset, &doc("c"), &[]).await;
+    assert_eq!(
+        lab.ingest(&lab.success(&other_asset, "r-x", t0(), &c))
+            .await,
+        Err(IngestError::ReportConflict)
+    );
+
+    // The race: two ASSETS report the same id at the same time. They do not share the lock of an
+    // asset; the unique key decides, and the loser is the same conflict, not a retryable failure.
+    let one = lab.asset().await;
+    let two = lab.asset().await;
+    let d1 = lab.collected(&one, &doc("d1"), &[]).await;
+    let d2 = lab.collected(&two, &doc("d2"), &[]).await;
+    let first = lab.success(&one, "r-race", t0(), &d1);
+    let loser = lab.success(&two, "r-race", t0(), &d2);
+    let mut tx = lab.env.db.runtime.begin().await.unwrap();
+    sqlx::query("SELECT set_config('tarantula.organization_id',$1,true)")
+        .bind(&lab.org)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    ingest(&mut tx, &first)
+        .await
+        .expect("the first one is in its transaction");
+    let pool = lab.env.db.runtime.clone();
+    let org = lab.org.clone();
+    let waiting = tokio::spawn(async move { ingest_on(&pool, &org, &loser).await });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!waiting.is_finished(), "the second waits on the unique key");
+    tx.commit().await.unwrap();
+    assert_eq!(
+        waiting.await.unwrap(),
+        Err(IngestError::ReportConflict),
+        "the loser of the race is a conflict (not a retryable database error)"
+    );
+    assert!(!IngestError::ReportConflict.retryable());
+    assert_eq!(
+        lab.count("SELECT count(*) FROM tarantula.config_versions WHERE organization_id=$1 AND asset_id=$2", &[&lab.org, &two]).await,
+        0,
+        "and left no version behind"
+    );
+}
+
+#[tokio::test]
+async fn the_agent_is_mandatory_and_the_job_must_be_a_job_of_the_organization() {
+    let Some(lab) = Lab::new().await else { return };
+    let asset = lab.asset().await;
+    let a = lab.collected(&asset, &doc("a"), &[]).await;
+    // The database refuses a report with no AGENT too (the binding check cannot be skipped).
+    let mut tx = lab.env.db.runtime.begin().await.unwrap();
+    sqlx::query("SELECT set_config('tarantula.organization_id',$1,true)")
+        .bind(&lab.org)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let direct = sqlx::query("SELECT * FROM tarantula.ingest_config_collection($1,$2,'r-noagent',$3,NULL,NULL,$4,NULL,'step_timeout',NULL,NULL,NULL,NULL,'{}'::jsonb)")
+        .bind(&lab.org)
+        .bind(&asset)
+        .bind(vec![0_u8; 32])
+        .bind(t0())
+        .execute(&mut *tx)
+        .await;
+    assert_eq!(
+        direct
+            .unwrap_err()
+            .as_database_error()
+            .and_then(|e| e.code())
+            .as_deref(),
+        Some("22023")
+    );
+    drop(tx);
+
+    // The job: nothing by that id, or a job of another organization, is refused; the
+    // organization's own is accepted.
+    let mut tx = lab.env.owner().await;
+    let mine: String = sqlx::query_scalar(
+        "INSERT INTO tarantula.jobs(organization_id,kind,payload) VALUES ($1,'config.collect','{}') RETURNING id",
+    )
+    .bind(&lab.org)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    let theirs: String = sqlx::query_scalar(
+        "INSERT INTO tarantula.jobs(organization_id,kind,payload) VALUES ($1,'config.collect','{}') RETURNING id",
+    )
+    .bind(&lab.other_org)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    for (id, job) in [
+        ("r-job-none", "no-such-job".to_owned()),
+        ("r-job-other", theirs),
+    ] {
+        let mut report = lab.success(&asset, id, t0(), &a);
+        report.job_id = Some(job);
+        assert_eq!(lab.ingest(&report).await, Err(IngestError::JobNotFound));
+        assert!(!IngestError::JobNotFound.retryable());
+    }
+    let mut report = lab.success(&asset, "r-job-mine", t0(), &a);
+    report.job_id = Some(mine);
+    assert_eq!(lab.ingest(&report).await.unwrap().outcome, Outcome::Changed);
+    assert_eq!(
+        lab.count("SELECT count(*) FROM tarantula.config_collections WHERE organization_id=$1 AND asset_id=$2", &[&lab.org, &asset]).await,
+        1,
+        "only the accepted report left a collection"
+    );
+
+    // A duration the column cannot hold is refused, not stored as nothing.
+    let mut long = lab.success(&asset, "r-long", t0() + 1, &a);
+    long.duration_ms = Some(i32::MAX as u32 + 1);
+    assert_eq!(
+        lab.ingest(&long).await,
+        Err(IngestError::Invalid("duration_ms"))
+    );
+    long.duration_ms = Some(i32::MAX as u32);
+    assert!(lab.ingest(&long).await.is_ok());
+}
+
+#[tokio::test]
+async fn a_logically_deleted_asset_takes_no_new_result() {
+    let Some(lab) = Lab::new().await else { return };
+    // The content is uploaded while the asset is alive (a deleted one gets no upload ticket either).
+    let gone = lab.asset().await;
+    let a = lab.collected(&gone, &doc("a"), &[]).await;
+    let mut tx = lab.env.owner().await;
+    sqlx::query("UPDATE tarantula.assets SET status='decommissioned',deleted_at=clock_timestamp(),deleted_by=$3 WHERE organization_id=$1 AND id=$2")
+        .bind(&lab.org)
+        .bind(&gone)
+        .bind(&lab.admin.id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    for report in [
+        lab.success(&gone, "r-del-1", t0(), &a),
+        lab.failure(&gone, "r-del-2", t0(), "step_timeout"),
+    ] {
+        let error = lab.ingest(&report).await.unwrap_err();
+        assert_eq!(error, IngestError::AssetDeleted);
+        assert!(!error.retryable());
+    }
+    assert_eq!(
+        lab.count("SELECT (SELECT count(*) FROM tarantula.config_collections WHERE organization_id=$1 AND asset_id=$2)+(SELECT count(*) FROM tarantula.asset_configuration_state WHERE organization_id=$1 AND asset_id=$2)", &[&lab.org, &gone]).await,
+        0,
+        "nothing was recorded"
+    );
+}
+
+#[tokio::test]
+async fn the_audit_of_ingestion_is_written_by_the_routine_and_the_runtime_cannot_forge_it() {
+    let Some(lab) = Lab::new().await else { return };
+    let asset = lab.asset().await;
+    let a = lab.collected(&asset, &doc("a"), &[]).await;
+    lab.ingest(&lab.success(&asset, "r-1", t0(), &a))
+        .await
+        .unwrap();
+    lab.ingest(&lab.failure(&asset, "r-2", t0() + 10, "step_timeout"))
+        .await
+        .unwrap();
+    let audit = lab.audit_for(&asset).await;
+    assert_eq!(
+        audit
+            .iter()
+            .map(|(action, _)| action.as_str())
+            .collect::<Vec<_>>(),
+        ["config.version_created", "config.collection_failed"]
+    );
+    assert_eq!(audit[0].1["sequence"], 1);
+    assert_eq!(audit[0].1["late"], false);
+    assert_eq!(audit[1].1["error_code"], "step_timeout");
+    // Without the routine, the runtime role has no way to write these actions.
+    for (action, outcome) in [
+        ("config.version_created", "completed"),
+        ("config.collection_failed", "failed"),
+    ] {
+        let mut tx = lab.env.db.runtime.begin().await.unwrap();
+        sqlx::query("SELECT set_config('tarantula.organization_id',$1,true)")
+            .bind(&lab.org)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let forged = sqlx::query("INSERT INTO tarantula.audit_events(actor_user_id,organization_id,action,outcome,correlation_id,details) VALUES (NULL,$1,$2,$3,'forged','{}'::jsonb)")
+            .bind(&lab.org)
+            .bind(action)
+            .bind(outcome)
+            .execute(&mut *tx)
+            .await;
+        assert_eq!(
+            forged
+                .unwrap_err()
+                .as_database_error()
+                .and_then(|e| e.code())
+                .as_deref(),
+            Some("42501"),
+            "{action}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn etags_say_which_body_they_tag() {
+    let Some(lab) = Lab::new().await else { return };
+    let asset = lab.asset().await;
+    let a = lab.collected(&asset, &doc("a"), &[]).await;
+    let b = lab.collected(&asset, &doc("b"), &[]).await;
+    let v1 = lab
+        .ingest(&lab.success(&asset, "r-1", t0(), &a))
+        .await
+        .unwrap();
+    let v1_uri = format!(
+        "{}/versions/{}",
+        lab.base(&asset),
+        hex(&v1.version_id.unwrap())
+    );
+    let tag = |headers: &axum::http::HeaderMap| headers["etag"].to_str().unwrap().to_owned();
+    let (_, headers, body) = lab.get(&lab.reader, &v1_uri).await;
+    assert_eq!(body["current"], true);
+    let while_current = tag(&headers);
+    // v2 takes over: the body of v1 changed (`current` is false now), so its tag changes too.
+    lab.ingest(&lab.success(&asset, "r-2", t0() + 100, &b))
+        .await
+        .unwrap();
+    let (_, headers, body) = lab.get(&lab.reader, &v1_uri).await;
+    assert_eq!(body["current"], false);
+    assert_ne!(tag(&headers), while_current);
+    // An administrator sees a richer body than a member: other tag.
+    let (_, admin_headers, _) = lab.get(&lab.admin, &v1_uri).await;
+    assert_ne!(tag(&admin_headers), tag(&headers));
+    // The list: the same history gives another tag for another reader and for another page.
+    let list = format!("{}/versions", lab.base(&asset));
+    let (_, member, page) = lab.get(&lab.reader, &format!("{list}?limit=1")).await;
+    let (_, admin, _) = lab.get(&lab.admin, &format!("{list}?limit=1")).await;
+    assert_ne!(tag(&member), tag(&admin));
+    let cursor = page["next_cursor"].as_str().expect("a second page");
+    let (_, second, _) = lab
+        .get(&lab.reader, &format!("{list}?limit=1&cursor={cursor}"))
+        .await;
+    assert_ne!(tag(&member), tag(&second));
+}
+
+#[tokio::test]
+async fn the_foreign_keys_of_retention_are_indexed() {
+    let Some(lab) = Lab::new().await else { return };
+    let found: Vec<String> = sqlx::query_scalar(
+        "SELECT indexname::text FROM pg_indexes WHERE schemaname='tarantula' AND indexname = ANY($1) ORDER BY 1",
+    )
+    .bind(vec![
+        "config_versions_by_raw_artifact",
+        "config_versions_by_normalized_artifact",
+        "config_versions_by_sanitized_artifact",
+        "config_versions_by_previous",
+        "config_collections_by_version",
+    ])
+    .fetch_all(&lab.env.db.migration)
+    .await
+    .unwrap();
+    assert_eq!(found.len(), 5, "{found:?}");
 }

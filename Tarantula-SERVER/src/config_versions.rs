@@ -316,7 +316,15 @@ async fn list_versions(
     let (count, moment) = tag.unwrap_or((0, 0));
     let data: Vec<Value> = rows.iter().map(|row| row.json(raw)).collect();
     Ok((
-        [("ETag", format!("W/\"{count}-{moment}-{limit}\""))],
+        [(
+            "ETag",
+            // The page depends on where it starts and on who reads it (administrators see more).
+            format!(
+                "W/\"{count}-{moment}-{limit}-{}-{}\"",
+                query.cursor.as_deref().unwrap_or("0"),
+                if raw { "a" } else { "m" }
+            ),
+        )],
         Json(json!({"data": data, "next_cursor": next_cursor})),
     ))
 }
@@ -361,9 +369,14 @@ async fn get_version(
         .await?;
     }
     finish(transaction, &identity, &token_hash).await?;
-    // The same version shows more to an administrator: the tag says which body it is.
+    // The body changes with the reader (administrators see more) and with `current`: the tag says
+    // which body it is.
     Ok((
-        etag(&format!("{version_id}{}", if raw { "-a" } else { "" })),
+        etag(&format!(
+            "{version_id}{}{}",
+            if raw { "-a" } else { "" },
+            if row.is_current { "-c" } else { "" }
+        )),
         Json(row.json(raw)),
     ))
 }
