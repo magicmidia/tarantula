@@ -104,6 +104,9 @@ struct RawServer {
     root_certificate: String,
     /// Endpoint HTTPS de inscricao (`POST /agent/v1/enroll`); so o comando `enroll` o exige.
     enroll_url: Option<String>,
+    /// Chave PUBLICA Ed25519 que assina os pacotes de operacao do SERVER (64 hexadecimais). Ausente:
+    /// o AGENT nao pede pacotes (protocolo 1.2) e segue com as agendas sem selo.
+    package_signing_key: Option<String>,
 }
 
 #[derive(Default, Deserialize)]
@@ -153,6 +156,8 @@ pub struct ServerConfig {
     pub root_certificate: PathBuf,
     /// Destino do `enroll` (02-T10); ausente = o comando recusa.
     pub enroll: Option<HttpsEndpoint>,
+    /// Chave publica que verifica os pacotes de operacao assinados (02-T13); ausente = sem pacotes.
+    pub package_signing_key: Option<[u8; 32]>,
 }
 
 /// `https://host[:porta]` ja validado (sem credenciais, caminho, consulta ou fragmento).
@@ -223,6 +228,12 @@ impl Config {
             .as_deref()
             .map(|url| validate_https_uri("server.enroll_url", url))
             .transpose()?;
+        let package_signing_key = raw
+            .server
+            .package_signing_key
+            .as_deref()
+            .map(parse_signing_key)
+            .transpose()?;
         validate_host("server.name", &raw.server.name)?;
         validate_host("time.nts_ke_server", &raw.time.nts_ke_server)?;
         if raw.time.nts_ke_port == Some(0) {
@@ -268,6 +279,7 @@ impl Config {
                 name: raw.server.name,
                 root_certificate,
                 enroll,
+                package_signing_key,
             },
             sync_interval: interval("sync.interval_seconds", raw.sync, DEFAULT_SYNC_SECONDS)?,
             scheduler_interval: interval(
@@ -287,6 +299,30 @@ impl Config {
             organizations,
         })
     }
+}
+
+/// 64 hexadecimais ASCII (a chave publica Ed25519, nao um segredo); nao tudo zero.
+fn parse_signing_key(text: &str) -> Result<[u8; 32], ConfigError> {
+    let invalid_key = || {
+        invalid(
+            "server.package_signing_key",
+            "must be 64 hexadecimal characters",
+        )
+    };
+    if text.len() != 64 || !text.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err(invalid_key());
+    }
+    let mut key = [0_u8; 32];
+    for (slot, pair) in key.iter_mut().zip(text.as_bytes().chunks(2)) {
+        *slot = std::str::from_utf8(pair)
+            .ok()
+            .and_then(|pair| u8::from_str_radix(pair, 16).ok())
+            .ok_or_else(invalid_key)?;
+    }
+    if key == [0; 32] {
+        return Err(invalid_key());
+    }
+    Ok(key)
 }
 
 fn storage_config(raw: RawStorage) -> Result<StorageConfig, ConfigError> {
@@ -593,6 +629,46 @@ binding_revision = 7
         assert_eq!(config.storage.check_interval, Duration::from_secs(10));
         assert_eq!(config.instance_id[0], 0x00);
         assert_eq!(config.instance_id[15], 0xff);
+    }
+
+    #[test]
+    fn the_package_signing_key_is_an_optional_public_key_of_64_hex_characters() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = valid_with(dir.path());
+        assert_eq!(
+            Config::parse(&base).unwrap().server.package_signing_key,
+            None
+        );
+        let with = |key: &str| {
+            replaced(
+                &base,
+                "name = \"server.example\"",
+                &format!("name = \"server.example\"\npackage_signing_key = \"{key}\""),
+            )
+        };
+        let key = Config::parse(&with(&"ab".repeat(32)))
+            .unwrap()
+            .server
+            .package_signing_key
+            .unwrap();
+        assert_eq!(key, [0xab; 32]);
+        for bad in [
+            "".to_owned(),
+            "ab".repeat(31),
+            "ab".repeat(33),
+            "zz".repeat(32),
+            "00".repeat(32),
+            format!("{}é", "a".repeat(62)),
+        ] {
+            assert_eq!(
+                Config::parse(&with(&bad)).unwrap_err(),
+                ConfigError::Invalid {
+                    field: "server.package_signing_key",
+                    reason: "must be 64 hexadecimal characters"
+                },
+                "{bad}"
+            );
+        }
     }
 
     #[test]

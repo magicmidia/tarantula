@@ -9,20 +9,24 @@
 //!   `Changed`: falha, vira candidata para o administrador decidir e gera um alerta.
 //! * As linhas ficam no SQLite da organizacao com selo AEAD (`OrganizationStore::seal`): o selo
 //!   IMPEDE FORJAR (editar uma linha, promover uma candidata, copiar uma linha de outra organizacao
-//!   ou ativo) e a linha que nao abre e ignorada, o que so tira confianca. Ele NAO IMPEDE REVERTER:
-//!   quem restaura uma copia antiga do arquivo, ou devolve uma linha antiga que tinha selo valido
-//!   (por exemplo uma chave aprovada depois revogada), recoloca um estado que ja foi legitimo; apagar
-//!   linhas tambem nao e detectado. O selo nao tem contador: a defesa contra reversao e do SERVER,
-//!   que deve entregar o estado com `revision` dentro do que o selo autentica e um piso por ativo
-//!   (CONTRATO-OND-03, "SSH e chaves de host", entrega 02-T13/03-T13).
+//!   ou ativo) e a linha que nao abre e ignorada, o que so tira confianca. A defesa contra REVERTER
+//!   (devolver uma linha antiga que tinha selo valido, por exemplo uma chave aprovada depois
+//!   revogada) vem do pacote assinado (02-T13): a `revision` da chave no SERVER e a revisao do
+//!   pacote que a gravou entram na AAD do selo, e uma linha aprovada ou revogada so vale quando a
+//!   revisao do pacote que a gravou e a do pacote CORRENTE (o piso, que so cresce). Uma linha antiga
+//!   devolvida ao arquivo fica com a revisao de um pacote anterior e e ignorada. Restaurar o arquivo
+//!   INTEIRO (linhas e piso juntos) nao e detectado: e do ambiente (CONTRATO-OND-03, "Pacote de
+//!   operacao"). Apagar linhas so tira confianca.
 //! * Qualquer erro de armazenamento recusa a conexao (falha fechada).
 //! * Tipos de chave: so a lista canonica (`CANONICAL_ALGORITHMS`), a mesma do SERVER; sinonimos de
 //!   assinatura como `rsa-sha2-512` nao sao tipos de chave.
 //!
-//! Lacuna conhecida (02-T13/03-T13): a chave aprovada chega ao AGENT pelo pacote assinado do SERVER;
-//! ate la `install` e a unica porta de entrada de chaves aprovadas e quem a chama deve ter
-//! verificado a origem. O envio de candidatas e alertas ao SERVER (`pending_reports`) tambem
-//! depende dessa sessao; aqui so ficam persistidos e prontos para entrega. Ate la o SSH NAO e
+//! A chave aprovada chega ao AGENT pelo pacote assinado do SERVER (`replace_delivered`, chamada por
+//! `package::install` na MESMA transacao do pacote). `install` segue como porta local de laboratorio
+//! (quem a chama deve ter verificado a origem) e grava com a revisao do pacote corrente.
+//!
+//! Lacuna conhecida (03-T13): o envio de candidatas e alertas ao SERVER (`pending_reports`) depende de
+//! uma sessao propria; aqui so ficam persistidos e prontos para entrega. Ate la o SSH NAO e
 //! utilizavel de ponta a ponta.
 
 use std::{future::Future, pin::Pin, sync::Arc};
@@ -343,8 +347,16 @@ pub(crate) fn valid_asset_id(asset_id: &str) -> Result<(), HostKeyError> {
     Ok(())
 }
 
-fn seal_aad(organization: &str, asset_id: &str, key: &KnownKey) -> Vec<u8> {
-    let mut aad = b"tarantula-agent/host-key/v1".to_vec();
+/// A AAD do selo: a tupla que decide a confianca MAIS a revisao da chave no SERVER e a revisao do
+/// pacote que a gravou (v2; as linhas da v1 nao abrem mais).
+fn seal_aad(
+    organization: &str,
+    asset_id: &str,
+    key: &KnownKey,
+    server_revision: i64,
+    package_revision: i64,
+) -> Vec<u8> {
+    let mut aad = b"tarantula-agent/host-key/v2".to_vec();
     for part in [
         organization,
         asset_id,
@@ -355,7 +367,20 @@ fn seal_aad(organization: &str, asset_id: &str, key: &KnownKey) -> Vec<u8> {
         aad.push(0);
         aad.extend_from_slice(part.as_bytes());
     }
+    aad.push(0);
+    aad.extend_from_slice(&server_revision.to_be_bytes());
+    aad.extend_from_slice(&package_revision.to_be_bytes());
     aad
+}
+
+/// O piso: a revisao do pacote de operacao corrente (0 enquanto nenhum foi instalado).
+async fn package_floor(connection: &mut sqlx::SqliteConnection) -> Result<i64, HostKeyError> {
+    Ok(
+        sqlx::query_scalar::<_, i64>("SELECT revision FROM operation_package WHERE singleton = 1")
+            .fetch_optional(&mut *connection)
+            .await?
+            .unwrap_or(0),
+    )
 }
 
 /// Chaves do ativo cujo selo confere (as demais sao ignoradas: adulteracao so remove confianca).
@@ -363,24 +388,40 @@ pub async fn known_keys(
     store: &OrganizationStore,
     asset_id: &str,
 ) -> Result<Vec<KnownKey>, HostKeyError> {
-    let rows = sqlx::query_as::<_, (String, String, String, Vec<u8>)>(
-        "SELECT algorithm, fingerprint, state, sealed FROM host_keys WHERE asset_id = ?",
+    let mut connection = store.pool().acquire().await?;
+    let floor = package_floor(&mut connection).await?;
+    let rows = sqlx::query_as::<_, (String, String, String, Vec<u8>, i64, i64)>(
+        "SELECT algorithm, fingerprint, state, sealed, server_revision, package_revision FROM host_keys WHERE asset_id = ?",
     )
     .bind(asset_id)
-    .fetch_all(store.pool())
+    .fetch_all(&mut *connection)
     .await?;
     Ok(rows
         .into_iter()
-        .filter_map(|(algorithm, fingerprint, state, sealed)| {
-            let key = KnownKey {
-                algorithm,
-                fingerprint: Fingerprint::parse(&fingerprint)?,
-                state: KeyState::parse(&state)?,
-            };
-            store
-                .verify_seal(&seal_aad(store.organization_id(), asset_id, &key), &sealed)
+        .filter_map(
+            |(algorithm, fingerprint, state, sealed, server_revision, package_revision)| {
+                let key = KnownKey {
+                    algorithm,
+                    fingerprint: Fingerprint::parse(&fingerprint)?,
+                    state: KeyState::parse(&state)?,
+                };
+                // Uma aprovada ou revogada de um pacote que nao e o corrente e uma linha antiga
+                // devolvida ao arquivo: nao vale. Candidata nunca decide confianca.
+                let current = key.state == KeyState::Candidate || package_revision == floor;
+                (current
+                    && store.verify_seal(
+                        &seal_aad(
+                            store.organization_id(),
+                            asset_id,
+                            &key,
+                            server_revision,
+                            package_revision,
+                        ),
+                        &sealed,
+                    ))
                 .then_some(key)
-        })
+            },
+        )
         .collect())
 }
 
@@ -449,7 +490,7 @@ async fn apply(
                 fingerprint: seen.fingerprint.clone(),
                 state: KeyState::Candidate,
             };
-            let sealed = store.seal(&seal_aad(store.organization_id(), asset_id, &key))?;
+            let sealed = store.seal(&seal_aad(store.organization_id(), asset_id, &key, 0, 0))?;
             // IGNORE: uma linha adulterada com a mesma chave nao derruba a recusa.
             sqlx::query(
                 "INSERT OR IGNORE INTO host_keys (asset_id, algorithm, fingerprint, state, first_seen_unix, last_seen_unix, seen_count, reported, sealed) VALUES (?, ?, ?, 'candidate', ?, ?, 1, 0, ?)",
@@ -501,6 +542,7 @@ pub async fn install(
         return Err(HostKeyError::InvalidInput);
     }
     let mut transaction = store.pool().begin().await?;
+    let floor = package_floor(&mut transaction).await?;
     let current: Option<(String, String)> = sqlx::query_as(
         "SELECT state, algorithm FROM host_keys WHERE asset_id = ? AND fingerprint = ?",
     )
@@ -536,11 +578,13 @@ pub async fn install(
                 fingerprint: old.clone(),
                 state: KeyState::Revoked,
             };
-            let sealed = store.seal(&seal_aad(store.organization_id(), asset_id, &key))?;
+            let sealed =
+                store.seal(&seal_aad(store.organization_id(), asset_id, &key, 0, floor))?;
             sqlx::query(
-                "UPDATE host_keys SET state = 'revoked', sealed = ? WHERE asset_id = ? AND fingerprint = ?",
+                "UPDATE host_keys SET state = 'revoked', sealed = ?, server_revision = 0, package_revision = ? WHERE asset_id = ? AND fingerprint = ?",
             )
             .bind(sealed)
+            .bind(floor)
             .bind(asset_id)
             .bind(old.as_str())
             .execute(&mut *transaction)
@@ -552,9 +596,9 @@ pub async fn install(
         fingerprint: fingerprint.clone(),
         state,
     };
-    let sealed = store.seal(&seal_aad(store.organization_id(), asset_id, &key))?;
+    let sealed = store.seal(&seal_aad(store.organization_id(), asset_id, &key, 0, floor))?;
     sqlx::query(
-        "INSERT INTO host_keys (asset_id, algorithm, fingerprint, state, first_seen_unix, last_seen_unix, seen_count, reported, sealed) VALUES (?1, ?2, ?3, ?4, ?5, ?5, 0, 1, ?6) ON CONFLICT (asset_id, fingerprint) DO UPDATE SET state = ?4, sealed = ?6, reported = 1",
+        "INSERT INTO host_keys (asset_id, algorithm, fingerprint, state, first_seen_unix, last_seen_unix, seen_count, reported, sealed, server_revision, package_revision) VALUES (?1, ?2, ?3, ?4, ?5, ?5, 0, 1, ?6, 0, ?7) ON CONFLICT (asset_id, fingerprint) DO UPDATE SET state = ?4, sealed = ?6, reported = 1, server_revision = 0, package_revision = ?7",
     )
     .bind(asset_id)
     .bind(algorithm)
@@ -562,9 +606,73 @@ pub async fn install(
     .bind(state.as_str())
     .bind(now_unix)
     .bind(sealed)
+    .bind(floor)
     .execute(&mut *transaction)
     .await?;
     transaction.commit().await?;
+    Ok(())
+}
+
+/// Uma chave como o pacote a entrega: o estado que o SERVER decidiu e a revisao dela no SERVER.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DeliveredKey {
+    pub asset_id: String,
+    pub algorithm: String,
+    pub fingerprint: Fingerprint,
+    pub state: KeyState,
+    pub revision: u64,
+}
+
+/// Substitui TODAS as chaves aprovadas e revogadas pelas do pacote de revisao `package_revision`,
+/// dentro da transacao de quem chama (o pacote inteiro e atomico, `package::install`). As candidatas
+/// locais ficam. O pacote e o retrato completo: uma aprovada que ele nao lista deixa de existir.
+/// Quem chama ja validou as entradas (ativo, tipo, impressao digital, no maximo uma aprovada por
+/// ativo e tipo).
+pub(crate) async fn replace_delivered(
+    connection: &mut sqlx::SqliteConnection,
+    store: &OrganizationStore,
+    keys: &[DeliveredKey],
+    package_revision: u64,
+    now_unix: i64,
+) -> Result<(), HostKeyError> {
+    let package_revision =
+        i64::try_from(package_revision).map_err(|_| HostKeyError::InvalidInput)?;
+    sqlx::query("DELETE FROM host_keys WHERE state IN ('approved', 'revoked')")
+        .execute(&mut *connection)
+        .await?;
+    for delivered in keys {
+        if delivered.state == KeyState::Candidate || !is_canonical_algorithm(&delivered.algorithm) {
+            return Err(HostKeyError::InvalidInput);
+        }
+        valid_asset_id(&delivered.asset_id)?;
+        let server_revision =
+            i64::try_from(delivered.revision).map_err(|_| HostKeyError::InvalidInput)?;
+        let key = KnownKey {
+            algorithm: delivered.algorithm.clone(),
+            fingerprint: delivered.fingerprint.clone(),
+            state: delivered.state,
+        };
+        let sealed = store.seal(&seal_aad(
+            store.organization_id(),
+            &delivered.asset_id,
+            &key,
+            server_revision,
+            package_revision,
+        ))?;
+        sqlx::query(
+            "INSERT INTO host_keys (asset_id, algorithm, fingerprint, state, first_seen_unix, last_seen_unix, seen_count, reported, sealed, server_revision, package_revision) VALUES (?1, ?2, ?3, ?4, ?5, ?5, 0, 1, ?6, ?7, ?8) ON CONFLICT (asset_id, fingerprint) DO UPDATE SET algorithm = ?2, state = ?4, sealed = ?6, reported = 1, server_revision = ?7, package_revision = ?8",
+        )
+        .bind(&delivered.asset_id)
+        .bind(&delivered.algorithm)
+        .bind(delivered.fingerprint.as_str())
+        .bind(delivered.state.as_str())
+        .bind(now_unix)
+        .bind(sealed)
+        .bind(server_revision)
+        .bind(package_revision)
+        .execute(&mut *connection)
+        .await?;
+    }
     Ok(())
 }
 

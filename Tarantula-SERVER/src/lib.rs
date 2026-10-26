@@ -29,6 +29,7 @@ pub mod http;
 pub mod instance;
 pub mod jobs;
 pub mod models;
+pub mod operation_package;
 pub mod operator_grants;
 pub mod organizations;
 pub mod outbox;

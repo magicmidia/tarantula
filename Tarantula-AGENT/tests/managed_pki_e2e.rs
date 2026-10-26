@@ -506,6 +506,7 @@ async fn try_open_raw_session(
                 pending: Vec::new(),
                 organizations: vec![organization_id.as_bytes().to_vec()],
                 enrollment_token,
+                packages_held: Vec::new(),
             })),
         })
         .await

@@ -353,6 +353,7 @@ impl Scene {
                         backend: backend_for_server as Arc<dyn ArtifactBackend>,
                         config: config_for_server,
                     }),
+                    operation_packages: None,
                 },
                 async move {
                     let _ = stop.await;

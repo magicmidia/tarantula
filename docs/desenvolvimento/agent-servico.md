@@ -27,6 +27,7 @@ uri  = "https://servidor.exemplo:7443"             # só https://host[:porta]
 name = "servidor.exemplo"                          # nome TLS esperado no certificado
 root_certificate = "/etc/tarantula-agent/ca.pem"   # absoluto, arquivo regular, <= 64 KiB
 enroll_url = "https://servidor.exemplo:7444"       # opcional; só o `enroll` o exige (https://host[:porta], mesma validação de uri)
+package_signing_key = "<64 hex>"                   # opcional; chave PÚBLICA Ed25519 que assina os pacotes de operação do SERVER (02-T13); ausente = sem pacotes (agendas sem selo, protocolo 1.2)
 
 [sync]                       # opcional
 interval_seconds = 30        # 1..=3600 (padrão 30)

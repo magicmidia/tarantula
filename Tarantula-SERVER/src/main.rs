@@ -111,23 +111,25 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     // Credential delivery to AGENTs (03-T10): needs the credential key (to open the secrets) and the
     // dedicated Ed25519 package-signing key, independent from every other key. Either absent only
     // turns delivery off (the AGENT gets "unavailable"); present and invalid stops the service.
-    let credential_delivery = match (
-        credential_key,
-        tarantula_server::credential_delivery::PackageSigner::seed_from_env()?,
-    ) {
+    // The same signing key also signs the operation packages (02-T13; each under its own domain
+    // label): it only needs to be independent, not to come with the credential key.
+    let package_seed = tarantula_server::credential_delivery::PackageSigner::seed_from_env()?;
+    if let Some(seed) = &package_seed {
+        let others = [
+            Some(totp_key),
+            credential_key,
+            tarantula_server::bootstrap::load_artifact_key().ok(),
+            tarantula_server::bootstrap::load_pki_key().ok(),
+        ];
+        if !tarantula_server::bootstrap::credential_key_is_independent(seed, &others) {
+            return Err("TARANTULA_PACKAGE_SIGNING_KEY must be independent from TARANTULA_TOTP_KEY, TARANTULA_CREDENTIAL_KEY, TARANTULA_ARTIFACT_KEY and TARANTULA_PKI_KEY".into());
+        }
+    }
+    let credential_delivery = match (credential_key, &package_seed) {
         (Some(key), Some(seed)) => {
-            let others = [
-                Some(totp_key),
-                Some(key),
-                tarantula_server::bootstrap::load_artifact_key().ok(),
-                tarantula_server::bootstrap::load_pki_key().ok(),
-            ];
-            if !tarantula_server::bootstrap::credential_key_is_independent(&seed, &others) {
-                return Err("TARANTULA_PACKAGE_SIGNING_KEY must be independent from TARANTULA_TOTP_KEY, TARANTULA_CREDENTIAL_KEY, TARANTULA_ARTIFACT_KEY and TARANTULA_PKI_KEY".into());
-            }
             let vault = tarantula_server::credential_profiles::CredentialVault::new(&key)
                 .map_err(|_| "TARANTULA_CREDENTIAL_KEY could not be used")?;
-            let signer = tarantula_server::credential_delivery::PackageSigner::from_seed(&seed)
+            let signer = tarantula_server::credential_delivery::PackageSigner::from_seed(seed)
                 .map_err(|_| "TARANTULA_PACKAGE_SIGNING_KEY could not be used")?;
             Some(std::sync::Arc::new(
                 tarantula_server::credential_delivery::CredentialDelivery::new(vault, signer),
@@ -136,6 +138,20 @@ async fn serve() -> Result<(), Box<dyn Error>> {
         _ => {
             eprintln!(
                 "Credential delivery to agents is disabled: set TARANTULA_CREDENTIAL_KEY and TARANTULA_PACKAGE_SIGNING_KEY (64 hex characters each)."
+            );
+            None
+        }
+    };
+    let operation_packages = match &package_seed {
+        Some(seed) => Some(std::sync::Arc::new(
+            tarantula_server::operation_package::OperationPackages::new(
+                tarantula_server::credential_delivery::PackageSigner::from_seed(seed)
+                    .map_err(|_| "TARANTULA_PACKAGE_SIGNING_KEY could not be used")?,
+            ),
+        )),
+        None => {
+            eprintln!(
+                "Signed operation packages are disabled: set TARANTULA_PACKAGE_SIGNING_KEY (64 hex characters); agents then receive their status schedules without a signature."
             );
             None
         }
@@ -299,6 +315,7 @@ async fn serve() -> Result<(), Box<dyn Error>> {
                     renewal,
                     credential_delivery,
                     artifacts: Some(uploads),
+                    operation_packages,
                 },
                 wait_for_shutdown(grpc_shutdown),
             )

@@ -17,6 +17,7 @@ use crate::artifacts::{ArtifactError, ArtifactStore, MAX_EVENT_PAYLOAD_BYTES};
 use crate::credential_delivery::{
     CredentialDelivery, DeliveryError, DeliveryRequest, record_ack as record_delivery_ack,
 };
+use crate::operation_package::{OperationPackages, PackageError, record_ack as record_package_ack};
 use crate::pki::{PkiAuthority, PkiMode};
 use ring::digest::{SHA256, digest};
 use sqlx::PgPool;
@@ -26,11 +27,12 @@ use std::sync::{
 };
 use tarantula_contracts::agent_session::{
     AgentEvent, AgentFrame, AgentHello, CredentialAck, CredentialRequest, DurableReceipt,
-    HeartbeatResponse, RenewalRequest, RenewalResponse, ServerFrame, SessionAccepted,
-    SessionErrorCode, SessionRejected, StatusScheduleAssignment, agent_frame, agent_session_server,
-    server_frame,
+    HeartbeatResponse, OperationPackage, PackageAck, RenewalRequest, RenewalResponse, ServerFrame,
+    SessionAccepted, SessionErrorCode, SessionRejected, StatusScheduleAssignment, agent_frame,
+    agent_session_server, server_frame,
 };
 use tarantula_contracts::credential_bundle::MIN_PROTOCOL_MINOR as CREDENTIAL_MIN_MINOR;
+use tarantula_contracts::operation_package::MIN_PROTOCOL_MINOR as PACKAGE_MIN_MINOR;
 use tarantula_contracts::status_event::AgentStatusEvent;
 use tokio::net::TcpListener;
 use tokio::sync::mpsc;
@@ -45,7 +47,8 @@ use zeroize::Zeroizing;
 const PROTOCOL_MAJOR: u32 = 1;
 /// 1.1: renovacao do certificado na sessao e rejeicoes tipadas (aditivo sobre 1.0).
 /// 1.2: entrega de credenciais (`CredentialRequest`/`CredentialBundle`/`CredentialAck`, 03-T10).
-const PROTOCOL_MINOR: u32 = 2;
+/// 1.3: pacote de operacao assinado em `SessionAccepted` e `PackageAck` (02-T13).
+const PROTOCOL_MINOR: u32 = 3;
 const MAX_PENDING_REFS: usize = 10_000;
 const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
 const OUTBOUND_CAPACITY: usize = 32;
@@ -66,6 +69,9 @@ pub struct SessionOptions {
     pub credential_delivery: Option<Arc<CredentialDelivery>>,
     /// Canal de artefatos (03-T11): no mesmo listener e com a mesma identidade, em chamada propria.
     pub artifacts: Option<ArtifactUploads>,
+    /// Pacote de operacao assinado (02-T13): ausente, a sessao 1.3 segue como a 1.2 (as agendas de
+    /// status vao em `SessionAccepted.status_schedules`, sem selo).
+    pub operation_packages: Option<Arc<OperationPackages>>,
 }
 
 impl SessionOptions {
@@ -75,6 +81,7 @@ impl SessionOptions {
             renewal: None,
             credential_delivery: None,
             artifacts: None,
+            operation_packages: None,
         }
     }
 }
@@ -154,7 +161,14 @@ impl agent_session_server::AgentSession for AgentSessionService {
             ));
         };
         validate_hello(&hello.agent_instance_id, &hello)?;
-        let negotiated_minor = hello.protocol_minor.min(PROTOCOL_MINOR);
+        // Sem chave de assinatura o SERVER nao fala a 1.3: um AGENT que verifica pacotes recebe
+        // entao as agendas sem selo da 1.2, em vez de uma sessao 1.3 sem pacote.
+        let supported_minor = if self.options.operation_packages.is_some() {
+            PROTOCOL_MINOR
+        } else {
+            PACKAGE_MIN_MINOR - 1
+        };
+        let negotiated_minor = hello.protocol_minor.min(supported_minor);
         let session = match self.open_session(&certificate_hash, &mut hello).await {
             Ok(session) => session,
             Err(OpenFailure::Status(status)) => return Err(status),
@@ -172,13 +186,31 @@ impl agent_session_server::AgentSession for AgentSessionService {
 
         let session_epoch = u64::try_from(session.epoch)
             .map_err(|_| Status::internal("invalid session epoch in agent registry"))?;
-        let status_schedules = load_assigned_status_schedules(
-            &self.database,
-            &session.agent_id,
-            session_epoch,
-            &hello.organizations,
-        )
-        .await?;
+        // Protocolo 1.3 com chave de assinatura: as agendas viajam DENTRO do pacote assinado de cada
+        // organizacao e a lista sem selo fica vazia; senao, como na 1.2.
+        let (status_schedules, operation_packages) = match &self.options.operation_packages {
+            Some(packages) if negotiated_minor >= PACKAGE_MIN_MINOR => (
+                Vec::new(),
+                load_operation_packages(
+                    packages,
+                    &self.database,
+                    &session.agent_id,
+                    session_epoch,
+                    &hello,
+                )
+                .await?,
+            ),
+            _ => (
+                load_assigned_status_schedules(
+                    &self.database,
+                    &session.agent_id,
+                    session_epoch,
+                    &hello.organizations,
+                )
+                .await?,
+                Vec::new(),
+            ),
+        };
         let (outbound, receiver) = mpsc::channel(OUTBOUND_CAPACITY);
         outbound
             .send(Ok(ServerFrame {
@@ -188,6 +220,7 @@ impl agent_session_server::AgentSession for AgentSessionService {
                     session_epoch: session_epoch.to_be_bytes().to_vec(),
                     server_time_unix_seconds: unix_time_informational(),
                     status_schedules,
+                    operation_packages,
                 })),
             }))
             .await
@@ -392,6 +425,7 @@ impl SessionContext {
                 self.credential_step(request).await
             }
             Some(agent_frame::Body::CredentialAck(ack)) => self.credential_ack_step(ack).await,
+            Some(agent_frame::Body::PackageAck(ack)) => self.package_ack_step(ack).await,
             Some(agent_frame::Body::Hello(_)) | None => Step::Reply(Err(Status::invalid_argument(
                 "hello is valid only as the first frame",
             ))),
@@ -582,6 +616,51 @@ impl SessionContext {
     }
 }
 
+impl SessionContext {
+    /// `PackageAck` (v1.3): so o registro auditavel do desfecho; nao ha resposta.
+    async fn package_ack_step(&self, ack: PackageAck) -> Step {
+        if self.negotiated_minor >= PACKAGE_MIN_MINOR
+            && self.options.operation_packages.is_some()
+            && let Ok(epoch) = i64::try_from(self.epoch)
+        {
+            let _ = record_package_ack(&self.database, &self.agent_id, epoch, &ack).await;
+        }
+        Step::Continue
+    }
+}
+
+/// Os pacotes de operacao das organizacoes do hello: um por organizacao que o banco reconhece, e so
+/// o que o AGENT ainda nao tem (`packages_held`). Um pacote grande demais de UMA organizacao nao
+/// derruba a sessao: o AGENT segue com o pacote que tem dela.
+async fn load_operation_packages(
+    packages: &OperationPackages,
+    database: &PgPool,
+    agent_id: &[u8],
+    session_epoch: u64,
+    hello: &AgentHello,
+) -> Result<Vec<OperationPackage>, Status> {
+    let epoch = i64::try_from(session_epoch)
+        .map_err(|_| Status::internal("invalid agent session epoch"))?;
+    let mut issued = Vec::with_capacity(hello.organizations.len());
+    for organization in &hello.organizations {
+        let organization_id = validate_organization_id(organization)?;
+        let held = hello
+            .packages_held
+            .iter()
+            .find(|held| held.organization_id == *organization)
+            .map_or(0, |held| held.revision);
+        match packages
+            .package_for(database, agent_id, epoch, organization_id, held)
+            .await
+        {
+            Ok(Some(package)) if package.revision != held => issued.push(package.package),
+            Ok(_) | Err(PackageError::TooLarge) => {}
+            Err(_) => return Err(Status::unavailable("operation package is unavailable")),
+        }
+    }
+    Ok(issued)
+}
+
 fn retryable_renewal_rejection() -> ServerFrame {
     rejected_event(
         SessionErrorCode::SessionErrorTemporary,
@@ -645,6 +724,12 @@ fn validate_hello(agent_id: &[u8], hello: &AgentHello) -> Result<(), Status> {
         return Err(Status::invalid_argument(
             "invalid boot ID or synchronization count",
         ));
+    }
+    if hello.packages_held.len() > MAX_PENDING_REFS {
+        return Err(Status::invalid_argument("invalid held package count"));
+    }
+    for held in &hello.packages_held {
+        validate_organization_id(&held.organization_id)?;
     }
     for pending in &hello.pending {
         validate_organization_id(&pending.organization_id)?;
@@ -1169,6 +1254,7 @@ mod tests {
             pending: Vec::new(),
             organizations: Vec::new(),
             enrollment_token: Vec::new(),
+            packages_held: Vec::new(),
         }
     }
 

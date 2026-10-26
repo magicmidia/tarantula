@@ -67,7 +67,7 @@ impl fmt::Display for DeliveryError {
 impl std::error::Error for DeliveryError {}
 
 /// The dedicated Ed25519 key that signs what the SERVER sends to AGENTs as authentic (credential
-/// bundles now, operation packages later). 32-byte seed from `TARANTULA_PACKAGE_SIGNING_KEY`
+/// bundles and operation packages, each under its own domain label). 32-byte seed from `TARANTULA_PACKAGE_SIGNING_KEY`
 /// (64 hex characters), independent from every other key of the installation.
 pub struct PackageSigner {
     pair: Ed25519KeyPair,
@@ -112,7 +112,7 @@ impl PackageSigner {
         out
     }
 
-    fn sign(&self, message: &[u8]) -> Vec<u8> {
+    pub(crate) fn sign(&self, message: &[u8]) -> Vec<u8> {
         self.pair.sign(message).as_ref().to_vec()
     }
 }

@@ -17,6 +17,7 @@ message AgentFrame {
     RenewalRequest renewal = 4; // v1.1: only after the session negotiated protocol_minor >= 1.
     CredentialRequest credential_request = 5; // v1.2: only after protocol_minor >= 2.
     CredentialAck credential_ack = 6; // v1.2: only after protocol_minor >= 2.
+    PackageAck package_ack = 7; // v1.3: only after protocol_minor >= 3.
   }
 }
 
@@ -28,6 +29,14 @@ message AgentHello {
   repeated PendingEventRef pending = 5; // Replay keeps these IDs; it never creates new events.
   repeated bytes organizations = 6; // Organization stores this client is synchronizing; server revalidates each binding.
   bytes enrollment_token = 7; // Optional one-time grant; accepted only with a trusted mTLS certificate.
+  repeated PackageHeld packages_held = 8; // v1.3: the package revision this client holds per organization.
+}
+
+// v1.3. The revision of the operation package the AGENT has installed and verified for one
+// organization (0 or absent: none). The SERVER does not resend a package the AGENT already holds.
+message PackageHeld {
+  bytes organization_id = 1;
+  uint64 revision = 2;
 }
 
 message PendingEventRef {
@@ -67,7 +76,10 @@ message SessionAccepted {
   uint32 protocol_minor = 2;
   bytes session_epoch = 3; // Opaque server-issued epoch; it is not an offline lease.
   int64 server_time_unix_seconds = 4; // Informational until the approved time proof is applied.
+  // v1.0-1.2, and 1.3 when the SERVER does not sign packages. From 1.3 with signing the schedules
+  // travel INSIDE the signed package and this list is empty.
   repeated StatusScheduleAssignment status_schedules = 5;
+  repeated OperationPackage operation_packages = 6; // v1.3: at most one per organization of the hello.
 }
 
 message StatusScheduleAssignment {
@@ -171,4 +183,65 @@ message CredentialAck {
   uint64 secret_revision = 3;
   bool stored = 4;
   string reason_code = 5; // Closed list of stable codes when stored is false.
+}
+
+// v1.3 (additive). The signed operation package of one organization of one AGENT (02-T13,
+// DEC-041). `body` is a serialized OperationPackageBody and the Ed25519 signature covers EXACTLY
+// those bytes (with the domain label fixed in tarantula-contracts, operation_package): the AGENT
+// verifies the signature BEFORE it decodes anything, so no field is trusted that the seal does not
+// cover. The package is a full snapshot: whatever it does not list is no longer authorized.
+message OperationPackage {
+  bytes body = 1;
+  bytes signature = 2; // Ed25519, 64 bytes.
+}
+
+enum ExpirationPolicy {
+  EXPIRATION_POLICY_UNSPECIFIED = 0; // Malformed: the AGENT refuses the package.
+  EXPIRATION_POLICY_AFFECTED_OPERATIONS = 1; // DEC-026 default: only what depends on the expired item stops.
+  EXPIRATION_POLICY_ORGANIZATION = 2; // DEC-026 alternative: every operation of the organization stops.
+}
+
+message OperationPackageBody {
+  bytes agent_instance_id = 1; // 16 bytes: the only AGENT that may install this package.
+  bytes organization_id = 2; // The only organization this package speaks for.
+  uint64 package_revision = 3; // Strictly increasing per (AGENT, organization): the AGENT keeps a floor and never goes back.
+  uint64 binding_revision = 4; // Assignment epoch: the revision of the AGENT-organization binding.
+  int64 issued_at_unix_seconds = 5;
+  int64 valid_until_unix_seconds = 6; // First second WITHOUT validity.
+  ExpirationPolicy expiration_policy = 7;
+  bool telnet_organization_enabled = 8; // DEC-038: one of the TWO switches; the asset carries the other.
+  repeated AssetAssignment assets = 9; // The assets this AGENT serves for the organization.
+  repeated StatusScheduleAssignment status_schedules = 10; // Active and revoked (tombstones), by schedule id.
+  repeated HostKeyEntry host_keys = 11; // Approved and revoked SSH host keys of the assigned assets.
+  repeated CredentialReference credentials = 12; // Which profiles an asset uses; never a secret.
+}
+
+message AssetAssignment {
+  string asset_id = 1;
+  string site_id = 2; // Empty: the asset has no site.
+  bool telnet_asset_enabled = 3;
+}
+
+message HostKeyEntry {
+  string asset_id = 1;
+  string algorithm = 2; // The canonical key types (ssh-ed25519, ecdsa-sha2-nistp256|384|521, ssh-rsa).
+  string fingerprint = 3; // SHA256: followed by 43 base64 characters.
+  string state = 4; // approved or revoked.
+  uint64 revision = 5; // The SERVER's revision of this key: inside what the AGENT's seal authenticates.
+}
+
+message CredentialReference {
+  string asset_id = 1;
+  string credential_id = 2;
+  uint32 priority = 3; // 1 first.
+  uint64 secret_revision = 4; // The revision the AGENT's local copy must reach.
+  int64 expires_at_unix_seconds = 5; // The profile's own expiry; 0 none.
+}
+
+// The outcome of installing a package, for the SERVER's records; it carries no secret.
+message PackageAck {
+  bytes organization_id = 1;
+  uint64 package_revision = 2;
+  bool stored = 3;
+  string reason_code = 4; // Closed list of stable codes when stored is false.
 }
