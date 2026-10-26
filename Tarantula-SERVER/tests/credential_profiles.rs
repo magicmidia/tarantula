@@ -510,6 +510,21 @@ async fn editing_the_metadata_does_not_touch_the_secret() {
         "precondition_required",
     );
     assert_eq!(s.stored(&id).await, before);
+    // An identifier the type does not take cannot be added by a patch either.
+    let community = s
+        .make(json!({"name": unique("snmp"), "type": "snmp_v2c", "secret": {"community": "c"}}))
+        .await;
+    assert_field(
+        &s.mutate(
+            "PATCH",
+            &format!("{}/{community}", base(&s.org)),
+            1,
+            json!({"username": "someone"}),
+        )
+        .await,
+        "username",
+        "not_allowed",
+    );
 }
 
 // ------------------------------------------------------------------------------- input rules
@@ -1073,7 +1088,8 @@ async fn only_administrators_reach_credentials_and_no_organization_reaches_anoth
     let uri = format!("{}/{id}", base(&s.org));
     let secret_uri = format!("{uri}/secret");
     let links_uri = links(&s.org, &asset);
-    let calls: Vec<(&str, String, Vec<(&str, String)>, Value)> = vec![
+    type Planned = (&'static str, String, Vec<(&'static str, String)>, Value);
+    let calls: Vec<Planned> = vec![
         ("GET", base(&s.org), vec![], Value::Null),
         ("GET", uri.clone(), vec![], Value::Null),
         (

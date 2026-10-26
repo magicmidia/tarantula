@@ -438,10 +438,8 @@ fn check_secret_text(field: &str, value: &str) -> Result<(), &'static str> {
     } else if value
         .chars()
         .any(|c| c.is_control() && !(multiline && matches!(c, '\n' | '\r' | '\t')))
-    {
-        Err("invalid_format")
-    } else if field == "private_key"
-        && !(value.contains("-----BEGIN ") && value.contains("PRIVATE KEY-----"))
+        || (field == "private_key"
+            && !(value.contains("-----BEGIN ") && value.contains("PRIVATE KEY-----")))
     {
         Err("invalid_format")
     } else {
@@ -1949,9 +1947,11 @@ mod tests {
 
     #[test]
     fn the_plaintext_is_deterministic_json_and_debug_hides_values() {
-        let mut input = SecretInput::default();
-        input.password = secret("p\"w");
-        input.passphrase = secret("pp");
+        let input = SecretInput {
+            password: secret("p\"w"),
+            passphrase: secret("pp"),
+            ..SecretInput::default()
+        };
         let plaintext = input.plaintext().ok().expect("plaintext");
         assert_eq!(&**plaintext, br#"{"password":"p\"w","passphrase":"pp"}"#);
         assert!(!format!("{input:?}").contains("pp"));
