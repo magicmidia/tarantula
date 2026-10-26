@@ -317,6 +317,7 @@ async fn start_server(
                 pki_mode: PkiMode::External,
                 renewal: None,
                 credential_delivery: delivery,
+                artifacts: None,
             },
             async move {
                 let _ = rx.await;

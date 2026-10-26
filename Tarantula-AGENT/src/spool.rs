@@ -288,6 +288,19 @@ impl OrganizationStore {
         self.organization.as_str()
     }
 
+    /// Para os modulos irmaos que guardam estado na mesma base cifrada por organizacao (03-T11).
+    pub(crate) fn pool(&self) -> &SqlitePool {
+        &self.pool
+    }
+
+    pub(crate) fn key(&self) -> &[u8; 32] {
+        &self.key
+    }
+
+    pub(crate) fn storage_guard(&self) -> Option<&Arc<StorageGuard>> {
+        self.storage_guard.as_ref()
+    }
+
     pub async fn close(self) {
         self.pool.close().await;
     }

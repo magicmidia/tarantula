@@ -411,6 +411,7 @@ async fn start_server(database: &TestDatabase, renewal: bool) -> Running {
             window_seconds: WINDOW,
         }),
         credential_delivery: None,
+        artifacts: None,
     };
     let grpc_task = tokio::spawn(async move {
         agents::serve_with_listener_options(

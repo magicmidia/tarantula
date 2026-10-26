@@ -3,5 +3,9 @@ pub mod agent_session {
 }
 
 pub mod credential_bundle;
+pub mod artifact {
+    include!("generated/tarantula.artifact.v1.rs");
+}
+
 pub mod renewal;
 pub mod status_event;

@@ -1,3 +1,5 @@
+pub mod artifact_store;
+pub mod artifacts;
 pub mod collector;
 pub mod config;
 pub mod credential_bundle;

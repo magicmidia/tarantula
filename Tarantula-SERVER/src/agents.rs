@@ -12,6 +12,7 @@ use crate::agent_lifecycle::{
     GrantedSession, RenewalDenial, RenewalError, RenewingSession, SessionStart, SessionState,
     begin_session, consume_binding_grant, diagnose_session, end_session, renew_certificate,
 };
+use crate::artifact_service::{ArtifactGrpc, ArtifactUploads};
 use crate::artifacts::{ArtifactError, ArtifactStore, MAX_EVENT_PAYLOAD_BYTES};
 use crate::credential_delivery::{
     CredentialDelivery, DeliveryError, DeliveryRequest, record_ack as record_delivery_ack,
@@ -63,6 +64,8 @@ pub struct SessionOptions {
     pub renewal: Option<RenewalPolicy>,
     /// Entrega de credenciais (03-T10): ausente, todo `CredentialRequest` e recusado.
     pub credential_delivery: Option<Arc<CredentialDelivery>>,
+    /// Canal de artefatos (03-T11): no mesmo listener e com a mesma identidade, em chamada propria.
+    pub artifacts: Option<ArtifactUploads>,
 }
 
 impl SessionOptions {
@@ -71,6 +74,7 @@ impl SessionOptions {
             pki_mode,
             renewal: None,
             credential_delivery: None,
+            artifacts: None,
         }
     }
 }
@@ -605,9 +609,9 @@ fn validate_organization_id(value: &[u8]) -> Result<&str, Status> {
     Ok(id)
 }
 
-fn client_certificate_hash(
-    request: &Request<tonic::Streaming<AgentFrame>>,
-) -> Result<Vec<u8>, Status> {
+/// Impressao digital da folha apresentada no mTLS. Um unico caminho de identidade: o canal de
+/// artefatos (`artifact_service`) usa esta mesma funcao.
+pub(crate) fn client_certificate_hash<T>(request: &Request<T>) -> Result<Vec<u8>, Status> {
     let certificate = request
         .extensions()
         .get::<TlsConnectInfo<TcpConnectInfo>>()
@@ -1126,16 +1130,27 @@ pub async fn serve_with_listener_options(
     let tls = ServerTlsConfig::new()
         .identity(identity)
         .client_ca_root(client_ca);
-    Server::builder()
-        .tls_config(tls)?
-        .add_service(
-            agent_session_server::AgentSessionServer::new(AgentSessionService {
-                database,
-                artifacts,
-                options,
-            })
-            .max_decoding_message_size(MAX_FRAME_BYTES),
+    let uploads = options.artifacts.clone().map(|uploads| {
+        ArtifactGrpc::new(
+            database.clone(),
+            uploads.backend,
+            options.pki_mode,
+            uploads.config,
         )
+        .into_server()
+    });
+    let mut router = Server::builder().tls_config(tls)?.add_service(
+        agent_session_server::AgentSessionServer::new(AgentSessionService {
+            database,
+            artifacts,
+            options,
+        })
+        .max_decoding_message_size(MAX_FRAME_BYTES),
+    );
+    if let Some(uploads) = uploads {
+        router = router.add_service(uploads);
+    }
+    router
         .serve_with_incoming_shutdown(TcpListenerStream::new(listener), shutdown)
         .await?;
     Ok(())
