@@ -201,6 +201,8 @@ Metadados visíveis: `id`, `name` (único por organização sem caixa, entre os 
 (ETag, move a cada mudança, inclusive do segredo), `secret_revision` (move só na troca do segredo). Protocolos SNMPv3 (SHA/AES) e outros
 parâmetros não secretos de transporte viajam com o transporte em 03-T10, não aqui.
 
+**Requisito aberto (SNMPv3, decisão do Gerente; 03-T10):** o engine ID do agente SNMP é guardado **por ativo** no inventário/credencial (confiança no primeiro uso ou valor configurado) e uma mudança gera alerta. A descoberta de engine do USM (RFC 3414 §4) não é autenticada e a mesma credencial pode servir a vários ativos; sem a fixação por ativo o cliente só fixa o engine dentro da sessão (`SnmpClient::engine_id()`). Detalhes em `docs/desenvolvimento/agent-snmp.md`.
+
 ### Segredo: invariantes
 
 1. **Somente-escrita.** Nenhuma resposta (criação, leitura, lista, rotação, exclusão), evento de auditoria, registro de idempotência,
@@ -370,3 +372,203 @@ Sem banco: `cargo test -p tarantula-server --test diff` (16 testes: contexto, co
 - `audit_read.rs` (`DETAIL_KEYS`) ainda não lista `representation`: o detalhe é gravado, mas a leitura da trilha o omite até a chave ser acrescentada.
 - O linter `tools/openapi_lint.py` aponta `IDEM-01` na rota (POST autenticado sem `Idempotency-Key`): ela não muda estado e, portanto, não o exige; a regra ainda não distingue POST de leitura.
 - Não há diff por palavra/caractere dentro de uma linha; o `~` é por linha.
+
+## Mensageria e jobs (03-T2)
+
+Fontes: DEC-023 (NATS JetStream), DEC-070/071 (suspensão e aceite), DEC-082 (evento ≤ 64 KiB), DEC-127 (`async-nats`), T-07/T-08 do roadmap. Código: [`src/bus.rs`](../../Tarantula-SERVER/src/bus.rs), [`src/outbox.rs`](../../Tarantula-SERVER/src/outbox.rs), [`src/jobs.rs`](../../Tarantula-SERVER/src/jobs.rs); migrações [`0090_outbox_inbox.sql`](../../Tarantula-SERVER/migrations/0090_outbox_inbox.sql) e [`0091_jobs.sql`](../../Tarantula-SERVER/migrations/0091_jobs.sql). **Não há endpoint HTTP de jobs** (03-T13) e **nenhum dispatcher/consumidor de produção**: esta tarefa entrega o mecanismo e a API Rust interna.
+
+### Configuração (ambiente; nada disto é registrado em log)
+
+| Variável | Efeito |
+|---|---|
+| `TARANTULA_NATS_URL` | Ausente: o SERVER sobe com `messaging: unavailable` e o trabalho aceito fica pendente. Presente e inválida: o serviço **não sobe**. Formato `nats://host[:porta]` ou `tls://host[:porta]`; sem credenciais, caminho ou consulta na URL; `nats://` (texto claro) só para loopback, outro host exige `tls://`. |
+| `TARANTULA_NATS_USER` + `TARANTULA_NATS_PASSWORD_FILE` | Usuário e arquivo com a senha (uma linha). Incompleto: o serviço não sobe. |
+| `TARANTULA_NATS_TOKEN_FILE` | Arquivo com o token. Exclusivo com o usuário/senha. |
+| `TARANTULA_NATS_CA_FILE` | CA adicional (PEM) para `tls://`. |
+
+**Conta do broker (M4).** A conta NATS do SERVER é **exclusiva dele**: só o SERVER publica em `tarantula.events.>` (e, no futuro, só ele e os consumidores do SERVER leem). Nenhum AGENT, WEB ou ferramenta recebe permissão de publicação nesse prefixo; o AGENT fala com o SERVER por gRPC/mTLS, não pelo NATS. `nats://` em loopback **sem credencial é só para laboratório**: em produção o broker exige usuário/senha ou token (e `tls://`/CA fora do loopback, que o SERVER já impõe). **Dívida:** o SERVER ainda aceita loopback sem credencial em produção; exigir credencial também em loopback é decisão/ajuste futuro.
+
+Arquivo de credencial ilegível, vazio, com controle ou > 1024 caracteres: falha fechada. Arquivos `.creds`/NKey **não são suportados** (exigiriam a crate `nkeys` → `ed25519-dalek`, criptografia nova; voltaria ao responsável). O cliente conecta em segundo plano (`retry_on_initial_connect`): o SERVER sobe e serve com o broker fora, e a entrega retoma sozinha.
+
+### Stream e mensagem
+
+Um stream `TARANTULA_EVENTS` (`File`, 1 réplica, retenção por limites, `discard = new`: stream cheio **recusa** em vez de descartar o antigo, e o evento continua pendente) com subjects `tarantula.events.<organização>.<tipo.do.evento>`. Padrões **provisórios, a medir** (DEC-015: não há estimativa de volume; DEC-127: padrões provisórios configuráveis): 5 GiB, 30 dias, mensagem ≤ 128 KiB, janela de duplicatas de 2 h; nenhum deles é capacidade apresentada. **Stream cheio** (`discard = new`): o broker recusa, o publicador classifica `stream_full` (código do erro de limite do JetStream), o evento fica **pendente** com esse código em `last_error` e a readiness fica `degraded` com `messaging_reason: "stream_full"`. A configuração de um stream que já existe **não é reescrita**, mas é **conferida**: retenção por limites, `discard = new`, janela de duplicatas de 2 h, armazenamento em arquivo e subjects `<prefixo>.>`; qualquer diferença → `stream_misconfigured` (nada é publicado nem consumido nele; readiness `degraded`). Tamanho/idade não entram na conferência (são o que o operador ajusta). O cliente nunca desiste de reconectar (`max_reconnects(None)` fixado explicitamente; o padrão da biblioteca já é ilimitado). A organização do subject (escrito pelo broker) é a que o consumidor usa, nunca um campo do payload.
+
+`Nats-Msg-Id` = `<organização>:<dedupe_key>`: **qualificado**, para que duas organizações com a mesma chave não se suprimam na janela do broker. O consumidor recusa (termina e registra sem o payload) mensagem cujo id não comece pela organização do subject.
+
+### Outbox
+
+`outbox::enqueue(tx, NewEvent)` roda **na transação do domínio e da auditoria**: rollback do domínio não deixa evento; commit o torna durável mesmo com o broker fora. Mesma `(organização, dedupe_key)` é um evento só (`Enqueued::Duplicate`, sem reescrever o primeiro). `event_type`: 1 a 4 tokens `[a-z][a-z0-9_]*` (entra no subject); payload ≤ 64 KiB **na forma em que é enviado** (o `jsonb::text` é um pouco maior que o JSON compacto; a restrição do banco `outbox_payload_size` é a autoridade → `EnqueueError::PayloadTooLarge`). O payload leva identificadores, nunca segredo.
+
+O runtime só tem `SELECT`/`INSERT` (RLS por organização, `FORCE`); **não** tem `UPDATE`/`DELETE`. O publicador, que atravessa organizações, usa rotinas `SECURITY DEFINER` (`outbox_claim`, `outbox_mark_published`, `outbox_mark_retry`, `outbox_purge_published`) admitidas por uma política "dono da tabela" (padrão de `credential_key_check`); o gatilho `outbox_guard` congela identidade e payload, impede alterar o publicado e apagar o pendente.
+
+`Publisher` (tarefa tokio iniciada por `serve` quando há broker): checa a conexão e o stream; **reivindica** um lote (arrenda por 60 s: dois publicadores não pegam o mesmo; um que morre devolve os eventos ao vencer o prazo); envia todos e só então espera os acks; **marca publicado só após o ack**. Falha: motivo em **código** (`broker_unreachable`, `ack_timeout`, `stream_unavailable`, `broker_busy`, `payload_too_large`, `publish_rejected`; nunca o texto do driver), reagendamento com backoff exponencial (1 s base, teto 300 s, jitter 50–100 %, arredondado para cima em segundos) e o evento **continua pendente** (nunca "falho"; DEC-071). Sem conexão não reivindica (não gasta tentativas). Entrega **pelo menos uma vez**: queda entre o ack e a marcação republica, e o broker (janela) e o inbox absorvem. **Ordem não é garantida** entre retentativas: consumidores usam revisão/`attempt`/`fencing_token` do payload, não a ordem de chegada. As marcações (`outbox_mark_published`, `outbox_mark_retry`) **nomeiam a tentativa** recebida na reivindicação e só alteram a linha se `attempts` ainda for esse número: um publicador cujo lease foi retomado por outro erra sem dano. **Limite conhecido:** qualquer chamador das rotinas ainda pode marcar uma linha que não reivindicou, desde que acerte a tentativa; um runtime comprometido pode, portanto, marcar eventos como publicados. Um papel `tarantula_publisher` separado (só ele com `EXECUTE` nas rotinas do outbox) fica como dívida/decisão futura. Manutenção horária: apaga publicados com mais de 7 dias e linhas de inbox com mais de 35 dias; **o piso de 35 dias está na própria rotina SQL** (`inbox_purge` recusa menos), acima da retenção de 30 dias do stream.
+
+### Inbox e consumidor
+
+`inbox(consumidor, message_id)` + efeito **na mesma transação** (`outbox::apply`): reentrega ou duplicata concorrente produz um efeito (`Applied::Duplicate`); falha do handler desfaz a linha e o efeito. O handler roda com o contexto da organização da mensagem, de modo que a RLS limita o que ele toca. `run_consumer` usa consumidor durável, `ack` explícito e **sem limite no broker** (`max_deliver = -1`): o limite de poison é nosso (5 entregas por padrão). Falha antes do limite: `nak` com atraso exponencial; na entrega-limite: linha `failed` com **motivo em código**, evento de auditoria `messaging.message_failed` (ator nulo, admitido por uma política de auditoria de sistema restrita a **duas** ações — `messaging.message_failed` com resultado `failed` e `job.uncertain` com `completed` — na organização do contexto; qualquer ação de pessoa, como `job.accepted`/`job.cancelled`/`job.resolved`, exige o ator) e `term`. Só falha do **handler** conta para poison; banco fora ou erro de infraestrutura volta para a fila. Mensagem de organização inexistente é terminada e registrada sem payload (nada a atribuir).
+
+### Jobs (T-08)
+
+```text
+accepted → dispatched → running → completed | failed | uncertain | cancelled
+```
+
+Transições legais (13): accepted→{dispatched, cancelled}; dispatched→{running, failed, cancelled}; running→{completed, failed, uncertain, cancelled}; uncertain→{completed, failed, cancelled, accepted}. Qualquer outra é recusada **no código** (condições do `UPDATE`) **e no banco** (`jobs_guard`, também para SQL direto como runtime e para o dono). Estados finais são congelados.
+
+API interna (`jobs::*`, sempre com a transação já no contexto da organização; **não autoriza**: quem chama decide):
+
+| Função | Efeito |
+|---|---|
+| `accept` | Exige `&Granted` (testemunha de que o chamador passou por `authorization::require`; `Granted::by(&Access)`). Linha durável + auditoria `job.accepted` + evento `job.accepted`, numa transação; devolve o **recibo** (`job_id`, `accepted_at`). Não lê o estado da organização: suspender depois não cancela (DEC-070/071). |
+| `dispatch` | `accepted` (ou `dispatched` com lease vencido) → `dispatched`; `fencing_token` + 1; lease de 1 a 3600 s. |
+| `start` | Exige token atual, titular e lease **vivo**, sem cancelamento pedido. **Deve suceder antes de tocar o equipamento**: assim um despacho vencido pode ir a outro trabalhador. |
+| `progress` | 0–100, nunca para trás; renova o lease. |
+| `complete` / `fail` | Códigos curtos (`[a-z][a-z0-9_]{0,47}`), nunca saída do equipamento. `fail` também vale antes do `start`. |
+| `mark_uncertain` | O titular não sabe se a ação teve efeito (`running` → `uncertain`). |
+| `mark_uncertain_expired` | Supervisor: `running` com lease vencido → `uncertain` (auditoria de sistema). |
+| `cancel` | Imediato em `accepted` ou despacho vencido; senão só **pede** (`cancel_requested_at`) e o titular fecha com `confirm_cancel`. Repetir o pedido é inócuo; `uncertain` e finais são recusados. |
+| `resolve_uncertain` | **Única** saída de `uncertain`: `Completed`, `Failed`, `Cancelled` ou `Retry` (volta a `accepted`, `attempt` + 1), com nota e `resolved_by` = usuário do contexto (o banco confere). Também exige `&Granted`. `Retry` é recusado se houve pedido de cancelamento **e antes de `retry_not_before`** (o fim do lease sob o qual o job rodava: o titular anterior pode ainda estar agindo; `uncertain_since`/`retry_not_before` gravados pelo banco). Ao reiniciar a tentativa a linha limpa `resolved_by`/`resolved_at`/`resolution_note` (a decisão fica na auditoria `job.resolved`). |
+
+Renovação de lease por SQL direto: o lease só muda com **token novo** (`dispatch`) ou, em `running` com lease **vivo**, para no máximo agora + 3600 s; despacho, lease vencido ou prazo maior são recusados pelo gatilho. O requisito `requested_by` é fixado por política restritiva: nulo ou o próprio usuário do contexto.
+
+#### Autofencing do AGENT (contrato OBRIGATÓRIO)
+
+O fencing do banco só protege o que passa pelo banco; o que o AGENT já está fazendo no equipamento ele mesmo precisa parar. O AGENT (03-T4+) **deve**: (1) chamar `start` e só tocar o equipamento depois de aceito; (2) manter o prazo do lease por um relógio **monotônico local** (nunca pelo relógio de parede) e **abortar** a execução quando `lease − margem` passar sem renovação aceita (`progress` com o mesmo token); (3) tratar token velho ou `StaleLease` como ordem de parar; (4) ao abortar sem saber o resultado, reportar `mark_uncertain`. A margem cobre a latência da renovação e o desvio entre relógios e é configuração do AGENT (padrão a definir com medição). Sem isto o `uncertain` + `retry_not_before` não impede dois executores ao mesmo tempo: eles só garantem que o SERVER não despacha antes do fim do lease.
+
+Fencing: cada chamada do trabalhador leva `(titular, token)`; token ou titular velhos → `StaleLease`; o token só cresce (também entre tentativas), de um em um, só por `dispatch`. Cada transição emite um evento (`job.accepted|dispatched|started|completed|failed|uncertain|cancel_requested|cancelled|resolved`) na mesma transação, com chave `<job>:<evento>:<tentativa>:<token>`. O estado `incerto` nunca é repetido às cegas: nada o despacha, e o banco recusa outra saída.
+
+### Readiness
+
+`/healthz/ready` ganha `messaging`: `ok` (conectado e o último ciclo do publicador funcionou), `degraded` (configurado, mas broker fora ou publicação falhando: o trabalho fica pendente) ou `unavailable` (sem broker configurado). É uma capacidade, não um portão: `status` continua `ready` com o banco no ar. Quando `degraded` e o publicador sabe o motivo, `messaging_reason` traz **um código estático** (`stream_full`, `stream_misconfigured`, `stream_unavailable`, `broker_unreachable`, `ack_timeout`, `broker_busy`, `publish_rejected`, `database_unavailable`); nenhum campo traz endereço. A **idade do evento pendente mais antigo** na readiness fica como dívida (B5).
+
+### Relatório de dependências (P-01, DEC-127)
+
+`async-nats` **0.50.0** (exata; Apache-2.0; ~376 KB), `default-features = false`, features `ring` e `jetstream`. Sem `nkeys` (evita `ed25519-dalek`), `websockets`, `object-store`, `kv`, `nuid`, `service`. Novas no grafo compilado: `portable-atomic` 1.15.0 (Apache-2.0 OR MIT), `serde_nanos` 0.1.4 (MIT OR Apache-2.0), `serde_repr` 0.1.21 (MIT OR Apache-2.0), `tryhard` 0.5.2 (MIT OR Apache-2.0); o resto (`rustls`, `ring`, `tokio-rustls`, `rustls-webpki`, `rustls-native-certs`, `tokio`, `regex`, `time`, `rand`…) já estava no lockfile. Entradas só no `Cargo.lock`, **sem compilar** (inativas): `tokio-websockets` 0.10.1 (MIT) e `webpki-roots` 0.26.11 (CDLA-Permissive-2.0, a mesma licença do `webpki-roots` 1.0.9 já em uso). Nenhuma crate de criptografia nova; nenhuma licença copyleft.
+
+### Provas
+
+Com o PostgreSQL descartável (`TARANTULA_TEST_REQUIRE_DB=1`) e um NATS descartável em loopback (`TARANTULA_TEST_NATS_URL`; o teste de queda também precisa de `TARANTULA_TEST_NATS_CONTAINER`): `--test outbox` (25 testes: transacionalidade, dedupe e tenants, limite de 64 KiB também na forma armazenada, runtime sem UPDATE/DELETE e isolado, congelamento, publicação e marcação só após ack, dedupe do broker, dois publicadores sem repetir, falha → reagendamento com código → recuperação, laço e parada, broker inalcançável sem vazar segredo, **queda do broker com trabalho pendente → retomada após `start`, também com o publicador reiniciado com o broker fora**, readiness, inbox: um efeito com duplicata e concorrência, rollback do handler, isolamento, poison registrado e auditado, consumidor ponta a ponta) e `--test jobs` (16 testes: aceite atômico, validação, ciclo e eventos, as 13 arestas legais, **todas as não legais recusadas por SQL direto como runtime**, fencing com dois trabalhadores, incerto só por resolução atribuída, cancelamento, suspensão da organização, IDOR entre organizações, runtime sem forjar estado/token/lease). Revisão do Sênior (A1–A3, M1–M3, B1/B4/B7/B8): auditoria de ator nulo só para as duas ações, piso de 35 dias do inbox, `requested_by` forjado, marcações com tentativa velha, retry só após o lease, renovação de lease limitada, `stream_full` com a readiness, stream existente diferente, `Event` sem payload no `Debug`. Mutações provadas (desligar a proteção, ver o teste falhar, restaurar), além das listadas abaixo: política de auditoria ampliada, política restritiva de `requested_by`, piso do `inbox_purge`, as duas marcações sem a tentativa, `retry_not_before`, limite de renovação do lease, conferência do stream existente, classificação `stream_full`, marcação do publicador sem a tentativa. As anteriores: `jobs_guard`, política `jobs_scope`, `GRANT INSERT (state, fencing_token)`, `outbox_guard`, `GRANT UPDATE` no outbox, políticas `outbox_scope`/`inbox_scope`, `inbox_message_of_organization`, `outbox_payload_size`, detecção de duplicata do inbox, id da mensagem sem a organização, marcação sem esperar o ack, `fencing_token`/titular fora do `WHERE` e arredondamento do backoff.
+
+### Limites conhecidos e dívidas
+
+- **Não testado**: autenticação do broker (usuário/senha/token) e `tls://` contra um servidor real (só a validação da configuração é testada); `serve` ponta a ponta com `TARANTULA_NATS_URL` (a fiação em `main.rs` foi compilada, não executada); dois SERVERs reais sobre o mesmo banco.
+- Nenhum **dispatcher** liga o job `accepted` ao evento publicado nem ao AGENT: `dispatch` é chamado por quem vier (03-T4+/T13). O supervisor que varre leases vencidos (`mark_uncertain_expired`) também não existe ainda.
+- A API de jobs **não autoriza** (`authorization::require`, grants de DEC-126.4): o endpoint da 03-T13 precisa exigir a permissão e o contexto de organização/usuário antes de chamá-la.
+- `get_or_create_stream` não reescreve a configuração de um stream existente; a mudança de limites exige rotina de manutenção.
+- Linhas `failed` do inbox e os eventos publicados não têm leitura/limpeza por interface; a limpeza é automática (7/35 dias) e sem configuração por organização.
+- A senha/token é copiada para `String` comuns quando entregue ao cliente (`async-nats` não aceita `Zeroizing`); o arquivo lido fica em `Zeroizing` até esse ponto.
+- Dívidas da revisão: papel `tarantula_publisher` separado (M1); credencial obrigatória também em loopback na produção (M4); idade do pendente mais antigo na readiness (B5); autofencing do AGENT é contrato, ainda sem implementação (M2a); `Granted` é testemunha de revisão (um `Access` pode ser montado à mão), não prova.
+- O ciclo do publicador mantém o lote inteiro em memória (até 50 eventos de 64 KiB por ciclo, padrão).
+## Política de transporte e Telnet (03-T6)
+
+Fontes: [DECISOES](../DECISOES.md) DEC-038, 074, 113, 126 (#4); [agent-telnet.md](../desenvolvimento/agent-telnet.md). Código: [`src/transport_policy.rs`](../../Tarantula-SERVER/src/transport_policy.rs), migração [`0110_transport_policy.sql`](../../Tarantula-SERVER/migrations/0110_transport_policy.sql), AGENT `src/collector/telnet.rs`. Contrato HTTP: [`admin.openapi.yaml`](../../Tarantula-SERVER/protocol/admin.openapi.yaml).
+
+### Regra
+
+Telnet (sem criptografia) é **opcional e desligado por padrão** (DEC-038). Só é permitido para um ativo quando a **organização E o ativo** o habilitaram. Um só interruptor ligado, ou nenhum, bloqueia ("habilitação incompleta"). Desligar o interruptor da organização não apaga os dos ativos: ficam guardados e deixam de valer (`telnet_allowed: false`). **Habilitar o transporte não concede permissão nenhuma de operação**: coleta, terminal e mudanças continuam exigindo grant com escopo e validade (DEC-074/DEC-126 #4, `authorization::require`), confirmação e as autorizações de escrita offline (DEC-019/020/035/036).
+
+A regra existe **num lugar**: `transport_policy::telnet_allowed(&OrganizationTransport, &AssetTransport)`; `load_for_asset`/`telnet_allowed_for` leem os dois interruptores na transação do pedido (contexto RLS definido) e **falham fechado** (ativo inexistente, excluído ou invisível = tudo desligado). O despachante de coleta (03-T13) e a montagem do pacote assinado (02-T13) **devem** chamá-las. O pacote/job entregue ao AGENT carrega `telnet_organization_enabled` e `telnet_asset_enabled` **separados** (estrutura `TransportPolicy` do AGENT; ausente = desligado) e o AGENT confere de novo antes de abrir o soquete. Nada disso foi ligado ao despacho ainda (não existe).
+
+### Dados (migração 0110)
+
+| Tabela | Conteúdo | Escrita |
+|---|---|---|
+| `organization_transport_policy` | `organization_id` (PK), `telnet_enabled`, `revision` | administradores (INSERT/UPDATE); sem DELETE |
+| `asset_transport_policy` | (`organization_id`, `asset_id`) (PK, referência composta ao ativo, `ON DELETE CASCADE`), `telnet_enabled`, `revision` | idem |
+
+- **Sem linha = padrão** (`telnet_enabled: false`, `revision: 1`); a primeira escrita cria a linha na revisão 2 e por isso cita a revisão 1 no `If-Match`. A revisão só avança de um (gatilho, vale também para o dono do schema).
+- **RLS com `FORCE`.** Leitura: administrador global ou membro ativo de organização ativa (o despachante lê no contexto de quem pede; o operador precisa saber por que uma coleta foi recusada). Escrita: `tarantula.is_organization_administrator(organization_id)` (global ou administrador ativo da organização ativa). O runtime só tem `SELECT`, `INSERT` e `UPDATE` das colunas `telnet_enabled`, `revision`, `updated_at`.
+- Gatilho do ativo: criar ou alterar a política de um ativo **excluído** é recusado (`23503`), com trava compartilhada no ativo. A limpeza definitiva do ativo leva a linha (cascata; testado com `purge_deleted_assets`).
+
+### API (sob `/api/v1`; `401` antes de qualquer outra coisa; Problem Details; escrita com `Idempotency-Key` e `If-Match`)
+
+| Operação | Rota | Quem | Resultado |
+|---|---|---|---|
+| ler da organização | `GET /organizations/{o}/transport-policy` | `transport_policy.read`: todo membro; administrador global sem vínculo deixa `transport_policy.read` na auditoria (DEC-105) | `{organization_id, telnet_enabled, revision}` + `ETag` |
+| alterar da organização | `PUT /organizations/{o}/transport-policy` `{"telnet_enabled": bool}` | `transport_policy.manage`: **só administradores**; a autorização vem antes da leitura do corpo (um leitor com corpo inválido recebe `403`) | `200` + `ETag`; `412` revisão antiga; `409` mesma chave com outro conteúdo |
+| ler do ativo | `GET /organizations/{o}/assets/{a}/transport-policy` | `transport_policy.read` | `{organization_id, asset_id, telnet_enabled, organization_telnet_enabled, telnet_allowed, revision}`; ativo excluído/de outra organização `404` |
+| alterar do ativo | `PATCH /organizations/{o}/assets/{a}/transport-policy` `{"telnet_enabled": bool}` | `transport_policy.manage` | idem; um operador, mesmo com todos os grants, recebe `403` |
+
+Corpo estrito (campo desconhecido, ausente, nulo ou não booleano: `400`; PUT sem o campo: `errors.telnet_enabled = required`). Administrador de outra organização recebe `404`; organização suspensa: `403`.
+
+### Auditoria (DEC-105; só o booleano e a revisão)
+
+`transport_policy.updated` (`{transport, enabled, revision}`) e `transport_policy.asset_updated` (`{transport, asset_id, enabled, revision}`), mais `transport_policy.read` e `transport_policy.asset_read` quando o administrador global lê sem vínculo. Pedido recusado não gera evento. A chave `transport` entrou na lista de detalhes visíveis de `audit_read.rs` (`DETAIL_KEYS`).
+
+### Matriz T-04
+
+`Capability::TransportPolicyRead` (todo papel) e `TransportPolicyManage` (administrador da organização e global); nenhuma das duas é operação (`is_operation`) nem grant concedível. As quatro rotas entram em `tests/authorization_matrix.rs` (células por papel × estado) e `GET /roles` as lista.
+
+### Provas
+
+`cargo test -p tarantula-server --lib transport_policy` (decisão pura, 4 combinações) e, com o PostgreSQL descartável (`TARANTULA_TEST_REQUIRE_DB=1`, dono NOSUPERUSER NOBYPASSRLS, `TARANTULA_TEST_MIGRATION_DATABASE_URL`, `TARANTULA_TEST_DATABASE_URL`), `--test transport_policy` (11 testes), `--test authorization`, `--test authorization_matrix`, `--test roles`, `--test contract`, `--test migrations_checksums`. Cada proteção foi provada por mutação (a lista consta de [agent-telnet.md](../desenvolvimento/agent-telnet.md)).
+
+### Limites conhecidos
+
+- Só `telnet_enabled` existe; outros transportes (SSH, REST, SNMP) não têm interruptor (estão sempre disponíveis conforme o modelo e a credencial).
+- Não há interruptor em massa por site/tag e a WEB ainda não tem tela (contrato HTTP pronto).
+- Desligar o interruptor não derruba sessões Telnet já abertas nem cancela trabalho já aceito (DEC-067: o trabalho aceito mantém a autorização original); a validade do pacote assinado e o encerramento são do despachante (03-T13).
+- O padrão de leitura é por membro; se a organização preferir esconder a política de operadores e leitores, basta mover `TransportPolicyRead` na tabela de papéis (e a política RLS de leitura).
+
+## Artefatos de configuração (03-T11)
+
+Código: [`protocol/artifact.proto`](../../Tarantula-SERVER/protocol/artifact.proto) (binding e selo `GENERATED_ARTIFACT.sha256` gerados por `tools/gen-proto.py`), [`src/artifact_store.rs`](../../Tarantula-SERVER/src/artifact_store.rs) (backend local), [`src/artifact_service.rs`](../../Tarantula-SERVER/src/artifact_service.rs) (tickets, gRPC, leitura, órfãos), migração [`0120_config_artifacts.sql`](../../Tarantula-SERVER/migrations/0120_config_artifacts.sql); AGENT: [`src/artifact_store.rs`](../../Tarantula-AGENT/src/artifact_store.rs), [`src/artifacts.rs`](../../Tarantula-AGENT/src/artifacts.rs), migração `0009_artifacts.sql`. Decisões: DEC-023/044 (armazenamento local por padrão, S3 opcional), DEC-025 (nunca descartar pendência), DEC-082 (artefatos maiores que um evento), DEC-127 P-14.
+
+**Estado.** Implementado e provado em Windows 11 (PostgreSQL do laboratório, mTLS real) e, para os caminhos Unix e o ENOSPC físico, em contêiner Linux (Podman). **Não** há endpoint HTTP de conteúdo, nem emissão de ticket disparada por job (03-T10/T13 chamam `issue_ticket`), nem backend S3 (03-T18: só a interface), nem política de retenção central (03-T14).
+
+### Canal
+
+Upload é um RPC de cliente-streaming de um serviço **separado** (`tarantula.artifact.v1.ArtifactService`), no **mesmo listener mTLS** do stream de controle e com a **mesma resolução de identidade** (impressão digital da folha de cliente → identidade ativa do modo de PKI da instalação, `agents::client_certificate_hash`), mas em chamada própria: não toma o `session_epoch` (`authenticate_artifact_agent` é só leitura) e não compete com heartbeats/recibos. Difere da "HTTPS separada" da ARQUITETURA apenas na sintaxe (registrado no roadmap 3.3). `agent_session.proto` não conhece artefatos.
+
+| RPC | Faz |
+|---|---|
+| `Resume(organization_id, ticket)` | Onde o staging **durável** do SERVER está (`next_block`, bytes, bloco do ticket, hash e tamanho esperados) ou, se já houve commit, o recibo. |
+| `Upload(stream)` | `UploadOpen`, depois `UploadBlock{index, data, sha256}` em ordem a partir de `next_block`, depois `UploadFinalize{total_blocks, total_size, sha256}`. Uma resposta só: `UploadCommitted` ou `UploadRejected`. |
+| `Status(organization_id, ticket)` | Estado central do ticket (`ISSUED`, `COMMITTED`, `EXPIRED`, `FAILED`) sem tocar no staging. |
+
+Toda recusa é um `UploadRejected{code, retryable, safe_message, next_block}` tipado: `TICKET_INVALID` (desconhecido, vencido, usado, de outro AGENT ou outra organização: **uma resposta só**, sem oráculo), `OUT_OF_ORDER` (com `next_block`), `BLOCK_CORRUPT`, `TOO_LARGE`, `HASH_MISMATCH`, `STORAGE_FULL`, `TEMPORARY`, `IN_PROGRESS`, `MALFORMED`. Falta de autenticação mTLS é `UNAUTHENTICATED` do gRPC. Mensagem máxima 2 MiB; bloco 4 KiB a 1 MiB (padrão 256 KiB, fixado no ticket); teto por artefato **64 MiB provisório** (`ArtifactConfig::max_artifact_bytes`, `TARANTULA_ARTIFACT_MAX_BYTES`); um stream parado por 60 s perde a trava do ticket.
+
+### Ticket
+
+Emitido pelo SERVER (`artifact_service::issue_ticket`, API Rust interna; sem rota HTTP) para **uma** organização **ativa** (suspensa: `PTA01`, DEC-067 — trabalho novo), **um** AGENT (identidade com vínculo ativo), um ativo opcional (existente e não excluído na organização), uma representação (`raw`, `normalized`, `sanitized`) e o conteúdo esperado (SHA-256 e tamanho, `1..=teto`). Validade de 60 s a 7 dias (padrão 24 h; um ticket vencido não sobe nem faz commit; novo ticket é pedido ao SERVER). O segredo (32 bytes aleatórios) vai ao AGENT; o banco guarda só o SHA-256. A busca exige AGENT **e** organização iguais às do ticket. O `artifact_id` definitivo nasce com o ticket (entra no AAD de cada bloco). Se o mesmo conteúdo já está comitado para o mesmo ativo/organização/representação, o ticket nasce **já comitado** apontando para ele (`already_committed`), sem upload. Hash final divergente conta uma tentativa (a quinta falha o ticket); se a contagem falha por erro do **banco**, a resposta é `TEMPORARY` retentável, nunca uma falha definitiva do conteúdo. **Ticket já emitido antes da suspensão da organização continua podendo `Resume`/`Upload`/commit**: é trabalho aceito (DEC-070/071) e vale a autorização e a validade originais; só a emissão olha o status da organização.
+
+### Etapas e o commit
+
+`staging` (blocos verificados e sincronizados um a um) → `validado` (todos autenticam e o SHA-256 final confere com o **ticket**, não com o que o AGENT declara) → `finalizado` (renome atômico para o destino) → `commit` (`commit_artifact_upload`, uma transação SQL: dedupe, `config_artifacts`, ticket `committed`). **Só o commit** produz `UploadCommitted`; o AGENT só então marca o artefato `committed` (`ArtifactStore::confirm`, que confere hash e tamanho do recibo) e libera a purga local. O AGENT também recusa, antes de sair da máquina, um ticket cuja organização não é a do artefato. Queda entre o renome e o commit: o arquivo final existe, o ticket continua aberto e repetir `Finalize` refaz só o commit; finalização duplicada devolve o **mesmo** recibo. Bloco duplicado com o mesmo conteúdo é idempotente; com conteúdo diferente, `BLOCK_CORRUPT`.
+
+### Armazenamento local do SERVER (padrão, DEC-044)
+
+Subpasta `config` de `TARANTULA_ARTIFACT_DIR`: `staging/<ticket>.part` e `blobs/<sha256 da organização>/<artefato>.tab`. Cada bloco é um registro AES-256-GCM, nonce aleatório; chave por artefato = HKDF-SHA-256(`TARANTULA_ARTIFACT_KEY`, organização, artefato); AAD = organização, artefato, tamanho total, tamanho do bloco e índice. Mover o arquivo, trocar de organização, reordenar blocos ou abrir sem a chave não autentica. A posição confirmada é derivada do arquivo (cauda incompleta ou que não autentica é cortada); um escritor por ticket (trava exclusiva do SO; o segundo recebe `IN_PROGRESS`). **Raiz privada** (02-T18 para este armazenamento), verificada para a raiz **e para toda pasta que já exista** (`staging`, `blobs`, uma por organização): Unix recusa modo com acesso a grupo/outros; Windows lê a DACL e o **dono** reais (FFI mínima, sem crate nova) e recusa escrita para Everyone, `BUILTIN\Users`, Authenticated Users, INTERACTIVE, ANONYMOUS LOGON, `BUILTIN\Guests` e NETWORK, ACE de permissão de tipo que não sabemos ler (composto, de objeto, desconhecido), DACL nula, ACL malformada ou um desses grupos como dono (o dono reescreve a DACL). Durabilidade: **sem `fsync` por bloco** (custava dezenas de ms por bloco de 256 KiB sem comprar segurança): o `sync_all` do artefato inteiro acontece em `finalize`, antes do renome (Unix também sincroniza o diretório; no Windows o renome usa `MOVEFILE_WRITE_THROUGH`). Se o SO cair no meio, a recuperação reautentica o prefixo do staging e corta o que não autentica; o que se perdeu o AGENT reenvia, porque guarda a cópia até o commit. Disco cheio (`ENOSPC`/cota) é `STORAGE_FULL` retentável: nada é confirmado e o AGENT mantém a cópia. `LocalBackend` implementa `ArtifactBackend` (interface síncrona; o serviço executa `open_upload`/`put_block`/`validate`/`finalize`/`discard` em `spawn_blocking`, fora das threads do runtime, para não atrasar heartbeats e recibos; um backend S3 decidirá a sua adaptação, 03-T18). A remoção do staging descartado acontece com a trava ainda aberta.
+
+### Banco (migração 0120)
+
+`config_artifacts` (organização, ativo opcional, representação, SHA-256, tamanho, estado `committed|purged`, `reference_count`, agente criador) e `artifact_upload_tickets`; RLS **FORCE** nas duas, com política de dono (as rotinas `SECURITY DEFINER` são os únicos escritores) e leitura de `config_artifacts` pela organização da transação; o runtime não tem INSERT/UPDATE/DELETE nem lê tickets. **Dedupe só dentro do ativo/organização/representação** (índices únicos parciais); outro ativo, outra representação e outra organização guardam cópia própria; duas emissões concorrentes do mesmo conteúdo novo terminam com **um** arquivo (a cópia perdedora é removida). Rotinas: `authenticate_artifact_agent`, `issue_artifact_ticket`, `open_artifact_ticket`, `fail_artifact_upload`, `commit_artifact_upload`, `artifact_file_is_orphan`; códigos `PTA01` (identidade/vínculo inativo), `PTA03` (ativo), `PTA11`/`PTA12` (ticket), `PTA13` (teto).
+
+### Leitura (API Rust interna)
+
+`artifact_service::open_artifact` autoriza com `Capability::ArtifactRead` (**sanitizada**: todo membro) e, para `raw` e `normalized` (podem ter segredos que a redação do modelo não conhece), `ArtifactReadRaw` (**administradores**, P-14); devolve o conteúdo em blocos já autenticados e confere o SHA-256 e o tamanho no fim. `OpenedArtifact.member == false` indica administrador global sem vínculo: quem expuser isso por HTTP deve auditar (DEC-105). Artefato de outra organização é indistinguível de inexistente (404).
+
+### Órfãos
+
+`sweep_orphans(older_than)`: staging de ticket não vivo e arquivo final sem artefato comitado nem ticket vivo, **mais velhos que** `older_than` (use o prazo máximo de ticket mais folga); nunca um staging com escritor vivo.
+
+### AGENT
+
+Tabela `artifacts` (`writing` → `pending` → `committed`), arquivo `artifacts/<id>.tab` ao lado do SQLite da organização: AES-256-GCM por bloco de 256 KiB (chave HKDF da chave da organização + ID local; AAD organização/artefato/tamanho/bloco/índice; o SHA-256 de cada bloco vai dentro do cifrado e o final, no SQLite), escrita em temporário sincronizado + renome durável antes de a linha virar `pending` (`recover` descarta `writing`). A guarda de disco recusa artefato **novo** com o volume pausado (DEC-025) e `pending` **nunca** é apagado nem pela purga. `ArtifactUploader::upload` faz `Resume` → `Upload` com os blocos do ticket → recibo; reconecta e retoma após corte, `OUT_OF_ORDER` e conteúdo divergente (até `max_attempts`); recusas `STORAGE_FULL`/`TEMPORARY` voltam ao chamador, que reagenda.
+
+### Provas
+
+SERVER: `cargo test -p tarantula-server --lib artifact_store` (15), `--test artifacts` (20; PostgreSQL descartável, `TARANTULA_TEST_REQUIRE_DB=1`), matriz de autorização e `roles` com as duas capacidades novas. AGENT: `--test artifacts` (7), `--test artifacts_e2e` (4; mTLS real com OpenSSL, banco `tarantula_test_*`; inclui corte de conexão por proxy TCP e verificação de que os blocos já confirmados não foram reenviados), `--test artifacts_proto_in_sync`. ENOSPC físico e modo Unix: `TARANTULA_TEST_SMALL_VOLUME` (tmpfs de 16 MiB no Podman). Revisão do Sênior: mais 8 mutações, todas mortas (organização suspensa emitindo ticket, falha do banco virando tentativa definitiva, operações de sessão de volta ao runtime, INTERACTIVE e ANONYMOUS fora da lista ampla, ACE de tipo desconhecido, subpasta existente sem conferência, ticket de outra organização saindo do AGENT). Não provado por teste: a recusa de um grupo amplo como **dono** da raiz (precisa de `SeTakeOwnership`; só a função pura `sid_is_broad` é testada) e a corrida do item B4. Mutações (uma proteção quebrada por vez, suíte rodada, alteração revertida; script fora do repositório): 32 proteções, 28 mortas (hash final e por bloco, ordem, duplicata divergente, trava por ticket, ACL de Users, `validate` antes do `finalize`, hash declarado, remoção da cópia duplicada, contagem de tentativas, capacidade da representação bruta, ticket de outro AGENT/organização/vencido, commit de ticket vencido, dedupe entre ativos na emissão e no commit, certificado de outro modo de PKI/revogado, vínculo inativo, teto, recibo com outro hash, purga de pendência, guarda de disco, ticket de outro conteúdo). **Sobreviveram quatro, todas camadas redundantes**: o AAD sem organização (a chave HKDF já inclui a organização: AGENT e SERVER), a conferência do SHA-256 inteiro na leitura do AGENT (o AEAD e o hash por bloco, mais o tamanho do arquivo, já a cobrem) e a conferência do hash do recibo em `ArtifactUploader::finish` (`ArtifactStore::confirm` repete a mesma conferência).
+
+### Limites conhecidos
+
+- Ticket só é emitido por código (`issue_ticket`); a entrega do segredo ao AGENT e a emissão por job pertencem a 03-T10/T13. Ticket vencido exige novo ticket (o AGENT mantém a cópia).
+- Durabilidade de metadados do Windows (renome write-through, ACL) provada só em Windows 11; **Windows Server** (VM) segue sem prova, como a 02-T18 exige.
+- A E/S do backend local é síncrona, executada em `spawn_blocking` (pool de bloqueio do tokio, 512 threads por padrão: muitos uploads simultâneos competem por ele). A validação final relê o arquivo inteiro (até 64 MiB por finalização). O teste `a_slow_validation_does_not_stall_the_runtime…` prova, com um runtime de uma thread, que uma validação de 400 ms não para um "heartbeat" de 10 ms.
+- O ACL do diretório do AGENT é da instalação (OND-07); o AGENT não o verifica.
+- A chave dos blocos no SERVER deriva da mesma `TARANTULA_ARTIFACT_KEY` dos eventos (separada por HKDF); a rotação de chave não existe ainda.
+- Sem teste de carga: nada aqui declara vazão.
+- **Épocas e auditoria de certificado (B5).** O canal de artefatos **não usa** o `session_epoch` e **não grava** `clone_suspected` / `agent.clone_suspected`: um certificado `superseded` simplesmente não autentica o upload (`authenticate_artifact_agent` é só leitura). A auditoria de uso de um certificado substituído continua sendo feita pelo canal de controle (`begin_agent_session`); gravá-la aqui exigiria uma rotina com escrita no caminho de autenticação (limitada a 1 por hora, como lá) e foi deixada de fora por não ser barata.
+- **Leitura futura por HTTP (B7).** O handler HTTP que expuser `open_artifact` deve **auditar toda leitura de `raw` e `normalized`** (DEC-105; `OpenedArtifact.member == false` marca o administrador global sem vínculo) e uma listagem futura **não** pode expor o SHA-256 de `raw`/`normalized` a quem não é administrador (o hash de uma configuração de baixa entropia confirma um palpite). `open_artifact` responde `403` (sem a capacidade) versus `404` (inexistente ou de outra organização): oráculo de existência desprezível, aceito.
+- **Varredura de órfãos (B1).** `sweep_orphans` não tem agendador (o 03-T14/operação deve chamá-la); use `older_than` **maior ou igual ao prazo máximo de ticket (7 dias) mais folga**, para nunca apagar o staging ou o arquivo final de um ticket ainda vivo.

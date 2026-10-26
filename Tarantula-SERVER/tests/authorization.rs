@@ -202,6 +202,43 @@ fn credential_profiles_belong_to_organization_administrators_alone() {
 }
 
 #[test]
+fn transport_policy_is_read_by_every_member_and_changed_by_administrators_alone() {
+    for role in [
+        OrganizationRole::OrganizationAdministrator,
+        OrganizationRole::Operator,
+        OrganizationRole::Reader,
+    ] {
+        assert_eq!(
+            role_rule(role, Capability::TransportPolicyRead),
+            RoleRule::Allowed,
+            "{role:?}"
+        );
+    }
+    assert_eq!(
+        role_rule(
+            OrganizationRole::OrganizationAdministrator,
+            Capability::TransportPolicyManage
+        ),
+        RoleRule::Allowed
+    );
+    // DEC-038/DEC-074: neither switching a transport nor having it switched on is an operation or
+    // a grantable permission; an operator never gets to turn Telnet on, grants or not.
+    for role in [OrganizationRole::Operator, OrganizationRole::Reader] {
+        assert_eq!(
+            role_rule(role, Capability::TransportPolicyManage),
+            RoleRule::Denied
+        );
+    }
+    for capability in [
+        Capability::TransportPolicyRead,
+        Capability::TransportPolicyManage,
+    ] {
+        assert!(!capability.is_operation());
+        assert_eq!(capability.grant_capability(), None);
+    }
+}
+
+#[test]
 fn grant_window_starts_inclusive_and_ends_exclusive() {
     let g = grant(
         GrantCapability::TerminalOpen,

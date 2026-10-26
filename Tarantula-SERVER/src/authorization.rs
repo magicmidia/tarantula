@@ -81,6 +81,17 @@ pub enum Capability {
     /// Registering a candidate key and approving or revoking one: the decision that lets the AGENT
     /// hand a credential to a device. Administrators only.
     HostKeyManage,
+    /// Seeing the transport switches (Telnet) of an organization and of its assets (03-T6): every
+    /// member, so an operator can tell why a collection was refused.
+    TransportPolicyRead,
+    /// Switching Telnet on or off for the organization or for an asset (DEC-038): administrators
+    /// only. It grants no permission to operate on equipment.
+    TransportPolicyManage,
+    /// Reading the SANITIZED representation of a collected configuration (03-T11): every member.
+    ArtifactRead,
+    /// Reading the raw or normalized representation, which may hold secrets the model's redaction
+    /// does not know (P-14): administrators only, with audit.
+    ArtifactReadRaw,
     CollectionRun,
     DiscoveryRun,
     TerminalOpen,
@@ -135,6 +146,10 @@ impl Capability {
             Self::CredentialManage => "credential.manage",
             Self::HostKeyRead => "host_key.read",
             Self::HostKeyManage => "host_key.manage",
+            Self::TransportPolicyRead => "transport_policy.read",
+            Self::TransportPolicyManage => "transport_policy.manage",
+            Self::ArtifactRead => "artifact.read",
+            Self::ArtifactReadRaw => "artifact.read_raw",
             Self::CollectionRun => "collection.run",
             Self::DiscoveryRun => "discovery.run",
             Self::TerminalOpen => "terminal.open",
@@ -142,7 +157,7 @@ impl Capability {
         }
     }
 
-    pub const ALL: [Capability; 25] = [
+    pub const ALL: [Capability; 29] = [
         Self::AssetRead,
         Self::AssetCreate,
         Self::AssetUpdate,
@@ -164,6 +179,10 @@ impl Capability {
         Self::CredentialManage,
         Self::HostKeyRead,
         Self::HostKeyManage,
+        Self::TransportPolicyRead,
+        Self::TransportPolicyManage,
+        Self::ArtifactRead,
+        Self::ArtifactReadRaw,
         Self::CollectionRun,
         Self::DiscoveryRun,
         Self::TerminalOpen,
@@ -220,7 +239,9 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
     use Capability::*;
     use OrganizationRole::*;
     match (role, capability) {
-        (_, AssetRead | SiteRead | AgentRead) => RoleRule::Allowed,
+        (_, AssetRead | SiteRead | AgentRead | TransportPolicyRead | ArtifactRead) => {
+            RoleRule::Allowed
+        }
         (
             OrganizationAdministrator,
             AssetCreate | AssetUpdate | AssetDelete | AssetRestore | AssetReclassify
@@ -228,9 +249,19 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
         )
         | (
             OrganizationAdministrator,
-            SiteManage | StatusScheduleManage | OperatorGrantManage | MembershipManage
-            | PolicyManage | AuditRead | AgentManage | CredentialRead | CredentialManage
-            | HostKeyRead | HostKeyManage,
+            SiteManage
+            | StatusScheduleManage
+            | OperatorGrantManage
+            | MembershipManage
+            | PolicyManage
+            | AuditRead
+            | AgentManage
+            | CredentialRead
+            | CredentialManage
+            | HostKeyRead
+            | HostKeyManage
+            | TransportPolicyManage
+            | ArtifactReadRaw,
         )
         | (Operator, AssetCreate | AssetUpdate) => RoleRule::Allowed,
         (Operator, AssetDelete | AssetRestore) => {

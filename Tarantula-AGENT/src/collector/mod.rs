@@ -17,7 +17,9 @@ mod facts;
 pub mod host_keys;
 mod normalize;
 mod sanitize;
+pub mod snmp;
 pub mod ssh;
+pub mod telnet;
 
 use std::{
     collections::{BTreeMap, VecDeque},

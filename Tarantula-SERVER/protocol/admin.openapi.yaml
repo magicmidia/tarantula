@@ -2730,6 +2730,127 @@ paths:
         '422': { $ref: '#/components/responses/Problem' }
         '429': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/transport-policy:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getOrganizationTransportPolicy
+      summary: Read the transport switches of an organization (Telnet)
+      description: >-
+        Any active member (`transport_policy.read`). Telnet is cleartext legacy transport (DEC-038):
+        OFF by default and usable for an asset only when the organization AND the asset have it on.
+        With no stored row the answer is the default (`telnet_enabled: false`, `revision: 1`). A
+        global administrator reading without a vinculo leaves `transport_policy.read` (DEC-105).
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The organization switches.
+          headers:
+            ETag: { schema: { type: string, example: '"1"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationTransportPolicy' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    put:
+      operationId: putOrganizationTransportPolicy
+      summary: Switch Telnet on or off for the organization (administrators)
+      description: >-
+        Global and organization administrators only (`transport_policy.manage`); authorization is
+        decided before the body is read. The first write names revision 1 (the default) in
+        `If-Match` and creates the record at revision 2. Turning the organization switch off does
+        not erase the asset switches: they stay stored and stop being effective. Enabling Telnet
+        grants NO permission to operate on equipment (DEC-038, DEC-074). Audited as
+        `transport_policy.updated` (only the boolean and the revision).
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TransportPolicyInput' }
+      responses:
+        '200':
+          description: The switches after the change; a replay of the same key and content returns the same answer.
+          headers:
+            ETag: { schema: { type: string, example: '"2"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationTransportPolicy' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/assets/{assetId}/transport-policy:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: assetId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getAssetTransportPolicy
+      summary: Read the transport switch of an asset and whether Telnet is effectively allowed
+      description: >-
+        Any active member (`transport_policy.read`). `telnet_allowed` is the effective decision:
+        organization switch AND asset switch (the same function the dispatcher and the signed
+        package use). A deleted or foreign asset is `404`.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The asset switches.
+          headers:
+            ETag: { schema: { type: string, example: '"1"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AssetTransportPolicy' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    patch:
+      operationId: patchAssetTransportPolicy
+      summary: Switch Telnet on or off for one asset (administrators)
+      description: >-
+        Global and organization administrators only (`transport_policy.manage`); an operator with
+        every grant still gets `403`. The first write names revision 1 in `If-Match`. Enabling the
+        asset while the organization switch is off is stored but not effective
+        (`telnet_allowed: false`): incomplete enabling blocks. Audited as
+        `transport_policy.asset_updated`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TransportPolicyInput' }
+      responses:
+        '200':
+          description: The asset switches after the change.
+          headers:
+            ETag: { schema: { type: string, example: '"2"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AssetTransportPolicy' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
 components:
   parameters:
     Cursor:
@@ -3667,6 +3788,29 @@ components:
                     text: { type: string, description: 'Escaped for display.' }
                     no_newline: { type: boolean, description: 'Last line of the file, without a line terminator.' }
         patch: { type: string, description: 'Unified patch of the filtered, escaped texts; only when `include_patch` is true. Empty when identical.' }
+    TransportPolicyInput:
+      type: object
+      additionalProperties: false
+      required: [telnet_enabled]
+      properties:
+        telnet_enabled: { type: boolean }
+    OrganizationTransportPolicy:
+      type: object
+      required: [organization_id, telnet_enabled, revision]
+      properties:
+        organization_id: { type: string }
+        telnet_enabled: { type: boolean, description: 'Default false. Cleartext transport (DEC-038).' }
+        revision: { type: integer, minimum: 1, description: '1 until the first write.' }
+    AssetTransportPolicy:
+      type: object
+      required: [organization_id, asset_id, telnet_enabled, organization_telnet_enabled, telnet_allowed, revision]
+      properties:
+        organization_id: { type: string }
+        asset_id: { type: string }
+        telnet_enabled: { type: boolean }
+        organization_telnet_enabled: { type: boolean }
+        telnet_allowed: { type: boolean, description: 'organization_telnet_enabled AND telnet_enabled.' }
+        revision: { type: integer, minimum: 1 }
   responses:
     Problem:
       description: >-

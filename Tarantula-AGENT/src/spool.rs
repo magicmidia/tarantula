@@ -289,7 +289,8 @@ impl OrganizationStore {
         self.organization.as_str()
     }
 
-    /// Banco da organizacao para os modulos do coletor (03-T5: chaves de host, falhas de login).
+    /// Para os modulos irmaos que guardam estado na mesma base cifrada por organizacao (03-T11)
+    /// e para o coletor (03-T5: chaves de host, falhas de login).
     pub(crate) fn pool(&self) -> &SqlitePool {
         &self.pool
     }
@@ -302,6 +303,14 @@ impl OrganizationStore {
     pub(crate) fn verify_seal(&self, aad: &[u8], sealed: &[u8]) -> bool {
         self.decrypt_with_aad(aad, sealed)
             .is_ok_and(|opened| opened == SEAL_PLAINTEXT)
+    }
+
+    pub(crate) fn key(&self) -> &[u8; 32] {
+        &self.key
+    }
+
+    pub(crate) fn storage_guard(&self) -> Option<&Arc<StorageGuard>> {
+        self.storage_guard.as_ref()
     }
 
     pub async fn close(self) {
