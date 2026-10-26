@@ -621,6 +621,106 @@ async fn an_expired_ticket_and_a_revoked_binding_stop_the_upload() {
     assert_eq!(refused.err(), Some(IssueError::AgentNotBound));
 }
 
+async fn expire(scene: &Scene, ticket_id: &[u8; 16]) {
+    // O guarda do banco nao deixa mexer na validade: o teste o desliga so para envelhecer o ticket.
+    let mut tx = scene.env.owner().await;
+    sqlx::query("ALTER TABLE tarantula.artifact_upload_tickets DISABLE TRIGGER artifact_upload_tickets_guard")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tarantula.artifact_upload_tickets SET expires_at = clock_timestamp() - interval '1 second' WHERE id = $1")
+        .bind(ticket_id.as_slice())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("ALTER TABLE tarantula.artifact_upload_tickets ENABLE TRIGGER artifact_upload_tickets_guard")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn an_agent_shared_by_two_organizations_cannot_use_one_ones_ticket_for_the_other() {
+    let Some(scene) = Scene::new().await else {
+        return;
+    };
+    // DEC-030: o mesmo AGENT pode estar vinculado a duas organizacoes; o ticket e de UMA.
+    let mut tx = scene.env.owner().await;
+    sqlx::query("INSERT INTO tarantula.agent_organization_bindings(agent_instance_id,organization_id) VALUES ($1,$2)")
+        .bind(&scene.agent)
+        .bind(&scene.other_org)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let content = data(BLOCK as usize, 18);
+    let ticket = scene.ticket(&content).await;
+    let other = scene.other_org.clone();
+    let result = rejected(scene.upload(&ticket, &other, &content).await);
+    assert!(is(&result, UploadErrorCode::UploadErrorTicketInvalid));
+    let state = scene
+        .resume(&scene.agent.clone(), &other, &ticket.token[..])
+        .await;
+    assert!(
+        matches!(state.body, Some(resume_state::Body::Rejected(ref r)) if is(r, UploadErrorCode::UploadErrorTicketInvalid))
+    );
+    committed(scene.upload(&ticket, &scene.org.clone(), &content).await);
+    let mut tx = scene.env.owner().await;
+    let leaked: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM tarantula.config_artifacts WHERE sha256=$1 AND organization_id=$2",
+    )
+    .bind(sha(&content).as_slice())
+    .bind(&other)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert_eq!(leaked, 0);
+}
+
+#[tokio::test]
+async fn the_commit_itself_refuses_an_expired_or_foreign_ticket_even_if_every_block_is_there() {
+    let Some(scene) = Scene::new().await else {
+        return;
+    };
+    let content = data(BLOCK as usize, 19);
+    let ticket = scene.ticket(&content).await;
+    let pool = &scene.env.db.runtime;
+    let commit = |agent: Vec<u8>, org: String| async move {
+        sqlx::query("SELECT * FROM tarantula.commit_artifact_upload($1,$2,$3)")
+            .bind(agent)
+            .bind(org)
+            .bind(ticket.ticket_id.as_slice())
+            .fetch_optional(pool)
+            .await
+    };
+    let code = |error: sqlx::Error| {
+        error
+            .as_database_error()
+            .and_then(|d| d.code())
+            .map(|c| c.to_string())
+    };
+    let (stranger, _) = enrolled_agent(&scene.env, &scene.other_org.clone()).await;
+    assert_eq!(
+        commit(stranger, scene.other_org.clone())
+            .await
+            .err()
+            .and_then(code)
+            .as_deref(),
+        Some("PTA11")
+    );
+    expire(&scene, &ticket.ticket_id).await;
+    assert_eq!(
+        commit(scene.agent.clone(), scene.org.clone())
+            .await
+            .err()
+            .and_then(code)
+            .as_deref(),
+        Some("PTA12")
+    );
+    assert_eq!(scene.artifacts_in_org().await, 0);
+}
+
 #[tokio::test]
 async fn tickets_respect_the_ceiling_the_asset_and_the_identity() {
     let Some(scene) = Scene::new().await else {
