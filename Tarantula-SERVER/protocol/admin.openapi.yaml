@@ -2111,8 +2111,11 @@ paths:
       operationId: deleteCredential
       summary: Delete a credential profile that no asset uses (logical deletion)
       description: >-
-        `409 credential_in_use` while any asset links to it. The profile disappears from every read, its
-        name becomes free again and its ciphertext is destroyed; the audit trail keeps the events.
+        `409 credential_in_use` while any asset links to it, with the numeric members `linked_assets`
+        and `deleted_linked_assets` (how many links hold it, how many of those are on assets already
+        deleted; never which assets). Links on a deleted asset are listed and removed through that
+        asset's own routes. The profile disappears from every read, its name becomes free again and its
+        ciphertext is destroyed; the audit trail keeps the events.
       security: [{ bearerAuth: [] }]
       parameters:
         - { $ref: '#/components/parameters/IdempotencyKey' }
@@ -2181,7 +2184,8 @@ paths:
       description: >-
         Administrators only (`credential.read`). Ordered by `priority` (1 is tried first), then by who was
         linked first. An asset has at most 8 links, so the answer is not paginated. The asset must exist in
-        the organization and not be deleted (`404`). A global administrator reading without a vinculo leaves
+        the organization (`404`); a logically DELETED asset is listed too, so the administrator can free
+        the profiles it still holds. A global administrator reading without a vinculo leaves
         `asset_credential.listed` (DEC-105).
       security: [{ bearerAuth: [] }]
       responses:

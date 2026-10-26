@@ -223,7 +223,16 @@ struct ProblemBody {
     /// request text can never be echoed back.
     #[serde(skip_serializing_if = "Option::is_none")]
     errors: Option<BTreeMap<&'static str, &'static str>>,
+    /// RFC 9457 extension members that are COUNTS (never text): `credential_in_use` says how many
+    /// assets still link to the profile.
+    #[serde(flatten, skip_serializing_if = "Option::is_none")]
+    counts: Option<Box<Counts>>,
 }
+
+/// Boxed so that `Problem`, returned by almost every function, stays small.
+#[derive(Serialize)]
+#[serde(transparent)]
+struct Counts(BTreeMap<&'static str, i64>);
 
 /// Validation failures collected per field, reported as the `errors` member of a 400 problem.
 #[derive(Default)]
@@ -340,6 +349,12 @@ impl Problem {
             "The request body exceeds the limit for this operation.",
             "payload_too_large",
         )
+    }
+
+    /// Adds numeric extension members (counts) to the problem.
+    pub(crate) fn with_counts(mut self, counts: &[(&'static str, i64)]) -> Self {
+        self.body.counts = Some(Box::new(Counts(counts.iter().copied().collect())));
+        self
     }
 
     pub(crate) fn invalid_fields(errors: FieldErrors) -> Self {
@@ -503,6 +518,7 @@ impl Problem {
                 detail,
                 code,
                 errors: None,
+                counts: None,
             },
         }
     }
@@ -517,6 +533,7 @@ impl Problem {
                 detail: "A required service is currently unavailable.",
                 code: "database_unavailable",
                 errors: None,
+                counts: None,
             },
         }
     }

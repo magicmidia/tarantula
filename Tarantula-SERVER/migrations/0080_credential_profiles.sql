@@ -163,3 +163,39 @@ GRANT UPDATE (nonce, ciphertext, updated_at) ON tarantula.credential_secrets TO 
 GRANT DELETE ON tarantula.credential_secrets TO tarantula_runtime;
 GRANT SELECT, INSERT, DELETE ON tarantula.asset_credentials TO tarantula_runtime;
 GRANT UPDATE (priority, revision, updated_at) ON tarantula.asset_credentials TO tarantula_runtime;
+
+-- Key check value: the first `serve` that has TARANTULA_CREDENTIAL_KEY records HMAC(subkey, "kcv") here;
+-- every later start compares and REFUSES to start with a key that does not match (a wrong key would
+-- seal new secrets that the old ones' key cannot open, and the other way round). One row, no UPDATE or
+-- DELETE for the runtime, which cannot even read it: it goes through the routine below, which only
+-- inserts when the row is absent (so the first key stays) and returns the stored value. `scheme`
+-- names the derivation of the value; a future key rotation adds a scheme and a re-sealing step in a
+-- migration/maintenance command (not here), it never edits this row from the application.
+CREATE TABLE tarantula.credential_key_check (
+    singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+    scheme smallint NOT NULL DEFAULT 1 CHECK (scheme = 1),
+    check_value bytea NOT NULL CHECK (octet_length(check_value) = 32),
+    created_at timestamptz NOT NULL DEFAULT clock_timestamp()
+);
+ALTER TABLE tarantula.credential_key_check ENABLE ROW LEVEL SECURITY;
+ALTER TABLE tarantula.credential_key_check FORCE ROW LEVEL SECURITY;
+CREATE POLICY credential_key_check_owner_role ON tarantula.credential_key_check
+    USING (current_user = (SELECT pg_get_userbyid(relowner) FROM pg_class WHERE oid = 'tarantula.credential_key_check'::regclass))
+    WITH CHECK (current_user = (SELECT pg_get_userbyid(relowner) FROM pg_class WHERE oid = 'tarantula.credential_key_check'::regclass));
+REVOKE ALL ON tarantula.credential_key_check FROM PUBLIC, tarantula_runtime;
+
+CREATE FUNCTION tarantula.register_credential_key_check(candidate bytea)
+RETURNS TABLE(stored_scheme smallint, stored_value bytea)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, tarantula AS $$
+BEGIN
+    IF candidate IS NULL OR octet_length(candidate) <> 32 THEN
+        RAISE EXCEPTION 'invalid credential key check value' USING ERRCODE = '22023';
+    END IF;
+    INSERT INTO tarantula.credential_key_check (check_value) VALUES (candidate)
+        ON CONFLICT (singleton) DO NOTHING;
+    RETURN QUERY SELECT check_row.scheme, check_row.check_value
+        FROM tarantula.credential_key_check check_row;
+END
+$$;
+REVOKE ALL ON FUNCTION tarantula.register_credential_key_check(bytea) FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION tarantula.register_credential_key_check(bytea) TO tarantula_runtime;

@@ -13,7 +13,7 @@ use org_fixture::{Env, Person, TestClock, call_on, key};
 use ring::digest::{SHA256, digest};
 use serde_json::{Value, json};
 use tarantula_server::{
-    credential_profiles::CredentialVault,
+    credential_profiles::{CredentialVault, KeyCheckError, verify_credential_key},
     http::{AppState, router},
 };
 
@@ -265,6 +265,8 @@ async fn the_secret_is_never_returned_and_is_stored_encrypted_for_its_own_contex
     assert_eq!(single.2, created);
     // At rest: the ciphertext opens ONLY for this organization, this profile and this revision.
     let (nonce, ciphertext) = s.stored(&id).await;
+    // The length of the ciphertext tells the size of the secret only to the nearest 64 bytes.
+    assert_eq!(ciphertext.len() % 64, 16);
     assert!(
         !ciphertext
             .windows(SENTINEL.len())
@@ -1464,9 +1466,10 @@ async fn an_asset_lists_its_credentials_in_priority_order_and_guards_the_referen
         StatusCode::NOT_FOUND
     );
     let gone = s.env.deleted_asset(&s.org, &s.admin.id, 1).await;
+    // (An existing but deleted asset is readable by the administrator, M1 of the review.)
     assert_eq!(
         s.get(&s.admin, &links(&s.org, &gone)).await.0,
-        StatusCode::NOT_FOUND
+        StatusCode::OK
     );
     let c4 = s.make(password_credential(&unique("l4"), "p")).await;
     let on_gone = s
@@ -1753,4 +1756,194 @@ async fn deleting_a_profile_and_linking_it_at_the_same_time_never_leaves_a_link_
             delete.2
         );
     }
+}
+
+#[tokio::test]
+async fn an_administrator_frees_a_profile_that_a_deleted_asset_still_holds() {
+    let Some(s) = scene().await else { return };
+    let (kept, doomed) = (s.asset().await, s.asset().await);
+    let id = s.make(password_credential(&unique("held"), "p")).await;
+    for asset in [&kept, &doomed] {
+        let linked = s
+            .send(
+                "POST",
+                &links(&s.org, asset),
+                &s.admin,
+                &[("Idempotency-Key", &key())],
+                link_body(&id, 1),
+            )
+            .await;
+        assert_eq!(linked.0, StatusCode::CREATED, "{}", linked.2);
+    }
+    // One of the assets is deleted (logically), as the inventory allows once decommissioned.
+    let mut tx = s.env.owner().await;
+    sqlx::query("UPDATE tarantula.assets SET status='decommissioned',deleted_at=clock_timestamp(),deleted_by=$2 WHERE id=$1")
+        .bind(&doomed)
+        .bind(&s.admin.id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let profile = format!("{}/{id}", base(&s.org));
+    // The refusal says HOW MANY assets hold the profile and how many of them are deleted, not which.
+    let refused = s.mutate("DELETE", &profile, 1, Value::Null).await;
+    assert_code(&refused, StatusCode::CONFLICT, "credential_in_use");
+    assert_eq!(
+        (
+            refused.2["linked_assets"].as_i64(),
+            refused.2["deleted_linked_assets"].as_i64()
+        ),
+        (Some(2), Some(1))
+    );
+    let text = refused.2.to_string();
+    assert!(!text.contains(&kept) && !text.contains(&doomed), "{text}");
+    // The administrator still lists the links of the deleted asset and removes them; nobody else can.
+    let uri = links(&s.org, &doomed);
+    let listed = s.get(&s.admin, &uri).await;
+    assert_eq!(listed.0, StatusCode::OK, "{}", listed.2);
+    assert_eq!(listed.2["data"][0]["credential_id"], id.as_str());
+    for who in [&s.operator, &s.reader] {
+        assert_eq!(s.get(who, &uri).await.0, StatusCode::FORBIDDEN);
+    }
+    let unlinked = s
+        .mutate("DELETE", &format!("{uri}/{id}"), 1, Value::Null)
+        .await;
+    assert_eq!(unlinked.0, StatusCode::OK, "{}", unlinked.2);
+    // Still held by the live asset: now the count is one, none deleted.
+    let refused = s.mutate("DELETE", &profile, 1, Value::Null).await;
+    assert_eq!(
+        (
+            refused.2["linked_assets"].as_i64(),
+            refused.2["deleted_linked_assets"].as_i64()
+        ),
+        (Some(1), Some(0))
+    );
+    let live = s
+        .mutate(
+            "DELETE",
+            &format!("{}/{id}", links(&s.org, &kept)),
+            1,
+            Value::Null,
+        )
+        .await;
+    assert_eq!(live.0, StatusCode::OK);
+    assert_eq!(
+        s.mutate("DELETE", &profile, 1, Value::Null).await.0,
+        StatusCode::OK
+    );
+    // A deleted asset still cannot get NEW links, and one that does not exist is still not found.
+    let other = s.make(password_credential(&unique("held2"), "p")).await;
+    let attempt = s
+        .send(
+            "POST",
+            &uri,
+            &s.admin,
+            &[("Idempotency-Key", &key())],
+            link_body(&other, 1),
+        )
+        .await;
+    assert_eq!(attempt.0, StatusCode::NOT_FOUND);
+    assert_eq!(
+        s.get(&s.admin, &links(&s.org, "no-such-asset")).await.0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn the_key_check_registers_the_first_key_and_refuses_any_other() {
+    let Some(s) = scene().await else { return };
+    let other_key = [0x44_u8; 32];
+    let check = |key: [u8; 32]| {
+        let pool = s.env.db.runtime.clone();
+        async move { verify_credential_key(&pool, &key).await }
+    };
+    // First start of the installation: nothing registered yet.
+    let mut tx = s.env.owner().await;
+    sqlx::query("DELETE FROM tarantula.credential_key_check")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(check(common::CREDENTIAL_KEY).await, Ok(()));
+    let mut tx = s.env.owner().await;
+    let stored: Vec<u8> =
+        sqlx::query_scalar("SELECT check_value FROM tarantula.credential_key_check")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    assert_eq!(stored, vault().key_check_value());
+    // Later starts: the same key passes, another is refused and cannot replace the registered one.
+    assert_eq!(check(common::CREDENTIAL_KEY).await, Ok(()));
+    assert_eq!(check(other_key).await, Err(KeyCheckError::Mismatch));
+    assert_eq!(check(other_key).await, Err(KeyCheckError::Mismatch));
+    assert_eq!(check(common::CREDENTIAL_KEY).await, Ok(()));
+    let after: Vec<u8> =
+        sqlx::query_scalar("SELECT check_value FROM tarantula.credential_key_check")
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+    assert_eq!(after, stored);
+    // The runtime role cannot read or write the table; only the routine reaches it.
+    for sql in [
+        "SELECT check_value FROM tarantula.credential_key_check",
+        "UPDATE tarantula.credential_key_check SET check_value=check_value",
+        "DELETE FROM tarantula.credential_key_check",
+        "INSERT INTO tarantula.credential_key_check(check_value) VALUES (decode(repeat('00',32),'hex'))",
+    ] {
+        let mut tx = s.env.runtime_tx(&s.admin, false, &s.org).await;
+        let error = sqlx::query(sql).execute(&mut *tx).await.expect_err(sql);
+        assert_eq!(
+            error.as_database_error().and_then(|e| e.code()).as_deref(),
+            Some("42501"),
+            "{sql}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn whoever_may_not_manage_credentials_gets_403_even_where_the_key_is_missing() {
+    let Some(s) = scene().await else { return };
+    let id = s
+        .make(password_credential(&unique("keyless-403"), "p"))
+        .await;
+    let app = router(AppState::with_totp_key(
+        s.env.db.runtime.clone(),
+        common::TOTP_KEY,
+    ));
+    for (who, want) in [
+        (&s.operator, StatusCode::FORBIDDEN),
+        (&s.reader, StatusCode::FORBIDDEN),
+        (&s.admin, StatusCode::SERVICE_UNAVAILABLE),
+    ] {
+        let created = call_with(
+            &app,
+            &who.token,
+            "POST",
+            base(&s.org),
+            vec![("Idempotency-Key", key())],
+            password_credential(&unique("nokey"), "p"),
+        )
+        .await;
+        assert_eq!(created.0, want, "create {}", created.2);
+        let rotated = call_with(
+            &app,
+            &who.token,
+            "PUT",
+            format!("{}/{id}/secret", base(&s.org)),
+            vec![("Idempotency-Key", key()), ("If-Match", quoted(1))],
+            json!({"secret": {"password": "q"}}),
+        )
+        .await;
+        assert_eq!(rotated.0, want, "rotate {}", rotated.2);
+    }
+    // A control character in a rotation is refused on its shape, before anything is sized or stored.
+    let bad = s
+        .mutate(
+            "PUT",
+            &format!("{}/{id}/secret", base(&s.org)),
+            1,
+            json!({"secret": {"password": "a\u{1}b"}}),
+        )
+        .await;
+    assert_field(&bad, "secret.password", "invalid_format");
 }

@@ -86,6 +86,20 @@ async fn serve() -> Result<(), Box<dyn Error>> {
                     .into(),
             );
         }
+        match tarantula_server::credential_profiles::verify_credential_key(&database, &key).await {
+            Ok(()) => {}
+            Err(tarantula_server::credential_profiles::KeyCheckError::Mismatch) => {
+                return Err(
+                    "TARANTULA_CREDENTIAL_KEY does not match the key this installation registered at its first start; refusing to start (restore the original key: secrets sealed with it cannot be opened with another)"
+                        .into(),
+                );
+            }
+            Err(tarantula_server::credential_profiles::KeyCheckError::Unavailable) => {
+                return Err(
+                    "could not verify TARANTULA_CREDENTIAL_KEY against the database".into(),
+                );
+            }
+        }
         http_state = http_state
             .with_credential_key(&key)
             .map_err(|_| "TARANTULA_CREDENTIAL_KEY could not be used")?;

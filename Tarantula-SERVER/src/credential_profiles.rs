@@ -41,6 +41,37 @@ use crate::{
 
 pub use vault::{CredentialVault, SealedSecret, VaultError};
 
+#[derive(Debug, Eq, PartialEq)]
+pub enum KeyCheckError {
+    /// The key in use is not the one this installation registered.
+    Mismatch,
+    Unavailable,
+}
+
+/// Startup check of `TARANTULA_CREDENTIAL_KEY` (the table and routine are in migration 0080): the
+/// first start records the value of the key, later starts must present the same one. The routine
+/// only inserts when the row is absent, so a wrong key can never replace the registered one. The
+/// comparison is constant-time and nothing here prints or returns the key or the stored value.
+pub async fn verify_credential_key(
+    database: &sqlx::PgPool,
+    key: &[u8; 32],
+) -> Result<(), KeyCheckError> {
+    let vault = CredentialVault::new(key).map_err(|_| KeyCheckError::Mismatch)?;
+    let candidate = vault.key_check_value();
+    let (_scheme, stored): (i16, Vec<u8>) = sqlx::query_as(
+        "SELECT stored_scheme,stored_value FROM tarantula.register_credential_key_check($1)",
+    )
+    .bind(&candidate)
+    .fetch_one(database)
+    .await
+    .map_err(|_| KeyCheckError::Unavailable)?;
+    if vault.key_check_matches(&stored) {
+        Ok(())
+    } else {
+        Err(KeyCheckError::Mismatch)
+    }
+}
+
 /// The encryption of secrets. Nothing outside this module touches the key or a plaintext.
 pub mod vault {
     use ring::{
@@ -52,6 +83,8 @@ pub mod vault {
 
     pub const NONCE_LEN: usize = 12;
     const TAG_LEN: usize = 16;
+    const PAD_BLOCK: usize = 64;
+    const KEY_CHECK_LABEL: &[u8] = b"kcv";
     const SALT: &[u8] = b"tarantula/server/credentials/v1";
     const AEAD_INFO: &[u8] = b"tarantula/server/credentials/aes-256-gcm";
     const MAC_INFO: &[u8] = b"tarantula/server/credentials/request-hmac-sha256";
@@ -107,9 +140,18 @@ pub mod vault {
             SystemRandom::new()
                 .fill(&mut nonce)
                 .map_err(|_| VaultError::Random)?;
-            // Room for the tag up front: a reallocation would leave a copy of the plaintext behind.
-            let mut buffer = Zeroizing::new(Vec::with_capacity(plaintext.len() + TAG_LEN));
+            // The padding is NULs, which JSON never ends with: a plaintext that does would not
+            // survive `open`, so it is refused here.
+            if plaintext.last() == Some(&0) {
+                return Err(VaultError::Seal);
+            }
+            // Padded to a multiple of 64 bytes, so the length of the ciphertext tells the size of
+            // the secret only to the nearest 64. Room for the tag up front: a reallocation would
+            // leave a copy of the plaintext behind.
+            let padded = plaintext.len().div_ceil(PAD_BLOCK).max(1) * PAD_BLOCK;
+            let mut buffer = Zeroizing::new(Vec::with_capacity(padded + TAG_LEN));
             buffer.extend_from_slice(plaintext);
+            buffer.resize(padded, 0);
             self.aead
                 .seal_in_place_append_tag(
                     Nonce::assume_unique_for_key(nonce),
@@ -144,8 +186,25 @@ pub mod vault {
                 )
                 .map_err(|_| VaultError::Open)?
                 .len();
-            buffer.truncate(length);
+            // Without the NUL padding `seal` added (it never ends a plaintext).
+            let end = buffer[..length]
+                .iter()
+                .rposition(|byte| *byte != 0)
+                .map_or(0, |last| last + 1);
+            buffer.truncate(end);
             Ok(buffer)
+        }
+
+        /// Value that proves, at startup, that the key in use is the one the installation was
+        /// first started with: HMAC of a fixed label under the request subkey. It reveals nothing
+        /// about the encryption subkey, and is useless without the DB to compare against.
+        pub fn key_check_value(&self) -> Vec<u8> {
+            self.request_digest(KEY_CHECK_LABEL)
+        }
+
+        /// Constant-time verification of a stored check value.
+        pub fn key_check_matches(&self, stored: &[u8]) -> bool {
+            hmac::verify(&self.mac, KEY_CHECK_LABEL, stored).is_ok()
         }
 
         /// HMAC of a request that carries a secret, for the idempotency record: a plain hash of a
@@ -217,6 +276,37 @@ pub mod vault {
             let mut nonce = sealed.nonce;
             nonce[0] ^= 1;
             assert!(v.open("o", "c", 1, &nonce, &sealed.ciphertext).is_err());
+        }
+
+        #[test]
+        fn plaintexts_are_padded_to_64_byte_blocks_and_open_removes_the_padding() {
+            let v = vault(1);
+            for length in [0_usize, 1, 2, 63, 64, 65, 127, 128, 200] {
+                let plaintext = vec![b'a'; length];
+                let sealed = v.seal("o", "c", 1, &plaintext).unwrap();
+                let padded = length.div_ceil(64).max(1) * 64;
+                assert_eq!(sealed.ciphertext.len(), padded + 16, "length {length}");
+                let opened = v
+                    .open("o", "c", 1, &sealed.nonce, &sealed.ciphertext)
+                    .unwrap();
+                assert_eq!(&**opened, plaintext.as_slice(), "length {length}");
+            }
+            // The padding is NUL: a plaintext that ends in NUL would be cut, so it is refused.
+            assert_eq!(v.seal("o", "c", 1, b"abc\0").err(), Some(VaultError::Seal));
+            // A NUL inside survives.
+            let sealed = v.seal("o", "c", 1, b"a\0b").unwrap();
+            assert_eq!(
+                &**v.open("o", "c", 1, &sealed.nonce, &sealed.ciphertext)
+                    .unwrap(),
+                b"a\0b"
+            );
+        }
+
+        #[test]
+        fn the_key_check_value_depends_on_the_key_alone() {
+            assert_eq!(vault(1).key_check_value(), vault(1).key_check_value());
+            assert_ne!(vault(1).key_check_value(), vault(2).key_check_value());
+            assert_eq!(vault(1).key_check_value().len(), 32);
         }
 
         #[test]
@@ -409,17 +499,36 @@ impl SecretInput {
         found
     }
 
-    /// The bytes that are encrypted: this JSON object, fields in a fixed order. Capacity covers the
-    /// worst case (every character escaped to two bytes), so nothing is copied to a bigger buffer
-    /// and left behind in freed memory.
-    fn plaintext(&self) -> Result<Zeroizing<Vec<u8>>, Problem> {
-        let size: usize = self
-            .slots()
+    /// The shape of every value present, whatever the type: size and characters. It must hold
+    /// BEFORE `plaintext`, which sizes its buffer for values that passed it (no control character
+    /// can expand to six bytes, and no value is larger than the field maximum).
+    fn text_problems(&self) -> Vec<(&'static str, &'static str)> {
+        self.slots()
+            .into_iter()
+            .filter_map(|(name, error_field, slot)| {
+                let value = slot.as_ref()?;
+                check_secret_text(name, &value.0)
+                    .err()
+                    .map(|code| (error_field, code))
+            })
+            .collect()
+    }
+
+    /// Upper bound of the JSON of values that passed `text_problems`: every character escaped to
+    /// two bytes at most, plus the member name and punctuation.
+    fn plaintext_bound(&self) -> usize {
+        self.slots()
             .iter()
             .filter_map(|(_, _, slot)| slot.as_ref())
             .map(|v| v.0.len() * 2 + 32)
-            .sum();
-        let mut out = Zeroizing::new(Vec::with_capacity(size + 2));
+            .sum::<usize>()
+            + 2
+    }
+
+    /// The bytes that are encrypted: this JSON object, fields in a fixed order. Capacity covers the
+    /// bound above, so nothing is copied to a bigger buffer and left behind in freed memory.
+    fn plaintext(&self) -> Result<Zeroizing<Vec<u8>>, Problem> {
+        let mut out = Zeroizing::new(Vec::with_capacity(self.plaintext_bound()));
         serde_json::to_writer(&mut *out, self).map_err(|_| Problem::unavailable())?;
         Ok(out)
     }
@@ -833,7 +942,6 @@ async fn create_credential(
 ) -> Result<impl IntoResponse, Problem> {
     let identity = authenticate(&state.database, &headers).await?;
     let organization_id = path_param(organization_id)?;
-    let vault = vault(&state)?;
     let input = json_body(input)?;
     let token_hash = bearer_hash(&headers)?;
     let key = idempotency_key(&headers)?;
@@ -860,11 +968,6 @@ async fn create_credential(
     }
     errors.finish()?;
     let kind = kind.ok_or_else(Problem::invalid_request)?;
-    let plaintext = input.secret.plaintext()?;
-    let request_hash = vault.request_digest(&digest_input(
-        &json!([name, kind.as_str(), description, username, expires_at]),
-        &plaintext,
-    ));
     let (mut transaction, _) = begin(
         &state,
         &identity,
@@ -873,6 +976,13 @@ async fn create_credential(
         Capability::CredentialManage,
     )
     .await?;
+    // After authorization: whoever may not manage credentials gets 403, not a 503 about the key.
+    let vault = vault(&state)?;
+    let plaintext = input.secret.plaintext()?;
+    let request_hash = vault.request_digest(&digest_input(
+        &json!([name, kind.as_str(), description, username, expires_at]),
+        &plaintext,
+    ));
     lock_idempotency(&mut transaction, &identity.id, &organization_id, key).await?;
     if let Some(saved) = replay(
         &mut transaction,
@@ -1237,16 +1347,17 @@ async fn replace_secret(
 ) -> Result<impl IntoResponse, Problem> {
     let identity = authenticate(&state.database, &headers).await?;
     let (organization_id, credential_id) = path_param(ids)?;
-    let vault = vault(&state)?;
     let input = json_body(input)?;
     let token_hash = bearer_hash(&headers)?;
     let key = idempotency_key(&headers)?;
     let expected_revision = if_match_revision(&headers)?;
-    let plaintext = input.secret.plaintext()?;
-    let request_hash = vault.request_digest(&digest_input(
-        &json!([credential_id, expected_revision]),
-        &plaintext,
-    ));
+    // The shape of each value first (what the type takes is checked once the profile is known):
+    // the plaintext is sized for values that passed it.
+    let mut errors = FieldErrors::default();
+    for (field, code) in input.secret.text_problems() {
+        errors.add(field, code);
+    }
+    errors.finish()?;
     let operation = format!("credentials.secret:{credential_id}");
     let (mut transaction, _) = begin(
         &state,
@@ -1256,6 +1367,12 @@ async fn replace_secret(
         Capability::CredentialManage,
     )
     .await?;
+    let vault = vault(&state)?;
+    let plaintext = input.secret.plaintext()?;
+    let request_hash = vault.request_digest(&digest_input(
+        &json!([credential_id, expected_revision]),
+        &plaintext,
+    ));
     lock_idempotency(&mut transaction, &identity.id, &organization_id, key).await?;
     if let Some(saved) = replay(
         &mut transaction,
@@ -1362,16 +1479,21 @@ async fn delete_credential(
     }
     // The row lock makes a concurrent link wait (it takes a share lock) and then find it deleted.
     locked_kind(&mut transaction, &organization_id, &credential_id).await?;
-    let linked: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM tarantula.asset_credentials WHERE organization_id=$1 AND credential_id=$2)",
+    // Only counts, never which assets: how many links hold the profile and how many of those are on
+    // assets already deleted (the administrator unlinks those through the asset's own list).
+    let (linked, on_deleted): (i64, i64) = sqlx::query_as(
+        "SELECT count(*),count(*) FILTER (WHERE asset.deleted_at IS NOT NULL) FROM tarantula.asset_credentials link JOIN tarantula.assets asset ON asset.organization_id=link.organization_id AND asset.id=link.asset_id WHERE link.organization_id=$1 AND link.credential_id=$2",
     )
     .bind(&organization_id)
     .bind(&credential_id)
     .fetch_one(&mut *transaction)
     .await
     .map_err(|_| Problem::unavailable())?;
-    if linked {
-        return Err(in_use());
+    if linked > 0 {
+        return Err(in_use().with_counts(&[
+            ("linked_assets", linked),
+            ("deleted_linked_assets", on_deleted),
+        ]));
     }
     let row = sqlx::query_as::<_, ProfileRow>(profile_select!(
         "WITH p AS (UPDATE tarantula.credential_profiles SET deleted_at=clock_timestamp(),revision=revision+1,updated_at=clock_timestamp() WHERE organization_id=$1 AND id=$2 AND revision=$3 AND deleted_at IS NULL RETURNING *) ",
@@ -1449,16 +1571,20 @@ fn check_priority(value: i32) -> Result<i32, &'static str> {
     }
 }
 
+/// The asset exists in the organization. `include_deleted`: an administrator may list the links of
+/// an asset that was logically deleted (they still hold the profile; unlinking is how it is freed).
 async fn require_asset(
     transaction: &mut Transaction<'static, Postgres>,
     organization_id: &str,
     asset_id: &str,
+    include_deleted: bool,
 ) -> Result<(), Problem> {
     let exists: bool = sqlx::query_scalar(
-        "SELECT EXISTS(SELECT 1 FROM tarantula.assets WHERE organization_id=$1 AND id=$2 AND deleted_at IS NULL)",
+        "SELECT EXISTS(SELECT 1 FROM tarantula.assets WHERE organization_id=$1 AND id=$2 AND ($3 OR deleted_at IS NULL))",
     )
     .bind(organization_id)
     .bind(asset_id)
+    .bind(include_deleted)
     .fetch_one(&mut **transaction)
     .await
     .map_err(|_| Problem::unavailable())?;
@@ -1487,7 +1613,7 @@ async fn get_asset_credentials(
         Capability::CredentialRead,
     )
     .await?;
-    require_asset(&mut transaction, &organization_id, &asset_id).await?;
+    require_asset(&mut transaction, &organization_id, &asset_id, true).await?;
     let rows = sqlx::query_as::<_, LinkRow>(link_select!(
         "",
         "FROM tarantula.asset_credentials l",
@@ -1565,7 +1691,7 @@ async fn link_credential(
             Json(saved.1),
         ));
     }
-    require_asset(&mut transaction, &organization_id, &asset_id).await?;
+    require_asset(&mut transaction, &organization_id, &asset_id, false).await?;
     // The share lock keeps a deletion of the profile out until this transaction ends.
     let profile: Option<Option<i64>> = sqlx::query_scalar(
         "SELECT floor(extract(epoch FROM expires_at))::bigint FROM tarantula.credential_profiles WHERE organization_id=$1 AND id=$2 AND deleted_at IS NULL FOR SHARE",
@@ -1942,6 +2068,36 @@ mod tests {
         assert_eq!(
             check_secret_text("private_key", "-----BEGIN PRIVATE KEY-----\u{7}"),
             Err("invalid_format")
+        );
+    }
+
+    #[test]
+    fn the_plaintext_buffer_never_has_to_grow_for_values_that_passed_the_text_check() {
+        // Worst cases for the JSON: every character escaped to two bytes (quotes, backslashes, and in
+        // a private key the line breaks), at the maximum size of each field.
+        let key_body = format!(
+            "-----BEGIN PRIVATE KEY-----{}",
+            "\n".repeat(16_384 - "-----BEGIN PRIVATE KEY-----".len())
+        );
+        let input = SecretInput {
+            password: secret(&"\"".repeat(1024)),
+            private_key: secret(&key_body),
+            passphrase: secret(&"\\".repeat(1024)),
+            token: secret(&"\"".repeat(4096)),
+            ..SecretInput::default()
+        };
+        assert_eq!(input.text_problems(), vec![]);
+        let plaintext = input.plaintext().ok().expect("plaintext");
+        assert!(plaintext.len() <= input.plaintext_bound());
+        assert_eq!(plaintext.capacity(), input.plaintext_bound());
+        // What would break that bound (a control character becomes six bytes) is refused before.
+        let control = SecretInput {
+            password: secret("a\u{1}b"),
+            ..SecretInput::default()
+        };
+        assert_eq!(
+            control.text_problems(),
+            vec![("secret.password", "invalid_format")]
         );
     }
 
