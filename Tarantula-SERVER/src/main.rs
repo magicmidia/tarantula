@@ -150,6 +150,13 @@ async fn serve() -> Result<(), Box<dyn Error>> {
             }
             let artifact_root =
                 env::var("TARANTULA_ARTIFACT_DIR").unwrap_or_else(|_| "data/artifacts".to_owned());
+            // 03-T11: artefatos de configuracao (local por padrao, DEC-044) numa subpasta da mesma raiz.
+            let config_artifacts: std::sync::Arc<
+                dyn tarantula_server::artifact_store::ArtifactBackend,
+            > = std::sync::Arc::new(tarantula_server::artifact_store::LocalBackend::open(
+                std::path::Path::new(&artifact_root).join("config"),
+                &artifact_key,
+            )?);
             let artifacts = std::sync::Arc::new(tarantula_server::artifacts::ArtifactStore::new(
                 artifact_root,
                 &artifact_key,
@@ -164,6 +171,10 @@ async fn serve() -> Result<(), Box<dyn Error>> {
                 tls.certificate.clone(),
                 tls.private_key.clone(),
                 tls.client_ca.clone(),
+                tarantula_server::artifact_service::ArtifactUploads {
+                    backend: config_artifacts,
+                    config: tarantula_server::artifact_service::ArtifactConfig::from_env()?,
+                },
             ))
         }
     };
@@ -229,7 +240,8 @@ async fn serve() -> Result<(), Box<dyn Error>> {
             Ok(())
         });
     }
-    if let Some((grpc_database, grpc_artifacts, grpc_bind, certificate, key, client_ca)) = grpc_task
+    if let Some((grpc_database, grpc_artifacts, grpc_bind, certificate, key, client_ca, uploads)) =
+        grpc_task
     {
         let grpc_shutdown = shutdown_tx.subscribe();
         // No modo managed a sessao tambem renova a folha: precisa da autoridade e da janela.
@@ -248,7 +260,11 @@ async fn serve() -> Result<(), Box<dyn Error>> {
                 std::path::Path::new(&certificate),
                 std::path::Path::new(&key),
                 std::path::Path::new(&client_ca),
-                tarantula_server::agents::SessionOptions { pki_mode, renewal },
+                tarantula_server::agents::SessionOptions {
+                    pki_mode,
+                    renewal,
+                    artifacts: Some(uploads),
+                },
                 wait_for_shutdown(grpc_shutdown),
             )
             .await

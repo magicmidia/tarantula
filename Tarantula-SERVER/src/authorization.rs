@@ -81,6 +81,11 @@ pub enum Capability {
     /// Switching Telnet on or off for the organization or for an asset (DEC-038): administrators
     /// only. It grants no permission to operate on equipment.
     TransportPolicyManage,
+    /// Reading the SANITIZED representation of a collected configuration (03-T11): every member.
+    ArtifactRead,
+    /// Reading the raw or normalized representation, which may hold secrets the model's redaction
+    /// does not know (P-14): administrators only, with audit.
+    ArtifactReadRaw,
     CollectionRun,
     DiscoveryRun,
     TerminalOpen,
@@ -135,6 +140,8 @@ impl Capability {
             Self::CredentialManage => "credential.manage",
             Self::TransportPolicyRead => "transport_policy.read",
             Self::TransportPolicyManage => "transport_policy.manage",
+            Self::ArtifactRead => "artifact.read",
+            Self::ArtifactReadRaw => "artifact.read_raw",
             Self::CollectionRun => "collection.run",
             Self::DiscoveryRun => "discovery.run",
             Self::TerminalOpen => "terminal.open",
@@ -142,7 +149,7 @@ impl Capability {
         }
     }
 
-    pub const ALL: [Capability; 25] = [
+    pub const ALL: [Capability; 27] = [
         Self::AssetRead,
         Self::AssetCreate,
         Self::AssetUpdate,
@@ -164,6 +171,8 @@ impl Capability {
         Self::CredentialManage,
         Self::TransportPolicyRead,
         Self::TransportPolicyManage,
+        Self::ArtifactRead,
+        Self::ArtifactReadRaw,
         Self::CollectionRun,
         Self::DiscoveryRun,
         Self::TerminalOpen,
@@ -220,7 +229,9 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
     use Capability::*;
     use OrganizationRole::*;
     match (role, capability) {
-        (_, AssetRead | SiteRead | AgentRead | TransportPolicyRead) => RoleRule::Allowed,
+        (_, AssetRead | SiteRead | AgentRead | TransportPolicyRead | ArtifactRead) => {
+            RoleRule::Allowed
+        }
         (
             OrganizationAdministrator,
             AssetCreate | AssetUpdate | AssetDelete | AssetRestore | AssetReclassify
@@ -237,7 +248,8 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
             | AgentManage
             | CredentialRead
             | CredentialManage
-            | TransportPolicyManage,
+            | TransportPolicyManage
+            | ArtifactReadRaw,
         )
         | (Operator, AssetCreate | AssetUpdate) => RoleRule::Allowed,
         (Operator, AssetDelete | AssetRestore) => {

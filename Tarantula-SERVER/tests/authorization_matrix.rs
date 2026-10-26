@@ -95,7 +95,7 @@ fn allowed(role: Role, capability: Capability) -> bool {
     use Role::*;
     let administrator = matches!(role, Global | GlobalGranted | OrgAdmin | OrgAdminGranted);
     match capability {
-        AssetRead | SiteRead | AgentRead | TransportPolicyRead => true,
+        AssetRead | SiteRead | AgentRead | TransportPolicyRead | ArtifactRead => true,
         AssetCreate | AssetUpdate => role != Reader,
         AssetDelete | AssetRestore => administrator || role == OperatorGranted,
         // Tags and site are what grants are scoped by, and the recycle bin lists everybody's
@@ -103,6 +103,8 @@ fn allowed(role: Role, capability: Capability) -> bool {
         AssetReclassify | AssetListDeleted => administrator,
         SiteManage | StatusScheduleManage | OperatorGrantManage | MembershipManage => administrator,
         PolicyManage | AuditRead | AgentManage | TransportPolicyManage => administrator,
+        // 03-T11 (P-14): raw and normalized configurations may hold secrets: administrators only.
+        ArtifactReadRaw => administrator,
         // 03-T9: credential profiles are the administrators' to see and to change.
         CredentialRead | CredentialManage => administrator,
         OrganizationManage => role.is_global(),
