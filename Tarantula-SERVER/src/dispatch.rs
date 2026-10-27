@@ -23,6 +23,12 @@
 //!   committed yet answers `Pending` and nothing is written; a stale lease answers `Stale` and nothing
 //!   is ingested. The report must name the job, its asset and its attempt, and come from the AGENT of
 //!   the lease (database trigger `config_collections_job_guard`).
+//! * **A late report is welcome** (review, M4): the SAME AGENT, with the fencing token of the one
+//!   execution the job had, may close a job the supervisor made uncertain while it was away (tickets,
+//!   renewal answered "no lease", `finish`); nothing runs again. **A refused report closes the job**
+//!   (M6): `failed`/`report_rejected`. A run has a ceiling (`max_collection_job_seconds`).
+//! * **The TLS anchor of a REST asset** is the asset's (`rest_trust`), handed out only while it is
+//!   approved for the address the asset has; the request carries neither anchor nor port.
 //! * **A clock behind** (`observed_skewed`): the AGENT's instant is trusted only if it is not earlier
 //!   than the moment the SERVER handed the job to the AGENT minus a tolerance; otherwise the report is
 //!   ordered by its arrival and the collection row says so.
@@ -35,6 +41,7 @@ use ring::{
 };
 use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, Transaction};
+use tarantula_device_model::{decode_sha256, hex};
 use zeroize::Zeroizing;
 
 use crate::{
@@ -85,8 +92,9 @@ pub struct Assignment {
     pub model: Vec<u8>,
     /// The management address of the asset (inventory), never read from the equipment.
     pub host: String,
-    /// 0: the default port of the transport.
-    pub port: u32,
+    /// The TLS anchor of the ASSET (`asset_rest_trust`, set by an administrator and bound to the
+    /// address above), hex; empty when the asset has none. Never a field of a collection request.
+    /// The port is the model's (or the protocol default), chosen by the AGENT.
     pub rest_tls_sha256: String,
 }
 
@@ -117,10 +125,10 @@ impl From<JobError> for Reply {
             JobError::NotFound | JobError::InvalidTransition(_) | JobError::StaleLease => {
                 Self::Stale
             }
-            JobError::LeaseExpired => Self::Expired,
+            JobError::LeaseExpired | JobError::AuthorizationExpired => Self::Expired,
             JobError::CancelRequested => Self::CancelRequested,
             JobError::Invalid(_) => Self::Rejected,
-            JobError::Refused | JobError::Database => Self::Unavailable,
+            JobError::Refused | JobError::Conflict | JobError::Database => Self::Unavailable,
         }
     }
 }
@@ -148,14 +156,6 @@ async fn set_organization(
         .map_err(|_| Reply::Unavailable)
 }
 
-fn hex(bytes: &[u8]) -> String {
-    use std::fmt::Write as _;
-    bytes.iter().fold(String::new(), |mut text, byte| {
-        let _ = write!(text, "{byte:02x}");
-        text
-    })
-}
-
 /// Opens the transaction of one frame of an AGENT session: the context is the organization, and
 /// the database checks the CURRENT session of the AGENT and its binding (the organization's own
 /// status is not looked at: accepted work goes on).
@@ -178,6 +178,51 @@ async fn begin(
     } else {
         Err(Reply::Refused)
     }
+}
+
+/// The ids the SERVER writes are uuids; anything longer than a column holds is not a job of ours.
+fn plausible_job_id(job_id: &str) -> bool {
+    (1..=64).contains(&job_id.len())
+}
+
+/// Whether `job_id` is a collection job of this organization that THIS AGENT holds or held
+/// (`agent_instance_id` is written at the dispatch and never changes but at the next one).
+async fn job_of_agent(
+    transaction: &mut Transaction<'_, Postgres>,
+    session: &AgentSession<'_>,
+    organization_id: &str,
+    job_id: &str,
+) -> bool {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM tarantula.jobs WHERE organization_id=$1 AND id=$2 AND agent_instance_id=$3)",
+    )
+    .bind(organization_id)
+    .bind(job_id)
+    .bind(session.agent_id)
+    .fetch_one(&mut **transaction)
+    .await
+    .unwrap_or(false)
+}
+
+/// A job made uncertain while this AGENT was away, still under the one execution it ran (same AGENT,
+/// same token): its late result is welcome (M4). Nothing here lets anything run again.
+async fn late_eligible(
+    transaction: &mut Transaction<'_, Postgres>,
+    session: &AgentSession<'_>,
+    organization_id: &str,
+    job_id: &str,
+    fencing_token: i64,
+) -> bool {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM tarantula.jobs WHERE organization_id=$1 AND id=$2 AND state='uncertain' AND asset_id IS NOT NULL AND agent_instance_id=$3 AND fencing_token=$4)",
+    )
+    .bind(organization_id)
+    .bind(job_id)
+    .bind(session.agent_id)
+    .bind(fencing_token)
+    .fetch_one(&mut **transaction)
+    .await
+    .unwrap_or(false)
 }
 
 fn lease_of(session: &AgentSession<'_>, fencing_token: i64) -> Lease {
@@ -227,7 +272,7 @@ pub async fn accept_collection_job(
         sqlx::Error::Database(database) if database.constraint() == Some("jobs_payload_shape") => {
             JobError::Invalid("payload")
         }
-        _ => jobs::database(&error),
+        _ => jobs::database_for_insert(&error),
     })?;
     jobs::audit(
         transaction,
@@ -253,24 +298,6 @@ fn payload_text<'a>(payload: &'a Value, key: &str) -> Option<&'a str> {
     payload.get(key).and_then(Value::as_str)
 }
 
-fn is_hex(text: &str, len: usize) -> bool {
-    text.len() == len
-        && text
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-}
-
-fn decode_hex(text: &str) -> Option<Vec<u8>> {
-    let bytes = text.as_bytes();
-    if !bytes.len().is_multiple_of(2) {
-        return None;
-    }
-    bytes
-        .chunks_exact(2)
-        .map(|pair| u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok())
-        .collect()
-}
-
 /// Gives the AGENT up to `capacity` jobs it serves (a lease and a new fencing token each). Empty
 /// when there is nothing, the organization has nothing for it, or its session/binding is not valid.
 pub async fn poll(
@@ -282,9 +309,9 @@ pub async fn poll(
 ) -> Result<Vec<Assignment>, Reply> {
     let limit = capacity.clamp(1, config.max_offers);
     let mut transaction = begin(database, session, organization_id).await?;
-    type Row = (String, String, String, i32, Value);
+    type Row = (String, String, String, i32, Value, Option<Vec<u8>>);
     let candidates: Vec<Row> = sqlx::query_as(
-        "SELECT job_id,asset_id,host,attempt,payload FROM tarantula.dispatch_candidates($1,$2,$3,$4)",
+        "SELECT job_id,asset_id,host,attempt,payload,rest_sha256 FROM tarantula.dispatch_candidates($1,$2,$3,$4)",
     )
     .bind(session.agent_id)
     .bind(session.epoch)
@@ -294,29 +321,21 @@ pub async fn poll(
     .await
     .map_err(|_| Reply::Unavailable)?;
     let mut offers = Vec::with_capacity(candidates.len());
-    for (job_id, asset_id, host, _, payload) in candidates {
+    for (job_id, asset_id, host, _, payload, anchor) in candidates {
         // A job whose parameters are not what `collections_api` writes is not handed out (it waits
         // until its authorization ends): the AGENT is never asked to interpret what it cannot trust.
         let Some(flow) = payload_text(&payload, "flow").map(str::to_owned) else {
             continue;
         };
         let Some(model_hash) = payload_text(&payload, "model_sha256")
-            .filter(|text| is_hex(text, 64))
-            .and_then(decode_hex)
+            .and_then(decode_sha256)
+            .map(|hash| hash.to_vec())
         else {
             continue;
         };
-        let port = payload
-            .get("port")
-            .and_then(Value::as_u64)
-            .map_or(0, |port| u32::try_from(port).unwrap_or(0));
-        if port > 65_535 {
-            continue;
-        }
-        let rest_tls_sha256 = payload_text(&payload, "rest_tls_sha256")
-            .filter(|text| is_hex(text, 64))
-            .unwrap_or_default()
-            .to_owned();
+        // The TLS anchor is the asset's (approved by an administrator for its current address), never
+        // something the request carried; an asset without one gets none and a REST job fails early.
+        let rest_tls_sha256 = anchor.as_deref().map(hex).unwrap_or_default();
         let model: Option<Vec<u8>> = sqlx::query_scalar("SELECT tarantula.dispatch_model($1)")
             .bind(&model_hash)
             .fetch_one(&mut *transaction)
@@ -360,7 +379,6 @@ pub async fn poll(
             model_sha256: model_hash,
             model,
             host,
-            port,
             rest_tls_sha256,
         });
     }
@@ -382,6 +400,9 @@ pub async fn start(
     job_id: &str,
     fencing_token: i64,
 ) -> Reply {
+    if !plausible_job_id(job_id) {
+        return Reply::Rejected;
+    }
     let mut transaction = match begin(database, session, organization_id).await {
         Ok(transaction) => transaction,
         Err(reply) => return reply,
@@ -418,6 +439,9 @@ pub async fn progress(
     fencing_token: i64,
     percent: i16,
 ) -> Reply {
+    if !plausible_job_id(job_id) {
+        return Reply::Rejected;
+    }
     let mut transaction = match begin(database, session, organization_id).await {
         Ok(transaction) => transaction,
         Err(reply) => return reply,
@@ -455,6 +479,24 @@ pub async fn progress(
         }
         other => other,
     };
+    // A job made uncertain while this AGENT was away has no lease to renew, but the AGENT may go on
+    // and deliver what it collected: "OK, no lease" (M4).
+    if matches!(outcome, Err(JobError::InvalidTransition(State::Uncertain)))
+        && late_eligible(
+            &mut transaction,
+            session,
+            organization_id,
+            job_id,
+            fencing_token,
+        )
+        .await
+    {
+        return Reply::Ok { lease_seconds: 0 };
+    }
+    // Past the ceiling of a run the lease is not renewed any more: the AGENT stops (M6).
+    if matches!(outcome, Err(JobError::Refused)) {
+        return Reply::Expired;
+    }
     let cancel_requested = if outcome.is_ok() {
         matches!(
             jobs::get(&mut transaction, organization_id, job_id).await,
@@ -501,7 +543,67 @@ pub struct Finish<'a> {
 /// Closes the job and, in the SAME transaction, ingests the report (03-T12). The lease is checked
 /// first (`Stale` writes nothing but the audit of the refusal), then the report; a report whose
 /// artifacts are not committed yet is `Pending` and nothing at all is written.
+///
+/// A completed or failed result the SERVER refuses for good (`Rejected`: the report is not the job's,
+/// or the ingestion says it will never fit) does not leave the job running until the lease lapses:
+/// the job is closed as `failed` with the code `report_rejected`, in a transaction of its own (M6).
+/// A late result of the AGENT that ran a job the supervisor made uncertain is accepted (M4).
 pub async fn finish(
+    database: &PgPool,
+    config: &DispatchConfig,
+    session: &AgentSession<'_>,
+    organization_id: &str,
+    job_id: &str,
+    fencing_token: i64,
+    finish: &Finish<'_>,
+) -> Reply {
+    if !plausible_job_id(job_id) {
+        return Reply::Rejected;
+    }
+    let reply = finish_in_one_transaction(
+        database,
+        config,
+        session,
+        organization_id,
+        job_id,
+        fencing_token,
+        finish,
+    )
+    .await;
+    if reply == Reply::Rejected && matches!(finish.outcome, Outcome::Completed | Outcome::Failed) {
+        close_as_rejected(database, session, organization_id, job_id, fencing_token).await;
+    }
+    reply
+}
+
+/// The job fails with certainty because its report can never be accepted (the lease is checked as
+/// always: a holder that is not current closes nothing).
+async fn close_as_rejected(
+    database: &PgPool,
+    session: &AgentSession<'_>,
+    organization_id: &str,
+    job_id: &str,
+    fencing_token: i64,
+) {
+    let Ok(mut transaction) = begin(database, session, organization_id).await else {
+        return;
+    };
+    let lease = lease_of(session, fencing_token);
+    if jobs::fail(
+        &mut transaction,
+        organization_id,
+        job_id,
+        &lease,
+        "report_rejected",
+    )
+    .await
+    .is_ok()
+    {
+        let _ = transaction.commit().await;
+    }
+}
+
+async fn finish_in_one_transaction(
     database: &PgPool,
     config: &DispatchConfig,
     session: &AgentSession<'_>,
@@ -544,22 +646,55 @@ pub async fn finish(
         }
     };
     if let Err(error) = closed {
-        let reply = Reply::from(error);
-        if reply == Reply::Stale {
-            // Worth a trace: a result from a lease that is not the current one (an old holder, a
-            // replay, or an AGENT that kept working past its lease).
-            let _ = jobs::audit(
-                &mut transaction,
-                organization_id,
-                None,
-                "job.stale_report",
-                "denied",
-                json!({"job_id": job_id, "agent_id": hex(session.agent_id)}),
-            )
-            .await;
-            let _ = transaction.commit().await;
+        // M4: the job was made uncertain while this AGENT was away, and this is the result of that one
+        // execution (same AGENT, same token): it closes the job; nothing runs again.
+        let late = match (error, finish.outcome) {
+            (
+                JobError::InvalidTransition(State::Uncertain),
+                Outcome::Completed | Outcome::Failed,
+            ) => {
+                let outcome = if finish.outcome == Outcome::Completed {
+                    jobs::LateOutcome::Completed
+                } else {
+                    jobs::LateOutcome::Failed
+                };
+                jobs::accept_late_report(
+                    &mut transaction,
+                    organization_id,
+                    &jobs::LateReport {
+                        job_id,
+                        agent_id: session.agent_id,
+                        epoch: session.epoch,
+                        fencing_token,
+                        outcome,
+                        failure_code: finish.code,
+                    },
+                )
+                .await
+                .unwrap_or(false)
+            }
+            _ => false,
+        };
+        if !late {
+            let reply = Reply::from(error);
+            // Worth a trace, but only for a job that exists and is (or was) THIS AGENT's: the audit
+            // trail is not a place any session can write to with invented ids.
+            if reply == Reply::Stale
+                && job_of_agent(&mut transaction, session, organization_id, job_id).await
+            {
+                let _ = jobs::audit(
+                    &mut transaction,
+                    organization_id,
+                    None,
+                    "job.stale_report",
+                    "denied",
+                    json!({"job_id": job_id, "agent_id": hex(session.agent_id)}),
+                )
+                .await;
+                let _ = transaction.commit().await;
+            }
+            return reply;
         }
-        return reply;
     }
     if let Some(payload) = finish.report {
         if !matches!(finish.outcome, Outcome::Completed | Outcome::Failed) {
@@ -671,7 +806,10 @@ pub async fn issue_ticket(
     organization_id: &str,
     ask: &TicketAsk<'_>,
 ) -> Result<TicketGrant, Reply> {
-    if !matches!(ask.representation, "raw" | "normalized" | "sanitized") || ask.size == 0 {
+    if !matches!(ask.representation, "raw" | "normalized" | "sanitized")
+        || ask.size == 0
+        || !plausible_job_id(ask.job_id)
+    {
         return Err(Reply::Rejected);
     }
     let mut token = Zeroizing::new([0_u8; 32]);
@@ -728,10 +866,12 @@ pub async fn issue_ticket(
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Swept {
-    /// Running jobs whose lease ended: now uncertain.
+    /// Running jobs whose lease ended, or that ran past the ceiling of a run: now uncertain.
     pub uncertain: usize,
     /// Jobs closed because the authorization they were accepted with ended.
     pub expired: usize,
+    /// Handed-out jobs whose cancellation nobody answered before the lease ended: now cancelled.
+    pub unanswered: usize,
 }
 
 /// Closes `job_id` because its authorization ended before it started. A job that moved meanwhile is
@@ -741,14 +881,47 @@ async fn expire_authorization(
     organization_id: &str,
     job_id: &str,
 ) -> Result<bool, JobError> {
-    let moved: Option<(i32, i64)> = sqlx::query_as(
+    close_unstarted(
+        transaction,
+        organization_id,
+        job_id,
         "UPDATE tarantula.jobs SET state='cancelled', closed_reason='authorization_expired', lease_holder=NULL, lease_expires_at=NULL WHERE organization_id=$1 AND id=$2 AND asset_id IS NOT NULL AND authorized_until<=clock_timestamp() AND (state='accepted' OR (state='dispatched' AND lease_expires_at<=clock_timestamp())) RETURNING attempt,fencing_token",
+        "authorization_expired",
     )
-    .bind(organization_id)
-    .bind(job_id)
-    .fetch_optional(&mut **transaction)
     .await
-    .map_err(|error| jobs::database(&error))?;
+}
+
+/// A cancellation was asked of a job that was handed out, and its AGENT never answered: once the lease
+/// is over it cannot start any more, so the SERVER closes it (M2). A running job is not this case: it
+/// may have acted, and becomes uncertain when its lease ends.
+async fn close_unanswered_cancellation(
+    transaction: &mut Transaction<'_, Postgres>,
+    organization_id: &str,
+    job_id: &str,
+) -> Result<bool, JobError> {
+    close_unstarted(
+        transaction,
+        organization_id,
+        job_id,
+        "UPDATE tarantula.jobs SET state='cancelled', closed_reason='cancel_unanswered', lease_holder=NULL, lease_expires_at=NULL WHERE organization_id=$1 AND id=$2 AND asset_id IS NOT NULL AND state='dispatched' AND cancel_requested_at IS NOT NULL AND lease_expires_at<=clock_timestamp() RETURNING attempt,fencing_token",
+        "cancel_unanswered",
+    )
+    .await
+}
+
+async fn close_unstarted(
+    transaction: &mut Transaction<'_, Postgres>,
+    organization_id: &str,
+    job_id: &str,
+    sql: &'static str,
+    reason: &str,
+) -> Result<bool, JobError> {
+    let moved: Option<(i32, i64)> = sqlx::query_as(sql)
+        .bind(organization_id)
+        .bind(job_id)
+        .fetch_optional(&mut **transaction)
+        .await
+        .map_err(|error| jobs::database(&error))?;
     let Some((attempt, token)) = moved else {
         return Ok(false);
     };
@@ -758,7 +931,7 @@ async fn expire_authorization(
         None,
         "job.expired",
         "completed",
-        json!({"job_id": job_id, "reason": "authorization_expired"}),
+        json!({"job_id": job_id, "reason": reason}),
     )
     .await?;
     jobs::emit(
@@ -773,7 +946,47 @@ async fn expire_authorization(
     Ok(true)
 }
 
-/// One pass of the supervisor over every organization.
+/// One job of one pass: `Ok(true)` when it changed. A job that moved meanwhile is `Ok(false)`.
+async fn sweep_one(
+    database: &PgPool,
+    organization_id: &str,
+    job_id: &str,
+    reason: &str,
+) -> Result<bool, Reply> {
+    let mut transaction = database.begin().await.map_err(|_| Reply::Unavailable)?;
+    set_organization(&mut transaction, organization_id).await?;
+    let changed = match reason {
+        "lease_expired" | "max_duration" => {
+            let marked = if reason == "lease_expired" {
+                jobs::mark_uncertain_expired(&mut transaction, organization_id, job_id).await
+            } else {
+                jobs::mark_uncertain_overdue(&mut transaction, organization_id, job_id).await
+            };
+            match marked {
+                Ok(()) => true,
+                // It moved meanwhile (the holder closed it, or the lease was renewed).
+                Err(JobError::InvalidTransition(_) | JobError::NotFound) => false,
+                Err(_) => return Err(Reply::Unavailable),
+            }
+        }
+        "cancel_unanswered" => {
+            close_unanswered_cancellation(&mut transaction, organization_id, job_id)
+                .await
+                .map_err(|_| Reply::Unavailable)?
+        }
+        _ => expire_authorization(&mut transaction, organization_id, job_id)
+            .await
+            .map_err(|_| Reply::Unavailable)?,
+    };
+    if changed {
+        transaction.commit().await.map_err(|_| Reply::Unavailable)?;
+    }
+    Ok(changed)
+}
+
+/// One pass of the supervisor over every organization. A job that cannot be closed is reported and the
+/// pass goes on to the next one (one bad row never starves the others); the pass says `Err` only when
+/// it cannot even list what is due.
 pub async fn sweep(database: &PgPool, limit: i32) -> Result<Swept, Reply> {
     let due: Vec<(String, String, String)> = sqlx::query_as(
         "SELECT organization_id,job_id,reason FROM tarantula.expired_collection_jobs($1)",
@@ -784,33 +997,16 @@ pub async fn sweep(database: &PgPool, limit: i32) -> Result<Swept, Reply> {
     .map_err(|_| Reply::Unavailable)?;
     let mut swept = Swept::default();
     for (organization_id, job_id, reason) in due {
-        let mut transaction = database.begin().await.map_err(|_| Reply::Unavailable)?;
-        set_organization(&mut transaction, &organization_id).await?;
-        let changed = match reason.as_str() {
-            "lease_expired" => {
-                match jobs::mark_uncertain_expired(&mut transaction, &organization_id, &job_id)
-                    .await
-                {
-                    Ok(()) => {
-                        swept.uncertain += 1;
-                        true
-                    }
-                    // It moved meanwhile (the holder closed it, or the lease was renewed).
-                    Err(JobError::InvalidTransition(_) | JobError::NotFound) => false,
-                    Err(_) => return Err(Reply::Unavailable),
-                }
-            }
-            _ => match expire_authorization(&mut transaction, &organization_id, &job_id).await {
-                Ok(true) => {
-                    swept.expired += 1;
-                    true
-                }
-                Ok(false) => false,
-                Err(_) => return Err(Reply::Unavailable),
+        match sweep_one(database, &organization_id, &job_id, &reason).await {
+            Ok(true) => match reason.as_str() {
+                "lease_expired" | "max_duration" => swept.uncertain += 1,
+                "cancel_unanswered" => swept.unanswered += 1,
+                _ => swept.expired += 1,
             },
-        };
-        if changed {
-            transaction.commit().await.map_err(|_| Reply::Unavailable)?;
+            Ok(false) => {}
+            Err(reply) => eprintln!(
+                "supervisor: job {job_id} of organization {organization_id} ({reason}) not closed: {reply:?}"
+            ),
         }
     }
     Ok(swept)
@@ -834,7 +1030,9 @@ pub async fn run_supervisor(
             }
             _ = ticks.tick() => {
                 // A failed pass is tried again at the next tick; nothing is lost meanwhile.
-                let _ = sweep(&database, 200).await;
+                if let Err(reply) = sweep(&database, 200).await {
+                    eprintln!("supervisor: the pass could not list what is due: {reply:?}");
+                }
             }
         }
     }
@@ -853,6 +1051,7 @@ mod tests {
             Reply::Stale
         );
         assert_eq!(Reply::from(JobError::LeaseExpired), Reply::Expired);
+        assert_eq!(Reply::from(JobError::AuthorizationExpired), Reply::Expired);
         assert_eq!(
             Reply::from(JobError::CancelRequested),
             Reply::CancelRequested
@@ -862,13 +1061,10 @@ mod tests {
     }
 
     #[test]
-    fn hex_helpers_are_strict() {
-        assert!(is_hex(&"a".repeat(64), 64));
-        assert!(!is_hex(&"A".repeat(64), 64));
-        assert!(!is_hex(&"a".repeat(63), 64));
-        assert_eq!(decode_hex("0aff").as_deref(), Some(&[0x0a, 0xff][..]));
-        assert_eq!(decode_hex("0af"), None);
-        assert_eq!(decode_hex("zz"), None);
-        assert_eq!(hex(&[1, 0xab]), "01ab");
+    fn a_job_id_that_no_column_could_hold_is_not_one_of_ours() {
+        assert!(plausible_job_id("0d6f4c3e-7b0e-4a32-9a5e-1f1f5b2c9d10"));
+        assert!(plausible_job_id(&"a".repeat(64)));
+        assert!(!plausible_job_id(&"a".repeat(65)));
+        assert!(!plausible_job_id(""));
     }
 }

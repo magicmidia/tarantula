@@ -62,6 +62,8 @@ pub enum SupervisorError {
         organization: String,
     },
     TimeSource,
+    /// As chaves de assinatura dos pacotes nao verificam credenciais (jobs de coleta, 03-T13): configuracao.
+    PackageKeys,
     Random,
     /// Todos os servicos de organizacao terminaram sem pedido de desligamento.
     Stopped,
@@ -77,6 +79,7 @@ impl SupervisorError {
             Self::Store { .. } | Self::Vault { .. } => 5,
             Self::RootCertificate => 6,
             Self::TimeSource => 7,
+            Self::PackageKeys => 3,
             Self::Random | Self::Stopped | Self::TaskPanicked => 1,
         }
     }
@@ -101,6 +104,9 @@ impl fmt::Display for SupervisorError {
                 )
             }
             Self::TimeSource => formatter.write_str("NTS time source configuration is invalid"),
+            Self::PackageKeys => {
+                formatter.write_str("the package signing keys cannot verify credential bundles")
+            }
             Self::Random => formatter.write_str("random number generator unavailable"),
             Self::Stopped => formatter.write_str("all organization services stopped unexpectedly"),
             Self::TaskPanicked => formatter.write_str("an organization task panicked"),
@@ -239,7 +245,7 @@ pub async fn run(
         (Some(_), Some(clock)) => {
             let verifier =
                 BundleVerifier::with_keys(&config.server.package_signing_keys, config.instance_id)
-                    .ok_or(SupervisorError::TimeSource)?;
+                    .ok_or(SupervisorError::PackageKeys)?;
             let mut organizations = Vec::with_capacity(stores.len());
             for (organization, store) in &stores {
                 let key = master
@@ -267,13 +273,17 @@ pub async fn run(
                 });
             }
             let time: Arc<dyn TimeSource + Send> = clock.clone();
-            Some(JobSync::new(JobConfig::new(
+            let mut job_config = JobConfig::new(
                 config.instance_id,
                 time,
                 verifier,
                 organizations,
                 log.clone(),
-            )))
+            );
+            // A lease is renewed once per synchronization session: the executor refuses a job whose
+            // lease is shorter than that interval plus its margin (it would stop by itself first).
+            job_config.sync_interval = config.sync_interval;
+            Some(JobSync::new(job_config))
         }
         _ => None,
     };

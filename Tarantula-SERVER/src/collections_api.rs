@@ -88,11 +88,6 @@ struct Input {
     flow: Option<String>,
     asset_id: Option<String>,
     filter: Option<Filter>,
-    /// Overrides the port of the transport (the model's, or the protocol default).
-    port: Option<u32>,
-    /// REST only: SHA-256 (hex) of the device certificate that anchors the TLS trust (no CA or
-    /// pinned fingerprint is kept per asset yet).
-    rest_tls_sha256: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -143,8 +138,6 @@ struct Request {
     model_sha256: String,
     flow: Option<String>,
     target: Scope,
-    port: Option<u32>,
-    rest_tls_sha256: Option<String>,
 }
 
 enum Scope {
@@ -166,16 +159,6 @@ fn validate(input: Input) -> Result<Request, Problem> {
         !(1..=64).contains(&flow.len()) || !flow.bytes().all(|b| b.is_ascii_graphic())
     }) {
         errors.add("flow", "invalid_format");
-    }
-    if input.port.is_some_and(|port| !(1..=65_535).contains(&port)) {
-        errors.add("port", "out_of_range");
-    }
-    if input
-        .rest_tls_sha256
-        .as_deref()
-        .is_some_and(|pin| !hex64(pin))
-    {
-        errors.add("rest_tls_sha256", "invalid_format");
     }
     let target = match (input.asset_id, input.filter) {
         (Some(asset), None) => {
@@ -239,8 +222,6 @@ fn validate(input: Input) -> Result<Request, Problem> {
         model_sha256: input.model_sha256,
         flow: input.flow,
         target,
-        port: input.port,
-        rest_tls_sha256: input.rest_tls_sha256,
     })
 }
 
@@ -301,6 +282,11 @@ struct Candidate {
     has_address: bool,
 }
 
+/// The assets of the request, LOCKED (`FOR NO KEY UPDATE`, in the order of `id`, which is the order
+/// of the purge) before anything is decided about them: the facts the authorization reads (site,
+/// tags) and the address cannot change between the decision and the commit, and an administrator who
+/// moves an asset waits for us (or we wait for them and read the new site). The filter is checked
+/// again on the locked row by the database.
 async fn load_candidates(
     transaction: &mut Transaction<'static, Postgres>,
     organization_id: &str,
@@ -309,7 +295,7 @@ async fn load_candidates(
     type Row = (String, Option<String>, Value, String, bool);
     let rows: Vec<Row> = match target {
         Scope::Asset(asset) => sqlx::query_as(
-            "SELECT id,site_id,tags,status,management_ip IS NOT NULL FROM tarantula.assets WHERE organization_id=$1 AND id=$2 AND deleted_at IS NULL",
+            "SELECT id,site_id,tags,status,management_ip IS NOT NULL FROM tarantula.assets WHERE organization_id=$1 AND id=$2 AND deleted_at IS NULL FOR NO KEY UPDATE",
         )
         .bind(organization_id)
         .bind(asset)
@@ -321,7 +307,7 @@ async fn load_candidates(
             status,
             asset_ids,
         } => sqlx::query_as(
-            "SELECT id,site_id,tags,status,management_ip IS NOT NULL FROM tarantula.assets WHERE organization_id=$1 AND deleted_at IS NULL AND ($2::text IS NULL OR site_id=$2) AND ($3::text IS NULL OR tags ? $3) AND ($4::text IS NULL OR status=$4) AND ($5::text[] IS NULL OR id=ANY($5)) ORDER BY id LIMIT $6",
+            "SELECT id,site_id,tags,status,management_ip IS NOT NULL FROM tarantula.assets WHERE organization_id=$1 AND deleted_at IS NULL AND ($2::text IS NULL OR site_id=$2) AND ($3::text IS NULL OR tags ? $3) AND ($4::text IS NULL OR status=$4) AND ($5::text[] IS NULL OR id=ANY($5)) ORDER BY id LIMIT $6 FOR NO KEY UPDATE",
         )
         .bind(organization_id)
         .bind(site_id)
@@ -420,17 +406,46 @@ async fn create_collection(
     let identity = authenticate(&state.database, &headers).await?;
     let organization_id = path_param(path)?;
     let token_hash = bearer_hash(&headers)?;
-    // Organization-level gate BEFORE the body is read: "may this person run collections here at
-    // all?" (404 stranger, 403 suspended organization / no role / no grant of any scope).
-    let (mut transaction, gate) = begin(
+    // Organization-level gate BEFORE the body is read: "may this person look at collections here at
+    // all?" (404 stranger, 403 suspended organization or no vinculo). Then "may this person RUN them":
+    // the answer of a request already accepted for this very person and key is its receipt, whatever
+    // became of the grant since (the retry of a request that was accepted creates nothing); anything
+    // else needs the grant first, before the body is read (403 reader / no grant of any scope).
+    let (mut transaction, read_gate) = begin(
         &state,
         &identity,
         &token_hash,
         &organization_id,
-        Capability::CollectionRun,
+        Capability::CollectionRead,
     )
     .await?;
-    let key = idempotency_key(&headers)?;
+    let key = idempotency_key(&headers);
+    let mut already_accepted = false;
+    if let Ok(key) = key.as_ref().map(|key| *key) {
+        lock_idempotency(&mut transaction, &identity.id, &organization_id, key).await?;
+        already_accepted = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM tarantula.organization_idempotency WHERE actor_user_id=$1 AND scope_key=$2 AND operation='collections.create' AND idempotency_key=$3)",
+        )
+        .bind(&identity.id)
+        .bind(&organization_id)
+        .bind(key)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(|_| Problem::unavailable())?;
+    }
+    let gate = if already_accepted {
+        read_gate
+    } else {
+        require(
+            &mut transaction,
+            &Subject::of(&identity),
+            Capability::CollectionRun,
+            &Target::Organization(&organization_id),
+            state.now(),
+        )
+        .await?
+    };
+    let key = key?;
     let request = validate(json_body(body)?)?;
     let request_hash = digest(
         &SHA256,
@@ -446,13 +461,10 @@ async fn create_collection(
                     asset_ids,
                 } => json!({"site": site_id, "tag": tag, "status": status, "ids": asset_ids}),
             },
-            request.port,
-            request.rest_tls_sha256,
         ])
         .to_string()
         .as_bytes(),
     );
-    lock_idempotency(&mut transaction, &identity.id, &organization_id, key).await?;
     if let Some(saved) = replay(
         &mut transaction,
         &identity.id,
@@ -473,6 +485,18 @@ async fn create_collection(
             Json(saved.1),
         ));
     }
+    if already_accepted {
+        // The key was used, with another body: a conflict is `replay`'s answer above; getting here
+        // would mean the record vanished between the two reads. Nothing new is created for it.
+        return Err(Problem::conflict());
+    }
+    // One request at a time per organization creates jobs: the count of open jobs below is a ceiling
+    // (`MAX_OPEN_JOBS`) that two concurrent requests would otherwise both read before either wrote.
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(format!("tarantula:collection-ceiling:{organization_id}"))
+        .execute(&mut *transaction)
+        .await
+        .map_err(|_| Problem::unavailable())?;
 
     // The model: published, valid, with a collection flow of a transport the AGENT runs.
     let model_hash = tarantula_device_model::decode_sha256(&request.model_sha256)
@@ -498,14 +522,6 @@ async fn create_collection(
         )
     })?;
     let (flow, transport) = choose_flow(&published.model, request.flow.as_deref())?;
-    match (transport, request.rest_tls_sha256.is_some()) {
-        (TransportKind::Rest, false) => {
-            return Err(Problem::invalid_field("rest_tls_sha256", "required"));
-        }
-        (TransportKind::Rest, true) => {}
-        (_, true) => return Err(Problem::invalid_field("rest_tls_sha256", "only_for_rest")),
-        _ => {}
-    }
 
     // The assets, and who is left out and why.
     let candidates = load_candidates(&mut transaction, &organization_id, &request.target).await?;
@@ -628,35 +644,27 @@ async fn create_collection(
         .with_counts(&[("limit", MAX_OPEN_JOBS)]));
     }
 
-    // The window of each grant that decided, held until commit (a revocation waits for us), after
-    // the asset rows in the order of the purge: asset first, grant second.
-    let target_ids: Vec<&str> = targets.iter().map(|(c, _)| c.facts.id.as_str()).collect();
-    sqlx::query("SELECT id FROM tarantula.assets WHERE organization_id=$1 AND id=ANY($2) ORDER BY id FOR NO KEY UPDATE")
-        .bind(&organization_id)
-        .bind(&target_ids)
-        .fetch_all(&mut *transaction)
-        .await
-        .map_err(|_| Problem::unavailable())?;
+    // The grant of EVERY asset decided on, held until commit (a revocation waits for us) and decided
+    // again on the locked row with the facts of the locked asset (they were locked when they were
+    // loaded: asset first, grant second, the order of the purge).
     let mut windows: std::collections::BTreeMap<String, i64> = std::collections::BTreeMap::new();
     for (candidate, grant) in &targets {
         let Some(grant) = grant else {
             // `require` admits a collection only through a grant (DEC-126 #4): no grant, no job.
             return Err(Problem::forbidden());
         };
-        if !windows.contains_key(*grant) {
-            let until = hold_grant(
-                &mut transaction,
-                grant,
-                Capability::CollectionRun,
-                &Target::Asset {
-                    organization_id: &organization_id,
-                    asset: &candidate.facts,
-                },
-                state.now(),
-            )
-            .await?;
-            windows.insert((*grant).clone(), until);
-        }
+        let until = hold_grant(
+            &mut transaction,
+            grant,
+            Capability::CollectionRun,
+            &Target::Asset {
+                organization_id: &organization_id,
+                asset: &candidate.facts,
+            },
+            state.now(),
+        )
+        .await?;
+        windows.entry((*grant).clone()).or_insert(until);
     }
 
     // The request, then one job per asset.
@@ -669,7 +677,6 @@ async fn create_collection(
             Scope::Batch { site_id, tag, status, asset_ids } => json!({"site_id": site_id, "tag": tag, "status": status, "asset_ids": asset_ids}),
             _ => Value::Null,
         },
-        "port": request.port,
     });
     let (collection_id, created_at): (String, i64) = sqlx::query_as(
         "INSERT INTO tarantula.collection_requests(organization_id,requested_by,mode,request,model_sha256,flow,asset_count) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id, floor(extract(epoch from created_at))::bigint",
@@ -685,17 +692,11 @@ async fn create_collection(
     .await
     .map_err(|_| Problem::unavailable())?;
     let mut receipts = Vec::with_capacity(targets.len());
-    let mut payload = json!({
+    let payload = json!({
         "model_sha256": request.model_sha256,
         "flow": flow,
         "transport": transport.as_str(),
     });
-    if let Some(port) = request.port {
-        payload["port"] = json!(port);
-    }
-    if let Some(pin) = &request.rest_tls_sha256 {
-        payload["rest_tls_sha256"] = json!(pin);
-    }
     let granted = Granted::by(&gate);
     for (candidate, grant) in &targets {
         let grant = grant.expect("checked above");
@@ -717,7 +718,7 @@ async fn create_collection(
         .await
         .map_err(|error| match error {
             // The unique index of open collections: someone else was faster.
-            JobError::Refused | JobError::Database => conflict(
+            JobError::Conflict => conflict(
                 "Collection in progress",
                 "An asset of the request got an open collection meanwhile; try again.",
                 "collection_in_progress",
@@ -798,7 +799,7 @@ struct JobRow {
     observed_skewed: Option<bool>,
 }
 
-const JOB_SELECT: &str = "SELECT job.id,job.asset_id,job.state,job.attempt,job.progress,job.cancel_requested_at IS NOT NULL AS cancel_requested,job.result_code,job.failure_code,job.closed_reason,floor(extract(epoch from job.accepted_at))::bigint AS accepted_at,floor(extract(epoch from job.started_at))::bigint AS started_at,floor(extract(epoch from job.finished_at))::bigint AS finished_at,floor(extract(epoch from job.authorized_until))::bigint AS authorized_until,CASE WHEN job.state='accepted' OR (job.state='dispatched' AND job.lease_expires_at<=clock_timestamp()) THEN tarantula.job_wait_reason(job.organization_id,job.asset_id) WHEN job.state='uncertain' THEN 'needs_decision' END AS waiting_reason,collection.outcome,collection.version_id,collection.error_code,collection.observed_skewed FROM tarantula.jobs job LEFT JOIN tarantula.config_collections collection ON collection.organization_id=job.organization_id AND collection.report_id=job.id||':'||job.attempt WHERE job.organization_id=$1 AND job.collection_id=$2 ORDER BY job.accepted_at,job.id";
+const JOB_SELECT: &str = "SELECT job.id,job.asset_id,job.state,job.attempt,job.progress,job.cancel_requested_at IS NOT NULL AS cancel_requested,job.result_code,job.failure_code,job.closed_reason,floor(extract(epoch from job.accepted_at))::bigint AS accepted_at,floor(extract(epoch from job.started_at))::bigint AS started_at,floor(extract(epoch from job.finished_at))::bigint AS finished_at,floor(extract(epoch from job.authorized_until))::bigint AS authorized_until,CASE WHEN job.state='accepted' OR (job.state='dispatched' AND job.lease_expires_at<=clock_timestamp()) THEN tarantula.job_wait_reason(job.organization_id,job.asset_id) WHEN job.state='uncertain' THEN 'needs_decision' END AS waiting_reason,collection.outcome,collection.version_id,collection.error_code,collection.observed_skewed FROM tarantula.jobs job LEFT JOIN tarantula.config_collections collection ON collection.organization_id=job.organization_id AND collection.report_id=job.id||':'||job.attempt AND collection.job_id=job.id AND collection.asset_id=job.asset_id WHERE job.organization_id=$1 AND job.collection_id=$2 ORDER BY job.accepted_at,job.id";
 
 fn job_json(row: JobRow) -> Value {
     json!({
@@ -1105,8 +1106,6 @@ mod tests {
             flow: None,
             asset_id: Some("asset-1".to_owned()),
             filter: None,
-            port: None,
-            rest_tls_sha256: None,
         }
     }
 
@@ -1151,17 +1150,21 @@ mod tests {
     }
 
     #[test]
-    fn model_port_and_pin_are_strict() {
+    fn the_model_is_a_lower_case_sha256() {
         assert!(validate(input("short")).is_err());
-        let model = "a".repeat(64);
-        let mut request = input(&model);
-        request.port = Some(0);
-        assert!(validate(request).is_err());
-        let mut request = input(&model);
-        request.port = Some(65_536);
-        assert!(validate(request).is_err());
-        let mut request = input(&model);
-        request.rest_tls_sha256 = Some("ABC".to_owned());
-        assert!(validate(request).is_err());
+        assert!(validate(input(&"A".repeat(64))).is_err());
+    }
+
+    #[test]
+    fn the_request_cannot_carry_a_port_or_a_tls_anchor() {
+        // The anchor and the port belong to the asset / the model (A1): the body is strict.
+        for field in ["port", "rest_tls_sha256"] {
+            let parsed: Result<Input, _> = serde_json::from_value(serde_json::json!({
+                "model_sha256": "a".repeat(64),
+                "asset_id": "asset-1",
+                field: if field == "port" { serde_json::json!(443) } else { serde_json::json!("ab".repeat(32)) },
+            }));
+            assert!(parsed.is_err(), "{field} is not accepted");
+        }
     }
 }

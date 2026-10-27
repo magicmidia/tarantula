@@ -684,33 +684,23 @@ impl SessionContext {
             Step::Reply(Ok(job_reply(organization_id, job_id, token, kind)))
         };
         if self.job_frames.fetch_add(1, Ordering::SeqCst) >= MAX_JOB_FRAMES {
-            return match &body {
-                agent_frame::Body::JobStart(frame) => reply(
-                    &frame.organization_id,
-                    &frame.job_id,
-                    frame.fencing_token,
-                    JobReplyKind::Unavailable,
-                ),
-                agent_frame::Body::JobProgress(frame) => reply(
-                    &frame.organization_id,
-                    &frame.job_id,
-                    frame.fencing_token,
-                    JobReplyKind::Unavailable,
-                ),
-                agent_frame::Body::JobFinish(frame) => reply(
-                    &frame.organization_id,
-                    &frame.job_id,
-                    frame.fencing_token,
-                    JobReplyKind::Unavailable,
-                ),
-                agent_frame::Body::ArtifactTicketRequest(frame) => reply(
-                    &frame.organization_id,
-                    &frame.job_id,
-                    frame.fencing_token,
-                    JobReplyKind::Unavailable,
-                ),
-                _ => reply(&[], "", 0, JobReplyKind::Unavailable),
+            // Over the ceiling of the session: the frame is answered, with what it names, and not served.
+            let (organization_id, job_id, token): (&[u8], &str, u64) = match &body {
+                agent_frame::Body::JobStart(frame) => {
+                    (&frame.organization_id, &frame.job_id, frame.fencing_token)
+                }
+                agent_frame::Body::JobProgress(frame) => {
+                    (&frame.organization_id, &frame.job_id, frame.fencing_token)
+                }
+                agent_frame::Body::JobFinish(frame) => {
+                    (&frame.organization_id, &frame.job_id, frame.fencing_token)
+                }
+                agent_frame::Body::ArtifactTicketRequest(frame) => {
+                    (&frame.organization_id, &frame.job_id, frame.fencing_token)
+                }
+                _ => (&[], "", 0),
             };
+            return reply(organization_id, job_id, token, JobReplyKind::Unavailable);
         }
         match body {
             agent_frame::Body::JobPoll(JobPoll {
@@ -929,7 +919,8 @@ fn job_assignment(assignment: dispatch::Assignment) -> Option<JobAssignment> {
         model_sha256: assignment.model_sha256,
         model: assignment.model,
         host: assignment.host,
-        port: assignment.port,
+        // 0: the port of the model's transport (or the protocol default); the AGENT chooses.
+        port: 0,
         rest_tls_sha256: assignment.rest_tls_sha256,
     })
 }

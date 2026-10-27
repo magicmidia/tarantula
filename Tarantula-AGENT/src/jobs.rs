@@ -103,6 +103,10 @@ pub struct JobConfig {
     pub capacity: usize,
     /// How long before the end of the lease the executor stops by itself.
     pub lease_margin: Duration,
+    /// How often a synchronization session happens: the lease of a running job is renewed once per
+    /// session, so a job whose lease is shorter than this interval plus the margin is refused (it
+    /// would stop by itself before the first renewal).
+    pub sync_interval: Duration,
     pub engine: EngineConfig,
     pub log: Logger,
 }
@@ -122,6 +126,7 @@ impl JobConfig {
             organizations,
             capacity: 2,
             lease_margin: Duration::from_secs(20),
+            sync_interval: Duration::from_secs(30),
             engine: EngineConfig::default(),
             log,
         }
@@ -139,6 +144,7 @@ struct Inner {
     organizations: HashMap<String, OrgJobs>,
     capacity: usize,
     margin: Duration,
+    sync_interval: Duration,
     engine: EngineConfig,
     log: Logger,
     /// The collections running in this process, by job id.
@@ -414,6 +420,20 @@ async fn jobs_in(store: &OrganizationStore, states: &[&str]) -> Vec<LocalJob> {
 /// The local jobs of an organization (diagnostics and tests).
 pub async fn local_jobs(store: &OrganizationStore) -> Vec<LocalJob> {
     jobs_in(store, &["started", "collected", "reported", "stopped"]).await
+}
+
+/// Closed jobs (`reported`, `stopped`) that still name local artifacts.
+async fn jobs_with_artifacts(store: &OrganizationStore) -> Vec<LocalJob> {
+    let sql = format!(
+        "{SELECT_JOBS} WHERE state IN ('reported','stopped') AND (raw_artifact IS NOT NULL OR normalized_artifact IS NOT NULL OR sanitized_artifact IS NOT NULL) ORDER BY started_at_unix, job_id LIMIT 200"
+    );
+    match sqlx::query(sqlx::AssertSqlSafe(sql))
+        .fetch_all(store.pool())
+        .await
+    {
+        Ok(rows) => rows.iter().filter_map(decode_row).collect(),
+        Err(_) => Vec::new(),
+    }
 }
 
 async fn insert_started(
@@ -795,11 +815,18 @@ async fn store_result(
             .await
         {
             Ok(artifact) => stored.push(artifact),
-            Err(ArtifactError::StorageFull | ArtifactError::StoragePaused) => {
-                return failed("storage_full");
+            Err(error) => {
+                // The job fails and no report names these copies: what was already kept is not a result
+                // waiting to be synchronized (DEC-025), it is a leftover, and it goes now.
+                for kept in &stored {
+                    let _ = artifacts.discard_pending(&kept.local_id).await;
+                }
+                return failed(match error {
+                    ArtifactError::StorageFull | ArtifactError::StoragePaused => "storage_full",
+                    ArtifactError::TooLarge => "artifact_too_large",
+                    _ => "artifact_store_failed",
+                });
             }
-            Err(ArtifactError::TooLarge) => return failed("artifact_too_large"),
-            Err(_) => return failed("artifact_store_failed"),
         }
     }
     let facts = report_facts(&outcome.facts);
@@ -851,6 +878,7 @@ impl JobSync {
                     .collect(),
                 capacity: config.capacity.max(1),
                 margin: config.lease_margin,
+                sync_interval: config.sync_interval,
                 engine: config.engine,
                 log: config.log,
                 running: Mutex::new(HashMap::new()),
@@ -882,6 +910,7 @@ impl JobSync {
                 continue;
             };
             self.recover(jobs).await;
+            self.release_closed(jobs).await;
             self.flush(jobs, &mut uploader, out, input).await?;
             self.renew(jobs, out, input).await?;
             self.poll(jobs, out, input).await?;
@@ -910,6 +939,30 @@ impl JobSync {
                     },
                 )
                 .await;
+            }
+        }
+    }
+
+    /// DEC-025 for jobs (clarification of 03-T13): the artifacts of a job the SERVER has closed
+    /// (`reported`: it accepted the closing; `stopped`: it said the lease is not ours or refused the
+    /// report for good) are not results waiting to be synchronized: the job is the record, and there is
+    /// nothing a pending copy could still be sent for. They are deleted HERE, after that
+    /// acknowledgement (never before it) and again after a restart, so failed jobs never fill the disk.
+    /// Committed copies are not touched: the local retention purges them.
+    async fn release_closed(&self, jobs: &OrgJobs) {
+        let artifacts = ArtifactStore::new(&jobs.store);
+        for job in jobs_with_artifacts(&jobs.store).await {
+            let mut all_gone = true;
+            for id in job.artifacts.iter().flatten() {
+                if artifacts.discard_pending(id).await.is_err() {
+                    all_gone = false;
+                }
+            }
+            if all_gone {
+                let _ = sqlx::query("UPDATE agent_jobs SET raw_artifact=NULL,normalized_artifact=NULL,sanitized_artifact=NULL WHERE job_id=?1 AND state IN ('reported','stopped')")
+                    .bind(&job.job_id)
+                    .execute(jobs.store.pool())
+                    .await;
             }
         }
     }
@@ -1262,6 +1315,15 @@ impl JobSync {
                 return Ok(());
             }
             Err(Refusal::Fail(code)) => {
+                // (The code is one of ours or of the transport: never text of the equipment.)
+                log.warn(
+                    "job_failed_before_start",
+                    &[
+                        ("organization", Field::Str(organization)),
+                        ("job", Field::Str(&job_id)),
+                        ("reason", Field::Str(&code)),
+                    ],
+                );
                 // Not started, so the equipment was not touched: a certain failure, with a report so
                 // the asset shows it (a missing credential is the degradation `auth_failed`).
                 let report = failure_report(
@@ -1294,7 +1356,19 @@ impl JobSync {
                 return Ok(());
             }
         };
-        // The start: only now the equipment may be touched.
+        // The start: only now the equipment may be touched. The authorization is judged ONE MORE time,
+        // right before the SERVER is asked: the credential and the package took their time since the
+        // first judgement, and a job is never started after the authorization it was accepted with.
+        match judge(
+            assignment.authorized_until_unix_seconds,
+            self.inner.time.now(),
+        ) {
+            Validity::Valid => {}
+            Validity::Expired | Validity::Unproven => {
+                described("authorization_not_provable");
+                return Ok(());
+            }
+        }
         let sent = Instant::now();
         let started = job_call(
             out,
@@ -1392,6 +1466,14 @@ impl JobSync {
     ) -> Result<Result<Task, Refusal>, AgentSyncError> {
         let organization = jobs.store.organization_id();
         let time = &self.inner.time;
+        // 0. The lease is renewed once per session: one shorter than the interval plus the margin would
+        //    stop the collection by itself before the first renewal. The job fails (nothing touched)
+        //    and says so, instead of being started only to be abandoned.
+        if Duration::from_secs(u64::from(assignment.lease_seconds))
+            < self.inner.sync_interval + self.inner.margin
+        {
+            return Ok(Err(Refusal::Fail("sync_interval_exceeds_lease".to_owned())));
+        }
         // 1. The authorization the job was accepted with (DEC-071), judged against trusted time.
         match judge(assignment.authorized_until_unix_seconds, time.now()) {
             Validity::Valid => {}

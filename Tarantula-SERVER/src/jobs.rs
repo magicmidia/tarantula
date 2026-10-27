@@ -781,6 +781,18 @@ pub enum LateOutcome {
     Failed,
 }
 
+/// A late report: who sends it (the AGENT of the authenticated session), what it says.
+pub struct LateReport<'a> {
+    pub job_id: &'a str,
+    pub agent_id: &'a [u8],
+    pub epoch: i64,
+    /// The token of the one execution the job had.
+    pub fencing_token: i64,
+    pub outcome: LateOutcome,
+    /// The failure code (`LateOutcome::Failed` only).
+    pub failure_code: &'a str,
+}
+
 /// The late report (03-T13, M4): the AGENT that ran a collection, with the fencing token of that one
 /// execution, closes the job the supervisor made uncertain while it was away. `Ok(false)`: not its
 /// job to close (another AGENT or token, not uncertain, already decided by a person). Nothing is
@@ -788,40 +800,43 @@ pub enum LateOutcome {
 pub async fn accept_late_report(
     transaction: &mut Transaction<'_, Postgres>,
     organization_id: &str,
-    job_id: &str,
-    agent_id: &[u8],
-    epoch: i64,
-    fencing_token: i64,
-    outcome: LateOutcome,
-    failure_code: &str,
+    report: &LateReport<'_>,
 ) -> Result<bool, JobError> {
-    if outcome == LateOutcome::Failed && !is_code(failure_code) {
+    if report.outcome == LateOutcome::Failed && !is_code(report.failure_code) {
         return Err(JobError::Invalid("failure_code"));
     }
     let moved: Option<Moved> = sqlx::query_as(
         "SELECT out_attempt,out_token FROM tarantula.accept_late_job_report($1,$2,$3,$4,$5,$6,$7)",
     )
-    .bind(agent_id)
-    .bind(epoch)
+    .bind(report.agent_id)
+    .bind(report.epoch)
     .bind(organization_id)
-    .bind(job_id)
-    .bind(fencing_token)
-    .bind(match outcome {
+    .bind(report.job_id)
+    .bind(report.fencing_token)
+    .bind(match report.outcome {
         LateOutcome::Completed => "completed",
         LateOutcome::Failed => "failed",
     })
-    .bind(failure_code)
+    .bind(report.failure_code)
     .fetch_optional(&mut **transaction)
     .await
     .map_err(|error| database(&error))?;
     let Some((attempt, token)) = moved else {
         return Ok(false);
     };
-    let event = match outcome {
+    let event = match report.outcome {
         LateOutcome::Completed => "job.completed",
         LateOutcome::Failed => "job.failed",
     };
-    emit(transaction, organization_id, job_id, event, attempt, token).await?;
+    emit(
+        transaction,
+        organization_id,
+        report.job_id,
+        event,
+        attempt,
+        token,
+    )
+    .await?;
     Ok(true)
 }
 

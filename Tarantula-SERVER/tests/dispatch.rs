@@ -514,78 +514,72 @@ async fn a_failed_collection_is_a_visible_degradation_never_a_success() {
             .await,
         Reply::Rejected
     );
-    assert_eq!(s.state(&job).await, "running");
+    // ...and a result that can never be accepted does not leave the job running until the lease
+    // lapses: it is closed as a certain failure, with the code that says why (M6).
+    let (state, _, _, _, failure) = s.job(&job).await;
+    assert_eq!(
+        (state.as_str(), failure.as_deref()),
+        ("failed", Some("report_rejected"))
+    );
 }
 
 #[tokio::test]
 async fn a_report_is_only_the_report_of_its_job_asset_agent_and_attempt() {
     let Some(s) = scene().await else { return };
-    let asset = s.served_asset(&s.agent).await;
-    let other_asset = s.served_asset(&s.agent).await;
-    let (job, token) = s.running(&asset).await;
     let document = doc("b");
-    s.commit_artifacts(&job, token, &document).await;
     let now = common::now() as i64;
-
-    // Another asset's report cannot close this job.
-    let wrong_asset = success_payload(&other_asset, &job, 1, now, &s.model, &document);
-    assert_eq!(
-        s.finish(
-            &job,
-            token,
-            Outcome::Completed,
-            "collected",
-            Some(&wrong_asset)
-        )
-        .await,
-        Reply::Rejected
-    );
-    // Neither can one that names another attempt or another job.
-    let wrong_attempt = success_payload(&asset, &job, 2, now, &s.model, &document);
-    assert_eq!(
-        s.finish(
-            &job,
-            token,
-            Outcome::Completed,
-            "collected",
-            Some(&wrong_attempt)
-        )
-        .await,
-        Reply::Rejected
-    );
-    let wrong_job = success_payload(&asset, "another-job", 1, now, &s.model, &document);
-    assert_eq!(
-        s.finish(
-            &job,
-            token,
-            Outcome::Completed,
-            "collected",
-            Some(&wrong_job)
-        )
-        .await,
-        Reply::Rejected
-    );
-    // The outcome the AGENT declares and the one the report carries agree.
-    let failed = failure_payload(&asset, &job, 1, now, "x");
-    assert_eq!(
-        s.finish(&job, token, Outcome::Completed, "collected", Some(&failed))
+    // Every wrong report is refused and creates no history; and because it can never become right,
+    // it closes the job as a certain failure (`report_rejected`) instead of leaving it running (M6).
+    for label in ["asset", "attempt", "job", "outcome"] {
+        let asset = s.served_asset(&s.agent).await;
+        let other_asset = s.served_asset(&s.agent).await;
+        let (job, token) = s.running(&asset).await;
+        s.commit_artifacts(&job, token, &document).await;
+        let (outcome, report) = match label {
+            "asset" => (
+                Outcome::Completed,
+                success_payload(&other_asset, &job, 1, now, &s.model, &document),
+            ),
+            "attempt" => (
+                Outcome::Completed,
+                success_payload(&asset, &job, 2, now, &s.model, &document),
+            ),
+            "job" => (
+                Outcome::Completed,
+                success_payload(&asset, "another-job", 1, now, &s.model, &document),
+            ),
+            // The outcome the AGENT declares and the one the report carries agree.
+            _ => (
+                Outcome::Completed,
+                failure_payload(&asset, &job, 1, now, "x"),
+            ),
+        };
+        assert_eq!(
+            s.finish(&job, token, outcome, "collected", Some(&report))
+                .await,
+            Reply::Rejected,
+            "{label}"
+        );
+        let (state, _, _, _, failure) = s.job(&job).await;
+        assert_eq!(
+            (state.as_str(), failure.as_deref()),
+            ("failed", Some("report_rejected")),
+            "{label}"
+        );
+        assert_eq!(
+            s.count(
+                "SELECT count(*) FROM tarantula.config_collections WHERE job_id=$1",
+                &[&job]
+            )
             .await,
-        Reply::Rejected
-    );
-    assert_eq!(
-        s.state(&job).await,
-        "running",
-        "every refusal rolled the closing back"
-    );
-    assert_eq!(
-        s.count(
-            "SELECT count(*) FROM tarantula.config_collections WHERE job_id=$1",
-            &[&job]
-        )
-        .await,
-        0
-    );
+            0,
+            "{label}: no history"
+        );
+    }
     // The right one closes it.
+    let asset = s.served_asset(&s.agent).await;
+    let (job, token) = s.running(&asset).await;
+    s.commit_artifacts(&job, token, &document).await;
     let right = success_payload(&asset, &job, 1, now, &s.model, &document);
     assert!(matches!(
         s.finish(&job, token, Outcome::Completed, "collected", Some(&right))
@@ -830,12 +824,19 @@ async fn an_agent_that_dies_mid_run_leaves_an_uncertain_job_that_nothing_repeats
         "uncertain",
         "sweeping again does not touch it"
     );
-    // The late AGENT comes back: its result is refused (stale) and no history is written.
+    // A result that is not of the execution the job had (another token) is refused and writes no
+    // history; the late result of THAT execution is the subject of the next test.
     let document = doc("d");
     let report = success_payload(&asset, &job, 1, common::now() as i64, &s.model, &document);
     assert_eq!(
-        s.finish(&job, token, Outcome::Completed, "collected", Some(&report))
-            .await,
+        s.finish(
+            &job,
+            token + 1,
+            Outcome::Completed,
+            "collected",
+            Some(&report)
+        )
+        .await,
         Reply::Stale
     );
     assert_eq!(s.state(&job).await, "uncertain");
@@ -1150,4 +1151,463 @@ async fn the_runtime_cannot_rewrite_what_a_job_was_accepted_with() {
         .execute(&mut *tx)
         .await;
     assert!(duplicate.is_err(), "one open collection per asset");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Review of the Senior (M1, M2, M4, M6 and the findings of the first delivery)
+// ---------------------------------------------------------------------------------------------
+
+impl Scene {
+    async fn stale_reports(&self) -> usize {
+        self.env
+            .audit(&self.org)
+            .await
+            .iter()
+            .filter(|(action, _)| action == "job.stale_report")
+            .count()
+    }
+
+    async fn finish_as(
+        &self,
+        agent: &[u8],
+        job: &str,
+        token: i64,
+        outcome: Outcome,
+        report: Option<&[u8]>,
+    ) -> Reply {
+        dispatch::finish(
+            &self.env.db.runtime,
+            &self.config,
+            &AgentSession {
+                agent_id: agent,
+                epoch: 1,
+            },
+            &self.org,
+            job,
+            token,
+            &Finish {
+                outcome,
+                code: "collected",
+                report,
+            },
+        )
+        .await
+    }
+
+    /// A job that ran, whose AGENT then vanished past its lease: the supervisor made it uncertain.
+    async fn uncertain(&self, asset: &str) -> (String, i64) {
+        let (job, token) = self.running(asset).await;
+        tokio::time::sleep(LEASE_WAIT).await;
+        dispatch::sweep(&self.env.db.runtime, 100).await.unwrap();
+        assert_eq!(self.state(&job).await, "uncertain");
+        (job, token)
+    }
+
+    async fn resolve(&self, job: &str, resolution: jobs::Resolution) {
+        let mut tx = self.env.runtime_tx(&self.operator, false, &self.org).await;
+        jobs::resolve_uncertain(
+            &mut tx,
+            &granted(),
+            &self.org,
+            job,
+            &self.operator.id,
+            resolution,
+            "decided by a person",
+        )
+        .await
+        .expect("resolve");
+        tx.commit().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn the_late_result_of_the_agent_that_ran_the_job_is_accepted_and_nothing_runs_again() {
+    let Some(s) = scene_with(short_lease()).await else {
+        return;
+    };
+    let asset = s.served_asset(&s.agent).await;
+    let (job, token) = s.uncertain(&asset).await;
+    let sibling = s.env.agent(&s.org).await;
+    let sibling_session = AgentSession {
+        agent_id: &sibling,
+        epoch: 1,
+    };
+    // The AGENT is told it may go on and deliver (no lease to renew); nobody else is.
+    assert_eq!(
+        s.progress(&job, token, 50).await,
+        Reply::Ok { lease_seconds: 0 }
+    );
+    assert_eq!(s.progress(&job, token + 1, 50).await, Reply::Stale);
+    assert_eq!(
+        dispatch::progress(
+            &s.env.db.runtime,
+            &s.config,
+            &sibling_session,
+            &s.org,
+            &job,
+            token,
+            50
+        )
+        .await,
+        Reply::Stale
+    );
+    // Its artifacts are accepted through the ticket of the uncertain job.
+    let document = doc("late");
+    s.commit_artifacts(&job, token, &document).await;
+    let report = success_payload(&asset, &job, 1, common::now() as i64, &s.model, &document);
+    // Another AGENT of the organization, or another token, closes nothing.
+    let before = s.stale_reports().await;
+    assert_eq!(
+        s.finish_as(&sibling, &job, token, Outcome::Completed, Some(&report))
+            .await,
+        Reply::Stale
+    );
+    assert_eq!(
+        s.finish(
+            &job,
+            token + 1,
+            Outcome::Completed,
+            "collected",
+            Some(&report)
+        )
+        .await,
+        Reply::Stale
+    );
+    assert_eq!(s.state(&job).await, "uncertain");
+    assert_eq!(
+        s.stale_reports().await,
+        before + 1,
+        "only the refusal of a job that is this AGENT's leaves a trace"
+    );
+    // The AGENT that ran it, with the token it ran under, closes it.
+    assert!(matches!(
+        s.finish(&job, token, Outcome::Completed, "collected", Some(&report))
+            .await,
+        Reply::Ok { .. }
+    ));
+    let (state, attempt, fencing, ..) = s.job(&job).await;
+    assert_eq!((state.as_str(), attempt, fencing), ("completed", 1, token));
+    let (resolved_by, agent): (Option<String>, Vec<u8>) = sqlx::query_as(
+        "SELECT job.resolved_by,collection.agent_instance_id FROM tarantula.jobs job JOIN tarantula.config_collections collection ON collection.job_id=job.id WHERE job.id=$1",
+    )
+    .bind(&job)
+    .fetch_one(&mut *s.env.owner().await)
+    .await
+    .unwrap();
+    assert_eq!(resolved_by, None, "no person decided, and none is recorded");
+    assert_eq!(agent, s.agent);
+    assert!(
+        s.env
+            .audit(&s.org)
+            .await
+            .iter()
+            .any(|(action, details)| action == "job.late_report" && details["job_id"] == json!(job))
+    );
+    // Once, and nothing is offered again.
+    assert_eq!(
+        s.finish(&job, token, Outcome::Completed, "collected", Some(&report))
+            .await,
+        Reply::Stale
+    );
+    for _ in 0..2 {
+        assert!(s.poll().await.unwrap().is_empty());
+    }
+    assert_eq!(
+        s.count(
+            "SELECT count(*) FROM tarantula.config_versions WHERE asset_id=$1",
+            &[&asset]
+        )
+        .await,
+        1
+    );
+}
+
+#[tokio::test]
+async fn a_late_result_is_refused_when_a_person_decided_or_another_execution_began() {
+    let Some(s) = scene_with(short_lease()).await else {
+        return;
+    };
+    let document = doc("late-2");
+    // A person decided the job is cancelled: the report of the old execution does not reopen it.
+    let asset = s.served_asset(&s.agent).await;
+    let (job, token) = s.uncertain(&asset).await;
+    s.resolve(&job, jobs::Resolution::Cancelled).await;
+    let report = success_payload(&asset, &job, 1, common::now() as i64, &s.model, &document);
+    assert_eq!(
+        s.finish(&job, token, Outcome::Completed, "collected", Some(&report))
+            .await,
+        Reply::Stale
+    );
+    assert_eq!(s.state(&job).await, "cancelled");
+    // A person asked for a new attempt, and it was handed out (token + 1): the old execution's token
+    // is not the job's any more.
+    let asset = s.served_asset(&s.agent).await;
+    let (job, token) = s.uncertain(&asset).await;
+    s.resolve(&job, jobs::Resolution::Retry).await;
+    let offer = s.poll().await.unwrap();
+    assert_eq!(offer.len(), 1);
+    assert_eq!(offer[0].fencing_token, token + 1);
+    let report = success_payload(&asset, &job, 1, common::now() as i64, &s.model, &document);
+    assert_eq!(
+        s.finish(&job, token, Outcome::Completed, "collected", Some(&report))
+            .await,
+        Reply::Stale
+    );
+    assert_eq!(s.state(&job).await, "dispatched");
+    assert_eq!(s.progress(&job, token, 10).await, Reply::Stale);
+}
+
+#[tokio::test]
+async fn a_job_is_never_started_after_the_authorization_it_was_accepted_with() {
+    let Some(s) = scene().await else { return };
+    let asset = s.served_asset(&s.agent).await;
+    let job = s.accept(&asset, 2).await;
+    let token = s.poll().await.unwrap()[0].fencing_token;
+    tokio::time::sleep(Duration::from_millis(2_300)).await;
+    // The lease (120 s) is alive; the authorization is not: the start is refused, the equipment untouched.
+    assert_eq!(s.start(&job, token).await, Reply::Expired);
+    assert_eq!(s.state(&job).await, "dispatched");
+    // Second layer: the database refuses the transition itself, whoever asks (even the owner).
+    let mut tx = s.env.owner().await;
+    let refused = sqlx::query("UPDATE tarantula.jobs SET state='running' WHERE id=$1")
+        .bind(&job)
+        .execute(&mut *tx)
+        .await;
+    let code = refused
+        .as_ref()
+        .err()
+        .and_then(|e| e.as_database_error())
+        .and_then(|e| e.code().map(|c| c.to_string()));
+    assert_eq!(code.as_deref(), Some("42501"), "{refused:?}");
+    drop(tx);
+    // A job that is still valid starts as always.
+    let valid_asset = s.served_asset(&s.agent).await;
+    let (_, _) = s.running(&valid_asset).await;
+}
+
+#[tokio::test]
+async fn a_cancellation_nobody_answered_closes_the_job_when_its_lease_ends() {
+    let Some(s) = scene_with(short_lease()).await else {
+        return;
+    };
+    let asset = s.served_asset(&s.agent).await;
+    let job = s.accept(&asset, 3600).await;
+    let token = s.poll().await.unwrap()[0].fencing_token;
+    // Handed out, so the cancellation is only requested; the AGENT never answers.
+    let mut tx = s.env.runtime_tx(&s.operator, false, &s.org).await;
+    assert_eq!(
+        jobs::cancel(&mut tx, &s.org, &job, &s.operator.id).await,
+        Ok(jobs::CancelOutcome::Requested)
+    );
+    tx.commit().await.unwrap();
+    dispatch::sweep(&s.env.db.runtime, 100).await.unwrap();
+    assert_eq!(
+        s.state(&job).await,
+        "dispatched",
+        "the lease is alive: the AGENT may still answer"
+    );
+    tokio::time::sleep(LEASE_WAIT).await;
+    // (The pass is global: another suite's pass may have closed it first, so the state is what counts.)
+    dispatch::sweep(&s.env.db.runtime, 100).await.unwrap();
+    let (state, _, _, reason, _) = s.job(&job).await;
+    assert_eq!(
+        (state.as_str(), reason.as_deref()),
+        ("cancelled", Some("cancel_unanswered"))
+    );
+    // It cannot start any more, and the asset is free for a new collection.
+    assert_eq!(s.start(&job, token).await, Reply::Stale);
+    s.accept(&asset, 3600).await;
+}
+
+#[tokio::test]
+async fn a_run_has_a_ceiling_and_the_lease_is_not_renewed_past_it() {
+    let Some(s) = scene().await else { return };
+    let asset = s.served_asset(&s.agent).await;
+    let (job, token) = s.running(&asset).await;
+    assert!(matches!(
+        s.progress(&job, token, 10).await,
+        Reply::Ok { .. }
+    ));
+    // The run began two hours ago (the owner winds the clock of the row back).
+    let mut tx = s.env.owner().await;
+    sqlx::query("UPDATE tarantula.jobs SET started_at=started_at-interval '2 hours' WHERE id=$1")
+        .bind(&job)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    // A renewal (what a `Pending` report would ask for forever) is refused: the AGENT stops.
+    assert_eq!(s.progress(&job, token, 20).await, Reply::Expired);
+    // The supervisor makes it uncertain although the lease is alive; the retry waits for that lease.
+    dispatch::sweep(&s.env.db.runtime, 100).await.unwrap();
+    assert_eq!(s.state(&job).await, "uncertain");
+    let waits: bool = sqlx::query_scalar(
+        "SELECT retry_not_before>clock_timestamp() FROM tarantula.jobs WHERE id=$1",
+    )
+    .bind(&job)
+    .fetch_one(&mut *s.env.owner().await)
+    .await
+    .unwrap();
+    assert!(waits, "the holder may still be acting until its lease ends");
+    assert!(s.env.audit(&s.org).await.iter().any(
+        |(action, details)| action == "job.uncertain" && details["evidence"] == "max_duration"
+    ));
+}
+
+#[tokio::test]
+async fn the_audit_trail_takes_no_invented_job_ids() {
+    let Some(s) = scene().await else { return };
+    let asset = s.served_asset(&s.agent).await;
+    let (job, token) = s.running(&asset).await;
+    let before = s.stale_reports().await;
+    // A job that does not exist, one of nobody's, and an id no column could hold.
+    assert_eq!(
+        s.finish("not-a-job", 1, Outcome::Failed, "x", None).await,
+        Reply::Stale
+    );
+    let long = "j".repeat(65);
+    assert_eq!(
+        s.finish(&long, 1, Outcome::Failed, "x", None).await,
+        Reply::Rejected
+    );
+    assert_eq!(s.start(&long, 1).await, Reply::Rejected);
+    assert_eq!(s.progress(&long, 1, 1).await, Reply::Rejected);
+    let sibling = s.env.agent(&s.org).await;
+    assert_eq!(
+        s.finish_as(&sibling, &job, token, Outcome::Failed, None)
+            .await,
+        Reply::Stale
+    );
+    assert_eq!(s.stale_reports().await, before, "no trace of any of them");
+    // The holder with an old token does leave one.
+    assert_eq!(
+        s.finish(&job, token + 5, Outcome::Failed, "x", None).await,
+        Reply::Stale
+    );
+    assert_eq!(s.stale_reports().await, before + 1);
+    assert!(
+        dispatch::issue_ticket(
+            &s.env.db.runtime,
+            &s.channel.config,
+            &s.session(),
+            &s.org,
+            &TicketAsk {
+                job_id: &long,
+                fencing_token: 1,
+                representation: "raw",
+                sha256: sha(b"x"),
+                size: 1,
+            },
+        )
+        .await
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn the_guard_of_a_job_holds_even_against_the_owner_of_the_schema() {
+    let Some(s) = scene().await else { return };
+    let asset = s.served_asset(&s.agent).await;
+    let job = s.accept(&asset, 3600).await;
+    let mut tx = s.env.owner().await;
+    for (sql, why) in [
+        (
+            "UPDATE tarantula.jobs SET asset_id='x' WHERE id=$1",
+            "the asset is fixed",
+        ),
+        (
+            "UPDATE tarantula.jobs SET authorized_until=authorized_until+interval '1 day' WHERE id=$1",
+            "the validity is the authorization's",
+        ),
+        (
+            "UPDATE tarantula.jobs SET grant_id='g' WHERE id=$1",
+            "the grant is fixed",
+        ),
+        (
+            "UPDATE tarantula.jobs SET collection_id=NULL WHERE id=$1",
+            "the collection is fixed",
+        ),
+        (
+            "UPDATE tarantula.jobs SET agent_instance_id=decode(repeat('ab',16),'hex') WHERE id=$1",
+            "the AGENT changes only at a dispatch",
+        ),
+        (
+            "UPDATE tarantula.jobs SET closed_reason='authorization_expired' WHERE id=$1",
+            "a reason comes with a cancellation",
+        ),
+    ] {
+        sqlx::query("SAVEPOINT guard")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let refused = sqlx::query(sql).bind(&job).execute(&mut *tx).await;
+        let code = refused
+            .as_ref()
+            .err()
+            .and_then(|e| e.as_database_error())
+            .and_then(|e| e.code().map(|c| c.to_string()));
+        assert_eq!(code.as_deref(), Some("42501"), "{why}: {refused:?}");
+        sqlx::query("ROLLBACK TO SAVEPOINT guard")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn only_the_unique_rule_of_open_collections_is_a_conflict() {
+    let Some(s) = scene().await else { return };
+    let asset = s.served_asset(&s.agent).await;
+    s.accept(&asset, 3600).await;
+    let mut tx = s.env.runtime_tx(&s.operator, false, &s.org).await;
+    let collection: String = sqlx::query_scalar(
+        "INSERT INTO tarantula.collection_requests(organization_id,requested_by,mode,request,model_sha256,flow,asset_count) VALUES ($1,$2,'asset','{}'::jsonb,$3,'dump',1) RETURNING id",
+    )
+    .bind(&s.org)
+    .bind(&s.operator.id)
+    .bind(s.model.as_slice())
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    let payload = json!({"flow": "dump"});
+    sqlx::query("SAVEPOINT attempt")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let second = dispatch::accept_collection_job(
+        &mut tx,
+        &granted(),
+        &s.org,
+        &s.operator.id,
+        &NewCollectionJob {
+            asset_id: &asset,
+            collection_id: &collection,
+            authorized_until_unix: common::now() as i64 + 60,
+            grant_id: None,
+            payload: &payload,
+        },
+    )
+    .await;
+    assert_eq!(second.map(|_| ()), Err(jobs::JobError::Conflict));
+    sqlx::query("ROLLBACK TO SAVEPOINT attempt")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    // Any other refusal is not "somebody was faster": a payload that is not an object, here.
+    let other = s.served_asset(&s.agent).await;
+    let refused = dispatch::accept_collection_job(
+        &mut tx,
+        &granted(),
+        &s.org,
+        &s.operator.id,
+        &NewCollectionJob {
+            asset_id: &other,
+            collection_id: &collection,
+            authorized_until_unix: common::now() as i64 + 60,
+            grant_id: None,
+            payload: &json!([1]),
+        },
+    )
+    .await;
+    assert_eq!(refused.map(|_| ()), Err(jobs::JobError::Invalid("payload")));
 }

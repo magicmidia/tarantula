@@ -27,7 +27,7 @@ use std::{
 };
 
 use ring::digest::{SHA256, digest};
-use serde_json::{Value, json};
+use serde_json::json;
 use sqlx::{PgPool, postgres::PgPoolOptions};
 use tarantula_agent::{
     collector::host_keys::{HostKeyPolicy, KeyState, known_keys},
@@ -433,6 +433,26 @@ async fn agent_with(
     offset_seconds: i64,
     log: Logger,
 ) -> Agent {
+    agent_synchronizing_every(
+        world,
+        organizations,
+        guard,
+        offset_seconds,
+        log,
+        Duration::from_secs(1),
+    )
+    .await
+}
+
+/// The same, with the interval at which its sessions happen (what the lease has to outlive).
+async fn agent_synchronizing_every(
+    world: &World,
+    organizations: &[&str],
+    guard: Option<Arc<StorageGuard>>,
+    offset_seconds: i64,
+    log: Logger,
+    sync_interval: Duration,
+) -> Agent {
     let key = PackageSigner::from_seed(&[SEED; 32]).unwrap().public_key();
     let time = clock_at(offset_seconds);
     let mut stores = Vec::new();
@@ -473,6 +493,7 @@ async fn agent_with(
         log,
     );
     config.lease_margin = Duration::from_secs(2);
+    config.sync_interval = sync_interval;
     Agent {
         stores,
         jobs: JobSync::new(config),
@@ -536,13 +557,13 @@ where
 // The SERVER's data
 // ---------------------------------------------------------------------------------------------
 
-fn model_document(kind: &str) -> Vec<u8> {
+fn model_document(kind: &str, port: u16) -> Vec<u8> {
     let document = match kind {
         "ssh" => json!({
             "schema": "tarantula.model/v1",
             "id": format!("w1-mikrotik-{}", random_hex()),
             "identity": {"vendor": "MikroTik", "platform": "RouterOS", "family": "routerboard"},
-            "transports": [{"kind": "ssh", "port": 22}],
+            "transports": [{"kind": "ssh", "port": port}],
             "session_init": [{"op": "expect", "pattern": "\\[[A-Za-z0-9_-]+@[A-Za-z0-9_-]+\\] > ?$", "timeout_ms": 10000}],
             "flows": {"dump": {"transport": "ssh", "capability": "config.collect", "steps": [
                 {"op": "send", "text": "/export"},
@@ -555,7 +576,7 @@ fn model_document(kind: &str) -> Vec<u8> {
             "schema": "tarantula.model/v1",
             "id": format!("w1-fake-{}", random_hex()),
             "identity": {"vendor": "Fake", "platform": "FakeOS", "family": "fake"},
-            "transports": [{"kind": "telnet", "port": 23}],
+            "transports": [{"kind": "telnet", "port": port}],
             "session_init": [{"op": "expect", "pattern": "fake# ?$", "timeout_ms": 5000}],
             "flows": {"dump": {"transport": "telnet", "capability": "config.collect", "steps": [
                 {"op": "send", "text": "show config"},
@@ -570,7 +591,7 @@ fn model_document(kind: &str) -> Vec<u8> {
             "schema": "tarantula.model/v1",
             "id": format!("w1-rest-{}", random_hex()),
             "identity": {"vendor": "Fortinet", "platform": "FortiOS", "family": "fortigate"},
-            "transports": [{"kind": "rest", "allowed_path_prefixes": ["/api/v2/monitor"]}],
+            "transports": [{"kind": "rest", "port": port, "allowed_path_prefixes": ["/api/v2/monitor"]}],
             "flows": {"dump": {"transport": "rest", "capability": "config.collect", "steps": [
                 {"op": "request", "path": "/api/v2/monitor/system/status", "capture": "config"}
             ]}},
@@ -584,14 +605,33 @@ fn model_document(kind: &str) -> Vec<u8> {
         .canonical
 }
 
-async fn publish_model(world: &World, kind: &str) -> [u8; 32] {
-    let document = model_document(kind);
+async fn publish_model(world: &World, kind: &str, port: u16) -> [u8; 32] {
+    let document = model_document(kind, port);
     sqlx::query("SELECT * FROM tarantula.publish_device_model_console($1, NULL)")
         .bind(&document)
         .execute(&world.db.migration)
         .await
         .expect("publish a model");
     digest(&SHA256, &document).as_ref().try_into().unwrap()
+}
+
+/// An administrator approves the TLS anchor of the asset for the address it has now.
+async fn approve_rest_trust(world: &World, organization: &str, asset: &str, pin_hex: &str) {
+    let mut tx = world.db.migration.begin().await.unwrap();
+    sqlx::query("SELECT set_config('tarantula.user_id',$1,true)")
+        .bind(&world.user)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO tarantula.asset_rest_trust(organization_id,asset_id,certificate_sha256,bound_ip,approved_by) SELECT organization_id,id,decode($3,'hex'),management_ip,$4 FROM tarantula.assets WHERE organization_id=$1 AND id=$2")
+        .bind(organization)
+        .bind(asset)
+        .bind(pin_hex)
+        .bind(&world.user)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
 }
 
 /// An asset on loopback that the AGENT serves (an active status schedule).
@@ -662,7 +702,6 @@ async fn accept_job(
     organization: &str,
     asset: &str,
     model: &[u8; 32],
-    extra: Value,
     seconds: i64,
 ) -> String {
     let mut tx = world.db.migration.begin().await.unwrap();
@@ -681,14 +720,11 @@ async fn accept_job(
     .fetch_one(&mut *tx)
     .await
     .unwrap();
-    let mut payload = json!({
+    let payload = json!({
         "model_sha256": hex(model),
         "flow": "dump",
         "asset_id": asset,
     });
-    for (name, value) in extra.as_object().unwrap() {
-        payload[name] = value.clone();
-    }
     let receipt = dispatch::accept_collection_job(
         &mut tx,
         &Granted::by(&Access {
@@ -730,7 +766,7 @@ async fn count(world: &World, sql: &'static str, binds: &[&str]) -> i64 {
 /// Every row, log line and artifact that could hold the secret.
 async fn nothing_leaks_the_secret(world: &World) {
     let rows: Vec<String> = sqlx::query_scalar(
-        "SELECT payload::text FROM tarantula.outbox UNION ALL SELECT details::text FROM tarantula.audit_events UNION ALL SELECT payload::text FROM tarantula.jobs UNION ALL SELECT request::text FROM tarantula.collection_requests",
+        "SELECT payload::text FROM tarantula.outbox UNION ALL SELECT details::text FROM tarantula.audit_events UNION ALL SELECT payload::text FROM tarantula.jobs UNION ALL SELECT request::text FROM tarantula.collection_requests UNION ALL SELECT row_to_json(job)::text FROM tarantula.jobs job UNION ALL SELECT row_to_json(fact)::text FROM tarantula.asset_facts fact UNION ALL SELECT row_to_json(collection)::text FROM tarantula.config_collections collection UNION ALL SELECT row_to_json(version)::text FROM tarantula.config_versions version UNION ALL SELECT row_to_json(artifact)::text FROM tarantula.config_artifacts artifact",
     )
     .fetch_all(&world.db.migration)
     .await
@@ -797,11 +833,6 @@ async fn approve_host_key(world: &World, organization: &str, asset: &str, port: 
         .await
         .unwrap();
     tx.commit().await.unwrap();
-}
-
-/// Port of the asset's address: the persona listens on loopback with its own port, so the job names it.
-fn port_of(port: u16) -> Value {
-    json!({ "port": port })
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -891,8 +922,8 @@ impl Drop for Device {
 
 /// An organization whose only asset is a Telnet "device" the AGENT serves: both switches on, a
 /// credential and the model. Returns the asset and the model.
-async fn telnet_asset(world: &World, organization: &str) -> (String, [u8; 32]) {
-    let model = publish_model(world, "telnet").await;
+async fn telnet_asset(world: &World, organization: &str, port: u16) -> (String, [u8; 32]) {
+    let model = publish_model(world, "telnet", port).await;
     let asset = served_asset(world, organization, &world.agent_id).await;
     sqlx::query("INSERT INTO tarantula.organization_transport_policy(organization_id,telnet_enabled) VALUES ($1,true) ON CONFLICT (organization_id) DO NOTHING")
         .bind(organization)
@@ -930,7 +961,7 @@ async fn a_collection_runs_end_to_end_over_ssh_and_enters_the_history() {
     let Some(world) = world(test_dispatch()).await else {
         return;
     };
-    let model = publish_model(&world, "ssh").await;
+    let model = publish_model(&world, "ssh", PORT_FORTIOS_SSH).await;
     let asset = served_asset(&world, &world.org, &world.agent_id).await;
     approve_host_key(&world, &world.org, &asset, PORT_FORTIOS_SSH).await;
     credential(
@@ -945,15 +976,7 @@ async fn a_collection_runs_end_to_end_over_ssh_and_enters_the_history() {
         ),
     )
     .await;
-    let job = accept_job(
-        &world,
-        &world.org,
-        &asset,
-        &model,
-        port_of(PORT_FORTIOS_SSH),
-        3600,
-    )
-    .await;
+    let job = accept_job(&world, &world.org, &asset, &model, 3600).await;
     let agent = agent(&world, &[&world.org]).await;
 
     // Session 1: the package arrives, the credential is delivered through the session, the job is
@@ -1034,7 +1057,7 @@ async fn a_collection_runs_over_rest_with_the_pinned_certificate() {
     let Some(world) = world(test_dispatch()).await else {
         return;
     };
-    let model = publish_model(&world, "rest").await;
+    let model = publish_model(&world, "rest", PORT_FORTIOS_REST).await;
     let asset = served_asset(&world, &world.org, &world.agent_id).await;
     let runtime = std::path::PathBuf::from(env::var("TARANTULA_LAB_SIM_RUNTIME").unwrap());
     let pem = std::fs::read(runtime.join("pki").join("server.crt")).expect("the lab certificate");
@@ -1049,15 +1072,16 @@ async fn a_collection_runs_over_rest_with_the_pinned_certificate() {
         &format!(r#"{{"token":"{}"}}"#, token.as_str()),
     )
     .await;
-    let job = accept_job(
+    // The anchor is data of the ASSET, approved by an administrator for its address; the request
+    // carries none (A1).
+    approve_rest_trust(
         &world,
         &world.org,
         &asset,
-        &model,
-        json!({"port": PORT_FORTIOS_REST, "rest_tls_sha256": hex(digest(&SHA256, &leaf).as_ref())}),
-        3600,
+        &hex(digest(&SHA256, &leaf).as_ref()),
     )
     .await;
+    let job = accept_job(&world, &world.org, &asset, &model, 3600).await;
     let agent = agent(&world, &[&world.org]).await;
     agent.sync(&world).await;
     until("the REST collection to end", 40, || async {
@@ -1093,15 +1117,8 @@ async fn a_collection_runs_over_rest_with_the_pinned_certificate() {
         &format!(r#"{{"token":"{}"}}"#, token.as_str()),
     )
     .await;
-    let wrong = accept_job(
-        &world,
-        &world.org,
-        &other,
-        &model,
-        json!({"port": PORT_FORTIOS_REST, "rest_tls_sha256": "ab".repeat(32)}),
-        3600,
-    )
-    .await;
+    approve_rest_trust(&world, &world.org, &other, &"ab".repeat(32)).await;
+    let wrong = accept_job(&world, &world.org, &other, &model, 3600).await;
     agent.sync(&world).await;
     until("the impostor to be refused", 40, || async {
         agent
@@ -1121,6 +1138,29 @@ async fn a_collection_runs_over_rest_with_the_pinned_certificate() {
         .await,
         0
     );
+    // An asset with NO approved anchor (an operator moved its address, or nobody approved one) is never
+    // collected over "any certificate": the job fails early with a code the person can read, and the
+    // credential is not even asked for.
+    let bare = served_asset(&world, &world.org, &world.agent_id).await;
+    credential(
+        &world,
+        &world.org,
+        &bare,
+        "https_token",
+        None,
+        &format!(r#"{{"token":"{}"}}"#, token.as_str()),
+    )
+    .await;
+    let unanchored = accept_job(&world, &world.org, &bare, &model, 3600).await;
+    agent.sync(&world).await;
+    assert_eq!(job_state(&world, &unanchored).await, "failed");
+    let failure: Option<String> =
+        sqlx::query_scalar("SELECT failure_code FROM tarantula.jobs WHERE id=$1")
+            .bind(&unanchored)
+            .fetch_one(&world.db.migration)
+            .await
+            .unwrap();
+    assert_eq!(failure.as_deref(), Some("rest_trust_missing"));
     world.shutdown().await;
 }
 
@@ -1168,7 +1208,7 @@ async fn a_rejected_password_is_a_visible_failure_and_a_missing_credential_too()
     let Some(world) = world(test_dispatch()).await else {
         return;
     };
-    let model = publish_model(&world, "ssh").await;
+    let model = publish_model(&world, "ssh", PORT_FORTIOS_SSH).await;
     // 1. The device refuses the password.
     let asset = served_asset(&world, &world.org, &world.agent_id).await;
     approve_host_key(&world, &world.org, &asset, PORT_FORTIOS_SSH).await;
@@ -1181,26 +1221,10 @@ async fn a_rejected_password_is_a_visible_failure_and_a_missing_credential_too()
         &format!(r#"{{"password":"{SECRET}"}}"#),
     )
     .await;
-    let rejected = accept_job(
-        &world,
-        &world.org,
-        &asset,
-        &model,
-        port_of(PORT_FORTIOS_SSH),
-        3600,
-    )
-    .await;
+    let rejected = accept_job(&world, &world.org, &asset, &model, 3600).await;
     // 2. No credential is linked at all.
     let bare = served_asset(&world, &world.org, &world.agent_id).await;
-    let missing = accept_job(
-        &world,
-        &world.org,
-        &bare,
-        &model,
-        port_of(PORT_FORTIOS_SSH),
-        3600,
-    )
-    .await;
+    let missing = accept_job(&world, &world.org, &bare, &model, 3600).await;
     let agent = agent(&world, &[&world.org]).await;
     agent.sync(&world).await;
     until("both failures", 40, || async {
@@ -1250,19 +1274,11 @@ async fn a_server_that_is_away_keeps_the_job_pending_and_the_result_waits_in_the
         return;
     };
     let device = device(Behavior::Answer).await;
-    let (asset, model) = telnet_asset(&world, &world.org).await;
+    let (asset, model) = telnet_asset(&world, &world.org, device.port).await;
     let agent = agent(&world, &[&world.org]).await;
 
     // The job is accepted while the AGENT is nowhere: it waits, visibly, and is not failed.
-    let job = accept_job(
-        &world,
-        &world.org,
-        &asset,
-        &model,
-        port_of(device.port),
-        3600,
-    )
-    .await;
+    let job = accept_job(&world, &world.org, &asset, &model, 3600).await;
     assert_eq!(job_state(&world, &job).await, "accepted");
     assert_eq!(
         device.connections.load(Ordering::SeqCst),
@@ -1325,16 +1341,8 @@ async fn an_agent_gone_quiet_stops_by_itself_and_the_job_is_never_repeated() {
         return;
     };
     let device = device(Behavior::Hang).await;
-    let (asset, model) = telnet_asset(&world, &world.org).await;
-    let job = accept_job(
-        &world,
-        &world.org,
-        &asset,
-        &model,
-        port_of(device.port),
-        3600,
-    )
-    .await;
+    let (asset, model) = telnet_asset(&world, &world.org, device.port).await;
+    let job = accept_job(&world, &world.org, &asset, &model, 3600).await;
     let agent = agent(&world, &[&world.org]).await;
     agent.sync(&world).await;
     assert_eq!(job_state(&world, &job).await, "running");
@@ -1389,16 +1397,8 @@ async fn an_agent_that_restarts_in_the_middle_closes_the_job_as_uncertain() {
         return;
     };
     let device = device(Behavior::Hang).await;
-    let (asset, model) = telnet_asset(&world, &world.org).await;
-    let job = accept_job(
-        &world,
-        &world.org,
-        &asset,
-        &model,
-        port_of(device.port),
-        3600,
-    )
-    .await;
+    let (asset, model) = telnet_asset(&world, &world.org, device.port).await;
+    let job = accept_job(&world, &world.org, &asset, &model, 3600).await;
     let first = agent(&world, &[&world.org]).await;
     first.sync(&world).await;
     until("the device to be reached", 10, || async {
@@ -1429,16 +1429,8 @@ async fn losing_the_lease_stops_the_collection_and_its_result_never_enters() {
         return;
     };
     let device = device(Behavior::Delay(Duration::from_secs(4))).await;
-    let (asset, model) = telnet_asset(&world, &world.org).await;
-    let job = accept_job(
-        &world,
-        &world.org,
-        &asset,
-        &model,
-        port_of(device.port),
-        3600,
-    )
-    .await;
+    let (asset, model) = telnet_asset(&world, &world.org, device.port).await;
+    let job = accept_job(&world, &world.org, &asset, &model, 3600).await;
     let agent = agent(&world, &[&world.org]).await;
     agent.sync(&world).await;
     until("the device to be reached", 10, || async {
@@ -1453,7 +1445,21 @@ async fn losing_the_lease_stops_the_collection_and_its_result_never_enters() {
         .unwrap();
     dispatch::sweep(&world.db.runtime, 100).await.unwrap();
     assert_eq!(job_state(&world, &job).await, "uncertain");
-    // The next session renews and is told STALE: the executor stops, its answer is dropped.
+    // The next session renews and is told the lease is gone (it may still deliver what it has, but a
+    // collection in progress has no lease to run under): the executor stops, and the session after that
+    // finds the SERVER does not take an "uncertain" answer for a job that is already uncertain.
+    agent.sync(&world).await;
+    until("the connection to be closed", 10, || async {
+        device.closed.load(Ordering::SeqCst) == 1
+    })
+    .await;
+    until("the local result", 10, || async {
+        agent
+            .local_job(0, &job)
+            .await
+            .is_some_and(|local| local.state == "collected")
+    })
+    .await;
     agent.sync(&world).await;
     until("the local job to stop", 15, || async {
         agent
@@ -1494,16 +1500,8 @@ async fn a_cancellation_reaches_the_collection_in_progress() {
         return;
     };
     let device = device(Behavior::Hang).await;
-    let (asset, model) = telnet_asset(&world, &world.org).await;
-    let job = accept_job(
-        &world,
-        &world.org,
-        &asset,
-        &model,
-        port_of(device.port),
-        3600,
-    )
-    .await;
+    let (asset, model) = telnet_asset(&world, &world.org, device.port).await;
+    let job = accept_job(&world, &world.org, &asset, &model, 3600).await;
     let agent = agent(&world, &[&world.org]).await;
     agent.sync(&world).await;
     until("the device to be reached", 10, || async {
@@ -1558,16 +1556,8 @@ async fn suspending_the_organization_does_not_stop_work_already_in_flight() {
         return;
     };
     let device = device(Behavior::Delay(Duration::from_secs(2))).await;
-    let (asset, model) = telnet_asset(&world, &world.org).await;
-    let job = accept_job(
-        &world,
-        &world.org,
-        &asset,
-        &model,
-        port_of(device.port),
-        3600,
-    )
-    .await;
+    let (asset, model) = telnet_asset(&world, &world.org, device.port).await;
+    let job = accept_job(&world, &world.org, &asset, &model, 3600).await;
     let agent = agent(&world, &[&world.org]).await;
     agent.sync(&world).await;
     until("the device to be reached", 10, || async {
@@ -1628,26 +1618,10 @@ async fn two_organizations_on_one_agent_never_touch_each_other() {
         .unwrap();
     let first_device = device(Behavior::Answer).await;
     let second_device = device(Behavior::Answer).await;
-    let (asset_a, model) = telnet_asset(&world, &world.org).await;
-    let (asset_b, _) = telnet_asset(&world, &other).await;
-    let job_a = accept_job(
-        &world,
-        &world.org,
-        &asset_a,
-        &model,
-        port_of(first_device.port),
-        3600,
-    )
-    .await;
-    let job_b = accept_job(
-        &world,
-        &other,
-        &asset_b,
-        &model,
-        port_of(second_device.port),
-        3600,
-    )
-    .await;
+    let (asset_a, model) = telnet_asset(&world, &world.org, first_device.port).await;
+    let (asset_b, model_b) = telnet_asset(&world, &other, second_device.port).await;
+    let job_a = accept_job(&world, &world.org, &asset_a, &model, 3600).await;
+    let job_b = accept_job(&world, &other, &asset_b, &model_b, 3600).await;
     let agent = agent(&world, &[&world.org, &other]).await;
     agent.sync(&world).await;
     until("both collections", 20, || async {
@@ -1707,16 +1681,8 @@ async fn a_full_disk_is_a_visible_failure_and_nothing_is_lost_or_pretended() {
         return;
     };
     let device = device(Behavior::Answer).await;
-    let (asset, model) = telnet_asset(&world, &world.org).await;
-    let job = accept_job(
-        &world,
-        &world.org,
-        &asset,
-        &model,
-        port_of(device.port),
-        3600,
-    )
-    .await;
+    let (asset, model) = telnet_asset(&world, &world.org, device.port).await;
+    let job = accept_job(&world, &world.org, &asset, &model, 3600).await;
     // The volume of the AGENT is nearly full: the guard pauses new work (DEC-025).
     let meter = ManualSpaceMeter::new(100 * MIB, MIB);
     let volume = tempfile::tempdir().unwrap();
@@ -1776,16 +1742,8 @@ async fn a_corrupted_local_artifact_fails_the_job_instead_of_looping_on_the_netw
         return;
     };
     let device = device(Behavior::Answer).await;
-    let (asset, model) = telnet_asset(&world, &world.org).await;
-    let job = accept_job(
-        &world,
-        &world.org,
-        &asset,
-        &model,
-        port_of(device.port),
-        3600,
-    )
-    .await;
+    let (asset, model) = telnet_asset(&world, &world.org, device.port).await;
+    let job = accept_job(&world, &world.org, &asset, &model, 3600).await;
     let agent = agent(&world, &[&world.org]).await;
     agent.sync(&world).await;
     until("the collection to end", 20, || async {
@@ -1826,6 +1784,15 @@ async fn a_corrupted_local_artifact_fails_the_job_instead_of_looping_on_the_netw
         0
     );
     assert_eq!(agent.local_job(0, &job).await.unwrap().state, "reported");
+    // The job failed and is closed: the copies that could never be sent are not "pending" results.
+    agent.sync(&world).await;
+    assert!(
+        tarantula_agent::artifact_store::ArtifactStore::new(&agent.stores[0])
+            .pending()
+            .await
+            .unwrap()
+            .is_empty()
+    );
     world.shutdown().await;
 }
 
@@ -1840,23 +1807,15 @@ async fn the_agent_checks_its_own_package_and_the_authorization_before_touching_
     };
     let device_a = device(Behavior::Answer).await;
     let device_b = device(Behavior::Answer).await;
-    let (asset_a, model) = telnet_asset(&world, &world.org).await;
-    let (asset_b, _) = telnet_asset(&world, &world.org).await;
+    let (asset_a, model) = telnet_asset(&world, &world.org, device_a.port).await;
+    let (asset_b, model_b) = telnet_asset(&world, &world.org, device_b.port).await;
     // A first session installs the package (45 days of validity) while there is no job.
     agent(&world, &[&world.org]).await.sync(&world).await;
 
     // 1. An AGENT whose trusted clock is 50 days ahead: its package has expired. The SERVER still
     //    offers the job (authorized for 90 days), and the AGENT neither starts it nor touches the
     //    device. Nothing is failed: the cause is the AGENT's own state and the lease will lapse.
-    let waits = accept_job(
-        &world,
-        &world.org,
-        &asset_a,
-        &model,
-        port_of(device_a.port),
-        90 * 86_400,
-    )
-    .await;
+    let waits = accept_job(&world, &world.org, &asset_a, &model, 90 * 86_400).await;
     let late = agent_with(&world, &[&world.org], None, 50 * 86_400, Logger::stderr()).await;
     late.sync(&world).await;
     assert_eq!(
@@ -1870,15 +1829,7 @@ async fn the_agent_checks_its_own_package_and_the_authorization_before_touching_
     // 2. An AGENT two hours ahead with a valid package: a job accepted for one hour has, by the
     //    AGENT's trusted time, no authorization left. It FAILS, visibly, without the device being
     //    reached.
-    let expired = accept_job(
-        &world,
-        &world.org,
-        &asset_b,
-        &model,
-        port_of(device_b.port),
-        3600,
-    )
-    .await;
+    let expired = accept_job(&world, &world.org, &asset_b, &model_b, 3600).await;
     let ahead = agent_with(&world, &[&world.org], None, 7_200, Logger::stderr()).await;
     ahead.sync(&world).await;
     assert_eq!(job_state(&world, &expired).await, "failed");
@@ -1905,16 +1856,8 @@ async fn no_secret_reaches_the_log_the_local_table_or_the_server_rows() {
         return;
     };
     let device = device(Behavior::Answer).await;
-    let (asset, model) = telnet_asset(&world, &world.org).await;
-    let job = accept_job(
-        &world,
-        &world.org,
-        &asset,
-        &model,
-        port_of(device.port),
-        3600,
-    )
-    .await;
+    let (asset, model) = telnet_asset(&world, &world.org, device.port).await;
+    let job = accept_job(&world, &world.org, &asset, &model, 3600).await;
     let (log, buffer) = Logger::memory();
     let agent = agent_with(&world, &[&world.org], None, 0, log).await;
     agent.sync(&world).await;
@@ -1932,6 +1875,30 @@ async fn no_secret_reaches_the_log_the_local_table_or_the_server_rows() {
         !report.contains(SECRET),
         "the report carries hashes and facts, never the password"
     );
+    // The content of the artifacts, too. The raw copy is the device's own text (this device prints
+    // the password, so the scan is not vacuous); the sanitized copy is what the SERVER keeps.
+    let artifacts = tarantula_agent::artifact_store::ArtifactStore::new(&agent.stores[0]);
+    let mut sanitized_seen = false;
+    for id in local.artifacts.iter().flatten() {
+        let stored = artifacts.get(id).await.unwrap().unwrap();
+        let mut reader = artifacts.open(&stored).unwrap();
+        let mut content = Vec::new();
+        while let Some(block) = reader.next_block().unwrap() {
+            content.extend_from_slice(&block);
+        }
+        let text = String::from_utf8_lossy(&content);
+        // The device prints the password in its configuration: none of the three copies keeps it (the
+        // AGENT masks the credential it used), and the sanitized one is a real configuration.
+        assert!(
+            !text.contains(SECRET),
+            "{} copy hides the password",
+            stored.representation.as_str()
+        );
+        if stored.representation.as_str() == "sanitized" {
+            sanitized_seen = text.contains("hostname fake-1");
+        }
+    }
+    assert!(sanitized_seen);
     agent.sync(&world).await;
     assert_eq!(job_state(&world, &job).await, "completed");
     let log = String::from_utf8_lossy(&buffer.lock().unwrap()).to_string();
@@ -1950,5 +1917,192 @@ async fn no_secret_reaches_the_log_the_local_table_or_the_server_rows() {
     .await
     .unwrap();
     assert!(size > 0 && sanitized_sha.len() == 32);
+    world.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Review of the Senior (M4, M5 and the interval of the sessions)
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_result_collected_while_the_server_was_away_longer_than_the_lease_is_still_delivered() {
+    let dispatch = DispatchConfig {
+        lease_seconds: 6,
+        ..DispatchConfig::default()
+    };
+    let Some(mut world) = world(dispatch).await else {
+        return;
+    };
+    let device = device(Behavior::Answer).await;
+    let (asset, model) = telnet_asset(&world, &world.org, device.port).await;
+    let job = accept_job(&world, &world.org, &asset, &model, 3600).await;
+    let agent = agent(&world, &[&world.org]).await;
+    agent.sync(&world).await;
+    until("the collection", 20, || async {
+        agent
+            .local_job(0, &job)
+            .await
+            .is_some_and(|local| local.state == "collected")
+    })
+    .await;
+    assert_eq!(
+        agent.local_job(0, &job).await.unwrap().outcome.as_deref(),
+        Some("completed")
+    );
+    // The SERVER is away for longer than the lease: nobody renews, the supervisor makes the job
+    // uncertain (and nothing repeats it).
+    world.stop_server().await;
+    tokio::time::sleep(Duration::from_secs(7)).await;
+    world.start_server_again().await;
+    dispatch::sweep(&world.db.runtime, 100).await.unwrap();
+    assert_eq!(job_state(&world, &job).await, "uncertain");
+    // The AGENT comes back with the result of the one execution it ran: it is delivered and closes the
+    // job, once.
+    agent.sync(&world).await;
+    assert_eq!(job_state(&world, &job).await, "completed");
+    assert_eq!(agent.local_job(0, &job).await.unwrap().state, "reported");
+    assert_eq!(
+        count(
+            &world,
+            "SELECT count(*) FROM tarantula.config_versions WHERE asset_id=$1",
+            &[&asset]
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        count(
+            &world,
+            "SELECT count(*) FROM tarantula.audit_events WHERE organization_id=$1 AND action='job.late_report'",
+            &[&world.org]
+        )
+        .await,
+        1
+    );
+    agent.sync(&world).await;
+    assert_eq!(
+        device.connections.load(Ordering::SeqCst),
+        1,
+        "collected exactly once"
+    );
+    nothing_leaks_the_secret(&world).await;
+    world.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_artifacts_of_jobs_the_server_closed_without_taking_them_do_not_fill_the_disk() {
+    let Some(world) = world(test_dispatch()).await else {
+        return;
+    };
+    let agent = agent(&world, &[&world.org]).await;
+    let mut kept = Vec::new();
+    for _ in 0..3 {
+        let device = device(Behavior::Answer).await;
+        let (asset, model) = telnet_asset(&world, &world.org, device.port).await;
+        let job = accept_job(&world, &world.org, &asset, &model, 3600).await;
+        agent.sync(&world).await;
+        until("the collection", 20, || async {
+            agent
+                .local_job(0, &job)
+                .await
+                .is_some_and(|local| local.state == "collected")
+        })
+        .await;
+        // The artifacts wait for the SERVER (never discarded to make room)...
+        assert_eq!(
+            tarantula_agent::artifact_store::ArtifactStore::new(&agent.stores[0])
+                .pending()
+                .await
+                .unwrap()
+                .len(),
+            3,
+            "pending until the SERVER has closed the job"
+        );
+        // ...but the SERVER takes the job back before they are delivered: the lease is over, the
+        // supervisor makes it uncertain and a person decides it is cancelled.
+        sqlx::query("UPDATE tarantula.jobs SET lease_expires_at=clock_timestamp()-interval '1 second' WHERE id=$1")
+            .bind(&job)
+            .execute(&world.db.migration)
+            .await
+            .unwrap();
+        dispatch::sweep(&world.db.runtime, 100).await.unwrap();
+        assert_eq!(job_state(&world, &job).await, "uncertain");
+        let mut tx = world.db.migration.begin().await.unwrap();
+        sqlx::query("SELECT set_config('tarantula.user_id',$1,true),set_config('tarantula.organization_id',$2,true)")
+            .bind(&world.user)
+            .bind(&world.org)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tarantula_server::jobs::resolve_uncertain(
+            &mut tx,
+            &Granted::by(&Access {
+                member: true,
+                grant_id: None,
+            }),
+            &world.org,
+            &job,
+            &world.user,
+            tarantula_server::jobs::Resolution::Cancelled,
+            "the person cancelled it",
+        )
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+        // The next session is told the job is not ours any more (the acknowledgement), and the one after
+        // that has nothing left to keep.
+        agent.sync(&world).await;
+        agent.sync(&world).await;
+        assert_eq!(agent.local_job(0, &job).await.unwrap().state, "stopped");
+        kept.push((job, device));
+    }
+    assert!(
+        tarantula_agent::artifact_store::ArtifactStore::new(&agent.stores[0])
+            .pending()
+            .await
+            .unwrap()
+            .is_empty(),
+        "nothing pending for jobs that are closed"
+    );
+    let left: Vec<_> = std::fs::read_dir(agent.stores[0].directory().join("artifacts"))
+        .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
+        .unwrap_or_default();
+    assert!(left.is_empty(), "no file stays on the disk: {left:?}");
+    for (job, _) in &kept {
+        assert_eq!(job_state(&world, job).await, "cancelled");
+    }
+    world.shutdown().await;
+}
+
+#[tokio::test]
+async fn an_agent_whose_sessions_are_rarer_than_the_lease_refuses_the_job_instead_of_abandoning_it()
+{
+    let Some(world) = world(test_dispatch()).await else {
+        return;
+    };
+    let device = device(Behavior::Answer).await;
+    let (asset, model) = telnet_asset(&world, &world.org, device.port).await;
+    let job = accept_job(&world, &world.org, &asset, &model, 3600).await;
+    // The lease is 60 s; this AGENT synchronizes every 120 s: it would stop by itself before the first
+    // renewal. The job fails with that code, the device is never touched.
+    let agent = agent_synchronizing_every(
+        &world,
+        &[&world.org],
+        None,
+        0,
+        Logger::stderr(),
+        Duration::from_secs(120),
+    )
+    .await;
+    agent.sync(&world).await;
+    assert_eq!(job_state(&world, &job).await, "failed");
+    let failure: Option<String> =
+        sqlx::query_scalar("SELECT failure_code FROM tarantula.jobs WHERE id=$1")
+            .bind(&job)
+            .fetch_one(&world.db.migration)
+            .await
+            .unwrap();
+    assert_eq!(failure.as_deref(), Some("sync_interval_exceeds_lease"));
+    assert_eq!(device.connections.load(Ordering::SeqCst), 0);
     world.shutdown().await;
 }

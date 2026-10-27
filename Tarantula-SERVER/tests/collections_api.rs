@@ -445,7 +445,7 @@ async fn an_expired_or_revoked_grant_accepts_nothing() {
     let Some(s) = scene().await else { return };
     let asset = s.asset(None, &[]).await;
     let person = s.env.person("col-timed", Some((&s.org, "operator"))).await;
-    grant_collection(
+    let grant = grant_collection(
         &s.env,
         &s.org,
         &person.id,
@@ -454,12 +454,21 @@ async fn an_expired_or_revoked_grant_accepts_nothing() {
         600,
     )
     .await;
-    let clock = TestClock::at(common::now() as i64);
+    // The window is read from the grant itself (a loaded machine may take seconds between the grant
+    // and the clock): `until` is the first second WITHOUT the permission.
+    let until: i64 = sqlx::query_scalar(
+        "SELECT floor(extract(epoch from valid_until))::bigint FROM tarantula.operator_grants WHERE id=$1",
+    )
+    .bind(&grant)
+    .fetch_one(&mut *s.env.owner().await)
+    .await
+    .unwrap();
+    let clock = TestClock::at(until - 300);
     let app = s.env.app_with_clock(&clock);
     let (status, _, body) = s.post_to(&app, &person, s.single(&asset), &key()).await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
-    // Ten minutes and a second later the window is over: no new work, and nothing is created.
-    clock.set(common::now() as i64 + 601);
+    // At the end of the window: no new work, and nothing is created.
+    clock.set(until);
     let other_asset = s.asset(None, &[]).await;
     let before = s.jobs().await;
     let (status, _, _) = s
@@ -468,7 +477,7 @@ async fn an_expired_or_revoked_grant_accepts_nothing() {
     assert_eq!(status, StatusCode::FORBIDDEN, "the grant window ended");
     assert_eq!(s.jobs().await, before);
     // The end of the window is exclusive: the last second still works.
-    clock.set(common::now() as i64 + 599);
+    clock.set(until - 1);
     let (status, _, _) = s
         .post_to(&app, &person, s.single(&other_asset), &key())
         .await;
@@ -681,38 +690,29 @@ async fn the_model_the_flow_and_the_transport_are_checked_at_acceptance() {
             Some("transport_unsupported")
         )
     );
-    // REST needs the pin of the device certificate; the others refuse it.
+    // The TLS anchor and the port are not parameters of a request (A1): the body refuses them, for
+    // every transport, and a REST job is accepted without them (the anchor is the asset's).
+    for extra in [
+        json!({"rest_tls_sha256": "ab".repeat(32)}),
+        json!({"port": 8443}),
+    ] {
+        for model in [&s.rest, &s.ssh] {
+            let (status, body) = s.post(&s.operator, with(model, extra.clone())).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{extra} -> {body}");
+        }
+    }
+    assert_eq!(s.jobs().await, 0, "the refusals created nothing");
     let (status, body) = s.post(&s.operator, with(&s.rest, json!({}))).await;
-    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
-    assert_eq!(body["errors"]["rest_tls_sha256"], "required");
-    let (status, body) = s
-        .post(
-            &s.operator,
-            with(&s.ssh, json!({"rest_tls_sha256": "a".repeat(64)})),
-        )
-        .await;
-    assert_eq!(
-        (status, body["errors"]["rest_tls_sha256"].as_str()),
-        (StatusCode::BAD_REQUEST, Some("only_for_rest"))
-    );
-    let pin = "ab".repeat(32);
-    let (status, body) = s
-        .post(
-            &s.operator,
-            with(&s.rest, json!({"rest_tls_sha256": pin, "port": 8443})),
-        )
-        .await;
     assert_eq!(status, StatusCode::ACCEPTED, "{body}");
     assert_eq!(body["transport"], "rest");
-    // The parameters travel on the job, nothing else does.
+    // Only identifiers and the flow travel on the job.
     let payload: Value = sqlx::query_scalar("SELECT payload FROM tarantula.jobs WHERE id=$1")
         .bind(body["jobs"][0]["id"].as_str().unwrap())
         .fetch_one(&mut *s.env.owner().await)
         .await
         .unwrap();
-    assert_eq!(payload["port"], 8443);
-    assert_eq!(payload["rest_tls_sha256"], json!(pin));
     assert_eq!(payload["flow"], "dump");
+    assert!(payload.get("port").is_none() && payload.get("rest_tls_sha256").is_none());
 }
 
 #[tokio::test]
@@ -783,10 +783,6 @@ async fn the_body_is_strict() {
         (
             json!({"model_sha256": "xyz", "asset_id": asset}),
             "model_sha256",
-        ),
-        (
-            json!({"model_sha256": model, "asset_id": asset, "port": 0}),
-            "port",
         ),
         (
             json!({"model_sha256": model, "asset_id": "bad id!"}),
@@ -1097,4 +1093,555 @@ async fn the_state_of_a_job_in_flight_is_visible_to_every_member() {
     assert_eq!(one["jobs"][0]["state"], "running");
     assert_eq!(one["jobs"][0]["progress"], 55);
     assert_eq!(one["counts"]["running"], 1);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Review of the Senior (A1, M3 and the findings of the first delivery)
+// ---------------------------------------------------------------------------------------------
+
+impl Scene {
+    fn trust_uri(&self, asset: &str) -> String {
+        format!(
+            "/api/v1/organizations/{}/assets/{asset}/rest-trust",
+            self.org
+        )
+    }
+
+    async fn trust(
+        &self,
+        who: &Person,
+        method: &str,
+        asset: &str,
+        if_match: Option<&str>,
+        body: Value,
+    ) -> (StatusCode, axum::http::HeaderMap, Value) {
+        let key = key();
+        let mut headers = vec![("Idempotency-Key", key.as_str())];
+        if let Some(if_match) = if_match {
+            headers.push(("If-Match", if_match));
+        }
+        call_on(
+            &self.env.app,
+            method,
+            &self.trust_uri(asset),
+            Some(&who.token),
+            &headers,
+            body,
+        )
+        .await
+    }
+
+    /// The operator edits the management address through the real API.
+    async fn move_address(&self, asset: &str, address: &str) {
+        let (status, _, body) = call_on(
+            &self.env.app,
+            "PATCH",
+            &format!("/api/v1/organizations/{}/assets/{asset}", self.org),
+            Some(&self.operator.token),
+            &[("If-Match", "\"1\""), ("Idempotency-Key", &key())],
+            json!({ "management_ip": address }),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+
+    async fn poll_as(&self, agent: &[u8]) -> Vec<dispatch::Assignment> {
+        dispatch::poll(
+            &self.env.db.runtime,
+            &DispatchConfig::default(),
+            &AgentSession {
+                agent_id: agent,
+                epoch: 1,
+            },
+            &self.org,
+            8,
+        )
+        .await
+        .expect("poll")
+    }
+}
+
+#[tokio::test]
+async fn the_tls_anchor_belongs_to_the_asset_and_only_an_administrator_sets_it() {
+    let Some(s) = scene().await else { return };
+    let asset = s.asset(None, &[]).await;
+    let pin = "ab".repeat(32);
+    let body = json!({ "certificate_sha256": pin });
+    for (who, label) in [(&s.operator, "an operator"), (&s.reader, "a reader")] {
+        for (method, if_match) in [("PUT", None), ("GET", None), ("DELETE", Some("\"1\""))] {
+            let (status, _, response) = s.trust(who, method, &asset, if_match, body.clone()).await;
+            assert_eq!(
+                status,
+                StatusCode::FORBIDDEN,
+                "{label} {method}: {response}"
+            );
+        }
+    }
+    let (status, _, _) = call_on(
+        &s.env.app,
+        "PUT",
+        &s.trust_uri(&asset),
+        None,
+        &[("Idempotency-Key", &key())],
+        body.clone(),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        s.trust(&s.admin, "GET", &asset, None, Value::Null).await.0,
+        StatusCode::NOT_FOUND,
+        "an asset starts with no anchor"
+    );
+    // Strict: a pin that is not a lower-case SHA-256 and any other field are refused.
+    for bad in [
+        json!({"certificate_sha256": "AB".repeat(32)}),
+        json!({"certificate_sha256": "ab"}),
+        json!({"certificate_sha256": pin, "port": 443}),
+        json!({}),
+    ] {
+        let (status, _, response) = s.trust(&s.admin, "PUT", &asset, None, bad.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{bad} -> {response}");
+    }
+
+    // Set (201), bound to the address that stands.
+    let (status, headers, created) = s.trust(&s.admin, "PUT", &asset, None, body.clone()).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    assert_eq!(created["state"], "approved");
+    assert_eq!(created["certificate_sha256"], json!(pin));
+    assert_eq!(created["bound_ip"], "192.0.2.7");
+    assert_eq!(created["approved_by"], json!(s.admin.id));
+    assert_eq!(headers["etag"], "\"1\"");
+    // Replacing needs the revision: none is 428, a stale one 412.
+    let other = "cd".repeat(32);
+    let replace = json!({ "certificate_sha256": other });
+    assert_eq!(
+        s.trust(&s.admin, "PUT", &asset, None, replace.clone())
+            .await
+            .0,
+        StatusCode::PRECONDITION_REQUIRED
+    );
+    assert_eq!(
+        s.trust(&s.admin, "PUT", &asset, Some("\"9\""), replace.clone())
+            .await
+            .0,
+        StatusCode::PRECONDITION_FAILED
+    );
+    // The same key and body answer the same thing, even after the revision moved on.
+    let replay_key = key();
+    let first = call_on(
+        &s.env.app,
+        "PUT",
+        &s.trust_uri(&asset),
+        Some(&s.admin.token),
+        &[("Idempotency-Key", &replay_key), ("If-Match", "\"1\"")],
+        replace.clone(),
+    )
+    .await;
+    assert_eq!(first.0, StatusCode::OK, "{}", first.2);
+    assert_eq!(first.2["revision"], 2);
+    let again = call_on(
+        &s.env.app,
+        "PUT",
+        &s.trust_uri(&asset),
+        Some(&s.admin.token),
+        &[("Idempotency-Key", &replay_key), ("If-Match", "\"1\"")],
+        replace.clone(),
+    )
+    .await;
+    assert_eq!((again.0, &again.2), (StatusCode::OK, &first.2));
+    // Revoking, then approving again (a revoked anchor is replaced like any other).
+    let (status, _, revoked) = s
+        .trust(&s.admin, "DELETE", &asset, Some("\"2\""), Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{revoked}");
+    assert_eq!(
+        (
+            revoked["state"].as_str(),
+            revoked["revoked_reason"].as_str()
+        ),
+        (Some("revoked"), Some("administrator"))
+    );
+    let (status, _, again) = s
+        .trust(&s.admin, "DELETE", &asset, Some("\"3\""), Value::Null)
+        .await;
+    assert_eq!(
+        (status, again["code"].as_str()),
+        (StatusCode::CONFLICT, Some("rest_trust_revoked"))
+    );
+    let (status, _, back) = s
+        .trust(&s.admin, "PUT", &asset, Some("\"3\""), body.clone())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{back}");
+    assert_eq!(
+        (back["state"].as_str(), back["revision"].as_i64()),
+        (Some("approved"), Some(4))
+    );
+    let audit = s.env.audit(&s.org).await;
+    for wanted in ["asset.rest_trust.updated", "asset.rest_trust.revoked"] {
+        assert!(audit.iter().any(|(action, _)| action == wanted), "{wanted}");
+    }
+
+    // An asset without an address has nothing to bind the anchor to.
+    let mut tx = s.env.owner().await;
+    let bare: String = sqlx::query_scalar("INSERT INTO tarantula.assets(organization_id,hostname,display_name,status) VALUES ($1,'bare.example.net','bare','active') RETURNING id")
+        .bind(&s.org)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let (status, _, response) = s.trust(&s.admin, "PUT", &bare, None, body.clone()).await;
+    assert_eq!(
+        (status, response["code"].as_str()),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Some("asset_without_address")
+        )
+    );
+    // Another organization never sees the asset.
+    let other_org = s.env.org("collections-trust-other").await;
+    let outsider = s
+        .env
+        .person(
+            "trust-outsider",
+            Some((&other_org, "organization_administrator")),
+        )
+        .await;
+    assert_eq!(
+        s.trust(&outsider, "PUT", &asset, None, body).await.0,
+        StatusCode::NOT_FOUND
+    );
+}
+
+#[tokio::test]
+async fn the_credential_goes_only_where_an_administrator_approved_and_a_new_address_revokes_it() {
+    let Some(s) = scene().await else { return };
+    let agent = s.env.agent(&s.org).await;
+    let pin = "cd".repeat(32);
+    let pin_body = json!({ "certificate_sha256": pin });
+    let rest_request = |asset: &str| json!({"model_sha256": hex(&s.rest), "asset_id": asset});
+
+    // 1. The AGENT is told the anchor of the ASSET, as an administrator approved it.
+    let approved = s.asset(None, &[]).await;
+    serve_asset(&s.env, &s.org, &agent, &approved, &s.admin.id).await;
+    assert_eq!(
+        s.trust(&s.admin, "PUT", &approved, None, pin_body.clone())
+            .await
+            .0,
+        StatusCode::CREATED
+    );
+    assert_eq!(
+        s.post(&s.operator, rest_request(&approved)).await.0,
+        StatusCode::ACCEPTED
+    );
+    let offer = s.poll_as(&agent).await;
+    assert_eq!(offer.len(), 1);
+    assert_eq!(offer[0].rest_tls_sha256, pin);
+    assert_eq!(offer[0].host, "192.0.2.7");
+
+    // 2. The scenario of the review: an operator changes the address of the asset to a machine of their
+    //    own and asks for the collection. The anchor is gone with the old address; nothing the request
+    //    says can bring another one (the body refuses it), so the AGENT is given no anchor and the job
+    //    fails early with `rest_trust_missing`, never "trust any certificate".
+    let moved = s.asset(None, &[]).await;
+    serve_asset(&s.env, &s.org, &agent, &moved, &s.admin.id).await;
+    s.trust(&s.admin, "PUT", &moved, None, pin_body.clone())
+        .await;
+    s.move_address(&moved, "203.0.113.9").await;
+    let (status, _, trust) = s.trust(&s.admin, "GET", &moved, None, Value::Null).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        (trust["state"].as_str(), trust["revoked_reason"].as_str()),
+        (Some("revoked"), Some("management_ip_changed"))
+    );
+    assert!(
+        s.env
+            .audit(&s.org)
+            .await
+            .iter()
+            .any(|(action, details)| action == "asset.rest_trust.revoked"
+                && details["reason"] == "management_ip_changed")
+    );
+    let mut own_pin = rest_request(&moved);
+    own_pin["rest_tls_sha256"] = json!("ee".repeat(32));
+    assert_eq!(
+        s.post(&s.operator, own_pin).await.0,
+        StatusCode::BAD_REQUEST,
+        "the operator cannot bring a pin of their own"
+    );
+    assert_eq!(
+        s.post(&s.operator, rest_request(&moved)).await.0,
+        StatusCode::ACCEPTED
+    );
+    let offer = s.poll_as(&agent).await;
+    assert_eq!(offer.len(), 1);
+    assert_eq!(offer[0].host, "203.0.113.9");
+    assert_eq!(
+        offer[0].rest_tls_sha256, "",
+        "no anchor for the new address"
+    );
+    // The administrator approves again, for the address that stands now.
+    let (status, _, again) = s
+        .trust(&s.admin, "PUT", &moved, Some("\"2\""), pin_body.clone())
+        .await;
+    assert_eq!(status, StatusCode::OK, "{again}");
+    assert_eq!(again["bound_ip"], "203.0.113.9");
+
+    // An anchor an administrator revoked is gone too, whatever address it was bound to.
+    let revoked = s.asset(None, &[]).await;
+    serve_asset(&s.env, &s.org, &agent, &revoked, &s.admin.id).await;
+    s.trust(&s.admin, "PUT", &revoked, None, pin_body.clone())
+        .await;
+    assert_eq!(
+        s.trust(&s.admin, "DELETE", &revoked, Some("\"1\""), Value::Null)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        s.post(&s.operator, rest_request(&revoked)).await.0,
+        StatusCode::ACCEPTED
+    );
+    let offer = s.poll_as(&agent).await;
+    assert_eq!(offer.len(), 1);
+    assert_eq!(offer[0].rest_tls_sha256, "");
+
+    // 3. Defence in depth: an anchor bound to an address that is not the asset's is not handed out,
+    //    even if the row says approved.
+    let stale = s.asset(None, &[]).await;
+    serve_asset(&s.env, &s.org, &agent, &stale, &s.admin.id).await;
+    s.trust(&s.admin, "PUT", &stale, None, pin_body).await;
+    let mut tx = s.env.owner_as(&s.admin.id).await;
+    sqlx::query("UPDATE tarantula.asset_rest_trust SET bound_ip='198.51.100.1',revision=revision+1 WHERE asset_id=$1")
+        .bind(&stale)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(
+        s.post(&s.operator, rest_request(&stale)).await.0,
+        StatusCode::ACCEPTED
+    );
+    let offer = s.poll_as(&agent).await;
+    assert_eq!(offer.len(), 1);
+    assert_eq!(offer[0].rest_tls_sha256, "");
+}
+
+#[tokio::test]
+async fn an_asset_moved_while_a_request_waits_is_judged_on_where_it_is_now() {
+    let Some(s) = scene().await else { return };
+    let site_a = s.env.site(&s.org).await;
+    let site_b = s.env.site(&s.org).await;
+    let scoped = s.env.person("col-race", Some((&s.org, "operator"))).await;
+    grant_collection(
+        &s.env,
+        &s.org,
+        &scoped.id,
+        &s.grantor.id,
+        GrantScope::Site(site_a.clone()),
+        3600,
+    )
+    .await;
+    // One asset asked for by id, one reached by a filter.
+    for batch in [false, true] {
+        let asset = s.asset(Some(&site_a), &[]).await;
+        // An administrator is moving the asset to another site (the row is locked, not yet committed)...
+        let mut mover = s.env.owner().await;
+        sqlx::query("UPDATE tarantula.assets SET site_id=$2 WHERE id=$1")
+            .bind(&asset)
+            .bind(&site_b)
+            .execute(&mut *mover)
+            .await
+            .unwrap();
+        // ...and the request of the operator, who is covered for the OLD site only, arrives meanwhile.
+        let app = s.env.app.clone();
+        let body = if batch {
+            s.batch(json!({"asset_ids": [asset]}))
+        } else {
+            s.single(&asset)
+        };
+        let (uri, token) = (s.uri(), scoped.token.clone());
+        let waiting = tokio::spawn(async move {
+            call_on(
+                &app,
+                "POST",
+                &uri,
+                Some(&token),
+                &[("Idempotency-Key", &key())],
+                body,
+            )
+            .await
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert!(
+            !waiting.is_finished(),
+            "the request waits for the asset it needs"
+        );
+        mover.commit().await.unwrap();
+        let (status, _, body) = waiting.await.unwrap();
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "decided on the site the asset has now, not on the one it had (batch: {batch}): {body}"
+        );
+    }
+    assert_eq!(s.jobs().await, 0);
+}
+
+#[tokio::test]
+async fn the_receipt_of_an_accepted_request_survives_the_end_of_its_grant() {
+    let Some(s) = scene().await else { return };
+    let asset = s.asset(None, &[]).await;
+    let person = s.env.person("col-replay", Some((&s.org, "operator"))).await;
+    grant_collection(
+        &s.env,
+        &s.org,
+        &person.id,
+        &s.grantor.id,
+        GrantScope::Organization,
+        600,
+    )
+    .await;
+    let clock = TestClock::at(common::now() as i64);
+    let app = s.env.app_with_clock(&clock);
+    let same_key = key();
+    let (status, _, first) = s.post_to(&app, &person, s.single(&asset), &same_key).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{first}");
+    clock.set(common::now() as i64 + 3_600);
+    // The retry of the SAME request answers the receipt it already earned...
+    let (status, _, again) = s.post_to(&app, &person, s.single(&asset), &same_key).await;
+    assert_eq!((status, &again), (StatusCode::ACCEPTED, &first));
+    // ...but the key with another body is a conflict, and a new key is a new request: no grant, no job.
+    let other = s.asset(None, &[]).await;
+    assert_eq!(
+        s.post_to(&app, &person, s.single(&other), &same_key)
+            .await
+            .0,
+        StatusCode::CONFLICT
+    );
+    assert_eq!(
+        s.post_to(&app, &person, s.single(&other), &key()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    // Somebody else's key is not a receipt for this person.
+    assert_eq!(
+        s.post_to(&app, &s.reader, s.single(&asset), &same_key)
+            .await
+            .0,
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(s.jobs().await, 1);
+}
+
+#[tokio::test]
+async fn two_requests_at_the_ceiling_cannot_both_get_in() {
+    let Some(s) = scene().await else { return };
+    let (a, b) = (s.asset(None, &[]).await, s.asset(None, &[]).await);
+    let mut tx = s.env.owner_as(&s.operator.id).await;
+    let collection: String = sqlx::query_scalar("INSERT INTO tarantula.collection_requests(organization_id,requested_by,mode,request,model_sha256,flow,asset_count) VALUES ($1,$2,'batch','{}'::jsonb,$3,'dump',1) RETURNING id")
+        .bind(&s.org)
+        .bind(&s.operator.id)
+        .bind(s.ssh.as_slice())
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO tarantula.jobs(organization_id,kind,payload,requested_by,asset_id,collection_id,authorized_until) SELECT $1,'config.collect','{}'::jsonb,$2,'filler-'||n,$3,clock_timestamp()+interval '1 day' FROM generate_series(1,999) n")
+        .bind(&s.org)
+        .bind(&s.operator.id)
+        .bind(&collection)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let ask = |asset: String| {
+        let app = s.env.app.clone();
+        let (uri, token, body) = (s.uri(), s.operator.token.clone(), s.single(&asset));
+        tokio::spawn(async move {
+            call_on(
+                &app,
+                "POST",
+                &uri,
+                Some(&token),
+                &[("Idempotency-Key", &key())],
+                body,
+            )
+            .await
+        })
+    };
+    let (first, second) = (ask(a), ask(b));
+    let statuses = [first.await.unwrap().0, second.await.unwrap().0];
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|s| **s == StatusCode::ACCEPTED)
+            .count(),
+        1,
+        "{statuses:?}"
+    );
+    assert_eq!(
+        statuses
+            .iter()
+            .filter(|s| **s == StatusCode::CONFLICT)
+            .count(),
+        1,
+        "{statuses:?}"
+    );
+    assert_eq!(
+        s.count(
+            "SELECT count(*) FROM tarantula.jobs WHERE organization_id=$1 AND asset_id IS NOT NULL AND state='accepted'",
+            &[&s.org]
+        )
+        .await,
+        1000
+    );
+}
+
+/// Volume is MEASURED here, not asserted: 1 000 open jobs in 5 requests of 200 assets, the listing of
+/// one of them and a poll of an AGENT that serves all of them. Run with `-- --nocapture` for the times.
+#[tokio::test]
+async fn a_thousand_open_jobs_are_accepted_listed_and_dispatched_and_the_times_are_recorded() {
+    let Some(s) = scene().await else { return };
+    let agent = s.env.agent(&s.org).await;
+    let mut tx = s.env.owner().await;
+    sqlx::query("INSERT INTO tarantula.assets(organization_id,hostname,display_name,status,management_ip,tags) SELECT $1,'vol'||n||'.example.net','vol'||n,'active','192.0.2.10',jsonb_build_array('vol'||(n/200)) FROM generate_series(0,999) n")
+        .bind(&s.org)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO tarantula.agent_status_schedules(schedule_id,organization_id,agent_instance_id,asset_id,port,interval_seconds,next_due_at,expires_at,timeout_millis,created_by) SELECT 'sch-vol-'||id,organization_id,$2,id,22,60,clock_timestamp(),clock_timestamp()+interval '30 days',1000,$3 FROM tarantula.assets WHERE organization_id=$1")
+        .bind(&s.org)
+        .bind(&agent)
+        .bind(&s.admin.id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let mut collection = String::new();
+    for group in 0..5 {
+        let started = std::time::Instant::now();
+        let (status, body) = s
+            .post(&s.operator, s.batch(json!({"tag": format!("vol{group}")})))
+            .await;
+        assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+        assert_eq!(body["asset_count"], 200);
+        eprintln!(
+            "volume: request of 200 assets accepted in {:?}",
+            started.elapsed()
+        );
+        collection = body["id"].as_str().unwrap().to_owned();
+    }
+    assert_eq!(s.jobs().await, 1000);
+    let started = std::time::Instant::now();
+    let (status, one) = s.get(&s.reader, &format!("{}/{collection}", s.uri())).await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(one["jobs"].as_array().unwrap().len(), 200);
+    eprintln!(
+        "volume: one request of 200 jobs read in {:?}",
+        started.elapsed()
+    );
+    let started = std::time::Instant::now();
+    assert_eq!(s.poll_as(&agent).await.len(), 8);
+    eprintln!(
+        "volume: a poll over 1000 open jobs in {:?}",
+        started.elapsed()
+    );
 }

@@ -1110,21 +1110,22 @@ Fontes: [DECISOES](../DECISOES.md) DEC-014, 015, 025, 036, 038, 067, 070, 071, 0
 
 - **D1. Atribuição ativo↔AGENT sem tabela nova.** O AGENT só recebe job de ativo que **serve agora**: agenda de status ativa e não vencida, identidade e vínculo ativos, organização ativa e ativo utilizável (`agent_serves_asset`, a mesma base do pacote de operação da 02-T13). A dívida "capacidade própria de atribuição" (B8) continua aberta.
 - **D2. A validade do job é do SERVER.** É o fim da janela do grant (`authorized_until`, relógio do banco). O AGENT confere a sua própria visão (tempo comprovado, pacote) **antes** de abrir o soquete, mas nunca amplia o que o SERVER autorizou.
-- **Sessão curta, despacho por puxada.** O despacho não abre canal novo: roda dentro da sessão de sincronização (1.4, aditivo). O AGENT pergunta (`JobPoll`), recebe `JobAssignment` (ativo, endereço, modelo canônico, fluxo, porta, âncora TLS do REST, `fencing_token`, validade) e responde `JobStart`/`JobProgress`/`JobFinish`; pedidos de ticket de artefato e de credencial viajam no mesmo canal. Teto de `MAX_JOB_FRAMES` (4 096) quadros de job por sessão.
+- **Sessão curta, despacho por puxada.** O despacho não abre canal novo: roda dentro da sessão de sincronização (1.4, aditivo). O AGENT pergunta (`JobPoll`), recebe `JobAssignment` (ativo, endereço, modelo canônico, fluxo, âncora TLS **do ativo** (vazia se o ativo não tem âncora aprovada), `fencing_token`, validade; a porta é a do modelo ou o padrão do protocolo, escolhida pelo AGENT) e responde `JobStart`/`JobProgress`/`JobFinish`; pedidos de ticket de artefato e de credencial viajam no mesmo canal. Teto de `MAX_JOB_FRAMES` (4 096) quadros de job por sessão.
 
 ### API (OpenAPI; lint sem violações)
 
 | Operação | Regra |
 |---|---|
-| `POST /organizations/{o}/collections` | `Idempotency-Key` obrigatório; corpo estrito (`model_sha256`, `flow`, `asset_id` **ou** `filter{site_id,tag,status,asset_ids}`, `port`, `rest_tls_sha256`); `202` só depois de o pedido, os jobs, a auditoria e os eventos `job.accepted` estarem na **mesma transação** (DEC-071); repetir a chave e o corpo devolve o mesmo recibo |
+| `POST /organizations/{o}/collections` | `Idempotency-Key` obrigatório; corpo estrito (`model_sha256`, `flow`, `asset_id` **ou** `filter{site_id,tag,status,asset_ids}`; **sem** porta e **sem** âncora TLS: um corpo que traga qualquer das duas é recusado); `202` só depois de o pedido, os jobs, a auditoria e os eventos `job.accepted` estarem na **mesma transação** (DEC-071); repetir a chave e o corpo devolve o mesmo recibo, **mesmo depois de o grant vencer** (a repetição de um pedido já aceito não cria nada; a decisão de leitura `CollectionRead` precede a de `CollectionRun`) |
 | `GET /organizations/{o}/collections` e `/{c}` | pedidos com estado e andamento de cada job; para job que não foi entregue, o **motivo da espera** (`organization_suspended`, `asset_unavailable`, `no_agent_assigned`, `agent_offline`, `awaiting_agent`) |
 | `POST /organizations/{o}/collections/{c}/cancel` | quem pediu ou quem tem `PolicyManage`; cancela o que não começou e pede ao AGENT que pare o que roda; repetir é inofensivo |
+| `GET`/`PUT`/`DELETE /organizations/{o}/assets/{a}/rest-trust` | **âncora TLS do ativo REST** (pino SHA-256 do certificado; nenhuma CA é confiada): só administrador (`HostKeyRead`/`HostKeyManage`, a mesma decisão das chaves SSH), `Idempotency-Key`, `If-Match` para trocar ou aprovar de novo (`428`/`412`), auditoria `asset.rest_trust.updated` / `.revoked`. Presa ao endereço de gestão em que foi aprovada |
 
-Códigos de erro estáveis: `model_not_found`, `model_invalid`, `flow_not_collectable`, `no_collect_flow`, `transport_unsupported`, `telnet_not_enabled`, `no_assets_match`, `batch_too_large`, `asset_unavailable`, `collection_in_progress`, `nothing_to_collect`, `too_many_open_jobs`. Limites **provisórios** (DEC-015/127, nenhuma capacidade afirmada): 200 ativos por pedido, 1 000 jobs abertos por organização, 16 KiB de corpo, página de 25 (máximo 100). Capacidade nova de leitura: `Capability::CollectionRead` (`Capability::ALL` passa a 31).
+Códigos de erro estáveis: `model_not_found`, `model_invalid`, `flow_not_collectable`, `no_collect_flow`, `transport_unsupported`, `telnet_not_enabled`, `no_assets_match`, `batch_too_large`, `asset_unavailable`, `collection_in_progress`, `nothing_to_collect`, `too_many_open_jobs`. Limites **provisórios** (DEC-015/127, nenhuma capacidade afirmada): 200 ativos por pedido, 1 000 jobs abertos por organização, 16 KiB de corpo, página de 25 (máximo 100). Capacidade nova de leitura: `Capability::CollectionRead` (a 03-T13 levou `Capability::ALL` de 30 a 31; hoje são 33, as outras duas vêm de outras trilhas; a revisão não criou capacidade: a âncora usa `HostKeyRead`/`HostKeyManage`).
 
 ### Autorização
 
-`CollectionRun` exige **grant com escopo e validade para todos os papéis** (DEC-126 #4), inclusive Administrador global e da organização. A decisão é por ativo; se um ativo do lote não está coberto, **o pedido inteiro é recusado** (sem aceite parcial). A trava do grant é tomada depois das linhas dos ativos (ordem fixa). Organização suspensa não aceita trabalho (`403`), mas suspender depois nunca cancela o que foi aceito (DEC-070/071).
+`CollectionRun` exige **grant com escopo e validade para todos os papéis** (DEC-126 #4), inclusive Administrador global e da organização. A decisão é por ativo; se um ativo do lote não está coberto, **o pedido inteiro é recusado** (sem aceite parcial). Os **ativos são travados antes de qualquer decisão** (`FOR NO KEY UPDATE`, por `id`, na própria leitura dos candidatos: site, etiquetas e endereço não mudam entre a decisão e o commit; quem move o ativo espera, ou nós esperamos e lemos o site novo) e o grant é decidido de novo **por ativo** sobre a linha travada; a trava do grant vem depois (ordem fixa). Organização suspensa não aceita trabalho (`403`), mas suspender depois nunca cancela o que foi aceito (DEC-070/071).
 
 ### Banco (migração 0160)
 
@@ -1153,7 +1154,44 @@ Códigos de erro estáveis: `model_not_found`, `model_invalid`, `flow_not_collec
 7. Cancelar é idempotente e restrito (quem pediu ou gestor de política); o AGENT fecha como cancelado.
 8. O AGENT consulta pacote, política de transporte e autorização **antes** de conectar; Telnet só com os dois interruptores; sem tempo comprovado não inicia.
 9. Nenhum segredo em log, argv, auditoria, linha local ou resposta (teste de vazamento de ponta a ponta).
-10. O gatilho `jobs_collection_guard` impede que a conta do runtime reescreva ativo, validade ou grant de um job aceito.
+10. O gatilho `jobs_collection_guard` impede que a conta do runtime (e, provado, o proprietário do schema) reescreva ativo, validade ou grant de um job aceito.
+11. (Revisão) A âncora TLS do REST é dado do ativo, definido só por administrador e presa ao endereço; um pedido não a traz e a troca de endereço a revoga.
+12. (Revisão) Um job nunca começa depois da autorização com que foi aceito (SERVER e AGENT, duas camadas no banco).
+13. (Revisão) O relatório tardio só é aceito do mesmo AGENT com a mesma ficha, para job incerto nunca redespachado; nada roda de novo.
+14. (Revisão) Um job em execução tem teto de duração e um relatório que nunca será aceito fecha o job como falha certa.
+
+Contagem: 14 decisões (10 da entrega + 4 da revisão).
+
+### Revisão do Sênior (migração 0161)
+
+A 0160 é imutável; o que segue está em `0161_collection_jobs_review.sql`, `src/rest_trust.rs`, `src/dispatch.rs`, `src/collections_api.rs`, `src/jobs.rs` e, no AGENT, `src/jobs.rs`, `src/artifact_store.rs`, `src/supervisor.rs`.
+
+| Item | Decisão e prova |
+|---|---|
+| A1 (alta) | A âncora TLS do REST é **dado do ativo**, definido só por administrador (`PUT/GET/DELETE .../rest-trust`, tabela `asset_rest_trust` com RLS FORCE, presa ao `management_ip` aprovado). `dispatch_candidates` entrega ao AGENT a âncora do ativo (aprovada **e** do endereço atual) ou nada; sem âncora o job REST **falha cedo** com `rest_trust_missing`, nunca "qualquer certificado". Mudar `assets.management_ip` (quem editar o ativo: operador, importação, console) **revoga** a âncora por gatilho do proprietário (`asset.rest_trust.revoked`); o administrador aprova de novo. A porta deixa de vir do pedido (modelo ou padrão). Testes: o cenário do Sênior (operador troca o IP, não consegue levar pino próprio, a credencial **não sai**), âncora revogada ou de outro endereço não é entregue, e o AGENT real recusa sem âncora e com pino errado. |
+| M1 | `authorized_until` impede o **início**: o `UPDATE` de `Start` exige a validade (`Expired`) e o gatilho `jobs_collection_guard` recusa `running` depois dela (até para o proprietário); o AGENT julga a autorização **de novo** logo antes do `JobStart`. |
+| M2 | `expired_collection_jobs` lista o job entregue com cancelamento pedido e lease vencida (`cancel_unanswered`); o supervisor o fecha como `cancelled` (`closed_reason`). Job `running` nessa situação continua indo a `uncertain`. |
+| M3 | TOCTOU: os ativos são travados na leitura dos candidatos e o grant é decidido por ativo com a linha travada (teste de corrida: o administrador move o ativo de site com o pedido esperando; por `asset_id` e por filtro). |
+| M4 | Opção (b): o relatório **tardio do MESMO AGENT, com a ficha de fencing corrente**, para job `uncertain` **que nunca foi redespachado**, é aceito e fecha o job (`accept_late_job_report`, rotina do proprietário que o gatilho `jobs_guard` reconhece por ajuste local à transação; nenhuma pessoa é registrada; auditoria `job.late_report`); o bilhete de artefato do job incerto é emitido ao mesmo AGENT/ficha e a renovação responde "OK, sem lease" (`lease_seconds = 0`). Outro AGENT, outra ficha, decisão humana já tomada ou nova tentativa já entregue: `Stale`. At-most-once preservado: nada roda de novo. No AGENT, `JobConfig::sync_interval` (o do laço): lease menor que intervalo + margem **recusa o job** (`sync_interval_exceeds_lease`, nada tocado, registro em log). Teste: SERVER ausente por mais que a lease, o resultado é entregue uma vez. |
+| M5 | Esclarecimento de DEC-025 para jobs (a DEC é do Gerente): artefato `pending` de job que o SERVER já fechou (`reported`, ou `stopped` = "a lease não é sua"/relatório recusado) **não é resultado pendente de sincronização**: o job é o registro. O AGENT os apaga **depois** do reconhecimento (e de novo ao reiniciar: `release_closed` na sessão); cópias parciais de uma coleta que falhou na gravação saem na hora (nenhum relatório as nomeia). Nunca antes do reconhecimento; `committed` não é tocado (retenção local). Teste: três jobs cancelados depois da coleta, nada pendente e nenhum arquivo no disco. |
+| M6 | Relatório recusado de forma **definitiva** (parse, ativo/tentativa/job que não conferem, PTA25/27/28, artefato liberado) com resultado `completed`/`failed`: o job fecha `failed` / `report_rejected` em transação nova (a lease continua conferida). Teto de duração de um job em execução: `tarantula.max_collection_job_seconds()` = **3 600 s, provisório**; o gatilho recusa renovar a lease depois dele (uma lease `Pending` eterna não se renova além do teto) e o supervisor torna o job `uncertain` (`max_duration`; a nova tentativa espera a lease). |
+| B1 | Gatilho de imutabilidade provado também com o **proprietário do schema** (`the_guard_of_a_job_holds_even_against_the_owner_of_the_schema`). |
+| B2 | Varredura de vazamento: o teste de ponta a ponta varre **fatos, coletas, versões, ativos de fato e metadados** no SERVER e o **conteúdo** dos três artefatos no AGENT (nenhum guarda a senha que o equipamento imprimiu). |
+| B3 | `job.stale_report` só se o job existe **e é do AGENT da sessão**; `job_id` com mais de 64 caracteres é `Rejected` em todos os quadros. |
+| B4 | A junção do resultado de um job exige também `job_id` e `asset_id`. |
+| B5 | Resolvido em A/M1: repetir a mesma `Idempotency-Key` devolve o recibo mesmo com grant vencido. |
+| B6 | Só o índice único de coleta aberta vira `409 collection_in_progress` (`JobError::Conflict`); outras falhas do `INSERT` viram `503`/`Invalid`. |
+| B7 | Teto de 1 000 serializado por uma trava consultiva por organização (teste com duas requisições concorrentes no teto: uma entra, uma é `409`). |
+| B8 | O supervisor registra o erro de cada job e segue para o próximo; só falha a passada que não consegue listar o que venceu. |
+| B9 | Chaves de assinatura que não verificam credenciais no AGENT têm erro e código de saída próprios (`PackageKeys`, 3: configuração inválida), não o da fonte de tempo. |
+| B10 | `Capability::ALL` = 33 (não 31) e as contagens acima. |
+| B11 | `dispatch_candidates` lê a atribuição em **uma** consulta (sem `agent_serves_asset` por linha), `job_wait_reason` é uma consulta, índices `jobs_open_authorization` e `jobs_running_since`. Volume medido (não afirmado), PostgreSQL 18.6 do laboratório, Windows 11: cinco pedidos de 200 ativos (1 000 jobs abertos) aceitos em ~0,5 s cada, leitura de um pedido de 200 jobs em ~45 ms, uma consulta de despacho com 1 000 jobs abertos em ~20 ms (teste `a_thousand_open_jobs_...`, `-- --nocapture`). |
+| B12 | `dispatch.rs` usa `tarantula_device_model::{hex, decode_sha256}`; os quatro ramos do teto de quadros viraram um. |
+| B13 | Dívida: não há ligação ativo→modelo (o pedido nomeia o modelo) nem porta por ativo; a ligação ativo→modelo é decisão futura. |
+
+**Risco residual registrado (Telnet).** O Telnet não autentica o servidor **por desenho** (DEC-038: desligado por padrão, habilitado por organização e por ativo): quem muda o endereço de um ativo com Telnet habilitado recebe a credencial da conexão. Mudar o endereço não é bloqueado nem revoga nada (não há âncora a revogar); o limite é a dupla chave de habilitação, a permissão de editar o ativo e a trilha de auditoria. Para SSH vale a chave de host aprovada; para REST, a âncora acima.
+
+**Mutações da revisão** (uma proteção quebrada por vez, os testes de `dispatch` e `collections_api` rodados, o defeito desfeito; 13 mutações, todas mortas): âncora entregue para outro endereço (A1), depois de revogada (A1) e sem revogação por troca de endereço (A1); gatilho que deixa iniciar depois da autorização e `Start` que não olha a validade (M1); cancelamento sem resposta nunca fechado (M2); ativos sem trava, por id e por filtro (M3); relatório tardio de outro AGENT e de outra ficha (M4); lease renovada além do teto e supervisor que ignora o teto (M6); relatório recusado que deixa o job rodando (M6).
 
 ### Provas
 
@@ -1162,7 +1200,8 @@ Códigos de erro estáveis: `model_not_found`, `model_invalid`, `flow_not_collec
 ### Limites e dívidas
 
 - Valores provisórios: lease 120 s, 8 ofertas por consulta, tolerância 300 s, 200 ativos por pedido, 1 000 jobs abertos.
-- Não há ligação ativo→modelo: o pedido nomeia o modelo (`model_sha256`); idem a âncora TLS do REST.
+- Não há ligação ativo→modelo: o pedido nomeia o modelo (`model_sha256`) e não há porta por ativo (a do modelo ou o padrão). A âncora TLS do REST já é do ativo (revisão). A ligação ativo→modelo é decisão futura.
+- Teto de 3 600 s de duração de um job em execução e o intervalo de sincronização do AGENT contra a lease (120 s) são provisórios; AGENT com intervalo acima de lease − margem recusa jobs (documentado no relatório da entrega).
 - A capacidade própria de atribuição ativo↔AGENT (B8) segue pendente; o filtro por site/etiqueta/estado depende do cadastro atual.
 - A decisão sobre job `uncertain` existe só como rotina interna (`resolve_uncertain`); API/CLI para pessoas ainda não foi exposta.
 - Fila grande por AGENT (milhares de ativos) e paginação de ofertas não foram medidas.

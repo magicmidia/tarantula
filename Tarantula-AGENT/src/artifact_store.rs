@@ -615,6 +615,28 @@ impl<'a> ArtifactStore<'a> {
         }
     }
 
+    /// Descarta UM artefato `pending` cujo unico dono (um job de coleta) foi encerrado pelo SERVER:
+    /// ja nao e resultado a sincronizar (esclarecimento de DEC-025 para jobs, 03-T13), o job e o registro.
+    /// Quem chama so o faz DEPOIS do reconhecimento do SERVER. Nunca toca em `committed`. `true`: havia
+    /// o que descartar. A linha sai primeiro: uma queda no meio deixa so um arquivo orfao, nunca uma
+    /// linha `pending` sem arquivo.
+    pub async fn discard_pending(&self, local_id: &[u8; 16]) -> Result<bool, ArtifactError> {
+        let removed =
+            sqlx::query("DELETE FROM artifacts WHERE artifact_id = ?1 AND state = 'pending'")
+                .bind(hex(local_id))
+                .execute(self.store.pool())
+                .await?
+                .rows_affected();
+        if removed == 1 {
+            match fs::remove_file(self.path(local_id)) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
+            }
+        }
+        Ok(removed == 1)
+    }
+
     /// Apaga os arquivos confirmados ha mais que `retention`. Nunca um `pending`.
     pub async fn purge_confirmed(
         &self,
