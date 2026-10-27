@@ -575,6 +575,9 @@ struct ProfileRow {
     organization_id: String,
     name: String,
     kind: String,
+    /// `asset` (linked to assets, delivered to AGENTs) or `git_export` (the credential of a Git
+    /// destination, 03-T17): fixed at creation.
+    purpose: String,
     description: Option<String>,
     username: Option<String>,
     expires_at: Option<i64>,
@@ -594,6 +597,7 @@ impl ProfileRow {
             "organization_id": self.organization_id,
             "name": self.name,
             "type": self.kind,
+            "purpose": self.purpose,
             "description": self.description,
             "username": self.username,
             "expires_at_unix_seconds": self.expires_at,
@@ -618,7 +622,7 @@ macro_rules! profile_select {
     ($with:literal, $from:literal, $tail:literal) => {
         concat!(
             $with,
-            "SELECT p.id,p.organization_id,p.name,p.kind,p.description,p.username,floor(extract(epoch FROM p.expires_at))::bigint AS expires_at,p.revision,p.secret_revision,floor(extract(epoch FROM p.created_at))::bigint AS created_at,floor(extract(epoch FROM p.updated_at))::bigint AS updated_at,lower(p.name) AS sort_key ",
+            "SELECT p.id,p.organization_id,p.name,p.kind,p.purpose,p.description,p.username,floor(extract(epoch FROM p.expires_at))::bigint AS expires_at,p.revision,p.secret_revision,floor(extract(epoch FROM p.created_at))::bigint AS created_at,floor(extract(epoch FROM p.updated_at))::bigint AS updated_at,lower(p.name) AS sort_key ",
             $from,
             " ",
             $tail
@@ -928,10 +932,17 @@ struct CredentialInput {
     name: String,
     #[serde(rename = "type")]
     kind: String,
+    /// `asset` (default) or `git_export`; never changes afterwards.
+    purpose: Option<String>,
     description: Option<String>,
     username: Option<String>,
     expires_at_unix_seconds: Option<i64>,
     secret: SecretInput,
+}
+
+/// The types a Git destination can authenticate with (03-T17).
+fn git_export_type(kind: Kind) -> bool {
+    matches!(kind, Kind::SshKey | Kind::HttpsToken | Kind::HttpsBasic)
 }
 
 async fn create_credential(
@@ -950,6 +961,17 @@ async fn create_credential(
     let kind = Kind::parse(&input.kind);
     if kind.is_none() {
         errors.add("type", "invalid_value");
+    }
+    let purpose = match input.purpose.as_deref() {
+        None | Some("asset") => "asset",
+        Some("git_export") => "git_export",
+        Some(_) => {
+            errors.add("purpose", "invalid_value");
+            "asset"
+        }
+    };
+    if purpose == "git_export" && kind.is_some_and(|kind| !git_export_type(kind)) {
+        errors.add("type", "not_allowed_for_purpose");
     }
     let description = errors.check("description", check_description(input.description));
     let expires_at = errors.check(
@@ -980,7 +1002,14 @@ async fn create_credential(
     let vault = vault(&state)?;
     let plaintext = input.secret.plaintext()?;
     let request_hash = vault.request_digest(&digest_input(
-        &json!([name, kind.as_str(), description, username, expires_at]),
+        &json!([
+            name,
+            kind.as_str(),
+            description,
+            username,
+            expires_at,
+            purpose
+        ]),
         &plaintext,
     ));
     lock_idempotency(&mut transaction, &identity.id, &organization_id, key).await?;
@@ -1003,7 +1032,7 @@ async fn create_credential(
         ));
     }
     let row = sqlx::query_as::<_, ProfileRow>(profile_select!(
-        "WITH p AS (INSERT INTO tarantula.credential_profiles(organization_id,name,kind,description,username,expires_at) VALUES ($1,$2,$3,$4,$5,to_timestamp($6::double precision)) RETURNING *) ",
+        "WITH p AS (INSERT INTO tarantula.credential_profiles(organization_id,name,kind,description,username,expires_at,purpose) VALUES ($1,$2,$3,$4,$5,to_timestamp($6::double precision),$7) RETURNING *) ",
         "FROM p",
         ""
     ))
@@ -1013,6 +1042,7 @@ async fn create_credential(
     .bind(&description)
     .bind(&username)
     .bind(expires_at.map(|at| at as f64))
+    .bind(purpose)
     .fetch_one(&mut *transaction)
     .await
     .map_err(|error| {
@@ -1049,7 +1079,7 @@ async fn create_credential(
         &identity,
         &organization_id,
         "credential.created",
-        json!({"credential_id": row.id, "type": row.kind, "revision": row.revision}),
+        json!({"credential_id": row.id, "type": row.kind, "purpose": row.purpose, "revision": row.revision}),
     )
     .await?;
     finish(transaction, &identity, &token_hash).await?;
@@ -1693,18 +1723,25 @@ async fn link_credential(
     }
     require_asset(&mut transaction, &organization_id, &asset_id, false).await?;
     // The share lock keeps a deletion of the profile out until this transaction ends.
-    let profile: Option<Option<i64>> = sqlx::query_scalar(
-        "SELECT floor(extract(epoch FROM expires_at))::bigint FROM tarantula.credential_profiles WHERE organization_id=$1 AND id=$2 AND deleted_at IS NULL FOR SHARE",
+    let profile: Option<(Option<i64>, String)> = sqlx::query_as(
+        "SELECT floor(extract(epoch FROM expires_at))::bigint,purpose FROM tarantula.credential_profiles WHERE organization_id=$1 AND id=$2 AND deleted_at IS NULL FOR SHARE",
     )
     .bind(&organization_id)
     .bind(&credential_id)
     .fetch_optional(&mut *transaction)
     .await
     .map_err(|_| Problem::unavailable())?;
-    let Some(expires_at) = profile else {
+    let Some((expires_at, purpose)) = profile else {
         // Another organization's profile looks exactly like one that does not exist.
         return Err(Problem::invalid_field("credential_id", "not_found"));
     };
+    // A profile made for a Git destination is not an asset's: it would reach the AGENT otherwise.
+    if purpose != "asset" {
+        return Err(Problem::invalid_field(
+            "credential_id",
+            "purpose_not_allowed",
+        ));
+    }
     if state_of(expires_at, state.now()) == "expired" {
         return Err(expired());
     }
@@ -1742,6 +1779,10 @@ async fn link_credential(
             already_linked()
         } else if is_foreign_key_violation(&error) {
             Problem::invalid_field("credential_id", "not_found")
+        } else if matches!(&error, sqlx::Error::Database(database_error) if database_error.code().as_deref() == Some("23514") && database_error.constraint().is_none())
+        {
+            // The guard of the database: the purpose of the profile is not an asset's.
+            Problem::invalid_field("credential_id", "purpose_not_allowed")
         } else {
             Problem::unavailable()
         }

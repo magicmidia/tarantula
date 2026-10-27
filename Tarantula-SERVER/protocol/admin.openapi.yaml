@@ -3494,7 +3494,12 @@ paths:
         (`idle`, `ok`, `retrying`, `diverged`, `git_unavailable`), the consecutive failures, the next
         attempt, the last error CODE (never the text of the remote), the last commit the SERVER pushed,
         the counts of the queue and the lag of the oldest pending version. `git_available` says whether
-        the SERVER found a `git` in its PATH; `export_configured` whether it has the exporter at all.
+        the SERVER found a `git` in its PATH; `export_configured` whether it has the exporter at all;
+        `host_allowlist_configured` whether the installation set `TARANTULA_GIT_EXPORT_ALLOWED_HOSTS`
+        (closed by default: without it NO destination is reachable and a destination reports
+        `host_allowlist_required`); `export_available` is `git_available` and `host_allowlist_configured`
+        together. A destination that is on, holds versions and has been unable to export them for an
+        hour is `status.stalled` (the retention keeps those versions meanwhile).
         A global administrator reading without a vinculo leaves `git_destination.listed` (DEC-105).
       security: [{ bearerAuth: [] }]
       responses:
@@ -3516,8 +3521,14 @@ paths:
         before the body is read. The destination is created OFF: turning it on is a `PATCH`. `url` is
         `https://host[:port]/path` or `ssh://user@host[:port]/path` (no password in the URL; `http`,
         `git`, scp-like and `ext::` forms are refused; `file://` exists only in tests). `branch` and
-        `base_dir` are validated allow-lists (no `..`, no leading `-`). The credential is a PROFILE
-        of the organization (`credential_id`): an `ssh_key` without passphrase for `ssh`, an
+        `base_dir` are validated allow-lists (no `..`, no leading `-`). The host must be listed by the
+        installation (`TARANTULA_GIT_EXPORT_ALLOWED_HOSTS`): without the list the answer is
+        `errors.url = host_allowlist_required`, and an unlisted host, an IP literal that is not listed
+        exactly, this machine, link-local addresses and cloud metadata are `host_not_allowed`.
+        The credential is a PROFILE
+        of the organization (`credential_id`) made for this use (`purpose = git_export`; an `asset`
+        profile is `errors.credential_id = purpose_not_allowed`): an `ssh_key` without passphrase for
+        `ssh`, an
         `https_token` (sent as a bearer token) or `https_basic` for `https`; it is never returned. For
         `ssh` the public key of the server is PINNED by the administrator (`ssh_host_key`, the
         `type base64` part of `known_hosts`; the answer shows its fingerprint): the SERVER connects
@@ -3582,7 +3593,9 @@ paths:
         credential or the host key, or turning the destination on, ends a backoff. Turning it OFF
         releases the versions it holds for the retention (they are held again when it runs). Moving to
         a transport without an SSH host key drops the key. History already exported is not exported
-        again to a new remote.
+        again to a new remote. Changing `base_dir` does not move or remove what is already in the
+        repository under the old directory: the answer carries
+        `warnings: [base_dir_changed_previous_files_remain]` and the audit says `base_dir_changed`.
       security: [{ bearerAuth: [] }]
       parameters:
         - { $ref: '#/components/parameters/IdempotencyKey' }
@@ -3640,10 +3653,14 @@ paths:
         Global and organization administrators only (`git_export.manage`). Runs `git ls-remote` for the
         branch with the credential of the destination and the pinned SSH host key, with the same
         deadline as a run. Nothing is cloned or written and the status of the destination does not
-        change. The answer is a fixed error code (`remote_unreachable`, `authentication_failed`,
-        `host_key_rejected`, `git_unavailable`, `credential_unavailable`, `timeout`...), never the text
-        of the remote. Audited as `git_destination.tested`. `503 git_export_unavailable` when the
-        SERVER has no exporter.
+        change. The SERVER connects where an administrator says, so this call cannot be a scanner:
+        every failure that depends on how the remote answered (refused, closed, silent, wrong banner,
+        wrong key, wrong credential) is the ONE code `remote_unreachable`; the codes that are facts of
+        this SERVER stay specific (`git_unavailable`, `host_allowlist_required`, `host_not_allowed`,
+        `url_not_allowed`, `credential_unavailable`...), never the text of the remote. At most
+        a few tests per minute per organization (`429 git_export_test_rate_limited`), one at a time
+        per destination and within the Git job slots of the SERVER (`503 git_export_busy`). Audited
+        as `git_destination.tested`. `503 git_export_unavailable` when the SERVER has no exporter.
       security: [{ bearerAuth: [] }]
       responses:
         '200':
@@ -3655,6 +3672,7 @@ paths:
         '401': { $ref: '#/components/responses/Problem' }
         '403': { $ref: '#/components/responses/Problem' }
         '404': { $ref: '#/components/responses/Problem' }
+        '429': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
   /organizations/{organizationId}/git-destinations/{destinationId}/run:
     parameters:
@@ -3671,8 +3689,10 @@ paths:
         `200` with `result: failed` and the error code, and is recorded in its status with the backoff.
         `409 git_export_run_in_progress` while another run of the same destination is going;
         `409 git_destination_disabled` for a destination that is off. Audited as
-        `git_destination.run_requested` BEFORE the run. `503 git_export_unavailable` when the SERVER
-        has no exporter.
+        `git_destination.run_requested` BEFORE the run. The run is a task of its own: a client that
+        gives up does not release the lock of the destination while `git` is working. `503
+        git_export_busy` when every Git job slot of the SERVER is taken (nothing was started or
+        recorded). `503 git_export_unavailable` when the SERVER has no exporter.
       security: [{ bearerAuth: [] }]
       responses:
         '200':
@@ -4341,15 +4361,24 @@ components:
     CredentialType:
       type: string
       enum: [ssh_password, ssh_key, telnet_password, snmp_v2c, snmp_v3, https_token, https_basic]
+    CredentialPurpose:
+      type: string
+      enum: [asset, git_export]
+      description: >-
+        What the profile is FOR, fixed when it is created (it never changes). `asset` (the default): linked
+        to assets and delivered to AGENTs. `git_export`: the key or token of a Git export destination
+        (03-T17), only `ssh_key`, `https_token` or `https_basic`; it cannot be linked to an asset
+        (`400 credential_id = purpose_not_allowed`) and a destination cannot take an `asset` profile.
     Credential:
       type: object
       description: Metadata of a credential profile. There is no member that holds the secret, its size or a digest of it.
-      required: [id, organization_id, name, type, description, username, expires_at_unix_seconds, state, revision, secret_revision, created_at_unix_seconds, updated_at_unix_seconds]
+      required: [id, organization_id, name, type, purpose, description, username, expires_at_unix_seconds, state, revision, secret_revision, created_at_unix_seconds, updated_at_unix_seconds]
       properties:
         id: { type: string }
         organization_id: { type: string }
         name: { type: string, minLength: 1, maxLength: 160 }
         type: { $ref: '#/components/schemas/CredentialType' }
+        purpose: { $ref: '#/components/schemas/CredentialPurpose' }
         description: { type: [string, 'null'], maxLength: 500 }
         username: { type: [string, 'null'], maxLength: 128, description: 'The identifier that is not secret (login, SNMPv3 security name).' }
         expires_at_unix_seconds: { type: [integer, 'null'], description: 'First second without validity; null never expires.' }
@@ -4389,6 +4418,7 @@ components:
       properties:
         name: { type: string, minLength: 1, maxLength: 160 }
         type: { $ref: '#/components/schemas/CredentialType' }
+        purpose: { $ref: '#/components/schemas/CredentialPurpose' }
         description: { type: [string, 'null'], maxLength: 500 }
         username: { type: [string, 'null'], maxLength: 128 }
         expires_at_unix_seconds: { type: [integer, 'null'], minimum: 1, maximum: 4102444800 }
@@ -4850,7 +4880,7 @@ components:
         base_dir: { type: string, maxLength: 260, description: 'A directory inside the repository (up to four safe segments); empty is the root.' }
         author_name: { type: string, minLength: 1, maxLength: 100 }
         author_email: { type: string, maxLength: 120 }
-        credential_id: { type: string, description: 'A credential profile of the organization: ssh_key (no passphrase) for ssh, https_token or https_basic for https. Required for both.' }
+        credential_id: { type: string, description: 'A credential profile of the organization made for this use (purpose git_export): ssh_key (no passphrase) for ssh, https_token or https_basic for https. Required for both.' }
         ssh_host_key: { type: string, maxLength: 1000, description: 'ssh only (required): the public key of the server, `type base64` (a comment is dropped).' }
     GitDestinationPatch:
       type: object
@@ -4883,6 +4913,7 @@ components:
         refused: { type: integer, minimum: 0 }
         gone: { type: integer, minimum: 0 }
         lag_seconds: { type: [integer, 'null'], description: 'Age of the oldest pending version; null when nothing waits.' }
+        stalled: { type: boolean, description: 'On, holding versions, not exporting for an hour or more (retrying, diverged or without git): the retention keeps those versions meanwhile.' }
     GitDestination:
       type: object
       required: [id, organization_id, name, enabled, url, branch, base_dir, author_name, author_email, revision, status]
@@ -4904,13 +4935,16 @@ components:
         created_at_unix_seconds: { type: integer }
         updated_at_unix_seconds: { type: integer }
         status: { $ref: '#/components/schemas/GitDestinationStatus' }
+        warnings: { type: array, items: { type: string, enum: [base_dir_changed_previous_files_remain] }, description: 'Only on the answer of a change.' }
     GitDestinationList:
       type: object
-      required: [data, git_available, export_configured, protocols]
+      required: [data, git_available, export_configured, host_allowlist_configured, export_available, protocols]
       properties:
         data: { type: array, items: { $ref: '#/components/schemas/GitDestination' } }
         git_available: { type: boolean, description: 'The SERVER found a git in its PATH.' }
         export_configured: { type: boolean }
+        host_allowlist_configured: { type: boolean, description: 'The installation set TARANTULA_GIT_EXPORT_ALLOWED_HOSTS. Closed by default: without it no destination is reachable (host_allowlist_required).' }
+        export_available: { type: boolean, description: 'git_available and host_allowlist_configured.' }
         protocols: { type: array, items: { type: string } }
     GitDestinationTest:
       type: object

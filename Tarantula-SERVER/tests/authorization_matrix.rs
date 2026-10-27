@@ -562,7 +562,7 @@ async fn git_destination(env: &Env, org: &str) -> (String, i64) {
         return found;
     }
     let credential: String = sqlx::query_scalar(
-        "INSERT INTO tarantula.credential_profiles(organization_id,name,kind) VALUES ($1,$2,'https_token') RETURNING id",
+        "INSERT INTO tarantula.credential_profiles(organization_id,name,kind,purpose) VALUES ($1,$2,'https_token','git_export') RETURNING id",
     )
     .bind(org)
     .bind(format!("git-token-{}", common::random_hex()))

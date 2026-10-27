@@ -19,7 +19,7 @@ use std::{
     path::{Path, PathBuf},
     process::Command,
     sync::Arc,
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use axum::{Router, http::StatusCode};
@@ -32,12 +32,16 @@ use tarantula_contracts::artifact::{
 };
 use tarantula_server::{
     artifact_service::{ArtifactConfig, ArtifactGrpc, Representation, TicketRequest, issue_ticket},
-    artifact_store::{ArtifactBackend, LocalBackend},
+    artifact_store::{
+        ArtifactBackend, BlockSource, Candidate, LocalBackend, StoreError, UploadSession,
+        UploadSpec,
+    },
     config_ingest::{Collected, CollectionReport, CollectionResult, Outcome, ingest},
     credential_profiles::CredentialVault,
     git_export::{
         ExportError, ExporterOptions, Fault, GitExporter, RunStatus,
         process::{GitBinary, Limits},
+        scan::scan,
     },
     http::{AppState, router},
     pki::PkiMode,
@@ -224,6 +228,10 @@ impl Lab {
         ExporterOptions {
             work_root: work.to_path_buf(),
             allow_file_protocol: true,
+            // The explicit test mode of the host rules (the production default is closed): the
+            // tests talk to bare repositories and to loopback ports. The tests of the rules build
+            // an exporter with this turned off.
+            allow_any_host: true,
             limits: Limits {
                 network_timeout: Duration::from_secs(60),
                 local_timeout: Duration::from_secs(30),
@@ -310,18 +318,74 @@ impl Lab {
     }
 
     fn exporter_with(&self, adjust: impl FnOnce(&mut ExporterOptions)) -> Arc<GitExporter> {
+        self.exporter_over(self.backend.clone(), adjust)
+    }
+
+    /// An exporter that reads the artifacts through `backend` (a slow one, to hold a run).
+    fn exporter_over(
+        &self,
+        backend: Arc<dyn ArtifactBackend>,
+        adjust: impl FnOnce(&mut ExporterOptions),
+    ) -> Arc<GitExporter> {
         let mut options = Self::options(self.work.path());
         adjust(&mut options);
         let vault = Arc::new(CredentialVault::new(&common::CREDENTIAL_KEY).unwrap());
-        Arc::new(
-            GitExporter::new(
-                self.pool().clone(),
-                self.backend.clone(),
-                Some(vault),
-                options,
-            )
-            .unwrap(),
+        Arc::new(GitExporter::new(self.pool().clone(), backend, Some(vault), options).unwrap())
+    }
+
+    /// The application with `exporter` as its Git exporter.
+    fn app_with(&self, exporter: Arc<GitExporter>) -> Router {
+        router(
+            AppState::with_totp_key(self.pool().clone(), common::TOTP_KEY)
+                .with_artifact_backend(self.backend.clone())
+                .with_git_exporter(exporter),
         )
+    }
+
+    /// A credential profile made for the Git export, sealed with the credential key the way the API
+    /// of 03-T9 stores it.
+    async fn git_credential(&self, kind: &str, secret: &str) -> String {
+        let vault = CredentialVault::new(&common::CREDENTIAL_KEY).unwrap();
+        let mut tx = self.env.owner().await;
+        let username = matches!(kind, "ssh_key" | "https_basic").then_some("git");
+        let id: String = sqlx::query_scalar(
+            "INSERT INTO tarantula.credential_profiles(organization_id,name,kind,username,purpose) VALUES ($1,$2,$3,$4,'git_export') RETURNING id",
+        )
+        .bind(&self.org)
+        .bind(format!("git-{}", common::random_hex()))
+        .bind(kind)
+        .bind(username)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        let sealed = vault.seal(&self.org, &id, 1, secret.as_bytes()).unwrap();
+        sqlx::query("INSERT INTO tarantula.credential_secrets(organization_id,credential_id,nonce,ciphertext) VALUES ($1,$2,$3,$4)")
+            .bind(&self.org)
+            .bind(&id)
+            .bind(sealed.nonce.to_vec())
+            .bind(sealed.ciphertext)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        id
+    }
+
+    /// An `https://` destination (on) that uses `credential`, inserted by the owner.
+    async fn https_destination(&self, url: &str, credential: &str) -> String {
+        let mut tx = self.env.owner().await;
+        let id: String = sqlx::query_scalar(
+            "INSERT INTO tarantula.git_destinations(organization_id,name,enabled,url,branch,author_name,author_email,credential_id) VALUES ($1,$2,true,$3,'main','Tarantula Backup','backup@example.net',$4) RETURNING id",
+        )
+        .bind(&self.org)
+        .bind(format!("https-{}", common::random_hex()))
+        .bind(url)
+        .bind(credential)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("https destination fixture");
+        tx.commit().await.unwrap();
+        id
     }
 
     // ---- the central side: versions, as the real upload and ingestion make them ----
@@ -560,6 +624,19 @@ async fn publish_model(env: &Env) -> [u8; 32] {
 
 fn git_present() -> bool {
     GitBinary::locate().is_available()
+}
+
+/// An Ed25519 public key made up on the spot, in the `type base64` form of `known_hosts`.
+fn sample_host_key() -> String {
+    let mut blob = Vec::new();
+    blob.extend_from_slice(&11_u32.to_be_bytes());
+    blob.extend_from_slice(b"ssh-ed25519");
+    blob.extend_from_slice(&32_u32.to_be_bytes());
+    blob.extend_from_slice(&[7_u8; 32]);
+    format!(
+        "ssh-ed25519 {}",
+        tarantula_server::git_export::remote::base64_encode(&blob, true)
+    )
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -1568,7 +1645,7 @@ async fn the_credential_is_used_through_the_vault_and_shows_nowhere() {
     let vault = CredentialVault::new(&common::CREDENTIAL_KEY).unwrap();
     let mut tx = lab.env.owner().await;
     let credential: String = sqlx::query_scalar(
-        "INSERT INTO tarantula.credential_profiles(organization_id,name,kind) VALUES ($1,$2,'https_token') RETURNING id",
+        "INSERT INTO tarantula.credential_profiles(organization_id,name,kind,purpose) VALUES ($1,$2,'https_token','git_export') RETURNING id",
     )
     .bind(&lab.org)
     .bind(format!("git-token-{}", common::random_hex()))
@@ -1710,17 +1787,37 @@ async fn the_credential_is_used_through_the_vault_and_shows_nowhere() {
     )
     .await;
     assert_eq!(code, StatusCode::CONFLICT);
-    let ssh_profile = lab.env.credential(&lab.org).await; // an SNMP profile: not usable for Git
+    // A profile of the assets (here an SNMP one) is not a repository's, whatever its type (A2) ...
+    let asset_profile = lab.env.credential(&lab.org).await;
+    let create = |credential: String, url: &str| {
+        json!({
+            "name": format!("w-{}", common::random_hex()), "url": url, "branch": "main",
+            "author_name": "Backup", "author_email": "backup@example.net", "credential_id": credential
+        })
+    };
     let (code, _, wrong) = call_on(
         &lab.app,
         "POST",
         &uri,
         Some(&lab.admin.token),
         &[("Idempotency-Key", &key())],
-        json!({
-            "name": "w", "url": "https://git.example.net/x.git", "branch": "main",
-            "author_name": "Backup", "author_email": "backup@example.net", "credential_id": ssh_profile
-        }),
+        create(asset_profile, "https://git.example.net/x.git"),
+    )
+    .await;
+    assert_eq!(code, StatusCode::BAD_REQUEST);
+    assert_eq!(wrong["errors"]["credential_id"], "purpose_not_allowed");
+    // ... and the profile of a repository still has to fit the transport (an https token on ssh://).
+    let (code, _, wrong) = call_on(
+        &lab.app,
+        "POST",
+        &uri,
+        Some(&lab.admin.token),
+        &[("Idempotency-Key", &key())],
+        {
+            let mut body = create(credential.clone(), "ssh://git@git.example.net/x.git");
+            body["ssh_host_key"] = json!(sample_host_key());
+            body
+        },
     )
     .await;
     assert_eq!(code, StatusCode::BAD_REQUEST);
@@ -2599,4 +2696,1048 @@ async fn the_history_pages_by_cursor_and_the_scheduler_stops_when_told() {
         .await
         .expect("stopped in time")
         .unwrap();
+}
+
+// -------------------------------------------------------------------------------------------------
+// Review of 03-T17 (Wave 6): hosts, credential purpose, limits, a hostile remote or tree
+// -------------------------------------------------------------------------------------------------
+
+/// A storage that makes every read of an artifact take `delay`: it holds a run inside its blocking
+/// job for as long as a test needs.
+struct SlowBackend {
+    inner: Arc<dyn ArtifactBackend>,
+    delay: Duration,
+}
+
+impl ArtifactBackend for SlowBackend {
+    fn open_upload(&self, spec: &UploadSpec) -> Result<Box<dyn UploadSession>, StoreError> {
+        self.inner.open_upload(spec)
+    }
+
+    fn open_read(
+        &self,
+        organization_id: &str,
+        artifact_id: &[u8; 16],
+    ) -> Result<Box<dyn BlockSource>, StoreError> {
+        std::thread::sleep(self.delay);
+        self.inner.open_read(organization_id, artifact_id)
+    }
+
+    fn remove(&self, organization_id: &str, artifact_id: &[u8; 16]) -> Result<(), StoreError> {
+        self.inner.remove(organization_id, artifact_id)
+    }
+
+    fn candidates(&self, older_than: Duration) -> Result<Vec<Candidate>, StoreError> {
+        self.inner.candidates(older_than)
+    }
+
+    fn delete(&self, candidate: &Candidate) -> Result<bool, StoreError> {
+        self.inner.delete(candidate)
+    }
+}
+
+fn slow(lab: &Lab, millis: u64) -> Arc<dyn ArtifactBackend> {
+    Arc::new(SlowBackend {
+        inner: lab.backend.clone(),
+        delay: Duration::from_millis(millis),
+    })
+}
+
+/// Pushes one commit to `main` of `remote` with the real `git`, on top of what the remote has:
+/// `files` are (path, content), `message` the whole message. Returns its id.
+fn push_commit(remote: &Remote, files: &[(&str, &[u8])], message: &str) -> String {
+    let scratch = tempfile::tempdir().unwrap();
+    git_ok(scratch.path(), &["init", "--quiet", "-b", "main"]);
+    if remote.tip("main").is_some() {
+        git_ok(scratch.path(), &["fetch", "--quiet", &remote.url(), "main"]);
+        git_ok(
+            scratch.path(),
+            &["reset", "--quiet", "--hard", "FETCH_HEAD"],
+        );
+    }
+    for (path, content) in files {
+        let target = scratch.path().join(path);
+        std::fs::create_dir_all(target.parent().unwrap()).unwrap();
+        std::fs::write(target, content).unwrap();
+    }
+    git_ok(scratch.path(), &["add", "-A"]);
+    git_ok(scratch.path(), &["commit", "--quiet", "-m", message]);
+    let sha = git_ok(scratch.path(), &["rev-parse", "HEAD"]);
+    git_ok(
+        scratch.path(),
+        &["push", "--quiet", &remote.url(), "HEAD:refs/heads/main"],
+    );
+    sha
+}
+
+/// Takes the bare repository away (the remote is down) and brings it back.
+fn remote_down(remote: &Remote) -> PathBuf {
+    let away = remote.bare.with_extension("away");
+    std::fs::rename(&remote.bare, &away).unwrap();
+    away
+}
+
+fn remote_up(remote: &Remote, away: &Path) {
+    std::fs::rename(away, &remote.bare).unwrap();
+}
+
+fn destinations_uri(lab: &Lab) -> String {
+    format!("/api/v1/organizations/{}/git-destinations", lab.org)
+}
+
+fn destination_body(url: &str, credential: Option<&str>) -> Value {
+    let mut body = json!({
+        "name": format!("rv-{}", common::random_hex()), "url": url, "branch": "main",
+        "author_name": "Backup", "author_email": "backup@example.net"
+    });
+    if let Some(credential) = credential {
+        body["credential_id"] = json!(credential);
+    }
+    body
+}
+
+// ---- A3: closed by default ----
+
+#[tokio::test]
+async fn without_a_list_of_hosts_nothing_is_reachable_and_the_central_backup_does_not_care() {
+    let Some(lab) = Lab::new().await else { return };
+    // The production default: no list, no test mode.
+    let closed = lab.exporter_with(|options| {
+        options.allow_any_host = false;
+        options.allowed_hosts = None;
+    });
+    assert!(!closed.host_policy_ready());
+    let app = lab.app_with(closed.clone());
+    let credential = lab
+        .git_credential("https_token", r#"{"token":"tok-closed-marker"}"#)
+        .await;
+    let uri = destinations_uri(&lab);
+    let (status, _, refused) = call_on(
+        &app,
+        "POST",
+        &uri,
+        Some(&lab.admin.token),
+        &[("Idempotency-Key", &key())],
+        destination_body("https://git.example.net/team/x.git", Some(&credential)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{refused}");
+    assert_eq!(refused["errors"]["url"], "host_allowlist_required");
+    // A row that got in anyway (or from before the list was taken away): the run and the test refuse
+    // with the same code, and the versions wait, held.
+    let destination = lab
+        .https_destination("https://git.example.net/team/x.git", &credential)
+        .await;
+    let asset = lab.asset().await;
+    lab.version(&asset, "a", 0).await;
+    let report = closed
+        .run_destination(&lab.org, &destination)
+        .await
+        .expect("run");
+    assert_eq!(
+        (report.status, report.error_code),
+        (RunStatus::Failed, Some("host_allowlist_required"))
+    );
+    let tested = closed
+        .test_destination(&lab.org, &destination)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        (tested.ok, tested.error_code),
+        (false, Some("host_allowlist_required"))
+    );
+    assert_eq!(lab.holds(&destination).await, 1);
+    // It is visible, and says it is not git that is missing.
+    let (_, _, listed) = call_on(&app, "GET", &uri, Some(&lab.admin.token), &[], Value::Null).await;
+    assert_eq!(listed["git_available"], true);
+    assert_eq!(listed["host_allowlist_configured"], false);
+    assert_eq!(listed["export_available"], false);
+    // The central side did not notice.
+    lab.version(&asset, "b", 1).await;
+    // With a list the same installation says so, and a listed host passes the URL rules.
+    let open = lab.exporter_with(|options| {
+        options.allow_any_host = false;
+        options.allowed_hosts = Some(vec!["git.example.net".to_owned()]);
+    });
+    let (_, _, listed) = call_on(
+        &lab.app_with(open.clone()),
+        "GET",
+        &uri,
+        Some(&lab.admin.token),
+        &[],
+        Value::Null,
+    )
+    .await;
+    assert_eq!(
+        (
+            listed["host_allowlist_configured"].clone(),
+            listed["export_available"].clone()
+        ),
+        (json!(true), json!(true))
+    );
+    assert!(open.parse_url("https://git.example.net/team/x.git").is_ok());
+}
+
+#[tokio::test]
+async fn this_machine_the_metadata_services_and_unlisted_addresses_are_refused_even_when_listed() {
+    let Some(lab) = Lab::new().await else { return };
+    // A list that (wrongly) names what must never be reached: the check refuses at use, whatever
+    // the configuration says (`serve` refuses to start with such a list, but defence is in the check).
+    let listed: Vec<String> = [
+        "localhost",
+        "127.0.0.1",
+        "169.254.169.254",
+        "metadata.google.internal",
+        "2130706433",
+        "0x7f.1",
+        "*.localhost",
+        "app.localhost",
+        "0.0.0.0",
+        "10.0.0.5",
+        "git.example.net",
+    ]
+    .iter()
+    .map(|host| (*host).to_owned())
+    .collect();
+    let strict = lab.exporter_with(|options| {
+        options.allow_any_host = false;
+        options.allowed_hosts = Some(listed.clone());
+    });
+    for url in [
+        "https://localhost/x.git",
+        "https://app.localhost:8443/x.git",
+        "https://127.0.0.1:1/x.git",
+        "https://127.1/x.git",
+        "https://2130706433/x.git",
+        "https://0x7f.1/x.git",
+        "https://0.0.0.0/x.git",
+        "https://169.254.169.254/latest/meta-data",
+        "https://metadata.google.internal/x.git",
+        "ssh://git@[::1]/x.git",
+        "ssh://git@[fe80::1]:22/x.git",
+        // An address that is not listed, and a spelling of the one that is.
+        "https://10.0.0.6/x.git",
+        "https://167772165/x.git",
+        "https://010.0.0.5/x.git",
+        "https://other.example.net/x.git",
+    ] {
+        assert_eq!(
+            strict.parse_url(url).map(|_| ()),
+            Err("host_not_allowed"),
+            "{url}"
+        );
+    }
+    // The listed ones pass: a name, and an internal server by its exact address.
+    assert!(strict.parse_url("https://git.example.net/x.git").is_ok());
+    assert!(strict.parse_url("https://10.0.0.5:8443/x.git").is_ok());
+    // Through the API, and for a row that got in anyway (run and test refuse before any contact).
+    let app = lab.app_with(strict.clone());
+    let (status, _, body) = call_on(
+        &app,
+        "POST",
+        &destinations_uri(&lab),
+        Some(&lab.admin.token),
+        &[("Idempotency-Key", &key())],
+        destination_body("https://127.0.0.1/x.git", Some("anything")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["errors"]["url"], "host_not_allowed");
+    let destination = lab
+        .destination_in(
+            &lab.org.clone(),
+            "https://127.0.0.1:1/x.git",
+            "main",
+            "",
+            true,
+        )
+        .await;
+    let asset = lab.asset().await;
+    lab.version(&asset, "a", 0).await;
+    let report = strict
+        .run_destination(&lab.org, &destination)
+        .await
+        .expect("run");
+    assert_eq!(
+        (report.status, report.error_code),
+        (RunStatus::Failed, Some("host_not_allowed"))
+    );
+    let tested = strict
+        .test_destination(&lab.org, &destination)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tested.error_code, Some("host_not_allowed"));
+}
+
+#[tokio::test]
+async fn the_connection_test_tells_nothing_about_what_is_behind_a_host() {
+    let Some(lab) = Lab::new().await else { return };
+    let credential = lab
+        .git_credential("https_token", r#"{"token":"tok-oracle-marker"}"#)
+        .await;
+    // A port where something accepts and never speaks (the deadline), and a port where nothing
+    // listens (refused): to the caller of the test both are the same answer.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = silent.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let mut held = Vec::new();
+        for stream in silent.incoming().flatten() {
+            held.push(stream);
+        }
+    });
+    let exporter = lab.exporter_with(|options| {
+        options.limits.network_timeout = Duration::from_secs(2);
+    });
+    let silent_destination = lab
+        .https_destination(&format!("https://127.0.0.1:{port}/team/x.git"), &credential)
+        .await;
+    let closed_destination = lab
+        .https_destination("https://127.0.0.1:1/team/x.git", &credential)
+        .await;
+    let silent_answer = exporter
+        .test_destination(&lab.org, &silent_destination)
+        .await
+        .unwrap()
+        .unwrap();
+    let closed_answer = exporter
+        .test_destination(&lab.org, &closed_destination)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(silent_answer, closed_answer);
+    assert_eq!(
+        (silent_answer.ok, silent_answer.error_code),
+        (false, Some("remote_unreachable"))
+    );
+    // The run, which needs a version to export and backs off, still records what it saw.
+    let asset = lab.asset().await;
+    lab.version(&asset, "a", 0).await;
+    let report = exporter
+        .run_destination(&lab.org, &silent_destination)
+        .await
+        .expect("run");
+    assert_eq!(
+        (report.status, report.error_code),
+        (RunStatus::Failed, Some("timeout"))
+    );
+}
+
+#[tokio::test]
+async fn connection_tests_are_limited_per_organization() {
+    let Some(lab) = Lab::new().await else { return };
+    let limited = lab.exporter_with(|options| options.tests_per_minute = 2);
+    let app = lab.app_with(limited.clone());
+    let remote = Remote::new();
+    let destination = lab.destination(&remote).await;
+    let other_remote = Remote::new();
+    let other_destination = lab
+        .destination_in(
+            &lab.other_org.clone(),
+            &other_remote.url(),
+            "main",
+            "",
+            true,
+        )
+        .await;
+    let test = |org: &str, destination: &str, token: &str| {
+        let uri = format!("/api/v1/organizations/{org}/git-destinations/{destination}/test");
+        let (app, token) = (app.clone(), token.to_owned());
+        async move { call_on(&app, "POST", &uri, Some(&token), &[], Value::Null).await }
+    };
+    for _ in 0..2 {
+        let (status, _, body) = test(&lab.org, &destination, &lab.admin.token).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+    }
+    let (status, _, body) = test(&lab.org, &destination, &lab.admin.token).await;
+    assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{body}");
+    assert_eq!(body["code"], "git_export_test_rate_limited");
+    // Another organization has its own allowance.
+    let (status, _, body) = test(&lab.other_org, &other_destination, &lab.other_admin.token).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+// ---- M1, M4: a request that gives up, and the limit of Git jobs ----
+
+#[tokio::test]
+async fn a_client_that_gives_up_does_not_release_the_destination_while_git_works() {
+    let Some(lab) = Lab::new().await else { return };
+    let exporter = lab.exporter_over(slow(&lab, 1500), |_| {});
+    let app = lab.app_with(exporter.clone());
+    let remote = Remote::new();
+    let destination = lab.destination(&remote).await;
+    let asset = lab.asset().await;
+    lab.version(&asset, "a", 0).await;
+    let uri = format!(
+        "/api/v1/organizations/{}/git-destinations/{destination}/run",
+        lab.org
+    );
+    // The request is cut while the run is inside its slow job.
+    let waited = tokio::time::timeout(
+        Duration::from_millis(500),
+        call_on(&app, "POST", &uri, Some(&lab.admin.token), &[], Value::Null),
+    )
+    .await;
+    assert!(
+        waited.is_err(),
+        "the request must still be waiting for the run"
+    );
+    // The run goes on in a task of its own, and with it the lock of the destination: another run
+    // of the same destination is turned away instead of working on the same directory.
+    let second = exporter
+        .run_destination(&lab.org, &destination)
+        .await
+        .expect("second run");
+    assert_eq!(second.status, RunStatus::Busy, "{second:?}");
+    // The cancelled request still finishes the job.
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while lab.items(&destination).await[0].0 != "exported" && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    assert_eq!(remote.count("main"), 1);
+    assert_eq!(lab.items(&destination).await[0].0, "exported");
+    assert_eq!(lab.holds(&destination).await, 0);
+}
+
+#[tokio::test]
+async fn git_jobs_share_a_limited_number_of_slots_and_a_refused_run_claims_nothing() {
+    let Some(lab) = Lab::new().await else { return };
+    let exporter = lab.exporter_over(slow(&lab, 1500), |options| options.max_concurrent_jobs = 1);
+    let (first_remote, second_remote) = (Remote::new(), Remote::new());
+    let first = lab.destination(&first_remote).await;
+    let second = lab.destination(&second_remote).await;
+    let asset = lab.asset().await;
+    lab.version(&asset, "a", 0).await;
+    let holding = {
+        let (exporter, org, first) = (exporter.clone(), lab.org.clone(), first.clone());
+        tokio::spawn(async move { exporter.run_destination(&org, &first).await })
+    };
+    // Wait until the first run has its slot (its item is claimed), then ask for more.
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while lab.items(&first).await.first().map(|item| item.3) != Some(1) && Instant::now() < deadline
+    {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let refused = exporter
+        .run_destination(&lab.org, &second)
+        .await
+        .expect("second run");
+    assert_eq!(refused.status, RunStatus::Overloaded, "{refused:?}");
+    // The test of a connection needs a slot too, and a run that did not start counted no try.
+    let tested = exporter
+        .test_destination(&lab.org, &second)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(tested.error_code, Some("busy"));
+    assert!(
+        lab.items(&second).await.iter().all(|item| item.3 == 0),
+        "a run that could not start must not claim"
+    );
+    let finished = holding.await.unwrap().expect("first run");
+    assert_eq!(finished.status, RunStatus::Done);
+    // The slot is back.
+    assert_eq!(
+        exporter
+            .run_destination(&lab.org, &second)
+            .await
+            .unwrap()
+            .status,
+        RunStatus::Done
+    );
+    assert_eq!(second_remote.count("main"), 1);
+}
+
+// ---- M5, M6, M7: a remote or a tree that is not to be trusted ----
+
+#[tokio::test]
+async fn a_clone_above_the_ceiling_fails_closed_and_is_erased() {
+    let Some(lab) = Lab::new().await else { return };
+    let remote = Remote::new();
+    // Incompressible bytes: the repository really weighs what it says.
+    let mut state = 12_345_u32;
+    let heavy: Vec<u8> = (0..300_000)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        })
+        .collect();
+    push_commit(
+        &remote,
+        &[("heavy.bin", &heavy)],
+        "a repository that is too big",
+    );
+    let destination = lab.destination(&remote).await;
+    let asset = lab.asset().await;
+    lab.version(&asset, "a", 0).await;
+    let tight = lab.exporter_with(|options| options.max_workdir_bytes = 100_000);
+    let report = tight
+        .run_destination(&lab.org, &destination)
+        .await
+        .expect("run");
+    assert_eq!(
+        (report.status, report.error_code),
+        (RunStatus::Failed, Some("workdir_too_large"))
+    );
+    assert!(
+        !lab.work
+            .path()
+            .join(&lab.org)
+            .join(&destination)
+            .join("repo")
+            .exists(),
+        "the oversized clone must not be kept"
+    );
+    assert_eq!(remote.count("main"), 1, "nothing was pushed");
+    // With the ceiling the installation would normally have, the same destination works.
+    assert_eq!(lab.run(&destination).await.status, RunStatus::Done);
+    assert_eq!(remote.count("main"), 2);
+}
+
+#[tokio::test]
+async fn the_configuration_of_the_tree_the_service_lives_in_never_applies() {
+    let Some(lab) = Lab::new().await else { return };
+    let remote = Remote::new();
+    push_commit(
+        &remote,
+        &[("README", b"a remote that already has a branch")],
+        "base",
+    );
+    // The working directories sit inside a Git tree whose configuration rewrites the URL of the
+    // remote to somewhere else: if `git` ever looked for a repository above the working root, the
+    // run would ask the wrong server and then try to push a new history over the real one.
+    let outer = tempfile::tempdir().unwrap();
+    git_ok(outer.path(), &["init", "--quiet", "-b", "main"]);
+    let hostile = file_url(&outer.path().join("not-the-remote.git"));
+    git_ok(
+        outer.path(),
+        &["config", &format!("url.{hostile}.insteadOf"), &remote.url()],
+    );
+    let inside = lab.exporter_with(|options| options.work_root = outer.path().join("work"));
+    let destination = lab.destination(&remote).await;
+    let asset = lab.asset().await;
+    lab.version(&asset, "a", 0).await;
+    let report = inside
+        .run_destination(&lab.org, &destination)
+        .await
+        .expect("run");
+    assert_eq!(
+        (report.status, report.error_code),
+        (RunStatus::Done, None),
+        "{report:?}"
+    );
+    assert_eq!(
+        remote.count("main"),
+        2,
+        "committed on top of what the remote had"
+    );
+    assert!(!outer.path().join("not-the-remote.git").exists());
+}
+
+#[tokio::test]
+async fn a_forged_trailer_cannot_make_a_version_count_as_exported() {
+    let Some(lab) = Lab::new().await else { return };
+    let remote = Remote::new();
+    let destination = lab.destination(&remote).await;
+    let asset = lab.asset().await;
+    let version = lab.version(&asset, "a", 0).await;
+    // A first try fails before the push, so the version is handed to a run again (attempts > 1).
+    let away = remote_down(&remote);
+    let failed = lab.run(&destination).await;
+    assert_eq!(failed.status, RunStatus::Failed);
+    remote_up(&remote, &away);
+    // Somebody with write access to the remote plants a commit that names this version in its
+    // trailer, at the path of the asset, with other content.
+    let path = format!("{}/no-site/{asset}/configuration.txt", lab.org);
+    let forged = push_commit(
+        &remote,
+        &[(&path, b"hostname forged\n")],
+        &format!(
+            "Configuration of asset {asset}\n\nTarantula-Version: {}\n",
+            tarantula_device_model::hex(&version)
+        ),
+    );
+    let report = lab.run(&destination).await;
+    assert_eq!(report.status, RunStatus::Done, "{report:?}");
+    // The real text was committed on top; the forged commit did not stand for it.
+    assert_eq!(remote.count("main"), 2);
+    assert_eq!(
+        remote.show("main", &path),
+        String::from_utf8(doc("a").sanitized).unwrap().trim_end()
+    );
+    let recorded = lab.items(&destination).await;
+    assert_eq!(recorded[0].0, "exported");
+    assert_ne!(recorded[0].2.as_deref(), Some(forged.as_str()));
+    assert_eq!(recorded[0].2, remote.tip("main"));
+}
+
+#[tokio::test]
+async fn a_trailer_in_history_the_server_has_already_accounted_for_is_not_searched() {
+    let Some(lab) = Lab::new().await else { return };
+    let remote = Remote::new();
+    let destination = lab.destination(&remote).await;
+    let asset = lab.asset().await;
+    // Two versions exist. Before the SERVER ever pushed, the remote got a commit with EXACTLY the
+    // content and the trailer of the SECOND one: the blob check cannot tell it from the real thing,
+    // only the range of the search (what the SERVER has not accounted for) can.
+    let later = doc("two");
+    lab.version(&asset, "one", 0).await;
+    let version_two_id = lab.version(&asset, "two", 1).await;
+    let path = format!("{}/no-site/{asset}/configuration.txt", lab.org);
+    let forged = push_commit(
+        &remote,
+        &[(&path, &later.sanitized)],
+        &format!(
+            "Configuration of asset {asset}\n\nTarantula-Version: {}\n",
+            tarantula_device_model::hex(&version_two_id)
+        ),
+    );
+    // One version per run, so the second is handed to a run later than the first.
+    let one_at_a_time = lab.exporter_with(|options| options.batch = 1);
+    let first = one_at_a_time
+        .run_destination(&lab.org, &destination)
+        .await
+        .unwrap();
+    assert_eq!(first.exported, 1, "{first:?}");
+    let accounted = remote.tip("main").unwrap();
+    assert_eq!(
+        lab.status(&destination).await.last_sha.as_deref(),
+        Some(accounted.as_str())
+    );
+    // The second try fails before the push (attempts becomes 2), then the remote is back.
+    let away = remote_down(&remote);
+    assert_eq!(
+        one_at_a_time
+            .run_destination(&lab.org, &destination)
+            .await
+            .unwrap()
+            .status,
+        RunStatus::Failed
+    );
+    remote_up(&remote, &away);
+    let second = one_at_a_time
+        .run_destination(&lab.org, &destination)
+        .await
+        .unwrap();
+    assert_eq!(second.exported, 1, "{second:?}");
+    // F, the first version, then the second version really committed.
+    assert_eq!(remote.count("main"), 3);
+    assert_ne!(remote.tip("main").unwrap(), forged);
+    assert_eq!(
+        remote.show("main", &path),
+        String::from_utf8(later.sanitized).unwrap().trim_end()
+    );
+    let items = lab.items(&destination).await;
+    assert!(items.iter().all(|item| item.0 == "exported"));
+    assert_eq!(items[1].2, remote.tip("main"));
+}
+
+// ---- A2: what a credential profile is for ----
+
+#[tokio::test]
+async fn a_destination_takes_only_a_profile_made_for_it_and_that_profile_never_serves_an_asset() {
+    let Some(lab) = Lab::new().await else { return };
+    let git_profile = lab
+        .git_credential("https_token", r#"{"token":"tok-purpose-marker"}"#)
+        .await;
+    let asset_profile = lab.env.credential(&lab.org).await;
+    let asset = lab.asset().await;
+    // The API: linking the profile of a repository to an asset (it would reach the AGENT).
+    let (status, _, body) = call_on(
+        &lab.app,
+        "POST",
+        &format!(
+            "/api/v1/organizations/{}/assets/{asset}/credentials",
+            lab.org
+        ),
+        Some(&lab.admin.token),
+        &[("Idempotency-Key", &key())],
+        json!({"credential_id": git_profile, "priority": 1}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    assert_eq!(body["errors"]["credential_id"], "purpose_not_allowed");
+    // The database says the same to anything that bypasses the API.
+    let refused = |sql: &'static str, binds: Vec<String>, code: &'static str| {
+        let env = &lab.env;
+        async move {
+            let mut tx = env.owner().await;
+            let mut query = sqlx::query(sql);
+            for bind in &binds {
+                query = query.bind(bind);
+            }
+            let error = query.execute(&mut *tx).await.expect_err(sql);
+            assert_eq!(
+                error.as_database_error().and_then(|e| e.code()).as_deref(),
+                Some(code),
+                "{sql}"
+            );
+        }
+    };
+    refused(
+        "INSERT INTO tarantula.asset_credentials(organization_id,asset_id,credential_id,priority) VALUES ($1,$2,$3,1)",
+        vec![lab.org.clone(), asset.clone(), git_profile.clone()],
+        "23514",
+    )
+    .await;
+    refused(
+        "INSERT INTO tarantula.git_destinations(organization_id,name,url,branch,author_name,author_email,credential_id) VALUES ($1,'bypass','https://git.example.net/x.git','main','a','a@b.c',$2)",
+        vec![lab.org.clone(), asset_profile.clone()],
+        "23514",
+    )
+    .await;
+    // The purpose never changes, not even for the owner of the schema; the application cannot try.
+    refused(
+        "UPDATE tarantula.credential_profiles SET purpose='asset' WHERE id=$1",
+        vec![git_profile.clone()],
+        "42501",
+    )
+    .await;
+    let denied =
+        sqlx::query("UPDATE tarantula.credential_profiles SET purpose='asset' WHERE id=$1")
+            .bind(&git_profile)
+            .execute(lab.pool())
+            .await
+            .expect_err("the runtime has no UPDATE on the purpose");
+    assert_eq!(
+        denied.as_database_error().and_then(|e| e.code()).as_deref(),
+        Some("42501")
+    );
+    // A destination that already points at a profile that is not for it gets no credential at all
+    // (a row from before the purpose existed): the exporter fails closed.
+    let mut tx = lab.env.owner().await;
+    sqlx::query(
+        "ALTER TABLE tarantula.git_destinations DISABLE TRIGGER git_destinations_purpose_guard",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    let old: String = sqlx::query_scalar(
+        "INSERT INTO tarantula.git_destinations(organization_id,name,enabled,url,branch,author_name,author_email,credential_id) VALUES ($1,'old','true','https://git.example.net/x.git','main','a','a@b.c',$2) RETURNING id",
+    )
+    .bind(&lab.org)
+    .bind(&asset_profile)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query(
+        "ALTER TABLE tarantula.git_destinations ENABLE TRIGGER git_destinations_purpose_guard",
+    )
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    tx.commit().await.unwrap();
+    lab.version(&asset, "a", 0).await;
+    let report = lab.run(&old).await;
+    assert_eq!(
+        (report.status, report.error_code),
+        (RunStatus::Failed, Some("credential_unavailable"))
+    );
+}
+
+// ---- B4, B5, B6 ----
+
+#[tokio::test]
+async fn a_destination_that_holds_versions_without_exporting_them_says_so_and_a_new_directory_warns()
+ {
+    let Some(lab) = Lab::new().await else { return };
+    let remote = Remote::new();
+    let uri = destinations_uri(&lab);
+    let (status, _, created) = call_on(
+        &lab.app,
+        "POST",
+        &uri,
+        Some(&lab.admin.token),
+        &[("Idempotency-Key", &key())],
+        destination_body(&remote.url(), None),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+    let one = format!("{uri}/{id}");
+    // Turn it on and let it fail: the remote is down.
+    let patch = |revision: &Value, body: Value, key_value: String| {
+        let (app, token, one) = (lab.app.clone(), lab.admin.token.clone(), one.clone());
+        let revision = format!("\"{revision}\"");
+        async move {
+            call_on(
+                &app,
+                "PATCH",
+                &one,
+                Some(&token),
+                &[("Idempotency-Key", &key_value), ("If-Match", &revision)],
+                body,
+            )
+            .await
+        }
+    };
+    let (status, _, on) = patch(&created["revision"], json!({"enabled": true}), key()).await;
+    assert_eq!(status, StatusCode::OK, "{on}");
+    assert!(on.get("warnings").is_none(), "nothing moved: {on}");
+    let asset = lab.asset().await;
+    lab.version(&asset, "a", 0).await;
+    let away = remote_down(&remote);
+    assert_eq!(lab.run(&id).await.status, RunStatus::Failed);
+    let read = || {
+        let (app, token, one) = (lab.app.clone(), lab.admin.token.clone(), one.clone());
+        async move {
+            call_on(&app, "GET", &one, Some(&token), &[], Value::Null)
+                .await
+                .2
+        }
+    };
+    let young = read().await;
+    assert_eq!(young["status"]["state"], "retrying");
+    assert_eq!(young["status"]["pending"], 1);
+    assert_eq!(young["status"]["stalled"], false, "an hour has not passed");
+    // A version that has waited for two hours (the queue is written only by the routines, so the row
+    // is seeded as the owner; no version stands behind it, which a stalled destination does not mind).
+    let mut tx = lab.env.owner().await;
+    sqlx::query("INSERT INTO tarantula.git_export_items(destination_id,organization_id,version_id,created_at) VALUES ($1,$2,$3,clock_timestamp()-interval '2 hours')")
+        .bind(&id)
+        .bind(&lab.org)
+        .bind(vec![9_u8; 16])
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let old = read().await;
+    assert_eq!(old["status"]["stalled"], true, "{old}");
+    // Not stalled once it is off (it holds nothing, the retention is free).
+    let current = read().await;
+    let (status, _, off) = patch(&current["revision"], json!({"enabled": false}), key()).await;
+    assert_eq!(status, StatusCode::OK, "{off}");
+    assert_eq!(off["status"]["stalled"], false);
+    remote_up(&remote, &away);
+    // A new base directory does not move or remove what the repository already has: said, audited.
+    let (status, _, moved) =
+        patch(&off["revision"], json!({"base_dir": "configs/new"}), key()).await;
+    assert_eq!(status, StatusCode::OK, "{moved}");
+    assert_eq!(
+        moved["warnings"],
+        json!(["base_dir_changed_previous_files_remain"])
+    );
+    let updated: Vec<Value> = lab
+        .env
+        .audit(&lab.org)
+        .await
+        .into_iter()
+        .filter(|(action, _)| action == "git_destination.updated")
+        .map(|(_, details)| details["base_dir_changed"].clone())
+        .collect();
+    assert!(
+        updated.contains(&json!(true)) && updated.contains(&json!(false)),
+        "{updated:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_scheduler_stops_between_destinations_not_after_all_of_them() {
+    let Some(lab) = Lab::exclusive().await else {
+        return;
+    };
+    let exporter = lab.exporter_over(slow(&lab, 1500), |_| {});
+    let remotes = [Remote::new(), Remote::new(), Remote::new()];
+    let mut destinations = Vec::new();
+    for remote in &remotes {
+        destinations.push(lab.destination(remote).await);
+    }
+    let asset = lab.asset().await;
+    lab.version(&asset, "a", 0).await;
+    let (stop, listen) = tokio::sync::watch::channel(false);
+    let task = tokio::spawn(tarantula_server::git_export::run_scheduler(
+        exporter.clone(),
+        Duration::from_millis(50),
+        listen,
+    ));
+    // Wait until the first of ours is inside its slow job (its item was claimed), then ask to stop.
+    let claimed = |lab: &Lab, destinations: &[String]| {
+        let (lab_pool, destinations) = (lab.env.db.migration.clone(), destinations.to_vec());
+        async move {
+            sqlx::query_scalar::<_, i64>("SELECT count(DISTINCT destination_id) FROM tarantula.git_export_items WHERE destination_id=ANY($1) AND attempts>0")
+                .bind(destinations)
+                .fetch_one(&lab_pool)
+                .await
+                .unwrap_or(0)
+        }
+    };
+    let deadline = Instant::now() + Duration::from_secs(60);
+    while claimed(&lab, &destinations).await == 0 && Instant::now() < deadline {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let asked = Instant::now();
+    stop.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), task)
+        .await
+        .expect("the scheduler stops")
+        .unwrap();
+    // It finished the run it was in and did not start the others: stopping did not wait for them.
+    assert!(
+        asked.elapsed() < Duration::from_millis(3_000),
+        "stopping took {:?}",
+        asked.elapsed()
+    );
+    let started = remotes
+        .iter()
+        .filter(|remote| remote.tip("main").is_some())
+        .count();
+    assert_eq!(started, 1, "only the run in progress finished");
+}
+
+// -------------------------------------------------------------------------------------------------
+// A1: the secret scan against what the catalog really prints (no database, no git)
+// -------------------------------------------------------------------------------------------------
+
+mod catalog_scan {
+    use std::{
+        collections::{BTreeMap, HashMap},
+        path::{Path, PathBuf},
+    };
+
+    use serde_json::Value;
+    use tarantula_device_model::{Model, compile, model::Capability, parse_source, pattern};
+
+    use super::scan;
+
+    const PUBLIC_KEY_MARK: &str = "REDACTED-SIM-CHAVE-PUBLICA";
+
+    fn models_dir() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("models")
+    }
+
+    fn fixtures_dir() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../docs/desenvolvimento/lab-sim/fixtures")
+    }
+
+    fn lf(path: &Path) -> String {
+        String::from_utf8(std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display())))
+            .expect("UTF-8")
+            .replace("\r\n", "\n")
+    }
+
+    /// Every model of the catalog, published (flat), by id.
+    fn catalog() -> BTreeMap<String, Model> {
+        let mut sources = BTreeMap::new();
+        for entry in std::fs::read_dir(models_dir().join("catalog")).expect("catalog") {
+            let path = entry.expect("entry").path();
+            if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                let bytes = std::fs::read(&path).expect("model");
+                sources.insert(parse_source(&bytes).expect("source").id, bytes);
+            }
+        }
+        let library: HashMap<String, Model> = sources
+            .iter()
+            .map(|(id, bytes)| (id.clone(), parse_source(bytes).expect("source")))
+            .collect();
+        sources
+            .iter()
+            .map(|(id, bytes)| {
+                let published = compile(bytes, &|parent| library.get(parent).cloned())
+                    .unwrap_or_else(|e| panic!("{id}: {e}"));
+                (id.clone(), published.model)
+            })
+            .collect()
+    }
+
+    /// What the engine does with a capture, in the order of the contract: volatile lines dropped, the
+    /// redactions in alphabetical order, line by line (the same as the AGENT's `Redactor`).
+    fn sanitized(model: &Model, text: &str) -> String {
+        let volatile: Vec<_> = model
+            .normalization
+            .volatile_lines
+            .iter()
+            .map(|p| pattern::compile(p).expect("volatile"))
+            .collect();
+        let rules: Vec<_> = model
+            .sanitization
+            .values()
+            .map(|r| {
+                (
+                    pattern::compile(&r.pattern).expect("rule"),
+                    r.replacement.as_str(),
+                )
+            })
+            .collect();
+        let mut out = String::new();
+        for line in text.lines() {
+            if volatile.iter().any(|v| v.is_match(line)) {
+                continue;
+            }
+            let mut line = line.to_owned();
+            for (regex, replacement) in &rules {
+                line = regex.replace_all(&line, *replacement).into_owned();
+            }
+            out.push_str(&line);
+            out.push('\n');
+        }
+        out
+    }
+
+    fn config_fixtures() -> Vec<(String, String, String, Model)> {
+        let catalog = catalog();
+        let expectations: Value = serde_json::from_str(
+            &std::fs::read_to_string(models_dir().join("expectations.json")).expect("expectations"),
+        )
+        .expect("JSON");
+        let mut found = Vec::new();
+        for (model_id, flows) in expectations["flows"].as_object().expect("flows") {
+            let model = &catalog[model_id.as_str()];
+            for (flow, expected) in flows.as_object().expect("flows") {
+                if model.flows[flow].capability != Capability::ConfigCollect {
+                    continue;
+                }
+                let relative = expectations["fixtures"][expected["fixture"].as_str().unwrap()]
+                    .as_str()
+                    .unwrap();
+                found.push((
+                    model_id.clone(),
+                    flow.clone(),
+                    lf(&fixtures_dir().join(relative)),
+                    model.clone(),
+                ));
+            }
+        }
+        found
+    }
+
+    #[test]
+    fn what_every_catalog_model_redacts_passes_the_scan_and_a_leak_does_not() {
+        let fixtures = config_fixtures();
+        assert!(
+            fixtures.len() >= 8,
+            "few configurations: {}",
+            fixtures.len()
+        );
+        for (model_id, flow, raw, model) in fixtures {
+            // The sanitized text of the model is what the exporter would be handed: the scan must
+            // accept it, whatever qualifiers the catalog prints between a keyword and `<redacted>`.
+            let clean = sanitized(&model, &raw);
+            assert_eq!(
+                scan(&clean),
+                None,
+                "{model_id}/{flow}: a redacted line was refused"
+            );
+            // The same pipeline without the redaction rules leaks the synthetic secrets: each line
+            // that holds one must be refused on its own, and so must the whole text.
+            let mut leaky = model.clone();
+            leaky.sanitization.clear();
+            let leaked = sanitized(&leaky, &raw);
+            let mut secrets = 0;
+            for line in leaked
+                .lines()
+                .filter(|line| line.contains("REDACTED-SIM-") && !line.contains(PUBLIC_KEY_MARK))
+            {
+                secrets += 1;
+                assert_eq!(
+                    scan(line),
+                    Some("secret_detected"),
+                    "{model_id}/{flow}: a leaked secret passed the scan: {line}"
+                );
+            }
+            if secrets > 0 {
+                assert_eq!(scan(&leaked), Some("secret_detected"), "{model_id}/{flow}");
+            }
+        }
+    }
 }

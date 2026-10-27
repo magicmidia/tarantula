@@ -133,6 +133,12 @@ pub struct Sandbox {
     pub no_hooks: PathBuf,
     /// An EMPTY file used as the global configuration.
     pub empty_config: PathBuf,
+    /// `GIT_CEILING_DIRECTORIES`: `git` never looks for a repository in this directory or above it.
+    /// Outside a repository (or when the `.git` of the clone is damaged) it would walk up from the
+    /// working directory and could adopt the `.git/config` of whatever tree the installation was
+    /// put in, with its `url.<x>.insteadOf` and the like (M6). It is the root of the working
+    /// directories of the exporter.
+    pub ceiling: PathBuf,
     /// `ssh:https` (and `file` in tests): `GIT_ALLOW_PROTOCOL`.
     pub protocols: &'static str,
 }
@@ -216,6 +222,10 @@ fn child_env(command: &mut Command, sandbox: &Sandbox, call: &CallEnv) {
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_CONFIG_GLOBAL", &sandbox.empty_config)
         .env("GIT_ATTR_NOSYSTEM", "1")
+        .env(
+            "GIT_CEILING_DIRECTORIES",
+            sandbox.ceiling.to_string_lossy().replace('\\', "/"),
+        )
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_ALLOW_PROTOCOL", sandbox.protocols)
         .env("GIT_OPTIONAL_LOCKS", "0")
@@ -423,6 +433,7 @@ mod tests {
                 home,
                 no_hooks,
                 empty_config,
+                ceiling: root.to_path_buf(),
                 protocols: "ssh:https",
             },
             limits,
