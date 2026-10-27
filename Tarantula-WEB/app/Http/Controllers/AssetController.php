@@ -4,6 +4,7 @@ namespace App\Http\Controllers;
 
 use App\Services\OrganizationAdminProbe;
 use App\Services\ServerApi;
+use App\Support\AssetConfigPanels;
 use Illuminate\Http\Client\Response as ServerResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -96,7 +97,8 @@ class AssetController extends Controller
         $token = (string) $request->session()->get('server_token');
         $base = '/api/v1/organizations/'.rawurlencode($organizationId);
         $props = ['user' => $request->session()->get('server_user'), 'organizationId' => $organizationId, 'asset' => null,
-            'sites' => [], 'sitesTruncated' => false, 'serverState' => 'unavailable', 'success' => $request->session()->get('success')];
+            'sites' => [], 'sitesTruncated' => false, 'serverState' => 'unavailable', 'success' => $request->session()->get('success'),
+            'tab' => 'cadastro', 'isAdministrator' => false, 'view' => null, 'configuration' => null, 'versions' => null, 'content' => null, 'facts' => null, 'diff' => null];
         try {
             $identity = $api->request($token)->get('/api/v1/auth/me');
             $asset = $api->request($token)->get($base.'/assets/'.rawurlencode($assetId));
@@ -122,13 +124,23 @@ class AssetController extends Controller
             return Inertia::render('Assets/Show', $props);
         }
 
+        $user = $identity->successful() ? $identity->json() : $props['user'];
+        // 03-T20: abas de configuração (versões, diff, fatos). Falha delas é estado da aba; só o 401 derruba a sessão.
+        $panels = new AssetConfigPanels($api, $token, $base, $assetId);
+        $tab = AssetConfigPanels::tab($request->query('tab'));
+        $admin = $tab !== 'cadastro' && OrganizationAdminProbe::isAdministrator($api, $token, $organizationId, (bool) ($user['is_global_administrator'] ?? false));
+        $config = $panels->props($tab, $request->query(), $admin);
+        if ($panels->unauthorized()) {
+            return $this->expired($request);
+        }
+
         return Inertia::render('Assets/Show', [
-            'user' => $identity->successful() ? $identity->json() : $props['user'],
+            'user' => $user,
             'asset' => $asset->object(),
             'sites' => $sites['sites'],
             'sitesTruncated' => $sites['truncated'],
             'serverState' => 'ready',
-        ] + $props);
+        ] + $config + $props);
     }
 
     public function store(Request $request, string $organizationId, ServerApi $api): RedirectResponse

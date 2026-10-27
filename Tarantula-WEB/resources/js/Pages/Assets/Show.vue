@@ -3,15 +3,25 @@ import AppLayout from '../../Components/AppLayout.vue';
 import StatusPill from '../../Components/StatusPill.vue';
 import W2AssetDeleteDialog from '../../Components/W2AssetDeleteDialog.vue';
 import W2AssetFormDialog from '../../Components/W2AssetFormDialog.vue';
-import { computed, nextTick, ref } from 'vue';
+import AssetConfigTab from '../../Components/Assets/AssetConfigTab.vue';
+import AssetHistoryTab from '../../Components/Assets/AssetHistoryTab.vue';
+import AssetInfoTab from '../../Components/Assets/AssetInfoTab.vue';
+import AssetInterfacesTab from '../../Components/Assets/AssetInterfacesTab.vue';
+import DiffTab from '../../Components/DiffTab.vue';
+import { computed, nextTick, onBeforeUnmount, ref } from 'vue';
 import { Link, router } from '@inertiajs/vue3';
 import { ASSET_ADMIN_STATUS, ASSET_OBSERVED_STATUS, statusLabel } from '../../lib/labels';
 import type { Asset, Site } from '../../lib/assetForm';
+import type { DiffProp } from '../../lib/diffView';
+import { TABS, tabQuery, type AssetFact, type ConfigState, type ConfigVersion, type Content, type Panel, type TabKey, type View } from '../../lib/configView';
 
 type User = { id: string; username: string; display_name: string; is_global_administrator: boolean };
 const props = defineProps<{
   user: User | null; organizationId: string; asset: Asset | null; sites: Site[]; sitesTruncated: boolean;
   serverState: 'ready' | 'unavailable'; success?: string | null;
+  // 03-T20: abas de configuração. Só a aba aberta traz dados; as demais chegam nulas.
+  tab: TabKey; isAdministrator: boolean; view: View | null; configuration: Panel<ConfigState | null> | null; versions: Panel<ConfigVersion[]> | null;
+  content: Content | null; facts: Panel<AssetFact[]> | null; diff: DiffProp;
 }>();
 
 const base = computed(() => `/organizations/${encodeURIComponent(props.organizationId)}/assets`);
@@ -41,6 +51,29 @@ const groups = computed<{ title: string; rows: Row[] }[]>(() => {
 });
 const customFields = computed(() => (props.asset && !Array.isArray(props.asset.custom_fields) ? JSON.stringify(props.asset.custom_fields, null, 2) : '{}'));
 const hasCustomFields = computed(() => customFields.value !== '{}');
+
+// Aba = visita Inertia (`?tab=`): o SERVER lê só o que a aba mostra e a URL fica compartilhável. A troca é anunciada como
+// "carregando" no painel (aria-busy) e o foco permanece na aba.
+const loading = ref(false);
+const assetUrl = computed(() => `${base.value}/${encodeURIComponent(props.asset?.id ?? '')}`);
+function openTab(key: TabKey) {
+  if (key === props.tab || loading.value) return;
+  router.get(assetUrl.value, tabQuery(key), {
+    preserveScroll: true, preserveState: true,
+    onStart: () => { loading.value = true; }, onFinish: () => { loading.value = false; },
+  });
+}
+// Padrão WAI-ARIA de abas com ativação manual: setas movem o foco, Enter/Espaço (o clique do botão) abrem.
+function onTabKey(event: KeyboardEvent) {
+  const keys = ['ArrowLeft', 'ArrowRight', 'Home', 'End'];
+  if (!keys.includes(event.key)) return;
+  const tabs = [...(event.currentTarget as HTMLElement).querySelectorAll<HTMLButtonElement>('[role="tab"]')];
+  const at = tabs.indexOf(document.activeElement as HTMLButtonElement);
+  const next = event.key === 'Home' ? 0 : event.key === 'End' ? tabs.length - 1 : (at + (event.key === 'ArrowRight' ? 1 : -1) + tabs.length) % tabs.length;
+  event.preventDefault();
+  tabs[next]?.focus();
+}
+onBeforeUnmount(() => { loading.value = false; });
 
 // 412: recarrega o registro e reabre o diálogo com a revisão atual.
 function reloadStale(message: string) {
@@ -82,34 +115,52 @@ function editFromDelete() { deleting.value = false; staleNotice.value = null; fo
           <div class="panel-head">
             <div>
               <h2 id="asset-title" class="panel-title mono">{{ asset.hostname }}</h2>
-              <p class="panel-desc">Revisão {{ asset.revision }} · leitura direta do SERVER.</p>
+              <p class="panel-desc">{{ asset.display_name && asset.display_name !== asset.hostname ? `${asset.display_name} · ` : '' }}Revisão {{ asset.revision }} · leitura direta do SERVER.</p>
             </div>
             <div class="w2-pills">
               <StatusPill v-bind="statusLabel(ASSET_ADMIN_STATUS, asset.status)" />
               <StatusPill v-bind="statusLabel(ASSET_OBSERVED_STATUS, asset.observed_status)" />
             </div>
           </div>
-          <div class="w2-groups">
-            <section v-for="group in groups" :key="group.title" :aria-label="group.title">
-              <h3 class="section-title">{{ group.title }}</h3>
-              <dl class="w2-dl">
-                <div v-for="row in group.rows" :key="row.label">
-                  <dt>{{ row.label }}</dt>
-                  <dd :class="{ mono: row.mono }">{{ row.value || empty }}</dd>
-                </div>
-              </dl>
-            </section>
-            <section aria-label="Tags">
-              <h3 class="section-title">Tags</h3>
-              <ul v-if="asset.tags.length" class="w2-tags"><li v-for="tag in asset.tags" :key="tag" class="pill-role">{{ tag }}</li></ul>
-              <p v-else class="panel-desc">Sem tags.</p>
-            </section>
-            <section v-if="hasCustomFields" aria-label="Campos adicionais">
-              <h3 class="section-title">Campos adicionais</h3>
-              <pre class="w2-json mono" tabindex="0">{{ customFields }}</pre>
-            </section>
-          </div>
         </section>
+
+        <div class="w4-tabs" role="tablist" aria-label="Seções do dispositivo" @keydown="onTabKey">
+          <button v-for="t in TABS" :id="`w4-tab-${t.key}`" :key="t.key" class="w4-tab" type="button" role="tab" :aria-selected="tab === t.key"
+            :aria-controls="'w4-panel'" :tabindex="tab === t.key ? 0 : -1" @click="openTab(t.key)">{{ t.label }}</button>
+        </div>
+        <span class="sr-only" role="status">{{ loading ? 'Carregando a seção…' : '' }}</span>
+
+        <div id="w4-panel" class="w4-panel" role="tabpanel" :aria-labelledby="`w4-tab-${tab}`" :aria-busy="loading" tabindex="0">
+          <section v-if="tab === 'cadastro'" class="panel" aria-label="Cadastro">
+            <div class="w2-groups">
+              <section v-for="group in groups" :key="group.title" :aria-label="group.title">
+                <h3 class="section-title">{{ group.title }}</h3>
+                <dl class="w2-dl">
+                  <div v-for="row in group.rows" :key="row.label">
+                    <dt>{{ row.label }}</dt>
+                    <dd :class="{ mono: row.mono }">{{ row.value || empty }}</dd>
+                  </div>
+                </dl>
+              </section>
+              <section aria-label="Tags">
+                <h3 class="section-title">Tags</h3>
+                <ul v-if="asset.tags.length" class="w2-tags"><li v-for="tag in asset.tags" :key="tag" class="pill-role">{{ tag }}</li></ul>
+                <p v-else class="panel-desc">Sem tags.</p>
+              </section>
+              <section v-if="hasCustomFields" aria-label="Campos adicionais">
+                <h3 class="section-title">Campos adicionais</h3>
+                <pre class="w2-json mono" tabindex="0">{{ customFields }}</pre>
+              </section>
+            </div>
+          </section>
+          <AssetConfigTab v-else-if="tab === 'configuracao' && configuration && content && view" :organization-id="organizationId" :asset-id="asset.id" :hostname="asset.hostname"
+            :configuration="configuration" :content="content" :view="view" :is-administrator="isAdministrator" />
+          <AssetHistoryTab v-else-if="tab === 'historico' && versions && configuration && view" :organization-id="organizationId" :asset-id="asset.id" :versions="versions"
+            :configuration="configuration" :view="view" :is-administrator="isAdministrator" />
+          <DiffTab v-else-if="tab === 'diff' && versions && view" :organization-id="organizationId" :asset-id="asset.id" :hostname="asset.hostname" :versions="versions" :diff="diff" :view="view" />
+          <AssetInfoTab v-else-if="tab === 'informacoes' && configuration && facts" :observed-status="asset.observed_status" :configuration="configuration" :facts="facts" />
+          <AssetInterfacesTab v-else-if="tab === 'interfaces' && configuration && facts" :configuration="configuration" :facts="facts" />
+        </div>
       </template>
     </div>
 
