@@ -1,0 +1,42 @@
+/* V3: operações do detalhe do dispositivo (abas Coleta e Segurança; 03-T20/T21). Só tokens e classes que o produto já usa. */
+.v3-stack { display: flex; flex-direction: column; gap: var(--gap); }
+.v3-list { display: flex; flex-direction: column; margin: 0; padding: 0; list-style: none; }
+.panel > .v3-list { overflow: hidden; border: 1px solid var(--bd); border-radius: var(--r); }
+.v3-item { display: flex; flex-direction: column; gap: 8px; border-top: 1px solid var(--bd); padding: 12px var(--cp); }
+.v3-item:first-child { border-top: 0; }
+.v3-item-head { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: 8px 12px; }
+.v3-item-title { display: flex; min-width: 0; flex-direction: column; gap: 2px; font-size: 13px; }
+.v3-item-title .w4-note { overflow-wrap: anywhere; }
+.v3-item > .notice, .v3-item > .w4-note { margin: 0; }
+.v3-actions { display: flex; flex-wrap: wrap; gap: 6px; }
+.v3-fp { margin: 0; overflow-wrap: anywhere; word-break: break-all; font-size: 12px; font-weight: 600; }
+.v3-switch { flex-direction: row; flex-wrap: wrap; align-items: center; justify-content: space-between; }
+.v3-switch .v3-item-title { flex: 1 1 220px; }
+
+.v3-form { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 12px; }
+.v3-form > .ui-btn { margin-top: 24px; }
+.v3-grow { flex: 1 1 280px; }
+.v3-narrow { width: 110px; }
+.v3-details { border-top: 1px solid var(--bd); padding-top: 12px; }
+.v3-details > summary { cursor: pointer; font-size: 12px; font-weight: 600; }
+.v3-details[open] > summary { margin-bottom: 12px; }
+.v3-details > .notice { margin-top: 12px; }
+
+.v3-progress-row { display: flex; align-items: center; gap: 10px; }
+.v3-progress { flex: 1; height: 8px; appearance: none; overflow: hidden; border: 0; border-radius: 999px; background: var(--sec); }
+.v3-progress::-webkit-progress-bar { border-radius: 999px; background: var(--sec); }
+.v3-progress::-webkit-progress-value { border-radius: 999px; background: var(--pri); transition: width .3s; }
+.v3-progress::-moz-progress-bar { border-radius: 999px; background: var(--pri); }
+
+.dlg-body.v3-confirm { grid-template-columns: minmax(0, 1fr); }
+.v3-confirm p { margin: 0; font-size: 13px; }
+.v3-dlg-error { margin: 0 22px 14px; }
+
+@media (max-width: 767.98px) {
+  .v3-form > .ui-btn { width: 100%; margin-top: 0; }
+  .v3-grow { flex-basis: 100%; }
+  .v3-actions .ui-btn { flex: 1 1 auto; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .v3-progress::-webkit-progress-value { transition: none; }
+}

@@ -5,6 +5,7 @@ namespace App\Http\Controllers;
 use App\Services\OrganizationAdminProbe;
 use App\Services\ServerApi;
 use App\Support\AssetConfigPanels;
+use App\Support\AssetOperationsPanels;
 use Illuminate\Http\Client\Response as ServerResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -98,7 +99,8 @@ class AssetController extends Controller
         $base = '/api/v1/organizations/'.rawurlencode($organizationId);
         $props = ['user' => $request->session()->get('server_user'), 'organizationId' => $organizationId, 'asset' => null,
             'sites' => [], 'sitesTruncated' => false, 'serverState' => 'unavailable', 'success' => $request->session()->get('success'),
-            'tab' => 'cadastro', 'isAdministrator' => false, 'view' => null, 'configuration' => null, 'versions' => null, 'content' => null, 'facts' => null, 'diff' => null];
+            'tab' => 'cadastro', 'isAdministrator' => false, 'view' => null, 'configuration' => null, 'versions' => null, 'content' => null, 'facts' => null, 'diff' => null,
+            'operations' => null];
         try {
             $identity = $api->request($token)->get('/api/v1/auth/me');
             $asset = $api->request($token)->get($base.'/assets/'.rawurlencode($assetId));
@@ -130,7 +132,10 @@ class AssetController extends Controller
         $tab = AssetConfigPanels::tab($request->query('tab'));
         $admin = $tab !== 'cadastro' && OrganizationAdminProbe::isAdministrator($api, $token, $organizationId, (bool) ($user['is_global_administrator'] ?? false));
         $config = $panels->props($tab, $request->query(), $admin);
-        if ($panels->unauthorized()) {
+        // Coleta e Segurança (03-T20/T21): leituras próprias, só da aba aberta.
+        $operations = new AssetOperationsPanels($api, $token, $base, $assetId);
+        $config['operations'] = $operations->props($tab, $request->query(), $admin);
+        if ($panels->unauthorized() || $operations->unauthorized()) {
             return $this->expired($request);
         }
 

@@ -39,6 +39,7 @@ export type View = {
 export const TABS = [
   { key: 'cadastro', label: 'Cadastro' }, { key: 'configuracao', label: 'Configuração' }, { key: 'historico', label: 'Histórico' },
   { key: 'diff', label: 'Diff' }, { key: 'informacoes', label: 'Informações' }, { key: 'interfaces', label: 'Interfaces' },
+  { key: 'coleta', label: 'Coleta' }, { key: 'seguranca', label: 'Segurança' },
 ] as const;
 export type TabKey = (typeof TABS)[number]['key'];
 

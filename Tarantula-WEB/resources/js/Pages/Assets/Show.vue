@@ -7,12 +7,15 @@ import AssetConfigTab from '../../Components/Assets/AssetConfigTab.vue';
 import AssetHistoryTab from '../../Components/Assets/AssetHistoryTab.vue';
 import AssetInfoTab from '../../Components/Assets/AssetInfoTab.vue';
 import AssetInterfacesTab from '../../Components/Assets/AssetInterfacesTab.vue';
+import AssetCollectTab from '../../Components/Assets/AssetCollectTab.vue';
+import AssetSecurityTab from '../../Components/Assets/AssetSecurityTab.vue';
 import DiffTab from '../../Components/DiffTab.vue';
 import { computed, nextTick, onBeforeUnmount, ref } from 'vue';
 import { Link, router } from '@inertiajs/vue3';
 import { ASSET_ADMIN_STATUS, ASSET_OBSERVED_STATUS, statusLabel } from '../../lib/labels';
 import type { Asset, Site } from '../../lib/assetForm';
 import type { DiffProp } from '../../lib/diffView';
+import type { Operations } from '../../lib/operations';
 import { TABS, tabQuery, type AssetFact, type ConfigState, type ConfigVersion, type Content, type Panel, type TabKey, type View } from '../../lib/configView';
 
 type User = { id: string; username: string; display_name: string; is_global_administrator: boolean };
@@ -22,6 +25,8 @@ const props = defineProps<{
   // 03-T20: abas de configuração. Só a aba aberta traz dados; as demais chegam nulas.
   tab: TabKey; isAdministrator: boolean; view: View | null; configuration: Panel<ConfigState | null> | null; versions: Panel<ConfigVersion[]> | null;
   content: Content | null; facts: Panel<AssetFact[]> | null; diff: DiffProp;
+  // 03-T20/T21: Coleta e Segurança (só a aba aberta traz dados).
+  operations: Operations | null;
 }>();
 
 const base = computed(() => `/organizations/${encodeURIComponent(props.organizationId)}/assets`);
@@ -160,6 +165,8 @@ function editFromDelete() { deleting.value = false; staleNotice.value = null; fo
           <DiffTab v-else-if="tab === 'diff' && versions && view" :organization-id="organizationId" :asset-id="asset.id" :hostname="asset.hostname" :versions="versions" :diff="diff" :view="view" />
           <AssetInfoTab v-else-if="tab === 'informacoes' && configuration && facts" :observed-status="asset.observed_status" :configuration="configuration" :facts="facts" />
           <AssetInterfacesTab v-else-if="tab === 'interfaces' && configuration && facts" :configuration="configuration" :facts="facts" />
+          <AssetCollectTab v-else-if="tab === 'coleta' && operations?.collect" :organization-id="organizationId" :asset-id="asset.id" :hostname="asset.hostname" :user-id="user?.id ?? null" :collect="operations.collect" />
+          <AssetSecurityTab v-else-if="tab === 'seguranca' && operations?.security" :organization-id="organizationId" :asset-id="asset.id" :hostname="asset.hostname" :management-ip="asset.management_ip" :security="operations.security" />
         </div>
       </template>
     </div>

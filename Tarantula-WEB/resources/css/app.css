@@ -3,6 +3,7 @@
 @import "flyonui/variants.css";
 @source "../../node_modules/flyonui/flyonui.js";
 @import "./w4-device.css";
+@import "./v3-operations.css";
 
 @font-face {
   font-family: Manrope;
