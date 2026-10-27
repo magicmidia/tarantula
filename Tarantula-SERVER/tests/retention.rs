@@ -410,7 +410,20 @@ impl Lab {
         }
     }
 
+    /// A policy that has been in force for a while: the grace of a stricter policy (M1) is over.
     async fn set_policy(&self, org: &str, enabled: bool, age: Option<i32>, keep: Option<i32>) {
+        self.set_policy_fresh(org, enabled, age, keep).await;
+        self.mature_policy(org).await;
+    }
+
+    /// The policy as the database stamps it right now: inside its grace (M1).
+    async fn set_policy_fresh(
+        &self,
+        org: &str,
+        enabled: bool,
+        age: Option<i32>,
+        keep: Option<i32>,
+    ) {
         let mut tx = self.env.owner().await;
         sqlx::query("INSERT INTO tarantula.retention_policies(organization_id,enabled,max_age_days,keep_versions) VALUES ($1,$2,$3,$4) ON CONFLICT (organization_id) DO UPDATE SET enabled=EXCLUDED.enabled,max_age_days=EXCLUDED.max_age_days,keep_versions=EXCLUDED.keep_versions,revision=retention_policies.revision+1")
             .bind(org)
@@ -421,6 +434,27 @@ impl Lab {
             .await
             .expect("policy fixture");
         tx.commit().await.expect("commit policy");
+    }
+
+    /// Moves a fresh policy out of its grace (what 24 hours would do): `updated_at` is the database's
+    /// (a trigger fixes it), so the fixture does it with the trigger off for this statement only, in
+    /// a transaction of its own (two DDL locks and a concurrent policy write in one would deadlock).
+    async fn mature_policy(&self, org: &str) {
+        let mut tx = self.env.owner().await;
+        sqlx::query("ALTER TABLE tarantula.retention_policies DISABLE TRIGGER USER")
+            .execute(&mut *tx)
+            .await
+            .expect("disable the stamp");
+        sqlx::query("UPDATE tarantula.retention_policies SET updated_at=clock_timestamp()-interval '2 days' WHERE organization_id=$1")
+            .bind(org)
+            .execute(&mut *tx)
+            .await
+            .expect("age the policy");
+        sqlx::query("ALTER TABLE tarantula.retention_policies ENABLE TRIGGER USER")
+            .execute(&mut *tx)
+            .await
+            .expect("enable the stamp");
+        tx.commit().await.expect("commit the aged policy");
     }
 
     async fn run(&self) -> RunReport {
@@ -659,21 +693,21 @@ async fn a_late_synchronization_is_young_because_the_age_counts_from_the_central
         .expect("late ingest");
     assert!(done.late);
     let late = lab.describe(&done.version_id.unwrap()).await;
-    // Number AND age: the late version is outside the number (the oldest in history order) but its
-    // confirmation is minutes old, so it stays. Policy by number only would take it.
-    lab.set_policy(&lab.org, true, Some(30), Some(1)).await;
+    // Number AND age, keeping 2: the late version is the newest ARRIVAL (inside the number whatever
+    // its observed instant) and confirmed minutes ago. `first` is outside the number but young.
+    lab.set_policy(&lab.org, true, Some(30), Some(2)).await;
     lab.run().await;
     assert!(
-        lab.exists(&late).await,
-        "observed 120 days ago but confirmed now: young"
+        lab.exists(&late).await && lab.exists(&first).await && lab.exists(&second).await,
+        "observed 120 days ago but confirmed now: young, and the newest arrival"
     );
-    assert!(lab.exists(&first).await);
-    // The same version, confirmed 40 days ago, is old.
+    // The oldest arrival, confirmed 40 days ago, is old and outside the number: it leaves. The late
+    // version stays whatever its age: it is the second newest ARRIVAL.
     lab.backdate(&late.id, 40).await;
     lab.backdate(&first.id, 40).await;
     lab.run().await;
-    assert!(!lab.exists(&late).await && !lab.exists(&first).await);
-    assert!(lab.exists(&second).await);
+    assert!(!lab.exists(&first).await);
+    assert!(lab.exists(&late).await && lab.exists(&second).await);
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -1297,7 +1331,7 @@ async fn the_scheduler_applies_the_policy_by_itself_and_stops_when_asked() {
 }
 
 #[tokio::test]
-async fn a_protection_being_added_during_a_run_is_waited_for_and_wins() {
+async fn a_protection_being_added_during_a_run_wins_and_the_run_does_not_wait_for_it() {
     let Some(lab) = Lab::new().await else { return };
     let asset = lab.asset().await;
     let versions = history_of(&lab, &asset, &[90, 1]).await;
@@ -1311,15 +1345,17 @@ async fn a_protection_being_added_during_a_run_is_waited_for_and_wins() {
         .execute(&mut *protecting)
         .await
         .expect("protect");
-    let commit = async {
-        tokio::time::sleep(Duration::from_millis(500)).await;
-        protecting.commit().await.expect("commit the protection");
-    };
-    let (report, ()) = tokio::join!(lab.run(), commit);
-    assert_eq!(
-        report.versions, 0,
-        "the run waited for the protection and then saw it"
-    );
+    // The run does not wait for the uncommitted protection (it would block the scheduler behind a
+    // slow request): the version is locked by its foreign key, so it is skipped.
+    let report = tokio::time::timeout(Duration::from_secs(10), lab.run())
+        .await
+        .expect("the run never waits for a protection in flight");
+    assert_eq!(report.versions, 0, "the version in flight is left alone");
+    assert!(!report.complete, "and the run says there is more to do");
+    protecting.commit().await.expect("commit the protection");
+    // The protection now decides, run after run.
+    let report = lab.run().await;
+    assert_eq!(report.versions, 0);
     assert!(lab.exists(&versions[0]).await);
 }
 
@@ -1450,14 +1486,13 @@ async fn a_deleted_asset_with_no_version_but_leftovers_is_cleaned_so_it_can_be_p
     lab.ingest(&failure).await.expect("failure");
     let _never_reported = lab.collected(&asset, &doc("never-reported")).await;
     delete_asset(&lab, &asset, 100).await;
-    assert_eq!(
-        tarantula_server::assets::purge_deleted_assets(lab.pool())
-            .await
-            .unwrap(),
-        0,
+    tarantula_server::assets::purge_deleted_assets(lab.pool())
+        .await
+        .unwrap();
+    assert!(
+        asset_row_exists(&lab, &asset).await,
         "leftovers block the purge (0151)"
     );
-    assert!(asset_row_exists(&lab, &asset).await);
     lab.set_policy(&lab.org, true, Some(30), None).await;
     let report = lab.run().await;
     assert_eq!(
@@ -1650,14 +1685,28 @@ async fn the_history_of_a_deleted_asset_leaves_with_it_and_the_asset_can_then_be
         .unwrap();
     assert_eq!(blocked, 0, "history blocks the purge of the asset (0151)");
     assert!(asset_row_exists(&lab, &asset).await);
-    // Number only: nothing here is ever "emptied" without an explicit age.
+    // The kept number applies to a deleted asset too (A1, DEC-027): the oldest two leave, but a
+    // policy with a number never empties the history, so the asset stays.
     lab.set_policy(&lab.org, true, None, Some(1)).await;
+    assert_eq!(lab.run().await.versions, 2);
+    assert!(lab.exists(&versions[2]).await);
     assert_eq!(lab.run().await.versions, 0);
-    // With an age, the whole history is past it: the current version goes too (no live asset to
-    // keep a number of versions for), then the leftovers, then the asset itself.
+    // Age AND number: the newest is inside the number, so it never leaves either.
     lab.set_policy(&lab.org, true, Some(30), Some(1)).await;
+    assert_eq!(lab.run().await.versions, 0);
+    assert!(lab.exists(&versions[2]).await);
+    tarantula_server::assets::purge_deleted_assets(lab.pool())
+        .await
+        .unwrap();
+    assert!(
+        asset_row_exists(&lab, &asset).await,
+        "the history is still there"
+    );
+    // With an age alone the rest of the history is past it: the current version goes too (no live
+    // asset to keep it for), then the leftovers, then the asset itself.
+    lab.set_policy(&lab.org, true, Some(30), None).await;
     let report = lab.run().await;
-    assert_eq!(report.versions, 3);
+    assert_eq!(report.versions, 1);
     assert!(report.complete);
     for version in &versions {
         assert!(!lab.file_exists(&lab.org, &version.artifacts[1]));
@@ -1783,11 +1832,12 @@ async fn every_removal_is_audited_without_content_and_a_manual_run_names_who_ask
     assert!(events.iter().any(
         |(action, details)| action == "retention.files_removed" && details["files"] == json!(6)
     ));
+    // The request is recorded before the run, with nothing but the fact (what was removed is in the
+    // `retention.purged` events above).
     assert!(
         events
             .iter()
-            .any(|(action, details)| action == "retention.run_requested"
-                && details["versions"] == json!(2))
+            .any(|(action, details)| action == "retention.run_requested" && details == &json!({}))
     );
     let all = serde_json::to_string(&events).unwrap();
     assert!(!all.contains(SECRET), "no configuration text in the trail");
@@ -2041,7 +2091,10 @@ async fn the_application_roles_cannot_remove_history_outside_the_purge() {
         assert!(result.is_err(), "the runtime role must not run: {sql}");
         tx = lab.env.runtime_tx(&lab.admin, false, &lab.org).await;
     }
-    // Not even the schema owner removes history by hand: the guard answers 42501 outside the purge.
+    // The guard of the history answers 42501 to the schema owner outside the purge routine, unless
+    // the owner names the setting the routine raises: it is a net against a mistake (a stray DELETE
+    // of the maintenance credential), not a barrier against it. The barrier against the application
+    // is that its role has no DELETE or UPDATE at all (the test after this one).
     let mut owner = lab.env.owner().await;
     let direct = sqlx::query("DELETE FROM tarantula.config_versions WHERE id=$1")
         .bind(&versions[0].id)
@@ -2069,4 +2122,676 @@ async fn the_application_roles_cannot_remove_history_outside_the_purge() {
         .await;
     assert!(protect.is_err());
     assert!(lab.exists(&versions[0]).await);
+}
+
+#[tokio::test]
+async fn naming_the_setting_that_opens_the_guard_does_not_open_it_for_the_application() {
+    let Some(lab) = Lab::new().await else { return };
+    let asset = lab.asset().await;
+    let versions = history_of(&lab, &asset, &[90, 1]).await;
+    // The setting that opens the guard is not a key: the application role has no DELETE or UPDATE
+    // on the history, so naming the setting changes nothing. (The schema owner, who has the
+    // privileges, CAN open the guard the same way: the barrier is the grants of the application
+    // role, and the owner is a maintenance credential the application never holds.)
+    for sql in [
+        "DELETE FROM tarantula.config_versions",
+        "DELETE FROM tarantula.config_collections",
+        "UPDATE tarantula.config_versions SET previous_version_id=NULL",
+        "UPDATE tarantula.asset_configuration_state SET versions_count=0",
+    ] {
+        let mut tx = lab.env.runtime_tx(&lab.admin, false, &lab.org).await;
+        sqlx::query("SELECT set_config('tarantula.retention_purge','on',true)")
+            .execute(&mut *tx)
+            .await
+            .expect("the setting is free to name");
+        let refused = sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
+            .execute(&mut *tx)
+            .await;
+        assert!(
+            matches!(&refused, Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("42501")),
+            "the grants refuse even with the setting on: {sql}: {refused:?}"
+        );
+    }
+    assert!(lab.exists(&versions[0]).await && lab.exists(&versions[1]).await);
+}
+
+// -------------------------------------------------------------------------------------------------
+// Review fixes (wave 5): grace of a stricter policy, arrival order, purged artifacts, volume
+// -------------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_first_policy_waits_its_grace_and_the_database_audits_the_change() {
+    let Some(lab) = Lab::new().await else { return };
+    let asset = lab.asset().await;
+    let versions = history_of(&lab, &asset, &[300, 200, 100, 1]).await;
+    let uri = format!("{}/retention-policy", lab.base_uri());
+    let (status, _, body) = call_on(
+        &lab.app,
+        "PUT",
+        &uri,
+        Some(lab.admin.token.as_str()),
+        &[("If-Match", "\"1\""), ("Idempotency-Key", &key())],
+        json!({"enabled": true, "max_age_days": 30}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Three versions are past the age, but nobody has had 24 hours to notice that the policy was
+    // turned on: nothing goes, and the estimate says so.
+    let report = lab.run().await;
+    assert_eq!((report.versions, report.files_removed), (0, 0));
+    let (_, _, estimate) = lab
+        .call(
+            Some(&lab.admin),
+            "GET",
+            &format!("{}/retention/estimate", lab.base_uri()),
+            &[],
+            Value::Null,
+        )
+        .await;
+    assert_eq!(estimate["versions"], json!(0));
+    for version in &versions {
+        assert!(lab.exists(version).await);
+    }
+    // The change is audited once, by the database (the application writes no second event).
+    let events = lab.retention_audit(&lab.org).await;
+    let updated: Vec<&Value> = events
+        .iter()
+        .filter(|(action, _)| action == "retention_policy.updated")
+        .map(|(_, details)| details)
+        .collect();
+    assert_eq!(updated.len(), 1, "{events:?}");
+    assert_eq!(updated[0]["max_age_days"], json!(30));
+    let actor: Option<String> = sqlx::query_scalar("SELECT actor_user_id FROM tarantula.audit_events WHERE organization_id=$1 AND action='retention_policy.updated'")
+        .bind(&lab.org)
+        .fetch_one(&mut *lab.env.owner().await)
+        .await
+        .expect("audit actor");
+    assert_eq!(actor.as_deref(), Some(lab.admin.id.as_str()));
+    // Once the grace is over the policy applies in full.
+    lab.mature_policy(&lab.org).await;
+    assert_eq!(lab.run().await.versions, 3);
+}
+
+#[tokio::test]
+async fn a_stricter_policy_removes_only_what_the_previous_one_removed_until_its_grace_is_over() {
+    let Some(lab) = Lab::new().await else { return };
+    let asset = lab.asset().await;
+    let versions = history_of(&lab, &asset, &[100, 50, 40, 2]).await;
+    lab.set_policy(&lab.org, true, Some(60), None).await;
+    let uri = format!("{}/retention-policy", lab.base_uri());
+    let tighten = |age: i32| {
+        let (lab, uri) = (&lab, uri.clone());
+        async move {
+            let (_, _, current) = lab
+                .call(Some(&lab.admin), "GET", &uri, &[], Value::Null)
+                .await;
+            let (status, _, body) = call_on(
+                &lab.app,
+                "PUT",
+                &uri,
+                Some(lab.admin.token.as_str()),
+                &[
+                    ("If-Match", &format!("\"{}\"", current["revision"])),
+                    ("Idempotency-Key", &key()),
+                ],
+                json!({"enabled": true, "max_age_days": age}),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+        }
+    };
+    // Tighten 60 -> 20 days through the API. Inside the grace a version is due only under BOTH
+    // policies: the 100-day one is, the others are due under the new one alone.
+    tighten(20).await;
+    let report = lab.run().await;
+    assert_eq!(report.versions, 1);
+    assert!(!lab.exists(&versions[0]).await);
+    assert!(lab.exists(&versions[1]).await && lab.exists(&versions[2]).await);
+    // Changing it again inside the grace does not shorten the wait: the comparison stays with the
+    // policy that had matured (60 days).
+    tighten(10).await;
+    assert_eq!(lab.run().await.versions, 0);
+    assert!(lab.exists(&versions[1]).await && lab.exists(&versions[2]).await);
+    lab.mature_policy(&lab.org).await;
+    assert_eq!(lab.run().await.versions, 2);
+    assert!(lab.exists(&versions[3]).await, "the current version stays");
+}
+
+#[tokio::test]
+async fn the_application_cannot_age_the_policy_or_choose_what_it_is_compared_with() {
+    let Some(lab) = Lab::new().await else { return };
+    // The first write cannot name the timestamps, the comparison or the revision.
+    for (column, value) in [
+        ("updated_at", "'2000-01-01'"),
+        ("previous_enabled", "true"),
+        ("previous_max_age_days", "1"),
+        ("revision", "50"),
+    ] {
+        let sql = format!(
+            "INSERT INTO tarantula.retention_policies(organization_id,enabled,max_age_days,{column}) VALUES ($1,true,30,{value})"
+        );
+        let mut tx = lab.env.runtime_tx(&lab.admin, false, &lab.org).await;
+        let refused = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(&lab.org)
+            .execute(&mut *tx)
+            .await;
+        assert!(
+            matches!(&refused, Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("42501")),
+            "{column}: {refused:?}"
+        );
+    }
+    lab.set_policy_fresh(&lab.org, true, Some(30), None).await;
+    for set in [
+        "updated_at='2000-01-01'",
+        "previous_enabled=true",
+        "previous_max_age_days=1",
+    ] {
+        let sql = format!(
+            "UPDATE tarantula.retention_policies SET {set},revision=revision+1 WHERE organization_id=$1"
+        );
+        let mut tx = lab.env.runtime_tx(&lab.admin, false, &lab.org).await;
+        let refused = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(&lab.org)
+            .execute(&mut *tx)
+            .await;
+        assert!(
+            matches!(&refused, Err(sqlx::Error::Database(e)) if e.code().as_deref() == Some("42501")),
+            "{set}: {refused:?}"
+        );
+    }
+    // Not even the schema owner sets them: the trigger writes `updated_at` and `previous_*`.
+    let mut owner = lab.env.owner().await;
+    sqlx::query("UPDATE tarantula.retention_policies SET updated_at='2000-01-01',previous_enabled=true,previous_max_age_days=1,previous_keep_versions=1,revision=revision+1 WHERE organization_id=$1")
+        .bind(&lab.org)
+        .execute(&mut *owner)
+        .await
+        .expect("owner update");
+    let (age_seconds, previous_enabled, previous_age): (f64, bool, Option<i32>) = sqlx::query_as("SELECT extract(epoch FROM clock_timestamp()-updated_at)::float8,previous_enabled,previous_max_age_days FROM tarantula.retention_policies WHERE organization_id=$1")
+        .bind(&lab.org)
+        .fetch_one(&mut *owner)
+        .await
+        .expect("policy row");
+    owner.commit().await.expect("commit");
+    assert!(
+        age_seconds < 60.0,
+        "updated_at is the database's, not 2000-01-01"
+    );
+    assert_eq!(
+        (previous_enabled, previous_age),
+        (false, None),
+        "inside the grace the comparison stays with the last matured policy"
+    );
+    // The changes were audited by the database although the application never saw them.
+    let events = lab.retention_audit(&lab.org).await;
+    assert_eq!(
+        events
+            .iter()
+            .filter(|(action, _)| action == "retention_policy.updated")
+            .count(),
+        2
+    );
+}
+
+#[tokio::test]
+async fn the_records_of_runs_that_found_nothing_follow_the_grace_of_the_policy_too() {
+    let Some(lab) = Lab::new().await else { return };
+    let asset = lab.asset().await;
+    lab.version(&asset, "steady", 0, 100).await;
+    let failure = lab
+        .ingest(&lab.report(
+            &asset,
+            base() + 3600,
+            CollectionResult::Failed {
+                error_code: "timeout".to_owned(),
+            },
+        ))
+        .await
+        .expect("failure");
+    let same = lab.collected(&asset, &doc("steady")).await;
+    lab.ingest(&lab.report(&asset, base() + 2 * 3600, CollectionResult::Succeeded(same)))
+        .await
+        .expect("a newer record, so the failure is not the newest");
+    // The failure was confirmed 50 days ago.
+    let mut tx = lab.env.owner().await;
+    sqlx::query(
+        "ALTER TABLE tarantula.config_collections DISABLE TRIGGER config_collections_guard",
+    )
+    .execute(&mut *tx)
+    .await
+    .expect("disable guard");
+    sqlx::query("UPDATE tarantula.config_collections SET received_at=clock_timestamp()-interval '50 days' WHERE id=$1")
+        .bind(failure.collection_id.as_slice())
+        .execute(&mut *tx)
+        .await
+        .expect("age the record");
+    sqlx::query("ALTER TABLE tarantula.config_collections ENABLE TRIGGER config_collections_guard")
+        .execute(&mut *tx)
+        .await
+        .expect("enable guard");
+    tx.commit().await.expect("commit");
+    let records = || async {
+        lab.count(
+            "SELECT count(*) FROM tarantula.config_collections WHERE organization_id=$1 AND outcome='failed'",
+            &[lab.org.as_str()],
+        )
+        .await
+    };
+    // The very first policy: nothing yet. Then a policy that had matured (60 days) keeps the record,
+    // and tightening it to 30 days waits too (the larger of the two ages counts meanwhile).
+    lab.set_policy_fresh(&lab.org, true, Some(30), None).await;
+    assert_eq!(lab.run().await.collections, 0);
+    lab.set_policy(&lab.org, true, Some(60), None).await;
+    assert_eq!(lab.run().await.collections, 0);
+    lab.set_policy_fresh(&lab.org, true, Some(30), None).await;
+    assert_eq!(lab.run().await.collections, 0);
+    assert_eq!(records().await, 1);
+    lab.mature_policy(&lab.org).await;
+    assert_eq!(lab.run().await.collections, 1);
+    assert_eq!(records().await, 0);
+}
+
+#[tokio::test]
+async fn the_purge_of_deleted_assets_leaves_a_suspended_organization_alone() {
+    let Some(lab) = Lab::new().await else { return };
+    let asset = lab.asset().await;
+    // Suspended first: no other test's purge can take the asset in between.
+    lab.env.set_org_status(&lab.org, "suspended").await;
+    delete_asset(&lab, &asset, 100).await;
+    tarantula_server::assets::purge_deleted_assets(lab.pool())
+        .await
+        .unwrap();
+    assert!(
+        asset_row_exists(&lab, &asset).await,
+        "a suspended organization takes no destructive work (DEC-067)"
+    );
+    lab.env.set_org_status(&lab.org, "active").await;
+    tarantula_server::assets::purge_deleted_assets(lab.pool())
+        .await
+        .unwrap();
+    assert!(!asset_row_exists(&lab, &asset).await);
+}
+
+#[tokio::test]
+async fn a_device_with_a_wrong_clock_cannot_push_the_newest_arrival_out_of_the_kept_number() {
+    let Some(lab) = Lab::new().await else { return };
+    let asset = lab.asset().await;
+    let versions = history_of(&lab, &asset, &[300, 200, 100]).await;
+    // The last to ARRIVE says it was observed in 1970.
+    let collected = lab.collected(&asset, &doc("skewed")).await;
+    let done = lab
+        .ingest(&lab.report(&asset, 100, CollectionResult::Succeeded(collected)))
+        .await
+        .expect("ingest");
+    assert!(done.late, "observed before everything else");
+    let skewed = lab.describe(&done.version_id.unwrap()).await;
+    lab.set_policy(&lab.org, true, None, Some(1)).await;
+    lab.run().await;
+    assert!(
+        lab.exists(&skewed).await,
+        "the newest arrival is inside the kept number whatever its observed instant"
+    );
+    assert!(
+        lab.exists(&versions[2]).await,
+        "the current version of a live asset never leaves"
+    );
+    assert!(!lab.exists(&versions[0]).await && !lab.exists(&versions[1]).await);
+}
+
+#[tokio::test]
+async fn a_report_that_finds_its_artifacts_purged_fails_visibly_instead_of_waiting_for_ever() {
+    let Some(lab) = Lab::new().await else { return };
+    let asset = lab.asset().await;
+    let old = lab.version(&asset, "flip", 0, 300).await;
+    lab.version(&asset, "mid", 1, 200).await;
+    lab.version(&asset, "now", 2, 1).await;
+    // The AGENT collected the old content again: the tickets came back already committed, so it
+    // released its copy and its report is on the way... for longer than the in-transit window.
+    let collected = lab.collected(&asset, &doc("flip")).await;
+    let mut tx = lab.env.owner().await;
+    sqlx::query("UPDATE tarantula.artifact_upload_tickets SET committed_at=committed_at-interval '60 days' WHERE organization_id=$1 AND deduplicated")
+        .bind(&lab.org)
+        .execute(&mut *tx)
+        .await
+        .expect("age the tickets");
+    tx.commit().await.expect("commit");
+    lab.set_policy(&lab.org, true, Some(30), Some(1)).await;
+    let report = lab.run().await;
+    assert!(report.complete);
+    for artifact in &old.artifacts {
+        assert!(!lab.file_exists(&lab.org, artifact), "released and gone");
+        assert_eq!(lab.artifact_state(artifact).await, None);
+    }
+    // The report arrives now: a definitive, visible answer, not an error the consumer retries.
+    let late = lab.report(
+        &asset,
+        base() + 3 * 3600,
+        CollectionResult::Succeeded(collected),
+    );
+    let done = lab
+        .ingest(&late)
+        .await
+        .expect("a purged artifact is a recorded failure, not a retry");
+    assert_eq!(done.outcome, Outcome::Failed);
+    let code: String =
+        sqlx::query_scalar("SELECT error_code FROM tarantula.config_collections WHERE id=$1")
+            .bind(done.collection_id.as_slice())
+            .fetch_one(&lab.env.db.migration)
+            .await
+            .expect("collection");
+    assert_eq!(code, "artifact_purged");
+    let mut owner = lab.env.owner().await;
+    let status: String = sqlx::query_scalar(
+        "SELECT observed_status FROM tarantula.assets WHERE organization_id=$1 AND id=$2",
+    )
+    .bind(&lab.org)
+    .bind(&asset)
+    .fetch_one(&mut *owner)
+    .await
+    .expect("asset status");
+    assert_eq!(
+        status, "collection_failed",
+        "the failure is visible on the asset"
+    );
+    assert!(
+        lab.env
+            .audit(&lab.org)
+            .await
+            .iter()
+            .any(|(action, details)| {
+                action == "config.collection_failed"
+                    && details["error_code"] == json!("artifact_purged")
+            })
+    );
+    // The same report again is the same answer (the digest of the original is what was recorded).
+    let again = lab.ingest(&late).await.expect("replay");
+    assert!(again.replayed);
+    // A report whose artifacts were never uploaded stays retryable: that is not a purge.
+    let never = Collected {
+        model_sha256: lab.model,
+        raw_sha256: [7; 32],
+        normalized_sha256: [8; 32],
+        sanitized_sha256: [9; 32],
+        facts: BTreeMap::new(),
+    };
+    let pending = lab
+        .ingest(&lab.report(
+            &asset,
+            base() + 4 * 3600,
+            CollectionResult::Succeeded(never),
+        ))
+        .await;
+    assert_eq!(pending.unwrap_err(), IngestError::ArtifactsPending);
+}
+
+#[tokio::test]
+async fn a_second_manual_run_is_refused_while_one_is_in_progress_and_the_request_is_recorded_first()
+{
+    let Some(lab) = Lab::new().await else { return };
+    let asset = lab.asset().await;
+    let versions = history_of(&lab, &asset, &[90, 1]).await;
+    lab.set_policy(&lab.org, true, Some(30), None).await;
+    let run = format!("{}/retention/runs", lab.base_uri());
+    // Another run of this organization holds the lock of its runs.
+    let mut holder = lab.pool().begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
+        .bind(format!("retention_run|{}", lab.org))
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let (status, _, problem) = lab
+        .call(Some(&lab.admin), "POST", &run, &[], Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{problem}");
+    assert_eq!(problem["code"], "retention_run_in_progress");
+    assert!(
+        lab.exists(&versions[0]).await,
+        "the refused run removed nothing"
+    );
+    // The request was recorded although it did not run.
+    let requested = |events: &[(String, Value)]| {
+        events
+            .iter()
+            .filter(|(action, _)| action == "retention.run_requested")
+            .count()
+    };
+    assert_eq!(requested(&lab.retention_audit(&lab.org).await), 1);
+    holder.rollback().await.unwrap();
+    let (status, _, report) = lab
+        .call(Some(&lab.admin), "POST", &run, &[], Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{report}");
+    assert_eq!(report["versions"], json!(1));
+    assert_eq!(requested(&lab.retention_audit(&lab.org).await), 2);
+}
+
+#[tokio::test]
+async fn r_more_is_true_only_when_something_is_left_to_do() {
+    let Some(lab) = Lab::new().await else { return };
+    let (first, second) = (lab.asset().await, lab.asset().await);
+    history_of(&lab, &first, &[90, 80, 70, 1]).await;
+    history_of(&lab, &second, &[90, 80, 1]).await;
+    lab.set_policy(&lab.org, true, Some(30), None).await;
+    let step = |limit: i32| {
+        let lab = &lab;
+        async move {
+            let mut tx = lab.env.runtime_tx(&lab.admin, false, &lab.org).await;
+            let row: (i64, bool) = sqlx::query_as(
+                "SELECT r_versions,r_more FROM tarantula.purge_config_history($1,$2,'manual')",
+            )
+            .bind(&lab.org)
+            .bind(limit)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("batch");
+            tx.commit().await.expect("commit");
+            row
+        }
+    };
+    // Five are due in all. Two, then two (and one left), then exactly the one left: no more.
+    assert_eq!(step(2).await, (2, true));
+    assert_eq!(step(2).await, (2, true));
+    assert_eq!(
+        step(2).await,
+        (1, false),
+        "exactly what was left: nothing after"
+    );
+    // A limit equal to what is due is not "more" either.
+    let third = lab.asset().await;
+    history_of(&lab, &third, &[90, 80, 1]).await;
+    assert_eq!(step(2).await, (2, false));
+}
+
+#[tokio::test]
+async fn a_run_skips_an_asset_in_ingestion_without_waiting_and_the_next_run_takes_it() {
+    let Some(lab) = Lab::new().await else { return };
+    let asset = lab.asset().await;
+    history_of(&lab, &asset, &[90, 80, 70, 1]).await;
+    lab.set_policy(&lab.org, true, None, Some(1)).await;
+    // An ingestion in progress: the real routine, its transaction still open, so it holds the
+    // lock of the asset (no timing involved).
+    let collected = lab.collected(&asset, &doc("in-flight")).await;
+    let report = lab.report(
+        &asset,
+        base() + 20 * 3600,
+        CollectionResult::Succeeded(collected),
+    );
+    let mut ingesting = lab.pool().begin().await.unwrap();
+    sqlx::query("SELECT set_config('tarantula.organization_id',$1,true)")
+        .bind(&lab.org)
+        .execute(&mut *ingesting)
+        .await
+        .unwrap();
+    let in_flight = ingest(&mut ingesting, &report)
+        .await
+        .expect("ingest in flight");
+    let during = tokio::time::timeout(Duration::from_secs(10), lab.run())
+        .await
+        .expect("the run never waits for an ingestion");
+    assert_eq!(
+        during.versions, 0,
+        "the asset is not touched while it is written"
+    );
+    assert!(!during.complete, "and the run says there is more to do");
+    ingesting.commit().await.expect("commit the ingestion");
+    let after = lab.run().await;
+    assert!(after.complete);
+    let survivors = lab.history(&asset).await;
+    assert_eq!(survivors, vec![hex(&in_flight.version_id.unwrap())]);
+    let version = lab.describe(&in_flight.version_id.unwrap()).await;
+    for artifact in &version.artifacts {
+        assert!(
+            lab.file_exists(&lab.org, artifact),
+            "the new version keeps its files"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_deleted_asset_with_many_records_is_cleaned_in_bounded_steps() {
+    let Some(lab) = Lab::new().await else { return };
+    let asset = lab.asset().await;
+    let mut tx = lab.env.owner().await;
+    sqlx::query("INSERT INTO tarantula.config_collections(id,organization_id,asset_id,report_id,report_sha256,agent_instance_id,outcome,observed_at,error_code) SELECT decode(md5($1||n::text),'hex'),$1,$2,'bulk-'||n::text,sha256(convert_to(n::text,'UTF8')),$3,'failed',now(),'timeout' FROM generate_series(1,25) AS n")
+        .bind(&lab.org)
+        .bind(&asset)
+        .bind(&lab.agent)
+        .execute(&mut *tx)
+        .await
+        .expect("bulk failures");
+    tx.commit().await.expect("commit");
+    delete_asset(&lab, &asset, 100).await;
+    lab.set_policy(&lab.org, true, Some(30), None).await;
+    let mut removed = Vec::new();
+    for _ in 0..10 {
+        let mut tx = lab.env.runtime_tx(&lab.admin, false, &lab.org).await;
+        let (collections, more): (i64, bool) = sqlx::query_as(
+            "SELECT r_collections,r_more FROM tarantula.purge_config_history($1,10,'manual')",
+        )
+        .bind(&lab.org)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("batch");
+        tx.commit().await.expect("commit");
+        removed.push(collections);
+        if !more {
+            break;
+        }
+    }
+    assert_eq!(
+        removed,
+        vec![10, 10, 5],
+        "no call removes more than its limit"
+    );
+    tarantula_server::assets::purge_deleted_assets(lab.pool())
+        .await
+        .unwrap();
+    assert!(!asset_row_exists(&lab, &asset).await);
+}
+
+/// Inserts `versions` versions per asset by SQL (as the owner), the oldest `versions` days old and
+/// one day apart, with three artifacts per asset shared by all of its versions.
+async fn bulk_history(lab: &Lab, assets: &[String], versions: i32) {
+    let mut tx = lab.env.owner().await;
+    sqlx::query("INSERT INTO tarantula.config_artifacts(id,organization_id,asset_id,representation,sha256,size_bytes) SELECT decode(md5($1||a.id||r.representation),'hex'),$1,a.id,r.representation,sha256(convert_to($1||a.id||r.representation,'UTF8')),100 FROM unnest($2::text[]) AS a(id) CROSS JOIN (VALUES ('raw'),('normalized'),('sanitized')) AS r(representation)")
+        .bind(&lab.org)
+        .bind(assets)
+        .execute(&mut *tx)
+        .await
+        .expect("bulk artifacts");
+    sqlx::query("INSERT INTO tarantula.config_versions(id,organization_id,asset_id,sequence_number,observed_at,created_at,device_model_sha256,raw_artifact_id,normalized_artifact_id,sanitized_artifact_id,raw_sha256,normalized_sha256,sanitized_sha256,logical_bytes) SELECT decode(md5($1||a.id||':'||n::text),'hex'),$1,a.id,n,to_timestamp($4::bigint)+make_interval(hours=>n),clock_timestamp()-make_interval(days=>$3::int-n+1),$5,decode(md5($1||a.id||'raw'),'hex'),decode(md5($1||a.id||'normalized'),'hex'),decode(md5($1||a.id||'sanitized'),'hex'),sha256(convert_to(a.id||n::text||'raw','UTF8')),sha256(convert_to(a.id||n::text||'normalized','UTF8')),sha256(convert_to(a.id||n::text||'sanitized','UTF8')),300 FROM unnest($2::text[]) AS a(id) CROSS JOIN generate_series(1,$3::int) AS n")
+        .bind(&lab.org)
+        .bind(assets)
+        .bind(versions)
+        .bind(base())
+        .bind(lab.model.as_slice())
+        .execute(&mut *tx)
+        .await
+        .expect("bulk versions");
+    sqlx::query("INSERT INTO tarantula.asset_configuration_state(organization_id,asset_id,next_sequence,current_version_id,current_observed_at,current_sequence,versions_count,last_collected_at) SELECT $1,a.id,$3::int+1,decode(md5($1||a.id||':'||$3::text),'hex'),to_timestamp($4::bigint)+make_interval(hours=>$3::int),$3::int,$3::int,to_timestamp($4::bigint)+make_interval(hours=>$3::int) FROM unnest($2::text[]) AS a(id)")
+        .bind(&lab.org)
+        .bind(assets)
+        .bind(versions)
+        .bind(base())
+        .execute(&mut *tx)
+        .await
+        .expect("bulk state");
+    tx.commit().await.expect("commit the bulk history");
+}
+
+/// A moderate volume through the real routines. The time is recorded (printed, and in the
+/// contract), never asserted: it depends on the machine. What is asserted is the effect, including
+/// that the assets below the kept number are never touched.
+#[tokio::test]
+async fn a_moderate_volume_is_purged_by_the_asset_cursor_and_the_effect_is_exact() {
+    let Some(lab) = Lab::new().await else { return };
+    let mut big = Vec::new();
+    for _ in 0..200 {
+        big.push(lab.asset().await);
+    }
+    let mut small = Vec::new();
+    for _ in 0..100 {
+        small.push(lab.asset().await);
+    }
+    bulk_history(&lab, &big, 100).await;
+    bulk_history(&lab, &small, 10).await;
+    // Age 30 days AND keep 50: in each big asset the 50 oldest (51 to 100 days old) are due; the
+    // small ones have fewer versions than the kept number, though all are old.
+    lab.set_policy(&lab.org, true, Some(30), Some(50)).await;
+    let (_, _, estimate) = lab
+        .call(
+            Some(&lab.admin),
+            "GET",
+            &format!("{}/retention/estimate", lab.base_uri()),
+            &[],
+            Value::Null,
+        )
+        .await;
+    assert_eq!(estimate["versions"], json!(10_000), "{estimate}");
+    assert_eq!(estimate["assets"], json!(200));
+    let started = std::time::Instant::now();
+    let (mut runs, mut removed) = (0, 0);
+    loop {
+        let report = lab.run().await;
+        runs += 1;
+        removed += report.versions;
+        if report.complete {
+            break;
+        }
+        assert!(runs < 20, "the runs must converge");
+    }
+    let purge = started.elapsed();
+    assert_eq!(removed, 10_000);
+    let started = std::time::Instant::now();
+    let idle = lab.run().await;
+    let noop = started.elapsed();
+    eprintln!(
+        "retention volume: 21000 versions in 300 assets, {removed} removed in {runs} runs ({purge:?}); a run with nothing due: {noop:?}"
+    );
+    assert_eq!((idle.versions, idle.complete), (0, true));
+    let per_asset: Vec<(i64, i64)> = sqlx::query_as("SELECT count(*)::bigint,count(DISTINCT asset_id)::bigint FROM tarantula.config_versions WHERE organization_id=$1 AND asset_id = ANY($2) GROUP BY asset_id")
+        .bind(&lab.org)
+        .bind(&big)
+        .fetch_all(&lab.env.db.migration)
+        .await
+        .expect("big assets");
+    assert_eq!(per_asset.len(), 200);
+    assert!(per_asset.iter().all(|(versions, _)| *versions == 50));
+    let untouched: i64 = sqlx::query_scalar("SELECT count(*) FROM tarantula.config_versions WHERE organization_id=$1 AND asset_id = ANY($2)")
+        .bind(&lab.org)
+        .bind(&small)
+        .fetch_one(&lab.env.db.migration)
+        .await
+        .expect("small assets");
+    assert_eq!(untouched, 1_000, "below the kept number nothing is due");
+    let counted: i64 = lab.count("SELECT COALESCE(sum(versions_count),0)::bigint FROM tarantula.asset_configuration_state WHERE organization_id=$1", &[&lab.org]).await;
+    assert_eq!(counted, 11_000, "the projection counts what exists");
+    assert_eq!(
+        lab.count(
+            "SELECT count(*) FROM tarantula.config_artifacts WHERE organization_id=$1 AND state<>'committed'",
+            &[&lab.org]
+        )
+        .await,
+        0,
+        "the artifacts are shared with the survivors: nothing is released"
+    );
 }

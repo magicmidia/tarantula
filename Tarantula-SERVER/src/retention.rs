@@ -16,8 +16,10 @@
 //! Safety, in the order it matters: the AGENT's pending data is not here (the AGENT keeps it until the
 //! SERVER confirms it); nothing is deleted when the policy is off; a protected, a referenced or a
 //! current version never is; the age counts from the CENTRAL confirmation of the version, never from
-//! the observed instant; an organization's run cannot see another organization (the context of the
-//! transaction is the organization, and every routine checks it).
+//! the observed instant, and the kept number from the ARRIVAL order (a wrong clock moves neither); a
+//! policy that makes the retention stricter waits a grace of 24 hours (0171) and every change of it
+//! is audited by the database; an organization's run cannot see another organization (the context of
+//! the transaction is the organization, and every routine checks it).
 //!
 //! Authorization (T-04; the SERVER decides): reading the policy is `RetentionRead` (every member);
 //! changing it, estimating, running and protecting versions are `RetentionManage` (administrators).
@@ -766,7 +768,7 @@ async fn put_policy(
         .await
     } else {
         sqlx::query_as::<_, (bool, Option<i32>, Option<i32>, i64)>(
-            "UPDATE tarantula.retention_policies SET enabled=$2,max_age_days=$3,keep_versions=$4,revision=revision+1,updated_at=clock_timestamp(),updated_by=$5 WHERE organization_id=$1 AND revision=$6 RETURNING enabled,max_age_days,keep_versions,revision",
+            "UPDATE tarantula.retention_policies SET enabled=$2,max_age_days=$3,keep_versions=$4,revision=revision+1,updated_by=$5 WHERE organization_id=$1 AND revision=$6 RETURNING enabled,max_age_days,keep_versions,revision",
         )
         .bind(&organization_id)
         .bind(enabled)
@@ -793,14 +795,8 @@ async fn put_policy(
         },
     )
     .await?;
-    record_member_audit(
-        &mut transaction,
-        &identity,
-        &organization_id,
-        "retention_policy.updated",
-        json!({"enabled": written.0, "max_age_days": written.1, "keep_versions": written.2, "revision": written.3}),
-    )
-    .await?;
+    // `retention_policy.updated` is written by the database itself (trigger of 0171), whoever
+    // changes the policy; so is the `updated_at` the grace of a stricter policy counts from.
     finish(transaction, &identity, &token_hash).await?;
     Ok((etag(written.3), Json(body)))
 }
@@ -853,7 +849,7 @@ async fn post_run(
     let identity = authenticate(&state.database, &headers).await?;
     let organization_id = path_param(organization_id)?;
     let token_hash = bearer_hash(&headers)?;
-    let (transaction, _) = begin(
+    let (mut transaction, _) = begin(
         &state,
         &identity,
         &token_hash,
@@ -861,7 +857,6 @@ async fn post_run(
         Capability::RetentionManage,
     )
     .await?;
-    finish(transaction, &identity, &token_hash).await?;
     let backend = state.artifacts.clone().ok_or_else(|| {
         Problem::new(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -870,6 +865,38 @@ async fn post_run(
             "artifact_storage_unavailable",
         )
     })?;
+    // The request is recorded BEFORE the run and survives it failing or being cut short; what the
+    // run removed is in the `retention.purged` events it writes itself (origin `manual`).
+    record_member_audit(
+        &mut transaction,
+        &identity,
+        &organization_id,
+        "retention.run_requested",
+        json!({}),
+    )
+    .await?;
+    finish(transaction, &identity, &token_hash).await?;
+    // One manual run per organization at a time. The lock belongs to a transaction kept open for the
+    // run: if this request is cancelled the transaction rolls back and the lock goes with it.
+    let mut guard = state
+        .database
+        .begin()
+        .await
+        .map_err(|_| Problem::unavailable())?;
+    let acquired: bool =
+        sqlx::query_scalar("SELECT pg_try_advisory_xact_lock(hashtextextended($1,0))")
+            .bind(format!("retention_run|{organization_id}"))
+            .fetch_one(&mut *guard)
+            .await
+            .map_err(|_| Problem::unavailable())?;
+    if !acquired {
+        return Err(Problem::new(
+            StatusCode::CONFLICT,
+            "Retention run in progress",
+            "Another run of this organization is in progress; try again when it finishes.",
+            "retention_run_in_progress",
+        ));
+    }
     let report = run_organization(
         &state.database,
         &backend,
@@ -879,22 +906,7 @@ async fn post_run(
     )
     .await
     .map_err(|_| Problem::unavailable())?;
-    // The run committed its own work in its own transactions; the request is recorded after it.
-    let mut transaction = state
-        .database
-        .begin()
-        .await
-        .map_err(|_| Problem::unavailable())?;
-    set_organization_context(&mut transaction, &identity, &token_hash, &organization_id).await?;
-    record_member_audit(
-        &mut transaction,
-        &identity,
-        &organization_id,
-        "retention.run_requested",
-        json!({"versions": report.versions, "bytes": report.logical_bytes, "collections": report.collections, "artifacts": report.artifacts, "files": report.files_removed}),
-    )
-    .await?;
-    finish(transaction, &identity, &token_hash).await?;
+    let _ = guard.rollback().await;
     Ok(Json(json!({
         "organization_id": organization_id,
         "versions": report.versions,
