@@ -1,0 +1,311 @@
+{
+  "schema": "tarantula.model/v1",
+  "id": "aruba.os-switch",
+  "title": "ArubaOS-Switch (ProCurve): coleta de leitura por SSH e SNMP",
+  "identity": {
+    "vendor": "Hewlett Packard Enterprise Aruba",
+    "platform": "ArubaOS-Switch",
+    "family": "aruba-os-switch",
+    "firmware": [
+      {
+        "min": "WB.16.01",
+        "max": "WB.16.99"
+      }
+    ]
+  },
+  "detection": {
+    "prompt": [
+      "[A-Za-z0-9_.-]+# ?$"
+    ],
+    "sys_object_id": [
+      "1.3.6.1.4.1.11"
+    ],
+    "sys_descr": [
+      "ProCurve|Aruba"
+    ]
+  },
+  "transports": [
+    {
+      "kind": "ssh",
+      "port": 22
+    },
+    {
+      "kind": "snmp",
+      "snmp_versions": [
+        "v3",
+        "v2c"
+      ]
+    }
+  ],
+  "session_init": [
+    {
+      "op": "expect",
+      "pattern": "[A-Za-z0-9_.-]+> ?$",
+      "timeout_ms": 10000
+    },
+    {
+      "op": "send",
+      "text": "enable"
+    },
+    {
+      "op": "expect",
+      "pattern": "Password: ?$",
+      "timeout_ms": 10000
+    },
+    {
+      "op": "send",
+      "text": "{{enable_secret}}",
+      "secret": true
+    },
+    {
+      "op": "expect",
+      "pattern": "[A-Za-z0-9_.-]+# ?$",
+      "timeout_ms": 10000
+    }
+  ],
+  "flows": {
+    "system": {
+      "transport": "ssh",
+      "capability": "facts.collect",
+      "steps": [
+        {
+          "op": "send",
+          "text": "show system"
+        },
+        {
+          "op": "capture",
+          "name": "output",
+          "until": "[A-Za-z0-9_.-]+# ?$",
+          "timeout_ms": 60000,
+          "paginate": {
+            "pattern": "-+ ?(?i:more) ?-+.*",
+            "send": " ",
+            "max_pages": 2000
+          }
+        }
+      ]
+    },
+    "running_config": {
+      "transport": "ssh",
+      "capability": "config.collect",
+      "steps": [
+        {
+          "op": "send",
+          "text": "show running-config"
+        },
+        {
+          "op": "capture",
+          "name": "config",
+          "until": "[A-Za-z0-9_.-]+# ?$",
+          "timeout_ms": 60000,
+          "paginate": {
+            "pattern": "-+ ?(?i:more) ?-+.*",
+            "send": " ",
+            "max_pages": 2000
+          }
+        }
+      ]
+    },
+    "interfaces": {
+      "transport": "ssh",
+      "capability": "interfaces.collect",
+      "steps": [
+        {
+          "op": "send",
+          "text": "show interfaces brief"
+        },
+        {
+          "op": "capture",
+          "name": "output",
+          "until": "[A-Za-z0-9_.-]+# ?$",
+          "timeout_ms": 60000,
+          "paginate": {
+            "pattern": "-+ ?(?i:more) ?-+.*",
+            "send": " ",
+            "max_pages": 2000
+          }
+        }
+      ]
+    },
+    "neighbors": {
+      "transport": "ssh",
+      "capability": "neighbors.collect",
+      "steps": [
+        {
+          "op": "send",
+          "text": "show lldp info remote-device"
+        },
+        {
+          "op": "capture",
+          "name": "output",
+          "until": "[A-Za-z0-9_.-]+# ?$",
+          "timeout_ms": 60000,
+          "paginate": {
+            "pattern": "-+ ?(?i:more) ?-+.*",
+            "send": " ",
+            "max_pages": 2000
+          }
+        }
+      ]
+    },
+    "snmp_system": {
+      "transport": "snmp",
+      "capability": "facts.collect",
+      "steps": [
+        {
+          "op": "snmp_get",
+          "oid": "1.3.6.1.2.1.1.1.0",
+          "capture": "sysdescr"
+        },
+        {
+          "op": "snmp_get",
+          "oid": "1.3.6.1.2.1.1.2.0",
+          "capture": "sysobjectid"
+        },
+        {
+          "op": "snmp_get",
+          "oid": "1.3.6.1.2.1.1.5.0",
+          "capture": "sysname"
+        }
+      ]
+    },
+    "snmp_interfaces": {
+      "transport": "snmp",
+      "capability": "interfaces.collect",
+      "steps": [
+        {
+          "op": "snmp_walk",
+          "oid": "1.3.6.1.2.1.2.2.1.2",
+          "capture": "ifdescr",
+          "max_rows": 10000
+        }
+      ]
+    },
+    "snmp_interface_names": {
+      "transport": "snmp",
+      "capability": "interfaces.collect",
+      "steps": [
+        {
+          "op": "snmp_walk",
+          "oid": "1.3.6.1.2.1.31.1.1.1.1",
+          "capture": "ifname",
+          "max_rows": 10000
+        }
+      ]
+    },
+    "snmp_neighbors": {
+      "transport": "snmp",
+      "capability": "neighbors.collect",
+      "steps": [
+        {
+          "op": "snmp_walk",
+          "oid": "1.0.8802.1.1.2.1.4.1.1",
+          "capture": "lldprem",
+          "max_rows": 20000
+        }
+      ]
+    }
+  },
+  "facts": {
+    "firmware": {
+      "from": "system.output",
+      "extract": {
+        "by": "regex",
+        "pattern": "^\\s*Software [Rr]evision\\s*:\\s*(\\S+)",
+        "group": 1
+      }
+    },
+    "serial": {
+      "from": "system.output",
+      "extract": {
+        "by": "regex",
+        "pattern": "^\\s*Serial Number\\s*:\\s*(\\S+)",
+        "group": 1
+      }
+    },
+    "system_name": {
+      "from": "system.output",
+      "extract": {
+        "by": "regex",
+        "pattern": "^\\s*System Name\\s*:\\s*(\\S+)",
+        "group": 1
+      }
+    },
+    "hostname": {
+      "from": "running_config.config",
+      "extract": {
+        "by": "regex",
+        "pattern": "^hostname \"?([^\"\\s]+)\"?",
+        "group": 1
+      }
+    },
+    "sysdescr": {
+      "from": "snmp_system.sysdescr",
+      "extract": {
+        "by": "oid",
+        "oid": "1.3.6.1.2.1.1.1.0"
+      }
+    },
+    "sysname": {
+      "from": "snmp_system.sysname",
+      "extract": {
+        "by": "oid",
+        "oid": "1.3.6.1.2.1.1.5.0"
+      }
+    },
+    "sysobjectid": {
+      "from": "snmp_system.sysobjectid",
+      "extract": {
+        "by": "oid",
+        "oid": "1.3.6.1.2.1.1.2.0"
+      }
+    }
+  },
+  "sanitization": {
+    "manager_password": {
+      "pattern": "^(password (?:manager|operator)(?: user-name \"[^\"]*\")? (?:plaintext|sha1|sha256) )\\S+(.*)$",
+      "replacement": "${1}<redacted>${2}"
+    },
+    "snmp_community": {
+      "pattern": "^(snmp-server community )\"?[^\"\\s]+\"?(.*)$",
+      "replacement": "${1}<redacted>${2}"
+    },
+    "server_key": {
+      "pattern": "^(\\s*(?:radius-server|tacacs-server) .*key )\"?[^\"\\s]+\"?(.*)$",
+      "replacement": "${1}<redacted>${2}"
+    }
+  },
+  "capabilities": [
+    "config.collect",
+    "facts.collect",
+    "interfaces.collect",
+    "neighbors.collect"
+  ],
+  "limits": {
+    "max_bytes": 8388608,
+    "max_lines": 200000,
+    "max_duration_ms": 180000,
+    "step_timeout_ms": 20000
+  },
+  "fixtures": [
+    {
+      "id": "osswitch_show_system",
+      "sha256": "ae83adab119bcaacaa6ae7b8477c98d1907baef21820320425a5eb6e4beb7dea"
+    },
+    {
+      "id": "osswitch_running_config",
+      "sha256": "cc930fece7fcd2e050f94f0de8db2399553dde7b13b6b1f57271cc99cb5057ed"
+    }
+  ],
+  "maturity": {
+    "snmp": "in_development",
+    "snmp/facts.collect": "in_development",
+    "snmp/interfaces.collect": "in_development",
+    "snmp/neighbors.collect": "in_development",
+    "ssh": "in_development",
+    "ssh/config.collect": "in_development",
+    "ssh/facts.collect": "in_development",
+    "ssh/interfaces.collect": "in_development",
+    "ssh/neighbors.collect": "in_development"
+  }
+}

@@ -1,0 +1,150 @@
+{
+  "note": "Saidas esperadas do catalogo (03-T19) contra as PERSONAS do laboratorio (docs/desenvolvimento/lab-sim). Fonte unica de tres consumidores: crates/device-model/tests/catalog.rs (sem laboratorio), Tarantula-AGENT/tests/catalog_lab.rs (motor do AGENT contra as personas) e docs/desenvolvimento/lab-sim/run_model_evidence.py. Os valores vem das fixtures SINTETICAS do laboratorio, nao de equipamento real. Fluxo sem entrada aqui nao tem como ser exercitado nas personas (comando ou OID que a persona nao serve): fica NAO EXECUTADO no relatorio.",
+  "fixtures": {
+    "cisco_show_version": "cisco-ios/show-version.txt",
+    "cisco_running_config": "cisco-ios/running-config.txt",
+    "cisco_show_interfaces": "cisco-ios/show-interfaces.txt",
+    "fortios_system_status": "fortios/system-status.txt",
+    "fortios_full_configuration": "fortios/full-configuration.txt",
+    "fortios_rest_system_status": "fortios/rest/monitor-system-status.json",
+    "aoscx_show_version": "aruba-aoscx/show-version.txt",
+    "aoscx_running_config": "aruba-aoscx/running-config.txt",
+    "aoscx_show_interface_brief": "aruba-aoscx/show-interface-brief.txt",
+    "aoscx_show_lldp_neighbor_info": "aruba-aoscx/show-lldp-neighbor-info.txt",
+    "osswitch_show_system": "aruba-os-switch/show-system.txt",
+    "osswitch_running_config": "aruba-os-switch/running-config.txt",
+    "junos_show_version": "junos/show-version.txt",
+    "junos_display_set": "junos/display-set.txt",
+    "routeros_export": "mikrotik/export.rsc",
+    "routeros_system_resource": "mikrotik/system-resource.txt",
+    "vrp_display_version": "huawei-vrp/display-version.txt",
+    "vrp_display_interface_brief": "huawei-vrp/display-interface-brief.txt",
+    "vrp_current_configuration": "huawei-vrp/current-configuration.txt",
+    "snmp_system": "snmp/system.json",
+    "snmp_interfaces": "snmp/interfaces.json",
+    "snmp_lldp": "snmp/lldp.json",
+    "snmp_aruba_system": "snmp-aruba/system.json",
+    "snmp_aruba_interfaces": "snmp-aruba/interfaces.json",
+    "snmp_aruba_lldp": "snmp-aruba/lldp.json",
+    "snmp_huawei_system": "snmp-huawei/system.json",
+    "snmp_huawei_interfaces": "snmp-huawei/interfaces.json",
+    "snmp_huawei_lldp": "snmp-huawei/lldp.json"
+  },
+  "personas": {
+    "cisco.ios": {
+      "ssh": {"persona": "ssh-cisco-ios", "port": 16230, "auth": "password", "enable": true},
+      "snmp": {"persona": "snmp-v2c", "v3_persona": "snmp-v3", "snmp_dir": "snmp"}
+    },
+    "cisco.ios.telnet": {
+      "telnet": {"persona": "telnet-cisco-ios", "port": 16323, "auth": "password", "enable": true},
+      "snmp": {"persona": "snmp-v2c", "v3_persona": "snmp-v3", "snmp_dir": "snmp"}
+    },
+    "fortinet.fortios": {
+      "ssh": {"persona": "ssh-fortios", "port": 16232, "auth": "password", "enable": false},
+      "rest": {"persona": "rest-fortios", "port": 16443, "auth": "bearer"}
+    },
+    "aruba.aoscx": {
+      "ssh": {"persona": "ssh-aruba-aoscx", "port": 16235, "auth": "password", "enable": false},
+      "snmp": {"persona": "snmp-aruba-v2c", "v3_persona": "snmp-aruba-v3", "snmp_dir": "snmp-aruba"}
+    },
+    "aruba.os-switch": {
+      "ssh": {"persona": "ssh-aruba-os-switch", "port": 16236, "auth": "password", "enable": true, "profile": "legacy"}
+    },
+    "aruba.os-switch.telnet": {
+      "telnet": {"persona": "telnet-aruba-os-switch", "port": 16324, "auth": "password", "enable": true}
+    },
+    "juniper.junos": {
+      "ssh": {"persona": "ssh-junos", "port": 16233, "auth": "public_key", "enable": false}
+    },
+    "mikrotik.routeros": {
+      "ssh": {"persona": "ssh-mikrotik", "port": 16234, "auth": "password", "enable": false}
+    },
+    "huawei.vrp": {
+      "ssh": {"persona": "ssh-huawei-vrp", "port": 16237, "auth": "password", "enable": false},
+      "snmp": {"persona": "snmp-huawei-v2c", "v3_persona": "snmp-huawei-v3", "snmp_dir": "snmp-huawei"}
+    },
+    "huawei.vrp.telnet": {
+      "telnet": {"persona": "telnet-huawei-vrp", "port": 16325, "auth": "password", "enable": false},
+      "snmp": {"persona": "snmp-huawei-v2c", "v3_persona": "snmp-huawei-v3", "snmp_dir": "snmp-huawei"}
+    },
+    "snmp.generic": {
+      "snmp": {"persona": "snmp-v2c", "v3_persona": "snmp-v3", "snmp_dir": "snmp"}
+    }
+  },
+  "flows": {
+    "cisco.ios": {
+      "version": {"fixture": "cisco_show_version", "facts": {"firmware": "17.09.04a", "model": "C1111-8P", "serial": "FDO0000SIM1"}},
+      "running_config": {"fixture": "cisco_running_config", "facts": {"hostname": "SIM-IOS-01"}},
+      "interfaces": {"fixture": "cisco_show_interfaces", "facts": {}},
+      "snmp_system": {"fixture": "snmp_system", "facts": {"sysdescr": "SIMULADOR TARANTULA (sintetico) - Cisco IOS XE 17.09.04a (simulado)", "sysname": "SIM-IOS-01", "sysobjectid": "1.3.6.1.4.1.9.1.2290"}},
+      "snmp_interfaces": {"fixture": "snmp_interfaces", "facts": {}},
+      "snmp_neighbors": {"fixture": "snmp_lldp", "facts": {}}
+    },
+    "cisco.ios.telnet": {
+      "version": {"fixture": "cisco_show_version", "facts": {"firmware": "17.09.04a", "model": "C1111-8P", "serial": "FDO0000SIM1"}},
+      "running_config": {"fixture": "cisco_running_config", "facts": {"hostname": "SIM-IOS-01"}},
+      "interfaces": {"fixture": "cisco_show_interfaces", "facts": {}},
+      "snmp_system": {"fixture": "snmp_system", "facts": {"sysdescr": "SIMULADOR TARANTULA (sintetico) - Cisco IOS XE 17.09.04a (simulado)", "sysname": "SIM-IOS-01", "sysobjectid": "1.3.6.1.4.1.9.1.2290"}},
+      "snmp_interfaces": {"fixture": "snmp_interfaces", "facts": {}},
+      "snmp_neighbors": {"fixture": "snmp_lldp", "facts": {}}
+    },
+    "fortinet.fortios": {
+      "status": {"fixture": "fortios_system_status", "facts": {"firmware": "v7.4.0", "model": "FortiGate-SIMULATED", "serial": "FGSIM0000000001", "hostname": "SIM-FGT-01"}},
+      "running_config": {"fixture": "fortios_full_configuration", "facts": {}},
+      "rest_status": {"fixture": "fortios_rest_system_status", "facts": {"rest_firmware": "v7.4.0", "rest_serial": "FGSIM0000000001"}}
+    },
+    "aruba.aoscx": {
+      "version": {"fixture": "aoscx_show_version", "facts": {"firmware": "TL.10.08.0001", "model": "SIM-AOS-CX-6300", "serial": "SIM0000CX01"}},
+      "running_config": {"fixture": "aoscx_running_config", "facts": {"hostname": "SIM-CX-01"}},
+      "interfaces": {"fixture": "aoscx_show_interface_brief", "facts": {}},
+      "neighbors": {"fixture": "aoscx_show_lldp_neighbor_info", "facts": {}},
+      "snmp_system": {"fixture": "snmp_aruba_system", "facts": {"sysdescr": "SIMULADOR TARANTULA (sintetico) - ArubaOS-CX TL.10.08.0001 (simulado)", "sysname": "SIM-CX-01", "sysobjectid": "1.3.6.1.4.1.47196.4.1.1.3"}},
+      "snmp_interfaces": {"fixture": "snmp_aruba_interfaces", "facts": {}},
+      "snmp_neighbors": {"fixture": "snmp_aruba_lldp", "facts": {}}
+    },
+    "aruba.os-switch": {
+      "system": {"fixture": "osswitch_show_system", "facts": {"firmware": "WB.16.10.0001", "serial": "SIM0000ASW1", "system_name": "SIM-ASW-01"}},
+      "running_config": {"fixture": "osswitch_running_config", "facts": {"hostname": "SIM-ASW-01"}}
+    },
+    "aruba.os-switch.telnet": {
+      "system": {"fixture": "osswitch_show_system", "facts": {"firmware": "WB.16.10.0001", "serial": "SIM0000ASW1", "system_name": "SIM-ASW-01"}},
+      "running_config": {"fixture": "osswitch_running_config", "facts": {"hostname": "SIM-ASW-01"}}
+    },
+    "juniper.junos": {
+      "version": {"fixture": "junos_show_version", "facts": {"hostname": "SIM-JNPR-01", "model": "simulated-srx", "firmware": "23.4R1-SIM"}},
+      "running_config": {"fixture": "junos_display_set", "facts": {}}
+    },
+    "mikrotik.routeros": {
+      "system_resource": {"fixture": "routeros_system_resource", "facts": {"firmware": "7.15", "model": "SIM-CHR"}},
+      "running_config": {"fixture": "routeros_export", "facts": {"hostname": "SIM-MT-01", "serial": "SIM0000001"}}
+    },
+    "huawei.vrp": {
+      "version": {"fixture": "vrp_display_version", "facts": {"firmware": "8.180", "model": "S5735-S48T4X", "serial": "SIM0000VRP1"}},
+      "running_config": {"fixture": "vrp_current_configuration", "facts": {"hostname": "SIM-VRP-01"}},
+      "interfaces": {"fixture": "vrp_display_interface_brief", "facts": {}},
+      "snmp_system": {"fixture": "snmp_huawei_system", "facts": {"sysdescr": "SIMULADOR TARANTULA (sintetico) - Huawei VRP 8.180 (simulado)", "sysname": "SIM-VRP-01", "sysobjectid": "1.3.6.1.4.1.2011.2.239.5"}},
+      "snmp_interfaces": {"fixture": "snmp_huawei_interfaces", "facts": {}},
+      "snmp_neighbors": {"fixture": "snmp_huawei_lldp", "facts": {}}
+    },
+    "huawei.vrp.telnet": {
+      "version": {"fixture": "vrp_display_version", "facts": {"firmware": "8.180", "model": "S5735-S48T4X", "serial": "SIM0000VRP1"}},
+      "running_config": {"fixture": "vrp_current_configuration", "facts": {"hostname": "SIM-VRP-01"}},
+      "interfaces": {"fixture": "vrp_display_interface_brief", "facts": {}},
+      "snmp_system": {"fixture": "snmp_huawei_system", "facts": {"sysdescr": "SIMULADOR TARANTULA (sintetico) - Huawei VRP 8.180 (simulado)", "sysname": "SIM-VRP-01", "sysobjectid": "1.3.6.1.4.1.2011.2.239.5"}}
+    },
+    "snmp.generic": {
+      "snmp_system": {"fixture": "snmp_system", "facts": {"sysdescr": "SIMULADOR TARANTULA (sintetico) - Cisco IOS XE 17.09.04a (simulado)", "sysname": "SIM-IOS-01", "sysobjectid": "1.3.6.1.4.1.9.1.2290"}},
+      "snmp_interfaces": {"fixture": "snmp_interfaces", "facts": {}},
+      "snmp_neighbors": {"fixture": "snmp_lldp", "facts": {}}
+    }
+  },
+  "prompts": {
+    "cisco.ios": "SIM-IOS-01# ",
+    "fortinet.fortios": "SIM-FGT-01 # ",
+    "aruba.aoscx": "SIM-CX-01# ",
+    "aruba.os-switch": "SIM-ASW-01# ",
+    "juniper.junos": "tsim@SIM-JNPR-01> ",
+    "mikrotik.routeros": "[tsim@SIM-MT-01] > ",
+    "huawei.vrp": "<SIM-VRP-01>"
+  }
+}

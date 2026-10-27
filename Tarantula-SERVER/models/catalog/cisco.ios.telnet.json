@@ -1,0 +1,178 @@
+{
+  "schema": "tarantula.model/v1",
+  "id": "cisco.ios.telnet",
+  "title": "Cisco IOS / IOS-XE por Telnet (legado, DEC-038)",
+  "extends": [
+    "cisco.ios"
+  ],
+  "identity": {
+    "vendor": "Cisco",
+    "platform": "IOS / IOS-XE",
+    "family": "cisco-ios",
+    "firmware": [
+      {
+        "min": "17.0",
+        "max": "17.99"
+      }
+    ]
+  },
+  "transports": [
+    {
+      "kind": "telnet",
+      "port": 23
+    },
+    {
+      "kind": "snmp",
+      "snmp_versions": [
+        "v3",
+        "v2c"
+      ]
+    }
+  ],
+  "session_init": [
+    {
+      "op": "expect",
+      "pattern": "Username: ?$",
+      "timeout_ms": 10000
+    },
+    {
+      "op": "send",
+      "text": "{{username}}"
+    },
+    {
+      "op": "expect",
+      "pattern": "Password: ?$",
+      "timeout_ms": 10000
+    },
+    {
+      "op": "send",
+      "text": "{{password}}",
+      "secret": true
+    },
+    {
+      "op": "expect",
+      "pattern": "[A-Za-z0-9_.-]+> ?$",
+      "timeout_ms": 10000
+    },
+    {
+      "op": "send",
+      "text": "enable"
+    },
+    {
+      "op": "expect",
+      "pattern": "Password: ?$",
+      "timeout_ms": 10000
+    },
+    {
+      "op": "send",
+      "text": "{{enable_secret}}",
+      "secret": true
+    },
+    {
+      "op": "expect",
+      "pattern": "[A-Za-z0-9_.-]+# ?$",
+      "timeout_ms": 10000
+    },
+    {
+      "op": "send",
+      "text": "terminal length 0"
+    },
+    {
+      "op": "expect",
+      "pattern": "[A-Za-z0-9_.-]+# ?$",
+      "timeout_ms": 10000
+    }
+  ],
+  "flows": {
+    "version": {
+      "transport": "telnet",
+      "capability": "facts.collect",
+      "steps": [
+        {
+          "op": "send",
+          "text": "show version"
+        },
+        {
+          "op": "capture",
+          "name": "output",
+          "until": "[A-Za-z0-9_.-]+# ?$",
+          "timeout_ms": 60000
+        }
+      ]
+    },
+    "running_config": {
+      "transport": "telnet",
+      "capability": "config.collect",
+      "steps": [
+        {
+          "op": "send",
+          "text": "show running-config"
+        },
+        {
+          "op": "capture",
+          "name": "config",
+          "until": "[A-Za-z0-9_.-]+# ?$",
+          "timeout_ms": 60000,
+          "paginate": {
+            "pattern": " *--[Mm]ore-- *",
+            "send": " ",
+            "max_pages": 2000
+          }
+        }
+      ]
+    },
+    "interfaces": {
+      "transport": "telnet",
+      "capability": "interfaces.collect",
+      "steps": [
+        {
+          "op": "send",
+          "text": "show interfaces"
+        },
+        {
+          "op": "capture",
+          "name": "output",
+          "until": "[A-Za-z0-9_.-]+# ?$",
+          "timeout_ms": 60000,
+          "paginate": {
+            "pattern": " *--[Mm]ore-- *",
+            "send": " ",
+            "max_pages": 2000
+          }
+        }
+      ]
+    },
+    "neighbors": {
+      "transport": "telnet",
+      "capability": "neighbors.collect",
+      "steps": [
+        {
+          "op": "send",
+          "text": "show lldp neighbors detail"
+        },
+        {
+          "op": "capture",
+          "name": "output",
+          "until": "[A-Za-z0-9_.-]+# ?$",
+          "timeout_ms": 60000,
+          "paginate": {
+            "pattern": " *--[Mm]ore-- *",
+            "send": " ",
+            "max_pages": 2000
+          }
+        }
+      ]
+    }
+  },
+  "maturity": {
+    "snmp": "in_development",
+    "snmp/facts.collect": "in_development",
+    "snmp/interfaces.collect": "in_development",
+    "snmp/neighbors.collect": "in_development",
+    "telnet": "in_development",
+    "telnet/config.collect": "in_development",
+    "telnet/facts.collect": "in_development",
+    "telnet/interfaces.collect": "in_development",
+    "telnet/neighbors.collect": "in_development"
+  }
+}

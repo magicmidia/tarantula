@@ -1,0 +1,174 @@
+{
+  "schema": "tarantula.model/v1",
+  "id": "aruba.os-switch.telnet",
+  "title": "ArubaOS-Switch por Telnet (legado, DEC-038)",
+  "extends": [
+    "aruba.os-switch"
+  ],
+  "identity": {
+    "vendor": "Hewlett Packard Enterprise Aruba",
+    "platform": "ArubaOS-Switch",
+    "family": "aruba-os-switch",
+    "firmware": [
+      {
+        "min": "WB.16.01",
+        "max": "WB.16.99"
+      }
+    ]
+  },
+  "transports": [
+    {
+      "kind": "telnet",
+      "port": 23
+    },
+    {
+      "kind": "snmp",
+      "snmp_versions": [
+        "v3",
+        "v2c"
+      ]
+    }
+  ],
+  "session_init": [
+    {
+      "op": "expect",
+      "pattern": "Username: ?$",
+      "timeout_ms": 10000
+    },
+    {
+      "op": "send",
+      "text": "{{username}}"
+    },
+    {
+      "op": "expect",
+      "pattern": "Password: ?$",
+      "timeout_ms": 10000
+    },
+    {
+      "op": "send",
+      "text": "{{password}}",
+      "secret": true
+    },
+    {
+      "op": "expect",
+      "pattern": "[A-Za-z0-9_.-]+> ?$",
+      "timeout_ms": 10000
+    },
+    {
+      "op": "send",
+      "text": "enable"
+    },
+    {
+      "op": "expect",
+      "pattern": "Password: ?$",
+      "timeout_ms": 10000
+    },
+    {
+      "op": "send",
+      "text": "{{enable_secret}}",
+      "secret": true
+    },
+    {
+      "op": "expect",
+      "pattern": "[A-Za-z0-9_.-]+# ?$",
+      "timeout_ms": 10000
+    }
+  ],
+  "flows": {
+    "system": {
+      "transport": "telnet",
+      "capability": "facts.collect",
+      "steps": [
+        {
+          "op": "send",
+          "text": "show system"
+        },
+        {
+          "op": "capture",
+          "name": "output",
+          "until": "[A-Za-z0-9_.-]+# ?$",
+          "timeout_ms": 60000,
+          "paginate": {
+            "pattern": "-+ ?(?i:more) ?-+.*",
+            "send": " ",
+            "max_pages": 2000
+          }
+        }
+      ]
+    },
+    "running_config": {
+      "transport": "telnet",
+      "capability": "config.collect",
+      "steps": [
+        {
+          "op": "send",
+          "text": "show running-config"
+        },
+        {
+          "op": "capture",
+          "name": "config",
+          "until": "[A-Za-z0-9_.-]+# ?$",
+          "timeout_ms": 60000,
+          "paginate": {
+            "pattern": "-+ ?(?i:more) ?-+.*",
+            "send": " ",
+            "max_pages": 2000
+          }
+        }
+      ]
+    },
+    "interfaces": {
+      "transport": "telnet",
+      "capability": "interfaces.collect",
+      "steps": [
+        {
+          "op": "send",
+          "text": "show interfaces brief"
+        },
+        {
+          "op": "capture",
+          "name": "output",
+          "until": "[A-Za-z0-9_.-]+# ?$",
+          "timeout_ms": 60000,
+          "paginate": {
+            "pattern": "-+ ?(?i:more) ?-+.*",
+            "send": " ",
+            "max_pages": 2000
+          }
+        }
+      ]
+    },
+    "neighbors": {
+      "transport": "telnet",
+      "capability": "neighbors.collect",
+      "steps": [
+        {
+          "op": "send",
+          "text": "show lldp info remote-device"
+        },
+        {
+          "op": "capture",
+          "name": "output",
+          "until": "[A-Za-z0-9_.-]+# ?$",
+          "timeout_ms": 60000,
+          "paginate": {
+            "pattern": "-+ ?(?i:more) ?-+.*",
+            "send": " ",
+            "max_pages": 2000
+          }
+        }
+      ]
+    }
+  },
+  "maturity": {
+    "snmp": "in_development",
+    "snmp/facts.collect": "in_development",
+    "snmp/interfaces.collect": "in_development",
+    "snmp/neighbors.collect": "in_development",
+    "telnet": "in_development",
+    "telnet/config.collect": "in_development",
+    "telnet/facts.collect": "in_development",
+    "telnet/interfaces.collect": "in_development",
+    "telnet/neighbors.collect": "in_development"
+  }
+}

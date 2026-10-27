@@ -1,0 +1,155 @@
+{
+  "schema": "tarantula.model/v1",
+  "id": "huawei.vrp.telnet",
+  "title": "Huawei VRP por Telnet (legado, DEC-038)",
+  "extends": [
+    "huawei.vrp"
+  ],
+  "identity": {
+    "vendor": "Huawei",
+    "platform": "VRP",
+    "family": "huawei-vrp",
+    "firmware": [
+      {
+        "min": "8.100",
+        "max": "8.999"
+      }
+    ]
+  },
+  "transports": [
+    {
+      "kind": "telnet",
+      "port": 23
+    },
+    {
+      "kind": "snmp",
+      "snmp_versions": [
+        "v3",
+        "v2c"
+      ]
+    }
+  ],
+  "session_init": [
+    {
+      "op": "expect",
+      "pattern": "Username: ?$",
+      "timeout_ms": 10000
+    },
+    {
+      "op": "send",
+      "text": "{{username}}"
+    },
+    {
+      "op": "expect",
+      "pattern": "Password: ?$",
+      "timeout_ms": 10000
+    },
+    {
+      "op": "send",
+      "text": "{{password}}",
+      "secret": true
+    },
+    {
+      "op": "expect",
+      "pattern": "<[A-Za-z0-9_.-]+>$",
+      "timeout_ms": 10000
+    }
+  ],
+  "flows": {
+    "version": {
+      "transport": "telnet",
+      "capability": "facts.collect",
+      "steps": [
+        {
+          "op": "send",
+          "text": "display version"
+        },
+        {
+          "op": "capture",
+          "name": "output",
+          "until": "<[A-Za-z0-9_.-]+>$",
+          "timeout_ms": 60000,
+          "paginate": {
+            "pattern": " *-+ ?More ?-+ *",
+            "send": " ",
+            "max_pages": 2000
+          }
+        }
+      ]
+    },
+    "running_config": {
+      "transport": "telnet",
+      "capability": "config.collect",
+      "steps": [
+        {
+          "op": "send",
+          "text": "display current-configuration"
+        },
+        {
+          "op": "capture",
+          "name": "config",
+          "until": "<[A-Za-z0-9_.-]+>$",
+          "timeout_ms": 60000,
+          "paginate": {
+            "pattern": " *-+ ?More ?-+ *",
+            "send": " ",
+            "max_pages": 2000
+          }
+        }
+      ]
+    },
+    "interfaces": {
+      "transport": "telnet",
+      "capability": "interfaces.collect",
+      "steps": [
+        {
+          "op": "send",
+          "text": "display interface brief"
+        },
+        {
+          "op": "capture",
+          "name": "output",
+          "until": "<[A-Za-z0-9_.-]+>$",
+          "timeout_ms": 60000,
+          "paginate": {
+            "pattern": " *-+ ?More ?-+ *",
+            "send": " ",
+            "max_pages": 2000
+          }
+        }
+      ]
+    },
+    "neighbors": {
+      "transport": "telnet",
+      "capability": "neighbors.collect",
+      "steps": [
+        {
+          "op": "send",
+          "text": "display lldp neighbor brief"
+        },
+        {
+          "op": "capture",
+          "name": "output",
+          "until": "<[A-Za-z0-9_.-]+>$",
+          "timeout_ms": 60000,
+          "paginate": {
+            "pattern": " *-+ ?More ?-+ *",
+            "send": " ",
+            "max_pages": 2000
+          }
+        }
+      ]
+    }
+  },
+  "maturity": {
+    "snmp": "in_development",
+    "snmp/facts.collect": "in_development",
+    "snmp/interfaces.collect": "in_development",
+    "snmp/neighbors.collect": "in_development",
+    "telnet": "in_development",
+    "telnet/config.collect": "in_development",
+    "telnet/facts.collect": "in_development",
+    "telnet/interfaces.collect": "in_development",
+    "telnet/neighbors.collect": "in_development"
+  }
+}
