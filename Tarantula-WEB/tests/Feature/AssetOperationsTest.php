@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Http\Controllers\AssetCredentialController;
 use Illuminate\Http\Client\Factory;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
@@ -545,15 +546,18 @@ class AssetOperationsTest extends TestCase
     }
 
     // ---------------------------------------------------------------- Credenciais (mutação)
+    // O vínculo tem UMA implementação (AssetCredentialController); a aba Segurança a usa com `return_tab=seguranca`.
+
+    private const TAB = ['return_tab' => 'seguranca'];
 
     public function test_linking_a_credential_sends_id_and_priority_and_never_a_secret(): void
     {
         $this->fakeServer(['*/organizations/org-1/assets/asset-1/credentials' => Http::response($this->link('cred-2', 2), 201)]);
 
-        $this->act('post', '/credentials', ['credential_id' => 'cred-2', 'priority' => 2])->assertRedirect('/organizations/org-1/assets/asset-1?tab=seguranca');
+        $this->act('post', '/credentials', ['credential_id' => 'cred-2', 'priority' => 2] + self::TAB)->assertRedirect('/organizations/org-1/assets/asset-1?tab=seguranca');
 
         $request = $this->lastRequest('POST', '/assets/asset-1/credentials');
-        $this->assertSame(['credential_id' => 'cred-2', 'priority' => 2], $request->data());
+        $this->assertSame(['credential_id' => 'cred-2', 'priority' => 2], $request->data(), 'nem a aba de origem nem outro campo seguem ao SERVER');
         $this->assertTrue($request->hasHeader('Idempotency-Key', self::KEY));
         $this->assertStringContainsString('não habilita Telnet', session('success'));
     }
@@ -561,28 +565,58 @@ class AssetOperationsTest extends TestCase
     public function test_link_validation_and_server_refusals(): void
     {
         $this->fakeServer();
-        $this->act('post', '/credentials', ['credential_id' => 'cred-2', 'priority' => 0])->assertSessionHasErrors('priority');
-        $this->act('post', '/credentials', ['credential_id' => '../x', 'priority' => 1])->assertSessionHasErrors('credential_id');
+        $this->act('post', '/credentials', ['credential_id' => 'cred-2', 'priority' => 0] + self::TAB)->assertSessionHasErrors('priority');
+        $this->act('post', '/credentials', ['credential_id' => 'cred-2', 'priority' => 101] + self::TAB)->assertSessionHasErrors('priority');
+        $this->act('post', '/credentials', ['credential_id' => '../x', 'priority' => 1] + self::TAB)->assertSessionHasErrors('credential_id');
         $this->assertFalse($this->sent('POST', '/credentials'));
 
-        foreach (['credential_already_linked' => 'já está vinculado', 'credential_expired' => 'expirado', 'too_many_credentials' => '8 credenciais'] as $code => $expected) {
+        foreach (['credential_already_linked' => 'já está vinculado', 'credential_expired' => 'expirado', 'too_many_credentials' => 'máximo de 8'] as $code => $expected) {
             $this->fakeServer(['*/organizations/org-1/assets/asset-1/credentials' => Http::response(['code' => $code], 409)]);
-            $response = $this->act('post', '/credentials', ['credential_id' => 'cred-2', 'priority' => 1]);
+            $response = $this->act('post', '/credentials', ['credential_id' => 'cred-2', 'priority' => 1] + self::TAB);
             $response->assertSessionMissing('success');
-            $this->assertStringContainsString($expected, $this->errorOf('credential_link'));
+            $this->assertStringContainsString($expected, $this->errorOf($code === 'too_many_credentials' ? 'link' : 'credential_id'));
         }
+    }
+
+    public function test_the_return_tab_is_a_fixed_choice_never_a_caller_supplied_path(): void
+    {
+        $this->fakeServer(['*/organizations/org-1/assets/asset-1/credentials' => Http::response($this->link('cred-2', 2), 201)]);
+
+        $this->act('post', '/credentials', ['credential_id' => 'cred-2', 'priority' => 2, 'return_tab' => '//evil.example'])->assertSessionHasErrors('return_tab');
+        $this->assertFalse($this->sent('POST', '/credentials'));
+
+        $this->act('post', '/credentials', ['credential_id' => 'cred-2', 'priority' => 2])->assertRedirect()->assertSessionHas('success');
+        $this->assertStringNotContainsString('tab=seguranca', (string) $this->act('post', '/credentials', ['credential_id' => 'cred-2', 'priority' => 3])->headers->get('Location'));
     }
 
     public function test_unlinking_sends_if_match_and_the_profile_is_not_deleted(): void
     {
         $this->fakeServer(['*/organizations/org-1/assets/asset-1/credentials/cred-1' => Http::response($this->link())]);
 
-        $this->act('delete', '/credentials/cred-1', ['revision' => 4])->assertSessionHas('success');
+        $this->act('delete', '/credentials/cred-1', ['revision' => 4] + self::TAB)->assertRedirect('/organizations/org-1/assets/asset-1?tab=seguranca')->assertSessionHas('success');
 
         $request = $this->lastRequest('DELETE', '/credentials/cred-1');
         $this->assertTrue($request->hasHeader('If-Match', '"4"'));
         $this->assertTrue($request->hasHeader('Idempotency-Key', self::KEY));
         Http::assertNotSent(fn (Request $request) => str_ends_with($request->url(), '/organizations/org-1/credentials/cred-1'));
+    }
+
+    public function test_a_stale_unlink_is_reported_as_a_revision_conflict_for_412_and_428(): void
+    {
+        foreach ([412, 428] as $status) {
+            $this->fakeServer(['*/organizations/org-1/assets/asset-1/credentials/cred-1' => Http::response(['code' => 'precondition_failed'], $status)]);
+            $this->act('delete', '/credentials/cred-1', ['revision' => 4] + self::TAB)->assertSessionMissing('success');
+            $this->assertStringContainsString('mudou desde a leitura', $this->errorOf('revision'));
+        }
+    }
+
+    public function test_the_credential_link_routes_exist_once_and_only_in_the_single_controller(): void
+    {
+        $routes = collect(app('router')->getRoutes()->getRoutes())->filter(fn ($route) => str_contains($route->uri(), 'assets/{assetId}/credentials'));
+        $keys = $routes->flatMap(fn ($route) => array_map(fn ($method) => $method.' '.$route->uri(), array_diff($route->methods(), ['HEAD'])));
+
+        $this->assertSame($keys->unique()->count(), $keys->count(), 'URI+método repetidos');
+        $this->assertTrue($routes->every(fn ($route) => $route->getController() instanceof AssetCredentialController));
     }
 
     // ---------------------------------------------------------------- 5xx = incerto, para todas as operações
@@ -596,8 +630,8 @@ class AssetOperationsTest extends TestCase
             'revogar âncora' => ['delete', '/rest-trust', ['revision' => 3], 'rest_trust'],
             'telnet da organização' => ['put', '/organization-transport-policy', ['telnet_enabled' => true, 'revision' => 1], 'org_transport'],
             'telnet do dispositivo' => ['patch', '/transport-policy', ['telnet_enabled' => true, 'revision' => 1], 'asset_transport'],
-            'vincular' => ['post', '/credentials', ['credential_id' => 'cred-2', 'priority' => 1], 'credential_link'],
-            'desvincular' => ['delete', '/credentials/cred-1', ['revision' => 4], 'credential_link'],
+            'vincular' => ['post', '/credentials', ['credential_id' => 'cred-2', 'priority' => 1, 'return_tab' => 'seguranca'], 'link'],
+            'desvincular' => ['delete', '/credentials/cred-1', ['revision' => 4, 'return_tab' => 'seguranca'], 'link'],
         ];
     }
 
@@ -669,8 +703,8 @@ class AssetOperationsTest extends TestCase
         $this->assertContains(['revision', 'telnet_enabled'], $transport['patch']);
 
         $credentials = $this->vueRunKeys('Components/Assets/AssetCredentialsPanel.vue');
-        $this->assertContains(['credential_id', 'priority'], $credentials['post']);
-        $this->assertContains(['revision'], $credentials['delete']);
+        $this->assertContains(['credential_id', 'priority', 'return_tab'], $credentials['post']);
+        $this->assertContains(['return_tab', 'revision'], $credentials['delete']);
     }
 
     public function test_no_component_of_the_new_tabs_can_show_a_secret(): void

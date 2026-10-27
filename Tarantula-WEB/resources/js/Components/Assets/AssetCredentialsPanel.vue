@@ -29,13 +29,13 @@ const linkErrors = link.errors;
 function submitLink() {
   missing.value = profile.value === '';
   if (missing.value) return;
-  link.run('post', base.value, { credential_id: profile.value, priority: Number(priority.value) }, () => { profile.value = ''; priority.value = nextPriority(links.value) + 1; });
+  link.run('post', base.value, { credential_id: profile.value, priority: Number(priority.value), return_tab: 'seguranca' }, () => { profile.value = ''; priority.value = nextPriority(links.value) + 1; });
 }
 
 const unlinking = ref<LinkedCredential | null>(null);
 const unlink = useAction(`credential-unlink:${props.assetId}`);
 function confirmUnlink() {
-  if (unlinking.value) unlink.run('delete', `${base.value}/${encodeURIComponent(unlinking.value.credential_id)}`, { revision: unlinking.value.revision }, () => { unlinking.value = null; });
+  if (unlinking.value) unlink.run('delete', `${base.value}/${encodeURIComponent(unlinking.value.credential_id)}`, { revision: unlinking.value.revision, return_tab: 'seguranca' }, () => { unlinking.value = null; });
 }
 </script>
 
@@ -68,7 +68,7 @@ function confirmUnlink() {
           <div class="v3-actions"><button class="ui-btn ui-btn-outline ui-btn-danger w4-link-btn" type="button" :aria-label="`Desvincular o perfil ${item.name}`" @click="unlink.form.clearErrors(); unlinking = item">Desvincular</button></div>
         </li>
       </ul>
-      <p v-if="unlink.errors.value.credential_link && !unlinking" class="notice" data-tone="err" role="alert">{{ unlink.errors.value.credential_link }}</p>
+      <p v-if="(unlink.errors.value.link ?? unlink.errors.value.revision) && !unlinking" class="notice" data-tone="err" role="alert">{{ unlink.errors.value.link ?? unlink.errors.value.revision }}</p>
 
       <PanelState v-if="credentials.profiles.state !== 'ready'" :state="credentials.profiles.state" what="os perfis de credencial" />
       <form v-else-if="!full" class="v3-form" @submit.prevent="submitLink">
@@ -91,11 +91,11 @@ function confirmUnlink() {
         <button class="ui-btn ui-btn-outline ui-btn-lg" type="submit" :disabled="link.form.processing || free.length === 0">{{ link.form.processing ? 'Vinculando…' : 'Vincular' }}</button>
       </form>
       <p v-else class="w4-note">O dispositivo já tem {{ LIMIT }} credenciais vinculadas, o limite do SERVER. Desvincule uma para adicionar outra.</p>
-      <p v-if="linkErrors.credential_link" class="notice" data-tone="err" role="alert">{{ linkErrors.credential_link }}</p>
+      <p v-if="linkErrors.link" class="notice" data-tone="err" role="alert">{{ linkErrors.link }}</p>
     </template>
 
     <OperationConfirm v-if="unlinking" title="Desvincular a credencial" :subtitle="hostname" confirm-label="Desvincular" busy-label="Desvinculando…" :busy="unlink.form.processing" danger
-      :error="unlink.errors.value.credential_link" @confirm="confirmUnlink" @close="unlinking = null">
+      :error="unlink.errors.value.link ?? unlink.errors.value.revision" @confirm="confirmUnlink" @close="unlinking = null">
       <p class="wide">O AGENT deixa de usar o perfil <strong>{{ unlinking.name }}</strong> neste dispositivo. Se ele era o único vínculo, as coletas passam a falhar por falta de credencial.</p>
       <p class="wide">O perfil não é apagado e continua vinculado aos outros dispositivos.</p>
     </OperationConfirm>

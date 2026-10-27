@@ -11,7 +11,7 @@ use Illuminate\Http\Request;
 
 /**
  * Operações do detalhe do dispositivo (03-T20/T21): coleta manual, chaves de host SSH, âncora TLS do REST, política de
- * transporte (Telnet) e credenciais vinculadas. O PHP só confere a forma e repassa (DEC-034): quem pode, o escopo, a validade
+ * transporte (Telnet). O vínculo de credenciais fica no AssetCredentialController (a aba Segurança só o usa). O PHP só confere a forma e repassa (DEC-034): quem pode, o escopo, a validade
  * e cada regra são do SERVER, e a resposta dele é o que a pessoa vê. Falha de transporte e 5xx DEPOIS do envio são resultado
  * INCERTO (nunca "não foi feito"); a repetição com os mesmos dados reaproveita a Idempotency-Key da tela.
  */
@@ -222,49 +222,6 @@ class AssetOperationsController extends Controller
         }
 
         return $this->landing($organizationId, $assetId, 'seguranca', sprintf($done, $enabled ? 'habilitado' : 'desabilitado'));
-    }
-
-    // ---------------------------------------------------------------- Credenciais vinculadas
-
-    public function linkCredential(Request $request, string $organizationId, string $assetId, ServerApi $api): RedirectResponse
-    {
-        $input = $request->validate([
-            'credential_id' => ['required', 'string', 'regex:/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/D'],
-            'priority' => ['required', 'integer', 'between:1,100'],
-            'idempotency_key' => self::idempotencyKeyRules(),
-        ], ['credential_id.required' => 'Escolha o perfil de credencial.', 'priority.between' => 'A prioridade vai de 1 (tentada primeiro) a 100.']);
-        $result = $this->mutate($request, $api, 'POST', $this->asset($organizationId, $assetId).'/credentials', ['credential_id' => $input['credential_id'], 'priority' => (int) $input['priority']],
-            ['Idempotency-Key' => $input['idempotency_key']], 'credential_link', ['credential_id', 'priority'], [
-                403 => ['credential_link', 'Só administradores da organização vinculam credenciais a dispositivos.'],
-                404 => ['credential_link', 'O dispositivo não foi encontrado.'],
-                'credential_already_linked' => ['credential_link', 'Este perfil já está vinculado ao dispositivo.'],
-                'credential_expired' => ['credential_link', 'O perfil está expirado. Renove-o em Credenciais ou escolha outro.'],
-                'too_many_credentials' => ['credential_link', 'O dispositivo já tem 8 credenciais vinculadas, o limite. Desvincule uma antes.'],
-                409 => ['credential_link', self::REUSED],
-            ]);
-        if ($result instanceof RedirectResponse) {
-            return $result;
-        }
-
-        return $this->landing($organizationId, $assetId, 'seguranca', 'Perfil vinculado pelo SERVER. Vincular não habilita Telnet nem dá permissão de operar o equipamento.');
-    }
-
-    public function unlinkCredential(Request $request, string $organizationId, string $assetId, string $linkedCredentialId, ServerApi $api): RedirectResponse
-    {
-        $input = $request->validate(['revision' => ['required', 'integer', 'min:1'], 'idempotency_key' => self::idempotencyKeyRules()]);
-        $result = $this->mutate($request, $api, 'DELETE', $this->asset($organizationId, $assetId).'/credentials/'.rawurlencode($linkedCredentialId), null,
-            ['If-Match' => '"'.$input['revision'].'"', 'Idempotency-Key' => $input['idempotency_key']], 'credential_link', [], [
-                403 => ['credential_link', 'Só administradores da organização desvinculam credenciais.'],
-                404 => ['credential_link', 'O vínculo não foi encontrado (talvez já tenha sido removido). Recarregue a página.'],
-                409 => ['credential_link', self::REUSED],
-                412 => ['credential_link', self::STALE],
-                428 => ['credential_link', self::STALE],
-            ]);
-        if ($result instanceof RedirectResponse) {
-            return $result;
-        }
-
-        return $this->landing($organizationId, $assetId, 'seguranca', 'Vínculo removido pelo SERVER. O perfil continua cadastrado.');
     }
 
     // ----------------------------------------------------------------

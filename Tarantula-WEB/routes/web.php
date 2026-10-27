@@ -2,8 +2,8 @@
 
 use App\Http\Controllers\AgentEnrollmentController;
 use App\Http\Controllers\AssetController;
-use App\Http\Controllers\AssetOperationsController;
 use App\Http\Controllers\AssetCredentialController;
+use App\Http\Controllers\AssetOperationsController;
 use App\Http\Controllers\AuditController;
 use App\Http\Controllers\ChangelogController;
 use App\Http\Controllers\CredentialController;
@@ -107,7 +107,7 @@ Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->
 });
 
 // --- V3 (trilha WEB V3: operações no detalhe do dispositivo; 03-T20/T21). Bloco próprio, no fim, para a integração. ---
-foreach (['collectionId', 'hostKeyId', 'linkedCredentialId'] as $parameter) {
+foreach (['collectionId', 'hostKeyId'] as $parameter) {
     Route::pattern($parameter, '[A-Za-z0-9][A-Za-z0-9._-]{0,63}');
 }
 Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->prefix('/organizations/{organizationId}')->group(function (): void {
@@ -120,8 +120,6 @@ Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->
     Route::delete('/assets/{assetId}/rest-trust', [AssetOperationsController::class, 'revokeRestTrust'])->name('organizations.assets.rest-trust.destroy');
     Route::put('/assets/{assetId}/organization-transport-policy', [AssetOperationsController::class, 'setOrganizationTransport'])->name('organizations.assets.org-transport.update');
     Route::patch('/assets/{assetId}/transport-policy', [AssetOperationsController::class, 'setAssetTransport'])->name('organizations.assets.transport.update');
-    Route::post('/assets/{assetId}/credentials', [AssetOperationsController::class, 'linkCredential'])->name('organizations.assets.credentials.store');
-    Route::delete('/assets/{assetId}/credentials/{linkedCredentialId}', [AssetOperationsController::class, 'unlinkCredential'])->name('organizations.assets.credentials.destroy');
 });
 
 // --- V4 (trilha V4: Credenciais, vínculos por dispositivo, Retenção e política de entrega de credenciais; 03-T21). Bloco próprio, no fim, para a integração. ---
