@@ -1,0 +1,101 @@
+<script setup lang="ts">
+import PanelState from './PanelState.vue';
+import StatusPill from '../StatusPill.vue';
+import { computed, ref } from 'vue';
+import { Link, router } from '@inertiajs/vue3';
+import { shortHash, tabQuery, versionLabel, when, type ConfigState, type ConfigVersion, type Panel, type View } from '../../lib/configView';
+
+// Histórico (03-T20): versões do dispositivo, da mais nova à mais antiga POR INSTANTE OBSERVADO (o SERVER ordena), em páginas por
+// cursor. Mostra o horário observado e a confirmação central lado a lado (a retenção conta da segunda; DEC-027).
+const props = defineProps<{
+  organizationId: string; assetId: string; versions: Panel<ConfigVersion[]>; configuration: Panel<ConfigState | null>; view: View; isAdministrator: boolean;
+}>();
+
+const base = computed(() => `/organizations/${encodeURIComponent(props.organizationId)}/assets/${encodeURIComponent(props.assetId)}`);
+const picked = ref<string[]>([]);
+const rows = computed(() => props.versions.data);
+const byId = computed(() => new Map(rows.value.map((v) => [v.id, v])));
+
+function toggle(id: string) {
+  picked.value = picked.value.includes(id) ? picked.value.filter((p) => p !== id) : picked.value.length < 2 ? [...picked.value, id] : picked.value;
+}
+function compare(left: string, right: string) {
+  router.get(base.value, tabQuery('diff', { left, right }), { preserveScroll: false });
+}
+/** A mais antiga (por instante observado, depois chegada) fica à esquerda, como no patch. */
+function compareSelected() {
+  const [a, b] = picked.value.map((id) => byId.value.get(id)).filter((v): v is ConfigVersion => !!v);
+  if (!a || !b) return;
+  const older = a.observed_at_unix_seconds === b.observed_at_unix_seconds ? (a.sequence_number < b.sequence_number ? a : b) : a.observed_at_unix_seconds < b.observed_at_unix_seconds ? a : b;
+  compare(older.id, older.id === a.id ? b.id : a.id);
+}
+
+// ETag fraco do SERVER: muda a cada coleta do dispositivo (inclusive sem mudança). Guardamos o da abertura para dizer se algo chegou.
+const seen = ref(props.versions.etag ?? null);
+const checked = ref<'changed' | 'same' | null>(null);
+function refresh() {
+  router.reload({
+    onSuccess: () => {
+      const etag = props.versions.etag ?? null;
+      checked.value = etag !== seen.value ? 'changed' : 'same';
+      seen.value = etag;
+    },
+  });
+}
+const total = computed(() => (props.configuration.state === 'ready' ? props.configuration.data?.versions_count : null));
+</script>
+
+<template>
+  <div class="w4-card">
+    <PanelState v-if="versions.state !== 'ready'" :state="versions.state" what="as versões" />
+    <template v-else>
+      <div class="w4-bar">
+        <div class="w4-bar-group">
+          <button class="ui-btn ui-btn-primary" type="button" :disabled="picked.length !== 2" @click="compareSelected">Comparar selecionadas</button>
+          <span class="w4-note" role="status">{{ picked.length === 2 ? '2 versões selecionadas' : `Marque duas versões para comparar (${picked.length} de 2)` }}</span>
+        </div>
+        <div class="w4-bar-group">
+          <span v-if="checked" class="w4-note" role="status">{{ checked === 'changed' ? 'Chegaram coletas novas desde que esta lista foi aberta.' : 'Nada novo desde que esta lista foi aberta.' }}</span>
+          <button class="ui-btn ui-btn-outline" type="button" @click="refresh">Verificar novidades</button>
+        </div>
+      </div>
+
+      <div v-if="rows.length === 0" class="state">
+        <strong>{{ view.cursor ? 'Esta página não tem versões' : 'Nenhuma versão ainda' }}</strong>
+        <span>{{ view.cursor ? 'O cursor aponta para além da última versão.' : 'Aguardando a primeira coleta: o histórico começa quando um AGENT enviar a primeira configuração deste dispositivo.' }}</span>
+        <Link v-if="view.cursor" class="ui-btn ui-btn-outline" :href="base" :data="tabQuery('historico')" preserve-scroll>Voltar ao início</Link>
+      </div>
+      <div v-else class="grid-table w4-hist-grid" role="table" aria-label="Versões da configuração">
+        <div class="row row-head" role="row">
+          <span class="c-pick" role="columnheader"><span class="sr-only">Selecionar</span></span><span class="c-ver" role="columnheader">Versão</span><span class="c-observed" role="columnheader">Observada em</span><span class="c-confirmed" role="columnheader">Confirmada no SERVER</span><span class="c-hash" role="columnheader">Hash</span><span class="c-act" role="columnheader"><span class="sr-only">Ações</span></span>
+        </div>
+        <div v-for="v in rows" :key="v.id" class="row" role="row">
+          <span class="c-pick" role="cell"><input type="checkbox" :aria-label="`Selecionar ${versionLabel(v)} para comparar`" :checked="picked.includes(v.id)" :disabled="picked.length >= 2 && !picked.includes(v.id)" @change="toggle(v.id)"></span>
+          <span class="c-ver" role="cell">
+            <span class="w4-hash">{{ versionLabel(v) }}</span>
+            <span class="w4-bar-group">
+              <StatusPill v-if="v.current" tone="ok" label="Atual" />
+              <StatusPill v-if="v.protected" tone="info" label="Protegida" />
+            </span>
+          </span>
+          <span class="c-observed" role="cell"><span class="only-mobile w4-lbl">Observada em</span>{{ when(v.observed_at_unix_seconds) }}</span>
+          <span class="c-confirmed" role="cell"><span class="only-mobile w4-lbl">Confirmada no SERVER</span>{{ when(v.created_at_unix_seconds) }}</span>
+          <span class="c-hash mono" role="cell">{{ shortHash(v.sanitized_sha256) }}<template v-if="isAdministrator && v.normalized_sha256"> · norm. {{ shortHash(v.normalized_sha256) }}</template></span>
+          <span class="c-act" role="cell">
+            <span class="w4-actions">
+              <Link class="ui-btn ui-btn-outline w4-link-btn" :href="base" :data="tabQuery('configuracao', { version: v.current ? '' : v.id })" :aria-label="`Ver a configuração de ${versionLabel(v)}`">Ver</Link>
+              <button v-if="v.previous_version_id" class="ui-btn ui-btn-outline w4-link-btn" type="button" :aria-label="`Comparar ${versionLabel(v)} com a versão anterior`" @click="compare(v.previous_version_id, v.id)">Diff com a anterior</button>
+            </span>
+          </span>
+        </div>
+      </div>
+      <div class="list-foot">
+        <span>{{ rows.length }} {{ rows.length === 1 ? 'versão' : 'versões' }} nesta página<template v-if="total !== null && total !== undefined"> · {{ total }} no total</template></span>
+        <nav class="foot-actions" aria-label="Paginação do histórico">
+          <Link v-if="view.cursor" class="page-btn" :href="base" :data="tabQuery('historico')" preserve-scroll>‹ Início</Link>
+          <Link v-if="versions.nextCursor" class="page-btn" :href="base" :data="tabQuery('historico', { cursor: versions.nextCursor })" preserve-scroll>Próxima página ›</Link>
+        </nav>
+      </div>
+    </template>
+  </div>
+</template>
