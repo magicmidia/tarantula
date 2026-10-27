@@ -2989,11 +2989,16 @@ paths:
         before the body is read. The first write names revision 1 (the default) in `If-Match` and
         creates the record at revision 2. `max_age_days` counts from the CENTRAL confirmation of the
         version (never from the observed instant); `keep_versions` keeps that many of the newest
-        versions of each asset in history order. With both, a version leaves only when its age is
-        exceeded AND it is outside the kept number; with one, that one. A protected version, a
-        referenced one (diff, restore, running job, Git export) and the current version of a live
-        asset are never removed. `enabled: true` needs at least one criterion
-        (`errors.enabled = criterion_required`). Audited as `retention_policy.updated`.
+        versions of each asset by ARRIVAL order (the order the SERVER confirmed them; a device with a
+        wrong clock cannot change it), for a deleted asset too. With both, a version leaves only when
+        its age is exceeded AND it is outside the kept number; with one, that one. A protected
+        version, a referenced one (diff, restore, running job, Git export) and the current version of
+        a live asset are never removed. `enabled: true` needs at least one criterion
+        (`errors.enabled = criterion_required`). A policy that makes the retention stricter takes
+        effect after a grace of 24 hours counted by the database (`updated_at` is not writable by the
+        application): meanwhile a version is removed only if it is due under the new policy AND under
+        the last one that had been in force for the whole grace. The change is audited by the
+        database as `retention_policy.updated`, whoever makes it.
       security: [{ bearerAuth: [] }]
       parameters:
         - { $ref: '#/components/parameters/IdempotencyKey' }
@@ -3058,8 +3063,10 @@ paths:
         tombstones. One request does a bounded amount of work; `complete: false` says something is
         left (a limit, an asset being ingested, a file that would not go: `files_failed`) and the
         next run, manual or scheduled, continues from the database. With the policy off it removes
-        nothing. The AGENT's pending data is never touched. Audited as `retention.run_requested` and,
-        by the purge itself, `retention.purged` per asset and `retention.files_removed`. `503
+        nothing. The AGENT's pending data is never touched. The request is audited as
+        `retention.run_requested` BEFORE the run starts; what was removed is in the `retention.purged`
+        events per asset and `retention.files_removed` that the purge itself writes. One manual run
+        per organization at a time: `409 retention_run_in_progress` while another is running. `503
         artifact_storage_unavailable` when the SERVER has no artifact storage.
       security: [{ bearerAuth: [] }]
       responses:
@@ -3072,6 +3079,7 @@ paths:
         '401': { $ref: '#/components/responses/Problem' }
         '403': { $ref: '#/components/responses/Problem' }
         '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
   /organizations/{organizationId}/assets/{assetId}/versions/{versionId}/protection:
     parameters:
@@ -4410,7 +4418,7 @@ components:
       properties:
         enabled: { type: boolean }
         max_age_days: { type: [integer, 'null'], minimum: 1, maximum: 36500, description: 'Age counted from the central confirmation of the version. Absent or null: no age criterion.' }
-        keep_versions: { type: [integer, 'null'], minimum: 1, maximum: 1000000, description: 'Newest versions of each asset kept, in history order. Absent or null: no count criterion.' }
+        keep_versions: { type: [integer, 'null'], minimum: 1, maximum: 1000000, description: 'Newest versions of each asset kept, by arrival order (the order the SERVER confirmed them), for a deleted asset too. Absent or null: no count criterion.' }
     RetentionPolicy:
       type: object
       required: [organization_id, enabled, max_age_days, keep_versions, revision]

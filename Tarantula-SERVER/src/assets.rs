@@ -924,8 +924,10 @@ async fn restore_asset(
 
 /// Physically removes the assets deleted longer ago than the retention configured in
 /// `inventory_settings` (90 days by default, P-11), with their schedules, status events and
-/// asset-scoped grants, auditing each one (`asset.purged`). No scheduler calls it yet. Returns how
-/// many assets were purged.
+/// asset-scoped grants, auditing each one (`asset.purged`). The retention scheduler
+/// (`retention::run_cycle`) calls it at the end of each cycle; the routine leaves alone the assets
+/// that still have configuration history and those of a SUSPENDED organization (DEC-067). Returns
+/// how many assets were purged.
 pub async fn purge_deleted_assets(database: &sqlx::PgPool) -> Result<i64, sqlx::Error> {
     const BATCH: i32 = 500;
     let mut total = 0;
