@@ -930,7 +930,6 @@ Consequência: o teto antigo de 1 MiB não comportava os 5 000 ativos que os tet
 - Um erro **no armazenamento local** (não do conteúdo) de uma agenda desfaz o pacote inteiro; só os erros de conteúdo (`InvalidStatusSchedule`, `StatusScheduleConflict`) são isolados.
 - Mudança de tamanho do banco do AGENT: a migração 0010 acrescenta uma tabela e o teste de capacidade `sqlite_full_is_classified…` (em `spool.rs`) passou de 32 para 64 páginas de teto.
 
-<<<<<<< HEAD
 ## WEB: abas de configuração do dispositivo (03-T20)
 
 Código: `Tarantula-WEB/app/Support/AssetConfigPanels.php` (leituras e estados), `AssetController::show`, `resources/js/Components/Assets/*`, `DiffTab.vue`, `DiffView.vue`, `lib/configView.ts`, `lib/diffView.ts`; testes `tests/Feature/AssetConfigTabsTest.php` e `tests/js/w4.test.mjs`.
@@ -1018,7 +1017,7 @@ Cada proteção foi quebrada, o teste rodado e o arquivo restaurado; "morta" = a
 - O hash de uma variante depende do hash exato do pai: mudar o pai muda o filho (esperado; o golden cobre os dois).
 - Cenários de falha, concorrência e temporização não foram exercitados pelo catálogo (só a coleta feliz contra cada persona, com `settle` de 250 ms no harness).
 - Os testes de laboratório pressupõem o lab no ar e o `TARANTULA_LAB_SIM_RUNTIME` de quem o subiu; sem eles pulam (e falham com `TARANTULA_TEST_REQUIRE_LAB=1`). As personas Telnet só com `TARANTULA_TEST_LAB_TELNET=1`.
-=======
+
 ## Retenção (03-T16)
 
 Fontes: [DECISOES](../DECISOES.md) DEC-014, 025, 027, 036, 044, 067, 082, 105, 119, 127 (P-14); [roadmap](../superpowers/plans/2026-10-22-roadmap-produto-completo.md) 03-T16; seções Artefatos (03-T11) e Ingestão (03-T12) acima. Código: [`src/retention.rs`](../../Tarantula-SERVER/src/retention.rs) (motor, agendador, rotas), migração [`0170_retention.sql`](../../Tarantula-SERVER/migrations/0170_retention.sql) (a regra de exclusão vive no banco, numa função só), contrato HTTP em [`admin.openapi.yaml`](../../Tarantula-SERVER/protocol/admin.openapi.yaml), provas em `tests/retention.rs`.
@@ -1097,4 +1096,3 @@ Do usuário: `retention_policy.updated` (booleano, `max_age_days`, `keep_version
 - As referências (`hold_version`) ainda não têm quem as use: diff por versão, restauração (OND-04), exportação Git (DEC-037) e jobs devem segurar a versão **antes** de lê-la e liberar ao fim.
 - Só Windows 11 e o PostgreSQL 18.6 do laboratório foram executados; Linux e Windows Server não. Backend S3 (03-T18): a mesma interface `remove` e o desenho de lápide servem.
 - O agendador só sobe com o armazenamento de artefatos configurado; organização suspensa mantém as lápides pendentes até ser reativada.
->>>>>>> worktree-agent-a0541ce748d8dbffd
