@@ -27,6 +27,11 @@
 //!   credential problems, `collection_failed` otherwise), is audited and queued; it is never a
 //!   success. Results are accepted for a suspended organization too (DEC-070/071: accepted work
 //!   keeps its authorization, and a collected result is never discarded, DEC-025).
+//! * **A purged artifact is a definitive failure, not a retry.** If a representation is not committed
+//!   because the retention released it (migration 0171 keeps a 40-day memory of what it released),
+//!   the report is recorded as a FAILED collection with the visible code `artifact_purged` (the
+//!   AGENT no longer has the copy, so waiting cannot help). A representation that was simply never
+//!   uploaded stays `ArtifactsPending`, retryable.
 //! * **No secret in what is derived.** Nothing here touches content: a report carries only hashes,
 //!   counters, codes and short facts that the AGENT extracted from the SANITIZED text; the audit and
 //!   outbox payloads carry identifiers, never the raw or normalized hash (B7 of 03-T11). The raw and
@@ -111,7 +116,8 @@ pub enum IngestError {
     AssetDeleted,
     /// The transaction's organization context is not the organization of the report.
     ContextMismatch,
-    /// A representation the new version needs is not committed yet: retry after the upload.
+    /// A representation the new version needs is not committed yet: retry after the upload. (Not
+    /// when retention had released it: that is a recorded failure, `artifact_purged`.)
     ArtifactsPending,
     UnknownModel,
     /// The report id was already used with other content.
