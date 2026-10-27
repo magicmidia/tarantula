@@ -108,6 +108,8 @@ fn allowed(role: Role, capability: Capability) -> bool {
         ArtifactReadRaw => administrator,
         // 03-T16: the retention deletes data: administrators only; every member reads the policy.
         RetentionManage => administrator,
+        // 03-T17: the Git export sends configurations out of the SERVER: administrators only.
+        GitExportRead | GitExportManage => administrator,
         // 03-T9: credential profiles are the administrators' to see and to change.
         // 03-T5: the SSH host keys decide which device receives a credential: administrators only.
         HostKeyRead | HostKeyManage => administrator,
@@ -350,9 +352,16 @@ enum Endpoint {
     GetRetentionPolicy,
     PutRetentionPolicy,
     GetRetentionEstimate,
+    /// 03-T17: the Git export destinations. Administrators only, to read and to change.
+    ListGitDestinations,
+    PatchGitDestination,
+    ListGitExports,
 }
 
 const ENDPOINTS: &[Endpoint] = &[
+    Endpoint::ListGitDestinations,
+    Endpoint::PatchGitDestination,
+    Endpoint::ListGitExports,
     Endpoint::GetRetentionPolicy,
     Endpoint::PutRetentionPolicy,
     Endpoint::GetRetentionEstimate,
@@ -475,6 +484,8 @@ impl Endpoint {
             Self::ListAssetFacts => Capability::AssetRead,
             Self::GetRetentionPolicy => Capability::RetentionRead,
             Self::PutRetentionPolicy | Self::GetRetentionEstimate => Capability::RetentionManage,
+            Self::ListGitDestinations | Self::ListGitExports => Capability::GitExportRead,
+            Self::PatchGitDestination => Capability::GitExportManage,
             Self::ListOperatorGrants
             | Self::CreateOperatorGrant
             | Self::ListGrantLimits
@@ -533,6 +544,50 @@ fn schedule_body(agent: &[u8], asset_id: &str, t: i64) -> Value {
         "interval_seconds": 60, "next_due_at_unix_seconds": t + 60,
         "expires_at_unix_seconds": t + 3600, "timeout_millis": 1000
     })
+}
+
+/// The one Git destination of the organization (created on first use, OFF, over https with a
+/// placeholder token profile) and its current revision.
+async fn git_destination(env: &Env, org: &str) -> (String, i64) {
+    let mut tx = env.owner().await;
+    let found = sqlx::query_as::<_, (String, i64)>(
+        "SELECT id,revision FROM tarantula.git_destinations WHERE organization_id=$1 ORDER BY created_at LIMIT 1",
+    )
+    .bind(org)
+    .fetch_optional(&mut *tx)
+    .await
+    .expect("destination lookup");
+    if let Some(found) = found {
+        tx.commit().await.expect("commit");
+        return found;
+    }
+    let credential: String = sqlx::query_scalar(
+        "INSERT INTO tarantula.credential_profiles(organization_id,name,kind) VALUES ($1,$2,'https_token') RETURNING id",
+    )
+    .bind(org)
+    .bind(format!("git-token-{}", common::random_hex()))
+    .fetch_one(&mut *tx)
+    .await
+    .expect("credential fixture");
+    sqlx::query("INSERT INTO tarantula.credential_secrets(organization_id,credential_id,nonce,ciphertext) VALUES ($1,$2,$3,$4)")
+        .bind(org)
+        .bind(&credential)
+        .bind(org_fixture::random_bytes(12))
+        .bind(org_fixture::random_bytes(32))
+        .execute(&mut *tx)
+        .await
+        .expect("credential secret fixture");
+    let found = sqlx::query_as::<_, (String, i64)>(
+        "INSERT INTO tarantula.git_destinations(organization_id,name,url,branch,author_name,author_email,credential_id) VALUES ($1,$2,'https://git.example.net/team/matrix.git','main','Matrix','matrix@example.net',$3) RETURNING id,revision",
+    )
+    .bind(org)
+    .bind(format!("matrix-{}", common::random_hex()))
+    .bind(&credential)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("destination fixture");
+    tx.commit().await.expect("commit");
+    found
 }
 
 struct Call {
@@ -974,6 +1029,33 @@ async fn call_for(world: &World, endpoint: Endpoint, org: &str) -> Call {
                     ("If-Match", format!("\"{revision}\"")),
                 ],
                 body: json!({"local_copy_allowed": true}),
+            }
+        }
+        Endpoint::ListGitDestinations => Call {
+            method: "GET",
+            uri: format!("{base}/git-destinations"),
+            headers: vec![],
+            body: Value::Null,
+        },
+        Endpoint::ListGitExports => {
+            let (id, _) = git_destination(env, org).await;
+            Call {
+                method: "GET",
+                uri: format!("{base}/git-destinations/{id}/exports"),
+                headers: vec![],
+                body: Value::Null,
+            }
+        }
+        Endpoint::PatchGitDestination => {
+            let (id, revision) = git_destination(env, org).await;
+            Call {
+                method: "PATCH",
+                uri: format!("{base}/git-destinations/{id}"),
+                headers: vec![
+                    idem("Idempotency-Key"),
+                    ("If-Match", format!("\"{revision}\"")),
+                ],
+                body: json!({"author_name": format!("matrix {}", common::random_hex())}),
             }
         }
         Endpoint::GetRetentionPolicy => Call {

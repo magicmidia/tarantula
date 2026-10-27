@@ -94,6 +94,12 @@ fn label(capability: Capability) -> &'static str {
         }
         Capability::CollectionRead => "Consultar coletas solicitadas e o andamento dos jobs",
         Capability::CollectionRun => "Executar coletas",
+        Capability::GitExportRead => {
+            "Consultar a exportação Git de configurações (destinos e estado)"
+        }
+        Capability::GitExportManage => {
+            "Gerenciar a exportação Git de configurações (destinos, execução e divergência)"
+        }
         Capability::DiscoveryRun => "Iniciar descoberta",
         Capability::TerminalOpen => "Abrir terminal remoto",
         Capability::ChangeApply => "Aplicar mudanças",

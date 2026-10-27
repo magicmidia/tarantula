@@ -104,6 +104,12 @@ pub enum Capability {
     /// of each job (03-T13): every member, like the inventory the jobs refer to.
     CollectionRead,
     CollectionRun,
+    /// Seeing the Git export destinations of an organization, their state and their history
+    /// (03-T17): administrators only (the URL of an internal repository is infrastructure).
+    GitExportRead,
+    /// Creating, changing, turning on, testing, running and deleting a Git export destination, and
+    /// acknowledging a divergence: administrators only.
+    GitExportManage,
     DiscoveryRun,
     TerminalOpen,
     ChangeApply,
@@ -165,6 +171,8 @@ impl Capability {
             Self::RetentionRead => "retention.read",
             Self::RetentionManage => "retention.manage",
             Self::CollectionRead => "collection.read",
+            Self::GitExportRead => "git_export.read",
+            Self::GitExportManage => "git_export.manage",
             Self::CollectionRun => "collection.run",
             Self::DiscoveryRun => "discovery.run",
             Self::TerminalOpen => "terminal.open",
@@ -172,7 +180,7 @@ impl Capability {
         }
     }
 
-    pub const ALL: [Capability; 33] = [
+    pub const ALL: [Capability; 35] = [
         Self::AssetRead,
         Self::AssetCreate,
         Self::AssetUpdate,
@@ -202,6 +210,8 @@ impl Capability {
         Self::RetentionRead,
         Self::RetentionManage,
         Self::CollectionRead,
+        Self::GitExportRead,
+        Self::GitExportManage,
         Self::CollectionRun,
         Self::DiscoveryRun,
         Self::TerminalOpen,
@@ -284,7 +294,9 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
             | CredentialPolicyManage
             | TransportPolicyManage
             | ArtifactReadRaw
-            | RetentionManage,
+            | RetentionManage
+            | GitExportRead
+            | GitExportManage,
         )
         | (Operator, AssetCreate | AssetUpdate) => RoleRule::Allowed,
         (Operator, AssetDelete | AssetRestore) => {

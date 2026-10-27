@@ -311,6 +311,21 @@ async fn the_catalog_is_computed_from_the_enforced_role_table() {
         permission(find("global_administrator"), "retention.manage").unwrap()["audited"],
         true
     );
+    // Git export (03-T17): the administrators alone, in the catalog too.
+    for id in ["git_export.read", "git_export.manage"] {
+        assert_eq!(
+            permission(find("organization_administrator"), id).unwrap()["access"],
+            "allowed",
+            "{id}"
+        );
+        assert!(permission(find("operator"), id).is_none(), "{id}");
+        assert!(permission(find("reader"), id).is_none(), "{id}");
+        assert_eq!(
+            permission(find("global_administrator"), id).unwrap()["audited"],
+            true,
+            "{id}"
+        );
+    }
     assert!(permission(find("reader"), "asset.create").is_none());
     assert!(permission(find("organization_administrator"), "organization.manage").is_none());
     for administrator_only in [

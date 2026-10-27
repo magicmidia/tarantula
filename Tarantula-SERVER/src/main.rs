@@ -187,6 +187,9 @@ async fn serve() -> Result<(), Box<dyn Error>> {
 
     // Retention (03-T16) needs the artifact storage, which exists only with the AGENT channel.
     let mut retention = None;
+    // The Git export (03-T17) reads the same storage; without `git` in the PATH it stays visible as
+    // unavailable and never blocks the central backup.
+    let mut git_export = None;
     let grpc_task = match &agent_tls {
         None => {
             eprintln!(
@@ -219,6 +222,46 @@ async fn serve() -> Result<(), Box<dyn Error>> {
             retention = Some((
                 std::sync::Arc::clone(&config_artifacts),
                 tarantula_server::retention::SchedulerOptions::from_env()?,
+            ));
+            let git_vault = match credential_key {
+                Some(key) => Some(std::sync::Arc::new(
+                    tarantula_server::credential_profiles::CredentialVault::new(&key)
+                        .map_err(|_| "TARANTULA_CREDENTIAL_KEY could not be used")?,
+                )),
+                None => None,
+            };
+            let exporter = std::sync::Arc::new(
+                tarantula_server::git_export::GitExporter::new(
+                    database.clone(),
+                    std::sync::Arc::clone(&config_artifacts),
+                    git_vault,
+                    tarantula_server::git_export::ExporterOptions {
+                        work_root: env::var("TARANTULA_GIT_EXPORT_DIR")
+                            .unwrap_or_else(|_| "data/git-export".to_owned())
+                            .into(),
+                        allowed_hosts: tarantula_server::git_export::parse_allowed_hosts(
+                            env::var("TARANTULA_GIT_EXPORT_ALLOWED_HOSTS")
+                                .ok()
+                                .as_deref(),
+                        )?,
+                        ..tarantula_server::git_export::ExporterOptions::default()
+                    },
+                )
+                .map_err(|reason| -> Box<dyn Error> { reason.into() })?,
+            );
+            if !exporter.git_available() {
+                eprintln!(
+                    "Git export is unavailable: no `git` was found in the PATH (destinations show git_unavailable; the central backup is not affected)."
+                );
+            }
+            http_state = http_state.with_git_exporter(std::sync::Arc::clone(&exporter));
+            git_export = Some((
+                exporter,
+                tarantula_server::git_export::parse_interval(
+                    env::var("TARANTULA_GIT_EXPORT_INTERVAL_SECONDS")
+                        .ok()
+                        .as_deref(),
+                )?,
             ));
             let grpc_bind: SocketAddr = env::var("TARANTULA_AGENT_BIND")
                 .unwrap_or_else(|_| "127.0.0.1:7443".to_owned())
@@ -309,6 +352,13 @@ async fn serve() -> Result<(), Box<dyn Error>> {
                 retention_shutdown,
             )
             .await;
+            Ok(())
+        });
+    }
+    if let Some((exporter, interval)) = git_export {
+        let git_shutdown = shutdown_tx.subscribe();
+        tasks.spawn(async move {
+            tarantula_server::git_export::run_scheduler(exporter, interval, git_shutdown).await;
             Ok(())
         });
     }
