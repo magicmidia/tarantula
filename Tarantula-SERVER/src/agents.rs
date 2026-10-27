@@ -22,6 +22,7 @@ use crate::dispatch::{
 };
 use crate::operation_package::{OperationPackages, PackageError, record_ack as record_package_ack};
 use crate::pki::{PkiAuthority, PkiMode};
+use crate::schedules;
 use ring::digest::{SHA256, digest};
 use sqlx::PgPool;
 use std::sync::{
@@ -466,7 +467,8 @@ impl SessionContext {
                 | agent_frame::Body::JobStart(_)
                 | agent_frame::Body::JobProgress(_)
                 | agent_frame::Body::JobFinish(_)
-                | agent_frame::Body::ArtifactTicketRequest(_)),
+                | agent_frame::Body::ArtifactTicketRequest(_)
+                | agent_frame::Body::ScheduleClaim(_)),
             ) => self.job_step(body).await,
             Some(agent_frame::Body::Hello(_)) | None => Step::Reply(Err(Status::invalid_argument(
                 "hello is valid only as the first frame",
@@ -698,6 +700,9 @@ impl SessionContext {
                 agent_frame::Body::ArtifactTicketRequest(frame) => {
                     (&frame.organization_id, &frame.job_id, frame.fencing_token)
                 }
+                agent_frame::Body::ScheduleClaim(frame) => {
+                    (&frame.organization_id, &frame.occurrence_id, 0)
+                }
                 _ => (&[], "", 0),
             };
             return reply(organization_id, job_id, token, JobReplyKind::Unavailable);
@@ -877,6 +882,56 @@ impl SessionContext {
                 };
                 reply(&organization_id, &job_id, fencing_token, kind)
             }
+            // 03-T14: an occurrence executed from the signed package. The id is the deterministic one
+            // (the claim checks the slot against the cadence); the answer carries the token and the lease.
+            agent_frame::Body::ScheduleClaim(claim) => {
+                let organization = validate_organization_id(&claim.organization_id);
+                let shaped = claim.occurrence_id.len() == 32
+                    && claim
+                        .occurrence_id
+                        .bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                    && (1..=64).contains(&claim.schedule_id.len())
+                    && (1..=64).contains(&claim.asset_id.len())
+                    && (0..=4_102_444_800).contains(&claim.scheduled_at_unix_seconds);
+                let kind = match (organization, shaped) {
+                    (Ok(organization), true) => {
+                        match schedules::claim(
+                            &self.database,
+                            &session,
+                            &schedules::ClaimRequest {
+                                organization_id: organization,
+                                occurrence_id: &claim.occurrence_id,
+                                schedule_id: &claim.schedule_id,
+                                revision: claim.revision,
+                                asset_id: &claim.asset_id,
+                                slot: claim.scheduled_at_unix_seconds,
+                                absorbed: claim.absorbed,
+                            },
+                            config.lease_seconds,
+                        )
+                        .await
+                        {
+                            schedules::ClaimReply::Adopted {
+                                token,
+                                lease_seconds,
+                            } => {
+                                return reply(
+                                    &claim.organization_id,
+                                    &claim.occurrence_id,
+                                    u64::try_from(token).unwrap_or(0),
+                                    JobReplyKind::Ok { lease_seconds },
+                                );
+                            }
+                            schedules::ClaimReply::Stale => JobReplyKind::Stale,
+                            schedules::ClaimReply::Refused => JobReplyKind::Refused,
+                            schedules::ClaimReply::Unavailable => JobReplyKind::Unavailable,
+                        }
+                    }
+                    _ => JobReplyKind::Rejected,
+                };
+                reply(&claim.organization_id, &claim.occurrence_id, 0, kind)
+            }
             _ => Step::Reply(Err(Status::invalid_argument("not a job frame"))),
         }
     }
@@ -922,6 +977,7 @@ fn job_assignment(assignment: dispatch::Assignment) -> Option<JobAssignment> {
         // 0: the port of the model's transport (or the protocol default); the AGENT chooses.
         port: 0,
         rest_tls_sha256: assignment.rest_tls_sha256,
+        kind: assignment.kind,
     })
 }
 

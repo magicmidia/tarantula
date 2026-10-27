@@ -110,6 +110,7 @@ const DETAIL_KEYS: &[&str] = &[
     "job_id",        // job.*, collection.*
     "asset_count",   // collection.accepted
     "mode",          // collection.accepted
+    "absorbed",      // schedule.occurrence_claimed
 ];
 
 /// A value that is safe to show: a scalar, or a short list of short scalars. Objects and long text

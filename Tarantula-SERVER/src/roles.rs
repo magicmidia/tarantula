@@ -94,6 +94,10 @@ fn label(capability: Capability) -> &'static str {
         }
         Capability::CollectionRead => "Consultar coletas solicitadas e o andamento dos jobs",
         Capability::CollectionRun => "Executar coletas",
+        Capability::ScheduleRead => "Consultar agendas de coleta e o histórico de execuções",
+        Capability::ScheduleManage => {
+            "Gerenciar agendas de coleta (criar, pausar, executar agora, remover e autorizar)"
+        }
         Capability::DiscoveryRun => "Iniciar descoberta",
         Capability::TerminalOpen => "Abrir terminal remoto",
         Capability::ChangeApply => "Aplicar mudanças",

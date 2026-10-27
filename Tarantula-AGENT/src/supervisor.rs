@@ -329,6 +329,17 @@ pub async fn run(
             internal_receiver.clone(),
         ));
     }
+    // 03-T14: as agendas de coleta do pacote assinado rodam sem o SERVER (DEC-006): um escalonador local
+    // por organizacao, no mesmo ritmo do de status.
+    if context.jobs.is_some() {
+        for (organization, _) in &stores {
+            tasks.spawn(schedule_loop(
+                Arc::clone(&context),
+                organization.id.as_str().to_owned(),
+                internal_receiver.clone(),
+            ));
+        }
+    }
     // Uma unica sessao por identidade cobre todas as organizacoes (DEC-124).
     tasks.spawn(sync_loop(
         Arc::clone(&context),
@@ -531,6 +542,34 @@ async fn scheduler_loop(
                     _ = watcher.wait_for(|stop| *stop) => return,
                 }
                 backoff = doubled(backoff);
+            }
+        }
+    }
+}
+
+/// Escalonador local das agendas de coleta de UMA organizacao (03-T14). Nao depende de sessao: com o
+/// SERVER fora, as ocorrencias que vencem continuam sendo materializadas e executadas do pacote
+/// assinado, e o resultado espera a proxima sessao.
+async fn schedule_loop(
+    context: Arc<Context>,
+    organization: String,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let Some(jobs) = context.jobs.clone() else {
+        return;
+    };
+    let mut ticks = tokio::time::interval(context.scheduler_interval);
+    ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            biased;
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow_and_update() {
+                    return;
+                }
+            }
+            _ = ticks.tick() => {
+                jobs.run_schedules(&organization).await;
             }
         }
     }

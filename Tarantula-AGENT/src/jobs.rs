@@ -60,9 +60,10 @@ use crate::{
     package::{self, Suspension},
     protocol::{
         AgentFrame, ArtifactTicketRequest, CredentialAck, JobFinish, JobOutcome, JobPoll,
-        JobProgress, JobReplyCode, JobStart, ServerFrame, SessionErrorCode, agent_frame,
-        server_frame,
+        JobProgress, JobReplyCode, JobStart, ScheduleOccurrenceClaim, ServerFrame,
+        SessionErrorCode, agent_frame, server_frame,
     },
+    schedule,
     session::{AgentSyncError, CredentialReply},
     spool::OrganizationStore,
     vault::{
@@ -73,6 +74,8 @@ use crate::{
 /// Protocol minor that carries jobs.
 pub const JOBS_MIN_MINOR: u32 = 4;
 const WIRE_PREFIX: &[u8] = b"TARANTULA_AGENT_COLLECTION_V1\n";
+/// The report of a `facts.collect` job (03-T14; the SERVER's `schedules::FACTS_PREFIX`).
+const FACTS_WIRE_PREFIX: &[u8] = b"TARANTULA_AGENT_FACTS_V1\n";
 const MAX_FACTS: usize = 64;
 const MAX_FACT_CHARS: usize = 256;
 /// Consecutive wrong passwords tolerated per (asset, credential) before the AGENT stops trying.
@@ -173,6 +176,24 @@ pub struct LocalJob {
     pub code: Option<String>,
     pub report: Option<Vec<u8>>,
     pub artifacts: [Option<[u8; 16]>; 3],
+    /// `config.collect` or `facts.collect` (03-T14).
+    pub kind: String,
+    /// `server` (handed out by the SERVER) or `schedule` (an occurrence of a schedule executed from the
+    /// signed package, possibly while the SERVER was absent).
+    pub origin: String,
+    /// An occurrence of a schedule is `adopted` once the SERVER answered its claim with a fencing token;
+    /// before that it has neither token nor lease.
+    pub adopted: bool,
+    pub schedule: Option<ScheduleRef>,
+}
+
+/// Where an occurrence of a schedule comes from.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ScheduleRef {
+    pub schedule_id: String,
+    pub revision: u64,
+    pub scheduled_at: i64,
+    pub absorbed: u64,
 }
 
 const REPRESENTATIONS: [Representation; 3] = [
@@ -256,7 +277,11 @@ pub fn report_facts(facts: &BTreeMap<String, String>) -> Map<String, Value> {
 }
 
 fn wire(body: Value) -> Vec<u8> {
-    let mut payload = WIRE_PREFIX.to_vec();
+    wire_with(WIRE_PREFIX, body)
+}
+
+fn wire_with(prefix: &[u8], body: Value) -> Vec<u8> {
+    let mut payload = prefix.to_vec();
     payload.extend_from_slice(body.to_string().as_bytes());
     payload
 }
@@ -298,7 +323,29 @@ pub fn failure_report(
     duration_ms: u64,
     code: &str,
 ) -> Vec<u8> {
-    wire(json!({
+    failure_report_of(
+        "config.collect",
+        asset_id,
+        job_id,
+        attempt,
+        observed_at,
+        duration_ms,
+        code,
+    )
+}
+
+/// The failure of a job of the given kind: a facts job reports in the report of facts (the SERVER
+/// refuses a configuration report for it, and the other way round).
+pub fn failure_report_of(
+    kind: &str,
+    asset_id: &str,
+    job_id: &str,
+    attempt: u32,
+    observed_at: i64,
+    duration_ms: u64,
+    code: &str,
+) -> Vec<u8> {
+    let body = json!({
         "asset_id": asset_id,
         "report_id": format!("{job_id}:{attempt}"),
         "job_id": job_id,
@@ -306,7 +353,36 @@ pub fn failure_report(
         "duration_ms": duration_ms.min(u64::from(u32::MAX >> 1)),
         "outcome": "failed",
         "error_code": safe_code(code),
-    }))
+    });
+    if kind == "facts.collect" {
+        wire_with(FACTS_WIRE_PREFIX, body)
+    } else {
+        wire(body)
+    }
+}
+
+/// The report of a facts collection that found facts (03-T14). There is no artifact: the facts ARE the
+/// result.
+pub fn facts_report(
+    asset_id: &str,
+    job_id: &str,
+    attempt: u32,
+    observed_at: i64,
+    duration_ms: u64,
+    facts: Map<String, Value>,
+) -> Vec<u8> {
+    wire_with(
+        FACTS_WIRE_PREFIX,
+        json!({
+            "asset_id": asset_id,
+            "report_id": format!("{job_id}:{attempt}"),
+            "job_id": job_id,
+            "observed_at_unix_seconds": observed_at,
+            "duration_ms": duration_ms.min(u64::from(u32::MAX >> 1)),
+            "outcome": "succeeded",
+            "facts": facts,
+        }),
+    )
 }
 
 /// One configuration out of the captures of a flow: the only capture as it is; several, in order, each
@@ -334,6 +410,19 @@ fn combine(outcome: &CollectionOutcome) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)> {
         sanitized.extend_from_slice(capture.sanitized.as_bytes());
     }
     Some((raw, normalized, sanitized))
+}
+
+/// The kind of a job as the protocol writes it (empty or unknown: the collection of a configuration).
+fn kind_of(raw: &str) -> &'static str {
+    schedule_kind_of(raw).job_kind()
+}
+
+fn schedule_kind_of(raw: &str) -> schedule::Kind {
+    if raw == "facts.collect" {
+        schedule::Kind::Facts
+    } else {
+        schedule::Kind::Config
+    }
 }
 
 /// The instant a lease granted `lease_seconds` after `sent` stops being usable, with the margin.
@@ -397,10 +486,26 @@ fn decode_row(row: &sqlx::sqlite::SqliteRow) -> Option<LocalJob> {
             artifact("normalized_artifact"),
             artifact("sanitized_artifact"),
         ],
+        kind: row.try_get("kind").ok()?,
+        origin: row.try_get("origin").ok()?,
+        adopted: row.try_get::<i64, _>("adopted").ok()? == 1,
+        schedule: match (
+            row.try_get::<Option<String>, _>("schedule_id").ok()?,
+            row.try_get::<Option<i64>, _>("schedule_revision").ok()?,
+            row.try_get::<Option<i64>, _>("scheduled_at_unix").ok()?,
+        ) {
+            (Some(schedule_id), Some(revision), Some(scheduled_at)) => Some(ScheduleRef {
+                schedule_id,
+                revision: u64::try_from(revision).ok()?,
+                scheduled_at,
+                absorbed: u64::try_from(row.try_get::<i64, _>("absorbed").ok()?).ok()?,
+            }),
+            _ => None,
+        },
     })
 }
 
-const SELECT_JOBS: &str = "SELECT job_id,asset_id,attempt,fencing_token,state,outcome,code,report,raw_artifact,normalized_artifact,sanitized_artifact FROM agent_jobs";
+const SELECT_JOBS: &str = "SELECT job_id,asset_id,attempt,fencing_token,state,outcome,code,report,raw_artifact,normalized_artifact,sanitized_artifact,kind,origin,adopted,schedule_id,schedule_revision,scheduled_at_unix,absorbed FROM agent_jobs";
 
 async fn jobs_in(store: &OrganizationStore, states: &[&str]) -> Vec<LocalJob> {
     let sql = format!(
@@ -442,11 +547,12 @@ async fn insert_started(
     asset_id: &str,
     attempt: u32,
     token: u64,
+    kind: &str,
 ) -> bool {
     // A row of a finished or stopped earlier hand-out is replaced; one still open is never.
     sqlx::query(
-        "INSERT INTO agent_jobs (job_id,asset_id,attempt,fencing_token,state,started_at_unix,updated_at_unix) VALUES (?1,?2,?3,?4,'started',?5,?5) \
-         ON CONFLICT(job_id) DO UPDATE SET asset_id=excluded.asset_id,attempt=excluded.attempt,fencing_token=excluded.fencing_token,state='started',outcome=NULL,code=NULL,report=NULL,raw_artifact=NULL,normalized_artifact=NULL,sanitized_artifact=NULL,started_at_unix=excluded.started_at_unix,updated_at_unix=excluded.updated_at_unix \
+        "INSERT INTO agent_jobs (job_id,asset_id,attempt,fencing_token,state,started_at_unix,updated_at_unix,kind) VALUES (?1,?2,?3,?4,'started',?5,?5,?6) \
+         ON CONFLICT(job_id) DO UPDATE SET asset_id=excluded.asset_id,attempt=excluded.attempt,fencing_token=excluded.fencing_token,state='started',outcome=NULL,code=NULL,report=NULL,raw_artifact=NULL,normalized_artifact=NULL,sanitized_artifact=NULL,started_at_unix=excluded.started_at_unix,updated_at_unix=excluded.updated_at_unix,kind=excluded.kind,origin='server',adopted=1,schedule_id=NULL,schedule_revision=NULL,scheduled_at_unix=NULL,absorbed=0 \
          WHERE agent_jobs.state IN ('reported','stopped')",
     )
     .bind(job_id)
@@ -454,9 +560,55 @@ async fn insert_started(
     .bind(i64::from(attempt))
     .bind(i64::try_from(token).unwrap_or(i64::MAX))
     .bind(unix_now())
+    .bind(kind)
     .execute(store.pool())
     .await
     .is_ok_and(|result| result.rows_affected() == 1)
+}
+
+/// The row of an occurrence of a schedule that starts now (or that ended before it started: `state`
+/// `collected` with its failure), and the occurrence marked `taken`, in ONE transaction. The job is the
+/// occurrence: same id. It has no token and no lease until the SERVER adopts it.
+async fn insert_scheduled(
+    store: &OrganizationStore,
+    occurrence: &schedule::Occurrence,
+    done: Option<&Collected>,
+) -> bool {
+    let Ok(mut transaction) = store.pool().begin().await else {
+        return false;
+    };
+    let now = unix_now();
+    let inserted = sqlx::query(
+        "INSERT OR IGNORE INTO agent_jobs (job_id,asset_id,attempt,fencing_token,state,outcome,code,report,started_at_unix,updated_at_unix,kind,origin,adopted,schedule_id,schedule_revision,scheduled_at_unix,absorbed) VALUES (?1,?2,1,1,?3,?4,?5,?6,?7,?7,?8,'schedule',0,?9,?10,?11,?12)",
+    )
+    .bind(&occurrence.id)
+    .bind(&occurrence.asset_id)
+    .bind(if done.is_some() { "collected" } else { "started" })
+    .bind(done.map(|done| done.outcome))
+    .bind(done.and_then(|done| done.code.clone()))
+    .bind(done.and_then(|done| done.report.clone()))
+    .bind(now)
+    .bind(occurrence.kind.job_kind())
+    .bind(&occurrence.schedule_id)
+    .bind(i64::try_from(occurrence.revision).unwrap_or(i64::MAX))
+    .bind(occurrence.scheduled_at)
+    .bind(i64::try_from(occurrence.absorbed).unwrap_or(i64::MAX))
+    .execute(&mut *transaction)
+    .await;
+    let marked = sqlx::query(
+        "UPDATE schedule_occurrences SET state='taken' WHERE occurrence_id=? AND state='due'",
+    )
+    .bind(&occurrence.id)
+    .execute(&mut *transaction)
+    .await;
+    match (inserted, marked) {
+        (Ok(inserted), Ok(marked)) if marked.rows_affected() == 1 => {
+            // The row existed already (a restart in between): the occurrence is taken, nothing runs again.
+            let fresh = inserted.rows_affected() == 1;
+            transaction.commit().await.is_ok() && fresh
+        }
+        _ => false,
+    }
 }
 
 struct Collected {
@@ -485,6 +637,16 @@ async fn set_collected(store: &OrganizationStore, job_id: &str, done: &Collected
 async fn set_reported(store: &OrganizationStore, job_id: &str) {
     let _ = sqlx::query("UPDATE agent_jobs SET state='reported',updated_at_unix=?2 WHERE job_id=?1 AND state='collected'")
         .bind(job_id)
+        .bind(unix_now())
+        .execute(store.pool())
+        .await;
+}
+
+/// The SERVER answered the claim of an occurrence: from here the job has its token (and a lease).
+async fn set_adopted(store: &OrganizationStore, job_id: &str, token: u64) {
+    let _ = sqlx::query("UPDATE agent_jobs SET fencing_token=?2,adopted=1,updated_at_unix=?3 WHERE job_id=?1 AND adopted=0 AND state='collected'")
+        .bind(job_id)
+        .bind(i64::try_from(token).unwrap_or(i64::MAX))
         .bind(unix_now())
         .execute(store.pool())
         .await;
@@ -602,6 +764,7 @@ struct Task {
     deadline: watch::Receiver<Instant>,
     cancel: watch::Receiver<bool>,
     progress: Arc<AtomicU32>,
+    kind: schedule::Kind,
 }
 
 fn observed_now(time: &dyn TimeSource) -> i64 {
@@ -751,7 +914,8 @@ async fn execute(mut task: Task, stopped: Arc<AtomicBool>) {
         },
         Ended::Failed(code) => Collected {
             outcome: "failed",
-            report: Some(failure_report(
+            report: Some(failure_report_of(
+                task.kind.job_kind(),
                 &task.asset_id,
                 &task.job_id,
                 task.attempt,
@@ -762,7 +926,10 @@ async fn execute(mut task: Task, stopped: Arc<AtomicBool>) {
             code: Some(safe_code(&code)),
             artifacts: [None; 3],
         },
-        Ended::Collected(outcome) => store_result(&task, &outcome, observed_at, elapsed).await,
+        Ended::Collected(outcome) => match task.kind {
+            schedule::Kind::Config => store_result(&task, &outcome, observed_at, elapsed).await,
+            schedule::Kind::Facts => facts_result(&task, &outcome, observed_at, elapsed),
+        },
     };
     if stopped.load(Ordering::SeqCst) {
         // The SERVER took the lease back while we worked: the result is not ours to report.
@@ -778,6 +945,46 @@ async fn execute(mut task: Task, stopped: Arc<AtomicBool>) {
             ("outcome", Field::Str(done.outcome)),
         ],
     );
+}
+
+/// The result of a facts collection: the facts the model extracted, in a report of their own; nothing is
+/// kept in the artifact store. A flow that extracts no fact is a failure, never a silent success.
+fn facts_result(
+    task: &Task,
+    outcome: &CollectionOutcome,
+    observed_at: i64,
+    elapsed: u64,
+) -> Collected {
+    let facts = report_facts(&outcome.facts);
+    if facts.is_empty() {
+        return Collected {
+            outcome: "failed",
+            report: Some(failure_report_of(
+                task.kind.job_kind(),
+                &task.asset_id,
+                &task.job_id,
+                task.attempt,
+                observed_at,
+                elapsed,
+                "no_facts_extracted",
+            )),
+            code: Some("no_facts_extracted".to_owned()),
+            artifacts: [None; 3],
+        };
+    }
+    Collected {
+        outcome: "completed",
+        code: None,
+        report: Some(facts_report(
+            &task.asset_id,
+            &task.job_id,
+            task.attempt,
+            observed_at,
+            elapsed,
+            facts,
+        )),
+        artifacts: [None; 3],
+    }
 }
 
 /// Keeps the three representations in the artifact store (pending until the SERVER commits them) and
@@ -911,11 +1118,283 @@ impl JobSync {
             };
             self.recover(jobs).await;
             self.release_closed(jobs).await;
+            self.adopt(jobs, out, input).await?;
             self.flush(jobs, &mut uploader, out, input).await?;
             self.renew(jobs, out, input).await?;
+            self.warm_credentials(jobs, out, input).await?;
             self.poll(jobs, out, input).await?;
         }
         Ok(())
+    }
+
+    // ---- 03-T14: occurrences of schedules ---------------------------------------------------
+
+    /// The SERVER adopts the occurrences this AGENT executed from its signed package (possibly while it
+    /// was absent): the claim is answered with the fencing token and the lease, and from then on the job
+    /// is renewed, uploaded and closed like any other. STALE/REJECTED: it is not an occurrence this AGENT
+    /// may report (the schedule was removed, the slot is not one of the cadence...): the local copy is
+    /// dropped. Anything else (the asset has another open collection, the organization is suspended, the
+    /// database is busy) keeps the result for the next session: it is never discarded to make room.
+    async fn adopt(
+        &self,
+        jobs: &OrgJobs,
+        out: Out<'_>,
+        input: In<'_>,
+    ) -> Result<(), AgentSyncError> {
+        let organization = jobs.store.organization_id();
+        for job in jobs_in(&jobs.store, &["collected"]).await {
+            let (false, Some(origin)) = (job.adopted, &job.schedule) else {
+                continue;
+            };
+            send(
+                out,
+                agent_frame::Body::ScheduleClaim(ScheduleOccurrenceClaim {
+                    organization_id: organization.as_bytes().to_vec(),
+                    occurrence_id: job.job_id.clone(),
+                    schedule_id: origin.schedule_id.clone(),
+                    revision: origin.revision,
+                    asset_id: job.asset_id.clone(),
+                    scheduled_at_unix_seconds: origin.scheduled_at,
+                    absorbed: origin.absorbed,
+                }),
+            )
+            .await?;
+            match receive(input).await? {
+                server_frame::Body::JobReply(reply)
+                    if reply.organization_id == organization.as_bytes()
+                        && reply.job_id == job.job_id =>
+                {
+                    match verdict(reply.code, reply.lease_seconds) {
+                        Verdict::Ok { .. } if reply.fencing_token >= 1 => {
+                            set_adopted(&jobs.store, &job.job_id, reply.fencing_token).await;
+                        }
+                        Verdict::Stale | Verdict::Rejected => {
+                            self.stop(jobs, &job, "occurrence_refused").await;
+                        }
+                        _ => {}
+                    }
+                }
+                _ => return Err(AgentSyncError::UnexpectedFrame),
+            }
+        }
+        Ok(())
+    }
+
+    /// Before the SERVER can go away, the AGENT takes the credentials its schedules will need (03-T14): a
+    /// scheduled collection runs offline, and offline there is nobody to deliver a copy. Only the
+    /// profiles the package links to assets of an ACTIVE schedule, only when the vault's copy is missing
+    /// or older than the reference of the package, and at most `MAX_WARMED` per session (the rest come
+    /// in the next ones). The SERVER decides, as always, whether a local copy is allowed (DEC-021).
+    async fn warm_credentials(
+        &self,
+        jobs: &OrgJobs,
+        out: Out<'_>,
+        input: In<'_>,
+    ) -> Result<(), AgentSyncError> {
+        const MAX_WARMED: usize = 64;
+        let Some(vault) = jobs.credentials.local() else {
+            return Ok(());
+        };
+        let Ok(Some(view)) = package::load_view(&jobs.store).await else {
+            return Ok(());
+        };
+        if view.body().collection_schedules.is_empty() {
+            return Ok(());
+        }
+        let parsed = schedule::parse(view.body());
+        let mut wanted: BTreeMap<String, u64> = BTreeMap::new();
+        for def in parsed
+            .defs
+            .iter()
+            .filter(|def| def.state == schedule::State::Active)
+        {
+            for asset in &def.assets {
+                for reference in view.credential_references(&asset.asset_id) {
+                    let revision = wanted.entry(reference.credential_id.clone()).or_default();
+                    *revision = (*revision).max(reference.secret_revision);
+                }
+            }
+        }
+        for (id, revision) in wanted.into_iter().take(MAX_WARMED) {
+            let current = vault
+                .stored_version(&id)
+                .await
+                .ok()
+                .flatten()
+                .is_some_and(|(held, _)| held >= revision);
+            if !current {
+                // (A refusal is not an error of the session: the copy simply does not arrive.)
+                self.fetch_credential(jobs, &id, out, input).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// One step of the local scheduler of the collection schedules of the signed package (03-T14), no
+    /// SERVER needed: with trusted time (DEC-036) and a package that is valid (DEC-026) it materializes the
+    /// occurrences that came due (ONE per schedule and asset, however many slots were missed) and starts
+    /// as many as the capacity allows. An occurrence that cannot start yet (no credential delivered, time
+    /// or package not provable) waits; one that fails before the equipment is touched is recorded as a
+    /// failed collection so the asset shows it.
+    pub async fn run_schedules(&self, organization: &str) {
+        let Some(jobs) = self.inner.organizations.get(organization) else {
+            return;
+        };
+        let Some(time) = self.inner.time.now() else {
+            return;
+        };
+        let log = &self.inner.log;
+        let report = match schedule::tick(&jobs.store, time).await {
+            Ok(report) => report,
+            Err(_) => {
+                log.warn(
+                    "schedule_tick_failed",
+                    &[("organization", Field::Str(organization))],
+                );
+                return;
+            }
+        };
+        if report.created > 0 || report.rejected > 0 {
+            log.info(
+                "schedule_materialized",
+                &[
+                    ("organization", Field::Str(organization)),
+                    ("occurrences", Field::Num(report.created as u64)),
+                    ("absorbed", Field::Num(report.absorbed)),
+                    ("rejected", Field::Num(report.rejected as u64)),
+                ],
+            );
+        }
+        let mut held = 0;
+        for other in self.inner.organizations.values() {
+            held += jobs_in(&other.store, &["started", "collected"]).await.len();
+        }
+        let Some(room) = self
+            .inner
+            .capacity
+            .checked_sub(held)
+            .filter(|room| *room > 0)
+        else {
+            return;
+        };
+        let Ok(due) =
+            schedule::due_occurrences(&jobs.store, i64::try_from(room).unwrap_or(1)).await
+        else {
+            return;
+        };
+        for occurrence in due {
+            self.start_scheduled(jobs, occurrence).await;
+        }
+    }
+
+    async fn start_scheduled(&self, jobs: &OrgJobs, occurrence: schedule::Occurrence) {
+        let organization = jobs.store.organization_id();
+        let log = &self.inner.log;
+        let Ok(Some(view)) = package::load_view(&jobs.store).await else {
+            return;
+        };
+        let Some(resolved) = schedule::resolve(
+            view.body(),
+            &occurrence.schedule_id,
+            occurrence.revision,
+            &occurrence.asset_id,
+        ) else {
+            // The schedule left the package (paused, removed, another revision, the asset moved) since
+            // the occurrence was materialized: nothing was started and nothing is invented.
+            let _ = schedule::drop_occurrence(&jobs.store, &occurrence.id).await;
+            return;
+        };
+        let assignment = crate::protocol::JobAssignment {
+            job_id: occurrence.id.clone(),
+            asset_id: occurrence.asset_id.clone(),
+            attempt: 1,
+            fencing_token: 0,
+            lease_seconds: 0,
+            authorized_until_unix_seconds: resolved.authorized_until,
+            flow: resolved.flow,
+            model_sha256: resolved.model_sha256.to_vec(),
+            model: resolved.model,
+            host: resolved.host,
+            port: 0,
+            rest_tls_sha256: resolved.rest_pin.map(|pin| hex(&pin)).unwrap_or_default(),
+            kind: occurrence.kind.job_kind().to_owned(),
+        };
+        // Offline: no session, so no credential is asked of the SERVER (the vault's copy is all there is).
+        let task = match self.prepare(jobs, &assignment, None).await {
+            Ok(Ok(task)) => task,
+            Ok(Err(Refusal::Wait(why))) => {
+                log.warn(
+                    "schedule_occurrence_waits",
+                    &[
+                        ("organization", Field::Str(organization)),
+                        ("occurrence", Field::Str(&occurrence.id)),
+                        ("reason", Field::Str(why)),
+                    ],
+                );
+                return;
+            }
+            Ok(Err(Refusal::Fail(code))) => {
+                // Nothing was touched: a certain failure, recorded so the SERVER adopts it and the asset
+                // shows the degradation (a missing credential is `auth_failed`).
+                let failed = Collected {
+                    outcome: "failed",
+                    report: Some(failure_report_of(
+                        occurrence.kind.job_kind(),
+                        &occurrence.asset_id,
+                        &occurrence.id,
+                        1,
+                        observed_now(&*self.inner.time),
+                        0,
+                        &code,
+                    )),
+                    code: Some(safe_code(&code)),
+                    artifacts: [None; 3],
+                };
+                insert_scheduled(&jobs.store, &occurrence, Some(&failed)).await;
+                return;
+            }
+            Err(_) => return,
+        };
+        let mut task = task;
+        if !insert_scheduled(&jobs.store, &occurrence, None).await {
+            log.warn(
+                "schedule_occurrence_not_started",
+                &[
+                    ("organization", Field::Str(organization)),
+                    ("occurrence", Field::Str(&occurrence.id)),
+                ],
+            );
+            return;
+        }
+        // No lease without the SERVER: the AGENT stops by itself at the ceiling of a run.
+        let (deadline_tx, deadline_rx) =
+            watch::channel(Instant::now() + Duration::from_secs(schedule::MAX_RUN_SECONDS));
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let progress = Arc::new(AtomicU32::new(0));
+        let stopped = Arc::new(AtomicBool::new(false));
+        if let Ok(mut running) = self.inner.running.lock() {
+            running.insert(
+                occurrence.id.clone(),
+                Running {
+                    deadline: deadline_tx,
+                    cancel: cancel_tx,
+                    progress: Arc::clone(&progress),
+                    stopped: Arc::clone(&stopped),
+                    lease_seconds: 0,
+                },
+            );
+        }
+        task.deadline = deadline_rx;
+        task.cancel = cancel_rx;
+        task.progress = progress;
+        let inner = Arc::clone(&self.inner);
+        tokio::spawn(async move {
+            let job_id = task.job_id.clone();
+            execute(task, stopped).await;
+            if let Ok(mut running) = inner.running.lock() {
+                running.remove(&job_id);
+            }
+        });
     }
 
     /// A row `started` with no executor in this process is a collection that died with the previous
@@ -978,6 +1457,10 @@ impl JobSync {
     ) -> Result<(), AgentSyncError> {
         let organization = jobs.store.organization_id();
         for job in jobs_in(&jobs.store, &["collected"]).await {
+            // An occurrence of a schedule that the SERVER has not adopted yet has no token: `adopt` comes first.
+            if !job.adopted {
+                continue;
+            }
             // The lease is renewed first: tickets and the closing need it, and a stale token ends here.
             let renewed = job_call(
                 out,
@@ -1004,7 +1487,8 @@ impl JobSync {
             let mut outcome = job.outcome.clone().unwrap_or_default();
             let mut code = job.code.clone().unwrap_or_default();
             let mut report = job.report.clone();
-            if outcome == "completed" {
+            // A facts job has no artifact to upload: its report carries the facts.
+            if outcome == "completed" && job.kind == "config.collect" {
                 match self.upload_all(jobs, &job, uploader, out, input).await? {
                     Step::Done => {}
                     Step::Later => continue,
@@ -1016,7 +1500,8 @@ impl JobSync {
                         // The configuration cannot reach the SERVER: the job FAILS, visibly.
                         outcome = "failed".to_owned();
                         code = safe_code(fault);
-                        report = Some(failure_report(
+                        report = Some(failure_report_of(
+                            &job.kind,
                             &job.asset_id,
                             &job.job_id,
                             job.attempt,
@@ -1180,6 +1665,10 @@ impl JobSync {
     ) -> Result<(), AgentSyncError> {
         let organization = jobs.store.organization_id();
         for job in jobs_in(&jobs.store, &["started"]).await {
+            // No lease to renew before the SERVER adopts the occurrence of a schedule.
+            if !job.adopted {
+                continue;
+            }
             let (progress, lease_seconds) = {
                 let Ok(running) = self.inner.running.lock() else {
                     continue;
@@ -1307,7 +1796,7 @@ impl JobSync {
             described("job_already_held");
             return Ok(());
         }
-        let prepared = self.prepare(jobs, &assignment, out, input).await?;
+        let prepared = self.prepare(jobs, &assignment, Some((out, input))).await?;
         let task = match prepared {
             Ok(task) => task,
             Err(Refusal::Wait(why)) => {
@@ -1326,7 +1815,8 @@ impl JobSync {
                 );
                 // Not started, so the equipment was not touched: a certain failure, with a report so
                 // the asset shows it (a missing credential is the degradation `auth_failed`).
-                let report = failure_report(
+                let report = failure_report_of(
+                    kind_of(&assignment.kind),
                     &assignment.asset_id,
                     &job_id,
                     assignment.attempt,
@@ -1416,6 +1906,7 @@ impl JobSync {
             &assignment.asset_id,
             assignment.attempt,
             token,
+            kind_of(&assignment.kind),
         )
         .await
         {
@@ -1461,16 +1952,17 @@ impl JobSync {
         &self,
         jobs: &OrgJobs,
         assignment: &crate::protocol::JobAssignment,
-        out: Out<'_>,
-        input: In<'_>,
+        session: Option<(Out<'_>, In<'_>)>,
     ) -> Result<Result<Task, Refusal>, AgentSyncError> {
         let organization = jobs.store.organization_id();
         let time = &self.inner.time;
         // 0. The lease is renewed once per session: one shorter than the interval plus the margin would
         //    stop the collection by itself before the first renewal. The job fails (nothing touched)
-        //    and says so, instead of being started only to be abandoned.
-        if Duration::from_secs(u64::from(assignment.lease_seconds))
-            < self.inner.sync_interval + self.inner.margin
+        //    and says so, instead of being started only to be abandoned. (An occurrence of a schedule
+        //    has no session and no lease: the autofence is its own ceiling, `schedule::MAX_RUN_SECONDS`.)
+        if session.is_some()
+            && Duration::from_secs(u64::from(assignment.lease_seconds))
+                < self.inner.sync_interval + self.inner.margin
         {
             return Ok(Err(Refusal::Fail("sync_interval_exceeds_lease".to_owned())));
         }
@@ -1502,8 +1994,13 @@ impl JobSync {
         let Ok(published) = Published::open(&assignment.model, &model_hash) else {
             return Ok(Err(Refusal::Fail("model_invalid".to_owned())));
         };
+        let job_kind = schedule_kind_of(&assignment.kind);
+        let wanted = match job_kind {
+            schedule::Kind::Config => ModelCapability::ConfigCollect,
+            schedule::Kind::Facts => ModelCapability::FactsCollect,
+        };
         let transport = match published.model.flows.get(&assignment.flow) {
-            Some(flow) if flow.capability == ModelCapability::ConfigCollect => flow.transport,
+            Some(flow) if flow.capability == wanted => flow.transport,
             _ => return Ok(Err(Refusal::Fail("flow_unsupported".to_owned()))),
         };
         if transport == TransportKind::Snmp {
@@ -1544,11 +2041,10 @@ impl JobSync {
             .iter()
             .map(|reference| (reference.credential_id.clone(), reference.secret_revision))
             .collect();
-        let (material, credential_ref) =
-            match self.credential(jobs, &references, out, input).await? {
-                Ok(found) => found,
-                Err(code) => return Ok(Err(Refusal::Fail(code))),
-            };
+        let (material, credential_ref) = match self.credential(jobs, &references, session).await? {
+            Ok(found) => found,
+            Err(code) => return Ok(Err(Refusal::Fail(code))),
+        };
         let username = material.username().map(str::to_owned);
         let kind = material.kind().to_owned();
         let (access, credentials) = match (transport, kind.as_str()) {
@@ -1619,6 +2115,7 @@ impl JobSync {
             deadline: deadline_rx,
             cancel: cancel_rx,
             progress: Arc::new(AtomicU32::new(0)),
+            kind: job_kind,
         }))
     }
 
@@ -1629,8 +2126,7 @@ impl JobSync {
         &self,
         jobs: &OrgJobs,
         references: &[(String, u64)],
-        out: Out<'_>,
-        input: In<'_>,
+        mut session: Option<(Out<'_>, In<'_>)>,
     ) -> Result<Result<(CredentialMaterial, String), String>, AgentSyncError> {
         if references.is_empty() {
             return Ok(Err("missing_credential".to_owned()));
@@ -1646,7 +2142,8 @@ impl JobSync {
                     .ok()
                     .flatten()
                     .is_some_and(|(held, _)| held >= *revision);
-                if !current {
+                // Offline (an occurrence of a schedule) there is nobody to ask: the vault's copy is all there is.
+                if !current && let Some((out, input)) = session.as_mut() {
                     not_delivered = self.fetch_credential(jobs, id, out, input).await?;
                 }
             }

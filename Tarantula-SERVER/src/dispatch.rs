@@ -48,6 +48,7 @@ use crate::{
     artifact_service::ArtifactConfig,
     config_ingest::{self, CollectionReport, CollectionResult, IngestError},
     jobs::{self, Granted, JobError, Lease, State},
+    schedules,
 };
 
 /// Provisional values (DEC-015/127: nothing here is a capacity). The lease must outlive the
@@ -96,6 +97,9 @@ pub struct Assignment {
     /// address above), hex; empty when the asset has none. Never a field of a collection request.
     /// The port is the model's (or the protocol default), chosen by the AGENT.
     pub rest_tls_sha256: String,
+    /// `config.collect` or `facts.collect` (03-T14): what the flow is for, so the AGENT checks the
+    /// capability of the flow it was given.
+    pub kind: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,7 +163,7 @@ async fn set_organization(
 /// Opens the transaction of one frame of an AGENT session: the context is the organization, and
 /// the database checks the CURRENT session of the AGENT and its binding (the organization's own
 /// status is not looked at: accepted work goes on).
-async fn begin(
+pub(crate) async fn begin(
     database: &PgPool,
     session: &AgentSession<'_>,
     organization_id: &str,
@@ -256,8 +260,14 @@ pub async fn accept_collection_job(
     actor_user_id: &str,
     job: &NewCollectionJob<'_>,
 ) -> Result<jobs::Receipt, JobError> {
+    // The kind of the job is the one its payload says (03-T14: a schedule of facts creates
+    // `facts.collect` jobs); anything else is the collection of a configuration.
+    let kind = match job.payload.get("kind").and_then(Value::as_str) {
+        Some("facts.collect") => "facts.collect",
+        _ => "config.collect",
+    };
     let (job_id, accepted_at): (String, i64) = sqlx::query_as(
-        "INSERT INTO tarantula.jobs(organization_id,kind,payload,requested_by,asset_id,collection_id,authorized_until,grant_id) VALUES ($1,'config.collect',$2,$3,$4,$5,to_timestamp($6::double precision),$7) RETURNING id, floor(extract(epoch from accepted_at))::bigint",
+        "INSERT INTO tarantula.jobs(organization_id,kind,payload,requested_by,asset_id,collection_id,authorized_until,grant_id) VALUES ($1,$8,$2,$3,$4,$5,to_timestamp($6::double precision),$7) RETURNING id, floor(extract(epoch from accepted_at))::bigint",
     )
     .bind(organization_id)
     .bind(job.payload)
@@ -266,6 +276,7 @@ pub async fn accept_collection_job(
     .bind(job.collection_id)
     .bind(job.authorized_until_unix as f64)
     .bind(job.grant_id)
+    .bind(kind)
     .fetch_one(&mut **transaction)
     .await
     .map_err(|error| match &error {
@@ -327,6 +338,11 @@ pub async fn poll(
         let Some(flow) = payload_text(&payload, "flow").map(str::to_owned) else {
             continue;
         };
+        let kind = match payload_text(&payload, "kind") {
+            Some("facts.collect") => "facts.collect",
+            _ => "config.collect",
+        }
+        .to_owned();
         let Some(model_hash) = payload_text(&payload, "model_sha256")
             .and_then(decode_sha256)
             .map(|hash| hash.to_vec())
@@ -380,6 +396,7 @@ pub async fn poll(
             model,
             host,
             rest_tls_sha256,
+            kind,
         });
     }
     transaction.commit().await.map_err(|_| Reply::Unavailable)?;
@@ -733,6 +750,23 @@ async fn ingest(
     payload: &[u8],
 ) -> Result<(), Reply> {
     let agent: [u8; 16] = session.agent_id.try_into().map_err(|_| Reply::Rejected)?;
+    // The facts of a `facts.collect` job (03-T14) have a report of their own; a configuration report
+    // is the report of a `config.collect` job only (checked below).
+    if payload.starts_with(schedules::FACTS_PREFIX) {
+        return schedules::ingest_facts(
+            transaction,
+            organization_id,
+            session.agent_id,
+            job_id,
+            outcome == Outcome::Completed,
+            payload,
+        )
+        .await
+        .map_err(|error| match error {
+            schedules::FactsError::Invalid => Reply::Rejected,
+            schedules::FactsError::Unavailable => Reply::Unavailable,
+        });
+    }
     let mut report = CollectionReport::from_payload(organization_id, agent, payload)
         .map_err(|_| Reply::Rejected)?;
     // The outcome of the job and the one of the report agree, and the report is the job's.
@@ -743,14 +777,17 @@ async fn ingest(
     // The report is the report of THIS job: its asset and its attempt (the database trigger says the
     // same for any other way in), and the clock of the AGENT is judged against the moment the SERVER
     // handed the job out.
-    let (job_asset, attempt, handed_out): (Option<String>, i32, Option<i64>) = sqlx::query_as(
-        "SELECT asset_id,attempt,floor(extract(epoch from COALESCE(started_at,dispatched_at)))::bigint FROM tarantula.jobs WHERE organization_id=$1 AND id=$2",
+    let (job_asset, attempt, handed_out, job_kind): (Option<String>, i32, Option<i64>, String) = sqlx::query_as(
+        "SELECT asset_id,attempt,floor(extract(epoch from COALESCE(started_at,dispatched_at)))::bigint,kind FROM tarantula.jobs WHERE organization_id=$1 AND id=$2",
     )
     .bind(organization_id)
     .bind(job_id)
     .fetch_one(&mut **transaction)
     .await
     .map_err(|_| Reply::Unavailable)?;
+    if job_kind == "facts.collect" {
+        return Err(Reply::Rejected);
+    }
     if job_asset.as_deref() != Some(report.asset_id.as_str())
         || report.report_id != format!("{job_id}:{attempt}")
     {

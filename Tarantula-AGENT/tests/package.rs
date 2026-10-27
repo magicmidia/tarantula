@@ -156,6 +156,7 @@ impl Spec {
             status_schedules: self.schedules.clone(),
             host_keys: self.keys.clone(),
             credentials: self.credentials.clone(),
+            ..Default::default()
         })
     }
 

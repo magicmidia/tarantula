@@ -48,6 +48,8 @@ pub mod remote_password_check;
 pub mod retention;
 pub mod roles;
 pub mod runtime_guard;
+pub mod schedules;
+pub mod schedules_api;
 pub mod sessions;
 pub mod sites;
 pub mod transport_policy;

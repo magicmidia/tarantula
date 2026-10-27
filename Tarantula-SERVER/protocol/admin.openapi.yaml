@@ -3480,6 +3480,355 @@ paths:
         '403': { $ref: '#/components/responses/Problem' }
         '404': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/schedules:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listSchedules
+      summary: The schedules of an organization, every kind in one listing (03-T14)
+      description: >-
+        Every member (`schedule.read`). Ordered by id with a keyset cursor. Kinds `config` and `facts`
+        are the schedules of this API; kind `status` is the status schedule of 02-T13, shown READ-ONLY
+        (`managed_by: status_schedules`, `legacy`-style fields: an asset, an interval and the validity of its
+        assignment) and only to administrators, as those rows always were. `effective_state` says why a
+        schedule is not running (`paused`, `removed`, `authorization_expired`, `ended`, `not_started`);
+        `next_run_at_unix_seconds` is the next slot of an active, authorized schedule, evaluated with the code the
+        AGENT uses. Read audit (DEC-105): `schedule.listed` only for a global administrator without an
+        active membership.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
+        - { name: kind, in: query, required: false, schema: { type: string, enum: [config, facts, status] } }
+        - { name: state, in: query, required: false, schema: { type: string, enum: [active, paused, removed] } }
+        - { name: asset_id, in: query, required: false, schema: { type: string, maxLength: 64 } }
+      responses:
+        '200':
+          description: Schedules and the optional cursor of the next page.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SchedulePage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: createSchedule
+      summary: Create a schedule of collection (administrators; 03-T14, P-40)
+      description: >-
+        The act of the administrator IS the authorization of the schedule: `valid_for_seconds` is explicit
+        (3600 to 31536000) and no longer than the maximum of the organization (`422 authorization_too_long`
+        with `max_authorization_seconds`); it is never inherited from a grant of an operator and no write
+        operation is schedulable (the kinds are `config` and `facts`). Name exactly one of `asset_id` or
+        `filter` (site, tag and model; every field that is set must match; `exactly_one_of_asset_id_or_filter`).
+        The expression is cron of five fields in an IANA zone (`errors.cadence.expression` = `cron_invalid` or
+        `cron_never_fires`, `errors.cadence.time_zone` = `time_zone_invalid` or `time_zone_unknown`) or a fixed
+        interval of 60 s or more; a local time that does not exist (spring) runs once at the instant the offset
+        before the change gives, one that exists twice (autumn) runs once, the first time. The model is
+        named by its SHA-256 and the flow needs the capability of the kind (`422 model_not_found`,
+        `model_invalid`, `flow_not_collectable`, `no_collect_flow`); an unknown asset is
+        `422 asset_not_found`; an organization holds at most 300 schedules that are not removed
+        (`409 too_many_schedules`). Revision 1; the `ETag` names it.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ScheduleInput' }
+      responses:
+        '201':
+          description: Schedule created; a replay of the same key and content returns the same schedule.
+          headers:
+            ETag: { schema: { type: string, example: '"1"' } }
+            Location: { schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Schedule' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/schedules/{scheduleId}:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: scheduleId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getSchedule
+      summary: Read one schedule (any kind) with its authorization and next run (03-T14)
+      description: >-
+        Every member (`schedule.read`; a status schedule only for administrators). A removed schedule stays
+        readable as a tombstone (`state: removed`). Read audit (DEC-105): `schedule.read` only for a global
+        administrator without an active membership.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The schedule.
+          headers:
+            ETag: { schema: { type: string, example: '"2"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Schedule' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    put:
+      operationId: replaceSchedule
+      summary: Replace the definition and renew the authorization (administrators; 03-T14)
+      description: >-
+        A NEW revision with the whole definition (the kind cannot change: `errors.kind = cannot_change`) and a
+        new authorization by the administrator who makes it (`valid_for_seconds`, bounded as in creation). `If-Match`
+        names the current revision (`412` otherwise: a revision is exactly the next one, the database refuses
+        a regressive or gapped one); a removed schedule is final (`409 schedule_removed`). The phase of an
+        interval is kept while the interval is. A status schedule is changed through its own endpoints
+        (`422 legacy_status_schedule`).
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ScheduleInput' }
+      responses:
+        '200':
+          description: The new revision.
+          headers:
+            ETag: { schema: { type: string, example: '"3"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Schedule' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    delete:
+      operationId: removeSchedule
+      summary: Remove a schedule with a final tombstone revision (administrators; 03-T14)
+      description: >-
+        The schedule is never deleted: a tombstone revision (`state: removed`) is recorded, its id is never
+        reused and the history of its executions stays. The operation package tells the AGENTs for 60 days;
+        an AGENT away keeps running the revision it has until that revision's authorization ends or it
+        reconnects. Removing a removed schedule is `409 schedule_removed`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      responses:
+        '200':
+          description: The tombstone revision.
+          headers:
+            ETag: { schema: { type: string, example: '"4"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Schedule' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/schedules/{scheduleId}/pause:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: scheduleId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: pauseSchedule
+      summary: Pause a schedule with a new revision that keeps the authorization (administrators; 03-T14)
+      description: >-
+        Pausing an already paused schedule records nothing. A paused schedule is not run (`409 schedule_paused`)
+        and the AGENT stops materializing it once it receives the revision.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      responses:
+        '200':
+          description: The schedule after the change.
+          headers:
+            ETag: { schema: { type: string, example: '"2"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Schedule' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/schedules/{scheduleId}/resume:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: scheduleId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: resumeSchedule
+      summary: Resume a paused schedule, optionally renewing its authorization (administrators; 03-T14)
+      description: >-
+        Without a body the authorization the revision has is kept; if it has ended, `422 authorization_expired`
+        asks for `valid_for_seconds`, which records a new authorization by the administrator (bounded as in
+        creation). Resuming an active schedule records nothing.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ScheduleResumeInput' }
+      responses:
+        '200':
+          description: The schedule after the change.
+          headers:
+            ETag: { schema: { type: string, example: '"3"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Schedule' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/schedules/{scheduleId}/run:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: scheduleId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: runSchedule
+      summary: Run a schedule now, one collection job per target asset (administrators; 03-T14)
+      description: >-
+        Needs an ACTIVE schedule whose authorization is in force (`409 schedule_paused`, `schedule_removed`,
+        `422 authorization_expired`). The jobs are created as the administrator who asks (`requested_by`), with
+        the schedule's authorization (no grant is read or needed) and live until it ends, at most a day; they wait
+        for the AGENT that serves each asset like any other collection (see `getCollection`). Assets with an open
+        collection are left out (`409 nothing_to_collect` when none is left, with the counts), a schedule that
+        matches more than 200 assets is `422 batch_too_large`, one that matches none `422 no_assets_match`.
+        `202` after the request, the jobs, their audit and events are committed in one transaction.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      responses:
+        '202':
+          description: Accepted. The receipt (`id` of the request and `id` of each job).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ScheduleRunReceipt' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/schedules/{scheduleId}/executions:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: scheduleId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listScheduleExecutions
+      summary: The executions of a schedule, newest first (03-T14)
+      description: >-
+        Every member (`schedule.read`). One item per execution: a `scheduled` one is an occurrence the AGENT
+        executed from its signed package and the SERVER adopted (its id is the deterministic occurrence id, the
+        id of the job; `absorbed_slots` counts the missed slots coalesced into it), a `manual` one is a run now.
+        `state`, `failure_code`, `closed_reason` and `result` are those of the job. A status schedule has no
+        executions here. Opaque cursor, ordered by arrival.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
+        - { name: source, in: query, required: false, schema: { type: string, enum: [scheduled, manual] } }
+      responses:
+        '200':
+          description: Executions and the optional cursor of the next page.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ScheduleExecutionPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/schedule-policy:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getSchedulePolicy
+      summary: The longest authorization an administrator may give a schedule (03-T14)
+      description: >-
+        Every member. Without a stored policy the default (90 days) is shown at revision 1 (`default: true`).
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The policy.
+          headers:
+            ETag: { schema: { type: string, example: '"1"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SchedulePolicy' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    put:
+      operationId: updateSchedulePolicy
+      summary: Set the longest authorization of a schedule (administrators; 03-T14)
+      description: >-
+        3600 to 31536000 seconds. The first write names revision 1 in `If-Match` (the default). Lowering the
+        maximum does not shorten the authorizations already given: each one carries its own end, and a renewal
+        is bounded by the new maximum.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/SchedulePolicyInput' }
+      responses:
+        '200':
+          description: The policy after the change.
+          headers:
+            ETag: { schema: { type: string, example: '"2"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SchedulePolicy' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
 components:
   parameters:
     Cursor:
@@ -4711,6 +5060,171 @@ components:
         created_at_unix_seconds: { type: integer }
         counts: { $ref: '#/components/schemas/CollectionCounts' }
         jobs: { type: array, maxItems: 200, items: { $ref: '#/components/schemas/CollectionJob' } }
+    ScheduleCadenceInput:
+      description: >-
+        `cron`: five fields (minute hour day-of-month month day-of-week; lists, ranges and steps; 0 and 7 are
+        Sunday; when both day fields are restricted either may match) evaluated in an IANA `time_zone`.
+        `interval`: slots every `seconds` (60 or more) from the instant the schedule was created, in UTC.
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [type, expression, time_zone]
+          properties:
+            type: { type: string, enum: [cron] }
+            expression: { type: string, maxLength: 128 }
+            time_zone: { type: string, maxLength: 64 }
+        - type: object
+          additionalProperties: false
+          required: [type, seconds]
+          properties:
+            type: { type: string, enum: [interval] }
+            seconds: { type: integer, minimum: 60, maximum: 31622400 }
+    ScheduleInput:
+      type: object
+      additionalProperties: false
+      required: [name, kind, model_sha256, cadence, valid_for_seconds]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 120 }
+        kind: { type: string, enum: [config, facts] }
+        model_sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        flow: { type: string, maxLength: 64 }
+        asset_id: { type: string, maxLength: 64 }
+        filter:
+          type: object
+          additionalProperties: false
+          properties:
+            site_id: { type: string, maxLength: 64 }
+            tag: { type: string, maxLength: 64 }
+            model: { type: string, maxLength: 120 }
+        cadence: { $ref: '#/components/schemas/ScheduleCadenceInput' }
+        starts_at_unix_seconds: { type: integer, minimum: 0, maximum: 4102444800 }
+        ends_at_unix_seconds: { type: integer, minimum: 0, maximum: 4102444800 }
+        valid_for_seconds: { type: integer, minimum: 3600, maximum: 31536000 }
+    ScheduleResumeInput:
+      type: object
+      additionalProperties: false
+      properties:
+        valid_for_seconds: { type: integer, minimum: 3600, maximum: 31536000 }
+    Schedule:
+      type: object
+      required: [id, kind, name, state, effective_state, revision, target, cadence, authorization, managed_by]
+      properties:
+        id: { type: string }
+        kind: { type: string, enum: [config, facts, status] }
+        name: { type: string }
+        state: { type: string, enum: [active, paused, removed] }
+        effective_state:
+          type: string
+          enum: [running, paused, removed, authorization_expired, ended, not_started]
+        revision: { type: integer, minimum: 1 }
+        model_sha256: { type: [string, 'null'] }
+        flow: { type: [string, 'null'] }
+        target:
+          type: object
+          properties:
+            asset_id: { type: string }
+            filter:
+              type: object
+              properties:
+                site_id: { type: [string, 'null'] }
+                tag: { type: [string, 'null'] }
+                model: { type: [string, 'null'] }
+        cadence:
+          type: object
+          properties:
+            type: { type: string, enum: [cron, interval] }
+            expression: { type: [string, 'null'] }
+            time_zone: { type: [string, 'null'] }
+            seconds: { type: [integer, 'null'] }
+            anchor_unix_seconds: { type: [integer, 'null'] }
+        starts_at_unix_seconds: { type: [integer, 'null'] }
+        ends_at_unix_seconds: { type: [integer, 'null'] }
+        authorization:
+          type: object
+          properties:
+            authorized_by: { type: [string, 'null'] }
+            authorized_at_unix_seconds: { type: [integer, 'null'] }
+            authorized_until_unix_seconds: { type: integer }
+            in_force: { type: boolean }
+        next_run_at_unix_seconds: { type: [integer, 'null'] }
+        created_by: { type: [string, 'null'] }
+        created_at_unix_seconds: { type: integer }
+        updated_at_unix_seconds: { type: integer }
+        managed_by: { type: string, enum: [schedules, status_schedules] }
+    SchedulePage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/Schedule' }
+        next_cursor: { type: [string, 'null'] }
+    ScheduleRunReceipt:
+      type: object
+      required: [id, schedule_id, revision, kind, asset_count, jobs]
+      properties:
+        id: { type: string }
+        schedule_id: { type: string }
+        revision: { type: integer }
+        kind: { type: string, enum: [config, facts] }
+        asset_count: { type: integer }
+        accepted_at_unix_seconds: { type: integer }
+        excluded:
+          type: object
+          properties:
+            in_progress: { type: integer }
+            telnet_not_enabled: { type: integer }
+        jobs:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: string }
+              asset_id: { type: string }
+              state: { type: string }
+    ScheduleExecution:
+      type: object
+      required: [id, job_id, asset_id, revision, source]
+      properties:
+        id: { type: string }
+        job_id: { type: string }
+        asset_id: { type: string }
+        revision: { type: integer }
+        source: { type: string, enum: [scheduled, manual] }
+        scheduled_at_unix_seconds: { type: [integer, 'null'] }
+        absorbed_slots: { type: integer }
+        recorded_at_unix_seconds: { type: integer }
+        state: { type: [string, 'null'] }
+        failure_code: { type: [string, 'null'] }
+        closed_reason: { type: [string, 'null'] }
+        started_at_unix_seconds: { type: [integer, 'null'] }
+        finished_at_unix_seconds: { type: [integer, 'null'] }
+        result:
+          type: [object, 'null']
+          properties:
+            outcome: { type: string, enum: [changed, unchanged, failed] }
+            version_id: { type: [string, 'null'] }
+    ScheduleExecutionPage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/ScheduleExecution' }
+        next_cursor: { type: [string, 'null'] }
+    SchedulePolicy:
+      type: object
+      required: [max_authorization_seconds, default, revision]
+      properties:
+        max_authorization_seconds: { type: integer }
+        default: { type: boolean }
+        revision: { type: integer, minimum: 1 }
+    SchedulePolicyInput:
+      type: object
+      additionalProperties: false
+      required: [max_authorization_seconds]
+      properties:
+        max_authorization_seconds: { type: integer, minimum: 3600, maximum: 31536000 }
   responses:
     Problem:
       description: >-
