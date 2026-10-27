@@ -143,6 +143,21 @@ async fn make_due(env: &Env, org: &str) {
 /// two of them never publish each other's events into their own streams.
 static ONE_PUBLISHER: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
+/// Takes the publisher lock and parks, for an hour, every event that is due at this instant. The
+/// database is shared with the other tests (and suites) and they leave events pending on purpose;
+/// the claim serves the oldest first, so those would be published into THIS test's stream before
+/// its own, and a stream of a few KiB is "full" of other organizations' events before the first
+/// of its own goes in. Called before the test creates its organization: whatever is pending then
+/// is foreign, and what the test enqueues afterwards is untouched.
+async fn exclusive_publisher(env: &Env) -> tokio::sync::MutexGuard<'static, ()> {
+    let guard = ONE_PUBLISHER.lock().await;
+    sqlx::query("UPDATE tarantula.outbox SET next_attempt_at=clock_timestamp()+interval '1 hour' WHERE state='pending' AND next_attempt_at<=clock_timestamp()")
+        .execute(&env.db.migration)
+        .await
+        .expect("park foreign events");
+    guard
+}
+
 /// A batch large enough that events left pending by other tests cannot crowd a test's own out.
 fn options() -> PublisherOptions {
     PublisherOptions {
@@ -447,7 +462,7 @@ fn code(error: &sqlx::Error) -> String {
 async fn events_are_published_and_marked_only_after_the_acknowledgement() {
     let Some(url) = nats_url() else { return };
     let Some(env) = Env::new().await else { return };
-    let _one = ONE_PUBLISHER.lock().await;
+    let _one = exclusive_publisher(&env).await;
     let (org, other) = (env.org("pub").await, env.org("pub2").await);
     let broker = Broker::new(url);
     let health = Health::default();
@@ -530,7 +545,7 @@ async fn the_broker_drops_a_repeated_message_id() {
 async fn two_publishers_never_take_the_same_event() {
     let Some(url) = nats_url() else { return };
     let Some(env) = Env::new().await else { return };
-    let _one = ONE_PUBLISHER.lock().await;
+    let _one = exclusive_publisher(&env).await;
     let org = env.org("pub-conc").await;
     let broker = Broker::new(url);
     let (first, second) = (
@@ -580,7 +595,7 @@ async fn two_publishers_never_take_the_same_event() {
 async fn a_failed_publish_reschedules_with_a_reason_code_and_recovers() {
     let Some(url) = nats_url() else { return };
     let Some(env) = Env::new().await else { return };
-    let _one = ONE_PUBLISHER.lock().await;
+    let _one = exclusive_publisher(&env).await;
     let org = env.org("pub-retry").await;
     let broker = Broker::new(url.clone());
     let health = Health::default();
@@ -631,7 +646,7 @@ async fn a_failed_publish_reschedules_with_a_reason_code_and_recovers() {
 async fn the_run_loop_publishes_and_stops_on_shutdown() {
     let Some(url) = nats_url() else { return };
     let Some(env) = Env::new().await else { return };
-    let _one = ONE_PUBLISHER.lock().await;
+    let _one = exclusive_publisher(&env).await;
     let org = env.org("pub-run").await;
     let broker = Broker::new(url);
     let bus = broker.bus(&Health::default()).await;
@@ -713,7 +728,7 @@ async fn a_broker_outage_keeps_work_pending_and_delivery_resumes() {
         return;
     };
     let Some(env) = Env::new().await else { return };
-    let _one = ONE_PUBLISHER.lock().await;
+    let _one = exclusive_publisher(&env).await;
     let org = env.org("pub-outage").await;
     let broker = Broker::new(url);
     let health = Health::default();
@@ -1118,7 +1133,7 @@ where
 async fn consumers_apply_events_once_in_their_organization_and_poison_stops_redelivery() {
     let Some(url) = nats_url() else { return };
     let Some(env) = Env::new().await else { return };
-    let _one = ONE_PUBLISHER.lock().await;
+    let _one = exclusive_publisher(&env).await;
     let (org, other) = (env.org("consume").await, env.org("consume2").await);
     let broker = Broker::new(url);
     let bus = broker.bus(&Health::default()).await;
@@ -1394,7 +1409,7 @@ async fn raw_stream(
 async fn a_full_stream_is_reported_as_stream_full_and_the_events_wait() {
     let Some(url) = nats_url() else { return };
     let Some(env) = Env::new().await else { return };
-    let _one = ONE_PUBLISHER.lock().await;
+    let _one = exclusive_publisher(&env).await;
     let org = env.org("pub-full").await;
     let broker = Broker::new(url.clone());
     raw_stream(&url, &broker, |config| config.max_bytes = 8_192).await;
@@ -1455,7 +1470,7 @@ async fn a_full_stream_is_reported_as_stream_full_and_the_events_wait() {
 async fn a_stream_configured_differently_is_not_used() {
     let Some(url) = nats_url() else { return };
     let Some(env) = Env::new().await else { return };
-    let _one = ONE_PUBLISHER.lock().await;
+    let _one = exclusive_publisher(&env).await;
     let org = env.org("pub-misconf").await;
     type Tweak = fn(&mut async_nats::jetstream::stream::Config);
     let variants: [(&str, Tweak); 4] = [
