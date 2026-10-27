@@ -100,6 +100,13 @@ const DETAIL_KEYS: &[&str] = &[
     "error_code",               // config.collection_failed
     "sequence",                 // config.version_created
     "late",                     // config.version_created, config.collection_failed
+    "versions",                 // retention.purged, retention.run_requested
+    "bytes",         // retention.purged, retention.files_removed, retention.run_requested
+    "collections",   // retention.purged, retention.run_requested
+    "artifacts",     // retention.purged, retention.run_requested
+    "files",         // retention.files_removed, retention.run_requested
+    "max_age_days",  // retention_policy.updated
+    "keep_versions", // retention_policy.updated
 ];
 
 /// A value that is safe to show: a scalar, or a short list of short scalars. Objects and long text

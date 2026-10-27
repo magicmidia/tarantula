@@ -292,6 +292,25 @@ async fn the_catalog_is_computed_from_the_enforced_role_table() {
     );
     assert!(permission(find("operator"), "transport_policy.manage").is_none());
     assert!(permission(find("reader"), "transport_policy.manage").is_none());
+    // Retention (03-T16, DEC-027): every member reads the policy; it deletes data, so only
+    // administrators run it (and it is never a grantable permission).
+    for catalog_id in ["organization_administrator", "operator", "reader"] {
+        assert_eq!(
+            permission(find(catalog_id), "retention.read").unwrap()["access"],
+            "allowed",
+            "{catalog_id}"
+        );
+    }
+    assert_eq!(
+        permission(find("organization_administrator"), "retention.manage").unwrap()["access"],
+        "allowed"
+    );
+    assert!(permission(find("operator"), "retention.manage").is_none());
+    assert!(permission(find("reader"), "retention.manage").is_none());
+    assert_eq!(
+        permission(find("global_administrator"), "retention.manage").unwrap()["audited"],
+        true
+    );
     assert!(permission(find("reader"), "asset.create").is_none());
     assert!(permission(find("organization_administrator"), "organization.manage").is_none());
     for administrator_only in [

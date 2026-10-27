@@ -95,7 +95,9 @@ fn allowed(role: Role, capability: Capability) -> bool {
     use Role::*;
     let administrator = matches!(role, Global | GlobalGranted | OrgAdmin | OrgAdminGranted);
     match capability {
-        AssetRead | SiteRead | AgentRead | TransportPolicyRead | ArtifactRead => true,
+        AssetRead | SiteRead | AgentRead | TransportPolicyRead | ArtifactRead | RetentionRead => {
+            true
+        }
         AssetCreate | AssetUpdate => role != Reader,
         AssetDelete | AssetRestore => administrator || role == OperatorGranted,
         // Tags and site are what grants are scoped by, and the recycle bin lists everybody's
@@ -105,6 +107,8 @@ fn allowed(role: Role, capability: Capability) -> bool {
         PolicyManage | AuditRead | AgentManage | TransportPolicyManage => administrator,
         // 03-T11 (P-14): raw and normalized configurations may hold secrets: administrators only.
         ArtifactReadRaw => administrator,
+        // 03-T16: the retention deletes data: administrators only; every member reads the policy.
+        RetentionManage => administrator,
         // 03-T9: credential profiles are the administrators' to see and to change.
         // 03-T5: the SSH host keys decide which device receives a credential: administrators only.
         HostKeyRead | HostKeyManage => administrator,
@@ -341,9 +345,18 @@ enum Endpoint {
     ListAssetVersions,
     GetAssetConfiguration,
     ListAssetFacts,
+    /// 03-T16: the retention of the history. Every member reads the policy; administrators change
+    /// it and estimate. (The run and the protection of a version need real versions and storage:
+    /// `retention.rs` proves them role by role.)
+    GetRetentionPolicy,
+    PutRetentionPolicy,
+    GetRetentionEstimate,
 }
 
 const ENDPOINTS: &[Endpoint] = &[
+    Endpoint::GetRetentionPolicy,
+    Endpoint::PutRetentionPolicy,
+    Endpoint::GetRetentionEstimate,
     Endpoint::ListAssetVersions,
     Endpoint::GetAssetConfiguration,
     Endpoint::ListAssetFacts,
@@ -461,6 +474,8 @@ impl Endpoint {
             }
             Self::ListAssetVersions | Self::GetAssetConfiguration => Capability::ArtifactRead,
             Self::ListAssetFacts => Capability::AssetRead,
+            Self::GetRetentionPolicy => Capability::RetentionRead,
+            Self::PutRetentionPolicy | Self::GetRetentionEstimate => Capability::RetentionManage,
             Self::ListOperatorGrants
             | Self::CreateOperatorGrant
             | Self::ListGrantLimits
@@ -960,6 +975,36 @@ async fn call_for(world: &World, endpoint: Endpoint, org: &str) -> Call {
                     ("If-Match", format!("\"{revision}\"")),
                 ],
                 body: json!({"local_copy_allowed": true}),
+            }
+        }
+        Endpoint::GetRetentionPolicy => Call {
+            method: "GET",
+            uri: format!("{base}/retention-policy"),
+            headers: vec![],
+            body: Value::Null,
+        },
+        Endpoint::GetRetentionEstimate => Call {
+            method: "GET",
+            uri: format!("{base}/retention/estimate"),
+            headers: vec![],
+            body: Value::Null,
+        },
+        Endpoint::PutRetentionPolicy => {
+            let mut tx = env.owner().await;
+            let revision: i64 = sqlx::query_scalar("SELECT COALESCE((SELECT revision FROM tarantula.retention_policies WHERE organization_id=$1),1)")
+                .bind(org)
+                .fetch_one(&mut *tx)
+                .await
+                .expect("retention policy revision");
+            // Off, so no cell of the matrix ever leaves a policy that deletes anything.
+            Call {
+                method: "PUT",
+                uri: format!("{base}/retention-policy"),
+                headers: vec![
+                    idem("Idempotency-Key"),
+                    ("If-Match", format!("\"{revision}\"")),
+                ],
+                body: json!({"enabled": false, "max_age_days": 30}),
             }
         }
         Endpoint::GetAssetTransportPolicy => {

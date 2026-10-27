@@ -2956,6 +2956,166 @@ paths:
         '413': { $ref: '#/components/responses/Problem' }
         '428': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/retention-policy:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getRetentionPolicy
+      summary: Read the retention policy of the configuration history (03-T16)
+      description: >-
+        Any active member (`retention.read`). The policy is OFF by default and nothing is deleted
+        while it is off (DEC-027): with no stored row the answer is `enabled: false`, no criterion,
+        `revision: 1`. A global administrator reading without a vinculo leaves `retention_policy.read`
+        (DEC-105).
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The policy.
+          headers:
+            ETag: { schema: { type: string, example: '"1"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RetentionPolicy' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    put:
+      operationId: putRetentionPolicy
+      summary: Set the retention policy (administrators)
+      description: >-
+        Global and organization administrators only (`retention.manage`); authorization is decided
+        before the body is read. The first write names revision 1 (the default) in `If-Match` and
+        creates the record at revision 2. `max_age_days` counts from the CENTRAL confirmation of the
+        version (never from the observed instant); `keep_versions` keeps that many of the newest
+        versions of each asset in history order. With both, a version leaves only when its age is
+        exceeded AND it is outside the kept number; with one, that one. A protected version, a
+        referenced one (diff, restore, running job, Git export) and the current version of a live
+        asset are never removed. `enabled: true` needs at least one criterion
+        (`errors.enabled = criterion_required`). Audited as `retention_policy.updated`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RetentionPolicyInput' }
+      responses:
+        '200':
+          description: The policy after the change; a replay of the same key and content returns the same answer.
+          headers:
+            ETag: { schema: { type: string, example: '"2"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RetentionPolicy' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/retention/estimate:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getRetentionEstimate
+      summary: What the retention would remove right now, without removing anything (administrators)
+      description: >-
+        Global and organization administrators only (`retention.manage`). It is the very decision of
+        the purge, so a run that follows removes exactly this (barring ingestion in between).
+        `logical_bytes` is the sum of the sizes of the three representations of the versions (artifacts
+        are deduplicated, so it is not disk usage). `pending_files` are files of earlier runs still to
+        remove. Not audited for a member; a global administrator without a vinculo leaves
+        `retention.estimated` (DEC-105).
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The estimate.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RetentionEstimate' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/retention/runs:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: runRetention
+      x-idempotent-by-nature: "A run removes only what is due at that moment; a repeat finds nothing left, or continues where the previous one stopped at its limits. A stored Idempotency-Key could not make it safer."
+      summary: Apply the retention now (administrators)
+      description: >-
+        Global and organization administrators only (`retention.manage`). Runs in phases, each
+        restartable: versions and the artifacts nobody needs, then the files in the storage, then the
+        tombstones. One request does a bounded amount of work; `complete: false` says something is
+        left (a limit, an asset being ingested, a file that would not go: `files_failed`) and the
+        next run, manual or scheduled, continues from the database. With the policy off it removes
+        nothing. The AGENT's pending data is never touched. Audited as `retention.run_requested` and,
+        by the purge itself, `retention.purged` per asset and `retention.files_removed`. `503
+        artifact_storage_unavailable` when the SERVER has no artifact storage.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: What this run did.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RetentionRun' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/assets/{assetId}/versions/{versionId}/protection:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: assetId, in: path, required: true, schema: { type: string } }
+      - { name: versionId, in: path, required: true, schema: { type: string, pattern: '^[0-9a-f]{32}$' } }
+    put:
+      operationId: protectConfigVersion
+      x-idempotent-by-nature: "Protecting an already protected version is the same state and writes no second audit event."
+      summary: Protect a version from the retention (administrators)
+      description: >-
+        Global and organization administrators only (`retention.manage`). A protected version
+        survives the automatic retention whatever the policy says (DEC-027), and keeps its artifacts.
+        The version must belong to the asset in the organization and the asset must not be deleted
+        (`404` otherwise, also for a malformed id). Audited as `retention.version_protected` when it
+        was not protected yet.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The version is protected.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ConfigVersionProtection' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    delete:
+      operationId: unprotectConfigVersion
+      x-idempotent-by-nature: "204 whether the protection was lifted now or the version was not protected; the audit event is written only when something was lifted."
+      summary: Lift the protection of a version (administrators)
+      description: >-
+        Global and organization administrators only (`retention.manage`). The version may belong to
+        a deleted asset (so its history can then leave). Audited as `retention.version_unprotected`
+        when a protection was lifted.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '204': { description: The version is not protected. }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
   /organizations/{organizationId}/credential-policy:
     parameters:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
@@ -3210,7 +3370,7 @@ components:
             user_id, session_id, current, role, status, revision, fields, capability, scope_kind,
             max_seconds, valid_from_unix_seconds, valid_until_unix_seconds, expires_at_unix_seconds,
             deleted_at_unix_seconds, retention_days, enabled, from, to, is_global_administrator,
-            password_changed, material_revision, origin, reason, scope) with a scalar value (or a short list of short scalars); everything else is dropped.
+            password_changed, material_revision, origin, reason, scope, versions, bytes, collections, artifacts, files, max_age_days, keep_versions) with a scalar value (or a short list of short scalars); everything else is dropped.
           additionalProperties: true
     AuditEventPage:
       type: object
@@ -4110,6 +4270,55 @@ components:
         organization_id: { type: string }
         local_copy_allowed: { type: boolean, description: 'Default false (DEC-021). While false no credential is delivered to any AGENT.' }
         revision: { type: integer, minimum: 1, description: '1 until the first write.' }
+    RetentionPolicyInput:
+      type: object
+      additionalProperties: false
+      required: [enabled]
+      properties:
+        enabled: { type: boolean }
+        max_age_days: { type: [integer, 'null'], minimum: 1, maximum: 36500, description: 'Age counted from the central confirmation of the version. Absent or null: no age criterion.' }
+        keep_versions: { type: [integer, 'null'], minimum: 1, maximum: 1000000, description: 'Newest versions of each asset kept, in history order. Absent or null: no count criterion.' }
+    RetentionPolicy:
+      type: object
+      required: [organization_id, enabled, max_age_days, keep_versions, revision]
+      properties:
+        organization_id: { type: string }
+        enabled: { type: boolean, description: 'Default false: nothing is deleted.' }
+        max_age_days: { type: [integer, 'null'] }
+        keep_versions: { type: [integer, 'null'] }
+        revision: { type: integer, minimum: 1, description: '1 until the first write.' }
+    RetentionEstimate:
+      type: object
+      required: [organization_id, enabled, policy_revision, versions, logical_bytes, assets, pending_files]
+      properties:
+        organization_id: { type: string }
+        enabled: { type: boolean }
+        policy_revision: { type: integer, minimum: 1 }
+        versions: { type: integer, minimum: 0, description: 'Versions that would be removed.' }
+        logical_bytes: { type: integer, minimum: 0, description: 'Sum of the sizes of their three representations (not disk usage).' }
+        assets: { type: integer, minimum: 0 }
+        pending_files: { type: integer, minimum: 0, description: 'Files of earlier runs still to remove from the storage.' }
+    RetentionRun:
+      type: object
+      required: [organization_id, versions, logical_bytes, collections, artifacts, artifact_bytes, assets, files_removed, files_failed, tombstones_removed, complete]
+      properties:
+        organization_id: { type: string }
+        versions: { type: integer, minimum: 0 }
+        logical_bytes: { type: integer, minimum: 0 }
+        collections: { type: integer, minimum: 0, description: 'Collection records that went with their versions or with a deleted asset.' }
+        artifacts: { type: integer, minimum: 0, description: 'Artifacts no surviving version needed.' }
+        artifact_bytes: { type: integer, minimum: 0 }
+        assets: { type: integer, minimum: 0, description: 'Assets whose history lost something.' }
+        files_removed: { type: integer, minimum: 0 }
+        files_failed: { type: integer, minimum: 0, description: 'Files the storage would not remove; they stay tombstones and the next run tries again.' }
+        tombstones_removed: { type: integer, minimum: 0 }
+        complete: { type: boolean, description: 'Nothing due was left behind and every file of a removed artifact is gone.' }
+    ConfigVersionProtection:
+      type: object
+      required: [version_id, protected]
+      properties:
+        version_id: { type: string, pattern: '^[0-9a-f]{32}$' }
+        protected: { type: boolean }
     AssetTransportPolicy:
       type: object
       required: [organization_id, asset_id, telnet_enabled, organization_telnet_enabled, telnet_allowed, revision]
