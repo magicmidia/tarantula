@@ -1,0 +1,347 @@
+{
+  "schema": "tarantula.model/v1",
+  "id": "mikrotik.routeros",
+  "title": "MikroTik RouterOS: coleta de leitura por SSH, REST e SNMP",
+  "identity": {
+    "vendor": "MikroTik",
+    "platform": "RouterOS",
+    "family": "routeros",
+    "firmware": [
+      {
+        "min": "7.1",
+        "max": "7.99"
+      }
+    ]
+  },
+  "detection": {
+    "prompt": [
+      "\\[[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+\\] > ?$"
+    ],
+    "sys_object_id": [
+      "1.3.6.1.4.1.14988"
+    ],
+    "sys_descr": [
+      "RouterOS"
+    ]
+  },
+  "transports": [
+    {
+      "kind": "ssh",
+      "port": 22
+    },
+    {
+      "kind": "rest",
+      "port": 443,
+      "allowed_path_prefixes": [
+        "/rest/system",
+        "/rest/interface",
+        "/rest/ip/neighbor"
+      ]
+    },
+    {
+      "kind": "snmp",
+      "snmp_versions": [
+        "v3",
+        "v2c"
+      ]
+    }
+  ],
+  "session_init": [
+    {
+      "op": "expect",
+      "pattern": "\\[[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+\\] > ?$",
+      "timeout_ms": 10000
+    }
+  ],
+  "flows": {
+    "system_resource": {
+      "transport": "ssh",
+      "capability": "facts.collect",
+      "steps": [
+        {
+          "op": "send",
+          "text": "/system resource print"
+        },
+        {
+          "op": "capture",
+          "name": "output",
+          "until": "\\[[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+\\] > ?$",
+          "timeout_ms": 60000
+        }
+      ]
+    },
+    "running_config": {
+      "transport": "ssh",
+      "capability": "config.collect",
+      "steps": [
+        {
+          "op": "send",
+          "text": "/export"
+        },
+        {
+          "op": "capture",
+          "name": "config",
+          "until": "\\[[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+\\] > ?$",
+          "timeout_ms": 60000
+        }
+      ]
+    },
+    "interfaces": {
+      "transport": "ssh",
+      "capability": "interfaces.collect",
+      "steps": [
+        {
+          "op": "send",
+          "text": "/interface print terse"
+        },
+        {
+          "op": "capture",
+          "name": "output",
+          "until": "\\[[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+\\] > ?$",
+          "timeout_ms": 60000
+        }
+      ]
+    },
+    "neighbors": {
+      "transport": "ssh",
+      "capability": "neighbors.collect",
+      "steps": [
+        {
+          "op": "send",
+          "text": "/ip neighbor print terse"
+        },
+        {
+          "op": "capture",
+          "name": "output",
+          "until": "\\[[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+\\] > ?$",
+          "timeout_ms": 60000
+        }
+      ]
+    },
+    "rest_resource": {
+      "transport": "rest",
+      "capability": "facts.collect",
+      "steps": [
+        {
+          "op": "request",
+          "path": "/rest/system/resource",
+          "capture": "resource"
+        }
+      ]
+    },
+    "rest_identity": {
+      "transport": "rest",
+      "capability": "facts.collect",
+      "steps": [
+        {
+          "op": "request",
+          "path": "/rest/system/identity",
+          "capture": "identity"
+        }
+      ]
+    },
+    "rest_interfaces": {
+      "transport": "rest",
+      "capability": "interfaces.collect",
+      "steps": [
+        {
+          "op": "request",
+          "path": "/rest/interface",
+          "capture": "interfaces"
+        }
+      ]
+    },
+    "rest_neighbors": {
+      "transport": "rest",
+      "capability": "neighbors.collect",
+      "steps": [
+        {
+          "op": "request",
+          "path": "/rest/ip/neighbor",
+          "capture": "neighbors"
+        }
+      ]
+    },
+    "snmp_system": {
+      "transport": "snmp",
+      "capability": "facts.collect",
+      "steps": [
+        {
+          "op": "snmp_get",
+          "oid": "1.3.6.1.2.1.1.1.0",
+          "capture": "sysdescr"
+        },
+        {
+          "op": "snmp_get",
+          "oid": "1.3.6.1.2.1.1.2.0",
+          "capture": "sysobjectid"
+        },
+        {
+          "op": "snmp_get",
+          "oid": "1.3.6.1.2.1.1.5.0",
+          "capture": "sysname"
+        }
+      ]
+    },
+    "snmp_interfaces": {
+      "transport": "snmp",
+      "capability": "interfaces.collect",
+      "steps": [
+        {
+          "op": "snmp_walk",
+          "oid": "1.3.6.1.2.1.2.2.1.2",
+          "capture": "ifdescr",
+          "max_rows": 10000
+        }
+      ]
+    },
+    "snmp_interface_names": {
+      "transport": "snmp",
+      "capability": "interfaces.collect",
+      "steps": [
+        {
+          "op": "snmp_walk",
+          "oid": "1.3.6.1.2.1.31.1.1.1.1",
+          "capture": "ifname",
+          "max_rows": 10000
+        }
+      ]
+    },
+    "snmp_neighbors": {
+      "transport": "snmp",
+      "capability": "neighbors.collect",
+      "steps": [
+        {
+          "op": "snmp_walk",
+          "oid": "1.0.8802.1.1.2.1.4.1.1",
+          "capture": "lldprem",
+          "max_rows": 20000
+        }
+      ]
+    }
+  },
+  "facts": {
+    "firmware": {
+      "from": "system_resource.output",
+      "extract": {
+        "by": "regex",
+        "pattern": "^\\s*version:\\s*(\\S+)",
+        "group": 1
+      }
+    },
+    "model": {
+      "from": "system_resource.output",
+      "extract": {
+        "by": "regex",
+        "pattern": "^\\s*board-name:\\s*(\\S+)",
+        "group": 1
+      }
+    },
+    "hostname": {
+      "from": "running_config.config",
+      "extract": {
+        "by": "regex",
+        "pattern": "^set name=(\\S+)",
+        "group": 1
+      }
+    },
+    "serial": {
+      "from": "running_config.config",
+      "extract": {
+        "by": "regex",
+        "pattern": "^# serial number = (\\S+)",
+        "group": 1
+      }
+    },
+    "rest_firmware": {
+      "from": "rest_resource.resource",
+      "extract": {
+        "by": "json_pointer",
+        "pointer": "/version"
+      }
+    },
+    "rest_model": {
+      "from": "rest_resource.resource",
+      "extract": {
+        "by": "json_pointer",
+        "pointer": "/board-name"
+      }
+    },
+    "rest_hostname": {
+      "from": "rest_identity.identity",
+      "extract": {
+        "by": "json_pointer",
+        "pointer": "/name"
+      }
+    },
+    "sysdescr": {
+      "from": "snmp_system.sysdescr",
+      "extract": {
+        "by": "oid",
+        "oid": "1.3.6.1.2.1.1.1.0"
+      }
+    },
+    "sysname": {
+      "from": "snmp_system.sysname",
+      "extract": {
+        "by": "oid",
+        "oid": "1.3.6.1.2.1.1.5.0"
+      }
+    },
+    "sysobjectid": {
+      "from": "snmp_system.sysobjectid",
+      "extract": {
+        "by": "oid",
+        "oid": "1.3.6.1.2.1.1.2.0"
+      }
+    }
+  },
+  "normalization": {
+    "volatile_lines": [
+      "^# [a-z]{3}/[0-9]{2}/[0-9]{4} [0-9:]{8} by RouterOS "
+    ]
+  },
+  "sanitization": {
+    "secret_attribute": {
+      "pattern": "(\\b(?:password|authentication-password|encryption-password|private-key|secret|preshared-key|passphrase|psk)=)(\"[^\"]*\"|\\S+)",
+      "replacement": "${1}<redacted>"
+    }
+  },
+  "capabilities": [
+    "config.collect",
+    "facts.collect",
+    "interfaces.collect",
+    "neighbors.collect"
+  ],
+  "limits": {
+    "max_bytes": 8388608,
+    "max_lines": 200000,
+    "max_duration_ms": 180000,
+    "step_timeout_ms": 20000
+  },
+  "fixtures": [
+    {
+      "id": "routeros_export",
+      "sha256": "2435549c803c7db6fc41b32c52a007f23812230ff39389e37ba826afec8d4234"
+    },
+    {
+      "id": "routeros_system_resource",
+      "sha256": "968fea97375caf89e6c33068a61c693c3df1ed6fb672ba9d4a22fcd882268c72"
+    }
+  ],
+  "maturity": {
+    "rest": "in_development",
+    "rest/facts.collect": "in_development",
+    "rest/interfaces.collect": "in_development",
+    "rest/neighbors.collect": "in_development",
+    "snmp": "in_development",
+    "snmp/facts.collect": "in_development",
+    "snmp/interfaces.collect": "in_development",
+    "snmp/neighbors.collect": "in_development",
+    "ssh": "in_development",
+    "ssh/config.collect": "in_development",
+    "ssh/facts.collect": "in_development",
+    "ssh/interfaces.collect": "in_development",
+    "ssh/neighbors.collect": "in_development"
+  }
+}

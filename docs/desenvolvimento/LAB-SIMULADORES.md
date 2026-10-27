@@ -213,3 +213,23 @@ host (`smoke_sim.py`, `fixture()`): texto normalizado para LF e hash sobre esse 
 
 **Commits:** os arquivos ficaram prontos no worktree `worktree-agent-ad54009638fdc1417`. O guard do worktree recusou
 comandos git nesta sessão; nenhum commit foi feito pela trilha (ver relatório).
+
+## 9. Evidência do catálogo de modelos (03-T19)
+
+**Escopo desta seção:** só a evidência E3 do catálogo (`Tarantula-SERVER/models/catalog`); o resto do laboratório segue como nas seções anteriores. Contrato, decisões de autoria, tabela família × protocolo × evidência e limites: [CONTRATO-OND-03](../arquitetura/CONTRATO-OND-03.md), seção "Catálogo inicial e evidência (03-T19)".
+
+```powershell
+$env:TARANTULA_LAB_SIM_RUNTIME = '<.local\lab-sim do laboratório no ar>'
+python -X utf8 -B docs\desenvolvimento\lab-sim\run_model_evidence.py            # com as personas Telnet no ar (`up --telnet`)
+python -X utf8 -B docs\desenvolvimento\lab-sim\run_model_evidence.py --no-telnet
+```
+
+O runner (`run_model_evidence.py`, ao lado de `run_evidence.py`, que continua sendo a evidência das personas) valida o catálogo (`cargo test -p tarantula-device-model --test catalog`), executa o **motor do AGENT** contra as personas SSH, Telnet e REST (`Tarantula-AGENT/tests/catalog_lab.rs`, com `TARANTULA_TEST_REQUIRE_LAB=1`) e executa os passos SNMP do modelo com o cliente Net-SNMP do laboratório (v2c e v3, rede interna). Grava `evidence/<UTC>-catalogo.json`: persona, ID da imagem do contêiner, hash do modelo, hashes das saídas, `executor` e resultado, e rotula `nao_homologado` o que não tem persona ou não foi executado. Nunca grava segredo.
+
+**Resultado (27/10/2026 00:35 UTC, `evidence/20261027T003553Z-catalogo.json`):** validação do catálogo 14/14; motor do AGENT 27 fluxos aprovados, 0 falhas; Net-SNMP 32 aprovados; 59 aprovados no total; 19 entradas elegíveis a `validated_simulator` (listadas no relatório como comandos `attach-evidence`, **não executados**).
+
+**Limites desta evidência (somam-se a §8.4/§8.5):**
+- E3 apenas. Simulador não certifica equipamento (DEC-113); nada é E4/E5.
+- **As personas paginam por linha**: o marcador de página sai seguido de quebra de linha e a persona espera uma linha. O motor do AGENT (e um terminal real) trata o marcador como linha em andamento e avança com uma tecla. O harness do catálogo usa uma casca de teste (`PagerShim`) para exercitar a paginação; as execuções que paginaram (AOS-CX, ArubaOS-Switch, FortiOS, Junos, VRP) ficam marcadas `adaptacoes` e não são elegíveis. Só o Cisco (que tem `terminal length 0` na persona) e o RouterOS (sem paginação) rodam sem a casca. Ajustar o motor das personas (marcador sem quebra de linha, avanço por um caractere) é trabalho do laboratório e não foi feito aqui.
+- **SNMP não é executado pelo motor do AGENT** (transporte não ligado ao motor): o cliente é o Net-SNMP do laboratório; esse executor consta do relatório e SNMP nunca é elegível.
+- Faltam personas para: SNMP de FortiOS, ArubaOS-Switch, Junos e RouterOS; REST do RouterOS; `ifXTable` (ifName) em qualquer persona SNMP.

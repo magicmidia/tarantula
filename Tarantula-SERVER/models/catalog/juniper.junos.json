@@ -1,0 +1,309 @@
+{
+  "schema": "tarantula.model/v1",
+  "id": "juniper.junos",
+  "title": "Juniper Junos: coleta de leitura por SSH e SNMP",
+  "identity": {
+    "vendor": "Juniper Networks",
+    "platform": "Junos",
+    "family": "junos",
+    "firmware": [
+      {
+        "min": "23.1",
+        "max": "23.99"
+      }
+    ]
+  },
+  "detection": {
+    "prompt": [
+      "[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+> ?$"
+    ],
+    "sys_object_id": [
+      "1.3.6.1.4.1.2636"
+    ],
+    "sys_descr": [
+      "Juniper Networks|JUNOS|Junos"
+    ]
+  },
+  "transports": [
+    {
+      "kind": "ssh",
+      "port": 22
+    },
+    {
+      "kind": "snmp",
+      "snmp_versions": [
+        "v3",
+        "v2c"
+      ]
+    }
+  ],
+  "session_init": [
+    {
+      "op": "expect",
+      "pattern": "[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+> ?$",
+      "timeout_ms": 10000
+    }
+  ],
+  "flows": {
+    "version": {
+      "transport": "ssh",
+      "capability": "facts.collect",
+      "steps": [
+        {
+          "op": "send",
+          "text": "show version"
+        },
+        {
+          "op": "capture",
+          "name": "output",
+          "until": "[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+> ?$",
+          "timeout_ms": 60000,
+          "paginate": {
+            "pattern": "---\\(more(?: [0-9]+%)?\\)---",
+            "send": " ",
+            "max_pages": 2000
+          }
+        }
+      ]
+    },
+    "chassis": {
+      "transport": "ssh",
+      "capability": "facts.collect",
+      "steps": [
+        {
+          "op": "send",
+          "text": "show chassis hardware"
+        },
+        {
+          "op": "capture",
+          "name": "output",
+          "until": "[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+> ?$",
+          "timeout_ms": 60000,
+          "paginate": {
+            "pattern": "---\\(more(?: [0-9]+%)?\\)---",
+            "send": " ",
+            "max_pages": 2000
+          }
+        }
+      ]
+    },
+    "running_config": {
+      "transport": "ssh",
+      "capability": "config.collect",
+      "steps": [
+        {
+          "op": "send",
+          "text": "show configuration | display set"
+        },
+        {
+          "op": "capture",
+          "name": "config",
+          "until": "[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+> ?$",
+          "timeout_ms": 60000,
+          "paginate": {
+            "pattern": "---\\(more(?: [0-9]+%)?\\)---",
+            "send": " ",
+            "max_pages": 2000
+          }
+        }
+      ]
+    },
+    "interfaces": {
+      "transport": "ssh",
+      "capability": "interfaces.collect",
+      "steps": [
+        {
+          "op": "send",
+          "text": "show interfaces terse"
+        },
+        {
+          "op": "capture",
+          "name": "output",
+          "until": "[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+> ?$",
+          "timeout_ms": 60000,
+          "paginate": {
+            "pattern": "---\\(more(?: [0-9]+%)?\\)---",
+            "send": " ",
+            "max_pages": 2000
+          }
+        }
+      ]
+    },
+    "neighbors": {
+      "transport": "ssh",
+      "capability": "neighbors.collect",
+      "steps": [
+        {
+          "op": "send",
+          "text": "show lldp neighbors"
+        },
+        {
+          "op": "capture",
+          "name": "output",
+          "until": "[A-Za-z0-9_.-]+@[A-Za-z0-9_.-]+> ?$",
+          "timeout_ms": 60000,
+          "paginate": {
+            "pattern": "---\\(more(?: [0-9]+%)?\\)---",
+            "send": " ",
+            "max_pages": 2000
+          }
+        }
+      ]
+    },
+    "snmp_system": {
+      "transport": "snmp",
+      "capability": "facts.collect",
+      "steps": [
+        {
+          "op": "snmp_get",
+          "oid": "1.3.6.1.2.1.1.1.0",
+          "capture": "sysdescr"
+        },
+        {
+          "op": "snmp_get",
+          "oid": "1.3.6.1.2.1.1.2.0",
+          "capture": "sysobjectid"
+        },
+        {
+          "op": "snmp_get",
+          "oid": "1.3.6.1.2.1.1.5.0",
+          "capture": "sysname"
+        }
+      ]
+    },
+    "snmp_interfaces": {
+      "transport": "snmp",
+      "capability": "interfaces.collect",
+      "steps": [
+        {
+          "op": "snmp_walk",
+          "oid": "1.3.6.1.2.1.2.2.1.2",
+          "capture": "ifdescr",
+          "max_rows": 10000
+        }
+      ]
+    },
+    "snmp_interface_names": {
+      "transport": "snmp",
+      "capability": "interfaces.collect",
+      "steps": [
+        {
+          "op": "snmp_walk",
+          "oid": "1.3.6.1.2.1.31.1.1.1.1",
+          "capture": "ifname",
+          "max_rows": 10000
+        }
+      ]
+    },
+    "snmp_neighbors": {
+      "transport": "snmp",
+      "capability": "neighbors.collect",
+      "steps": [
+        {
+          "op": "snmp_walk",
+          "oid": "1.0.8802.1.1.2.1.4.1.1",
+          "capture": "lldprem",
+          "max_rows": 20000
+        }
+      ]
+    }
+  },
+  "facts": {
+    "hostname": {
+      "from": "version.output",
+      "extract": {
+        "by": "regex",
+        "pattern": "^Hostname: (\\S+)",
+        "group": 1
+      }
+    },
+    "model": {
+      "from": "version.output",
+      "extract": {
+        "by": "regex",
+        "pattern": "^Model: (\\S+)",
+        "group": 1
+      }
+    },
+    "firmware": {
+      "from": "version.output",
+      "extract": {
+        "by": "regex",
+        "pattern": "^Junos: (\\S+)",
+        "group": 1
+      }
+    },
+    "serial": {
+      "from": "chassis.output",
+      "extract": {
+        "by": "regex",
+        "pattern": "^Chassis\\s+(\\S+)",
+        "group": 1
+      }
+    },
+    "sysdescr": {
+      "from": "snmp_system.sysdescr",
+      "extract": {
+        "by": "oid",
+        "oid": "1.3.6.1.2.1.1.1.0"
+      }
+    },
+    "sysname": {
+      "from": "snmp_system.sysname",
+      "extract": {
+        "by": "oid",
+        "oid": "1.3.6.1.2.1.1.5.0"
+      }
+    },
+    "sysobjectid": {
+      "from": "snmp_system.sysobjectid",
+      "extract": {
+        "by": "oid",
+        "oid": "1.3.6.1.2.1.1.2.0"
+      }
+    }
+  },
+  "sanitization": {
+    "secret_attribute": {
+      "pattern": "^(set .*\\b(?:encrypted-password|authentication-key|authentication-password|privacy-password|secret|ascii-text|hexadecimal|plain-text-password-value) )\"?[^\"\\s]+\"?(.*)$",
+      "replacement": "${1}<redacted>${2}"
+    },
+    "snmp_community": {
+      "pattern": "^(set snmp community )\\S+(.*)$",
+      "replacement": "${1}<redacted>${2}"
+    }
+  },
+  "capabilities": [
+    "config.collect",
+    "facts.collect",
+    "interfaces.collect",
+    "neighbors.collect"
+  ],
+  "limits": {
+    "max_bytes": 8388608,
+    "max_lines": 200000,
+    "max_duration_ms": 180000,
+    "step_timeout_ms": 20000
+  },
+  "fixtures": [
+    {
+      "id": "junos_show_version",
+      "sha256": "742d87be5d46fc4495eb8e5f9563f2973130d188259cfa5c0b689ebcc753bd09"
+    },
+    {
+      "id": "junos_display_set",
+      "sha256": "1b958852e8c3a1a3c7822b97681b92d3e44bd1117646a57ebc2373b2231b1329"
+    }
+  ],
+  "maturity": {
+    "snmp": "in_development",
+    "snmp/facts.collect": "in_development",
+    "snmp/interfaces.collect": "in_development",
+    "snmp/neighbors.collect": "in_development",
+    "ssh": "in_development",
+    "ssh/config.collect": "in_development",
+    "ssh/facts.collect": "in_development",
+    "ssh/interfaces.collect": "in_development",
+    "ssh/neighbors.collect": "in_development"
+  }
+}

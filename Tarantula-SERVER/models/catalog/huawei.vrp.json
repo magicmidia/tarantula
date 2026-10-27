@@ -1,0 +1,313 @@
+{
+  "schema": "tarantula.model/v1",
+  "id": "huawei.vrp",
+  "title": "Huawei VRP: coleta de leitura por SSH e SNMP",
+  "identity": {
+    "vendor": "Huawei",
+    "platform": "VRP",
+    "family": "huawei-vrp",
+    "firmware": [
+      {
+        "min": "8.100",
+        "max": "8.999"
+      }
+    ]
+  },
+  "detection": {
+    "prompt": [
+      "<[A-Za-z0-9_.-]+>$"
+    ],
+    "sys_object_id": [
+      "1.3.6.1.4.1.2011"
+    ],
+    "sys_descr": [
+      "Huawei|HUAWEI|VRP"
+    ]
+  },
+  "transports": [
+    {
+      "kind": "ssh",
+      "port": 22
+    },
+    {
+      "kind": "snmp",
+      "snmp_versions": [
+        "v3",
+        "v2c"
+      ]
+    }
+  ],
+  "session_init": [
+    {
+      "op": "expect",
+      "pattern": "<[A-Za-z0-9_.-]+>$",
+      "timeout_ms": 10000
+    }
+  ],
+  "flows": {
+    "version": {
+      "transport": "ssh",
+      "capability": "facts.collect",
+      "steps": [
+        {
+          "op": "send",
+          "text": "display version"
+        },
+        {
+          "op": "capture",
+          "name": "output",
+          "until": "<[A-Za-z0-9_.-]+>$",
+          "timeout_ms": 60000,
+          "paginate": {
+            "pattern": " *-+ ?More ?-+ *",
+            "send": " ",
+            "max_pages": 2000
+          }
+        }
+      ]
+    },
+    "running_config": {
+      "transport": "ssh",
+      "capability": "config.collect",
+      "steps": [
+        {
+          "op": "send",
+          "text": "display current-configuration"
+        },
+        {
+          "op": "capture",
+          "name": "config",
+          "until": "<[A-Za-z0-9_.-]+>$",
+          "timeout_ms": 60000,
+          "paginate": {
+            "pattern": " *-+ ?More ?-+ *",
+            "send": " ",
+            "max_pages": 2000
+          }
+        }
+      ]
+    },
+    "interfaces": {
+      "transport": "ssh",
+      "capability": "interfaces.collect",
+      "steps": [
+        {
+          "op": "send",
+          "text": "display interface brief"
+        },
+        {
+          "op": "capture",
+          "name": "output",
+          "until": "<[A-Za-z0-9_.-]+>$",
+          "timeout_ms": 60000,
+          "paginate": {
+            "pattern": " *-+ ?More ?-+ *",
+            "send": " ",
+            "max_pages": 2000
+          }
+        }
+      ]
+    },
+    "neighbors": {
+      "transport": "ssh",
+      "capability": "neighbors.collect",
+      "steps": [
+        {
+          "op": "send",
+          "text": "display lldp neighbor brief"
+        },
+        {
+          "op": "capture",
+          "name": "output",
+          "until": "<[A-Za-z0-9_.-]+>$",
+          "timeout_ms": 60000,
+          "paginate": {
+            "pattern": " *-+ ?More ?-+ *",
+            "send": " ",
+            "max_pages": 2000
+          }
+        }
+      ]
+    },
+    "snmp_system": {
+      "transport": "snmp",
+      "capability": "facts.collect",
+      "steps": [
+        {
+          "op": "snmp_get",
+          "oid": "1.3.6.1.2.1.1.1.0",
+          "capture": "sysdescr"
+        },
+        {
+          "op": "snmp_get",
+          "oid": "1.3.6.1.2.1.1.2.0",
+          "capture": "sysobjectid"
+        },
+        {
+          "op": "snmp_get",
+          "oid": "1.3.6.1.2.1.1.5.0",
+          "capture": "sysname"
+        }
+      ]
+    },
+    "snmp_interfaces": {
+      "transport": "snmp",
+      "capability": "interfaces.collect",
+      "steps": [
+        {
+          "op": "snmp_walk",
+          "oid": "1.3.6.1.2.1.2.2.1.2",
+          "capture": "ifdescr",
+          "max_rows": 10000
+        }
+      ]
+    },
+    "snmp_interface_names": {
+      "transport": "snmp",
+      "capability": "interfaces.collect",
+      "steps": [
+        {
+          "op": "snmp_walk",
+          "oid": "1.3.6.1.2.1.31.1.1.1.1",
+          "capture": "ifname",
+          "max_rows": 10000
+        }
+      ]
+    },
+    "snmp_neighbors": {
+      "transport": "snmp",
+      "capability": "neighbors.collect",
+      "steps": [
+        {
+          "op": "snmp_walk",
+          "oid": "1.0.8802.1.1.2.1.4.1.1",
+          "capture": "lldprem",
+          "max_rows": 20000
+        }
+      ]
+    }
+  },
+  "facts": {
+    "firmware": {
+      "from": "version.output",
+      "extract": {
+        "by": "regex",
+        "pattern": "^VRP \\(R\\) software, Version (\\S+)",
+        "group": 1
+      }
+    },
+    "model": {
+      "from": "version.output",
+      "extract": {
+        "by": "regex",
+        "pattern": "^Board Type\\s*:\\s*(\\S+)",
+        "group": 1
+      }
+    },
+    "serial": {
+      "from": "version.output",
+      "extract": {
+        "by": "regex",
+        "pattern": "^Serial No\\.\\s*:\\s*(\\S+)",
+        "group": 1
+      }
+    },
+    "hostname": {
+      "from": "running_config.config",
+      "extract": {
+        "by": "regex",
+        "pattern": "^\\s*sysname (\\S+)",
+        "group": 1
+      }
+    },
+    "sysdescr": {
+      "from": "snmp_system.sysdescr",
+      "extract": {
+        "by": "oid",
+        "oid": "1.3.6.1.2.1.1.1.0"
+      }
+    },
+    "sysname": {
+      "from": "snmp_system.sysname",
+      "extract": {
+        "by": "oid",
+        "oid": "1.3.6.1.2.1.1.5.0"
+      }
+    },
+    "sysobjectid": {
+      "from": "snmp_system.sysobjectid",
+      "extract": {
+        "by": "oid",
+        "oid": "1.3.6.1.2.1.1.2.0"
+      }
+    }
+  },
+  "normalization": {
+    "volatile_lines": [
+      "^!Last configuration was "
+    ]
+  },
+  "sanitization": {
+    "local_user": {
+      "pattern": "^(\\s*local-user \\S+ password (?:irreversible-cipher|cipher|simple) )\\S+(.*)$",
+      "replacement": "${1}<redacted>${2}"
+    },
+    "snmp_community": {
+      "pattern": "^(\\s*snmp-agent community (?:read|write) (?:cipher |simple )?)\\S+(.*)$",
+      "replacement": "${1}<redacted>${2}"
+    },
+    "shared_key": {
+      "pattern": "^(\\s*(?:pre-shared-key|shared-key|authentication-key|super password)(?: level [0-9]+)? (?:cipher |simple |irreversible-cipher )?)\\S+(.*)$",
+      "replacement": "${1}<redacted>${2}"
+    }
+  },
+  "capabilities": [
+    "config.collect",
+    "facts.collect",
+    "interfaces.collect",
+    "neighbors.collect"
+  ],
+  "limits": {
+    "max_bytes": 8388608,
+    "max_lines": 200000,
+    "max_duration_ms": 180000,
+    "step_timeout_ms": 20000
+  },
+  "fixtures": [
+    {
+      "id": "vrp_display_version",
+      "sha256": "00b0b6fe2b8f3f8102f1a4374f35d428864e2b6b2cfd9c53af24f6682270283d"
+    },
+    {
+      "id": "vrp_current_configuration",
+      "sha256": "0657ba4a45a38e0f20f592fe8f6ea0b7c6c7359ae84adca707ebd647bf82f117"
+    },
+    {
+      "id": "vrp_display_interface_brief",
+      "sha256": "f91f07f91b743e60efd7749bf8afcaa5777ee93f64bab16f5b5260f48837a4c1"
+    },
+    {
+      "id": "snmp_huawei_system",
+      "sha256": "21e49111399046c9e3a235db00fccf8d2311296ad50a1cacd50a8355ffe30c4d"
+    },
+    {
+      "id": "snmp_huawei_interfaces",
+      "sha256": "ae26e687998e4516f74baffbdfcbfde71984f03d9168d547cad463f2711c3908"
+    },
+    {
+      "id": "snmp_huawei_lldp",
+      "sha256": "129c63bcacd09e27dcf0709bda30c781e025feab8d4de9bfeac31c79c99ea1c4"
+    }
+  ],
+  "maturity": {
+    "snmp": "in_development",
+    "snmp/facts.collect": "in_development",
+    "snmp/interfaces.collect": "in_development",
+    "snmp/neighbors.collect": "in_development",
+    "ssh": "in_development",
+    "ssh/config.collect": "in_development",
+    "ssh/facts.collect": "in_development",
+    "ssh/interfaces.collect": "in_development",
+    "ssh/neighbors.collect": "in_development"
+  }
+}

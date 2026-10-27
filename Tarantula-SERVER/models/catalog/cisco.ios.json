@@ -1,0 +1,377 @@
+{
+  "schema": "tarantula.model/v1",
+  "id": "cisco.ios",
+  "title": "Cisco IOS / IOS-XE: coleta de leitura por SSH e SNMP",
+  "identity": {
+    "vendor": "Cisco",
+    "platform": "IOS / IOS-XE",
+    "family": "cisco-ios",
+    "firmware": [
+      {
+        "min": "17.0",
+        "max": "17.99"
+      }
+    ]
+  },
+  "detection": {
+    "prompt": [
+      "[A-Za-z0-9_.-]+# ?$"
+    ],
+    "sys_object_id": [
+      "1.3.6.1.4.1.9"
+    ],
+    "sys_descr": [
+      "Cisco IOS"
+    ]
+  },
+  "transports": [
+    {
+      "kind": "ssh",
+      "port": 22
+    },
+    {
+      "kind": "snmp",
+      "snmp_versions": [
+        "v3",
+        "v2c"
+      ]
+    }
+  ],
+  "session_init": [
+    {
+      "op": "expect",
+      "pattern": "[A-Za-z0-9_.-]+> ?$",
+      "timeout_ms": 10000
+    },
+    {
+      "op": "send",
+      "text": "enable"
+    },
+    {
+      "op": "expect",
+      "pattern": "Password: ?$",
+      "timeout_ms": 10000
+    },
+    {
+      "op": "send",
+      "text": "{{enable_secret}}",
+      "secret": true
+    },
+    {
+      "op": "expect",
+      "pattern": "[A-Za-z0-9_.-]+# ?$",
+      "timeout_ms": 10000
+    },
+    {
+      "op": "send",
+      "text": "terminal length 0"
+    },
+    {
+      "op": "expect",
+      "pattern": "[A-Za-z0-9_.-]+# ?$",
+      "timeout_ms": 10000
+    }
+  ],
+  "flows": {
+    "version": {
+      "transport": "ssh",
+      "capability": "facts.collect",
+      "steps": [
+        {
+          "op": "send",
+          "text": "show version"
+        },
+        {
+          "op": "capture",
+          "name": "output",
+          "until": "[A-Za-z0-9_.-]+# ?$",
+          "timeout_ms": 60000
+        }
+      ]
+    },
+    "running_config": {
+      "transport": "ssh",
+      "capability": "config.collect",
+      "steps": [
+        {
+          "op": "send",
+          "text": "show running-config"
+        },
+        {
+          "op": "capture",
+          "name": "config",
+          "until": "[A-Za-z0-9_.-]+# ?$",
+          "timeout_ms": 60000,
+          "paginate": {
+            "pattern": " *--[Mm]ore-- *",
+            "send": " ",
+            "max_pages": 2000
+          }
+        }
+      ]
+    },
+    "interfaces": {
+      "transport": "ssh",
+      "capability": "interfaces.collect",
+      "steps": [
+        {
+          "op": "send",
+          "text": "show interfaces"
+        },
+        {
+          "op": "capture",
+          "name": "output",
+          "until": "[A-Za-z0-9_.-]+# ?$",
+          "timeout_ms": 60000,
+          "paginate": {
+            "pattern": " *--[Mm]ore-- *",
+            "send": " ",
+            "max_pages": 2000
+          }
+        }
+      ]
+    },
+    "neighbors": {
+      "transport": "ssh",
+      "capability": "neighbors.collect",
+      "steps": [
+        {
+          "op": "send",
+          "text": "show lldp neighbors detail"
+        },
+        {
+          "op": "capture",
+          "name": "output",
+          "until": "[A-Za-z0-9_.-]+# ?$",
+          "timeout_ms": 60000,
+          "paginate": {
+            "pattern": " *--[Mm]ore-- *",
+            "send": " ",
+            "max_pages": 2000
+          }
+        }
+      ]
+    },
+    "snmp_system": {
+      "transport": "snmp",
+      "capability": "facts.collect",
+      "steps": [
+        {
+          "op": "snmp_get",
+          "oid": "1.3.6.1.2.1.1.1.0",
+          "capture": "sysdescr"
+        },
+        {
+          "op": "snmp_get",
+          "oid": "1.3.6.1.2.1.1.2.0",
+          "capture": "sysobjectid"
+        },
+        {
+          "op": "snmp_get",
+          "oid": "1.3.6.1.2.1.1.5.0",
+          "capture": "sysname"
+        }
+      ]
+    },
+    "snmp_interfaces": {
+      "transport": "snmp",
+      "capability": "interfaces.collect",
+      "steps": [
+        {
+          "op": "snmp_walk",
+          "oid": "1.3.6.1.2.1.2.2.1.2",
+          "capture": "ifdescr",
+          "max_rows": 10000
+        }
+      ]
+    },
+    "snmp_interface_names": {
+      "transport": "snmp",
+      "capability": "interfaces.collect",
+      "steps": [
+        {
+          "op": "snmp_walk",
+          "oid": "1.3.6.1.2.1.31.1.1.1.1",
+          "capture": "ifname",
+          "max_rows": 10000
+        }
+      ]
+    },
+    "snmp_neighbors": {
+      "transport": "snmp",
+      "capability": "neighbors.collect",
+      "steps": [
+        {
+          "op": "snmp_walk",
+          "oid": "1.0.8802.1.1.2.1.4.1.1",
+          "capture": "lldprem",
+          "max_rows": 20000
+        }
+      ]
+    }
+  },
+  "facts": {
+    "firmware": {
+      "from": "version.output",
+      "extract": {
+        "by": "regex",
+        "pattern": "Version ([0-9][0-9A-Za-z.()]*)",
+        "group": 1
+      }
+    },
+    "model": {
+      "from": "version.output",
+      "extract": {
+        "by": "regex",
+        "pattern": "^[Cc]isco (\\S+) .*processor",
+        "group": 1
+      }
+    },
+    "serial": {
+      "from": "version.output",
+      "extract": {
+        "by": "regex",
+        "pattern": "^Processor board ID (\\S+)",
+        "group": 1
+      }
+    },
+    "hostname": {
+      "from": "running_config.config",
+      "extract": {
+        "by": "regex",
+        "pattern": "^hostname (\\S+)",
+        "group": 1
+      }
+    },
+    "sysdescr": {
+      "from": "snmp_system.sysdescr",
+      "extract": {
+        "by": "oid",
+        "oid": "1.3.6.1.2.1.1.1.0"
+      }
+    },
+    "sysname": {
+      "from": "snmp_system.sysname",
+      "extract": {
+        "by": "oid",
+        "oid": "1.3.6.1.2.1.1.5.0"
+      }
+    },
+    "sysobjectid": {
+      "from": "snmp_system.sysobjectid",
+      "extract": {
+        "by": "oid",
+        "oid": "1.3.6.1.2.1.1.2.0"
+      }
+    }
+  },
+  "normalization": {
+    "volatile_lines": [
+      "^Building configuration",
+      "^Current configuration :",
+      "^! Last configuration change at ",
+      "^! NVRAM config last updated at ",
+      "^! No configuration change since last restart",
+      "^ntp clock-period "
+    ]
+  },
+  "sanitization": {
+    "enable": {
+      "pattern": "^(enable (?:secret|password)(?: [0-9]+)? ).+$",
+      "replacement": "${1}<redacted>"
+    },
+    "username": {
+      "pattern": "^(username \\S+(?: privilege [0-9]+)? (?:secret|password)(?: [0-9]+)? ).+$",
+      "replacement": "${1}<redacted>"
+    },
+    "line_password": {
+      "pattern": "^(\\s*password(?: [0-9]+)? ).+$",
+      "replacement": "${1}<redacted>"
+    },
+    "snmp_community": {
+      "pattern": "^(snmp-server community )\\S+(.*)$",
+      "replacement": "${1}<redacted>${2}"
+    },
+    "snmp_host": {
+      "pattern": "^(snmp-server host \\S+ (?:(?:informs|traps|version \\S+) )*)\\S+(.*)$",
+      "replacement": "${1}<redacted>${2}"
+    },
+    "server_key": {
+      "pattern": "^(\\s*(?:tacacs-server|radius-server) key(?: [0-9]+)? ).+$",
+      "replacement": "${1}<redacted>"
+    },
+    "key_line": {
+      "pattern": "^(\\s*key [0-9]+ ).+$",
+      "replacement": "${1}<redacted>"
+    },
+    "key_string": {
+      "pattern": "^(\\s*key-string(?: [0-9]+)? ).+$",
+      "replacement": "${1}<redacted>"
+    },
+    "ntp_key": {
+      "pattern": "^(ntp authentication-key [0-9]+ \\S+ ).+$",
+      "replacement": "${1}<redacted>"
+    },
+    "isakmp_key": {
+      "pattern": "^(crypto isakmp key )\\S+(.*)$",
+      "replacement": "${1}<redacted>${2}"
+    },
+    "ospf_digest": {
+      "pattern": "^(\\s*ip ospf message-digest-key [0-9]+ md5(?: [0-9]+)? ).+$",
+      "replacement": "${1}<redacted>"
+    },
+    "bgp_password": {
+      "pattern": "^(\\s*neighbor \\S+ password(?: [0-9]+)? ).+$",
+      "replacement": "${1}<redacted>"
+    }
+  },
+  "capabilities": [
+    "config.collect",
+    "facts.collect",
+    "interfaces.collect",
+    "neighbors.collect"
+  ],
+  "limits": {
+    "max_bytes": 8388608,
+    "max_lines": 200000,
+    "max_duration_ms": 180000,
+    "step_timeout_ms": 20000
+  },
+  "fixtures": [
+    {
+      "id": "cisco_show_version",
+      "sha256": "30b5c9093a38e4350fd51b2236d70471b049f63ae412582605c629e170e45a80"
+    },
+    {
+      "id": "cisco_running_config",
+      "sha256": "9c7fe461ab156719a945b94f0ca4752b8bdf99e5b4bb6dd9defe35eeaba78d96"
+    },
+    {
+      "id": "cisco_show_interfaces",
+      "sha256": "521e48d2cbb5ecc7d7578d516bdbb9eeb453172cd398c6a4fd9bd5e7be180293"
+    },
+    {
+      "id": "snmp_system",
+      "sha256": "b2b60a4a5772614542e0eb3babf9a3785b086d7d83bc871b794c8f4386414667"
+    },
+    {
+      "id": "snmp_interfaces",
+      "sha256": "84e1ef3024c39f50066cd6d1750905670a588c29056164b4867c964dff281dcd"
+    },
+    {
+      "id": "snmp_lldp",
+      "sha256": "e08dcd49749cf3279882793589f22bc4566cab48a70377fbb6f6c655040b9846"
+    }
+  ],
+  "maturity": {
+    "snmp": "in_development",
+    "snmp/facts.collect": "in_development",
+    "snmp/interfaces.collect": "in_development",
+    "snmp/neighbors.collect": "in_development",
+    "ssh": "in_development",
+    "ssh/config.collect": "in_development",
+    "ssh/facts.collect": "in_development",
+    "ssh/interfaces.collect": "in_development",
+    "ssh/neighbors.collect": "in_development"
+  }
+}
