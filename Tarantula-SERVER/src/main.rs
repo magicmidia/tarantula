@@ -182,6 +182,8 @@ async fn serve() -> Result<(), Box<dyn Error>> {
             )?,
         );
 
+    // Retention (03-T16) needs the artifact storage, which exists only with the AGENT channel.
+    let mut retention = None;
     let grpc_task = match &agent_tls {
         None => {
             eprintln!(
@@ -211,6 +213,10 @@ async fn serve() -> Result<(), Box<dyn Error>> {
             )?);
             // 03-T12: a leitura do conteudo de uma versao (HTTP) abre o mesmo armazenamento.
             http_state = http_state.with_artifact_backend(std::sync::Arc::clone(&config_artifacts));
+            retention = Some((
+                std::sync::Arc::clone(&config_artifacts),
+                tarantula_server::retention::SchedulerOptions::from_env()?,
+            ));
             let grpc_bind: SocketAddr = env::var("TARANTULA_AGENT_BIND")
                 .unwrap_or_else(|_| "127.0.0.1:7443".to_owned())
                 .parse()?;
@@ -287,6 +293,19 @@ async fn serve() -> Result<(), Box<dyn Error>> {
         let publisher_shutdown = shutdown_tx.subscribe();
         tasks.spawn(async move {
             publisher.run(publisher_shutdown).await;
+            Ok(())
+        });
+    }
+    if let Some((backend, options)) = retention {
+        let (retention_database, retention_shutdown) = (database.clone(), shutdown_tx.subscribe());
+        tasks.spawn(async move {
+            tarantula_server::retention::run_scheduler(
+                retention_database,
+                backend,
+                options,
+                retention_shutdown,
+            )
+            .await;
             Ok(())
         });
     }

@@ -42,6 +42,7 @@ pub mod protocol {
 pub mod recovery;
 pub mod recovery_material;
 pub mod remote_password_check;
+pub mod retention;
 pub mod roles;
 pub mod runtime_guard;
 pub mod sessions;

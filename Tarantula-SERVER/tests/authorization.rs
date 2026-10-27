@@ -239,6 +239,42 @@ fn transport_policy_is_read_by_every_member_and_changed_by_administrators_alone(
 }
 
 #[test]
+fn retention_is_read_by_every_member_and_run_by_administrators_alone() {
+    for role in [
+        OrganizationRole::OrganizationAdministrator,
+        OrganizationRole::Operator,
+        OrganizationRole::Reader,
+    ] {
+        assert_eq!(
+            role_rule(role, Capability::RetentionRead),
+            RoleRule::Allowed,
+            "{role:?}"
+        );
+    }
+    assert_eq!(
+        role_rule(
+            OrganizationRole::OrganizationAdministrator,
+            Capability::RetentionManage
+        ),
+        RoleRule::Allowed
+    );
+    // It deletes data: no grant, whatever its scope, makes an operator able to run it.
+    for role in [OrganizationRole::Operator, OrganizationRole::Reader] {
+        assert_eq!(
+            role_rule(role, Capability::RetentionManage),
+            RoleRule::Denied,
+            "{role:?}"
+        );
+    }
+    for capability in [Capability::RetentionRead, Capability::RetentionManage] {
+        assert!(!capability.is_operation());
+        assert_eq!(capability.grant_capability(), None);
+    }
+    assert_eq!(Capability::RetentionRead.name(), "retention.read");
+    assert_eq!(Capability::RetentionManage.name(), "retention.manage");
+}
+
+#[test]
 fn the_credential_delivery_policy_is_the_administrators_alone_and_not_an_operation() {
     assert_eq!(
         role_rule(
