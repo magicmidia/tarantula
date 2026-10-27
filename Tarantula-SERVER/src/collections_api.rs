@@ -226,12 +226,16 @@ fn validate(input: Input) -> Result<Request, Problem> {
 }
 
 /// The flow and transport a request resolves to in the published model.
-fn choose_flow(model: &Model, wanted: Option<&str>) -> Result<(String, TransportKind), Problem> {
+pub(crate) fn choose_flow(
+    model: &Model,
+    wanted: Option<&str>,
+    capability: ModelCapability,
+) -> Result<(String, TransportKind), Problem> {
     let collectable = |name: &str| {
         model
             .flows
             .get(name)
-            .filter(|flow| flow.capability == ModelCapability::ConfigCollect)
+            .filter(|flow| flow.capability == capability)
             .map(|flow| flow.transport)
     };
     let (name, transport) = match wanted {
@@ -254,7 +258,7 @@ fn choose_flow(model: &Model, wanted: Option<&str>) -> Result<(String, Transport
                     .iter()
                     .find(|(_, flow)| {
                         flow.transport == transport.kind
-                            && flow.capability == ModelCapability::ConfigCollect
+                            && flow.capability == capability
                     })
                     .map(|(name, flow)| (name.clone(), flow.transport))
             })
@@ -521,7 +525,11 @@ async fn create_collection(
             "model_invalid",
         )
     })?;
-    let (flow, transport) = choose_flow(&published.model, request.flow.as_deref())?;
+    let (flow, transport) = choose_flow(
+        &published.model,
+        request.flow.as_deref(),
+        ModelCapability::ConfigCollect,
+    )?;
 
     // The assets, and who is left out and why.
     let candidates = load_candidates(&mut transaction, &organization_id, &request.target).await?;

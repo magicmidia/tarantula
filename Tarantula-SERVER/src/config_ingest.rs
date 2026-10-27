@@ -198,21 +198,21 @@ pub struct Ingested {
 // Validation
 // ---------------------------------------------------------------------------------------------
 
-fn is_token(value: &str, max: usize, extra: &[u8]) -> bool {
+pub(crate) fn is_token(value: &str, max: usize, extra: &[u8]) -> bool {
     (1..=max).contains(&value.len())
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || extra.contains(&b))
 }
 
-fn is_code(value: &str) -> bool {
+pub(crate) fn is_code(value: &str) -> bool {
     let mut bytes = value.bytes();
     bytes.next().is_some_and(|b| b.is_ascii_lowercase())
         && value.len() <= 48
         && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
 }
 
-fn is_fact_name(value: &str) -> bool {
+pub(crate) fn is_fact_name(value: &str) -> bool {
     let mut bytes = value.bytes();
     bytes.next().is_some_and(|b| b.is_ascii_lowercase())
         && value.len() <= 64
@@ -238,7 +238,7 @@ fn is_hidden(c: char) -> bool {
 
 /// A fact value: short text, an integer, a boolean, or a bounded list/map of those. No `null` (a
 /// missing fact is absent), no floating point, no hidden characters.
-fn fact_value_ok(value: &Value, depth: usize) -> bool {
+pub(crate) fn fact_value_ok(value: &Value, depth: usize) -> bool {
     match value {
         Value::String(text) => {
             text.chars().count() <= MAX_FACT_TEXT_CHARS && !text.chars().any(is_hidden)

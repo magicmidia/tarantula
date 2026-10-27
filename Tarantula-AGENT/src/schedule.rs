@@ -1,0 +1,1054 @@
+//! Agendas de coleta (config e fatos) executadas do pacote assinado, offline (03-T14; DEC-006,
+//! DEC-014, DEC-026, DEC-036, DEC-041).
+//!
+//! * **A definicao e o pacote.** O SERVER entrega, dentro do pacote de operacao assinado, a ULTIMA
+//!   revisao de cada agenda que tem ativo atribuido a este AGENT, os modelos que elas nomeiam e os
+//!   deslocamentos dos fusos das expressoes cron ao longo da janela do pacote. Nada mais diz ao
+//!   AGENT o que rodar: sem SERVER, a agenda continua ate o pacote ou a autorizacao vencer.
+//! * **Os slots sao os do SERVER.** `tarantula_contracts::schedule` e o mesmo codigo dos dois lados:
+//!   cron com fuso (lacuna e sobreposicao do horario de verao incluidas), intervalo fixo, identidade
+//!   da ocorrencia = hash(organizacao, ativo, agenda, revisao, instante UTC do slot).
+//! * **Catch-up de UMA execucao.** Por (agenda, revisao, ativo) existe um cursor: o instante ate o qual
+//!   os slots estao contabilizados. Quando o AGENT volta de uma indisponibilidade (processo parado,
+//!   tempo sem prova, pacote suspenso) os slots perdidos viram UMA ocorrencia (o mais recente, com a
+//!   contagem dos absorvidos) e o cursor anda ate agora: nunca uma tempestade de execucoes atrasadas.
+//! * **Revisao so avanca.** `schedule_floor` guarda a maior revisao vista de cada agenda e se ela foi
+//!   removida: revisao menor e recusada, e nada ressuscita uma agenda removida (tombstone).
+//! * **Tempo e validade.** Nada e materializado sem tempo comprovado (DEC-036), com o pacote vencido ou
+//!   suspenso (`package::gate`) ou com a autorizacao da revisao vencida (a do administrador, no pacote);
+//!   o cursor nao anda enquanto isso: ao voltar a valer, os slots do intervalo viram UMA execucao.
+//!
+//! A execucao (credencial do cofre, chave de host aprovada, politica de transporte, coletor) e a de um
+//! job do SERVER (`jobs.rs`): aqui so se decide QUANDO e O QUE; o resultado e uma linha de `agent_jobs`
+//! com o mesmo id da ocorrencia, que o SERVER adota na proxima sessao.
+
+use std::collections::{HashMap, HashSet};
+
+use sqlx::Row;
+use tarantula_contracts::{
+    agent_session::{CollectionScheduleEntry, OperationPackageBody},
+    operation_package::{
+        MAX_COLLECTION_SCHEDULES, MAX_SCHEDULE_ASSET_REFS, MAX_SCHEDULE_MODEL_BYTES,
+        MAX_SCHEDULE_MODELS, MAX_SCHEDULE_ZONES,
+    },
+    schedule::{self, Cadence, ZoneRules},
+};
+
+use crate::{
+    spool::OrganizationStore,
+    trusted_time::TrustedTime,
+    vault::{Validity, judge},
+};
+
+/// Tempo maximo de uma ocorrencia em execucao: sem SERVER nao ha lease, entao o AGENT para sozinho
+/// (autocerca) depois do mesmo teto que o SERVER aplica a um job (`max_collection_job_seconds`).
+pub const MAX_RUN_SECONDS: u64 = 3_600;
+/// Um cursor novo comeca no maximo isto antes da emissao do pacote: o que uma agenda perdeu antes de o
+/// AGENT conhece-la vira, no maximo, uma execucao.
+const CATCH_UP_SECONDS: i64 = 86_400;
+/// "Nenhum slot a vista": o cursor so volta a ser olhado quando o pacote muda.
+const NEVER: i64 = i64::MAX;
+/// Ate onde se procura o proximo slot de um cursor.
+const LOOKAHEAD_SECONDS: i64 = 400 * 86_400;
+/// Cursores avaliados por agenda e por tick.
+const CURSOR_BATCH: i64 = 500;
+/// Quanto tempo a memoria de uma ocorrencia ja executada fica (a identidade tambem esta no cursor).
+const OCCURRENCE_MEMORY_SECONDS: i64 = 35 * 86_400;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Kind {
+    Config,
+    Facts,
+}
+
+impl Kind {
+    fn parse(text: &str) -> Option<Self> {
+        match text {
+            "config" => Some(Self::Config),
+            "facts" => Some(Self::Facts),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Config => "config",
+            Self::Facts => "facts",
+        }
+    }
+
+    /// O `kind` do job (e da atribuicao) correspondente.
+    pub fn job_kind(self) -> &'static str {
+        match self {
+            Self::Config => "config.collect",
+            Self::Facts => "facts.collect",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum State {
+    Active,
+    Paused,
+    Removed,
+}
+
+#[derive(Clone, Debug)]
+pub struct AssetRef {
+    pub asset_id: String,
+    /// O pino TLS aprovado do ativo REST (SHA-256 do certificado), se houver.
+    pub rest_pin: Option<[u8; 32]>,
+}
+
+/// Uma agenda do pacote, tipada e validada.
+#[derive(Clone, Debug)]
+pub struct ScheduleDef {
+    pub schedule_id: String,
+    pub revision: u64,
+    pub kind: Kind,
+    pub state: State,
+    pub model_sha256: [u8; 32],
+    pub flow: String,
+    pub cadence: Cadence,
+    pub zone: ZoneRules,
+    /// Nenhum slot antes disto.
+    pub starts_at: i64,
+    /// Nenhum slot em ou depois disto; 0: sem fim.
+    pub ends_at: i64,
+    /// A revisao existe a partir daqui: nenhum slot em ou antes disto e dela.
+    pub effective_from: i64,
+    /// Primeiro segundo SEM a autorizacao do administrador.
+    pub authorized_until: i64,
+    pub assets: Vec<AssetRef>,
+}
+
+#[derive(Debug, Default)]
+pub struct Parsed {
+    pub defs: Vec<ScheduleDef>,
+    /// Entradas descartadas por estarem mal formadas (o que elas autorizavam deixa de valer).
+    pub rejected: usize,
+}
+
+fn valid_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 64
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
+
+/// Os tetos do pacote para as secoes de agendas. Excesso: o pacote inteiro e malformado (como as demais
+/// secoes de itens).
+pub fn within_ceilings(body: &OperationPackageBody) -> bool {
+    body.collection_schedules.len() <= MAX_COLLECTION_SCHEDULES
+        && body
+            .collection_schedules
+            .iter()
+            .map(|entry| entry.assets.len())
+            .sum::<usize>()
+            <= MAX_SCHEDULE_ASSET_REFS
+        && body.schedule_models.len() <= MAX_SCHEDULE_MODELS
+        && body
+            .schedule_models
+            .iter()
+            .map(|model| model.canonical.len())
+            .sum::<usize>()
+            <= MAX_SCHEDULE_MODEL_BYTES
+        && body.schedule_zones.len() <= MAX_SCHEDULE_ZONES
+}
+
+fn zones_of(body: &OperationPackageBody) -> HashMap<&str, ZoneRules> {
+    body.schedule_zones
+        .iter()
+        .filter_map(|zone| {
+            ZoneRules::new(
+                &zone.name,
+                zone.valid_from_unix_seconds,
+                zone.valid_to_unix_seconds,
+                zone.initial_offset_seconds,
+                zone.transitions
+                    .iter()
+                    .map(|transition| (transition.at_unix_seconds, transition.offset_seconds))
+                    .collect(),
+            )
+            .ok()
+            .map(|rules| (zone.name.as_str(), rules))
+        })
+        .collect()
+}
+
+fn parse_entry(
+    entry: &CollectionScheduleEntry,
+    zones: &HashMap<&str, ZoneRules>,
+    models: &HashSet<[u8; 32]>,
+) -> Option<ScheduleDef> {
+    let state = match entry.state.as_str() {
+        "active" => State::Active,
+        "paused" => State::Paused,
+        "removed" => State::Removed,
+        _ => return None,
+    };
+    let kind = Kind::parse(&entry.kind)?;
+    let model_sha256: [u8; 32] = entry.model_sha256.as_slice().try_into().ok()?;
+    if !valid_id(&entry.schedule_id)
+        || entry.revision == 0
+        || entry.revision > i64::MAX as u64
+        || entry.flow.is_empty()
+        || entry.flow.len() > 64
+        || entry.starts_at_unix_seconds < 0
+        || entry.ends_at_unix_seconds < 0
+        || (entry.ends_at_unix_seconds != 0
+            && entry.ends_at_unix_seconds <= entry.starts_at_unix_seconds)
+        || entry.effective_from_unix_seconds < 0
+        || entry.authorized_until_unix_seconds <= 0
+    {
+        return None;
+    }
+    // Pausada e removida nao rodam: so o suficiente para o tombstone e a trava de revisao.
+    let (cadence, zone) = match entry.cadence.as_str() {
+        "cron" => {
+            let cadence = Cadence::cron(&entry.cron_expression).ok()?;
+            let zone = match zones.get(entry.time_zone.as_str()) {
+                Some(zone) => zone.clone(),
+                // Sem a regra do fuso so uma agenda que nao roda e aceita (nada e adivinhado).
+                None if state != State::Active => ZoneRules::utc(),
+                None => return None,
+            };
+            (cadence, zone)
+        }
+        "interval" => (
+            Cadence::interval(entry.interval_seconds, entry.anchor_unix_seconds).ok()?,
+            ZoneRules::utc(),
+        ),
+        _ => return None,
+    };
+    let mut seen = HashSet::new();
+    let mut assets = Vec::with_capacity(entry.assets.len());
+    for asset in &entry.assets {
+        if !valid_id(&asset.asset_id) || !seen.insert(asset.asset_id.as_str()) {
+            return None;
+        }
+        let rest_pin = match asset.rest_tls_sha256.len() {
+            0 => None,
+            32 => Some(asset.rest_tls_sha256.as_slice().try_into().ok()?),
+            _ => return None,
+        };
+        assets.push(AssetRef {
+            asset_id: asset.asset_id.clone(),
+            rest_pin,
+        });
+    }
+    if state == State::Active && (assets.is_empty() || !models.contains(&model_sha256)) {
+        return None;
+    }
+    Some(ScheduleDef {
+        schedule_id: entry.schedule_id.clone(),
+        revision: entry.revision,
+        kind,
+        state,
+        model_sha256,
+        flow: entry.flow.clone(),
+        cadence,
+        zone,
+        starts_at: entry.starts_at_unix_seconds,
+        ends_at: entry.ends_at_unix_seconds,
+        effective_from: entry.effective_from_unix_seconds,
+        authorized_until: entry.authorized_until_unix_seconds,
+        assets: if state == State::Active {
+            assets
+        } else {
+            Vec::new()
+        },
+    })
+}
+
+/// As agendas do pacote, tipadas. Cada entrada e validada sozinha: uma ruim e descartada e contada.
+pub fn parse(body: &OperationPackageBody) -> Parsed {
+    let zones = zones_of(body);
+    let models: HashSet<[u8; 32]> = body
+        .schedule_models
+        .iter()
+        .filter_map(|model| model.sha256.as_slice().try_into().ok())
+        .collect();
+    let mut parsed = Parsed::default();
+    let mut seen = HashSet::new();
+    for entry in &body.collection_schedules {
+        match parse_entry(entry, &zones, &models) {
+            Some(def) if seen.insert(def.schedule_id.clone()) => parsed.defs.push(def),
+            _ => parsed.rejected += 1,
+        }
+    }
+    parsed
+        .defs
+        .sort_by(|a, b| a.schedule_id.cmp(&b.schedule_id));
+    parsed
+}
+
+/// O necessario para executar uma ocorrencia, tirado do pacote.
+pub struct Resolved {
+    pub kind: Kind,
+    pub flow: String,
+    pub model_sha256: [u8; 32],
+    pub model: Vec<u8>,
+    pub authorized_until: i64,
+    pub rest_pin: Option<[u8; 32]>,
+    /// O endereco do ativo: o da agenda de status ativa do pacote (a mesma fonte dos jobs).
+    pub host: String,
+}
+
+/// A definicao ativa de (agenda, revisao) e o ativo, com o modelo e o endereco.
+pub fn resolve(
+    body: &OperationPackageBody,
+    schedule_id: &str,
+    revision: u64,
+    asset_id: &str,
+) -> Option<Resolved> {
+    let parsed = parse(body);
+    let def = parsed
+        .defs
+        .into_iter()
+        .find(|def| def.schedule_id == schedule_id && def.revision == revision)?;
+    if def.state != State::Active {
+        return None;
+    }
+    let asset = def.assets.iter().find(|asset| asset.asset_id == asset_id)?;
+    let model = body
+        .schedule_models
+        .iter()
+        .find(|model| model.sha256 == def.model_sha256)?;
+    let host = body
+        .status_schedules
+        .iter()
+        .find(|status| status.asset_id == asset_id && status.status == "active")?
+        .host
+        .clone();
+    Some(Resolved {
+        kind: def.kind,
+        flow: def.flow.clone(),
+        model_sha256: def.model_sha256,
+        model: model.canonical.clone(),
+        authorized_until: def.authorized_until,
+        rest_pin: asset.rest_pin,
+        host,
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// O estado local
+// ---------------------------------------------------------------------------------------------
+
+/// Uma execucao a fazer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Occurrence {
+    pub id: String,
+    pub schedule_id: String,
+    pub revision: u64,
+    pub asset_id: String,
+    pub kind: Kind,
+    pub scheduled_at: i64,
+    pub absorbed: u64,
+}
+
+/// O que um tick fez (diagnostico e testes).
+#[derive(Debug, Default, Eq, PartialEq)]
+pub struct Tick {
+    /// O pacote mudou desde a ultima sincronizacao dos cursores.
+    pub synchronized: bool,
+    /// Ocorrencias novas materializadas.
+    pub created: usize,
+    /// Slots perdidos que foram absorvidos pelas ocorrencias novas.
+    pub absorbed: u64,
+    /// Entradas do pacote recusadas (mal formadas, revisao regressiva, agenda removida revivida).
+    pub rejected: usize,
+}
+
+async fn synchronized_revision(store: &OrganizationStore) -> Result<i64, sqlx::Error> {
+    let found: Option<i64> =
+        sqlx::query_scalar("SELECT package_revision FROM schedule_state WHERE singleton = 1")
+            .fetch_optional(store.pool())
+            .await?;
+    Ok(found.unwrap_or(0))
+}
+
+/// Sincroniza os cursores com o pacote: trava de revisao (piso e tombstone), cursores novos, cursores
+/// e ocorrencias pendentes do que saiu do pacote ou mudou de revisao. Uma transacao.
+async fn synchronize(
+    store: &OrganizationStore,
+    package_revision: i64,
+    issued_at: i64,
+    defs: &[ScheduleDef],
+) -> Result<usize, sqlx::Error> {
+    let mut transaction = store.pool().begin().await?;
+    let mut rejected = 0;
+    let mut active: Vec<&ScheduleDef> = Vec::new();
+    let mut live_schedules: HashSet<&str> = HashSet::new();
+    for def in defs {
+        let floor =
+            sqlx::query("SELECT revision, removed FROM schedule_floor WHERE schedule_id = ?")
+                .bind(&def.schedule_id)
+                .fetch_optional(&mut *transaction)
+                .await?;
+        if let Some(row) = floor {
+            let revision: i64 = row.try_get("revision")?;
+            let removed: i64 = row.try_get("removed")?;
+            // Uma agenda removida e final; uma revisao menor que a vista nunca volta.
+            if removed == 1 && def.state != State::Removed || (def.revision as i64) < revision {
+                rejected += 1;
+                continue;
+            }
+        }
+        sqlx::query(
+            "INSERT INTO schedule_floor (schedule_id, revision, removed) VALUES (?1, ?2, ?3) ON CONFLICT (schedule_id) DO UPDATE SET revision = MAX(schedule_floor.revision, excluded.revision), removed = MAX(schedule_floor.removed, excluded.removed)",
+        )
+        .bind(&def.schedule_id)
+        .bind(def.revision as i64)
+        .bind(i64::from(def.state == State::Removed))
+        .execute(&mut *transaction)
+        .await?;
+        live_schedules.insert(def.schedule_id.as_str());
+        if def.state == State::Active {
+            active.push(def);
+        }
+    }
+    // O pacote e o retrato completo: cursores e ocorrencias ainda nao executadas do que nao esta ativo
+    // la (outra revisao, pausada, removida, ausente, ativo que saiu) deixam de existir.
+    let existing: Vec<(String, i64, String)> =
+        sqlx::query_as("SELECT schedule_id, revision, asset_id FROM schedule_cursors")
+            .fetch_all(&mut *transaction)
+            .await?;
+    let wanted: HashSet<(&str, i64, &str)> = active
+        .iter()
+        .flat_map(|def| {
+            def.assets.iter().map(move |asset| {
+                (
+                    def.schedule_id.as_str(),
+                    def.revision as i64,
+                    asset.asset_id.as_str(),
+                )
+            })
+        })
+        .collect();
+    for (schedule_id, revision, asset_id) in &existing {
+        if !wanted.contains(&(schedule_id.as_str(), *revision, asset_id.as_str())) {
+            sqlx::query("DELETE FROM schedule_cursors WHERE schedule_id = ? AND revision = ? AND asset_id = ?")
+                .bind(schedule_id)
+                .bind(revision)
+                .bind(asset_id)
+                .execute(&mut *transaction)
+                .await?;
+        }
+    }
+    let pending: Vec<(String, i64, String)> = sqlx::query_as(
+        "SELECT schedule_id, revision, asset_id FROM schedule_occurrences WHERE state = 'due'",
+    )
+    .fetch_all(&mut *transaction)
+    .await?;
+    for (schedule_id, revision, asset_id) in &pending {
+        if !wanted.contains(&(schedule_id.as_str(), *revision, asset_id.as_str())) {
+            sqlx::query("DELETE FROM schedule_occurrences WHERE state = 'due' AND schedule_id = ? AND revision = ? AND asset_id = ?")
+                .bind(schedule_id)
+                .bind(revision)
+                .bind(asset_id)
+                .execute(&mut *transaction)
+                .await?;
+        }
+    }
+    for def in &active {
+        let start = def.effective_from.max(issued_at - CATCH_UP_SECONDS);
+        for asset in &def.assets {
+            sqlx::query(
+                "INSERT OR IGNORE INTO schedule_cursors (schedule_id, revision, asset_id, covered_until_unix, next_slot_unix) VALUES (?, ?, ?, ?, 0)",
+            )
+            .bind(&def.schedule_id)
+            .bind(def.revision as i64)
+            .bind(&asset.asset_id)
+            .bind(start)
+            .execute(&mut *transaction)
+            .await?;
+        }
+    }
+    // O pacote mudou (zona, validade, autorizacao...): todos os cursores sao avaliados de novo.
+    sqlx::query("UPDATE schedule_cursors SET next_slot_unix = 0")
+        .execute(&mut *transaction)
+        .await?;
+    sqlx::query("INSERT INTO schedule_state (singleton, package_revision) VALUES (1, ?1) ON CONFLICT (singleton) DO UPDATE SET package_revision = ?1")
+        .bind(package_revision)
+        .execute(&mut *transaction)
+        .await?;
+    // A memoria de ocorrencias ja executadas e limitada.
+    sqlx::query("DELETE FROM schedule_occurrences WHERE state = 'taken' AND created_at_unix < ?")
+        .bind(issued_at - OCCURRENCE_MEMORY_SECONDS)
+        .execute(&mut *transaction)
+        .await?;
+    transaction.commit().await?;
+    Ok(rejected)
+}
+
+/// O proximo slot depois de `after`, dentro da vigencia da revisao; `NEVER` se nao ha.
+fn next_after(def: &ScheduleDef, after: i64) -> i64 {
+    let from = after.max(def.starts_at - 1);
+    let found = schedule::next_slot(&def.cadence, &def.zone, from, LOOKAHEAD_SECONDS)
+        .ok()
+        .flatten();
+    match found {
+        Some(slot) if slot < def.authorized_until && (def.ends_at == 0 || slot < def.ends_at) => {
+            slot
+        }
+        _ => NEVER,
+    }
+}
+
+/// Avalia os cursores vencidos de uma agenda ativa e materializa as ocorrencias (UMA por cursor).
+async fn evaluate(
+    store: &OrganizationStore,
+    def: &ScheduleDef,
+    time: TrustedTime,
+    tick: &mut Tick,
+) -> Result<(), sqlx::Error> {
+    let now = time.earliest_unix_seconds();
+    // A autorizacao do administrador: vencida, a revisao nao roda mais (uma renovacao e outra
+    // revisao); sem prova de tempo, espera.
+    match judge(def.authorized_until, Some(time)) {
+        Validity::Valid => {}
+        Validity::Unproven => return Ok(()),
+        Validity::Expired => {
+            sqlx::query("UPDATE schedule_cursors SET next_slot_unix = ? WHERE schedule_id = ? AND revision = ?")
+                .bind(NEVER)
+                .bind(&def.schedule_id)
+                .bind(def.revision as i64)
+                .execute(store.pool())
+                .await?;
+            return Ok(());
+        }
+    }
+    // The window of the schedule: after its end nothing runs, not even a catch-up of a slot that was
+    // inside it (the execution would happen outside the window the administrator gave).
+    if def.ends_at != 0 && now >= def.ends_at {
+        sqlx::query(
+            "UPDATE schedule_cursors SET next_slot_unix = ? WHERE schedule_id = ? AND revision = ?",
+        )
+        .bind(NEVER)
+        .bind(&def.schedule_id)
+        .bind(def.revision as i64)
+        .execute(store.pool())
+        .await?;
+        return Ok(());
+    }
+    // Here `now` is before the end of the authorization and of the window: every slot up to it counts.
+    let until = now;
+    let rows = sqlx::query(
+        "SELECT asset_id, covered_until_unix FROM schedule_cursors WHERE schedule_id = ? AND revision = ? AND next_slot_unix <= ? ORDER BY asset_id LIMIT ?",
+    )
+    .bind(&def.schedule_id)
+    .bind(def.revision as i64)
+    .bind(now)
+    .bind(CURSOR_BATCH)
+    .fetch_all(store.pool())
+    .await?;
+    for row in rows {
+        let asset_id: String = row.try_get("asset_id")?;
+        let covered: i64 = row.try_get("covered_until_unix")?;
+        let lower = covered.max(def.starts_at - 1);
+        // Um erro de calculo (slots demais, regra do fuso fora da janela) nao anda o cursor: tenta-se
+        // de novo mais tarde, nunca se inventa um slot.
+        let Ok(due) = schedule::due(&def.cadence, &def.zone, lower, until) else {
+            sqlx::query("UPDATE schedule_cursors SET next_slot_unix = ? WHERE schedule_id = ? AND revision = ? AND asset_id = ?")
+                .bind(now + 300)
+                .bind(&def.schedule_id)
+                .bind(def.revision as i64)
+                .bind(&asset_id)
+                .execute(store.pool())
+                .await?;
+            continue;
+        };
+        let covered_to = until.max(covered);
+        let mut transaction = store.pool().begin().await?;
+        if let Some(due) = due {
+            let id = schedule::occurrence_id(
+                store.organization_id(),
+                &asset_id,
+                &def.schedule_id,
+                def.revision,
+                due.slot,
+            );
+            let inserted = sqlx::query(
+                "INSERT OR IGNORE INTO schedule_occurrences (occurrence_id, schedule_id, revision, asset_id, kind, scheduled_at_unix, absorbed, state, created_at_unix) VALUES (?, ?, ?, ?, ?, ?, ?, 'due', ?)",
+            )
+            .bind(&id)
+            .bind(&def.schedule_id)
+            .bind(def.revision as i64)
+            .bind(&asset_id)
+            .bind(def.kind.as_str())
+            .bind(due.slot)
+            .bind(i64::try_from(due.absorbed).unwrap_or(i64::MAX))
+            .bind(now)
+            .execute(&mut *transaction)
+            .await?;
+            if inserted.rows_affected() == 1 {
+                tick.created += 1;
+                tick.absorbed += due.absorbed;
+            }
+        }
+        sqlx::query("UPDATE schedule_cursors SET covered_until_unix = ?, next_slot_unix = ? WHERE schedule_id = ? AND revision = ? AND asset_id = ?")
+            .bind(covered_to)
+            .bind(next_after(def, covered_to))
+            .bind(&def.schedule_id)
+            .bind(def.revision as i64)
+            .bind(&asset_id)
+            .execute(&mut *transaction)
+            .await?;
+        transaction.commit().await?;
+    }
+    Ok(())
+}
+
+/// Um passo do escalonador local de agendas: com o pacote valido (DEC-026) e o tempo comprovado
+/// (DEC-036), sincroniza os cursores se o pacote mudou e materializa o que venceu. Barato quando nada
+/// venceu (duas leituras).
+pub async fn tick(store: &OrganizationStore, time: TrustedTime) -> Result<Tick, sqlx::Error> {
+    let mut report = Tick::default();
+    let held = crate::package::held_revision(store)
+        .await
+        .map_err(|_| sqlx::Error::Protocol("package unreadable".into()))?;
+    if held == 0 {
+        return Ok(report);
+    }
+    let held = i64::try_from(held).unwrap_or(i64::MAX);
+    let now = time.earliest_unix_seconds();
+    let synchronized = synchronized_revision(store).await?;
+    let due_keys: Vec<(String, i64)> = if synchronized == held {
+        sqlx::query_as(
+            "SELECT DISTINCT schedule_id, revision FROM schedule_cursors WHERE next_slot_unix <= ?",
+        )
+        .bind(now)
+        .fetch_all(store.pool())
+        .await?
+    } else {
+        Vec::new()
+    };
+    if synchronized == held && due_keys.is_empty() {
+        return Ok(report);
+    }
+    // Pacote vencido, tempo nao comprovado ou politica `organization` com item vencido: nada roda e
+    // nenhum cursor anda.
+    if crate::package::gate(store, Some(time)).await.is_err() {
+        return Ok(report);
+    }
+    let Ok(Some(view)) = crate::package::load_view(store).await else {
+        return Ok(report);
+    };
+    let parsed = parse(view.body());
+    report.rejected = parsed.rejected;
+    if synchronized != held {
+        report.rejected += synchronize(store, held, view.issued_at(), &parsed.defs).await?;
+        report.synchronized = true;
+    }
+    for def in parsed.defs.iter().filter(|def| def.state == State::Active) {
+        evaluate(store, def, time, &mut report).await?;
+    }
+    Ok(report)
+}
+
+/// As ocorrencias esperando um executor, as mais antigas primeiro.
+pub async fn due_occurrences(
+    store: &OrganizationStore,
+    limit: i64,
+) -> Result<Vec<Occurrence>, sqlx::Error> {
+    let rows = sqlx::query(
+        "SELECT occurrence_id, schedule_id, revision, asset_id, kind, scheduled_at_unix, absorbed FROM schedule_occurrences WHERE state = 'due' ORDER BY scheduled_at_unix, occurrence_id LIMIT ?",
+    )
+    .bind(limit)
+    .fetch_all(store.pool())
+    .await?;
+    let mut found = Vec::with_capacity(rows.len());
+    for row in rows {
+        let kind: String = row.try_get("kind")?;
+        let (Some(kind), Ok(revision), Ok(absorbed)) = (
+            Kind::parse(&kind),
+            u64::try_from(row.try_get::<i64, _>("revision")?),
+            u64::try_from(row.try_get::<i64, _>("absorbed")?),
+        ) else {
+            continue;
+        };
+        found.push(Occurrence {
+            id: row.try_get("occurrence_id")?,
+            schedule_id: row.try_get("schedule_id")?,
+            revision,
+            asset_id: row.try_get("asset_id")?,
+            kind,
+            scheduled_at: row.try_get("scheduled_at_unix")?,
+            absorbed,
+        });
+    }
+    Ok(found)
+}
+
+/// Descarta uma ocorrencia que nao pode mais ser executada (a agenda saiu do pacote entre a
+/// materializacao e a execucao): ela nao tem linha de job e nenhuma deve ser inventada.
+pub async fn drop_occurrence(store: &OrganizationStore, id: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("DELETE FROM schedule_occurrences WHERE occurrence_id = ? AND state = 'due'")
+        .bind(id)
+        .execute(store.pool())
+        .await
+        .map(|_| ())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::spool::OrganizationId;
+    use std::time::Instant;
+    use tarantula_contracts::agent_session::{
+        ScheduleAssetRef, ScheduleModel, ScheduleZoneRules, ZoneTransition,
+    };
+    use tempfile::tempdir;
+    use zeroize::Zeroizing;
+
+    fn utc(year: i64, month: u32, day: u32, hour: i64, minute: i64) -> i64 {
+        schedule::days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60
+    }
+
+    fn model() -> ScheduleModel {
+        ScheduleModel {
+            sha256: vec![7; 32],
+            canonical: b"{}".to_vec(),
+        }
+    }
+
+    fn entry(id: &str, revision: u64, state: &str) -> CollectionScheduleEntry {
+        CollectionScheduleEntry {
+            schedule_id: id.into(),
+            revision,
+            kind: "config".into(),
+            state: state.into(),
+            model_sha256: vec![7; 32],
+            flow: "dump".into(),
+            cadence: "interval".into(),
+            cron_expression: String::new(),
+            time_zone: String::new(),
+            interval_seconds: 3_600,
+            anchor_unix_seconds: 0,
+            starts_at_unix_seconds: 0,
+            ends_at_unix_seconds: 0,
+            effective_from_unix_seconds: 1_000,
+            authorized_until_unix_seconds: 10_000_000,
+            assets: vec![ScheduleAssetRef {
+                asset_id: "asset-1".into(),
+                rest_tls_sha256: Vec::new(),
+            }],
+        }
+    }
+
+    fn body(entries: Vec<CollectionScheduleEntry>) -> OperationPackageBody {
+        OperationPackageBody {
+            collection_schedules: entries,
+            schedule_models: vec![model()],
+            ..OperationPackageBody::default()
+        }
+    }
+
+    #[test]
+    fn a_valid_entry_is_typed_and_a_bad_one_is_dropped_alone() {
+        let mut bad_cron = entry("bad-cron", 1, "active");
+        bad_cron.cadence = "cron".into();
+        bad_cron.cron_expression = "61 * * * *".into();
+        bad_cron.time_zone = "UTC".into();
+        let mut no_zone = entry("no-zone", 1, "active");
+        no_zone.cadence = "cron".into();
+        no_zone.cron_expression = "0 2 * * *".into();
+        no_zone.time_zone = "America/New_York".into();
+        let mut no_model = entry("no-model", 1, "active");
+        no_model.model_sha256 = vec![9; 32];
+        let mut no_assets = entry("no-assets", 1, "active");
+        no_assets.assets.clear();
+        let mut short_interval = entry("short", 1, "active");
+        short_interval.interval_seconds = 30;
+        let mut bad_state = entry("state", 1, "weird");
+        bad_state.revision = 1;
+        let mut backwards = entry("window", 1, "active");
+        backwards.starts_at_unix_seconds = 100;
+        backwards.ends_at_unix_seconds = 100;
+        let mut bad_pin = entry("pin", 1, "active");
+        bad_pin.assets[0].rest_tls_sha256 = vec![1; 5];
+        let mut dup_asset = entry("dup", 1, "active");
+        dup_asset.assets.push(dup_asset.assets[0].clone());
+        let parsed = parse(&body(vec![
+            entry("good", 3, "active"),
+            bad_cron,
+            no_zone,
+            no_model,
+            no_assets,
+            short_interval,
+            bad_state,
+            backwards,
+            bad_pin,
+            dup_asset,
+            entry("good", 4, "active"),
+            entry("tomb", 9, "removed"),
+        ]));
+        assert_eq!(
+            parsed.defs.len(),
+            2,
+            "{:?}",
+            parsed
+                .defs
+                .iter()
+                .map(|d| &d.schedule_id)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(parsed.rejected, 10);
+        assert_eq!(parsed.defs[0].schedule_id, "good");
+        assert_eq!(
+            parsed.defs[0].revision, 3,
+            "the first of a repeated id wins"
+        );
+        assert_eq!(parsed.defs[1].state, State::Removed);
+        assert!(parsed.defs[1].assets.is_empty());
+    }
+
+    #[test]
+    fn the_zone_of_a_cron_entry_comes_from_the_package_and_nowhere_else() {
+        let mut cron = entry("nightly", 1, "active");
+        cron.cadence = "cron".into();
+        cron.cron_expression = "30 2 * * *".into();
+        cron.time_zone = "America/New_York".into();
+        let mut package = body(vec![cron]);
+        package.schedule_zones = vec![ScheduleZoneRules {
+            name: "America/New_York".into(),
+            valid_from_unix_seconds: utc(2026, 1, 1, 0, 0),
+            valid_to_unix_seconds: utc(2027, 1, 1, 0, 0),
+            initial_offset_seconds: -18_000,
+            transitions: vec![
+                ZoneTransition {
+                    at_unix_seconds: utc(2026, 3, 8, 7, 0),
+                    offset_seconds: -14_400,
+                },
+                ZoneTransition {
+                    at_unix_seconds: utc(2026, 11, 1, 6, 0),
+                    offset_seconds: -18_000,
+                },
+            ],
+        }];
+        let parsed = parse(&package);
+        assert_eq!(parsed.defs.len(), 1);
+        // The slot of the spring gap is the one the SERVER computes from the very same rules.
+        let slots = schedule::slots(
+            &parsed.defs[0].cadence,
+            &parsed.defs[0].zone,
+            utc(2026, 3, 7, 12, 0),
+            utc(2026, 3, 9, 12, 0),
+        )
+        .unwrap();
+        assert_eq!(slots, vec![utc(2026, 3, 8, 7, 30), utc(2026, 3, 9, 6, 30)]);
+        // Rules that are inconsistent (a transition outside the window) drop the entry that needs them.
+        package.schedule_zones[0].transitions[1].at_unix_seconds = utc(2028, 1, 1, 0, 0);
+        assert_eq!(parse(&package).defs.len(), 0);
+    }
+
+    #[test]
+    fn the_ceilings_of_the_section_are_checked() {
+        assert!(within_ceilings(&body(vec![entry("a", 1, "active")])));
+        let many = (0..=MAX_COLLECTION_SCHEDULES)
+            .map(|index| entry(&format!("s{index}"), 1, "active"))
+            .collect();
+        assert!(!within_ceilings(&body(many)));
+        let mut big = body(vec![]);
+        big.schedule_models = vec![ScheduleModel {
+            sha256: vec![1; 32],
+            canonical: vec![0; MAX_SCHEDULE_MODEL_BYTES + 1],
+        }];
+        assert!(!within_ceilings(&big));
+    }
+
+    async fn store(label: &str) -> (tempfile::TempDir, OrganizationStore) {
+        let directory = tempdir().unwrap();
+        let store = OrganizationStore::open(
+            directory.path(),
+            OrganizationId::new(label).unwrap(),
+            Zeroizing::new([41; 32]),
+        )
+        .await
+        .unwrap();
+        (directory, store)
+    }
+
+    #[tokio::test]
+    async fn the_floor_refuses_a_revision_that_goes_back_and_a_removed_schedule_stays_removed() {
+        let (_directory, store) = store("org-floor").await;
+        let parsed = |entries| parse(&body(entries)).defs;
+        assert_eq!(
+            synchronize(&store, 1, 5_000, &parsed(vec![entry("s", 5, "active")]))
+                .await
+                .unwrap(),
+            0
+        );
+        // Revision 4 after 5: refused, and nothing of it is materialized.
+        assert_eq!(
+            synchronize(&store, 2, 5_000, &parsed(vec![entry("s", 4, "active")]))
+                .await
+                .unwrap(),
+            1
+        );
+        let kept: Vec<i64> = sqlx::query_scalar("SELECT revision FROM schedule_cursors")
+            .fetch_all(store.pool())
+            .await
+            .unwrap();
+        assert!(
+            kept.is_empty(),
+            "the old cursor of revision 5 left the package and the revision 4 never started"
+        );
+        // The same revision again is fine (the package is reissued daily); a newer one is too.
+        assert_eq!(
+            synchronize(&store, 3, 5_000, &parsed(vec![entry("s", 5, "active")]))
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            synchronize(&store, 4, 5_000, &parsed(vec![entry("s", 6, "active")]))
+                .await
+                .unwrap(),
+            0
+        );
+        // A tombstone is final: no revision brings it back, however high.
+        assert_eq!(
+            synchronize(&store, 5, 5_000, &parsed(vec![entry("s", 7, "removed")]))
+                .await
+                .unwrap(),
+            0
+        );
+        assert_eq!(
+            synchronize(&store, 6, 5_000, &parsed(vec![entry("s", 8, "active")]))
+                .await
+                .unwrap(),
+            1
+        );
+        let cursors: i64 = sqlx::query_scalar("SELECT count(*) FROM schedule_cursors")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(cursors, 0);
+    }
+
+    fn at(seconds: i64) -> TrustedTime {
+        let now = Instant::now();
+        let evidence = crate::trusted_time::TimeEvidence::authenticated_sample(
+            seconds * 1_000,
+            seconds * 1_000,
+            "boot-t14",
+            now,
+        )
+        .unwrap();
+        crate::trusted_time::TrustedTimeGuard::new("boot-t14")
+            .unwrap()
+            .accept(Some(&evidence), now)
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_long_absence_becomes_one_occurrence_with_the_slots_it_absorbed() {
+        let (_directory, store) = store("org-catchup").await;
+        let mut def = parse(&body(vec![entry("s", 1, "active")])).defs.remove(0);
+        def.effective_from = 0;
+        def.authorized_until = 100_000_000;
+        // The cursor starts a day before the issue; the AGENT was away for ten more hours.
+        synchronize(&store, 1, 36 * 3_600, std::slice::from_ref(&def))
+            .await
+            .unwrap();
+        let mut report = Tick::default();
+        evaluate(&store, &def, at(46 * 3_600 + 10), &mut report)
+            .await
+            .unwrap();
+        // Interval of one hour from 0: the slots in (12h, 46h10m] are 13h..=46h; one execution, 33 absorbed.
+        assert_eq!(report.created, 1);
+        assert_eq!(report.absorbed, 33);
+        let due = due_occurrences(&store, 10).await.unwrap();
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].scheduled_at, 46 * 3_600);
+        assert_eq!(due[0].absorbed, 33);
+        assert_eq!(
+            due[0].id,
+            schedule::occurrence_id("org-catchup", "asset-1", "s", 1, 46 * 3_600),
+            "the identity is the deterministic one"
+        );
+        // Nothing is created twice: the cursor moved, and the same instant gives nothing.
+        let mut again = Tick::default();
+        evaluate(&store, &def, at(46 * 3_600 + 20), &mut again)
+            .await
+            .unwrap();
+        assert_eq!(again.created, 0);
+        // The next slot is an hour after the last, and it is created when its hour comes.
+        let mut next = Tick::default();
+        evaluate(&store, &def, at(47 * 3_600 + 5), &mut next)
+            .await
+            .unwrap();
+        assert_eq!((next.created, next.absorbed), (1, 0));
+    }
+
+    #[tokio::test]
+    async fn the_authorization_the_window_and_the_start_bound_what_is_materialized() {
+        let (_directory, store) = store("org-bounds").await;
+        let mut base = parse(&body(vec![entry("s", 1, "active")])).defs.remove(0);
+        base.effective_from = 0;
+        base.authorized_until = 100_000_000;
+        let run = |def: ScheduleDef, now: i64| {
+            let store = &store;
+            async move {
+                synchronize(store, 1, 10 * 3_600, std::slice::from_ref(&def))
+                    .await
+                    .unwrap();
+                let mut report = Tick::default();
+                evaluate(store, &def, at(now), &mut report).await.unwrap();
+                due_occurrences(store, 10).await.unwrap()
+            }
+        };
+        let clean = || async {
+            sqlx::query("DELETE FROM schedule_occurrences")
+                .execute(store.pool())
+                .await
+                .unwrap();
+            sqlx::query("DELETE FROM schedule_cursors")
+                .execute(store.pool())
+                .await
+                .unwrap();
+        };
+        // The authorization of the administrator ends at hour 20. Before it the slots count (catch-up
+        // included); once it has ended nothing runs, not even the slot at hour 19 that was never executed.
+        let mut limited = base.clone();
+        limited.authorized_until = 20 * 3_600;
+        let found = run(limited.clone(), 15 * 3_600 + 1_800).await;
+        assert_eq!(
+            found.iter().map(|o| o.scheduled_at).collect::<Vec<_>>(),
+            vec![15 * 3_600]
+        );
+        clean().await;
+        assert!(
+            run(limited, 30 * 3_600).await.is_empty(),
+            "after the authorization nothing is caught up"
+        );
+        clean().await;
+        // The window ends at hour 15: inside it the slot at hour 14 runs, after it nothing does.
+        let mut windowed = base.clone();
+        windowed.ends_at = 15 * 3_600;
+        let found = run(windowed.clone(), 14 * 3_600 + 1_800).await;
+        assert_eq!(
+            found.iter().map(|o| o.scheduled_at).collect::<Vec<_>>(),
+            vec![14 * 3_600]
+        );
+        clean().await;
+        assert!(
+            run(windowed, 30 * 3_600).await.is_empty(),
+            "after the window nothing is caught up"
+        );
+        clean().await;
+        // A start in the future: nothing before it.
+        let mut later = base.clone();
+        later.starts_at = 40 * 3_600;
+        assert!(run(later, 30 * 3_600).await.is_empty());
+        clean().await;
+        // A revision that is already past its authorization materializes nothing at all.
+        let mut expired = base;
+        expired.authorized_until = 5 * 3_600;
+        assert!(run(expired, 30 * 3_600).await.is_empty());
+    }
+}

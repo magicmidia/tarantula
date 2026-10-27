@@ -13,12 +13,16 @@ pub const AGENT_ID_LEN: usize = 16;
 /// Teto do corpo serializado. Medido (CONTRATO-OND-03, "Pacote de operacao"): um ativo com 1 agenda,
 /// 1 chave e 1 referencia pesa ~450 bytes com identificadores UUID, entao 5 000 ativos ocupam ~2,2 MiB;
 /// todas as secoes cheias ao mesmo tempo (tetos de itens abaixo) ocupam ~3,4 MiB.
-pub const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
+///
+/// 03-T14: 4 -> 5 MiB. The collection schedules (entries, asset references, the canonical models they
+/// name and the zone rules) add ~1.2 MiB when their own ceilings below are full at the same time as
+/// every other section.
+pub const MAX_BODY_BYTES: usize = 5 * 1024 * 1024;
 /// Teto de UMA mensagem do SERVER que o AGENT aceita (`max_decoding_message_size` do cliente tonic,
 /// configurado explicitamente: o padrao do tonic nao e uma decisao do produto) e que o SERVER emite
 /// (`max_encoding_message_size`). Cada pacote vai no seu proprio quadro, entao o teto vale por
 /// organizacao e nao pela soma delas.
-pub const MAX_SERVER_MESSAGE_BYTES: usize = 5 * 1024 * 1024;
+pub const MAX_SERVER_MESSAGE_BYTES: usize = 6 * 1024 * 1024;
 /// Margem do envelope (assinatura, identificador de chave, quadro) sobre o corpo.
 pub const MAX_ENVELOPE_OVERHEAD_BYTES: usize = 64 * 1024;
 const _: () = assert!(MAX_BODY_BYTES + MAX_ENVELOPE_OVERHEAD_BYTES <= MAX_SERVER_MESSAGE_BYTES);
@@ -35,6 +39,14 @@ pub const MAX_ASSETS: usize = 5_000;
 pub const MAX_STATUS_SCHEDULES: usize = 6_000;
 pub const MAX_HOST_KEYS: usize = 10_000;
 pub const MAX_CREDENTIAL_REFERENCES: usize = 10_000;
+/// 03-T14: collection schedules (latest revision of each, active, paused and recent tombstones), the
+/// assets they name (an asset counts once per schedule), the distinct models (and the sum of their
+/// canonical bytes) and the distinct time zones.
+pub const MAX_COLLECTION_SCHEDULES: usize = 300;
+pub const MAX_SCHEDULE_ASSET_REFS: usize = 6_000;
+pub const MAX_SCHEDULE_MODELS: usize = 16;
+pub const MAX_SCHEDULE_MODEL_BYTES: usize = 768 * 1024;
+pub const MAX_SCHEDULE_ZONES: usize = 16;
 /// Chaves revogadas entregues por ativo (as mais recentes): as aprovadas sao uma por algoritmo.
 pub const MAX_REVOKED_KEYS_PER_ASSET: usize = 8;
 /// Tamanho do identificador de chave (`key_id`): os primeiros bytes do SHA-256 da chave PUBLICA.
@@ -74,8 +86,9 @@ pub mod codec {
 mod ceiling_tests {
     use super::*;
     use crate::agent_session::{
-        AssetAssignment, CredentialReference, HostKeyEntry, OperationPackageBody,
-        StatusScheduleAssignment,
+        AssetAssignment, CollectionScheduleEntry, CredentialReference, HostKeyEntry,
+        OperationPackageBody, ScheduleAssetRef, ScheduleModel, ScheduleZoneRules,
+        StatusScheduleAssignment, ZoneTransition,
     };
 
     const UUID: &str = "0b0e7a52-6c1f-4d3e-9a47-2f8c5d1b7e90";
@@ -128,6 +141,58 @@ mod ceiling_tests {
                     priority: 100,
                     secret_revision: 1_000_000,
                     expires_at_unix_seconds: 1_803_888_000,
+                })
+                .collect(),
+            // 03-T14: the schedules at their caps (an asset reference counts once per schedule: the
+            // cap is on the sum), the distinct models with their bytes, and the zones with the
+            // largest table of transitions.
+            collection_schedules: (0..MAX_COLLECTION_SCHEDULES)
+                .map(|index| CollectionScheduleEntry {
+                    schedule_id: id.to_owned(),
+                    revision: 1_000_000,
+                    kind: "config".to_owned(),
+                    state: "active".to_owned(),
+                    model_sha256: vec![9; 32],
+                    flow: "running_config".to_owned(),
+                    cadence: "cron".to_owned(),
+                    cron_expression: "*/5 0-23 1-31 1-12 0-6 ".repeat(5)[..64].to_owned(),
+                    time_zone: "America/Argentina/ComodRivadavia".to_owned(),
+                    interval_seconds: 0,
+                    anchor_unix_seconds: 0,
+                    starts_at_unix_seconds: 1_800_000_000,
+                    ends_at_unix_seconds: 1_900_000_000,
+                    effective_from_unix_seconds: 1_800_000_000,
+                    authorized_until_unix_seconds: 1_810_000_000,
+                    assets: (0..MAX_SCHEDULE_ASSET_REFS / MAX_COLLECTION_SCHEDULES)
+                        .map(|_| ScheduleAssetRef {
+                            asset_id: id.to_owned(),
+                            rest_tls_sha256: if index % 2 == 0 {
+                                vec![3; 32]
+                            } else {
+                                Vec::new()
+                            },
+                        })
+                        .collect(),
+                })
+                .collect(),
+            schedule_models: (0..MAX_SCHEDULE_MODELS)
+                .map(|_| ScheduleModel {
+                    sha256: vec![5; 32],
+                    canonical: vec![0x7b; MAX_SCHEDULE_MODEL_BYTES / MAX_SCHEDULE_MODELS],
+                })
+                .collect(),
+            schedule_zones: (0..MAX_SCHEDULE_ZONES)
+                .map(|_| ScheduleZoneRules {
+                    name: "America/Argentina/ComodRivadavia".to_owned(),
+                    valid_from_unix_seconds: 1_800_000_000,
+                    valid_to_unix_seconds: 1_900_000_000,
+                    initial_offset_seconds: -64_800,
+                    transitions: (0..128)
+                        .map(|step| ZoneTransition {
+                            at_unix_seconds: 1_800_000_000 + step,
+                            offset_seconds: -64_800,
+                        })
+                        .collect(),
                 })
                 .collect(),
         }

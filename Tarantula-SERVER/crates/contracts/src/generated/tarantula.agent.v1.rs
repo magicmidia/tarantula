@@ -3,7 +3,7 @@
 pub struct AgentFrame {
     #[prost(
         oneof = "agent_frame::Body",
-        tags = "1, 2, 3, 4, 5, 6, 7, 20, 21, 22, 23, 24"
+        tags = "1, 2, 3, 4, 5, 6, 7, 20, 21, 22, 23, 24, 40"
     )]
     pub body: ::core::option::Option<agent_frame::Body>,
 }
@@ -41,6 +41,10 @@ pub mod agent_frame {
         JobFinish(super::JobFinish),
         #[prost(message, tag = "24")]
         ArtifactTicketRequest(super::ArtifactTicketRequest),
+        /// 03-T14 (still protocol 1.4, unreleased): the AGENT reports an occurrence of a schedule it executed
+        /// from its signed package, possibly while the SERVER was absent. Numbers from 40.
+        #[prost(message, tag = "40")]
+        ScheduleClaim(super::ScheduleOccurrenceClaim),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -380,6 +384,102 @@ pub struct OperationPackageBody {
     /// Which profiles an asset uses; never a secret.
     #[prost(message, repeated, tag = "12")]
     pub credentials: ::prost::alloc::vec::Vec<CredentialReference>,
+    /// 03-T14 (additive; numbers from 20): the collection schedules (config and facts) this AGENT runs by
+    /// itself for the assets it serves, the published models they name and the offsets of the time
+    /// zones of their cron expressions over the window of the package. The SERVER evaluates the very
+    /// same slots (tarantula-contracts, schedule).
+    #[prost(message, repeated, tag = "20")]
+    pub collection_schedules: ::prost::alloc::vec::Vec<CollectionScheduleEntry>,
+    #[prost(message, repeated, tag = "21")]
+    pub schedule_models: ::prost::alloc::vec::Vec<ScheduleModel>,
+    #[prost(message, repeated, tag = "22")]
+    pub schedule_zones: ::prost::alloc::vec::Vec<ScheduleZoneRules>,
+}
+/// One schedule: the latest revision. `state` removed is a TOMBSTONE (the schedule is gone; its id is
+/// never reused). A paused or removed entry carries no assets.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct CollectionScheduleEntry {
+    #[prost(string, tag = "1")]
+    pub schedule_id: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "2")]
+    pub revision: u64,
+    /// config or facts.
+    #[prost(string, tag = "3")]
+    pub kind: ::prost::alloc::string::String,
+    /// active, paused or removed.
+    #[prost(string, tag = "4")]
+    pub state: ::prost::alloc::string::String,
+    /// 32 bytes: a model of schedule_models.
+    #[prost(bytes = "vec", tag = "5")]
+    pub model_sha256: ::prost::alloc::vec::Vec<u8>,
+    #[prost(string, tag = "6")]
+    pub flow: ::prost::alloc::string::String,
+    /// cron or interval.
+    #[prost(string, tag = "7")]
+    pub cadence: ::prost::alloc::string::String,
+    /// cron: five fields, evaluated in time_zone.
+    #[prost(string, tag = "8")]
+    pub cron_expression: ::prost::alloc::string::String,
+    /// cron: an IANA zone present in schedule_zones.
+    #[prost(string, tag = "9")]
+    pub time_zone: ::prost::alloc::string::String,
+    /// interval: slots are anchor + k * interval (UTC).
+    #[prost(uint32, tag = "10")]
+    pub interval_seconds: u32,
+    #[prost(int64, tag = "11")]
+    pub anchor_unix_seconds: i64,
+    /// No slot before this.
+    #[prost(int64, tag = "12")]
+    pub starts_at_unix_seconds: i64,
+    /// No slot at or after this; 0: none.
+    #[prost(int64, tag = "13")]
+    pub ends_at_unix_seconds: i64,
+    /// The revision exists from here: no slot at or before it.
+    #[prost(int64, tag = "14")]
+    pub effective_from_unix_seconds: i64,
+    /// The authorization of the administrator ends here (first second without).
+    #[prost(int64, tag = "15")]
+    pub authorized_until_unix_seconds: i64,
+    #[prost(message, repeated, tag = "16")]
+    pub assets: ::prost::alloc::vec::Vec<ScheduleAssetRef>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ScheduleAssetRef {
+    #[prost(string, tag = "1")]
+    pub asset_id: ::prost::alloc::string::String,
+    /// 32 bytes (the approved pin of a REST asset), or empty.
+    #[prost(bytes = "vec", tag = "2")]
+    pub rest_tls_sha256: ::prost::alloc::vec::Vec<u8>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ScheduleModel {
+    #[prost(bytes = "vec", tag = "1")]
+    pub sha256: ::prost::alloc::vec::Vec<u8>,
+    /// The canonical bytes of the published model; the AGENT checks them against sha256.
+    #[prost(bytes = "vec", tag = "2")]
+    pub canonical: ::prost::alloc::vec::Vec<u8>,
+}
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ScheduleZoneRules {
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(int64, tag = "2")]
+    pub valid_from_unix_seconds: i64,
+    #[prost(int64, tag = "3")]
+    pub valid_to_unix_seconds: i64,
+    /// From valid_from until the first transition.
+    #[prost(int32, tag = "4")]
+    pub initial_offset_seconds: i32,
+    #[prost(message, repeated, tag = "5")]
+    pub transitions: ::prost::alloc::vec::Vec<ZoneTransition>,
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ZoneTransition {
+    #[prost(int64, tag = "1")]
+    pub at_unix_seconds: i64,
+    /// In force from at (inclusive) to the next transition.
+    #[prost(int32, tag = "2")]
+    pub offset_seconds: i32,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct AssetAssignment {
@@ -477,6 +577,9 @@ pub struct JobAssignment {
     /// REST only: hex SHA-256 of the device certificate that anchors the trust.
     #[prost(string, tag = "12")]
     pub rest_tls_sha256: ::prost::alloc::string::String,
+    /// config.collect (empty means the same) or facts.collect (03-T14).
+    #[prost(string, tag = "13")]
+    pub kind: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct JobOffer {
@@ -573,6 +676,31 @@ pub struct ArtifactTicketGrant {
     pub token: ::prost::alloc::vec::Vec<u8>,
     #[prost(int64, tag = "5")]
     pub expires_at_unix_seconds: i64,
+}
+/// 03-T14. "I executed this occurrence of a schedule, from my signed package." Answered with a JobReply:
+/// OK carries the fencing token (and the lease) of the job the SERVER adopted it as; the AGENT then renews,
+/// uploads the artifacts and closes it as for any job of the SERVER. STALE: the occurrence is not one this
+/// AGENT may report (drop the local copy). UNAVAILABLE: try again later. The id is deterministic
+/// (organization, asset, schedule, revision, slot): see tarantula-contracts, schedule.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ScheduleOccurrenceClaim {
+    #[prost(bytes = "vec", tag = "1")]
+    pub organization_id: ::prost::alloc::vec::Vec<u8>,
+    /// 32 lowercase hexadecimals; also the id of the job.
+    #[prost(string, tag = "2")]
+    pub occurrence_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub schedule_id: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "4")]
+    pub revision: u64,
+    #[prost(string, tag = "5")]
+    pub asset_id: ::prost::alloc::string::String,
+    /// The slot (UTC).
+    #[prost(int64, tag = "6")]
+    pub scheduled_at_unix_seconds: i64,
+    /// Earlier slots coalesced into this execution.
+    #[prost(uint64, tag = "7")]
+    pub absorbed: u64,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]

@@ -110,6 +110,14 @@ pub enum Capability {
     /// Creating, changing, turning on, testing, running and deleting a Git export destination, and
     /// acknowledging a divergence: administrators only.
     GitExportManage,
+    /// Seeing the schedules of an organization (config and facts, with their status schedules for
+    /// administrators), their next run and the history of their executions (03-T14): every member.
+    ScheduleRead,
+    /// Creating, changing, pausing, resuming, running and removing collection schedules, and the
+    /// organization's maximum authorization (03-T14, P-40): administrators only. The act of the
+    /// administrator IS the authorization of the schedule (explicit validity, renewed by them); it never
+    /// comes from a grant of an operator and no write operation is schedulable.
+    ScheduleManage,
     DiscoveryRun,
     TerminalOpen,
     ChangeApply,
@@ -174,13 +182,15 @@ impl Capability {
             Self::GitExportRead => "git_export.read",
             Self::GitExportManage => "git_export.manage",
             Self::CollectionRun => "collection.run",
+            Self::ScheduleRead => "schedule.read",
+            Self::ScheduleManage => "schedule.manage",
             Self::DiscoveryRun => "discovery.run",
             Self::TerminalOpen => "terminal.open",
             Self::ChangeApply => "change.apply",
         }
     }
 
-    pub const ALL: [Capability; 35] = [
+    pub const ALL: [Capability; 37] = [
         Self::AssetRead,
         Self::AssetCreate,
         Self::AssetUpdate,
@@ -213,6 +223,8 @@ impl Capability {
         Self::GitExportRead,
         Self::GitExportManage,
         Self::CollectionRun,
+        Self::ScheduleRead,
+        Self::ScheduleManage,
         Self::DiscoveryRun,
         Self::TerminalOpen,
         Self::ChangeApply,
@@ -271,7 +283,7 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
         (
             _,
             AssetRead | SiteRead | AgentRead | TransportPolicyRead | ArtifactRead | RetentionRead
-            | CollectionRead,
+            | CollectionRead | ScheduleRead,
         ) => RoleRule::Allowed,
         (
             OrganizationAdministrator,
@@ -296,7 +308,8 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
             | ArtifactReadRaw
             | RetentionManage
             | GitExportRead
-            | GitExportManage,
+            | GitExportManage
+            | ScheduleManage,
         )
         | (Operator, AssetCreate | AssetUpdate) => RoleRule::Allowed,
         (Operator, AssetDelete | AssetRestore) => {

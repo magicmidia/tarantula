@@ -9,4 +9,5 @@ pub mod artifact {
 }
 
 pub mod renewal;
+pub mod schedule;
 pub mod status_event;

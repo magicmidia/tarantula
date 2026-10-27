@@ -447,6 +447,8 @@ fn parse_sections(
         || body.status_schedules.len() > MAX_STATUS_SCHEDULES
         || body.host_keys.len() > MAX_HOST_KEYS
         || body.credentials.len() > MAX_CREDENTIAL_REFERENCES
+        // 03-T14: the collection schedules, their models and zones have ceilings too.
+        || !crate::schedule::within_ceilings(body)
     {
         return Err(malformed());
     }
@@ -912,6 +914,16 @@ pub async fn load_view(store: &OrganizationStore) -> Result<Option<PackageView>,
 impl PackageView {
     pub fn summary(&self) -> PackageSummary {
         self.summary
+    }
+
+    /// O corpo assinado (as agendas de coleta saem dele; 03-T14).
+    pub fn body(&self) -> &OperationPackageBody {
+        &self.body
+    }
+
+    /// Quando o SERVER emitiu o pacote.
+    pub fn issued_at(&self) -> i64 {
+        self.body.issued_at_unix_seconds
     }
 
     pub fn is_assigned(&self, asset_id: &str) -> bool {

@@ -9,6 +9,7 @@
 //! and scopes; a third part ties the two: each endpoint's allowed set must equal its capability's
 //! row. Any cell failing blocks the wave.
 
+mod collection_support;
 mod common;
 mod org_fixture;
 
@@ -96,7 +97,7 @@ fn allowed(role: Role, capability: Capability) -> bool {
     let administrator = matches!(role, Global | GlobalGranted | OrgAdmin | OrgAdminGranted);
     match capability {
         AssetRead | SiteRead | AgentRead | TransportPolicyRead | ArtifactRead | RetentionRead
-        | CollectionRead => true,
+        | CollectionRead | ScheduleRead => true,
         AssetCreate | AssetUpdate => role != Reader,
         AssetDelete | AssetRestore => administrator || role == OperatorGranted,
         // Tags and site are what grants are scoped by, and the recycle bin lists everybody's
@@ -104,6 +105,8 @@ fn allowed(role: Role, capability: Capability) -> bool {
         AssetReclassify | AssetListDeleted => administrator,
         SiteManage | StatusScheduleManage | OperatorGrantManage | MembershipManage => administrator,
         PolicyManage | AuditRead | AgentManage | TransportPolicyManage => administrator,
+        // 03-T14 (P-40): the administrator's act authorizes a schedule; every member reads them.
+        ScheduleManage => administrator,
         // 03-T11 (P-14): raw and normalized configurations may hold secrets: administrators only.
         ArtifactReadRaw => administrator,
         // 03-T16: the retention deletes data: administrators only; every member reads the policy.
@@ -137,6 +140,8 @@ struct World {
     org_a: String,
     org_b: String,
     org_s: String,
+    /// A published model (03-T14: the schedules the matrix creates name it).
+    model: [u8; 32],
     people: BTreeMap<(Role, Cond), Option<Person>>,
 }
 
@@ -258,6 +263,7 @@ async fn world() -> Option<World> {
         tx.commit().await.expect("commit agent");
         agents.insert(org.clone(), agent);
     }
+    let model = collection_support::publish_model(&env, "ssh").await;
     env.set_org_status(&org_s, "suspended").await;
     let actor = grantors[&org_a].clone();
     Some(World {
@@ -268,6 +274,7 @@ async fn world() -> Option<World> {
         org_a,
         org_b,
         org_s,
+        model,
         people,
     })
 }
@@ -356,12 +363,29 @@ enum Endpoint {
     ListGitDestinations,
     PatchGitDestination,
     ListGitExports,
+    /// 03-T14: the schedules of collection. Every member reads; administrators write, pause and run.
+    ListCollectionSchedules,
+    GetCollectionSchedule,
+    CreateCollectionSchedule,
+    PauseCollectionSchedule,
+    RunCollectionSchedule,
+    ListScheduleExecutions,
+    GetSchedulePolicy,
+    PutSchedulePolicy,
 }
 
 const ENDPOINTS: &[Endpoint] = &[
     Endpoint::ListGitDestinations,
     Endpoint::PatchGitDestination,
     Endpoint::ListGitExports,
+    Endpoint::ListCollectionSchedules,
+    Endpoint::GetCollectionSchedule,
+    Endpoint::CreateCollectionSchedule,
+    Endpoint::PauseCollectionSchedule,
+    Endpoint::RunCollectionSchedule,
+    Endpoint::ListScheduleExecutions,
+    Endpoint::GetSchedulePolicy,
+    Endpoint::PutSchedulePolicy,
     Endpoint::GetRetentionPolicy,
     Endpoint::PutRetentionPolicy,
     Endpoint::GetRetentionEstimate,
@@ -486,6 +510,14 @@ impl Endpoint {
             Self::PutRetentionPolicy | Self::GetRetentionEstimate => Capability::RetentionManage,
             Self::ListGitDestinations | Self::ListGitExports => Capability::GitExportRead,
             Self::PatchGitDestination => Capability::GitExportManage,
+            Self::ListCollectionSchedules
+            | Self::GetCollectionSchedule
+            | Self::ListScheduleExecutions
+            | Self::GetSchedulePolicy => Capability::ScheduleRead,
+            Self::CreateCollectionSchedule
+            | Self::PauseCollectionSchedule
+            | Self::RunCollectionSchedule
+            | Self::PutSchedulePolicy => Capability::ScheduleManage,
             Self::ListOperatorGrants
             | Self::CreateOperatorGrant
             | Self::ListGrantLimits
@@ -588,6 +620,34 @@ async fn git_destination(env: &Env, org: &str) -> (String, i64) {
     .expect("destination fixture");
     tx.commit().await.expect("commit");
     found
+}
+
+/// A schedule of the organization (revision 1, active, an interval on a fresh usable asset),
+/// inserted as the organization's administrator would. Returns its id and revision.
+async fn fresh_schedule(world: &World, org: &str) -> (String, i64) {
+    let env = &world.env;
+    let asset = env.asset_with_ip(org).await;
+    let admin = &world.grantors[org];
+    let mut tx = env.owner_as(admin).await;
+    let id: String = sqlx::query_scalar(
+        "INSERT INTO tarantula.schedules(organization_id,kind,created_by) VALUES ($1,'config',$2) RETURNING id",
+    )
+    .bind(org)
+    .bind(admin)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("schedule fixture");
+    sqlx::query("INSERT INTO tarantula.schedule_revisions(organization_id,schedule_id,revision,name,state,model_sha256,flow,asset_id,cadence,interval_seconds,anchor_at,starts_at,authorized_by,authorized_at,authorized_until,changed_by) VALUES ($1,$2,1,'matrix','active',$3,'dump',$4,'interval',3600,date_trunc('second',clock_timestamp()),clock_timestamp(),$5,clock_timestamp(),clock_timestamp()+interval '1 hour',$5)")
+        .bind(org)
+        .bind(&id)
+        .bind(world.model.as_slice())
+        .bind(&asset)
+        .bind(admin)
+        .execute(&mut *tx)
+        .await
+        .expect("revision fixture");
+    tx.commit().await.expect("commit schedule");
+    (id, 1)
 }
 
 struct Call {
@@ -1056,6 +1116,84 @@ async fn call_for(world: &World, endpoint: Endpoint, org: &str) -> Call {
                     ("If-Match", format!("\"{revision}\"")),
                 ],
                 body: json!({"author_name": format!("matrix {}", common::random_hex())}),
+            }
+        }
+        Endpoint::ListCollectionSchedules => Call {
+            method: "GET",
+            uri: format!("{base}/schedules"),
+            headers: vec![],
+            body: Value::Null,
+        },
+        Endpoint::GetCollectionSchedule => {
+            let (id, _) = fresh_schedule(world, org).await;
+            Call {
+                method: "GET",
+                uri: format!("{base}/schedules/{id}"),
+                headers: vec![],
+                body: Value::Null,
+            }
+        }
+        Endpoint::ListScheduleExecutions => {
+            let (id, _) = fresh_schedule(world, org).await;
+            Call {
+                method: "GET",
+                uri: format!("{base}/schedules/{id}/executions"),
+                headers: vec![],
+                body: Value::Null,
+            }
+        }
+        Endpoint::CreateCollectionSchedule => {
+            let asset = env.asset_with_ip(org).await;
+            Call {
+                method: "POST",
+                uri: format!("{base}/schedules"),
+                headers: vec![idem("Idempotency-Key")],
+                body: json!({
+                    "name": "matrix", "kind": "config", "model_sha256": collection_support::hex(&world.model),
+                    "asset_id": asset, "valid_for_seconds": 3600,
+                    "cadence": {"type": "interval", "seconds": 3600},
+                }),
+            }
+        }
+        Endpoint::PauseCollectionSchedule => {
+            let (id, _) = fresh_schedule(world, org).await;
+            Call {
+                method: "POST",
+                uri: format!("{base}/schedules/{id}/pause"),
+                headers: vec![idem("Idempotency-Key"), ("If-Match", "\"1\"".to_owned())],
+                body: Value::Null,
+            }
+        }
+        Endpoint::RunCollectionSchedule => {
+            let (id, _) = fresh_schedule(world, org).await;
+            Call {
+                method: "POST",
+                uri: format!("{base}/schedules/{id}/run"),
+                headers: vec![idem("Idempotency-Key")],
+                body: Value::Null,
+            }
+        }
+        Endpoint::GetSchedulePolicy => Call {
+            method: "GET",
+            uri: format!("{base}/schedule-policy"),
+            headers: vec![],
+            body: Value::Null,
+        },
+        Endpoint::PutSchedulePolicy => {
+            let mut tx = env.owner().await;
+            let revision: i64 = sqlx::query_scalar("SELECT COALESCE((SELECT revision FROM tarantula.schedule_policy WHERE organization_id=$1),1)")
+                .bind(org)
+                .fetch_one(&mut *tx)
+                .await
+                .expect("schedule policy revision");
+            Call {
+                method: "PUT",
+                uri: format!("{base}/schedule-policy"),
+                headers: vec![
+                    idem("Idempotency-Key"),
+                    ("If-Match", format!("\"{revision}\"")),
+                ],
+                body: json!({"max_authorization_seconds": 7_776_000}),
             }
         }
         Endpoint::GetRetentionPolicy => Call {

@@ -43,7 +43,18 @@ use tarantula_contracts::{
     },
 };
 
-use crate::credential_delivery::{PackageSigner, valid_id};
+use crate::{
+    credential_delivery::{PackageSigner, valid_id},
+    schedules,
+};
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
+        .unwrap_or(0)
+}
 
 /// Validity of a package from its issue. Longer than the 30 days of offline autonomy (DEC-014) so a
 /// package issued just before an isolation outlives it, with a margin. Provisional: DEC-035 leaves the
@@ -163,9 +174,26 @@ impl OperationPackages {
         let snapshot: Snapshot =
             serde_json::from_str(&snapshot).map_err(|_| PackageError::Unavailable)?;
         let counts = snapshot.counts();
+        // 03-T14: the collection schedules of this AGENT (None when there are none: then the content,
+        // and so its hash, is exactly what it was before schedules existed).
+        let schedule_snapshot = schedules::package_snapshot(
+            &mut transaction,
+            agent,
+            session_epoch,
+            organization_id,
+            unix_now(),
+        )
+        .await
+        .map_err(unavailable)?;
         // The key id is part of the content: a key rotation is a new content, so the stored package
         // (signed with the previous key) is not served again.
         let mut hashed = serde_json::to_vec(&snapshot).map_err(|_| PackageError::Unavailable)?;
+        if let Some(schedule_snapshot) = &schedule_snapshot {
+            hashed.extend_from_slice(b"\0collection-schedules\0");
+            hashed.extend(
+                serde_json::to_vec(schedule_snapshot).map_err(|_| PackageError::Unavailable)?,
+            );
+        }
         hashed.extend_from_slice(&self.key_id);
         let content_sha256 = digest(&SHA256, &hashed);
         let reservation: Reservation = sqlx::query_as(
@@ -202,8 +230,24 @@ impl OperationPackages {
                 ) else {
                     return Err(PackageError::Unavailable);
                 };
+                let sections = match &schedule_snapshot {
+                    Some(documents) => {
+                        let models = schedules::load_models(&mut transaction, documents)
+                            .await
+                            .map_err(unavailable)?;
+                        Some((documents.clone(), models))
+                    }
+                    None => None,
+                };
                 let sized = snapshot.check_limits().and_then(|()| {
-                    snapshot.into_body(agent, organization_id, revision, issued, valid_until)
+                    snapshot.into_body(
+                        agent,
+                        organization_id,
+                        revision,
+                        issued,
+                        valid_until,
+                        sections,
+                    )
                 });
                 let body = match sized {
                     Ok(body) => body,
@@ -450,8 +494,26 @@ impl Snapshot {
         revision: u64,
         issued_at: i64,
         valid_until: i64,
+        schedule_sections: Option<(
+            schedules::ScheduleSnapshot,
+            std::collections::BTreeMap<String, Vec<u8>>,
+        )>,
     ) -> Result<Vec<u8>, SizeError> {
         let invalid = |_| SizeError::Other(PackageError::Unavailable);
+        let sections = match schedule_sections {
+            Some((documents, models)) => Some(documents.into_sections(&models).map_err(
+                |error| match error {
+                    schedules::SectionsError::TooLarge => SizeError::TooLarge {
+                        kind: "items",
+                        body_bytes: 0,
+                    },
+                    schedules::SectionsError::Invalid => {
+                        SizeError::Other(PackageError::Unavailable)
+                    }
+                },
+            )?),
+            None => None,
+        };
         let expiration_policy = match self.expiration_policy.as_str() {
             "affected_operations" => ExpirationPolicy::AffectedOperations,
             "organization" => ExpirationPolicy::Organization,
@@ -522,6 +584,15 @@ impl Snapshot {
                     })
                 })
                 .collect::<Result<Vec<_>, SizeError>>()?,
+            collection_schedules: sections
+                .as_ref()
+                .map(|sections| sections.entries.clone())
+                .unwrap_or_default(),
+            schedule_models: sections
+                .as_ref()
+                .map(|sections| sections.models.clone())
+                .unwrap_or_default(),
+            schedule_zones: sections.map(|sections| sections.zones).unwrap_or_default(),
         };
         let bytes = encode_body(&body);
         if bytes.len() > MAX_BODY_BYTES {
@@ -564,7 +635,7 @@ mod tests {
     fn the_body_carries_the_destination_and_the_policy_and_refuses_an_unknown_policy() {
         let agent = [7_u8; AGENT_ID_LEN];
         let bytes = snapshot("organization")
-            .into_body(&agent, "org-a", 5, 100, 200)
+            .into_body(&agent, "org-a", 5, 100, 200, None)
             .expect("body");
         let body =
             tarantula_contracts::operation_package::codec::decode_body(&bytes).expect("decode");
@@ -578,7 +649,7 @@ mod tests {
         );
         assert!(
             snapshot("everything")
-                .into_body(&agent, "org-a", 5, 100, 200)
+                .into_body(&agent, "org-a", 5, 100, 200, None)
                 .is_err()
         );
     }
@@ -649,8 +720,31 @@ mod tests {
                 .collect(),
         };
         assert!(full.check_limits().is_ok());
+        // 03-T14: the collection schedules at their own caps as well (300 entries, 6 000 asset
+        // references, 16 models of 48 KiB, 16 zones of 128 transitions), identifiers at 64 characters.
+        let model_hash = "ab".repeat(32);
+        let documents: schedules::ScheduleSnapshot = serde_json::from_value(serde_json::json!({
+            "schedules": (0..300).map(|_| serde_json::json!({
+                "schedule_id": id, "revision": 1, "kind": "config", "state": "active",
+                "model_sha256": model_hash, "flow": "f", "cadence": "cron",
+                "cron_expression": "*/5 * * * *", "time_zone": "America/Argentina/ComodRivadavia",
+                "interval_seconds": 0, "anchor_unix": 0, "starts_unix": 0, "ends_unix": 0,
+                "effective_from_unix": 0, "authorized_until_unix": 1_900_000_000,
+                "assets": (0..20).map(|_| serde_json::json!({"asset_id": id, "rest_tls_sha256": model_hash})).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+            "models": (0..16).map(|index| format!("{index:064x}")).collect::<Vec<_>>(),
+            "zones": (0..16).map(|_| serde_json::json!({
+                "name": "America/Argentina/ComodRivadavia", "valid_from": 0, "valid_to": 1_000_000,
+                "initial_offset": -10_800,
+                "transitions": (1..=128).map(|step| serde_json::json!([step, -10_800])).collect::<Vec<_>>(),
+            })).collect::<Vec<_>>(),
+        }))
+        .expect("the schedule document");
+        let models = (0..16)
+            .map(|index| (format!("{index:064x}"), vec![0x7b_u8; 48 * 1024]))
+            .collect();
         let agent = [7_u8; AGENT_ID_LEN];
-        match full.into_body(&agent, &id, 1, 100, 200) {
+        match full.into_body(&agent, &id, 1, 100, 200, Some((documents, models))) {
             Err(SizeError::TooLarge { kind, body_bytes }) => {
                 assert_eq!(kind, "bytes");
                 assert!(body_bytes > MAX_BODY_BYTES);

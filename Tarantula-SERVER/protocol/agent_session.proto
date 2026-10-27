@@ -25,6 +25,9 @@ message AgentFrame {
     JobProgress job_progress = 22;
     JobFinish job_finish = 23;
     ArtifactTicketRequest artifact_ticket_request = 24;
+    // 03-T14 (still protocol 1.4, unreleased): the AGENT reports an occurrence of a schedule it executed
+    // from its signed package, possibly while the SERVER was absent. Numbers from 40.
+    ScheduleOccurrenceClaim schedule_claim = 40;
   }
 }
 
@@ -242,6 +245,57 @@ message OperationPackageBody {
   repeated StatusScheduleAssignment status_schedules = 10; // Active and revoked (tombstones), by schedule id.
   repeated HostKeyEntry host_keys = 11; // Approved and revoked SSH host keys of the assigned assets.
   repeated CredentialReference credentials = 12; // Which profiles an asset uses; never a secret.
+  // 03-T14 (additive; numbers from 20): the collection schedules (config and facts) this AGENT runs by
+  // itself for the assets it serves, the published models they name and the offsets of the time
+  // zones of their cron expressions over the window of the package. The SERVER evaluates the very
+  // same slots (tarantula-contracts, schedule).
+  repeated CollectionScheduleEntry collection_schedules = 20;
+  repeated ScheduleModel schedule_models = 21;
+  repeated ScheduleZoneRules schedule_zones = 22;
+}
+
+// One schedule: the latest revision. `state` removed is a TOMBSTONE (the schedule is gone; its id is
+// never reused). A paused or removed entry carries no assets.
+message CollectionScheduleEntry {
+  string schedule_id = 1;
+  uint64 revision = 2;
+  string kind = 3; // config or facts.
+  string state = 4; // active, paused or removed.
+  bytes model_sha256 = 5; // 32 bytes: a model of schedule_models.
+  string flow = 6;
+  string cadence = 7; // cron or interval.
+  string cron_expression = 8; // cron: five fields, evaluated in time_zone.
+  string time_zone = 9; // cron: an IANA zone present in schedule_zones.
+  uint32 interval_seconds = 10; // interval: slots are anchor + k * interval (UTC).
+  int64 anchor_unix_seconds = 11;
+  int64 starts_at_unix_seconds = 12; // No slot before this.
+  int64 ends_at_unix_seconds = 13; // No slot at or after this; 0: none.
+  int64 effective_from_unix_seconds = 14; // The revision exists from here: no slot at or before it.
+  int64 authorized_until_unix_seconds = 15; // The authorization of the administrator ends here (first second without).
+  repeated ScheduleAssetRef assets = 16;
+}
+
+message ScheduleAssetRef {
+  string asset_id = 1;
+  bytes rest_tls_sha256 = 2; // 32 bytes (the approved pin of a REST asset), or empty.
+}
+
+message ScheduleModel {
+  bytes sha256 = 1;
+  bytes canonical = 2; // The canonical bytes of the published model; the AGENT checks them against sha256.
+}
+
+message ScheduleZoneRules {
+  string name = 1;
+  int64 valid_from_unix_seconds = 2;
+  int64 valid_to_unix_seconds = 3;
+  int32 initial_offset_seconds = 4; // From valid_from until the first transition.
+  repeated ZoneTransition transitions = 5;
+}
+
+message ZoneTransition {
+  int64 at_unix_seconds = 1;
+  int32 offset_seconds = 2; // In force from at (inclusive) to the next transition.
 }
 
 message AssetAssignment {
@@ -301,6 +355,7 @@ message JobAssignment {
   string host = 10; // The management address of the asset (inventory); never read from the equipment.
   uint32 port = 11; // 0: the port of the model's transport, or the protocol default.
   string rest_tls_sha256 = 12; // REST only: hex SHA-256 of the device certificate that anchors the trust.
+  string kind = 13; // config.collect (empty means the same) or facts.collect (03-T14).
 }
 
 message JobOffer {
@@ -380,4 +435,19 @@ message ArtifactTicketGrant {
   string representation = 3;
   bytes token = 4; // 32 bytes: the secret of the upload ticket (the SERVER keeps only its SHA-256).
   int64 expires_at_unix_seconds = 5;
+}
+
+// 03-T14. "I executed this occurrence of a schedule, from my signed package." Answered with a JobReply:
+// OK carries the fencing token (and the lease) of the job the SERVER adopted it as; the AGENT then renews,
+// uploads the artifacts and closes it as for any job of the SERVER. STALE: the occurrence is not one this
+// AGENT may report (drop the local copy). UNAVAILABLE: try again later. The id is deterministic
+// (organization, asset, schedule, revision, slot): see tarantula-contracts, schedule.
+message ScheduleOccurrenceClaim {
+  bytes organization_id = 1;
+  string occurrence_id = 2; // 32 lowercase hexadecimals; also the id of the job.
+  string schedule_id = 3;
+  uint64 revision = 4;
+  string asset_id = 5;
+  int64 scheduled_at_unix_seconds = 6; // The slot (UTC).
+  uint64 absorbed = 7; // Earlier slots coalesced into this execution.
 }

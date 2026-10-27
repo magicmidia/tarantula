@@ -14,6 +14,7 @@ pub mod nts_time;
 pub mod package;
 pub mod renewal;
 pub mod runtime;
+pub mod schedule;
 pub mod session;
 pub mod spool;
 pub mod status_probe;

@@ -100,6 +100,10 @@ fn label(capability: Capability) -> &'static str {
         Capability::GitExportManage => {
             "Gerenciar a exportação Git de configurações (destinos, execução e divergência)"
         }
+        Capability::ScheduleRead => "Consultar agendas de coleta e o histórico de execuções",
+        Capability::ScheduleManage => {
+            "Gerenciar agendas de coleta (criar, pausar, executar agora, remover e autorizar)"
+        }
         Capability::DiscoveryRun => "Iniciar descoberta",
         Capability::TerminalOpen => "Abrir terminal remoto",
         Capability::ChangeApply => "Aplicar mudanças",
