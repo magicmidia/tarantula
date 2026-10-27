@@ -2413,6 +2413,106 @@ paths:
         '413': { $ref: '#/components/responses/Problem' }
         '428': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/assets/{assetId}/rest-trust:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: assetId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getAssetRestTrust
+      summary: The TLS anchor of a REST asset (03-T13)
+      description: >-
+        Administrators only (`host_key.read`). The SHA-256 of the device certificate that the AGENT must
+        see before it hands a credential to the REST interface of the asset, bound to the management
+        address it was approved for. `404` when the asset has none. A revoked anchor is still shown, with
+        the reason (`administrator` or `management_ip_changed`). A global administrator reading without a
+        vinculo leaves `asset.rest_trust.read` (DEC-105).
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The anchor.
+          headers:
+            ETag: { schema: { type: string, example: '"1"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AssetRestTrust' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    put:
+      operationId: setAssetRestTrust
+      summary: Approve the TLS anchor of a REST asset (03-T13)
+      description: >-
+        Administrators only (`host_key.manage`). The anchor is DATA OF THE ASSET: a collection request
+        cannot carry it and an operator cannot set it. It is bound to the management address that stands
+        when it is approved (`422 asset_without_address` when there is none), and any change of that
+        address, by whoever edits the asset, revokes it (audit `asset.rest_trust.revoked`); the
+        administrator approves again. Without `If-Match` it creates (`201`; `428` when one exists, even a
+        revoked one); with it, it replaces or approves again (`412` when the revision is stale). The
+        acting administrator is recorded from the session. Audit `asset.rest_trust.updated`. An asset
+        without an approved anchor gets none: its REST job fails early with `rest_trust_missing`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { name: If-Match, in: header, required: false, schema: { type: string }, description: 'The revision (ETag) of the anchor being replaced; absent to create.' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AssetRestTrustInput' }
+      responses:
+        '200':
+          description: Replaced or approved again; the revision is incremented.
+          headers:
+            ETag: { schema: { type: string, example: '"2"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AssetRestTrust' }
+        '201':
+          description: Created.
+          headers:
+            ETag: { schema: { type: string, example: '"1"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AssetRestTrust' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    delete:
+      operationId: revokeAssetRestTrust
+      summary: Revoke the TLS anchor of a REST asset (03-T13)
+      description: >-
+        Administrators only (`host_key.manage`). The anchor stays as history (`state = revoked`,
+        `revoked_reason = administrator`) and no credential goes to the REST interface of the asset until
+        a new one is approved. `409 rest_trust_revoked` when it is already revoked. Audit
+        `asset.rest_trust.revoked`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      responses:
+        '200':
+          description: Revoked; the revision is incremented.
+          headers:
+            ETag: { schema: { type: string, example: '"2"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AssetRestTrust' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
   /organizations/{organizationId}/agents:
     parameters:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
@@ -3291,14 +3391,15 @@ paths:
         jobs (`409 too_many_open_jobs`, with `limit`). The model is named by its SHA-256
         (`422 model_not_found`/`model_invalid`); `flow` defaults to the first `config.collect` flow of the
         model's transports in their order of preference (`422 flow_not_collectable`/`no_collect_flow`);
-        SNMP flows are not run yet (`422 transport_unsupported`); REST needs `rest_tls_sha256`, the
-        SHA-256 of the device certificate (`400 errors.rest_tls_sha256 = required`, `only_for_rest`);
-        Telnet needs the switch of the organization and the one of the asset (`422 telnet_not_enabled`
+        SNMP flows are not run yet (`422 transport_unsupported`); a REST job is accepted without any
+        anchor in the body: the AGENT is given the anchor of the ASSET, and an asset without an approved
+        one fails early with `rest_trust_missing`; Telnet needs the switch of the organization and the one of the asset (`422 telnet_not_enabled`
         for a single asset, left out of a batch). An asset that already has an open collection answers
         `409 collection_in_progress` (a batch leaves it out); assets that are decommissioned or have no
         management address are `422 asset_unavailable` (left out of a batch); a batch where nothing is
         left is `409 nothing_to_collect` with the counts. `excluded` counts what a batch left out. The
-        same Idempotency-Key and body return the same receipt; the key with another body is `409`.
+        same Idempotency-Key and body return the same receipt, even after the grant ended (the retry of a
+        request that was accepted creates nothing); the key with another body is `409`.
       security: [{ bearerAuth: [] }]
       parameters:
         - { $ref: '#/components/parameters/IdempotencyKey' }
@@ -4105,6 +4206,25 @@ components:
       required: [state]
       properties:
         state: { type: string, enum: [approved, revoked] }
+    AssetRestTrust:
+      type: object
+      required: [asset_id, certificate_sha256, state, bound_ip, approved_by, approved_at_unix_seconds, revoked_reason, revoked_at_unix_seconds, revision]
+      properties:
+        asset_id: { type: string }
+        certificate_sha256: { type: string, pattern: '^[0-9a-f]{64}$', description: SHA-256 of the DER certificate the device presents (a pin; no CA is trusted). }
+        state: { type: string, enum: [approved, revoked] }
+        bound_ip: { type: string, description: The management address the anchor was approved for. }
+        approved_by: { type: string, description: User id of the administrator who approved. }
+        approved_at_unix_seconds: { type: integer }
+        revoked_reason: { type: [string, 'null'], enum: [administrator, management_ip_changed, null] }
+        revoked_at_unix_seconds: { type: [integer, 'null'] }
+        revision: { type: integer, minimum: 1 }
+    AssetRestTrustInput:
+      type: object
+      additionalProperties: false
+      required: [certificate_sha256]
+      properties:
+        certificate_sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
     Agent:
       type: object
       required: [id, organization_id, label, binding_status, identity_status, bound_at_unix_seconds, binding_revoked_at_unix_seconds, presence, reported, revision]
@@ -4479,9 +4599,10 @@ components:
         flow: { type: string, minLength: 1, maxLength: 64 }
         asset_id: { type: string, minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9_-]+$' }
         filter: { $ref: '#/components/schemas/CollectionFilter' }
-        port: { type: integer, minimum: 1, maximum: 65535, description: Overrides the port of the model's transport. }
-        rest_tls_sha256: { type: string, pattern: '^[0-9a-f]{64}$', description: REST only. SHA-256 of the device certificate that anchors the TLS trust. }
-      description: Exactly one of `asset_id` or `filter`.
+      description: >-
+        Exactly one of `asset_id` or `filter`. There is no port and no TLS anchor here: the port is the
+        model's (or the protocol default) and the anchor of a REST asset is data of the asset set by an
+        administrator (`PUT .../rest-trust`); a body that carries either is refused.
     CollectionFilter:
       type: object
       additionalProperties: false
@@ -4568,7 +4689,7 @@ components:
         cancel_requested: { type: boolean }
         result_code: { type: [string, 'null'] }
         failure_code: { type: [string, 'null'] }
-        closed_reason: { type: [string, 'null'], description: Why the SERVER (not a person) closed the job; `authorization_expired`. }
+        closed_reason: { type: [string, 'null'], description: 'Why the SERVER (not a person) closed the job: `authorization_expired` (it never started in time) or `cancel_unanswered` (a cancellation was asked and the AGENT never answered before the lease ended).' }
         waiting_reason:
           type: [string, 'null']
           enum: [no_agent_assigned, agent_offline, awaiting_agent, organization_suspended, asset_unavailable, needs_decision, null]

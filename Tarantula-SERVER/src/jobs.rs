@@ -86,10 +86,14 @@ pub enum JobError {
     /// The fencing token or the holder is not the current one: a newer dispatch took over.
     StaleLease,
     LeaseExpired,
+    /// The authorization the job was accepted with ended: it is never started after it (03-T13).
+    AuthorizationExpired,
     /// A cancellation was requested: close it with `confirm_cancel` instead.
     CancelRequested,
     /// The database refused (row-level security or the state-machine guard).
     Refused,
+    /// A unique rule said no (an asset with an open collection already has one).
+    Conflict,
     Database,
 }
 
@@ -103,8 +107,10 @@ impl std::fmt::Display for JobError {
             }
             Self::StaleLease => write!(f, "the lease or fencing token is no longer current"),
             Self::LeaseExpired => write!(f, "the lease expired"),
+            Self::AuthorizationExpired => write!(f, "the authorization of the job ended"),
             Self::CancelRequested => write!(f, "a cancellation was requested for this job"),
             Self::Refused => write!(f, "refused by the database"),
+            Self::Conflict => write!(f, "a unique rule refused the job"),
             Self::Database => write!(f, "the job could not be read or written"),
         }
     }
@@ -118,6 +124,19 @@ pub(crate) fn database(error: &sqlx::Error) -> JobError {
             JobError::Refused
         }
         _ => JobError::Database,
+    }
+}
+
+/// The unique index of open collections is the ONLY failure of an insert that means "somebody was
+/// faster"; every other one is the database being unavailable or refusing.
+pub(crate) const ONE_OPEN_COLLECTION: &str = "jobs_one_open_collection_per_asset";
+
+pub(crate) fn database_for_insert(error: &sqlx::Error) -> JobError {
+    match error {
+        sqlx::Error::Database(database) if database.constraint() == Some(ONE_OPEN_COLLECTION) => {
+            JobError::Conflict
+        }
+        other => database(other),
     }
 }
 
@@ -486,7 +505,7 @@ async fn fenced(
             Step::Start => (
                 fenced_sql!(
                     "state='running'",
-                    "state='dispatched' AND lease_expires_at>clock_timestamp() AND cancel_requested_at IS NULL"
+                    "state='dispatched' AND lease_expires_at>clock_timestamp() AND cancel_requested_at IS NULL AND (asset_id IS NULL OR authorized_until>clock_timestamp())"
                 ),
                 None,
                 None,
@@ -688,14 +707,47 @@ pub async fn mark_uncertain_expired(
     organization_id: &str,
     job_id: &str,
 ) -> Result<(), JobError> {
-    let moved: Option<Moved> = sqlx::query_as(
+    uncertain_by(
+        transaction,
+        organization_id,
+        job_id,
         "UPDATE tarantula.jobs SET state='uncertain', lease_holder=NULL, lease_expires_at=NULL WHERE organization_id=$1 AND id=$2 AND state='running' AND lease_expires_at<=clock_timestamp() RETURNING attempt,fencing_token",
+        "lease_expired",
     )
-    .bind(organization_id)
-    .bind(job_id)
-    .fetch_optional(&mut **transaction)
     .await
-    .map_err(|error| database(&error))?;
+}
+
+/// A running collection that went past the ceiling of a run (`max_collection_job_seconds`), whatever
+/// its lease says: the holder may still be acting, so it is uncertain too, and the retry waits for the
+/// lease (`retry_not_before`).
+pub async fn mark_uncertain_overdue(
+    transaction: &mut Transaction<'_, Postgres>,
+    organization_id: &str,
+    job_id: &str,
+) -> Result<(), JobError> {
+    uncertain_by(
+        transaction,
+        organization_id,
+        job_id,
+        "UPDATE tarantula.jobs SET state='uncertain', lease_holder=NULL, lease_expires_at=NULL WHERE organization_id=$1 AND id=$2 AND state='running' AND asset_id IS NOT NULL AND started_at<=clock_timestamp()-make_interval(secs=>tarantula.max_collection_job_seconds()) RETURNING attempt,fencing_token",
+        "max_duration",
+    )
+    .await
+}
+
+async fn uncertain_by(
+    transaction: &mut Transaction<'_, Postgres>,
+    organization_id: &str,
+    job_id: &str,
+    sql: &'static str,
+    evidence: &str,
+) -> Result<(), JobError> {
+    let moved: Option<Moved> = sqlx::query_as(sql)
+        .bind(organization_id)
+        .bind(job_id)
+        .fetch_optional(&mut **transaction)
+        .await
+        .map_err(|error| database(&error))?;
     let Some((attempt, token)) = moved else {
         // A running job whose lease is still alive answers `InvalidTransition(Running)`: not uncertain yet.
         return Err(
@@ -708,7 +760,7 @@ pub async fn mark_uncertain_expired(
         None,
         "job.uncertain",
         "completed",
-        json!({"job_id": job_id, "evidence": "lease_expired"}),
+        json!({"job_id": job_id, "evidence": evidence}),
     )
     .await?;
     emit(
@@ -720,6 +772,72 @@ pub async fn mark_uncertain_expired(
         token,
     )
     .await
+}
+
+/// How the late report of an uncertain job closes it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LateOutcome {
+    Completed,
+    Failed,
+}
+
+/// A late report: who sends it (the AGENT of the authenticated session), what it says.
+pub struct LateReport<'a> {
+    pub job_id: &'a str,
+    pub agent_id: &'a [u8],
+    pub epoch: i64,
+    /// The token of the one execution the job had.
+    pub fencing_token: i64,
+    pub outcome: LateOutcome,
+    /// The failure code (`LateOutcome::Failed` only).
+    pub failure_code: &'a str,
+}
+
+/// The late report (03-T13, M4): the AGENT that ran a collection, with the fencing token of that one
+/// execution, closes the job the supervisor made uncertain while it was away. `Ok(false)`: not its
+/// job to close (another AGENT or token, not uncertain, already decided by a person). Nothing is
+/// repeated and no person is recorded; the door is one SQL routine that runs as the owner.
+pub async fn accept_late_report(
+    transaction: &mut Transaction<'_, Postgres>,
+    organization_id: &str,
+    report: &LateReport<'_>,
+) -> Result<bool, JobError> {
+    if report.outcome == LateOutcome::Failed && !is_code(report.failure_code) {
+        return Err(JobError::Invalid("failure_code"));
+    }
+    let moved: Option<Moved> = sqlx::query_as(
+        "SELECT out_attempt,out_token FROM tarantula.accept_late_job_report($1,$2,$3,$4,$5,$6,$7)",
+    )
+    .bind(report.agent_id)
+    .bind(report.epoch)
+    .bind(organization_id)
+    .bind(report.job_id)
+    .bind(report.fencing_token)
+    .bind(match report.outcome {
+        LateOutcome::Completed => "completed",
+        LateOutcome::Failed => "failed",
+    })
+    .bind(report.failure_code)
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(|error| database(&error))?;
+    let Some((attempt, token)) = moved else {
+        return Ok(false);
+    };
+    let event = match report.outcome {
+        LateOutcome::Completed => "job.completed",
+        LateOutcome::Failed => "job.failed",
+    };
+    emit(
+        transaction,
+        organization_id,
+        report.job_id,
+        event,
+        attempt,
+        token,
+    )
+    .await?;
+    Ok(true)
 }
 
 /// Closes a requested cancellation as the holder (the work stopped).
@@ -890,6 +1008,24 @@ pub(crate) async fn read_state(
     .map_err(|error| database(&error))
 }
 
+/// A collection job whose authorization (the window of its grant) is over.
+async fn authorization_ended(
+    transaction: &mut Transaction<'_, Postgres>,
+    organization_id: &str,
+    job_id: &str,
+) -> bool {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT COALESCE(authorized_until<=clock_timestamp(),false) FROM tarantula.jobs WHERE organization_id=$1 AND id=$2",
+    )
+    .bind(organization_id)
+    .bind(job_id)
+    .fetch_optional(&mut **transaction)
+    .await
+    .ok()
+    .flatten()
+    .unwrap_or(false)
+}
+
 async fn diagnose_unfenced(
     transaction: &mut Transaction<'_, Postgres>,
     organization_id: &str,
@@ -931,6 +1067,10 @@ async fn diagnose_fenced(
                 || holder.as_deref() != Some(lease.holder.as_str())
             {
                 JobError::StaleLease
+            } else if matches!(step, Step::Start)
+                && authorization_ended(transaction, organization_id, job_id).await
+            {
+                JobError::AuthorizationExpired
             } else if step.needs_live_lease() && expired {
                 JobError::LeaseExpired
             } else if matches!(step, Step::Start) && cancel_requested {
