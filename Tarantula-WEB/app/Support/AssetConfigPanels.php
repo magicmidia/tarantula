@@ -44,7 +44,8 @@ final class AssetConfigPanels
 
     public static function tab(mixed $value): string
     {
-        return is_string($value) && in_array($value, self::TABS, true) ? $value : 'cadastro';
+        // As abas de operação (Coleta, Segurança; AssetOperationsPanels) são lidas por outra classe: aqui só ficam válidas.
+        return is_string($value) && in_array($value, [...self::TABS, ...AssetOperationsPanels::TABS], true) ? $value : 'cadastro';
     }
 
     /**
@@ -61,7 +62,7 @@ final class AssetConfigPanels
             'configuration' => null, 'versions' => null, 'content' => null, 'facts' => null, 'diff' => null,
         ];
         $asset = $this->orgBase.'/assets/'.rawurlencode($this->assetId);
-        if ($tab === 'cadastro') {
+        if ($tab === 'cadastro' || in_array($tab, AssetOperationsPanels::TABS, true)) {
             return $props;
         }
         $reads = ['configuration' => $asset.'/configuration'];

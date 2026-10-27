@@ -2,6 +2,7 @@
 
 use App\Http\Controllers\AgentEnrollmentController;
 use App\Http\Controllers\AssetController;
+use App\Http\Controllers\AssetOperationsController;
 use App\Http\Controllers\AuditController;
 use App\Http\Controllers\ChangelogController;
 use App\Http\Controllers\InstanceController;
@@ -99,4 +100,22 @@ Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->
     Route::get('/organizations/{organizationId}/activity', [AuditController::class, 'organization'])->name('organizations.activity.index');
     Route::get('/changelog', [ChangelogController::class, 'index'])->name('changelog.index');
     Route::post('/organizations/{organizationId}/assets/import', [AssetController::class, 'import'])->name('organizations.assets.import');
+});
+
+// --- V3 (trilha WEB V3: operações no detalhe do dispositivo; 03-T20/T21). Bloco próprio, no fim, para a integração. ---
+foreach (['collectionId', 'hostKeyId', 'linkedCredentialId'] as $parameter) {
+    Route::pattern($parameter, '[A-Za-z0-9][A-Za-z0-9._-]{0,63}');
+}
+Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->prefix('/organizations/{organizationId}')->group(function (): void {
+    Route::get('/assets/{assetId}/collections', [AssetOperationsController::class, 'collections'])->name('organizations.assets.collections.index');
+    Route::post('/assets/{assetId}/collections', [AssetOperationsController::class, 'collect'])->name('organizations.assets.collections.store');
+    Route::post('/assets/{assetId}/collections/{collectionId}/cancel', [AssetOperationsController::class, 'cancel'])->name('organizations.assets.collections.cancel');
+    Route::post('/assets/{assetId}/host-keys', [AssetOperationsController::class, 'registerHostKey'])->name('organizations.assets.host-keys.store');
+    Route::patch('/assets/{assetId}/host-keys/{hostKeyId}', [AssetOperationsController::class, 'decideHostKey'])->name('organizations.assets.host-keys.update');
+    Route::put('/assets/{assetId}/rest-trust', [AssetOperationsController::class, 'setRestTrust'])->name('organizations.assets.rest-trust.update');
+    Route::delete('/assets/{assetId}/rest-trust', [AssetOperationsController::class, 'revokeRestTrust'])->name('organizations.assets.rest-trust.destroy');
+    Route::put('/assets/{assetId}/organization-transport-policy', [AssetOperationsController::class, 'setOrganizationTransport'])->name('organizations.assets.org-transport.update');
+    Route::patch('/assets/{assetId}/transport-policy', [AssetOperationsController::class, 'setAssetTransport'])->name('organizations.assets.transport.update');
+    Route::post('/assets/{assetId}/credentials', [AssetOperationsController::class, 'linkCredential'])->name('organizations.assets.credentials.store');
+    Route::delete('/assets/{assetId}/credentials/{linkedCredentialId}', [AssetOperationsController::class, 'unlinkCredential'])->name('organizations.assets.credentials.destroy');
 });
