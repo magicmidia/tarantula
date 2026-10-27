@@ -4,6 +4,7 @@ use tokio::time::MissedTickBehavior;
 use zeroize::Zeroizing;
 
 use crate::{
+    jobs::JobSync,
     key_provider::ClientTlsIdentity,
     nts_time::NtsTimeSource,
     renewal::{IdentityManager, RENEWAL_RETRY},
@@ -13,6 +14,9 @@ use crate::{
 };
 
 const SYNC_TIMEOUT: Duration = Duration::from_secs(30);
+/// With jobs a session also uploads artifacts and asks credentials: more room, still bounded (every
+/// step is resumable, a session cut short loses nothing).
+const SYNC_TIMEOUT_WITH_JOBS: Duration = Duration::from_secs(120);
 
 #[derive(Debug)]
 pub enum AgentRuntimeError {
@@ -267,6 +271,7 @@ where
         boot_id,
         enrollment_token,
         None,
+        None,
         sync_interval,
         shutdown,
         observe,
@@ -288,6 +293,7 @@ pub async fn run_sync_service_with_packages<F>(
     boot_id: [u8; 16],
     mut enrollment_token: Option<Zeroizing<Vec<u8>>>,
     packages: Option<PackageSync>,
+    jobs: Option<JobSync>,
     sync_interval: Duration,
     mut shutdown: tokio::sync::watch::Receiver<bool>,
     mut observe: F,
@@ -327,6 +333,7 @@ where
                     boot_id,
                     &mut enrollment_token,
                     &packages,
+                    &jobs,
                 ).await;
                 for (organization, outcome) in outcomes {
                     observe(&organization, outcome);
@@ -347,6 +354,7 @@ async fn sync_round(
     boot_id: [u8; 16],
     enrollment_token: &mut Option<Zeroizing<Vec<u8>>>,
     packages: &Option<PackageSync>,
+    jobs: &Option<JobSync>,
 ) -> Vec<(String, SyncOutcome)> {
     // Certificado de renovacao ja recebido: a primeira tentativa e com ELE. Aceito numa sessao, vira
     // a identidade instalada; recusado, a antiga segue em uso na mesma rodada.
@@ -363,6 +371,7 @@ async fn sync_round(
             boot_id,
             enrollment_token,
             packages,
+            jobs,
         )
         .await;
         // Aceita pelo SERVER, a folha nova JA foi usada (a antiga passa a `superseded` la): troca
@@ -389,6 +398,7 @@ async fn sync_round(
                 boot_id,
                 enrollment_token,
                 packages,
+                jobs,
             )
             .await
             .0
@@ -443,10 +453,16 @@ async fn attempt(
     boot_id: [u8; 16],
     enrollment_token: &Option<Zeroizing<Vec<u8>>>,
     packages: &Option<PackageSync>,
+    jobs: &Option<JobSync>,
 ) -> (Result<Vec<StoreSync>, AgentSyncError>, bool) {
     let accepted = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let flag = Arc::clone(&accepted);
-    let result = tokio::time::timeout(SYNC_TIMEOUT, async move {
+    let timeout = if jobs.is_some() {
+        SYNC_TIMEOUT_WITH_JOBS
+    } else {
+        SYNC_TIMEOUT
+    };
+    let result = tokio::time::timeout(timeout, async move {
         let mut client = AgentSyncClient::connect_mtls_with_identity(
             server_uri,
             root_certificate_pem,
@@ -462,6 +478,9 @@ async fn attempt(
         }
         if let Some(packages) = packages {
             client = client.with_package_sync(packages.clone());
+            if let Some(jobs) = jobs {
+                client = client.with_jobs(jobs.clone());
+            }
         }
         let references: Vec<&OrganizationStore> = stores.iter().map(AsRef::as_ref).collect();
         client.sync_stores(&references).await

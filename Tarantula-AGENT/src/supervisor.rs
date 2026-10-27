@@ -18,7 +18,9 @@ use tokio::{sync::watch, task::JoinSet};
 
 use crate::{
     config::{Config, OrganizationConfig},
+    credential_bundle::BundleVerifier,
     identity::{self, IdentityError, IdentityState, IdentityStore},
+    jobs::{JobConfig, JobSync, OrgJobs},
     key_provider::MasterKeyProvider,
     log::{Field, Logger},
     nts_time::{NtsTimeSource, NtsTimeSourceConfig},
@@ -30,6 +32,10 @@ use crate::{
     storage_guard::{MonitoredStore, OsSpaceMeter, StorageGuard, run_storage_monitor},
     time_anchor::{SystemWallClock, TimeAnchor},
     trusted_time::TrustedTimeGuard,
+    vault::{
+        CredentialSource, ExpirationScope, LocalVault, OrganizationVaultPolicy, TimeSource,
+        VaultMode,
+    },
 };
 
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
@@ -51,6 +57,10 @@ pub enum SupervisorError {
         organization: String,
         source: SpoolError,
     },
+    /// O cofre local de credenciais de uma organizacao nao abre (chave errada ou arquivo invalido).
+    Vault {
+        organization: String,
+    },
     TimeSource,
     Random,
     /// Todos os servicos de organizacao terminaram sem pedido de desligamento.
@@ -64,7 +74,7 @@ impl SupervisorError {
     pub fn exit_code(&self) -> u8 {
         match self {
             Self::NotEnrolled | Self::Identity(_) => 4,
-            Self::Store { .. } => 5,
+            Self::Store { .. } | Self::Vault { .. } => 5,
             Self::RootCertificate => 6,
             Self::TimeSource => 7,
             Self::Random | Self::Stopped | Self::TaskPanicked => 1,
@@ -82,6 +92,12 @@ impl fmt::Display for SupervisorError {
                 write!(
                     formatter,
                     "organization store cannot be opened: {organization}"
+                )
+            }
+            Self::Vault { organization } => {
+                write!(
+                    formatter,
+                    "credential vault cannot be opened: {organization}"
                 )
             }
             Self::TimeSource => formatter.write_str("NTS time source configuration is invalid"),
@@ -215,6 +231,52 @@ pub async fn run(
                 verifier,
                 time: clock,
             });
+    // Jobs de coleta (03-T13): exigem o pacote assinado (o SERVER so da ao AGENT ativos do pacote que ele
+    // verificou) e o tempo comprovado. Cada organizacao tem o seu cofre local de credenciais; o modo
+    // "so local" e o unico ligado aqui (o cofre externo e o modo combinado dependem de configuracao
+    // que ainda nao existe).
+    let jobs = match (&packages, &package_clock) {
+        (Some(_), Some(clock)) => {
+            let verifier =
+                BundleVerifier::with_keys(&config.server.package_signing_keys, config.instance_id)
+                    .ok_or(SupervisorError::TimeSource)?;
+            let mut organizations = Vec::with_capacity(stores.len());
+            for (organization, store) in &stores {
+                let key = master
+                    .organization_key(&organization.id)
+                    .map_err(|error| SupervisorError::Identity(IdentityError::Key(error)))?;
+                let vault = LocalVault::open(&stores_root, organization.id.clone(), &key)
+                    .await
+                    .map_err(|_| SupervisorError::Vault {
+                        organization: organization.id.as_str().to_owned(),
+                    })?;
+                let credentials = CredentialSource::new(
+                    OrganizationVaultPolicy {
+                        mode: VaultMode::LocalOnly,
+                        expiration: ExpirationScope::AffectedOperations,
+                    },
+                    Some(vault),
+                    None,
+                )
+                .map_err(|_| SupervisorError::Vault {
+                    organization: organization.id.as_str().to_owned(),
+                })?;
+                organizations.push(OrgJobs {
+                    store: Arc::clone(store),
+                    credentials: Arc::new(credentials),
+                });
+            }
+            let time: Arc<dyn TimeSource + Send> = clock.clone();
+            Some(JobSync::new(JobConfig::new(
+                config.instance_id,
+                time,
+                verifier,
+                organizations,
+                log.clone(),
+            )))
+        }
+        _ => None,
+    };
     let context = Arc::new(Context {
         server_uri: config.server.uri.clone(),
         server_name: config.server.name.clone(),
@@ -226,6 +288,7 @@ pub async fn run(
         sync_interval: config.sync_interval,
         scheduler_interval: config.scheduler_interval,
         packages,
+        jobs,
         log: log.clone(),
     });
     // Os servicos obedecem ao canal interno: o supervisor o aciona tanto no
@@ -383,6 +446,7 @@ struct Context {
     sync_interval: Duration,
     scheduler_interval: Duration,
     packages: Option<PackageSync>,
+    jobs: Option<JobSync>,
     log: Logger,
 }
 
@@ -490,6 +554,7 @@ async fn sync_loop(
             context.boot_id,
             None,
             context.packages.clone(),
+            context.jobs.clone(),
             context.sync_interval,
             shutdown.clone(),
             move |organization, outcome| match outcome {

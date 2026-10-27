@@ -88,6 +88,7 @@ fn label(capability: Capability) -> &'static str {
         Capability::TransportPolicyManage => "Gerenciar a política de transporte (Telnet)",
         Capability::ArtifactRead => "Consultar configurações coletadas (versão sanitizada)",
         Capability::ArtifactReadRaw => "Consultar configurações coletadas brutas ou normalizadas",
+        Capability::CollectionRead => "Consultar coletas solicitadas e o andamento dos jobs",
         Capability::CollectionRun => "Executar coletas",
         Capability::DiscoveryRun => "Iniciar descoberta",
         Capability::TerminalOpen => "Abrir terminal remoto",

@@ -1,0 +1,1763 @@
+//! Executor of collection jobs (03-T13; DEC-014, DEC-020, DEC-025, DEC-026, DEC-036, DEC-070/071).
+//!
+//! The SERVER hands the AGENT a job with a lease and a FENCING TOKEN (`JobAssignment`, protocol 1.4).
+//! Everything below happens inside the sync session the AGENT already has (`JobSync::drive`, called by
+//! `AgentSyncClient::sync_stores` after the events), except the collection itself, which runs in a task
+//! of its own and may outlive the session:
+//!
+//! * **Before the equipment.** The AGENT checks, locally and in this order, that it may: the
+//!   authorization the job was accepted with has not ended (trusted time, DEC-036), the signed package
+//!   it installed is valid and assigns the asset (`PackageView::authorize`: package expiry, DEC-026
+//!   policy, credential expiry), the model is the published one the SERVER named (hash), the flow is a
+//!   `config.collect` flow of a transport it runs, and a credential is available (the vault, asked of
+//!   the SERVER through the session when the local copy is missing or old). Only then it says `JobStart`
+//!   and, if the SERVER confirms the lease, opens the connection. A failure before the start closes the
+//!   job as FAILED with a code (a failed collection is reported, so the asset shows the degradation).
+//! * **Autofence.** The executor holds a monotonic deadline (`lease - margin`) that only the SERVER's
+//!   renewals move (`JobProgress` at each session). Past it, or when the SERVER says the token is stale,
+//!   it stops: the result is UNCERTAIN (if the equipment was touched) or nothing. An AGENT that dies
+//!   leaves a `started` row that the next run closes as UNCERTAIN; the SERVER never repeats an uncertain
+//!   job by itself.
+//! * **Offline.** The result is written to the local table (`agent_jobs`) and its artifacts to the
+//!   artifact store (`pending`, never discarded to make room, DEC-025). A later session renews the
+//!   lease, asks tickets, uploads, and only after every artifact is committed says `JobFinish` with the
+//!   report; the SERVER ingests the report in the transaction that closes the job.
+//! * **No secret** leaves in a frame, a log or a report: credentials come from the vault, the report
+//!   carries hashes, counters, codes and short facts of the SANITIZED text.
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    net::{IpAddr, SocketAddr},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU32, Ordering},
+    },
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+};
+
+use serde_json::{Map, Value, json};
+use sqlx::Row;
+use tarantula_device_model::{
+    Published, hex,
+    model::{Capability as ModelCapability, TransportKind},
+};
+use tokio::sync::{mpsc, watch};
+use tonic::{Streaming, transport::Channel};
+use zeroize::Zeroizing;
+
+use crate::{
+    artifact_store::{ArtifactError, ArtifactState, ArtifactStore, Representation, StoredArtifact},
+    artifacts::{ArtifactUploader, UploadError, UploadTicket},
+    collector::{
+        CollectError, CollectionOutcome, Collector, Credentials, EngineConfig, Transport,
+        host_keys::{HostKeyBinding, HostKeyPolicy},
+        rest::{RestAuth, RestCollector, RestConfig, TlsTrust},
+        ssh::{AuthAttempts, SshAuth, SshConfig, SshTransport},
+        telnet::{TelnetConfig, TelnetTransport, TransportPolicy},
+    },
+    credential_bundle::{BundleVerifier, PendingRequest, accept_into_vault, apply_refusal},
+    log::{Field, Logger},
+    package::{self, Suspension},
+    protocol::{
+        AgentFrame, ArtifactTicketRequest, CredentialAck, JobFinish, JobOutcome, JobPoll,
+        JobProgress, JobReplyCode, JobStart, ServerFrame, SessionErrorCode, agent_frame,
+        server_frame,
+    },
+    session::{AgentSyncError, CredentialReply},
+    spool::OrganizationStore,
+    vault::{
+        CredentialMaterial, CredentialSource, CredentialUnavailable, TimeSource, Validity, judge,
+    },
+};
+
+/// Protocol minor that carries jobs.
+pub const JOBS_MIN_MINOR: u32 = 4;
+const WIRE_PREFIX: &[u8] = b"TARANTULA_AGENT_COLLECTION_V1\n";
+const MAX_FACTS: usize = 64;
+const MAX_FACT_CHARS: usize = 256;
+/// Consecutive wrong passwords tolerated per (asset, credential) before the AGENT stops trying.
+const SSH_MAX_FAILURES: u32 = 3;
+const SSH_COOLDOWN_SECONDS: i64 = 600;
+
+// ---------------------------------------------------------------------------------------------
+// Configuration
+// ---------------------------------------------------------------------------------------------
+
+/// What the executor needs for one organization.
+pub struct OrgJobs {
+    pub store: Arc<OrganizationStore>,
+    /// Where the credentials of the organization come from (DEC-021). Asking the SERVER for a copy
+    /// needs a local vault in it.
+    pub credentials: Arc<CredentialSource>,
+}
+
+pub struct JobConfig {
+    pub agent_instance_id: [u8; 16],
+    /// The trusted time of the AGENT (DEC-036): the authorization, the package, the credentials and the
+    /// REST trust anchor are all judged against it, never against the system clock.
+    pub time: Arc<dyn TimeSource + Send>,
+    /// Verifies the credential bundles the SERVER delivers (the keys of the signed package).
+    pub verifier: BundleVerifier,
+    pub organizations: Vec<OrgJobs>,
+    /// Jobs this AGENT holds at once (running or waiting for a session to be closed).
+    pub capacity: usize,
+    /// How long before the end of the lease the executor stops by itself.
+    pub lease_margin: Duration,
+    pub engine: EngineConfig,
+    pub log: Logger,
+}
+
+impl JobConfig {
+    pub fn new(
+        agent_instance_id: [u8; 16],
+        time: Arc<dyn TimeSource + Send>,
+        verifier: BundleVerifier,
+        organizations: Vec<OrgJobs>,
+        log: Logger,
+    ) -> Self {
+        Self {
+            agent_instance_id,
+            time,
+            verifier,
+            organizations,
+            capacity: 2,
+            lease_margin: Duration::from_secs(20),
+            engine: EngineConfig::default(),
+            log,
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct JobSync {
+    inner: Arc<Inner>,
+}
+
+struct Inner {
+    time: Arc<dyn TimeSource + Send>,
+    verifier: BundleVerifier,
+    organizations: HashMap<String, OrgJobs>,
+    capacity: usize,
+    margin: Duration,
+    engine: EngineConfig,
+    log: Logger,
+    /// The collections running in this process, by job id.
+    running: Mutex<HashMap<String, Running>>,
+}
+
+/// The hand of the session on a running collection.
+struct Running {
+    deadline: watch::Sender<Instant>,
+    cancel: watch::Sender<bool>,
+    progress: Arc<AtomicU32>,
+    /// The SERVER took the lease back: whatever the executor ends with is dropped.
+    stopped: Arc<AtomicBool>,
+    lease_seconds: u32,
+}
+
+/// A row of `agent_jobs`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LocalJob {
+    pub job_id: String,
+    pub asset_id: String,
+    pub attempt: u32,
+    pub fencing_token: u64,
+    pub state: String,
+    pub outcome: Option<String>,
+    pub code: Option<String>,
+    pub report: Option<Vec<u8>>,
+    pub artifacts: [Option<[u8; 16]>; 3],
+}
+
+const REPRESENTATIONS: [Representation; 3] = [
+    Representation::Raw,
+    Representation::Normalized,
+    Representation::Sanitized,
+];
+
+// ---------------------------------------------------------------------------------------------
+// Small helpers
+// ---------------------------------------------------------------------------------------------
+
+fn unix_now() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .ok()
+        .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
+        .unwrap_or(0)
+}
+
+/// A code the SERVER accepts (`[a-z][a-z0-9_]{0,47}`) from any short text.
+pub fn safe_code(raw: &str) -> String {
+    let mut code: String = raw
+        .chars()
+        .map(|c| match c {
+            'a'..='z' | '0'..='9' | '_' => c,
+            'A'..='Z' => c.to_ascii_lowercase(),
+            _ => '_',
+        })
+        .take(48)
+        .collect();
+    if !code.starts_with(|c: char| c.is_ascii_lowercase()) {
+        code.insert_str(0, "e_");
+        code.truncate(48);
+    }
+    code
+}
+
+/// The code a failed collection is reported with. A password the device refuses (or the local limit
+/// of failed attempts) is `authentication_failed`: the SERVER shows the asset as `auth_failed`.
+fn failure_code(raw: &str) -> String {
+    match raw {
+        "auth_rejected" | "auth_blocked" => "authentication_failed".to_owned(),
+        other => other.to_owned(),
+    }
+}
+
+fn is_name(value: &str) -> bool {
+    let mut bytes = value.bytes();
+    bytes.next().is_some_and(|b| b.is_ascii_lowercase())
+        && value.len() <= 64
+        && bytes.all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.'))
+}
+
+fn hidden(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+                | '\u{FEFF}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{061C}'
+                | '\u{2060}'..='\u{2064}'
+        )
+}
+
+/// The facts the SERVER takes: at most 64, named `[a-z][a-z0-9_.]{0,63}`, short text without control or
+/// invisible characters. What does not fit is dropped here (a bad fact must not cost the collection).
+pub fn report_facts(facts: &BTreeMap<String, String>) -> Map<String, Value> {
+    facts
+        .iter()
+        .filter(|(name, value)| {
+            is_name(name) && value.chars().count() <= MAX_FACT_CHARS && !value.chars().any(hidden)
+        })
+        .take(MAX_FACTS)
+        .map(|(name, value)| (name.clone(), Value::String(value.clone())))
+        .collect()
+}
+
+fn wire(body: Value) -> Vec<u8> {
+    let mut payload = WIRE_PREFIX.to_vec();
+    payload.extend_from_slice(body.to_string().as_bytes());
+    payload
+}
+
+/// The report of a collection that found a configuration (hashes of artifacts already stored).
+// shortcut: eight plain fields of one report, a struct would only rename them; upgrade if it grows.
+#[allow(clippy::too_many_arguments)]
+pub fn success_report(
+    asset_id: &str,
+    job_id: &str,
+    attempt: u32,
+    observed_at: i64,
+    duration_ms: u64,
+    model_sha256: &[u8; 32],
+    hashes: [&[u8; 32]; 3],
+    facts: Map<String, Value>,
+) -> Vec<u8> {
+    wire(json!({
+        "asset_id": asset_id,
+        "report_id": format!("{job_id}:{attempt}"),
+        "job_id": job_id,
+        "observed_at_unix_seconds": observed_at,
+        "duration_ms": duration_ms.min(u64::from(u32::MAX >> 1)),
+        "outcome": "succeeded",
+        "model_sha256": hex(model_sha256),
+        "raw_sha256": hex(hashes[0]),
+        "normalized_sha256": hex(hashes[1]),
+        "sanitized_sha256": hex(hashes[2]),
+        "facts": facts,
+    }))
+}
+
+/// The report of a collection that was attempted and failed (a code, never text of the equipment).
+pub fn failure_report(
+    asset_id: &str,
+    job_id: &str,
+    attempt: u32,
+    observed_at: i64,
+    duration_ms: u64,
+    code: &str,
+) -> Vec<u8> {
+    wire(json!({
+        "asset_id": asset_id,
+        "report_id": format!("{job_id}:{attempt}"),
+        "job_id": job_id,
+        "observed_at_unix_seconds": observed_at,
+        "duration_ms": duration_ms.min(u64::from(u32::MAX >> 1)),
+        "outcome": "failed",
+        "error_code": safe_code(code),
+    }))
+}
+
+/// One configuration out of the captures of a flow: the only capture as it is; several, in order, each
+/// after a header line naming it (the header is part of all three representations).
+fn combine(outcome: &CollectionOutcome) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    if outcome.captures.is_empty() || outcome.captures.iter().any(|c| !c.complete) {
+        return None;
+    }
+    if let [only] = outcome.captures.as_slice() {
+        return Some((
+            only.raw.clone(),
+            only.normalized.clone().into_bytes(),
+            only.sanitized.clone().into_bytes(),
+        ));
+    }
+    let (mut raw, mut normalized, mut sanitized) = (Vec::new(), Vec::new(), Vec::new());
+    for capture in &outcome.captures {
+        let header = format!("# --- capture: {} ---\n", capture.name);
+        for part in [&mut raw, &mut normalized, &mut sanitized] {
+            part.extend_from_slice(header.as_bytes());
+        }
+        raw.extend_from_slice(&capture.raw);
+        raw.push(b'\n');
+        normalized.extend_from_slice(capture.normalized.as_bytes());
+        sanitized.extend_from_slice(capture.sanitized.as_bytes());
+    }
+    Some((raw, normalized, sanitized))
+}
+
+/// The instant a lease granted `lease_seconds` after `sent` stops being usable, with the margin.
+fn deadline(sent: Instant, lease_seconds: u32, margin: Duration) -> Instant {
+    let lease = Duration::from_secs(u64::from(lease_seconds));
+    sent + lease.saturating_sub(margin)
+}
+
+async fn deadline_passed(mut watched: watch::Receiver<Instant>) {
+    loop {
+        let at = *watched.borrow_and_update();
+        if Instant::now() >= at {
+            return;
+        }
+        tokio::select! {
+            () = tokio::time::sleep_until(tokio::time::Instant::from_std(at)) => {}
+            changed = watched.changed() => {
+                if changed.is_err() {
+                    // Nobody renews any more: the deadline stands.
+                    tokio::time::sleep_until(tokio::time::Instant::from_std(at)).await;
+                    return;
+                }
+            }
+        }
+    }
+}
+
+async fn cancelled(mut watched: watch::Receiver<bool>) {
+    loop {
+        if *watched.borrow_and_update() {
+            return;
+        }
+        if watched.changed().await.is_err() {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The local table
+// ---------------------------------------------------------------------------------------------
+
+fn decode_row(row: &sqlx::sqlite::SqliteRow) -> Option<LocalJob> {
+    let artifact = |name: &str| -> Option<[u8; 16]> {
+        row.try_get::<Option<Vec<u8>>, _>(name)
+            .ok()
+            .flatten()
+            .and_then(|bytes| bytes.try_into().ok())
+    };
+    Some(LocalJob {
+        job_id: row.try_get("job_id").ok()?,
+        asset_id: row.try_get("asset_id").ok()?,
+        attempt: u32::try_from(row.try_get::<i64, _>("attempt").ok()?).ok()?,
+        fencing_token: u64::try_from(row.try_get::<i64, _>("fencing_token").ok()?).ok()?,
+        state: row.try_get("state").ok()?,
+        outcome: row.try_get("outcome").ok()?,
+        code: row.try_get("code").ok()?,
+        report: row.try_get("report").ok()?,
+        artifacts: [
+            artifact("raw_artifact"),
+            artifact("normalized_artifact"),
+            artifact("sanitized_artifact"),
+        ],
+    })
+}
+
+const SELECT_JOBS: &str = "SELECT job_id,asset_id,attempt,fencing_token,state,outcome,code,report,raw_artifact,normalized_artifact,sanitized_artifact FROM agent_jobs";
+
+async fn jobs_in(store: &OrganizationStore, states: &[&str]) -> Vec<LocalJob> {
+    let sql = format!(
+        "{SELECT_JOBS} WHERE state IN ({}) ORDER BY started_at_unix, job_id",
+        states.iter().map(|_| "?").collect::<Vec<_>>().join(",")
+    );
+    let mut query = sqlx::query(sqlx::AssertSqlSafe(sql));
+    for state in states {
+        query = query.bind(*state);
+    }
+    match query.fetch_all(store.pool()).await {
+        Ok(rows) => rows.iter().filter_map(decode_row).collect(),
+        Err(_) => Vec::new(),
+    }
+}
+
+/// The local jobs of an organization (diagnostics and tests).
+pub async fn local_jobs(store: &OrganizationStore) -> Vec<LocalJob> {
+    jobs_in(store, &["started", "collected", "reported", "stopped"]).await
+}
+
+async fn insert_started(
+    store: &OrganizationStore,
+    job_id: &str,
+    asset_id: &str,
+    attempt: u32,
+    token: u64,
+) -> bool {
+    // A row of a finished or stopped earlier hand-out is replaced; one still open is never.
+    sqlx::query(
+        "INSERT INTO agent_jobs (job_id,asset_id,attempt,fencing_token,state,started_at_unix,updated_at_unix) VALUES (?1,?2,?3,?4,'started',?5,?5) \
+         ON CONFLICT(job_id) DO UPDATE SET asset_id=excluded.asset_id,attempt=excluded.attempt,fencing_token=excluded.fencing_token,state='started',outcome=NULL,code=NULL,report=NULL,raw_artifact=NULL,normalized_artifact=NULL,sanitized_artifact=NULL,started_at_unix=excluded.started_at_unix,updated_at_unix=excluded.updated_at_unix \
+         WHERE agent_jobs.state IN ('reported','stopped')",
+    )
+    .bind(job_id)
+    .bind(asset_id)
+    .bind(i64::from(attempt))
+    .bind(i64::try_from(token).unwrap_or(i64::MAX))
+    .bind(unix_now())
+    .execute(store.pool())
+    .await
+    .is_ok_and(|result| result.rows_affected() == 1)
+}
+
+struct Collected {
+    outcome: &'static str,
+    code: Option<String>,
+    report: Option<Vec<u8>>,
+    artifacts: [Option<[u8; 16]>; 3],
+}
+
+async fn set_collected(store: &OrganizationStore, job_id: &str, done: &Collected) {
+    let _ = sqlx::query(
+        "UPDATE agent_jobs SET state='collected',outcome=?2,code=?3,report=?4,raw_artifact=?5,normalized_artifact=?6,sanitized_artifact=?7,updated_at_unix=?8 WHERE job_id=?1 AND state='started'",
+    )
+    .bind(job_id)
+    .bind(done.outcome)
+    .bind(&done.code)
+    .bind(&done.report)
+    .bind(done.artifacts[0].map(|id| id.to_vec()))
+    .bind(done.artifacts[1].map(|id| id.to_vec()))
+    .bind(done.artifacts[2].map(|id| id.to_vec()))
+    .bind(unix_now())
+    .execute(store.pool())
+    .await;
+}
+
+async fn set_reported(store: &OrganizationStore, job_id: &str) {
+    let _ = sqlx::query("UPDATE agent_jobs SET state='reported',updated_at_unix=?2 WHERE job_id=?1 AND state='collected'")
+        .bind(job_id)
+        .bind(unix_now())
+        .execute(store.pool())
+        .await;
+}
+
+async fn set_stopped(store: &OrganizationStore, job_id: &str) {
+    let _ = sqlx::query("UPDATE agent_jobs SET state='stopped',outcome=NULL,report=NULL,updated_at_unix=?2 WHERE job_id=?1 AND state IN ('started','collected')")
+        .bind(job_id)
+        .bind(unix_now())
+        .execute(store.pool())
+        .await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// The conversation (request and reply, in order, inside the session)
+// ---------------------------------------------------------------------------------------------
+
+type Out<'a> = &'a mpsc::Sender<AgentFrame>;
+type In<'a> = &'a mut Streaming<ServerFrame>;
+
+async fn send(out: Out<'_>, body: agent_frame::Body) -> Result<(), AgentSyncError> {
+    out.send(AgentFrame { body: Some(body) })
+        .await
+        .map_err(|_| AgentSyncError::UnexpectedFrame)
+}
+
+async fn receive(input: In<'_>) -> Result<server_frame::Body, AgentSyncError> {
+    match input.message().await?.and_then(|frame| frame.body) {
+        // The session ended under us (certificate, identity, package...): nothing else is read.
+        Some(server_frame::Body::Rejected(rejection)) => Err(AgentSyncError::Rejected {
+            event_id: String::new(),
+            code: rejection.code,
+            retryable: rejection.retryable
+                || rejection.code == SessionErrorCode::SessionErrorTemporary as i32,
+        }),
+        Some(body) => Ok(body),
+        None => Err(AgentSyncError::UnexpectedFrame),
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Ok { lease_seconds: u32 },
+    Stale,
+    CancelRequested,
+    Pending,
+    Rejected,
+    Unavailable,
+}
+
+fn verdict(code: i32, lease_seconds: u32) -> Verdict {
+    match JobReplyCode::try_from(code) {
+        Ok(JobReplyCode::JobReplyOk) => Verdict::Ok { lease_seconds },
+        Ok(JobReplyCode::JobReplyStale | JobReplyCode::JobReplyExpired) => Verdict::Stale,
+        Ok(JobReplyCode::JobReplyCancelRequested) => Verdict::CancelRequested,
+        Ok(JobReplyCode::JobReplyPending) => Verdict::Pending,
+        Ok(JobReplyCode::JobReplyRejected) => Verdict::Rejected,
+        // Refused (session or binding not valid) and unavailable: the lease will tell.
+        _ => Verdict::Unavailable,
+    }
+}
+
+/// One frame of a job and the reply to it. A reply for another job or organization is a protocol
+/// error (the session is dropped).
+async fn job_call(
+    out: Out<'_>,
+    input: In<'_>,
+    organization: &str,
+    job_id: &str,
+    token: u64,
+    body: agent_frame::Body,
+) -> Result<Verdict, AgentSyncError> {
+    send(out, body).await?;
+    match receive(input).await? {
+        server_frame::Body::JobReply(reply)
+            if reply.organization_id == organization.as_bytes()
+                && reply.job_id == job_id
+                && reply.fencing_token == token =>
+        {
+            Ok(verdict(reply.code, reply.lease_seconds))
+        }
+        _ => Err(AgentSyncError::UnexpectedFrame),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The executor
+// ---------------------------------------------------------------------------------------------
+
+/// How a collection is reached.
+enum Access {
+    Ssh(SshAuth),
+    Telnet,
+    Rest(RestAuth),
+}
+
+struct Task {
+    organization: String,
+    job_id: String,
+    asset_id: String,
+    attempt: u32,
+    published: Published,
+    flow: String,
+    address: SocketAddr,
+    host: String,
+    rest_pin: Option<[u8; 32]>,
+    access: Access,
+    credentials: Credentials,
+    credential_ref: String,
+    policy: TransportPolicy,
+    store: Arc<OrganizationStore>,
+    time: Arc<dyn TimeSource + Send>,
+    engine: EngineConfig,
+    log: Logger,
+    deadline: watch::Receiver<Instant>,
+    cancel: watch::Receiver<bool>,
+    progress: Arc<AtomicU32>,
+}
+
+fn observed_now(time: &dyn TimeSource) -> i64 {
+    time.now()
+        .map_or_else(unix_now, |trusted| trusted.earliest_unix_seconds())
+}
+
+async fn run_text<T: Transport>(
+    published: &Published,
+    transport: T,
+    credentials: Credentials,
+    flow: &str,
+    engine: EngineConfig,
+) -> Result<CollectionOutcome, CollectError> {
+    let mut collector = Collector::new(published, transport, credentials, engine)?;
+    let result = collector.run_flow(flow).await;
+    collector.close().await;
+    result.map_err(|failure| failure.error)
+}
+
+/// What the collection ended with, before it is stored.
+enum Ended {
+    Collected(Box<CollectionOutcome>),
+    Failed(String),
+    /// The lease ran out under the collection: the AGENT cannot tell what the equipment did.
+    Uncertain,
+    Cancelled,
+}
+
+async fn collect(task: &mut Task) -> Ended {
+    let flow_transport = task
+        .published
+        .model
+        .flows
+        .get(&task.flow)
+        .map(|flow| flow.transport);
+    let credentials = std::mem::take(&mut task.credentials);
+    let access = std::mem::replace(&mut task.access, Access::Telnet);
+    task.progress.store(10, Ordering::SeqCst);
+    // A collection must not outlive a lease nor a cancellation: both are watched by their own futures.
+    let deadline = deadline_passed(task.deadline.clone());
+    let stop = cancelled(task.cancel.clone());
+    let task = &*task;
+    let work = async {
+        match (flow_transport, access) {
+            (Some(TransportKind::Ssh), Access::Ssh(auth)) => {
+                let mut config = SshConfig::new(task.address);
+                let binding = HostKeyBinding::new(
+                    Arc::clone(&task.store),
+                    &task.asset_id,
+                    HostKeyPolicy::Deny,
+                    observed_now(&*task.time),
+                )
+                .map_err(|error| CollectError::Interpolation(error.code()))?;
+                config.known_host_key_algorithms =
+                    binding.approved_algorithms().await.unwrap_or_default();
+                let attempts = AuthAttempts {
+                    store: &task.store,
+                    asset_id: &task.asset_id,
+                    credential_ref: &task.credential_ref,
+                    max_failures: SSH_MAX_FAILURES,
+                    cooldown_secs: SSH_COOLDOWN_SECONDS,
+                    now_unix: observed_now(&*task.time),
+                };
+                let transport = SshTransport::connect(&config, &auth, Box::new(binding), &attempts)
+                    .await
+                    .map_err(|error| CollectError::Interpolation(error.code()))?;
+                task.progress.store(50, Ordering::SeqCst);
+                run_text(
+                    &task.published,
+                    transport,
+                    credentials,
+                    &task.flow,
+                    task.engine,
+                )
+                .await
+            }
+            (Some(TransportKind::Telnet), Access::Telnet) => {
+                let transport = TelnetTransport::connect(
+                    task.address,
+                    &task.policy,
+                    &task.log,
+                    TelnetConfig::default(),
+                )
+                .await
+                .map_err(CollectError::Transport)?;
+                task.progress.store(50, Ordering::SeqCst);
+                run_text(
+                    &task.published,
+                    transport,
+                    credentials,
+                    &task.flow,
+                    task.engine,
+                )
+                .await
+            }
+            (Some(TransportKind::Rest), Access::Rest(auth)) => {
+                let Some(pin) = task.rest_pin else {
+                    return Err(CollectError::Interpolation("rest_trust_missing"));
+                };
+                let mut config =
+                    RestConfig::new(task.address, task.host.clone(), TlsTrust::fingerprint(pin));
+                config.auth = auth;
+                config.time = Some(Arc::clone(&task.time));
+                task.progress.store(50, Ordering::SeqCst);
+                let mut collector =
+                    RestCollector::new(&task.published, config, credentials, &task.log)?;
+                collector
+                    .run_flow(&task.flow)
+                    .await
+                    .map_err(|failure| failure.error)
+            }
+            _ => Err(CollectError::UnsupportedTransport),
+        }
+    };
+    tokio::pin!(work, deadline, stop);
+    tokio::select! {
+        biased;
+        () = &mut deadline => Ended::Uncertain,
+        () = &mut stop => Ended::Cancelled,
+        result = &mut work => match result {
+            Ok(outcome) => Ended::Collected(Box::new(outcome)),
+            Err(error) => Ended::Failed(failure_code(error.code())),
+        },
+    }
+}
+
+/// Runs the collection and writes what it ended with to the local table.
+async fn execute(mut task: Task, stopped: Arc<AtomicBool>) {
+    let started = Instant::now();
+    let observed_at = observed_now(&*task.time);
+    let ended = collect(&mut task).await;
+    let elapsed = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    task.progress.store(90, Ordering::SeqCst);
+    let done = match ended {
+        Ended::Cancelled => Collected {
+            outcome: "cancelled",
+            code: Some("cancelled".to_owned()),
+            report: None,
+            artifacts: [None; 3],
+        },
+        Ended::Uncertain => Collected {
+            outcome: "uncertain",
+            code: Some("lease_lost".to_owned()),
+            report: None,
+            artifacts: [None; 3],
+        },
+        Ended::Failed(code) => Collected {
+            outcome: "failed",
+            report: Some(failure_report(
+                &task.asset_id,
+                &task.job_id,
+                task.attempt,
+                observed_at,
+                elapsed,
+                &code,
+            )),
+            code: Some(safe_code(&code)),
+            artifacts: [None; 3],
+        },
+        Ended::Collected(outcome) => store_result(&task, &outcome, observed_at, elapsed).await,
+    };
+    if stopped.load(Ordering::SeqCst) {
+        // The SERVER took the lease back while we worked: the result is not ours to report.
+        set_stopped(&task.store, &task.job_id).await;
+    } else {
+        set_collected(&task.store, &task.job_id, &done).await;
+    }
+    task.log.info(
+        "job_collected",
+        &[
+            ("organization", Field::Str(&task.organization)),
+            ("job", Field::Str(&task.job_id)),
+            ("outcome", Field::Str(done.outcome)),
+        ],
+    );
+}
+
+/// Keeps the three representations in the artifact store (pending until the SERVER commits them) and
+/// builds the report. A configuration that cannot be kept is a failure, never a success.
+async fn store_result(
+    task: &Task,
+    outcome: &CollectionOutcome,
+    observed_at: i64,
+    elapsed: u64,
+) -> Collected {
+    let failed = |code: &str| Collected {
+        outcome: "failed",
+        report: Some(failure_report(
+            &task.asset_id,
+            &task.job_id,
+            task.attempt,
+            observed_at,
+            elapsed,
+            code,
+        )),
+        code: Some(safe_code(code)),
+        artifacts: [None; 3],
+    };
+    let Some((raw, normalized, sanitized)) = combine(outcome) else {
+        return failed("incomplete_capture");
+    };
+    if raw.is_empty() || normalized.is_empty() || sanitized.is_empty() {
+        return failed("empty_capture");
+    }
+    let artifacts = ArtifactStore::new(&task.store);
+    let mut stored: Vec<StoredArtifact> = Vec::with_capacity(3);
+    for (representation, content) in REPRESENTATIONS.iter().zip([&raw, &normalized, &sanitized]) {
+        match artifacts
+            .put(Some(&task.asset_id), *representation, content, unix_now())
+            .await
+        {
+            Ok(artifact) => stored.push(artifact),
+            Err(ArtifactError::StorageFull | ArtifactError::StoragePaused) => {
+                return failed("storage_full");
+            }
+            Err(ArtifactError::TooLarge) => return failed("artifact_too_large"),
+            Err(_) => return failed("artifact_store_failed"),
+        }
+    }
+    let facts = report_facts(&outcome.facts);
+    let report = success_report(
+        &task.asset_id,
+        &task.job_id,
+        task.attempt,
+        observed_at,
+        elapsed,
+        &task.published.sha256,
+        [&stored[0].sha256, &stored[1].sha256, &stored[2].sha256],
+        facts,
+    );
+    Collected {
+        outcome: "completed",
+        code: None,
+        report: Some(report),
+        artifacts: [
+            Some(stored[0].local_id),
+            Some(stored[1].local_id),
+            Some(stored[2].local_id),
+        ],
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// The session
+// ---------------------------------------------------------------------------------------------
+
+/// Why a job is not started (before the equipment is touched).
+enum Refusal {
+    /// The job is closed as failed with this code.
+    Fail(String),
+    /// Nothing is said: the lease lapses and the SERVER offers the job again (the cause is the
+    /// AGENT's own state, which a later session may fix).
+    Wait(&'static str),
+}
+
+impl JobSync {
+    pub fn new(config: JobConfig) -> Self {
+        Self {
+            inner: Arc::new(Inner {
+                time: config.time,
+                verifier: config.verifier,
+                organizations: config
+                    .organizations
+                    .into_iter()
+                    .map(|jobs| (jobs.store.organization_id().to_owned(), jobs))
+                    .collect(),
+                capacity: config.capacity.max(1),
+                margin: config.lease_margin,
+                engine: config.engine,
+                log: config.log,
+                running: Mutex::new(HashMap::new()),
+            }),
+        }
+    }
+
+    /// Whether this AGENT serves jobs of the organization.
+    pub fn serves(&self, organization: &str) -> bool {
+        self.inner.organizations.contains_key(organization)
+    }
+
+    /// The collections running in this process.
+    pub fn running_jobs(&self) -> usize {
+        self.inner.running.lock().map_or(0, |running| running.len())
+    }
+
+    /// One pass for the organizations of a session: close what ended, renew what runs, ask for more.
+    pub(crate) async fn drive(
+        &self,
+        channel: &Channel,
+        out: Out<'_>,
+        input: In<'_>,
+        organizations: &[String],
+    ) -> Result<(), AgentSyncError> {
+        let mut uploader = ArtifactUploader::from_channel(channel.clone());
+        for organization in organizations {
+            let Some(jobs) = self.inner.organizations.get(organization) else {
+                continue;
+            };
+            self.recover(jobs).await;
+            self.flush(jobs, &mut uploader, out, input).await?;
+            self.renew(jobs, out, input).await?;
+            self.poll(jobs, out, input).await?;
+        }
+        Ok(())
+    }
+
+    /// A row `started` with no executor in this process is a collection that died with the previous
+    /// one: it is closed as UNCERTAIN (never repeated by the AGENT).
+    async fn recover(&self, jobs: &OrgJobs) {
+        for job in jobs_in(&jobs.store, &["started"]).await {
+            let alive = self
+                .inner
+                .running
+                .lock()
+                .is_ok_and(|running| running.contains_key(&job.job_id));
+            if !alive {
+                set_collected(
+                    &jobs.store,
+                    &job.job_id,
+                    &Collected {
+                        outcome: "uncertain",
+                        code: Some("agent_restarted".to_owned()),
+                        report: None,
+                        artifacts: [None; 3],
+                    },
+                )
+                .await;
+            }
+        }
+    }
+
+    // ---- close what ended -------------------------------------------------------------------
+
+    async fn flush(
+        &self,
+        jobs: &OrgJobs,
+        uploader: &mut ArtifactUploader,
+        out: Out<'_>,
+        input: In<'_>,
+    ) -> Result<(), AgentSyncError> {
+        let organization = jobs.store.organization_id();
+        for job in jobs_in(&jobs.store, &["collected"]).await {
+            // The lease is renewed first: tickets and the closing need it, and a stale token ends here.
+            let renewed = job_call(
+                out,
+                input,
+                organization,
+                &job.job_id,
+                job.fencing_token,
+                agent_frame::Body::JobProgress(JobProgress {
+                    organization_id: organization.as_bytes().to_vec(),
+                    job_id: job.job_id.clone(),
+                    fencing_token: job.fencing_token,
+                    percent: 99,
+                }),
+            )
+            .await?;
+            match renewed {
+                Verdict::Ok { .. } | Verdict::CancelRequested => {}
+                Verdict::Stale | Verdict::Rejected => {
+                    self.stop(jobs, &job, "lease_not_current").await;
+                    continue;
+                }
+                Verdict::Pending | Verdict::Unavailable => continue,
+            }
+            let mut outcome = job.outcome.clone().unwrap_or_default();
+            let mut code = job.code.clone().unwrap_or_default();
+            let mut report = job.report.clone();
+            if outcome == "completed" {
+                match self.upload_all(jobs, &job, uploader, out, input).await? {
+                    Step::Done => {}
+                    Step::Later => continue,
+                    Step::Stop => {
+                        self.stop(jobs, &job, "lease_not_current").await;
+                        continue;
+                    }
+                    Step::Fault(fault) => {
+                        // The configuration cannot reach the SERVER: the job FAILS, visibly.
+                        outcome = "failed".to_owned();
+                        code = safe_code(fault);
+                        report = Some(failure_report(
+                            &job.asset_id,
+                            &job.job_id,
+                            job.attempt,
+                            observed_now(&*self.inner.time),
+                            0,
+                            fault,
+                        ));
+                    }
+                }
+            }
+            let (kind, code, report) = match outcome.as_str() {
+                "completed" => (JobOutcome::Completed, "collected".to_owned(), report),
+                "failed" => (JobOutcome::Failed, code, report),
+                "cancelled" => (JobOutcome::Cancelled, "cancelled".to_owned(), None),
+                _ => (JobOutcome::Uncertain, code, None),
+            };
+            let finish = job_call(
+                out,
+                input,
+                organization,
+                &job.job_id,
+                job.fencing_token,
+                agent_frame::Body::JobFinish(JobFinish {
+                    organization_id: organization.as_bytes().to_vec(),
+                    job_id: job.job_id.clone(),
+                    fencing_token: job.fencing_token,
+                    outcome: kind as i32,
+                    code,
+                    report: report.unwrap_or_default(),
+                }),
+            )
+            .await?;
+            match finish {
+                Verdict::Ok { .. } => {
+                    set_reported(&jobs.store, &job.job_id).await;
+                    self.inner.log.info(
+                        "job_reported",
+                        &[
+                            ("organization", Field::Str(organization)),
+                            ("job", Field::Str(&job.job_id)),
+                        ],
+                    );
+                }
+                Verdict::Stale | Verdict::Rejected => {
+                    self.stop(jobs, &job, "report_refused").await;
+                }
+                Verdict::Pending | Verdict::Unavailable | Verdict::CancelRequested => {}
+            }
+        }
+        Ok(())
+    }
+
+    async fn stop(&self, jobs: &OrgJobs, job: &LocalJob, reason: &'static str) {
+        set_stopped(&jobs.store, &job.job_id).await;
+        self.inner.log.warn(
+            "job_stopped",
+            &[
+                ("organization", Field::Str(jobs.store.organization_id())),
+                ("job", Field::Str(&job.job_id)),
+                ("reason", Field::Str(reason)),
+            ],
+        );
+    }
+
+    /// Asks the ticket of every representation not yet committed and uploads it.
+    async fn upload_all(
+        &self,
+        jobs: &OrgJobs,
+        job: &LocalJob,
+        uploader: &mut ArtifactUploader,
+        out: Out<'_>,
+        input: In<'_>,
+    ) -> Result<Step, AgentSyncError> {
+        let organization = jobs.store.organization_id();
+        let artifacts = ArtifactStore::new(&jobs.store);
+        for (representation, id) in REPRESENTATIONS.iter().zip(job.artifacts) {
+            let Some(id) = id else {
+                return Ok(Step::Fault("artifact_missing"));
+            };
+            let stored = match artifacts.get(&id).await {
+                Ok(Some(stored)) => stored,
+                Ok(None) => return Ok(Step::Fault("artifact_missing")),
+                Err(_) => return Ok(Step::Later),
+            };
+            if stored.state == ArtifactState::Committed {
+                continue;
+            }
+            // The local copy must authenticate BEFORE anything is asked or sent: a corrupted artifact
+            // would otherwise fail the upload in ways that look like the network, forever. It is a
+            // failed collection (the file is gone for good), reported as such.
+            if let Err(error) = verify_local(&artifacts, &stored) {
+                return Ok(match error {
+                    ArtifactError::Integrity | ArtifactError::NotFound => {
+                        Step::Fault("artifact_corrupt")
+                    }
+                    _ => Step::Later,
+                });
+            }
+            send(
+                out,
+                agent_frame::Body::ArtifactTicketRequest(ArtifactTicketRequest {
+                    organization_id: organization.as_bytes().to_vec(),
+                    job_id: job.job_id.clone(),
+                    fencing_token: job.fencing_token,
+                    representation: representation.as_str().to_owned(),
+                    sha256: stored.sha256.to_vec(),
+                    size_bytes: stored.size,
+                }),
+            )
+            .await?;
+            let token = match receive(input).await? {
+                server_frame::Body::ArtifactTicketGrant(grant)
+                    if grant.organization_id == organization.as_bytes()
+                        && grant.job_id == job.job_id
+                        && grant.representation == representation.as_str() =>
+                {
+                    let Ok(token) = <[u8; 32]>::try_from(grant.token.as_slice()) else {
+                        return Ok(Step::Fault("ticket_malformed"));
+                    };
+                    Zeroizing::new(token)
+                }
+                server_frame::Body::JobReply(reply) => {
+                    return Ok(match verdict(reply.code, reply.lease_seconds) {
+                        Verdict::Stale => Step::Stop,
+                        Verdict::Rejected => Step::Fault("ticket_rejected"),
+                        _ => Step::Later,
+                    });
+                }
+                _ => return Err(AgentSyncError::UnexpectedFrame),
+            };
+            let ticket = UploadTicket {
+                organization_id: organization.to_owned(),
+                token,
+            };
+            match uploader
+                .upload(&artifacts, &stored, &ticket, unix_now())
+                .await
+            {
+                Ok(_) => {}
+                // The local copy does not authenticate (or is gone): it cannot be sent, ever.
+                Err(UploadError::Artifact(ArtifactError::Integrity | ArtifactError::NotFound)) => {
+                    return Ok(Step::Fault("artifact_corrupt"));
+                }
+                Err(UploadError::Rejected {
+                    retryable: false, ..
+                }) => return Ok(Step::Fault("upload_rejected")),
+                // Network, disk or time of the SERVER: the artifact stays and the next session retries.
+                Err(_) => return Ok(Step::Later),
+            }
+        }
+        Ok(Step::Done)
+    }
+
+    // ---- renew what runs --------------------------------------------------------------------
+
+    async fn renew(
+        &self,
+        jobs: &OrgJobs,
+        out: Out<'_>,
+        input: In<'_>,
+    ) -> Result<(), AgentSyncError> {
+        let organization = jobs.store.organization_id();
+        for job in jobs_in(&jobs.store, &["started"]).await {
+            let (progress, lease_seconds) = {
+                let Ok(running) = self.inner.running.lock() else {
+                    continue;
+                };
+                let Some(entry) = running.get(&job.job_id) else {
+                    continue;
+                };
+                (entry.progress.load(Ordering::SeqCst), entry.lease_seconds)
+            };
+            let sent = Instant::now();
+            let verdict = job_call(
+                out,
+                input,
+                organization,
+                &job.job_id,
+                job.fencing_token,
+                agent_frame::Body::JobProgress(JobProgress {
+                    organization_id: organization.as_bytes().to_vec(),
+                    job_id: job.job_id.clone(),
+                    fencing_token: job.fencing_token,
+                    percent: progress.min(99),
+                }),
+            )
+            .await?;
+            let Ok(running) = self.inner.running.lock() else {
+                continue;
+            };
+            let Some(entry) = running.get(&job.job_id) else {
+                continue;
+            };
+            match verdict {
+                Verdict::Ok { lease_seconds } => {
+                    let _ = entry
+                        .deadline
+                        .send(deadline(sent, lease_seconds, self.inner.margin));
+                }
+                Verdict::CancelRequested => {
+                    let _ = entry
+                        .deadline
+                        .send(deadline(sent, lease_seconds, self.inner.margin));
+                    let _ = entry.cancel.send(true);
+                }
+                Verdict::Stale | Verdict::Rejected => {
+                    // The lease is gone: stop now, and what the executor ends with is dropped.
+                    entry.stopped.store(true, Ordering::SeqCst);
+                    let _ = entry.cancel.send(true);
+                }
+                Verdict::Pending | Verdict::Unavailable => {}
+            }
+        }
+        Ok(())
+    }
+
+    // ---- ask for more -----------------------------------------------------------------------
+
+    async fn poll(
+        &self,
+        jobs: &OrgJobs,
+        out: Out<'_>,
+        input: In<'_>,
+    ) -> Result<(), AgentSyncError> {
+        let organization = jobs.store.organization_id();
+        let held_all: usize = {
+            let mut total = 0;
+            for other in self.inner.organizations.values() {
+                total += jobs_in(&other.store, &["started", "collected"]).await.len();
+            }
+            total
+        };
+        let Some(capacity) = self.inner.capacity.checked_sub(held_all).filter(|c| *c > 0) else {
+            return Ok(());
+        };
+        send(
+            out,
+            agent_frame::Body::JobPoll(JobPoll {
+                organization_id: organization.as_bytes().to_vec(),
+                capacity: u32::try_from(capacity).unwrap_or(1),
+            }),
+        )
+        .await?;
+        let offer = match receive(input).await? {
+            server_frame::Body::JobOffer(offer)
+                if offer.organization_id == organization.as_bytes() =>
+            {
+                offer
+            }
+            // Not served (refused or unavailable): nothing to do this time.
+            server_frame::Body::JobReply(_) => return Ok(()),
+            _ => return Err(AgentSyncError::UnexpectedFrame),
+        };
+        for assignment in offer.assignments {
+            self.take(jobs, assignment, out, input).await?;
+        }
+        Ok(())
+    }
+
+    /// Checks the assignment, prepares the collection, confirms the start with the SERVER and runs it.
+    async fn take(
+        &self,
+        jobs: &OrgJobs,
+        assignment: crate::protocol::JobAssignment,
+        out: Out<'_>,
+        input: In<'_>,
+    ) -> Result<(), AgentSyncError> {
+        let organization = jobs.store.organization_id();
+        let job_id = assignment.job_id.clone();
+        let token = assignment.fencing_token;
+        let log = &self.inner.log;
+        let described = |why: &'static str| {
+            log.warn(
+                "job_not_started",
+                &[
+                    ("organization", Field::Str(organization)),
+                    ("job", Field::Str(&job_id)),
+                    ("reason", Field::Str(why)),
+                ],
+            );
+        };
+        // An hand-out of a job still open here is never started twice.
+        if jobs_in(&jobs.store, &["started", "collected"])
+            .await
+            .iter()
+            .any(|job| job.job_id == job_id)
+        {
+            described("job_already_held");
+            return Ok(());
+        }
+        let prepared = self.prepare(jobs, &assignment, out, input).await?;
+        let task = match prepared {
+            Ok(task) => task,
+            Err(Refusal::Wait(why)) => {
+                described(why);
+                return Ok(());
+            }
+            Err(Refusal::Fail(code)) => {
+                // Not started, so the equipment was not touched: a certain failure, with a report so
+                // the asset shows it (a missing credential is the degradation `auth_failed`).
+                let report = failure_report(
+                    &assignment.asset_id,
+                    &job_id,
+                    assignment.attempt,
+                    observed_now(&*self.inner.time),
+                    0,
+                    &code,
+                );
+                let verdict = job_call(
+                    out,
+                    input,
+                    organization,
+                    &job_id,
+                    token,
+                    agent_frame::Body::JobFinish(JobFinish {
+                        organization_id: organization.as_bytes().to_vec(),
+                        job_id: job_id.clone(),
+                        fencing_token: token,
+                        outcome: JobOutcome::Failed as i32,
+                        code: safe_code(&code),
+                        report,
+                    }),
+                )
+                .await?;
+                if !matches!(verdict, Verdict::Ok { .. }) {
+                    described("failure_not_accepted");
+                }
+                return Ok(());
+            }
+        };
+        // The start: only now the equipment may be touched.
+        let sent = Instant::now();
+        let started = job_call(
+            out,
+            input,
+            organization,
+            &job_id,
+            token,
+            agent_frame::Body::JobStart(JobStart {
+                organization_id: organization.as_bytes().to_vec(),
+                job_id: job_id.clone(),
+                fencing_token: token,
+            }),
+        )
+        .await?;
+        let lease_seconds = match started {
+            Verdict::Ok { lease_seconds } if lease_seconds > 0 => lease_seconds,
+            Verdict::CancelRequested => {
+                // Cancelled before it started: closed as such, the equipment untouched.
+                let _ = job_call(
+                    out,
+                    input,
+                    organization,
+                    &job_id,
+                    token,
+                    agent_frame::Body::JobFinish(JobFinish {
+                        organization_id: organization.as_bytes().to_vec(),
+                        job_id: job_id.clone(),
+                        fencing_token: token,
+                        outcome: JobOutcome::Cancelled as i32,
+                        code: "cancelled".to_owned(),
+                        report: Vec::new(),
+                    }),
+                )
+                .await?;
+                return Ok(());
+            }
+            _ => {
+                described("start_refused");
+                return Ok(());
+            }
+        };
+        if !insert_started(
+            &jobs.store,
+            &job_id,
+            &assignment.asset_id,
+            assignment.attempt,
+            token,
+        )
+        .await
+        {
+            // The SERVER believes it runs but the AGENT cannot keep the row: it will not run it. The
+            // lease lapses and the job becomes uncertain (visible), never executed unrecorded.
+            described("local_state_unavailable");
+            return Ok(());
+        }
+        let (deadline_tx, deadline_rx) =
+            watch::channel(deadline(sent, lease_seconds, self.inner.margin));
+        let (cancel_tx, cancel_rx) = watch::channel(false);
+        let progress = Arc::new(AtomicU32::new(0));
+        let stopped = Arc::new(AtomicBool::new(false));
+        if let Ok(mut running) = self.inner.running.lock() {
+            running.insert(
+                job_id.clone(),
+                Running {
+                    deadline: deadline_tx,
+                    cancel: cancel_tx,
+                    progress: Arc::clone(&progress),
+                    stopped: Arc::clone(&stopped),
+                    lease_seconds,
+                },
+            );
+        }
+        let mut task = task;
+        task.deadline = deadline_rx;
+        task.cancel = cancel_rx;
+        task.progress = progress;
+        let inner = Arc::clone(&self.inner);
+        tokio::spawn(async move {
+            let job_id = task.job_id.clone();
+            execute(task, stopped).await;
+            if let Ok(mut running) = inner.running.lock() {
+                running.remove(&job_id);
+            }
+        });
+        Ok(())
+    }
+
+    /// Everything that must hold BEFORE the start. `Err(Fail)`: the job fails with the code.
+    async fn prepare(
+        &self,
+        jobs: &OrgJobs,
+        assignment: &crate::protocol::JobAssignment,
+        out: Out<'_>,
+        input: In<'_>,
+    ) -> Result<Result<Task, Refusal>, AgentSyncError> {
+        let organization = jobs.store.organization_id();
+        let time = &self.inner.time;
+        // 1. The authorization the job was accepted with (DEC-071), judged against trusted time.
+        match judge(assignment.authorized_until_unix_seconds, time.now()) {
+            Validity::Valid => {}
+            Validity::Expired => return Ok(Err(Refusal::Fail("authorization_expired".to_owned()))),
+            Validity::Unproven => return Ok(Err(Refusal::Wait("time_unproven"))),
+        }
+        // 2. The signed package: valid, with this asset assigned (DEC-026/036).
+        let view = match package::load_view(&jobs.store).await {
+            Ok(Some(view)) => view,
+            Ok(None) => return Ok(Err(Refusal::Wait("package_missing"))),
+            Err(_) => return Ok(Err(Refusal::Wait("package_unreadable"))),
+        };
+        if let Err(suspension) = view.authorize(&assignment.asset_id, time.now()) {
+            return Ok(Err(match suspension {
+                Suspension::NotAssigned => Refusal::Wait("asset_not_in_package"),
+                // Every credential of the asset ended: the collection could not authenticate. The job
+                // FAILS visibly (the asset shows it) instead of waiting for an authorization to lapse.
+                Suspension::CredentialExpired => Refusal::Fail("credential_expired".to_owned()),
+                other => Refusal::Wait(other.code()),
+            }));
+        }
+        // 3. The model the SERVER named, as published (the hash is the identity).
+        let Ok(model_hash) = <[u8; 32]>::try_from(assignment.model_sha256.as_slice()) else {
+            return Ok(Err(Refusal::Fail("model_invalid".to_owned())));
+        };
+        let Ok(published) = Published::open(&assignment.model, &model_hash) else {
+            return Ok(Err(Refusal::Fail("model_invalid".to_owned())));
+        };
+        let transport = match published.model.flows.get(&assignment.flow) {
+            Some(flow) if flow.capability == ModelCapability::ConfigCollect => flow.transport,
+            _ => return Ok(Err(Refusal::Fail("flow_unsupported".to_owned()))),
+        };
+        if transport == TransportKind::Snmp {
+            return Ok(Err(Refusal::Fail("transport_unsupported".to_owned())));
+        }
+        // 4. The target: the address of the inventory, a port, never anything from the equipment.
+        let Ok(ip) = assignment.host.parse::<IpAddr>() else {
+            return Ok(Err(Refusal::Fail("invalid_target".to_owned())));
+        };
+        let default_port = published
+            .model
+            .transports
+            .iter()
+            .find(|candidate| candidate.kind == transport)
+            .and_then(|candidate| candidate.port)
+            .unwrap_or(match transport {
+                TransportKind::Ssh => 22,
+                TransportKind::Telnet => 23,
+                _ => 443,
+            });
+        let port = u16::try_from(assignment.port)
+            .ok()
+            .filter(|port| *port != 0)
+            .unwrap_or(default_port);
+        let rest_pin = (!assignment.rest_tls_sha256.is_empty())
+            .then(|| tarantula_device_model::decode_sha256(&assignment.rest_tls_sha256))
+            .flatten();
+        if transport == TransportKind::Rest && rest_pin.is_none() {
+            return Ok(Err(Refusal::Fail("rest_trust_missing".to_owned())));
+        }
+        // 5. The transport policy (Telnet needs both switches) and a credential.
+        let policy = view.transport_policy(&assignment.asset_id);
+        if transport == TransportKind::Telnet && !policy.telnet_allowed() {
+            return Ok(Err(Refusal::Fail("telnet_not_allowed".to_owned())));
+        }
+        let references: Vec<(String, u64)> = view
+            .credential_references(&assignment.asset_id)
+            .iter()
+            .map(|reference| (reference.credential_id.clone(), reference.secret_revision))
+            .collect();
+        let (material, credential_ref) =
+            match self.credential(jobs, &references, out, input).await? {
+                Ok(found) => found,
+                Err(code) => return Ok(Err(Refusal::Fail(code))),
+            };
+        let username = material.username().map(str::to_owned);
+        let kind = material.kind().to_owned();
+        let (access, credentials) = match (transport, kind.as_str()) {
+            (TransportKind::Ssh, "ssh_password") => {
+                let credentials = material.into_collector_credentials().unwrap_or_default();
+                match SshAuth::password_from(&credentials) {
+                    Ok(auth) => (Access::Ssh(auth), credentials),
+                    Err(_) => return Ok(Err(Refusal::Fail("missing_credential".to_owned()))),
+                }
+            }
+            (TransportKind::Ssh, "ssh_key") => {
+                let (Some(username), Some(key)) = (username, material.field("private_key")) else {
+                    return Ok(Err(Refusal::Fail("missing_credential".to_owned())));
+                };
+                let auth = SshAuth::PublicKey {
+                    username: Zeroizing::new(username.clone()),
+                    private_key: Zeroizing::new(key.to_owned()),
+                    passphrase: material
+                        .field("passphrase")
+                        .map(|phrase| Zeroizing::new(phrase.to_owned())),
+                };
+                let credentials = Credentials {
+                    username: Some(Zeroizing::new(username)),
+                    ..Credentials::default()
+                };
+                (Access::Ssh(auth), credentials)
+            }
+            (TransportKind::Telnet, "telnet_password") => (
+                Access::Telnet,
+                material.into_collector_credentials().unwrap_or_default(),
+            ),
+            (TransportKind::Rest, "https_token") => {
+                let Some(token) = material.field("token") else {
+                    return Ok(Err(Refusal::Fail("missing_credential".to_owned())));
+                };
+                let credentials = Credentials {
+                    password: Some(Zeroizing::new(token.to_owned())),
+                    ..Credentials::default()
+                };
+                (Access::Rest(RestAuth::Bearer), credentials)
+            }
+            (TransportKind::Rest, "https_basic") => (
+                Access::Rest(RestAuth::Basic),
+                material.into_collector_credentials().unwrap_or_default(),
+            ),
+            _ => return Ok(Err(Refusal::Fail("credential_kind_mismatch".to_owned()))),
+        };
+        let (_, deadline_rx) = watch::channel(Instant::now());
+        let (_, cancel_rx) = watch::channel(false);
+        Ok(Ok(Task {
+            organization: organization.to_owned(),
+            job_id: assignment.job_id.clone(),
+            asset_id: assignment.asset_id.clone(),
+            attempt: assignment.attempt,
+            published,
+            flow: assignment.flow.clone(),
+            address: SocketAddr::new(ip, port),
+            host: assignment.host.clone(),
+            rest_pin,
+            access,
+            credentials,
+            credential_ref,
+            policy,
+            store: Arc::clone(&jobs.store),
+            time: Arc::clone(&self.inner.time),
+            engine: self.inner.engine,
+            log: self.inner.log.clone(),
+            deadline: deadline_rx,
+            cancel: cancel_rx,
+            progress: Arc::new(AtomicU32::new(0)),
+        }))
+    }
+
+    /// The first credential of the asset (by priority) that can be used now: the vault's copy, or one
+    /// the SERVER delivers through this session when the copy is missing or older than the package's
+    /// reference. `Err(code)`: why none can.
+    async fn credential(
+        &self,
+        jobs: &OrgJobs,
+        references: &[(String, u64)],
+        out: Out<'_>,
+        input: In<'_>,
+    ) -> Result<Result<(CredentialMaterial, String), String>, AgentSyncError> {
+        if references.is_empty() {
+            return Ok(Err("missing_credential".to_owned()));
+        }
+        let mut last = "missing_credential".to_owned();
+        for (id, revision) in references {
+            // Why a copy did not arrive; it says more than "not found" when there is no copy at all.
+            let mut not_delivered = None;
+            if let Some(vault) = jobs.credentials.local() {
+                let current = vault
+                    .stored_version(id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|(held, _)| held >= *revision);
+                if !current {
+                    not_delivered = self.fetch_credential(jobs, id, out, input).await?;
+                }
+            }
+            match jobs.credentials.resolve(id, &*self.inner.time).await {
+                Ok(resolved) => return Ok(Ok((resolved.material, format!("{id}:{revision}")))),
+                Err(CredentialUnavailable::NotFound) if not_delivered.is_some() => {
+                    last = not_delivered.unwrap_or_default();
+                }
+                Err(error) => last = error.code().to_owned(),
+            }
+        }
+        Ok(Err(last))
+    }
+
+    /// Asks the SERVER for a copy of the credential (the session already exists). `Some(code)`: the
+    /// reason it did not arrive; the vault may still hold a usable older copy.
+    async fn fetch_credential(
+        &self,
+        jobs: &OrgJobs,
+        credential_id: &str,
+        out: Out<'_>,
+        input: In<'_>,
+    ) -> Result<Option<String>, AgentSyncError> {
+        let Some(vault) = jobs.credentials.local() else {
+            return Ok(None);
+        };
+        let Ok(pending) = PendingRequest::new(vault.organization(), credential_id) else {
+            return Ok(Some("credential_request_invalid".to_owned()));
+        };
+        send(out, agent_frame::Body::CredentialRequest(pending.message())).await?;
+        match input.message().await?.and_then(|frame| frame.body) {
+            Some(server_frame::Body::CredentialBundle(bundle)) => {
+                let ack: CredentialAck = accept_into_vault(
+                    &self.inner.verifier,
+                    pending,
+                    &bundle,
+                    &*self.inner.time,
+                    vault,
+                )
+                .await;
+                let (stored, reason) = (ack.stored, ack.reason_code.clone());
+                send(out, agent_frame::Body::CredentialAck(ack)).await?;
+                // An older revision already held is not a failure: the vault keeps the newer one.
+                Ok((!stored && reason != "stale_revision")
+                    .then(|| safe_code(&format!("credential_{reason}"))))
+            }
+            // The SERVER will not deliver this profile (not linked, expired, copy not authorized...) or
+            // cannot now. That is about the credential, not about the session; a refusal that will
+            // not change drops the copy the SERVER no longer renews.
+            Some(server_frame::Body::Rejected(rejection))
+                if rejection.code == SessionErrorCode::SessionErrorCredentialUnavailable as i32
+                    || rejection.code == SessionErrorCode::SessionErrorTemporary as i32 =>
+            {
+                let reason = rejection.safe_message.clone();
+                let _ = apply_refusal(
+                    vault,
+                    credential_id,
+                    &CredentialReply::Unavailable {
+                        retryable: rejection.retryable,
+                        code: rejection.code,
+                        reason: rejection.safe_message,
+                    },
+                )
+                .await;
+                Ok(Some(if reason.is_empty() || reason.len() > 40 {
+                    "credential_unavailable".to_owned()
+                } else {
+                    safe_code(&format!("credential_{reason}"))
+                }))
+            }
+            Some(server_frame::Body::Rejected(rejection)) => Err(AgentSyncError::Rejected {
+                event_id: String::new(),
+                code: rejection.code,
+                retryable: rejection.retryable,
+            }),
+            _ => Err(AgentSyncError::UnexpectedFrame),
+        }
+    }
+}
+
+/// Reads the whole local artifact through its authenticated blocks (and the final hash).
+fn verify_local(
+    artifacts: &ArtifactStore<'_>,
+    stored: &StoredArtifact,
+) -> Result<(), ArtifactError> {
+    let mut reader = artifacts.open(stored)?;
+    while reader.next_block()?.is_some() {}
+    Ok(())
+}
+
+/// The outcome of the uploads of one job.
+enum Step {
+    Done,
+    /// A transient problem: the job stays `collected` and the next session retries.
+    Later,
+    /// The SERVER says the lease is not ours.
+    Stop,
+    /// The configuration can never be sent: the job fails with this code.
+    Fault(&'static str),
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn codes_are_always_what_the_server_accepts() {
+        assert_eq!(safe_code("auth_rejected"), "auth_rejected");
+        assert_eq!(safe_code("Host Key!"), "host_key_");
+        assert_eq!(safe_code("9lives"), "e_9lives");
+        assert_eq!(safe_code(""), "e_");
+        assert!(safe_code(&"x".repeat(100)).len() <= 48);
+        for raw in ["", "A", "9", "a b", "é", "a-b", &"Z".repeat(60)] {
+            let code = safe_code(raw);
+            assert!(
+                code.starts_with(|c: char| c.is_ascii_lowercase())
+                    && code.len() <= 48
+                    && code
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_'),
+                "{raw:?} -> {code:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn facts_that_the_server_would_refuse_are_dropped_not_sent() {
+        let mut facts = BTreeMap::new();
+        facts.insert("firmware".to_owned(), "15.2".to_owned());
+        facts.insert("Bad Name".to_owned(), "x".to_owned());
+        facts.insert("long".to_owned(), "x".repeat(300));
+        facts.insert("disguised".to_owned(), "a\u{202e}b".to_owned());
+        facts.insert("control".to_owned(), "a\u{1b}[0mb".to_owned());
+        let kept = report_facts(&facts);
+        assert_eq!(kept.keys().collect::<Vec<_>>(), ["firmware"]);
+        let many: BTreeMap<String, String> = (0..100)
+            .map(|n| (format!("fact{n:03}"), "v".to_owned()))
+            .collect();
+        assert_eq!(report_facts(&many).len(), MAX_FACTS);
+    }
+
+    #[test]
+    fn reports_carry_the_job_and_the_attempt_and_no_text_of_the_equipment() {
+        let payload = failure_report("asset-1", "job-1", 3, 1_700_000_000, 12, "Auth Failed!");
+        assert!(payload.starts_with(WIRE_PREFIX));
+        let body: Value = serde_json::from_slice(&payload[WIRE_PREFIX.len()..]).unwrap();
+        assert_eq!(body["report_id"], "job-1:3");
+        assert_eq!(body["job_id"], "job-1");
+        assert_eq!(body["outcome"], "failed");
+        assert_eq!(body["error_code"], "auth_failed_");
+        let ok = success_report(
+            "asset-1",
+            "job-1",
+            1,
+            1_700_000_000,
+            u64::MAX,
+            &[1; 32],
+            [&[2; 32], &[3; 32], &[4; 32]],
+            Map::new(),
+        );
+        let body: Value = serde_json::from_slice(&ok[WIRE_PREFIX.len()..]).unwrap();
+        assert_eq!(body["outcome"], "succeeded");
+        assert_eq!(body["raw_sha256"], hex(&[2; 32]));
+        assert!(
+            body["duration_ms"].as_u64().unwrap() <= u64::from(u32::MAX >> 1),
+            "the duration fits the column"
+        );
+    }
+
+    #[test]
+    fn the_deadline_is_the_lease_minus_the_margin_counted_from_when_the_request_left() {
+        let sent = Instant::now();
+        assert_eq!(
+            deadline(sent, 120, Duration::from_secs(20)),
+            sent + Duration::from_secs(100)
+        );
+        // A margin longer than the lease leaves no time at all, never a time in the future.
+        assert_eq!(deadline(sent, 10, Duration::from_secs(20)), sent);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_executor_stops_at_the_deadline_and_a_renewal_moves_it() {
+        let (sender, receiver) = watch::channel(Instant::now() + Duration::from_secs(10));
+        let waiting = tokio::spawn(deadline_passed(receiver));
+        tokio::time::sleep(Duration::from_secs(9)).await;
+        assert!(!waiting.is_finished());
+        // A renewal pushes the deadline: the executor is still allowed at the old one.
+        sender
+            .send(Instant::now() + Duration::from_secs(30))
+            .unwrap();
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert!(!waiting.is_finished(), "renewed");
+        tokio::time::sleep(Duration::from_secs(26)).await;
+        assert!(waiting.is_finished(), "the new deadline passed");
+    }
+}

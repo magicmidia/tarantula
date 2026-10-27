@@ -17,6 +17,9 @@ use crate::artifacts::{ArtifactError, ArtifactStore, MAX_EVENT_PAYLOAD_BYTES};
 use crate::credential_delivery::{
     CredentialDelivery, DeliveryError, DeliveryRequest, record_ack as record_delivery_ack,
 };
+use crate::dispatch::{
+    self, AgentSession, Finish, Outcome as JobOutcomeKind, Reply as JobReplyKind, TicketAsk,
+};
 use crate::operation_package::{OperationPackages, PackageError, record_ack as record_package_ack};
 use crate::pki::{PkiAuthority, PkiMode};
 use ring::digest::{SHA256, digest};
@@ -26,10 +29,12 @@ use std::sync::{
     atomic::{AtomicU32, Ordering},
 };
 use tarantula_contracts::agent_session::{
-    AgentEvent, AgentFrame, AgentHello, CredentialAck, CredentialRequest, DurableReceipt,
-    HeartbeatResponse, PackageAck, PackageWithheld, RenewalRequest, RenewalResponse, ServerFrame,
-    SessionAccepted, SessionErrorCode, SessionRejected, StatusScheduleAssignment, agent_frame,
-    agent_session_server, server_frame,
+    AgentEvent, AgentFrame, AgentHello, ArtifactTicketGrant, ArtifactTicketRequest, CredentialAck,
+    CredentialRequest, DurableReceipt, HeartbeatResponse, JobAssignment, JobFinish, JobOffer,
+    JobOutcome, JobPoll, JobProgress, JobReply, JobReplyCode, JobStart, PackageAck,
+    PackageWithheld, RenewalRequest, RenewalResponse, ServerFrame, SessionAccepted,
+    SessionErrorCode, SessionRejected, StatusScheduleAssignment, agent_frame, agent_session_server,
+    server_frame,
 };
 use tarantula_contracts::credential_bundle::MIN_PROTOCOL_MINOR as CREDENTIAL_MIN_MINOR;
 use tarantula_contracts::operation_package::{
@@ -51,7 +56,13 @@ const PROTOCOL_MAJOR: u32 = 1;
 /// 1.2: entrega de credenciais (`CredentialRequest`/`CredentialBundle`/`CredentialAck`, 03-T10).
 /// 1.3: pacote de operacao assinado, um `ServerFrame` por organizacao logo apos `SessionAccepted`, e
 /// `PackageAck` (02-T13).
-const PROTOCOL_MINOR: u32 = 3;
+/// 1.4: jobs de coleta (`JobPoll`/`JobStart`/`JobProgress`/`JobFinish`, bilhetes de artefato; 03-T13).
+const PROTOCOL_MINOR: u32 = 4;
+/// Primeira versao menor com jobs.
+const JOBS_MIN_MINOR: u32 = 4;
+/// Quadros de job por sessao: cada `JobPoll` custa uma transacao e, no maximo, o despacho de varios
+/// jobs; acima disso o SERVER responde "tente depois" sem consultar nada.
+const MAX_JOB_FRAMES: u32 = 4_096;
 const MAX_PENDING_REFS: usize = 10_000;
 const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
 const OUTBOUND_CAPACITY: usize = 32;
@@ -131,6 +142,8 @@ struct SessionContext {
     /// (organizacao, revisao) de pacote ja confirmados nesta sessao: o primeiro ACK de cada par e o
     /// unico registrado (um AGENT nao alterna `stored` para escrever na auditoria).
     package_acks: std::sync::Mutex<HashSet<(Vec<u8>, u64)>>,
+    /// Quadros de job desta sessao (03-T13).
+    job_frames: AtomicU32,
 }
 
 /// Recusas de renovacao toleradas por sessao (cada pedido recusado ainda custa uma assinatura).
@@ -172,10 +185,11 @@ impl agent_session_server::AgentSession for AgentSessionService {
         validate_hello(&hello.agent_instance_id, &hello)?;
         // Sem chave de assinatura o SERVER nao fala a 1.3: um AGENT que verifica pacotes recebe
         // entao as agendas sem selo da 1.2, em vez de uma sessao 1.3 sem pacote.
-        let supported_minor = if self.options.operation_packages.is_some() {
-            PROTOCOL_MINOR
-        } else {
-            PACKAGE_MIN_MINOR - 1
+        // O despacho de jobs (03-T13) vive no `OperationPackages`: so ha jobs onde ha pacote assinado.
+        let supported_minor = match &self.options.operation_packages {
+            Some(packages) if packages.dispatch().is_some() => PROTOCOL_MINOR,
+            Some(_) => PACKAGE_MIN_MINOR,
+            None => PACKAGE_MIN_MINOR - 1,
         };
         let negotiated_minor = hello.protocol_minor.min(supported_minor);
         let session = match self.open_session(&certificate_hash, &mut hello).await {
@@ -248,6 +262,7 @@ impl agent_session_server::AgentSession for AgentSessionService {
             renewals_refused: AtomicU32::new(0),
             credentials_requested: AtomicU32::new(0),
             package_acks: std::sync::Mutex::new(HashSet::new()),
+            job_frames: AtomicU32::new(0),
         };
         tokio::spawn(async move {
             // Each package in its own frame, right after `Accepted` (the AGENT reads exactly
@@ -446,6 +461,13 @@ impl SessionContext {
             }
             Some(agent_frame::Body::CredentialAck(ack)) => self.credential_ack_step(ack).await,
             Some(agent_frame::Body::PackageAck(ack)) => self.package_ack_step(ack).await,
+            Some(
+                body @ (agent_frame::Body::JobPoll(_)
+                | agent_frame::Body::JobStart(_)
+                | agent_frame::Body::JobProgress(_)
+                | agent_frame::Body::JobFinish(_)
+                | agent_frame::Body::ArtifactTicketRequest(_)),
+            ) => self.job_step(body).await,
             Some(agent_frame::Body::Hello(_)) | None => Step::Reply(Err(Status::invalid_argument(
                 "hello is valid only as the first frame",
             ))),
@@ -634,6 +656,282 @@ impl SessionContext {
         }
         Step::Continue
     }
+}
+
+/// Os quadros de job (v1.4, 03-T13). A organizacao do quadro e validada contra o vinculo pelo banco
+/// (`agent_job_session`) em cada passo; o titular do job e SEMPRE o AGENT da sessao.
+impl SessionContext {
+    async fn job_step(&self, body: agent_frame::Body) -> Step {
+        let Some(config) = self
+            .options
+            .operation_packages
+            .as_ref()
+            .and_then(|packages| packages.dispatch())
+            .filter(|_| self.negotiated_minor >= JOBS_MIN_MINOR)
+        else {
+            return Step::Reply(Err(Status::invalid_argument(
+                "job frames need protocol 1.4 and a SERVER that dispatches",
+            )));
+        };
+        let Ok(epoch) = i64::try_from(self.epoch) else {
+            return Step::Reply(Err(Status::internal("invalid agent session epoch")));
+        };
+        let session = AgentSession {
+            agent_id: &self.agent_id,
+            epoch,
+        };
+        let reply = |organization_id: &[u8], job_id: &str, token: u64, kind: JobReplyKind| {
+            Step::Reply(Ok(job_reply(organization_id, job_id, token, kind)))
+        };
+        if self.job_frames.fetch_add(1, Ordering::SeqCst) >= MAX_JOB_FRAMES {
+            return match &body {
+                agent_frame::Body::JobStart(frame) => reply(
+                    &frame.organization_id,
+                    &frame.job_id,
+                    frame.fencing_token,
+                    JobReplyKind::Unavailable,
+                ),
+                agent_frame::Body::JobProgress(frame) => reply(
+                    &frame.organization_id,
+                    &frame.job_id,
+                    frame.fencing_token,
+                    JobReplyKind::Unavailable,
+                ),
+                agent_frame::Body::JobFinish(frame) => reply(
+                    &frame.organization_id,
+                    &frame.job_id,
+                    frame.fencing_token,
+                    JobReplyKind::Unavailable,
+                ),
+                agent_frame::Body::ArtifactTicketRequest(frame) => reply(
+                    &frame.organization_id,
+                    &frame.job_id,
+                    frame.fencing_token,
+                    JobReplyKind::Unavailable,
+                ),
+                _ => reply(&[], "", 0, JobReplyKind::Unavailable),
+            };
+        }
+        match body {
+            agent_frame::Body::JobPoll(JobPoll {
+                organization_id,
+                capacity,
+            }) => {
+                let Ok(organization) = validate_organization_id(&organization_id) else {
+                    return reply(&organization_id, "", 0, JobReplyKind::Refused);
+                };
+                match dispatch::poll(&self.database, config, &session, organization, capacity).await
+                {
+                    Ok(assignments) => Step::Reply(Ok(ServerFrame {
+                        body: Some(server_frame::Body::JobOffer(JobOffer {
+                            organization_id,
+                            assignments: assignments
+                                .into_iter()
+                                .filter_map(job_assignment)
+                                .collect(),
+                        })),
+                    })),
+                    Err(kind) => reply(&organization_id, "", 0, kind),
+                }
+            }
+            agent_frame::Body::JobStart(JobStart {
+                organization_id,
+                job_id,
+                fencing_token,
+            }) => {
+                let kind = match (
+                    validate_organization_id(&organization_id),
+                    i64::try_from(fencing_token),
+                ) {
+                    (Ok(organization), Ok(token)) => {
+                        dispatch::start(
+                            &self.database,
+                            config,
+                            &session,
+                            organization,
+                            &job_id,
+                            token,
+                        )
+                        .await
+                    }
+                    _ => JobReplyKind::Rejected,
+                };
+                reply(&organization_id, &job_id, fencing_token, kind)
+            }
+            agent_frame::Body::JobProgress(JobProgress {
+                organization_id,
+                job_id,
+                fencing_token,
+                percent,
+            }) => {
+                let kind = match (
+                    validate_organization_id(&organization_id),
+                    i64::try_from(fencing_token),
+                    i16::try_from(percent)
+                        .ok()
+                        .filter(|p| (0..=100).contains(p)),
+                ) {
+                    (Ok(organization), Ok(token), Some(percent)) => {
+                        dispatch::progress(
+                            &self.database,
+                            config,
+                            &session,
+                            organization,
+                            &job_id,
+                            token,
+                            percent,
+                        )
+                        .await
+                    }
+                    _ => JobReplyKind::Rejected,
+                };
+                reply(&organization_id, &job_id, fencing_token, kind)
+            }
+            agent_frame::Body::JobFinish(JobFinish {
+                organization_id,
+                job_id,
+                fencing_token,
+                outcome,
+                code,
+                report,
+            }) => {
+                let outcome = match JobOutcome::try_from(outcome) {
+                    Ok(JobOutcome::Completed) => Some(JobOutcomeKind::Completed),
+                    Ok(JobOutcome::Failed) => Some(JobOutcomeKind::Failed),
+                    Ok(JobOutcome::Uncertain) => Some(JobOutcomeKind::Uncertain),
+                    Ok(JobOutcome::Cancelled) => Some(JobOutcomeKind::Cancelled),
+                    _ => None,
+                };
+                let kind = match (
+                    validate_organization_id(&organization_id),
+                    i64::try_from(fencing_token),
+                    outcome,
+                ) {
+                    (Ok(organization), Ok(token), Some(outcome))
+                        if report.len() <= MAX_EVENT_PAYLOAD_BYTES =>
+                    {
+                        dispatch::finish(
+                            &self.database,
+                            config,
+                            &session,
+                            organization,
+                            &job_id,
+                            token,
+                            &Finish {
+                                outcome,
+                                code: &code,
+                                report: (!report.is_empty()).then_some(report.as_slice()),
+                            },
+                        )
+                        .await
+                    }
+                    _ => JobReplyKind::Rejected,
+                };
+                reply(&organization_id, &job_id, fencing_token, kind)
+            }
+            agent_frame::Body::ArtifactTicketRequest(ArtifactTicketRequest {
+                organization_id,
+                job_id,
+                fencing_token,
+                representation,
+                sha256,
+                size_bytes,
+            }) => {
+                let Some(artifacts) = self.options.artifacts.as_ref() else {
+                    return reply(
+                        &organization_id,
+                        &job_id,
+                        fencing_token,
+                        JobReplyKind::Unavailable,
+                    );
+                };
+                let sha256: Result<[u8; 32], _> = sha256.as_slice().try_into();
+                let kind = match (
+                    validate_organization_id(&organization_id),
+                    i64::try_from(fencing_token),
+                    sha256,
+                ) {
+                    (Ok(organization), Ok(token), Ok(sha256)) => {
+                        match dispatch::issue_ticket(
+                            &self.database,
+                            &artifacts.config,
+                            &session,
+                            organization,
+                            &TicketAsk {
+                                job_id: &job_id,
+                                fencing_token: token,
+                                representation: &representation,
+                                sha256,
+                                size: size_bytes,
+                            },
+                        )
+                        .await
+                        {
+                            Ok(grant) => {
+                                return Step::Reply(Ok(ServerFrame {
+                                    body: Some(server_frame::Body::ArtifactTicketGrant(
+                                        ArtifactTicketGrant {
+                                            organization_id,
+                                            job_id,
+                                            representation,
+                                            token: grant.token.to_vec(),
+                                            expires_at_unix_seconds: grant.expires_at_unix,
+                                        },
+                                    )),
+                                }));
+                            }
+                            Err(kind) => kind,
+                        }
+                    }
+                    _ => JobReplyKind::Rejected,
+                };
+                reply(&organization_id, &job_id, fencing_token, kind)
+            }
+            _ => Step::Reply(Err(Status::invalid_argument("not a job frame"))),
+        }
+    }
+}
+
+fn job_reply(organization_id: &[u8], job_id: &str, token: u64, kind: JobReplyKind) -> ServerFrame {
+    let (code, lease_seconds) = match kind {
+        JobReplyKind::Ok { lease_seconds } => (
+            JobReplyCode::JobReplyOk,
+            u32::try_from(lease_seconds).unwrap_or(0),
+        ),
+        JobReplyKind::Stale => (JobReplyCode::JobReplyStale, 0),
+        JobReplyKind::CancelRequested => (JobReplyCode::JobReplyCancelRequested, 0),
+        JobReplyKind::Pending => (JobReplyCode::JobReplyPending, 0),
+        JobReplyKind::Rejected => (JobReplyCode::JobReplyRejected, 0),
+        JobReplyKind::Expired => (JobReplyCode::JobReplyExpired, 0),
+        JobReplyKind::Refused => (JobReplyCode::JobReplyRefused, 0),
+        JobReplyKind::Unavailable => (JobReplyCode::JobReplyUnavailable, 0),
+    };
+    ServerFrame {
+        body: Some(server_frame::Body::JobReply(JobReply {
+            organization_id: organization_id.to_vec(),
+            job_id: job_id.to_owned(),
+            fencing_token: token,
+            code: code as i32,
+            lease_seconds,
+        })),
+    }
+}
+
+fn job_assignment(assignment: dispatch::Assignment) -> Option<JobAssignment> {
+    Some(JobAssignment {
+        job_id: assignment.job_id,
+        asset_id: assignment.asset_id,
+        attempt: u32::try_from(assignment.attempt).ok()?,
+        fencing_token: u64::try_from(assignment.fencing_token).ok()?,
+        lease_seconds: u32::try_from(assignment.lease_seconds).ok()?,
+        authorized_until_unix_seconds: assignment.authorized_until_unix,
+        flow: assignment.flow,
+        model_sha256: assignment.model_sha256,
+        model: assignment.model,
+        host: assignment.host,
+        port: assignment.port,
+        rest_tls_sha256: assignment.rest_tls_sha256,
+    })
 }
 
 impl SessionContext {

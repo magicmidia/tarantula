@@ -21,6 +21,7 @@ use tonic::{
 use zeroize::Zeroizing;
 
 use crate::{
+    jobs::{JOBS_MIN_MINOR, JobSync},
     key_provider::{ClientTlsIdentity, KeyProviderError},
     package::{self, PackageError, PackageVerifier},
     protocol::{
@@ -39,6 +40,8 @@ const PROTOCOL_MAJOR: u32 = 1;
 /// 1.3: recebe o pacote de operacao assinado, um quadro por organizacao logo apos `SessionAccepted`, e
 /// o confirma (02-T13).
 const PROTOCOL_MINOR: u32 = 3;
+/// 1.4: executa jobs de coleta (03-T13); so anunciada por quem tem o executor ligado.
+const PROTOCOL_MINOR_WITH_JOBS: u32 = JOBS_MIN_MINOR;
 /// O que a sincronizacao anuncia quando o AGENT NAO esta configurado para verificar pacotes: o
 /// SERVER segue entregando as agendas sem selo (1.2).
 const PROTOCOL_MINOR_WITHOUT_PACKAGES: u32 = 2;
@@ -47,6 +50,8 @@ const MAX_EVENT_PAYLOAD_BYTES: usize = 64 * 1024;
 
 pub struct AgentSyncClient {
     client: AgentSessionClient<Channel>,
+    /// O mesmo canal (mTLS) do cliente da sessao: o upload de artefatos de um job o reaproveita.
+    channel: Channel,
     agent_instance_id: [u8; 16],
     current_boot_id: [u8; 16],
     enrollment_token: Option<Zeroizing<Vec<u8>>>,
@@ -57,6 +62,8 @@ pub struct AgentSyncClient {
     accepted: Arc<AtomicBool>,
     /// Pacotes de operacao assinados (02-T13): ausente, o AGENT anuncia a 1.2 e nao os pede.
     packages: Option<PackageSync>,
+    /// Executor de jobs de coleta (03-T13): ausente, o AGENT nao pede nem recebe jobs.
+    jobs: Option<JobSync>,
 }
 
 /// O que o AGENT precisa para aceitar o pacote de operacao: a chave publica do SERVER (com a propria
@@ -263,7 +270,8 @@ impl AgentSyncClient {
             .tls_config(tls)?;
         let channel = endpoint.connect().await?;
         Ok(Self {
-            client: session_client(channel),
+            client: session_client(channel.clone()),
+            channel,
             agent_instance_id,
             current_boot_id,
             enrollment_token: None,
@@ -271,7 +279,16 @@ impl AgentSyncClient {
             pending_budget: MAX_PENDING_REFERENCES,
             accepted: Arc::new(AtomicBool::new(false)),
             packages: None,
+            jobs: None,
         })
+    }
+
+    /// Liga o executor de jobs (03-T13): a sessao anuncia a 1.4 e, depois dos eventos, fecha o que
+    /// terminou, renova o que corre e pede trabalho. Exige o pacote assinado (ver `with_package_sync`):
+    /// o SERVER so da ao AGENT ativos do pacote que ele verificou.
+    pub fn with_jobs(mut self, jobs: JobSync) -> Self {
+        self.jobs = Some(jobs);
+        self
     }
 
     /// Liga o recebimento do pacote de operacao assinado: a sincronizacao passa a anunciar a 1.3, a
@@ -418,7 +435,9 @@ impl AgentSyncClient {
             .send(AgentFrame {
                 body: Some(agent_frame::Body::Hello(AgentHello {
                     protocol_major: PROTOCOL_MAJOR,
-                    protocol_minor: if self.packages.is_some() {
+                    protocol_minor: if self.packages.is_some() && self.jobs.is_some() {
+                        PROTOCOL_MINOR_WITH_JOBS
+                    } else if self.packages.is_some() {
                         PROTOCOL_MINOR
                     } else {
                         PROTOCOL_MINOR_WITHOUT_PACKAGES
@@ -449,7 +468,7 @@ impl AgentSyncClient {
             Some(frame) => match frame.body {
                 Some(server_frame::Body::Accepted(accepted))
                     if accepted.protocol_major == PROTOCOL_MAJOR
-                        && accepted.protocol_minor <= PROTOCOL_MINOR
+                        && accepted.protocol_minor <= PROTOCOL_MINOR_WITH_JOBS
                         && accepted.session_epoch.len() == 8 =>
                 {
                     self.enrollment_token = None;
@@ -660,6 +679,21 @@ impl AgentSyncClient {
                 }
             }
         }
+        // Jobs de coleta (03-T13): na mesma sessao, depois dos eventos (um recibo de evento nunca espera
+        // por um job) e so com a 1.4 negociada.
+        if let Some(jobs) = self
+            .jobs
+            .as_ref()
+            .filter(|_| self.negotiated_minor >= JOBS_MIN_MINOR)
+        {
+            let organizations: Vec<String> = plans
+                .iter()
+                .filter(|plan| plan.failure.is_none())
+                .map(|plan| plan.store.organization_id().to_owned())
+                .collect();
+            jobs.drive(&self.channel, &sender, &mut response, &organizations)
+                .await?;
+        }
         drop(sender);
         if response.message().await?.is_some() {
             return Err(AgentSyncError::UnexpectedFrame);
@@ -861,7 +895,8 @@ impl AgentSyncClient {
         current_boot_id: [u8; 16],
     ) -> Self {
         Self {
-            client: session_client(channel),
+            client: session_client(channel.clone()),
+            channel,
             agent_instance_id,
             current_boot_id,
             enrollment_token: None,
@@ -869,6 +904,7 @@ impl AgentSyncClient {
             pending_budget: MAX_PENDING_REFERENCES,
             accepted: Arc::new(AtomicBool::new(false)),
             packages: None,
+            jobs: None,
         }
     }
 }

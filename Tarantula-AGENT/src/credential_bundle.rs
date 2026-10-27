@@ -155,7 +155,8 @@ impl PendingRequest {
 
 /// O que o AGENT confia: a chave publica Ed25519 do SERVER (configurada) e a propria identidade.
 pub struct BundleVerifier {
-    server_signing_key: [u8; 32],
+    /// Uma ou duas chaves (rotacao da chave de assinatura, 02-T13): a assinatura vale se UMA confere.
+    server_signing_keys: Vec<[u8; 32]>,
     agent_instance_id: [u8; AGENT_ID_LEN],
 }
 
@@ -182,9 +183,21 @@ impl fmt::Debug for VerifiedBundle {
 impl BundleVerifier {
     pub fn new(server_signing_key: [u8; 32], agent_instance_id: [u8; AGENT_ID_LEN]) -> Self {
         Self {
-            server_signing_key,
+            server_signing_keys: vec![server_signing_key],
             agent_instance_id,
         }
+    }
+
+    /// Com as chaves que o AGENT confia durante uma rotacao (as mesmas do pacote de operacao, ate
+    /// duas): o pacote vale se a assinatura confere com qualquer uma. Vazio: `None`.
+    pub fn with_keys(
+        server_signing_keys: &[[u8; 32]],
+        agent_instance_id: [u8; AGENT_ID_LEN],
+    ) -> Option<Self> {
+        (!server_signing_keys.is_empty() && server_signing_keys.len() <= 2).then(|| Self {
+            server_signing_keys: server_signing_keys.to_vec(),
+            agent_instance_id,
+        })
     }
 
     pub fn open(
@@ -206,18 +219,20 @@ impl BundleVerifier {
             return Err(BundleError::Malformed);
         }
         // 1. Autenticidade, antes de qualquer outra leitura do conteudo.
-        signature::UnparsedPublicKey::new(&ED25519, &self.server_signing_key)
-            .verify(
-                &signing_input(
-                    &BundleContext::from(bundle),
-                    &bundle.server_public_key,
-                    &pending.agent_public,
-                    &bundle.nonce,
-                    &bundle.ciphertext,
-                ),
-                &bundle.signature,
-            )
-            .map_err(|_| BundleError::BadSignature)?;
+        let signed = signing_input(
+            &BundleContext::from(bundle),
+            &bundle.server_public_key,
+            &pending.agent_public,
+            &bundle.nonce,
+            &bundle.ciphertext,
+        );
+        if !self.server_signing_keys.iter().any(|key| {
+            signature::UnparsedPublicKey::new(&ED25519, key)
+                .verify(&signed, &bundle.signature)
+                .is_ok()
+        }) {
+            return Err(BundleError::BadSignature);
+        }
         // 2. Destino: este pedido, esta organizacao, este perfil, este AGENT.
         if bundle.organization_id != pending.organization.as_str().as_bytes()
             || bundle.credential_id != pending.credential_id

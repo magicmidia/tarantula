@@ -100,6 +100,9 @@ const DETAIL_KEYS: &[&str] = &[
     "error_code",               // config.collection_failed
     "sequence",                 // config.version_created
     "late",                     // config.version_created, config.collection_failed
+    "job_id",                   // job.*, collection.*
+    "asset_count",              // collection.accepted
+    "mode",                     // collection.accepted
 ];
 
 /// A value that is safe to show: a scalar, or a short list of short scalars. Objects and long text

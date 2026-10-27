@@ -18,6 +18,13 @@ message AgentFrame {
     CredentialRequest credential_request = 5; // v1.2: only after protocol_minor >= 2.
     CredentialAck credential_ack = 6; // v1.2: only after protocol_minor >= 2.
     PackageAck package_ack = 7; // v1.3: only after protocol_minor >= 3.
+    // v1.4 (collection jobs, 03-T13): only after protocol_minor >= 4. The numbers start at 20 so that
+    // other additive work on the low numbers does not collide with this block.
+    JobPoll job_poll = 20;
+    JobStart job_start = 21;
+    JobProgress job_progress = 22;
+    JobFinish job_finish = 23;
+    ArtifactTicketRequest artifact_ticket_request = 24;
   }
 }
 
@@ -70,6 +77,9 @@ message ServerFrame {
     CredentialBundle credential_bundle = 6; // v1.2: answers a CredentialRequest.
     OperationPackage operation_package = 7; // v1.3: right after Accepted, one frame per organization whose package changed.
     PackageWithheld package_withheld = 8; // v1.3: right after Accepted, an organization whose package the SERVER could not issue.
+    JobOffer job_offer = 20; // v1.4: answers a JobPoll.
+    JobReply job_reply = 21; // v1.4: answers a JobStart, JobProgress, JobFinish or a refused ArtifactTicketRequest.
+    ArtifactTicketGrant artifact_ticket_grant = 22; // v1.4: answers an ArtifactTicketRequest.
   }
 }
 
@@ -262,4 +272,112 @@ message PackageAck {
   uint64 package_revision = 2;
   bool stored = 3;
   string reason_code = 4; // Closed list of stable codes when stored is false.
+}
+
+// ---------------------------------------------------------------------------------------------
+// v1.4 (additive): collection jobs (03-T13). Everything below happens INSIDE a session; the holder of
+// a job is always the AGENT of the authenticated session, never a field of a frame. A job is handed
+// out with a lease and a FENCING TOKEN; every later frame names (job, token) and an older token is
+// answered STALE: the AGENT must stop. Nothing carries a secret: the credentials come through
+// CredentialRequest, the artifacts through the artifact channel with a ticket issued here.
+// ---------------------------------------------------------------------------------------------
+
+// The AGENT asks for work of one organization. `capacity` is how many jobs it can take now (1 to 8).
+message JobPoll {
+  bytes organization_id = 1;
+  uint32 capacity = 2;
+}
+
+message JobAssignment {
+  string job_id = 1;
+  string asset_id = 2;
+  uint32 attempt = 3;
+  uint64 fencing_token = 4;
+  uint32 lease_seconds = 5; // The AGENT stops by itself when it is this long without a renewal (minus its margin).
+  int64 authorized_until_unix_seconds = 6; // The authorization the job was accepted with ends here: never start after it.
+  string flow = 7;
+  bytes model_sha256 = 8;
+  bytes model = 9; // The canonical bytes of the published model; the AGENT checks them against model_sha256.
+  string host = 10; // The management address of the asset (inventory); never read from the equipment.
+  uint32 port = 11; // 0: the port of the model's transport, or the protocol default.
+  string rest_tls_sha256 = 12; // REST only: hex SHA-256 of the device certificate that anchors the trust.
+}
+
+message JobOffer {
+  bytes organization_id = 1;
+  repeated JobAssignment assignments = 2; // Possibly empty.
+}
+
+// "I am about to act on the equipment." Must be answered OK before the AGENT touches it.
+message JobStart {
+  bytes organization_id = 1;
+  string job_id = 2;
+  uint64 fencing_token = 3;
+}
+
+// Renews the lease and reports progress (0 to 100, never backwards).
+message JobProgress {
+  bytes organization_id = 1;
+  string job_id = 2;
+  uint64 fencing_token = 3;
+  uint32 percent = 4;
+}
+
+enum JobOutcome {
+  JOB_OUTCOME_UNSPECIFIED = 0;
+  JOB_OUTCOME_COMPLETED = 1;
+  JOB_OUTCOME_FAILED = 2;
+  JOB_OUTCOME_UNCERTAIN = 3; // The AGENT cannot tell whether the collection took effect.
+  JOB_OUTCOME_CANCELLED = 4; // The AGENT stopped because a cancellation was requested.
+}
+
+// Closes the job. For COMPLETED and FAILED `report` is the TARANTULA_AGENT_COLLECTION_V1 payload of
+// the collection (the artifacts it names are already committed); the SERVER ingests it in the same
+// transaction that closes the job.
+message JobFinish {
+  bytes organization_id = 1;
+  string job_id = 2;
+  uint64 fencing_token = 3;
+  JobOutcome outcome = 4;
+  string code = 5; // [a-z][a-z0-9_]{0,47}, never output of the equipment.
+  bytes report = 6;
+}
+
+enum JobReplyCode {
+  JOB_REPLY_UNSPECIFIED = 0;
+  JOB_REPLY_OK = 1;
+  JOB_REPLY_STALE = 2; // The token, the holder or the state is not current: stop and drop the job.
+  JOB_REPLY_CANCEL_REQUESTED = 3; // Stop and close the job as CANCELLED.
+  JOB_REPLY_PENDING = 4; // The artifacts of the report are not committed yet: try again.
+  JOB_REPLY_REJECTED = 5; // The frame or the report is wrong and will not become right: do not repeat it.
+  JOB_REPLY_UNAVAILABLE = 6; // Transient: try again.
+  JOB_REPLY_EXPIRED = 7; // The lease or the authorization ended: stop.
+  JOB_REPLY_REFUSED = 8; // The session or the binding is not valid for this organization.
+}
+
+message JobReply {
+  bytes organization_id = 1;
+  string job_id = 2;
+  uint64 fencing_token = 3;
+  JobReplyCode code = 4;
+  uint32 lease_seconds = 5; // On OK to a start or a renewal: the new lease.
+}
+
+// Asks for the ticket of one representation of the collection of a RUNNING job (the asset is the
+// job's). The SERVER answers ArtifactTicketGrant, or a JobReply with the reason.
+message ArtifactTicketRequest {
+  bytes organization_id = 1;
+  string job_id = 2;
+  uint64 fencing_token = 3;
+  string representation = 4; // raw, normalized or sanitized.
+  bytes sha256 = 5; // 32 bytes.
+  uint64 size_bytes = 6;
+}
+
+message ArtifactTicketGrant {
+  bytes organization_id = 1;
+  string job_id = 2;
+  string representation = 3;
+  bytes token = 4; // 32 bytes: the secret of the upload ticket (the SERVER keeps only its SHA-256).
+  int64 expires_at_unix_seconds = 5;
 }

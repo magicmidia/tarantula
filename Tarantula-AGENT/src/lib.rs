@@ -7,6 +7,7 @@ pub mod csr;
 pub mod enroll;
 pub mod identity;
 pub mod instance_lock;
+pub mod jobs;
 pub mod key_provider;
 pub mod log;
 pub mod nts_time;

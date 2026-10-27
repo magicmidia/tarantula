@@ -142,12 +142,15 @@ async fn serve() -> Result<(), Box<dyn Error>> {
             None
         }
     };
+    // The dispatch of collection jobs (03-T13) needs the signed package: an AGENT only receives assets
+    // of the package it verified, so without the key the SERVER does not negotiate protocol 1.4.
     let operation_packages = match &package_seed {
         Some(seed) => Some(std::sync::Arc::new(
             tarantula_server::operation_package::OperationPackages::new(
                 tarantula_server::credential_delivery::PackageSigner::from_seed(seed)
                     .map_err(|_| "TARANTULA_PACKAGE_SIGNING_KEY could not be used")?,
-            ),
+            )
+            .with_dispatch(tarantula_server::dispatch::DispatchConfig::default()),
         )),
         None => {
             eprintln!(
@@ -290,6 +293,19 @@ async fn serve() -> Result<(), Box<dyn Error>> {
             Ok(())
         });
     }
+    // The supervisor of collection jobs (03-T13): a running job whose lease ended becomes uncertain
+    // (never repeated by itself) and a job whose authorization ended is closed.
+    let supervisor_shutdown = shutdown_tx.subscribe();
+    let supervisor_database = database.clone();
+    tasks.spawn(async move {
+        tarantula_server::dispatch::run_supervisor(
+            supervisor_database,
+            std::time::Duration::from_secs(15),
+            supervisor_shutdown,
+        )
+        .await;
+        Ok(())
+    });
     if let Some((grpc_database, grpc_artifacts, grpc_bind, certificate, key, client_ca, uploads)) =
         grpc_task
     {
