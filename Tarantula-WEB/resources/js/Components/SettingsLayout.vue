@@ -5,7 +5,7 @@ import AppLayout from './AppLayout.vue';
 
 // Navegação de seções do mockup (Geral, Retenção, Notificações, Integrações, Segurança) + Organizações e Agentes.
 // Seções sem backend ficam visíveis e desabilitadas ("Em breve"), sem formulário nem valores.
-type Section = 'general' | 'security' | 'organizations' | 'agents' | 'sites' | 'activity'; // W2: 'sites'; W3: 'activity'
+type Section = 'general' | 'security' | 'organizations' | 'agents' | 'sites' | 'activity' | 'retention' | 'credential-policy'; // W2: 'sites'; W3: 'activity'; V4: 'retention', 'credential-policy'
 const props = defineProps<{
   active: Section;
   subtitle?: string;
@@ -22,10 +22,12 @@ const agentsHref = computed(() => shell.value?.activeOrganizationId
 
 const items = computed<{ key: string; label: string; href: string | null; hint?: string }[]>(() => [
   { key: 'general', label: 'Geral', href: '/settings/general' },
-  { key: 'retention', label: 'Retenção', href: null },
+  { key: 'retention', label: 'Retenção', href: shell.value?.activeOrganizationId ? `/organizations/${encodeURIComponent(shell.value.activeOrganizationId)}/retention` : null, hint: 'Selecione uma organização para ver a retenção' }, // V4
   { key: 'notifications', label: 'Notificações', href: null },
   { key: 'integrations', label: 'Integrações', href: null },
   { key: 'security', label: 'Segurança', href: '/settings/security' },
+  // --- V4: entrega de credenciais aos AGENTs (por organização, como Sites e Retenção) ---
+  { key: 'credential-policy', label: 'Entrega de credenciais', href: shell.value?.activeOrganizationId ? `/organizations/${encodeURIComponent(shell.value.activeOrganizationId)}/credential-policy` : null, hint: 'Selecione uma organização para ver a entrega de credenciais' },
   { key: 'organizations', label: 'Organizações', href: '/settings/organizations' },
   { key: 'agents', label: 'Agentes', href: agentsHref.value, hint: 'Selecione uma organização para ver a inscrição de AGENTs' },
   // --- W2: Sites (por organização, como Agentes) ---
