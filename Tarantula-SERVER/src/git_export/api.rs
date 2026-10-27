@@ -33,7 +33,7 @@ use crate::{
     },
     authorization::{Access, Capability, Subject, Target, require},
     git_export::{
-        GitExporter, RunStatus,
+        GitExporter, RunStatus, STALLED_AFTER_SECONDS,
         remote::{
             HostKey, Remote, Scheme, parse_host_key, parse_remote, valid_author_email,
             valid_author_name, valid_base_dir, valid_branch,
@@ -81,6 +81,16 @@ fn etag(revision: i64) -> [(&'static str, String); 1] {
 
 fn conflict(title: &'static str, detail: &'static str, code: &'static str) -> Problem {
     Problem::new(StatusCode::CONFLICT, title, detail, code)
+}
+
+/// Every Git job slot is taken, or a test of the same destination is in progress.
+fn busy() -> Problem {
+    Problem::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Git export busy",
+        "The Git export is working at its limit; try again shortly.",
+        "git_export_busy",
+    )
 }
 
 fn exporter_unavailable() -> Problem {
@@ -166,6 +176,20 @@ struct Row {
 }
 
 impl Row {
+    /// A destination that is on, holds versions and has not been able to export them for an hour:
+    /// the retention keeps those versions as long as it stays so (03-T16), and somebody should look.
+    fn stalled(&self) -> bool {
+        self.enabled
+            && self.pending > 0
+            && matches!(
+                self.state.as_str(),
+                "retrying" | "diverged" | "git_unavailable"
+            )
+            && self
+                .oldest_pending_seconds
+                .is_some_and(|age| age >= STALLED_AFTER_SECONDS)
+    }
+
     fn json(&self, organization_id: &str) -> Value {
         json!({
             "id": self.id,
@@ -199,6 +223,7 @@ impl Row {
                 "refused": self.refused,
                 "gone": self.gone,
                 "lag_seconds": self.oldest_pending_seconds,
+                "stalled": self.stalled(),
             },
         })
     }
@@ -297,8 +322,8 @@ async fn check(
         (Some(_), Scheme::File) => errors.add("credential_id", "not_applicable"),
         (None, _) => errors.add("credential_id", "required"),
         (Some(id), scheme) => {
-            let found = sqlx::query_as::<_, (String, bool)>(
-                "SELECT kind,(expires_at IS NOT NULL AND expires_at<=clock_timestamp()) FROM tarantula.credential_profiles WHERE organization_id=$1 AND id=$2 AND deleted_at IS NULL",
+            let found = sqlx::query_as::<_, (String, bool, String)>(
+                "SELECT kind,(expires_at IS NOT NULL AND expires_at<=clock_timestamp()),purpose FROM tarantula.credential_profiles WHERE organization_id=$1 AND id=$2 AND deleted_at IS NULL",
             )
             .bind(organization_id)
             .bind(id)
@@ -307,8 +332,12 @@ async fn check(
             .map_err(|_| Problem::unavailable())?;
             match found {
                 None => errors.add("credential_id", "not_found"),
-                Some((_, true)) => errors.add("credential_id", "expired"),
-                Some((kind, false)) => {
+                // The profile that opens an asset is not the key of a repository (A2).
+                Some((_, _, purpose)) if purpose != "git_export" => {
+                    errors.add("credential_id", "purpose_not_allowed");
+                }
+                Some((_, true, _)) => errors.add("credential_id", "expired"),
+                Some((kind, false, _)) => {
                     let fits = match scheme {
                         Scheme::Ssh => kind == "ssh_key",
                         Scheme::Https => kind == "https_token" || kind == "https_basic",
@@ -382,10 +411,18 @@ async fn list_destinations(
         .git_exporter
         .as_ref()
         .is_some_and(|exporter| exporter.git_available());
+    // Closed by default (A3): without the list of hosts of the installation no destination can be
+    // reached, which is not the same as `git` being absent, and is said on its own.
+    let allowlist = state
+        .git_exporter
+        .as_ref()
+        .is_some_and(|exporter| exporter.host_policy_ready());
     Ok(Json(json!({
         "data": rows.iter().map(|row| row.json(&organization_id)).collect::<Vec<_>>(),
         "git_available": available,
         "export_configured": state.git_exporter.is_some(),
+        "host_allowlist_configured": allowlist,
+        "export_available": available && allowlist,
         "protocols": ["https", "ssh"],
     })))
 }
@@ -666,6 +703,12 @@ fn insert_error(error: sqlx::Error) -> Problem {
         sqlx::Error::Database(database) if database.code().as_deref() == Some("23503") => {
             Problem::invalid_field("credential_id", "not_found")
         }
+        // The guard of the database: the profile is not one made for the Git export.
+        sqlx::Error::Database(database)
+            if database.code().as_deref() == Some("23514") && database.constraint().is_none() =>
+        {
+            Problem::invalid_field("credential_id", "purpose_not_allowed")
+        }
         _ => Problem::unavailable(),
     }
 }
@@ -800,7 +843,13 @@ async fn patch_destination(
         return Err(Problem::precondition_failed());
     }
     let row = require_one(&mut transaction, &organization_id, &destination_id).await?;
-    let body = row.json(&organization_id);
+    let mut body = row.json(&organization_id);
+    // The files already in the repository under the old directory stay where they are (deleting
+    // from a repository is not something the export does): said, not hidden, and audited.
+    let base_dir_changed = candidate.base_dir != current.base_dir;
+    if base_dir_changed {
+        body["warnings"] = json!(["base_dir_changed_previous_files_remain"]);
+    }
     save_idempotency(
         &mut transaction,
         IdempotencyRecord {
@@ -819,7 +868,7 @@ async fn patch_destination(
         &identity,
         &organization_id,
         "git_destination.updated",
-        json!({"destination_id": destination_id, "revision": row.revision, "enabled": enabled}),
+        json!({"destination_id": destination_id, "revision": row.revision, "enabled": enabled, "base_dir_changed": base_dir_changed}),
     )
     .await?;
     finish(transaction, &identity, &token_hash).await?;
@@ -911,11 +960,36 @@ async fn test_destination(
     )
     .await?;
     finish(transaction, &identity, &token_hash).await?;
-    let report = exporter
-        .test_destination(&organization_id, &destination_id)
+    // The work runs in a task of its own that this request waits for: a client that gives up does
+    // not release the guards (the destination being tested, the slot) while `git` still runs (M1).
+    let report = {
+        let (exporter, organization_id, destination_id) = (
+            Arc::clone(&exporter),
+            organization_id.clone(),
+            destination_id.clone(),
+        );
+        tokio::spawn(async move {
+            exporter
+                .test_destination(&organization_id, &destination_id)
+                .await
+        })
         .await
-        .map_err(|_| Problem::unavailable())?
-        .ok_or_else(Problem::not_found)?;
+    }
+    .map_err(|_| Problem::unavailable())?
+    .map_err(|_| Problem::unavailable())?
+    .ok_or_else(Problem::not_found)?;
+    match report.error_code {
+        Some("rate_limited") => {
+            return Err(Problem::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Too many connection tests",
+                "This organization made too many connection tests in the last minute; try again shortly.",
+                "git_export_test_rate_limited",
+            ));
+        }
+        Some("busy") => return Err(busy()),
+        _ => {}
+    }
     Ok(Json(json!({
         "destination_id": destination_id,
         "ok": report.ok,
@@ -952,11 +1026,26 @@ async fn run_destination(
     )
     .await?;
     finish(transaction, &identity, &token_hash).await?;
-    let report = exporter
-        .run_destination(&organization_id, &destination_id)
+    // The run is a task of its own that this request waits for (M1): the lock of the destination is
+    // a transaction held by that task, so a client that gives up (a proxy timeout, a closed tab)
+    // cannot release it while `git` is still working on the same directory.
+    let report = {
+        let (exporter, organization_id, destination_id) = (
+            Arc::clone(&exporter),
+            organization_id.clone(),
+            destination_id.clone(),
+        );
+        tokio::spawn(async move {
+            exporter
+                .run_destination(&organization_id, &destination_id)
+                .await
+        })
         .await
-        .map_err(|_| Problem::unavailable())?;
+    }
+    .map_err(|_| Problem::unavailable())?
+    .map_err(|_| Problem::unavailable())?;
     match report.status {
+        RunStatus::Overloaded => Err(busy()),
         RunStatus::Busy => Err(conflict(
             "Git export run in progress",
             "Another run of this destination is in progress; try again when it finishes.",

@@ -112,7 +112,9 @@ const DETAIL_KEYS: &[&str] = &[
     "mode",          // collection.accepted
     // git_destination.*, git_export.*
     "destination_id",
-    "absorbed", // schedule.occurrence_claimed
+    "absorbed",         // schedule.occurrence_claimed
+    "base_dir_changed", // git_destination.updated
+    "purpose",          // credential.created (asset or git_export; never a secret)
 ];
 
 /// A value that is safe to show: a scalar, or a short list of short scalars. Objects and long text

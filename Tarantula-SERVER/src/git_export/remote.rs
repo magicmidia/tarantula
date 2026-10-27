@@ -186,29 +186,131 @@ pub fn parse_remote(url: &str, allow_file: bool) -> Result<Remote, &'static str>
     })
 }
 
-/// One entry of the allow-list of hosts the installation lets the Git export talk to
-/// (`TARANTULA_GIT_EXPORT_ALLOWED_HOSTS`, set by whoever runs the SERVER, never by an organization):
-/// a host name or `*.suffix` (any host under the suffix, not the suffix itself).
-pub fn valid_allowed_host(entry: &str) -> bool {
-    let name = entry.strip_prefix("*.").unwrap_or(entry);
-    host_ok(name) && !name.starts_with('[')
+/// Names that are never a Git server for this export, listed or not: this machine and the metadata
+/// services of the clouds (the SERVER makes the request on behalf of an administrator of an
+/// organization, so an address of its own network must not be reachable through it).
+const NEVER_NAMES: [&str; 6] = [
+    "localhost",
+    "localhost.localdomain",
+    "metadata",
+    "metadata.google.internal",
+    "metadata.goog",
+    "instance-data",
+];
+
+/// A host written as a number in any of the forms `getaddrinfo`/`inet_aton` read as an IPv4
+/// address: the last label is only digits (`127.1`, `2130706433`, `017700000001`) or `0x` and hex
+/// digits (`0x7f.1`). Such a host is decided here, never by a name rule.
+fn numeric_form(host: &str) -> bool {
+    let last = host.rsplit('.').next().unwrap_or("");
+    !last.is_empty()
+        && (last.bytes().all(|byte| byte.is_ascii_digit())
+            || last
+                .strip_prefix("0x")
+                .is_some_and(|hex| !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit())))
 }
 
-/// Whether the installation lets the export reach `remote`. No list: every host (the SERVER makes
-/// the request on behalf of an administrator of an organization, so an installation that hosts
-/// several organizations should set one). A `file://` URL has no host and exists only in tests.
-pub fn host_allowed(remote: &Remote, allowed: Option<&[String]>) -> bool {
-    let Some(allowed) = allowed else {
-        return true;
-    };
-    if remote.scheme == Scheme::File {
+/// `a.b.c.d` with no leading zeros, nothing else (`Ipv4Addr::from_str` is strict; the round trip
+/// makes sure the text is the canonical one).
+fn canonical_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
+    host.parse::<std::net::Ipv4Addr>()
+        .ok()
+        .filter(|ip| ip.to_string() == host)
+}
+
+fn never_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || ip.octets()[0] == 0
+        || ip.is_link_local()
+        || ip.is_broadcast()
+        || ip.is_multicast()
+        // The metadata services of Alibaba Cloud and Oracle Cloud (169.254.169.254 is link-local).
+        || ip == std::net::Ipv4Addr::new(100, 100, 100, 200)
+        || ip == std::net::Ipv4Addr::new(192, 0, 0, 192)
+}
+
+/// Hosts the export never talks to, whatever the allow-list says: IPv6 literals (they cannot be
+/// listed), a numeric host that is not a canonical IPv4 address, loopback, unspecified, link-local
+/// and multicast IPv4, `localhost` and its subdomains, and the metadata names of the clouds.
+fn never_reachable(host: &str) -> bool {
+    if host.starts_with('[') {
         return true;
     }
-    let host = remote.host.trim_matches(['[', ']']);
+    if numeric_form(host) {
+        return canonical_ipv4(host).is_none_or(never_ipv4);
+    }
+    NEVER_NAMES.contains(&host) || host.ends_with(".localhost")
+}
+
+/// One entry of the allow-list of hosts the installation lets the Git export talk to
+/// (`TARANTULA_GIT_EXPORT_ALLOWED_HOSTS`, set by whoever runs the SERVER, never by an organization):
+/// a host name, `*.suffix` (any host under the suffix, not the suffix itself) or an IPv4 address in
+/// its canonical dotted form (it only matches that exact literal). What the export never reaches
+/// (`never_reachable`) cannot be listed: the configuration is refused instead of silently ignored.
+pub fn valid_allowed_host(entry: &str) -> bool {
+    let name = entry.strip_prefix("*.").unwrap_or(entry);
+    if !host_ok(name) || name.starts_with('[') {
+        return false;
+    }
+    if numeric_form(name) {
+        return name == entry && canonical_ipv4(name).is_some_and(|ip| !never_ipv4(ip));
+    }
+    !never_reachable(name)
+}
+
+fn listed(host: &str, allowed: &[String]) -> bool {
     allowed.iter().any(|entry| match entry.strip_prefix("*.") {
         Some(suffix) => host.len() > suffix.len() + 1 && host.ends_with(&format!(".{suffix}")),
         None => host.eq_ignore_ascii_case(entry),
     })
+}
+
+/// Whether the installation lets the export reach `remote`; `Err` is the stable code.
+///
+/// Closed by default (A3): without `TARANTULA_GIT_EXPORT_ALLOWED_HOSTS` nothing is reachable
+/// (`host_allowlist_required`). With it, a host must be listed, and `never_reachable` hosts are
+/// refused even when listed. An IPv4 literal passes only when the list names that exact literal
+/// (an internal Git server by address), never through a wildcard. `relaxed` is the explicit test
+/// mode of the exporter (`ExporterOptions::allow_any_host`): no list means any host and nothing
+/// is `never_reachable`, so the tests can talk to a server on loopback; `serve` never sets it.
+/// A `file://` URL has no host and exists only in tests.
+///
+/// Limit: the check is on the NAME. A listed name that resolves to a private address (DNS
+/// rebinding, or an internal record) is reached; the list is only as trustworthy as the DNS of
+/// the machine, which is why the list is the operator's and not an organization's.
+pub fn host_check(
+    remote: &Remote,
+    allowed: Option<&[String]>,
+    relaxed: bool,
+) -> Result<(), &'static str> {
+    if remote.scheme == Scheme::File {
+        return Ok(());
+    }
+    let host = remote.host.as_str();
+    if relaxed {
+        return match allowed {
+            None => Ok(()),
+            Some(list) if listed(host.trim_matches(['[', ']']), list) => Ok(()),
+            Some(_) => Err("host_not_allowed"),
+        };
+    }
+    let Some(list) = allowed else {
+        return Err("host_allowlist_required");
+    };
+    if never_reachable(host) {
+        return Err("host_not_allowed");
+    }
+    let permitted = if numeric_form(host) {
+        list.iter().any(|entry| entry == host)
+    } else {
+        listed(host, list)
+    };
+    if permitted {
+        Ok(())
+    } else {
+        Err("host_not_allowed")
+    }
 }
 
 /// A branch name the Git export will push to: letters, digits, `.`, `_`, `-` and `/` between
@@ -505,19 +607,12 @@ pub(crate) mod tests {
             items.iter().map(|item| (*item).to_owned()).collect()
         };
         let allowed = list(&["git.example.net", "*.corp.example.net"]);
-        assert!(host_allowed(&remote("https://git.example.net/x.git"), None));
-        assert!(host_allowed(
-            &remote("https://GIT.example.net/x.git"),
-            Some(&allowed)
-        ));
-        assert!(host_allowed(
-            &remote("ssh://git@a.corp.example.net/x.git"),
-            Some(&allowed)
-        ));
-        assert!(host_allowed(
-            &remote("ssh://git@a.b.corp.example.net/x.git"),
-            Some(&allowed)
-        ));
+        let strict = |url: &str, list: Option<&[String]>| host_check(&remote(url), list, false);
+        // The test mode keeps the old meaning: no list, any host.
+        assert!(host_check(&remote("https://git.example.net/x.git"), None, true).is_ok());
+        assert!(strict("https://GIT.example.net/x.git", Some(&allowed)).is_ok());
+        assert!(strict("ssh://git@a.corp.example.net/x.git", Some(&allowed)).is_ok());
+        assert!(strict("ssh://git@a.b.corp.example.net/x.git", Some(&allowed)).is_ok());
         for refused in [
             "https://corp.example.net/x.git",
             "https://evilcorp.example.net/x.git",
@@ -527,14 +622,29 @@ pub(crate) mod tests {
             "ssh://git@[::1]/x.git",
             "https://localhost/x.git",
         ] {
-            assert!(!host_allowed(&remote(refused), Some(&allowed)), "{refused}");
+            assert_eq!(
+                strict(refused, Some(&allowed)),
+                Err("host_not_allowed"),
+                "{refused}"
+            );
+            assert_eq!(
+                host_check(&remote(refused), Some(&allowed), true),
+                Err("host_not_allowed"),
+                "{refused}"
+            );
         }
-        assert!(
-            !host_allowed(&remote("https://git.example.net/x.git"), Some(&[])),
+        assert_eq!(
+            strict("https://git.example.net/x.git", Some(&[])),
+            Err("host_not_allowed"),
             "an empty list allows nothing"
         );
-        assert!(host_allowed(&remote("file:///tmp/r.git"), Some(&[])));
-        for good in ["git.example.net", "*.example.net", "a-b.example.net"] {
+        assert!(strict("file:///tmp/r.git", Some(&[])).is_ok());
+        for good in [
+            "git.example.net",
+            "*.example.net",
+            "a-b.example.net",
+            "10.1.2.3",
+        ] {
             assert!(valid_allowed_host(good), "{good}");
         }
         for bad in [
@@ -548,9 +658,100 @@ pub(crate) mod tests {
             "a/b",
             "http://x.net",
             "x..net",
+            // What the export never reaches cannot be listed, and neither can a wildcard or a
+            // non-canonical form of an address.
+            "localhost",
+            "*.localhost",
+            "app.localhost",
+            "127.0.0.1",
+            "169.254.169.254",
+            "metadata.google.internal",
+            "0.0.0.0",
+            "*.10.1.2.3",
+            "127.1",
+            "2130706433",
+            "0x7f.1",
+            "010.1.2.3",
         ] {
             assert!(!valid_allowed_host(bad), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn closed_by_default_and_an_address_or_this_machine_is_never_reached_even_when_listed() {
+        let remote = |url: &str| parse_remote(url, false).unwrap();
+        let list = |items: &[&str]| -> Vec<String> {
+            items.iter().map(|item| (*item).to_owned()).collect()
+        };
+        // No list: nothing is reachable, not even a sensible host (A3: closed by default).
+        assert_eq!(
+            host_check(&remote("https://git.example.net/x.git"), None, false),
+            Err("host_allowlist_required")
+        );
+        // Every spelling of this machine and of the metadata services, with the host LISTED too.
+        let everything = list(&[
+            "localhost",
+            "127.0.0.1",
+            "127.1",
+            "2130706433",
+            "0x7f.1",
+            "017700000001",
+            "0.0.0.0",
+            "169.254.169.254",
+            "metadata.google.internal",
+            "100.100.100.200",
+            "[::1]",
+            "*.localhost",
+            "app.localhost",
+        ]);
+        for url in [
+            "https://localhost/x.git",
+            "https://app.localhost/x.git",
+            "https://127.0.0.1/x.git",
+            "https://127.1/x.git",
+            "https://2130706433/x.git",
+            "https://0x7f.1/x.git",
+            "https://017700000001/x.git",
+            "https://0.0.0.0/x.git",
+            "https://169.254.169.254/x.git",
+            "https://metadata.google.internal/x.git",
+            "https://100.100.100.200/x.git",
+            "ssh://git@[::1]/x.git",
+            "ssh://git@[fe80::1]/x.git",
+        ] {
+            assert_eq!(
+                host_check(&remote(url), Some(&everything), false),
+                Err("host_not_allowed"),
+                "{url}"
+            );
+        }
+        // An internal Git server by address: only the exact literal that is listed.
+        let internal = list(&["10.1.2.3", "*.example.net"]);
+        assert!(host_check(&remote("https://10.1.2.3/x.git"), Some(&internal), false).is_ok());
+        for url in [
+            "https://10.1.2.4/x.git",
+            "https://010.1.2.3/x.git",
+            "https://167838211/x.git",
+            "https://a.10.1.2.3/x.git",
+        ] {
+            assert_eq!(
+                host_check(&remote(url), Some(&internal), false),
+                Err("host_not_allowed"),
+                "{url}"
+            );
+        }
+        // A wildcard that happens to be a suffix of the address (it cannot be configured, but the
+        // check does not rely on that) never matches an address.
+        assert_eq!(
+            host_check(
+                &remote("https://10.1.2.3/x.git"),
+                Some(&list(&["*.1.2.3"])),
+                false
+            ),
+            Err("host_not_allowed")
+        );
+        // The explicit test mode lets a test talk to a server on loopback.
+        assert!(host_check(&remote("https://127.0.0.1:1/x.git"), None, true).is_ok());
     }
 
     #[test]

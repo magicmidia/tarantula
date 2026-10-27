@@ -238,6 +238,7 @@ async fn the_secret_is_never_returned_and_is_stored_encrypted_for_its_own_contex
             "id",
             "name",
             "organization_id",
+            "purpose",
             "revision",
             "secret_revision",
             "state",
@@ -246,6 +247,7 @@ async fn the_secret_is_never_returned_and_is_stored_encrypted_for_its_own_contex
             "username"
         ]
     );
+    assert_eq!(created["purpose"], "asset");
     assert_eq!(created["type"], "ssh_password");
     assert_eq!(created["username"], "svc-tarantula");
     assert_eq!(created["state"], "active");
@@ -1709,6 +1711,123 @@ async fn the_database_itself_refuses_what_the_links_must_never_become() {
         s.get(&s.admin, &format!("{}/{kept}", base(&s.org))).await.0,
         StatusCode::OK
     );
+}
+
+#[tokio::test]
+async fn a_profile_has_one_purpose_for_ever_and_the_one_for_a_repository_never_reaches_an_asset() {
+    let Some(s) = scene().await else { return };
+    // Without a purpose a profile is an asset's, as before.
+    let plain = s.make(password_credential(&unique("plain"), "p")).await;
+    let read = s.get(&s.admin, &format!("{}/{plain}", base(&s.org))).await;
+    assert_eq!(read.2["purpose"], "asset", "{}", read.2);
+    // One made for the Git export (03-T17), only of the types a repository can use.
+    let git_body = |name: &str| json!({"name": name, "type": "https_token", "purpose": "git_export", "secret": {"token": "tok-purpose-k1"}});
+    let created = s.post(&s.admin, git_body(&unique("git"))).await;
+    assert_eq!(created.0, StatusCode::CREATED, "{}", created.2);
+    assert_eq!(created.2["purpose"], "git_export");
+    let git = created.2["id"].as_str().unwrap().to_owned();
+    assert_eq!(
+        s.get(&s.admin, &format!("{}/{git}", base(&s.org))).await.2["purpose"],
+        "git_export"
+    );
+    let listed = s.get(&s.admin, &base(&s.org)).await;
+    let purposes: Vec<(&str, &str)> = listed.2["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|row| {
+            (
+                row["id"].as_str().unwrap(),
+                row["purpose"].as_str().unwrap(),
+            )
+        })
+        .collect();
+    assert!(
+        purposes.contains(&(plain.as_str(), "asset"))
+            && purposes.contains(&(git.as_str(), "git_export"))
+    );
+    // Audited without the secret: the purpose is a fixed word.
+    let audit = s.env.audit(&s.org).await;
+    let created_event = audit
+        .iter()
+        .find(|(action, details)| action == "credential.created" && details["credential_id"] == git)
+        .expect("credential.created");
+    assert_eq!(created_event.1["purpose"], "git_export");
+    assert!(!format!("{audit:?}").contains("tok-purpose-k1"));
+    // Validation.
+    let mut unknown = git_body(&unique("odd"));
+    unknown["purpose"] = json!("other");
+    assert_field(&s.post(&s.admin, unknown).await, "purpose", "invalid_value");
+    assert_field(
+        &s.post(
+            &s.admin,
+            json!({"name": unique("ssh"), "type": "ssh_password", "username": "u", "purpose": "git_export", "secret": {"password": "p"}}),
+        )
+        .await,
+        "type",
+        "not_allowed_for_purpose",
+    );
+    // It cannot be linked to an asset (it would reach the AGENT), and it cannot be changed.
+    let asset = s.asset().await;
+    let linked = s
+        .send(
+            "POST",
+            &links(&s.org, &asset),
+            &s.admin,
+            &[("Idempotency-Key", &key())],
+            link_body(&git, 1),
+        )
+        .await;
+    assert_field(&linked, "credential_id", "purpose_not_allowed");
+    let changed = s
+        .mutate(
+            "PATCH",
+            &format!("{}/{git}", base(&s.org)),
+            1,
+            json!({"purpose": "asset"}),
+        )
+        .await;
+    assert!(changed.0.is_client_error(), "{}", changed.2);
+    assert_eq!(
+        s.get(&s.admin, &format!("{}/{git}", base(&s.org))).await.2["purpose"],
+        "git_export"
+    );
+    // The database says the same to anything that bypasses the API, the owner of the schema included.
+    let mut tx = s.env.owner().await;
+    let error = sqlx::query("UPDATE tarantula.credential_profiles SET purpose='asset' WHERE id=$1")
+        .bind(&git)
+        .execute(&mut *tx)
+        .await
+        .expect_err("the purpose never changes");
+    assert_eq!(
+        error.as_database_error().and_then(|e| e.code()).as_deref(),
+        Some("42501")
+    );
+    drop(tx);
+    let mut tx = s.env.owner().await;
+    let error = sqlx::query("INSERT INTO tarantula.asset_credentials(organization_id,asset_id,credential_id,priority) VALUES ($1,$2,$3,1)")
+        .bind(&s.org)
+        .bind(&asset)
+        .bind(&git)
+        .execute(&mut *tx)
+        .await
+        .expect_err("a repository's profile is not an asset's");
+    assert_eq!(
+        error.as_database_error().and_then(|e| e.code()).as_deref(),
+        Some("23514")
+    );
+    drop(tx);
+    // The ordinary profile still links.
+    let ok = s
+        .send(
+            "POST",
+            &links(&s.org, &asset),
+            &s.admin,
+            &[("Idempotency-Key", &key())],
+            link_body(&plain, 1),
+        )
+        .await;
+    assert_eq!(ok.0, StatusCode::CREATED, "{}", ok.2);
 }
 
 #[tokio::test]

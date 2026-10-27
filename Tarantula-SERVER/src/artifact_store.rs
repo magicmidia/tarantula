@@ -928,30 +928,59 @@ fn ensure_private_root(root: &Path) -> Result<(), StoreError> {
         }
     }
     #[cfg(windows)]
-    if !windows_acl::root_is_private(root)? {
+    if !windows_acl::root_is_private(root, false)? {
         return Err(StoreError::UnsafeRoot);
     }
     Ok(())
+}
+
+/// Whether `path` is a directory that only the account of the SERVER (and the administrators) can
+/// read or write: mode 0700 on Unix; on Windows no Everyone/Users/Authenticated Users ACE grants
+/// read or write and none of them owns it. `Err` when it cannot be examined (the caller refuses).
+pub(crate) fn directory_is_private(path: &Path) -> io::Result<bool> {
+    let metadata = fs::metadata(path)?;
+    if !metadata.is_dir() {
+        return Ok(false);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        Ok(metadata.permissions().mode() & 0o077 == 0)
+    }
+    #[cfg(windows)]
+    {
+        windows_acl::root_is_private(path, true)
+    }
 }
 
 /// Decide, sobre os bytes de uma ACL (formato `ACL` do Windows), se algum ACE de permissao concede
 /// escrita a Everyone, BUILTIN\Users ou Authenticated Users. Uma ACL malformada conta como insegura
 /// (falha fechada). Pura e portavel: o teste sintetiza as ACLs.
 pub fn acl_allows_broad_write(acl: &[u8]) -> bool {
+    acl_allows_broad_access(acl, WRITE_MASK)
+}
+
+// FILE_WRITE_DATA/ADD_FILE, FILE_APPEND_DATA/ADD_SUBDIRECTORY, FILE_WRITE_EA, FILE_DELETE_CHILD,
+// FILE_WRITE_ATTRIBUTES, DELETE, WRITE_DAC, WRITE_OWNER, GENERIC_ALL, GENERIC_WRITE.
+const WRITE_MASK: u32 = 0x0002
+    | 0x0004
+    | 0x0010
+    | 0x0040
+    | 0x0100
+    | 0x0001_0000
+    | 0x0004_0000
+    | 0x0008_0000
+    | 0x1000_0000
+    | 0x4000_0000;
+/// Write rights plus FILE_READ_DATA/LIST_DIRECTORY, FILE_READ_EA and GENERIC_READ: a directory that
+/// keeps a copy of configurations and, for a moment, a key file must not be READABLE by those groups
+/// either (the Git export, 03-T17).
+const READ_WRITE_MASK: u32 = WRITE_MASK | 0x0001 | 0x0008 | 0x8000_0000;
+
+/// `acl_allows_broad_write` for any access `mask`: same fail-closed reading of the ACL.
+pub fn acl_allows_broad_access(acl: &[u8], mask_of_interest: u32) -> bool {
     const ACCESS_ALLOWED: u8 = 0;
     const ACCESS_ALLOWED_CALLBACK: u8 = 9;
-    // FILE_WRITE_DATA/ADD_FILE, FILE_APPEND_DATA/ADD_SUBDIRECTORY, FILE_WRITE_EA, FILE_DELETE_CHILD,
-    // FILE_WRITE_ATTRIBUTES, DELETE, WRITE_DAC, WRITE_OWNER, GENERIC_ALL, GENERIC_WRITE.
-    const WRITE_MASK: u32 = 0x0002
-        | 0x0004
-        | 0x0010
-        | 0x0040
-        | 0x0100
-        | 0x0001_0000
-        | 0x0004_0000
-        | 0x0008_0000
-        | 0x1000_0000
-        | 0x4000_0000;
     if acl.len() < 8 {
         return true;
     }
@@ -986,7 +1015,7 @@ pub fn acl_allows_broad_write(acl: &[u8]) -> bool {
                 acl[offset + 7],
             ]);
             let sid = &acl[offset + 8..offset + size];
-            if mask & WRITE_MASK != 0 {
+            if mask & mask_of_interest != 0 {
                 if sid.len() < 8 {
                     return true;
                 }
@@ -1077,7 +1106,7 @@ mod windows_acl {
 
     /// `true` se a DACL do diretorio nao concede escrita a Everyone/Users/Authenticated Users.
     /// DACL nula (acesso total a todos) e falha ao ler contam como inseguras.
-    pub fn root_is_private(root: &Path) -> io::Result<bool> {
+    pub fn root_is_private(root: &Path, including_read: bool) -> io::Result<bool> {
         let name = wide(root);
         let mut owner: *mut c_void = ptr::null_mut();
         let mut dacl: *mut c_void = ptr::null_mut();
@@ -1117,7 +1146,14 @@ mod windows_acl {
             let header = unsafe { std::slice::from_raw_parts(dacl.cast::<u8>(), 8) };
             let size = usize::from(u16::from_le_bytes([header[2], header[3]]));
             let acl = unsafe { std::slice::from_raw_parts(dacl.cast::<u8>(), size.max(8)) };
-            !super::acl_allows_broad_write(acl)
+            !super::acl_allows_broad_access(
+                acl,
+                if including_read {
+                    super::READ_WRITE_MASK
+                } else {
+                    super::WRITE_MASK
+                },
+            )
         };
         // SAFETY: `descriptor` foi alocado por `GetNamedSecurityInfoW` e nao e usado depois.
         unsafe { LocalFree(descriptor) };
@@ -1502,6 +1538,26 @@ mod tests {
         broken.truncate(12);
         assert!(acl_allows_broad_write(&broken));
         assert!(acl_allows_broad_write(&[]));
+    }
+
+    #[test]
+    fn a_directory_with_secrets_must_not_be_readable_by_the_broad_groups_either() {
+        let system: &[u8] = &[1, 1, 0, 0, 0, 0, 0, 5, 18, 0, 0, 0];
+        let users: &[u8] = &[1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 0x21, 0x02, 0, 0];
+        const FULL: u32 = 0x001F_01FF;
+        const READ_EXECUTE: u32 = 0x0012_00A9;
+        let readable = acl(&[(0, FULL, system), (0, READ_EXECUTE, users)]);
+        // The artifact store only cares about writes; the Git export's working directory about reads.
+        assert!(!acl_allows_broad_write(&readable));
+        assert!(acl_allows_broad_access(&readable, READ_WRITE_MASK));
+        assert!(acl_allows_broad_access(
+            &acl(&[(0, 0x8000_0000, users)]),
+            READ_WRITE_MASK
+        ));
+        assert!(!acl_allows_broad_access(
+            &acl(&[(0, FULL, system)]),
+            READ_WRITE_MASK
+        ));
     }
 
     #[cfg(unix)]

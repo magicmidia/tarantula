@@ -37,10 +37,11 @@ pub mod remote;
 pub mod scan;
 
 use std::{
+    collections::{HashMap, HashSet, VecDeque},
     fs,
     path::{Path, PathBuf},
-    sync::Arc,
-    time::Duration,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
 };
 
 use ring::{
@@ -50,16 +51,16 @@ use ring::{
 use serde::Deserialize;
 use sqlx::{PgPool, Postgres, Transaction};
 use tarantula_device_model::hex;
-use tokio::sync::watch;
+use tokio::sync::{Semaphore, watch};
 use zeroize::Zeroizing;
 
 use crate::{
-    artifact_store::ArtifactBackend,
+    artifact_store::{ArtifactBackend, directory_is_private},
     credential_profiles::CredentialVault,
     git_export::{
         process::{CallEnv, GitBinary, Limits, Output, RunError, Runner, Sandbox},
         remote::{
-            HostKey, Remote, Scheme, base64_encode, export_path, host_allowed, parse_host_key,
+            HostKey, Remote, Scheme, base64_encode, export_path, host_check, parse_host_key,
             parse_remote,
         },
     },
@@ -69,6 +70,8 @@ use crate::{
 const MAX_CONTENT_BYTES: u64 = 4 * 1024 * 1024;
 /// The local branch of the working clone (never a name an administrator chose).
 const LOCAL_BRANCH: &str = "tarantula-export";
+/// A destination that holds versions it cannot export for this long is reported as stalled.
+pub const STALLED_AFTER_SECONDS: i64 = 3_600;
 
 pub use api::routes;
 
@@ -93,13 +96,26 @@ pub struct ExporterOptions {
     pub limits: Limits,
     /// `file://` destinations. For tests only: `serve` never sets it.
     pub allow_file_protocol: bool,
-    /// The hosts the installation lets the export reach (`TARANTULA_GIT_EXPORT_ALLOWED_HOSTS`), or
-    /// `None` for any. The SERVER makes the connection on behalf of an administrator of an
-    /// organization: an installation with several organizations should limit it.
+    /// The explicit TEST MODE of the host rules: no list means any host, and loopback, link-local
+    /// and the like are reachable, so a test can talk to a server on this machine. For tests only:
+    /// `serve` never sets it.
+    pub allow_any_host: bool,
+    /// The hosts the installation lets the export reach (`TARANTULA_GIT_EXPORT_ALLOWED_HOSTS`).
+    /// Closed by default (A3): without a list no destination is reachable
+    /// (`host_allowlist_required`). The SERVER makes the connection on behalf of an administrator
+    /// of an organization.
     pub allowed_hosts: Option<Vec<String>>,
     /// Versions handled per run (1 to 500).
     pub batch: i32,
     pub fault: Fault,
+    /// Git jobs (runs and connection tests) at the same time in this process: 1 to 32. A request
+    /// above it is answered `busy`, never queued behind a held database connection.
+    pub max_concurrent_jobs: usize,
+    /// Connection tests per organization per minute.
+    pub tests_per_minute: u32,
+    /// Ceiling on the size of a working clone after a fetch; above it the run fails
+    /// `workdir_too_large` and the clone is erased.
+    pub max_workdir_bytes: u64,
 }
 
 impl Default for ExporterOptions {
@@ -109,9 +125,13 @@ impl Default for ExporterOptions {
             git: GitBinary::locate(),
             limits: Limits::default(),
             allow_file_protocol: false,
+            allow_any_host: false,
             allowed_hosts: None,
             batch: 50,
             fault: Fault::None,
+            max_concurrent_jobs: 4,
+            tests_per_minute: 6,
+            max_workdir_bytes: 512 * 1024 * 1024,
         }
     }
 }
@@ -130,8 +150,10 @@ pub fn parse_interval(value: Option<&str>) -> Result<Duration, &'static str> {
         .ok_or("TARANTULA_GIT_EXPORT_INTERVAL_SECONDS must be between 10 and 86400")
 }
 
-/// `TARANTULA_GIT_EXPORT_ALLOWED_HOSTS`: comma-separated host names or `*.suffix` entries (at most
-/// 64). Absent means any host; present and invalid (or empty) stops the service, like the others.
+/// `TARANTULA_GIT_EXPORT_ALLOWED_HOSTS`: comma-separated host names, `*.suffix` entries or IPv4
+/// literals (at most 64). Absent means the export reaches NOTHING (closed by default, A3); present
+/// and invalid (or empty, or naming a host the export never reaches) stops the service, like the
+/// others.
 pub fn parse_allowed_hosts(value: Option<&str>) -> Result<Option<Vec<String>>, &'static str> {
     let Some(value) = value else {
         return Ok(None);
@@ -146,7 +168,7 @@ pub fn parse_allowed_hosts(value: Option<&str>) -> Result<Option<Vec<String>>, &
             .all(|entry| remote::valid_allowed_host(entry))
     {
         return Err(
-            "TARANTULA_GIT_EXPORT_ALLOWED_HOSTS must list host names or *.suffix entries, separated by commas",
+            "TARANTULA_GIT_EXPORT_ALLOWED_HOSTS must list host names, *.suffix entries or IPv4 addresses (never this machine, link-local or metadata addresses), separated by commas",
         );
     }
     Ok(Some(entries))
@@ -247,6 +269,9 @@ pub enum RunStatus {
     Failed,
     /// Another run of the same destination is in progress.
     Busy,
+    /// Every Git job slot of this process is taken (`max_concurrent_jobs`): nothing was started
+    /// and nothing was recorded; try again later.
+    Overloaded,
     Disabled,
     NotFound,
 }
@@ -277,6 +302,11 @@ impl RunReport {
 }
 
 /// What a connection test found. Never the text of the remote.
+///
+/// `error_code` is `busy` and `rate_limited` when the test was not made (the API answers `503` and
+/// `429`); otherwise every failure that depends on how the remote answered is the one code
+/// `remote_unreachable`, so the test cannot be used to scan what is behind a listed host (refused,
+/// closed, silent, wrong banner and wrong key all look the same).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct TestReport {
     pub ok: bool,
@@ -284,11 +314,55 @@ pub struct TestReport {
     pub branch_exists: Option<bool>,
 }
 
+/// The failures that depend on what the remote did, which a connection test must not tell apart.
+const REMOTE_DEPENDENT: [&str; 5] = [
+    "host_key_rejected",
+    "authentication_failed",
+    "remote_unreachable",
+    "remote_error",
+    "timeout",
+];
+
+/// Marks a destination as being tested; removed when dropped, whatever happens to the request.
+struct Testing {
+    set: Arc<Mutex<HashSet<String>>>,
+    destination: String,
+}
+
+impl Drop for Testing {
+    fn drop(&mut self) {
+        if let Ok(mut set) = self.set.lock() {
+            set.remove(&self.destination);
+        }
+    }
+}
+
 pub struct GitExporter {
     database: PgPool,
     artifacts: Arc<dyn ArtifactBackend>,
     vault: Option<Arc<CredentialVault>>,
     options: ExporterOptions,
+    /// Slots for Git jobs, runs and tests together (M4).
+    jobs: Arc<Semaphore>,
+    /// Destinations with a connection test in progress (one at a time each).
+    testing: Arc<Mutex<HashSet<String>>>,
+    /// When the last tests of each organization started (the last minute).
+    recent_tests: Mutex<HashMap<String, VecDeque<Instant>>>,
+}
+
+/// The working directory of the exporter exists, is a directory and is private to the account of the
+/// SERVER: it holds a copy of the sanitized configurations and, for a moment, a key file. An
+/// existing directory is checked, never silently tightened.
+fn prepare_work_root(path: &Path) -> Result<(), &'static str> {
+    if !path.exists() {
+        private_dir(path).map_err(|_| "the git export directory cannot be created")?;
+    }
+    match directory_is_private(path) {
+        Ok(true) => Ok(()),
+        _ => Err(
+            "the git export directory must be private to the account that runs the SERVER (mode 0700 on Unix; on Windows an ACL without Everyone, Users or Authenticated Users)",
+        ),
+    }
 }
 
 /// A transaction whose RLS context is the organization (every routine refuses any other).
@@ -306,8 +380,9 @@ async fn organization_transaction(
 }
 
 impl GitExporter {
-    /// `work_root` must be a path that a shell command can quote: no quote, no control character
-    /// (the SSH command line of `git` is run by a shell).
+    /// `work_root` must be a path that a shell command can quote: no quote, no whitespace, no control
+    /// character (the SSH command line of `git` is run by a shell). It is created when absent and
+    /// must be private to the account of the SERVER (M3): an open one stops the service.
     pub fn new(
         database: PgPool,
         artifacts: Arc<dyn ArtifactBackend>,
@@ -315,6 +390,7 @@ impl GitExporter {
         mut options: ExporterOptions,
     ) -> Result<Self, &'static str> {
         options.batch = options.batch.clamp(1, 500);
+        options.max_concurrent_jobs = options.max_concurrent_jobs.clamp(1, 32);
         let absolute = std::path::absolute(&options.work_root)
             .map_err(|_| "the git export directory is not usable")?;
         let text = absolute
@@ -322,15 +398,21 @@ impl GitExporter {
             .ok_or("the git export directory must be valid UTF-8")?;
         if text
             .chars()
-            .any(|ch| ch.is_control() || matches!(ch, '\'' | '"' | '`' | '$'))
+            .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '\'' | '"' | '`' | '$'))
         {
-            return Err("the git export directory has a character that cannot be quoted safely");
+            return Err(
+                "the git export directory has a space or a character that cannot be quoted safely",
+            );
         }
+        prepare_work_root(&absolute)?;
         options.work_root = absolute;
         Ok(Self {
             database,
             artifacts,
             vault,
+            jobs: Arc::new(Semaphore::new(options.max_concurrent_jobs)),
+            testing: Arc::new(Mutex::new(HashSet::new())),
+            recent_tests: Mutex::new(HashMap::new()),
             options,
         })
     }
@@ -340,15 +422,22 @@ impl GitExporter {
         self.options.git.is_available()
     }
 
+    /// Whether the installation set the list of hosts the export may reach (closed by default: with
+    /// none, every destination is `host_allowlist_required`). The test mode counts as set.
+    pub fn host_policy_ready(&self) -> bool {
+        self.options.allow_any_host || self.options.allowed_hosts.is_some()
+    }
+
     /// Validates the URL of a destination against the rules of this installation: the allow-list of
-    /// forms (`remote.rs`) and, when the installation set one, of hosts. `Err` is a stable code.
+    /// forms (`remote.rs`) and of hosts (closed by default, A3). `Err` is a stable code.
     pub fn parse_url(&self, url: &str) -> Result<Remote, &'static str> {
         let remote = parse_remote(url, self.options.allow_file_protocol)?;
-        if host_allowed(&remote, self.options.allowed_hosts.as_deref()) {
-            Ok(remote)
-        } else {
-            Err("host_not_allowed")
-        }
+        host_check(
+            &remote,
+            self.options.allowed_hosts.as_deref(),
+            self.options.allow_any_host,
+        )?;
+        Ok(remote)
     }
 
     /// Erases the working clone of a destination that no longer exists: it holds a copy of the
@@ -496,6 +585,13 @@ impl GitExporter {
         organization_id: &str,
         destination_id: &str,
     ) -> Result<RunReport, ExportError> {
+        // A slot of the Git jobs first (M4), before any database connection: the lock below pins a
+        // connection for the whole run, so a run that would have to wait for a slot must not hold
+        // one (the pool of the SERVER has to be larger than `max_concurrent_jobs`). A run that
+        // cannot start claims nothing and records nothing.
+        let Ok(_slot) = Arc::clone(&self.jobs).try_acquire_owned() else {
+            return Ok(RunReport::of(RunStatus::Overloaded));
+        };
         // One run per destination at a time: the lock belongs to a transaction kept open for the run
         // (a crash or a cancelled request rolls it back and the lock goes with it).
         let mut guard = self
@@ -596,7 +692,7 @@ impl GitExporter {
         let remote = match self.parse_url(&destination.url) {
             Ok(remote) => remote,
             Err(reason) => {
-                let code = if reason == "host_not_allowed" {
+                let code = if matches!(reason, "host_not_allowed" | "host_allowlist_required") {
                     reason
                 } else {
                     "url_not_allowed"
@@ -633,6 +729,8 @@ impl GitExporter {
             limits: self.options.limits,
             backend: Arc::clone(&self.artifacts),
             allow_file: self.options.allow_file_protocol,
+            work_root: self.options.work_root.clone(),
+            max_workdir_bytes: self.options.max_workdir_bytes,
             workdir,
             destination,
             last_exported_sha: last_exported,
@@ -832,8 +930,32 @@ impl GitExporter {
             .map_err(|_| ExportError::Database)
     }
 
+    /// Whether this organization may start another test now: at most `tests_per_minute` in the last
+    /// minute. Counts the attempt when it says yes.
+    fn test_rate_allows(&self, organization_id: &str) -> bool {
+        let Ok(mut recent) = self.recent_tests.lock() else {
+            return false;
+        };
+        let now = Instant::now();
+        let window = recent.entry(organization_id.to_owned()).or_default();
+        while window
+            .front()
+            .is_some_and(|started| now.duration_since(*started) >= Duration::from_secs(60))
+        {
+            window.pop_front();
+        }
+        if window.len() >= self.options.tests_per_minute as usize {
+            return false;
+        }
+        window.push_back(now);
+        true
+    }
+
     /// Asks the remote for the branch, once, with the credential: nothing is cloned, fetched or
-    /// written, and the status of the destination does not change. Same limits as a run.
+    /// written, and the status of the destination does not change. Same limits as a run, plus the
+    /// ones of an endpoint that makes the SERVER connect where an administrator says: one test at a
+    /// time per destination, a slot of the Git jobs, a few per minute per organization, and ONE code
+    /// for every failure that depends on how the remote answered (see `TestReport`).
     pub async fn test_destination(
         &self,
         organization_id: &str,
@@ -854,9 +976,30 @@ impl GitExporter {
         }
         let remote = match self.parse_url(&destination.url) {
             Ok(remote) => remote,
-            Err("host_not_allowed") => return failed("host_not_allowed"),
+            Err(reason @ ("host_not_allowed" | "host_allowlist_required")) => {
+                return failed(reason);
+            }
             Err(_) => return failed("url_not_allowed"),
         };
+        // Nothing below is a local fact: the gates come before the credential is even opened.
+        let Ok(_slot) = Arc::clone(&self.jobs).try_acquire_owned() else {
+            return failed("busy");
+        };
+        let _marker = {
+            let Ok(mut testing) = self.testing.lock() else {
+                return failed("busy");
+            };
+            if !testing.insert(destination_id.to_owned()) {
+                return failed("busy");
+            }
+            Testing {
+                set: Arc::clone(&self.testing),
+                destination: destination_id.to_owned(),
+            }
+        };
+        if !self.test_rate_allows(organization_id) {
+            return failed("rate_limited");
+        }
         let auth = match self.load_auth(&destination, &remote).await {
             Ok(auth) => auth,
             Err("database_unavailable") => return Err(ExportError::Database),
@@ -866,14 +1009,15 @@ impl GitExporter {
             return failed("local_error");
         };
         let git = self.options.git.clone();
-        let (limits, allow_file, branch, url) = (
+        let (limits, allow_file, work_root, branch, url) = (
             self.options.limits,
             self.options.allow_file_protocol,
+            self.options.work_root.clone(),
             destination.branch.clone(),
             destination.url.clone(),
         );
         let outcome = tokio::task::spawn_blocking(move || -> Result<Option<String>, Failure> {
-            let dirs = Dirs::prepare(&workdir, allow_file)?;
+            let dirs = Dirs::prepare(&workdir, allow_file, &limits, &work_root)?;
             let runner = Runner {
                 binary: git,
                 sandbox: dirs.sandbox.clone(),
@@ -893,7 +1037,11 @@ impl GitExporter {
             },
             Err(failure) => TestReport {
                 ok: false,
-                error_code: Some(failure.code),
+                error_code: Some(if REMOTE_DEPENDENT.contains(&failure.code) {
+                    "remote_unreachable"
+                } else {
+                    failure.code
+                }),
                 branch_exists: None,
             },
         }))
@@ -906,6 +1054,12 @@ impl GitExporter {
     /// One cycle: every destination that is due, one after the other. A failure of one never stops
     /// the others; the next cycle continues from the database.
     pub async fn run_cycle(&self) -> CycleReport {
+        self.run_cycle_until(None).await
+    }
+
+    /// `run_cycle` that looks at `stop` between destinations (B5): a shutdown waits for the run in
+    /// progress, not for every destination that was due.
+    pub async fn run_cycle_until(&self, stop: Option<&watch::Receiver<bool>>) -> CycleReport {
         let due = sqlx::query_as::<_, (String, String)>(
             "SELECT r_organization_id,r_destination_id FROM tarantula.git_export_due(100)",
         )
@@ -917,6 +1071,9 @@ impl GitExporter {
             return report;
         };
         for (organization, destination) in due {
+            if stop.is_some_and(|stop| *stop.borrow()) {
+                break;
+            }
             report.destinations += 1;
             match self.run_destination(&organization, &destination).await {
                 Ok(run) => {
@@ -945,13 +1102,18 @@ pub async fn run_scheduler(
     interval: Duration,
     mut shutdown: watch::Receiver<bool>,
 ) {
+    if !exporter.host_policy_ready() {
+        eprintln!(
+            "Git export is closed: TARANTULA_GIT_EXPORT_ALLOWED_HOSTS is not set, so no destination is reachable (the central backup is not affected)."
+        );
+    }
     let mut pause = interval.min(Duration::from_secs(30));
     loop {
         tokio::select! {
             () = tokio::time::sleep(pause) => {}
             _ = shutdown.wait_for(|stop| *stop) => return,
         }
-        let report = exporter.run_cycle().await;
+        let report = exporter.run_cycle_until(Some(&shutdown)).await;
         if report.failures > 0 {
             eprintln!(
                 "Git export cycle finished with {} failed destination(s); each one retries with backoff.",
@@ -971,6 +1133,9 @@ struct Job {
     limits: Limits,
     backend: Arc<dyn ArtifactBackend>,
     allow_file: bool,
+    /// The root of every working directory: the ceiling `git` never looks above (M6).
+    work_root: PathBuf,
+    max_workdir_bytes: u64,
     workdir: PathBuf,
     destination: DestinationRow,
     last_exported_sha: Option<String>,
@@ -1046,9 +1211,17 @@ fn private_dir(path: &Path) -> std::io::Result<()> {
 }
 
 impl Dirs {
-    fn prepare(workdir: &Path, allow_file: bool) -> Result<Self, Failure> {
+    fn prepare(
+        workdir: &Path,
+        allow_file: bool,
+        limits: &Limits,
+        work_root: &Path,
+    ) -> Result<Self, Failure> {
         let local = |_| fail("local_error");
         private_dir(workdir).map_err(local)?;
+        // A run that died (a killed process, a power cut) left its key file behind: anything older
+        // than three network deadlines cannot belong to a run in progress (M2).
+        sweep_stale_runs(workdir, limits.network_timeout * 3);
         let home = workdir.join("home");
         let no_hooks = workdir.join("no-hooks");
         private_dir(&home).map_err(local)?;
@@ -1064,6 +1237,7 @@ impl Dirs {
                 home,
                 no_hooks,
                 empty_config,
+                ceiling: work_root.to_path_buf(),
                 protocols: if allow_file {
                     "ssh:https:file"
                 } else {
@@ -1072,6 +1246,71 @@ impl Dirs {
             },
         })
     }
+}
+
+/// Overwrites with zeros what a directory holds and removes it. Best effort.
+fn erase_dir(path: &Path) {
+    if let Ok(entries) = fs::read_dir(path) {
+        for entry in entries.flatten() {
+            if let Ok(meta) = entry.metadata()
+                && meta.is_file()
+            {
+                let _ = fs::write(
+                    entry.path(),
+                    vec![0_u8; usize::try_from(meta.len()).unwrap_or(0)],
+                );
+            }
+        }
+    }
+    let _ = fs::remove_dir_all(path);
+}
+
+/// Erases the `run-*` directories of `workdir` that were last touched more than `older_than` ago.
+/// A directory whose age cannot be read is left alone.
+fn sweep_stale_runs(workdir: &Path, older_than: Duration) {
+    let Ok(entries) = fs::read_dir(workdir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+            continue;
+        };
+        let old = meta
+            .modified()
+            .ok()
+            .and_then(|modified| modified.elapsed().ok())
+            .is_some_and(|age| age > older_than);
+        if name.to_string_lossy().starts_with("run-") && meta.is_dir() && old {
+            erase_dir(&entry.path());
+        }
+    }
+}
+
+/// Whether `path` holds more than `limit` bytes (symbolic links are not followed). Stops counting as
+/// soon as the answer is known.
+fn dir_exceeds(path: &Path, limit: u64) -> bool {
+    let mut total = 0_u64;
+    let mut pending = vec![path.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let Ok(entries) = fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let Ok(meta) = fs::symlink_metadata(entry.path()) else {
+                continue;
+            };
+            if meta.is_dir() {
+                pending.push(entry.path());
+            } else if meta.is_file() {
+                total = total.saturating_add(meta.len());
+                if total > limit {
+                    return true;
+                }
+            }
+        }
+    }
+    false
 }
 
 /// The key file and the pinned `known_hosts` of ONE run, in a directory of their own that is erased
@@ -1136,6 +1375,7 @@ impl Secrets {
                 host_key,
             } => {
                 let key_path = self.dir.join("id");
+                let ssh_config = self.dir.join("ssh_config");
                 let known_hosts = self.dir.join("known_hosts");
                 let no_global = self.dir.join("no_global_known_hosts");
                 let local = |_| fail("local_error");
@@ -1150,9 +1390,16 @@ impl Secrets {
                 )
                 .map_err(local)?;
                 Self::write_private(&no_global, b"").map_err(local)?;
+                Self::write_private(&ssh_config, b"").map_err(local)?;
                 env.vars.push((
                     "GIT_SSH_COMMAND".into(),
-                    ssh_command(&key_path, &known_hosts, &no_global, &host_key.kind),
+                    ssh_command(
+                        &key_path,
+                        &ssh_config,
+                        &known_hosts,
+                        &no_global,
+                        &host_key.kind,
+                    ),
                 ));
             }
         }
@@ -1163,28 +1410,19 @@ impl Secrets {
 impl Drop for Secrets {
     fn drop(&mut self) {
         // Best effort: overwrite what held a key, then remove the directory.
-        if let Ok(entries) = fs::read_dir(&self.dir) {
-            for entry in entries.flatten() {
-                if let Ok(meta) = entry.metadata()
-                    && meta.is_file()
-                {
-                    let _ = fs::write(
-                        entry.path(),
-                        vec![0_u8; usize::try_from(meta.len()).unwrap_or(0)],
-                    );
-                }
-            }
-        }
-        let _ = fs::remove_dir_all(&self.dir);
+        erase_dir(&self.dir);
     }
 }
 
 /// The `GIT_SSH_COMMAND` of a run. `git` runs it through a shell, so every path is single-quoted (the
-/// work root has no quote: checked in `GitExporter::new`). The pinned key is the only one known, the
-/// only algorithm offered, and nothing else may be asked: no prompt, no agent, no password, no
-/// proxy command, no multiplexing.
+/// work root has no quote or space: checked in `GitExporter::new`). The pinned key is the only one
+/// known, the only algorithm offered, and nothing else may be asked: no prompt, no agent, no
+/// password, no proxy command, no multiplexing. `-F` names an EMPTY file, so neither the
+/// configuration of the account that runs the SERVER (`~/.ssh/config`) nor the one of the machine
+/// (`/etc/ssh/ssh_config`: `Include`, `Match exec`, `ProxyCommand`) is ever read (B1).
 pub(crate) fn ssh_command(
     key: &Path,
+    config: &Path,
     known_hosts: &Path,
     no_global: &Path,
     host_key_kind: &str,
@@ -1196,7 +1434,7 @@ pub(crate) fn ssh_command(
         host_key_kind
     };
     format!(
-        "ssh -i {} -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes \
+        "ssh -i {} -F {} -o IdentitiesOnly=yes -o IdentityAgent=none -o BatchMode=yes -o StrictHostKeyChecking=yes \
          -o UserKnownHostsFile={} -o GlobalKnownHostsFile={} -o HostKeyAlgorithms={algorithms} \
          -o PasswordAuthentication=no -o KbdInteractiveAuthentication=no -o ConnectTimeout=20 \
          -o ServerAliveInterval=15 -o ServerAliveCountMax=4 \
@@ -1204,6 +1442,7 @@ pub(crate) fn ssh_command(
          -o ProxyCommand=none -o ProxyJump=none -o PermitLocalCommand=no -o VerifyHostKeyDNS=no \
          -o UpdateHostKeys=no -o LogLevel=ERROR",
         quote(key),
+        quote(config),
         quote(known_hosts),
         quote(no_global),
     )
@@ -1350,7 +1589,7 @@ fn run_job_inner(job: &Job, refused: &mut Vec<(Vec<u8>, &'static str)>) -> Resul
     let destination = &job.destination;
     let remote =
         parse_remote(&destination.url, job.allow_file).map_err(|_| fail("url_not_allowed"))?;
-    let dirs = Dirs::prepare(&job.workdir, job.allow_file)?;
+    let dirs = Dirs::prepare(&job.workdir, job.allow_file, &job.limits, &job.work_root)?;
     let runner = Runner {
         binary: job.git.clone(),
         sandbox: dirs.sandbox.clone(),
@@ -1474,6 +1713,12 @@ fn run_job_inner(job: &Job, refused: &mut Vec<(Vec<u8>, &'static str)>) -> Resul
             if !cleaned.success() {
                 return Err(fail("local_error"));
             }
+            // The remote is not trusted and the clone is a cache: a repository bigger than the
+            // ceiling is not kept (M5). The next run would fetch it again and fail the same way.
+            if dir_exceeds(&dirs.repo, job.max_workdir_bytes) {
+                let _ = fs::remove_dir_all(&dirs.repo);
+                return Err(fail("workdir_too_large"));
+            }
         }
         None => {
             if job.last_exported_sha.is_some() {
@@ -1560,33 +1805,6 @@ fn export_item(
     ) else {
         return Ok(Step::Refused("path_unsafe"));
     };
-    // A try that came before may have pushed and died: look for the commit of this version.
-    if item.attempts > 1
-        && let Some(tracking) = tracking
-    {
-        let marker = format!("Tarantula-Version: {version_hex}");
-        let found = git_call(
-            runner,
-            &dirs.repo,
-            &[
-                "log",
-                "-n",
-                "1",
-                "--format=%H",
-                "-F",
-                &format!("--grep={marker}"),
-                tracking,
-                "--",
-            ],
-            None,
-            &local_env,
-            false,
-        )?;
-        let sha = found.stdout_text();
-        if found.success() && is_object_name(&sha) {
-            return Ok(Step::Found(sha));
-        }
-    }
     let text = match read_sanitized(job, item) {
         Ok(text) => text,
         Err(Read::Refuse(code)) => return Ok(Step::Refused(code)),
@@ -1594,6 +1812,21 @@ fn export_item(
     };
     if let Some(code) = scan::scan(&text) {
         return Ok(Step::Refused(code));
+    }
+    // A try that came before may have pushed and died: look for the commit of this version.
+    if item.attempts > 1
+        && let Some(tracking) = tracking
+        && let Some(sha) = find_pushed(
+            runner,
+            dirs,
+            &path,
+            text.as_bytes(),
+            &version_hex,
+            job.last_exported_sha.as_deref(),
+            tracking,
+        )?
+    {
+        return Ok(Step::Found(sha));
     }
     // The file of this asset may have been written under another site before the asset moved.
     remove_stale(runner, dirs, destination, item, &path)?;
@@ -1673,6 +1906,61 @@ fn export_item(
         return Err(fail("local_error"));
     }
     Ok(Step::Committed(sha))
+}
+
+/// The commit that an earlier try, which died after its push, left on the remote; `None` when there
+/// is none. The remote is not trusted and a commit message is text anybody can write, so three
+/// barriers stand between a forged trailer and "this version is already exported" (M7): only the
+/// commits the SERVER has not accounted for are searched (`<last exported>..<tracking>`, the whole
+/// branch when it never exported), the commit must name this version in its trailer, and the file it
+/// holds at the path of the asset must BE the sanitized text of this version (same blob).
+fn find_pushed(
+    runner: &Runner,
+    dirs: &Dirs,
+    path: &str,
+    sanitized: &[u8],
+    version_hex: &str,
+    last_exported: Option<&str>,
+    tracking: &str,
+) -> Result<Option<String>, Failure> {
+    let local_env = CallEnv::default();
+    let range = match last_exported {
+        Some(last) => format!("{last}..{tracking}"),
+        None => tracking.to_owned(),
+    };
+    let marker = format!("--grep=Tarantula-Version: {version_hex}");
+    let found = git_call(
+        runner,
+        &dirs.repo,
+        &["log", "-n", "1", "--format=%H", "-F", &marker, &range, "--"],
+        None,
+        &local_env,
+        false,
+    )?;
+    let sha = found.stdout_text();
+    if !found.success() || !is_object_name(&sha) {
+        return Ok(None);
+    }
+    let held = git_call(
+        runner,
+        &dirs.repo,
+        &["rev-parse", "--verify", "--quiet", &format!("{sha}:{path}")],
+        None,
+        &local_env,
+        false,
+    )?;
+    let wanted = git_call(
+        runner,
+        &dirs.repo,
+        &["hash-object", "--stdin"],
+        Some(sanitized),
+        &local_env,
+        false,
+    )?;
+    Ok(
+        (held.success() && wanted.success() && held.stdout_text() == wanted.stdout_text())
+            .then_some(sha),
+    )
 }
 
 enum Read {
@@ -1846,6 +2134,11 @@ mod tests {
             "http://x.net",
             "a b",
             "[::1]",
+            // The installation cannot list what the export never reaches: it stops, it does not
+            // pretend to have a list.
+            "localhost",
+            "git.example.net,127.0.0.1",
+            "169.254.169.254",
         ] {
             assert!(parse_allowed_hosts(Some(bad)).is_err(), "{bad:?}");
         }
@@ -1897,11 +2190,12 @@ mod tests {
     fn the_ssh_command_pins_the_key_and_quotes_every_path() {
         let command = ssh_command(
             Path::new("C:\\work dir\\run-1\\id"),
+            Path::new("/w/ssh_config"),
             Path::new("/w/known"),
             Path::new("/w/none"),
             "ssh-ed25519",
         );
-        assert!(command.starts_with("ssh -i 'C:/work dir/run-1/id' "));
+        assert!(command.starts_with("ssh -i 'C:/work dir/run-1/id' -F '/w/ssh_config' "));
         for required in [
             "StrictHostKeyChecking=yes",
             "BatchMode=yes",
@@ -1917,8 +2211,14 @@ mod tests {
         }
         assert!(!command.contains("StrictHostKeyChecking=no") && !command.contains("accept-new"));
         assert!(
-            ssh_command(Path::new("/k"), Path::new("/h"), Path::new("/n"), "ssh-rsa")
-                .contains("rsa-sha2-512")
+            ssh_command(
+                Path::new("/k"),
+                Path::new("/c"),
+                Path::new("/h"),
+                Path::new("/n"),
+                "ssh-rsa"
+            )
+            .contains("rsa-sha2-512")
         );
     }
 
@@ -1942,6 +2242,179 @@ mod tests {
             std::os::unix::fs::symlink(outside.path(), root.path().join("link")).unwrap();
             assert!(write_file(root.path(), "link/configuration.txt", b"escape").is_err());
             assert!(!outside.path().join("configuration.txt").exists());
+        }
+    }
+
+    /// What `git` itself says it was configured with, asked through the same `Runner` and the same
+    /// environment a run uses (B6): the fixed configuration of every call, the protocols it may speak
+    /// and the credential, which reaches only the host and port it was made for.
+    #[test]
+    fn git_itself_reports_the_fixed_configuration_the_protocols_and_a_credential_scoped_to_its_host()
+     {
+        let git = GitBinary::locate();
+        if !git.is_available() {
+            eprintln!("skipped: no git in the PATH");
+            return;
+        }
+        let work = tempfile::tempdir().unwrap();
+        let limits = Limits::default();
+        let dirs = Dirs::prepare(&work.path().join("w"), false, &limits, work.path()).unwrap();
+        let runner = Runner {
+            binary: git,
+            sandbox: dirs.sandbox.clone(),
+            limits,
+        };
+        let secrets = Secrets::create(&dirs.workdir).unwrap();
+        let https = parse_remote("https://git.example.net:8443/team/x.git", false).unwrap();
+        let header = Auth::Header(Zeroizing::new(
+            "Authorization: Bearer MARKER-token".to_owned(),
+        ));
+        let env = secrets.environment(&header, &https).unwrap();
+        let ask = |args: &[&str]| {
+            runner
+                .run(&dirs.workdir, args, None, &env, false)
+                .expect("git runs")
+        };
+        // The header is configured for that host and port and for no other.
+        let wanted = "https://git.example.net:8443/team/x.git";
+        assert_eq!(
+            ask(&["config", "--get-urlmatch", "http.extraHeader", wanted]).stdout_text(),
+            "Authorization: Bearer MARKER-token"
+        );
+        for elsewhere in [
+            "https://git.example.net/team/x.git",
+            "https://git.example.net:9443/team/x.git",
+            "https://other.example.net:8443/team/x.git",
+            "https://git.example.net.evil.io:8443/team/x.git",
+        ] {
+            let answer = ask(&["config", "--get-urlmatch", "http.extraHeader", elsewhere]);
+            assert!(
+                !answer.success() && answer.stdout_text().is_empty(),
+                "the credential would be sent to {elsewhere}"
+            );
+        }
+        // What every call carries, whatever the machine or the account has configured.
+        for (key, value) in [
+            ("http.followRedirects", "false"),
+            ("http.sslVerify", "true"),
+            ("transfer.fsckObjects", "true"),
+            ("fetch.fsckObjects", "true"),
+            ("receive.fsckObjects", "true"),
+            ("protocol.version", "2"),
+            ("core.symlinks", "false"),
+            ("core.fsmonitor", "false"),
+            ("submodule.recurse", "false"),
+            ("credential.helper", ""),
+        ] {
+            let answer = ask(&["config", "--get", key]);
+            assert!(answer.success(), "{key} is not set");
+            assert_eq!(answer.stdout_text(), value, "{key}");
+        }
+        // Only ssh and https may be spoken: a local path (and with it `ext::` and `fd::`) is refused
+        // by `git` itself before it opens anything.
+        for url in ["file:///nonexistent/repo.git", "ext::sh -c touch% x"] {
+            let answer = ask(&["ls-remote", "--", url]);
+            assert!(!answer.success(), "{url}");
+            assert!(answer.stderr_lower().contains("not allowed"), "{url}");
+        }
+    }
+
+    #[test]
+    fn only_old_run_directories_are_erased_and_their_files_with_them() {
+        let work = tempfile::tempdir().unwrap();
+        for name in ["run-aaaa", "repo", "home", "run-bbbb"] {
+            let directory = work.path().join(name);
+            fs::create_dir_all(&directory).unwrap();
+            fs::write(directory.join("id"), b"MARKER-key-material").unwrap();
+        }
+        // A file called run-* is not a directory of a run.
+        fs::write(work.path().join("run-file"), b"x").unwrap();
+        // Nothing is old enough yet: everything stays.
+        sweep_stale_runs(work.path(), Duration::from_secs(3_600));
+        for name in ["run-aaaa", "repo", "home", "run-bbbb"] {
+            assert!(work.path().join(name).join("id").exists(), "{name}");
+        }
+        std::thread::sleep(Duration::from_millis(30));
+        sweep_stale_runs(work.path(), Duration::from_millis(5));
+        assert!(!work.path().join("run-aaaa").exists());
+        assert!(!work.path().join("run-bbbb").exists());
+        assert!(
+            work.path().join("repo/id").exists() && work.path().join("home/id").exists(),
+            "only the runs are swept"
+        );
+        assert!(work.path().join("run-file").exists());
+        // The sweep is part of preparing the directories of every run, with three network deadlines
+        // as the age (here a deadline so short that anything already there is old).
+        let leftover = work.path().join("run-cccc");
+        fs::create_dir_all(&leftover).unwrap();
+        fs::write(leftover.join("id"), b"MARKER-key-material").unwrap();
+        std::thread::sleep(Duration::from_millis(30));
+        let hasty = Limits {
+            network_timeout: Duration::from_millis(1),
+            ..Limits::default()
+        };
+        Dirs::prepare(work.path(), false, &hasty, work.path()).unwrap();
+        assert!(
+            !leftover.exists(),
+            "a leftover key file survived the next run"
+        );
+        let patient = Limits::default();
+        let fresh = work.path().join("run-dddd");
+        fs::create_dir_all(&fresh).unwrap();
+        Dirs::prepare(work.path(), false, &patient, work.path()).unwrap();
+        assert!(fresh.exists(), "a run in progress must not be swept");
+    }
+
+    #[test]
+    fn the_size_of_a_clone_is_measured_without_following_links() {
+        let repo = tempfile::tempdir().unwrap();
+        fs::create_dir_all(repo.path().join("a/b")).unwrap();
+        fs::write(repo.path().join("a/b/one"), vec![0_u8; 600]).unwrap();
+        fs::write(repo.path().join("two"), vec![0_u8; 600]).unwrap();
+        assert!(!dir_exceeds(repo.path(), 1_200));
+        assert!(dir_exceeds(repo.path(), 1_199));
+        assert!(!dir_exceeds(&repo.path().join("missing"), 0));
+    }
+
+    #[test]
+    fn the_work_root_is_created_private_and_an_open_one_is_refused() {
+        let parent = tempfile::tempdir().unwrap();
+        let root = parent.path().join("git-export");
+        prepare_work_root(&root).expect("created");
+        assert!(root.is_dir());
+        prepare_work_root(&root).expect("an existing private one is fine");
+        // A file where the directory should be.
+        let file = parent.path().join("file");
+        fs::write(&file, b"x").unwrap();
+        assert!(prepare_work_root(&file).is_err());
+        // Open to others: refused, not tightened.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).unwrap();
+            assert!(prepare_work_root(&root).is_err());
+            assert_eq!(
+                fs::metadata(&root).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+        }
+        #[cfg(windows)]
+        {
+            // Everyone (S-1-1-0) may read it.
+            let grant = std::process::Command::new("icacls")
+                .arg(&root)
+                .args(["/grant", "*S-1-1-0:(OI)(CI)R"])
+                .output()
+                .expect("icacls");
+            assert!(grant.status.success(), "icacls could not change the ACL");
+            assert!(prepare_work_root(&root).is_err());
+            let revoke = std::process::Command::new("icacls")
+                .arg(&root)
+                .args(["/remove:g", "*S-1-1-0"])
+                .output()
+                .expect("icacls");
+            assert!(revoke.status.success());
+            prepare_work_root(&root).expect("private again");
         }
     }
 
