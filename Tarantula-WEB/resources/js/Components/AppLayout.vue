@@ -53,6 +53,7 @@ const hrefs = computed<Partial<Record<NavKey, string>>>(() => ({
   overview: '/',
   devices: orgBase.value ? `${orgBase.value}/assets` : '/',
   schedules: orgBase.value ? `${orgBase.value}/status-schedules` : '/',
+  credentials: orgBase.value ? `${orgBase.value}/credentials` : '/', // V4
   users: '/users',
   settings: '/settings/general',
 }));
@@ -64,6 +65,8 @@ const mobileItems = computed(() => items.value.filter((item) => MOBILE_KEYS.incl
 const activeKey = computed<NavKey | null>(() => {
   const p = path.value;
   if (p === '/') return 'overview';
+  if (/^\/organizations\/[^/]+\/credentials(\/|$)/.test(p) || /^\/organizations\/[^/]+\/assets\/[^/]+\/credentials(\/|$)/.test(p)) return 'credentials'; // V4: antes de Dispositivos
+  if (/^\/organizations\/[^/]+\/(retention|credential-policy)(\/|$)/.test(p)) return 'settings'; // V4: seções de Configurações
   if (/^\/organizations\/[^/]+\/assets(\/|$)/.test(p)) return 'devices';
   if (/^\/organizations\/[^/]+\/status-schedules(\/|$)/.test(p)) return 'schedules';
   if (p.startsWith('/users') || /^\/organizations\/[^/]+\/members(\/|$)/.test(p)) return 'users';
@@ -75,7 +78,7 @@ const activeKey = computed<NavKey | null>(() => {
 
 function switchOrganization(event: Event) {
   const value = (event.target as HTMLSelectElement).value;
-  const section = path.value.match(/^\/organizations\/[^/]+\/(assets|status-schedules|members|agent-enrollment-grants|sites|activity)(\/|$)/)?.[1]; // W2: sites; W3: activity
+  const section = path.value.match(/^\/organizations\/[^/]+\/(assets|status-schedules|members|agent-enrollment-grants|sites|activity|credentials|retention|credential-policy)(\/|$)/)?.[1]; // W2: sites; W3: activity; V4: credentials, retention, credential-policy
   const query = `active_organization=${encodeURIComponent(value)}`;
   if (section && value !== 'all') router.visit(`/organizations/${encodeURIComponent(value)}/${section}`);
   else router.visit(section ? `/?${query}` : `${path.value}?${query}`);

@@ -2,8 +2,11 @@
 
 use App\Http\Controllers\AgentEnrollmentController;
 use App\Http\Controllers\AssetController;
+use App\Http\Controllers\AssetCredentialController;
 use App\Http\Controllers\AuditController;
 use App\Http\Controllers\ChangelogController;
+use App\Http\Controllers\CredentialController;
+use App\Http\Controllers\CredentialPolicyController;
 use App\Http\Controllers\InstanceController;
 use App\Http\Controllers\MembershipController;
 use App\Http\Controllers\OperatorGrantController;
@@ -12,6 +15,7 @@ use App\Http\Controllers\OverviewController;
 use App\Http\Controllers\PasswordCheckController;
 use App\Http\Controllers\PasswordController;
 use App\Http\Controllers\ProfileController;
+use App\Http\Controllers\RetentionController;
 use App\Http\Controllers\SessionController;
 use App\Http\Controllers\SiteController;
 use App\Http\Controllers\StatusScheduleController;
@@ -99,4 +103,26 @@ Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->
     Route::get('/organizations/{organizationId}/activity', [AuditController::class, 'organization'])->name('organizations.activity.index');
     Route::get('/changelog', [ChangelogController::class, 'index'])->name('changelog.index');
     Route::post('/organizations/{organizationId}/assets/import', [AssetController::class, 'import'])->name('organizations.assets.import');
+});
+
+// --- V4 (trilha V4: Credenciais, vínculos por dispositivo, Retenção e política de entrega de credenciais; 03-T21). Bloco próprio, no fim, para a integração. ---
+Route::pattern('credentialId', '[A-Za-z0-9][A-Za-z0-9._-]{0,63}');
+Route::pattern('versionId', '[0-9a-f]{32}');
+Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->group(function (): void {
+    Route::get('/organizations/{organizationId}/credentials', [CredentialController::class, 'index'])->name('credentials.index');
+    Route::post('/organizations/{organizationId}/credentials', [CredentialController::class, 'store'])->name('credentials.store');
+    Route::patch('/organizations/{organizationId}/credentials/{credentialId}', [CredentialController::class, 'update'])->name('credentials.update');
+    Route::put('/organizations/{organizationId}/credentials/{credentialId}/secret', [CredentialController::class, 'replaceSecret'])->name('credentials.secret');
+    Route::delete('/organizations/{organizationId}/credentials/{credentialId}', [CredentialController::class, 'destroy'])->name('credentials.destroy');
+    Route::get('/organizations/{organizationId}/assets/{assetId}/credentials', [AssetCredentialController::class, 'index'])->name('assets.credentials.index');
+    Route::post('/organizations/{organizationId}/assets/{assetId}/credentials', [AssetCredentialController::class, 'store'])->name('assets.credentials.store');
+    Route::patch('/organizations/{organizationId}/assets/{assetId}/credentials/{credentialId}', [AssetCredentialController::class, 'update'])->name('assets.credentials.update');
+    Route::delete('/organizations/{organizationId}/assets/{assetId}/credentials/{credentialId}', [AssetCredentialController::class, 'destroy'])->name('assets.credentials.destroy');
+    Route::get('/organizations/{organizationId}/retention', [RetentionController::class, 'show'])->name('retention.show');
+    Route::put('/organizations/{organizationId}/retention', [RetentionController::class, 'update'])->name('retention.update');
+    Route::post('/organizations/{organizationId}/retention/runs', [RetentionController::class, 'run'])->name('retention.run');
+    Route::put('/organizations/{organizationId}/assets/{assetId}/versions/{versionId}/protection', [RetentionController::class, 'protect'])->name('retention.protect');
+    Route::delete('/organizations/{organizationId}/assets/{assetId}/versions/{versionId}/protection', [RetentionController::class, 'unprotect'])->name('retention.unprotect');
+    Route::get('/organizations/{organizationId}/credential-policy', [CredentialPolicyController::class, 'show'])->name('credential-policy.show');
+    Route::put('/organizations/{organizationId}/credential-policy', [CredentialPolicyController::class, 'update'])->name('credential-policy.update');
 });

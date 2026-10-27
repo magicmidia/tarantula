@@ -9,6 +9,10 @@ import StatusPill from '../../Components/StatusPill.vue';
 import { formatUnix, outcomeLabel, type AuditEvent } from '../../lib/activity';
 import { ASSET_ADMIN_STATUS, ASSET_OBSERVED_STATUS } from '../../lib/labels';
 import { useNavigating } from '../../lib/navigating';
+import { jobsWindow, type CollectionCounts, type Operational } from '../../lib/operations';
+import AgentsCard from './AgentsCard.vue';
+import AttentionCard from './AttentionCard.vue';
+import JobsChart from './JobsChart.vue';
 
 type User = { id: string; username: string; display_name: string; is_global_administrator: boolean };
 type Organization = { id: string; name: string; status: 'active' | 'suspended'; revision: number };
@@ -28,9 +32,24 @@ const props = defineProps<{
   scope: Scope | null; summary: Summary | null; problem: 'unavailable' | 'forbidden' | 'not_found' | null;
   organizations: Organization[]; nextCursor?: string | null; success?: string | null;
   activity?: { state: 'ready' | 'forbidden' | 'unavailable' | 'not_loaded'; events: AuditEvent[]; href: string } | null;
+  operational?: Operational | null;
 }>();
 
 const loading = useNavigating();
+const nowSeconds = computed(() => Math.floor(new Date(props.generatedAt).getTime() / 1000));
+const scopeKind = computed<'organization' | 'all' | 'none'>(() => (props.scope?.kind === 'organization' || props.scope?.kind === 'all' ? props.scope.kind : 'none'));
+
+// KPI "Jobs nas últimas 24 h" (03-T21): os trabalhos dos pedidos de coleta aceitos na janela, como o SERVER os conta.
+const jobsKpi = computed((): { value: number | null; total: number; counts: CollectionCounts | null; note: string } => {
+  const op = props.operational;
+  const none = (note: string) => ({ value: null, total: 0, counts: null, note });
+  if (scopeKind.value !== 'organization') return none('escolha uma organização');
+  if (!op || op.state === 'not_loaded') return none('carregue os dados detalhados');
+  if (op.jobs?.state === 'forbidden') return none('sem permissão para ver as coletas');
+  if (op.jobs?.state !== 'ready') return none('SERVER não respondeu');
+  const { requests, counts, jobs } = jobsWindow(op.jobs.items, nowSeconds.value);
+  return { value: counts.completed, total: jobs, counts, note: jobs === 0 ? 'nenhuma coleta pedida' : `${requests} ${requests === 1 ? 'pedido' : 'pedidos'}${op.jobs.truncated ? ' ou mais' : ''}` };
+});
 const updatedAt = computed(() => new Date(props.generatedAt).toLocaleTimeString('pt-BR', { hour: '2-digit', minute: '2-digit' }));
 const organizationScope = computed(() => (props.scope?.kind === 'organization' ? props.scope.organization : null));
 const allScope = computed(() => (props.scope?.kind === 'all' ? props.scope : null));
@@ -84,7 +103,8 @@ const vendorMax = computed(() => Math.max(1, ...vendorRows.value.map((row) => ro
 const pendingKpis = [
   { title: 'Em conformidade', note: 'sem dados de conformidade ainda' },
   { title: 'Alertas críticos', note: 'sem dados de alertas ainda' },
-  { title: 'Jobs nas últimas 24 h', note: 'sem dados de execução ainda' },
+];
+const pendingKpisAfter = [
   { title: 'Mudanças de config', note: 'sem dados de coleta ainda' },
 ];
 const errorText = computed(() => ({
@@ -100,6 +120,7 @@ const errorText = computed(() => ({
       <div class="ov-toolbar">
         <span v-if="scopeText" class="ov-scope">{{ scopeText }}</span>
         <span class="ov-updated"><i class="ov-dot" aria-hidden="true"></i>Atualizado às {{ updatedAt }}</span>
+        <button v-if="operational?.state === 'not_loaded'" class="ui-btn ui-btn-outline" type="button" @click="router.reload({ data: { activity: 1 } })">Carregar dados detalhados</button>
         <button class="ui-btn ui-btn-outline" type="button" @click="router.reload()">Atualizar</button>
       </div>
 
@@ -132,10 +153,24 @@ const errorText = computed(() => ({
             <div class="ov-kpi-value ov-kpi-pending"><span aria-hidden="true">—</span><span class="sr-only">Sem dados</span></div>
             <div class="ov-kpi-note">Em breve · {{ kpi.note }}</div>
           </div>
+          <div class="ov-kpi" data-kpi="jobs">
+            <div class="ov-kpi-label">Jobs nas últimas 24 h</div>
+            <div v-if="jobsKpi.value === null" class="ov-kpi-value ov-kpi-pending"><span aria-hidden="true">—</span><span class="sr-only">Sem dados</span></div>
+            <div v-else class="ov-kpi-value">{{ jobsKpi.value }}<span class="v4-kpi-of">/{{ jobsKpi.total }}</span> <span class="v4-kpi-unit">concluídos</span></div>
+            <div v-if="jobsKpi.counts && jobsKpi.total" class="v4-kpi-bar" role="img" :aria-label="`${jobsKpi.counts.completed} concluídos, ${jobsKpi.counts.failed} falhas, ${jobsKpi.counts.uncertain} incertos, ${jobsKpi.total - jobsKpi.counts.completed - jobsKpi.counts.failed - jobsKpi.counts.uncertain} em andamento ou cancelados`">
+              <i :style="{ width: `${(jobsKpi.counts.completed / jobsKpi.total) * 100}%`, background: 'var(--pri)' }"></i><i :style="{ width: `${(jobsKpi.counts.uncertain / jobsKpi.total) * 100}%`, background: 'var(--warn)' }"></i><i :style="{ width: `${(jobsKpi.counts.failed / jobsKpi.total) * 100}%`, background: 'var(--err)' }"></i>
+            </div>
+            <div class="ov-kpi-note">{{ jobsKpi.note }}<template v-if="jobsKpi.counts && jobsKpi.total"> · {{ jobsKpi.counts.failed }} {{ jobsKpi.counts.failed === 1 ? 'falha' : 'falhas' }}</template></div>
+          </div>
+          <div v-for="kpi in pendingKpisAfter" :key="kpi.title" class="ov-kpi">
+            <div class="ov-kpi-label">{{ kpi.title }}</div>
+            <div class="ov-kpi-value ov-kpi-pending"><span aria-hidden="true">—</span><span class="sr-only">Sem dados</span></div>
+            <div class="ov-kpi-note">Em breve · {{ kpi.note }}</div>
+          </div>
         </div>
 
         <div class="ov-grid" data-min="300">
-          <OverviewCard class="ov-span2" title="Backups nas últimas 24 h" empty="Sem dados de coleta ainda: o histórico de backups chega com a onda de captura de configurações." />
+          <JobsChart class="ov-span2" :operational="operational ?? null" :scope-kind="scopeKind" :now-seconds="nowSeconds" />
           <OverviewCard title="Saúde da frota">
             <div v-if="summary.total === 0" class="ov-empty"><span>Nenhum dispositivo cadastrado.</span></div>
             <HealthDonut v-else :rows="health" :total="summary.total" />
@@ -145,7 +180,7 @@ const errorText = computed(() => ({
 
         <div class="ov-grid" data-min="280">
           <OverviewCard title="Conformidade por site" empty="Sem dados de conformidade ainda: chega com a onda de políticas e conformidade." />
-          <OverviewCard title="Fila de sincronização" flush empty="Sem dados de sincronização ainda." />
+          <AgentsCard :operational="operational ?? null" :scope-kind="scopeKind" :organization-id="organizationScope?.id ?? null" :now-seconds="nowSeconds" />
           <OverviewCard title="Por fabricante">
             <div v-if="vendorRows.length === 0" class="ov-empty"><span>Nenhum fabricante informado nos dispositivos.</span></div>
             <ul v-else class="ov-vendors" aria-label="Dispositivos por fabricante">
@@ -159,7 +194,7 @@ const errorText = computed(() => ({
         </div>
 
         <div class="ov-grid" data-min="300">
-          <OverviewCard title="Alertas abertos" flush empty="Sem dados de alertas ainda." />
+          <AttentionCard :operational="operational ?? null" :scope-kind="scopeKind" :organization-id="organizationScope?.id ?? null" :now-seconds="nowSeconds" />
           <OverviewCard title="Divergências recentes" flush empty="Sem dados de conformidade ainda: chega com a onda de políticas e conformidade." />
           <OverviewCard title="Atividade recente" flush>
             <template #aside>
