@@ -110,6 +110,8 @@ const DETAIL_KEYS: &[&str] = &[
     "job_id",        // job.*, collection.*
     "asset_count",   // collection.accepted
     "mode",          // collection.accepted
+    // git_destination.*, git_export.*
+    "destination_id",
 ];
 
 /// A value that is safe to show: a scalar, or a short list of short scalars. Objects and long text

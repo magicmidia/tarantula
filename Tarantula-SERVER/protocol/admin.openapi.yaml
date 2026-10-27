@@ -3480,6 +3480,271 @@ paths:
         '403': { $ref: '#/components/responses/Problem' }
         '404': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/git-destinations:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listGitDestinations
+      x-bounded-list: "At most four destinations per organization (a trigger of the database refuses the fifth), so the answer is one bounded page."
+      summary: List the Git export destinations of the organization with their state (03-T17)
+      description: >-
+        Global and organization administrators only (`git_export.read`): the URL of an internal
+        repository is infrastructure. The Git export is OPTIONAL and every destination is created OFF
+        (DEC-037); the central copy never depends on it (DEC-044). Each destination carries its state
+        (`idle`, `ok`, `retrying`, `diverged`, `git_unavailable`), the consecutive failures, the next
+        attempt, the last error CODE (never the text of the remote), the last commit the SERVER pushed,
+        the counts of the queue and the lag of the oldest pending version. `git_available` says whether
+        the SERVER found a `git` in its PATH; `export_configured` whether it has the exporter at all.
+        A global administrator reading without a vinculo leaves `git_destination.listed` (DEC-105).
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The destinations ordered by name.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GitDestinationList' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: createGitDestination
+      summary: Create a Git export destination (off by default)
+      description: >-
+        Global and organization administrators only (`git_export.manage`); authorization is decided
+        before the body is read. The destination is created OFF: turning it on is a `PATCH`. `url` is
+        `https://host[:port]/path` or `ssh://user@host[:port]/path` (no password in the URL; `http`,
+        `git`, scp-like and `ext::` forms are refused; `file://` exists only in tests). `branch` and
+        `base_dir` are validated allow-lists (no `..`, no leading `-`). The credential is a PROFILE
+        of the organization (`credential_id`): an `ssh_key` without passphrase for `ssh`, an
+        `https_token` (sent as a bearer token) or `https_basic` for `https`; it is never returned. For
+        `ssh` the public key of the server is PINNED by the administrator (`ssh_host_key`, the
+        `type base64` part of `known_hosts`; the answer shows its fingerprint): the SERVER connects
+        with strict host key checking against that key alone. Only the SANITIZED representation of a
+        version is ever exported (P-31). At most four destinations per organization
+        (`409 too_many_git_destinations`); names are unique ignoring case
+        (`409 git_destination_name_exists`).
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/GitDestinationInput' }
+      responses:
+        '201':
+          description: The destination; a replay of the same key and content returns the same answer.
+          headers:
+            ETag: { schema: { type: string, example: '"1"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GitDestination' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/git-destinations/{destinationId}:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: destinationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getGitDestination
+      summary: Read a Git export destination and its state
+      description: >-
+        Global and organization administrators only (`git_export.read`). `ETag` is the revision. A
+        global administrator reading without a vinculo leaves `git_destination.read` (DEC-105).
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The destination.
+          headers:
+            ETag: { schema: { type: string, example: '"1"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GitDestination' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    patch:
+      operationId: updateGitDestination
+      summary: Change a Git export destination or turn it on or off
+      description: >-
+        Global and organization administrators only (`git_export.manage`). Only the fields sent change;
+        the result is validated as a whole. Changing `url` or `branch` forgets what was known about the
+        old remote (the status goes back to `idle` and the last pushed commit is cleared); changing the
+        credential or the host key, or turning the destination on, ends a backoff. Turning it OFF
+        releases the versions it holds for the retention (they are held again when it runs). Moving to
+        a transport without an SSH host key drops the key. History already exported is not exported
+        again to a new remote.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/GitDestinationPatch' }
+      responses:
+        '200':
+          description: The destination after the change; a replay of the same key and content returns the same answer.
+          headers:
+            ETag: { schema: { type: string, example: '"2"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GitDestination' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    delete:
+      operationId: deleteGitDestination
+      summary: Delete a Git export destination
+      description: >-
+        Global and organization administrators only (`git_export.manage`). The queue and the status go
+        with it and the versions it held are released. Nothing is removed from the repository.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      responses:
+        '204': { description: The destination is gone. }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/git-destinations/{destinationId}/test:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: destinationId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: testGitDestination
+      x-idempotent-by-nature: "A test only asks the remote whether the branch exists; it changes no state of the destination and can be repeated."
+      summary: Test the connection to the remote of a destination
+      description: >-
+        Global and organization administrators only (`git_export.manage`). Runs `git ls-remote` for the
+        branch with the credential of the destination and the pinned SSH host key, with the same
+        deadline as a run. Nothing is cloned or written and the status of the destination does not
+        change. The answer is a fixed error code (`remote_unreachable`, `authentication_failed`,
+        `host_key_rejected`, `git_unavailable`, `credential_unavailable`, `timeout`...), never the text
+        of the remote. Audited as `git_destination.tested`. `503 git_export_unavailable` when the
+        SERVER has no exporter.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The result of the test.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GitDestinationTest' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/git-destinations/{destinationId}/run:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: destinationId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: runGitDestination
+      x-idempotent-by-nature: "A run exports what is queued at that moment; a repeat finds nothing left, or continues where the previous one stopped, and a version already on the remote is recognized by its commit trailer and never committed twice."
+      summary: Export now (without waiting for the scheduler)
+      description: >-
+        Global and organization administrators only (`git_export.manage`). One run: queues the
+        sanitized versions confirmed since the destination started, commits one per version and pushes
+        WITHOUT force. A failure of the destination (remote down, authentication, divergence) is a
+        `200` with `result: failed` and the error code, and is recorded in its status with the backoff.
+        `409 git_export_run_in_progress` while another run of the same destination is going;
+        `409 git_destination_disabled` for a destination that is off. Audited as
+        `git_destination.run_requested` BEFORE the run. `503 git_export_unavailable` when the SERVER
+        has no exporter.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: What the run did.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GitDestinationRun' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/git-destinations/{destinationId}/acknowledge-divergence:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: destinationId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: acknowledgeGitDestinationDivergence
+      x-idempotent-by-nature: "The state moves from diverged to idle once; a repeat finds the destination no longer diverged and answers 409 not_diverged without changing anything."
+      summary: Accept the remote as it is after a divergence
+      description: >-
+        Global and organization administrators only (`git_export.manage`). A destination STOPS in state
+        `diverged` when the remote branch no longer contains the last commit the SERVER pushed (history
+        rewritten, branch replaced or deleted); the SERVER never resolves it by force. After a person
+        looked at it, this call forgets the last pushed commit and the export goes on on top of what
+        the remote has. `409 not_diverged` for a destination that is not stopped by a divergence.
+        Audited as `git_destination.divergence_acknowledged`.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The destination, back to `idle`.
+          headers:
+            ETag: { schema: { type: string, example: '"2"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GitDestination' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/git-destinations/{destinationId}/exports:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: destinationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listGitDestinationExports
+      summary: History of the export of each version, newest first
+      description: >-
+        Global and organization administrators only (`git_export.read`). One row per sanitized version
+        queued for the destination: `pending`, `exported` (with the commit), `unchanged` (the sanitized
+        text equals what the repository already had), `refused` (with the code, for example
+        `secret_detected`: the text looked like it still held a secret) or `gone` (the retention
+        removed the version before it was exported). The cursor is the sequence of the last row.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
+        - { name: state, in: query, required: false, schema: { type: string, enum: [pending, exported, unchanged, refused, gone] } }
+      responses:
+        '200':
+          description: A page of the history.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/GitExportPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
 components:
   parameters:
     Cursor:
@@ -4574,6 +4839,117 @@ components:
         files_failed: { type: integer, minimum: 0, description: 'Files the storage would not remove; they stay tombstones and the next run tries again.' }
         tombstones_removed: { type: integer, minimum: 0 }
         complete: { type: boolean, description: 'Nothing due was left behind and every file of a removed artifact is gone.' }
+    GitDestinationInput:
+      type: object
+      additionalProperties: false
+      required: [name, url, branch, author_name, author_email]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 120, description: 'Unique in the organization ignoring case.' }
+        url: { type: string, maxLength: 300, description: 'https://host[:port]/path or ssh://user@host[:port]/path. No password in the URL.' }
+        branch: { type: string, maxLength: 100, description: 'Letters, digits and . _ - / (not starting with -, no .. or //).' }
+        base_dir: { type: string, maxLength: 260, description: 'A directory inside the repository (up to four safe segments); empty is the root.' }
+        author_name: { type: string, minLength: 1, maxLength: 100 }
+        author_email: { type: string, maxLength: 120 }
+        credential_id: { type: string, description: 'A credential profile of the organization: ssh_key (no passphrase) for ssh, https_token or https_basic for https. Required for both.' }
+        ssh_host_key: { type: string, maxLength: 1000, description: 'ssh only (required): the public key of the server, `type base64` (a comment is dropped).' }
+    GitDestinationPatch:
+      type: object
+      additionalProperties: false
+      properties:
+        name: { type: string, minLength: 1, maxLength: 120 }
+        enabled: { type: boolean }
+        url: { type: string, maxLength: 300 }
+        branch: { type: string, maxLength: 100 }
+        base_dir: { type: string, maxLength: 260 }
+        author_name: { type: string, minLength: 1, maxLength: 100 }
+        author_email: { type: string, maxLength: 120 }
+        credential_id: { type: string }
+        ssh_host_key: { type: string, maxLength: 1000 }
+    GitDestinationStatus:
+      type: object
+      required: [state, consecutive_failures, pending, exported, unchanged, refused, gone]
+      properties:
+        state: { type: string, enum: [idle, ok, retrying, diverged, git_unavailable] }
+        consecutive_failures: { type: integer, minimum: 0 }
+        next_attempt_at_unix_seconds: { type: [integer, 'null'] }
+        last_attempt_at_unix_seconds: { type: [integer, 'null'] }
+        last_success_at_unix_seconds: { type: [integer, 'null'] }
+        last_error_code: { type: [string, 'null'], description: 'A fixed code; never text of the remote.' }
+        last_exported_commit: { type: [string, 'null'], description: 'The last commit the SERVER pushed and saw accepted; the remote must still contain it.' }
+        diverged_at_unix_seconds: { type: [integer, 'null'] }
+        pending: { type: integer, minimum: 0 }
+        exported: { type: integer, minimum: 0 }
+        unchanged: { type: integer, minimum: 0 }
+        refused: { type: integer, minimum: 0 }
+        gone: { type: integer, minimum: 0 }
+        lag_seconds: { type: [integer, 'null'], description: 'Age of the oldest pending version; null when nothing waits.' }
+    GitDestination:
+      type: object
+      required: [id, organization_id, name, enabled, url, branch, base_dir, author_name, author_email, revision, status]
+      properties:
+        id: { type: string }
+        organization_id: { type: string }
+        name: { type: string }
+        enabled: { type: boolean, description: 'Default false.' }
+        url: { type: string }
+        branch: { type: string }
+        base_dir: { type: string }
+        author_name: { type: string }
+        author_email: { type: string }
+        credential_id: { type: [string, 'null'], description: 'The profile; its secret is never returned.' }
+        ssh_host_key: { type: [string, 'null'] }
+        ssh_host_key_fingerprint: { type: [string, 'null'], description: 'SHA256:... as ssh-keygen -lf prints it.' }
+        export_since_unix_seconds: { type: integer }
+        revision: { type: integer, minimum: 1 }
+        created_at_unix_seconds: { type: integer }
+        updated_at_unix_seconds: { type: integer }
+        status: { $ref: '#/components/schemas/GitDestinationStatus' }
+    GitDestinationList:
+      type: object
+      required: [data, git_available, export_configured, protocols]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/GitDestination' } }
+        git_available: { type: boolean, description: 'The SERVER found a git in its PATH.' }
+        export_configured: { type: boolean }
+        protocols: { type: array, items: { type: string } }
+    GitDestinationTest:
+      type: object
+      required: [destination_id, ok]
+      properties:
+        destination_id: { type: string }
+        ok: { type: boolean }
+        error_code: { type: [string, 'null'] }
+        branch_exists: { type: [boolean, 'null'] }
+    GitDestinationRun:
+      type: object
+      required: [destination_id, result, queued, exported, unchanged, refused, diverged]
+      properties:
+        destination_id: { type: string }
+        result: { type: string, enum: [done, idle, failed] }
+        queued: { type: integer, minimum: 0 }
+        exported: { type: integer, minimum: 0 }
+        unchanged: { type: integer, minimum: 0 }
+        refused: { type: integer, minimum: 0 }
+        error_code: { type: [string, 'null'] }
+        diverged: { type: boolean }
+    GitExportItem:
+      type: object
+      required: [sequence, version_id, state, attempts, queued_at_unix_seconds]
+      properties:
+        sequence: { type: integer }
+        version_id: { type: string, pattern: '^[0-9a-f]{32}$' }
+        state: { type: string, enum: [pending, exported, unchanged, refused, gone] }
+        attempts: { type: integer, minimum: 0 }
+        error_code: { type: [string, 'null'] }
+        commit: { type: [string, 'null'] }
+        queued_at_unix_seconds: { type: integer }
+        finished_at_unix_seconds: { type: [integer, 'null'] }
+    GitExportPage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/GitExportItem' } }
+        next_cursor: { type: [string, 'null'] }
     ConfigVersionProtection:
       type: object
       required: [version_id, protected]

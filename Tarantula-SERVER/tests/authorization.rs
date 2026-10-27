@@ -275,6 +275,30 @@ fn retention_is_read_by_every_member_and_run_by_administrators_alone() {
 }
 
 #[test]
+fn the_git_export_is_the_administrators_alone_and_never_a_grantable_operation() {
+    for capability in [Capability::GitExportRead, Capability::GitExportManage] {
+        assert_eq!(
+            role_rule(OrganizationRole::OrganizationAdministrator, capability),
+            RoleRule::Allowed,
+            "{capability:?}"
+        );
+        // It sends configurations out of the SERVER: no grant, whatever its scope, opens it to an
+        // operator, and the reader never sees the destination.
+        for role in [OrganizationRole::Operator, OrganizationRole::Reader] {
+            assert_eq!(
+                role_rule(role, capability),
+                RoleRule::Denied,
+                "{role:?} {capability:?}"
+            );
+        }
+        assert!(!capability.is_operation());
+        assert_eq!(capability.grant_capability(), None);
+    }
+    assert_eq!(Capability::GitExportRead.name(), "git_export.read");
+    assert_eq!(Capability::GitExportManage.name(), "git_export.manage");
+}
+
+#[test]
 fn the_credential_delivery_policy_is_the_administrators_alone_and_not_an_operation() {
     assert_eq!(
         role_rule(

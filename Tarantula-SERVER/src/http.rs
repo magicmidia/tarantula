@@ -46,6 +46,9 @@ pub struct AppState {
     /// Storage of the configuration artifacts, for reading a version's content (03-T12). Absent:
     /// the content route answers 503 (nothing could have been uploaded without it).
     pub(crate) artifacts: Option<Arc<dyn crate::artifact_store::ArtifactBackend>>,
+    /// The Git export (03-T17): absent, the routes that run or test a destination answer 503 and the
+    /// rest of the destination API still works.
+    pub(crate) git_exporter: Option<Arc<crate::git_export::GitExporter>>,
 }
 
 /// Simultaneous CSV exports (each keeps a database connection for the whole transfer).
@@ -64,6 +67,7 @@ impl AppState {
             credential_vault: None,
             messaging: crate::bus::Health::default(),
             artifacts: None,
+            git_exporter: None,
         }
     }
 
@@ -79,7 +83,14 @@ impl AppState {
             credential_vault: None,
             messaging: crate::bus::Health::default(),
             artifacts: None,
+            git_exporter: None,
         }
+    }
+
+    /// Gives the Git export routes the exporter that runs and tests the destinations (03-T17).
+    pub fn with_git_exporter(mut self, exporter: Arc<crate::git_export::GitExporter>) -> Self {
+        self.git_exporter = Some(exporter);
+        self
     }
 
     /// Gives the content route the storage the artifacts were committed to (03-T12).
@@ -169,6 +180,7 @@ pub fn router(state: AppState) -> Router {
         .nest("/api/v1", crate::password_check::routes())
         .nest("/api/v1", crate::recovery_material::routes())
         .nest("/api/v1", crate::retention::routes())
+        .nest("/api/v1", crate::git_export::routes())
         .nest("/api/v1", crate::roles::routes())
         .nest("/api/v1", crate::sessions::routes())
         .nest("/api/v1", crate::sites::routes())
