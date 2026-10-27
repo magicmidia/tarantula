@@ -112,7 +112,7 @@ impl std::fmt::Display for JobError {
 
 impl std::error::Error for JobError {}
 
-fn database(error: &sqlx::Error) -> JobError {
+pub(crate) fn database(error: &sqlx::Error) -> JobError {
     match error {
         sqlx::Error::Database(database) if database.code().as_deref() == Some("42501") => {
             JobError::Refused
@@ -225,7 +225,7 @@ fn check_lease_seconds(seconds: i32) -> Result<(), JobError> {
     }
 }
 
-async fn emit(
+pub(crate) async fn emit(
     transaction: &mut Transaction<'_, Postgres>,
     organization_id: &str,
     job_id: &str,
@@ -251,7 +251,7 @@ async fn emit(
 }
 
 /// `actor` None: a system event (admitted by the NULL-actor audit policy for `job.*`).
-async fn audit(
+pub(crate) async fn audit(
     transaction: &mut Transaction<'_, Postgres>,
     organization_id: &str,
     actor: Option<&str>,
@@ -875,7 +875,7 @@ pub async fn resolve_uncertain(
 // Why an update touched nothing
 // ---------------------------------------------------------------------------------------------
 
-async fn read_state(
+pub(crate) async fn read_state(
     transaction: &mut Transaction<'_, Postgres>,
     organization_id: &str,
     job_id: &str,

@@ -83,6 +83,9 @@ impl std::error::Error for PackageError {}
 pub struct OperationPackages {
     signer: PackageSigner,
     key_id: [u8; KEY_ID_LEN],
+    /// Dispatch of collection jobs (03-T13). It lives here because a job goes only to an AGENT that
+    /// verifies packages: the same sessions that carry a package carry the jobs of its assets.
+    dispatch: Option<crate::dispatch::DispatchConfig>,
 }
 
 /// The id of a signing key: the first bytes of the SHA-256 of its PUBLIC key. The AGENT uses it only to
@@ -96,7 +99,21 @@ pub fn key_id_of(public_key: &[u8; 32]) -> [u8; KEY_ID_LEN] {
 impl OperationPackages {
     pub fn new(signer: PackageSigner) -> Self {
         let key_id = key_id_of(&signer.public_key());
-        Self { signer, key_id }
+        Self {
+            signer,
+            key_id,
+            dispatch: None,
+        }
+    }
+
+    /// Turns on the dispatch of collection jobs (protocol 1.4) for the sessions of this SERVER.
+    pub fn with_dispatch(mut self, dispatch: crate::dispatch::DispatchConfig) -> Self {
+        self.dispatch = Some(dispatch);
+        self
+    }
+
+    pub fn dispatch(&self) -> Option<&crate::dispatch::DispatchConfig> {
+        self.dispatch.as_ref()
     }
 
     /// The key the AGENTs are configured to trust (public).

@@ -1096,3 +1096,69 @@ Do usuário: `retention_policy.updated` (booleano, `max_age_days`, `keep_version
 - As referências (`hold_version`) ainda não têm quem as use: diff por versão, restauração (OND-04), exportação Git (DEC-037) e jobs devem segurar a versão **antes** de lê-la e liberar ao fim.
 - Só Windows 11 e o PostgreSQL 18.6 do laboratório foram executados; Linux e Windows Server não. Backend S3 (03-T18): a mesma interface `remove` e o desenho de lápide servem.
 - O agendador só sobe com o armazenamento de artefatos configurado; organização suspensa mantém as lápides pendentes até ser reativada.
+
+## Jobs e coleta (03-T13)
+
+Fontes: [DECISOES](../DECISOES.md) DEC-014, 015, 025, 036, 038, 067, 070, 071, 074, 124, 126 (#4), 127; [ARQUITETURA](ARQUITETURA.md). Código: SERVER [`src/collections_api.rs`](../../Tarantula-SERVER/src/collections_api.rs) (aceite, leitura, cancelamento), [`src/dispatch.rs`](../../Tarantula-SERVER/src/dispatch.rs) (despacho por lease e fencing, encerramento, supervisor), migração [`0160_collection_jobs.sql`](../../Tarantula-SERVER/migrations/0160_collection_jobs.sql), protocolo 1.4 em [`protocol/agent_session.proto`](../../Tarantula-SERVER/protocol/agent_session.proto) (gerado de novo) e `protocol/admin.openapi.yaml`; AGENT [`src/jobs.rs`](../../Tarantula-AGENT/src/jobs.rs), migração `0012_agent_jobs.sql`, ligações mínimas em `session.rs`, `runtime.rs`, `supervisor.rs`, `credential_bundle.rs`. Provas: `Tarantula-SERVER/tests/collections_api.rs`, `tests/dispatch.rs`, `Tarantula-AGENT/tests/jobs_e2e.rs` (SERVER real, AGENT real, PostgreSQL descartável, simuladores do laboratório).
+
+### Decisões de desenho
+
+- **D1. Atribuição ativo↔AGENT sem tabela nova.** O AGENT só recebe job de ativo que **serve agora**: agenda de status ativa e não vencida, identidade e vínculo ativos, organização ativa e ativo utilizável (`agent_serves_asset`, a mesma base do pacote de operação da 02-T13). A dívida "capacidade própria de atribuição" (B8) continua aberta.
+- **D2. A validade do job é do SERVER.** É o fim da janela do grant (`authorized_until`, relógio do banco). O AGENT confere a sua própria visão (tempo comprovado, pacote) **antes** de abrir o soquete, mas nunca amplia o que o SERVER autorizou.
+- **Sessão curta, despacho por puxada.** O despacho não abre canal novo: roda dentro da sessão de sincronização (1.4, aditivo). O AGENT pergunta (`JobPoll`), recebe `JobAssignment` (ativo, endereço, modelo canônico, fluxo, porta, âncora TLS do REST, `fencing_token`, validade) e responde `JobStart`/`JobProgress`/`JobFinish`; pedidos de ticket de artefato e de credencial viajam no mesmo canal. Teto de `MAX_JOB_FRAMES` (4 096) quadros de job por sessão.
+
+### API (OpenAPI; lint sem violações)
+
+| Operação | Regra |
+|---|---|
+| `POST /organizations/{o}/collections` | `Idempotency-Key` obrigatório; corpo estrito (`model_sha256`, `flow`, `asset_id` **ou** `filter{site_id,tag,status,asset_ids}`, `port`, `rest_tls_sha256`); `202` só depois de o pedido, os jobs, a auditoria e os eventos `job.accepted` estarem na **mesma transação** (DEC-071); repetir a chave e o corpo devolve o mesmo recibo |
+| `GET /organizations/{o}/collections` e `/{c}` | pedidos com estado e andamento de cada job; para job que não foi entregue, o **motivo da espera** (`organization_suspended`, `asset_unavailable`, `no_agent_assigned`, `agent_offline`, `awaiting_agent`) |
+| `POST /organizations/{o}/collections/{c}/cancel` | quem pediu ou quem tem `PolicyManage`; cancela o que não começou e pede ao AGENT que pare o que roda; repetir é inofensivo |
+
+Códigos de erro estáveis: `model_not_found`, `model_invalid`, `flow_not_collectable`, `no_collect_flow`, `transport_unsupported`, `telnet_not_enabled`, `no_assets_match`, `batch_too_large`, `asset_unavailable`, `collection_in_progress`, `nothing_to_collect`, `too_many_open_jobs`. Limites **provisórios** (DEC-015/127, nenhuma capacidade afirmada): 200 ativos por pedido, 1 000 jobs abertos por organização, 16 KiB de corpo, página de 25 (máximo 100). Capacidade nova de leitura: `Capability::CollectionRead` (`Capability::ALL` passa a 31).
+
+### Autorização
+
+`CollectionRun` exige **grant com escopo e validade para todos os papéis** (DEC-126 #4), inclusive Administrador global e da organização. A decisão é por ativo; se um ativo do lote não está coberto, **o pedido inteiro é recusado** (sem aceite parcial). A trava do grant é tomada depois das linhas dos ativos (ordem fixa). Organização suspensa não aceita trabalho (`403`), mas suspender depois nunca cancela o que foi aceito (DEC-070/071).
+
+### Banco (migração 0160)
+
+- `jobs` ganha `asset_id`, `collection_id`, `agent_instance_id`, `authorized_until`, `grant_id`, `closed_reason`; o gatilho `jobs_collection_guard` torna imutáveis ativo, pedido, validade e grant, e só deixa o AGENT mudar na entrega (portador = hexadecimal do AGENT, ficha +1). Índice único: **uma coleta aberta por ativo**. `collection_requests` (RLS FORCE, congelada após inserir).
+- Rotinas `SECURITY DEFINER` com `search_path` fixo e elevação restrita à transação: `agent_job_session` (sessão e vínculo correntes), `agent_serves_asset`, `dispatch_candidates` (`FOR UPDATE SKIP LOCKED`, `authorized_until > now`, nunca `uncertain`), `dispatch_model`, `job_wait_reason`, `expired_collection_jobs` e `issue_job_artifact_ticket` (PTA29: unidade, ativo, AGENT, estado `running`, `fencing_token` e lease **vigentes**; a organização não precisa estar ativa).
+- Auditoria de sistema (`actor` nulo) só para `job.expired` e `job.stale_report`.
+- `config_collections` ganha `observed_skewed` e o gatilho `config_collections_job_guard` (PTA28): o relatório tem de ser do ativo do job, do AGENT da lease e da tentativa corrente (`<job>:<tentativa>`).
+
+### Execução e encerramento
+
+- **Fencing.** Toda chamada nomeia (job, ficha); portador ou ficha que não são os correntes respondem `Stale` e o AGENT para. O resultado de lease antiga é recusado e deixa `job.stale_report`.
+- **No máximo uma vez, visível.** Job iniciado cuja lease acaba vira `uncertain` pelo supervisor e **nunca** é redespachado; só uma pessoa decide (`resolve_uncertain`, nova tentativa). Job entregue e não iniciado é entregue de novo quando a lease acaba. Ao reiniciar, o AGENT marca como incertos os jobs `started` que um processo morto deixou.
+- **Autocerca no AGENT.** Prazo monotônico (`lease − margem`) que só as renovações do SERVER movem: AGENT sem contato para por conta própria antes de o SERVER poder redespachar.
+- **Resultado** entra pela ingestão da 03-T12 na **mesma transação** que fecha o job, depois do commit dos artefatos (`Pending` enquanto faltarem; nada é escrito). Falha de coleta (autenticação, disco cheio, artefato corrompido) fecha o job como falha e marca o ativo `collection_failed`; nunca vira sucesso.
+- **Relógio atrasado** (`observed_skewed`): o instante informado só vale se não for anterior à entrega menos a tolerância (300 s); senão o relatório é ordenado pela chegada e a linha avisa.
+- **AGENT.** `JobSync::drive` na sessão: recuperar, descarregar (renovar, tickets, enviar, encerrar), renovar o que roda, puxar e iniciar. Antes de abrir o soquete: juiz da autorização (validade do job pela hora comprovada), `PackageView::authorize` e `transport_policy` do pacote, hash do modelo e coerência fluxo/transporte; a credencial vem do cofre da organização (pedida ao SERVER só se faltar); a chave de host aprovada vem do pacote; REST fixa o certificado e usa a `TimeSource` do AGENT. Código de falha fechado: nenhum texto do equipamento vira motivo. Conteúdo do equipamento é dado.
+
+### Decisões de segurança para a revisão do Sênior
+
+1. A autorização é **por ativo** e **para todos os papéis**; recusa tudo se um ativo não estiver coberto. A janela do grant vira `authorized_until` e é imutável no banco.
+2. O despacho só entrega ativo que o AGENT serve agora (atribuição derivada do pacote); sem isso o job espera com motivo visível.
+3. **Portador sempre da sessão autenticada**, nunca um campo do quadro; ficha de fencing em toda chamada, conferida de novo no banco para o ticket de artefato (o ativo vem do job, não do AGENT).
+4. Job iniciado nunca é redespachado; incerto só por decisão humana, como **nova tentativa**.
+5. O relatório é do ativo, do AGENT e da tentativa do job (gatilho no banco e checagem em Rust, duas camadas).
+6. Suspender a organização não cancela o aceito; ela só deixa de **aceitar** e de **entregar** o que não saiu (pacote vazio). Validade original preservada.
+7. Cancelar é idempotente e restrito (quem pediu ou gestor de política); o AGENT fecha como cancelado.
+8. O AGENT consulta pacote, política de transporte e autorização **antes** de conectar; Telnet só com os dois interruptores; sem tempo comprovado não inicia.
+9. Nenhum segredo em log, argv, auditoria, linha local ou resposta (teste de vazamento de ponta a ponta).
+10. O gatilho `jobs_collection_guard` impede que a conta do runtime reescreva ativo, validade ou grant de um job aceito.
+
+### Provas
+
+`tests/collections_api.rs` (aceite, idempotência, grant por ativo, lote, limites, suspensão, cancelamento, isolamento), `tests/dispatch.rs` (atribuição, fencing, at-most-once, ticket, relatório, relógio) e `tests/jobs_e2e.rs` (SSH e REST de laboratório, autenticação errada e credencial ausente, SERVER ausente, AGENT calado, reinício, lease perdida, cancelamento, suspensão, duas organizações, disco cheio, artefato corrompido, pacote e autorização, vazamento). Mutações dirigidas às proteções acima são listadas no relatório da entrega.
+
+### Limites e dívidas
+
+- Valores provisórios: lease 120 s, 8 ofertas por consulta, tolerância 300 s, 200 ativos por pedido, 1 000 jobs abertos.
+- Não há ligação ativo→modelo: o pedido nomeia o modelo (`model_sha256`); idem a âncora TLS do REST.
+- A capacidade própria de atribuição ativo↔AGENT (B8) segue pendente; o filtro por site/etiqueta/estado depende do cadastro atual.
+- A decisão sobre job `uncertain` existe só como rotina interna (`resolve_uncertain`); API/CLI para pessoas ainda não foi exposta.
+- Fila grande por AGENT (milhares de ativos) e paginação de ofertas não foram medidas.
+- Não executados nesta entrega: suítes de outbox/NATS, teste de atualização de sites e a suíte inteira do workspace.

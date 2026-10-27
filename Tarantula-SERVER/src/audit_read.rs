@@ -107,6 +107,9 @@ const DETAIL_KEYS: &[&str] = &[
     "files",         // retention.files_removed, retention.run_requested
     "max_age_days",  // retention_policy.updated
     "keep_versions", // retention_policy.updated
+    "job_id",        // job.*, collection.*
+    "asset_count",   // collection.accepted
+    "mode",          // collection.accepted
 ];
 
 /// A value that is safe to show: a scalar, or a short list of short scalars. Objects and long text

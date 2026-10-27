@@ -526,7 +526,8 @@ fn map_database(error: &sqlx::Error) -> IngestError {
         Some("PTA24") => IngestError::UnknownModel,
         // The report id of this AGENT is taken (the unique key decided a race between two assets).
         Some("PTA25" | "23505") => IngestError::ReportConflict,
-        Some("PTA26") => IngestError::JobNotFound,
+        // PTA28 (0160): the job exists but is not the one of this asset, AGENT or attempt.
+        Some("PTA26" | "PTA28") => IngestError::JobNotFound,
         Some("PTA27") => IngestError::AssetDeleted,
         _ => IngestError::Database,
     }

@@ -100,6 +100,9 @@ pub enum Capability {
     /// Changing the retention policy, estimating and running it, and protecting versions from it:
     /// administrators only (it deletes data).
     RetentionManage,
+    /// Seeing the collection requests of an organization and the state, progress and waiting reason
+    /// of each job (03-T13): every member, like the inventory the jobs refer to.
+    CollectionRead,
     CollectionRun,
     DiscoveryRun,
     TerminalOpen,
@@ -161,6 +164,7 @@ impl Capability {
             Self::ArtifactReadRaw => "artifact.read_raw",
             Self::RetentionRead => "retention.read",
             Self::RetentionManage => "retention.manage",
+            Self::CollectionRead => "collection.read",
             Self::CollectionRun => "collection.run",
             Self::DiscoveryRun => "discovery.run",
             Self::TerminalOpen => "terminal.open",
@@ -168,7 +172,7 @@ impl Capability {
         }
     }
 
-    pub const ALL: [Capability; 32] = [
+    pub const ALL: [Capability; 33] = [
         Self::AssetRead,
         Self::AssetCreate,
         Self::AssetUpdate,
@@ -197,6 +201,7 @@ impl Capability {
         Self::ArtifactReadRaw,
         Self::RetentionRead,
         Self::RetentionManage,
+        Self::CollectionRead,
         Self::CollectionRun,
         Self::DiscoveryRun,
         Self::TerminalOpen,
@@ -255,7 +260,8 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
     match (role, capability) {
         (
             _,
-            AssetRead | SiteRead | AgentRead | TransportPolicyRead | ArtifactRead | RetentionRead,
+            AssetRead | SiteRead | AgentRead | TransportPolicyRead | ArtifactRead | RetentionRead
+            | CollectionRead,
         ) => RoleRule::Allowed,
         (
             OrganizationAdministrator,
@@ -526,7 +532,7 @@ fn grant_from(
     })
 }
 
-/// Holds the grant that authorized a destructive action (a share lock until the transaction ends,
+/// Holds the grant that authorized a destructive action or accepted work (a share lock until the transaction ends,
 /// so a revocation waits for the action) and decides AGAIN, on the locked row, with the injected
 /// clock: the row may have been revoked, shortened or already expired between the first read and
 /// the lock. Callers lock the asset row first and the grant second, the order the purge uses.
@@ -536,9 +542,9 @@ pub(crate) async fn hold_grant(
     capability: Capability,
     target: &Target<'_>,
     now: i64,
-) -> Result<(), Problem> {
+) -> Result<i64, Problem> {
     let Some(wanted) = capability.grant_capability() else {
-        return Ok(());
+        return Ok(0);
     };
     let row = sqlx::query_as::<
         _,
@@ -565,8 +571,10 @@ pub(crate) async fn hold_grant(
             valid_until,
         )
     });
+    // The end of the window that was decided on (first second WITHOUT permission): accepted work
+    // keeps it as its own validity (DEC-071).
     match grant {
-        Some(grant) if grant_authorizes(&grant, wanted, target, now) => Ok(()),
+        Some(grant) if grant_authorizes(&grant, wanted, target, now) => Ok(grant.valid_until),
         _ => Err(Problem::forbidden()),
     }
 }

@@ -95,9 +95,8 @@ fn allowed(role: Role, capability: Capability) -> bool {
     use Role::*;
     let administrator = matches!(role, Global | GlobalGranted | OrgAdmin | OrgAdminGranted);
     match capability {
-        AssetRead | SiteRead | AgentRead | TransportPolicyRead | ArtifactRead | RetentionRead => {
-            true
-        }
+        AssetRead | SiteRead | AgentRead | TransportPolicyRead | ArtifactRead | RetentionRead
+        | CollectionRead => true,
         AssetCreate | AssetUpdate => role != Reader,
         AssetDelete | AssetRestore => administrator || role == OperatorGranted,
         // Tags and site are what grants are scoped by, and the recycle bin lists everybody's

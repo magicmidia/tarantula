@@ -3238,6 +3238,139 @@ paths:
         '413': { $ref: '#/components/responses/Problem' }
         '428': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/collections:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listCollections
+      summary: The collection requests of an organization, newest first (03-T13)
+      description: >-
+        Every member (`collection.read`), readers included; a global administrator may read a suspended
+        organization (an active member of a suspended organization may not, like every other read). Each
+        item says how many jobs are in each state. The cursor is opaque and ordered by arrival. Read
+        audit (DEC-105): `collection.listed` only for a global administrator without an active
+        membership.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
+      responses:
+        '200':
+          description: Requests and the optional cursor of the next page.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CollectionPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: createCollection
+      summary: Accept the collection of one asset or of a batch of assets (03-T13)
+      description: >-
+        Answers `202` with the receipt only after the request, one job per asset, their audit and their
+        `job.accepted` events are committed in ONE transaction (DEC-071): nothing waits for the broker
+        or for the AGENT. Needs `collection.run` for EVERY role with a grant that covers each asset
+        (scope and validity), the global administrator and the organization administrator included
+        (DEC-126 #4); the authorization is decided before the body is read, then for every asset of the
+        request, and one asset the grant does not cover refuses the whole request (`403`, nothing is
+        created). An organization that is suspended accepts nothing (`403`); suspending it later never
+        cancels what was accepted. The end of the grant window becomes the validity of the job
+        (`authorized_until`): the job is never started after it and is closed with
+        `closed_reason = authorization_expired`. Name exactly one of `asset_id` or `filter`; a batch holds
+        at most 200 assets (`422 batch_too_large`, with `limit`) and an organization at most 1000 open
+        jobs (`409 too_many_open_jobs`, with `limit`). The model is named by its SHA-256
+        (`422 model_not_found`/`model_invalid`); `flow` defaults to the first `config.collect` flow of the
+        model's transports in their order of preference (`422 flow_not_collectable`/`no_collect_flow`);
+        SNMP flows are not run yet (`422 transport_unsupported`); REST needs `rest_tls_sha256`, the
+        SHA-256 of the device certificate (`400 errors.rest_tls_sha256 = required`, `only_for_rest`);
+        Telnet needs the switch of the organization and the one of the asset (`422 telnet_not_enabled`
+        for a single asset, left out of a batch). An asset that already has an open collection answers
+        `409 collection_in_progress` (a batch leaves it out); assets that are decommissioned or have no
+        management address are `422 asset_unavailable` (left out of a batch); a batch where nothing is
+        left is `409 nothing_to_collect` with the counts. `excluded` counts what a batch left out. The
+        same Idempotency-Key and body return the same receipt; the key with another body is `409`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CollectionInput' }
+      responses:
+        '202':
+          description: Accepted. The receipt (`id` of the request and `id` of each job).
+          headers:
+            Location: { schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CollectionReceipt' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/collections/{collectionId}:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: collectionId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getCollection
+      summary: One collection request with the state and progress of each job (03-T13)
+      description: >-
+        Every member (`collection.read`). A job that has not been handed out says WHY in
+        `waiting_reason`: `no_agent_assigned` (no AGENT serves the asset in its package),
+        `agent_offline`, `awaiting_agent`, `organization_suspended` or `asset_unavailable`; an uncertain
+        job says `needs_decision` (a running job whose AGENT vanished is NEVER repeated by itself: a
+        person decides). `result` is the outcome the ingestion recorded for the current attempt
+        (`changed`, `unchanged`, `failed`), with `observed_skewed` when the AGENT clock was far behind and
+        the collection was ordered by its arrival. A collection of another organization is `404`. Read
+        audit (DEC-105): `collection.read` only for a global administrator without an active
+        membership.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The request and its jobs.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Collection' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/collections/{collectionId}/cancel:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: collectionId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: cancelCollection
+      summary: Cancel what has not started and ask the AGENT to stop what runs (03-T13)
+      description: >-
+        Who asked for the collection may cancel it (even after the grant ended: cancelling only shrinks
+        what the grant allowed); anybody else needs the administration of the organization
+        (`policy.manage`). A job that has not started is cancelled at once; one a worker may be running
+        (handed out or started) is only ASKED to stop (`cancel_requested`): the AGENT learns it at its
+        next renewal and closes the job as `cancelled`. Finished and uncertain jobs are left as they are
+        (an uncertain job is decided by a person). Returns the collection as `getCollection` does.
+      x-idempotent-by-nature: "Cancelling is a state that only moves one way: a job already cancelled or asked to stop is skipped, so repeating the call changes nothing, writes no second audit event and answers the same state."
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The request and its jobs after the cancellation.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Collection' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
 components:
   parameters:
     Cursor:
@@ -4329,6 +4462,126 @@ components:
         organization_telnet_enabled: { type: boolean }
         telnet_allowed: { type: boolean, description: 'organization_telnet_enabled AND telnet_enabled.' }
         revision: { type: integer, minimum: 1 }
+    CollectionInput:
+      type: object
+      additionalProperties: false
+      required: [model_sha256]
+      properties:
+        model_sha256: { type: string, pattern: '^[0-9a-f]{64}$', description: SHA-256 of a published model (there is no asset-to-model link yet). }
+        flow: { type: string, minLength: 1, maxLength: 64 }
+        asset_id: { type: string, minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9_-]+$' }
+        filter: { $ref: '#/components/schemas/CollectionFilter' }
+        port: { type: integer, minimum: 1, maximum: 65535, description: Overrides the port of the model's transport. }
+        rest_tls_sha256: { type: string, pattern: '^[0-9a-f]{64}$', description: REST only. SHA-256 of the device certificate that anchors the TLS trust. }
+      description: Exactly one of `asset_id` or `filter`.
+    CollectionFilter:
+      type: object
+      additionalProperties: false
+      minProperties: 1
+      description: >-
+        Criteria are combined with AND over the assets of the organization that are not deleted. A batch
+        is never implied by an empty filter.
+      properties:
+        site_id: { type: string, maxLength: 64 }
+        tag: { type: string, minLength: 1, maxLength: 64 }
+        status: { type: string, enum: [planned, active, maintenance, decommissioning, decommissioned] }
+        asset_ids: { type: array, minItems: 1, maxItems: 200, items: { type: string, maxLength: 64 } }
+    CollectionJobReceipt:
+      type: object
+      required: [id, asset_id, state]
+      properties:
+        id: { type: string }
+        asset_id: { type: string }
+        state: { type: string, enum: [accepted] }
+    CollectionExcluded:
+      type: object
+      required: [unavailable, telnet_not_enabled, in_progress]
+      properties:
+        unavailable: { type: integer, minimum: 0 }
+        telnet_not_enabled: { type: integer, minimum: 0 }
+        in_progress: { type: integer, minimum: 0 }
+    CollectionReceipt:
+      type: object
+      required: [id, mode, model_sha256, flow, transport, asset_count, accepted_at_unix_seconds, excluded, jobs]
+      properties:
+        id: { type: string, description: The receipt of DEC-071. }
+        mode: { type: string, enum: [asset, batch] }
+        model_sha256: { type: string }
+        flow: { type: string }
+        transport: { type: string, enum: [ssh, telnet, rest] }
+        asset_count: { type: integer, minimum: 1, maximum: 200 }
+        accepted_at_unix_seconds: { type: integer }
+        excluded: { $ref: '#/components/schemas/CollectionExcluded' }
+        jobs: { type: array, maxItems: 200, items: { $ref: '#/components/schemas/CollectionJobReceipt' } }
+    CollectionCounts:
+      type: object
+      required: [accepted, dispatched, running, completed, failed, uncertain, cancelled]
+      properties:
+        accepted: { type: integer, minimum: 0 }
+        dispatched: { type: integer, minimum: 0 }
+        running: { type: integer, minimum: 0 }
+        completed: { type: integer, minimum: 0 }
+        failed: { type: integer, minimum: 0 }
+        uncertain: { type: integer, minimum: 0 }
+        cancelled: { type: integer, minimum: 0 }
+    CollectionListItem:
+      type: object
+      required: [id, mode, requested_by, asset_count, created_at_unix_seconds, counts]
+      properties:
+        id: { type: string }
+        mode: { type: string, enum: [asset, batch] }
+        requested_by: { type: string }
+        asset_count: { type: integer }
+        created_at_unix_seconds: { type: integer }
+        counts: { $ref: '#/components/schemas/CollectionCounts' }
+    CollectionPage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/CollectionListItem' } }
+        next_cursor: { type: [string, 'null'] }
+    CollectionJobResult:
+      type: object
+      required: [outcome, version_id, error_code, observed_skewed]
+      properties:
+        outcome: { type: string, enum: [changed, unchanged, failed] }
+        version_id: { type: [string, 'null'] }
+        error_code: { type: [string, 'null'] }
+        observed_skewed: { type: boolean }
+    CollectionJob:
+      type: object
+      required: [id, asset_id, state, attempt, progress, cancel_requested, accepted_at_unix_seconds, authorized_until_unix_seconds]
+      properties:
+        id: { type: string }
+        asset_id: { type: string }
+        state: { type: string, enum: [accepted, dispatched, running, completed, failed, uncertain, cancelled] }
+        attempt: { type: integer, minimum: 1 }
+        progress: { type: integer, minimum: 0, maximum: 100 }
+        cancel_requested: { type: boolean }
+        result_code: { type: [string, 'null'] }
+        failure_code: { type: [string, 'null'] }
+        closed_reason: { type: [string, 'null'], description: Why the SERVER (not a person) closed the job; `authorization_expired`. }
+        waiting_reason:
+          type: [string, 'null']
+          enum: [no_agent_assigned, agent_offline, awaiting_agent, organization_suspended, asset_unavailable, needs_decision, null]
+        accepted_at_unix_seconds: { type: integer }
+        started_at_unix_seconds: { type: [integer, 'null'] }
+        finished_at_unix_seconds: { type: [integer, 'null'] }
+        authorized_until_unix_seconds: { type: integer, description: First second WITHOUT the permission the job was accepted with. }
+        result: { oneOf: [{ $ref: '#/components/schemas/CollectionJobResult' }, { type: 'null' }] }
+    Collection:
+      type: object
+      required: [id, mode, requested_by, model_sha256, flow, asset_count, created_at_unix_seconds, counts, jobs]
+      properties:
+        id: { type: string }
+        mode: { type: string, enum: [asset, batch] }
+        requested_by: { type: string }
+        model_sha256: { type: string }
+        flow: { type: string }
+        asset_count: { type: integer }
+        created_at_unix_seconds: { type: integer }
+        counts: { $ref: '#/components/schemas/CollectionCounts' }
+        jobs: { type: array, maxItems: 200, items: { $ref: '#/components/schemas/CollectionJob' } }
   responses:
     Problem:
       description: >-

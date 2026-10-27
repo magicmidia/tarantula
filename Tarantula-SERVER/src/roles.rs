@@ -92,6 +92,7 @@ fn label(capability: Capability) -> &'static str {
         Capability::RetentionManage => {
             "Gerenciar a retenção de configurações (política, execução e proteção de versões)"
         }
+        Capability::CollectionRead => "Consultar coletas solicitadas e o andamento dos jobs",
         Capability::CollectionRun => "Executar coletas",
         Capability::DiscoveryRun => "Iniciar descoberta",
         Capability::TerminalOpen => "Abrir terminal remoto",
