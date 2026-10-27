@@ -271,6 +271,17 @@ fn short_lease() -> DispatchConfig {
 /// Longer than `short_lease`.
 const LEASE_WAIT: Duration = Duration::from_millis(2_400);
 
+/// The supervisor pass is global: a sweep run by ANY test turns every expired running lease of the
+/// shared database into an uncertain job, which is a different state (and, for its own AGENT, one
+/// that may buy a ticket). A test that looks at an expired lease BEFORE the supervisor acts holds
+/// `read` for its whole run; every sweep of a test goes through `sweep` and takes `write`.
+static SUPERVISOR: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
+async fn sweep(database: &sqlx::PgPool) {
+    let _exclusive = SUPERVISOR.write().await;
+    dispatch::sweep(database, 100).await.unwrap();
+}
+
 #[tokio::test]
 async fn a_job_goes_only_to_an_agent_that_serves_its_asset_and_only_once() {
     let Some(s) = scene().await else { return };
@@ -725,6 +736,7 @@ async fn an_old_lease_cannot_start_report_or_ask_for_a_ticket() {
 
 #[tokio::test]
 async fn a_ticket_needs_a_running_job_and_a_live_lease() {
+    let _no_sweep = SUPERVISOR.read().await;
     let Some(s) = scene_with(short_lease()).await else {
         return;
     };
@@ -777,7 +789,8 @@ async fn a_ticket_needs_a_running_job_and_a_live_lease() {
     .await;
     assert!(
         matches!(late, Err(Reply::Stale)),
-        "a lease that ended buys nothing"
+        "a lease that ended buys nothing, got {:?}",
+        late.as_ref().map(|_| "a ticket")
     );
     assert!(
         !matches!(s.progress(&job, token, 20).await, Reply::Ok { .. }),
@@ -794,7 +807,7 @@ async fn an_agent_that_dies_mid_run_leaves_an_uncertain_job_that_nothing_repeats
     let (job, token) = s.running(&asset).await;
     // The AGENT vanishes: no renewal. The supervisor finds the lease over.
     tokio::time::sleep(LEASE_WAIT).await;
-    dispatch::sweep(&s.env.db.runtime, 100).await.unwrap();
+    sweep(&s.env.db.runtime).await;
     assert_eq!(s.state(&job).await, "uncertain");
     // Nothing dispatches it again, whoever polls, however often.
     for _ in 0..3 {
@@ -818,7 +831,7 @@ async fn an_agent_that_dies_mid_run_leaves_an_uncertain_job_that_nothing_repeats
             .unwrap();
     assert_eq!(offered, 0, "an uncertain job is not a candidate");
     tx.rollback().await.unwrap();
-    dispatch::sweep(&s.env.db.runtime, 100).await.unwrap();
+    sweep(&s.env.db.runtime).await;
     assert_eq!(
         s.state(&job).await,
         "uncertain",
@@ -868,7 +881,7 @@ async fn the_authorization_a_job_was_accepted_with_is_its_only_validity() {
     // Never dispatched after the authorization ended...
     assert!(s.poll().await.unwrap().is_empty());
     // ...and the supervisor closes it with the reason.
-    dispatch::sweep(&s.env.db.runtime, 100).await.unwrap();
+    sweep(&s.env.db.runtime).await;
     let (state, _, _, reason, _) = s.job(&job).await;
     assert_eq!(state, "cancelled");
     assert_eq!(reason.as_deref(), Some("authorization_expired"));
@@ -881,7 +894,7 @@ async fn the_authorization_a_job_was_accepted_with_is_its_only_validity() {
     );
     // A job that is still valid is not touched by the same pass.
     let valid = s.accept(&asset, 3600).await;
-    dispatch::sweep(&s.env.db.runtime, 100).await.unwrap();
+    sweep(&s.env.db.runtime).await;
     assert_eq!(s.state(&valid).await, "accepted");
 }
 
@@ -1198,7 +1211,7 @@ impl Scene {
     async fn uncertain(&self, asset: &str) -> (String, i64) {
         let (job, token) = self.running(asset).await;
         tokio::time::sleep(LEASE_WAIT).await;
-        dispatch::sweep(&self.env.db.runtime, 100).await.unwrap();
+        sweep(&self.env.db.runtime).await;
         assert_eq!(self.state(&job).await, "uncertain");
         (job, token)
     }
@@ -1387,6 +1400,8 @@ async fn a_job_is_never_started_after_the_authorization_it_was_accepted_with() {
 
 #[tokio::test]
 async fn a_cancellation_nobody_answered_closes_the_job_when_its_lease_ends() {
+    // The first pass must find the lease alive and the second past it: no other test's pass in between.
+    let _exclusive = SUPERVISOR.write().await;
     let Some(s) = scene_with(short_lease()).await else {
         return;
     };
@@ -1407,7 +1422,6 @@ async fn a_cancellation_nobody_answered_closes_the_job_when_its_lease_ends() {
         "the lease is alive: the AGENT may still answer"
     );
     tokio::time::sleep(LEASE_WAIT).await;
-    // (The pass is global: another suite's pass may have closed it first, so the state is what counts.)
     dispatch::sweep(&s.env.db.runtime, 100).await.unwrap();
     let (state, _, _, reason, _) = s.job(&job).await;
     assert_eq!(
@@ -1439,7 +1453,7 @@ async fn a_run_has_a_ceiling_and_the_lease_is_not_renewed_past_it() {
     // A renewal (what a `Pending` report would ask for forever) is refused: the AGENT stops.
     assert_eq!(s.progress(&job, token, 20).await, Reply::Expired);
     // The supervisor makes it uncertain although the lease is alive; the retry waits for that lease.
-    dispatch::sweep(&s.env.db.runtime, 100).await.unwrap();
+    sweep(&s.env.db.runtime).await;
     assert_eq!(s.state(&job).await, "uncertain");
     let waits: bool = sqlx::query_scalar(
         "SELECT retry_not_before>clock_timestamp() FROM tarantula.jobs WHERE id=$1",
