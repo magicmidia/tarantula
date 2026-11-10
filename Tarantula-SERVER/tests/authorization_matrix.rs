@@ -467,7 +467,7 @@ const ENDPOINTS: &[Endpoint] = &[
 const COVERED_ELSEWHERE: &[(Capability, &str)] = &[
     (
         Capability::PolicyManage,
-        "no route of its own; collections_api.rs: cancelling another user's collection",
+        "no route of its own; collections_api.rs: cancelling another user's collection and deciding an uncertain job",
     ),
     (
         Capability::OrganizationManage,
