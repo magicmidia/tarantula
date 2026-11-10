@@ -1,4 +1,4 @@
-> Parte do [CONTRATO-OND-04](../CONTRATO-OND-04.md) (índice, matriz de permissões, regras transversais e perguntas abertas). Um arquivo por tarefa: trilhas paralelas editam arquivos diferentes. **Rascunho (04-T1). Revisão do Sênior recomendada (rotina alheia substituída).**
+> Parte do [CONTRATO-OND-04](../CONTRATO-OND-04.md) (índice, matriz de permissões, regras transversais e perguntas abertas). Um arquivo por tarefa: trilhas paralelas editam arquivos diferentes. **Rascunho (04-T1), corrigido após a revisão do Sênior. Revisão do Sênior recomendada (rotina alheia substituída).**
 
 ## Agendas completas e janelas de mudança (04-T12)
 
@@ -13,7 +13,7 @@ Criar/ler/substituir (nova revisão)/remover (lápide) agenda `config`/`facts`; 
 | `kind` | Quem executa | Alvo | Notas |
 |---|---|---|---|
 | `policy_evaluation` | SERVER (varredor/agendador) | uma política ou todas as ativas da organização | usa o mesmo motor de cron/intervalo/fuso; a política publica `frequency_seconds` (T2) e isso **cria/mantém** a agenda dela (revisão automática, `authorized_by` = quem publicou); também criável à mão por `schedule.manage`. Executar é reavaliar dados **já existentes**: não toca equipamento, não exige grant |
-| `retention_purge` | SERVER | organização | **interno**: criado por 03-T16, listado somente leitura (`internal: true`, sem criar/editar/remover pela API); aparece no histórico |
+| `retention_purge` | SERVER | organização | **interno**: criado por 03-T16, listado somente leitura (`internal: true`, sem criar/editar/remover pela API); aparece no histórico. **Esta tarefa (bloco 0300) acrescenta a ele a purga do histórico de status (P-46, 90 d)**, abaixo |
 | `secret_rotation` | SERVER | organização | **só rotação interna** do SERVER (Pergunta 14, recomendação); **não** escreve em equipamento; se o mecanismo não existir em 03-T9/T10, o tipo sai da OND-04 (não inventar) |
 
 `schedule_revisions_guard` (0180) exige "modelo publicado" e ativos do AGENT: para os tipos do SERVER a revisão não tem modelo nem ativos (`CHECK` por tipo). A rotina é **substituída** em `0300` por `CREATE OR REPLACE` **depois de conferir quem a chama e se outra migração a substituiu** (LIÇÕES 12; a 0171 já renomeou rotinas relacionadas); teste de `migrate` duas vezes e fora de ordem. O pacote de operação **não** leva agendas do SERVER (`collection_schedule_entries` filtra por `kind`; mutação: um tipo do SERVER vazando para o pacote).
@@ -21,6 +21,10 @@ Criar/ler/substituir (nova revisão)/remover (lápide) agenda `config`/`facts`; 
 ### Execução de tipos do SERVER
 
 Tabela `schedule_server_runs` (id determinístico `occurrence_id` do motor, organização, agenda, revisão, `slot`, `absorbed`, `state`, contagens `planned/done/failed`, `started_at/finished_at`, `cancel_requested`): `pending → running → completed | failed | cancelled`. Final: os três últimos. **Coalescência** igual à 03-T14 (várias ocorrências vencidas = uma, no último slot, `absorbed`). Uma execução por vez por agenda (índice único parcial; a nova ocorrência enquanto há uma `running` é absorvida). Autorização vencida (teto do 03-T14) ⇒ a revisão não roda, falha **visível** (`authorization_expired`), nunca renova sozinha. Item a item: ativo com erro conta em `failed` e o lote segue (LIÇÕES 8).
+
+### Purga do histórico de status (P-46, 90 dias; dono: esta tarefa)
+
+A tabela do histórico é `agent_asset_status_events` (`0020_agent_status_events.sql:7`). O passo de purga, dentro de `retention_purge`, apaga **somente** linhas de `agent_asset_status_events` com `committed_at` (instante central durável) mais antigo que 90 dias (provisório, configurável), **item a item** em lotes limitados, uma falha não interrompe o resto (LIÇÕES 8), contado em `schedule_server_runs`. **Mantém `agent_event_receipts`** (antirreplay: `agent_asset_status_events` referencia o recibo com `ON DELETE RESTRICT`, `0020:16-18`, e o recibo continua valendo; reenviar um evento antigo continua recusado). **Não toca** `assets.observed_status`/`observed_status_at`: a guarda `observed_status_at <= receipt.committed_at` (`0020:83`) continua impedindo que um evento mais antigo faça o status regredir, e a purga não pode alterar essa linha. Provas: evento de 91 d purgado e de 89 d não (relógio injetado); o `observed_status` do ativo não muda; reenvio do evento purgado é recusado pelo recibo; ativo com um só evento antigo mantém o status atual. **Mutações:** purga por `observed` do AGENT em vez de `committed_at`; purga que apaga `agent_event_receipts`.
 
 ### Cancelar execução
 
@@ -74,7 +78,7 @@ Operador não cria agenda nem janela (P-40, DEC-074); executar agora de qualquer
 
 ### Provas exigidas
 
-`tests/schedules_server.rs`: `policy_evaluation` roda no slot, coalesce (`absorbed`), cancelável entre lotes, autorização vencida falha visível, uma execução por vez, ativo ruim no meio, pacote sem agenda do SERVER; cancelamento de execução do AGENT (accepted imediato, running solicitado). `tests/change_windows.rs`: dentro/fora, DST (sobreposição, lacuna, Lord Howe), ativo sem janela não alerta, janela desabilitada, revisão imutável e lápide, "fora da janela" não impede a mudança, instante com `observed_skewed`; matriz. **Mutações:** tipo do SERVER no pacote; janela bloqueando coleta/mudança; ativo sem janela alertando; `observed_at` trocado por chegada; cancelar `running` à força.
+`tests/schedules_server.rs`: `policy_evaluation` roda no slot, coalesce (`absorbed`), cancelável entre lotes, autorização vencida falha visível, uma execução por vez, ativo ruim no meio, pacote sem agenda do SERVER; cancelamento de execução do AGENT (accepted imediato, running solicitado). `tests/change_windows.rs`: dentro/fora, DST (sobreposição, lacuna, Lord Howe), ativo sem janela não alerta, janela desabilitada, revisão imutável e lápide, "fora da janela" não impede a mudança, instante com `observed_skewed`; matriz. **Mutações:** purga de status apagando recibos ou tocando `assets.observed_status`; tipo do SERVER no pacote; janela bloqueando coleta/mudança; ativo sem janela alertando; `observed_at` trocado por chegada; cancelar `running` à força.
 
 ### Riscos
 

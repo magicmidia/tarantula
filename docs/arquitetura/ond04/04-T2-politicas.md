@@ -1,4 +1,4 @@
-> Parte do [CONTRATO-OND-04](../CONTRATO-OND-04.md) (índice, matriz de permissões, regras transversais e perguntas abertas). Um arquivo por tarefa: trilhas paralelas editam arquivos diferentes. **Rascunho (04-T1).**
+> Parte do [CONTRATO-OND-04](../CONTRATO-OND-04.md) (índice, matriz de permissões, regras transversais e perguntas abertas). Um arquivo por tarefa: trilhas paralelas editam arquivos diferentes. **Rascunho (04-T1), corrigido após a revisão do Sênior.**
 
 ## Domínio de políticas (04-T2)
 
@@ -58,7 +58,7 @@ Rascunho abandonado não se apaga: `DELETE …/draft` (só `draft`, só quem tem
 
 ### Dados (migração 0200)
 
-`policies` (identidade: id, organização, nome único sem caixa, criador), `policy_revisions` (id, política, `revision`, `status`, `document` jsonb, `document_sha256`, autor, `published_at`; conteúdo congelado por gatilho depois de `published`; no máximo um `draft` por política; revisão = próxima), `policy_state` (política, `status active|retired`, `current_revision`, `retired_at/by`), `policy_exceptions` (id, política, regra ou nulo = todas, ativo, motivo ≤ 300, `valid_until` **obrigatório**, `created_by`, `revoked_at/by`). Exceção: validade ≤ 180 dias (provisório), no futuro; dentro da validade a regra vira `not_applicable (excepted)` (T3, nunca `compliant`).
+`policies` (identidade: id, organização, nome único sem caixa, criador), `policy_revisions` (id, política, `revision`, `status`, `row_version` (só do rascunho: +1 a cada `PUT`), `document` jsonb, `document_sha256`, autor, `published_at`; conteúdo congelado por gatilho depois de `published`; no máximo um `draft` por política; revisão = próxima), `policy_state` (política, `status active|retired`, `current_revision`, `retired_at/by`), `policy_exceptions` (id, política, regra ou nulo = todas, ativo, motivo ≤ 300, `valid_until` **obrigatório**, `created_by`, `revoked_at/by`). Exceção: validade ≤ 180 dias (provisório), no futuro; dentro da validade a regra vira `not_applicable (excepted)` (T3, nunca `compliant`).
 RLS `FORCE`; runtime sem `UPDATE` de conteúdo, sem `DELETE` (salvo o `draft` por rotina). Rotinas `SECURITY DEFINER` com `search_path` fixo e `PTA20`: `policy_publish`, `policy_retire`, `policy_restore_draft`, `policy_draft_discard`.
 
 ### API (sob `/api/v1/organizations/{o}/`)
@@ -67,13 +67,13 @@ RLS `FORCE`; runtime sem `UPDATE` de conteúdo, sem `DELETE` (salvo o `draft` po
 |---|---|---|
 | `GET policies` | `policy.read` | lista com cursor; filtros `status`, `q`, `mode`; revisão corrente, contagem de regras |
 | `POST policies` | `policy.manage` | cria política + rascunho 1 (`Idempotency-Key`) |
-| `GET policies/{p}` | `policy.read` | política, revisão corrente, rascunho existente; `ETag` = `revision` do rascunho ou da corrente |
+| `GET policies/{p}` | `policy.read` | política, revisão corrente, rascunho existente; `ETag` = `row_version` do rascunho (incrementa a **cada** `PUT`; o `revision` do rascunho é o número da próxima revisão e não muda entre `PUT`s, logo não serve de ETag) ou, sem rascunho, `document_sha256` da revisão corrente |
 | `GET policies/{p}/revisions` e `…/{n}` | `policy.read` | histórico e documento (cursor) |
 | `GET policies/{p}/revisions/diff?from=&to=` | `policy.read` | diff de texto do JSON canônico (módulo 03-T15; sem lógica nova) |
 | `PUT policies/{p}/draft` | `policy.manage` | substitui o rascunho (`If-Match`) |
 | `POST policies/{p}/draft` | `policy.manage` | cria rascunho a partir de `{from_revision}` (restaurar versão; falha se já houver rascunho) |
 | `DELETE policies/{p}/draft` | `policy.manage` | descarta o rascunho |
-| `POST policies/{p}/publish` | `policy.manage` | publica (`If-Match`); `409 policy_draft_changed` se o rascunho mudou |
+| `POST policies/{p}/publish` | `policy.manage` | publica (`If-Match` = `row_version` do rascunho que a pessoa viu); `409 policy_draft_changed` se o `row_version` atual difere do `If-Match` (alguém fez `PUT` depois), sob a trava da política; sem rascunho ⇒ `404`; `If-Match` ausente segue a convenção do CONTRATO-OND-03 |
 | `POST policies/{p}/retire` | `policy.manage` | retira |
 | `POST policies/{p}/duplicate` | `policy.manage` | nova política (`{name}`) com rascunho copiado da corrente |
 | `GET|POST policies/{p}/exceptions`, `DELETE …/{e}` | `policy.read` / `policy.manage` | exceções; `POST` valida ativo no escopo da organização (outra organização `404`) |
@@ -104,7 +104,7 @@ Células da matriz de teste: cada rota × 4 papéis × (própria, B, suspensa, v
 
 ### Provas exigidas
 
-`tests/policies.rs` (banco descartável, `REQUIRE_DB=1`): ciclo completo e transições proibidas (cada uma por API e por SQL); revisão publicada intocável (dono incluso); escopo de outra organização; regex abusiva; `secret_suspected` com controle positivo; exceção sem validade/no passado/acima do teto recusada; corrida de publicação; idempotência (mesma chave, corpo diferente `409`); isolamento (RLS) entre duas organizações; matriz. **Mutações:** congelamento da revisão (gatilho), "uma só rascunho", validação do `models` do escopo, varredura de segredo, teto da exceção, `policy.manage` dada ao Operador.
+`tests/policies.rs` (banco descartável, `REQUIRE_DB=1`): ciclo completo e transições proibidas (cada uma por API e por SQL); revisão publicada intocável (dono incluso); escopo de outra organização; regex abusiva; `secret_suspected` com controle positivo; exceção sem validade/no passado/acima do teto recusada; corrida de publicação; **`PUT` após a leitura muda o ETag e a publicação com o ETag antigo recebe `409 policy_draft_changed` (e a com o novo, 200)**; idempotência (mesma chave, corpo diferente `409`); isolamento (RLS) entre duas organizações; matriz. **Mutações:** congelamento da revisão (gatilho), "uma só rascunho", validação do `models` do escopo, varredura de segredo, teto da exceção, `policy.manage` dada ao Operador.
 
 ### Riscos e dívidas previstas
 
