@@ -139,7 +139,7 @@ async fn the_catalog_is_computed_from_the_enforced_role_table() {
         global["permissions"].as_array().unwrap().len(),
         Capability::ALL.len()
     );
-    for capability in Capability::ALL {
+    for capability in Capability::ALL.iter().copied() {
         let entry = permission(global, capability.name())
             .unwrap_or_else(|| panic!("{} missing", capability.name()));
         let operation = matches!(
@@ -176,7 +176,7 @@ async fn the_catalog_is_computed_from_the_enforced_role_table() {
     ] {
         let entry = find(catalog_id);
         let mut expected = Vec::new();
-        for capability in Capability::ALL {
+        for capability in Capability::ALL.iter().copied() {
             match role_rule(role, capability) {
                 RoleRule::Allowed => {
                     expected.push((capability.name().to_owned(), "allowed".to_owned()))
