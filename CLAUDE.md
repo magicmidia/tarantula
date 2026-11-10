@@ -55,6 +55,8 @@ Modelo indisponível: informar e perguntar; nunca substituir em silêncio (AGENT
 
 ## Comandos (Windows, Laragon; o hook RTK prefixa `rtk` sozinho)
 
+- Verificação (substitui o Júnior): `python -X utf8 tools/verificar.py run --afetados | --completo | --suites a,b` sobe PostgreSQL/NATS descartáveis sozinho, roda fmt/clippy/testes (+ WEB) e escreve `.local/verificar/ultimo.md`; ver `docs/desenvolvimento/QUALIDADE.md` e a skill `/verificar`.
+
 - SERVER/AGENT, na raiz: `cargo fmt --all -- --check`; `cargo clippy --workspace --all-targets --offline -- -D warnings`; `cargo test --workspace --offline --no-fail-fast`. Os testes de integração com PostgreSQL só rodam com `TARANTULA_TEST_DATABASE_URL` / `TARANTULA_TEST_MIGRATION_DATABASE_URL` apontando para banco **descartável em loopback** (Podman/WSL); nunca outro banco. Testes gRPC/mTLS precisam de loopback liberado fora do sandbox.
 - WEB, em `Tarantula-WEB`: `php artisan test`; `npm run typecheck`; `npm run build`; `vendor/bin/pint --test`. No PowerShell use `npm.cmd`.
 - Python no Windows: `python -X utf8`. Shell Bash é POSIX; PowerShell é 5.1 (sem `&&`).
