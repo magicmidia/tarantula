@@ -1,8 +1,8 @@
-> Parte do [CONTRATO-OND-04](../CONTRATO-OND-04.md) (índice, matriz de permissões, regras transversais e perguntas abertas). Um arquivo por tarefa: trilhas paralelas editam arquivos diferentes. **Rascunho (04-T1). Revisão do Sênior recomendada (sanitização, isolamento entre organizações em AGENT compartilhado).**
+> Parte do [CONTRATO-OND-04](../CONTRATO-OND-04.md) (índice, matriz de permissões, regras transversais e perguntas abertas). Um arquivo por tarefa: trilhas paralelas editam arquivos diferentes. **Rascunho (04-T1), corrigido após a revisão do Sênior. Revisão do Sênior recomendada (sanitização, isolamento entre organizações em AGENT compartilhado).**
 
 ## Logs do AGENT e relatório de problema (04-T11)
 
-Fontes: DEC-025/030/082/105/129 (P-46), roadmap 3.4 ("logs do AGENT enviados em lote limitado e sanitizado", "polling para 'ao vivo' (2 s)", "pacote de diagnóstico sanitizado… destino webhook opcional"), mockup ("Log do coletor", "Baixar", "Reportar bug"), `Tarantula-AGENT/src/log.rs`. Código novo: `Tarantula-AGENT/src/log_shipper.rs`, migração do AGENT **0015+** (`log_ring`), `Tarantula-SERVER/src/agent_logs.rs` e `problem_reports.rs`, migração `0290_agent_logs.sql`, testes de ambos. **Lacuna do roadmap:** `/problem-reports` não tem tarefa de SERVER própria; fica aqui.
+Fontes: DEC-025/030/082/105/129 (P-46), roadmap 3.4 ("logs do AGENT enviados em lote limitado e sanitizado", "polling para 'ao vivo' (2 s)", "pacote de diagnóstico sanitizado… destino webhook opcional"), mockup ("Log do coletor", "Baixar", "Reportar bug"), `Tarantula-AGENT/src/log.rs`. Código novo: `Tarantula-AGENT/src/log_shipper.rs`, migração do AGENT **0020–0024** (`log_ring`; a faixa 0015–0019 é do T6), `Tarantula-SERVER/src/agent_logs.rs` e `problem_reports.rs`, migração `0290_agent_logs.sql`, testes de ambos. **Lacuna do roadmap:** `/problem-reports` não tem tarefa de SERVER própria; fica aqui.
 
 ### Log estruturado, não texto livre
 
@@ -33,7 +33,8 @@ O AGENT envia entradas **estruturadas com vocabulário fechado**, nunca a linha 
 | `GET agents/{id}/logs` | `agent_log.read` | `?level=&component=&code=&since=&until=&after=<cursor>&limit≤200`; ordem por (`received_at`, id); "ao vivo" = `after` do último recebido, a cada 2 s pela WEB; AGENT de outra organização `404` |
 | `GET agents/{id}/logs/download` | `agent_log.read` | NDJSON ≤ 10 MiB e ≤ 7 dias por pedido, `Content-Disposition`, **auditado**; excedente ⇒ `413 range_too_large` |
 | `POST problem-reports` | `problem_report.create` | gera o pacote de diagnóstico (abaixo); `Idempotency-Key`; `202` + id |
-| `GET problem-reports/{id}`, `GET …/{id}/download` | `problem_report.create` (do próprio autor) ou `change.manage`/administrador | estado e arquivo (24 h) |
+| `GET problem-reports/{id}`, `GET …/{id}/download` | `problem_report.create` (**só os do próprio autor**) ou `problem_report.read_all` (**nova**, A*/A/—/—: Administrador lê os da organização) | estado e arquivo (24 h). `change.manage` não tem relação com relatório de problema e **não** é exigida aqui |
+| `GET problem-reports` | idem (autor: os próprios; `problem_report.read_all`: todos) | lista com cursor |
 
 Limite de leitura: 1 consulta/s por sessão e AGENT em *polling* (`429` com `Retry-After`).
 
@@ -47,12 +48,13 @@ JSON ≤ 1 MiB `tarantula.problem-report/v1`, gerado do estado **da organizaçã
 |---|---|---|---|---|
 | `agent_log.read` | A* | A | A | — |
 | `problem_report.create` | A* | A | A | — |
+| `problem_report.read_all` (**nova**) | A* | A | — | — |
 
 (Operador e leitor: Pergunta 9, provisório.) Leitura de log pelo global sem vínculo é auditada.
 
 ### Auditoria
 
-`agent_logs.downloaded` (AGENT, intervalo, tamanho; sem conteúdo), `problem_report.created|downloaded|sent`, `agent_log.listed` só para global sem vínculo. Rejeição/descarte de lote e `evicted` ficam em contadores e na tela, não na auditoria de usuário.
+`agent_logs.downloaded` (AGENT, intervalo, tamanho; sem conteúdo), `problem_report.created|downloaded|sent` (`downloaded` registra se foi o autor ou `read_all`), `agent_log.listed` só para global sem vínculo. Rejeição/descarte de lote e `evicted` ficam em contadores e na tela, não na auditoria de usuário.
 
 ### Invariantes de segurança
 
@@ -64,7 +66,7 @@ JSON ≤ 1 MiB `tarantula.problem-report/v1`, gerado do estado **da organizaçã
 
 ### Provas exigidas
 
-AGENT: anel limitado (sobrescrita, contador), taxa (excedente descartado e contado), sanitização (cada classe), lote ≤ 48 KiB com 200 entradas de 512 B, sem sessão acumula. SERVER: ingestão idempotente; vínculo/organização cruzados; teto 200 000 e retenção 30 d com relógio injetado; `after` em *polling*; download limites e auditoria; relatório (varredura, TTL, webhook por canal com SSRF herdado); isolamento entre duas organizações no mesmo AGENT; matriz. **Mutações:** aceitar `organization_id` não servido; vocabulário aberto; sanitização desligada; lote sem teto; retenção por `observed_at` (relógio do AGENT); relatório incluindo configuração.
+AGENT: anel limitado (sobrescrita, contador), taxa (excedente descartado e contado), sanitização (cada classe), lote ≤ 48 KiB com 200 entradas de 512 B, sem sessão acumula. SERVER: ingestão idempotente; vínculo/organização cruzados; teto 200 000 e retenção 30 d com relógio injetado; `after` em *polling*; download limites e auditoria; relatório (varredura, TTL, webhook por canal com SSRF herdado); isolamento entre duas organizações no mesmo AGENT; matriz (inclui: Operador autor lê o próprio e `403/404` no de outro; Administrador lê todos). **Mutações:** aceitar `organization_id` não servido; leitura de relatório alheio por quem só tem `problem_report.create`; vocabulário aberto; sanitização desligada; lote sem teto; retenção por `observed_at` (relógio do AGENT); relatório incluindo configuração.
 
 ### Riscos
 

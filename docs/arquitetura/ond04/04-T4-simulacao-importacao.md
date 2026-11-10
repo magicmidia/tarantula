@@ -55,7 +55,7 @@ Simulação revela quais ativos violam (inventário + estado): por isso `policy.
 ### Invariantes de segurança
 
 1. Efeito nulo comprovado por teste (tabelas canônicas, outbox, soquetes).
-2. Mesma função de avaliação que a produção: um teste executa a mesma entrada pelos dois caminhos e exige resultado idêntico (impede divergência "simulou ok, publicou diferente").
+2. Mesma função de avaliação que a produção: um teste executa a mesma entrada pelos dois caminhos e exige resultado idêntico (impede divergência "simulou ok, publicou diferente"). O orçamento é de **trabalho**, não de relógio (T3): o mesmo ativo estoura nos dois ou em nenhum; só o watchdog do worker usa tempo e ele não grava resultado.
 3. Candidatos sem segredo: fixture com senha plantada (linha, bloco e diff) não aparece em candidato, resposta nem tabela.
 4. Isolamento: simulação de outra organização não é legível nem por `id` (RLS e `404`).
 5. Expiração e cancelamento não deixam acertos órfãos.

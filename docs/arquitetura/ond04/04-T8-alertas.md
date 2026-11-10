@@ -1,8 +1,8 @@
-> Parte do [CONTRATO-OND-04](../CONTRATO-OND-04.md) (índice, matriz de permissões, regras transversais e perguntas abertas). Um arquivo por tarefa: trilhas paralelas editam arquivos diferentes. **Rascunho (04-T1). Revisão do Sênior recomendada (isolamento, deduplicação).**
+> Parte do [CONTRATO-OND-04](../CONTRATO-OND-04.md) (índice, matriz de permissões, regras transversais e perguntas abertas). Um arquivo por tarefa: trilhas paralelas editam arquivos diferentes. **Rascunho (04-T1), corrigido após a revisão do Sênior. Revisão do Sênior recomendada (isolamento, deduplicação).**
 
 ## Alertas (04-T8)
 
-Fontes: DEC-025/026/036/129 (P-45, P-46), roadmap 3.4, mockup (Alertas: severidades crítico/médio/baixo, "Reconhecer", "Silenciar", estados `open`/`ack`/`done`), 02-T16 (presença do AGENT), 03-T5/T9/T12/T13/T16/T17 (fontes). Código novo: `Tarantula-SERVER/src/alerts.rs` (+ `alerts_api.rs`), migração `0260_alerts.sql`, `tests/alerts.rs`. Fontes de alerta **chamam** `alerts::raise/clear` (rotinas SQL) na própria transação ou pelo varredor; nenhuma fonte é reescrita aqui além do gancho.
+Fontes: DEC-025/026/036/129 (P-45, P-46), roadmap 3.4, mockup (Alertas: severidades crítico/médio/baixo, "Reconhecer", "Silenciar", estados `open`/`ack`/`done`), 02-T16 (presença do AGENT), 03-T5/T9/T12/T13/T16/T17 (fontes). Código novo: `Tarantula-SERVER/src/alerts.rs` (+ `alerts_api.rs`), migração `0260_alerts.sql`, `tests/alerts.rs`. **Fontes de alerta NÃO chamam `alert_raise`/`alert_clear` na própria transação** (uma falha ali desfaria a ingestão, o despacho ou o fechamento de mudança, contra T3 e DEC-071): cada fonte só emite um evento de **outbox** (padrão que `config_ingest` já usa) e o **consumidor de T8** (inbox, idempotente, transação própria) chama `alert_raise`/`alert_clear`; condições por tempo ficam com o varredor. Donos dos ganchos nos arquivos alheios (`host_keys.rs`, `retention.rs`, eventos de mudança de T5): ver "Donos dos ganchos" no índice; nenhuma fonte é reescrita além do evento.
 
 ### Catálogo fixo (código, não dado de organização)
 
@@ -11,9 +11,9 @@ Fontes: DEC-025/026/036/129 (P-45, P-46), roadmap 3.4, mockup (Alertas: severida
 | Tipo | Sev. | Origem / condição | Limiar padrão | Chave de deduplicação | Resolução automática |
 |---|---|---|---|---|---|
 | `agent_offline` | critical | presença do AGENT (02-T16) sem sessão | 15 min (P-45) | AGENT | sessão de volta |
-| `collection_failing` | medium | `asset_configuration_state`: tentativas consecutivas falhas | 3 (P-45) | ativo | próxima coleta ok |
+| `collection_failing` | medium | `asset_configuration_state.consecutive_failures` (**coluna nova**, abaixo) | 3 (P-45) | ativo | próxima coleta ok |
 | `auth_failure` | critical | `config.collection_failed` com código de autenticação | 1 | ativo | próxima coleta ok |
-| `host_key_changed` ★ | critical | `host_key_alerts` / `asset_host_key.changed` (03-T5) | imediato | ativo+impressão digital | chave aprovada/revogada por administrador |
+| `host_key_changed` ★ | critical | **SERVER:** auditoria `asset_host_key.changed` (`host_keys.rs:461`, hoje só audita: o gancho de outbox é de T8); `host_key_alerts` existe **só no AGENT** e não é fonte do SERVER | imediato | ativo+impressão digital | chave aprovada/revogada por administrador |
 | `credential_expiring` | medium → critical ao vencer | `credential_profiles.expires_at` (03-T9) | 14 d (P-45) | perfil | rotacionada |
 | `agent_certificate_expiring` | medium → critical ao vencer | certificado do AGENT (02-T9) | 14 d (P-45) | AGENT | renovado |
 | `agent_disk_full` | critical | `StorageGuard` em `Paused` (DEC-025) | estado | AGENT | volta a `Normal` |
@@ -27,7 +27,7 @@ Fontes: DEC-025/026/036/129 (P-45, P-46), roadmap 3.4, mockup (Alertas: severida
 | `artifact_backend_unavailable` ★ | critical | saúde do armazenamento de artefatos | 5 min (provisório) | instalação/organização | saudável |
 | `change_failed` ★ | critical (`partial`) / medium | mudança `failed` (T5) | imediato | mudança | **manual** |
 | `change_uncertain` ★ | critical | mudança `uncertain` (T5) | imediato | mudança | quando resolvida |
-| `remediation_cycle_exhausted` ★ | critical | 4.ª correção automática bloqueada (T5) | imediato | ativo+política+regra | reconhecimento (libera, T5) |
+| `remediation_cycle_exhausted` ★ | critical | 4.ª correção automática bloqueada (T5) | imediato | ativo+política+regra | **liberação do bloqueio** por `automation.manage` (T5); reconhecer **não** libera nem resolve |
 | `change_offline_unverified` ★ | medium | relatório offline `late_unverified` (T7) | imediato | mudança | **manual** |
 
 Os quatro últimos e `evaluation_error` são **acréscimos** exigidos por T3/T5/T7 ao catálogo do roadmap (revisão do Gerente). Tipo fora do catálogo é recusado pela rotina (`unknown_alert_type`).
@@ -47,9 +47,11 @@ Reincidência de condição resolvida abre **novo** alerta (`recurrence_of`, mes
 
 ### Impressão digital e dados (migração 0260)
 
-`fingerprint = SHA-256("tarantula/alert/v1" ‖ organização ‖ tipo ‖ sujeito(kind:id) ‖ discriminador)` com prefixo de tamanho. `alerts` (id, organização, tipo, `fingerprint`, severidade, estado, sujeito (`kind`, `id`, rótulo curto), `detail` jsonb **≤ 2 KiB só com códigos e números** (nunca texto vindo do equipamento, nunca segredo), `first_seen_at`, `last_seen_at`, `occurrences`, `acknowledged_by/at`, `silenced_until/by`, `resolved_at`, `resolution auto|manual`, `resolved_by`, `recurrence_of`), `alert_events` (trilha **imutável** de transições), `alert_settings` (por organização e tipo: `enabled`, limiar com `CHECK` entre mínimo e máximo do tipo). RLS `FORCE`, FKs compostas, `PTA20`; runtime só `SELECT`; escrita por `alert_raise`, `alert_clear`, `alert_acknowledge`, `alert_silence`, `alert_resolve` (`SECURITY DEFINER`, `search_path` fixo). Cada transição enfileira evento de outbox (`alert.opened|escalated|acknowledged|resolved|silence_expired`, ≤ 64 KiB, sem `detail` além dos códigos) que alimenta T9/T10.
+`fingerprint = SHA-256("tarantula/alert/v1" ‖ organização ‖ tipo ‖ sujeito(kind:id) ‖ discriminador)` com prefixo de tamanho. **Contador de falhas consecutivas (P-45, `collection_failing`).** `asset_configuration_state` hoje só tem `last_attempt_ok`/`last_error_code` (`0150_config_ingest.sql:37-39`), sem contador. A migração **0260 (T8)** acrescenta `consecutive_failures integer NOT NULL DEFAULT 0` e um gatilho `BEFORE INSERT OR UPDATE` que, **somente quando `last_attempt_at` avança** (relatório tardio não altera `last_attempt_at` nem `last_attempt_ok`, `0151`), faz `consecutive_failures = CASE WHEN NEW.last_attempt_ok THEN 0 ELSE OLD.consecutive_failures + 1 END`. Assim a rotina de ingestão (`0150`/`0151`) **não** é substituída (LIÇÕES 12). Teste: 3 falhas ⇒ alerta; sucesso zera; relatório tardio não conta; mutação: gatilho contando relatório tardio.
 
-**Varredor** (agendador interno, a cada 60 s, por organização não suspensa): avalia as condições **por tempo** (AGENT offline, certificado/credencial, pacote, disco/tempo, backend, `git` parado) com `clock_timestamp()`; condições por evento chamam `raise/clear` na própria transação da fonte. Item a item: uma fonte com erro não interrompe as outras (LIÇÕES 8). Organização suspensa: o varredor não cria alertas novos de operação, mas **mantém** os existentes.
+`alerts` (id, organização, tipo, `fingerprint`, severidade, estado, sujeito (`kind`, `id`, rótulo curto), `detail` jsonb **≤ 2 KiB só com códigos e números** (nunca texto vindo do equipamento, nunca segredo), `first_seen_at`, `last_seen_at`, `occurrences`, `acknowledged_by/at`, `silenced_until/by`, `resolved_at`, `resolution auto|manual`, `resolved_by`, `recurrence_of`), `alert_events` (trilha **imutável** de transições), `alert_settings` (por organização e tipo: `enabled`, limiar com `CHECK` entre mínimo e máximo do tipo). RLS `FORCE`, FKs compostas, `PTA20`; runtime só `SELECT`; escrita por `alert_raise`, `alert_clear`, `alert_acknowledge`, `alert_silence`, `alert_resolve` (`SECURITY DEFINER`, `search_path` fixo). Cada transição enfileira evento de outbox (`alert.opened|escalated|acknowledged|resolved|silence_expired`, ≤ 64 KiB, sem `detail` além dos códigos) que alimenta T9/T10.
+
+**Varredor** (agendador interno, a cada 60 s, por organização não suspensa): avalia as condições **por tempo** (AGENT offline, certificado/credencial, pacote, disco/tempo, backend, `git` parado) com `clock_timestamp()`; condições por evento chegam pelo **outbox** e são levantadas/limpas pelo consumidor em transação própria (falha do alerta é repetida pelo inbox e nunca desfaz a fonte). Item a item: uma fonte com erro não interrompe as outras (LIÇÕES 8). Organização suspensa: o varredor não cria alertas novos de operação, mas **mantém** os existentes.
 
 Retenção: alertas `resolved` e `alert_events` 365 d depois de resolvidos (P-46); abertos nunca purgados; purga item a item.
 
@@ -87,7 +89,7 @@ Retenção: alertas `resolved` e `alert_events` 365 d depois de resolvidos (P-46
 
 ### Provas exigidas
 
-`tests/alerts.rs` (banco, `REQUIRE_DB=1`): cada tipo do catálogo gera o alerta pela fonte real (ou fixture dela) e resolve; deduplicação (mesma condição 2×, corrida); reincidência cria novo; silêncio expira e renotifica; resolução automática; reconhecimento não reabre; isolamento entre duas organizações; operador silencia ≤ 7 d e 8 d `403/400`; leitor negado; `alert-settings` fora dos limites; varredor com uma fonte falha; organização suspensa; matriz. **Mutações:** índice de deduplicação; silêncio impedindo auto-resolução; `acknowledged → open`; limite mínimo do limiar; tipo ★ desligável; varredor parando no primeiro erro.
+`tests/alerts.rs` (banco, `REQUIRE_DB=1`): cada tipo do catálogo gera o alerta pela fonte real (ou fixture dela) e resolve; **falha do consumidor de alerta não desfaz a ingestão/fechamento da fonte e o inbox repete**; `remediation_cycle_exhausted` só resolve por liberação de T5 (reconhecer, silenciar e `resolve` manual não); deduplicação (mesma condição 2×, corrida); reincidência cria novo; silêncio expira e renotifica; resolução automática; reconhecimento não reabre; isolamento entre duas organizações; operador silencia ≤ 7 d e 8 d `403/400`; leitor negado; `alert-settings` fora dos limites; varredor com uma fonte falha; organização suspensa; matriz. **Mutações:** índice de deduplicação; silêncio impedindo auto-resolução; `acknowledged → open`; limite mínimo do limiar; tipo ★ desligável; varredor parando no primeiro erro.
 
 ### Riscos
 
