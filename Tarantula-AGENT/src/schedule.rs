@@ -22,7 +22,7 @@
 //! job do SERVER (`jobs.rs`): aqui so se decide QUANDO e O QUE; o resultado e uma linha de `agent_jobs`
 //! com o mesmo id da ocorrencia, que o SERVER adota na proxima sessao.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use sqlx::Row;
 use tarantula_contracts::{
@@ -137,8 +137,9 @@ fn valid_id(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
-/// Os tetos do pacote para as secoes de agendas. Excesso: o pacote inteiro e malformado (como as demais
-/// secoes de itens).
+/// Os tetos do pacote para as secoes de agendas. Excesso: as AGENDAS saem do pacote (falha fechada so
+/// nelas: `parse` nao devolve nenhuma), mas o pacote continua valendo para o resto (ativos, status,
+/// chaves de host, credenciais). O SERVER ja as deixa de fora e audita; isto e a segunda linha.
 pub fn within_ceilings(body: &OperationPackageBody) -> bool {
     body.collection_schedules.len() <= MAX_COLLECTION_SCHEDULES
         && body
@@ -262,14 +263,24 @@ fn parse_entry(
     })
 }
 
-/// As agendas do pacote, tipadas. Cada entrada e validada sozinha: uma ruim e descartada e contada.
-pub fn parse(body: &OperationPackageBody) -> Parsed {
-    let zones = zones_of(body);
-    let models: HashSet<[u8; 32]> = body
-        .schedule_models
+fn models_of(body: &OperationPackageBody) -> HashSet<[u8; 32]> {
+    body.schedule_models
         .iter()
         .filter_map(|model| model.sha256.as_slice().try_into().ok())
-        .collect();
+        .collect()
+}
+
+/// As agendas do pacote, tipadas. Cada entrada e validada sozinha: uma ruim e descartada e contada. Acima
+/// dos tetos das secoes de agenda NENHUMA vale (falha fechada so nelas; o resto do pacote nao e tocado).
+pub fn parse(body: &OperationPackageBody) -> Parsed {
+    if !within_ceilings(body) {
+        return Parsed {
+            defs: Vec::new(),
+            rejected: body.collection_schedules.len(),
+        };
+    }
+    let zones = zones_of(body);
+    let models = models_of(body);
     let mut parsed = Parsed::default();
     let mut seen = HashSet::new();
     for entry in &body.collection_schedules {
@@ -303,11 +314,19 @@ pub fn resolve(
     revision: u64,
     asset_id: &str,
 ) -> Option<Resolved> {
-    let parsed = parse(body);
-    let def = parsed
-        .defs
-        .into_iter()
-        .find(|def| def.schedule_id == schedule_id && def.revision == revision)?;
+    // ONE entry is validated (the first valid one of the id, as `parse` keeps it), not the whole section:
+    // this runs once per occurrence, and the section holds up to 300 entries and 6 000 asset references.
+    if !within_ceilings(body) {
+        return None;
+    }
+    let zones = zones_of(body);
+    let models = models_of(body);
+    let def = body
+        .collection_schedules
+        .iter()
+        .filter(|entry| entry.schedule_id == schedule_id)
+        .find_map(|entry| parse_entry(entry, &zones, &models))
+        .filter(|def| def.revision == revision)?;
     if def.state != State::Active {
         return None;
     }
@@ -331,6 +350,60 @@ pub fn resolve(
         rest_pin: asset.rest_pin,
         host,
     })
+}
+
+/// As credenciais que as agendas ATIVAS do pacote usam: id do perfil -> maior revisao do segredo que o
+/// pacote referencia, em ordem de id (determinista). O indice ativo -> referencias e feito UMA vez: varrer
+/// as credenciais do pacote (ate 10 000) para cada ativo das agendas (ate 6 000) seria quadratico.
+pub fn wanted_credentials(
+    body: &OperationPackageBody,
+    defs: &[ScheduleDef],
+) -> BTreeMap<String, u64> {
+    let mut by_asset: HashMap<&str, Vec<&tarantula_contracts::agent_session::CredentialReference>> =
+        HashMap::new();
+    for reference in &body.credentials {
+        by_asset
+            .entry(reference.asset_id.as_str())
+            .or_default()
+            .push(reference);
+    }
+    let mut wanted: BTreeMap<String, u64> = BTreeMap::new();
+    for asset in defs
+        .iter()
+        .filter(|def| def.state == State::Active)
+        .flat_map(|def| def.assets.iter())
+    {
+        for reference in by_asset.get(asset.asset_id.as_str()).into_iter().flatten() {
+            let revision = wanted.entry(reference.credential_id.clone()).or_default();
+            *revision = (*revision).max(reference.secret_revision);
+        }
+    }
+    wanted
+}
+
+/// Das credenciais `wanted` (em ordem de id), ate `limit` das que `current` diz que NAO estao em dia: o filtro
+/// vem ANTES do limite, de modo que uma copia em dia nunca ocupa o lugar de uma que falta (limitar primeiro
+/// deixava de fora, para sempre, as agendas cujas credenciais vinham depois das 64 primeiras em dia). Para de
+/// perguntar ao cofre quando acha `limit`.
+pub async fn first_missing<F, Fut>(
+    wanted: BTreeMap<String, u64>,
+    limit: usize,
+    mut current: F,
+) -> Vec<String>
+where
+    F: FnMut(String, u64) -> Fut,
+    Fut: std::future::Future<Output = bool>,
+{
+    let mut missing = Vec::new();
+    for (id, revision) in wanted {
+        if missing.len() >= limit {
+            break;
+        }
+        if !current(id.clone(), revision).await {
+            missing.push(id);
+        }
+    }
+    missing
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -571,6 +644,23 @@ async fn evaluate(
                 def.revision,
                 due.slot,
             );
+            // Coalescence is per cursor, not per tick: an occurrence of this schedule and asset that has not
+            // started yet (every executor was busy, or the SERVER was away) is REPLACED by the newer one, and
+            // the slots it stood for (itself and what it had absorbed) are absorbed by the newer one. One
+            // execution waits per schedule and asset, however many slots came due meanwhile.
+            let older: Option<(String, i64)> = sqlx::query_as(
+                "SELECT occurrence_id, absorbed FROM schedule_occurrences WHERE state = 'due' AND schedule_id = ? AND revision = ? AND asset_id = ?",
+            )
+            .bind(&def.schedule_id)
+            .bind(def.revision as i64)
+            .bind(&asset_id)
+            .fetch_optional(&mut *transaction)
+            .await?;
+            let older = older.filter(|(older_id, _)| *older_id != id);
+            let absorbed = due.absorbed
+                + older
+                    .as_ref()
+                    .map_or(0, |(_, older)| u64::try_from(*older).unwrap_or(0) + 1);
             let inserted = sqlx::query(
                 "INSERT OR IGNORE INTO schedule_occurrences (occurrence_id, schedule_id, revision, asset_id, kind, scheduled_at_unix, absorbed, state, created_at_unix) VALUES (?, ?, ?, ?, ?, ?, ?, 'due', ?)",
             )
@@ -580,13 +670,21 @@ async fn evaluate(
             .bind(&asset_id)
             .bind(def.kind.as_str())
             .bind(due.slot)
-            .bind(i64::try_from(due.absorbed).unwrap_or(i64::MAX))
+            .bind(i64::try_from(absorbed).unwrap_or(i64::MAX))
             .bind(now)
             .execute(&mut *transaction)
             .await?;
             if inserted.rows_affected() == 1 {
+                if let Some((older_id, _)) = &older {
+                    sqlx::query(
+                        "DELETE FROM schedule_occurrences WHERE occurrence_id = ? AND state = 'due'",
+                    )
+                    .bind(older_id)
+                    .execute(&mut *transaction)
+                    .await?;
+                }
                 tick.created += 1;
-                tick.absorbed += due.absorbed;
+                tick.absorbed += absorbed;
             }
         }
         sqlx::query("UPDATE schedule_cursors SET covered_until_unix = ?, next_slot_unix = ? WHERE schedule_id = ? AND revision = ? AND asset_id = ?")
@@ -977,12 +1075,19 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(again.created, 0);
-        // The next slot is an hour after the last, and it is created when its hour comes.
+        // The next slot is an hour after the last, and it is created when its hour comes. Nobody started the
+        // first occurrence, so the new one REPLACES it and absorbs it (and its 33): one waits, 34 absorbed.
         let mut next = Tick::default();
         evaluate(&store, &def, at(47 * 3_600 + 5), &mut next)
             .await
             .unwrap();
-        assert_eq!((next.created, next.absorbed), (1, 0));
+        assert_eq!((next.created, next.absorbed), (1, 34));
+        let waiting = due_occurrences(&store, 10).await.unwrap();
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(
+            (waiting[0].scheduled_at, waiting[0].absorbed),
+            (47 * 3_600, 34)
+        );
     }
 
     #[tokio::test]
@@ -1050,5 +1155,221 @@ mod tests {
         let mut expired = base;
         expired.authorized_until = 5 * 3_600;
         assert!(run(expired, 30 * 3_600).await.is_empty());
+    }
+
+    /// Item 1 of the review: an AGENT away for long does not run one occurrence per slot, and does not stack
+    /// them either. One occurrence waits per schedule and asset: the newer replaces the older that has not
+    /// started and absorbs it, so the slots that came due are all accounted for (one executed, the rest absorbed).
+    #[tokio::test]
+    async fn a_newer_occurrence_replaces_the_one_that_has_not_started_and_absorbs_its_slots() {
+        let (_directory, store) = store("org-replace").await;
+        let mut def = parse(&body(vec![entry("s", 1, "active")])).defs.remove(0);
+        def.effective_from = 0;
+        def.authorized_until = 100_000_000;
+        synchronize(&store, 1, 36 * 3_600, std::slice::from_ref(&def))
+            .await
+            .unwrap();
+        let mut first = Tick::default();
+        evaluate(&store, &def, at(46 * 3_600 + 10), &mut first)
+            .await
+            .unwrap();
+        // Slots 13h..=46h of the hourly interval (the cursor starts a day before the issue): 33 absorbed.
+        assert_eq!((first.created, first.absorbed), (1, 33));
+        // Nobody started it (the executors were busy). Three hours later the slots 47h, 48h and 49h came due.
+        let mut second = Tick::default();
+        evaluate(&store, &def, at(49 * 3_600 + 10), &mut second)
+            .await
+            .unwrap();
+        let waiting = due_occurrences(&store, 10).await.unwrap();
+        assert_eq!(
+            waiting.len(),
+            1,
+            "one execution waits per schedule and asset"
+        );
+        assert_eq!(waiting[0].scheduled_at, 49 * 3_600);
+        // The older one (itself and the 33 it had absorbed) and the two newer slots before the last: 36.
+        assert_eq!(waiting[0].absorbed, 36);
+        assert_eq!(
+            waiting[0].id,
+            schedule::occurrence_id("org-replace", "asset-1", "s", 1, 49 * 3_600)
+        );
+        // Every slot from 13h to 49h is accounted for exactly once: 1 to execute + 36 absorbed = 37.
+        assert_eq!(1 + waiting[0].absorbed, 37);
+        // The control: an occurrence that already STARTED is not replaced, it is history.
+        sqlx::query("UPDATE schedule_occurrences SET state = 'taken'")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        let mut third = Tick::default();
+        evaluate(&store, &def, at(50 * 3_600 + 10), &mut third)
+            .await
+            .unwrap();
+        let rows: Vec<(String, String)> = sqlx::query_as(
+            "SELECT state, occurrence_id FROM schedule_occurrences ORDER BY scheduled_at_unix",
+        )
+        .fetch_all(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|(state, _)| state.as_str())
+                .collect::<Vec<_>>(),
+            vec!["taken", "due"]
+        );
+        assert_eq!(due_occurrences(&store, 10).await.unwrap()[0].absorbed, 0);
+    }
+
+    #[test]
+    fn schedules_over_a_ceiling_of_their_sections_are_not_valid_but_say_nothing_of_the_rest() {
+        let many: Vec<CollectionScheduleEntry> = (0..=MAX_COLLECTION_SCHEDULES)
+            .map(|index| entry(&format!("s{index}"), 1, "active"))
+            .collect();
+        let over = body(many);
+        let parsed = parse(&over);
+        assert!(
+            parsed.defs.is_empty(),
+            "no schedule is valid over the ceiling"
+        );
+        assert_eq!(parsed.rejected, MAX_COLLECTION_SCHEDULES + 1);
+        assert!(resolve(&over, "s0", 1, "asset-1").is_none());
+        // The control: the same entries at the ceiling are valid (it is the ceiling that refuses them).
+        let at_the_limit = body(
+            (0..MAX_COLLECTION_SCHEDULES)
+                .map(|index| entry(&format!("s{index}"), 1, "active"))
+                .collect(),
+        );
+        assert_eq!(parse(&at_the_limit).defs.len(), MAX_COLLECTION_SCHEDULES);
+    }
+
+    #[test]
+    fn resolving_one_occurrence_validates_one_entry_with_the_semantics_of_parse() {
+        use tarantula_contracts::agent_session::StatusScheduleAssignment;
+        let mut bad_duplicate = entry("dup", 1, "active");
+        bad_duplicate.interval_seconds = 30;
+        let mut package = body(vec![
+            entry("other", 1, "active"),
+            bad_duplicate,
+            entry("dup", 2, "active"),
+            entry("dup", 3, "active"),
+        ]);
+        package.status_schedules = vec![StatusScheduleAssignment {
+            asset_id: "asset-1".into(),
+            status: "active".into(),
+            host: "192.0.2.1".into(),
+            ..StatusScheduleAssignment::default()
+        }];
+        // The first VALID entry of the id is the one (the invalid first is dropped alone, the third repeats).
+        assert!(resolve(&package, "dup", 2, "asset-1").is_some());
+        assert!(resolve(&package, "dup", 3, "asset-1").is_none());
+        assert!(resolve(&package, "dup", 1, "asset-1").is_none());
+        assert!(resolve(&package, "other", 1, "asset-1").is_some());
+        assert!(resolve(&package, "other", 1, "asset-2").is_none());
+        assert!(resolve(&package, "missing", 1, "asset-1").is_none());
+        // And it agrees with `parse` for every id and revision of the package.
+        for (id, revision) in [("dup", 2), ("dup", 3), ("other", 1), ("dup", 1)] {
+            let by_parse = parse(&package)
+                .defs
+                .into_iter()
+                .any(|def| def.schedule_id == id && def.revision == revision);
+            assert_eq!(
+                resolve(&package, id, revision, "asset-1").is_some(),
+                by_parse,
+                "{id} {revision}"
+            );
+        }
+    }
+
+    /// Item 7 (M6): the credentials of the active schedules are indexed by asset ONCE. Scanning every
+    /// credential of the package (up to 10 000) for each asset of the schedules (up to 6 000) was 60
+    /// million comparisons and clones at every session.
+    #[test]
+    fn the_credentials_the_schedules_need_are_found_without_scanning_the_package_per_asset() {
+        use tarantula_contracts::agent_session::CredentialReference;
+        const ASSETS: usize = 6_000;
+        let mut package = body(vec![]);
+        package.credentials = (0..ASSETS * 5 / 3)
+            .map(|index| CredentialReference {
+                asset_id: format!("asset-{}", index % ASSETS),
+                credential_id: format!("c{:05}", index % 4_000),
+                priority: 1 + (index / ASSETS) as u32,
+                secret_revision: 1 + (index % 7) as u64,
+                expires_at_unix_seconds: 0,
+            })
+            .collect();
+        let mut def = parse(&body(vec![entry("s", 1, "active")])).defs.remove(0);
+        def.assets = (0..ASSETS)
+            .map(|index| AssetRef {
+                asset_id: format!("asset-{index}"),
+                rest_pin: None,
+            })
+            .collect();
+        // A paused schedule needs nothing.
+        let mut paused = def.clone();
+        paused.state = State::Paused;
+        paused.assets = vec![AssetRef {
+            asset_id: "asset-extra".into(),
+            rest_pin: None,
+        }];
+        package.credentials.push(CredentialReference {
+            asset_id: "asset-extra".into(),
+            credential_id: "only-for-the-paused".into(),
+            priority: 1,
+            secret_revision: 1,
+            expires_at_unix_seconds: 0,
+        });
+        let started = Instant::now();
+        let wanted = wanted_credentials(&package, &[def, paused]);
+        assert!(
+            started.elapsed().as_secs() < 3,
+            "took {:?}: the index is built once",
+            started.elapsed()
+        );
+        assert_eq!(wanted.len(), 4_000);
+        assert!(!wanted.contains_key("only-for-the-paused"));
+        // The highest revision of the secret wins for a credential used by several assets.
+        let highest = package
+            .credentials
+            .iter()
+            .filter(|reference| reference.credential_id == "c00007")
+            .map(|reference| reference.secret_revision)
+            .max()
+            .unwrap();
+        assert_eq!(wanted["c00007"], highest);
+        // Deterministic: in order of id.
+        assert_eq!(wanted.keys().next().unwrap(), "c00000");
+    }
+
+    /// Item 6 (M4): the limit applies AFTER the filter. 100 credentials, the first 70 (by id) already current:
+    /// the ones that are missing are the ones asked for, none of them left out behind the current ones.
+    #[tokio::test]
+    async fn the_credentials_asked_for_are_the_missing_ones_and_the_limit_comes_after_the_filter() {
+        let wanted: BTreeMap<String, u64> =
+            (0..100).map(|index| (format!("c{index:03}"), 3)).collect();
+        let current = |id: String, _revision: u64| async move { id.as_str() < "c070" };
+        let asked = first_missing(wanted.clone(), 64, current).await;
+        assert_eq!(
+            asked,
+            (70..100)
+                .map(|index| format!("c{index:03}"))
+                .collect::<Vec<_>>(),
+            "the 30 that are missing, not the first 64 (all current)"
+        );
+        // Nothing current: the limit applies, in order of id.
+        let none = |_: String, _: u64| async { false };
+        let asked = first_missing(wanted, 64, none).await;
+        assert_eq!(asked.len(), 64);
+        assert_eq!(asked[0], "c000");
+        assert_eq!(asked[63], "c063");
+        // Everything current: nothing is asked.
+        let all = |_: String, _: u64| async { true };
+        assert!(
+            first_missing(
+                (0..10).map(|index| (format!("c{index}"), 1)).collect(),
+                64,
+                all
+            )
+            .await
+            .is_empty()
+        );
     }
 }

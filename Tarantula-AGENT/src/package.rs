@@ -437,7 +437,8 @@ fn parse_host_keys(
 }
 
 /// Valida e tipa cada secao. Ativos e credenciais: uma entrada ruim recusa o pacote inteiro. Agendas e
-/// chaves de host: o erro e isolado (ver o topo do modulo).
+/// chaves de host: o erro e isolado (ver o topo do modulo). As agendas de COLETA (03-T14) acima dos tetos
+/// das suas secoes nao recusam o pacote: elas nao valem (`schedule::parse`) e o resto segue.
 fn parse_sections(
     body: &OperationPackageBody,
     organization: &OrganizationId,
@@ -447,8 +448,6 @@ fn parse_sections(
         || body.status_schedules.len() > MAX_STATUS_SCHEDULES
         || body.host_keys.len() > MAX_HOST_KEYS
         || body.credentials.len() > MAX_CREDENTIAL_REFERENCES
-        // 03-T14: the collection schedules, their models and zones have ceilings too.
-        || !crate::schedule::within_ceilings(body)
     {
         return Err(malformed());
     }

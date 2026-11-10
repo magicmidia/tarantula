@@ -13,8 +13,14 @@
 //!   job in the transaction that completes it.
 //! * **Authorization.** The authorization of a schedule is the act of an administrator of the
 //!   organization, recorded in the revision with an explicit validity (never longer than the
-//!   organization's maximum, `schedule_policy`). A scheduled execution never inherits a grant of an
-//!   operator, and no write operation is schedulable (the two kinds only collect).
+//!   organization's maximum, `schedule_policy`). Collecting is operating equipment (DEC-126 #4), so that
+//!   administrator also holds a `collection.run` grant of their own, issued by ANOTHER administrator: the
+//!   API asks for it when the schedule is created, renewed or run, and the database asks for it again for
+//!   what goes to the AGENT and for what the AGENT reports (`schedule_authorizer_may_collect`, 0181): an
+//!   authorizer that is removed, demoted or suspended, a suspended organization and a revoked or expired
+//!   grant stop the FUTURE occurrences, and work already accepted goes on (DEC-071). A scheduled
+//!   execution never uses the grant of an operator, and no write operation is schedulable (the two kinds
+//!   only collect).
 
 use std::collections::BTreeMap;
 
@@ -249,10 +255,24 @@ pub struct PackageSections {
     pub zones: Vec<ScheduleZoneRules>,
 }
 
+/// Which ceiling of the schedule sections broke and what the sections hold (for the audit of a package
+/// that leaves them out).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Overflow {
+    /// `schedules`, `asset_refs`, `models`, `model_bytes`, `zones` or `bytes` (the whole body).
+    pub reason: &'static str,
+    pub schedules: usize,
+    pub asset_refs: usize,
+    pub models: usize,
+    pub zones: usize,
+    pub bytes: usize,
+}
+
 #[derive(Debug, Eq, PartialEq)]
 pub enum SectionsError {
-    /// Over a ceiling of the package (items or model bytes).
-    TooLarge,
+    /// Over a ceiling of the schedule sections (items, distinct models or zones, model bytes). The caller
+    /// leaves THESE sections out of the package (fail closed) and the rest of the package stays valid.
+    TooLarge(Overflow),
     Invalid,
 }
 
@@ -271,15 +291,49 @@ impl ScheduleSnapshot {
         self,
         model_bytes: &BTreeMap<String, Vec<u8>>,
     ) -> Result<PackageSections, SectionsError> {
+        // Counted from what the entries NAME, not from the lists the database gave: the schedules include
+        // the tombstones and the paused ones, the models and the zones are the DISTINCT ones of the active
+        // entries (a tombstone carries neither).
         let asset_refs: usize = self.schedules.iter().map(|entry| entry.assets.len()).sum();
         let bytes: usize = model_bytes.values().map(Vec::len).sum();
-        if self.schedules.len() > MAX_COLLECTION_SCHEDULES
-            || asset_refs > MAX_SCHEDULE_ASSET_REFS
-            || self.models.len() > MAX_SCHEDULE_MODELS
-            || bytes > MAX_SCHEDULE_MODEL_BYTES
-            || self.zones.len() > MAX_SCHEDULE_ZONES
-        {
-            return Err(SectionsError::TooLarge);
+        let named_models = self
+            .schedules
+            .iter()
+            .filter(|entry| entry.state == "active")
+            .map(|entry| entry.model_sha256.as_str())
+            .chain(self.models.iter().map(String::as_str))
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        let named_zones = self
+            .schedules
+            .iter()
+            .filter(|entry| entry.state == "active" && entry.cadence == "cron")
+            .map(|entry| entry.time_zone.as_str())
+            .chain(self.zones.iter().map(|zone| zone.name.as_str()))
+            .collect::<std::collections::BTreeSet<_>>()
+            .len();
+        let broken = if self.schedules.len() > MAX_COLLECTION_SCHEDULES {
+            Some("schedules")
+        } else if asset_refs > MAX_SCHEDULE_ASSET_REFS {
+            Some("asset_refs")
+        } else if named_models > MAX_SCHEDULE_MODELS {
+            Some("models")
+        } else if bytes > MAX_SCHEDULE_MODEL_BYTES {
+            Some("model_bytes")
+        } else if named_zones > MAX_SCHEDULE_ZONES {
+            Some("zones")
+        } else {
+            None
+        };
+        if let Some(reason) = broken {
+            return Err(SectionsError::TooLarge(Overflow {
+                reason,
+                schedules: self.schedules.len(),
+                asset_refs,
+                models: named_models,
+                zones: named_zones,
+                bytes,
+            }));
         }
         let invalid = |_| SectionsError::Invalid;
         let mut entries = Vec::with_capacity(self.schedules.len());
@@ -582,6 +636,19 @@ pub async fn claim(
             drop(transaction);
             reply
         }
+        // The slot is after the next revision of the schedule was made (pause, removal, replacement), or
+        // the authorizer could not collect the asset when it came due: the AGENT keeps its result,
+        // flagged, and never reports it again.
+        "superseded" | "authorization_lapsed" => {
+            drop(transaction);
+            let reason = if row.0 == "superseded" {
+                "superseded"
+            } else {
+                "authorization_lapsed"
+            };
+            record_refusal(database, session, request, reason).await;
+            ClaimReply::Stale
+        }
         "stale" => {
             drop(transaction);
             record_refusal(database, session, request, "stale").await;
@@ -762,23 +829,76 @@ mod tests {
         assert_eq!(sections.models[0].canonical, b"{}");
     }
 
+    fn broke(
+        snapshot: ScheduleSnapshot,
+        models: &BTreeMap<String, Vec<u8>>,
+    ) -> Option<&'static str> {
+        match snapshot.into_sections(models) {
+            Err(SectionsError::TooLarge(overflow)) => Some(overflow.reason),
+            _ => None,
+        }
+    }
+
+    fn named(index: usize, model: usize, state: &str) -> SnapshotSchedule {
+        let mut one = entry(if state == "active" { 1 } else { 0 });
+        one.schedule_id = format!("s{index}");
+        one.state = state.into();
+        one.model_sha256 = format!("{model:064x}");
+        one
+    }
+
     #[test]
     fn the_ceilings_of_the_package_refuse_instead_of_cutting() {
-        let many = (0..=MAX_COLLECTION_SCHEDULES).map(|_| entry(0)).collect();
-        assert_eq!(
-            snapshot(many).into_sections(&models()).err(),
-            Some(SectionsError::TooLarge)
-        );
+        // Tombstones count among the schedules (they travel for 60 days) and carry no model or asset.
+        let many = (0..=MAX_COLLECTION_SCHEDULES)
+            .map(|index| named(index, 0, "removed"))
+            .collect();
+        assert_eq!(broke(snapshot(many), &models()), Some("schedules"));
         let refs = vec![entry(MAX_SCHEDULE_ASSET_REFS + 1)];
-        assert_eq!(
-            snapshot(refs).into_sections(&models()).err(),
-            Some(SectionsError::TooLarge)
-        );
+        assert_eq!(broke(snapshot(refs), &models()), Some("asset_refs"));
         let big = BTreeMap::from([("ab".repeat(32), vec![0; MAX_SCHEDULE_MODEL_BYTES + 1])]);
-        assert_eq!(
-            snapshot(vec![entry(1)]).into_sections(&big).err(),
-            Some(SectionsError::TooLarge)
-        );
+        assert_eq!(broke(snapshot(vec![entry(1)]), &big), Some("model_bytes"));
+        // The control: the schedules exactly at their ceiling are accepted.
+        let at_the_limit = (0..MAX_COLLECTION_SCHEDULES)
+            .map(|index| named(index, 0, "removed"))
+            .collect();
+        assert_eq!(broke(snapshot(at_the_limit), &models()), None);
+    }
+
+    #[test]
+    fn distinct_models_and_zones_are_counted_from_what_the_entries_name() {
+        // 17 active entries naming 17 distinct models, although the list of models of the document is empty.
+        let distinct: Vec<_> = (0..=MAX_SCHEDULE_MODELS)
+            .map(|index| named(index, index, "active"))
+            .collect();
+        let mut document = snapshot(distinct);
+        document.models = Vec::new();
+        assert_eq!(broke(document, &BTreeMap::new()), Some("models"));
+        // 17 entries naming ONE model are fine (distinct, not total)...
+        let one_model: Vec<_> = (0..=MAX_SCHEDULE_MODELS)
+            .map(|index| named(index, 0, "active"))
+            .collect();
+        let mut document = snapshot(one_model);
+        document.models = Vec::new();
+        assert_eq!(broke(document, &BTreeMap::new()), None);
+        // ...and so are 16 active models plus tombstones that once named others (they carry none).
+        let mut mixed: Vec<_> = (0..MAX_SCHEDULE_MODELS)
+            .map(|index| named(index, index, "active"))
+            .collect();
+        mixed.extend((0..10).map(|index| named(100 + index, 100 + index, "removed")));
+        let mut document = snapshot(mixed);
+        document.models = Vec::new();
+        assert_eq!(broke(document, &BTreeMap::new()), None);
+        // Zones: 17 distinct time zones of active cron entries.
+        let zones: Vec<_> = (0..=MAX_SCHEDULE_ZONES)
+            .map(|index| {
+                let mut one = named(index, 0, "active");
+                one.cadence = "cron".into();
+                one.time_zone = format!("Etc/GMT+{index}");
+                one
+            })
+            .collect();
+        assert_eq!(broke(snapshot(zones), &models()), Some("zones"));
     }
 
     #[test]

@@ -741,6 +741,47 @@ async fn a_state_too_large_for_one_package_issues_nothing_and_is_audited_once_pe
     assert_eq!(sqlstate(&denied), Some("42501".to_owned()));
 }
 
+/// The body ceiling of the contract (`MAX_BODY_BYTES`, 5 MiB since 03-T14) is the one of the database
+/// routine too: the Rust side used to issue a body between 4 and 5 MiB that `store_operation_package`
+/// (4 MiB since 0141) then refused, at every session, forever.
+#[tokio::test]
+async fn the_database_stores_a_body_up_to_the_ceiling_of_the_contract_and_not_a_byte_more() {
+    let Some(scene) = scene().await else { return };
+    let packages = packages();
+    issue(&scene, &packages, &scene.org, 0)
+        .await
+        .expect("first");
+    let now = common::now() as i64;
+    let store = |revision: i64, body: Vec<u8>| {
+        let scene = &scene;
+        async move {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT tarantula.store_operation_package($1,1,$2,$3,$4,$5,$6,$7,$8)",
+            )
+            .bind(&scene.agent)
+            .bind(&scene.org)
+            .bind(revision)
+            .bind(random_bytes(32))
+            .bind(now)
+            .bind(now + 3_600)
+            .bind(body)
+            .bind(random_bytes(64))
+            .fetch_one(&scene.env.db.runtime)
+            .await
+        }
+    };
+    // Between 4 MiB and the ceiling: stored (the old routine said 22023).
+    let stored = store(2, random_bytes(4 * 1024 * 1024 + 1_000)).await;
+    assert!(stored.expect("a body over 4 MiB is stored"));
+    // Exactly the ceiling: stored. One byte more: refused.
+    let stored = store(3, random_bytes(MAX_BODY_BYTES)).await;
+    assert!(stored.expect("the ceiling itself is stored"));
+    let refused = store(4, random_bytes(MAX_BODY_BYTES + 1))
+        .await
+        .expect_err("over the ceiling");
+    assert_eq!(sqlstate(&refused), Some("22023".to_owned()));
+}
+
 #[tokio::test]
 async fn the_package_names_its_signing_key_and_a_key_rotation_signs_it_again() {
     let Some(scene) = scene().await else { return };

@@ -6,9 +6,16 @@
 //! * `ScheduleRead` is every member; `ScheduleManage` is the administrators (P-40). The act of an
 //!   administrator that creates, replaces or renews a schedule IS its authorization: it is recorded in
 //!   the revision with an explicit validity (`valid_for_seconds`, no longer than the organization's
-//!   maximum). Pausing or resuming keeps the authorization the revision had; removing is final (a
-//!   tombstone revision). Nothing here reads a grant of an operator and no write operation can be
-//!   scheduled: the kinds are `config` and `facts`.
+//!   maximum). Pausing, resuming without a new validity and removing need no grant (they only stop or
+//!   resume what an authorization already covers; removing is final, a tombstone revision). No write
+//!   operation can be scheduled: the kinds are `config` and `facts`.
+//! * Collecting is operating equipment, so the administrator who creates, replaces, renews or runs a
+//!   schedule ALSO needs a `collection.run` grant of their own that covers every asset the schedule names,
+//!   issued by ANOTHER administrator (DEC-126 #4, no exception by role). The gate is the same
+//!   `authorization::require` as for a collection; the database repeats it for what goes to the AGENT
+//!   and for what the AGENT reports (`schedule_authorizer_may_collect`): an authorizer that is removed,
+//!   demoted or suspended, a suspended organization and a revoked or expired grant stop the FUTURE
+//!   occurrences; work already accepted goes on (DEC-071).
 //! * Every mutation is a NEW revision (`If-Match` names the current one, `412` otherwise, `428` when it is
 //!   missing) and needs an `Idempotency-Key`. The `status` kind of 02-T13 shows in the listing and
 //!   the detail (read only); it is written through its own endpoints.
@@ -42,7 +49,7 @@ use crate::{
         Identity, authenticate, bearer_hash, idempotency_key, if_match_revision,
         record_member_audit, refresh_session, set_organization_context,
     },
-    authorization::{Access, Capability, Subject, Target, require},
+    authorization::{Access, AssetFacts, Capability, Subject, Target, hold_grant, require},
     collections_api::{MAX_BATCH_ASSETS, MAX_OPEN_JOBS, choose_flow},
     dispatch::{self, NewCollectionJob},
     http::{AppState, FieldErrors, Problem, json_body, path_param, query_params},
@@ -724,8 +731,58 @@ fn too_long(maximum: i64) -> Problem {
     .with_counts(&[("max_authorization_seconds", maximum)])
 }
 
-/// Schedules the organization may hold (not removed): the same number the operation package carries.
-async fn check_ceiling(
+/// What one operation package carries of the schedules of an organization (03-T14): the schedules
+/// (tombstones of the last 60 days included: they travel too), the DISTINCT models of the active ones and
+/// the DISTINCT time zones of the active cron ones. A revision that would make the package leave the
+/// schedule sections out is refused HERE, where the administrator sees it, instead of silently there
+/// (the package would still be issued, without them, and audited). An upper bound for each AGENT: the
+/// package of one AGENT carries the schedules that have assets it serves.
+///
+/// Called AFTER the revision is inserted (the counts include it) by every act that can add to those
+/// numbers: create, replace and resume. Stopping (pause, remove) is never refused.
+async fn check_package_ceilings(
+    transaction: &mut Transaction<'_, Postgres>,
+    organization_id: &str,
+) -> Result<(), Problem> {
+    use tarantula_contracts::operation_package::{
+        MAX_COLLECTION_SCHEDULES, MAX_SCHEDULE_MODELS, MAX_SCHEDULE_ZONES,
+    };
+    let (schedules, models, zones): (i64, i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE state<>'removed' OR updated_at>clock_timestamp()-interval '60 days'),count(DISTINCT model_sha256) FILTER (WHERE state='active'),count(DISTINCT time_zone) FILTER (WHERE state='active' AND cadence='cron') FROM tarantula.schedule_catalog WHERE organization_id=$1 AND NOT legacy",
+    )
+    .bind(organization_id)
+    .fetch_one(&mut **transaction)
+    .await
+    .map_err(database_problem)?;
+    if schedules > MAX_COLLECTION_SCHEDULES as i64 {
+        return Err(conflict(
+            "Too many schedules",
+            "The organization holds as many schedules (removed ones of the last 60 days included) as one operation package carries; wait for a removal to age out or remove one that is not needed.",
+            "too_many_schedules",
+        )
+        .with_counts(&[("limit", MAX_COLLECTION_SCHEDULES as i64)]));
+    }
+    if models > MAX_SCHEDULE_MODELS as i64 {
+        return Err(conflict(
+            "Too many models",
+            "The active schedules of the organization name more distinct models than one operation package carries.",
+            "too_many_models",
+        )
+        .with_counts(&[("limit", MAX_SCHEDULE_MODELS as i64)]));
+    }
+    if zones > MAX_SCHEDULE_ZONES as i64 {
+        return Err(conflict(
+            "Too many time zones",
+            "The active cron schedules of the organization use more distinct time zones than one operation package carries.",
+            "too_many_time_zones",
+        )
+        .with_counts(&[("limit", MAX_SCHEDULE_ZONES as i64)]));
+    }
+    Ok(())
+}
+
+/// One change at a time per organization on what the package ceilings count.
+async fn lock_package_ceilings(
     transaction: &mut Transaction<'_, Postgres>,
     organization_id: &str,
 ) -> Result<(), Problem> {
@@ -733,26 +790,82 @@ async fn check_ceiling(
         .bind(format!("tarantula:schedule-ceiling:{organization_id}"))
         .execute(&mut **transaction)
         .await
-        .map_err(database_problem)?;
-    let live: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM tarantula.schedule_catalog WHERE organization_id=$1 AND NOT legacy AND state<>'removed'",
+        .map(|_| ())
+        .map_err(database_problem)
+}
+
+/// The administrator who authorizes (creates, replaces, renews) or runs a schedule holds a
+/// `collection.run` grant of their own: organization level here (403 for every role without one, before
+/// any body is read), the asset level next (`require_coverage`, `run`). The answer for a role without
+/// the grant is the same `403` as for a collection.
+async fn require_collection_grant(
+    transaction: &mut Transaction<'_, Postgres>,
+    identity: &Identity,
+    organization_id: &str,
+    now: i64,
+) -> Result<Access, Problem> {
+    require(
+        transaction,
+        &Subject::of(identity),
+        Capability::CollectionRun,
+        &Target::Organization(organization_id),
+        now,
     )
-    .bind(organization_id)
-    .fetch_one(&mut **transaction)
     .await
-    .map_err(database_problem)?;
-    if live >= tarantula_contracts::operation_package::MAX_COLLECTION_SCHEDULES as i64 {
-        return Err(conflict(
-            "Too many schedules",
-            "The organization holds as many schedules as one operation package carries; remove one first.",
-            "too_many_schedules",
-        )
-        .with_counts(&[(
-            "limit",
-            tarantula_contracts::operation_package::MAX_COLLECTION_SCHEDULES as i64,
-        )]));
+}
+
+/// The grant must cover EVERY asset the target of the stored revision names today (a filter follows the
+/// inventory later; an asset that joins it afterwards and is not covered is simply not served, see the
+/// package). Not covered: `403`, and the caller's transaction rolls the revision back.
+async fn require_coverage(
+    transaction: &mut Transaction<'_, Postgres>,
+    organization_id: &str,
+    schedule_id: &str,
+    revision: i64,
+) -> Result<(), Problem> {
+    let gaps: i64 = sqlx::query_scalar("SELECT tarantula.schedule_authorization_gaps($1,$2,$3)")
+        .bind(organization_id)
+        .bind(schedule_id)
+        .bind(revision)
+        .fetch_one(&mut **transaction)
+        .await
+        .map_err(database_problem)?;
+    if gaps > 0 {
+        return Err(Problem::forbidden());
     }
     Ok(())
+}
+
+/// The assets of a run, locked (`FOR NO KEY UPDATE`, in the order of `id`, the order of the purge) before
+/// anything is decided on them, with the facts the grant scope reads (site, tags).
+async fn lock_asset_facts(
+    transaction: &mut Transaction<'_, Postgres>,
+    organization_id: &str,
+    ids: &[&str],
+) -> Result<Vec<AssetFacts>, Problem> {
+    let rows: Vec<(String, Option<String>, Value)> = sqlx::query_as(
+        "SELECT id,site_id,tags FROM tarantula.assets WHERE organization_id=$1 AND id=ANY($2) AND deleted_at IS NULL ORDER BY id FOR NO KEY UPDATE",
+    )
+    .bind(organization_id)
+    .bind(ids)
+    .fetch_all(&mut **transaction)
+    .await
+    .map_err(database_problem)?;
+    Ok(rows
+        .into_iter()
+        .map(|(id, site_id, tags)| AssetFacts {
+            id,
+            site_id,
+            tags: tags
+                .as_array()
+                .map(|tags| {
+                    tags.iter()
+                        .filter_map(|tag| tag.as_str().map(str::to_owned))
+                        .collect()
+                })
+                .unwrap_or_default(),
+        })
+        .collect())
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -767,11 +880,8 @@ async fn create_schedule(
 ) -> Result<impl IntoResponse, Problem> {
     let identity = authenticate(&state.database, &headers).await?;
     let organization_id = path_param(path)?;
-    let input = json_body(body)?;
     let token_hash = bearer_hash(&headers)?;
-    let key = idempotency_key(&headers)?;
-    let definition = validate(input)?;
-    let hash = request_hash(&definition_hash(&definition));
+    // 401, then 404, then 403 (the role and the grant), and only then the body (400).
     let (mut transaction, _) = begin(
         &state,
         &identity,
@@ -780,6 +890,11 @@ async fn create_schedule(
         Capability::ScheduleManage,
     )
     .await?;
+    require_collection_grant(&mut transaction, &identity, &organization_id, state.now()).await?;
+    let input = json_body(body)?;
+    let key = idempotency_key(&headers)?;
+    let definition = validate(input)?;
+    let hash = request_hash(&definition_hash(&definition));
     lock_idempotency(&mut transaction, &identity.id, &organization_id, key).await?;
     if let Some(saved) = replay(
         &mut transaction,
@@ -804,7 +919,7 @@ async fn create_schedule(
         ));
     }
     let now = state.now();
-    check_ceiling(&mut transaction, &organization_id).await?;
+    lock_package_ceilings(&mut transaction, &organization_id).await?;
     let flow = check_model(&mut transaction, &definition).await?;
     check_cadence(&mut transaction, &definition, now).await?;
     check_asset(&mut transaction, &organization_id, &definition).await?;
@@ -831,6 +946,8 @@ async fn create_schedule(
         now,
     )
     .await?;
+    require_coverage(&mut transaction, &organization_id, &schedule_id, 1).await?;
+    check_package_ceilings(&mut transaction, &organization_id).await?;
     let row = load(&mut transaction, &organization_id, &schedule_id)
         .await?
         .ok_or_else(Problem::unavailable)?;
@@ -1078,13 +1195,8 @@ async fn replace_schedule(
 ) -> Result<impl IntoResponse, Problem> {
     let identity = authenticate(&state.database, &headers).await?;
     let (organization_id, schedule_id) = path_param(ids)?;
-    let input = json_body(body)?;
     let token_hash = bearer_hash(&headers)?;
-    let key = idempotency_key(&headers)?;
-    let expected = if_match_revision(&headers)?;
-    let definition = validate(input)?;
-    let operation = format!("schedules.replace:{schedule_id}");
-    let hash = request_hash(&json!([expected, definition_hash(&definition)]));
+    // Replacing is a new act of authorization: the role and the grant first, then the body.
     let (mut transaction, _) = begin(
         &state,
         &identity,
@@ -1093,6 +1205,13 @@ async fn replace_schedule(
         Capability::ScheduleManage,
     )
     .await?;
+    require_collection_grant(&mut transaction, &identity, &organization_id, state.now()).await?;
+    let input = json_body(body)?;
+    let key = idempotency_key(&headers)?;
+    let expected = if_match_revision(&headers)?;
+    let definition = validate(input)?;
+    let operation = format!("schedules.replace:{schedule_id}");
+    let hash = request_hash(&json!([expected, definition_hash(&definition)]));
     lock_idempotency(&mut transaction, &identity.id, &organization_id, key).await?;
     if let Some(saved) = replay(
         &mut transaction,
@@ -1109,6 +1228,7 @@ async fn replace_schedule(
         return Ok((etag(revision), Json(saved.1)));
     }
     let now = state.now();
+    lock_package_ceilings(&mut transaction, &organization_id).await?;
     let current = lock_current(&mut transaction, &organization_id, &schedule_id, expected).await?;
     if current.state == "removed" {
         return Err(removed());
@@ -1148,6 +1268,14 @@ async fn replace_schedule(
         anchor,
     )
     .await?;
+    require_coverage(
+        &mut transaction,
+        &organization_id,
+        &schedule_id,
+        current.revision + 1,
+    )
+    .await?;
+    check_package_ceilings(&mut transaction, &organization_id).await?;
     let row = load(&mut transaction, &organization_id, &schedule_id)
         .await?
         .ok_or_else(Problem::unavailable)?;
@@ -1239,6 +1367,12 @@ async fn change_state(
         Capability::ScheduleManage,
     )
     .await?;
+    // Resuming with a new validity is a new act of authorization (a renewal): it needs the grant. Pausing,
+    // removing and resuming under the authorization the revision already has do not.
+    let renews = change == Change::Resume && renew_for.is_some();
+    if renews {
+        require_collection_grant(&mut transaction, identity, &organization_id, state.now()).await?;
+    }
     lock_idempotency(&mut transaction, &identity.id, &organization_id, key).await?;
     if let Some(saved) = replay(
         &mut transaction,
@@ -1255,6 +1389,9 @@ async fn change_state(
         return Ok((StatusCode::OK, etag(revision), saved.1));
     }
     let now = state.now();
+    if change == Change::Resume {
+        lock_package_ceilings(&mut transaction, &organization_id).await?;
+    }
     let current = lock_current(&mut transaction, &organization_id, &schedule_id, expected).await?;
     if current.state == "removed" {
         return Err(removed());
@@ -1304,6 +1441,18 @@ async fn change_state(
     .execute(&mut *transaction)
     .await
     .map_err(revision_problem)?;
+    if renews {
+        require_coverage(
+            &mut transaction,
+            &organization_id,
+            &schedule_id,
+            current.revision + 1,
+        )
+        .await?;
+    }
+    if change == Change::Resume {
+        check_package_ceilings(&mut transaction, &organization_id).await?;
+    }
     let row = load(&mut transaction, &organization_id, &schedule_id)
         .await?
         .ok_or_else(Problem::unavailable)?;
@@ -1413,10 +1562,9 @@ async fn run_schedule(
     let identity = authenticate(&state.database, &headers).await?;
     let (organization_id, schedule_id) = path_param(ids)?;
     let token_hash = bearer_hash(&headers)?;
-    let key = idempotency_key(&headers)?;
     let operation = format!("schedules.run:{schedule_id}");
     let hash = request_hash(&json!([schedule_id]));
-    let (mut transaction, access) = begin(
+    let (mut transaction, _) = begin(
         &state,
         &identity,
         &token_hash,
@@ -1424,7 +1572,12 @@ async fn run_schedule(
         Capability::ScheduleManage,
     )
     .await?;
+    let key = idempotency_key(&headers)?;
     lock_idempotency(&mut transaction, &identity.id, &organization_id, key).await?;
+    // The receipt of a request already accepted for this person and key is its answer, whatever became of
+    // the grant since (a retry creates nothing); anything else needs the grant first. Running is
+    // operating equipment: a `collection.run` grant of the person's own, for EVERY role, and not in a
+    // suspended organization (the global administrator keeps `schedule.manage` there, but not this).
     if let Some(saved) = replay(
         &mut transaction,
         &identity.id,
@@ -1439,6 +1592,8 @@ async fn run_schedule(
         return Ok((StatusCode::ACCEPTED, Json(saved.1)));
     }
     let now = state.now();
+    let access =
+        require_collection_grant(&mut transaction, &identity, &organization_id, now).await?;
     // The same ceiling as any collection: one request at a time creates jobs in an organization.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
         .bind(format!("tarantula:collection-ceiling:{organization_id}"))
@@ -1538,6 +1693,33 @@ async fn run_schedule(
         .with_counts(&[("limit", MAX_BATCH_ASSETS as i64)]));
     }
     let ids: Vec<&str> = targets.iter().map(|(id, _)| id.as_str()).collect();
+    // Authorization first, for EVERY asset of the run, on the locked facts (a refusal reveals nothing about
+    // which asset was not covered): the person who runs holds a `collection.run` grant that covers it.
+    let facts = lock_asset_facts(&mut transaction, &organization_id, &ids).await?;
+    let mut covering: HashMap<&str, (String, &AssetFacts)> = HashMap::new();
+    for fact in &facts {
+        let covered = require(
+            &mut transaction,
+            &Subject::of(&identity),
+            Capability::CollectionRun,
+            &Target::Asset {
+                organization_id: &organization_id,
+                asset: fact,
+            },
+            now,
+        )
+        .await?;
+        // `require` admits a collection only through a grant (DEC-126 #4): no grant, no job.
+        let grant = covered.grant_id.ok_or_else(Problem::forbidden)?;
+        covering.insert(fact.id.as_str(), (grant, fact));
+    }
+    if covering.len() != ids.len() {
+        return Err(conflict(
+            "Asset changed",
+            "An asset of the schedule was removed or changed meanwhile; try again.",
+            "asset_changed",
+        ));
+    }
     let open: Vec<String> = sqlx::query_scalar(
         "SELECT asset_id FROM tarantula.jobs WHERE organization_id=$1 AND asset_id=ANY($2) AND state IN ('accepted','dispatched','running')",
     )
@@ -1588,6 +1770,26 @@ async fn run_schedule(
         .with_counts(&[("limit", MAX_OPEN_JOBS)]));
     }
 
+    // The grant of EVERY asset decided on, held until commit (a revocation waits for us) and decided again
+    // on the locked row; the end of its window bounds the job (DEC-071: accepted work keeps it).
+    let mut windows: std::collections::BTreeMap<&str, i64> = std::collections::BTreeMap::new();
+    for asset in &chosen {
+        let (grant, fact) = covering.get(asset).ok_or_else(Problem::forbidden)?;
+        if !windows.contains_key(grant.as_str()) {
+            let window = hold_grant(
+                &mut transaction,
+                grant,
+                Capability::CollectionRun,
+                &Target::Asset {
+                    organization_id: &organization_id,
+                    asset: fact,
+                },
+                now,
+            )
+            .await?;
+            windows.insert(grant.as_str(), window);
+        }
+    }
     let mode = if chosen.len() == 1 { "asset" } else { "batch" };
     let echo = json!({"source": "schedule", "schedule_id": schedule_id, "revision": row.revision, "run": "manual"});
     let (collection_id, created_at): (String, i64) = sqlx::query_as(
@@ -1603,12 +1805,14 @@ async fn run_schedule(
     .fetch_one(&mut *transaction)
     .await
     .map_err(database_problem)?;
-    // The jobs live until the schedule's authorization ends, at most a day: they wait for the AGENT
-    // that serves the asset like any other collection.
+    // The jobs live until the schedule's authorization or the grant that covers them ends, at most a day:
+    // they wait for the AGENT that serves the asset like any other collection.
     let until = row.authorized_until_unix.min(now + RUN_NOW_WINDOW_SECONDS);
     let granted = Granted::by(&access);
     let mut receipts = Vec::with_capacity(chosen.len());
     for asset in &chosen {
+        let (grant, _) = covering.get(asset).ok_or_else(Problem::forbidden)?;
+        let until = until.min(windows.get(grant.as_str()).copied().unwrap_or(until));
         let payload = json!({
             "model_sha256": hex(&model_hash),
             "flow": flow,
@@ -1626,7 +1830,7 @@ async fn run_schedule(
                 asset_id: asset,
                 collection_id: &collection_id,
                 authorized_until_unix: until,
-                grant_id: None,
+                grant_id: Some(grant),
                 payload: &payload,
             },
         )

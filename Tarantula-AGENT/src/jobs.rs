@@ -185,6 +185,9 @@ pub struct LocalJob {
     /// before that it has neither token nor lease.
     pub adopted: bool,
     pub schedule: Option<ScheduleRef>,
+    /// The SERVER refused to adopt the occurrence (03-T14): its result is KEPT here (never discarded,
+    /// DEC-025), flagged with this code, and not offered again. `None` for every other job.
+    pub refusal: Option<String>,
 }
 
 /// Where an occurrence of a schedule comes from.
@@ -502,10 +505,31 @@ fn decode_row(row: &sqlx::sqlite::SqliteRow) -> Option<LocalJob> {
             }),
             _ => None,
         },
+        refusal: row.try_get::<Option<String>, _>("refusal").ok()?,
     })
 }
 
-const SELECT_JOBS: &str = "SELECT job_id,asset_id,attempt,fencing_token,state,outcome,code,report,raw_artifact,normalized_artifact,sanitized_artifact,kind,origin,adopted,schedule_id,schedule_revision,scheduled_at_unix,absorbed FROM agent_jobs";
+const SELECT_JOBS: &str = "SELECT job_id,asset_id,attempt,fencing_token,state,outcome,code,report,raw_artifact,normalized_artifact,sanitized_artifact,kind,origin,adopted,schedule_id,schedule_revision,scheduled_at_unix,absorbed,refusal FROM agent_jobs";
+
+/// Collections running in this process (the capacity of the local scheduler: what is waiting for a session
+/// to be reported uses no executor).
+async fn running_count(store: &OrganizationStore) -> usize {
+    sqlx::query_scalar::<_, i64>("SELECT count(*) FROM agent_jobs WHERE state = 'started'")
+        .fetch_one(store.pool())
+        .await
+        .map_or(0, |count| usize::try_from(count).unwrap_or(0))
+}
+
+/// Jobs this AGENT holds for the SERVER's hand-outs: running, or collected and waiting to be reported. A
+/// result the SERVER refused to adopt (`refusal`) is kept but is not a job anybody waits for.
+async fn holding_count(store: &OrganizationStore) -> usize {
+    sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM agent_jobs WHERE state = 'started' OR (state = 'collected' AND refusal IS NULL)",
+    )
+    .fetch_one(store.pool())
+    .await
+    .map_or(0, |count| usize::try_from(count).unwrap_or(0))
+}
 
 async fn jobs_in(store: &OrganizationStore, states: &[&str]) -> Vec<LocalJob> {
     let sql = format!(
@@ -647,6 +671,17 @@ async fn set_adopted(store: &OrganizationStore, job_id: &str, token: u64) {
     let _ = sqlx::query("UPDATE agent_jobs SET fencing_token=?2,adopted=1,updated_at_unix=?3 WHERE job_id=?1 AND adopted=0 AND state='collected'")
         .bind(job_id)
         .bind(i64::try_from(token).unwrap_or(i64::MAX))
+        .bind(unix_now())
+        .execute(store.pool())
+        .await;
+}
+
+/// The SERVER refused to adopt the occurrence: the row, the report and the local artifacts STAY (the result
+/// was collected and is not synchronized: DEC-025), flagged so it is neither offered again nor counted.
+async fn set_refused(store: &OrganizationStore, job_id: &str, reason: &str) {
+    let _ = sqlx::query("UPDATE agent_jobs SET refusal=?2,updated_at_unix=?3 WHERE job_id=?1 AND adopted=0 AND state='collected' AND refusal IS NULL")
+        .bind(job_id)
+        .bind(reason)
         .bind(unix_now())
         .execute(store.pool())
         .await;
@@ -1132,9 +1167,12 @@ impl JobSync {
     /// The SERVER adopts the occurrences this AGENT executed from its signed package (possibly while it
     /// was absent): the claim is answered with the fencing token and the lease, and from then on the job
     /// is renewed, uploaded and closed like any other. STALE/REJECTED: it is not an occurrence this AGENT
-    /// may report (the schedule was removed, the slot is not one of the cadence...): the local copy is
-    /// dropped. Anything else (the asset has another open collection, the organization is suspended, the
-    /// database is busy) keeps the result for the next session: it is never discarded to make room.
+    /// may report (the schedule was replaced, paused or removed after the slot, the slot is not one of the
+    /// cadence, its authorizer could no longer collect...): the result is KEPT and flagged (`refusal`), not
+    /// offered again and not counted as work; nothing is discarded (DEC-025: a result that is not
+    /// synchronized is never thrown away; only a person decides what becomes of it). Anything else (the asset
+    /// has another open collection, the organization is suspended, the database is busy) keeps the result
+    /// for the next session, to be offered again.
     async fn adopt(
         &self,
         jobs: &OrgJobs,
@@ -1143,7 +1181,7 @@ impl JobSync {
     ) -> Result<(), AgentSyncError> {
         let organization = jobs.store.organization_id();
         for job in jobs_in(&jobs.store, &["collected"]).await {
-            let (false, Some(origin)) = (job.adopted, &job.schedule) else {
+            let (false, Some(origin), None) = (job.adopted, &job.schedule, &job.refusal) else {
                 continue;
             };
             send(
@@ -1169,7 +1207,14 @@ impl JobSync {
                             set_adopted(&jobs.store, &job.job_id, reply.fencing_token).await;
                         }
                         Verdict::Stale | Verdict::Rejected => {
-                            self.stop(jobs, &job, "occurrence_refused").await;
+                            set_refused(&jobs.store, &job.job_id, "occurrence_refused").await;
+                            self.inner.log.warn(
+                                "occurrence_refused_result_kept",
+                                &[
+                                    ("organization", Field::Str(organization)),
+                                    ("job", Field::Str(&job.job_id)),
+                                ],
+                            );
                         }
                         _ => {}
                     }
@@ -1202,30 +1247,24 @@ impl JobSync {
             return Ok(());
         }
         let parsed = schedule::parse(view.body());
-        let mut wanted: BTreeMap<String, u64> = BTreeMap::new();
-        for def in parsed
-            .defs
-            .iter()
-            .filter(|def| def.state == schedule::State::Active)
-        {
-            for asset in &def.assets {
-                for reference in view.credential_references(&asset.asset_id) {
-                    let revision = wanted.entry(reference.credential_id.clone()).or_default();
-                    *revision = (*revision).max(reference.secret_revision);
-                }
+        // In order of id, the ones whose copy is missing or older than the reference come FIRST and only
+        // then the limit applies: a copy that is current never takes the place of one that is not.
+        let wanted = schedule::wanted_credentials(view.body(), &parsed.defs);
+        let missing = schedule::first_missing(wanted, MAX_WARMED, |id, revision| {
+            let vault = &vault;
+            async move {
+                vault
+                    .stored_version(&id)
+                    .await
+                    .ok()
+                    .flatten()
+                    .is_some_and(|(held, _)| held >= revision)
             }
-        }
-        for (id, revision) in wanted.into_iter().take(MAX_WARMED) {
-            let current = vault
-                .stored_version(&id)
-                .await
-                .ok()
-                .flatten()
-                .is_some_and(|(held, _)| held >= revision);
-            if !current {
-                // (A refusal is not an error of the session: the copy simply does not arrive.)
-                self.fetch_credential(jobs, &id, out, input).await?;
-            }
+        })
+        .await;
+        for id in missing {
+            // (A refusal is not an error of the session: the copy simply does not arrive.)
+            self.fetch_credential(jobs, &id, out, input).await?;
         }
         Ok(())
     }
@@ -1265,14 +1304,17 @@ impl JobSync {
                 ],
             );
         }
-        let mut held = 0;
+        // The capacity is the collections RUNNING. A finished one that waits for a session (the SERVER is
+        // away, possibly for days) uses no executor: counting it would stop the AGENT after `capacity`
+        // occurrences while others are due, which is exactly the offline case this exists for.
+        let mut running = 0;
         for other in self.inner.organizations.values() {
-            held += jobs_in(&other.store, &["started", "collected"]).await.len();
+            running += running_count(&other.store).await;
         }
         let Some(room) = self
             .inner
             .capacity
-            .checked_sub(held)
+            .checked_sub(running)
             .filter(|room| *room > 0)
         else {
             return;
@@ -1282,17 +1324,26 @@ impl JobSync {
         else {
             return;
         };
-        for occurrence in due {
-            self.start_scheduled(jobs, occurrence).await;
+        if due.is_empty() {
+            return;
         }
-    }
-
-    async fn start_scheduled(&self, jobs: &OrgJobs, occurrence: schedule::Occurrence) {
-        let organization = jobs.store.organization_id();
-        let log = &self.inner.log;
+        // The package is read ONCE for the occurrences of this step (it is up to 5 MiB, hashed and decoded).
         let Ok(Some(view)) = package::load_view(&jobs.store).await else {
             return;
         };
+        for occurrence in due {
+            self.start_scheduled(jobs, occurrence, &view).await;
+        }
+    }
+
+    async fn start_scheduled(
+        &self,
+        jobs: &OrgJobs,
+        occurrence: schedule::Occurrence,
+        view: &package::PackageView,
+    ) {
+        let organization = jobs.store.organization_id();
+        let log = &self.inner.log;
         let Some(resolved) = schedule::resolve(
             view.body(),
             &occurrence.schedule_id,
@@ -1734,7 +1785,7 @@ impl JobSync {
         let held_all: usize = {
             let mut total = 0;
             for other in self.inner.organizations.values() {
-                total += jobs_in(&other.store, &["started", "collected"]).await.len();
+                total += holding_count(&other.store).await;
             }
             total
         };

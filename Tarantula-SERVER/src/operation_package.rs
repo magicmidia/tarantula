@@ -250,7 +250,38 @@ impl OperationPackages {
                     )
                 });
                 let body = match sized {
-                    Ok(body) => body,
+                    Ok(Built { bytes, withheld }) => {
+                        // 03-T14: the schedule sections did not fit and were left out (fail closed, only
+                        // them): the rest of the package is issued, and the condition is seen once per
+                        // revision (audit and log), so the administrator learns why no schedule reaches
+                        // this AGENT.
+                        if let Some(overflow) = withheld {
+                            let first: bool = sqlx::query_scalar(
+                                "SELECT tarantula.record_operation_package_schedules_withheld($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
+                            )
+                            .bind(agent.as_slice())
+                            .bind(session_epoch)
+                            .bind(organization_id)
+                            .bind(i64::try_from(revision).map_err(|_| PackageError::Unavailable)?)
+                            .bind(overflow.reason)
+                            .bind(i32::try_from(overflow.schedules).unwrap_or(i32::MAX))
+                            .bind(i32::try_from(overflow.asset_refs).unwrap_or(i32::MAX))
+                            .bind(i32::try_from(overflow.models).unwrap_or(i32::MAX))
+                            .bind(i32::try_from(overflow.zones).unwrap_or(i32::MAX))
+                            .bind(i64::try_from(overflow.bytes).unwrap_or(i64::MAX))
+                            .fetch_one(&mut *transaction)
+                            .await
+                            .map_err(unavailable)?;
+                            if first {
+                                eprintln!(
+                                    "operation package: collection schedules withheld (ceiling: {}) agent={} organization={organization_id} revision={revision}",
+                                    overflow.reason,
+                                    hex(agent)
+                                );
+                            }
+                        }
+                        bytes
+                    }
                     Err(SizeError::Other(error)) => return Err(error),
                     Err(SizeError::TooLarge { kind, body_bytes }) => {
                         // Nothing is issued, but the condition is recorded (once per revision) so an
@@ -487,6 +518,10 @@ impl Snapshot {
         Ok(())
     }
 
+    /// The serialized body. The collection-schedule sections are the ONLY ones that may be left out: over
+    /// one of their ceilings (or over the body ceiling because of them) they go out EMPTY, which the AGENT
+    /// reads as "no schedule" (it stops them: fail closed) while the assets, status schedules, host keys
+    /// and credentials of the same package stay valid. `Built::withheld` says why.
     fn into_body(
         self,
         agent: &[u8; AGENT_ID_LEN],
@@ -498,20 +533,20 @@ impl Snapshot {
             schedules::ScheduleSnapshot,
             std::collections::BTreeMap<String, Vec<u8>>,
         )>,
-    ) -> Result<Vec<u8>, SizeError> {
+    ) -> Result<Built, SizeError> {
         let invalid = |_| SizeError::Other(PackageError::Unavailable);
+        let mut withheld = None;
         let sections = match schedule_sections {
-            Some((documents, models)) => Some(documents.into_sections(&models).map_err(
-                |error| match error {
-                    schedules::SectionsError::TooLarge => SizeError::TooLarge {
-                        kind: "items",
-                        body_bytes: 0,
-                    },
-                    schedules::SectionsError::Invalid => {
-                        SizeError::Other(PackageError::Unavailable)
-                    }
-                },
-            )?),
+            Some((documents, models)) => match documents.into_sections(&models) {
+                Ok(sections) => Some(sections),
+                Err(schedules::SectionsError::TooLarge(overflow)) => {
+                    withheld = Some(overflow);
+                    None
+                }
+                Err(schedules::SectionsError::Invalid) => {
+                    return Err(SizeError::Other(PackageError::Unavailable));
+                }
+            },
             None => None,
         };
         let expiration_policy = match self.expiration_policy.as_str() {
@@ -519,7 +554,19 @@ impl Snapshot {
             "organization" => ExpirationPolicy::Organization,
             _ => return Err(SizeError::Other(PackageError::Unavailable)),
         };
-        let body = OperationPackageBody {
+        let held_back = sections.as_ref().map(|sections| schedules::Overflow {
+            reason: "bytes",
+            schedules: sections.entries.len(),
+            asset_refs: sections
+                .entries
+                .iter()
+                .map(|entry| entry.assets.len())
+                .sum(),
+            models: sections.models.len(),
+            zones: sections.zones.len(),
+            bytes: 0,
+        });
+        let mut body = OperationPackageBody {
             agent_instance_id: agent.to_vec(),
             organization_id: organization_id.as_bytes().to_vec(),
             package_revision: revision,
@@ -594,15 +641,33 @@ impl Snapshot {
                 .unwrap_or_default(),
             schedule_zones: sections.map(|sections| sections.zones).unwrap_or_default(),
         };
-        let bytes = encode_body(&body);
+        let mut bytes = encode_body(&body);
+        if bytes.len() > MAX_BODY_BYTES
+            && let Some(mut overflow) = held_back
+        {
+            // Too big WITH the schedule sections: leave them out and see whether the rest fits.
+            overflow.bytes = bytes.len();
+            body.collection_schedules.clear();
+            body.schedule_models.clear();
+            body.schedule_zones.clear();
+            bytes = encode_body(&body);
+            withheld = Some(overflow);
+        }
         if bytes.len() > MAX_BODY_BYTES {
             return Err(SizeError::TooLarge {
                 kind: "bytes",
                 body_bytes: bytes.len(),
             });
         }
-        Ok(bytes)
+        Ok(Built { bytes, withheld })
     }
+}
+
+/// A serialized body and, when the schedule sections had to be left out, which ceiling broke.
+#[derive(Debug)]
+struct Built {
+    bytes: Vec<u8>,
+    withheld: Option<schedules::Overflow>,
 }
 
 #[cfg(test)]
@@ -636,7 +701,8 @@ mod tests {
         let agent = [7_u8; AGENT_ID_LEN];
         let bytes = snapshot("organization")
             .into_body(&agent, "org-a", 5, 100, 200, None)
-            .expect("body");
+            .expect("body")
+            .bytes;
         let body =
             tarantula_contracts::operation_package::codec::decode_body(&bytes).expect("decode");
         assert_eq!(body.agent_instance_id, agent);
@@ -670,27 +736,24 @@ mod tests {
         ));
     }
 
-    #[test]
-    fn a_snapshot_within_every_item_cap_but_over_the_byte_ceiling_is_too_large() {
-        // Every section exactly at its cap, with identifiers of the maximum length: the item caps pass
-        // and the BYTE ceiling is what refuses (the body is never signed or stored).
-        let id = "a".repeat(64);
-        let full = Snapshot {
+    /// Every section exactly at its cap, with identifiers of the maximum length.
+    fn full_snapshot(id: &str, host_keys: usize) -> Snapshot {
+        Snapshot {
             binding_revision: 1,
             expiration_policy: "organization".to_owned(),
             telnet_organization_enabled: true,
             assets: (0..MAX_ASSETS)
                 .map(|_| SnapshotAsset {
-                    asset_id: id.clone(),
-                    site_id: id.clone(),
+                    asset_id: id.to_owned(),
+                    site_id: id.to_owned(),
                     telnet_asset_enabled: true,
                 })
                 .collect(),
             status_schedules: (0..MAX_STATUS_SCHEDULES)
                 .map(|_| SnapshotSchedule {
-                    schedule_id: id.clone(),
+                    schedule_id: id.to_owned(),
                     revision: 1,
-                    asset_id: id.clone(),
+                    asset_id: id.to_owned(),
                     host: "255.255.255.255".to_owned(),
                     port: 65_535,
                     interval_seconds: 60,
@@ -700,9 +763,9 @@ mod tests {
                     status: "active".to_owned(),
                 })
                 .collect(),
-            host_keys: (0..MAX_HOST_KEYS)
+            host_keys: (0..host_keys)
                 .map(|_| SnapshotHostKey {
-                    asset_id: id.clone(),
+                    asset_id: id.to_owned(),
                     algorithm: "ecdsa-sha2-nistp256".to_owned(),
                     fingerprint: format!("SHA256:{}", "A".repeat(43)),
                     state: "approved".to_owned(),
@@ -711,18 +774,25 @@ mod tests {
                 .collect(),
             credentials: (0..MAX_CREDENTIAL_REFERENCES)
                 .map(|_| SnapshotCredential {
-                    asset_id: id.clone(),
-                    credential_id: id.clone(),
+                    asset_id: id.to_owned(),
+                    credential_id: id.to_owned(),
                     priority: 1,
                     secret_revision: 1,
                     expires_at_unix_seconds: 1_900_000_000,
                 })
                 .collect(),
-        };
-        assert!(full.check_limits().is_ok());
-        // 03-T14: the collection schedules at their own caps as well (300 entries, 6 000 asset
-        // references, 16 models of 48 KiB, 16 zones of 128 transitions), identifiers at 64 characters.
-        let model_hash = "ab".repeat(32);
+        }
+    }
+
+    /// 03-T14: the collection schedules at their own caps as well (300 entries, 6 000 asset references,
+    /// 16 models of 48 KiB, 16 zones of 128 transitions), identifiers at 64 characters.
+    fn full_schedules(
+        id: &str,
+    ) -> (
+        schedules::ScheduleSnapshot,
+        std::collections::BTreeMap<String, Vec<u8>>,
+    ) {
+        let model_hash = format!("{:064x}", 0);
         let documents: schedules::ScheduleSnapshot = serde_json::from_value(serde_json::json!({
             "schedules": (0..300).map(|_| serde_json::json!({
                 "schedule_id": id, "revision": 1, "kind": "config", "state": "active",
@@ -743,13 +813,85 @@ mod tests {
         let models = (0..16)
             .map(|index| (format!("{index:064x}"), vec![0x7b_u8; 48 * 1024]))
             .collect();
+        (documents, models)
+    }
+
+    #[test]
+    fn schedule_sections_over_the_byte_ceiling_are_left_out_and_the_rest_of_the_package_stays() {
+        let id = "a".repeat(64);
+        let full = full_snapshot(&id, MAX_HOST_KEYS);
+        assert!(full.check_limits().is_ok());
         let agent = [7_u8; AGENT_ID_LEN];
-        match full.into_body(&agent, &id, 1, 100, 200, Some((documents, models))) {
+        // The control: without the schedule sections the rest of the package fits and carries them all.
+        let alone = full_snapshot(&id, MAX_HOST_KEYS)
+            .into_body(&agent, &id, 1, 100, 200, None)
+            .expect("the package without schedules fits");
+        assert!(alone.withheld.is_none());
+        assert!(alone.bytes.len() <= MAX_BODY_BYTES);
+        // With them it does not: the schedule sections go out EMPTY, the body fits, and the reason is named.
+        let built = full
+            .into_body(&agent, &id, 1, 100, 200, Some(full_schedules(&id)))
+            .expect("the package is issued without the schedule sections");
+        let overflow = built.withheld.expect("the schedule sections were left out");
+        assert_eq!(overflow.reason, "bytes");
+        assert!(overflow.bytes > MAX_BODY_BYTES);
+        let body = tarantula_contracts::operation_package::codec::decode_body(&built.bytes)
+            .expect("decode");
+        assert!(
+            body.collection_schedules.is_empty()
+                && body.schedule_models.is_empty()
+                && body.schedule_zones.is_empty()
+        );
+        assert_eq!(body.assets.len(), MAX_ASSETS);
+        assert_eq!(body.status_schedules.len(), MAX_STATUS_SCHEDULES);
+        assert_eq!(body.host_keys.len(), MAX_HOST_KEYS);
+        assert_eq!(body.credentials.len(), MAX_CREDENTIAL_REFERENCES);
+        assert_eq!(
+            built.bytes, alone.bytes,
+            "the same bytes as the package without schedules"
+        );
+    }
+
+    #[test]
+    fn a_package_over_the_byte_ceiling_without_the_schedule_sections_is_still_too_large() {
+        // What does not belong to the schedules is not left out: the package is refused as before (the
+        // item caps pass; the BYTE ceiling is what refuses; the body is never signed or stored).
+        let id = "a".repeat(64);
+        let agent = [7_u8; AGENT_ID_LEN];
+        let over = full_snapshot(&id, 3 * MAX_HOST_KEYS);
+        match over.into_body(&agent, &id, 1, 100, 200, Some(full_schedules(&id))) {
             Err(SizeError::TooLarge { kind, body_bytes }) => {
                 assert_eq!(kind, "bytes");
                 assert!(body_bytes > MAX_BODY_BYTES);
             }
             other => panic!("expected the byte ceiling, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn schedule_sections_over_an_item_ceiling_are_left_out_not_the_package() {
+        let id = "a".repeat(64);
+        let agent = [7_u8; AGENT_ID_LEN];
+        // 17 distinct models of the active entries: over the ceiling of 16.
+        let (_, models) = full_schedules(&id);
+        let documents: schedules::ScheduleSnapshot = serde_json::from_value(serde_json::json!({
+            "schedules": (0..=16).map(|index| serde_json::json!({
+                "schedule_id": format!("s{index}"), "revision": 1, "kind": "config", "state": "active",
+                "model_sha256": format!("{index:064x}"), "flow": "f", "cadence": "interval",
+                "cron_expression": "", "time_zone": "", "interval_seconds": 3600, "anchor_unix": 0,
+                "starts_unix": 0, "ends_unix": 0, "effective_from_unix": 0, "authorized_until_unix": 1_900_000_000,
+                "assets": [{"asset_id": "a", "rest_tls_sha256": ""}],
+            })).collect::<Vec<_>>(),
+            "models": [], "zones": [],
+        }))
+        .expect("document");
+        let built = snapshot("organization")
+            .into_body(&agent, "org-a", 1, 100, 200, Some((documents, models)))
+            .expect("the package is issued");
+        assert_eq!(built.withheld.expect("withheld").reason, "models");
+        let body = tarantula_contracts::operation_package::codec::decode_body(&built.bytes)
+            .expect("decode");
+        assert!(body.collection_schedules.is_empty());
+        assert_eq!(body.assets.len(), 1, "the rest of the package is there");
     }
 }

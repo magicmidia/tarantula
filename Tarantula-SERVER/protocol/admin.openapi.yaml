@@ -3804,8 +3804,14 @@ paths:
       description: >-
         The act of the administrator IS the authorization of the schedule: `valid_for_seconds` is explicit
         (3600 to 31536000) and no longer than the maximum of the organization (`422 authorization_too_long`
-        with `max_authorization_seconds`); it is never inherited from a grant of an operator and no write
-        operation is schedulable (the kinds are `config` and `facts`). Name exactly one of `asset_id` or
+        with `max_authorization_seconds`); no write operation is schedulable (the kinds are `config` and
+        `facts`). Collecting is operating equipment (DEC-126 #4): besides `schedule.manage` the administrator
+        needs a `collection.run` grant of their own, issued by ANOTHER administrator, that covers EVERY asset
+        the target names today, for every role (the global administrator included, through a vinculo of its own):
+        no grant is `403`, before the body is read, and a schedule whose target is not covered is `403` and
+        creates nothing. An authorizer that is removed, demoted or suspended, a suspended organization and a
+        grant that is revoked or ends stop the future occurrences (the package stops carrying the schedule and
+        the SERVER does not adopt what the AGENT ran after that); work already accepted goes on (DEC-071). Name exactly one of `asset_id` or
         `filter` (site, tag and model; every field that is set must match; `exactly_one_of_asset_id_or_filter`).
         The expression is cron of five fields in an IANA zone (`errors.cadence.expression` = `cron_invalid` or
         `cron_never_fires`, `errors.cadence.time_zone` = `time_zone_invalid` or `time_zone_unknown`) or a fixed
@@ -3813,8 +3819,10 @@ paths:
         before the change gives, one that exists twice (autumn) runs once, the first time. The model is
         named by its SHA-256 and the flow needs the capability of the kind (`422 model_not_found`,
         `model_invalid`, `flow_not_collectable`, `no_collect_flow`); an unknown asset is
-        `422 asset_not_found`; an organization holds at most 300 schedules that are not removed
-        (`409 too_many_schedules`). Revision 1; the `ETag` names it.
+        `422 asset_not_found`. What one operation package carries bounds the organization (`409`): at most 300
+        schedules, the removed ones of the last 60 days included (`too_many_schedules`), 16 distinct models of
+        the active ones (`too_many_models`) and 16 distinct time zones of the active cron ones
+        (`too_many_time_zones`); all with `limit`. Revision 1; the `ETag` names it.
       security: [{ bearerAuth: [] }]
       parameters:
         - { $ref: '#/components/parameters/IdempotencyKey' }
@@ -3870,7 +3878,10 @@ paths:
       summary: Replace the definition and renew the authorization (administrators; 03-T14)
       description: >-
         A NEW revision with the whole definition (the kind cannot change: `errors.kind = cannot_change`) and a
-        new authorization by the administrator who makes it (`valid_for_seconds`, bounded as in creation). `If-Match`
+        new authorization by the administrator who makes it (`valid_for_seconds`, bounded as in creation), under
+        the same rule as creation: a `collection.run` grant of their own, issued by another administrator, that
+        covers every asset of the target (`403` otherwise, before the body is read), and the ceilings of one
+        package (`409 too_many_models`, `too_many_time_zones`, `too_many_schedules`). `If-Match`
         names the current revision (`412` otherwise: a revision is exactly the next one, the database refuses
         a regressive or gapped one); a removed schedule is final (`409 schedule_removed`). The phase of an
         interval is kept while the interval is. A status schedule is changed through its own endpoints
@@ -3907,9 +3918,11 @@ paths:
       summary: Remove a schedule with a final tombstone revision (administrators; 03-T14)
       description: >-
         The schedule is never deleted: a tombstone revision (`state: removed`) is recorded, its id is never
-        reused and the history of its executions stays. The operation package tells the AGENTs for 60 days;
-        an AGENT away keeps running the revision it has until that revision's authorization ends or it
-        reconnects. Removing a removed schedule is `409 schedule_removed`.
+        reused and the history of its executions stays. The operation package tells the AGENTs for 60 days; an
+        AGENT away keeps running the revision it has until that revision's authorization ends or it reconnects,
+        but the SERVER adopts only what came due before the tombstone was made (a later slot is `superseded`: the
+        AGENT keeps the result, flagged). Needs no grant (stopping is never refused). Removing a removed
+        schedule is `409 schedule_removed`.
       security: [{ bearerAuth: [] }]
       parameters:
         - { $ref: '#/components/parameters/IdempotencyKey' }
@@ -3940,7 +3953,8 @@ paths:
       summary: Pause a schedule with a new revision that keeps the authorization (administrators; 03-T14)
       description: >-
         Pausing an already paused schedule records nothing. A paused schedule is not run (`409 schedule_paused`)
-        and the AGENT stops materializing it once it receives the revision.
+        and the AGENT stops materializing it once it receives the revision; the SERVER adopts only the slots
+        that came due before the pause was made. Needs no grant (stopping is never refused).
       security: [{ bearerAuth: [] }]
       parameters:
         - { $ref: '#/components/parameters/IdempotencyKey' }
@@ -3970,9 +3984,12 @@ paths:
       operationId: resumeSchedule
       summary: Resume a paused schedule, optionally renewing its authorization (administrators; 03-T14)
       description: >-
-        Without a body the authorization the revision has is kept; if it has ended, `422 authorization_expired`
-        asks for `valid_for_seconds`, which records a new authorization by the administrator (bounded as in
-        creation). Resuming an active schedule records nothing.
+        Without a body the authorization the revision has is kept (it needs no grant: the authorizer's own
+        standing still decides at run time); if it has ended, `422 authorization_expired` asks for
+        `valid_for_seconds`, which records a new authorization by the administrator (bounded as in creation) and
+        needs the grant of that administrator, as creation does (`403`). A resume can bring a model or a time zone
+        back into the active set: `409 too_many_models` or `too_many_time_zones` over the ceilings of one package.
+        Resuming an active schedule records nothing.
       security: [{ bearerAuth: [] }]
       parameters:
         - { $ref: '#/components/parameters/IdempotencyKey' }
@@ -4009,8 +4026,12 @@ paths:
       summary: Run a schedule now, one collection job per target asset (administrators; 03-T14)
       description: >-
         Needs an ACTIVE schedule whose authorization is in force (`409 schedule_paused`, `schedule_removed`,
-        `422 authorization_expired`). The jobs are created as the administrator who asks (`requested_by`), with
-        the schedule's authorization (no grant is read or needed) and live until it ends, at most a day; they wait
+        `422 authorization_expired`). Running is operating equipment (DEC-126 #4): besides `schedule.manage`
+        the administrator who asks needs a `collection.run` grant of their own (issued by another administrator)
+        that covers EVERY asset of the target, in an ACTIVE organization (`403` otherwise, nothing is created; a
+        global administrator needs a vinculo of its own and the grant, and a suspended organization refuses
+        everybody). The jobs are created as that administrator (`requested_by`) under that grant (`grant_id`) and
+        live until the schedule's authorization or the grant ends, at most a day; they wait
         for the AGENT that serves each asset like any other collection (see `getCollection`). Assets with an open
         collection are left out (`409 nothing_to_collect` when none is left, with the counts), a schedule that
         matches more than 200 assets is `422 batch_too_large`, one that matches none `422 no_assets_match`.

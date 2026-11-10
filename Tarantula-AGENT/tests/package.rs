@@ -72,6 +72,9 @@ struct Spec {
     schedules: Vec<StatusScheduleAssignment>,
     keys: Vec<HostKeyEntry>,
     credentials: Vec<CredentialReference>,
+    /// 03-T14: the collection schedules the package carries (and the models they name).
+    collection_schedules: Vec<tarantula_contracts::agent_session::CollectionScheduleEntry>,
+    schedule_models: Vec<tarantula_contracts::agent_session::ScheduleModel>,
 }
 
 fn asset(id: &str) -> AssetAssignment {
@@ -139,6 +142,8 @@ impl Spec {
             schedules: Vec::new(),
             keys: Vec::new(),
             credentials: Vec::new(),
+            collection_schedules: Vec::new(),
+            schedule_models: Vec::new(),
         }
     }
 
@@ -156,6 +161,8 @@ impl Spec {
             status_schedules: self.schedules.clone(),
             host_keys: self.keys.clone(),
             credentials: self.credentials.clone(),
+            collection_schedules: self.collection_schedules.clone(),
+            schedule_models: self.schedule_models.clone(),
             ..Default::default()
         })
     }
@@ -1267,6 +1274,96 @@ async fn an_address_that_is_removed_and_comes_back_or_an_asset_that_is_deactivat
         .expect("installs without it");
     assert_eq!(installed.schedules_rejected, 1);
     assert_eq!(run(600).await, 0);
+}
+
+/// 03-T14, review: collection schedules over the ceilings of THEIR sections do not cost the package. The
+/// schedules are not valid (fail closed, only them); the assets, the status schedules, the keys and the
+/// credential references of the same package are installed and work.
+#[tokio::test]
+async fn collection_schedules_over_their_ceilings_never_reject_the_rest_of_the_package() {
+    use tarantula_contracts::{
+        agent_session::{CollectionScheduleEntry, ScheduleModel},
+        operation_package::{MAX_COLLECTION_SCHEDULES, MAX_SCHEDULE_MODELS},
+    };
+    let entry = |index: usize, model: usize| CollectionScheduleEntry {
+        schedule_id: format!("s{index}"),
+        revision: 1,
+        kind: "config".into(),
+        state: "active".into(),
+        model_sha256: vec![model as u8; 32],
+        flow: "dump".into(),
+        cadence: "interval".into(),
+        interval_seconds: 3_600,
+        effective_from_unix_seconds: NOW - 100,
+        authorized_until_unix_seconds: NOW + 30 * DAY,
+        assets: vec![tarantula_contracts::agent_session::ScheduleAssetRef {
+            asset_id: "asset-1".into(),
+            rest_tls_sha256: Vec::new(),
+        }],
+        ..CollectionScheduleEntry::default()
+    };
+    let models = |count: usize| -> Vec<ScheduleModel> {
+        (0..count)
+            .map(|model| ScheduleModel {
+                sha256: vec![model as u8; 32],
+                canonical: b"{}".to_vec(),
+            })
+            .collect()
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let store = store(dir.path(), ORG).await;
+    // The control: at the ceilings the package installs and its schedules are valid.
+    let mut at_the_limit = Spec::new(1);
+    at_the_limit.schedules = vec![schedule(
+        "s-status",
+        1,
+        "asset-1",
+        "127.0.0.1:9".parse().unwrap(),
+        NOW + 30 * DAY,
+    )];
+    at_the_limit.collection_schedules =
+        (0..MAX_COLLECTION_SCHEDULES).map(|i| entry(i, 0)).collect();
+    at_the_limit.schedule_models = models(1);
+    deliver(&store, &at_the_limit).await.expect("installs");
+    let view = load_view(&store).await.unwrap().unwrap();
+    assert_eq!(
+        tarantula_agent::schedule::parse(view.body()).defs.len(),
+        MAX_COLLECTION_SCHEDULES
+    );
+    // One schedule over the ceiling, and 17 distinct models: each package still INSTALLS ...
+    let mut revision = 1;
+    for (label, mut over) in [
+        ("301 schedules", {
+            let mut spec = at_the_limit.clone();
+            spec.collection_schedules = (0..=MAX_COLLECTION_SCHEDULES)
+                .map(|i| entry(i, 0))
+                .collect();
+            spec
+        }),
+        ("17 models", {
+            let mut spec = at_the_limit.clone();
+            spec.collection_schedules = (0..=MAX_SCHEDULE_MODELS).map(|i| entry(i, i)).collect();
+            spec.schedule_models = models(MAX_SCHEDULE_MODELS + 1);
+            spec
+        }),
+    ] {
+        revision += 1;
+        over.revision = revision;
+        let installed = deliver_installed(&store, &over, NOW)
+            .await
+            .unwrap_or_else(|error| panic!("{label}: the package was refused: {error:?}"));
+        assert_eq!(installed.revision, revision, "{label}");
+        // ... with its assets and its status schedule in force, and none of the collection schedules.
+        let view = load_view(&store).await.unwrap().unwrap();
+        assert_eq!(held_revision(&store).await.unwrap(), revision, "{label}");
+        assert!(view.is_assigned("asset-1"), "{label}");
+        assert!(
+            tarantula_agent::schedule::parse(view.body())
+                .defs
+                .is_empty(),
+            "{label}: no collection schedule is valid over a ceiling"
+        );
+    }
 }
 
 #[tokio::test]

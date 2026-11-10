@@ -12,7 +12,7 @@ mod schedule_support;
 
 use axum::http::StatusCode;
 use collection_support::{Channel, doc, hex, serve_asset, sha, success_payload};
-use org_fixture::key;
+use org_fixture::{Person, key};
 use ring::signature::{ED25519, UnparsedPublicKey};
 use schedule_support::{Scene, next_run, path, quoted, scene};
 use serde_json::{Value, json};
@@ -519,13 +519,31 @@ async fn direct_schedule(
     valid_for: i64,
     ends_in: Option<i64>,
 ) -> (String, i64) {
-    let mut tx = s.env.owner_as(&s.admin.id).await;
+    direct_schedule_as(
+        s, &s.admin, kind, model, flow, asset, slot_in, valid_for, ends_in,
+    )
+    .await
+}
+
+/// The same, authorized by `who` (an administrator of the organization).
+async fn direct_schedule_as(
+    s: &Scene,
+    who: &Person,
+    kind: &str,
+    model: &[u8; 32],
+    flow: &str,
+    asset: &str,
+    slot_in: i64,
+    valid_for: i64,
+    ends_in: Option<i64>,
+) -> (String, i64) {
+    let mut tx = s.env.owner_as(&who.id).await;
     let id: String = sqlx::query_scalar(
         "INSERT INTO tarantula.schedules(organization_id,kind,created_by) VALUES ($1,$2,$3) RETURNING id",
     )
     .bind(&s.org)
     .bind(kind)
-    .bind(&s.admin.id)
+    .bind(&who.id)
     .fetch_one(&mut *tx)
     .await
     .expect("schedule");
@@ -540,7 +558,7 @@ async fn direct_schedule(
     .bind(slot_in as f64)
     .bind(valid_for as f64)
     .bind(ends_in.map(|seconds| seconds as f64))
-    .bind(&s.admin.id)
+    .bind(&who.id)
     .fetch_one(&mut *tx)
     .await
     .expect("revision");
@@ -967,29 +985,124 @@ async fn a_slot_outside_the_window_or_the_authorization_of_its_revision_is_refus
     assert_eq!(s.claim(&ended, 1, &asset, slot).await, ClaimReply::Stale);
 }
 
+/// How many jobs the asset has (an adoption creates one).
+async fn jobs_of(s: &Scene, asset: &str) -> i64 {
+    s.one(
+        "SELECT count(*) FROM tarantula.jobs WHERE asset_id=$1",
+        &[asset],
+    )
+    .await
+}
+
+async fn refusals(s: &Scene, reason: &str) -> usize {
+    s.env
+        .audit(&s.org)
+        .await
+        .iter()
+        .filter(|(action, details)| {
+            action == "schedule.occurrence_refused" && details["reason"] == reason
+        })
+        .count()
+}
+
+/// M2: precedence in the immutable trail. The most recent revision wins: a slot that came due BEFORE the
+/// next revision (a pause, a removal, a replacement) was made still counts, and one that comes due AFTER
+/// it belongs to that revision, so the old revision cannot bring the schedule back by being claimed.
 #[tokio::test]
-async fn only_a_revision_that_was_active_can_be_claimed_and_an_old_one_stays_claimable_until_it_expires()
- {
+async fn a_slot_after_the_next_revision_is_made_is_refused_and_one_before_it_still_counts() {
     let Some(s) = scene().await else { return };
-    let asset = s.asset().await;
-    let created = s.create(s.interval(&asset, 60)).await;
-    let id = created["id"].as_str().unwrap().to_owned();
-    let slot = next_run(&created);
-    // Revision 2 is a pause: the AGENT that has not heard of it still runs revision 1, which is
-    // accepted until the authorization of that revision ends (the removal of a schedule at the centre
-    // does not reach an AGENT that is away); revision 2 itself has no occurrences.
-    let (status, paused) = s.act("POST", &id, "/pause", 1, Value::Null).await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(paused["revision"], 2);
-    assert_eq!(
-        s.claim(&id, 2, &asset, slot).await,
-        ClaimReply::Stale,
-        "a paused revision has no occurrences"
-    );
+    // Three schedules with their first slot one second from now; an interval of a minute.
+    let mut made = Vec::new();
+    for _ in 0..3 {
+        let asset = s.asset().await;
+        let (id, slot) = direct_schedule(
+            &s,
+            "config",
+            &s.config_model,
+            "dump",
+            &asset,
+            1,
+            3_600,
+            None,
+        )
+        .await;
+        made.push((id, asset, slot));
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(2_500)).await;
+    let (pause_id, pause_asset, pause_slot) = made[0].clone();
+    let (remove_id, remove_asset, remove_slot) = made[1].clone();
+    let (replace_id, replace_asset, replace_slot) = made[2].clone();
+    // The control: before anything is made, the second slot is adoptable (a good claim exists).
     assert!(matches!(
-        s.claim(&id, 1, &asset, slot).await,
+        s.claim(&pause_id, 1, &pause_asset, pause_slot + 60).await,
         ClaimReply::Adopted { .. }
     ));
+    // Revision 2 of each: a pause, a removal, a replacement that is itself active.
+    assert_eq!(
+        s.act("POST", &pause_id, "/pause", 1, Value::Null).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        s.act("DELETE", &remove_id, "", 1, Value::Null).await.0,
+        StatusCode::OK
+    );
+    let (status, replaced) = s
+        .act("PUT", &replace_id, "", 1, s.interval(&replace_asset, 60))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{replaced}");
+    assert_eq!(replaced["state"], "active");
+    // Before the revision 2 was made: the first slot still counts, for all three, even claimed afterwards.
+    for (id, asset, slot) in [
+        (&remove_id, &remove_asset, remove_slot),
+        (&replace_id, &replace_asset, replace_slot),
+    ] {
+        assert!(
+            matches!(
+                s.claim(id, 1, asset, slot).await,
+                ClaimReply::Adopted { .. }
+            ),
+            "a slot that came due before the next revision still counts"
+        );
+    }
+    // The one adopted BEFORE the pause is accepted work: asked again it is the same job (DEC-071), even
+    // though the schedule is paused now.
+    assert!(matches!(
+        s.claim(&pause_id, 1, &pause_asset, pause_slot + 60).await,
+        ClaimReply::Adopted { token: 1, .. }
+    ));
+    // After the revision 2 was made: the next slot (and any later one) is not revision 1's any more.
+    // Each is refused as `superseded`, creates no job and does not bring the schedule back.
+    let before = (
+        jobs_of(&s, &remove_asset).await,
+        jobs_of(&s, &replace_asset).await,
+    );
+    for (id, asset, slot) in [
+        (&remove_id, &remove_asset, remove_slot),
+        (&replace_id, &replace_asset, replace_slot),
+    ] {
+        assert_eq!(
+            s.claim(id, 1, asset, slot + 60).await,
+            ClaimReply::Stale,
+            "the slot after the next revision belongs to the next revision"
+        );
+    }
+    assert_eq!(
+        (
+            jobs_of(&s, &remove_asset).await,
+            jobs_of(&s, &replace_asset).await
+        ),
+        before,
+        "no job was created for them"
+    );
+    assert_eq!(refusals(&s, "superseded").await, 2);
+    // The control that the refusal is the successor and nothing else: the pause was claimed before it and
+    // its own revision (paused) has no occurrences; the removed one stays removed.
+    assert_eq!(
+        s.claim(&pause_id, 2, &pause_asset, pause_slot + 60).await,
+        ClaimReply::Stale
+    );
+    assert_eq!(s.get(&remove_id).await["state"], "removed");
+    assert_eq!(s.get(&pause_id).await["state"], "paused");
 }
 
 #[tokio::test]
@@ -1296,7 +1409,7 @@ async fn facts_are_stored_with_the_last_observation_winning_and_no_configuration
 // ---------------------------------------------------------------------------------------------
 
 #[tokio::test]
-async fn running_now_creates_the_jobs_as_the_administrator_without_any_grant_of_an_operator() {
+async fn running_now_creates_the_jobs_as_the_administrator_under_the_grant_of_that_administrator() {
     let Some(s) = scene().await else { return };
     let asset = s.asset().await;
     let created = s
@@ -1344,9 +1457,10 @@ async fn running_now_creates_the_jobs_as_the_administrator_without_any_grant_of_
     let made = job(&s, &job_id).await.unwrap();
     assert_eq!(made.kind, "facts.collect");
     assert_eq!(made.requested_by.as_deref(), Some(s.admin.id.as_str()));
-    assert!(
-        made.grant.is_none(),
-        "the schedule's authorization, not a grant"
+    assert_eq!(
+        made.grant.as_deref(),
+        Some(s.admin_grant.as_str()),
+        "the job is accepted under the grant of the administrator who ran it, not under an operator's"
     );
     // Repeating the request with the same key is the same receipt and creates nothing.
     let (status, _, again) = s
@@ -1757,13 +1871,10 @@ async fn organizations_do_not_reach_each_others_schedules_by_any_door() {
         .unwrap()
         .to_owned();
     let other_org = s.env.org("sched-iso").await;
-    let other_admin = s
-        .env
-        .person(
-            "sched-iso-admin",
-            Some((&other_org, "organization_administrator")),
-        )
-        .await;
+    // (An administrator of the other organization WITH its own grant: the refusals below are about the
+    // organization, not about a missing grant.)
+    let (other_admin, _) =
+        schedule_support::authorizer(&s.env, &other_org, "sched-iso-admin").await;
     // By the API, with the identifiers of this organization under the other's path: 404, nothing changes.
     for (method, tail) in [
         ("GET", ""),
@@ -1866,4 +1977,613 @@ async fn organizations_do_not_reach_each_others_schedules_by_any_door() {
         0
     );
     let _ = (Cadence::interval(60, 0), ZoneRules::utc());
+}
+
+// ---------------------------------------------------------------------------------------------
+// (b) The authorizer lapses: the FUTURE occurrences stop, the accepted work goes on
+// ---------------------------------------------------------------------------------------------
+
+fn has_entry(snapshot: &Option<Value>, schedule: &str) -> bool {
+    snapshot.as_ref().is_some_and(|document| {
+        document["schedules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|entry| entry["schedule_id"] == schedule)
+    })
+}
+
+/// Closes the job of an adopted occurrence like the AGENT does (artifacts, then the report).
+async fn close_adopted(s: &Scene, asset: &str, occurrence: &str, label: &str) -> Reply {
+    let document = doc(label);
+    commit_artifacts(s, occurrence, 1, &document).await;
+    let report = success_payload(
+        asset,
+        occurrence,
+        1,
+        common::now() as i64,
+        &s.config_model,
+        &document,
+    );
+    finish(
+        s,
+        occurrence,
+        1,
+        Outcome::Completed,
+        "collected",
+        Some(&report),
+    )
+    .await
+}
+
+use schedule_support::{global_with_grant, revoke_grant};
+
+#[tokio::test]
+async fn the_future_occurrences_stop_when_the_authorizer_lapses_and_the_accepted_one_goes_on() {
+    let Some(s) = scene().await else { return };
+    let causes = [
+        "grant_revoked",
+        "membership_revoked",
+        "demoted",
+        "user_suspended",
+    ];
+    struct Case {
+        cause: &'static str,
+        who: Person,
+        grant: String,
+        id: String,
+        asset: String,
+        slot: i64,
+    }
+    let mut cases = Vec::new();
+    for cause in causes {
+        let (who, grant) =
+            schedule_support::authorizer(&s.env, &s.org, &format!("lapse-{cause}")).await;
+        let asset = s.asset().await;
+        // The first slot is one second ahead; the interval is a minute.
+        let (id, slot) = direct_schedule_as(
+            &s,
+            &who,
+            "config",
+            &s.config_model,
+            "dump",
+            &asset,
+            1,
+            3_600,
+            None,
+        )
+        .await;
+        // The control: while the authorizer holds everything, the AGENT is given the schedule.
+        let given = snapshot(&s, &s.agent).await;
+        assert!(has_entry(&given, &id), "{cause}: served before the lapse");
+        assert_eq!(
+            assets_of(entry(given.as_ref().unwrap(), &id)),
+            vec![asset.clone()]
+        );
+        cases.push(Case {
+            cause,
+            who,
+            grant,
+            id,
+            asset,
+            slot,
+        });
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(2_500)).await;
+    // The first occurrence of each is ACCEPTED before anything lapses: a durable job under token 1.
+    for case in &cases {
+        assert!(
+            matches!(
+                s.claim(&case.id, 1, &case.asset, case.slot).await,
+                ClaimReply::Adopted { token: 1, .. }
+            ),
+            "{}: accepted before the lapse",
+            case.cause
+        );
+    }
+    // Now each authorizer lapses in its own way.
+    for case in &cases {
+        match case.cause {
+            "grant_revoked" => revoke_grant(&s, &case.grant).await,
+            "membership_revoked" => {
+                s.env
+                    .change_link(
+                        &case.who.id,
+                        &s.org,
+                        "organization_administrator",
+                        "revoked",
+                    )
+                    .await;
+            }
+            "demoted" => {
+                s.env
+                    .change_link(&case.who.id, &s.org, "operator", "active")
+                    .await;
+            }
+            _ => s.env.set_user_status(&case.who.id, "suspended").await,
+        }
+    }
+    for case in &cases {
+        let cause = case.cause;
+        // The AGENT is not given the schedule at its next package: it stops.
+        let given = snapshot(&s, &s.agent).await;
+        assert!(!has_entry(&given, &case.id), "{cause}: still served");
+        // The NEXT occurrence is not adopted and creates nothing.
+        assert_eq!(
+            s.claim(&case.id, 1, &case.asset, case.slot + 60).await,
+            ClaimReply::Stale,
+            "{cause}: the next occurrence must not go out"
+        );
+        assert_eq!(
+            jobs_of(&s, &case.asset).await,
+            1,
+            "{cause}: only the accepted job"
+        );
+        // The accepted one is the same job when asked again (DEC-071) ...
+        assert!(
+            matches!(
+                s.claim(&case.id, 1, &case.asset, case.slot).await,
+                ClaimReply::Adopted { token: 1, .. }
+            ),
+            "{cause}: accepted work goes on"
+        );
+        // ... and it closes normally, with its artifacts and its report.
+        let occurrence = schedule::occurrence_id(&s.org, &case.asset, &case.id, 1, case.slot);
+        let closed = close_adopted(&s, &case.asset, &occurrence, cause).await;
+        assert!(matches!(closed, Reply::Ok { .. }), "{cause}: {closed:?}");
+        assert_eq!(job(&s, &occurrence).await.unwrap().state, "completed");
+    }
+    assert_eq!(refusals(&s, "authorization_lapsed").await, causes.len());
+}
+
+/// The grant is read AS OF the slot: what came due before the revocation or the end of the grant still
+/// counts after it (the AGENT executed it offline, legitimately), what came due after does not.
+#[tokio::test]
+async fn a_slot_before_the_grant_ended_counts_and_one_after_does_not() {
+    let Some(s) = scene().await else { return };
+    // One authorizer whose grant is revoked, another whose grant simply expires (3 s).
+    let (revoked_by, grant) = schedule_support::authorizer(&s.env, &s.org, "asof-revoked").await;
+    let expiring_by = s
+        .env
+        .person(
+            "asof-expiring",
+            Some((&s.org, "organization_administrator")),
+        )
+        .await;
+    collection_support::grant_collection(
+        &s.env,
+        &s.org,
+        &expiring_by.id,
+        &s.grantor.id,
+        collection_support::GrantScope::Organization,
+        3,
+    )
+    .await;
+    let mut made = Vec::new();
+    for who in [&revoked_by, &expiring_by] {
+        let asset = s.asset().await;
+        let (id, slot) = direct_schedule_as(
+            &s,
+            who,
+            "config",
+            &s.config_model,
+            "dump",
+            &asset,
+            1,
+            3_600,
+            None,
+        )
+        .await;
+        made.push((id, asset, slot));
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(3_500)).await;
+    revoke_grant(&s, &grant).await;
+    for (id, asset, slot) in &made {
+        // The slot that came due while the grant was in force is adopted although the grant is gone now.
+        assert!(
+            matches!(
+                s.claim(id, 1, asset, *slot).await,
+                ClaimReply::Adopted { .. }
+            ),
+            "a slot before the revocation or the end of the grant counts"
+        );
+        // The one after is refused.
+        assert_eq!(s.claim(id, 1, asset, slot + 60).await, ClaimReply::Stale);
+    }
+    assert_eq!(refusals(&s, "authorization_lapsed").await, 2);
+}
+
+#[tokio::test]
+async fn the_package_and_the_claim_serve_only_the_assets_the_authorizers_grant_covers() {
+    let Some(s) = scene().await else { return };
+    let site_a = s.env.site(&s.org).await;
+    let site_b = s.env.site(&s.org).await;
+    // An administrator whose grant covers the site A only.
+    let limited = s
+        .env
+        .person(
+            "limited-admin",
+            Some((&s.org, "organization_administrator")),
+        )
+        .await;
+    collection_support::grant_collection(
+        &s.env,
+        &s.org,
+        &limited.id,
+        &s.grantor.id,
+        collection_support::GrantScope::Site(site_a.clone()),
+        schedule_support::GRANT_SECONDS,
+    )
+    .await;
+    let in_a = inventory(&s, &["x"], Some(&site_a), None).await;
+    let in_b = inventory(&s, &["x"], Some(&site_b), None).await;
+    let filter = json!({
+        "name": "X", "kind": "config", "model_sha256": hex(&s.config_model),
+        "filter": {"tag": "x"}, "valid_for_seconds": 3600,
+        "cadence": {"type": "interval", "seconds": 3600},
+    });
+    // The filter names an asset of the site B too: not covered, so nothing is created (and nothing is left).
+    let (status, body) = s.create_as(&limited, filter.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(
+        s.one(
+            "SELECT count(*) FROM tarantula.schedules WHERE organization_id=$1",
+            &[&s.org]
+        )
+        .await,
+        0
+    );
+    // The control: the same body over a filter that only the covered asset matches is accepted.
+    let mut narrow = filter.clone();
+    narrow["filter"] = json!({"tag": "x", "site_id": site_a});
+    let (status, created) = s.create_as(&limited, narrow).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let id = created["id"].as_str().unwrap().to_owned();
+    let given = snapshot(&s, &s.agent).await.unwrap();
+    assert_eq!(assets_of(entry(&given, &id)), vec![in_a.clone()]);
+    // A schedule that reaches the uncovered asset by a way the API would have refused (inserted by the
+    // owner): the package does not serve it and the AGENT cannot report it.
+    let (wide, slot) = direct_schedule_as(
+        &s,
+        &limited,
+        "config",
+        &s.config_model,
+        "dump",
+        &in_b,
+        1,
+        3_600,
+        None,
+    )
+    .await;
+    assert!(!has_entry(&snapshot(&s, &s.agent).await, &wide));
+    tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+    assert_eq!(s.claim(&wide, 1, &in_b, slot).await, ClaimReply::Stale);
+    assert_eq!(jobs_of(&s, &in_b).await, 0);
+    assert_eq!(refusals(&s, "authorization_lapsed").await, 1);
+}
+
+/// The control of the lapse: the authorizer is back (a new grant by another administrator) and the same
+/// schedule is served again while its own authorization lasts.
+#[tokio::test]
+async fn a_new_grant_serves_the_schedule_again_while_its_authorization_lasts() {
+    let Some(s) = scene().await else { return };
+    let (who, grant) = schedule_support::authorizer(&s.env, &s.org, "back").await;
+    let asset = s.asset().await;
+    let (id, _) = direct_schedule_as(
+        &s,
+        &who,
+        "config",
+        &s.config_model,
+        "dump",
+        &asset,
+        1,
+        3_600,
+        None,
+    )
+    .await;
+    assert!(has_entry(&snapshot(&s, &s.agent).await, &id));
+    revoke_grant(&s, &grant).await;
+    assert!(!has_entry(&snapshot(&s, &s.agent).await, &id));
+    collection_support::grant_collection(
+        &s.env,
+        &s.org,
+        &who.id,
+        &s.grantor.id,
+        collection_support::GrantScope::Organization,
+        schedule_support::GRANT_SECONDS,
+    )
+    .await;
+    assert!(has_entry(&snapshot(&s, &s.agent).await, &id));
+}
+
+// ---------------------------------------------------------------------------------------------
+// M5: one asset against the target, not the whole target
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn one_asset_is_in_the_target_exactly_when_the_whole_target_lists_it() {
+    let Some(s) = scene().await else { return };
+    let site = s.env.site(&s.org).await;
+    let other_site = s.env.site(&s.org).await;
+    let a = inventory(&s, &["core"], Some(&site), Some("CX-9000")).await;
+    let b = inventory(&s, &["core"], Some(&other_site), Some("cx-9000")).await;
+    let c = inventory(&s, &["edge"], Some(&site), Some("EX-1")).await;
+    let decommissioned = inventory(&s, &["core"], Some(&site), Some("CX-9000")).await;
+    let deleted = inventory(&s, &["core"], Some(&site), Some("CX-9000")).await;
+    let no_address = inventory(&s, &["core"], Some(&site), Some("CX-9000")).await;
+    let mut tx = s.env.owner().await;
+    sqlx::query("UPDATE tarantula.assets SET status='decommissioned' WHERE id=$1")
+        .bind(&decommissioned)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tarantula.assets SET deleted_at=clock_timestamp(),deleted_by=$2,status='decommissioned' WHERE id=$1")
+        .bind(&deleted)
+        .bind(&s.admin.id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tarantula.assets SET management_ip=NULL WHERE id=$1")
+        .bind(&no_address)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let everyone = [&a, &b, &c, &decommissioned, &deleted, &no_address];
+    let targets = [
+        json!({"filter": {"tag": "core"}}),
+        json!({"filter": {"tag": "core", "site_id": site}}),
+        json!({"filter": {"model": "Cx-9000"}}),
+        json!({"filter": {"site_id": site, "model": "ex-1"}}),
+        json!({"asset_id": a}),
+        json!({"asset_id": decommissioned}),
+    ];
+    for target in targets {
+        let mut body = json!({
+            "name": "T", "kind": "config", "model_sha256": hex(&s.config_model),
+            "valid_for_seconds": 3600, "cadence": {"type": "interval", "seconds": 3600},
+        });
+        for (key, value) in target.as_object().unwrap() {
+            body[key] = value.clone();
+        }
+        let (status, created) = s.create_as(&s.admin, body).await;
+        assert_eq!(status, StatusCode::CREATED, "{target}: {created}");
+        let id = created["id"].as_str().unwrap();
+        let mut tx = s.env.owner().await;
+        sqlx::query("SELECT set_config('tarantula.organization_id',$1,true)")
+            .bind(&s.org)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let listed: Vec<String> =
+            sqlx::query_scalar("SELECT asset_id FROM tarantula.schedule_target_assets($1,$2,1)")
+                .bind(&s.org)
+                .bind(id)
+                .fetch_all(&mut *tx)
+                .await
+                .unwrap();
+        for asset in everyone {
+            let one: bool =
+                sqlx::query_scalar("SELECT tarantula.schedule_asset_in_target($1,$2,1,$3)")
+                    .bind(&s.org)
+                    .bind(id)
+                    .bind(asset)
+                    .fetch_one(&mut *tx)
+                    .await
+                    .unwrap();
+            assert_eq!(
+                one,
+                listed.contains(asset),
+                "{target}: {asset} (listed: {listed:?})"
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// (a) Running now: a grant of the one who runs, for every asset, and not in a suspended organization
+// ---------------------------------------------------------------------------------------------
+
+async fn run_as(s: &Scene, who: &Person, id: &str) -> (StatusCode, Value) {
+    let (status, _, body) = s
+        .call(
+            "POST",
+            &format!("schedules/{id}/run"),
+            who,
+            &[("Idempotency-Key", &key())],
+            Value::Null,
+        )
+        .await;
+    (status, body)
+}
+
+/// M3: the suspension of an organization blocks the operations of that scope only. A global administrator
+/// keeps `schedule.manage` over a suspended organization (an administrative capability) but running a
+/// schedule is operating equipment: refused, with its own grant and vinculo, like an organization
+/// administrator; the other organization is not touched.
+#[tokio::test]
+async fn running_a_schedule_in_a_suspended_organization_is_refused_for_everybody() {
+    let Some(s) = scene().await else { return };
+    let global = global_with_grant(&s, "run-global").await;
+    let first = s.asset().await;
+    let second = s.asset().await;
+    let id_first = s.create(s.interval(&first, 3600)).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let id_second = s.create(s.interval(&second, 3600)).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // The control, in the active organization: the global administrator with its own grant runs.
+    let (status, body) = run_as(&s, &global, &id_first).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    // Another organization of the same administrator keeps working (the suspension is of this scope).
+    let other = s.env.org("run-other").await;
+    let (other_admin, _) = schedule_support::authorizer(&s.env, &other, "run-other-admin").await;
+    s.env.set_org_status(&s.org, "suspended").await;
+    for who in [&global, &s.admin, &s.grantor] {
+        let (status, body) = run_as(&s, who, &id_second).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    }
+    assert_eq!(jobs_of(&s, &second).await, 0, "no job was created");
+    // The other organization is unaffected: its administrator still reaches its own routes.
+    let (status, _, _) = s
+        .env
+        .call(
+            "GET",
+            &path(&other, "schedules"),
+            Some(&other_admin.token),
+            &[],
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+#[tokio::test]
+async fn running_needs_a_grant_that_covers_every_asset_and_the_job_lives_no_longer_than_the_grant()
+{
+    let Some(s) = scene().await else { return };
+    let site = s.env.site(&s.org).await;
+    let other_site = s.env.site(&s.org).await;
+    let covered = inventory(&s, &["run"], Some(&site), None).await;
+    let uncovered = inventory(&s, &["run"], Some(&other_site), None).await;
+    // The administrator authorizes a schedule over both (an organization-wide grant) ...
+    let id = s
+        .create(json!({
+            "name": "Run", "kind": "config", "model_sha256": hex(&s.config_model),
+            "filter": {"tag": "run"}, "valid_for_seconds": 86_400,
+            "cadence": {"type": "interval", "seconds": 3600},
+        }))
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // ... and another administrator, whose grant covers only one site (and ends in two hours), runs it.
+    let limited = s
+        .env
+        .person("run-limited", Some((&s.org, "organization_administrator")))
+        .await;
+    collection_support::grant_collection(
+        &s.env,
+        &s.org,
+        &limited.id,
+        &s.grantor.id,
+        collection_support::GrantScope::Site(site.clone()),
+        2 * 3_600,
+    )
+    .await;
+    let (status, body) = run_as(&s, &limited, &id).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(
+        (jobs_of(&s, &covered).await, jobs_of(&s, &uncovered).await),
+        (0, 0),
+        "no partial acceptance"
+    );
+    // The control: the same person over a schedule of the covered asset alone is accepted, under ITS grant,
+    // and the job ends with the grant (two hours), not with the schedule's authorization (a day).
+    let (created, solo_schedule) = s
+        .create_as(
+            &limited,
+            json!({
+                "name": "Solo", "kind": "config", "model_sha256": hex(&s.config_model),
+                "asset_id": covered, "valid_for_seconds": 86_400,
+                "cadence": {"type": "interval", "seconds": 3600},
+            }),
+        )
+        .await;
+    assert_eq!(created, StatusCode::CREATED, "{solo_schedule}");
+    let (status, solo) = run_as(&s, &limited, solo_schedule["id"].as_str().unwrap()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{solo}");
+    let job_id = solo["jobs"][0]["id"].as_str().unwrap();
+    let made = job(&s, job_id).await.unwrap();
+    assert!(made.grant.is_some() && made.grant.as_deref() != Some(s.admin_grant.as_str()));
+    let ends: i64 = sqlx::query_scalar(
+        "SELECT floor(extract(epoch from authorized_until))::bigint FROM tarantula.jobs WHERE id=$1",
+    )
+    .bind(job_id)
+    .fetch_one(&mut *s.env.owner().await)
+    .await
+    .unwrap();
+    assert!(
+        ends <= common::now() as i64 + 2 * 3_600 + 5,
+        "the job ends with the grant ({} s from now)",
+        ends - common::now() as i64
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// The schedule sections that do not fit leave the rest of the package valid
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn schedules_over_a_ceiling_leave_the_package_valid_without_them_and_audited_once() {
+    let Some(s) = scene().await else { return };
+    // 17 schedules naming 17 DISTINCT models (one more than a package carries), each on an asset the
+    // AGENT serves; written as the owner (the API refuses the 17th).
+    let mut models = vec![s.config_model];
+    for _ in 0..16 {
+        models.push(collection_support::publish_model(&s.env, "ssh").await);
+    }
+    let mut ids = Vec::new();
+    for model in &models {
+        let asset = s.asset().await;
+        let (id, _) =
+            direct_schedule(&s, "config", model, "dump", &asset, 3_600, 3_600, None).await;
+        ids.push(id);
+    }
+    let packages = OperationPackages::new(PackageSigner::from_seed(&[0x62; 32]).unwrap());
+    let issue = |held: u64| {
+        let (packages, s) = (&packages, &s);
+        async move {
+            packages
+                .package_for(&s.env.db.runtime, &s.agent, 1, &s.org, held)
+                .await
+                .expect("package_for: the package is issued, not refused")
+                .expect("a package")
+        }
+    };
+    let withheld = |audit: Vec<(String, Value)>| {
+        audit
+            .into_iter()
+            .filter(|(action, _)| action == "operation_package.schedules_withheld")
+            .map(|(_, details)| details)
+            .collect::<Vec<_>>()
+    };
+    let first = issue(0).await;
+    let body: OperationPackageBody = decode_body(&first.package.body).unwrap();
+    // Fail closed, only in the schedule sections ...
+    assert!(
+        body.collection_schedules.is_empty()
+            && body.schedule_models.is_empty()
+            && body.schedule_zones.is_empty()
+    );
+    // ... and the rest of the package is there: the assets and the status schedules of the 17.
+    assert_eq!(body.assets.len(), 17);
+    assert_eq!(body.status_schedules.len(), 17);
+    // Audited once (per AGENT, organization and revision), with the ceiling that broke.
+    let rows = withheld(s.env.audit(&s.org).await);
+    assert_eq!(rows.len(), 1, "{rows:?}");
+    assert_eq!(rows[0]["reason"], "models");
+    assert_eq!(rows[0]["revision"], first.revision);
+    // The same package is served again (nothing changed): no second record.
+    let again = issue(first.revision).await;
+    assert_eq!(again.revision, first.revision);
+    assert_eq!(withheld(s.env.audit(&s.org).await).len(), 1);
+    // The control: the 17th model leaves (a pause) and the same state carries its schedules again.
+    assert_eq!(
+        s.act("POST", &ids[16], "/pause", 1, Value::Null).await.0,
+        StatusCode::OK
+    );
+    let back = issue(first.revision).await;
+    assert_eq!(back.revision, first.revision + 1);
+    let body: OperationPackageBody = decode_body(&back.package.body).unwrap();
+    assert_eq!(
+        body.collection_schedules.len(),
+        17,
+        "16 active and the paused one"
+    );
+    assert_eq!(body.schedule_models.len(), 16);
+    assert_eq!(withheld(s.env.audit(&s.org).await).len(), 1);
 }
