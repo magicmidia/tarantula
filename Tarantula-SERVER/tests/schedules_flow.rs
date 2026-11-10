@@ -16,6 +16,9 @@ use org_fixture::{Person, key};
 use ring::signature::{ED25519, UnparsedPublicKey};
 use schedule_support::{Scene, next_run, path, quoted, scene};
 use serde_json::{Value, json};
+use sqlx::{Postgres, Transaction};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 use tarantula_contracts::{
     agent_session::OperationPackageBody,
     operation_package::{codec::decode_body, signing_input},
@@ -2586,4 +2589,506 @@ async fn schedules_over_a_ceiling_leave_the_package_valid_without_them_and_audit
     );
     assert_eq!(body.schedule_models.len(), 16);
     assert_eq!(withheld(s.env.audit(&s.org).await).len(), 1);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Closing of the review (migration 0182): the adoption decides under lock, and the predicate is the API's
+// ---------------------------------------------------------------------------------------------
+
+/// The claim of `slot` while `pending` (an open transaction of the owner that wrote one of the rows the
+/// claim decides on) is neither committed nor rolled back; it is committed one second later. Returns the
+/// reply and whether the claim answered BEFORE that: a claim that decided on the old state answers at once.
+async fn claim_behind(
+    s: &Scene,
+    id: &str,
+    asset: &str,
+    slot: i64,
+    pending: Transaction<'static, Postgres>,
+) -> (ClaimReply, bool) {
+    let ended = AtomicBool::new(false);
+    let ((reply, early), ()) = tokio::join!(
+        async {
+            let reply = s.claim(id, 1, asset, slot).await;
+            (reply, !ended.load(Ordering::SeqCst))
+        },
+        async {
+            tokio::time::sleep(Duration::from_millis(1_000)).await;
+            ended.store(true, Ordering::SeqCst);
+            pending.commit().await.expect("commit the pending change");
+        }
+    );
+    (reply, early)
+}
+
+/// The claim reads the organization, the person, the vinculo and the grant of the authorizer and decides
+/// on them: a change of ANY of the four that is written but not yet committed must make it wait (and then
+/// it goes on, when nothing really changed). One row at a time, so that each lock is proved by itself
+/// (a revocation touches several rows through its triggers, which would hide a missing lock).
+#[tokio::test]
+async fn the_claim_waits_for_a_pending_write_of_each_row_it_decides_on_and_then_goes_on() {
+    let Some(s) = scene().await else { return };
+    for row in ["organization", "user", "vinculo", "grant"] {
+        let (who, grant) =
+            schedule_support::authorizer(&s.env, &s.org, &format!("wait-{row}")).await;
+        let asset = s.asset().await;
+        let (id, slot) = direct_schedule_as(
+            &s,
+            &who,
+            "config",
+            &s.config_model,
+            "dump",
+            &asset,
+            1,
+            3_600,
+            None,
+        )
+        .await;
+        let (write, binds): (&'static str, Vec<&str>) = match row {
+            "organization" => (
+                "UPDATE tarantula.organizations SET status=status WHERE id=$1",
+                vec![&s.org],
+            ),
+            "user" => (
+                "UPDATE tarantula.users SET status=status WHERE id=$1",
+                vec![&who.id],
+            ),
+            "vinculo" => (
+                "UPDATE tarantula.memberships SET status=status WHERE organization_id=$1 AND user_id=$2",
+                vec![&s.org, &who.id],
+            ),
+            _ => (
+                "UPDATE tarantula.operator_grants SET status=status WHERE id=$1",
+                vec![&grant],
+            ),
+        };
+        let mut pending = s.env.owner().await;
+        let mut statement = sqlx::query(write);
+        for bind in binds {
+            statement = statement.bind(bind);
+        }
+        statement
+            .execute(&mut *pending)
+            .await
+            .unwrap_or_else(|error| panic!("{row}: {error}"));
+        let (reply, early) = claim_behind(&s, &id, &asset, slot, pending).await;
+        assert!(
+            !early,
+            "{row}: the claim decided without waiting for the write"
+        );
+        assert!(
+            matches!(reply, ClaimReply::Adopted { token: 1, .. }),
+            "{row}: nothing changed, so it is adopted: {reply:?}"
+        );
+    }
+}
+
+/// What the lock is for: the revocation written during the adoption is decided AFTER it, so no job is
+/// accepted behind it. The grant case has its slot ahead of the revocation (a slot is read against the
+/// grant as of the slot; the AGENT may be up to 300 s ahead), the others read the identity as it is now.
+#[tokio::test]
+async fn a_revocation_written_during_the_adoption_is_decided_after_it() {
+    let Some(s) = scene().await else { return };
+    // The organization goes last: it stays suspended.
+    for cause in ["grant", "vinculo", "user", "organization"] {
+        let (who, grant) =
+            schedule_support::authorizer(&s.env, &s.org, &format!("race-{cause}")).await;
+        let asset = s.asset().await;
+        let (id, slot) = direct_schedule_as(
+            &s,
+            &who,
+            "config",
+            &s.config_model,
+            "dump",
+            &asset,
+            100,
+            3_600,
+            None,
+        )
+        .await;
+        let (write, binds): (&'static str, Vec<&str>) = match cause {
+            "grant" => (
+                "UPDATE tarantula.operator_grants SET status='revoked',revoked_at=clock_timestamp(),revoked_by=$1,revoked_cause='administrator',revision=revision+1 WHERE id=$2",
+                vec![&s.grantor.id, &grant],
+            ),
+            "vinculo" => (
+                "UPDATE tarantula.memberships SET status='revoked',revision=revision+1 WHERE organization_id=$1 AND user_id=$2",
+                vec![&s.org, &who.id],
+            ),
+            "user" => (
+                "UPDATE tarantula.users SET status='suspended',revision=revision+1 WHERE id=$1",
+                vec![&who.id],
+            ),
+            _ => (
+                "UPDATE tarantula.organizations SET status='suspended',revision=revision+1 WHERE id=$1",
+                vec![&s.org],
+            ),
+        };
+        let mut pending = s.env.owner().await;
+        let mut statement = sqlx::query(write);
+        for bind in binds {
+            statement = statement.bind(bind);
+        }
+        statement
+            .execute(&mut *pending)
+            .await
+            .unwrap_or_else(|error| panic!("{cause}: {error}"));
+        let (reply, early) = claim_behind(&s, &id, &asset, slot, pending).await;
+        assert!(
+            !early,
+            "{cause}: answered before the revocation was decided"
+        );
+        let expected = if cause == "organization" {
+            ClaimReply::Unavailable
+        } else {
+            ClaimReply::Stale
+        };
+        assert_eq!(reply, expected, "{cause}");
+        assert_eq!(
+            jobs_of(&s, &asset).await,
+            0,
+            "{cause}: no job behind the revocation"
+        );
+    }
+}
+
+/// The database asks what the API asked (`ScheduleManage` and `CollectionRun`): a global administrator
+/// authorizes through a vinculo of its own that holds the grant (operator or administrator, as `role_rule`
+/// says for collecting); a reader never does, and an operator that is not global never does.
+#[tokio::test]
+async fn the_predicate_of_the_authorizer_is_the_one_of_the_api() {
+    let Some(s) = scene().await else { return };
+    let asset = s.asset().await;
+    let global = global_with_grant(&s, "role-global").await;
+    let operator = s
+        .env
+        .person("role-operator", Some((&s.org, "operator")))
+        .await;
+    collection_support::grant_collection(
+        &s.env,
+        &s.org,
+        &operator.id,
+        &s.grantor.id,
+        collection_support::GrantScope::Organization,
+        3_600,
+    )
+    .await;
+    async fn may(
+        tx: &mut Transaction<'static, Postgres>,
+        org: &str,
+        who: &str,
+        asset: &str,
+    ) -> bool {
+        sqlx::query_scalar::<_, bool>(
+            "SELECT tarantula.schedule_authorizer_may_collect($1,$2,$3,clock_timestamp())",
+        )
+        .bind(org)
+        .bind(who)
+        .bind(asset)
+        .fetch_one(&mut **tx)
+        .await
+        .expect("the predicate")
+    }
+    let mut tx = s.env.owner().await;
+    // The administrator and the global administrator through an operator vinculo (both create a schedule
+    // through the API: `schedules.rs`) may; the operator that is not global may not.
+    assert!(
+        may(&mut tx, &s.org, &s.admin.id, &asset).await,
+        "administrator"
+    );
+    assert!(
+        may(&mut tx, &s.org, &global.id, &asset).await,
+        "global administrator, operator vinculo"
+    );
+    assert!(
+        !may(&mut tx, &s.org, &operator.id, &asset).await,
+        "operator that is not global"
+    );
+    // The vinculo of the global administrator becomes a reader's WITHOUT the grant dying with it (the
+    // trigger that revokes it is off in this transaction, which is rolled back): the API refuses this
+    // vinculo (`role_rule(Reader, CollectionRun)`), and so must the database.
+    sqlx::query(
+        "ALTER TABLE tarantula.memberships DISABLE TRIGGER memberships_revoke_operator_grants",
+    )
+    .execute(&mut *tx)
+    .await
+    .expect("switch the trigger off in this transaction");
+    sqlx::query(
+        "UPDATE tarantula.memberships SET role='reader' WHERE organization_id=$1 AND user_id=$2",
+    )
+    .bind(&s.org)
+    .bind(&global.id)
+    .execute(&mut *tx)
+    .await
+    .expect("make a reader");
+    assert!(
+        !may(&mut tx, &s.org, &global.id, &asset).await,
+        "a global administrator with a reader vinculo and a live grant"
+    );
+    // The control of the same arrangement: the same global person with an administrator vinculo may.
+    sqlx::query("UPDATE tarantula.memberships SET role='organization_administrator' WHERE organization_id=$1 AND user_id=$2")
+        .bind(&s.org)
+        .bind(&global.id)
+        .execute(&mut *tx)
+        .await
+        .expect("make an administrator");
+    assert!(
+        may(&mut tx, &s.org, &global.id, &asset).await,
+        "global administrator, administrator vinculo"
+    );
+    tx.rollback().await.expect("nothing of this stays");
+    // And what the API accepts (the global administrator with the operator vinculo creates a schedule) is
+    // served in the package: the two do not disagree about the same person.
+    let (id, _) = direct_schedule_as(
+        &s,
+        &global,
+        "config",
+        &s.config_model,
+        "dump",
+        &asset,
+        3_600,
+        3_600,
+        None,
+    )
+    .await;
+    assert!(has_entry(&snapshot(&s, &s.agent).await, &id));
+}
+
+/// The package decides in its own query what `schedule_authorizer_may_collect` decides for the claim and
+/// the API (it was written into the query because the call per pair was slow). They must not part: for
+/// each case that decides, the asset is in the package exactly when the predicate says so, and both say
+/// what the case should (so that two wrong answers that agree do not pass).
+#[tokio::test]
+async fn the_package_and_the_predicate_agree_on_every_case() {
+    use collection_support::GrantScope::{Asset, Organization, Site, Tag};
+    let Some(s) = scene().await else { return };
+    let site_a = s.env.site(&s.org).await;
+    let site_b = s.env.site(&s.org).await;
+    let asset_a = inventory(&s, &["t1"], Some(&site_a), None).await;
+    let asset_b = inventory(&s, &["t2"], Some(&site_b), None).await;
+    let day = schedule_support::GRANT_SECONDS;
+    // (label, role of the vinculo, global?, grant, what happens afterwards, may collect `asset_a`)
+    #[derive(Clone, Copy, PartialEq)]
+    enum After {
+        Nothing,
+        Revoke,
+        Suspend,
+        Demote,
+        Unlink,
+    }
+    let cases: Vec<(
+        &str,
+        &str,
+        bool,
+        Option<(collection_support::GrantScope, i64)>,
+        After,
+        bool,
+    )> = vec![
+        (
+            "organization grant",
+            "organization_administrator",
+            false,
+            Some((Organization, day)),
+            After::Nothing,
+            true,
+        ),
+        (
+            "no grant",
+            "organization_administrator",
+            false,
+            None,
+            After::Nothing,
+            false,
+        ),
+        (
+            "site of the asset",
+            "organization_administrator",
+            false,
+            Some((Site(site_a.clone()), day)),
+            After::Nothing,
+            true,
+        ),
+        (
+            "another site",
+            "organization_administrator",
+            false,
+            Some((Site(site_b.clone()), day)),
+            After::Nothing,
+            false,
+        ),
+        (
+            "tag of the asset",
+            "organization_administrator",
+            false,
+            Some((Tag("t1".into()), day)),
+            After::Nothing,
+            true,
+        ),
+        (
+            "another tag",
+            "organization_administrator",
+            false,
+            Some((Tag("t2".into()), day)),
+            After::Nothing,
+            false,
+        ),
+        (
+            "this asset",
+            "organization_administrator",
+            false,
+            Some((Asset(asset_a.clone()), day)),
+            After::Nothing,
+            true,
+        ),
+        (
+            "another asset",
+            "organization_administrator",
+            false,
+            Some((Asset(asset_b.clone()), day)),
+            After::Nothing,
+            false,
+        ),
+        (
+            "grant that ended",
+            "organization_administrator",
+            false,
+            Some((Organization, -30)),
+            After::Nothing,
+            false,
+        ),
+        (
+            "grant revoked",
+            "organization_administrator",
+            false,
+            Some((Organization, day)),
+            After::Revoke,
+            false,
+        ),
+        (
+            "user suspended",
+            "organization_administrator",
+            false,
+            Some((Organization, day)),
+            After::Suspend,
+            false,
+        ),
+        (
+            "demoted to operator",
+            "organization_administrator",
+            false,
+            Some((Organization, day)),
+            After::Demote,
+            false,
+        ),
+        (
+            "vinculo revoked",
+            "organization_administrator",
+            false,
+            Some((Organization, day)),
+            After::Unlink,
+            false,
+        ),
+        (
+            "operator that is not global",
+            "operator",
+            false,
+            Some((Organization, day)),
+            After::Nothing,
+            false,
+        ),
+        (
+            "global, operator vinculo",
+            "operator",
+            true,
+            Some((Organization, day)),
+            After::Nothing,
+            true,
+        ),
+        (
+            "global, administrator vinculo",
+            "organization_administrator",
+            true,
+            Some((Organization, day)),
+            After::Nothing,
+            true,
+        ),
+    ];
+    let mut made = Vec::new();
+    for (label, role, global, grant, after, expected) in cases {
+        let who = if global {
+            let person = s
+                .env
+                .global_person(label.split(',').next().unwrap_or("g"))
+                .await;
+            s.env.link(&person.id, &s.org, role).await;
+            person
+        } else {
+            s.env.person("agree", Some((&s.org, role))).await
+        };
+        let grant_id = match grant {
+            Some((scope, seconds)) => Some(
+                collection_support::grant_collection(
+                    &s.env,
+                    &s.org,
+                    &who.id,
+                    &s.grantor.id,
+                    scope,
+                    seconds,
+                )
+                .await,
+            ),
+            None => None,
+        };
+        let (id, _) = direct_schedule_as(
+            &s,
+            &who,
+            "config",
+            &s.config_model,
+            "dump",
+            &asset_a,
+            3_600,
+            3_600,
+            None,
+        )
+        .await;
+        match after {
+            After::Nothing => {}
+            After::Revoke => revoke_grant(&s, grant_id.as_ref().expect("a grant")).await,
+            After::Suspend => s.env.set_user_status(&who.id, "suspended").await,
+            After::Demote => {
+                s.env
+                    .change_link(&who.id, &s.org, "operator", "active")
+                    .await
+            }
+            After::Unlink => {
+                s.env
+                    .change_link(&who.id, &s.org, "organization_administrator", "revoked")
+                    .await
+            }
+        }
+        made.push((label, who, id, expected));
+    }
+    let given = snapshot(&s, &s.agent).await;
+    for (label, who, id, expected) in &made {
+        let served = given.as_ref().is_some_and(|document| {
+            document["schedules"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|entry| {
+                    entry["schedule_id"] == id.as_str() && assets_of(entry).contains(&asset_a)
+                })
+        });
+        let mut tx = s.env.owner().await;
+        let asked: bool = sqlx::query_scalar(
+            "SELECT tarantula.schedule_authorizer_may_collect($1,$2,$3,clock_timestamp())",
+        )
+        .bind(&s.org)
+        .bind(&who.id)
+        .bind(&asset_a)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("the predicate");
+        assert_eq!(asked, *expected, "{label}: the predicate");
+        assert_eq!(served, *expected, "{label}: the package");
+    }
 }
