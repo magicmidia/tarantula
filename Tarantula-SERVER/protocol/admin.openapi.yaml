@@ -3150,6 +3150,56 @@ paths:
         '403': { $ref: '#/components/responses/Problem' }
         '404': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/retention/what-if:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: whatIfRetention
+      x-idempotent-by-nature: "A read that happens to carry its question in a body: it writes no row and no event (a global administrator without a vinculo leaves only the read audit), so repeating it only repeats the answer and a stored Idempotency-Key would store nothing."
+      summary: What a CANDIDATE retention policy would remove, protect and hold back, without saving or applying it (administrators)
+      description: >-
+        Global and organization administrators only (`retention.manage`); authorization is decided
+        before the body is read. The body is a proposal (`max_age_days` and/or `keep_versions`, the
+        same ranges as the policy; at least one: `errors.criterion = required`). It runs the very
+        decision of the purge (one database routine shared by both, DEC-128 #3), so saving the
+        proposal and running removes what this answer counted, barring ingestion in between. Nothing is
+        written. `totals` cover every asset; `data` is a page by asset id (the cursor names the last
+        asset of the previous page; only assets with something to remove or protect are listed) and
+        every page is a fresh evaluation, so assets that change between pages can shift the pages but
+        never the totals of the request. `versions` are the versions the proposal removes once its
+        grace is over (the number to judge it by: this is also the estimate to read BEFORE turning a
+        first policy on, P-32); `versions_in_grace` are those of them the grace of 24 hours still holds
+        back if the proposal were saved now (a stricter policy removes only what the policy that was in
+        force for the whole grace also removes; with no policy in force, all of them; a looser one
+        waits for nothing); `versions_protected` are versions the criteria select that a protection or
+        a live reference keeps. The current version of an asset that is not deleted is never counted. For an
+        asset deleted past the restore window the same rule applies, and a proposal that removes all of
+        its history also counts its current version and the artifacts its collections left. `artifacts`
+        and `artifact_bytes` are the artifacts the release would turn into tombstones for the counted
+        versions; `logical_bytes` is the sum of the sizes of their representations (not disk usage).
+        Collection records are not counted. A global administrator without a vinculo leaves
+        `retention.what_if` (DEC-105).
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: cursor, in: query, required: false, schema: { type: string, maxLength: 1024 }, description: 'Opaque cursor returned by the preceding page.' }
+        - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 100, default: 25 }, description: 'Assets per page; omitted values use 25.' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RetentionWhatIfInput' }
+      responses:
+        '200':
+          description: The totals of the proposal and a page of its assets.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RetentionWhatIf' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
   /organizations/{organizationId}/retention/runs:
     parameters:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
@@ -3355,13 +3405,17 @@ paths:
       description: >-
         Every member (`collection.read`), readers included; a global administrator may read a suspended
         organization (an active member of a suspended organization may not, like every other read). Each
-        item says how many jobs are in each state. The cursor is opaque and ordered by arrival. Read
+        item says how many jobs are in each state. The cursor is opaque and ordered by arrival. With
+        `asset_id` only the requests that have a job for THAT asset are listed (an asset that never had
+        one, or that is not of the organization, is an empty page, never an error) and each item counts
+        only the jobs of that asset, so a batch of 200 assets shows the one job the asset has in it. Read
         audit (DEC-105): `collection.listed` only for a global administrator without an active
         membership.
       security: [{ bearerAuth: [] }]
       parameters:
         - { $ref: '#/components/parameters/Cursor' }
         - { $ref: '#/components/parameters/PageLimit' }
+        - { name: asset_id, in: query, required: false, schema: { type: string, minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9_-]+$' }, description: 'Only the requests that have a job for this asset.' }
       responses:
         '200':
           description: Requests and the optional cursor of the next page.
@@ -3479,6 +3533,60 @@ paths:
         '401': { $ref: '#/components/responses/Problem' }
         '403': { $ref: '#/components/responses/Problem' }
         '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/collections/{collectionId}/jobs/{jobId}/resolution:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: collectionId, in: path, required: true, schema: { type: string } }
+      - { name: jobId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: resolveUncertainJob
+      summary: Decide a job whose result is uncertain, by repeating it as a new job or by discarding it (03-T13)
+      description: >-
+        A job that was running when its AGENT vanished, or that the AGENT reported it cannot tell about,
+        is `uncertain` (`waiting_reason = needs_decision`) and NOTHING repeats it by itself (at most
+        once, visible): a person decides here. Global and organization administrators only
+        (`policy.manage`, the same authority that cancels somebody else's collection); operators and
+        readers are `403` whatever grants they hold, and authorization is decided before the body is
+        read. `decision = retry` runs the collection AGAIN, so it also needs `collection.run` with a
+        grant that covers the asset NOW from every role, the global administrator and the organization
+        administrator included (DEC-126 #4; `403` otherwise, and nothing is closed or created): it
+        accepts a NEW job for the same asset, model and flow in a NEW collection request, exactly as
+        `createCollection` accepts one asset (same refusals: `422 asset_unavailable`,
+        `telnet_not_enabled`, `409 collection_in_progress`, `too_many_open_jobs`), whose validity is the
+        end of the grant in force now; the uncertain job is closed as `cancelled` with
+        `closed_reason = uncertain_resolved` and never runs again, and a late report of the old
+        execution is refused. It is `409 previous_holder_may_still_act` until the lease the job ran
+        under has ended, `409 cancellation_requested` when a cancellation had been asked, and
+        `422 retry_not_supported` for a job that is not the collection of a configuration (the facts of
+        a schedule). `decision = discard` closes it as `cancelled` with
+        `closed_reason = uncertain_discarded` and runs nothing; it needs no grant. Both need the
+        explicit `confirm: true` and a `note` (the reason, kept in the audit trail), both are audited
+        (`job.resolved`, and for a retry `collection.accepted` and `collection.retry_accepted`), and
+        both are atomic. A job that is not uncertain is `409 job_not_uncertain`; a job that is not of
+        that collection of the organization is `404`. The same Idempotency-Key and body return the
+        first answer; the key with another body is `409`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/CollectionJobResolutionInput' }
+      responses:
+        '200':
+          description: The decision and, for a retry, the new job.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/CollectionJobResolution' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
   /organizations/{organizationId}/git-destinations:
     parameters:
@@ -5204,6 +5312,52 @@ components:
         enabled: { type: boolean }
         max_age_days: { type: [integer, 'null'], minimum: 1, maximum: 36500, description: 'Age counted from the central confirmation of the version. Absent or null: no age criterion.' }
         keep_versions: { type: [integer, 'null'], minimum: 1, maximum: 1000000, description: 'Newest versions of each asset kept, by arrival order (the order the SERVER confirmed them), for a deleted asset too. Absent or null: no count criterion.' }
+    RetentionWhatIfInput:
+      type: object
+      additionalProperties: false
+      description: 'A candidate policy: at least one of the two criteria. It is never saved by this operation.'
+      properties:
+        max_age_days: { type: [integer, 'null'], minimum: 1, maximum: 36500 }
+        keep_versions: { type: [integer, 'null'], minimum: 1, maximum: 1000000 }
+    RetentionWhatIfTotals:
+      type: object
+      required: [assets, versions, versions_in_grace, versions_protected, logical_bytes, artifacts, artifact_bytes, assets_with_protected_versions]
+      properties:
+        assets: { type: integer, minimum: 0, description: 'Assets that lose at least one version.' }
+        versions: { type: integer, minimum: 0, description: 'Versions removed once the grace is over.' }
+        versions_in_grace: { type: integer, minimum: 0, description: 'Of those, the ones the grace of 24 hours still holds back if the proposal were saved now.' }
+        versions_protected: { type: integer, minimum: 0, description: 'Selected by the criteria but kept by a protection or a live reference.' }
+        logical_bytes: { type: integer, minimum: 0 }
+        artifacts: { type: integer, minimum: 0 }
+        artifact_bytes: { type: integer, minimum: 0 }
+        assets_with_protected_versions: { type: integer, minimum: 0 }
+    RetentionWhatIfAsset:
+      type: object
+      required: [asset_id, asset_deleted, versions, versions_in_grace, versions_protected, logical_bytes, artifacts, artifact_bytes]
+      properties:
+        asset_id: { type: string }
+        asset_deleted: { type: boolean, description: 'Deleted past the restore window (DEC-119): the current version is not kept for it.' }
+        versions: { type: integer, minimum: 0 }
+        versions_in_grace: { type: integer, minimum: 0 }
+        versions_protected: { type: integer, minimum: 0 }
+        logical_bytes: { type: integer, minimum: 0 }
+        artifacts: { type: integer, minimum: 0 }
+        artifact_bytes: { type: integer, minimum: 0 }
+    RetentionWhatIf:
+      type: object
+      required: [organization_id, policy_revision, candidate, totals, data, next_cursor]
+      properties:
+        organization_id: { type: string }
+        policy_revision: { type: integer, minimum: 1, description: 'Revision of the policy in force when the question was answered; unchanged by it.' }
+        candidate:
+          type: object
+          required: [max_age_days, keep_versions]
+          properties:
+            max_age_days: { type: [integer, 'null'] }
+            keep_versions: { type: [integer, 'null'] }
+        totals: { $ref: '#/components/schemas/RetentionWhatIfTotals' }
+        data: { type: array, items: { $ref: '#/components/schemas/RetentionWhatIfAsset' } }
+        next_cursor: { type: [string, 'null'] }
     RetentionPolicy:
       type: object
       required: [organization_id, enabled, max_age_days, keep_versions, revision]
@@ -5449,6 +5603,37 @@ components:
       properties:
         data: { type: array, items: { $ref: '#/components/schemas/CollectionListItem' } }
         next_cursor: { type: [string, 'null'] }
+    CollectionJobResolutionInput:
+      type: object
+      additionalProperties: false
+      required: [decision, note, confirm]
+      properties:
+        decision: { type: string, enum: [retry, discard] }
+        note: { type: string, minLength: 1, maxLength: 500, description: 'Why (trimmed; no control characters). Kept in the audit trail.' }
+        confirm: { type: boolean, const: true, description: 'The explicit confirmation of the person; anything but true is `400`.' }
+    CollectionJobResolution:
+      type: object
+      required: [decision, job, retry]
+      properties:
+        decision: { type: string, enum: [retry, discard] }
+        job:
+          type: object
+          required: [id, collection_id, asset_id, state, closed_reason]
+          properties:
+            id: { type: string }
+            collection_id: { type: string }
+            asset_id: { type: string }
+            state: { type: string, const: cancelled }
+            closed_reason: { type: string, enum: [uncertain_resolved, uncertain_discarded] }
+        retry:
+          type: [object, 'null']
+          description: 'The new job of a retry (null for a discard): accepted in a new collection request, under the grant in force now.'
+          required: [collection_id, job_id, state, authorized_until_unix_seconds]
+          properties:
+            collection_id: { type: string }
+            job_id: { type: string }
+            state: { type: string, const: accepted }
+            authorized_until_unix_seconds: { type: integer }
     CollectionJobResult:
       type: object
       required: [outcome, version_id, error_code, observed_skewed]
@@ -5469,7 +5654,7 @@ components:
         cancel_requested: { type: boolean }
         result_code: { type: [string, 'null'] }
         failure_code: { type: [string, 'null'] }
-        closed_reason: { type: [string, 'null'], description: 'Why the SERVER (not a person) closed the job: `authorization_expired` (it never started in time) or `cancel_unanswered` (a cancellation was asked and the AGENT never answered before the lease ended).' }
+        closed_reason: { type: [string, 'null'], description: 'Why the job was closed without running to its end: `authorization_expired` (the SERVER: it never started in time), `cancel_unanswered` (the SERVER: a cancellation was asked and the AGENT never answered before the lease ended), `uncertain_resolved` (a person decided an uncertain job by repeating it as a NEW job) or `uncertain_discarded` (a person discarded an uncertain job).' }
         waiting_reason:
           type: [string, 'null']
           enum: [no_agent_assigned, agent_offline, awaiting_agent, organization_suspended, asset_unavailable, needs_decision, null]

@@ -48,7 +48,7 @@ use crate::{
     authorization::{Access, AssetFacts, Capability, Subject, Target, hold_grant, require},
     dispatch::{self, NewCollectionJob},
     http::{AppState, FieldErrors, Problem, json_body, path_param, query_params},
-    jobs::{self, CancelOutcome, Granted, JobError},
+    jobs::{self, CancelOutcome, Granted, JobError, Resolution},
     transport_policy,
 };
 
@@ -67,6 +67,10 @@ pub fn routes() -> Router<AppState> {
         .route(
             "/organizations/{organization_id}/collections/{collection_id}/cancel",
             post(cancel_collection).layer(DefaultBodyLimit::max(1_024)),
+        )
+        .route(
+            "/organizations/{organization_id}/collections/{collection_id}/jobs/{job_id}/resolution",
+            post(resolve_job).layer(DefaultBodyLimit::max(2_048)),
         )
 }
 
@@ -344,6 +348,173 @@ async fn load_candidates(
         .collect())
 }
 
+/// The flow and transport a request resolves to in the published model, from the model's SHA-256:
+/// published, valid, with a collection flow of a transport the AGENT runs.
+async fn load_flow(
+    transaction: &mut Transaction<'static, Postgres>,
+    model_sha256: &str,
+    wanted_flow: Option<&str>,
+) -> Result<([u8; 32], String, TransportKind), Problem> {
+    let model_hash = tarantula_device_model::decode_sha256(model_sha256)
+        .ok_or_else(|| Problem::invalid_field("model_sha256", "invalid_format"))?;
+    let canonical: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT canonical FROM tarantula.device_models WHERE model_sha256=$1")
+            .bind(model_hash.as_slice())
+            .fetch_optional(&mut **transaction)
+            .await
+            .map_err(|_| Problem::unavailable())?;
+    let canonical = canonical.ok_or_else(|| {
+        unprocessable(
+            "Unknown model",
+            "No published model has this SHA-256.",
+            "model_not_found",
+        )
+    })?;
+    let published = Published::open(&canonical, &model_hash).map_err(|_| {
+        unprocessable(
+            "Unusable model",
+            "The published model does not pass validation.",
+            "model_invalid",
+        )
+    })?;
+    let (flow, transport) = choose_flow(
+        &published.model,
+        wanted_flow,
+        ModelCapability::ConfigCollect,
+    )?;
+    Ok((model_hash, flow, transport))
+}
+
+/// Why an asset the request names is not collected (a batch leaves it out, a single asset is refused).
+#[derive(Clone, Copy)]
+enum LeftOut {
+    Unavailable,
+    InProgress,
+    TelnetNotEnabled,
+}
+
+impl LeftOut {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Unavailable => "unavailable",
+            Self::InProgress => "in_progress",
+            Self::TelnetNotEnabled => "telnet_not_enabled",
+        }
+    }
+
+    fn problem(self) -> Problem {
+        match self {
+            Self::Unavailable => unprocessable(
+                "Asset unavailable",
+                "The asset is decommissioned or has no management address.",
+                "asset_unavailable",
+            ),
+            Self::InProgress => conflict(
+                "Collection in progress",
+                "The asset already has an open collection; wait for it or cancel it.",
+                "collection_in_progress",
+            ),
+            Self::TelnetNotEnabled => unprocessable(
+                "Telnet is not enabled",
+                "Telnet needs the switch of the organization and the one of the asset (DEC-038).",
+                "telnet_not_enabled",
+            ),
+        }
+    }
+}
+
+/// The one rule of "may this asset be collected now" shared by a request and by the retry of an
+/// uncertain job (`open`: the assets of the request that already have an open job).
+async fn left_out(
+    transaction: &mut Transaction<'static, Postgres>,
+    organization_id: &str,
+    candidate: &Candidate,
+    transport: TransportKind,
+    open: &[String],
+) -> Result<Option<LeftOut>, Problem> {
+    Ok(
+        if candidate.status == "decommissioned" || !candidate.has_address {
+            Some(LeftOut::Unavailable)
+        } else if open.contains(&candidate.facts.id) {
+            Some(LeftOut::InProgress)
+        } else if transport == TransportKind::Telnet
+            && !transport_policy::telnet_allowed_for(
+                transaction,
+                organization_id,
+                &candidate.facts.id,
+            )
+            .await?
+        {
+            Some(LeftOut::TelnetNotEnabled)
+        } else {
+            None
+        },
+    )
+}
+
+/// The ceiling of open jobs of the organization (the caller holds the ceiling lock).
+async fn ensure_room(
+    transaction: &mut Transaction<'static, Postgres>,
+    organization_id: &str,
+    adding: i64,
+) -> Result<(), Problem> {
+    let open_jobs: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM tarantula.jobs WHERE organization_id=$1 AND asset_id IS NOT NULL AND state IN ('accepted','dispatched','running')",
+    )
+    .bind(organization_id)
+    .fetch_one(&mut **transaction)
+    .await
+    .map_err(|_| Problem::unavailable())?;
+    if open_jobs + adding > MAX_OPEN_JOBS {
+        return Err(conflict(
+            "Too many open collections",
+            "The organization has too many open collection jobs; wait for some to finish.",
+            "too_many_open_jobs",
+        )
+        .with_counts(&[("limit", MAX_OPEN_JOBS)]));
+    }
+    Ok(())
+}
+
+/// One request at a time per organization creates jobs: the count of open jobs is a ceiling
+/// (`MAX_OPEN_JOBS`) that two concurrent requests would otherwise both read before either wrote.
+async fn lock_ceiling(
+    transaction: &mut Transaction<'static, Postgres>,
+    organization_id: &str,
+) -> Result<(), Problem> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(format!("tarantula:collection-ceiling:{organization_id}"))
+        .execute(&mut **transaction)
+        .await
+        .map(|_| ())
+        .map_err(|_| Problem::unavailable())
+}
+
+/// The request row of a collection (the receipt id and the instant of acceptance).
+async fn insert_request(
+    transaction: &mut Transaction<'static, Postgres>,
+    organization_id: &str,
+    requested_by: &str,
+    mode: &str,
+    echo: &Value,
+    (model_hash, flow): (&[u8; 32], &str),
+    asset_count: usize,
+) -> Result<(String, i64), Problem> {
+    sqlx::query_as(
+        "INSERT INTO tarantula.collection_requests(organization_id,requested_by,mode,request,model_sha256,flow,asset_count) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id, floor(extract(epoch from created_at))::bigint",
+    )
+    .bind(organization_id)
+    .bind(requested_by)
+    .bind(mode)
+    .bind(echo)
+    .bind(model_hash.as_slice())
+    .bind(flow)
+    .bind(asset_count as i32)
+    .fetch_one(&mut **transaction)
+    .await
+    .map_err(|_| Problem::unavailable())
+}
+
 fn location(organization_id: &str, collection_id: &str) -> (HeaderName, HeaderValue) {
     (
         HeaderName::from_static("location"),
@@ -494,42 +665,15 @@ async fn create_collection(
         // would mean the record vanished between the two reads. Nothing new is created for it.
         return Err(Problem::conflict());
     }
-    // One request at a time per organization creates jobs: the count of open jobs below is a ceiling
-    // (`MAX_OPEN_JOBS`) that two concurrent requests would otherwise both read before either wrote.
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
-        .bind(format!("tarantula:collection-ceiling:{organization_id}"))
-        .execute(&mut *transaction)
-        .await
-        .map_err(|_| Problem::unavailable())?;
+    lock_ceiling(&mut transaction, &organization_id).await?;
 
     // The model: published, valid, with a collection flow of a transport the AGENT runs.
-    let model_hash = tarantula_device_model::decode_sha256(&request.model_sha256)
-        .ok_or_else(|| Problem::invalid_field("model_sha256", "invalid_format"))?;
-    let canonical: Option<Vec<u8>> =
-        sqlx::query_scalar("SELECT canonical FROM tarantula.device_models WHERE model_sha256=$1")
-            .bind(model_hash.as_slice())
-            .fetch_optional(&mut *transaction)
-            .await
-            .map_err(|_| Problem::unavailable())?;
-    let canonical = canonical.ok_or_else(|| {
-        unprocessable(
-            "Unknown model",
-            "No published model has this SHA-256.",
-            "model_not_found",
-        )
-    })?;
-    let published = Published::open(&canonical, &model_hash).map_err(|_| {
-        unprocessable(
-            "Unusable model",
-            "The published model does not pass validation.",
-            "model_invalid",
-        )
-    })?;
-    let (flow, transport) = choose_flow(
-        &published.model,
+    let (model_hash, flow, transport) = load_flow(
+        &mut transaction,
+        &request.model_sha256,
         request.flow.as_deref(),
-        ModelCapability::ConfigCollect,
-    )?;
+    )
+    .await?;
 
     // The assets, and who is left out and why.
     let candidates = load_candidates(&mut transaction, &organization_id, &request.target).await?;
@@ -585,42 +729,18 @@ async fn create_collection(
     .map_err(|_| Problem::unavailable())?;
     let mut targets: Vec<(&Candidate, Option<&String>)> = Vec::new();
     for (candidate, grant) in candidates.iter().zip(&covered) {
-        if candidate.status == "decommissioned" || !candidate.has_address {
-            if single {
-                return Err(unprocessable(
-                    "Asset unavailable",
-                    "The asset is decommissioned or has no management address.",
-                    "asset_unavailable",
-                ));
-            }
-            count_excluded("unavailable");
-        } else if open.contains(&candidate.facts.id) {
-            if single {
-                return Err(conflict(
-                    "Collection in progress",
-                    "The asset already has an open collection; wait for it or cancel it.",
-                    "collection_in_progress",
-                ));
-            }
-            count_excluded("in_progress");
-        } else if transport == TransportKind::Telnet
-            && !transport_policy::telnet_allowed_for(
-                &mut transaction,
-                &organization_id,
-                &candidate.facts.id,
-            )
-            .await?
+        match left_out(
+            &mut transaction,
+            &organization_id,
+            candidate,
+            transport,
+            &open,
+        )
+        .await?
         {
-            if single {
-                return Err(unprocessable(
-                    "Telnet is not enabled",
-                    "Telnet needs the switch of the organization and the one of the asset (DEC-038).",
-                    "telnet_not_enabled",
-                ));
-            }
-            count_excluded("telnet_not_enabled");
-        } else {
-            targets.push((candidate, grant.as_ref()));
+            None => targets.push((candidate, grant.as_ref())),
+            Some(reason) if single => return Err(reason.problem()),
+            Some(reason) => count_excluded(reason.name()),
         }
     }
     if targets.is_empty() {
@@ -636,21 +756,7 @@ async fn create_collection(
             ("in_progress", counts("in_progress")),
         ]));
     }
-    let open_jobs: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM tarantula.jobs WHERE organization_id=$1 AND asset_id IS NOT NULL AND state IN ('accepted','dispatched','running')",
-    )
-    .bind(&organization_id)
-    .fetch_one(&mut *transaction)
-    .await
-    .map_err(|_| Problem::unavailable())?;
-    if open_jobs + targets.len() as i64 > MAX_OPEN_JOBS {
-        return Err(conflict(
-            "Too many open collections",
-            "The organization has too many open collection jobs; wait for some to finish.",
-            "too_many_open_jobs",
-        )
-        .with_counts(&[("limit", MAX_OPEN_JOBS)]));
-    }
+    ensure_room(&mut transaction, &organization_id, targets.len() as i64).await?;
 
     // The grant of EVERY asset decided on, held until commit (a revocation waits for us) and decided
     // again on the locked row with the facts of the locked asset (they were locked when they were
@@ -686,19 +792,16 @@ async fn create_collection(
             _ => Value::Null,
         },
     });
-    let (collection_id, created_at): (String, i64) = sqlx::query_as(
-        "INSERT INTO tarantula.collection_requests(organization_id,requested_by,mode,request,model_sha256,flow,asset_count) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id, floor(extract(epoch from created_at))::bigint",
+    let (collection_id, created_at) = insert_request(
+        &mut transaction,
+        &organization_id,
+        &identity.id,
+        mode,
+        &echo,
+        (&model_hash, &flow),
+        targets.len(),
     )
-    .bind(&organization_id)
-    .bind(&identity.id)
-    .bind(mode)
-    .bind(&echo)
-    .bind(model_hash.as_slice())
-    .bind(&flow)
-    .bind(targets.len() as i32)
-    .fetch_one(&mut *transaction)
-    .await
-    .map_err(|_| Problem::unavailable())?;
+    .await?;
     let mut receipts = Vec::with_capacity(targets.len());
     let payload = json!({
         "model_sha256": request.model_sha256,
@@ -922,6 +1025,8 @@ async fn get_collection(
 struct ListQuery {
     cursor: Option<String>,
     limit: Option<i64>,
+    /// Only the requests that have a job for this asset; the counts are then those of ITS jobs.
+    asset_id: Option<String>,
 }
 
 async fn list_collections(
@@ -956,6 +1061,9 @@ async fn list_collections(
             }
         },
     };
+    if query.asset_id.as_deref().is_some_and(|asset| !token(asset)) {
+        errors.add("asset_id", "invalid_format");
+    }
     errors.finish()?;
     let (mut transaction, access) = begin(
         &state,
@@ -967,11 +1075,12 @@ async fn list_collections(
     .await?;
     type Row = (i64, String, String, String, i32, i64, Vec<i64>);
     let mut rows: Vec<Row> = sqlx::query_as(
-        "SELECT c.seq,c.id,c.mode,c.requested_by,c.asset_count,floor(extract(epoch from c.created_at))::bigint,ARRAY[count(*) FILTER (WHERE job.state='accepted'),count(*) FILTER (WHERE job.state='dispatched'),count(*) FILTER (WHERE job.state='running'),count(*) FILTER (WHERE job.state='completed'),count(*) FILTER (WHERE job.state='failed'),count(*) FILTER (WHERE job.state='uncertain'),count(*) FILTER (WHERE job.state='cancelled')] FROM tarantula.collection_requests c LEFT JOIN tarantula.jobs job ON job.organization_id=c.organization_id AND job.collection_id=c.id WHERE c.organization_id=$1 AND ($2::bigint IS NULL OR c.seq<$2) GROUP BY c.seq,c.id ORDER BY c.seq DESC LIMIT $3",
+        "SELECT c.seq,c.id,c.mode,c.requested_by,c.asset_count,floor(extract(epoch from c.created_at))::bigint,ARRAY[count(*) FILTER (WHERE job.state='accepted'),count(*) FILTER (WHERE job.state='dispatched'),count(*) FILTER (WHERE job.state='running'),count(*) FILTER (WHERE job.state='completed'),count(*) FILTER (WHERE job.state='failed'),count(*) FILTER (WHERE job.state='uncertain'),count(*) FILTER (WHERE job.state='cancelled')] FROM tarantula.collection_requests c LEFT JOIN tarantula.jobs job ON job.organization_id=c.organization_id AND job.collection_id=c.id AND ($4::text IS NULL OR job.asset_id=$4) WHERE c.organization_id=$1 AND ($2::bigint IS NULL OR c.seq<$2) AND ($4::text IS NULL OR job.id IS NOT NULL) GROUP BY c.seq,c.id ORDER BY c.seq DESC LIMIT $3",
     )
     .bind(&organization_id)
     .bind(after)
     .bind(limit + 1)
+    .bind(query.asset_id.as_deref())
     .fetch_all(&mut *transaction)
     .await
     .map_err(|_| Problem::unavailable())?;
@@ -1102,6 +1211,381 @@ async fn cancel_collection(
         .ok_or_else(Problem::not_found)?;
     finish(transaction, &identity, &token_hash).await?;
     Ok(Json(summary))
+}
+
+// ---------------------------------------------------------------------------------------------
+// Deciding a job whose result is uncertain
+// ---------------------------------------------------------------------------------------------
+
+/// What a person decides about an `uncertain` job (a running job whose AGENT vanished, or that said
+/// it cannot tell): nothing ever repeats it by itself (at most once, visible), so somebody must.
+#[derive(Clone, Copy, PartialEq)]
+enum Decision {
+    /// A NEW job for the same asset, flow and model, under a NEW authorization and validity (the
+    /// original validity is over or the old grant is not the one in force): the uncertain job is
+    /// closed as `uncertain_resolved` and never runs again.
+    Retry,
+    /// The job is closed as `uncertain_discarded`; nothing runs.
+    Discard,
+}
+
+impl Decision {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Retry => "retry",
+            Self::Discard => "discard",
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResolveInput {
+    decision: String,
+    note: String,
+    /// The explicit confirmation of the person: the request is refused unless it is `true`.
+    confirm: Option<bool>,
+}
+
+fn validate_resolution(input: ResolveInput) -> Result<(Decision, String), Problem> {
+    let mut errors = FieldErrors::default();
+    let decision = match input.decision.as_str() {
+        "retry" => Decision::Retry,
+        "discard" => Decision::Discard,
+        _ => {
+            errors.add("decision", "invalid_value");
+            Decision::Discard
+        }
+    };
+    let note = input.note.trim().to_owned();
+    if !plain_text(&note, 500) {
+        errors.add("note", "invalid_format");
+    }
+    if input.confirm != Some(true) {
+        errors.add("confirm", "required_true");
+    }
+    errors.finish()?;
+    Ok((decision, note))
+}
+
+/// The new job of a retry, accepted exactly as `POST /collections` accepts ONE asset: the same
+/// model and flow checks, the same availability rule (`left_out`), the same ceiling, and a grant
+/// decided again NOW for this asset (`hold_grant`), whose end is the validity of the new job.
+struct Again {
+    collection_id: String,
+    job_id: String,
+    authorized_until_unix: i64,
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn accept_again(
+    state: &AppState,
+    transaction: &mut Transaction<'static, Postgres>,
+    identity: &Identity,
+    gate: &Access,
+    organization_id: &str,
+    original_job: &str,
+    asset_id: &str,
+    payload: &Value,
+) -> Result<Again, Problem> {
+    // Only the collection of a configuration is repeated here: the facts of a schedule have their own
+    // flow and report (03-T14), and a payload that does not name a model and a flow cannot be repeated.
+    let kind = payload.get("kind").and_then(Value::as_str);
+    let (Some(model), Some(flow), true) = (
+        payload.get("model_sha256").and_then(Value::as_str),
+        payload.get("flow").and_then(Value::as_str),
+        matches!(kind, None | Some("config.collect")),
+    ) else {
+        return Err(unprocessable(
+            "This job cannot be repeated",
+            "Only the collection of a configuration can be retried; discard this job instead.",
+            "retry_not_supported",
+        ));
+    };
+    lock_ceiling(transaction, organization_id).await?;
+    let (model_hash, flow, transport) = load_flow(transaction, model, Some(flow)).await?;
+    let candidates = load_candidates(
+        transaction,
+        organization_id,
+        &Scope::Asset(asset_id.to_owned()),
+    )
+    .await?;
+    // The asset was deleted since: nothing is left to collect.
+    let candidate = candidates
+        .first()
+        .ok_or_else(|| LeftOut::Unavailable.problem())?;
+    let target = Target::Asset {
+        organization_id,
+        asset: &candidate.facts,
+    };
+    let access = require(
+        transaction,
+        &Subject::of(identity),
+        Capability::CollectionRun,
+        &target,
+        state.now(),
+    )
+    .await?;
+    let open: Vec<String> = sqlx::query_scalar(
+        "SELECT asset_id FROM tarantula.jobs WHERE organization_id=$1 AND asset_id=$2 AND state IN ('accepted','dispatched','running')",
+    )
+    .bind(organization_id)
+    .bind(asset_id)
+    .fetch_all(&mut **transaction)
+    .await
+    .map_err(|_| Problem::unavailable())?;
+    if let Some(reason) =
+        left_out(transaction, organization_id, candidate, transport, &open).await?
+    {
+        return Err(reason.problem());
+    }
+    ensure_room(transaction, organization_id, 1).await?;
+    // `require` admits a collection only through a grant (DEC-126 #4): no grant, no new job.
+    let grant = access.grant_id.ok_or_else(Problem::forbidden)?;
+    let until = hold_grant(
+        transaction,
+        &grant,
+        Capability::CollectionRun,
+        &target,
+        state.now(),
+    )
+    .await?;
+    let echo = json!({
+        "model_sha256": model,
+        "flow": flow,
+        "asset_id": asset_id,
+        "filter": Value::Null,
+        "retry_of": original_job,
+    });
+    let (collection_id, _) = insert_request(
+        transaction,
+        organization_id,
+        &identity.id,
+        "asset",
+        &echo,
+        (&model_hash, &flow),
+        1,
+    )
+    .await?;
+    let job_payload = json!({
+        "model_sha256": model,
+        "flow": flow,
+        "transport": transport.as_str(),
+        "asset_id": asset_id,
+    });
+    let receipt = dispatch::accept_collection_job(
+        transaction,
+        &Granted::by(gate),
+        organization_id,
+        &identity.id,
+        &NewCollectionJob {
+            asset_id,
+            collection_id: &collection_id,
+            authorized_until_unix: until,
+            grant_id: Some(&grant),
+            payload: &job_payload,
+        },
+    )
+    .await
+    .map_err(|error| match error {
+        // The unique index of open collections: someone else was faster.
+        JobError::Conflict => LeftOut::InProgress.problem(),
+        other => job_error(other),
+    })?;
+    jobs::audit(
+        transaction,
+        organization_id,
+        Some(&identity.id),
+        "collection.accepted",
+        "accepted",
+        json!({"collection_id": collection_id, "mode": "asset", "asset_count": 1}),
+    )
+    .await
+    .map_err(job_error)?;
+    // The link between the job that was left and the one that replaces it, for the audit trail.
+    jobs::audit(
+        transaction,
+        organization_id,
+        Some(&identity.id),
+        "collection.retry_accepted",
+        "accepted",
+        json!({"collection_id": collection_id, "job_id": original_job, "asset_id": asset_id}),
+    )
+    .await
+    .map_err(job_error)?;
+    Ok(Again {
+        collection_id,
+        job_id: receipt.job_id,
+        authorized_until_unix: until,
+    })
+}
+
+/// `POST /organizations/{o}/collections/{c}/jobs/{j}/resolution`: the administrator decides an
+/// `uncertain` job (`retry` or `discard`). Needs the administration of the organization
+/// (`policy.manage`, as cancelling somebody else's collection); `retry` operates equipment again, so
+/// it also needs `collection.run` with a grant that covers the asset NOW, whoever asks (DEC-126 #4).
+/// `confirm: true` is part of the request, and a repeated key and body return the first answer.
+async fn resolve_job(
+    State(state): State<AppState>,
+    ids: Result<Path<(String, String, String)>, PathRejection>,
+    headers: HeaderMap,
+    body: Result<Json<ResolveInput>, JsonRejection>,
+) -> Result<impl IntoResponse, Problem> {
+    let identity = authenticate(&state.database, &headers).await?;
+    let (organization_id, collection_id, job_id) = path_param(ids)?;
+    let token_hash = bearer_hash(&headers)?;
+    // 404 stranger, 403 suspended organization or no vinculo: before anything about the job.
+    let (mut transaction, _) = begin(
+        &state,
+        &identity,
+        &token_hash,
+        &organization_id,
+        Capability::CollectionRead,
+    )
+    .await?;
+    let administration = require(
+        &mut transaction,
+        &Subject::of(&identity),
+        Capability::PolicyManage,
+        &Target::Organization(&organization_id),
+        state.now(),
+    )
+    .await?;
+    let key = idempotency_key(&headers)?;
+    lock_idempotency(&mut transaction, &identity.id, &organization_id, key).await?;
+    let (decision, note) = validate_resolution(json_body(body)?)?;
+    let request_hash = digest(
+        &SHA256,
+        json!([collection_id, job_id, decision.name(), note])
+            .to_string()
+            .as_bytes(),
+    );
+    if let Some(saved) = replay(
+        &mut transaction,
+        &identity.id,
+        &organization_id,
+        "collections.resolve_uncertain",
+        key,
+        request_hash.as_ref(),
+    )
+    .await?
+    {
+        finish(transaction, &identity, &token_hash).await?;
+        return Ok((
+            StatusCode::from_u16(saved.0 as u16).unwrap_or(StatusCode::OK),
+            Json(saved.1),
+        ));
+    }
+    type Row = (String, String, Value, bool, bool);
+    let job: Option<Row> = sqlx::query_as(
+        "SELECT state,asset_id,payload,cancel_requested_at IS NOT NULL,COALESCE(retry_not_before>clock_timestamp(),false) FROM tarantula.jobs WHERE organization_id=$1 AND id=$2 AND collection_id=$3 AND asset_id IS NOT NULL FOR UPDATE",
+    )
+    .bind(&organization_id)
+    .bind(&job_id)
+    .bind(&collection_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|_| Problem::unavailable())?;
+    let (job_state, asset_id, payload, cancel_requested, too_early) =
+        job.ok_or_else(Problem::not_found)?;
+    if job_state != "uncertain" {
+        return Err(conflict(
+            "The job is not waiting for a decision",
+            "Only a job whose result is uncertain is decided here.",
+            "job_not_uncertain",
+        ));
+    }
+    let (resolution, again) = match decision {
+        Decision::Discard => (Resolution::Discarded, None),
+        Decision::Retry => {
+            if cancel_requested {
+                return Err(conflict(
+                    "A cancellation was requested",
+                    "A cancellation was asked for this job: discard it instead of repeating it.",
+                    "cancellation_requested",
+                ));
+            }
+            if too_early {
+                return Err(conflict(
+                    "The previous AGENT may still be acting",
+                    "The lease under which the job ran has not ended; decide again after it.",
+                    "previous_holder_may_still_act",
+                ));
+            }
+            // The grant of the operation comes before anything is read about the asset (403 without
+            // a grant of any scope); the one that covers THIS asset is decided on the locked asset.
+            let gate = require(
+                &mut transaction,
+                &Subject::of(&identity),
+                Capability::CollectionRun,
+                &Target::Organization(&organization_id),
+                state.now(),
+            )
+            .await?;
+            let again = accept_again(
+                &state,
+                &mut transaction,
+                &identity,
+                &gate,
+                &organization_id,
+                &job_id,
+                &asset_id,
+                &payload,
+            )
+            .await?;
+            (Resolution::Replaced, Some(again))
+        }
+    };
+    jobs::resolve_uncertain(
+        &mut transaction,
+        &Granted::by(&administration),
+        &organization_id,
+        &job_id,
+        &identity.id,
+        resolution,
+        &note,
+    )
+    .await
+    .map_err(|error| match error {
+        JobError::InvalidTransition(_) | JobError::NotFound => conflict(
+            "The job is not waiting for a decision",
+            "Only a job whose result is uncertain is decided here.",
+            "job_not_uncertain",
+        ),
+        JobError::Invalid(_) => Problem::invalid_request(),
+        other => job_error(other),
+    })?;
+    let response = json!({
+        "decision": decision.name(),
+        "job": {
+            "id": job_id,
+            "collection_id": collection_id,
+            "asset_id": asset_id,
+            "state": "cancelled",
+            "closed_reason": resolution.closed_reason(),
+        },
+        "retry": again.map(|again| json!({
+            "collection_id": again.collection_id,
+            "job_id": again.job_id,
+            "state": "accepted",
+            "authorized_until_unix_seconds": again.authorized_until_unix,
+        })),
+    });
+    save_idempotency(
+        &mut transaction,
+        IdempotencyRecord {
+            actor_id: &identity.id,
+            organization_id: &organization_id,
+            operation: "collections.resolve_uncertain",
+            key,
+            request_hash: request_hash.as_ref(),
+            status: 200,
+            body: &response,
+        },
+    )
+    .await?;
+    finish(transaction, &identity, &token_hash).await?;
+    Ok((StatusCode::OK, Json(response)))
 }
 
 #[cfg(test)]

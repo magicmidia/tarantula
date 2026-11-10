@@ -366,6 +366,8 @@ enum Endpoint {
     GetRetentionPolicy,
     PutRetentionPolicy,
     GetRetentionEstimate,
+    /// 03-T16 (P-32): the "what if" of a candidate policy, a read that carries its question in a body.
+    PostRetentionWhatIf,
     /// 03-T17: the Git export destinations. Administrators only, to read and to change.
     ListGitDestinations,
     PatchGitDestination,
@@ -396,6 +398,7 @@ const ENDPOINTS: &[Endpoint] = &[
     Endpoint::GetRetentionPolicy,
     Endpoint::PutRetentionPolicy,
     Endpoint::GetRetentionEstimate,
+    Endpoint::PostRetentionWhatIf,
     Endpoint::ListAssetVersions,
     Endpoint::GetAssetConfiguration,
     Endpoint::ListAssetFacts,
@@ -464,7 +467,7 @@ const ENDPOINTS: &[Endpoint] = &[
 const COVERED_ELSEWHERE: &[(Capability, &str)] = &[
     (
         Capability::PolicyManage,
-        "no route of its own; collections_api.rs: cancelling another user's collection",
+        "no route of its own; collections_api.rs: cancelling another user's collection and deciding an uncertain job",
     ),
     (
         Capability::OrganizationManage,
@@ -576,7 +579,9 @@ impl Endpoint {
             Self::ListAssetVersions | Self::GetAssetConfiguration => Capability::ArtifactRead,
             Self::ListAssetFacts => Capability::AssetRead,
             Self::GetRetentionPolicy => Capability::RetentionRead,
-            Self::PutRetentionPolicy | Self::GetRetentionEstimate => Capability::RetentionManage,
+            Self::PutRetentionPolicy | Self::GetRetentionEstimate | Self::PostRetentionWhatIf => {
+                Capability::RetentionManage
+            }
             Self::ListGitDestinations | Self::ListGitExports => Capability::GitExportRead,
             Self::PatchGitDestination => Capability::GitExportManage,
             Self::ListCollectionSchedules
@@ -1291,6 +1296,12 @@ async fn call_for(world: &World, endpoint: Endpoint, org: &str) -> Call {
             uri: format!("{base}/retention/estimate"),
             headers: vec![],
             body: Value::Null,
+        },
+        Endpoint::PostRetentionWhatIf => Call {
+            method: "POST",
+            uri: format!("{base}/retention/what-if"),
+            headers: vec![],
+            body: json!({"max_age_days": 30}),
         },
         Endpoint::PutRetentionPolicy => {
             let mut tx = env.owner().await;

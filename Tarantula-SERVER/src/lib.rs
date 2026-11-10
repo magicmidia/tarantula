@@ -16,6 +16,7 @@ pub mod bootstrap;
 pub mod bus;
 pub mod changelog;
 pub mod collections_api;
+pub mod collections_cli;
 pub mod config_ingest;
 pub mod config_versions;
 pub mod console;
