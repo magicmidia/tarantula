@@ -21,8 +21,13 @@
 //! is audited by the database; an organization's run cannot see another organization (the context of
 //! the transaction is the organization, and every routine checks it).
 //!
+//! The "what if" (`POST .../retention/what-if`, P-32) answers what a CANDIDATE policy would remove, what
+//! it would leave protected and what the 24-hour grace would still hold back, by asset and in total,
+//! through the same database decision (`retention_decide`) the purge uses; it writes nothing.
+//!
 //! Authorization (T-04; the SERVER decides): reading the policy is `RetentionRead` (every member);
-//! changing it, estimating, running and protecting versions are `RetentionManage` (administrators).
+//! changing it, estimating, what-if, running and protecting versions are `RetentionManage`
+//! (administrators).
 //! `401` comes before everything; then organization `404`, capability `403`, only then the query.
 
 use std::{sync::Arc, time::Duration};
@@ -30,8 +35,8 @@ use std::{sync::Arc, time::Duration};
 use axum::{
     Json, Router,
     extract::{
-        DefaultBodyLimit, Path, State,
-        rejection::{JsonRejection, PathRejection},
+        DefaultBodyLimit, Path, Query, State,
+        rejection::{JsonRejection, PathRejection, QueryRejection},
     },
     http::{HeaderMap, StatusCode},
     response::IntoResponse,
@@ -52,7 +57,7 @@ use crate::{
         record_member_audit, refresh_session, set_organization_context,
     },
     authorization::{Access, Capability, Subject, Target, require},
-    http::{AppState, FieldErrors, Problem, json_body, path_param},
+    http::{AppState, FieldErrors, Problem, json_body, path_param, query_params},
 };
 
 // -------------------------------------------------------------------------------------------------
@@ -555,6 +560,10 @@ pub fn routes() -> Router<AppState> {
             get(get_estimate),
         )
         .route(
+            "/organizations/{organization_id}/retention/what-if",
+            post(post_what_if).layer(DefaultBodyLimit::max(1_024)),
+        )
+        .route(
             "/organizations/{organization_id}/retention/runs",
             post(post_run),
         )
@@ -838,6 +847,188 @@ async fn get_estimate(
         "logical_bytes": estimated.logical_bytes,
         "assets": estimated.assets,
         "pending_files": estimated.pending_files,
+    })))
+}
+
+/// Assets per page of the "what if" (the answer is one bounded page; the totals cover everything).
+const WHAT_IF_DEFAULT_PAGE: i64 = 25;
+const WHAT_IF_MAX_PAGE: i64 = 100;
+/// The cursor names the last asset of the page (asset ids are short tokens).
+const WHAT_IF_CURSOR_PREFIX: &str = "a1.";
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct WhatIfInput {
+    max_age_days: Option<i64>,
+    keep_versions: Option<i64>,
+}
+
+#[derive(Deserialize)]
+struct WhatIfQuery {
+    cursor: Option<String>,
+    limit: Option<i64>,
+}
+
+fn what_if_cursor(cursor: &str) -> Option<&str> {
+    cursor.strip_prefix(WHAT_IF_CURSOR_PREFIX).filter(|asset| {
+        (1..=64).contains(&asset.len())
+            && asset
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+    })
+}
+
+/// One row of the query of `post_what_if`: an asset of the page (all `p_*` are null when the page is
+/// empty) next to the totals of the whole proposal (`t_*`).
+#[derive(sqlx::FromRow)]
+struct WhatIfRow {
+    p_asset_id: Option<String>,
+    p_deleted: Option<bool>,
+    p_versions: Option<i64>,
+    p_in_grace: Option<i64>,
+    p_protected: Option<i64>,
+    p_bytes: Option<i64>,
+    p_artifacts: Option<i64>,
+    p_artifact_bytes: Option<i64>,
+    t_assets: i64,
+    t_versions: i64,
+    t_in_grace: i64,
+    t_protected: i64,
+    t_bytes: i64,
+    t_artifacts: i64,
+    t_artifact_bytes: i64,
+    t_assets_protected: i64,
+}
+
+impl WhatIfRow {
+    fn item(&self) -> Option<Value> {
+        Some(json!({
+            "asset_id": self.p_asset_id.as_deref()?,
+            "asset_deleted": self.p_deleted?,
+            "versions": count(self.p_versions?),
+            "versions_in_grace": count(self.p_in_grace?),
+            "versions_protected": count(self.p_protected?),
+            "logical_bytes": count(self.p_bytes?),
+            "artifacts": count(self.p_artifacts?),
+            "artifact_bytes": count(self.p_artifact_bytes?),
+        }))
+    }
+}
+
+const WHAT_IF_SQL: &str = "WITH w AS MATERIALIZED (SELECT * FROM tarantula.retention_whatif($1,$2::integer,$3::integer)), t AS (SELECT count(*) FILTER (WHERE r_versions>0)::bigint AS assets, COALESCE(sum(r_versions),0)::bigint AS versions, COALESCE(sum(r_in_grace),0)::bigint AS in_grace, COALESCE(sum(r_protected),0)::bigint AS protected, COALESCE(sum(r_logical_bytes),0)::bigint AS bytes, COALESCE(sum(r_artifacts),0)::bigint AS artifacts, COALESCE(sum(r_artifact_bytes),0)::bigint AS artifact_bytes, count(*) FILTER (WHERE r_protected>0)::bigint AS assets_protected FROM w) SELECT p.r_asset_id AS p_asset_id,p.r_asset_gone AS p_deleted,p.r_versions AS p_versions,p.r_in_grace AS p_in_grace,p.r_protected AS p_protected,p.r_logical_bytes AS p_bytes,p.r_artifacts AS p_artifacts,p.r_artifact_bytes AS p_artifact_bytes,t.assets AS t_assets,t.versions AS t_versions,t.in_grace AS t_in_grace,t.protected AS t_protected,t.bytes AS t_bytes,t.artifacts AS t_artifacts,t.artifact_bytes AS t_artifact_bytes,t.assets_protected AS t_assets_protected FROM t LEFT JOIN (SELECT * FROM w WHERE ($4::text IS NULL OR r_asset_id>$4) ORDER BY r_asset_id LIMIT $5) p ON true ORDER BY p.r_asset_id";
+
+/// `POST .../retention/what-if`: what a candidate policy would do, without doing it (P-32). A read:
+/// it writes no row and no event but the read audit of a global administrator without a vinculo.
+async fn post_what_if(
+    State(state): State<AppState>,
+    organization_id: Result<Path<String>, PathRejection>,
+    query: Result<Query<WhatIfQuery>, QueryRejection>,
+    headers: HeaderMap,
+    input: Result<Json<WhatIfInput>, JsonRejection>,
+) -> Result<impl IntoResponse, Problem> {
+    let identity = authenticate(&state.database, &headers).await?;
+    let organization_id = path_param(organization_id)?;
+    let token_hash = bearer_hash(&headers)?;
+    // Authorization first: whoever may not administer the retention learns nothing about it.
+    let (mut transaction, access) = begin(
+        &state,
+        &identity,
+        &token_hash,
+        &organization_id,
+        Capability::RetentionManage,
+    )
+    .await?;
+    let query = query_params(query)?;
+    let input = json_body(input)?;
+    let mut errors = FieldErrors::default();
+    let limit = match query.limit {
+        None => WHAT_IF_DEFAULT_PAGE,
+        Some(limit) if (1..=WHAT_IF_MAX_PAGE).contains(&limit) => limit,
+        Some(_) => {
+            errors.add("limit", "out_of_range");
+            WHAT_IF_DEFAULT_PAGE
+        }
+    };
+    let after = query.cursor.as_deref().and_then(|cursor| {
+        let asset = what_if_cursor(cursor);
+        if asset.is_none() {
+            errors.add("cursor", "invalid_format");
+        }
+        asset
+    });
+    let max_age = input.max_age_days.map(|days| {
+        i32::try_from(days)
+            .ok()
+            .filter(|days| (1..=36_500).contains(days))
+            .unwrap_or_else(|| {
+                errors.add("max_age_days", "out_of_range");
+                0
+            })
+    });
+    let keep = input.keep_versions.map(|versions| {
+        i32::try_from(versions)
+            .ok()
+            .filter(|versions| (1..=1_000_000).contains(versions))
+            .unwrap_or_else(|| {
+                errors.add("keep_versions", "out_of_range");
+                0
+            })
+    });
+    if max_age.is_none() && keep.is_none() {
+        errors.add("criterion", "required");
+    }
+    errors.finish()?;
+    // ONE statement: the page and the totals come from the same evaluation of the decision.
+    let mut rows: Vec<WhatIfRow> = sqlx::query_as(WHAT_IF_SQL)
+        .bind(&organization_id)
+        .bind(max_age)
+        .bind(keep)
+        .bind(after)
+        .bind(limit + 1)
+        .fetch_all(&mut *transaction)
+        .await
+        .map_err(|_| Problem::unavailable())?;
+    let (_, _, _, revision) = read_policy(&mut transaction, &organization_id).await?;
+    if !access.member {
+        record_member_audit(
+            &mut transaction,
+            &identity,
+            &organization_id,
+            "retention.what_if",
+            json!({"max_age_days": max_age, "keep_versions": keep}),
+        )
+        .await?;
+    }
+    finish(transaction, &identity, &token_hash).await?;
+    let has_more = rows.len() as i64 > limit;
+    if has_more {
+        rows.truncate(limit as usize);
+    }
+    let next_cursor = rows
+        .last()
+        .and_then(|row| row.p_asset_id.as_deref())
+        .filter(|_| has_more)
+        .map(|asset| format!("{WHAT_IF_CURSOR_PREFIX}{asset}"));
+    // The totals are on every row (a page is the join of one totals row with its assets): an empty
+    // page is one row with no asset, and an empty answer is zeros.
+    let totals = rows.first();
+    let total = |field: fn(&WhatIfRow) -> i64| totals.map_or(0, |row| count(field(row)));
+    Ok(Json(json!({
+        "organization_id": organization_id,
+        "policy_revision": revision,
+        "candidate": {"max_age_days": max_age, "keep_versions": keep},
+        "totals": {
+            "assets": total(|row| row.t_assets),
+            "versions": total(|row| row.t_versions),
+            "versions_in_grace": total(|row| row.t_in_grace),
+            "versions_protected": total(|row| row.t_protected),
+            "logical_bytes": total(|row| row.t_bytes),
+            "artifacts": total(|row| row.t_artifacts),
+            "artifact_bytes": total(|row| row.t_artifact_bytes),
+            "assets_with_protected_versions": total(|row| row.t_assets_protected),
+        },
+        "data": rows.iter().filter_map(WhatIfRow::item).collect::<Vec<_>>(),
+        "next_cursor": next_cursor,
     })))
 }
 

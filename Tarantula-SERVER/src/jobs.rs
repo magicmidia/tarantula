@@ -203,6 +203,11 @@ pub enum Resolution {
     Cancelled,
     /// A new attempt: the job goes back to `accepted` and is dispatched again.
     Retry,
+    /// A collection job whose person asked for a NEW job under a new authorization (03-T13): this
+    /// one is closed as cancelled with the reason `uncertain_resolved` and never runs again.
+    Replaced,
+    /// The person discards the job: closed as cancelled with the reason `uncertain_discarded`.
+    Discarded,
 }
 
 impl Resolution {
@@ -210,8 +215,17 @@ impl Resolution {
         match self {
             Self::Completed => State::Completed,
             Self::Failed => State::Failed,
-            Self::Cancelled => State::Cancelled,
+            Self::Cancelled | Self::Replaced | Self::Discarded => State::Cancelled,
             Self::Retry => State::Accepted,
+        }
+    }
+
+    /// Why the job was closed, for the resolutions that close it as a decision about the job itself.
+    pub const fn closed_reason(self) -> Option<&'static str> {
+        match self {
+            Self::Replaced => Some("uncertain_resolved"),
+            Self::Discarded => Some("uncertain_discarded"),
+            _ => None,
         }
     }
 
@@ -221,6 +235,8 @@ impl Resolution {
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
             Self::Retry => "retry",
+            Self::Replaced => "replaced",
+            Self::Discarded => "discarded",
         }
     }
 }
@@ -953,7 +969,7 @@ pub async fn resolve_uncertain(
         return Err(JobError::Invalid("note"));
     }
     let moved: Option<Moved> = sqlx::query_as(
-        "UPDATE tarantula.jobs SET state=$3, resolved_by=$4, resolution_note=$5, attempt=attempt+$6, result_code=CASE WHEN $3='completed' THEN 'operator_resolved' END, failure_code=CASE WHEN $3='failed' THEN 'operator_resolved' END WHERE organization_id=$1 AND id=$2 AND state='uncertain' RETURNING attempt,fencing_token",
+        "UPDATE tarantula.jobs SET state=$3, resolved_by=$4, resolution_note=$5, attempt=attempt+$6, closed_reason=$7, result_code=CASE WHEN $3='completed' THEN 'operator_resolved' END, failure_code=CASE WHEN $3='failed' THEN 'operator_resolved' END WHERE organization_id=$1 AND id=$2 AND state='uncertain' RETURNING attempt,fencing_token",
     )
     .bind(organization_id)
     .bind(job_id)
@@ -961,6 +977,7 @@ pub async fn resolve_uncertain(
     .bind(actor_user_id)
     .bind(note)
     .bind(i32::from(resolution == Resolution::Retry))
+    .bind(resolution.closed_reason())
     .fetch_optional(&mut **transaction)
     .await
     .map_err(|error| database(&error))?;

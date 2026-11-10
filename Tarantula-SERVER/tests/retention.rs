@@ -2795,3 +2795,444 @@ async fn a_moderate_volume_is_purged_by_the_asset_cursor_and_the_effect_is_exact
         "the artifacts are shared with the survivors: nothing is released"
     );
 }
+
+// -------------------------------------------------------------------------------------------------
+// The "what if" of a candidate policy (P-32): the decision of the purge, read and not applied
+// -------------------------------------------------------------------------------------------------
+
+impl Lab {
+    fn what_if_uri(&self) -> String {
+        format!("{}/retention/what-if", self.base_uri())
+    }
+
+    async fn what_if(&self, who: &Person, body: Value) -> (StatusCode, Value) {
+        let (status, _, body) = self
+            .call(Some(who), "POST", &self.what_if_uri(), &[], body)
+            .await;
+        (status, body)
+    }
+
+    async fn protect(&self, asset: &str, version: &V) {
+        let uri = format!(
+            "{}/assets/{asset}/versions/{}/protection",
+            self.base_uri(),
+            hex(&version.id)
+        );
+        let (status, ..) = self
+            .call(Some(&self.admin), "PUT", &uri, &[], Value::Null)
+            .await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    /// Everything the "what if" must leave as it found it, in one comparable value.
+    async fn footprint(&self) -> Vec<i64> {
+        let mut counts = Vec::new();
+        for table in [
+            "config_versions",
+            "config_collections",
+            "config_artifacts",
+            "config_version_protections",
+            "config_version_references",
+            "retention_policies",
+            "config_artifact_purges",
+        ] {
+            let sql = format!("SELECT count(*) FROM tarantula.{table} WHERE organization_id=$1");
+            counts.push(
+                sqlx::query_scalar::<_, i64>(sqlx::AssertSqlSafe(sql))
+                    .bind(&self.org)
+                    .fetch_one(&self.env.db.migration)
+                    .await
+                    .expect("count"),
+            );
+        }
+        counts.push(
+            self.count(
+                "SELECT count(*) FROM tarantula.audit_events WHERE organization_id=$1",
+                &[&self.org],
+            )
+            .await,
+        );
+        counts
+    }
+}
+
+fn what_if_item<'a>(answer: &'a Value, asset: &str) -> &'a Value {
+    answer["data"]
+        .as_array()
+        .expect("data")
+        .iter()
+        .find(|item| item["asset_id"] == json!(asset))
+        .unwrap_or_else(|| panic!("{asset} is not in {answer}"))
+}
+
+#[tokio::test]
+async fn the_what_if_is_the_decision_of_the_purge_and_changes_nothing() {
+    let Some(lab) = Lab::new().await else { return };
+    let (a, b) = (lab.asset().await, lab.asset().await);
+    let on_a = history_of(&lab, &a, &[90, 80, 70, 1]).await;
+    history_of(&lab, &b, &[90, 2]).await;
+    // The 80-day version of A meets the criteria below but is protected: it is counted as such.
+    lab.protect(&a, &on_a[1]).await;
+    let candidate = json!({"max_age_days": 30, "keep_versions": 1});
+    let before = lab.footprint().await;
+
+    // No policy in force yet: the proposal would remove three versions, none of them before the grace.
+    let (status, first) = lab.what_if(&lab.admin, candidate.clone()).await;
+    assert_eq!(status, StatusCode::OK, "{first}");
+    assert_eq!(first["totals"]["versions"], json!(3), "{first}");
+    assert_eq!(first["totals"]["versions_in_grace"], json!(3));
+    assert_eq!(first["totals"]["versions_protected"], json!(1));
+    assert_eq!(first["totals"]["assets"], json!(2));
+    assert_eq!(first["totals"]["assets_with_protected_versions"], json!(1));
+    assert_eq!(first["candidate"], candidate);
+    let (item_a, item_b) = (what_if_item(&first, &a), what_if_item(&first, &b));
+    assert_eq!(
+        (
+            &item_a["versions"],
+            &item_a["versions_in_grace"],
+            &item_a["versions_protected"]
+        ),
+        (&json!(2), &json!(2), &json!(1))
+    );
+    assert_eq!(
+        (&item_b["versions"], &item_b["versions_protected"]),
+        (&json!(1), &json!(0))
+    );
+    // Asking changes nothing: no row, no artifact, no audit for a member (the same answer twice).
+    assert_eq!(lab.footprint().await, before);
+    let (_, again) = lab.what_if(&lab.admin, candidate.clone()).await;
+    assert_eq!(again, first);
+    assert_eq!(lab.footprint().await, before);
+    // And nothing was removed: the real purge with no policy still finds nothing.
+    assert_eq!(lab.run().await.versions, 0);
+
+    // The same criteria in force for longer than the grace: the preview and the run now AGREE on
+    // every number (versions, assets, bytes, artifacts), and nothing is in the grace any more.
+    lab.set_policy(&lab.org, true, Some(30), Some(1)).await;
+    let (_, second) = lab.what_if(&lab.admin, candidate.clone()).await;
+    assert_eq!(second["totals"]["versions_in_grace"], json!(0), "{second}");
+    let report = lab.run().await;
+    assert!(report.complete);
+    let totals = &second["totals"];
+    assert_eq!(
+        (
+            json!(report.versions),
+            json!(report.assets),
+            json!(report.logical_bytes),
+            json!(report.artifacts),
+            json!(report.artifact_bytes)
+        ),
+        (
+            totals["versions"].clone(),
+            totals["assets"].clone(),
+            totals["logical_bytes"].clone(),
+            totals["artifacts"].clone(),
+            totals["artifact_bytes"].clone()
+        ),
+        "the preview is the run: {second}"
+    );
+    assert_eq!(report.versions, 3);
+    assert_eq!(report.artifacts, 9, "three representations of each version");
+    // Afterwards the criteria select nothing more to remove; the protected version still shows.
+    let (_, third) = lab.what_if(&lab.admin, candidate).await;
+    assert_eq!(third["totals"]["versions"], json!(0), "{third}");
+    assert_eq!(third["totals"]["versions_protected"], json!(1));
+    assert!(lab.exists(&on_a[1]).await);
+}
+
+#[tokio::test]
+async fn the_what_if_counts_the_grace_the_way_the_purge_applies_it() {
+    let Some(lab) = Lab::new().await else { return };
+    let asset = lab.asset().await;
+    let versions = history_of(&lab, &asset, &[90, 45, 35, 1]).await;
+    // 60 days in force for long: a stricter 30 would remove three versions, but within the grace only
+    // the one the 60 days already removes.
+    lab.set_policy(&lab.org, true, Some(60), None).await;
+    let candidate = json!({"max_age_days": 30});
+    let (_, held) = lab.what_if(&lab.admin, candidate.clone()).await;
+    assert_eq!(
+        (
+            &held["totals"]["versions"],
+            &held["totals"]["versions_in_grace"]
+        ),
+        (&json!(3), &json!(2)),
+        "{held}"
+    );
+    // The proposal is saved (the database stamps it) and the purge applies it: exactly the versions
+    // the preview did not hold back leave now.
+    lab.set_policy_fresh(&lab.org, true, Some(30), None).await;
+    let report = lab.run().await;
+    assert_eq!(report.versions, 1);
+    assert!(!lab.exists(&versions[0]).await);
+    assert!(lab.exists(&versions[1]).await && lab.exists(&versions[2]).await);
+    // Saved again inside the grace, the comparison stays with the last matured policy (60 days): the
+    // two that wait are still "in grace", and they are the ones that leave when it is over.
+    let (_, waiting) = lab.what_if(&lab.admin, candidate).await;
+    assert_eq!(
+        (
+            &waiting["totals"]["versions"],
+            &waiting["totals"]["versions_in_grace"]
+        ),
+        (&json!(2), &json!(2)),
+        "{waiting}"
+    );
+    assert_eq!(lab.run().await.versions, 0);
+    lab.mature_policy(&lab.org).await;
+    assert_eq!(lab.run().await.versions, 2);
+    // A LOOSER proposal never waits: 120 days would remove nothing of what is left.
+    let (_, looser) = lab.what_if(&lab.admin, json!({"max_age_days": 120})).await;
+    assert_eq!(looser["totals"]["versions"], json!(0), "{looser}");
+}
+
+#[tokio::test]
+async fn the_what_if_of_a_deleted_asset_counts_its_current_version_and_what_its_collections_left() {
+    let Some(lab) = Lab::new().await else { return };
+    let asset = lab.asset().await;
+    history_of(&lab, &asset, &[300, 200, 100]).await;
+    // An artifact no version uses (an upload whose report never came): it leaves with the asset.
+    lab.upload(&lab.org, &asset, Representation::Raw, b"left behind\n")
+        .await;
+    delete_asset(&lab, &asset, 100).await;
+    lab.set_policy(&lab.org, true, Some(30), None).await;
+    let (status, answer) = lab.what_if(&lab.admin, json!({"max_age_days": 30})).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    let item = what_if_item(&answer, &asset);
+    assert_eq!(item["asset_deleted"], json!(true));
+    assert_eq!(
+        item["versions"],
+        json!(3),
+        "the current version leaves with the rest"
+    );
+    assert_eq!(
+        item["artifacts"],
+        json!(10),
+        "nine of the versions, one left behind"
+    );
+    // With a number as well the newest stays inside it: only the older two would go.
+    let (_, kept) = lab
+        .what_if(&lab.admin, json!({"max_age_days": 30, "keep_versions": 1}))
+        .await;
+    assert_eq!(kept["totals"]["versions"], json!(2), "{kept}");
+    assert_eq!(kept["totals"]["artifacts"], json!(6));
+    // The run does what the first preview said.
+    let report = lab.run().await;
+    assert_eq!(report.versions, 3);
+    assert_eq!(json!(report.artifacts), item["artifacts"]);
+    assert_eq!(json!(report.artifact_bytes), item["artifact_bytes"]);
+}
+
+#[tokio::test]
+async fn the_what_if_keeps_an_artifact_a_surviving_version_still_uses() {
+    let Some(lab) = Lab::new().await else { return };
+    let asset = lab.asset().await;
+    // The first and the last version have the same content, so they share their three artifacts: the
+    // two oldest versions go, but only the middle one's artifacts can be released.
+    let mut versions = Vec::new();
+    for (index, (variant, age)) in [("same", 90), ("other", 80), ("same", 1)]
+        .into_iter()
+        .enumerate()
+    {
+        versions.push(lab.version(&asset, variant, index as i64, age).await);
+    }
+    assert_eq!(
+        versions[0].artifacts, versions[2].artifacts,
+        "shared content"
+    );
+    // The deduplication tickets are old news: only the surviving version protects the shared artifacts.
+    let mut tx = lab.env.owner().await;
+    sqlx::query("UPDATE tarantula.artifact_upload_tickets SET committed_at=committed_at-interval '60 days' WHERE organization_id=$1 AND deduplicated")
+        .bind(&lab.org)
+        .execute(&mut *tx)
+        .await
+        .expect("age the tickets");
+    tx.commit().await.expect("commit");
+    lab.set_policy(&lab.org, true, Some(30), None).await;
+    let (_, answer) = lab.what_if(&lab.admin, json!({"max_age_days": 30})).await;
+    assert_eq!(answer["totals"]["versions"], json!(2), "{answer}");
+    assert_eq!(
+        answer["totals"]["artifacts"],
+        json!(3),
+        "the shared ones stay: {answer}"
+    );
+    let report = lab.run().await;
+    assert_eq!((report.versions, report.artifacts), (2, 3));
+    assert_eq!(
+        json!(report.artifact_bytes),
+        answer["totals"]["artifact_bytes"]
+    );
+    for artifact in &versions[0].artifacts {
+        assert_eq!(
+            lab.artifact_state(artifact).await.as_deref(),
+            Some("committed")
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_what_if_pages_by_asset_and_the_totals_cover_every_page() {
+    let Some(lab) = Lab::new().await else { return };
+    let mut assets = Vec::new();
+    for _ in 0..3 {
+        let asset = lab.asset().await;
+        history_of(&lab, &asset, &[90, 1]).await;
+        assets.push(asset);
+    }
+    assets.sort();
+    let body = json!({"max_age_days": 30});
+    let post = |tail: String| {
+        let (lab, body) = (&lab, body.clone());
+        async move {
+            let uri = format!("{}{tail}", lab.what_if_uri());
+            let (status, _, answer) = lab.call(Some(&lab.admin), "POST", &uri, &[], body).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+            answer
+        }
+    };
+    let ids = |answer: &Value| -> Vec<String> {
+        answer["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|item| item["asset_id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+    let first = post("?limit=2".to_owned()).await;
+    assert_eq!(ids(&first), assets[..2].to_vec(), "{first}");
+    let cursor = first["next_cursor"]
+        .as_str()
+        .expect("a next page")
+        .to_owned();
+    let second = post(format!("?limit=2&cursor={cursor}")).await;
+    assert_eq!(ids(&second), assets[2..].to_vec(), "{second}");
+    assert!(second["next_cursor"].is_null());
+    assert_eq!(
+        first["totals"], second["totals"],
+        "the totals are of the whole proposal"
+    );
+    assert_eq!(first["totals"]["assets"], json!(3));
+    // Past the last asset: an empty page, the totals intact.
+    let beyond = post(format!("?cursor=a1.{}", assets[2])).await;
+    assert_eq!(
+        (ids(&beyond).len(), &beyond["totals"]),
+        (0, &first["totals"])
+    );
+    // A proposal that touches no asset lists none.
+    let (_, none) = lab.what_if(&lab.admin, json!({"max_age_days": 365})).await;
+    assert_eq!(none["totals"]["versions"], json!(0));
+    assert!(none["data"].as_array().unwrap().is_empty());
+    // Another organization sees none of these assets, whatever it proposes.
+    let other_uri = format!("/api/v1/organizations/{}/retention/what-if", lab.other_org);
+    let (status, _, theirs) = lab
+        .call(
+            Some(&lab.other_admin),
+            "POST",
+            &other_uri,
+            &[],
+            json!({"max_age_days": 1}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{theirs}");
+    assert_eq!(theirs["totals"]["versions"], json!(0));
+    assert!(theirs["data"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn the_what_if_belongs_to_administrators_and_validates_after_authorizing() {
+    let Some(lab) = Lab::new().await else { return };
+    let asset = lab.asset().await;
+    history_of(&lab, &asset, &[90, 1]).await;
+    let valid = json!({"max_age_days": 30});
+    let (status, ..) = lab
+        .call(None, "POST", &lab.what_if_uri(), &[], valid.clone())
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // Readers and operators may not, and the body is not even looked at.
+    for person in [&lab.reader, &lab.operator] {
+        for body in [valid.clone(), json!({"nonsense": true})] {
+            let (status, _) = lab.what_if(person, body).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+    }
+    let (status, _) = lab.what_if(&lab.other_admin, valid.clone()).await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "another organization's administrator"
+    );
+    // A suspended organization takes no new request, not even from its administrator.
+    lab.env.set_org_status(&lab.org, "suspended").await;
+    assert_eq!(
+        lab.what_if(&lab.admin, valid.clone()).await.0,
+        StatusCode::FORBIDDEN
+    );
+    lab.env.set_org_status(&lab.org, "active").await;
+    // The administrator: control, then every way the proposal can be malformed.
+    assert_eq!(
+        lab.what_if(&lab.admin, valid.clone()).await.0,
+        StatusCode::OK
+    );
+    for (body, field) in [
+        (json!({}), "criterion"),
+        (
+            json!({"max_age_days": null, "keep_versions": null}),
+            "criterion",
+        ),
+        (json!({"max_age_days": 0}), "max_age_days"),
+        (json!({"max_age_days": 36_501}), "max_age_days"),
+        (json!({"keep_versions": 0}), "keep_versions"),
+        (json!({"keep_versions": 1_000_001}), "keep_versions"),
+        (json!({"keep_versions": 3_000_000_000_i64}), "keep_versions"),
+    ] {
+        let (status, answer) = lab.what_if(&lab.admin, body.clone()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+        assert!(answer["errors"][field].is_string(), "{body}: {answer}");
+    }
+    for body in [
+        json!({"max_age_days": "30"}),
+        json!({"enabled": true, "max_age_days": 30}),
+    ] {
+        assert_eq!(
+            lab.what_if(&lab.admin, body.clone()).await.0,
+            StatusCode::BAD_REQUEST,
+            "{body}: the body is strict"
+        );
+    }
+    for query in [
+        "?limit=0",
+        "?limit=101",
+        "?cursor=garbage",
+        "?cursor=a1.",
+        "?cursor=a1.a%20b",
+    ] {
+        let uri = format!("{}{query}", lab.what_if_uri());
+        let (status, ..) = lab
+            .call(Some(&lab.admin), "POST", &uri, &[], valid.clone())
+            .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{query}");
+    }
+    let (status, ..) = lab
+        .call(
+            Some(&lab.admin),
+            "POST",
+            &lab.what_if_uri(),
+            &[],
+            json!({"max_age_days": "x".repeat(2_000)}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+    // The global administrator may (audited as a read without a vinculo); a member's read leaves nothing.
+    let audited = || async {
+        lab.env
+            .audit(&lab.org)
+            .await
+            .into_iter()
+            .filter(|(action, _)| action == "retention.what_if")
+            .count()
+    };
+    assert_eq!(audited().await, 0, "a member's reads are not audited");
+    let (status, answer) = lab.what_if(&lab.global, valid).await;
+    assert_eq!(status, StatusCode::OK, "{answer}");
+    assert_eq!(audited().await, 1);
+    // Reading it did not change the policy nor remove anything.
+    assert_eq!(lab.run().await.versions, 0);
+}
