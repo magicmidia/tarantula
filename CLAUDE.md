@@ -19,18 +19,20 @@ Modelo indisponível: informar e perguntar; nunca substituir em silêncio (AGENT
 
 - Código Rust/PHP/Vue conforme plano aprovado → **Pleno**.
 - Revisão **obrigatória do Sênior** antes de dar por pronto qualquer mudança em: migrations/RLS, autenticação/sessão/TOTP, mTLS/PKI/credenciais, parsers de entrada, isolamento entre organizações, protocolo/contratos. Demais mudanças: revisão quando o risco justificar.
-- Testes, docs, `/verificar`, buscas e conferências → **Júnior**. O Pleno revisa os testes que o Júnior criou.
+- Testes, docs, buscas e conferências → **Júnior** (a verificação é o script, não o Júnior). O Pleno revisa os testes que o Júnior criou.
 - Dúvida de desenho encontrada por qualquer agente → volta ao **Gerente**, que decide ou pergunta ao usuário (`AskUserQuestion`).
 
 ## Fluxo por tarefa
 
 1. Gerente: `superpowers:brainstorming`/`writing-plans` quando o desenho não estiver pronto; confere gates abertos (G1–G4, `docs/desenvolvimento/ond02-verificacao.md`) e não inicia tarefa dependente deles.
 2. Pleno implementa com TDD (`test-driven-development`), Ponytail, só os arquivos atribuídos.
-3. Júnior roda `/verificar` e escreve/atualiza testes e docs.
+3. Verificação por `tools/verificar.py` (script, sem agente): cada trilha roda só `--afetados`; a onda roda `--completo` uma vez. Júnior só escreve/atualiza testes e docs.
 4. Sênior revisa (cita arquivo:linha, separa evidência de hipótese).
 5. Gerente integra, atualiza `docs/STATUS-IMPLEMENTACAO.md` (executado / não executado / impedido) e apresenta ao usuário. `verification-before-completion` antes de afirmar “pronto”.
 
 ## Regras de delegação
+
+- Até 3 trilhas de código em paralelo, em worktrees próprios; todo briefing do Pleno parte de `docs/desenvolvimento/BRIEFING-PLENO.md`, lições de `docs/desenvolvimento/LICOES-REVISAO.md`; conflitos de manifesto/OpenAPI/texto: `tools/merge_union.py`. Capacidade nova entra dentro da macro `catalog!` de `authorization.rs`. O target Cargo é compartilhado (`.cargo/config.toml` local); o script limpa os 4 pacotes do projeto ao trocar de worktree.
 
 - O subagente não vê esta conversa: o briefing leva objetivo, arquivos a ler, arquivos que ele possui, critério de pronto e o que já foi descartado.
 - Um dono por arquivo. Paralelismo só em conjuntos de arquivos disjuntos; nunca dois escritores no mesmo arquivo; nunca reverter trabalho alheio.
