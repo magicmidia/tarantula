@@ -697,3 +697,449 @@ async fn a_removed_schedule_is_a_tombstone_and_nothing_revives_it() {
     let next = s.create(s.interval(&asset, 3600)).await;
     assert_ne!(next["id"], json!(id));
 }
+
+// ---------------------------------------------------------------------------------------------
+// (a) Collecting is operating equipment: the grant of the one who authorizes or runs (DEC-126 #4)
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug)]
+enum Act {
+    Create,
+    Replace,
+    /// Resume with a new validity: a renewal of the authorization.
+    Renew,
+    Run,
+}
+
+const ACTS: [Act; 4] = [Act::Create, Act::Replace, Act::Renew, Act::Run];
+
+/// One attempt of `who` at `act`, on a schedule (and an asset) the administrator with the grant prepared
+/// for it, so that every attempt finds the resource it needs and a refusal can only be about authorization.
+/// Returns the status, and whether the attempt changed anything (a schedule, a revision, a job).
+async fn attempt(s: &schedule_support::Scene, who: &org_fixture::Person, act: Act) -> StatusCode {
+    let asset = s.asset().await;
+    match act {
+        Act::Create => {
+            let (status, _) = s.create_as(who, s.interval(&asset, 3600)).await;
+            status
+        }
+        Act::Replace => {
+            let id = s.create(s.interval(&asset, 3600)).await["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let mut body = s.interval(&asset, 3600);
+            body["name"] = json!("Changed");
+            s.call(
+                "PUT",
+                &format!("schedules/{id}"),
+                who,
+                &[("Idempotency-Key", &key()), ("If-Match", &quoted(1))],
+                body,
+            )
+            .await
+            .0
+        }
+        Act::Renew => {
+            let id = s.create(s.interval(&asset, 3600)).await["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            assert_eq!(
+                s.act("POST", &id, "/pause", 1, Value::Null).await.0,
+                StatusCode::OK
+            );
+            s.call(
+                "POST",
+                &format!("schedules/{id}/resume"),
+                who,
+                &[("Idempotency-Key", &key()), ("If-Match", &quoted(2))],
+                json!({"valid_for_seconds": 7200}),
+            )
+            .await
+            .0
+        }
+        Act::Run => {
+            let id = s.create(s.interval(&asset, 3600)).await["id"]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            s.call(
+                "POST",
+                &format!("schedules/{id}/run"),
+                who,
+                &[("Idempotency-Key", &key())],
+                Value::Null,
+            )
+            .await
+            .0
+        }
+    }
+}
+
+fn success_of(act: Act) -> StatusCode {
+    match act {
+        Act::Create => StatusCode::CREATED,
+        Act::Run => StatusCode::ACCEPTED,
+        Act::Replace | Act::Renew => StatusCode::OK,
+    }
+}
+
+#[tokio::test]
+async fn every_role_needs_a_collection_grant_of_its_own_to_authorize_renew_or_run_a_schedule() {
+    let Some(s) = scene().await else { return };
+    let global_free = s.env.global_person("sched-global-free").await;
+    let global_granted = schedule_support::global_with_grant(&s, "sched-global-granted").await;
+    // An operator and an organization-wide grant of collection: still not an administrator.
+    collection_support::grant_collection(
+        &s.env,
+        &s.org,
+        &s.operator.id,
+        &s.grantor.id,
+        collection_support::GrantScope::Organization,
+        3600,
+    )
+    .await;
+    // (who, may): every administrator without a grant is refused: the one that granted (the grantor holds
+    // none: nobody grants to themself, so another administrator decides), the global administrator without
+    // a vinculo; and the readers and operators by role.
+    let table: [(&str, &org_fixture::Person, bool); 6] = [
+        ("administrator with the grant", &s.admin, true),
+        (
+            "global administrator with a vinculo and the grant",
+            &global_granted,
+            true,
+        ),
+        (
+            "administrator without a grant (the grantor)",
+            &s.grantor,
+            false,
+        ),
+        (
+            "global administrator without a vinculo",
+            &global_free,
+            false,
+        ),
+        ("operator with a grant", &s.operator, false),
+        ("reader", &s.reader, false),
+    ];
+    for (label, who, may) in table {
+        for act in ACTS {
+            let status = attempt(&s, who, act).await;
+            if may {
+                assert_eq!(status, success_of(act), "{label}: {act:?}");
+            } else {
+                assert_eq!(status, StatusCode::FORBIDDEN, "{label}: {act:?}");
+            }
+        }
+    }
+    // Nothing the refused roles tried created a schedule, a job or a revision: the schedules that exist
+    // are the ones the administrator with the grant made (the preparations and the successes), and every
+    // one of them is authorized by somebody who holds a grant.
+    let strangers = s
+        .one(
+            "SELECT count(*) FROM tarantula.schedule_revisions r WHERE r.organization_id=$1 AND r.authorized_by NOT IN ($2,$3)",
+            &[&s.org, &s.admin.id, &global_granted.id],
+        )
+        .await;
+    assert_eq!(
+        strangers, 0,
+        "somebody without a grant authorized a schedule"
+    );
+}
+
+#[tokio::test]
+async fn stopping_a_schedule_needs_no_grant_and_the_refusal_comes_before_the_body_is_read() {
+    let Some(s) = scene().await else { return };
+    let asset = s.asset().await;
+    let id = s.create(s.interval(&asset, 3600)).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    // The grantor is an administrator with no grant: it may stop, resume (under the authorization the
+    // revision already has) and remove, never authorize, renew or run.
+    let grantor = &s.grantor;
+    let call = |method: &'static str, tail: &'static str, revision: i64, body: Value| {
+        let (s, id) = (&s, id.clone());
+        async move {
+            s.call(
+                method,
+                &format!("schedules/{id}{tail}"),
+                grantor,
+                &[("Idempotency-Key", &key()), ("If-Match", &quoted(revision))],
+                body,
+            )
+            .await
+        }
+    };
+    assert_eq!(
+        call("POST", "/pause", 1, Value::Null).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(
+        call("POST", "/resume", 2, Value::Null).await.0,
+        StatusCode::OK
+    );
+    assert_eq!(call("DELETE", "", 3, Value::Null).await.0, StatusCode::OK);
+    // The order of answers: 401 before everything, 403 before the body (an invalid one is a 400 only for
+    // the person who may write).
+    let (status, _, _) = s
+        .env
+        .call(
+            "POST",
+            &path(&s.org, "schedules"),
+            None,
+            &[("Idempotency-Key", &key())],
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = s
+        .call(
+            "POST",
+            "schedules",
+            grantor,
+            &[("Idempotency-Key", &key())],
+            json!({}),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "no grant: 403 before the body"
+    );
+    let (status, _, _) = s
+        .call(
+            "POST",
+            "schedules",
+            &s.admin,
+            &[("Idempotency-Key", &key())],
+            json!({}),
+        )
+        .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "with the grant the body is read"
+    );
+    let (status, _, _) = s
+        .call(
+            "PUT",
+            "schedules/any",
+            grantor,
+            &[("Idempotency-Key", &key()), ("If-Match", "\"1\"")],
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+}
+
+/// The grant is asked of the PERSON, not only of the assets: a filter that matches nothing today has no asset
+/// to cover and still needs the grant (it will match assets later).
+#[tokio::test]
+async fn a_schedule_over_a_target_that_matches_nothing_still_needs_the_grant() {
+    let Some(s) = scene().await else { return };
+    let mut body = s.interval("unused", 3600);
+    body.as_object_mut().unwrap().remove("asset_id");
+    body["filter"] = json!({"tag": "nobody-has-this"});
+    let (status, refused) = s.create_as(&s.grantor, body.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{refused}");
+    let (status, created) = s.create_as(&s.admin, body).await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+}
+
+#[tokio::test]
+async fn a_revoked_or_expired_grant_authorizes_nothing_any_more() {
+    let Some(s) = scene().await else { return };
+    let (revoked, grant) = schedule_support::authorizer(&s.env, &s.org, "sched-revoked").await;
+    let expiring = s
+        .env
+        .person(
+            "sched-expiring",
+            Some((&s.org, "organization_administrator")),
+        )
+        .await;
+    collection_support::grant_collection(
+        &s.env,
+        &s.org,
+        &expiring.id,
+        &s.grantor.id,
+        collection_support::GrantScope::Organization,
+        5,
+    )
+    .await;
+    // The control: both may, with the grant in force.
+    for who in [&revoked, &expiring] {
+        assert_eq!(attempt(&s, who, Act::Create).await, StatusCode::CREATED);
+    }
+    schedule_support::revoke_grant(&s, &grant).await;
+    tokio::time::sleep(std::time::Duration::from_millis(5_500)).await;
+    for who in [&revoked, &expiring] {
+        for act in ACTS {
+            assert_eq!(
+                attempt(&s, who, act).await,
+                StatusCode::FORBIDDEN,
+                "{act:?}"
+            );
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// What one operation package carries: refused HERE, where the administrator sees it
+// ---------------------------------------------------------------------------------------------
+
+/// `live` active schedules and `removed` tombstones of one asset, written as the owner in one
+/// transaction (the API would take minutes to make that many).
+async fn bulk_schedules(
+    s: &schedule_support::Scene,
+    asset: &str,
+    live: usize,
+    removed: usize,
+) -> Vec<String> {
+    let mut tx = s.env.owner_as(&s.admin.id).await;
+    let mut ids = Vec::new();
+    for index in 0..live + removed {
+        let id: String = sqlx::query_scalar(
+            "INSERT INTO tarantula.schedules(organization_id,kind,created_by) VALUES ($1,'config',$2) RETURNING id",
+        )
+        .bind(&s.org)
+        .bind(&s.admin.id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+        sqlx::query("INSERT INTO tarantula.schedule_revisions(organization_id,schedule_id,revision,name,state,model_sha256,flow,asset_id,cadence,interval_seconds,anchor_at,starts_at,authorized_by,authorized_at,authorized_until,changed_by) VALUES ($1,$2,1,'bulk','active',$3,'dump',$4,'interval',3600,date_trunc('second',clock_timestamp()),clock_timestamp(),$5,clock_timestamp(),clock_timestamp()+interval '1 day',$5)")
+            .bind(&s.org)
+            .bind(&id)
+            .bind(s.config_model.as_slice())
+            .bind(asset)
+            .bind(&s.admin.id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        if index >= live {
+            sqlx::query("INSERT INTO tarantula.schedule_revisions(organization_id,schedule_id,revision,name,state,model_sha256,flow,asset_id,cadence,interval_seconds,anchor_at,starts_at,authorized_by,authorized_at,authorized_until,changed_by) SELECT organization_id,schedule_id,2,name,'removed',model_sha256,flow,asset_id,cadence,interval_seconds,anchor_at,starts_at,authorized_by,authorized_at,authorized_until,changed_by FROM tarantula.schedule_revisions WHERE schedule_id=$1 AND revision=1")
+                .bind(&id)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        ids.push(id);
+    }
+    tx.commit().await.unwrap();
+    ids
+}
+
+#[tokio::test]
+async fn the_schedule_ceiling_counts_the_tombstones_that_travel_in_the_package() {
+    let Some(s) = scene().await else { return };
+    let asset = s.asset().await;
+    // 297 live + 2 removed (they travel for 60 days) = 299: one more fits ...
+    bulk_schedules(&s, &asset, 297, 2).await;
+    let (status, body) = s.create_as(&s.admin, s.interval(&asset, 3600)).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    // ... and that is 300: the next is refused, although only 298 of them are not removed.
+    let (status, body) = s.create_as(&s.admin, s.interval(&asset, 3600)).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "too_many_schedules");
+    assert_eq!(body["limit"], 300);
+    assert_eq!(
+        s.one(
+            "SELECT count(*) FROM tarantula.schedules WHERE organization_id=$1",
+            &[&s.org]
+        )
+        .await,
+        300,
+        "nothing was created by the refused request"
+    );
+    // Stopping is never refused: a pause and a removal still work at the ceiling.
+    let ids: Vec<String> = sqlx::query_scalar(
+        "SELECT s.id FROM tarantula.schedules s JOIN tarantula.schedule_revisions r ON r.schedule_id=s.id AND r.revision=1 WHERE s.organization_id=$1 AND r.name='bulk' LIMIT 1",
+    )
+    .bind(&s.org)
+    .fetch_all(&mut *s.env.owner().await)
+    .await
+    .unwrap();
+    assert_eq!(
+        s.act("POST", &ids[0], "/pause", 1, Value::Null).await.0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn the_distinct_models_and_zones_of_the_active_schedules_are_bounded_by_the_package() {
+    let Some(s) = scene().await else { return };
+    let asset = s.asset().await;
+    // Zones: 16 distinct ones are accepted, the 17th is refused.
+    let zones = [
+        "America/New_York",
+        "Europe/Berlin",
+        "Asia/Tokyo",
+        "America/Sao_Paulo",
+        "Europe/London",
+        "Asia/Kolkata",
+        "Australia/Sydney",
+        "Africa/Cairo",
+        "America/Chicago",
+        "America/Denver",
+        "America/Los_Angeles",
+        "Europe/Paris",
+        "Europe/Moscow",
+        "Asia/Dubai",
+        "Asia/Singapore",
+        "Pacific/Auckland",
+        "America/Santiago",
+    ];
+    let mut first = String::new();
+    for (index, zone) in zones.iter().take(16).enumerate() {
+        let created = s.create(s.cron(&asset, "0 2 * * *", zone)).await;
+        if index == 0 {
+            first = created["id"].as_str().unwrap().to_owned();
+        }
+    }
+    let (status, body) = s
+        .create_as(&s.admin, s.cron(&asset, "0 2 * * *", zones[16]))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "too_many_time_zones");
+    // A zone already in use costs nothing more: the 17th schedule in a known zone is fine.
+    s.create(s.cron(&asset, "30 3 * * *", zones[3])).await;
+    // Pausing the first frees its zone: the 17th zone fits, and then RESUMING the first no longer does.
+    assert_eq!(
+        s.act("POST", &first, "/pause", 1, Value::Null).await.0,
+        StatusCode::OK
+    );
+    s.create(s.cron(&asset, "0 2 * * *", zones[16])).await;
+    let (status, body) = s.act("POST", &first, "/resume", 2, Value::Null).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "too_many_time_zones");
+    assert_eq!(
+        s.get(&first).await["revision"],
+        2,
+        "the refused resume wrote nothing"
+    );
+    // Models: 16 distinct ones are accepted (the scene's own is one of them), the 17th is refused, also by
+    // a replacement that would name it.
+    let mut made = Vec::new();
+    for _ in 0..16 {
+        made.push(collection_support::publish_model(&s.env, "ssh").await);
+    }
+    let mut ids = Vec::new();
+    for model in made.iter().take(15) {
+        let mut body = s.interval(&asset, 3600);
+        body["model_sha256"] = json!(hex(model));
+        ids.push(s.create(body).await["id"].as_str().unwrap().to_owned());
+    }
+    // (The scene's config model is already named by the schedules of the zones above: 15 + 1 = 16.)
+    let mut seventeenth = s.interval(&asset, 3600);
+    seventeenth["model_sha256"] = json!(hex(&made[15]));
+    let (status, body) = s.create_as(&s.admin, seventeenth.clone()).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "too_many_models");
+    let (status, body) = s.act("PUT", &ids[0], "", 1, seventeenth.clone()).await;
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "replacing the only user of a model with another is neutral: {body}"
+    );
+}

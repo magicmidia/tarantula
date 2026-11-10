@@ -594,9 +594,24 @@ impl Endpoint {
         })
     }
 
+    /// 03-T14 (DEC-126 #4, decision of the owner): collecting is operating equipment. Whoever creates,
+    /// renews or runs a collection schedule needs `schedule.manage` AND a `collection.run` grant of their
+    /// own, for every role (the global administrator included, through a vinculo of its own). Pausing,
+    /// removing and the policy only stop or bound what an authorization already covers: no grant.
+    fn also_needs_collection_run(self) -> bool {
+        matches!(
+            self,
+            Self::CreateCollectionSchedule | Self::RunCollectionSchedule
+        )
+    }
+
     fn allowed(self, role: Role) -> bool {
         match self.capability() {
-            Some(capability) => allowed(role, capability),
+            Some(capability) => {
+                allowed(role, capability)
+                    && (!self.also_needs_collection_run()
+                        || allowed(role, Capability::CollectionRun))
+            }
             // Enrollment: global and organization administrators only (CONTRATO, OP-08).
             // `GET /auth/me/grants` belongs to whoever is signed in.
             None if self.org_scoped() => matches!(
@@ -1420,7 +1435,10 @@ fn expected(endpoint: Endpoint, role: Role, cond: Cond) -> Expect {
         // only. An endpoint that operates equipment applies the same table to the global
         // administrator as to everybody: it needs its own grant through its own vinculo. Where
         // it has none the organization is still visible to it, so the answer is 403, never 404.
-        _ if role.is_global() && endpoint.capability().is_some_and(Capability::is_operation) => {
+        _ if role.is_global()
+            && (endpoint.capability().is_some_and(Capability::is_operation)
+                || endpoint.also_needs_collection_run()) =>
+        {
             if cond == Cond::Own && endpoint.allowed(role) {
                 Expect::Success
             } else {

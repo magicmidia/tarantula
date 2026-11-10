@@ -244,10 +244,33 @@ struct World {
     server: Option<Running>,
     dispatch: DispatchConfig,
     paths: Paths,
+    /// The authorizer of the schedules: an administrator of `org` holding the grant `grant`.
     user: String,
+    /// The other administrator, who issued the grant.
+    grantor: String,
+    grant: String,
     org: String,
     scratch: tempfile::TempDir,
     agent_root: tempfile::TempDir,
+}
+
+/// A `collection.run` grant over the whole organization, issued by `grantor` to `user`.
+async fn give_grant(db: &Database, org: &str, user: &str, grantor: &str) -> String {
+    let mut tx = db.migration.begin().await.unwrap();
+    sqlx::query("SELECT set_config('tarantula.user_id',$1,true)")
+        .bind(grantor)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let id: String = sqlx::query_scalar("INSERT INTO tarantula.operator_grants(organization_id,user_id,capability,scope_kind,valid_from,valid_until,reason,granted_by) VALUES ($1,$2,'collection.run','organization',clock_timestamp()-interval '1 minute',clock_timestamp()+interval '80 days','t14 e2e',$3) RETURNING id")
+        .bind(org)
+        .bind(user)
+        .bind(grantor)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    id
 }
 
 fn test_dispatch() -> DispatchConfig {
@@ -310,6 +333,19 @@ async fn world() -> Option<World> {
             .await
             .unwrap();
     let user: String = sqlx::query_scalar("INSERT INTO tarantula.users(username,display_name,password_hash,encrypted_totp_secret,is_global_administrator) VALUES ($1,'creator','test-hash',$2,true) RETURNING id").bind(format!("t14-{unique}")).bind([0x44_u8; 32].as_slice()).fetch_one(&db.migration).await.unwrap();
+    // 03-T14 (DEC-126 #4): whoever authorizes a collection schedule is an administrator of the organization
+    // with a `collection.run` grant of their own, issued by ANOTHER administrator. `user` is that one (a
+    // global administrator through a vinculo of its own); `grantor` is the other.
+    let grantor: String = sqlx::query_scalar("INSERT INTO tarantula.users(username,display_name,password_hash,encrypted_totp_secret) VALUES ($1,'grantor','test-hash',$2) RETURNING id").bind(format!("t14g-{unique}")).bind([0x45_u8; 32].as_slice()).fetch_one(&db.migration).await.unwrap();
+    for person in [&user, &grantor] {
+        sqlx::query("INSERT INTO tarantula.memberships(organization_id,user_id,role) VALUES ($1,$2,'organization_administrator')")
+            .bind(&org)
+            .bind(person)
+            .execute(&db.migration)
+            .await
+            .unwrap();
+    }
+    let grant = give_grant(&db, &org, &user, &grantor).await;
     sqlx::query("INSERT INTO tarantula.agent_enrollment_grants(grant_id,organization_id,token_sha256,issued_by,expires_at) VALUES ($1,$2,$3,$4,clock_timestamp()+interval '10 minutes')")
         .bind(hex(&agent_id)).bind(&org).bind(digest(&SHA256, token.as_bytes()).as_ref()).bind(&user).execute(&db.migration).await.unwrap();
     sqlx::query("INSERT INTO tarantula.credential_delivery_policy(organization_id,local_copy_allowed) VALUES ($1,true)")
@@ -330,6 +366,8 @@ async fn world() -> Option<World> {
         dispatch,
         paths,
         user,
+        grantor,
+        grant,
         org,
         scratch,
         agent_root,
@@ -418,6 +456,16 @@ async fn agent_with_time(
     organizations: &[&str],
     time: Arc<dyn tarantula_agent::vault::TimeSource + Send>,
 ) -> Agent {
+    agent_with(world, organizations, time, 4).await
+}
+
+/// The same with the capacity of the AGENT (the collections it runs at once) chosen by the test.
+async fn agent_with(
+    world: &World,
+    organizations: &[&str],
+    time: Arc<dyn tarantula_agent::vault::TimeSource + Send>,
+    capacity: usize,
+) -> Agent {
     let key = PackageSigner::from_seed(&[SEED; 32]).unwrap().public_key();
     let mut stores = Vec::new();
     let mut orgs = Vec::new();
@@ -454,7 +502,7 @@ async fn agent_with_time(
     );
     config.lease_margin = Duration::from_secs(2);
     config.sync_interval = Duration::from_secs(1);
-    config.capacity = 4;
+    config.capacity = capacity;
     Agent {
         stores,
         jobs: JobSync::new(config),
@@ -1179,5 +1227,242 @@ async fn the_slot_of_a_day_that_changes_the_clock_is_the_one_the_zone_rule_says(
         schedule::occurrence_id(&world.org, &asset, &schedule, 1, origin.scheduled_at)
     );
     let _ = Cadence::interval(60, 0);
+    world.shutdown().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Review of 03-T14 (migration 0181)
+// ---------------------------------------------------------------------------------------------
+
+async fn revoke_grant(world: &World, grant: &str) {
+    sqlx::query("UPDATE tarantula.operator_grants SET status='revoked',revoked_at=clock_timestamp(),revoked_by=$2,revoked_cause='administrator',revision=revision+1 WHERE id=$1")
+        .bind(grant)
+        .bind(&world.grantor)
+        .execute(&world.db.migration)
+        .await
+        .unwrap();
+}
+
+async fn refusals(world: &World, reason: &str) -> i64 {
+    sqlx::query_scalar("SELECT count(*) FROM tarantula.audit_events WHERE organization_id=$1 AND action='schedule.occurrence_refused' AND details->>'reason'=$2")
+        .bind(&world.org)
+        .bind(reason)
+        .fetch_one(&world.db.migration)
+        .await
+        .unwrap()
+}
+
+/// What the AGENT still has of a result the SERVER refused: the row (collected, not adopted, flagged), its
+/// report and its three local artifacts, all still there to be read.
+async fn assert_result_kept(agent: &Agent, job: &LocalJob) {
+    assert_eq!(
+        (job.state.as_str(), job.adopted, job.refusal.as_deref()),
+        ("collected", false, Some("occurrence_refused")),
+        "{job:?}"
+    );
+    assert_eq!(job.outcome.as_deref(), Some("completed"), "{job:?}");
+    assert!(job.report.is_some(), "the report was kept");
+    let artifacts = tarantula_agent::artifact_store::ArtifactStore::new(&agent.stores[0]);
+    for id in job.artifacts {
+        let id = id.expect("the artifact id was kept");
+        let stored = artifacts
+            .get(&id)
+            .await
+            .unwrap()
+            .expect("the artifact is still stored");
+        assert_eq!(
+            stored.state,
+            tarantula_agent::artifact_store::ArtifactState::Pending,
+            "not discarded, still waiting"
+        );
+    }
+}
+
+/// Item 1: an AGENT away for long runs EVERY schedule that came due, not as many as its capacity. The
+/// capacity (2 here) is how many run AT ONCE; what has finished and waits for a session to be reported
+/// uses no executor. Three schedules on three assets, the SERVER gone: three results, none lost.
+#[tokio::test]
+async fn an_agent_away_runs_every_due_schedule_and_not_only_as_many_as_its_capacity() {
+    let Some(mut world) = world().await else {
+        return;
+    };
+    let device = device().await;
+    let mut assets = Vec::new();
+    for _ in 0..3 {
+        let (asset, model) = telnet_asset(&world, device.port).await;
+        create_schedule(&world, &model, &asset, "config", "dump", ("interval", None)).await;
+        assets.push(asset);
+    }
+    let first = agent(&world, &[&world.org], 0).await;
+    first.sync(&world).await;
+    world.stop_server().await;
+    let later = agent_with(&world, &[&world.org], clock_at(240), 2).await;
+    // A step of the scheduler starts as many as the capacity allows (2), the next one the rest.
+    for _ in 0..4 {
+        later.run(&world).await;
+    }
+    let jobs = later.local().await;
+    assert_eq!(jobs.len(), 3, "{jobs:?}");
+    let mut done: Vec<&str> = jobs.iter().map(|job| job.asset_id.as_str()).collect();
+    done.sort_unstable();
+    let mut wanted: Vec<&str> = assets.iter().map(String::as_str).collect();
+    wanted.sort_unstable();
+    assert_eq!(done, wanted, "every asset ran once");
+    assert!(
+        jobs.iter()
+            .all(|job| job.state == "collected" && job.outcome.as_deref() == Some("completed")),
+        "{jobs:?}"
+    );
+    // The SERVER returns: all three are adopted and reported, no result was lost to the capacity.
+    world.start_server_again().await;
+    later.sync(&world).await;
+    for job in &jobs {
+        assert_eq!(
+            job_state(&world, &job.job_id).await.as_deref(),
+            Some("completed")
+        );
+    }
+    world.shutdown().await;
+}
+
+/// Item 3 (M1) and item 4 (M2): the schedule was paused at the centre AFTER the AGENT's package and BEFORE
+/// the slot the AGENT then ran offline. The SERVER refuses the adoption (the most recent revision wins) and
+/// the AGENT keeps the result it collected, flagged: nothing synchronized is thrown away (DEC-025).
+#[tokio::test]
+async fn a_result_the_server_refuses_to_adopt_is_kept_at_the_agent_and_flagged_not_discarded() {
+    let Some(mut world) = world().await else {
+        return;
+    };
+    let device = device().await;
+    let (asset, model) = telnet_asset(&world, device.port).await;
+    let schedule =
+        create_schedule(&world, &model, &asset, "config", "dump", ("interval", None)).await;
+    let first = agent(&world, &[&world.org], 0).await;
+    first.sync(&world).await;
+    // The administrator pauses it; the AGENT has not heard (no session) and executes the slot that came due.
+    change_state(&world, &schedule, "paused").await;
+    world.stop_server().await;
+    let later = agent(&world, &[&world.org], 240).await;
+    later.run(&world).await;
+    let jobs = later.local().await;
+    assert_eq!(jobs.len(), 1, "{jobs:?}");
+    let ran = jobs[0].clone();
+    assert_eq!(ran.outcome.as_deref(), Some("completed"), "{ran:?}");
+    // The SERVER is back: the session brings the package of revision 2 (paused) and the claim of the old
+    // revision's occurrence, which is `superseded`.
+    world.start_server_again().await;
+    later.sync(&world).await;
+    assert!(
+        job_state(&world, &ran.job_id).await.is_none(),
+        "the SERVER did not adopt it: no job, no execution, no version"
+    );
+    assert_eq!(
+        count(
+            &world,
+            "SELECT count(*) FROM tarantula.config_versions WHERE asset_id=$1",
+            &[&asset]
+        )
+        .await,
+        0
+    );
+    assert_eq!(refusals(&world, "superseded").await, 1);
+    let kept = later.local_job(&ran.job_id).await.expect("the row stays");
+    assert_result_kept(&later, &kept).await;
+    // The refusal is final and offered once: more sessions neither repeat it nor drop the result.
+    later.sync(&world).await;
+    later.sync(&world).await;
+    assert_eq!(refusals(&world, "superseded").await, 1, "not asked again");
+    let still = later.local_job(&ran.job_id).await.unwrap();
+    assert_result_kept(&later, &still).await;
+    assert_eq!(still, kept, "nothing about it changed");
+    // It uses no executor: the AGENT still has its whole capacity (a refused result is not work to wait for).
+    assert_eq!(later.jobs.running_jobs(), 0);
+    nothing_leaks_the_secret(&world).await;
+    world.shutdown().await;
+}
+
+/// (b): the authorizer lapses (the grant is revoked). The AGENT that learns it (its next package no longer
+/// carries the schedule) runs nothing more; the work the SERVER had accepted before went on to the end; and
+/// when the authorizer is back (a new grant) the schedule runs again.
+#[tokio::test]
+async fn once_the_authorizer_lapses_the_next_occurrence_does_not_run_and_the_accepted_one_did() {
+    let Some(mut world) = world().await else {
+        return;
+    };
+    let device = device().await;
+    let (asset, model) = telnet_asset(&world, device.port).await;
+    let schedule =
+        create_schedule(&world, &model, &asset, "config", "dump", ("interval", None)).await;
+    let first = agent(&world, &[&world.org], 0).await;
+    first.sync(&world).await;
+    // An occurrence is executed offline and ADOPTED (accepted by the SERVER) while the authorizer holds the grant.
+    world.stop_server().await;
+    let later = agent(&world, &[&world.org], 240).await;
+    later.run(&world).await;
+    let accepted = later.local().await;
+    assert_eq!(accepted.len(), 1);
+    world.start_server_again().await;
+    later.sync(&world).await;
+    assert_eq!(
+        job_state(&world, &accepted[0].job_id).await.as_deref(),
+        Some("completed"),
+        "accepted work reports to the end"
+    );
+    let connections = device.connections.load(Ordering::SeqCst);
+    // The grant is revoked. The AGENT learns it with its next session (the package loses the schedule) ...
+    revoke_grant(&world, &world.grant).await;
+    later.sync(&world).await;
+    world.stop_server().await;
+    // ... and the next occurrence, however late, does not run.
+    let much_later = agent(&world, &[&world.org], 900).await;
+    much_later.run(&world).await;
+    assert_eq!(
+        much_later.local().await.len(),
+        1,
+        "no occurrence after the lapse"
+    );
+    assert_eq!(device.connections.load(Ordering::SeqCst), connections);
+    // The control: a new grant and the schedule runs again (so the silence above was the lapse).
+    world.start_server_again().await;
+    let renewed = give_grant(&world.db, &world.org, &world.user, &world.grantor).await;
+    assert_ne!(renewed, world.grant);
+    much_later.sync(&world).await;
+    world.stop_server().await;
+    much_later.run(&world).await;
+    assert_eq!(much_later.local().await.len(), 2, "back in force: it runs");
+    assert!(schedule.len() > 8);
+    world.shutdown().await;
+}
+
+/// (b) for the AGENT that does NOT know: it keeps executing from its signed package while it is away. When it
+/// returns the SERVER refuses what ran after the lapse; the result is kept and flagged, and the package of the
+/// same session already stops the schedule.
+#[tokio::test]
+async fn an_agent_that_did_not_know_of_the_lapse_has_its_result_refused_and_kept() {
+    let Some(mut world) = world().await else {
+        return;
+    };
+    let device = device().await;
+    let (asset, model) = telnet_asset(&world, device.port).await;
+    create_schedule(&world, &model, &asset, "config", "dump", ("interval", None)).await;
+    let first = agent(&world, &[&world.org], 0).await;
+    first.sync(&world).await;
+    revoke_grant(&world, &world.grant).await;
+    world.stop_server().await;
+    let later = agent(&world, &[&world.org], 240).await;
+    later.run(&world).await;
+    let jobs = later.local().await;
+    assert_eq!(jobs.len(), 1, "the AGENT did not know and ran it");
+    world.start_server_again().await;
+    later.sync(&world).await;
+    assert!(job_state(&world, &jobs[0].job_id).await.is_none());
+    assert_eq!(refusals(&world, "authorization_lapsed").await, 1);
+    let kept = later.local_job(&jobs[0].job_id).await.unwrap();
+    assert_result_kept(&later, &kept).await;
+    // And from that session on it runs nothing more.
+    world.stop_server().await;
+    let much_later = agent(&world, &[&world.org], 900).await;
+    much_later.run(&world).await;
+    assert_eq!(much_later.local().await.len(), 1);
     world.shutdown().await;
 }

@@ -145,8 +145,10 @@ pub enum Capability, name {
     ScheduleRead => "schedule.read",
     /// Creating, changing, pausing, resuming, running and removing collection schedules, and the
     /// organization's maximum authorization (03-T14, P-40): administrators only. The act of the
-    /// administrator IS the authorization of the schedule (explicit validity, renewed by them); it never
-    /// comes from a grant of an operator and no write operation is schedulable.
+    /// administrator IS the authorization of the schedule (explicit validity, renewed by them) and no write
+    /// operation is schedulable. Creating, renewing and running also need the administrator's own
+    /// `collection.run` grant (DEC-126 #4: collecting is operating equipment): that is `CollectionRun`,
+    /// asked next to this capability by `schedules_api`, not part of it.
     ScheduleManage => "schedule.manage",
     DiscoveryRun => "discovery.run",
     TerminalOpen => "terminal.open",

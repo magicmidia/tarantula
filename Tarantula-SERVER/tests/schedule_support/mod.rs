@@ -54,10 +54,44 @@ pub async fn publish_facts_model(env: &Env) -> [u8; 32] {
     sha(&document)
 }
 
+/// Eighty days: inside the 90 of the installation ceiling, and long enough to outlive a test clock that is
+/// moved days ahead.
+pub const GRANT_SECONDS: i64 = 80 * 86_400;
+
+/// An administrator of `org` who holds a `collection.run` grant over the whole organization issued by
+/// ANOTHER administrator (a fresh one: nobody grants to themself): what DEC-126 #4 asks of whoever
+/// authorizes or runs a schedule. Returns the person and the id of the grant.
+pub async fn authorizer(env: &Env, org: &str, label: &str) -> (Person, String) {
+    let grantor = env
+        .person(
+            &format!("{label}-grantor"),
+            Some((org, "organization_administrator")),
+        )
+        .await;
+    let person = env
+        .person(label, Some((org, "organization_administrator")))
+        .await;
+    let grant = crate::collection_support::grant_collection(
+        env,
+        org,
+        &person.id,
+        &grantor.id,
+        crate::collection_support::GrantScope::Organization,
+        GRANT_SECONDS,
+    )
+    .await;
+    (person, grant)
+}
+
 pub struct Scene {
     pub env: Env,
     pub org: String,
+    /// An administrator with a `collection.run` grant (the authorizer of the schedules the suites create).
     pub admin: Person,
+    /// The id of the grant of `admin`.
+    pub admin_grant: String,
+    /// The administrator that issued it (holds no grant of its own).
+    pub grantor: Person,
     pub operator: Person,
     pub reader: Person,
     pub agent: Vec<u8>,
@@ -71,9 +105,21 @@ pub struct Scene {
 pub async fn scene() -> Option<Scene> {
     let env = Env::new().await?;
     let org = env.org("sched").await;
+    let grantor = env
+        .person("sched-grantor", Some((&org, "organization_administrator")))
+        .await;
     let admin = env
         .person("sched-admin", Some((&org, "organization_administrator")))
         .await;
+    let admin_grant = crate::collection_support::grant_collection(
+        &env,
+        &org,
+        &admin.id,
+        &grantor.id,
+        crate::collection_support::GrantScope::Organization,
+        GRANT_SECONDS,
+    )
+    .await;
     let operator = env.person("sched-operator", Some((&org, "operator"))).await;
     let reader = env.person("sched-reader", Some((&org, "reader"))).await;
     let agent = env.agent(&org).await;
@@ -84,6 +130,8 @@ pub async fn scene() -> Option<Scene> {
         env,
         org,
         admin,
+        admin_grant,
+        grantor,
         operator,
         reader,
         agent,
@@ -99,6 +147,36 @@ pub fn path(org: &str, tail: &str) -> String {
 
 pub fn quoted(revision: i64) -> String {
     format!("\"{revision}\"")
+}
+
+/// A global administrator with a vinculo (operator) of its own in the organization of the scene and a
+/// `collection.run` grant over all of it issued by the scene's grantor: the only way a global
+/// administrator operates equipment (DEC-126 #4).
+pub async fn global_with_grant(s: &Scene, label: &str) -> Person {
+    let person = s.env.global_person(label).await;
+    s.env.link(&person.id, &s.org, "operator").await;
+    crate::collection_support::grant_collection(
+        &s.env,
+        &s.org,
+        &person.id,
+        &s.grantor.id,
+        crate::collection_support::GrantScope::Organization,
+        GRANT_SECONDS,
+    )
+    .await;
+    person
+}
+
+/// The grant ends now, by the administrator's act (the revocation instant is recorded).
+pub async fn revoke_grant(s: &Scene, grant: &str) {
+    let mut tx = s.env.owner().await;
+    sqlx::query("UPDATE tarantula.operator_grants SET status='revoked',revoked_at=clock_timestamp(),revoked_by=$2,revoked_cause='administrator',revision=revision+1 WHERE id=$1")
+        .bind(grant)
+        .bind(&s.grantor.id)
+        .execute(&mut *tx)
+        .await
+        .expect("revoke the grant");
+    tx.commit().await.expect("commit the revocation");
 }
 
 impl Scene {
