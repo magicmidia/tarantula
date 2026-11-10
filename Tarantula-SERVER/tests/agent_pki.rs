@@ -1811,6 +1811,11 @@ fn the_service_directory_with_the_root_key_stops_serve_before_it_listens() {
         .env("TARANTULA_PASSWORD_BLOCKLIST_PUBLIC_KEY", "00".repeat(32))
         .env("TARANTULA_ARTIFACT_KEY", "33".repeat(32))
         .env("TARANTULA_ARTIFACT_DIR", scratch.path().join("artifacts"))
+        // O diretório padrão (`./data`) depende da ACL do checkout; o teste quer falhar pela chave da raiz.
+        .env(
+            "TARANTULA_GIT_EXPORT_DIR",
+            scratch.path().join("git-export"),
+        )
         .env(
             "TARANTULA_AGENT_TLS_CERT",
             scratch.path().join("server.pem"),
