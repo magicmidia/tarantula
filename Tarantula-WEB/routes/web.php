@@ -8,6 +8,7 @@ use App\Http\Controllers\AuditController;
 use App\Http\Controllers\ChangelogController;
 use App\Http\Controllers\CredentialController;
 use App\Http\Controllers\CredentialPolicyController;
+use App\Http\Controllers\GitExportController;
 use App\Http\Controllers\InstanceController;
 use App\Http\Controllers\MembershipController;
 use App\Http\Controllers\OperatorGrantController;
@@ -142,4 +143,16 @@ Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->
     Route::delete('/organizations/{organizationId}/assets/{assetId}/versions/{versionId}/protection', [RetentionController::class, 'unprotect'])->name('retention.unprotect');
     Route::get('/organizations/{organizationId}/credential-policy', [CredentialPolicyController::class, 'show'])->name('credential-policy.show');
     Route::put('/organizations/{organizationId}/credential-policy', [CredentialPolicyController::class, 'update'])->name('credential-policy.update');
+});
+
+// --- W3-T20 (trilha W3: Exportação Git em Configurações; 03-T17/T20). Bloco próprio, no fim, para a integração. ---
+Route::pattern('destinationId', '[A-Za-z0-9][A-Za-z0-9._-]{0,63}');
+Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->prefix('/organizations/{organizationId}/git-export')->group(function (): void {
+    Route::get('/', [GitExportController::class, 'show'])->name('git-export.show');
+    Route::post('/destinations', [GitExportController::class, 'store'])->name('git-export.store');
+    Route::patch('/destinations/{destinationId}', [GitExportController::class, 'update'])->name('git-export.update');
+    Route::delete('/destinations/{destinationId}', [GitExportController::class, 'destroy'])->name('git-export.destroy');
+    Route::post('/destinations/{destinationId}/test', [GitExportController::class, 'test'])->name('git-export.test');
+    Route::post('/destinations/{destinationId}/run', [GitExportController::class, 'run'])->name('git-export.run');
+    Route::post('/destinations/{destinationId}/acknowledge-divergence', [GitExportController::class, 'acknowledge'])->name('git-export.acknowledge');
 });

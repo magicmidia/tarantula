@@ -4,7 +4,7 @@ import { useForm } from '@inertiajs/vue3';
 import FieldError from '../../Components/FieldError.vue';
 import ModalDialog from '../../Components/ModalDialog.vue';
 import { forgetIdempotencyKey, idempotencyKey } from '../../lib/idempotency';
-import { CREDENTIAL_TYPES, CREDENTIAL_TYPE_ORDER, localInputToUnix, missingSecret, secretPayload, unixToLocalInput, type Credential, type CredentialType } from '../../lib/credentials';
+import { CREDENTIAL_TYPES, PURPOSES, localInputToUnix, missingSecret, purposeOf, secretPayload, typesFor, unixToLocalInput, type Credential, type CredentialPurpose, type CredentialType } from '../../lib/credentials';
 import SecretFields from './SecretFields.vue';
 
 // Criar (com o segredo) ou editar os metadados (sem segredo e sem tipo) de um perfil. O segredo vive só neste componente, fora
@@ -16,7 +16,7 @@ const id = useId();
 const base = computed(() => `/organizations/${encodeURIComponent(props.organizationId)}/credentials`);
 const editing = computed(() => props.credential !== null);
 const form = useForm({
-  name: props.credential?.name ?? '', type: (props.credential?.type ?? 'ssh_password') as CredentialType, description: props.credential?.description ?? '',
+  name: props.credential?.name ?? '', type: (props.credential?.type ?? 'ssh_password') as CredentialType, purpose: (props.credential ? purposeOf(props.credential) : 'asset') as CredentialPurpose, description: props.credential?.description ?? '',
   username: props.credential?.username ?? '', expires: unixToLocalInput(props.credential?.expires_at_unix_seconds), revision: props.credential?.revision ?? 1,
   credential: '', // só ancora a mensagem geral de erro (setError); o corpo enviado é montado em transform()
 });
@@ -26,6 +26,9 @@ const errors = computed(() => form.errors as Record<string, string>);
 
 function clearSecrets() { for (const key of Object.keys(secretValues)) secretValues[key] = ''; }
 watch(() => form.type, clearSecrets); // trocar o tipo não carrega valores digitados para os campos do outro
+// A finalidade restringe os tipos (exportação Git: chave SSH, token ou usuário e senha); trocar para uma que não aceita o tipo escolhido o reinicia.
+const types = computed(() => typesFor(form.purpose));
+watch(() => form.purpose, () => { if (!types.value.includes(form.type)) form.type = types.value[0]; });
 
 /** Só o que mudou: o PATCH da API mantém o omitido e limpa o que vai em `clear_fields`. */
 function patchBody(): Record<string, unknown> {
@@ -56,7 +59,7 @@ async function submit() {
     const missing = missingSecret(form.type, secretValues);
     if (missing.length) { form.setError('credential', `Preencha: ${missing.join(', ')}.`); return; }
     content = {
-      name: form.name, type: form.type, description: form.description.trim() || null,
+      name: form.name, type: form.type, purpose: form.purpose, description: form.description.trim() || null,
       username: rule.value.username === 'absent' ? null : form.username.trim() || null,
       expires_at_unix_seconds: localInputToUnix(form.expires), secret: secretPayload(form.type, secretValues),
     };
@@ -86,9 +89,17 @@ async function submit() {
           <FieldError :id="`${id}-name-error`" :message="errors.name" />
         </div>
         <div class="field wide">
+          <label :for="`${id}-purpose`">Finalidade <span class="req" aria-hidden="true">*</span></label>
+          <span class="ui-select"><select :id="`${id}-purpose`" v-model="form.purpose" class="ui-input" :disabled="editing" :aria-describedby="`${id}-purpose-hint`">
+            <option v-for="(item, key) in PURPOSES" :key="key" :value="key">{{ item.label }}</option>
+          </select></span>
+          <p :id="`${id}-purpose-hint`" class="field-hint">{{ editing ? 'A finalidade não muda depois de criada: o SERVER a recusa. Para outra finalidade, crie outro perfil.' : PURPOSES[form.purpose].hint }}</p>
+          <FieldError :id="`${id}-purpose-error`" :message="errors.purpose" />
+        </div>
+        <div class="field wide">
           <label :for="`${id}-type`">Tipo <span class="req" aria-hidden="true">*</span></label>
           <span class="ui-select"><select :id="`${id}-type`" v-model="form.type" class="ui-input" :disabled="editing" :aria-describedby="`${id}-type-hint`">
-            <option v-for="type in CREDENTIAL_TYPE_ORDER" :key="type" :value="type">{{ CREDENTIAL_TYPES[type].label }}</option>
+            <option v-for="type in types" :key="type" :value="type">{{ CREDENTIAL_TYPES[type].label }}</option>
           </select></span>
           <p :id="`${id}-type-hint`" class="field-hint">{{ editing ? 'O tipo não muda depois de criado: para outro tipo, crie outro perfil.' : 'Define quais campos de segredo valem.' }}</p>
           <FieldError :id="`${id}-type-error`" :message="errors.type" />

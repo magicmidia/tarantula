@@ -48,6 +48,18 @@ final class CredentialList
         return ['status' => 'ready', 'data' => $items, 'truncated' => true];
     }
 
+    /**
+     * Perfis que um DISPOSITIVO pode usar: o de finalidade `git_export` é só a chave de um destino Git e o SERVER recusa o vínculo
+     * (`purpose_not_allowed`); a tela nem o oferece. Sem `purpose` (SERVER antigo) vale como `asset`.
+     *
+     * @param  list<array<string,mixed>>  $profiles
+     * @return list<array<string,mixed>>
+     */
+    public static function forAssets(array $profiles): array
+    {
+        return array_values(array_filter($profiles, fn (array $profile): bool => ($profile['purpose'] ?? 'asset') !== 'git_export'));
+    }
+
     private static function status(Response $response): string
     {
         return match (true) {

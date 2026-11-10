@@ -31,6 +31,18 @@ trait SendsV4Mutations
         'expired' => 'A data já passou.',
         'not_found' => 'Não encontrado nesta organização.',
         'immutable' => 'Este campo não pode ser alterado.',
+        // Exportação Git (03-T17): códigos de `errors` do destino e do perfil de finalidade `git_export`.
+        'purpose_not_allowed' => 'A finalidade deste perfil não permite este uso: perfil de dispositivo e perfil de exportação Git não se trocam.',
+        'type_not_supported' => 'O tipo deste perfil não serve ao endereço: ssh:// usa chave SSH; https:// usa token ou usuário e senha.',
+        'not_applicable' => 'Não se aplica a este endereço.',
+        'host_allowlist_required' => 'A instalação ainda não definiu a lista de hosts permitidos (TARANTULA_GIT_EXPORT_ALLOWED_HOSTS): nenhum destino é alcançável. Peça a quem opera o SERVER.',
+        'host_not_allowed' => 'O host não está na lista de hosts permitidos da instalação (IP literal só se listado exatamente; loopback, link-local e metadados são sempre recusados).',
+        'invalid_url' => 'Endereço inválido.',
+        'scheme_not_allowed' => 'Só https:// e ssh:// são aceitos.',
+        'ssh_user_required' => 'O endereço ssh:// precisa do usuário (ssh://usuario@host/caminho).',
+        'credentials_in_url' => 'Não ponha usuário e senha no endereço: use o perfil de credencial.',
+        'invalid_host_key' => 'Chave de host inválida: informe “tipo base64”, como no known_hosts.',
+        'host_key_algorithm_not_allowed' => 'Este tipo de chave de host não é aceito.',
     ];
 
     /**

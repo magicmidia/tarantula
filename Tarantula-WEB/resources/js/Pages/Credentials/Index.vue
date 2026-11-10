@@ -6,7 +6,7 @@ import Dropdown from '../../Components/Dropdown.vue';
 import ModalDialog from '../../Components/ModalDialog.vue';
 import StatusPill from '../../Components/StatusPill.vue';
 import { formatUnix } from '../../lib/activity';
-import { CREDENTIAL_TYPES, CREDENTIAL_TYPE_ORDER, EXPIRING_SOON_SECONDS, expiryBadge, summarizeExpiry, typeLabel, type Credential } from '../../lib/credentials';
+import { CREDENTIAL_TYPES, CREDENTIAL_TYPE_ORDER, EXPIRING_SOON_SECONDS, PURPOSES, expiryBadge, purposeOf, summarizeExpiry, typeLabel, type Credential } from '../../lib/credentials';
 import { forgetIdempotencyKey, idempotencyKey } from '../../lib/idempotency';
 import { useNavigating } from '../../lib/navigating';
 import CredentialDialog from './CredentialDialog.vue';
@@ -152,11 +152,11 @@ const when = (seconds: number) => formatUnix(seconds);
                 <span class="device-icon" aria-hidden="true"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path d="M4 10h16v11H4zM8 10V7a4 4 0 018 0v3" /></svg></span>
                 <span class="device-copy">
                   <span class="device-host" :title="credential.name">{{ credential.name }}</span>
-                  <span class="device-sub only-mobile">{{ typeLabel(credential.type) }}</span>
+                  <span class="device-sub only-mobile">{{ typeLabel(credential.type) }} · {{ PURPOSES[purposeOf(credential)].label }}</span>
                   <span class="device-sub only-desktop" :title="credential.description ?? undefined">{{ credential.description || 'Sem descrição' }}</span>
                 </span>
               </span>
-              <span class="c-type" role="cell">{{ typeLabel(credential.type) }}</span>
+              <span class="c-type" role="cell">{{ typeLabel(credential.type) }}<span class="v4-sub">{{ PURPOSES[purposeOf(credential)].label }}</span></span>
               <span class="c-user mono ellipsis" role="cell" :title="credential.username ?? undefined">{{ credential.username || '—' }}</span>
               <span class="c-valid" role="cell">
                 <StatusPill v-bind="expiryBadge(credential, now)" />

@@ -1,0 +1,21 @@
+/* --- W3-T20: Exportação Git (Configurações). Só tokens do :root do app.css. O cartão do destino segue o cartão "Repositório Git" do
+   mockup "Tarantula App.dc.html" (Integrações): borda var(--bd), raio var(--r), 12 px de respiro, nome 600 13 px, endereço mono 11 px. --- */
+.git-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(300px, 100%), 1fr)); gap: 12px; }
+.git-card { display: flex; min-width: 0; flex-direction: column; gap: 8px; border: 1px solid var(--bd); border-radius: var(--r); padding: 12px; }
+.git-card-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 6px 10px; }
+.git-card-name { margin: 0; min-width: 0; overflow: hidden; font-size: 13px; font-weight: 600; text-overflow: ellipsis; white-space: nowrap; }
+.git-url { overflow: hidden; color: var(--mfg); font-size: 11px; font-weight: 500; text-overflow: ellipsis; white-space: nowrap; }
+.git-sub { color: var(--mfg); font-size: 11px; }
+.git-card .notice { margin: 0; }
+.git-exports-grid { --cols: 56px 96px minmax(0, 1.5fr) 110px minmax(0, 1.3fr); }
+.git-exports-grid .c-state, .git-exports-grid .c-when { display: flex; flex-direction: column; align-items: flex-start; gap: 2px; }
+.git-lbl { display: none; color: var(--mfg); font-size: 11px; font-weight: 600; }
+
+/* A tabela de exportações precisa de ~560 px: abaixo disso (a barra lateral e o menu de configurações já comem a largura) cada linha vira um bloco. */
+@media (max-width: 1180px) {
+  .git-exports-grid { --cols: 44px minmax(0, 1fr); row-gap: 4px; }
+  .git-exports-grid .row-head { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .git-exports-grid .c-seq { grid-column: 1; grid-row: 1 / span 4; }
+  .git-exports-grid .c-ver, .git-exports-grid .c-state, .git-exports-grid .c-commit, .git-exports-grid .c-when { grid-column: 2; }
+  .git-lbl { display: inline; margin-right: 6px; }
+}

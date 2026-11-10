@@ -64,7 +64,7 @@ class AssetCredentialController extends Controller
             'state' => 'ready',
             'asset' => $header,
             'links' => array_values($data),
-            'options' => $options['status'] === 'ready' ? $options['data'] : [],
+            'options' => $options['status'] === 'ready' ? CredentialList::forAssets($options['data']) : [],
             'optionsState' => $options['status'] === 'ready' ? ($options['truncated'] ? 'truncated' : 'ready') : 'unavailable',
         ]);
     }

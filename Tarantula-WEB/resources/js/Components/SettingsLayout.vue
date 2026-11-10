@@ -5,7 +5,7 @@ import AppLayout from './AppLayout.vue';
 
 // Navegação de seções do mockup (Geral, Retenção, Notificações, Integrações, Segurança) + Organizações e Agentes.
 // Seções sem backend ficam visíveis e desabilitadas ("Em breve"), sem formulário nem valores.
-type Section = 'general' | 'security' | 'organizations' | 'agents' | 'sites' | 'activity' | 'retention' | 'credential-policy'; // W2: 'sites'; W3: 'activity'; V4: 'retention', 'credential-policy'
+type Section = 'general' | 'security' | 'organizations' | 'agents' | 'sites' | 'activity' | 'retention' | 'credential-policy' | 'git-export'; // W2: 'sites'; W3: 'activity', 'git-export'; V4: 'retention', 'credential-policy'
 const props = defineProps<{
   active: Section;
   subtitle?: string;
@@ -23,6 +23,8 @@ const agentsHref = computed(() => shell.value?.activeOrganizationId
 const items = computed<{ key: string; label: string; href: string | null; hint?: string }[]>(() => [
   { key: 'general', label: 'Geral', href: '/settings/general' },
   { key: 'retention', label: 'Retenção', href: shell.value?.activeOrganizationId ? `/organizations/${encodeURIComponent(shell.value.activeOrganizationId)}/retention` : null, hint: 'Selecione uma organização para ver a retenção' }, // V4
+  // --- W3-T20: exportação Git (por organização, como Retenção) ---
+  { key: 'git-export', label: 'Exportação Git', href: shell.value?.activeOrganizationId ? `/organizations/${encodeURIComponent(shell.value.activeOrganizationId)}/git-export` : null, hint: 'Selecione uma organização para ver a exportação Git' },
   { key: 'notifications', label: 'Notificações', href: null },
   { key: 'integrations', label: 'Integrações', href: null },
   { key: 'security', label: 'Segurança', href: '/settings/security' },
