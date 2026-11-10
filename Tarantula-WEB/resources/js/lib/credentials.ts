@@ -4,8 +4,10 @@
 import type { Tone } from './labels';
 
 export type CredentialType = 'ssh_password' | 'ssh_key' | 'telnet_password' | 'snmp_v2c' | 'snmp_v3' | 'https_token' | 'https_basic';
+/** Finalidade do perfil, fixa na criação: `asset` (ligado a dispositivos, entregue ao AGENT) ou `git_export` (chave/token de um destino Git, 03-T17). */
+export type CredentialPurpose = 'asset' | 'git_export';
 export type Credential = {
-  id: string; organization_id: string; name: string; type: CredentialType; description: string | null; username: string | null;
+  id: string; organization_id: string; name: string; type: CredentialType; purpose?: CredentialPurpose; description: string | null; username: string | null;
   expires_at_unix_seconds: number | null; state: 'active' | 'expired'; revision: number; secret_revision: number;
   created_at_unix_seconds: number; updated_at_unix_seconds: number;
 };
@@ -39,6 +41,28 @@ export const CREDENTIAL_TYPES: Record<CredentialType, TypeRule> = {
   https_basic: { label: 'REST · usuário e senha', username: 'required', usernameLabel: 'Usuário', secret: [{ key: 'password', label: 'Senha', required: true }] },
 };
 export const CREDENTIAL_TYPE_ORDER = Object.keys(CREDENTIAL_TYPES) as CredentialType[];
+
+export const PURPOSES: Record<CredentialPurpose, { label: string; hint: string }> = {
+  asset: { label: 'Dispositivos', hint: 'Vinculado a dispositivos e entregue ao AGENT para coletar e operar.' },
+  git_export: { label: 'Exportação Git', hint: 'Só a chave ou o token de um destino de exportação Git. Não se vincula a dispositivos nem vai ao AGENT.' },
+};
+/** Tipos que o SERVER aceita para um destino Git (03-T17): chave SSH (sem frase-senha) para ssh://, token ou usuário e senha para https://. */
+const GIT_EXPORT_TYPES: CredentialType[] = ['ssh_key', 'https_token', 'https_basic'];
+
+export function typesFor(purpose: CredentialPurpose): CredentialType[] {
+  return purpose === 'git_export' ? GIT_EXPORT_TYPES : CREDENTIAL_TYPE_ORDER;
+}
+
+/** Sem `purpose` (SERVER antigo) o perfil vale como de dispositivo, como a API define o padrão. */
+export function purposeOf(credential: Pick<Credential, 'purpose'>): CredentialPurpose {
+  return credential.purpose === 'git_export' ? 'git_export' : 'asset';
+}
+
+/** Perfis que um destino Git pode usar para o transporte da URL: ssh = chave; https = token ou usuário e senha. Só `git_export`, ativos (não expirados). */
+export function gitProfilesFor(list: (Pick<Credential, 'purpose' | 'type' | 'state'> & { id: string })[], scheme: 'ssh' | 'https' | ''): typeof list {
+  const types: CredentialType[] = scheme === 'ssh' ? ['ssh_key'] : scheme === 'https' ? ['https_token', 'https_basic'] : GIT_EXPORT_TYPES;
+  return list.filter((credential) => purposeOf(credential) === 'git_export' && credential.state === 'active' && types.includes(credential.type));
+}
 
 export const EXPIRING_SOON_SECONDS = 7 * 86400; // "vencem em 7 dias" do mockup
 

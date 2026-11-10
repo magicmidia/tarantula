@@ -25,7 +25,7 @@ class CredentialController extends Controller
     private const SECRET_MEMBERS = 'password,private_key,passphrase,community,token,auth_password,priv_password';
 
     private const FIELDS = [
-        'name' => 'name', 'type' => 'type', 'description' => 'description', 'username' => 'username',
+        'name' => 'name', 'type' => 'type', 'purpose' => 'purpose', 'description' => 'description', 'username' => 'username',
         'expires_at_unix_seconds' => 'expires_at_unix_seconds', 'clear_fields' => 'credential',
         'secret' => 'secret', 'secret.password' => 'secret_password', 'secret.private_key' => 'secret_private_key',
         'secret.passphrase' => 'secret_passphrase', 'secret.community' => 'secret_community', 'secret.token' => 'secret_token',
@@ -67,6 +67,7 @@ class CredentialController extends Controller
         $validator = Validator::make($request->all(), [
             'name' => ['required', 'string', 'max:160'],
             'type' => ['required', 'string', 'regex:/^[a-z0-9_]{1,32}$/D'],
+            'purpose' => ['nullable', 'in:asset,git_export'],
             'description' => ['nullable', 'string', 'max:500'],
             'username' => ['nullable', 'string', 'max:128'],
             'expires_at_unix_seconds' => ['nullable', 'integer'],
@@ -79,7 +80,7 @@ class CredentialController extends Controller
         }
         $input = $validator->validated();
         $body = [
-            'name' => $input['name'], 'type' => $input['type'],
+            'name' => $input['name'], 'type' => $input['type'], 'purpose' => $input['purpose'] ?? 'asset',
             'description' => $this->blankToNull($input['description'] ?? null),
             'username' => $this->blankToNull($input['username'] ?? null),
             'expires_at_unix_seconds' => $input['expires_at_unix_seconds'] ?? null,

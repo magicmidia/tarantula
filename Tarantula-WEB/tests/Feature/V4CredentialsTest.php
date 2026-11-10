@@ -136,7 +136,7 @@ class V4CredentialsTest extends TestCase
 
         $response->assertRedirect()->assertSessionHas('success');
         Http::assertSent(fn ($request) => $request->method() === 'POST' && $request->url() === self::BASE.'/credentials' && $request->hasHeader('Idempotency-Key', 'cred-key-0001')
-            && $request->data() === ['name' => 'ssh-core', 'type' => 'ssh_password', 'description' => null, 'username' => 'netops', 'expires_at_unix_seconds' => 1_800_000_000, 'secret' => ['password' => self::SECRET]]);
+            && $request->data() === ['name' => 'ssh-core', 'type' => 'ssh_password', 'purpose' => 'asset', 'description' => null, 'username' => 'netops', 'expires_at_unix_seconds' => 1_800_000_000, 'secret' => ['password' => self::SECRET]]);
         $this->assertStringNotContainsString(self::SECRET, json_encode(session()->all(), JSON_THROW_ON_ERROR));
     }
 

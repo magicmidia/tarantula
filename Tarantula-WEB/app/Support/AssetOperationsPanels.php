@@ -194,10 +194,10 @@ final class AssetOperationsPanels
             ? ['state' => 'ready', 'data' => null, 'nextCursor' => null]
             : $this->single($done['trust'], ['asset_id', 'certificate_sha256', 'state', 'bound_ip', 'revision']);
         $profiles = $this->rows($done['profiles'], ['id', 'name', 'type', 'state']);
-        // Só o que o seletor mostra: nome, tipo e validade (nunca descrição, usuário ou segredo).
+        // Só o que o seletor mostra: nome, tipo e validade (perfil de exportação Git não entra: não se liga a ativo) (nunca descrição, usuário ou segredo).
         $profiles['data'] = array_map(fn (array $p): array => [
             'id' => $p['id'], 'name' => $p['name'], 'type' => $p['type'], 'state' => $p['state'], 'expires_at_unix_seconds' => $p['expires_at_unix_seconds'] ?? null,
-        ], $profiles['data']);
+        ], CredentialList::forAssets($profiles['data']));
         $props['credentials'] = [
             'links' => $this->rows($done['links'], ['credential_id', 'priority', 'revision', 'name', 'type', 'state']),
             'profiles' => ['truncated' => $profiles['nextCursor'] !== null] + $profiles,
