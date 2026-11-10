@@ -260,7 +260,7 @@ Decisões: DEC-092–DEC-102 em `docs/DECISOES.md`; plano em `docs/superpowers/p
 
 ### OND-03 / 03-T5: transporte SSH e chaves de host (revisão do Sênior aplicada)
 
-- **Implementado:** `SshTransport` (russh 0.63.3, backend ring) e chaves de host aprovadas/candidatas/revogadas no AGENT (migração SQLite 0008) e no SERVER (migração 0100, rotas `.../assets/{a}/host-keys`, capacidades `HostKeyRead`/`HostKeyManage`). Detalhes, provas e mutação em `docs/desenvolvimento/agent-ssh.md`; contrato em CONTRATO-OND-03 ("SSH e chaves de host").
+- **Implementado:** `SshTransport` (russh 0.63.3, backend ring) e chaves de host aprovadas/candidatas/revogadas no AGENT (migração SQLite 0008) e no SERVER (migração 0100, rotas `.../assets/{a}/host-keys`, capacidades `HostKeyRead`/`HostKeyManage`). Detalhes, provas e mutação em `docs/desenvolvimento/agent-ssh.md`; contrato em `docs/arquitetura/ond03/03-T5-ssh-chaves-host.md` ("SSH e chaves de host").
 - **SSH NÃO é utilizável de ponta a ponta até 02-T13/03-T13:** falta (a) a entrega da chave aprovada ao AGENT por pacote assinado, com `revision` dentro do que o selo autentica e piso por ativo (o selo do SQLite impede forjar, não impede reverter), e (b) um caminho gRPC próprio para o AGENT registrar candidatas e alertas (o `POST` REST é de administrador). Hoje só `host_keys::install` alimenta o AGENT.
 - **Decisão pendente do responsável (cripto):** crates transitivas novas da `russh` (dalek, `rsa` 0.10.0-rc.18 e `ssh-key` 0.7.0-rc.11 pré-lançamento) e RUSTSEC-2023-0071 (rsa sem correção). Mitigado: chave RSA de cliente recusada por padrão; Ed25519/ECDSA recomendadas.
 - **Não homologado:** nenhum equipamento real; legado exercitado só em parte (ver agent-ssh.md §4).
@@ -272,7 +272,7 @@ Decisões: DEC-092–DEC-102 em `docs/DECISOES.md`; plano em `docs/superpowers/p
 - **Contrato:** 59 caminhos, 91 operações. `status-agents` agora paginado por cursor (WEB segue as páginas até 10, avisa se truncar); `host-keys` ordena aprovada, candidatas, revogadas antes do corte em 200. Isenções do lint exigem motivo (`x-idempotent-by-nature`, `x-bounded-list`).
 - **Não executado / impedido:** SSH não é utilizável de ponta a ponta até 02-T13/03-T13 (entrega da chave aprovada); multiplexação do `request_credential` na sessão do AGENT (bloqueio de ativação, DEC-124); sem tela WEB para a política de entrega de credenciais; sem pacote assinado (02-T13/02-T17); retenção de `credential_deliveries`; `sweep_orphans` sem agendador; engine ID SNMP por ativo; ACL do token Windows.
 - **Não homologado:** nenhum Windows Server/Core, nenhum equipamento real, nenhuma escala medida; equipamentos só contra simuladores do laboratório (personas SSH/Telnet/REST/SNMP). O fmt/clippy e os testes completos não foram repetidos após o merge da paginação do `status-agents` (só as suítes da área e a WEB inteira).
-- **Dívidas rastreadas:** ver `CONTRATO-OND-03.md` (seções de revisão) e `agent-ssh.md` §5 (RUSTSEC-2023-0071, crates rc da `russh`).
+- **Dívidas rastreadas:** ver `docs/arquitetura/CONTRATO-OND-03.md` (índice; seções de revisão nos arquivos de `docs/arquitetura/ond03/`) e `agent-ssh.md` §5 (RUSTSEC-2023-0071, crates rc da `russh`).
 
 ## Onda 4 — integração na `main` (26/10/2026)
 

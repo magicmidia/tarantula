@@ -216,7 +216,7 @@ comandos git nesta sessão; nenhum commit foi feito pela trilha (ver relatório)
 
 ## 9. Evidência do catálogo de modelos (03-T19)
 
-**Escopo desta seção:** só a evidência E3 do catálogo (`Tarantula-SERVER/models/catalog`); o resto do laboratório segue como nas seções anteriores. Contrato, decisões de autoria, tabela família × protocolo × evidência e limites: [CONTRATO-OND-03](../arquitetura/CONTRATO-OND-03.md), seção "Catálogo inicial e evidência (03-T19)".
+**Escopo desta seção:** só a evidência E3 do catálogo (`Tarantula-SERVER/models/catalog`); o resto do laboratório segue como nas seções anteriores. Contrato, decisões de autoria, tabela família × protocolo × evidência e limites: [ond03/03-T19-catalogo-evidencia.md](../arquitetura/ond03/03-T19-catalogo-evidencia.md) (índice: [CONTRATO-OND-03](../arquitetura/CONTRATO-OND-03.md)), seção "Catálogo inicial e evidência (03-T19)".
 
 ```powershell
 $env:TARANTULA_LAB_SIM_RUNTIME = '<.local\lab-sim do laboratório no ar>'

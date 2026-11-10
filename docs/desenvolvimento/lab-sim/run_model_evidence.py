@@ -38,7 +38,7 @@ EVIDENCE = HERE / "evidence"
 sys.path.insert(0, str(HERE))
 import lab_sim  # noqa: E402  (constantes de rede e imagem; sem efeitos colaterais na importação)
 
-# Mesmo vocabulário do registro (CONTRATO-OND-03 §1.7): a chave de maturidade é `<transporte>/<capacidade>`.
+# Mesmo vocabulário do registro (docs/arquitetura/ond03/03-T3-modelos.md §1.7): a chave de maturidade é `<transporte>/<capacidade>`.
 EXECUTOR_ENGINE = "motor do AGENT (Tarantula-AGENT, transporte do produto)"
 EXECUTOR_NETSNMP = ("cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; "
                     "NÃO é o motor do AGENT (o motor ainda não executa SNMP)")
