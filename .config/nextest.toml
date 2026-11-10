@@ -1,0 +1,49 @@
+# cargo-nextest (opcional): `python -X utf8 tools/verificar.py run --nextest ...`. O padrão continua sendo
+# `cargo test` (ver docs/desenvolvimento/QUALIDADE.md, "Verificação determinística").
+#
+# nextest roda CADA teste em um processo próprio, e muitos testes do repositório se protegem com travas EM MEMÓRIA
+# do processo (`static ... Mutex/RwLock/Semaphore` em tests/): sem agrupamento elas deixam de valer. Os grupos abaixo
+# serializam os binários que dependem delas. Se aparecer um `static Mutex|RwLock|Semaphore` novo em tests/, o
+# binário dele entra no grupo (o `selftest` de tools/verificar.py confere esta lista contra o código).
+
+[test-groups]
+# Um teste por vez entre TODOS os binários do grupo (compartilham o banco da execução e varreduras globais).
+db-serial = { max-threads = 1 }
+# As personas do laboratório limitam conexões simultâneas (`MaxStartups`): um teste de laboratório por vez.
+lab-serial = { max-threads = 1 }
+
+# SERVER: trava SUPERVISOR (dispatch), ONE_PUBLISHER (outbox), SERIAL (diff_api, recovery_material), PURGE_TURN
+# (assets_lifecycle), GATE (retention, git_export), PROBES (runtime_guard), LOCK (models) e GLOBAL_ADMIN_LOCK
+# (tests/trilha_a: agent_admin, agent_lifecycle, audit_read, changelog, models, organization_rename, roles,
+# sessions_api, users_profile). agent_path_owner cria papéis no cluster como runtime_guard.
+[[profile.default.overrides]]
+filter = '''
+binary(=dispatch) | binary(=outbox) | binary(=diff_api) | binary(=recovery_material) | binary(=assets_lifecycle)
+| binary(=retention) | binary(=git_export) | binary(=runtime_guard) | binary(=models) | binary(=agent_path_owner)
+| binary(=agent_admin) | binary(=agent_lifecycle) | binary(=audit_read) | binary(=changelog)
+| binary(=organization_rename) | binary(=roles) | binary(=sessions_api) | binary(=users_profile)
+'''
+test-group = "db-serial"
+
+# AGENT: LAB_LOCK (collector_rest_lab e tests/ssh_support: collector_ssh_lab, catalog_lab, jobs_e2e; collector_ssh_net e
+# collector_ssh_store só incluem o módulo, mas entram junto para o `selftest` poder conferir a lista por módulo).
+[[profile.default.overrides]]
+filter = '''
+binary(=collector_rest_lab) | binary(=collector_ssh_lab) | binary(=catalog_lab) | binary(=jobs_e2e)
+| binary(=collector_ssh_net) | binary(=collector_ssh_store)
+'''
+test-group = "lab-serial"
+
+# Perfil usado por `--nextest`: não para no primeiro erro e grava JUnit (com a saída dos testes que passaram,
+# onde aparecem as linhas `skipped:`/`PULADO:`) em target/nextest/ci/junit.xml.
+[profile.ci]
+fail-fast = false
+retries = 0
+failure-output = "immediate-final"
+status-level = "fail"
+final-status-level = "skip"
+
+[profile.ci.junit]
+path = "junit.xml"
+store-success-output = true
+store-failure-output = true
