@@ -25,7 +25,7 @@ Valores numéricos são provisórios, não capacidade medida (DEC-015).
 
 ## Tarefas, dependências e faixas de migração
 
-Faixa total reservada `0200`–`0309 e 0320`–`0399 (0310–0319 usados pela trilha S3: what-if da retenção e índice de jobs)` (SERVER), em blocos de 10 por tarefa. Dentro do bloco: `+0` implementação, `+1` correções da revisão do Sênior (a migração integrada é imutável: [LICOES](../desenvolvimento/LICOES-REVISAO.md) 12), `+2…+9` extras da mesma tarefa. `0330`–`0399` ficam para correções entre tarefas (`CREATE OR REPLACE` de rotina alheia: conferir chamadores antes). Migrações do AGENT seguem a numeração própria (última existente: 0014): T6 usa `0015`–`0019`, T11 usa `0020`–`0024` (faixas disjuntas; mesma regra `+0`/`+1`). Lacunas são aceitas; o Integrador confere a ordem (T-01/T-02).
+Faixa total reservada `0200`–`0399` (`0310`–`0319` já usados pela trilha S3: what-if da retenção e índice de jobs) (SERVER), em blocos de 10 por tarefa. Dentro do bloco: `+0` implementação, `+1` correções da revisão do Sênior (a migração integrada é imutável: [LICOES](../desenvolvimento/LICOES-REVISAO.md) 12), `+2…+9` extras da mesma tarefa. `0330`–`0399` ficam para correções entre tarefas (`CREATE OR REPLACE` de rotina alheia: conferir chamadores antes). Migrações do AGENT seguem a numeração própria (última existente: 0014): T6 usa `0015`–`0019`, T11 usa `0020`–`0024` (faixas disjuntas; mesma regra `+0`/`+1`). Lacunas são aceitas; o Integrador confere a ordem (T-01/T-02).
 
 | Tarefa | Arquivo | Depende de | Revisão do Sênior | Migrações |
 |---|---|---|---|---|
