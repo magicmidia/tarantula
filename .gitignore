@@ -43,3 +43,6 @@ CLAUDE.local.md
 
 # Worktrees de agentes (locais)
 /.claude/worktrees/
+
+# Configuração local do cargo (diretório de build compartilhado desta máquina)
+/.cargo/

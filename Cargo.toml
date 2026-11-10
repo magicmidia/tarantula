@@ -9,8 +9,10 @@ license = "UNLICENSED"
 rust-version = "1.97"
 
 
-# Desenvolvimento: backtraces úteis sem a informação de depuração completa (era a maior parte do
-# `target/`, dezenas de GB entre executáveis de teste) e sem compilação incremental.
+# Desenvolvimento: sem informação de depuração e sem compilação incremental. Os arquivos PDB eram
+# 14 dos 21 GB do `target/` (um por executável de teste) e não aceleravam nada; medido em 10/11/2026:
+# `target/` de 21 GB para 5,5 GB e religação 18% mais rápida. O `panic` mantém arquivo:linha; para
+# depurar uma falha específica use `--config profile.dev.debug="line-tables-only"` só naquele teste.
 [profile.dev]
-debug = "line-tables-only"
+debug = false
 incremental = false
