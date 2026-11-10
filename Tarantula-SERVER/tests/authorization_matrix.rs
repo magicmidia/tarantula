@@ -8,6 +8,13 @@
 //! A second part runs the same table against `authorization::require` for all capabilities, grants
 //! and scopes; a third part ties the two: each endpoint's allowed set must equal its capability's
 //! row. Any cell failing blocks the wave.
+//!
+//! Registering a new capability (the steps that used to conflict between parallel tracks):
+//! 1. `authorization.rs`: one line in `catalog!` (ALL and `name()` follow), then the arms in
+//!    `role_rule` and `roles.rs::label` (no `_` arm: the compiler lists what is missing);
+//! 2. here: one arm in `allowed()`, then an `Endpoint` variant + `capability()` arm + a `ENDPOINTS`
+//!    line + a request in `call_for`/`expected`; no HTTP route (yet)? list it in `COVERED_ELSEWHERE`;
+//! 3. `every_capability_has_a_matrix_row_or_a_stated_reason` fails until step 2 is done.
 
 mod collection_support;
 mod common;
@@ -158,7 +165,7 @@ impl World {
 
 async fn grant_everything(env: &Env, organization_id: &str, user_id: &str, admin_id: &str) {
     let mut tx = env.owner_as(admin_id).await;
-    for capability in GrantCapability::ALL {
+    for capability in GrantCapability::ALL.iter().copied() {
         sqlx::query("INSERT INTO tarantula.operator_grants(organization_id,user_id,capability,scope_kind,valid_from,valid_until,reason,granted_by) VALUES ($1,$2,$3,'organization',clock_timestamp()-interval '1 minute',clock_timestamp()+interval '1 hour','matrix',$4)")
             .bind(organization_id)
             .bind(user_id)
@@ -450,6 +457,68 @@ const ENDPOINTS: &[Endpoint] = &[
     Endpoint::ImportDryRun,
     Endpoint::ImportCommit,
 ];
+
+/// Capabilities no row of `ENDPOINTS` exercises, each with where else it is proved. A capability
+/// must appear here or behind an `Endpoint` (see the header), or
+/// `every_capability_has_a_matrix_row_or_a_stated_reason` fails.
+const COVERED_ELSEWHERE: &[(Capability, &str)] = &[
+    (
+        Capability::PolicyManage,
+        "no route of its own; collections_api.rs: cancelling another user's collection",
+    ),
+    (
+        Capability::OrganizationManage,
+        "global-only organization routes check the global flag; role table in authorization.rs/roles.rs",
+    ),
+    (
+        Capability::AuditRead,
+        "GET /audit lives in audit_read.rs, role by role",
+    ),
+    (
+        Capability::ArtifactReadRaw,
+        "raw/normalized content route needs real versions: config_ingest.rs",
+    ),
+    (
+        Capability::CollectionRead,
+        "collection requests need a published model and jobs: collections_api.rs",
+    ),
+    (
+        Capability::CollectionRun,
+        "POST collections needs grants and jobs: collections_api.rs, operations_require_grant.rs",
+    ),
+    (
+        Capability::DiscoveryRun,
+        "no HTTP route yet; decision proved in operations_require_grant.rs and operator_grants.rs",
+    ),
+    (
+        Capability::TerminalOpen,
+        "no HTTP route yet; decision proved in operations_require_grant.rs and operator_grants.rs",
+    ),
+    (
+        Capability::ChangeApply,
+        "no HTTP route yet; decision proved in operations_require_grant.rs and operator_grants.rs",
+    ),
+];
+
+#[test]
+fn every_capability_has_a_matrix_row_or_a_stated_reason() {
+    let covered: Vec<Capability> = ENDPOINTS.iter().filter_map(|e| e.capability()).collect();
+    let mut missing = Vec::new();
+    for capability in Capability::ALL.iter().copied() {
+        let elsewhere = COVERED_ELSEWHERE.iter().any(|(c, _)| *c == capability);
+        match (covered.contains(&capability), elsewhere) {
+            (false, false) => missing.push(format!("{capability:?}: no Endpoint and not listed")),
+            (true, true) => missing.push(format!(
+                "{capability:?}: has an Endpoint, drop it from COVERED_ELSEWHERE"
+            )),
+            _ => {}
+        }
+    }
+    for (capability, reason) in COVERED_ELSEWHERE {
+        assert!(!reason.is_empty(), "{capability:?} needs a reason");
+    }
+    assert!(missing.is_empty(), "matrix gaps:\n{}", missing.join("\n"));
+}
 
 impl Endpoint {
     /// The capability the endpoint exercises. `None`: still checked by hand-written code outside
@@ -1522,7 +1591,7 @@ async fn the_central_decision_matches_the_table_for_every_capability_role_and_st
         tags: vec![],
     };
     let mut failures = Vec::new();
-    for capability in Capability::ALL {
+    for capability in Capability::ALL.iter().copied() {
         for role in ROLES {
             for cond in [
                 Cond::Own,
@@ -1642,7 +1711,7 @@ async fn scoped_grants_admit_only_what_they_cover() {
     ];
     for (holder, local, global) in holders {
         for (label, kind, value, from, until) in cases {
-            for capability in GrantCapability::ALL {
+            for capability in GrantCapability::ALL.iter().copied() {
                 let operator = if global {
                     let person = env.global_person("matrix-scope-gl").await;
                     env.link(&person.id, &org, local).await;
@@ -1664,7 +1733,7 @@ async fn scoped_grants_admit_only_what_they_cover() {
                 let administrator = local == "organization_administrator" || global;
                 for (asset, name) in [(&inside, "inside"), (&outside, "outside")] {
                     // Every request capability backed by this grant kind; the others must stay denied.
-                    for requested in Capability::ALL {
+                    for requested in Capability::ALL.iter().copied() {
                         let backing = match requested {
                             Capability::AssetDelete | Capability::AssetRestore => {
                                 Some(GrantCapability::AssetDelete)

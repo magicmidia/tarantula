@@ -139,7 +139,7 @@ fn organization_administrator_manages_the_local_scope_policies_included_but_not_
 /// and no role is a shortcut (a new operation added to `is_operation` cannot slip through).
 #[test]
 fn no_local_role_runs_an_operation_without_a_grant() {
-    for capability in Capability::ALL.into_iter().filter(|c| c.is_operation()) {
+    for capability in Capability::ALL.iter().copied().filter(|c| c.is_operation()) {
         for role in [
             OrganizationRole::OrganizationAdministrator,
             OrganizationRole::Operator,

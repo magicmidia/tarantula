@@ -1015,7 +1015,8 @@ async fn list_limits(
     .await
     .map_err(|_| Problem::unavailable())?;
     let data: Vec<Value> = GrantCapability::ALL
-        .into_iter()
+        .iter()
+        .copied()
         .map(|capability| {
             let own = configured
                 .iter()
@@ -1261,7 +1262,7 @@ mod tests {
 
     #[test]
     fn p10_defaults_never_exceed_the_installation_ceiling() {
-        for capability in GrantCapability::ALL {
+        for capability in GrantCapability::ALL.iter().copied() {
             assert!(default_seconds(capability) <= INSTALLATION_MAX_SECONDS);
         }
         assert_eq!(default_seconds(GrantCapability::CollectionRun), 30 * DAY);

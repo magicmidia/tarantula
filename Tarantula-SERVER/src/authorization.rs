@@ -40,91 +40,123 @@ impl OrganizationRole {
     }
 }
 
+/// Declares a fieldless enum together with its stable machine names and `ALL`, the slice of every
+/// variant, so neither can go stale and a new variant is ONE line (no fixed array length to
+/// conflict on). Tests iterate `ALL` to prove every capability has a row in the matrix.
+macro_rules! catalog {
+    (
+        $(#[$meta:meta])*
+        $vis:vis enum $enum:ident, $name_fn:ident {
+            $($(#[$doc:meta])* $variant:ident => $name:literal,)*
+        }
+    ) => {
+        $(#[$meta])*
+        $vis enum $enum {
+            $($(#[$doc])* $variant,)*
+        }
+
+        impl $enum {
+            pub const ALL: &'static [$enum] = &[$(Self::$variant),*];
+
+            /// Stable machine name, for catalogs such as `GET /roles`.
+            pub fn $name_fn(self) -> &'static str {
+                match self {
+                    $(Self::$variant => $name,)*
+                }
+            }
+        }
+    };
+}
+
+catalog! {
 /// What a request wants to do. One variant per decision the matrix distinguishes.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum Capability {
-    AssetRead,
-    AssetCreate,
-    AssetUpdate,
-    AssetDelete,
-    AssetRestore,
+pub enum Capability, name {
+    AssetRead => "asset.read",
+    AssetCreate => "asset.create",
+    AssetUpdate => "asset.update",
+    AssetDelete => "asset.delete",
+    AssetRestore => "asset.restore",
     /// Changing the tags or the site of an EXISTING asset. These are what operator grants are
     /// scoped by, so whoever holds a scoped grant must not be able to move an asset into (or out
     /// of) their own scope: an administrator decides (Revisão Sênior B1).
-    AssetReclassify,
+    AssetReclassify => "asset.reclassify",
     /// Listing the logically deleted assets: the administrators' recycle bin (Revisão Sênior M1).
-    AssetListDeleted,
-    SiteRead,
-    SiteManage,
-    StatusScheduleManage,
-    OperatorGrantManage,
-    MembershipManage,
-    PolicyManage,
-    OrganizationManage,
+    AssetListDeleted => "asset.list_deleted",
+    SiteRead => "site.read",
+    SiteManage => "site.manage",
+    StatusScheduleManage => "status_schedule.manage",
+    OperatorGrantManage => "operator_grant.manage",
+    MembershipManage => "membership.manage",
+    PolicyManage => "policy.manage",
+    OrganizationManage => "organization.manage",
     /// Reading the audit trail of an organization (01R-T9, DEC-121): administrators only.
-    AuditRead,
+    AuditRead => "audit.read",
     /// Listing and reading the AGENTs bound to the organization, with their presence (02-T16):
     /// every member, readers included.
-    AgentRead,
+    AgentRead => "agent.read",
     /// Changing what the organization records about its AGENTs (the label; revocation and the
     /// lifecycle follow on this capability): administrators only.
-    AgentManage,
+    AgentManage => "agent.manage",
     /// Seeing the credential profiles of an organization and which assets use them (03-T9). Never
     /// the secret, which no capability reads: administrators only, operators and readers do not see
     /// even the names.
-    CredentialRead,
+    CredentialRead => "credential.read",
     /// Creating, editing, rotating the secret of, deleting and linking credential profiles.
-    CredentialManage,
+    CredentialManage => "credential.manage",
     /// Seeing the SSH host keys the AGENTs reported for an asset and which one is approved
     /// (03-T5): administrators only.
-    HostKeyRead,
+    HostKeyRead => "host_key.read",
     /// Registering a candidate key and approving or revoking one: the decision that lets the AGENT
     /// hand a credential to a device. Administrators only.
-    HostKeyManage,
+    HostKeyManage => "host_key.manage",
     /// Reading and changing whether the SERVER may deliver a local copy of the organization's
     /// credentials to its AGENTs (03-T10, DEC-021): administrators only.
-    CredentialPolicyManage,
+    CredentialPolicyManage => "credential_policy.manage",
     /// Seeing the transport switches (Telnet) of an organization and of its assets (03-T6): every
     /// member, so an operator can tell why a collection was refused.
-    TransportPolicyRead,
+    TransportPolicyRead => "transport_policy.read",
     /// Switching Telnet on or off for the organization or for an asset (DEC-038): administrators
     /// only. It grants no permission to operate on equipment.
-    TransportPolicyManage,
+    TransportPolicyManage => "transport_policy.manage",
     /// Reading the SANITIZED representation of a collected configuration (03-T11): every member.
-    ArtifactRead,
+    ArtifactRead => "artifact.read",
     /// Reading the raw or normalized representation, which may hold secrets the model's redaction
     /// does not know (P-14): administrators only, with audit.
-    ArtifactReadRaw,
+    ArtifactReadRaw => "artifact.read_raw",
     /// Seeing the retention policy of an organization (03-T16, DEC-027): every member.
-    RetentionRead,
+    RetentionRead => "retention.read",
     /// Changing the retention policy, estimating and running it, and protecting versions from it:
     /// administrators only (it deletes data).
-    RetentionManage,
+    RetentionManage => "retention.manage",
     /// Seeing the collection requests of an organization and the state, progress and waiting reason
     /// of each job (03-T13): every member, like the inventory the jobs refer to.
-    CollectionRead,
-    CollectionRun,
+    CollectionRead => "collection.read",
     /// Seeing the Git export destinations of an organization, their state and their history
     /// (03-T17): administrators only (the URL of an internal repository is infrastructure).
-    GitExportRead,
+    GitExportRead => "git_export.read",
     /// Creating, changing, turning on, testing, running and deleting a Git export destination, and
     /// acknowledging a divergence: administrators only.
-    GitExportManage,
+    GitExportManage => "git_export.manage",
+    // Declared here, not next to CollectionRead, to keep the order of `GET /roles` (ALL follows it).
+    CollectionRun => "collection.run",
     /// Seeing the schedules of an organization (config and facts, with their status schedules for
     /// administrators), their next run and the history of their executions (03-T14): every member.
-    ScheduleRead,
+    ScheduleRead => "schedule.read",
     /// Creating, changing, pausing, resuming, running and removing collection schedules, and the
     /// organization's maximum authorization (03-T14, P-40): administrators only. The act of the
     /// administrator IS the authorization of the schedule (explicit validity, renewed by them); it never
     /// comes from a grant of an operator and no write operation is schedulable.
-    ScheduleManage,
-    DiscoveryRun,
-    TerminalOpen,
-    ChangeApply,
+    ScheduleManage => "schedule.manage",
+    DiscoveryRun => "discovery.run",
+    TerminalOpen => "terminal.open",
+    ChangeApply => "change.apply",
+}
 }
 
 impl Capability {
-    /// The grant capability that can authorize this one for an operator, if any.
+    /// The grant capability that can authorize this one for an operator, if any. A capability
+    /// missing here is caught by `capability_tables_agree` (unit test), not by the compiler.
     pub fn grant_capability(self) -> Option<GrantCapability> {
         match self {
             Self::AssetDelete | Self::AssetRestore => Some(GrantCapability::AssetDelete),
@@ -139,129 +171,34 @@ impl Capability {
     /// Operations on equipment (as opposed to administering records). DEC-126 #4: they need an
     /// explicit grant (capability, scope, validity, active vinculo, active organization) from EVERY
     /// role, the global administrator and the organization administrator included; and not even
-    /// that in a suspended organization (DEC-067, Revisão Sênior M3).
+    /// that in a suspended organization (DEC-067, Revisão Sênior M3). A new operation missing here
+    /// is caught by `capability_tables_agree` (unit test), which ties it to `role_rule`.
     pub fn is_operation(self) -> bool {
         matches!(
             self,
             Self::CollectionRun | Self::DiscoveryRun | Self::TerminalOpen | Self::ChangeApply
         )
     }
-
-    /// Stable machine name, for catalogs such as `GET /roles`.
-    pub fn name(self) -> &'static str {
-        match self {
-            Self::AssetRead => "asset.read",
-            Self::AssetCreate => "asset.create",
-            Self::AssetUpdate => "asset.update",
-            Self::AssetDelete => "asset.delete",
-            Self::AssetRestore => "asset.restore",
-            Self::AssetReclassify => "asset.reclassify",
-            Self::AssetListDeleted => "asset.list_deleted",
-            Self::SiteRead => "site.read",
-            Self::SiteManage => "site.manage",
-            Self::StatusScheduleManage => "status_schedule.manage",
-            Self::OperatorGrantManage => "operator_grant.manage",
-            Self::MembershipManage => "membership.manage",
-            Self::PolicyManage => "policy.manage",
-            Self::OrganizationManage => "organization.manage",
-            Self::AuditRead => "audit.read",
-            Self::AgentRead => "agent.read",
-            Self::AgentManage => "agent.manage",
-            Self::CredentialRead => "credential.read",
-            Self::CredentialManage => "credential.manage",
-            Self::HostKeyRead => "host_key.read",
-            Self::HostKeyManage => "host_key.manage",
-            Self::CredentialPolicyManage => "credential_policy.manage",
-            Self::TransportPolicyRead => "transport_policy.read",
-            Self::TransportPolicyManage => "transport_policy.manage",
-            Self::ArtifactRead => "artifact.read",
-            Self::ArtifactReadRaw => "artifact.read_raw",
-            Self::RetentionRead => "retention.read",
-            Self::RetentionManage => "retention.manage",
-            Self::CollectionRead => "collection.read",
-            Self::GitExportRead => "git_export.read",
-            Self::GitExportManage => "git_export.manage",
-            Self::CollectionRun => "collection.run",
-            Self::ScheduleRead => "schedule.read",
-            Self::ScheduleManage => "schedule.manage",
-            Self::DiscoveryRun => "discovery.run",
-            Self::TerminalOpen => "terminal.open",
-            Self::ChangeApply => "change.apply",
-        }
-    }
-
-    pub const ALL: [Capability; 37] = [
-        Self::AssetRead,
-        Self::AssetCreate,
-        Self::AssetUpdate,
-        Self::AssetDelete,
-        Self::AssetRestore,
-        Self::AssetReclassify,
-        Self::AssetListDeleted,
-        Self::SiteRead,
-        Self::SiteManage,
-        Self::StatusScheduleManage,
-        Self::OperatorGrantManage,
-        Self::MembershipManage,
-        Self::PolicyManage,
-        Self::OrganizationManage,
-        Self::AuditRead,
-        Self::AgentRead,
-        Self::AgentManage,
-        Self::CredentialRead,
-        Self::CredentialManage,
-        Self::HostKeyRead,
-        Self::HostKeyManage,
-        Self::CredentialPolicyManage,
-        Self::TransportPolicyRead,
-        Self::TransportPolicyManage,
-        Self::ArtifactRead,
-        Self::ArtifactReadRaw,
-        Self::RetentionRead,
-        Self::RetentionManage,
-        Self::CollectionRead,
-        Self::GitExportRead,
-        Self::GitExportManage,
-        Self::CollectionRun,
-        Self::ScheduleRead,
-        Self::ScheduleManage,
-        Self::DiscoveryRun,
-        Self::TerminalOpen,
-        Self::ChangeApply,
-    ];
 }
 
+catalog! {
 /// The five permissions an administrator can grant an operator (DEC-074/075).
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum GrantCapability {
-    AssetDelete,
-    CollectionRun,
-    DiscoveryRun,
-    TerminalOpen,
-    ChangeApply,
+pub enum GrantCapability, as_str {
+    AssetDelete => "asset.delete",
+    CollectionRun => "collection.run",
+    DiscoveryRun => "discovery.run",
+    TerminalOpen => "terminal.open",
+    ChangeApply => "change.apply",
+}
 }
 
 impl GrantCapability {
-    pub const ALL: [GrantCapability; 5] = [
-        Self::AssetDelete,
-        Self::CollectionRun,
-        Self::DiscoveryRun,
-        Self::TerminalOpen,
-        Self::ChangeApply,
-    ];
-
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::AssetDelete => "asset.delete",
-            Self::CollectionRun => "collection.run",
-            Self::DiscoveryRun => "discovery.run",
-            Self::TerminalOpen => "terminal.open",
-            Self::ChangeApply => "change.apply",
-        }
-    }
-
     pub fn parse(value: &str) -> Option<Self> {
-        Self::ALL.into_iter().find(|kind| kind.as_str() == value)
+        Self::ALL
+            .iter()
+            .copied()
+            .find(|kind| kind.as_str() == value)
     }
 }
 
@@ -330,10 +267,67 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
         (Operator | OrganizationAdministrator, ChangeApply) => {
             RoleRule::NeedsGrant(GrantCapability::ChangeApply)
         }
-        // Reader never mutates. Creating, suspending or renaming organizations belongs to the
-        // global administrator alone (DEC-073); an administrator manages the policies of THEIR
-        // organization (Gerente decision on DEC-073/075).
-        _ => RoleRule::Denied,
+        // Denied, spelled out per role (no `_`): a capability added without a decision here does
+        // not compile. Reader never mutates. Creating, suspending or renaming organizations
+        // belongs to the global administrator alone (DEC-073); an administrator manages the
+        // policies of THEIR organization (Gerente decision on DEC-073/075).
+        (
+            Reader,
+            AssetCreate
+            | AssetUpdate
+            | AssetDelete
+            | AssetRestore
+            | AssetReclassify
+            | AssetListDeleted
+            | SiteManage
+            | StatusScheduleManage
+            | OperatorGrantManage
+            | MembershipManage
+            | PolicyManage
+            | OrganizationManage
+            | AuditRead
+            | AgentManage
+            | CredentialRead
+            | CredentialManage
+            | HostKeyRead
+            | HostKeyManage
+            | CredentialPolicyManage
+            | TransportPolicyManage
+            | ArtifactReadRaw
+            | RetentionManage
+            | GitExportRead
+            | GitExportManage
+            | CollectionRun
+            | ScheduleManage
+            | DiscoveryRun
+            | TerminalOpen
+            | ChangeApply,
+        )
+        | (
+            Operator,
+            AssetReclassify
+            | AssetListDeleted
+            | SiteManage
+            | StatusScheduleManage
+            | OperatorGrantManage
+            | MembershipManage
+            | PolicyManage
+            | OrganizationManage
+            | AuditRead
+            | AgentManage
+            | CredentialRead
+            | CredentialManage
+            | HostKeyRead
+            | HostKeyManage
+            | CredentialPolicyManage
+            | TransportPolicyManage
+            | ArtifactReadRaw
+            | RetentionManage
+            | GitExportRead
+            | GitExportManage
+            | ScheduleManage,
+        )
+        | (OrganizationAdministrator, OrganizationManage) => RoleRule::Denied,
     }
 }
 
@@ -601,5 +595,59 @@ pub(crate) async fn hold_grant(
     match grant {
         Some(grant) if grant_authorizes(&grant, wanted, target, now) => Ok(grant.valid_until),
         _ => Err(Problem::forbidden()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashSet;
+
+    use super::*;
+
+    #[test]
+    fn the_catalogs_list_each_variant_once_with_a_unique_name() {
+        // `catalog!` builds ALL from the declaration, so ALL in declaration order means the
+        // discriminants run 0..len: no gap, no duplicate, none missing.
+        for (index, capability) in Capability::ALL.iter().enumerate() {
+            assert_eq!(*capability as usize, index, "{capability:?}");
+        }
+        for (index, grant) in GrantCapability::ALL.iter().enumerate() {
+            assert_eq!(*grant as usize, index, "{grant:?}");
+        }
+        let names: HashSet<_> = Capability::ALL.iter().map(|c| c.name()).collect();
+        assert_eq!(names.len(), Capability::ALL.len());
+        let kinds: HashSet<_> = GrantCapability::ALL.iter().map(|g| g.as_str()).collect();
+        assert_eq!(kinds.len(), GrantCapability::ALL.len());
+        for grant in GrantCapability::ALL {
+            assert_eq!(GrantCapability::parse(grant.as_str()), Some(*grant));
+        }
+    }
+
+    /// `is_operation` and `grant_capability` are hand-written predicates next to `role_rule`; they
+    /// must say what the table says, or a new operation would reach the global administrator
+    /// without a grant.
+    #[test]
+    fn capability_tables_agree() {
+        for capability in Capability::ALL.iter().copied() {
+            let admin = role_rule(OrganizationRole::OrganizationAdministrator, capability);
+            assert_eq!(
+                capability.is_operation(),
+                matches!(admin, RoleRule::NeedsGrant(g) if g != GrantCapability::AssetDelete),
+                "{capability:?}"
+            );
+            let backing = match role_rule(OrganizationRole::Operator, capability) {
+                RoleRule::NeedsGrant(grant) => Some(grant),
+                RoleRule::Allowed | RoleRule::Denied => None,
+            };
+            assert_eq!(capability.grant_capability(), backing, "{capability:?}");
+        }
+        for grant in GrantCapability::ALL.iter().copied() {
+            assert!(
+                Capability::ALL
+                    .iter()
+                    .any(|capability| capability.grant_capability() == Some(grant)),
+                "no capability is backed by {grant:?}"
+            );
+        }
     }
 }

@@ -48,73 +48,135 @@ pub fn routes() -> Router<AppState> {
         .route("/audit-events", get(list_installation_events))
 }
 
-/// The keys of `details` that may leave the SERVER, with the actions that write them in
-/// parentheses. Everything else is dropped. Adding an action that writes a new key means adding it
-/// here on purpose. `target_login` and `claimed_operator` of a refused recovery are NOT on it: they
-/// are text typed into a login field, which may have been a password.
+/// The keys of `details` that may leave the SERVER, each with the actions that write it in the
+/// comment above. Everything else is dropped. Adding an action that writes a new key means adding
+/// it here on purpose, in alphabetical order (one key per line, so parallel additions do not
+/// conflict; `detail_keys_are_sorted_and_unique` fails on a duplicate or an out-of-order key).
+/// `target_login` and `claimed_operator` of a refused recovery are NOT on it: they are text typed
+/// into a login field, which may have been a password.
 const DETAIL_KEYS: &[&str] = &[
-    "count",                    // *.listed
-    "total",                    // asset.summarized
-    "asset_id",                 // asset.*, status_schedule.*
-    "site_id",                  // site.*
-    "schedule_id",              // status_schedule.*
-    "agent_id",                 // agent.read, agent.bindings_listed, agent.label_changed
-    "representation",           // diff.compared
-    "grant_id",                 // operator_grant.*, agent_enrollment_grant.*, asset.deleted
-    "user_id",                  // membership.*, user.*, operator_grant.*, account.recovered_*
-    "session_id",               // auth.session_revoked, user.session_revoked
-    "current",                  // auth.session_revoked
-    "role",                     // membership.*
-    "status",                   // membership.updated, organization.status_changed, status_schedule
-    "revision",                 // every mutation
-    "fields",                   // user.profile_updated, auth.profile_updated, *.settings_updated
-    "capability",               // operator_grant.*, operator_grant_limit.updated
-    "scope_kind",               // operator_grant.created
-    "max_seconds",              // operator_grant_limit.updated
-    "valid_from_unix_seconds",  // operator_grant.created
-    "valid_until_unix_seconds", // operator_grant.*
-    "expires_at_unix_seconds",  // agent_enrollment_grant.issued
-    "deleted_at_unix_seconds",  // asset.purged
-    "retention_days",           // asset.purged
-    "enabled",                  // organization.password_check_*
-    "from",                     // organization.renamed
-    "to",                       // organization.renamed
-    "is_global_administrator",  // user.created
-    "password_changed",         // account.recovered_with_material
-    "material_revision",        // account.recovered_with_material
-    "origin",                   // recovery_material.*
-    "reason",                   // account.recovery_denied, password_change.denied_*
-    "scope",                    // audit.read
-    "model_id",                 // model.*
-    "version",                  // model.published
-    "model_sha256",             // model.*
-    "entry",                    // model.evidence_attached, model.maturity_changed
-    "kind",                     // model.evidence_attached
-    "outcome",                  // model.evidence_attached
-    "evidence_id",              // model.evidence_attached, model.maturity_changed
-    "result_sha256",            // model.evidence_attached
-    "actor",                    // model.* (the console, no user session)
-    "transport",                // transport_policy.*
-    "version_id",               // config.version_created, config.version_read, config.content_read
-    "collection_id",            // config.version_created, config.collection_failed
-    "error_code",               // config.collection_failed
-    "sequence",                 // config.version_created
-    "late",                     // config.version_created, config.collection_failed
-    "versions",                 // retention.purged, retention.run_requested
-    "bytes",         // retention.purged, retention.files_removed, retention.run_requested
-    "collections",   // retention.purged, retention.run_requested
-    "artifacts",     // retention.purged, retention.run_requested
-    "files",         // retention.files_removed, retention.run_requested
-    "max_age_days",  // retention_policy.updated
-    "keep_versions", // retention_policy.updated
-    "job_id",        // job.*, collection.*
-    "asset_count",   // collection.accepted
-    "mode",          // collection.accepted
+    // schedule.occurrence_claimed
+    "absorbed",
+    // model.* (the console, no user session)
+    "actor",
+    // agent.read, agent.bindings_listed, agent.label_changed
+    "agent_id",
+    // retention.purged, retention.run_requested
+    "artifacts",
+    // collection.accepted
+    "asset_count",
+    // asset.*, status_schedule.*
+    "asset_id",
+    // git_destination.updated
+    "base_dir_changed",
+    // retention.purged, retention.files_removed, retention.run_requested
+    "bytes",
+    // operator_grant.*, operator_grant_limit.updated
+    "capability",
+    // config.version_created, config.collection_failed
+    "collection_id",
+    // retention.purged, retention.run_requested
+    "collections",
+    // *.listed
+    "count",
+    // auth.session_revoked
+    "current",
+    // asset.purged
+    "deleted_at_unix_seconds",
     // git_destination.*, git_export.*
     "destination_id",
-    "absorbed",         // schedule.occurrence_claimed
-    "base_dir_changed", // git_destination.updated
-    "purpose",          // credential.created (asset or git_export; never a secret)
+    // organization.password_check_*
+    "enabled",
+    // model.evidence_attached, model.maturity_changed
+    "entry",
+    // config.collection_failed
+    "error_code",
+    // model.evidence_attached, model.maturity_changed
+    "evidence_id",
+    // agent_enrollment_grant.issued
+    "expires_at_unix_seconds",
+    // user.profile_updated, auth.profile_updated, *.settings_updated
+    "fields",
+    // retention.files_removed, retention.run_requested
+    "files",
+    // organization.renamed
+    "from",
+    // operator_grant.*, agent_enrollment_grant.*, asset.deleted
+    "grant_id",
+    // user.created
+    "is_global_administrator",
+    // job.*, collection.*
+    "job_id",
+    // retention_policy.updated
+    "keep_versions",
+    // model.evidence_attached
+    "kind",
+    // config.version_created, config.collection_failed
+    "late",
+    // account.recovered_with_material
+    "material_revision",
+    // retention_policy.updated
+    "max_age_days",
+    // operator_grant_limit.updated
+    "max_seconds",
+    // collection.accepted
+    "mode",
+    // model.*
+    "model_id",
+    // model.*
+    "model_sha256",
+    // recovery_material.*
+    "origin",
+    // model.evidence_attached
+    "outcome",
+    // account.recovered_with_material
+    "password_changed",
+    // credential.created (asset or git_export; never a secret)
+    "purpose",
+    // account.recovery_denied, password_change.denied_*
+    "reason",
+    // diff.compared
+    "representation",
+    // model.evidence_attached
+    "result_sha256",
+    // asset.purged
+    "retention_days",
+    // every mutation
+    "revision",
+    // membership.*
+    "role",
+    // status_schedule.*
+    "schedule_id",
+    // audit.read
+    "scope",
+    // operator_grant.created
+    "scope_kind",
+    // config.version_created
+    "sequence",
+    // auth.session_revoked, user.session_revoked
+    "session_id",
+    // site.*
+    "site_id",
+    // membership.updated, organization.status_changed, status_schedule
+    "status",
+    // organization.renamed
+    "to",
+    // asset.summarized
+    "total",
+    // transport_policy.*
+    "transport",
+    // membership.*, user.*, operator_grant.*, account.recovered_*
+    "user_id",
+    // operator_grant.created
+    "valid_from_unix_seconds",
+    // operator_grant.*
+    "valid_until_unix_seconds",
+    // model.published
+    "version",
+    // config.version_created, config.version_read, config.content_read
+    "version_id",
+    // retention.purged, retention.run_requested
+    "versions",
 ];
 
 /// A value that is safe to show: a scalar, or a short list of short scalars. Objects and long text
@@ -508,6 +570,19 @@ async fn list_installation_events(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn detail_keys_are_sorted_and_unique() {
+        // Strictly increasing = sorted and without duplicates.
+        for pair in DETAIL_KEYS.windows(2) {
+            assert!(
+                pair[0] < pair[1],
+                "{:?} must come before {:?}",
+                pair[0],
+                pair[1]
+            );
+        }
+    }
 
     #[test]
     fn only_listed_keys_with_plain_values_survive() {
