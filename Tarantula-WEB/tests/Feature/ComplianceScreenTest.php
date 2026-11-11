@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Http\Middleware\HandleInertiaRequests;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Factory;
 use Illuminate\Http\Client\Request;
@@ -174,15 +175,15 @@ class ComplianceScreenTest extends TestCase
     public function test_the_policy_page_loads_the_tab_and_keeps_the_planted_html_as_plain_text(): void
     {
         $this->fake();
-        $this->authed()->get('/organizations/org-1/compliance/policies/pol-1?tab=resultados&outcome=violation&severity=critical')->assertOk()->assertInertia(fn (Assert $page) => $page
-            ->component('Compliance/Show')->where('state', 'ready')->where('policy.name', 'Acesso v4')->where('tab', 'resultados')->where('results.state', 'ready')
-            ->where('results.data.0.evidence.lines.0.text', '<script>alert(1)</script>')->where('filters.outcome', 'violation')->where('summary.data.trend.0.day', '2026-11-10'));
+        $this->authed()->get('/organizations/org-1/compliance?policy=pol-1&tab=resultados&outcome=violation&severity=critical')->assertOk()->assertInertia(fn (Assert $page) => $page
+            ->component('Compliance/Index')->where('selected', 'pol-1')->where('detail.state', 'ready')->where('detail.policy.name', 'Acesso v4')->where('tab', 'resultados')->where('detail.results.state', 'ready')
+            ->where('detail.results.data.0.evidence.lines.0.text', '<script>alert(1)</script>')->where('detail.filters.outcome', 'violation')->where('detail.summary.data.trend.0.day', '2026-11-10'));
         $this->assertTrue($this->sentWith('/results?', 'outcome=violation'));
         $this->assertTrue($this->sentWith('/results?', 'severity=critical'));
 
-        $this->authed()->get('/organizations/org-1/compliance/policies/pol-1?tab=versoes')->assertInertia(fn (Assert $page) => $page->where('revisions.data.0.revision', 3)->where('results', null)->where('exceptions', null));
+        $this->authed()->get('/organizations/org-1/compliance?policy=pol-1&tab=versoes')->assertInertia(fn (Assert $page) => $page->where('detail.revisions.data.0.revision', 3)->where('detail.results', null)->where('detail.exceptions', null));
         // Valor de filtro fora do vocabulário nunca chega ao SERVER.
-        $this->authed()->get('/organizations/org-1/compliance/policies/pol-1?tab=resultados&outcome=x%27%20or%201')->assertOk();
+        $this->authed()->get('/organizations/org-1/compliance?policy=pol-1&tab=resultados&outcome=x%27%20or%201')->assertOk();
         $this->assertFalse($this->sentWith('/results?', 'outcome=x'));
     }
 
@@ -194,16 +195,16 @@ class ComplianceScreenTest extends TestCase
     public function test_policy_page_states_not_found_forbidden_malformed_and_retired(): void
     {
         $this->fake(['*/organizations/org-1/policies/pol-1' => Http::response([], 404)]);
-        $this->authed()->get('/organizations/org-1/compliance/policies/pol-1')->assertNotFound();
+        $this->authed()->get('/organizations/org-1/compliance?policy=pol-1')->assertOk()->assertInertia(fn (Assert $page) => $page->where('detail.state', 'not_found')->where('detail.policy', null)->where('state', 'ready'));
 
         $this->fake(['*/organizations/org-1/policies/pol-1' => Http::response([], 403)]);
-        $this->authed()->get('/organizations/org-1/compliance/policies/pol-1')->assertInertia(fn (Assert $page) => $page->where('state', 'forbidden')->where('policy', null)->where('access.manage', false));
+        $this->authed()->get('/organizations/org-1/compliance?policy=pol-1')->assertInertia(fn (Assert $page) => $page->where('detail.state', 'forbidden')->where('detail.policy', null));
 
         $this->fake(['*/organizations/org-1/policies/pol-1' => Http::response(['id' => 'pol-1'])]);
-        $this->authed()->get('/organizations/org-1/compliance/policies/pol-1')->assertInertia(fn (Assert $page) => $page->where('state', 'unavailable')->where('policy', null));
+        $this->authed()->get('/organizations/org-1/compliance?policy=pol-1')->assertInertia(fn (Assert $page) => $page->where('detail.state', 'unavailable')->where('detail.policy', null));
 
         $this->fake(['*/organizations/org-1/policies/pol-1' => Http::response($this->policy(['status' => 'retired', 'retired_by' => 'u1', 'retired_at_unix_seconds' => 1_777_100_000]))]);
-        $this->authed()->get('/organizations/org-1/compliance/policies/pol-1')->assertInertia(fn (Assert $page) => $page->where('policy.status', 'retired')->where('policy.retired_by', 'u1'));
+        $this->authed()->get('/organizations/org-1/compliance?policy=pol-1')->assertInertia(fn (Assert $page) => $page->where('detail.policy.status', 'retired')->where('detail.policy.retired_by', 'u1'));
     }
 
     public function test_the_asset_tab_lists_results_by_rule_and_offers_the_fix_only_with_the_apply_hint_and_a_current_remediation(): void
@@ -496,6 +497,75 @@ class ComplianceScreenTest extends TestCase
         $this->assertSame(['Sem site', 'site-9'], array_column($this->api('GET', '/overview?part=summary')->json('data.sites'), 'name'));
         $this->fake(['*/organizations/org-1/compliance/changes*' => Http::response([], 503)]);
         $this->api('GET', '/overview?part=changes')->assertJson(['ok' => false, 'state' => 'unavailable']);
+    }
+
+    public function test_the_screen_is_master_detail_the_first_policy_is_selected_and_the_old_address_redirects(): void
+    {
+        $this->fake();
+        // Sem `policy` na URL a primeira da lista fica escolhida (como o mockup) e o detalhe já vem junto.
+        $this->authed()->get('/organizations/org-1/compliance')->assertInertia(fn (Assert $page) => $page->where('selected', 'pol-1')->where('detail.policy.id', 'pol-1')->where('tab', 'regras')->has('policies.data', 1));
+        // Lista vazia: nada escolhido e nenhuma leitura de detalhe.
+        $this->fake(['*/organizations/org-1/policies?*' => Http::response(['data' => [], 'next_cursor' => null])]);
+        $this->authed()->get('/organizations/org-1/compliance')->assertInertia(fn (Assert $page) => $page->where('selected', null)->where('detail', null));
+        Http::assertNotSent(fn (Request $r) => str_ends_with(strtok($r->url(), '?'), '/policies/pol-1'));
+        // Endereço antigo da política segue para a tela única, preservando aba e filtros do vocabulário.
+        $this->authed()->get('/organizations/org-1/compliance/policies/pol-1?tab=resultados&outcome=violation')->assertRedirect('/organizations/org-1/compliance?policy=pol-1&tab=resultados&outcome=violation');
+    }
+
+    public function test_choosing_another_policy_is_a_partial_reload_that_only_reads_the_detail(): void
+    {
+        $this->fake(['*/organizations/org-1/policies/pol-2' => Http::response($this->policy(['id' => 'pol-2', 'name' => 'Borda']))]);
+        $reply = $this->authed()->withHeaders(['X-Inertia' => 'true', 'X-Inertia-Version' => (string) app(HandleInertiaRequests::class)->version(request()), 'X-Inertia-Partial-Component' => 'Compliance/Index', 'X-Inertia-Partial-Data' => 'selected,tab,detail'])
+            ->get('/organizations/org-1/compliance?policy=pol-2')->assertOk();
+        $props = $reply->json('props');
+        $this->assertSame('pol-2', $props['selected']);
+        $this->assertSame('Borda', $props['detail']['policy']['name']);
+        // Os indicadores não foram relidos nem reenviados.
+        $this->assertArrayNotHasKey('summary', $props);
+        $this->assertArrayNotHasKey('automatic', $props);
+        Http::assertNotSent(fn (Request $r) => str_contains($r->url(), 'origin=automatic'));
+        Http::assertNotSent(fn (Request $r) => str_contains($r->url(), '/compliance/summary?days=30') && ! str_contains($r->url(), 'policy='));
+    }
+
+    public function test_the_automatic_corrections_card_shows_real_data_and_a_failed_read_is_not_a_zero(): void
+    {
+        $recent = time() - 3600;
+        $this->fake(['*/organizations/org-1/changes?*' => Http::response(['data' => [['id' => 'c1', 'state' => 'completed', 'created_at_unix_seconds' => $recent], ['id' => 'c2', 'state' => 'failed', 'created_at_unix_seconds' => $recent],
+            ['id' => 'c3', 'state' => 'completed', 'created_at_unix_seconds' => time() - 40 * 86400]], 'next_cursor' => null])]);
+        $this->authed()->get('/organizations/org-1/compliance')->assertInertia(fn (Assert $page) => $page->where('automatic.state', 'ready')->where('automatic.completed', 1)->where('automatic.total', 2)->where('automatic.failed', 1));
+        $this->assertTrue($this->sentWith('/changes?', 'origin=automatic'));
+        // Nenhuma automática (padrão: desligada) é 0 de verdade; falha de leitura NÃO vira 0.
+        $this->fake(['*/organizations/org-1/changes?*' => Http::response(['data' => [], 'next_cursor' => null])]);
+        $this->authed()->get('/organizations/org-1/compliance')->assertInertia(fn (Assert $page) => $page->where('automatic.state', 'ready')->where('automatic.completed', 0)->where('automatic.total', 0));
+        $this->fake(['*/organizations/org-1/changes?*' => Http::response([], 503)]);
+        $this->authed()->get('/organizations/org-1/compliance')->assertInertia(fn (Assert $page) => $page->where('automatic.state', 'unavailable'));
+    }
+
+    public function test_cycle_blocks_list_and_release_with_reason_if_match_and_the_servers_refusals(): void
+    {
+        $block = ['id' => 'blk-1', 'asset_id' => 'a1', 'policy_id' => 'pol-1', 'rule_id' => 'r1', 'blocked_at_unix_seconds' => 1_777_000_000, 'released_by' => null, 'released_at_unix_seconds' => null, 'release_reason' => null, 'row_version' => 2];
+        $this->fake(['*/organizations/org-1/change-cycle-blocks*' => Http::response(['data' => [$block]])]);
+        $this->api('GET', '/change-cycle-blocks')->assertOk()->assertJson(['ok' => true, 'data' => ['blocks' => [['id' => 'blk-1', 'rule_id' => 'r1']]]]);
+        $this->assertTrue($this->sentWith('/change-cycle-blocks', 'released=false'));
+        $this->api('GET', '/change-cycle-blocks?released=1')->assertOk();
+        $this->assertTrue($this->sentWith('/change-cycle-blocks', 'released=true'));
+        $this->api('GET', '/change-cycle-blocks?released=x')->assertStatus(422);
+
+        $this->fake(['*/organizations/org-1/change-cycle-blocks/blk-1/release' => Http::response(['id' => 'blk-1', 'released' => true, 'row_version' => 3], 200, ['ETag' => '"3"'])]);
+        $this->api('POST', '/change-cycle-blocks/blk-1/release', ['row_version' => 2, 'reason' => 'ciclo investigado', 'idempotency_key' => 'key-release-0123'])->assertOk()->assertJson(['ok' => true, 'data' => ['released' => true]]);
+        $sent = $this->sent('POST', '/change-cycle-blocks/blk-1/release');
+        $this->assertSame('"2"', $sent->header('If-Match')[0]);
+        $this->assertSame('key-release-0123', $sent->header('Idempotency-Key')[0]);
+        $this->assertSame(['reason' => 'ciclo investigado'], $sent->data());
+        $this->api('POST', '/change-cycle-blocks/blk-1/release', ['row_version' => 2, 'reason' => 'ab', 'idempotency_key' => 'key-release-0123'])->assertStatus(422);
+
+        // Operador (sem `automation.manage`) e bloqueio já liberado: recusas do SERVER chegam com o código.
+        foreach ([[403, 'forbidden'], [409, 'block_released'], [412, 'precondition_failed']] as [$status, $code]) {
+            $this->fake(['*/organizations/org-1/change-cycle-blocks/blk-1/release' => Http::response(['code' => $code], $status)]);
+            $this->api('POST', '/change-cycle-blocks/blk-1/release', ['row_version' => 2, 'reason' => 'ciclo investigado', 'idempotency_key' => 'key-release-0123'])->assertStatus($status)->assertJson(['ok' => false, 'code' => $code]);
+        }
+        $this->fake(['*/organizations/org-1/change-cycle-blocks*' => Http::response(['data' => [['id' => 'x']]])]);
+        $this->api('GET', '/change-cycle-blocks')->assertJson(['ok' => false, 'state' => 'unavailable']);
     }
 
     public function test_route_ids_that_could_rewrite_the_server_path_never_reach_it(): void

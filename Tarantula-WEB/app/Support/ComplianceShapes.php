@@ -205,6 +205,8 @@ final class ComplianceShapes
         return $c;
     }
 
+    public const CYCLE_BLOCK = ['id' => 's', 'asset_id' => 's', 'policy_id' => 's', 'rule_id' => 's', 'blocked_at_unix_seconds' => 'i', 'released_by' => '?s', 'released_at_unix_seconds' => '?i', 'release_reason' => '?s', 'row_version' => 'i'];
+
     /** @return array<string,mixed>|null */
     public static function change(mixed $row): ?array
     {

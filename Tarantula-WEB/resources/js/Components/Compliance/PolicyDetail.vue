@@ -1,13 +1,12 @@
 <script setup lang="ts">
 import { computed, nextTick, ref, useId } from 'vue';
 import { Link, router } from '@inertiajs/vue3';
-import AppLayout from '../../Components/AppLayout.vue';
-import DiffView from '../../Components/DiffView.vue';
-import ModalDialog from '../../Components/ModalDialog.vue';
-import StatusPill from '../../Components/StatusPill.vue';
-import EvidenceView from '../../Components/Compliance/EvidenceView.vue';
-import PolicyWizard from '../../Components/Compliance/PolicyWizard.vue';
-import SimulationPanel from '../../Components/Compliance/SimulationPanel.vue';
+import DiffView from '../DiffView.vue';
+import ModalDialog from '../ModalDialog.vue';
+import StatusPill from '../StatusPill.vue';
+import EvidenceView from './EvidenceView.vue';
+import PolicyWizard from './PolicyWizard.vue';
+import SimulationPanel from './SimulationPanel.vue';
 import { formatUnix } from '../../lib/activity';
 import { MODES, OUTCOMES, OUTCOME_ORDER, RULE_KINDS, SEVERITIES, ago, label, percentText, percentTone, problemText, sideCounts, tone, type Counts, type Evidence, type Failure } from '../../lib/compliance';
 import { callJson, mutate, query } from '../../lib/json';
@@ -24,24 +23,29 @@ type Result = { asset_id: string; hostname: string | null; rule_id: string; outc
 type Exception = { id: string; rule_id: string | null; asset_id: string; reason: string; valid_until_unix_seconds: number; state: string; created_by: string | null; revoked_by: string | null };
 type Summary = { totals: Counts; trend: (Counts & { day: string })[] | null };
 const props = defineProps<{
-  user: { id: string; username: string; display_name: string; is_global_administrator: boolean } | null; organizationId: string; tab: string; state: string; policy: Policy | null;
+  organizationId: string; tab: string; state: string; policy: Policy | null;
   summary: { state: string; data: Summary | null }; results: Page<Result> | null; exceptions: Page<Exception> | null; revisions: Page<Revision> | null;
-  filters: Record<string, string | null>; access: { manage: boolean; apply: boolean }; success?: string | null;
+  filters: Record<string, string | null>; access: { manage: boolean; apply: boolean };
 }>();
 
 const id = useId();
 const loading = useNavigating();
 const org = computed(() => encodeURIComponent(props.organizationId));
 const base = computed(() => `/organizations/${org.value}/compliance`);
-const url = computed(() => `${base.value}/policies/${encodeURIComponent(props.policy?.id ?? '')}`);
+// Tela única (mestre-detalhe): escolher aba, filtro ou página é uma recarga PARCIAL que só relê o detalhe.
+const DETAIL_ONLY = ['selected', 'tab', 'detail'];
+function go(query: Record<string, string | null | undefined>) {
+  const clean = Object.fromEntries(Object.entries({ policy: props.policy?.id, ...query }).filter(([, v]) => v)) as Record<string, string>;
+  router.get(base.value, clean, { only: DETAIL_ONLY, preserveScroll: true, preserveState: true, replace: true });
+}
 const api = computed(() => `${base.value}/api/policies/${encodeURIComponent(props.policy?.id ?? '')}`);
-const TABS = [['regras', 'Regras'], ['resultados', 'Resultados'], ['excecoes', 'Exceções'], ['versoes', 'Versões'], ['escopo', 'Escopo']] as const;
+const TABS = [['regras', 'Regras'], ['resultados', 'Dispositivos'], ['versoes', 'Versões'], ['excecoes', 'Exceções'], ['escopo', 'Escopo']] as const;
 const retired = computed(() => props.policy?.status === 'retired');
 const doc = computed<PolicyDoc | null>(() => props.policy?.draft?.document ?? props.policy?.current?.document ?? null);
 const nextRevision = computed(() => (props.policy?.current_revision ?? 0) + 1);
 const summary = computed(() => props.summary.data);
 
-function openTab(key: string) { if (key !== props.tab && !loading.value) router.get(url.value, key === 'regras' ? {} : { tab: key }, { preserveScroll: true }); }
+function openTab(key: string) { if (key !== props.tab && !loading.value) go({ tab: key === 'regras' ? null : key }); }
 function onTabKey(event: KeyboardEvent) {
   if (!['ArrowRight', 'ArrowLeft', 'Home', 'End'].includes(event.key)) return;
   const tabs = [...(event.currentTarget as HTMLElement).querySelectorAll<HTMLButtonElement>('[role="tab"]')];
@@ -51,8 +55,7 @@ function onTabKey(event: KeyboardEvent) {
   tabs[next]?.focus();
 }
 function filterVisit(extra: Record<string, string | null>) {
-  const merged = { ...props.filters, ...extra };
-  router.get(url.value, { tab: props.tab, ...Object.fromEntries(Object.entries(merged).filter(([, v]) => v)) }, { preserveScroll: true, replace: true });
+  go({ tab: props.tab, ...Object.fromEntries(Object.entries({ ...props.filters, ...extra })) });
 }
 
 // ---- ações (todas JSON; depois de aceitas a página recarrega do SERVER)
@@ -77,9 +80,11 @@ async function run(scope: string, method: 'POST' | 'PUT' | 'DELETE', path: strin
 const publish = () => run(`publish:${props.policy!.id}`, 'POST', `${api.value}/publish`, { row_version: props.policy!.draft!.row_version ?? 0 }, `Revisão v${nextRevision.value} publicada. As avaliações recomeçam sobre ela: a lista de resultados enche conforme os dispositivos são avaliados de novo.`);
 const retire = () => run(`retire:${props.policy!.id}`, 'POST', `${api.value}/retire`, {}, 'Política retirada. Resultados e histórico continuam legíveis.');
 const discard = () => run(`discard:${props.policy!.id}`, 'DELETE', `${api.value}/draft`, props.policy!.draft?.row_version ? { row_version: props.policy!.draft.row_version } : {}, 'Rascunho descartado.');
-const duplicate = () => run(`duplicate:${props.policy!.id}`, 'POST', `${api.value}/duplicate`, { name: dupName.value.trim() }, 'Política copiada como rascunho.', (data) => { if (data.id) router.visit(`${base.value}/policies/${encodeURIComponent(data.id)}`); });
+const duplicate = () => run(`duplicate:${props.policy!.id}`, 'POST', `${api.value}/duplicate`, { name: dupName.value.trim() }, 'Política copiada como rascunho.', (data) => { if (data.id) router.get(base.value, { policy: data.id }, { preserveScroll: true }); });
 /** "Editar rascunho": sem rascunho, cria um a partir da revisão vigente (não publica) e só então abre o assistente. */
-async function editDraft() {
+const wizardStart = ref<{ step: 1 | 3; picker: boolean }>({ step: 1, picker: false });
+async function editDraft(step: 1 | 3 = 1, picker = false) {
+  wizardStart.value = { step, picker };
   if (props.policy?.draft) { wizard.value = true; return; }
   const from = props.policy?.current_revision;
   if (!from) return;
@@ -108,15 +113,13 @@ const revoke = (exceptionId: string) => run(`revoke:${exceptionId}`, 'DELETE', `
 const ruleIds = computed(() => (props.policy?.current?.document?.rules ?? []).map((rule) => ({ id: rule.id, title: rule.title })));
 
 // ---- versões: diff entre duas revisões
-const from = ref('');
-const to = ref('');
 const diff = ref<{ left: string; right: string; value: TextDiff } | null>(null);
 const diffFailure = ref<Failure | null>(null);
-const options = computed(() => [...(props.policy?.draft ? [{ value: 'draft', label: 'Rascunho' }] : []), ...(props.revisions?.data ?? []).map((r) => ({ value: String(r.revision), label: `v${r.revision}` }))]);
-async function compare() {
+const nameOf = (v: string) => (v === 'draft' ? 'Rascunho' : `v${v}`);
+async function diffWith(from: string, to: string) {
   diff.value = null; diffFailure.value = null;
-  const reply = await callJson<{ diff: TextDiff }>('GET', `${api.value}/revisions-diff${query({ from: from.value, to: to.value })}`);
-  if (reply.ok) diff.value = { left: options.value.find((o) => o.value === from.value)?.label ?? from.value, right: options.value.find((o) => o.value === to.value)?.label ?? to.value, value: reply.data.diff }; else diffFailure.value = reply;
+  const reply = await callJson<{ diff: TextDiff }>('GET', `${api.value}/revisions-diff${query({ from, to })}`);
+  if (reply.ok) diff.value = { left: nameOf(from), right: nameOf(to), value: reply.data.diff }; else diffFailure.value = reply;
 }
 
 const titles = computed(() => Object.fromEntries((doc.value?.rules ?? []).map((rule) => [rule.id, rule.title])));
@@ -127,15 +130,13 @@ const trendBars = computed(() => (summary.value?.trend ?? []).slice(-30));
 </script>
 
 <template>
-  <AppLayout :title="policy?.name ?? 'Política'" subtitle="Conformidade" :user="user" :server-state="state === 'unavailable' ? 'unavailable' : 'ready'">
-    <div class="screen" data-screen-label="Política">
+    <div class="cmp-detail" data-screen-label="Política">
       <div v-if="state === 'forbidden' || !policy" class="panel">
         <div v-if="state === 'forbidden'" class="state"><strong>Sem permissão para ver esta política</strong><span>O SERVER não permitiu a leitura para a sua conta nesta organização.</span></div>
         <div v-else class="state state-error" role="alert"><strong>Não foi possível consultar a política</strong><span>O SERVER não respondeu como esperado. Nada foi alterado.</span><button class="ui-btn ui-btn-outline" type="button" @click="router.reload()">Tentar novamente</button></div>
       </div>
 
       <template v-else>
-        <p><Link class="cmp-back" :href="base">← Todas as políticas</Link></p>
         <section class="panel cmp-head" :aria-labelledby="`${id}-title`">
           <div class="panel-head">
             <div>
@@ -146,7 +147,7 @@ const trendBars = computed(() => (summary.value?.trend ?? []).slice(-30));
             </div>
             <div v-if="access.manage && !retired" class="cmp-actions">
               <button class="ui-btn ui-btn-outline" type="button" @click="simulate = !simulate">Simular</button>
-              <button class="ui-btn ui-btn-outline" type="button" @click="editDraft">{{ policy.draft ? 'Editar rascunho' : 'Criar rascunho' }}</button>
+              <button class="ui-btn ui-btn-outline" type="button" @click="editDraft()">{{ policy.draft ? 'Editar rascunho' : 'Criar rascunho' }}</button>
               <button class="ui-btn ui-btn-outline" type="button" @click="dupName = `${policy.name} (cópia)`.slice(0, 80); failure = null; dialog = 'duplicate'">Duplicar</button>
               <button v-if="policy.draft && policy.current" class="ui-btn ui-btn-outline" type="button" @click="failure = null; dialog = 'discard'">Descartar rascunho</button>
               <button v-if="policy.draft" class="ui-btn ui-btn-primary" type="button" @click="failure = null; dialog = 'publish'">Publicar v{{ nextRevision }}</button>
@@ -164,7 +165,6 @@ const trendBars = computed(() => (summary.value?.trend ?? []).slice(-30));
           <p v-if="retired" class="notice" data-tone="warn" role="status">Política retirada, em definitivo: não é mais avaliada, não aceita nova revisão nem exceção. Resultados e histórico seguem legíveis.</p>
           <p v-if="!policy.current && policy.draft" class="notice" role="status">Esta política nunca foi publicada: não é avaliada. Simule o rascunho e publique para ela valer.</p>
         </section>
-        <p v-if="success" class="notice" data-tone="ok" role="status">{{ success }}</p>
         <p v-if="notice" class="notice" data-tone="ok" role="status">{{ notice }}</p>
         <p v-if="failure && !dialog" class="notice" data-tone="err" role="alert">{{ problemText(failure) }}</p>
 
@@ -178,12 +178,14 @@ const trendBars = computed(() => (summary.value?.trend ?? []).slice(-30));
 
           <!-- Regras -->
           <section v-if="tab === 'regras'" class="list-card" aria-label="Regras">
-            <div class="cmp-list-head"><span class="strong">Regras <span class="cmp-muted">· {{ doc?.rules.length ?? 0 }}</span></span><span v-if="policy.draft && policy.current" class="v4-sub">Mostrando o rascunho (a revisão vigente é a v{{ policy.current_revision }}).</span></div>
+            <div class="cmp-list-head"><span class="strong">Regras <span class="cmp-muted">· {{ doc?.rules.length ?? 0 }}</span></span>
+              <span v-if="access.manage && !retired" class="cmp-inline"><button class="ui-btn ui-btn-outline" type="button" @click="editDraft(3, true)">Importar de referência</button><button class="ui-btn ui-btn-dashed" type="button" @click="editDraft(3)">+ Regra</button></span>
+              <span v-else-if="policy.draft && policy.current" class="v4-sub">Mostrando o rascunho (a revisão vigente é a v{{ policy.current_revision }}).</span></div>
             <p v-if="!doc || doc.rules.length === 0" class="state">Nenhuma regra.</p>
             <ol v-else class="cmp-rules-ro">
               <li v-for="rule in doc.rules" :key="rule.id">
                 <span class="mono cmp-rid">{{ rule.id }}</span>
-                <span class="cmp-rule-main"><span class="cmp-rule-title"><span class="strong">{{ rule.title }}</span><StatusPill :tone="tone(SEVERITIES, rule.severity ?? doc.default_severity)" :label="`Severidade ${label(SEVERITIES, rule.severity ?? doc.default_severity).toLowerCase()}`" /><span class="pill-role muted">{{ RULE_KINDS[rule.kind] ?? rule.kind }}</span><span v-if="rule.remediation" class="pill-role muted">Corrige: {{ rule.remediation.action }}{{ rule.auto ? ' (automática)' : '' }}</span></span>
+                <span class="cmp-rule-main"><span class="cmp-rule-title"><span class="strong">{{ rule.title }}</span><span class="cmp-sev" :data-tone="tone(SEVERITIES, rule.severity ?? doc.default_severity)"><span class="sr-only">Severidade </span>{{ label(SEVERITIES, rule.severity ?? doc.default_severity) }}</span><span class="pill-role muted">{{ RULE_KINDS[rule.kind] ?? rule.kind }}</span><span v-if="rule.remediation" class="pill-role muted">Corrige: {{ rule.remediation.action }}{{ rule.auto ? ' (automática)' : '' }}</span></span>
                   <code class="cmp-code mono">{{ ruleSummary(rule) }}</code></span>
               </li>
             </ol>
@@ -240,21 +242,20 @@ const trendBars = computed(() => (summary.value?.trend ?? []).slice(-30));
             <div v-if="!revisions || revisions.state !== 'ready'" class="panel"><div class="state state-error" role="alert"><strong>Não foi possível consultar as versões</strong><span>Nenhuma lista é mostrada sem a confirmação do SERVER.</span><button class="ui-btn ui-btn-outline" type="button" @click="router.reload()">Tentar novamente</button></div></div>
             <template v-else>
               <div class="list-card"><p v-if="revisions.data.length === 0 && !policy.draft" class="state"><strong>Nenhuma revisão publicada</strong></p>
-                <ul v-else class="cmp-results">
-                  <li v-if="policy.draft"><div class="cmp-res-head"><span class="mono strong">rascunho</span><span class="v4-sub">atualizado {{ when(policy.draft.updated_at_unix_seconds) }} · {{ policy.draft.rule_count }} regras</span><StatusPill tone="info" label="Rascunho" /></div></li>
-                  <li v-for="r in revisions.data" :key="r.revision"><div class="cmp-res-head"><span class="mono strong">v{{ r.revision }}</span><span class="v4-sub">publicada {{ when(r.published_at_unix_seconds) }} por {{ r.published_by ?? '—' }} · {{ r.rule_count }} regras · {{ label(MODES, r.mode) }}</span><StatusPill v-if="r.revision === policy.current_revision" tone="ok" label="Vigente" />
-                    <button v-if="access.manage && !retired" class="ui-btn ui-btn-outline" type="button" :disabled="!!policy.draft || busy" :title="policy.draft ? 'A política já tem um rascunho: edite ou descarte o existente.' : ''" @click="restore(r.revision)">{{ restoring === r.revision ? 'Criando…' : 'Restaurar esta versão' }}</button></div></li>
+                <ul v-else class="cmp-versions">
+                  <li v-if="policy.draft"><span class="cmp-vbadge" data-draft>rascunho</span><span class="cmp-vmain"><span class="strong">Rascunho em edição</span><span class="v4-sub">{{ policy.draft.rule_count }} regras · atualizado {{ when(policy.draft.updated_at_unix_seconds) }}</span></span>
+                    <span class="cmp-inline"><button v-if="policy.current_revision" class="ui-btn ui-btn-outline" type="button" @click="diffWith(String(policy.current_revision), 'draft')">Diff</button></span></li>
+                  <li v-for="r in revisions.data" :key="r.revision"><span class="cmp-vbadge" :data-current="r.revision === policy.current_revision || undefined">v{{ r.revision }}</span>
+                    <span class="cmp-vmain"><span class="strong">{{ r.revision === policy.current_revision ? 'Vigente' : 'Revisão publicada' }} · {{ r.rule_count }} regras · {{ label(MODES, r.mode) }}</span><span class="v4-sub">{{ r.published_by ?? '—' }} · {{ when(r.published_at_unix_seconds) }}</span></span>
+                    <span class="cmp-inline"><button v-if="r.revision > 1" class="ui-btn ui-btn-outline" type="button" @click="diffWith(String(r.revision - 1), String(r.revision))">Diff</button>
+                    <button v-if="access.manage && !retired" class="cmp-ghost" type="button" :disabled="!!policy.draft || busy" :title="policy.draft ? 'A política já tem um rascunho: edite ou descarte o existente.' : 'Cria um rascunho com o documento desta versão; não publica.'" @click="restore(r.revision)">{{ restoring === r.revision ? 'Criando…' : 'Restaurar' }}</button></span></li>
                 </ul>
                 <div v-if="revisions.nextCursor" class="list-foot"><button class="ui-btn ui-btn-outline" type="button" @click="filterVisit({ cursor: revisions.nextCursor })">Próxima página</button></div>
               </div>
-              <p v-if="access.manage" class="field-hint">“Restaurar esta versão” cria um rascunho com o documento dela; não publica e não mexe na revisão antiga.</p>
-              <section v-if="options.length >= 2" class="panel" aria-label="Comparar revisões"><h3 class="panel-title">Comparar duas revisões</h3>
-                <div class="toolbar"><span class="ui-select"><select v-model="from" class="ui-input" aria-label="Revisão de origem"><option value="" disabled>De…</option><option v-for="o in options" :key="o.value" :value="o.value">{{ o.label }}</option></select></span>
-                  <span class="ui-select"><select v-model="to" class="ui-input" aria-label="Revisão de destino"><option value="" disabled>Para…</option><option v-for="o in options" :key="o.value" :value="o.value">{{ o.label }}</option></select></span>
-                  <button class="ui-btn ui-btn-outline" type="button" :disabled="!from || !to || from === to" @click="compare">Comparar</button></div>
-                <p v-if="diffFailure" class="notice" data-tone="err" role="alert">{{ problemText(diffFailure) }}</p>
-                <DiffView v-if="diff" :diff="diff.value" :left-label="diff.left" :right-label="diff.right" :hostname="policy.name" :pattern-count="0" />
-              </section>
+              <p v-if="access.manage" class="field-hint">“Restaurar” cria um rascunho com o documento dessa versão; não publica e não mexe na revisão antiga. “Diff” compara com a versão anterior.</p>
+              <p v-if="diffFailure" class="notice" data-tone="err" role="alert">{{ problemText(diffFailure) }}</p>
+              <section v-if="diff" class="panel" aria-label="Diff entre versões"><h3 class="panel-title">Diff {{ diff.left }} → {{ diff.right }}</h3>
+                <DiffView :diff="diff.value" :left-label="diff.left" :right-label="diff.right" :hostname="policy.name" :pattern-count="0" /></section>
             </template>
           </template>
 
@@ -274,7 +275,7 @@ const trendBars = computed(() => (summary.value?.trend ?? []).slice(-30));
       </template>
     </div>
 
-    <PolicyWizard v-if="wizard && policy" :organization-id="organizationId" :policy="policy" @close="closeWizard" />
+    <PolicyWizard v-if="wizard && policy" :organization-id="organizationId" :policy="policy" :initial-step="wizardStart.step" :open-picker="wizardStart.picker" @close="closeWizard" />
 
     <ModalDialog v-if="dialog === 'publish' && policy" :title="`Publicar v${nextRevision}`" :subtitle="policy.name" @close="closeDialog">
       <div class="dlg-body"><p class="wide">O rascunho vira a revisão v{{ nextRevision }} e passa a ser avaliado. Uma revisão publicada é imutável. {{ policy.mode === 'fix_automatically' || doc?.mode === 'fix_automatically' ? 'Modo automático: publicar não liga nada sozinho, a correção automática também exige a adesão da organização e da regra.' : '' }}</p>
@@ -308,5 +309,4 @@ const trendBars = computed(() => (summary.value?.trend ?? []).slice(-30));
         <p v-if="failure" class="notice wide" data-tone="err" role="alert">{{ problemText(failure) }}</p></div>
         <div class="dlg-foot"><span></span><div class="dlg-actions"><button class="ui-btn ui-btn-outline ui-btn-lg" type="button" @click="closeDialog">Cancelar</button><button class="ui-btn ui-btn-primary ui-btn-lg" type="submit" :disabled="busy || !excPicked">{{ busy ? 'Criando…' : 'Criar exceção' }}</button></div></div></form>
     </ModalDialog>
-  </AppLayout>
 </template>

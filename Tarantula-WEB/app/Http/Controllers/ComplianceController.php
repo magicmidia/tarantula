@@ -12,9 +12,10 @@ use Inertia\Inertia;
 use Inertia\Response;
 
 /**
- * Telas de Conformidade (04-T13): lista de políticas com o resumo, detalhe da política (regras, resultados, exceções, versões, escopo) e
- * Mudanças. A WEB não avalia política, não calcula percentual e não decide capacidade: mostra o que o SERVER devolve. Cada leitura chega como
- * estado (`unavailable` nunca vira lista vazia). As operações ficam no ComplianceApiController.
+ * Telas de Conformidade (04-T13): UMA tela mestre-detalhe como no mockup (lista de políticas à esquerda, política escolhida à direita, URL
+ * `?policy={id}&tab=`) e a tela de Mudanças. A WEB não avalia política, não calcula percentual e não decide capacidade: mostra o que o SERVER
+ * devolve. Cada leitura chega como estado (`unavailable` nunca vira lista vazia). Os dados da lista e os do detalhe são propriedades separadas
+ * (funções), então trocar de política é uma recarga PARCIAL do Inertia que só lê o detalhe. As operações ficam no ComplianceApiController.
  */
 class ComplianceController extends Controller
 {
@@ -34,13 +35,8 @@ class ComplianceController extends Controller
         $status = CompliancePanels::oneOf($request->query('status'), ['active', 'retired']) ?? 'active';
         $mode = CompliancePanels::oneOf($request->query('mode'), self::MODES);
         $q = is_string($request->query('q')) ? mb_substr(trim($request->query('q')), 0, 80) : '';
-        $query = CompliancePanels::query(['limit' => CompliancePanels::PAGE, 'cursor' => ServerPage::cursor($request->query('cursor')), 'status' => $status, 'mode' => $mode, 'q' => $q]);
+        $query = CompliancePanels::query(['limit' => CompliancePanels::PAGE, 'cursor' => ServerPage::cursor($request->query('list_cursor')), 'status' => $status, 'mode' => $mode, 'q' => $q]);
         $policies = $panels->page($panels->base().'/policies?'.http_build_query($query), ComplianceShapes::POLICY_ITEM);
-        $summaryRead = $panels->read($panels->base().'/compliance/summary?days=30');
-        $summary = ['state' => $summaryRead['state'], 'data' => $summaryRead['state'] === 'ready' ? ComplianceShapes::summary($summaryRead['json']) : null];
-        if ($summary['state'] === 'ready' && $summary['data'] === null) {
-            $summary['state'] = 'unavailable';
-        }
         if ($panels->unauthorized()) {
             return $this->expired($request);
         }
@@ -48,67 +44,108 @@ class ComplianceController extends Controller
             abort(404);
         }
         $user = $request->session()->get('server_user');
+        // Sem política na URL, a primeira da lista fica escolhida (como o mockup); só a leitura do detalhe depende disso.
+        $asked = CompliancePanels::id($request->query('policy'));
+        $selected = $asked ?? ($policies['data'][0]['id'] ?? null);
+        $tab = CompliancePanels::oneOf($request->query('tab'), self::TABS) ?? 'regras';
+        $ready = $policies['state'] === 'ready';
+        $memo = [];
+        $access = function () use (&$memo, $panels, $user, $ready): array {
+            return $memo['access'] ??= $ready ? $panels->access((bool) ($user['is_global_administrator'] ?? false)) : ['manage' => false, 'apply' => false];
+        };
 
         return Inertia::render('Compliance/Index', [
-            'user' => $user, 'organizationId' => $organizationId,
-            'state' => $policies['state'] === 'ready' ? 'ready' : $policies['state'],
-            'policies' => $policies, 'summary' => $summary,
-            'access' => $policies['state'] === 'ready' ? $panels->access((bool) ($user['is_global_administrator'] ?? false)) : ['manage' => false, 'apply' => false],
+            'user' => $user, 'organizationId' => $organizationId, 'state' => $policies['state'], 'policies' => $policies,
             'filters' => ['status' => $status, 'mode' => $mode, 'q' => $q], 'success' => $request->session()->get('success'),
+            'summary' => fn () => $this->summary($panels),
+            'automatic' => fn () => $ready ? $this->automatic($panels) : ['state' => 'unavailable', 'completed' => 0, 'total' => 0],
+            'access' => $access,
+            'selected' => $selected, 'tab' => $tab,
+            'detail' => fn () => $ready && $selected !== null ? $this->detail($request, $panels, $selected, $tab, $access()) : null,
         ]);
     }
 
-    public function show(Request $request, string $organizationId, string $policyId, ServerApi $api): Response|RedirectResponse
+    /** Endereço antigo da política: segue para a tela única, com a política escolhida. */
+    public function show(Request $request, string $organizationId, string $policyId): RedirectResponse
     {
-        $panels = $this->panels($request, $organizationId, $api);
+        $keep = array_filter(['tab' => $request->query('tab'), 'cursor' => $request->query('cursor'), 'outcome' => $request->query('outcome'), 'severity' => $request->query('severity'),
+            'rule' => $request->query('rule'), 'state' => $request->query('state')], fn ($v) => is_string($v) && $v !== '');
+
+        return redirect('/organizations/'.rawurlencode($organizationId).'/compliance?'.http_build_query(['policy' => $policyId] + $keep));
+    }
+
+    /** @return array{state:string,data:?array<string,mixed>} */
+    private function summary(CompliancePanels $panels): array
+    {
+        $read = $panels->read($panels->base().'/compliance/summary?days=30');
+        $data = $read['state'] === 'ready' ? ComplianceShapes::summary($read['json']) : null;
+
+        return ['state' => $read['state'] === 'ready' && $data === null ? 'unavailable' : $read['state'], 'data' => $data];
+    }
+
+    /**
+     * Cartão "Correções automáticas (7 d)": mudanças de origem automática dos últimos 7 dias, lidas do SERVER (a correção automática vem DESLIGADA por
+     * padrão: sem adesão da organização e da regra o número é 0 de verdade). Até 100 mudanças; `total` diz o que foi lido.
+     *
+     * @return array{state:string,completed:int,total:int,failed?:int,capped?:bool}
+     */
+    private function automatic(CompliancePanels $panels): array
+    {
+        $page = $panels->page($panels->base().'/changes?'.http_build_query(['limit' => 100, 'origin' => 'automatic']), ['id' => 's', 'state' => 's', 'created_at_unix_seconds' => '?i']);
+        if ($page['state'] !== 'ready') {
+            return ['state' => $page['state'], 'completed' => 0, 'total' => 0];
+        }
+        $since = time() - 7 * 86400;
+        $week = array_filter($page['data'], fn (array $c): bool => ($c['created_at_unix_seconds'] ?? 0) >= $since);
+
+        return ['state' => 'ready', 'completed' => count(array_filter($week, fn (array $c): bool => $c['state'] === 'completed')), 'total' => count($week),
+            'failed' => count(array_filter($week, fn (array $c): bool => $c['state'] === 'failed')), 'capped' => $page['nextCursor'] !== null];
+    }
+
+    /**
+     * Política escolhida: leitura, resumo dela e a aba aberta. Só o que a aba mostra é lido.
+     *
+     * @param  array{manage:bool,apply:bool}  $access
+     * @return array<string,mixed>
+     */
+    private function detail(Request $request, CompliancePanels $panels, string $policyId, string $tab, array $access): array
+    {
         $base = $panels->base().'/policies/'.rawurlencode($policyId);
-        $tab = CompliancePanels::oneOf($request->query('tab'), self::TABS) ?? 'regras';
+        $out = ['state' => 'ready', 'policy' => null, 'summary' => ['state' => 'unavailable', 'data' => null], 'results' => null, 'exceptions' => null, 'revisions' => null, 'filters' => [], 'access' => $access];
         $read = $panels->read($base);
-        if ($panels->unauthorized()) {
-            return $this->expired($request);
-        }
-        if ($read['state'] === 'not_found') {
-            abort(404);
-        }
-        $user = $request->session()->get('server_user');
-        $props = ['user' => $user, 'organizationId' => $organizationId, 'tab' => $tab, 'state' => $read['state'], 'policy' => null, 'summary' => ['state' => 'unavailable', 'data' => null],
-            'results' => null, 'exceptions' => null, 'revisions' => null, 'filters' => [], 'access' => ['manage' => false, 'apply' => false], 'success' => $request->session()->get('success')];
+        $out['state'] = $read['state'];
         $policy = $read['state'] === 'ready' ? ComplianceShapes::policy($read['json']) : null;
         if ($read['state'] === 'ready' && $policy === null) {
-            $props['state'] = 'unavailable';
+            $out['state'] = 'unavailable';
         }
         if ($policy === null) {
-            return Inertia::render('Compliance/Show', $props);
+            return $out;
         }
-        $props['policy'] = $policy;
-        $props['access'] = $panels->access((bool) ($user['is_global_administrator'] ?? false));
+        $out['policy'] = $policy;
         $summaryRead = $panels->read($panels->base().'/compliance/summary?'.http_build_query(['policy' => $policyId, 'days' => 30]));
         $summary = $summaryRead['state'] === 'ready' ? ComplianceShapes::summary($summaryRead['json']) : null;
-        $props['summary'] = ['state' => $summaryRead['state'] === 'ready' && $summary === null ? 'unavailable' : $summaryRead['state'], 'data' => $summary];
+        $out['summary'] = ['state' => $summaryRead['state'] === 'ready' && $summary === null ? 'unavailable' : $summaryRead['state'], 'data' => $summary];
 
         $cursor = ServerPage::cursor($request->query('cursor'));
         if ($tab === 'resultados') {
             $f = ['outcome' => CompliancePanels::oneOf($request->query('outcome'), self::OUTCOMES), 'severity' => CompliancePanels::oneOf($request->query('severity'), self::SEVERITIES),
                 'rule' => is_string($request->query('rule')) && preg_match('/^[a-z][a-z0-9_]{0,31}$/D', $request->query('rule')) === 1 ? $request->query('rule') : null];
-            $props['filters'] = $f;
-            $props['results'] = $panels->page($base.'/results?'.http_build_query(CompliancePanels::query(['limit' => CompliancePanels::PAGE, 'cursor' => $cursor] + $f)),
+            $out['filters'] = $f;
+            $out['results'] = $panels->page($base.'/results?'.http_build_query(CompliancePanels::query(['limit' => CompliancePanels::PAGE, 'cursor' => $cursor] + $f)),
                 ComplianceShapes::POLICY_RESULT + ['outcome' => 's', 'severity' => 's', 'reason' => '?s', 'evidence' => 'a'],
                 fn (array $row, mixed $raw): ?array => ComplianceShapes::result($raw, ComplianceShapes::POLICY_RESULT));
         } elseif ($tab === 'excecoes') {
             $state = CompliancePanels::oneOf($request->query('state'), ['active', 'expired', 'revoked']);
-            $props['filters'] = ['state' => $state];
-            $props['exceptions'] = $panels->page($base.'/exceptions?'.http_build_query(CompliancePanels::query(['limit' => CompliancePanels::PAGE, 'cursor' => $cursor, 'state' => $state])), ComplianceShapes::EXCEPTION);
+            $out['filters'] = ['state' => $state];
+            $out['exceptions'] = $panels->page($base.'/exceptions?'.http_build_query(CompliancePanels::query(['limit' => CompliancePanels::PAGE, 'cursor' => $cursor, 'state' => $state])), ComplianceShapes::EXCEPTION);
         } elseif ($tab === 'versoes') {
-            $props['revisions'] = $panels->page($base.'/revisions?'.http_build_query(CompliancePanels::query(['limit' => CompliancePanels::PAGE, 'cursor' => $cursor])), ComplianceShapes::REVISION);
-        }
-        if ($panels->unauthorized()) {
-            return $this->expired($request);
+            $out['revisions'] = $panels->page($base.'/revisions?'.http_build_query(CompliancePanels::query(['limit' => CompliancePanels::PAGE, 'cursor' => $cursor])), ComplianceShapes::REVISION);
         }
 
-        return Inertia::render('Compliance/Show', $props);
+        return $out;
     }
 
-    /** Mudanças: lista da organização (leitura de todo membro), configuração de escrita só para administradores. */
+    /** Mudanças: lista da organização (leitura de todo membro), configuração de escrita e bloqueios de ciclo só para administradores. */
     public function changes(Request $request, string $organizationId, ServerApi $api): Response|RedirectResponse
     {
         $panels = $this->panels($request, $organizationId, $api);

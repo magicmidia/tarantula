@@ -15,7 +15,7 @@ import {
 // A tela monta o documento `tarantula.policy/v1` e o envia; a validação é do SERVER. Nada é publicado aqui: "Salvar rascunho" grava só o rascunho
 // (If-Match; 412 = outra pessoa salvou, nada é sobrescrito). O SERVER recusa rascunho inválido, então a política nasce ao salvar a etapa 3.
 type Policy = { id: string; name: string; current_revision: number | null; draft: { row_version: number | null; document: PolicyDoc | null } | null; current: { document: PolicyDoc | null } | null };
-const props = defineProps<{ organizationId: string; policy: Policy | null }>();
+const props = defineProps<{ organizationId: string; policy: Policy | null; initialStep?: 1 | 2 | 3; openPicker?: boolean }>();
 const emit = defineEmits<{ close: [savedPolicyId: string | null] }>();
 
 const id = useId();
@@ -25,13 +25,13 @@ const doc = reactive<PolicyDoc>(source ? (JSON.parse(JSON.stringify(source)) as 
 doc.scope ??= {};
 const policyId = ref<string | null>(props.policy?.id ?? null);
 const rowVersion = ref<number | null>(props.policy?.draft?.row_version ?? null);
-const step = ref<1 | 2 | 3>(1);
+const step = ref<1 | 2 | 3>(props.initialStep ?? 1);
 const saving = ref(false);
 const failure = ref<Failure | null>(null);
 const stale = ref(false);
 const saved = ref(false);
 const issues = ref<string[]>([]);
-const picker = ref(false);
+const picker = ref(props.openPicker ?? false);
 const editing = computed(() => policyId.value !== null);
 // Identificador de regra já publicado é estável entre revisões: não se edita.
 const published = new Set((props.policy?.current?.document?.rules ?? []).map((rule) => rule.id));
@@ -94,7 +94,8 @@ async function save(then?: () => void) {
   then?.();
   return true;
 }
-const sourceOk = computed(() => saved.value && policyId.value !== null && rowVersion.value !== null);
+// Candidatos e simulação pertencem a uma política com rascunho salvo no SERVER (já existente ou salvo agora).
+const sourceOk = computed(() => policyId.value !== null && rowVersion.value !== null);
 // Fechar (Esc, fundo ou "Cancelar") não pode perder um rascunho digitado sem avisar: compara com o último estado salvo (ou o inicial).
 let snapshot = JSON.stringify(doc);
 function leave() {

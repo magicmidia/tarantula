@@ -4,6 +4,7 @@ import { Link, router } from '@inertiajs/vue3';
 import AppLayout from '../../Components/AppLayout.vue';
 import StatusPill from '../../Components/StatusPill.vue';
 import ChangeTracker from '../../Components/Compliance/ChangeTracker.vue';
+import CycleBlocks from '../../Components/Compliance/CycleBlocks.vue';
 import { formatUnix } from '../../lib/activity';
 import { problemText, type Failure } from '../../lib/compliance';
 import { CHANGE_STATES, ORIGINS, stateLabel, stateTone } from '../../lib/changePreview';
@@ -55,7 +56,7 @@ async function setTotp(required: boolean) {
 <template>
   <AppLayout title="Mudanças" subtitle="Conformidade" :user="user" :server-state="state === 'unavailable' ? 'unavailable' : 'ready'">
     <div class="screen" data-screen-label="Mudanças">
-      <p><Link class="cmp-back" :href="base">← Conformidade</Link></p>
+      <p><Link class="cmp-back" :href="base">← Padrões e conformidade</Link></p>
       <p class="notice" data-tone="warn" role="note"><strong>Escrita em equipamentos.</strong> O SERVER só libera escrita para ações que o modelo do equipamento marca como graváveis e, em produção, nenhum modelo marca ainda: a prévia de uma mudança volta <em>bloqueada</em> (por exemplo <span class="mono">action_not_writable</span>) e nada é escrito. Esta tela acompanha o que o SERVER registra; só o estado “Concluída” é sucesso.</p>
       <p v-if="success" class="notice" data-tone="ok" role="status">{{ success }}</p>
 
@@ -98,7 +99,7 @@ async function setTotp(required: boolean) {
           </div>
           <p v-else-if="!settingsFailure" class="field-hint" role="status">Carregando…</p>
         </section>
-        <p v-if="access.manage" class="field-hint">Bloqueios de ciclo de correção: a API de liberação existe (automation.manage), mas esta versão da tela não tem desenho aprovado para ela; fica como pendência de design.</p>
+        <CycleBlocks v-if="access.manage" :organization-id="organizationId" />
       </template>
     </div>
   </AppLayout>
