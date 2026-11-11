@@ -4731,7 +4731,8 @@ paths:
         and rule, with an opaque keyset cursor. `outcome` is `compliant`, `violation`, `not_applicable` (the
         `when` is false, or an exception is in force: `reason = excepted`, never `compliant`),
         `insufficient_data` (no version, the collection or the fact is older than the policy allows, a fact that
-        was never collected: never `compliant`) or `error` (an expression that does not compile, a fact of an
+        was never collected, a configuration that came back empty for a rule that passes only for lack of lines
+        (`empty_configuration`): never `compliant`) or `error` (an expression that does not compile, a fact of an
         unexpected type, an altered artifact, an input or a work budget above the ceiling). `reason` is a stable
         code. `evidence` is the explanation as a code with parameters (`explanation`) and, for a violation or an
         error, the lines of the SANITIZED representation (`lines`, at most 20, each cut at 256 characters and
@@ -6462,8 +6463,9 @@ components:
       required: [fact, op]
       additionalProperties: false
       description: >-
-        A condition on a fact of the asset (`fact` is a name `[a-z][a-z0-9_]*`). `present` and `absent` take no value;
-        `equals` and `not_equals` a string, an integer or a boolean; `in` 1 to 20 of those; `matches` a regular
+        A condition on a fact of the asset (`fact` is a name `[a-z][a-z0-9_]*`). `present` and `absent` take no value
+        and ask whether the KEY came in the last successful collection (a fact has no `null`): with no fresh
+        collection the result is `insufficient_data`, never a guess; `equals` and `not_equals` a string, an integer or a boolean; `in` 1 to 20 of those; `matches` a regular
         expression; `gte` and `lte` an integer. There is no comparison of firmware versions in v1.
       properties:
         fact: { type: string, maxLength: 48 }
@@ -6477,8 +6479,9 @@ components:
         One rule. `id` is `[a-z][a-z0-9_]{0,31}`, unique in the revision and stable across revisions. The fields
         depend on `kind`, and the others are refused: `lines_present` and `lines_absent` take `lines` (1 to 50);
         `block_present` takes `open` (a regular expression), `extent` (`{by: indent}` or `{by: delimiter, close:
-        <regular expression>}`) and optionally `contains` and `forbids`; `block_absent` takes `open` and `extent`
-        only; `count` takes `pattern` and at least one of `min` and `max` (0 to 100000); `fact` takes `fact`, `op` and
+        <regular expression>}`) and optionally `contains` and `forbids` and `quantifier`: `all` (the default when
+        omitted) needs EVERY block that `open` matches to satisfy them (a clean block never hides a dirty one),
+        `any` needs at least one; `block_absent` takes `open` and `extent` only (no `quantifier`); `count` takes `pattern` and at least one of `min` and `max` (0 to 100000); `fact` takes `fact`, `op` and
         `value`. `when` (1 to 10 conditions) makes the rule `not_applicable` when false. `remediation` REFERENCES an
         action published in the model (`action`, `params` of literal strings): it never carries a command. `auto: true`
         is the opt-in of the rule to automatic correction (it needs a `remediation`) and only declares an intention.
@@ -6496,6 +6499,7 @@ components:
           properties:
             by: { type: string, enum: [indent, delimiter] }
             close: { type: string }
+        quantifier: { type: string, enum: [any, all] }
         contains: { type: array, items: { $ref: '#/components/schemas/PolicyLine' } }
         forbids: { type: array, items: { $ref: '#/components/schemas/PolicyLine' } }
         pattern: { type: string }

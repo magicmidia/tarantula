@@ -19,9 +19,10 @@
 //!   `insufficient_data`. Tipo inesperado, regex que nao compila, entrada acima do teto e estouro do
 //!   orcamento => `error` com codigo estavel.
 //! * Impressao digital: SHA-256 com prefixo de tamanho em cada campo (dominio, organizacao, ativo,
-//!   politica, revisao, regra, a versao ou os fatos que a regra de fato consultou, resultado, motivo
-//!   e evidencia canonica). `evaluated_at` NAO entra: reavaliar as mesmas entradas da a mesma
-//!   impressao digital.
+//!   politica, revisao, regra, a versao ou o HASH DO VALOR dos fatos que a regra consultou, resultado,
+//!   motivo e evidencia canonica). Nem `evaluated_at` nem `observed_at` entram: reavaliar as mesmas
+//!   entradas, ou coletar de novo o mesmo valor, da a mesma impressao digital (a idade entra pelo
+//!   resultado).
 //! * Regex so por `pattern::compile` (tempo linear; o mesmo codigo e os mesmos tetos do AGENT).
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -29,9 +30,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use regex::Regex;
 use ring::digest::{Context, SHA256};
 use serde_json::{Value, json};
-use tarantula_device_model::{canonical_bytes, pattern, printable};
+use tarantula_device_model::{canonical_bytes, hex, pattern, printable, sha256};
 
-use crate::policy::{ExtentBy, Kind, Line, Match, Op, Policy, Rule, Severity};
+use crate::policy::{ExtentBy, Kind, Line, Match, Op, Policy, Quantifier, Rule, Severity};
 
 pub const FINGERPRINT_DOMAIN: &[u8] = b"tarantula/compliance-result/v1";
 /// Provisorios (DEC-015: sem capacidade medida; o numero medido fica em `04-T3-avaliacao.md`).
@@ -41,8 +42,9 @@ pub const MAX_INPUT_LINES: usize = 400_000;
 pub const MAX_WORK_UNITS: u64 = 64_000_000;
 pub const MAX_EVIDENCE_LINES: usize = 20;
 pub const MAX_EVIDENCE_LINE_CHARS: usize = 256;
-/// Bytes de texto de evidencia (a coluna do banco aceita 4 KiB no formato textual do `jsonb`).
-pub const MAX_EVIDENCE_BYTES: usize = 3072;
+/// Bytes do JSON da evidencia no formato textual do `jsonb` (`octet_length(evidence::text)`, o que o
+/// CHECK do banco mede: 4096). Folga documentada de 96 bytes sobre o CHECK.
+pub const MAX_EVIDENCE_BYTES: usize = 4000;
 /// Idade maxima padrao do dado (7 dias, provisorio) quando a politica nao a define.
 pub const DEFAULT_MAX_DATA_AGE_SECONDS: i64 = 604_800;
 pub const REDACTED_LINE: &str = "[redacted:suspected_secret]";
@@ -239,12 +241,22 @@ pub struct Exception {
     pub valid_until: i64,
 }
 
+/// A ultima coleta BEM-SUCEDIDA do ativo (com ou sem conteudo novo), como o SERVER a conhece. E ela que
+/// `present` e `absent` julgam: a chave veio, ou nao, na ultima coleta fresca (os fatos guardam o ultimo
+/// valor de cada nome, entao um fato mais velho que esta coleta nao veio nela).
+#[derive(Clone, Copy, Debug)]
+pub struct Collection {
+    pub observed_at: i64,
+    pub received_at: Option<i64>,
+}
+
 pub struct AssetInput<'a> {
     pub organization_id: &'a str,
     pub asset_id: &'a str,
     pub policy_id: &'a str,
     pub revision: i64,
     pub config: ConfigInput<'a>,
+    pub collection: Option<Collection>,
     pub facts: &'a [Fact],
     pub exceptions: &'a [Exception],
 }
@@ -267,7 +279,6 @@ pub struct Evidence {
     pub omitted: usize,
     /// Linhas trocadas por `[redacted:suspected_secret]`.
     pub redacted: usize,
-    bytes: usize,
 }
 
 impl Evidence {
@@ -282,14 +293,30 @@ impl Evidence {
         } else {
             printable(text, MAX_EVIDENCE_LINE_CHARS)
         };
-        let cost = shown.len() + 24;
-        if self.bytes + cost > MAX_EVIDENCE_BYTES {
-            self.omitted += 1;
-            return;
-        }
         self.redacted += usize::from(secret);
-        self.bytes += cost;
         self.lines.push((line_no, shown));
+    }
+}
+
+/// Bytes do texto que o PostgreSQL imprime para um `jsonb` (`octet_length(valor::text)`): o JSON compacto
+/// mais um espaco depois de cada `:` e de cada `,` (o escape de `"`, `\` e controle e o do `serde_json`).
+pub fn jsonb_text_len(value: &Value) -> usize {
+    match value {
+        Value::Array(items) => {
+            2 + items.iter().map(jsonb_text_len).sum::<usize>() + 2 * items.len().saturating_sub(1)
+        }
+        Value::Object(map) => {
+            2 + map
+                .iter()
+                .map(|(key, item)| {
+                    serde_json::to_string(key).map_or(0, |quoted| quoted.len())
+                        + 2
+                        + jsonb_text_len(item)
+                })
+                .sum::<usize>()
+                + 2 * map.len().saturating_sub(1)
+        }
+        other => other.to_string().len(),
     }
 }
 
@@ -307,6 +334,20 @@ pub struct RuleResult {
 }
 
 impl RuleResult {
+    /// Tira as ultimas linhas da evidencia ate o JSON caber no que o banco aceita (visivel em `omitted`,
+    /// nunca em silencio): o tamanho e medido pelo MESMO criterio do CHECK, ja com o escape e a explicacao.
+    fn fit(&mut self) {
+        while jsonb_text_len(&self.evidence_json()) > MAX_EVIDENCE_BYTES {
+            let Some((_, text)) = self.evidence.lines.pop() else {
+                break;
+            };
+            self.evidence.omitted += 1;
+            if text == REDACTED_LINE {
+                self.evidence.redacted = self.evidence.redacted.saturating_sub(1);
+            }
+        }
+    }
+
     /// O que o SERVER guarda em `compliance_results.evidence` e o que entra na impressao digital.
     pub fn evidence_json(&self) -> Value {
         let params: serde_json::Map<String, Value> = self
@@ -395,7 +436,8 @@ struct Verdict {
     explanation: Explanation,
     evidence: Evidence,
     uses_config: bool,
-    facts: Vec<String>,
+    /// Os fatos que a regra consultou e se leu o VALOR deles (`present`/`absent` so olham a chave).
+    facts: Vec<(String, bool)>,
 }
 
 fn explain(code: &'static str, params: &[(&'static str, Value)]) -> Explanation {
@@ -452,8 +494,14 @@ enum ConfigView<'a> {
     Missing,
     Unreadable,
     TooLarge,
-    Stale { failed: bool },
-    Ready { lines: Vec<&'a str> },
+    Stale {
+        failed: bool,
+    },
+    /// `blank`: nenhuma linha com conteudo (a coleta veio vazia).
+    Ready {
+        lines: Vec<&'a str>,
+        blank: bool,
+    },
 }
 
 struct Engine<'a> {
@@ -461,6 +509,7 @@ struct Engine<'a> {
     evaluated_at: i64,
     max_age: i64,
     facts: BTreeMap<&'a str, &'a Fact>,
+    collection: Option<Collection>,
     config: ConfigView<'a>,
     config_version: Option<&'a [u8]>,
     budget: Budget,
@@ -520,7 +569,8 @@ pub fn evaluate_with(
                 if lines.len() > limits.max_input_lines {
                     ConfigView::TooLarge
                 } else {
-                    ConfigView::Ready { lines }
+                    let blank = lines.iter().all(|line| line.trim().is_empty());
+                    ConfigView::Ready { lines, blank }
                 }
             };
             (view, Some(config.version_id))
@@ -535,6 +585,7 @@ pub fn evaluate_with(
             .iter()
             .map(|fact| (fact.name.as_str(), fact))
             .collect(),
+        collection: input.collection,
         config,
         config_version,
         budget: Budget {
@@ -556,6 +607,36 @@ pub fn evaluate_with(
         .collect()
 }
 
+/// Todas as regras da revisao como `error` com o `code` estavel: o que o SERVER grava quando ele mesmo nao
+/// consegue avaliar o par (falha propria, nunca `compliant`). Sem dado do ativo, sem relogio.
+pub fn evaluate_failed(
+    compiled: &Compiled,
+    input: &AssetInput<'_>,
+    code: &'static str,
+) -> Vec<RuleResult> {
+    let engine = Engine {
+        compiled,
+        evaluated_at: 0,
+        max_age: 0,
+        facts: BTreeMap::new(),
+        collection: None,
+        config: ConfigView::Missing,
+        config_version: None,
+        budget: Budget {
+            used: 0,
+            max: 0,
+            exceeded: false,
+        },
+        is_secret: &|_| false,
+    };
+    let mut rules: Vec<&Rule> = compiled.policy.rules.iter().collect();
+    rules.sort_by(|a, b| a.id.cmp(&b.id));
+    rules
+        .into_iter()
+        .map(|rule| seal(compiled, input, rule, Verdict::error(code), &engine))
+        .collect()
+}
+
 fn seal(
     compiled: &Compiled,
     input: &AssetInput<'_>,
@@ -569,16 +650,24 @@ fn seal(
     } else {
         &[]
     };
-    let mut facts_used: Vec<&String> = verdict.facts.iter().collect();
-    facts_used.sort();
-    facts_used.dedup();
+    // Os fatos entram pelo HASH DO VALOR (nunca por `observed_at`: uma coleta repetida do mesmo valor nao
+    // e mudanca; a idade ja entra pelo resultado). Quem so olha a chave (`present`/`absent`) entra sem valor.
+    let mut facts_used: BTreeMap<&str, bool> = BTreeMap::new();
+    for (name, reads_value) in &verdict.facts {
+        *facts_used.entry(name.as_str()).or_default() |= *reads_value;
+    }
     let facts_ref = facts_used
         .iter()
-        .filter_map(|name| {
-            engine
-                .facts
-                .get(name.as_str())
-                .map(|fact| format!("{name}:{}", fact.observed_at))
+        .filter_map(|(name, reads_value)| {
+            engine.facts.get(name).map(|fact| {
+                if *reads_value {
+                    let bytes = canonical_bytes(&fact.value)
+                        .unwrap_or_else(|_| fact.value.to_string().into_bytes());
+                    format!("{name}:{}", hex(&sha256(&bytes)))
+                } else {
+                    format!("{name}:")
+                }
+            })
         })
         .collect::<Vec<_>>()
         .join("\n");
@@ -594,6 +683,7 @@ fn seal(
             .flatten(),
         fingerprint: [0; 32],
     };
+    result.fit();
     // O JSON da evidencia so tem inteiros e texto: a forma canonica nao falha; se falhasse, a
     // impressao digital ficaria sem a evidencia e o resultado seria outro (nunca `compliant`).
     let canonical = canonical_bytes(&result.evidence_json()).unwrap_or_default();
@@ -647,12 +737,12 @@ impl Engine<'_> {
             );
         }
         // 2. `when`: falso em qualquer condicao => nao se aplica; indecidivel => nao conforme.
-        let mut facts: Vec<String> = Vec::new();
+        let mut facts: Vec<(String, bool)> = Vec::new();
         if let Some(when) = &rule.when {
             let mut undecided: Option<Unavailable> = None;
             let mut inapplicable = false;
             for condition in when {
-                facts.push(condition.fact.clone());
+                facts.push((condition.fact.clone(), reads_value(condition.op)));
                 let cond = Cond {
                     fact: &condition.fact,
                     op: condition.op,
@@ -716,11 +806,37 @@ impl Engine<'_> {
             ),
             Err(why) => unavailable(why),
         };
-        verdict.facts.push(fact.to_owned());
+        verdict.facts.push((fact.to_owned(), reads_value(op)));
         verdict
     }
 
+    /// `present`/`absent`: a chave veio, ou nao, na ULTIMA coleta bem-sucedida (a 03-T12 proibe `null` nos
+    /// fatos, entao nao ha "chave presente sem valor"). Sem coleta, ou com coleta velha, nao se sabe:
+    /// `insufficient_data`, nunca conformidade.
+    fn presence(&self, cond: &Cond<'_>) -> Result<bool, Unavailable> {
+        let name = cond.fact.to_owned();
+        let Some(collection) = self.collection else {
+            return Err(Unavailable::Missing(name));
+        };
+        if is_stale(
+            collection.observed_at,
+            collection.received_at,
+            self.evaluated_at,
+            self.max_age,
+        ) {
+            return Err(Unavailable::Stale(name));
+        }
+        let listed = self
+            .facts
+            .get(cond.fact)
+            .is_some_and(|fact| fact.observed_at >= collection.observed_at);
+        Ok(listed == (cond.op == Op::Present))
+    }
+
     fn condition(&mut self, cond: &Cond<'_>) -> Result<bool, Unavailable> {
+        if matches!(cond.op, Op::Present | Op::Absent) {
+            return self.presence(cond);
+        }
         let name = cond.fact.to_owned();
         let Some(fact) = self.facts.get(cond.fact).copied() else {
             return Err(Unavailable::Missing(name));
@@ -736,8 +852,7 @@ impl Engine<'_> {
         let value = &fact.value;
         let wrong = || Unavailable::Type(cond.fact.to_owned());
         match cond.op {
-            Op::Present => Ok(!value.is_null()),
-            Op::Absent => Ok(value.is_null()),
+            Op::Present | Op::Absent => Err(Unavailable::Type(name)),
             Op::Equals | Op::NotEquals => {
                 let expected = cond.value.ok_or_else(wrong)?;
                 if !same_scalar_type(value, expected) {
@@ -794,6 +909,9 @@ impl Engine<'_> {
                 return Verdict::insufficient("collection_failed", &[]);
             }
             ConfigView::Stale { failed: false } => return Verdict::insufficient("stale", &[]),
+            ConfigView::Ready { blank: true, .. } if needs_content(rule) => {
+                return Verdict::insufficient("empty_configuration", &[]);
+            }
             ConfigView::Ready { .. } => {}
         }
         if rule_sources(rule)
@@ -803,12 +921,13 @@ impl Engine<'_> {
             return Verdict::error("pattern_invalid");
         }
         // As linhas ficam fora de `self` durante a regra (o orcamento e emprestado mutavel).
-        let ConfigView::Ready { lines } = std::mem::replace(&mut self.config, ConfigView::Missing)
+        let ConfigView::Ready { lines, blank } =
+            std::mem::replace(&mut self.config, ConfigView::Missing)
         else {
             return Verdict::error("rule_malformed");
         };
         let outcome = self.scan(rule, &lines);
-        self.config = ConfigView::Ready { lines };
+        self.config = ConfigView::Ready { lines, blank };
         outcome.unwrap_or_else(|Stop| Verdict::error("work_budget_exceeded"))
     }
 
@@ -977,6 +1096,9 @@ impl Engine<'_> {
         }
         let wanted = rule.contains.as_deref().unwrap_or_default();
         let forbidden = rule.forbids.as_deref().unwrap_or_default();
+        // Padrao `all`: TODOS os blocos que casam com `open` precisam satisfazer (um bloco limpo nao
+        // esconde um sujo, como `vty 0 4` com telnet ao lado de `vty 5 15`); `any` e a escolha explicita.
+        let any = rule.quantifier == Some(Quantifier::Any);
         let mut first_failure: Option<Verdict> = None;
         for (open_at, end) in &found {
             let body = &lines[open_at + 1..*end];
@@ -1005,7 +1127,10 @@ impl Engine<'_> {
                 }
             }
             if missing.is_empty() && forbidden_found == 0 {
-                return Ok(Verdict::compliant("block_present"));
+                if any {
+                    return Ok(Verdict::compliant("block_present"));
+                }
+                continue;
             }
             if first_failure.is_none() {
                 let at = ("block_line_no", json!(open_at + 1));
@@ -1027,8 +1152,27 @@ impl Engine<'_> {
                     )
                 });
             }
+            // `all` (o padrao): um bloco que falha basta para a violacao; nao ha o que somar.
+            if !any {
+                break;
+            }
         }
-        Ok(first_failure.unwrap_or_else(|| Verdict::error("rule_malformed")))
+        // `any`: so chega aqui se nenhum bloco satisfez; `all`: se nenhum falhou, todos satisfizeram.
+        Ok(first_failure.unwrap_or_else(|| Verdict::compliant("block_present")))
+    }
+}
+
+/// `present`/`absent` olham so a chave; os demais operadores leem o valor do fato.
+fn reads_value(op: Op) -> bool {
+    !matches!(op, Op::Present | Op::Absent)
+}
+
+/// Regras que "passam" por falta de linha: com a configuracao vazia nao se sabe (coleta vazia nao e prova).
+fn needs_content(rule: &Rule) -> bool {
+    match rule.kind {
+        Kind::LinesAbsent | Kind::BlockAbsent => true,
+        Kind::Count => rule.max.is_some(),
+        _ => false,
     }
 }
 

@@ -8,6 +8,8 @@ use crate::policy;
 
 const NOW: i64 = 1_800_000_000;
 const VERSION: [u8; 16] = [7; 16];
+/// A ultima coleta bem-sucedida dos testes (os fatos dos testes vieram nela).
+const COLLECTED: i64 = NOW - 10;
 
 fn compiled(rules: Value, max_age: Option<u32>) -> Compiled {
     let mut document = json!({
@@ -57,6 +59,10 @@ fn run_at(
         policy_id: "policy",
         revision: 1,
         config,
+        collection: Some(Collection {
+            observed_at: COLLECTED,
+            received_at: None,
+        }),
         facts,
         exceptions,
     };
@@ -263,23 +269,23 @@ fn every_fact_operator_has_both_outcomes_and_a_wrong_type_is_an_error() {
             json!({"f": "up", "op": "equals", "v": false}),
             Outcome::Violation,
         ),
+        // `present`/`absent` olham a CHAVE na ultima coleta (ver `present_and_absent_judge_the_key_...`).
         (json!({"f": "fw", "op": "present"}), Outcome::Compliant),
-        (json!({"f": "nothing", "op": "present"}), Outcome::Violation),
-        (json!({"f": "nothing", "op": "absent"}), Outcome::Compliant),
+        (json!({"f": "nothing", "op": "present"}), Outcome::Compliant),
+        (json!({"f": "nothing", "op": "absent"}), Outcome::Violation),
         (json!({"f": "fw", "op": "absent"}), Outcome::Violation),
+        (json!({"f": "ghost", "op": "present"}), Outcome::Violation),
         // Tipo inesperado: erro, nunca violacao.
         (json!({"f": "n", "op": "equals", "v": "5"}), Outcome::Error),
         (json!({"f": "fw", "op": "gte", "v": 1}), Outcome::Error),
         (json!({"f": "n", "op": "matches", "v": "5"}), Outcome::Error),
-        // Fato que nunca foi coletado: dado insuficiente (inclusive para `absent`).
+        // Fato que nunca foi coletado: dado insuficiente para quem le o valor.
         (
             json!({"f": "ghost", "op": "equals", "v": "x"}),
             Outcome::InsufficientData,
         ),
-        (
-            json!({"f": "ghost", "op": "absent"}),
-            Outcome::InsufficientData,
-        ),
+        // ... mas a chave que nao veio na ultima coleta fresca esta, de fato, ausente.
+        (json!({"f": "ghost", "op": "absent"}), Outcome::Compliant),
     ];
     for (rule, expected) in cases {
         let result = check(rule.clone());
@@ -492,6 +498,7 @@ fn the_same_input_gives_the_same_bytes_whatever_the_order_of_the_rules() {
             received_at: None,
             last_attempt_failed: false,
         }),
+        collection: None,
         facts: &[],
         exceptions: &[],
     };
@@ -514,11 +521,274 @@ fn a_fact_rule_ignores_the_configuration_version_and_follows_the_fact() {
     let with_config = run(&rules, config("a\n"), &facts, &[]);
     let without = run(&rules, ConfigInput::Missing, &facts, &[]);
     assert_eq!(with_config[0].fingerprint, without[0].fingerprint);
+    // A fact collected AGAIN with the same value (a newer `observed_at`) is not a change: the fingerprint
+    // follows the VALUE, and a collection every hour must not write a change every hour.
     let newer = [fact("fw", json!("1"), NOW - 5)];
-    assert_ne!(
+    assert_eq!(
         with_config[0].fingerprint,
         run(&rules, ConfigInput::Missing, &newer, &[])[0].fingerprint
     );
+    // The control: the rule reads the value, so another value that still satisfies the rule is another
+    // fingerprint (the `in` operator accepts both).
+    let rules = compiled(
+        json!([{"id": "r", "title": "t", "kind": "fact", "fact": "fw", "op": "in", "value": ["1", "2"]}]),
+        None,
+    );
+    let one = run(&rules, ConfigInput::Missing, &facts, &[]);
+    let two = run(
+        &rules,
+        ConfigInput::Missing,
+        &[fact("fw", json!("2"), NOW - 10)],
+        &[],
+    );
+    assert_eq!(
+        (one[0].outcome, two[0].outcome),
+        (Outcome::Compliant, Outcome::Compliant)
+    );
+    assert_ne!(one[0].fingerprint, two[0].fingerprint);
+    // `present` looks at the key only: a new value of a present key is no change for it.
+    let present = compiled(
+        json!([{"id": "r", "title": "t", "kind": "fact", "fact": "fw", "op": "present"}]),
+        None,
+    );
+    let first = run(&present, ConfigInput::Missing, &facts, &[]);
+    let other_value = run(
+        &present,
+        ConfigInput::Missing,
+        &[fact("fw", json!("9"), NOW - 10)],
+        &[],
+    );
+    assert_eq!(first[0].fingerprint, other_value[0].fingerprint);
+}
+
+#[test]
+fn present_and_absent_judge_the_key_in_the_last_fresh_collection() {
+    let rule = |op: &str| json!({"id": "r", "title": "t", "kind": "fact", "fact": "fw", "op": op});
+    let judge = |op: &str, collection: Option<Collection>, facts: &[Fact], at: i64| {
+        let rules = compiled(json!([rule(op)]), Some(3_600));
+        let input = AssetInput {
+            organization_id: "org",
+            asset_id: "asset",
+            policy_id: "policy",
+            revision: 1,
+            config: ConfigInput::Missing,
+            collection,
+            facts,
+            exceptions: &[],
+        };
+        let mut results = evaluate(&rules, &input, at, &no_secret);
+        let result = results.remove(0);
+        (result.outcome, result.reason)
+    };
+    let collected = |at: i64| {
+        Some(Collection {
+            observed_at: at,
+            received_at: None,
+        })
+    };
+    let came = [fact("fw", json!("15.2"), NOW - 60)];
+    // The key came in the last collection: present; and `absent` is the violation.
+    assert_eq!(
+        judge("present", collected(NOW - 60), &came, NOW),
+        (Outcome::Compliant, None)
+    );
+    assert_eq!(
+        judge("absent", collected(NOW - 60), &came, NOW).0,
+        Outcome::Violation
+    );
+    // A fresh collection that did NOT bring the key (the fact is the value of an older collection, or
+    // never existed): the key is absent; this is a decision, not a lack of data.
+    assert_eq!(
+        judge("absent", collected(NOW - 30), &came, NOW),
+        (Outcome::Compliant, None)
+    );
+    assert_eq!(
+        judge("present", collected(NOW - 30), &came, NOW).0,
+        Outcome::Violation
+    );
+    assert_eq!(
+        judge("absent", collected(NOW - 30), &[], NOW).0,
+        Outcome::Compliant
+    );
+    // No collection, or an old one: nothing is known (never `compliant`, even for `absent`).
+    for op in ["present", "absent"] {
+        assert_eq!(
+            judge(op, None, &came, NOW),
+            (Outcome::InsufficientData, Some("fact_missing")),
+            "{op}"
+        );
+        assert_eq!(
+            judge(op, collected(NOW - 3_601), &came, NOW),
+            (Outcome::InsufficientData, Some("stale")),
+            "{op}"
+        );
+    }
+    // The control of the age: exactly at the ceiling it still decides.
+    assert_eq!(
+        judge("absent", collected(NOW - 3_600), &[], NOW).0,
+        Outcome::Compliant
+    );
+    // A key whose value is JSON `null` is present (the key came).
+    assert_eq!(
+        judge(
+            "present",
+            collected(NOW - 60),
+            &[fact("fw", json!(null), NOW - 60)],
+            NOW
+        )
+        .0,
+        Outcome::Compliant
+    );
+}
+
+#[test]
+fn block_present_needs_every_block_that_opens_unless_any_is_chosen() {
+    // `vty 0 4` carries telnet; `vty 5 15` is clean: the clean one must not hide the dirty one.
+    let text = "line vty 0 4\n transport input telnet\nline vty 5 15\n transport input ssh\n";
+    let rule = |quantifier: Option<&str>| {
+        let mut rule = json!({"id": "r", "title": "t", "kind": "block_present", "open": "^line vty",
+            "extent": {"by": "indent"},
+            "forbids": [{"text": "transport input telnet", "match": "exact"}]});
+        if let Some(quantifier) = quantifier {
+            rule["quantifier"] = json!(quantifier);
+        }
+        rule
+    };
+    let default = one(rule(None), text);
+    assert_eq!(default.outcome, Outcome::Violation);
+    assert_eq!(default.explanation.code, "block_line_forbidden");
+    assert_eq!(default.explanation.params["block_line_no"], json!(1));
+    assert_eq!(
+        default.evidence.lines,
+        vec![(2, " transport input telnet".to_owned())]
+    );
+    assert_eq!(one(rule(Some("all")), text).outcome, Outcome::Violation);
+    // The old behaviour is the explicit choice.
+    assert_eq!(one(rule(Some("any")), text).outcome, Outcome::Compliant);
+    // The controls: every block clean passes under both; the DIRTY block last is found too; no block
+    // at all is `block_missing` under both.
+    let clean = "line vty 0 4\n transport input ssh\nline vty 5 15\n transport input ssh\n";
+    assert_eq!(one(rule(None), clean).outcome, Outcome::Compliant);
+    assert_eq!(one(rule(Some("any")), clean).outcome, Outcome::Compliant);
+    let dirty_last = "line vty 0 4\n transport input ssh\nline vty 5 15\n transport input telnet\n";
+    let found = one(rule(None), dirty_last);
+    assert_eq!(found.outcome, Outcome::Violation);
+    assert_eq!(found.explanation.params["block_line_no"], json!(3));
+    for quantifier in [None, Some("any")] {
+        assert_eq!(
+            one(rule(quantifier), "hostname a\n").explanation.code,
+            "block_missing"
+        );
+    }
+    // `contains` follows the same rule: one block without the wanted line fails `all`.
+    let wanting = |quantifier: Option<&str>| {
+        let mut rule = rule(quantifier);
+        rule.as_object_mut().expect("object").remove("forbids");
+        rule["contains"] = json!([{"text": "transport input ssh", "match": "exact"}]);
+        rule
+    };
+    assert_eq!(one(wanting(None), text).outcome, Outcome::Violation);
+    assert_eq!(one(wanting(Some("any")), text).outcome, Outcome::Compliant);
+}
+
+#[test]
+fn an_empty_configuration_is_no_proof_of_absence() {
+    let absent = lines_rule("lines_absent", &[("telnet", "exact")]);
+    let block_absent = json!({"id": "r", "title": "t", "kind": "block_absent", "open": "^line vty", "extent": {"by": "indent"}});
+    let count_max = json!({"id": "r", "title": "t", "kind": "count", "pattern": "^ntp ", "max": 2});
+    let count_min = json!({"id": "r", "title": "t", "kind": "count", "pattern": "^ntp ", "min": 1});
+    let present = lines_rule("lines_present", &[("ntp server 1", "exact")]);
+    for blank in ["", "\n\n", "  \n\t\n"] {
+        for rule in [&absent, &block_absent, &count_max] {
+            let result = one(rule.clone(), blank);
+            assert_eq!(
+                (result.outcome, result.reason),
+                (Outcome::InsufficientData, Some("empty_configuration")),
+                "{rule}"
+            );
+        }
+        // What does not pass for lack of lines is judged as before.
+        assert_eq!(one(count_min.clone(), blank).outcome, Outcome::Violation);
+        assert_eq!(one(present.clone(), blank).outcome, Outcome::Violation);
+    }
+    // The controls: with content the very same rules decide.
+    let content = "hostname a\n";
+    for rule in [&absent, &block_absent, &count_max] {
+        assert_eq!(
+            one(rule.clone(), content).outcome,
+            Outcome::Compliant,
+            "{rule}"
+        );
+    }
+}
+
+#[test]
+fn the_evidence_fits_the_check_of_the_database_whatever_the_escaping() {
+    // The text the database measures is the jsonb printed form: compact JSON + a space after `:` and `,`.
+    let sample = json!({"a": 1, "b": [1, 2, null], "c": "\"x\\\n", "d": {}, "e": []});
+    assert_eq!(
+        jsonb_text_len(&sample),
+        r#"{"a": 1, "b": [1, 2, null], "c": "\"x\\\n", "d": {}, "e": []}"#.len()
+    );
+    // 20 lines of 256 characters, all of them escaped (`"`, `\`, a control): each costs 2 bytes per
+    // character in the JSON, which is what the old count (the raw length + 24) did not see.
+    for hostile in ['"', '\\', '\u{1}'] {
+        let line = format!("leak {}", hostile.to_string().repeat(300));
+        let rules = compiled(
+            json!([lines_rule("lines_absent", &[("^leak ", "regex")])]),
+            None,
+        );
+        let text = format!("{line}\n").repeat(30);
+        let result = run(&rules, config(&text), &[], &[]).remove(0);
+        let size = jsonb_text_len(&result.evidence_json());
+        assert!(size <= MAX_EVIDENCE_BYTES, "{hostile:?}: {size} bytes");
+        assert!(size <= 4096);
+        // It is visible, not silent, and what is kept is a prefix of the matching lines.
+        assert!(!result.evidence.lines.is_empty());
+        assert!(result.evidence.omitted > 0);
+        assert_eq!(result.evidence.lines.len() + result.evidence.omitted, 30);
+        assert_eq!(
+            result
+                .evidence
+                .lines
+                .iter()
+                .map(|l| l.0)
+                .collect::<Vec<_>>(),
+            (1..=result.evidence.lines.len()).collect::<Vec<_>>()
+        );
+    }
+}
+
+#[test]
+fn a_pair_the_server_cannot_evaluate_is_recorded_as_error_for_every_rule() {
+    let rules = compiled(
+        json!([lines_rule("lines_absent", &[("telnet", "exact")]), {"id": "a", "title": "t", "kind": "fact", "fact": "fw", "op": "present"}]),
+        None,
+    );
+    let input = AssetInput {
+        organization_id: "org",
+        asset_id: "asset",
+        policy_id: "policy",
+        revision: 3,
+        config: ConfigInput::Missing,
+        collection: None,
+        facts: &[],
+        exceptions: &[],
+    };
+    let results = evaluate_failed(&rules, &input, "database");
+    assert_eq!(
+        results
+            .iter()
+            .map(|r| (r.rule_id.as_str(), r.outcome, r.reason))
+            .collect::<Vec<_>>(),
+        [
+            ("a", Outcome::Error, Some("database")),
+            ("r", Outcome::Error, Some("database"))
+        ]
+    );
+    // It is a result like any other: a fingerprint that differs from the honest one.
+    let honest = evaluate(&rules, &input, NOW, &no_secret);
+    assert_ne!(results[1].fingerprint, honest[1].fingerprint);
 }
 
 #[test]
@@ -538,6 +808,7 @@ fn the_work_budget_is_counted_by_the_engine_and_never_by_a_clock() {
             policy_id: "policy",
             revision: 1,
             config: config(&text),
+            collection: None,
             facts: &[],
             exceptions: &[],
         };
@@ -577,6 +848,7 @@ fn an_input_above_the_ceilings_is_an_error_and_a_hostile_pattern_stays_inside_th
         policy_id: "policy",
         revision: 1,
         config: config(text),
+        collection: None,
         facts: &[],
         exceptions: &[],
     };
@@ -654,6 +926,7 @@ fn evidence_is_bounded_visible_and_never_carries_what_looks_like_a_secret() {
         policy_id: "policy",
         revision: 1,
         config: config(secret),
+        collection: None,
         facts: &[],
         exceptions: &[],
     };
