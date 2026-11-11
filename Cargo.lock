@@ -3255,6 +3255,7 @@ dependencies = [
  "ring",
  "serde",
  "serde_json",
+ "tarantula-device-model",
  "tonic",
  "tonic-prost",
  "tonic-prost-build",

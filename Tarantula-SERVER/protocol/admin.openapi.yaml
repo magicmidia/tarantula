@@ -4243,6 +4243,469 @@ paths:
         '413': { $ref: '#/components/responses/Problem' }
         '428': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/policies:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listPolicies
+      summary: The policies of an organization (04-T2)
+      description: >-
+        Every member (`policy.read`). Ordered by id with a keyset cursor. `mode` and `rule_count` are those of
+        the current published revision, or of the draft of a policy never published; `has_draft` says whether a
+        draft is waiting. `q` is a case-insensitive part of the name. Read audit (DEC-105): `policy.listed` only for
+        a global administrator without an active membership.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
+        - { name: status, in: query, required: false, schema: { type: string, enum: [active, retired] } }
+        - { name: mode, in: query, required: false, schema: { type: string, enum: [alert, fix_with_approval, fix_automatically] } }
+        - { name: q, in: query, required: false, schema: { type: string, maxLength: 80 } }
+      responses:
+        '200':
+          description: Policies and the optional cursor of the next page.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PolicyPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: createPolicy
+      summary: Create a policy with its first draft (administrators; 04-T2, P-40)
+      description: >-
+        The body IS the document `tarantula.policy/v1` (see `PolicyDocument`). It is read strictly and refused
+        whole, and nothing is stored, when: the schema is not `tarantula.policy/v1` (`errors.document =
+        unsupported_schema`, decided before anything else), a key is unknown or repeated, a number is not an
+        integer, a ceiling is exceeded (256 KiB, 200 rules, 128 regular expressions, 8 levels), the scope is empty
+        (never "everything" by omission) or a regular expression is abusive (`pattern_too_long`,
+        `pattern_invalid` for lookaround and backreferences, `pattern_matches_empty`, `pattern_too_complex`: the same
+        code and the same ceilings as the AGENT). `errors.document` carries a stable code and, when it is a
+        rule's, `rule_index` is its position; nothing of the document is echoed. A literal value that looks like a
+        secret is `400 secret_suspected` (best effort: exact line texts, fact values and correction parameters
+        are scanned; a pattern, a name, a title and a description are not). A site that is not of the organization
+        is `404` (`site_index`), a model that is not published `422 model_not_found` (`model_index`), a correction
+        that names an action the models in scope do not have, with other parameters than the declared ones or
+        with a value the type refuses is `422 remediation_action_unknown`, `remediation_params_mismatch` or
+        `remediation_param_invalid` (`rule_index`). The name is unique per organization ignoring case
+        (`409 policy_name_exists`) and is the identity of the policy. Revision 1 is a draft; the `ETag` is its
+        row version. A suspended organization changes no policy (`403`), the global administrator included.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PolicyDocument' }
+      responses:
+        '201':
+          description: Policy created; a replay of the same key and content returns the same policy.
+          headers:
+            ETag: { schema: { type: string, example: '"1"' } }
+            Location: { schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Policy' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/policies/{policyId}:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: policyId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getPolicy
+      summary: One policy with its current revision and its draft (04-T2)
+      description: >-
+        Every member (`policy.read`). `current` is the newest published revision (null until the first
+        publication), `draft` the draft being written (null when there is none), each with its document. The `ETag`
+        is the `row_version` of the draft when there is one (it moves with EVERY save, unlike the number of the
+        draft's revision) and the hash of the current revision otherwise. Read audit (DEC-105): `policy.read` only for
+        a global administrator without an active membership.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The policy.
+          headers:
+            ETag: { schema: { type: string, example: '"2"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Policy' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/policies/{policyId}/revisions:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: policyId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listPolicyRevisions
+      summary: The published revisions of a policy, newest first (04-T2)
+      description: >-
+        Every member (`policy.read`). The history is the PUBLISHED revisions (the draft is part of the policy, see
+        `getPolicy`); a revision is immutable, in the database too. No document here (read one with
+        `getPolicyRevision`). Opaque cursor.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
+      responses:
+        '200':
+          description: Revisions and the optional cursor of the next page.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PolicyRevisionPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/policies/{policyId}/revisions/diff:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: policyId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: comparePolicyRevisions
+      summary: A text diff between two revisions of a policy (04-T2)
+      description: >-
+        Every member (`policy.read`). `from` and `to` are the number of a published revision or `draft`. The
+        compared text is the document of each revision, pretty printed with its keys in order, by the same engine as
+        the diff of configurations (`diff_budget_exceeded` when the budget runs out: never a partial diff;
+        `429 diff_busy` when other comparisons are running).
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: from, in: query, required: true, schema: { type: string, pattern: '^(draft|[1-9][0-9]*)$' } }
+        - { name: to, in: query, required: true, schema: { type: string, pattern: '^(draft|[1-9][0-9]*)$' } }
+      responses:
+        '200':
+          description: The comparison.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PolicyDiff' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '429': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/policies/{policyId}/revisions/{revision}:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: policyId, in: path, required: true, schema: { type: string } }
+      - { name: revision, in: path, required: true, schema: { type: integer, minimum: 1 } }
+    get:
+      operationId: getPolicyRevision
+      summary: One published revision of a policy with its document (04-T2)
+      description: >-
+        Every member (`policy.read`). A draft is not a revision of the history (`404`). The `ETag` is the hash of
+        the document.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The revision.
+          headers:
+            ETag: { schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PolicyRevision' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/policies/{policyId}/draft:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: policyId, in: path, required: true, schema: { type: string } }
+    put:
+      operationId: updatePolicyDraft
+      summary: Replace the draft of a policy (administrators; 04-T2)
+      description: >-
+        The body is the whole document, validated exactly as in `createPolicy` (the draft never holds an invalid
+        document, so a refused save leaves it as it was). The name cannot change (`errors.document =
+        name_immutable`). `If-Match` is the `row_version` the person read: `412` when someone saved in between
+        (`428` when it is missing); every save moves it by one. A policy without a draft is `404 no_draft`, a
+        retired one `409 policy_retired`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PolicyDocument' }
+      responses:
+        '200':
+          description: The policy with the draft saved.
+          headers:
+            ETag: { schema: { type: string, example: '"2"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Policy' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: restorePolicyDraft
+      summary: Restore a published revision as a new draft (administrators; 04-T2)
+      description: >-
+        Creates a NEW draft whose document is that of the published revision `from_revision`; the old revision is not
+        touched, and publishing the draft makes it the next revision. `409 draft_exists` when the policy already has
+        a draft, `404` when the revision is not a published one of this policy, `409 policy_retired` for a retired
+        policy.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PolicyRestoreInput' }
+      responses:
+        '201':
+          description: The policy with the new draft.
+          headers:
+            ETag: { schema: { type: string, example: '"1"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Policy' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    delete:
+      operationId: discardPolicyDraft
+      summary: Discard the draft of a policy (administrators; 04-T2)
+      description: >-
+        The only thing a policy lets go of: an abandoned draft. `If-Match` is optional here; when it names a row
+        version that is not the draft's, `412` (someone saved meanwhile). The only revision of a policy that was never
+        published is not discarded (`409 only_revision`); a policy without a draft is `404 no_draft`. Answers with the
+        policy as it stands.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { name: If-Match, in: header, required: false, schema: { type: string, pattern: '^"[1-9][0-9]*"$' } }
+      responses:
+        '200':
+          description: The policy without the draft.
+          headers:
+            ETag: { schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Policy' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/policies/{policyId}/publish:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: policyId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: publishPolicy
+      summary: Publish the draft as the next revision (administrators; 04-T2)
+      description: >-
+        `If-Match` is the `row_version` of the draft the person saw. Under the lock of the policy: a draft that
+        changed after it was read is `409 policy_draft_changed` (never published in silence); the document is
+        validated again together with what it names (sites of the organization, models, the actions of the
+        corrections), because that is what becomes history. The revision is the previous one plus one, without a gap,
+        and from then on it is immutable. Publishing a policy whose mode is `fix_automatically` turns nothing on:
+        the automatic correction also needs the opt-in of the organization and of the rule (04-T7). `404 no_draft`
+        without a draft, `409 policy_retired` for a retired policy. The `ETag` of the answer is the hash of the new
+        current revision.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      responses:
+        '200':
+          description: The policy with the revision published.
+          headers:
+            ETag: { schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Policy' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/policies/{policyId}/retire:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: policyId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: retirePolicy
+      summary: Retire a policy for good (administrators; 04-T2)
+      description: >-
+        Retired is final: no new evaluation, no new revision, no restore, no exception and no reactivation; results
+        and history stay and can be read. Retiring a retired policy is `409 policy_retired`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      responses:
+        '200':
+          description: The retired policy.
+          headers:
+            ETag: { schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Policy' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/policies/{policyId}/duplicate:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: policyId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: duplicatePolicy
+      summary: Copy a policy into a new one, as a draft (administrators; 04-T2)
+      description: >-
+        A new policy named `name` (unique per organization ignoring case: `409 policy_name_exists`) whose first draft
+        is the current published revision of this one (the draft of a policy never published). The source is not
+        touched; a retired policy can be copied. What the copy names is checked again when it is published.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PolicyDuplicateInput' }
+      responses:
+        '201':
+          description: The new policy.
+          headers:
+            ETag: { schema: { type: string, example: '"1"' } }
+            Location: { schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Policy' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/policies/{policyId}/exceptions:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: policyId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listPolicyExceptions
+      summary: The exceptions of a policy (04-T2)
+      description: >-
+        Every member (`policy.read`). `state` is `active`, `expired` (its end passed, by the central clock) or
+        `revoked`. Ordered by id with a keyset cursor.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
+        - { name: state, in: query, required: false, schema: { type: string, enum: [active, expired, revoked] } }
+      responses:
+        '200':
+          description: Exceptions and the optional cursor of the next page.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PolicyExceptionPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: createPolicyException
+      summary: Exempt an asset from a rule or from the whole policy, until an explicit instant (administrators; 04-T2)
+      description: >-
+        `valid_until_unix_seconds` is mandatory, in the future and at most 180 days ahead by the central clock
+        (`422 validity_out_of_range`; provisional ceiling). `rule_id` null exempts every rule; otherwise it must be
+        a rule of the current revision (`422 rule_not_found`). The asset must be of the organization (`404`), the
+        policy published (`422 policy_not_published`) and active (`409 policy_retired`). The reason is scanned for
+        secrets (`400 secret_suspected`). While it lasts the rule is `not_applicable` for the asset, never
+        `compliant` (04-T3).
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PolicyExceptionInput' }
+      responses:
+        '201':
+          description: The exception.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PolicyException' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/policies/{policyId}/exceptions/{exceptionId}:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: policyId, in: path, required: true, schema: { type: string } }
+      - { name: exceptionId, in: path, required: true, schema: { type: string } }
+    delete:
+      operationId: revokePolicyException
+      summary: Revoke an exception (administrators; 04-T2)
+      description: >-
+        The exception is never deleted: it is marked revoked (the only change it takes) and stays in the history.
+        Revoking a revoked one answers the same, once audited. Allowed on a retired policy too: taking an exemption
+        away is never refused.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      responses:
+        '200':
+          description: The exception, revoked.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PolicyException' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
 components:
   parameters:
     Cursor:
@@ -5841,6 +6304,209 @@ components:
       required: [max_authorization_seconds]
       properties:
         max_authorization_seconds: { type: integer, minimum: 3600, maximum: 31536000 }
+    PolicyLine:
+      type: object
+      required: [text, match]
+      additionalProperties: false
+      properties:
+        text: { type: string, maxLength: 512, description: 'An exact line (no spaces at the ends) or a regular expression source of at most 512 bytes (never lookaround, backreference or an empty match).' }
+        match: { type: string, enum: [exact, regex] }
+    PolicyCondition:
+      type: object
+      required: [fact, op]
+      additionalProperties: false
+      description: >-
+        A condition on a fact of the asset (`fact` is a name `[a-z][a-z0-9_]*`). `present` and `absent` take no value;
+        `equals` and `not_equals` a string, an integer or a boolean; `in` 1 to 20 of those; `matches` a regular
+        expression; `gte` and `lte` an integer. There is no comparison of firmware versions in v1.
+      properties:
+        fact: { type: string, maxLength: 48 }
+        op: { type: string, enum: [equals, not_equals, present, absent, in, matches, gte, lte] }
+        value: {}
+    PolicyRule:
+      type: object
+      required: [id, title, kind]
+      additionalProperties: false
+      description: >-
+        One rule. `id` is `[a-z][a-z0-9_]{0,31}`, unique in the revision and stable across revisions. The fields
+        depend on `kind`, and the others are refused: `lines_present` and `lines_absent` take `lines` (1 to 50);
+        `block_present` takes `open` (a regular expression), `extent` (`{by: indent}` or `{by: delimiter, close:
+        <regular expression>}`) and optionally `contains` and `forbids`; `block_absent` takes `open` and `extent`
+        only; `count` takes `pattern` and at least one of `min` and `max` (0 to 100000); `fact` takes `fact`, `op` and
+        `value`. `when` (1 to 10 conditions) makes the rule `not_applicable` when false. `remediation` REFERENCES an
+        action published in the model (`action`, `params` of literal strings): it never carries a command. `auto: true`
+        is the opt-in of the rule to automatic correction (it needs a `remediation`) and only declares an intention.
+      properties:
+        id: { type: string }
+        title: { type: string, maxLength: 120 }
+        severity: { type: string, enum: [critical, medium, low] }
+        kind: { type: string, enum: [lines_present, lines_absent, block_present, block_absent, count, fact] }
+        lines: { type: array, items: { $ref: '#/components/schemas/PolicyLine' } }
+        open: { type: string }
+        extent:
+          type: object
+          required: [by]
+          additionalProperties: false
+          properties:
+            by: { type: string, enum: [indent, delimiter] }
+            close: { type: string }
+        contains: { type: array, items: { $ref: '#/components/schemas/PolicyLine' } }
+        forbids: { type: array, items: { $ref: '#/components/schemas/PolicyLine' } }
+        pattern: { type: string }
+        min: { type: integer, minimum: 0, maximum: 100000 }
+        max: { type: integer, minimum: 0, maximum: 100000 }
+        fact: { type: string }
+        op: { type: string, enum: [equals, not_equals, present, absent, in, matches, gte, lte] }
+        value: {}
+        when: { type: array, items: { $ref: '#/components/schemas/PolicyCondition' } }
+        remediation:
+          type: object
+          required: [action]
+          additionalProperties: false
+          properties:
+            action: { type: string }
+            params: { type: object, additionalProperties: { type: string, maxLength: 256 } }
+        auto: { type: boolean }
+    PolicyDocument:
+      type: object
+      required: [schema, name, scope, mode, frequency_seconds, default_severity, rules]
+      additionalProperties: false
+      description: >-
+        The document `tarantula.policy/v1`. `scope` is `{all: true}` or lists combined by AND between lists and OR
+        inside each (`tags_any` up to 20, `sites` up to 50 ids of the organization, `models` up to 20 ids of published
+        models) with at least one non-empty list; an empty scope is refused. `mode` has no default: `alert`,
+        `fix_with_approval` or `fix_automatically` (automatic correction is off unless the organization AND the rule
+        opt in, 04-T7). `frequency_seconds` 300 to 604800. `max_data_age_seconds` (60 to 2592000, provisional,
+        default 604800) is how old a collected fact may be and still count. 1 to 200 rules and at most 128 regular
+        expressions in all; the whole document at most 256 KiB.
+      properties:
+        schema: { type: string, enum: ['tarantula.policy/v1'] }
+        name: { type: string, minLength: 1, maxLength: 80 }
+        description: { type: string, maxLength: 500 }
+        scope:
+          type: object
+          additionalProperties: false
+          properties:
+            all: { type: boolean, enum: [true] }
+            tags_any: { type: array, maxItems: 20, items: { type: string, maxLength: 64 } }
+            sites: { type: array, maxItems: 50, items: { type: string, maxLength: 64 } }
+            models: { type: array, maxItems: 20, items: { type: string, maxLength: 63 } }
+        mode: { type: string, enum: [alert, fix_with_approval, fix_automatically] }
+        frequency_seconds: { type: integer, minimum: 300, maximum: 604800 }
+        default_severity: { type: string, enum: [critical, medium, low] }
+        max_data_age_seconds: { type: integer, minimum: 60, maximum: 2592000 }
+        rules: { type: array, minItems: 1, maxItems: 200, items: { $ref: '#/components/schemas/PolicyRule' } }
+    PolicyRevision:
+      type: object
+      required: [revision, status, mode, rule_count, document_sha256, author_id, updated_at_unix_seconds]
+      properties:
+        revision: { type: integer, minimum: 1 }
+        status: { type: string, enum: [draft, published] }
+        row_version: { type: integer, minimum: 1, description: 'Only of a draft: moves with every save.' }
+        mode: { type: string, enum: [alert, fix_with_approval, fix_automatically] }
+        rule_count: { type: integer }
+        document_sha256: { type: string }
+        author_id: { type: string }
+        updated_at_unix_seconds: { type: integer }
+        published_by: { type: [string, 'null'] }
+        published_at_unix_seconds: { type: [integer, 'null'] }
+        document: { $ref: '#/components/schemas/PolicyDocument' }
+    Policy:
+      type: object
+      required: [id, name, status, mode, rule_count, current_revision, current, draft]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        status: { type: string, enum: [active, retired] }
+        mode: { type: string, enum: [alert, fix_with_approval, fix_automatically] }
+        rule_count: { type: integer }
+        current_revision: { type: [integer, 'null'] }
+        current: { oneOf: [{ $ref: '#/components/schemas/PolicyRevision' }, { type: 'null' }] }
+        draft: { oneOf: [{ $ref: '#/components/schemas/PolicyRevision' }, { type: 'null' }] }
+        created_by: { type: string }
+        created_at_unix_seconds: { type: integer }
+        retired_at_unix_seconds: { type: [integer, 'null'] }
+        retired_by: { type: [string, 'null'] }
+    PolicyListItem:
+      type: object
+      required: [id, name, status, mode, rule_count, current_revision, has_draft]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        status: { type: string, enum: [active, retired] }
+        mode: { type: string, enum: [alert, fix_with_approval, fix_automatically] }
+        rule_count: { type: integer }
+        current_revision: { type: [integer, 'null'] }
+        has_draft: { type: boolean }
+        created_at_unix_seconds: { type: integer }
+        updated_at_unix_seconds: { type: integer }
+    PolicyPage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/PolicyListItem' }
+        next_cursor: { type: [string, 'null'] }
+    PolicyRevisionPage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/PolicyRevision' }
+        next_cursor: { type: [string, 'null'] }
+    PolicyDiff:
+      type: object
+      required: [from, to, diff]
+      properties:
+        from: { type: object, properties: { revision: { type: integer }, status: { type: string } } }
+        to: { type: object, properties: { revision: { type: integer }, status: { type: string } } }
+        diff: { type: object, description: 'The comparison of the two texts (same shape as the diff of configurations).' }
+    PolicyRestoreInput:
+      type: object
+      required: [from_revision]
+      additionalProperties: false
+      properties:
+        from_revision: { type: integer, minimum: 1 }
+    PolicyDuplicateInput:
+      type: object
+      required: [name]
+      additionalProperties: false
+      properties:
+        name: { type: string, minLength: 1, maxLength: 80 }
+    PolicyExceptionInput:
+      type: object
+      required: [asset_id, reason, valid_until_unix_seconds]
+      additionalProperties: false
+      properties:
+        asset_id: { type: string, maxLength: 64 }
+        rule_id: { type: [string, 'null'], description: 'A rule of the current revision; null exempts every rule.' }
+        reason: { type: string, minLength: 1, maxLength: 300 }
+        valid_until_unix_seconds: { type: integer, minimum: 0, maximum: 4102444800 }
+    PolicyException:
+      type: object
+      required: [id, policy_id, asset_id, reason, valid_until_unix_seconds, state]
+      properties:
+        id: { type: string }
+        policy_id: { type: string }
+        rule_id: { type: [string, 'null'] }
+        asset_id: { type: string }
+        reason: { type: string }
+        valid_until_unix_seconds: { type: integer }
+        state: { type: string, enum: [active, expired, revoked] }
+        created_by: { type: string }
+        created_at_unix_seconds: { type: integer }
+        revoked_at_unix_seconds: { type: [integer, 'null'] }
+        revoked_by: { type: [string, 'null'] }
+    PolicyExceptionPage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/PolicyException' }
+        next_cursor: { type: [string, 'null'] }
   responses:
     Problem:
       description: >-
