@@ -22,7 +22,20 @@ async fn main() {
 
 async fn run() -> Result<(), Box<dyn Error>> {
     match env::args().nth(1).as_deref() {
-        Some("migrate") => migrate().await,
+        // `migrate` sem argumento aplica; o único argumento aceito é `status` (somente leitura) e
+        // qualquer outro é recusado com 2, sem aplicar nada (06-T6).
+        Some("migrate") => {
+            let args: Vec<String> = env::args().skip(2).collect();
+            if args.is_empty() {
+                migrate().await
+            } else {
+                process::exit(tarantula_server::doctor::run("migrate", &args, &MIGRATOR).await)
+            }
+        }
+        Some(command @ ("doctor" | "config")) => {
+            let args: Vec<String> = env::args().skip(2).collect();
+            process::exit(tarantula_server::doctor::run(command, &args, &MIGRATOR).await)
+        }
         Some("bootstrap") => bootstrap().await,
         Some("recover-account") => recover_account().await,
         Some("recover-with-material") => recover_with_material().await,
@@ -42,7 +55,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         Some("serve") => serve().await,
         _ => {
             eprintln!(
-                "Usage: tarantula-server <migrate|bootstrap|recover-account|recover-with-material|rotate-recovery-material|pki|models|collections|serve>"
+                "Usage: tarantula-server <migrate|doctor|config|bootstrap|recover-account|recover-with-material|rotate-recovery-material|pki|models|collections|serve>"
             );
             process::exit(2);
         }

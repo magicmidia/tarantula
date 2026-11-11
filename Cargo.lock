@@ -3370,6 +3370,7 @@ dependencies = [
  "hyper",
  "hyper-util",
  "lettre",
+ "libc",
  "ring",
  "rpassword",
  "rustls",
@@ -3388,6 +3389,7 @@ dependencies = [
  "tower",
  "unicode-normalization",
  "webpki-roots 1.0.9",
+ "windows-sys 0.61.2",
  "x509-parser",
  "zeroize",
 ]
