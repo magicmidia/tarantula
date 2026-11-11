@@ -5039,6 +5039,406 @@ pub struct StatusAgentPageItem {
     pub last_seen_at_unix_seconds: Option<i64>,
 }
 
+/// OpenAPI `DiscoveryWindow`: when a run may start (days as a bit mask, minutes of the UTC day).
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct DiscoveryWindow {
+    pub days_mask: i64,
+    pub start_minute_utc: i64,
+    pub end_minute_utc: i64,
+}
+
+open_enum! {
+    /// OpenAPI `DiscoveryScopeInputProtocolsItem`; a value this client does not know is kept as `Other`.
+    DiscoveryScopeInputProtocolsItem {
+        Icmp = "icmp",
+        Tcp = "tcp",
+        SshBanner = "ssh_banner",
+        TelnetBanner = "telnet_banner",
+        Snmp = "snmp",
+    }
+}
+
+open_enum! {
+    /// OpenAPI `DiscoveryScopeInputState`; a value this client does not know is kept as `Other`.
+    DiscoveryScopeInputState {
+        Enabled = "enabled",
+        Disabled = "disabled",
+    }
+}
+
+/// OpenAPI `DiscoveryScopeInput`: the WHOLE scope (a `PUT` writes the next revision from it).
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct DiscoveryScopeInput {
+    pub name: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    pub site_id: Option<Option<String>>,
+    pub agent_id: String,
+    pub allow: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exclude: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_ports: Option<Vec<i64>>,
+    pub protocols: Vec<DiscoveryScopeInputProtocolsItem>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub snmp_credentials: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub allow_snmp_v2c: Option<bool>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    pub window: Option<Option<DiscoveryWindow>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_hosts: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_hosts_per_second: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub concurrency: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub state: Option<DiscoveryScopeInputState>,
+}
+
+open_enum! {
+    /// OpenAPI `DiscoveryScopeState`; a value this client does not know is kept as `Other`.
+    DiscoveryScopeState {
+        Enabled = "enabled",
+        Disabled = "disabled",
+        Removed = "removed",
+    }
+}
+
+/// OpenAPI `DiscoveryScope`: one revision of a scope (the `revision` is also its `ETag`).
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct DiscoveryScope {
+    pub id: String,
+    pub revision: i64,
+    pub state: DiscoveryScopeState,
+    pub name: String,
+    #[serde(default)]
+    pub site_id: Option<String>,
+    pub agent_id: String,
+    pub allow: Vec<String>,
+    pub exclude: Vec<String>,
+    pub tcp_ports: Vec<i64>,
+    pub protocols: Vec<String>,
+    pub snmp_credentials: Vec<String>,
+    pub allow_snmp_v2c: bool,
+    #[serde(default)]
+    pub window: Option<DiscoveryWindow>,
+    pub max_hosts: i64,
+    pub rate_hosts_per_second: i64,
+    pub concurrency: i64,
+    pub changed_by: String,
+    pub created_at_unix_seconds: i64,
+    pub updated_at_unix_seconds: i64,
+}
+
+/// OpenAPI `DiscoveryRunRequest`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct DiscoveryRunRequest {
+    pub scope_id: String,
+    pub targets: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_ports: Option<Vec<i64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub protocols: Option<Vec<String>>,
+}
+
+open_enum! {
+    /// OpenAPI `DiscoveryRunReceiptState`; a value this client does not know is kept as `Other`.
+    DiscoveryRunReceiptState {
+        Queued = "queued",
+    }
+}
+
+/// OpenAPI `DiscoveryRunReceipt`: the run was accepted (durable), not done.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct DiscoveryRunReceipt {
+    pub id: String,
+    pub state: DiscoveryRunReceiptState,
+    pub wait_reason: String,
+    pub scope_id: String,
+    pub scope_revision: i64,
+    pub effective_hosts: i64,
+    pub authorized_until_unix_seconds: i64,
+    pub created_at_unix_seconds: i64,
+}
+
+open_enum! {
+    /// OpenAPI `DiscoveryRunState`; a value this client does not know is kept as `Other`.
+    DiscoveryRunState {
+        Queued = "queued",
+        Running = "running",
+        Completed = "completed",
+        Partial = "partial",
+        Failed = "failed",
+        Cancelled = "cancelled",
+        Expired = "expired",
+    }
+}
+
+open_enum! {
+    /// OpenAPI `DiscoveryRunWaitReason`; a value this client does not know is kept as `Other`.
+    DiscoveryRunWaitReason {
+        AgentOutdated = "agent_outdated",
+        WaitingAgent = "waiting_agent",
+        WaitingPackage = "waiting_package",
+        WaitingWindow = "waiting_window",
+        WaitingSlot = "waiting_slot",
+        OrganizationSuspended = "organization_suspended",
+    }
+}
+
+open_enum! {
+    /// OpenAPI `DiscoveryRunStoppedReason`; a value this client does not know is kept as `Other`.
+    DiscoveryRunStoppedReason {
+        WindowClosed = "window_closed",
+        Deadline = "deadline",
+        AgentLimit = "agent_limit",
+    }
+}
+
+/// OpenAPI `DiscoveryRun`. `summary` has counts only (`received_hosts`, `batches`, `probed`, ...) and is kept
+/// as the SERVER sent it.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct DiscoveryRun {
+    pub id: String,
+    pub scope_id: String,
+    pub scope_revision: i64,
+    pub scope_name: String,
+    pub state: DiscoveryRunState,
+    #[serde(default)]
+    pub wait_reason: Option<DiscoveryRunWaitReason>,
+    pub progress: i64,
+    pub cancel_requested: bool,
+    pub targets: Vec<String>,
+    pub tcp_ports: Vec<i64>,
+    pub protocols: Vec<String>,
+    pub effective_hosts: i64,
+    pub summary: Value,
+    #[serde(default)]
+    pub failure_code: Option<String>,
+    #[serde(default)]
+    pub stopped_reason: Option<DiscoveryRunStoppedReason>,
+    pub requested_by: String,
+    pub authorized_until_unix_seconds: i64,
+    pub created_at_unix_seconds: i64,
+    #[serde(default)]
+    pub started_at_unix_seconds: Option<i64>,
+    #[serde(default)]
+    pub finished_at_unix_seconds: Option<i64>,
+    pub revision: i64,
+}
+
+open_enum! {
+    /// OpenAPI `DiscoveryCandidateState`; a value this client does not know is kept as `Other`.
+    DiscoveryCandidateState {
+        New = "new",
+        Known = "known",
+        Ambiguous = "ambiguous",
+        Ignored = "ignored",
+        Registered = "registered",
+    }
+}
+
+open_enum! {
+    /// OpenAPI `DiscoveryCandidateMatchKind`; a value this client does not know is kept as `Other`.
+    DiscoveryCandidateMatchKind {
+        Serial = "serial",
+        Chassis = "chassis",
+        SerialChassis = "serial_chassis",
+        IpOnly = "ip_only",
+        Multiple = "multiple",
+        Conflict = "conflict",
+    }
+}
+
+open_enum! {
+    /// OpenAPI `DiscoveryCandidateRegisteredResolution`; a value this client does not know is kept as `Other`.
+    DiscoveryCandidateRegisteredResolution {
+        Create = "create",
+        Link = "link",
+    }
+}
+
+/// OpenAPI `DiscoveryCandidate`. `evidence` and `observations` are DATA from the network, kept as the SERVER
+/// sent them (free objects): the callers show them as text and never as instructions.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct DiscoveryCandidate {
+    pub id: String,
+    pub ip: String,
+    pub scope_id: String,
+    #[serde(default)]
+    pub site_id: Option<String>,
+    pub state: DiscoveryCandidateState,
+    #[serde(default)]
+    pub match_kind: Option<DiscoveryCandidateMatchKind>,
+    pub matched_asset_ids: Vec<String>,
+    #[serde(default)]
+    pub registered_asset_id: Option<String>,
+    #[serde(default)]
+    pub registered_resolution: Option<DiscoveryCandidateRegisteredResolution>,
+    pub first_seen_at_unix_seconds: i64,
+    pub last_seen_at_unix_seconds: i64,
+    pub seen_count: i64,
+    pub evidence: Value,
+    #[serde(default)]
+    pub identity_changed_at_unix_seconds: Option<i64>,
+    pub revision: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observations: Option<Vec<Value>>,
+}
+
+/// OpenAPI `DiscoveryAssetDraft`: what a person types to create the asset of a candidate.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct DiscoveryAssetDraft {
+    pub hostname: String,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    pub display_name: Option<Option<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    pub vendor: Option<Option<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    pub platform: Option<Option<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    pub model: Option<Option<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    pub os_version: Option<Option<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    pub site_id: Option<Option<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    pub rack: Option<Option<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    pub tenant: Option<Option<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    pub asset_role: Option<Option<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    pub environment: Option<Option<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    pub criticality: Option<Option<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    pub status: Option<Option<String>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    pub tags: Option<Option<Vec<String>>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    pub custom_fields: Option<Option<Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub use_serial: Option<bool>,
+}
+
+open_enum! {
+    /// OpenAPI `DiscoveryRegisterInputResolution`; a value this client does not know is kept as `Other`.
+    DiscoveryRegisterInputResolution {
+        Create = "create",
+        Link = "link",
+    }
+}
+
+/// OpenAPI `DiscoveryRegisterInput`: `asset` for `create`, `asset_id` for `link`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct DiscoveryRegisterInput {
+    pub resolution: DiscoveryRegisterInputResolution,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    pub asset: Option<Option<DiscoveryAssetDraft>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
+    pub asset_id: Option<Option<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acknowledge_ambiguity: Option<bool>,
+}
+
+open_enum! {
+    /// OpenAPI `DiscoveryRegisterResultResolution`; a value this client does not know is kept as `Other`.
+    DiscoveryRegisterResultResolution {
+        Create = "create",
+        Link = "link",
+    }
+}
+
+open_enum! {
+    /// OpenAPI `DiscoveryRegisterResultFilledItem`; a value this client does not know is kept as `Other`.
+    DiscoveryRegisterResultFilledItem {
+        SerialNumber = "serial_number",
+        ManagementIp = "management_ip",
+    }
+}
+
+/// OpenAPI `DiscoveryRegisterResult`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct DiscoveryRegisterResult {
+    pub candidate: DiscoveryCandidate,
+    pub asset_id: String,
+    pub resolution: DiscoveryRegisterResultResolution,
+    pub filled: Vec<DiscoveryRegisterResultFilledItem>,
+}
+
 /// OpenAPI `StatusAgentPage`: a page of a list.
 pub type StatusAgentPage = Page<StatusAgentPageItem>;
 
@@ -5143,6 +5543,15 @@ pub type UserNotificationPage = Page<UserNotification>;
 
 /// OpenAPI `NotificationDestinationPage`: a page of a list.
 pub type NotificationDestinationPage = Page<NotificationDestination>;
+
+/// OpenAPI `DiscoveryScopePage`: a page of a list.
+pub type DiscoveryScopePage = Page<DiscoveryScope>;
+
+/// OpenAPI `DiscoveryRunPage`: a page of a list.
+pub type DiscoveryRunPage = Page<DiscoveryRun>;
+
+/// OpenAPI `DiscoveryCandidatePage`: a page of a list.
+pub type DiscoveryCandidatePage = Page<DiscoveryCandidate>;
 
 /// OpenAPI `LoginRequest`.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -6146,6 +6555,70 @@ impl ListServiceAccountsQuery {
         push(&mut pairs, "limit", &self.limit);
         push(&mut pairs, "state", &self.state);
         push(&mut pairs, "q", &self.q);
+        pairs
+    }
+}
+
+/// Query parameters of `listDiscoveryRuns`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ListDiscoveryRunsQuery {
+    pub cursor: Option<String>,
+    pub limit: Option<i64>,
+    pub state: Option<String>,
+    pub scope: Option<String>,
+}
+
+impl ListDiscoveryRunsQuery {
+    pub(crate) fn pairs(&self) -> Vec<(&'static str, String)> {
+        let mut pairs = Vec::new();
+        push(&mut pairs, "cursor", &self.cursor);
+        push(&mut pairs, "limit", &self.limit);
+        push(&mut pairs, "state", &self.state);
+        push(&mut pairs, "scope", &self.scope);
+        pairs
+    }
+}
+
+/// Query parameters of `listDiscoveryRunCandidates`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ListDiscoveryRunCandidatesQuery {
+    pub cursor: Option<String>,
+    pub limit: Option<i64>,
+    pub state: Option<String>,
+    pub network: Option<String>,
+}
+
+impl ListDiscoveryRunCandidatesQuery {
+    pub(crate) fn pairs(&self) -> Vec<(&'static str, String)> {
+        let mut pairs = Vec::new();
+        push(&mut pairs, "cursor", &self.cursor);
+        push(&mut pairs, "limit", &self.limit);
+        push(&mut pairs, "state", &self.state);
+        push(&mut pairs, "network", &self.network);
+        pairs
+    }
+}
+
+/// Query parameters of `listDiscoveryCandidates`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ListDiscoveryCandidatesQuery {
+    pub cursor: Option<String>,
+    pub limit: Option<i64>,
+    pub state: Option<String>,
+    pub scope: Option<String>,
+    pub run: Option<String>,
+    pub network: Option<String>,
+}
+
+impl ListDiscoveryCandidatesQuery {
+    pub(crate) fn pairs(&self) -> Vec<(&'static str, String)> {
+        let mut pairs = Vec::new();
+        push(&mut pairs, "cursor", &self.cursor);
+        push(&mut pairs, "limit", &self.limit);
+        push(&mut pairs, "state", &self.state);
+        push(&mut pairs, "scope", &self.scope);
+        push(&mut pairs, "run", &self.run);
+        push(&mut pairs, "network", &self.network);
         pairs
     }
 }

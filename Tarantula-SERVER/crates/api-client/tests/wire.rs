@@ -990,3 +990,116 @@ async fn http_on_a_loopback_name_works_and_a_name_that_is_not_loopback_is_refuse
     ));
     let _: Client = client(&fake.url(), None);
 }
+
+const SCOPE: &str = r#"{"id":"d-1","revision":3,"state":"quarantined","name":"Matriz","site_id":null,"agent_id":"0123456789abcdef0123456789abcdef","allow":["10.0.0.0/24"],"exclude":[],"tcp_ports":[22],"protocols":["icmp","tcp"],"snmp_credentials":[],"allow_snmp_v2c":false,"window":null,"max_hosts":256,"rate_hosts_per_second":10,"concurrency":16,"changed_by":"u-1","created_at_unix_seconds":1,"updated_at_unix_seconds":2,"future_member":true}"#;
+
+#[tokio::test]
+async fn a_discovery_run_is_accepted_not_done_and_a_repetition_keeps_the_key_and_the_body() {
+    use tarantula_api_client::models::{DiscoveryRunReceiptState, DiscoveryRunRequest};
+    let receipt = r#"{"id":"run-1","state":"queued","wait_reason":"waiting_agent","scope_id":"d-1","scope_revision":3,"effective_hosts":254,"authorized_until_unix_seconds":99,"created_at_unix_seconds":1}"#;
+    let fake = Fake::start(move |n| match n {
+        0 => Plan::DropAfterRequest,
+        _ => Plan::Answer(
+            Answer::json(202, receipt)
+                .header("location", "/api/v1/organizations/org/discovery-runs/run-1"),
+        ),
+    })
+    .await;
+    let client = client(&fake.url(), Some(TOKEN));
+    let request = DiscoveryRunRequest {
+        scope_id: "d-1".into(),
+        targets: vec!["10.0.0.0/24".into()],
+        tcp_ports: None,
+        protocols: None,
+    };
+    let accepted = client
+        .create_discovery_run("org", &request)
+        .await
+        .expect("settled by the repetition");
+    assert_eq!(accepted.receipt.state, DiscoveryRunReceiptState::Queued);
+    assert_eq!(accepted.receipt.effective_hosts, 254);
+    assert_eq!(
+        accepted.location.as_deref(),
+        Some("/api/v1/organizations/org/discovery-runs/run-1")
+    );
+    let seen = fake.requests();
+    assert_eq!(seen.len(), 2, "one attempt, one repetition");
+    assert_eq!(
+        (seen[0].method.as_str(), seen[0].target.as_str()),
+        ("POST", "/api/v1/organizations/org/discovery-runs")
+    );
+    let key = seen[0].header("idempotency-key").expect("a key");
+    assert_eq!(seen[1].header("idempotency-key"), Some(key));
+    assert_eq!(seen[0].body, seen[1].body);
+    let body: serde_json::Value = serde_json::from_slice(&seen[1].body).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({"scope_id": "d-1", "targets": ["10.0.0.0/24"]}),
+        "optional members left out are not sent"
+    );
+}
+
+#[tokio::test]
+async fn a_discovery_scope_update_sends_the_revision_and_the_whole_scope_and_keeps_an_unknown_state()
+ {
+    use tarantula_api_client::models::{
+        DiscoveryScopeInput, DiscoveryScopeInputProtocolsItem, DiscoveryScopeState,
+    };
+    let fake = Fake::start(|n| match n {
+        0 => Plan::Answer(Answer::json(200, SCOPE).header("etag", "\"4\"")),
+        _ => Plan::Answer(Answer::problem(412, "revision_conflict", "Stale")),
+    })
+    .await;
+    let client = client(&fake.url(), Some(TOKEN));
+    let revision = Revision::parse("\"3\"").unwrap();
+    let body = DiscoveryScopeInput {
+        name: "Matriz".into(),
+        site_id: Some(None),
+        agent_id: "0123456789abcdef0123456789abcdef".into(),
+        allow: vec!["10.0.0.0/24".into()],
+        exclude: None,
+        tcp_ports: Some(vec![22]),
+        protocols: vec![DiscoveryScopeInputProtocolsItem::Icmp],
+        snmp_credentials: None,
+        allow_snmp_v2c: None,
+        window: Some(None),
+        max_hosts: None,
+        rate_hosts_per_second: None,
+        concurrency: None,
+        state: None,
+    };
+    let updated = client
+        .update_discovery_scope("org", "d-1", &revision, &body)
+        .await
+        .expect("updated");
+    assert_eq!(updated.etag.as_header(), "\"4\"");
+    assert_eq!(
+        updated.value.state,
+        DiscoveryScopeState::Other("quarantined".into()),
+        "an unknown state is kept, not an error"
+    );
+    let sent = &fake.requests()[0];
+    assert_eq!(
+        (sent.method.as_str(), sent.target.as_str()),
+        ("PUT", "/api/v1/organizations/org/discovery-scopes/d-1")
+    );
+    assert_eq!(sent.header("if-match"), Some("\"3\""));
+    assert!(sent.header("idempotency-key").is_some());
+    let json: serde_json::Value = serde_json::from_slice(&sent.body).unwrap();
+    assert_eq!(
+        json,
+        serde_json::json!({
+            "name": "Matriz", "site_id": null,
+            "agent_id": "0123456789abcdef0123456789abcdef", "allow": ["10.0.0.0/24"],
+            "tcp_ports": [22], "protocols": ["icmp"], "window": null
+        }),
+        "an explicit null is sent, an omitted member is not"
+    );
+    // A stale revision is a typed conflict after ONE request, never retried with another revision.
+    let error = client
+        .update_discovery_scope("org", "d-1", &revision, &body)
+        .await
+        .expect_err("stale");
+    assert!(matches!(&error, Error::Problem(p) if p.kind == ProblemKind::RevisionConflict));
+    assert_eq!(fake.requests().len(), 2);
+}
