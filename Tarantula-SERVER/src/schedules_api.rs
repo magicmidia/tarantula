@@ -1953,7 +1953,7 @@ async fn run_schedule(
         ));
     }
     let open: Vec<String> = sqlx::query_scalar(
-        "SELECT asset_id FROM tarantula.jobs WHERE organization_id=$1 AND asset_id=ANY($2) AND state IN ('accepted','dispatched','running')",
+        "SELECT asset_id FROM tarantula.jobs WHERE organization_id=$1 AND asset_id=ANY($2) AND kind<>'change.apply' AND state IN ('accepted','dispatched','running')",
     )
     .bind(&organization_id)
     .bind(&ids)
@@ -1987,7 +1987,7 @@ async fn run_schedule(
         ]));
     }
     let open_jobs: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM tarantula.jobs WHERE organization_id=$1 AND asset_id IS NOT NULL AND state IN ('accepted','dispatched','running')",
+        "SELECT count(*) FROM tarantula.jobs WHERE organization_id=$1 AND asset_id IS NOT NULL AND kind<>'change.apply' AND state IN ('accepted','dispatched','running')",
     )
     .bind(&organization_id)
     .fetch_one(&mut *transaction)

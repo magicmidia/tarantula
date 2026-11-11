@@ -183,6 +183,20 @@ pub enum Capability, name {
     /// readers included (a reader is never a recipient, so its list is empty, not forbidden). The privacy between
     /// people is in the row level security of `user_notifications`, not here.
     NotificationRead => "notification.read",
+    /// Seeing the changes to equipment of an organization, their steps, history and the blocks of the
+    /// correction cycle (04-T5): every member, readers included. Never the hashes of content, which only
+    /// administrators know (index, rule 12).
+    ChangeRead => "change.read",
+    /// Cancelling the change of somebody else and deciding an `uncertain` one (04-T5): administrators only.
+    /// `change.apply` (a grant) is what previews, requests and confirms.
+    ChangeManage => "change.manage",
+    /// Offline writing, the ceilings of validity, the TOTP that confirms and the automation of the
+    /// organization (04-T5 `change-settings`, 04-T7): administrators only.
+    WritePolicyManage => "write_policy.manage",
+    /// Releasing the block of a correction cycle, and the authorizations of automation (04-T5, 04-T7):
+    /// the organization administrator's act is enough (DEC-130 #2). The global administrator is DENIED until
+    /// the owner answers Pergunta 19 (the matrix of the index says `G`): fail closed.
+    AutomationManage => "automation.manage",
 }
 }
 
@@ -252,7 +266,7 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
         (
             _,
             AssetRead | SiteRead | AgentRead | TransportPolicyRead | ArtifactRead | RetentionRead
-            | CollectionRead | ScheduleRead | PolicyRead | AlertRead | NotificationRead,
+            | CollectionRead | ScheduleRead | PolicyRead | AlertRead | NotificationRead | ChangeRead,
         ) => RoleRule::Allowed,
         (
             OrganizationAdministrator,
@@ -284,7 +298,10 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
             | AgentLogRead
             | ProblemReportCreate
             | ProblemReportReadAll
-            | NotificationManage,
+            | NotificationManage
+            | ChangeManage
+            | WritePolicyManage
+            | AutomationManage,
         )
         | (
             Operator,
@@ -348,7 +365,10 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
             | AgentLogRead
             | ProblemReportCreate
             | ProblemReportReadAll
-            | NotificationManage,
+            | NotificationManage
+            | ChangeManage
+            | WritePolicyManage
+            | AutomationManage,
         )
         | (
             Operator,
@@ -375,7 +395,10 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
             | ScheduleManage
             | AlertConfigManage
             | ProblemReportReadAll
-            | NotificationManage,
+            | NotificationManage
+            | ChangeManage
+            | WritePolicyManage
+            | AutomationManage,
         )
         | (OrganizationAdministrator, OrganizationManage) => RoleRule::Denied,
     }
@@ -503,6 +526,11 @@ pub async fn require(
     let Some((status, role)) = row else {
         return Err(Problem::not_found());
     };
+    // `automation.manage` is the organization administrator's act (DEC-130 #2). The matrix of the index says `G` for the
+    // global administrator (Pergunta 19, still open): until the owner answers it is DENIED to the global one, closed.
+    if subject.global && capability == Capability::AutomationManage {
+        return Err(Problem::forbidden());
+    }
     if subject.global && !capability.is_operation() {
         // The global administrator keeps administrative access to a suspended organization
         // (DEC-060/067). A suspended organization does not make the grant an active membership.

@@ -20,6 +20,8 @@ pub mod bootstrap;
 pub mod bus;
 pub mod change_windows;
 pub mod changelog;
+pub mod changes;
+pub mod changes_api;
 pub mod collections_api;
 pub mod collections_cli;
 pub mod config_ingest;

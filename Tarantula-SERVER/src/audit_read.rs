@@ -77,14 +77,24 @@ const DETAIL_KEYS: &[&str] = &[
     "asset_id",
     // notification_delivery.dead
     "attempts",
+    // change.confirmed
+    "authorization_kind",
     // git_destination.updated
     "base_dir_changed",
+    // change.cycle_released
+    "block_id",
+    // change.previewed
+    "blocked",
     // retention.purged, retention.files_removed, retention.run_requested
     "bytes",
     // operator_grant.*, operator_grant_limit.updated
     "capability",
+    // change.*
+    "change_id",
     // notification_channel.*, notification_delivery.dead
     "channel_id",
+    // change.failed, change.uncertain, change.cancelled, change.verifying
+    "code",
     // config.version_created, config.collection_failed
     "collection_id",
     // retention.purged, retention.run_requested
@@ -93,6 +103,8 @@ const DETAIL_KEYS: &[&str] = &[
     "count",
     // auth.session_revoked
     "current",
+    // change.resolved
+    "decision",
     // asset.purged
     "deleted_at_unix_seconds",
     // notification_delivery.*
@@ -159,10 +171,14 @@ const DETAIL_KEYS: &[&str] = &[
     "model_id",
     // model.*
     "model_sha256",
+    // change.confirmed
+    "offline_ok",
     // recovery_material.*
     "origin",
     // model.evidence_attached
     "outcome",
+    // change.failed
+    "partial_effect",
     // account.recovered_with_material
     "password_changed",
     // schedule.server_run_*
@@ -217,14 +233,22 @@ const DETAIL_KEYS: &[&str] = &[
     "skipped_sensitive",
     // policy.simulated (draft or revision)
     "source",
+    // change.prepared, change.started, change.verifying, change.completed, change.failed
+    "state",
     // membership.updated, organization.status_changed, status_schedule
     "status",
+    // change.requested, change.previewed
+    "steps",
     // organization.renamed
     "to",
     // policy.diff_generated
     "to_version",
     // asset.summarized
     "total",
+    // change_settings.updated
+    "totp_required",
+    // change.confirmed
+    "totp_used",
     // transport_policy.*
     "transport",
     // evaluation.run_*
@@ -247,6 +271,8 @@ const DETAIL_KEYS: &[&str] = &[
     "versions",
     // problem_report.downloaded (the author, or whoever holds problem_report.read_all)
     "via",
+    // change_settings.updated
+    "was",
     // change_window.*
     "window_id",
 ];

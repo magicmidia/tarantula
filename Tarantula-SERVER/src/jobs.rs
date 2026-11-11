@@ -427,7 +427,7 @@ pub async fn dispatch(
         return Err(JobError::Invalid("holder"));
     }
     let moved: Option<Moved> = sqlx::query_as(
-        "UPDATE tarantula.jobs SET state='dispatched', fencing_token=fencing_token+1, lease_holder=$3, lease_expires_at=clock_timestamp()+make_interval(secs=>$4) WHERE organization_id=$1 AND id=$2 AND cancel_requested_at IS NULL AND (state='accepted' OR (state='dispatched' AND lease_expires_at<=clock_timestamp())) RETURNING attempt,fencing_token",
+        "UPDATE tarantula.jobs SET state='dispatched', fencing_token=fencing_token+1, lease_holder=$3, lease_expires_at=clock_timestamp()+make_interval(secs=>$4) WHERE organization_id=$1 AND id=$2 AND cancel_requested_at IS NULL AND (state='accepted' OR (kind<>'change.apply' AND state='dispatched' AND lease_expires_at<=clock_timestamp())) RETURNING attempt,fencing_token",
     )
     .bind(organization_id)
     .bind(job_id)

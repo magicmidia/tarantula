@@ -53,6 +53,9 @@ pub struct AppState {
     pub(crate) notifier: Option<Arc<crate::notifications::Notifier>>,
     /// Provisional quotas of the policies (04-T2 review); the defaults are the constants of `policies`.
     pub(crate) policy_quotas: crate::policies::Quotas,
+    /// What a change may WRITE (04-T5): by default nothing (no model declares how a rejected command shows,
+    /// Pergunta 6 of the index). The suites of the state machine plug their own rule.
+    pub(crate) change_writable: crate::changes::Writable,
 }
 
 /// Simultaneous CSV exports (each keeps a database connection for the whole transfer).
@@ -74,6 +77,7 @@ impl AppState {
             git_exporter: None,
             notifier: None,
             policy_quotas: crate::policies::Quotas::default(),
+            change_writable: crate::changes::nothing_is_writable,
         }
     }
 
@@ -92,6 +96,7 @@ impl AppState {
             git_exporter: None,
             notifier: None,
             policy_quotas: crate::policies::Quotas::default(),
+            change_writable: crate::changes::nothing_is_writable,
         }
     }
 
@@ -136,6 +141,12 @@ impl AppState {
     /// Replaces how many CSV exports may stream at the same time.
     pub fn with_export_limit(mut self, slots: usize) -> Self {
         self.export_slots = Arc::new(tokio::sync::Semaphore::new(slots));
+        self
+    }
+
+    /// Replaces the rule of which actions a change may write (04-T5). Production keeps the default: nothing.
+    pub fn with_change_writable(mut self, writable: crate::changes::Writable) -> Self {
+        self.change_writable = writable;
         self
     }
 
@@ -189,6 +200,7 @@ pub fn router(state: AppState) -> Router {
         .nest("/api/v1", crate::assets_csv::routes())
         .nest("/api/v1", crate::audit_read::routes())
         .nest("/api/v1", crate::changelog::routes())
+        .nest("/api/v1", crate::changes_api::routes())
         .nest("/api/v1", crate::collections_api::routes())
         .nest("/api/v1", crate::config_versions::routes())
         .nest("/api/v1", crate::credential_profiles::routes())
@@ -615,6 +627,15 @@ impl Problem {
         }
     }
 
+    /// A lock that ends: the seconds go in the body (`retry_after_seconds`, a count like the others) and in the
+    /// `Retry-After` header.
+    pub(crate) fn with_retry_after(self, seconds: u64) -> Self {
+        self.with_counts(&[(
+            "retry_after_seconds",
+            i64::try_from(seconds).unwrap_or(i64::MAX),
+        )])
+    }
+
     fn database_unavailable() -> Self {
         Self {
             status: StatusCode::SERVICE_UNAVAILABLE,
@@ -633,11 +654,21 @@ impl Problem {
 
 impl IntoResponse for Problem {
     fn into_response(self) -> Response {
+        let retry_after = self
+            .body
+            .counts
+            .as_ref()
+            .and_then(|counts| counts.0.get("retry_after_seconds").copied());
         let mut response = (self.status, Json(self.body)).into_response();
         response.headers_mut().insert(
             CONTENT_TYPE,
             HeaderValue::from_static("application/problem+json"),
         );
+        if let Some(seconds) = retry_after.and_then(|seconds| u64::try_from(seconds).ok()) {
+            response
+                .headers_mut()
+                .insert("Retry-After", HeaderValue::from(seconds));
+        }
         response
     }
 }

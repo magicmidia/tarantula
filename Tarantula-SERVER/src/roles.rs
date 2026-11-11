@@ -124,6 +124,14 @@ fn label(capability: Capability) -> &'static str {
         Capability::NotificationRead => {
             "Consultar e marcar como lidas as próprias notificações (sino)"
         }
+        Capability::ChangeRead => "Consultar mudanças em equipamentos e bloqueios de ciclo",
+        Capability::ChangeManage => "Cancelar mudanças de outros e decidir mudanças incertas",
+        Capability::WritePolicyManage => {
+            "Gerenciar a política de escrita (TOTP da confirmação, escrita offline e tetos)"
+        }
+        Capability::AutomationManage => {
+            "Gerenciar a automação de correções e liberar bloqueios de ciclo"
+        }
     }
 }
 
