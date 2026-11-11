@@ -160,22 +160,40 @@ pub enum Stop {
     Storage,
 }
 
-/// The code a failed connection or read BEFORE any write is refused with.
+/// The code a failed connection or read BEFORE any write is refused with (nothing was written). Four
+/// causes, kept apart so the SERVER and the person see the right one:
+/// the key of the host is not the approved one (`host_key_changed`), the credential does not open
+/// (`credential_unavailable`), the equipment did not answer on the network or the session fell
+/// (`unreachable`), and anything else the read could not prove (`precondition_failed`). The error codes are
+/// those of `SshError::code`, `CollectError::code` and the Telnet transport.
 pub fn refusal_of(error_code: &str) -> Code {
-    if error_code.starts_with("host_key_") {
-        "host_key_changed"
-    } else if matches!(
-        error_code,
+    match error_code {
+        // The local store that decides on the key failed: that is not a key that changed.
+        "host_key_store_unavailable" => "precondition_failed",
+        code if code.starts_with("host_key_") => "host_key_changed",
         "auth_rejected"
-            | "auth_blocked"
-            | "authentication_failed"
-            | "missing_credential"
-            | "invalid_credential"
-            | "credential_unavailable"
-    ) {
-        "credential_unavailable"
-    } else {
-        "precondition_failed"
+        | "auth_blocked"
+        | "authentication_failed"
+        | "missing_credential"
+        | "invalid_credential"
+        | "credential_unavailable" => "credential_unavailable",
+        // The transport was refused by this AGENT's own switch (the gate checks it first; this is the second layer).
+        "telnet_not_allowed" => "telnet_not_enabled",
+        "connect_timeout"
+        | "connect_refused"
+        | "connect_io"
+        | "telnet_connect_failed"
+        | "auth_timeout"
+        | "channel_open_failed"
+        | "channel_timeout"
+        | "shell_closed"
+        | "shell_timeout"
+        | "transport_closed"
+        | "transport_timeout"
+        | "telnet_io"
+        | "telnet_write_timeout" => "unreachable",
+        code if code.starts_with("handshake_") => "unreachable",
+        _ => "precondition_failed",
     }
 }
 

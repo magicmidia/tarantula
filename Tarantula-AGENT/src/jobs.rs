@@ -165,6 +165,8 @@ struct Inner {
     changes: Mutex<HashMap<(String, String), change::RunningChange>>,
     /// Change jobs whose gate said to wait (time not proven, disk paused): decided again later (04-T6).
     deferred: Mutex<Vec<change::Deferred>>,
+    /// The organizations whose waiting changes were already read back from the local state (once per process).
+    reloaded: Mutex<std::collections::HashSet<String>>,
     /// The organizations a session is driving right now (a counter per organization): the scheduler's tick
     /// retries only the deferred changes of an organization WITHOUT one (04-T6, review M1).
     sessions: Mutex<HashMap<String, usize>>,
@@ -1153,6 +1155,7 @@ impl JobSync {
                 write_verifier: config.write_verifier,
                 changes: Mutex::new(HashMap::new()),
                 deferred: Mutex::new(Vec::new()),
+                reloaded: Mutex::new(std::collections::HashSet::new()),
                 sessions: Mutex::new(HashMap::new()),
             }),
         }
