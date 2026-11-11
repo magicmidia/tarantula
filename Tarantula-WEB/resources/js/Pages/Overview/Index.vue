@@ -12,6 +12,7 @@ import { useNavigating } from '../../lib/navigating';
 import { jobsWindow, type CollectionCounts, type Operational } from '../../lib/overview';
 import AgentsCard from './AgentsCard.vue';
 import AttentionCard from './AttentionCard.vue';
+import OverviewCompliance from '../../Components/Compliance/OverviewCompliance.vue';
 import JobsChart from './JobsChart.vue';
 
 type User = { id: string; username: string; display_name: string; is_global_administrator: boolean };
@@ -179,7 +180,7 @@ const errorText = computed(() => ({
         </div>
 
         <div class="ov-grid" data-min="280">
-          <OverviewCard title="Conformidade por site" empty="Sem dados de conformidade ainda: chega com a onda de políticas e conformidade." />
+          <OverviewCompliance kind="sites" :organization-id="organizationScope?.id ?? null" />
           <AgentsCard :operational="operational ?? null" :scope-kind="scopeKind" :organization-id="organizationScope?.id ?? null" :now-seconds="nowSeconds" />
           <OverviewCard title="Por fabricante">
             <div v-if="vendorRows.length === 0" class="ov-empty"><span>Nenhum fabricante informado nos dispositivos.</span></div>
@@ -195,7 +196,7 @@ const errorText = computed(() => ({
 
         <div class="ov-grid" data-min="300">
           <AttentionCard :operational="operational ?? null" :scope-kind="scopeKind" :organization-id="organizationScope?.id ?? null" :now-seconds="nowSeconds" />
-          <OverviewCard title="Divergências recentes" flush empty="Sem dados de conformidade ainda: chega com a onda de políticas e conformidade." />
+          <OverviewCompliance kind="changes" :organization-id="organizationScope?.id ?? null" />
           <OverviewCard title="Atividade recente" flush>
             <template #aside>
               <Link v-if="activity && (activity.state === 'ready' || activity.state === 'not_loaded')" class="ov-aside" :href="activity.href">Ver tudo<span class="sr-only"> da atividade</span></Link>

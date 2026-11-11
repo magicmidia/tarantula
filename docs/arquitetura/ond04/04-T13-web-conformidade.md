@@ -57,3 +57,64 @@ Marca, fontes, tokens, espaçamento e responsividade do mockup aprovado (sem cop
 ### Dívidas previstas
 
 Componentes Vue não rodam em teste (sem `@vue/test-utils`/jsdom no projeto, como em 03-T20); catálogo de papéis para esconder botões vem de `GET /roles` (confirmar que traz as capacidades novas); Pergunta 13 (corrigir tudo entre ativos) fora da v1.
+
+## Implementação, provado/não provado/dívidas (WEB-T13, 2026-11-11)
+
+Rascunho acima = contrato; esta seção registra o que entrou. Estado: código e testes integrados no worktree da trilha; commit local, sem push.
+
+### O que entrou (`Tarantula-WEB`)
+
+| Área | Arquivos |
+|---|---|
+| Rotas | `routes/web.php` (bloco 04-T13 no fim): páginas `compliance`, `compliance/changes`, `compliance/policies/{id}` e ~30 rotas JSON sob `compliance/api/*` |
+| PHP | `Http/Controllers/ComplianceController.php` (páginas), `ComplianceApiController.php` (operações JSON), `Concerns/RelaysCompliance.php` (repasse + estados), `Support/ComplianceShapes.php` (forma esperada; fora dela = indisponível), `Support/CompliancePanels.php` (leituras, dicas de capacidade, aba do ativo) |
+| Telas | `Pages/Compliance/{Index,Show,Changes}.vue`, `Components/Assets/AssetComplianceTab.vue`, cartões da Visão geral (`Components/Compliance/OverviewCompliance.vue`, trocando os dois placeholders "Em breve") |
+| Componentes | `Components/Compliance/{PolicyWizard,SimulationPanel,CandidatePicker,ChangeFlow,ChangeTracker,EvidenceView}.vue` |
+| Libs | `lib/{compliance,policyDocument,changePreview,json}.ts`; CSS `css/w13-compliance.css` (só tokens existentes) |
+| Edições em arquivos compartilhados (aditivas) | `AppLayout.vue` (item Conformidade ativo + seção na troca de organização), `Assets/Show.vue` + `lib/configView.ts` (aba Conformidade), `AssetController`/`AssetConfigPanels` (leitura e whitelist da aba), `Overview/Index.vue` (2 cartões), `app.css` (import) |
+| Testes | `tests/Feature/ComplianceScreenTest.php` (24), `ComplianceVueContractTest.php` (6), `tests/js/compliance.test.mjs` |
+
+Decisões de desenho dentro do contrato: **todas as mutações são JSON** (`fetch` + CSRF do cookie XSRF, `Idempotency-Key` derivada do conteúdo) e a página recarrega do SERVER depois do sucesso; o PHP responde `{ok,state,status,code,errors,...}` com o **status HTTP real** do SERVER nas recusas (a URL forçada de quem não pode volta `403` sem texto do SERVER); falha de transporte/5xx/forma inesperada numa mutação é `uncertain`, numa leitura `unavailable`. Dicas de capacidade (`access`): `manage` = a lista de vínculos da organização responde 200 (como W2) ou administrador global; `apply` = alguma permissão `change.apply` ativa nesta organização em `GET /auth/me/grants` (o alcance sobre o ativo é julgado pelo SERVER na prévia/confirmação). Leitor nunca recebe nenhuma das duas.
+
+### Provado (executado, saída literal em 2026-11-11)
+
+- `php artisan test` (suíte inteira): `Tests: 940 passed (7257 assertions)`; só os 3 arquivos novos: 24 + 6 + (JS abaixo).
+- `npm.cmd run test:unit`: `tests 109 / pass 109 / fail 0` (inclui `compliance.test.mjs`).
+- `npm.cmd run typecheck` (vue-tsc): sem erros. `npm.cmd run build`: `built in 2.77s`. `vendor/bin/pint --test`: `{"result":"passed"}`.
+- **Mutações (10, todas mortas e arquivo restaurado por hash):** botão Corrigir sem `canApply`; TOTP na URL do `confirm`; prévia bloqueada devolvendo a referência; percentual somando `insufficient_data`; `v-html` na evidência; polling que não pára em `completed`; criação de política sem `Idempotency-Key`; candidato que chega marcado; TOTP em `localStorage`; reenvio automático depois de `preview_stale`.
+- Estados lidos e testados: `forbidden`, `not_found`, `unavailable` (503, conexão, forma), `busy` (429 com `Retry-After`), expirada (401), vazio com causa, evidência com HTML plantado chegando como texto, `insufficient_data` separado de conforme (resumo e simulação), `412` do rascunho, `409 policy_draft_changed`, `preview_stale`, `asset_busy`, `reauthentication_failed/locked`, `offline_write_not_enabled`.
+- Visual no navegador embutido (SERVER **sintético** em loopback, `fake-server.mjs` só no scratchpad, nada no repositório): lista, detalhe (Regras e Resultados), assistente (3 etapas), aba do dispositivo, prévia **bloqueada** (`action_not_writable` explicado), acompanhamento de mudança (`prepared` com cancelamento solicitado) e Mudanças, em 1440×1000, e sem rolagem horizontal em 375 px nas três páginas. Mockup renderizado em 1440×1000 (loopback) e comparado a olho.
+
+### Não provado / impedido
+
+- **Fidelidade pixel a pixel NÃO declarada.** O harness `tests/visual` (DEC-099) cobre 5 telas com laboratório PostgreSQL+SERVER real (Podman); não foi estendido nem rodado. Não houve captura lado a lado com tolerância declarada, nem 800 px, nem tema escuro, nem compacto desta tela. O que houve: leitura renderizada de ambos, mesmos tokens/raios/tipografia (CSS só com tokens existentes).
+- E2E Playwright e SERVER real: não executados (sem laboratório). Nenhuma chamada a SERVER real; sem teste de integração PHP↔SERVER Rust.
+- Componentes Vue não rodam em teste (sem jsdom): a prova deles é o contrato por código-fonte (`ComplianceVueContractTest`) + inspeção visual.
+- Ambiente do worktree: `vendor/` copiado do checkout principal e `composer dump-autoload` local (o `vendor` ligado por junção carregava o `app/` do checkout principal), `node_modules` por junção, `.env` vazio local (ignorado pelo Git). Nada disso entra no commit.
+
+### Afastamentos do mockup (registrados; aguardam aprovação do Gerente)
+
+1. Mestre-detalhe numa só tela → **páginas separadas** (lista em `/compliance`, política em `/compliance/policies/{id}`): URL compartilhável, aba por `?tab=`. Título da lista = "Padrões e conformidade", subtítulo calculado do SERVER.
+2. Campo "Fabricante / sistema" do assistente **omitido**: o documento `tarantula.policy/v1` não tem esse campo (o escopo por modelos o substitui).
+3. Cartão "Correções automáticas (7 d)" trocado por "Sem dados suficientes" (não há dado de correção automática); "Aderência ▲ em 7 d" sem a seta (a tendência fica na aba Resultados).
+4. A aba **Conformidade** do dispositivo fica logo depois de Cadastro (o mockup a põe primeira, mas a ordem das abas já divergia).
+5. Barra inferior móvel não ganhou "Conformidade" (DEC-103 só lista itens habilitados; mudar a barra mexe no gate visual).
+
+### Lacunas do SERVER / API (pendências, nenhuma rota inventada)
+
+- Não há contagem de dispositivos do escopo antes de simular: a etapa 2 diz isso e a contagem vem de `assets_in_scope` da simulação (etapa 3). Candidatos (`import-reference`, `from-diff`) e simulação são **por política salva**: numa política nova só valem depois do primeiro "Salvar rascunho" (o SERVER recusa rascunho inválido, então a política nasce ao salvar a etapa 3; não há "salvar a cada etapa").
+- `listPolicies` não traz nº de ativos, autor nem última execução; não há contagem de falhas **por regra** fora da simulação/resultados. Os cartões mostram regras, versão, rascunho, tempo e os contadores de `summary.by_policy`.
+- `by_site` só traz `site_id` (a WEB busca o nome em `GET sites`); resumo por política com `days`/`trend` e filtro `policy` foram usados como no OpenAPI.
+- `allow_offline` **não é oferecido** (não há como saber se a organização o habilitou; vai sempre `false`). Se o SERVER expuser um indicador, a tela passa a oferecer.
+- TOTP: administradores leem `change-settings`; para os demais o campo é opcional na tela e o SERVER recusa a confirmação sem código quando a organização exige (padrão). Um indicador de leitura para todos os membros evitaria esse caso.
+- `steps`/`events` de `getChange`, `steps`/`preconditions` da prévia são `object` sem esquema no OpenAPI: a tela mostra `command|rendered|text` quando string e, senão, os escalares; pedir esquema ao SERVER (T5).
+- Bloqueio de ciclo (`change-cycle-blocks`): a API existe e **não tem tela** (pergunta de design ao Gerente, como no contrato).
+- "Selo do menu" com o percentual: não feito (exigiria uma leitura do resumo em todo carregamento do shell; decisão do Gerente). KPI "Em conformidade" da Visão geral segue "sem dados" (os dois cartões da seção entraram).
+- `quantifier` de `block_present` está no editor; `when` não é editável (é preservado ao salvar).
+
+### Dívidas conhecidas
+
+- Corpo de documento passa por `ConvertEmptyStringsToNull`/`TrimStrings` do Laravel (um texto só com espaços nas pontas é aparado; um objeto vazio vira lista): o construtor da tela nunca emite vazio e o SERVER é quem valida; chaves numéricas de `params` virariam lista.
+- Polling da simulação é de 2 s e o da mudança de 3 s, sem recuo exponencial; ambos páram em falha de leitura (a pessoa recarrega).
+- "Corrigir tudo" cobre as violações corrigíveis **da página carregada** do ativo (até 20 passos; o excedente é dito); a Pergunta 13 (entre ativos) segue fora da v1.
+- Aba do ativo lê `GET policies/{id}` de cada política com violação (em paralelo) só para extrair a referência de correção da revisão **vigente**; resultado de revisão antiga não oferece correção.

@@ -8,6 +8,7 @@ import AssetHistoryTab from '../../Components/Assets/AssetHistoryTab.vue';
 import AssetInfoTab from '../../Components/Assets/AssetInfoTab.vue';
 import AssetInterfacesTab from '../../Components/Assets/AssetInterfacesTab.vue';
 import AssetCollectTab from '../../Components/Assets/AssetCollectTab.vue';
+import AssetComplianceTab from '../../Components/Assets/AssetComplianceTab.vue';
 import AssetSecurityTab from '../../Components/Assets/AssetSecurityTab.vue';
 import DiffTab from '../../Components/DiffTab.vue';
 import { computed, nextTick, onBeforeUnmount, ref } from 'vue';
@@ -15,6 +16,7 @@ import { Link, router } from '@inertiajs/vue3';
 import { ASSET_ADMIN_STATUS, ASSET_OBSERVED_STATUS, statusLabel } from '../../lib/labels';
 import type { Asset, Site } from '../../lib/assetForm';
 import type { DiffProp } from '../../lib/diffView';
+import type { ComplianceProp } from '../../lib/compliance';
 import type { Operations } from '../../lib/operations';
 import { TABS, tabQuery, type AssetFact, type ConfigState, type ConfigVersion, type Content, type Panel, type TabKey, type View } from '../../lib/configView';
 
@@ -27,6 +29,8 @@ const props = defineProps<{
   content: Content | null; facts: Panel<AssetFact[]> | null; diff: DiffProp;
   // 03-T20/T21: Coleta e Segurança (só a aba aberta traz dados).
   operations: Operations | null;
+  // 04-T13: aba Conformidade (só a aba aberta traz dados).
+  compliance: ComplianceProp | null;
 }>();
 
 const base = computed(() => `/organizations/${encodeURIComponent(props.organizationId)}/assets`);
@@ -158,6 +162,7 @@ function editFromDelete() { deleting.value = false; staleNotice.value = null; fo
               </section>
             </div>
           </section>
+          <AssetComplianceTab v-else-if="tab === 'conformidade' && compliance" :organization-id="organizationId" :asset-id="asset.id" :hostname="asset.hostname" :compliance="compliance" />
           <AssetConfigTab v-else-if="tab === 'configuracao' && configuration && content && view" :organization-id="organizationId" :asset-id="asset.id" :hostname="asset.hostname"
             :configuration="configuration" :content="content" :view="view" :is-administrator="isAdministrator" />
           <AssetHistoryTab v-else-if="tab === 'historico' && versions && configuration && view" :organization-id="organizationId" :asset-id="asset.id" :versions="versions"

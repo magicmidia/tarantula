@@ -53,6 +53,7 @@ const hrefs = computed<Partial<Record<NavKey, string>>>(() => ({
   overview: '/',
   devices: orgBase.value ? `${orgBase.value}/assets` : '/',
   schedules: orgBase.value ? `${orgBase.value}/status-schedules` : '/',
+  compliance: orgBase.value ? `${orgBase.value}/compliance` : '/', // 04-T13
   credentials: orgBase.value ? `${orgBase.value}/credentials` : '/', // V4
   users: '/users',
   settings: '/settings/general',
@@ -69,6 +70,7 @@ const activeKey = computed<NavKey | null>(() => {
   if (/^\/organizations\/[^/]+\/(retention|credential-policy)(\/|$)/.test(p)) return 'settings'; // V4: seções de Configurações
   if (/^\/organizations\/[^/]+\/assets(\/|$)/.test(p)) return 'devices';
   if (/^\/organizations\/[^/]+\/status-schedules(\/|$)/.test(p)) return 'schedules';
+  if (/^\/organizations\/[^/]+\/compliance(\/|$)/.test(p)) return 'compliance'; // 04-T13
   if (p.startsWith('/users') || /^\/organizations\/[^/]+\/members(\/|$)/.test(p)) return 'users';
   if (p.startsWith('/settings') || p === '/organizations' || p.startsWith('/account') || /^\/organizations\/[^/]+\/agent-enrollment-grants(\/|$)/.test(p)) return 'settings';
   if (/^\/organizations\/[^/]+\/sites(\/|$)/.test(p)) return 'settings'; // W2
@@ -78,7 +80,7 @@ const activeKey = computed<NavKey | null>(() => {
 
 function switchOrganization(event: Event) {
   const value = (event.target as HTMLSelectElement).value;
-  const section = path.value.match(/^\/organizations\/[^/]+\/(assets|status-schedules|members|agent-enrollment-grants|sites|activity|credentials|retention|credential-policy)(\/|$)/)?.[1]; // W2: sites; W3: activity; V4: credentials, retention, credential-policy
+  const section = path.value.match(/^\/organizations\/[^/]+\/(assets|status-schedules|compliance|members|agent-enrollment-grants|sites|activity|credentials|retention|credential-policy)(\/|$)/)?.[1]; // W2: sites; W3: activity; V4: credentials, retention, credential-policy
   const query = `active_organization=${encodeURIComponent(value)}`;
   if (section && value !== 'all') router.visit(`/organizations/${encodeURIComponent(value)}/${section}`);
   else router.visit(section ? `/?${query}` : `${path.value}?${query}`);

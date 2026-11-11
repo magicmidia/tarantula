@@ -6,6 +6,7 @@ use App\Services\OrganizationAdminProbe;
 use App\Services\ServerApi;
 use App\Support\AssetConfigPanels;
 use App\Support\AssetOperationsPanels;
+use App\Support\CompliancePanels;
 use Illuminate\Http\Client\Response as ServerResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -100,7 +101,7 @@ class AssetController extends Controller
         $props = ['user' => $request->session()->get('server_user'), 'organizationId' => $organizationId, 'asset' => null,
             'sites' => [], 'sitesTruncated' => false, 'serverState' => 'unavailable', 'success' => $request->session()->get('success'),
             'tab' => 'cadastro', 'isAdministrator' => false, 'view' => null, 'configuration' => null, 'versions' => null, 'content' => null, 'facts' => null, 'diff' => null,
-            'operations' => null];
+            'operations' => null, 'compliance' => null];
         try {
             $identity = $api->request($token)->get('/api/v1/auth/me');
             $asset = $api->request($token)->get($base.'/assets/'.rawurlencode($assetId));
@@ -135,7 +136,11 @@ class AssetController extends Controller
         // Coleta e Segurança (03-T20/T21): leituras próprias, só da aba aberta.
         $operations = new AssetOperationsPanels($api, $token, $base, $assetId);
         $config['operations'] = $operations->props($tab, $request->query(), $admin);
-        if ($panels->unauthorized() || $operations->unauthorized()) {
+        // 04-T13: aba Conformidade (resultados por política/regra do SERVER; correção só como prévia -> confirmação).
+        $compliance = new CompliancePanels($api, $token, $organizationId);
+        $config['compliance'] = $tab === 'conformidade'
+            ? $compliance->assetTab($assetId, $request->query('cursor'), $request->query('policy'), $compliance->access((bool) ($user['is_global_administrator'] ?? false))) : null;
+        if ($panels->unauthorized() || $operations->unauthorized() || $compliance->unauthorized()) {
             return $this->expired($request);
         }
 
