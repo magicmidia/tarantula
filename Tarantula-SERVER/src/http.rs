@@ -49,6 +49,8 @@ pub struct AppState {
     /// The Git export (03-T17): absent, the routes that run or test a destination answer 503 and the
     /// rest of the destination API still works.
     pub(crate) git_exporter: Option<Arc<crate::git_export::GitExporter>>,
+    /// Provisional quotas of the policies (04-T2 review); the defaults are the constants of `policies`.
+    pub(crate) policy_quotas: crate::policies::Quotas,
 }
 
 /// Simultaneous CSV exports (each keeps a database connection for the whole transfer).
@@ -68,6 +70,7 @@ impl AppState {
             messaging: crate::bus::Health::default(),
             artifacts: None,
             git_exporter: None,
+            policy_quotas: crate::policies::Quotas::default(),
         }
     }
 
@@ -84,6 +87,7 @@ impl AppState {
             messaging: crate::bus::Health::default(),
             artifacts: None,
             git_exporter: None,
+            policy_quotas: crate::policies::Quotas::default(),
         }
     }
 
@@ -122,6 +126,12 @@ impl AppState {
     /// Replaces how many CSV exports may stream at the same time.
     pub fn with_export_limit(mut self, slots: usize) -> Self {
         self.export_slots = Arc::new(tokio::sync::Semaphore::new(slots));
+        self
+    }
+
+    /// Replaces the provisional quotas of policies, revisions and exceptions in force.
+    pub fn with_policy_quotas(mut self, quotas: crate::policies::Quotas) -> Self {
+        self.policy_quotas = quotas;
         self
     }
 

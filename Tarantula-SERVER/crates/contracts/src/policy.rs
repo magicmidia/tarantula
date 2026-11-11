@@ -598,8 +598,8 @@ fn validate_rule(rule: &Rule, regexes: &mut Regexes) -> Result<(), &'static str>
 impl Policy {
     /// Os valores LITERAIS que a politica compara com o equipamento ou lhe envia (texto exato das
     /// linhas, valores de fato, parametros de correcao), com a regra de onde vieram, para a varredura de
-    /// segredos do SERVER. Fonte de expressao regular nao e valor, e nome, titulo e descricao sao
-    /// rotulos: ficam de fora (limite documentado; a varredura e melhor esforco).
+    /// segredos do SERVER. Fonte de expressao regular nao e valor (ver `regex_sources`), e nome, titulo e
+    /// descricao sao rotulos: ficam de fora (limite documentado; a varredura e melhor esforco).
     pub fn literals(&self) -> Vec<(Option<usize>, &str)> {
         let mut out: Vec<(Option<usize>, &str)> = Vec::new();
         for (index, rule) in self.rules.iter().enumerate() {
@@ -612,12 +612,17 @@ impl Policy {
             {
                 out.push((at, line.text.as_str()));
             }
-            let facts = rule.value.iter().chain(
-                rule.when
-                    .iter()
-                    .flatten()
-                    .filter_map(|condition| condition.value.as_ref()),
-            );
+            let facts = rule
+                .value
+                .iter()
+                .filter(|_| rule.op != Some(Op::Matches))
+                .chain(
+                    rule.when
+                        .iter()
+                        .flatten()
+                        .filter(|condition| condition.op != Op::Matches)
+                        .filter_map(|condition| condition.value.as_ref()),
+                );
             for value in facts {
                 match value {
                     Value::String(text) => out.push((at, text.as_str())),
@@ -633,6 +638,42 @@ impl Policy {
             if let Some(remediation) = &rule.remediation {
                 out.extend(remediation.params.values().map(|text| (at, text.as_str())));
             }
+        }
+        out
+    }
+
+    /// As FONTES de expressao regular (`match: regex`, `open`, `close`, `pattern`, `matches`), com a
+    /// regra de onde vieram: um segredo digitado dentro de um padrao tambem vaza (o SERVER varre so as
+    /// palavras sem metacaractere, ver `policies::scan_secrets`).
+    pub fn regex_sources(&self) -> Vec<(Option<usize>, &str)> {
+        let mut out: Vec<(Option<usize>, &str)> = Vec::new();
+        for (index, rule) in self.rules.iter().enumerate() {
+            let at = Some(index);
+            for line in [&rule.lines, &rule.contains, &rule.forbids]
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|line| line.matching == Match::Regex)
+            {
+                out.push((at, line.text.as_str()));
+            }
+            let blocks = [rule.open.as_deref(), rule.pattern.as_deref()]
+                .into_iter()
+                .flatten()
+                .chain(rule.extent.iter().filter_map(|e| e.close.as_deref()));
+            out.extend(blocks.map(|source| (at, source)));
+            let matched = rule
+                .value
+                .iter()
+                .filter(|_| rule.op == Some(Op::Matches))
+                .chain(
+                    rule.when
+                        .iter()
+                        .flatten()
+                        .filter(|condition| condition.op == Op::Matches)
+                        .filter_map(|condition| condition.value.as_ref()),
+                );
+            out.extend(matched.filter_map(Value::as_str).map(|source| (at, source)));
         }
         out
     }
@@ -971,5 +1012,39 @@ mod tests {
             !texts.contains(&"Titulo") && !texts.contains(&"Descricao") && !texts.contains(&"Base")
         );
         assert!(!texts.contains(&"^open-regex") && !texts.contains(&"regex-contem"));
+        // As fontes de regex (e so elas) saem de `regex_sources`, inclusive `matches` de fato e de `when`.
+        let sources: Vec<&str> = parsed
+            .policy
+            .regex_sources()
+            .into_iter()
+            .map(|(_, t)| t)
+            .collect();
+        assert!(sources.contains(&"^open-regex") && sources.contains(&"regex-contem"));
+        assert!(!sources.contains(&"contem literal") && !sources.contains(&"valor-param"));
+    }
+
+    #[test]
+    fn a_matches_value_is_a_regex_source_and_not_a_literal() {
+        let mut value = base();
+        value["rules"] = json!([{
+            "id": "a", "title": "t", "kind": "fact", "fact": "banner", "op": "matches",
+            "value": "^aviso \\S+$",
+            "when": [{"fact": "os", "op": "matches", "value": "^ios"}, {"fact": "role", "op": "equals", "value": "core"}]
+        }]);
+        let parsed = parsed(&value).expect("valid");
+        let literals: Vec<&str> = parsed
+            .policy
+            .literals()
+            .into_iter()
+            .map(|(_, t)| t)
+            .collect();
+        let sources: Vec<&str> = parsed
+            .policy
+            .regex_sources()
+            .into_iter()
+            .map(|(_, t)| t)
+            .collect();
+        assert_eq!(literals, ["core"]);
+        assert_eq!(sources, ["^aviso \\S+$", "^ios"]);
     }
 }

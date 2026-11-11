@@ -254,6 +254,11 @@ async fn a_policy_goes_from_draft_to_published_to_restored_to_retired() {
         .await;
     assert_eq!(restored.0, StatusCode::CREATED, "{}", restored.2);
     assert_eq!(restored.2["draft"]["revision"], 2);
+    assert_eq!(
+        etag(&restored),
+        "\"2\"",
+        "the counter of the policy goes on: draft 1 used 1, this one is 2 (it does not start again)"
+    );
     let again = c
         .send(
             "POST",
@@ -273,10 +278,10 @@ async fn a_policy_goes_from_draft_to_published_to_restored_to_retired() {
         "id": "banner", "title": "Banner", "kind": "lines_present",
         "lines": [{"text": "banner motd x", "match": "exact"}]
     }));
-    let saved = c.put_draft(&id, "\"1\"", changed.clone()).await;
+    let saved = c.put_draft(&id, &etag(&restored), changed.clone()).await;
     assert_eq!(saved.0, StatusCode::OK, "{}", saved.2);
-    assert_eq!(etag(&saved), "\"2\"");
-    let second = c.publish(&id, "\"2\"").await;
+    assert_eq!(etag(&saved), "\"3\"");
+    let second = c.publish(&id, &etag(&saved)).await;
     assert_eq!(second.2["current_revision"], 2, "{}", second.2);
 
     // The history: newest first, without documents; each revision keeps its own document.
@@ -339,7 +344,7 @@ async fn a_policy_goes_from_draft_to_published_to_restored_to_retired() {
         .await;
     assert_eq!(third.2["draft"]["revision"], 3);
     assert_eq!(third.2["draft"]["document"], first.2["document"]);
-    assert_eq!(c.publish(&id, "\"1\"").await.2["current_revision"], 3);
+    assert_eq!(c.publish(&id, &etag(&third)).await.2["current_revision"], 3);
     let missing = c
         .send(
             "POST",
@@ -997,10 +1002,13 @@ async fn an_abusive_document_is_refused_whole_on_create_and_on_save() {
     assert_eq!(renamed.2["errors"]["document"], "name_immutable");
 }
 
-/// Every place a policy or its trace is kept: the revisions, the audit trail and the saved answers.
+/// Every place a policy or its trace is kept: the revisions, the audit trail and the saved answers. Read
+/// as the owner in the GLOBAL context: the audit trail and the saved answers are under row security, and
+/// a sweep without a context sees none of their rows (it would count 0 whatever they hold).
 async fn sweep(c: &Ctx, needle: &str) -> i64 {
     let like = format!("%{needle}%");
     let mut found = 0;
+    let mut tx = c.env.owner().await;
     for sql in [
         "SELECT count(*) FROM tarantula.policy_revisions WHERE convert_from(canonical,'UTF8') LIKE $1",
         "SELECT count(*) FROM tarantula.audit_events WHERE details::text LIKE $1",
@@ -1009,12 +1017,24 @@ async fn sweep(c: &Ctx, needle: &str) -> i64 {
     ] {
         let count: i64 = sqlx::query_scalar(sql)
             .bind(&like)
-            .fetch_one(&c.env.db.migration)
+            .fetch_one(&mut *tx)
             .await
             .expect("sweep");
         found += count;
     }
     found
+}
+
+/// How many answers saved for a repetition hold `needle` (global context, see `sweep`).
+async fn saved_answers_holding(c: &Ctx, needle: &str) -> i64 {
+    let mut tx = c.env.owner().await;
+    sqlx::query_scalar(
+        "SELECT count(*) FROM tarantula.organization_idempotency WHERE response_body::text LIKE $1",
+    )
+    .bind(format!("%{needle}%"))
+    .fetch_one(&mut *tx)
+    .await
+    .expect("saved answers")
 }
 
 #[tokio::test]
@@ -1443,24 +1463,32 @@ async fn operators_and_readers_read_and_never_write_policies() {
 }
 
 #[tokio::test]
-async fn a_suspended_organization_changes_no_policy_even_for_the_global_administrator() {
+async fn a_suspended_organization_changes_no_policy_except_that_the_global_administrator_may_reduce()
+ {
     let Some(c) = ctx().await else { return };
     let id = c.policy("susp").await;
+    let kept = c.policy("susp-kept").await;
     let global = c.env.global_person("pol-global").await;
+    // A published policy with a live exception, made while the organization was active.
+    assert_eq!(c.publish(&id, "\"1\"").await.0, StatusCode::OK);
+    let asset = c.env.asset(&c.org, "active", &[]).await;
+    let exception = c
+        .send(
+            "POST",
+            &format!("/policies/{id}/exceptions"),
+            &c.admin,
+            &[],
+            json!({"asset_id": asset, "reason": "r", "valid_until_unix_seconds": common::now() as i64 + 3600}),
+        )
+        .await;
+    assert_eq!(exception.0, StatusCode::CREATED, "{}", exception.2);
+    let exception_id = exception.2["id"].as_str().unwrap().to_owned();
     c.env.set_org_status(&c.org, "suspended").await;
     let before = c.env.audit(&c.org).await.len();
+    // Nothing that creates, edits or publishes: for the administrator of the organization (who has no
+    // access at all) and for the global one.
     for person in [&c.admin, &global] {
-        let write = c
-            .send(
-                "POST",
-                &format!("/policies/{id}/retire"),
-                person,
-                &[],
-                Value::Null,
-            )
-            .await;
-        assert_eq!(write.0, StatusCode::FORBIDDEN, "{}", person.username);
-        let create = c
+        let creates = c
             .send(
                 "POST",
                 "/policies",
@@ -1469,7 +1497,40 @@ async fn a_suspended_organization_changes_no_policy_even_for_the_global_administ
                 document(&unique_name("s")),
             )
             .await;
-        assert_eq!(create.0, StatusCode::FORBIDDEN, "{}", person.username);
+        assert_eq!(creates.0, StatusCode::FORBIDDEN, "{}", person.username);
+        let restores = c
+            .send(
+                "POST",
+                &format!("/policies/{id}/draft"),
+                person,
+                &[],
+                json!({"from_revision": 1}),
+            )
+            .await;
+        assert_eq!(restores.0, StatusCode::FORBIDDEN, "{}", person.username);
+        let excepts = c
+            .send(
+                "POST",
+                &format!("/policies/{id}/exceptions"),
+                person,
+                &[],
+                json!({"asset_id": asset, "reason": "r", "valid_until_unix_seconds": common::now() as i64 + 3600}),
+            )
+            .await;
+        assert_eq!(excepts.0, StatusCode::FORBIDDEN, "{}", person.username);
+    }
+    // The administrator of a suspended organization cannot even reduce: only the global one.
+    for tail in [
+        format!("/policies/{kept}/retire"),
+        format!("/policies/{id}/exceptions/{exception_id}"),
+    ] {
+        let method = if tail.ends_with("retire") {
+            "POST"
+        } else {
+            "DELETE"
+        };
+        let reply = c.send(method, &tail, &c.admin, &[], Value::Null).await;
+        assert_eq!(reply.0, StatusCode::FORBIDDEN, "{tail}");
     }
     // Reading stays for the global administrator, audited because it has no active vinculo (DEC-105);
     // a member of a suspended organization has no access at all.
@@ -1481,27 +1542,54 @@ async fn a_suspended_organization_changes_no_policy_even_for_the_global_administ
         c.get(&format!("/policies/{id}"), &c.admin).await.0,
         StatusCode::FORBIDDEN
     );
-    let audit = c.env.audit(&c.org).await;
-    assert!(
-        audit
-            .iter()
-            .skip(before)
-            .any(|(action, _)| action == "policy.read")
-    );
-    // The database refuses it too, whoever the caller is.
+    // The database refuses what only the routes let through, whoever the caller is: saving a draft in
+    // a suspended organization is PTA30 for the global administrator too.
     let mut tx = c.env.runtime_tx(&global, true, &c.org).await;
-    let error = sqlx::query("SELECT tarantula.policy_retire($1,$2)")
+    let error = sqlx::query("SELECT tarantula.policy_draft_restore($1,$2,1)")
         .bind(&c.org)
         .bind(&id)
         .execute(&mut *tx)
         .await
         .expect_err("suspended");
     assert_eq!(sqlstate(&error), "PTA30");
+    // What only REDUCES what is in force is allowed to the global administrator: revoking the
+    // exception and retiring the policy (audited, with the same identifiers).
+    let revoked = c
+        .send(
+            "DELETE",
+            &format!("/policies/{id}/exceptions/{exception_id}"),
+            &global,
+            &[],
+            Value::Null,
+        )
+        .await;
+    assert_eq!(revoked.0, StatusCode::OK, "{}", revoked.2);
+    assert_eq!(revoked.2["state"], "revoked");
+    let retired = c
+        .send(
+            "POST",
+            &format!("/policies/{id}/retire"),
+            &global,
+            &[],
+            Value::Null,
+        )
+        .await;
+    assert_eq!(retired.0, StatusCode::OK, "{}", retired.2);
+    assert_eq!(retired.2["status"], "retired");
+    let audit = c.env.audit(&c.org).await;
+    let actions: Vec<&str> = audit
+        .iter()
+        .skip(before)
+        .map(|(action, _)| action.as_str())
+        .collect();
+    for expected in ["policy.read", "policy_exception.revoked", "policy.retired"] {
+        assert!(actions.contains(&expected), "{expected} in {actions:?}");
+    }
     c.env.set_org_status(&c.org, "active").await;
     let write = c
         .send(
             "POST",
-            &format!("/policies/{id}/retire"),
+            &format!("/policies/{kept}/retire"),
             &c.admin,
             &[],
             Value::Null,
@@ -1589,16 +1677,18 @@ async fn every_mutation_is_audited_with_identifiers_and_never_the_document() {
     let created = c.create(doc.clone()).await;
     let id = created.2["id"].as_str().unwrap().to_owned();
     c.publish(&id, "\"1\"").await;
-    c.send(
-        "POST",
-        &format!("/policies/{id}/draft"),
-        &c.admin,
-        &[],
-        json!({"from_revision": 1}),
-    )
-    .await;
+    let restored = c
+        .send(
+            "POST",
+            &format!("/policies/{id}/draft"),
+            &c.admin,
+            &[],
+            json!({"from_revision": 1}),
+        )
+        .await;
     doc["description"] = json!(format!("outra {marker}"));
-    c.put_draft(&id, "\"1\"", doc).await;
+    let saved = c.put_draft(&id, &etag(&restored), doc).await;
+    assert_eq!(saved.0, StatusCode::OK, "{}", saved.2);
     c.send(
         "DELETE",
         &format!("/policies/{id}/draft"),
@@ -1670,11 +1760,617 @@ async fn every_mutation_is_audited_with_identifiers_and_never_the_document() {
     );
     // The controls of the sweep: the marker IS in the revisions, and the sweep finds it.
     assert!(sweep(&c, &marker).await >= 1);
+    let mut tx = c.env.owner().await;
     let trail_marker: i64 = sqlx::query_scalar("SELECT count(*) FROM tarantula.audit_events WHERE organization_id=$1 AND details::text LIKE $2")
         .bind(&c.org)
         .bind(format!("%{marker}%"))
-        .fetch_one(&c.env.db.migration)
+        .fetch_one(&mut *tx)
         .await
         .unwrap();
     assert_eq!(trail_marker, 0);
+    let trail_id: i64 = sqlx::query_scalar("SELECT count(*) FROM tarantula.audit_events WHERE organization_id=$1 AND details::text LIKE $2")
+        .bind(&c.org)
+        .bind(format!("%{id}%"))
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert!(
+        trail_id > 0,
+        "control: the same count sees the trail of the policy"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Review of the Senior (0201)
+// ---------------------------------------------------------------------------------------------
+
+impl Ctx {
+    async fn restore(&self, id: &str, from_revision: i64) -> Reply {
+        self.send(
+            "POST",
+            &format!("/policies/{id}/draft"),
+            &self.admin,
+            &[],
+            json!({"from_revision": from_revision}),
+        )
+        .await
+    }
+
+    async fn discard(&self, id: &str, if_match: Option<&str>) -> Reply {
+        let extra: Vec<(&str, &str)> = if_match.map(|v| ("If-Match", v)).into_iter().collect();
+        self.send(
+            "DELETE",
+            &format!("/policies/{id}/draft"),
+            &self.admin,
+            &extra,
+            Value::Null,
+        )
+        .await
+    }
+}
+
+/// ABA: a person read a draft with a version; someone else made ANOTHER draft that used to carry the
+/// same number. What the first person read must never be accepted for the second draft.
+#[tokio::test]
+async fn a_version_that_was_read_is_never_handed_out_again() {
+    let Some(c) = ctx().await else { return };
+    let name = unique_name("aba");
+    let created = c.create(document(&name)).await;
+    let id = created.2["id"].as_str().unwrap().to_owned();
+    assert_eq!(c.publish(&id, &etag(&created)).await.0, StatusCode::OK);
+
+    // (1) A reads draft 2; B discards it and restores revision 1: draft 2 AGAIN, another draft.
+    let first = c.restore(&id, 1).await;
+    assert_eq!(first.0, StatusCode::CREATED, "{}", first.2);
+    let read_by_a = etag(&first);
+    assert_eq!(c.discard(&id, None).await.0, StatusCode::OK);
+    let second = c.restore(&id, 1).await;
+    assert_eq!(second.2["draft"]["revision"], first.2["draft"]["revision"]);
+    assert_ne!(
+        etag(&second),
+        read_by_a,
+        "same number of revision, another draft: another version"
+    );
+    let stale_save = c.put_draft(&id, &read_by_a, document(&name)).await;
+    assert_eq!(stale_save.0, StatusCode::PRECONDITION_FAILED);
+    let stale_publish = c.publish(&id, &read_by_a).await;
+    assert_eq!(
+        (stale_publish.0, code(&stale_publish)),
+        (StatusCode::CONFLICT, "policy_draft_changed")
+    );
+    assert_eq!(
+        c.discard(&id, Some(&read_by_a)).await.0,
+        StatusCode::PRECONDITION_FAILED
+    );
+    assert_eq!(
+        c.get(&format!("/policies/{id}"), &c.admin).await.2["draft"]["revision"],
+        2,
+        "nothing of that touched the draft"
+    );
+    assert_eq!(
+        c.publish(&id, &etag(&second)).await.0,
+        StatusCode::OK,
+        "control: the version of the draft that exists publishes it"
+    );
+
+    // (2) A reads draft 3; B publishes it and restores revision 1: draft 4, again with a fresh version.
+    let third = c.restore(&id, 1).await;
+    let read_by_a = etag(&third);
+    assert_eq!(c.publish(&id, &read_by_a).await.0, StatusCode::OK);
+    let fourth = c.restore(&id, 1).await;
+    assert_eq!(fourth.2["draft"]["revision"], 4);
+    assert_ne!(etag(&fourth), read_by_a);
+    let stale_save = c.put_draft(&id, &read_by_a, document(&name)).await;
+    assert_eq!(stale_save.0, StatusCode::PRECONDITION_FAILED);
+    let stale_publish = c.publish(&id, &read_by_a).await;
+    assert_eq!(
+        (stale_publish.0, code(&stale_publish)),
+        (StatusCode::CONFLICT, "policy_draft_changed")
+    );
+    assert_eq!(
+        c.discard(&id, Some(&read_by_a)).await.0,
+        StatusCode::PRECONDITION_FAILED
+    );
+    let mut changed = document(&name);
+    changed["description"] = json!("saved with the version that exists");
+    let saved = c.put_draft(&id, &etag(&fourth), changed).await;
+    assert_eq!(saved.0, StatusCode::OK, "{}", saved.2);
+
+    // The counter is the policy's, in the database, and it is not for the caller to move: the owner
+    // cannot take it back (a version would be handed out twice) or skip.
+    let admin_id = c.admin.id.clone();
+    let seq: i64 =
+        sqlx::query_scalar("SELECT draft_seq FROM tarantula.policy_state WHERE policy_id=$1")
+            .bind(&id)
+            .fetch_one(&c.env.db.migration)
+            .await
+            .unwrap();
+    assert_eq!(
+        format!("\"{seq}\""),
+        etag(&saved),
+        "the ETag of the draft is the counter"
+    );
+    for statement in [
+        "UPDATE tarantula.policy_state SET draft_seq=draft_seq-1 WHERE policy_id=$1",
+        "UPDATE tarantula.policy_state SET draft_seq=draft_seq+2 WHERE policy_id=$1",
+        "UPDATE tarantula.policy_state SET draft_seq=draft_seq+1,current_revision=1 WHERE policy_id=$1",
+    ] {
+        let mut tx = c.env.owner_as(&admin_id).await;
+        let error = sqlx::query(statement)
+            .bind(&id)
+            .execute(&mut *tx)
+            .await
+            .expect_err(statement);
+        assert_eq!(sqlstate(&error), "42501", "{statement}: {error}");
+    }
+    // A draft that the owner inserts after a discard is born with the NEXT value, not with 1.
+    let mut tx = c.env.owner_as(&admin_id).await;
+    sqlx::query("DELETE FROM tarantula.policy_revisions WHERE policy_id=$1 AND status='draft'")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let born: i64 = sqlx::query_scalar("INSERT INTO tarantula.policy_revisions(organization_id,policy_id,revision,status,canonical,row_version) VALUES ($1,$2,4,'draft',$3,1) RETURNING row_version")
+        .bind(&c.org)
+        .bind(&id)
+        .bind(canonical(&document(&name)))
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    assert_eq!(
+        born,
+        seq + 1,
+        "whatever the caller writes, the counter decides"
+    );
+}
+
+#[tokio::test]
+async fn the_four_tables_refuse_truncate() {
+    let Some(c) = ctx().await else { return };
+    // The four tables, each with ONE statement-level BEFORE TRUNCATE trigger that is the refusing
+    // function (read from the catalog: a TRUNCATE on the real tables would hold an exclusive lock that
+    // every other test of the suite is using, and a parent may be refused by a child's trigger, which
+    // would hide a missing one).
+    let covered: Vec<String> = sqlx::query_scalar("SELECT c.relname::text FROM pg_trigger t JOIN pg_class c ON c.oid=t.tgrelid WHERE t.tgfoid='tarantula.policy_refuse_truncate()'::regprocedure AND (t.tgtype & 35) = 34 ORDER BY 1")
+        .fetch_all(&c.env.db.migration)
+        .await
+        .unwrap();
+    assert_eq!(
+        covered,
+        [
+            "policies",
+            "policy_exceptions",
+            "policy_revisions",
+            "policy_state"
+        ]
+    );
+    // And the function is what refuses, for the owner: on a scratch table of its own (rolled back).
+    let mut tx = c.env.owner_as(&c.admin.id).await;
+    sqlx::query("CREATE TEMP TABLE scratch_with(x int)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TEMP TABLE scratch_without(x int)")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("CREATE TRIGGER scratch_no_truncate BEFORE TRUNCATE ON scratch_with FOR EACH STATEMENT EXECUTE FUNCTION tarantula.policy_refuse_truncate()")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("TRUNCATE scratch_without")
+        .execute(&mut *tx)
+        .await
+        .expect("control: a table without the trigger is truncated");
+    let error = sqlx::query("TRUNCATE scratch_with")
+        .execute(&mut *tx)
+        .await
+        .expect_err("the function refuses");
+    assert_eq!(sqlstate(&error), "42501", "{error}");
+    drop(tx);
+}
+
+/// What a publication may state: nothing. The mode and the count are the ones derived from the document
+/// when it was saved, whatever the owner writes in the same statement.
+#[tokio::test]
+async fn a_publication_keeps_what_was_derived_from_the_document() {
+    let Some(c) = ctx().await else { return };
+    let admin_id = c.admin.id.clone();
+    let id = make(
+        &c.env,
+        &c.org,
+        &admin_id,
+        &unique_name("derived"),
+        Seed::Draft,
+    )
+    .await;
+    let mut tx = c.env.owner_as(&admin_id).await;
+    sqlx::query("UPDATE tarantula.policy_revisions SET status='published',mode='fix_automatically',rule_count=7,updated_at='2000-01-01' WHERE policy_id=$1")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await
+        .expect("the publication itself is allowed");
+    tx.commit().await.unwrap();
+    let (mode, count, status, newer): (String, i32, String, bool) = sqlx::query_as(
+        "SELECT mode,rule_count,status,updated_at>'2001-01-01' FROM tarantula.policy_revisions WHERE policy_id=$1",
+    )
+    .bind(&id)
+    .fetch_one(&c.env.db.migration)
+    .await
+    .unwrap();
+    assert_eq!(status, "published", "control: it was published");
+    assert_eq!(mode, "alert", "the mode is the one of the document");
+    assert_eq!(count, 1);
+    assert!(newer, "and updated_at is not whatever the caller wrote");
+}
+
+#[tokio::test]
+async fn a_secret_inside_a_regular_expression_is_refused_and_a_pattern_is_not() {
+    let Some(c) = ctx().await else { return };
+    let with = |rule: Value| {
+        let mut doc = document(&unique_name("rx"));
+        doc["rules"][0] = rule;
+        doc
+    };
+    let leaking = [
+        json!({"id":"a","title":"t","kind":"lines_absent","lines":[{"text":"snmp-server community s3cr3t RO","match":"regex"}]}),
+        json!({"id":"a","title":"t","kind":"lines_absent","lines":[{"text":"^enable secret hunter2hunter2$","match":"regex"}]}),
+        json!({"id":"a","title":"t","kind":"block_present","open":"^snmp-server community s3cr3t RO",
+               "extent":{"by":"indent"}}),
+        json!({"id":"a","title":"t","kind":"block_present","open":"^router","extent":{"by":"delimiter","close":"password hunter2hunter2"}}),
+        json!({"id":"a","title":"t","kind":"block_present","open":"^router","extent":{"by":"indent"},
+               "forbids":[{"text":"token abcdefgh1234","match":"regex"}]}),
+        json!({"id":"a","title":"t","kind":"count","pattern":"password hunter2hunter2","min":1}),
+        json!({"id":"a","title":"t","kind":"fact","fact":"banner","op":"matches","value":"enable secret hunter2hunter2"}),
+    ];
+    for rule in leaking {
+        let refused = c.create(with(rule.clone())).await;
+        assert_eq!(
+            (refused.0, code(&refused)),
+            (StatusCode::BAD_REQUEST, "secret_suspected"),
+            "{rule}"
+        );
+        assert_eq!(refused.2["rule_index"], 0);
+        assert!(!refused.2.to_string().contains("hunter2"));
+    }
+    // Controls: the same shapes with a real pattern (the part that is not a literal is not a value).
+    let clean = [
+        json!({"id":"a","title":"t","kind":"lines_absent","lines":[{"text":"enable secret \\S+","match":"regex"}]}),
+        json!({"id":"a","title":"t","kind":"lines_absent","lines":[{"text":"^snmp-server community \\S+ RO$","match":"regex"}]}),
+        json!({"id":"a","title":"t","kind":"count","pattern":"^interface \\S+$","min":1}),
+        json!({"id":"a","title":"t","kind":"fact","fact":"banner","op":"matches","value":"^enable secret \\S+$"}),
+    ];
+    for rule in clean {
+        let created = c.create(with(rule.clone())).await;
+        assert_eq!(created.0, StatusCode::CREATED, "{rule}: {}", created.2);
+    }
+    // A save is scanned the same way.
+    let name = unique_name("rx-save");
+    let id = c.create(document(&name)).await.2["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut leaking = with(
+        json!({"id":"a","title":"t","kind":"lines_absent","lines":[{"text":"snmp-server community s3cr3t RO","match":"regex"}]}),
+    );
+    leaking["name"] = json!(name);
+    assert_eq!(
+        code(&c.put_draft(&id, "\"1\"", leaking).await),
+        "secret_suspected"
+    );
+}
+
+#[tokio::test]
+async fn a_repeated_request_is_answered_from_what_was_saved_without_the_document() {
+    let Some(c) = ctx().await else { return };
+    let marker = format!("marker{}", common::random_hex());
+    let name = unique_name("slim");
+    let mut doc = document(&name);
+    doc["description"] = json!(format!("descricao {marker}"));
+    let keyed = key();
+    let (cc, kk) = (&c, &keyed);
+    let call = |body: Value| async move {
+        cc.env
+            .call(
+                "POST",
+                &cc.url("/policies"),
+                Some(&cc.admin.token),
+                &[("Idempotency-Key", kk.as_str())],
+                body,
+            )
+            .await
+    };
+    let first = call(doc.clone()).await;
+    assert_eq!(first.0, StatusCode::CREATED, "{}", first.2);
+    assert_eq!(
+        first.2["draft"]["document"]["description"],
+        format!("descricao {marker}"),
+        "the answer to the caller carries the document"
+    );
+    // What is KEPT for the repetition is the summary: the document is in the revision, once.
+    assert_eq!(
+        saved_answers_holding(&c, &marker).await,
+        0,
+        "the saved answer holds no document"
+    );
+    // The control of that count: it does see a saved answer (the one of this very request, by its id).
+    let id = first.2["id"].as_str().unwrap();
+    assert_eq!(
+        saved_answers_holding(&c, id).await,
+        1,
+        "the count sees the saved answer"
+    );
+    let replay = call(doc).await;
+    assert_eq!(
+        (replay.0, &replay.2["id"]),
+        (StatusCode::CREATED, &first.2["id"])
+    );
+    assert_eq!(etag(&replay), etag(&first), "the ETag survives the summary");
+    assert_eq!(replay.2["draft"]["revision"], 1);
+    assert_eq!(
+        replay.2["draft"].get("document"),
+        None,
+        "the repetition answers with the summary"
+    );
+    assert!(
+        sweep(&c, &marker).await >= 1,
+        "control: the revision has it"
+    );
+}
+
+/// The repetition of a request that was served is answered from what was saved, even when a thing the
+/// request named is gone by now (it must not become a `404`).
+#[tokio::test]
+async fn a_repeated_request_does_not_look_at_the_world_again() {
+    let Some(c) = ctx().await else { return };
+    let site = c.env.site(&c.org).await;
+    let name = unique_name("again");
+    let mut doc = document(&name);
+    doc["scope"] = json!({"sites": [site.clone()]});
+    let keyed = key();
+    let (cc, kk) = (&c, &keyed);
+    let create = |body: Value| async move {
+        cc.env
+            .call(
+                "POST",
+                &cc.url("/policies"),
+                Some(&cc.admin.token),
+                &[("Idempotency-Key", kk.as_str())],
+                body,
+            )
+            .await
+    };
+    let first = create(doc.clone()).await;
+    assert_eq!(first.0, StatusCode::CREATED, "{}", first.2);
+    let id = first.2["id"].as_str().unwrap().to_owned();
+    let save_key = key();
+    let (sk, ident) = (&save_key, &id);
+    let save = |body: Value| async move {
+        cc.env
+            .call(
+                "PUT",
+                &cc.url(&format!("/policies/{ident}/draft")),
+                Some(&cc.admin.token),
+                &[("Idempotency-Key", sk.as_str()), ("If-Match", "\"1\"")],
+                body,
+            )
+            .await
+    };
+    let mut changed = doc.clone();
+    changed["description"] = json!("saved once");
+    let saved = save(changed.clone()).await;
+    assert_eq!(saved.0, StatusCode::OK, "{}", saved.2);
+    // The site goes away.
+    let mut tx = c.env.owner().await;
+    sqlx::query("DELETE FROM tarantula.sites WHERE id=$1")
+        .bind(&site)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let again = create(doc).await;
+    assert_eq!(
+        (again.0, &again.2["id"]),
+        (StatusCode::CREATED, &first.2["id"]),
+        "{}",
+        again.2
+    );
+    let again = save(changed.clone()).await;
+    assert_eq!(again.0, StatusCode::OK, "{}", again.2);
+    assert_eq!(etag(&again), etag(&saved));
+    // Control: a NEW request that names the site that is gone is still refused.
+    let fresh = c.put_draft(&id, &etag(&saved), changed).await;
+    assert_eq!(fresh.0, StatusCode::NOT_FOUND, "{}", fresh.2);
+}
+
+use tarantula_server::policies::{
+    MAX_ACTIVE_EXCEPTIONS_PER_ORGANIZATION, MAX_POLICIES_PER_ORGANIZATION, MAX_REVISIONS_PER_POLICY,
+};
+
+#[tokio::test]
+async fn an_organization_has_a_provisional_quota_of_policies() {
+    let Some(c) = ctx().await else { return };
+    let admin_id = c.admin.id.clone();
+    let filler = MAX_POLICIES_PER_ORGANIZATION - 1;
+    // All but one place filled straight into the tables (a document that only the database reads).
+    let mut tx = c.env.owner_as(&admin_id).await;
+    for sql in [
+        "INSERT INTO tarantula.policies(organization_id,name,created_by) SELECT $1,'bulk-'||g,$2 FROM generate_series(1,$3::int) g",
+        "INSERT INTO tarantula.policy_state(policy_id,organization_id) SELECT id,organization_id FROM tarantula.policies WHERE organization_id=$1 AND $2::text IS NOT NULL AND $3::bigint IS NOT NULL",
+        "INSERT INTO tarantula.policy_revisions(organization_id,policy_id,revision,status,canonical) SELECT p.organization_id,p.id,1,'draft',convert_to(jsonb_build_object('schema','tarantula.policy/v1','name',p.name,'mode','alert','rules',jsonb_build_array(jsonb_build_object('id','a')))::text,'UTF8') FROM tarantula.policies p WHERE p.organization_id=$1 AND $2::text IS NOT NULL AND $3::bigint IS NOT NULL",
+    ] {
+        sqlx::query(sql)
+            .bind(&c.org)
+            .bind(&admin_id)
+            .bind(filler)
+            .execute(&mut *tx)
+            .await
+            .expect("fill the organization");
+    }
+    tx.commit().await.unwrap();
+    let keyed = key();
+    let last_document = document(&unique_name("last"));
+    let post_last = || async {
+        c.env
+            .call(
+                "POST",
+                &c.url("/policies"),
+                Some(&c.admin.token),
+                &[("Idempotency-Key", keyed.as_str())],
+                last_document.clone(),
+            )
+            .await
+    };
+    let last = post_last().await;
+    assert_eq!(
+        last.0,
+        StatusCode::CREATED,
+        "control: the last place is free: {}",
+        last.2
+    );
+    let over = c.create(document(&unique_name("over"))).await;
+    assert_eq!(
+        (over.0, code(&over)),
+        (StatusCode::CONFLICT, "policy_quota_exceeded"),
+        "{}",
+        over.2
+    );
+    assert_eq!(over.2["limit"], MAX_POLICIES_PER_ORGANIZATION);
+    let id = last.2["id"].as_str().unwrap();
+    let copy = c
+        .send(
+            "POST",
+            &format!("/policies/{id}/duplicate"),
+            &c.admin,
+            &[],
+            json!({"name": unique_name("copy")}),
+        )
+        .await;
+    assert_eq!(
+        (copy.0, code(&copy)),
+        (StatusCode::CONFLICT, "policy_quota_exceeded"),
+        "a copy is a policy"
+    );
+    // What was served stays served: the repetition of the request that took the last place.
+    let replay = post_last().await;
+    assert_eq!(
+        (replay.0, &replay.2["id"]),
+        (StatusCode::CREATED, &last.2["id"]),
+        "{}",
+        replay.2
+    );
+    // Another organization is not affected.
+    let other = c
+        .env
+        .call(
+            "POST",
+            &format!("/api/v1/organizations/{}/policies", c.other_org),
+            Some(&c.other_admin.token),
+            &[("Idempotency-Key", key().as_str())],
+            document(&unique_name("other")),
+        )
+        .await;
+    assert_eq!(other.0, StatusCode::CREATED, "{}", other.2);
+}
+
+#[tokio::test]
+async fn a_policy_has_a_provisional_quota_of_revisions() {
+    let Some(c) = ctx().await else { return };
+    let admin_id = c.admin.id.clone();
+    let id = make(
+        &c.env,
+        &c.org,
+        &admin_id,
+        &unique_name("many"),
+        Seed::Published,
+    )
+    .await;
+    // Revisions 2..=(MAX-1), all published, so that one place is left (the draft).
+    let mut tx = c.env.owner_as(&admin_id).await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DO $$ BEGIN FOR n IN 2..{} LOOP \
+           INSERT INTO tarantula.policy_revisions(organization_id,policy_id,revision,status,canonical) \
+             SELECT organization_id,policy_id,n,'draft',canonical FROM tarantula.policy_revisions WHERE policy_id='{id}' AND revision=1; \
+           UPDATE tarantula.policy_revisions SET status='published' WHERE policy_id='{id}' AND revision=n; \
+           UPDATE tarantula.policy_state SET current_revision=n WHERE policy_id='{id}'; \
+         END LOOP; END $$",
+        MAX_REVISIONS_PER_POLICY - 1
+    )))
+    .execute(&mut *tx)
+    .await
+    .expect("fill the history");
+    tx.commit().await.unwrap();
+    let last = c.restore(&id, 1).await;
+    assert_eq!(
+        last.0,
+        StatusCode::CREATED,
+        "control: the last place is free: {}",
+        last.2
+    );
+    assert_eq!(last.2["draft"]["revision"], MAX_REVISIONS_PER_POLICY);
+    assert_eq!(c.publish(&id, &etag(&last)).await.0, StatusCode::OK);
+    let over = c.restore(&id, 1).await;
+    assert_eq!(
+        (over.0, code(&over)),
+        (StatusCode::CONFLICT, "policy_quota_exceeded"),
+        "{}",
+        over.2
+    );
+    assert_eq!(over.2["limit"], MAX_REVISIONS_PER_POLICY);
+}
+
+#[tokio::test]
+async fn an_organization_has_a_provisional_quota_of_active_exceptions() {
+    let Some(c) = ctx().await else { return };
+    let admin_id = c.admin.id.clone();
+    let id = make(
+        &c.env,
+        &c.org,
+        &admin_id,
+        &unique_name("exceptions"),
+        Seed::Published,
+    )
+    .await;
+    let asset = c.env.asset(&c.org, "active", &[]).await;
+    let mut tx = c.env.owner_as(&admin_id).await;
+    sqlx::query("INSERT INTO tarantula.policy_exceptions(organization_id,policy_id,asset_id,reason,valid_until,created_by) SELECT $1,$2,'bulk-'||g,'r',clock_timestamp()+interval '1 day',$3 FROM generate_series(1,$4::int) g")
+        .bind(&c.org)
+        .bind(&id)
+        .bind(&admin_id)
+        .bind(MAX_ACTIVE_EXCEPTIONS_PER_ORGANIZATION - 1)
+        .execute(&mut *tx)
+        .await
+        .expect("fill the exceptions");
+    tx.commit().await.unwrap();
+    let path = format!("/policies/{id}/exceptions");
+    let body = |reason: &str| json!({"asset_id": asset, "reason": reason, "valid_until_unix_seconds": common::now() as i64 + 3600});
+    let last = c.send("POST", &path, &c.admin, &[], body("last")).await;
+    assert_eq!(
+        last.0,
+        StatusCode::CREATED,
+        "control: the last place is free: {}",
+        last.2
+    );
+    let over = c.send("POST", &path, &c.admin, &[], body("over")).await;
+    assert_eq!(
+        (over.0, code(&over)),
+        (StatusCode::CONFLICT, "policy_quota_exceeded"),
+        "{}",
+        over.2
+    );
+    assert_eq!(over.2["limit"], MAX_ACTIVE_EXCEPTIONS_PER_ORGANIZATION);
+    // Only ACTIVE ones count: revoking one frees a place.
+    let exception = last.2["id"].as_str().unwrap();
+    let revoked = c
+        .send(
+            "DELETE",
+            &format!("{path}/{exception}"),
+            &c.admin,
+            &[],
+            Value::Null,
+        )
+        .await;
+    assert_eq!(revoked.0, StatusCode::OK);
+    let again = c.send("POST", &path, &c.admin, &[], body("again")).await;
+    assert_eq!(again.0, StatusCode::CREATED, "{}", again.2);
 }

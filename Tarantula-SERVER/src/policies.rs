@@ -12,10 +12,11 @@
 //!   reference cannot be checked here: 04-T5 checks it per asset and an asset whose model lacks the
 //!   action is never corrected.
 //! * Nothing secret in a policy: the literal values (exact line texts, parameters, the values a fact is
-//!   compared with) go through the same best-effort scan the Git export uses (`git_export::scan`). A
-//!   regular expression is not scanned (its source is a pattern, not a value), and names, titles and
-//!   descriptions are labels, not values compared with or sent to equipment: a secret typed there, or
-//!   inside a pattern, is NOT detected (a debt, `04-T2-politicas.md`).
+//!   compared with) go through the same best-effort scan the Git export uses (`git_export::scan`). The
+//!   source of a regular expression goes through it too, but only its plain words (a token with a
+//!   metacharacter is a pattern, not a value), so `match: regex` is no way around the scan. Names,
+//!   titles and descriptions are labels, not values compared with or sent to equipment: a secret typed
+//!   there, or written as an escaped pattern, is NOT detected (a debt, `04-T2-politicas.md`).
 //! * What a document names must belong to the organization: a site of another organization is not
 //!   found (`404`), never silently ignored. A model is global (the catalog of the installation), so an
 //!   unknown model is `422 model_not_found`.
@@ -29,6 +30,38 @@ use tarantula_contracts::policy::{self, Policy, PolicyError};
 use tarantula_device_model::{Published, hex, model::Param};
 
 use crate::{git_export::scan, http::Problem};
+
+// Provisional quotas (04-T2 review): provisorio, DEC-015 nao limita ativos, so politicas. There is NO
+// ceiling on assets, only on these records, so that one organization cannot grow the policy tables (and
+// what is saved per request) without bound. They are values to be measured, not capacity, and they are
+// checked by the API under a lock, not by the database. Over a quota the request is
+// `409 policy_quota_exceeded` with the limit, and nothing is dropped.
+/// Policies (active or retired) of one organization. Provisional.
+pub const MAX_POLICIES_PER_ORGANIZATION: i64 = 200;
+/// Revisions (published and draft) of one policy. Provisional.
+pub const MAX_REVISIONS_PER_POLICY: i64 = 500;
+/// Exceptions in force (not revoked, not expired) of one organization. Provisional.
+pub const MAX_ACTIVE_EXCEPTIONS_PER_ORGANIZATION: i64 = 1_000;
+
+/// The quotas an installation runs with: the provisional ones above unless `AppState::with_policy_quotas`
+/// replaces them (the exhaustive authorization matrix makes more policies in one organization than any
+/// real one keeps).
+#[derive(Clone, Copy, Debug)]
+pub struct Quotas {
+    pub policies: i64,
+    pub revisions: i64,
+    pub active_exceptions: i64,
+}
+
+impl Default for Quotas {
+    fn default() -> Self {
+        Self {
+            policies: MAX_POLICIES_PER_ORGANIZATION,
+            revisions: MAX_REVISIONS_PER_POLICY,
+            active_exceptions: MAX_ACTIVE_EXCEPTIONS_PER_ORGANIZATION,
+        }
+    }
+}
 
 // ---------------------------------------------------------------------------------------------
 // Problems
@@ -71,6 +104,92 @@ fn secret_problem(rule: Option<usize>) -> Problem {
         Some(index) => problem.with_counts(&[("rule_index", index as i64)]),
         None => problem,
     }
+}
+
+/// Over a provisional quota: visible, with the limit, never a silent drop (DEC-025).
+fn quota_problem(detail: &'static str, limit: i64) -> Problem {
+    conflict("Quota exceeded", detail, "policy_quota_exceeded").with_counts(&[("limit", limit)])
+}
+
+/// Serializes the creations that count against one quota of the organization; released with the
+/// transaction.
+async fn lock_quota(
+    transaction: &mut Transaction<'_, Postgres>,
+    kind: &str,
+    organization_id: &str,
+) -> Result<(), Problem> {
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
+        .bind(format!("tarantula:policy-quota:{kind}:{organization_id}"))
+        .execute(&mut **transaction)
+        .await
+        .map(|_| ())
+        .map_err(database_problem)
+}
+
+/// A new policy (creating or duplicating) needs a free place in the organization.
+pub(crate) async fn ensure_policy_quota(
+    transaction: &mut Transaction<'_, Postgres>,
+    organization_id: &str,
+    limit: i64,
+) -> Result<(), Problem> {
+    lock_quota(transaction, "policies", organization_id).await?;
+    let used: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM tarantula.policies WHERE organization_id=$1")
+            .bind(organization_id)
+            .fetch_one(&mut **transaction)
+            .await
+            .map_err(database_problem)?;
+    if used >= limit {
+        return Err(quota_problem(
+            "The organization has the most policies it can keep for now.",
+            limit,
+        ));
+    }
+    Ok(())
+}
+
+/// A new revision of a policy (restoring a version). The caller holds the lock of the policy.
+pub(crate) async fn ensure_revision_quota(
+    transaction: &mut Transaction<'_, Postgres>,
+    policy_id: &str,
+    limit: i64,
+) -> Result<(), Problem> {
+    let used: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM tarantula.policy_revisions WHERE policy_id=$1")
+            .bind(policy_id)
+            .fetch_one(&mut **transaction)
+            .await
+            .map_err(database_problem)?;
+    if used >= limit {
+        return Err(quota_problem(
+            "The policy has the most revisions it can keep for now.",
+            limit,
+        ));
+    }
+    Ok(())
+}
+
+/// A new exception: only those in force count (a revoked or expired one is history).
+pub(crate) async fn ensure_exception_quota(
+    transaction: &mut Transaction<'_, Postgres>,
+    organization_id: &str,
+    limit: i64,
+) -> Result<(), Problem> {
+    lock_quota(transaction, "exceptions", organization_id).await?;
+    let used: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM tarantula.policy_exceptions WHERE organization_id=$1 AND revoked_at IS NULL AND valid_until>clock_timestamp()",
+    )
+    .bind(organization_id)
+    .fetch_one(&mut **transaction)
+    .await
+    .map_err(database_problem)?;
+    if used >= limit {
+        return Err(quota_problem(
+            "The organization has the most exceptions in force it can keep for now.",
+            limit,
+        ));
+    }
+    Ok(())
 }
 
 /// Which operation the routine served: a stale draft is `412` when saving (the `If-Match` of the
@@ -148,10 +267,37 @@ pub(crate) fn draft_changed() -> Problem {
 // The document against the world
 // ---------------------------------------------------------------------------------------------
 
-/// The best-effort scan of the literal values (see the header): the first suspicious one refuses.
+/// Characters that make a token of a regular expression a pattern and not a value.
+const REGEX_META: &[char] = &[
+    '\\', '^', '$', '.', '|', '?', '*', '+', '(', ')', '[', ']', '{', '}',
+];
+
+/// The plain words of a regular expression, as a line of text: the anchors at the ends of a word are
+/// dropped and a word that still has a metacharacter is a pattern, not a value, so it is replaced by
+/// the redaction marker the scan already understands (the words around it keep their places: `community
+/// \S+ RO` is not a community called `RO`).
+fn plain_words(source: &str) -> String {
+    source
+        .split_whitespace()
+        .map(|word| match word.trim_matches(['^', '$']) {
+            plain if plain.contains(REGEX_META) => "<redacted>",
+            plain => plain,
+        })
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// The best-effort scan of the literal values and of the plain words of the regular expressions (see
+/// the header): the first suspicious one refuses.
 pub(crate) fn scan_secrets(policy: &Policy) -> Result<(), Problem> {
     for (rule, text) in policy.literals() {
         if scan::scan(text).is_some() {
+            return Err(secret_problem(rule));
+        }
+    }
+    for (rule, source) in policy.regex_sources() {
+        if scan::scan(&plain_words(source)).is_some() {
             return Err(secret_problem(rule));
         }
     }
@@ -377,6 +523,18 @@ pub(crate) fn view(
     Ok((body, etag))
 }
 
+/// What an idempotent mutation saves for its repetition: the view without the documents (they are in the
+/// revisions, once; the repetition answers with the identifiers, the hashes and the version).
+pub(crate) fn without_documents(body: &Value) -> Value {
+    let mut summary = body.clone();
+    for part in ["current", "draft"] {
+        if let Some(Value::Object(revision)) = summary.get_mut(part) {
+            revision.remove("document");
+        }
+    }
+    summary
+}
+
 pub(crate) async fn load_policy(
     transaction: &mut Transaction<'_, Postgres>,
     organization_id: &str,
@@ -492,8 +650,20 @@ mod tests {
             "lines":[{"text":"service password-encryption","match":"exact"}],
             "remediation":{"action":"set","params":{"p":"valor"}}});
         assert!(scan_secrets(&parsed(clean)).is_ok());
-        // A pattern is not a value: it is not scanned (documented limit, not a promise).
+        // A pattern is not a value: only its plain words are scanned, and "enable secret" alone is not
+        // a leak; the same words followed by a plain value are (the regex is no way around the scan).
         let pattern = json!({"id":"a","title":"t","kind":"lines_absent","lines":[{"text":"enable secret \\S+","match":"regex"}]});
         assert!(scan_secrets(&parsed(pattern)).is_ok());
+        for source in [
+            "snmp-server community s3cr3t RO",
+            "^enable secret hunter2hunter2$",
+        ] {
+            let leaking = json!({"id":"a","title":"t","kind":"lines_absent","lines":[{"text":source,"match":"regex"}]});
+            assert!(scan_secrets(&parsed(leaking)).is_err(), "{source}");
+        }
+        assert_eq!(
+            plain_words("^enable\\s+secret \\S+ hunter2$"),
+            "<redacted> <redacted> hunter2"
+        );
     }
 }
