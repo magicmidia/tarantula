@@ -1463,6 +1463,7 @@ pub(crate) async fn mark_started(
     tx: &mut Transaction<'_, Postgres>,
     organization_id: &str,
     job_id: &str,
+    agent_id: &[u8],
 ) -> Result<()> {
     let row: Option<String> = sqlx::query_scalar(
         "SELECT id FROM tarantula.changes WHERE organization_id=$1 AND apply_job_id=$2 FOR UPDATE",
@@ -1475,6 +1476,20 @@ pub(crate) async fn mark_started(
     let Some(change_id) = row else {
         return Err(ChangeError::NotFound);
     };
+    // 04-T7 (review M4): only the AGENT the authorization names starts it, and only while it is issued (a revoked or
+    // foreign one is refused: the AGENT closes it as a refusal).
+    let issued_to_this_agent: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM tarantula.write_authorizations WHERE organization_id=$1 AND change_id=$2 AND state='issued' AND agent_instance_id=$3)",
+    )
+    .bind(organization_id)
+    .bind(&change_id)
+    .bind(agent_id)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|e| db(&e))?;
+    if !issued_to_this_agent {
+        return Err(ChangeError::Refused);
+    }
     transition(
         tx,
         organization_id,

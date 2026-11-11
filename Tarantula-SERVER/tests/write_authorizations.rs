@@ -453,7 +453,13 @@ async fn offline_writing_is_off_by_default_and_the_ceiling_is_the_administrators
         assert_eq!(status, StatusCode::BAD_REQUEST, "{bad}: {body}");
     }
     // A stale or missing If-Match.
-    let (status, _, _) = put_policy(&w, admin, 7, json!({"offline_write_enabled": false})).await;
+    let (status, _, _) = put_policy(
+        &w,
+        admin,
+        7,
+        json!({"offline_write_enabled": false, "ceilings": {}}),
+    )
+    .await;
     assert_eq!(status, StatusCode::PRECONDITION_FAILED);
     // Turning it ON needs a fresh code: none and a wrong one are refused, the right one is accepted.
     let (status, _, _) = put_policy(&w, admin, 1, on.clone()).await;
@@ -472,7 +478,7 @@ async fn offline_writing_is_off_by_default_and_the_ceiling_is_the_administrators
         "nothing was written by a refused request"
     );
     let mut with_code = on.clone();
-    with_code["totp_code"] = json!(World::code(admin, 1));
+    with_code["totp_code"] = json!(World::code(admin, -1));
     let (status, headers, body) = put_policy(&w, admin, 1, with_code).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(headers["etag"], "\"1\"");
@@ -532,8 +538,51 @@ async fn offline_writing_is_off_by_default_and_the_ceiling_is_the_administrators
     assert_eq!(status, StatusCode::OK, "{body}");
     let online = authorization_of(&w, &change2).await.unwrap();
     assert!(!online.3 && (1..=900).contains(&(online.5 - online.4)));
+    // A ceiling IN FORCE that grows, with offline writing on, needs a fresh code too (0 -> more is growth); nothing changes without it.
+    let grow = json!({"offline_write_enabled": true, "ceilings": {"manual": 3600}});
+    let (status, _, _) = put_policy(&w, admin, 2, grow.clone()).await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (_, _, unchanged) = w
+        .http(admin, "GET", "/write-policy", &[], Value::Null)
+        .await;
+    assert_eq!(unchanged["effective_ceilings"]["manual"], 0);
+    let mut grow_code = grow.clone();
+    grow_code["totp_code"] = json!(World::code(admin, 0));
+    let (status, _, body) = put_policy(&w, admin, 2, grow_code).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Control: lowering it again, or keeping it, needs none.
+    let (status, _, body) = put_policy(
+        &w,
+        admin,
+        3,
+        json!({"offline_write_enabled": true, "ceilings": {"manual": 1800}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // The default counts as what is in force: from a ceiling below the default back to "default" is growth.
+    let (status, _, _) = put_policy(
+        &w,
+        admin,
+        4,
+        json!({"offline_write_enabled": true, "ceilings": {}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    // `ceilings` is required: a body without it never resets them.
+    let (status, _, _) = put_policy(&w, admin, 4, json!({"offline_write_enabled": true})).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+    let (_, _, unchanged) = w
+        .http(admin, "GET", "/write-policy", &[], Value::Null)
+        .await;
+    assert_eq!(unchanged["effective_ceilings"]["manual"], 1800);
     // Turning it OFF needs no code.
-    let (status, _, body) = put_policy(&w, admin, 2, json!({"offline_write_enabled": false})).await;
+    let (status, _, body) = put_policy(
+        &w,
+        admin,
+        4,
+        json!({"offline_write_enabled": false, "ceilings": {"manual": 1800}}),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["offline_write_enabled"], false);
 }
@@ -1246,16 +1295,58 @@ async fn a_report_after_the_authorization_expired_is_registered_and_reopens_noth
     );
 }
 
+/// The report routine called by hand in the SYSTEM context (organization only, no person), as the dispatch does.
+async fn report_routine(
+    w: &World,
+    change: &str,
+    authorization: &[u8],
+    agent: &[u8],
+    outcome: &str,
+) -> Result<String, String> {
+    let mut tx = w.lab.env.db.runtime.begin().await.expect("transaction");
+    sqlx::query("SELECT set_config('tarantula.organization_id',$1,true)")
+        .bind(w.org())
+        .execute(&mut *tx)
+        .await
+        .expect("context");
+    sqlx::query_scalar(
+        "SELECT tarantula.write_authorization_report($1,$2,$3,$4,$5,false,'trusted')",
+    )
+    .bind(w.org())
+    .bind(change)
+    .bind(authorization)
+    .bind(agent)
+    .bind(outcome)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|error| error.to_string())
+}
+
 #[tokio::test]
-async fn only_the_agent_the_authorization_names_can_report_against_it() {
+async fn a_change_job_goes_only_to_the_agent_its_authorization_names_and_only_while_it_is_issued() {
     let Some(w) = signed().await else { return };
     let asset = w.asset().await;
-    let (change, job) = w.prepared(&asset, vlan()).await;
-    let (id, ..) = authorization_of(&w, &change).await.unwrap();
-    // A second AGENT of the same organization starts to serve the asset AFTER the authorization named the first: it
-    // can take the job (the dispatch hands it to whoever serves the asset) but not report against the authorization.
+    let (change, digest) = w.request(&w.lab.operator, &asset, vlan()).await;
+    let (status, body) = confirm_with(&w, &w.lab.operator, &change, &digest, json!({})).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    w.finish_collection(&asset, GOOD, &[("mode", json!("a"))])
+        .await;
+    // Between the confirmation and the preparation the asset moves to another AGENT of the organization.
     let second = w.lab.env.agent(w.org()).await;
     serve_asset(&w.lab.env, w.org(), &second, &asset, &w.grantor.id).await;
+    let mut tx = w.lab.env.owner().await;
+    sqlx::query("UPDATE tarantula.agent_status_schedules SET status='revoked' WHERE agent_instance_id=$1 AND asset_id=$2")
+        .bind(&w.lab.agent)
+        .bind(&asset)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    changes::advance(&w.lab.env.db.runtime, w.org(), &change)
+        .await
+        .expect("advance");
+    let job = w.apply_job(&change).await.expect("prepared");
+    // The AGENT that serves it now is not the one the authorization names: it is handed nothing, and nobody is.
     let session = dispatch::AgentSession {
         agent_id: &second,
         epoch: 1,
@@ -1263,49 +1354,417 @@ async fn only_the_agent_the_authorization_names_can_report_against_it() {
     let offers = dispatch::poll(&w.lab.env.db.runtime, &w.config, &session, w.org(), 8)
         .await
         .expect("poll");
-    let offer = offers
-        .into_iter()
-        .find(|offer| offer.job_id == job)
-        .expect("the other AGENT is handed the job");
+    assert!(offers.iter().all(|offer| offer.job_id != job), "{offers:?}");
+    assert_eq!(w.job_state(&job).await.0, "accepted");
+    // Control: the named AGENT, serving the asset again, is handed it (with the envelope that names it).
+    serve_asset(&w.lab.env, w.org(), &w.lab.agent, &asset, &w.grantor.id).await;
+    let offer = handed_out(&w, &job).await;
+
+    // A revocation that does not go through the cancellation of the change reaches the AGENT at its start.
+    let mut tx = w.lab.env.owner().await;
+    sqlx::query("UPDATE tarantula.write_authorizations SET state='revoked',revoked_code='agent_revoked' WHERE change_id=$1")
+        .bind(&change)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
     assert!(matches!(
-        dispatch::start(
-            &w.lab.env.db.runtime,
-            &w.config,
-            &session,
-            w.org(),
-            &job,
-            offer.fencing_token
-        )
-        .await,
+        w.start(&job, offer.fencing_token).await,
+        Reply::CancelRequested
+    ));
+    assert_eq!(w.state(&change).await.0, "prepared");
+    // ...and the database refuses the start by hand without an issued authorization.
+    let mut tx = w.lab.env.owner().await;
+    let error = sqlx::query("UPDATE tarantula.changes SET state='started' WHERE id=$1")
+        .bind(&change)
+        .execute(&mut *tx)
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("a start needs an issued authorization"),
+        "{error}"
+    );
+    // The refusal the AGENT reports closes it.
+    let (id, ..) = authorization_of(&w, &change).await.unwrap();
+    let refused = report_for(&job, &change, &asset, "refused", false, &id, "trusted");
+    assert!(matches!(
+        w.finish(&job, offer.fencing_token, Outcome::Failed, Some(&refused))
+            .await,
         Reply::Ok { .. }
     ));
-    let payload = report_for(&job, &change, &asset, "applied", false, &id, "trusted");
-    let finish = |outcome| dispatch::Finish {
-        outcome,
-        code: "x",
-        report: Some(&payload),
-    };
+    assert_eq!(w.state(&change).await.0, "failed");
+
+    // Control: with the authorization issued to the AGENT that starts, the start is accepted.
+    let asset2 = w.asset().await;
+    let (change2, job2) = w.prepared(&asset2, vlan()).await;
+    let offer2 = handed_out(&w, &job2).await;
     assert!(matches!(
-        dispatch::finish(
-            &w.lab.env.db.runtime,
-            &w.config,
-            &session,
-            w.org(),
-            &job,
-            offer.fencing_token,
-            &finish(Outcome::Completed)
-        )
-        .await,
-        Reply::Rejected
+        w.start(&job2, offer2.fencing_token).await,
+        Reply::Ok { .. }
     ));
-    assert_eq!(w.state(&change).await.0, "started");
-    assert!(reports_of(&w, &change).await.is_empty());
+    assert_eq!(w.state(&change2).await.0, "started");
+}
+
+#[tokio::test]
+async fn the_report_routine_is_the_systems_and_checks_the_agent_and_that_something_was_issued() {
+    let Some(w) = signed().await else { return };
+    let asset = w.asset().await;
+    let (change, job) = w.prepared(&asset, vlan()).await;
+    let (id, ..) = authorization_of(&w, &change).await.unwrap();
+    let id_bytes: Vec<u8> = (0..16)
+        .map(|i| u8::from_str_radix(&id[i * 2..i * 2 + 2], 16).unwrap())
+        .collect();
+    // Only the AGENT the authorization names (the dispatch cannot hand it to another, the routine does not trust that).
+    let second = w.lab.env.agent(w.org()).await;
+    assert_eq!(
+        report_routine(&w, &change, &id_bytes, &second, "applied").await,
+        Ok("mismatch".to_owned())
+    );
+    // A session with a person in it is not an AGENT's.
+    let mut tx = w.lab.env.runtime_tx(&w.lab.operator, false, w.org()).await;
+    let error = sqlx::query_scalar::<_, String>(
+        "SELECT tarantula.write_authorization_report($1,$2,$3,$4,'applied',false,'trusted')",
+    )
+    .bind(w.org())
+    .bind(&change)
+    .bind(&id_bytes)
+    .bind(&w.lab.agent)
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("not made in the session of a person"),
+        "{error}"
+    );
+    drop(tx);
+    // Control: the named AGENT, in the system context, is recorded.
+    assert_eq!(
+        report_routine(&w, &change, &id_bytes, &w.lab.agent, "applied").await,
+        Ok("recorded".to_owned())
+    );
+    let _ = job;
+
+    // A change with NO authorization on record: work reported against it is refused; a refusal (no effect) is taken.
+    let bare = World::new().await.expect("a world without a signer");
+    let asset3 = bare.asset().await;
+    let (change3, digest3) = bare.request(&bare.lab.operator, &asset3, vlan()).await;
+    bare.confirm_core(&change3, &digest3, false)
+        .await
+        .expect("confirm");
+    assert_eq!(
+        report_routine(&bare, &change3, &[0; 16], &bare.lab.agent, "applied").await,
+        Ok("mismatch".to_owned()),
+        "work without an authorization on record"
+    );
+    assert_eq!(
+        report_routine(&bare, &change3, &[0; 16], &bare.lab.agent, "refused").await,
+        Ok("none".to_owned()),
+        "control: a refusal without effect is taken"
+    );
+}
+
+#[tokio::test]
+async fn only_the_person_who_confirmed_issues_the_authorization() {
+    let Some(w) = World::new().await else { return };
+    let asset = w.asset().await;
+    let (change, digest) = w.request(&w.lab.operator, &asset, vlan()).await;
+    w.confirm_core(&change, &digest, false)
+        .await
+        .expect("confirm");
+    // The administrator of the organization is not the person who confirmed.
+    let other = issue_as(&w, &w.lab.admin, &change, w.lab.agent.clone())
+        .await
+        .unwrap_err();
+    assert!(other.contains("write_authorization: scope"), "{other}");
+    issue_as(&w, &w.lab.operator, &change, w.lab.agent.clone())
+        .await
+        .expect("control: whoever confirmed");
+}
+
+#[tokio::test]
+async fn turning_offline_writing_off_revokes_what_was_not_delivered_and_stops_the_dispatch() {
+    let Some(w) = signed().await else { return };
+    let admin = &w.lab.admin;
+    // The organization turns offline writing on.
+    let (status, _, body) = put_policy(
+        &w,
+        admin,
+        1,
+        json!({"offline_write_enabled": true, "ceilings": {}, "totp_code": World::code(admin, -1)}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // Three changes: A offline and DELIVERED, B offline and not delivered, C online and not delivered. (Every collection
+    // of a snapshot polls, which would hand out a job that already exists: B and C are advanced last, together.)
+    let confirmed = |offline: bool| {
+        let w = &w;
+        async move {
+            let asset = w.asset().await;
+            let (change, digest) = w.request(&w.lab.operator, &asset, vlan()).await;
+            let extra = if offline {
+                json!({"allow_offline": true})
+            } else {
+                json!({})
+            };
+            let (status, body) = confirm_with(w, &w.lab.operator, &change, &digest, extra).await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            w.finish_collection(&asset, GOOD, &[("mode", json!("a"))])
+                .await;
+            change
+        }
+    };
+    let advance = |change: String| {
+        let w = &w;
+        async move {
+            changes::advance(&w.lab.env.db.runtime, w.org(), &change)
+                .await
+                .expect("advance");
+            let job = w.apply_job(&change).await.expect("prepared");
+            (change, job)
+        }
+    };
+    let (a, job_a) = advance(confirmed(true).await).await;
+    let offer_a = handed_out(&w, &job_a).await;
+    let b_change = confirmed(true).await;
+    let c_change = confirmed(false).await;
+    let (b, job_b) = advance(b_change).await;
+    let (c, job_c) = advance(c_change).await;
+    assert_eq!(authorization_of(&w, &b).await.unwrap().1, "issued");
+    // Off: no code needed. What no AGENT holds yet and is offline is revoked, with the reason; the rest is untouched.
+    let (status, _, body) = put_policy(
+        &w,
+        admin,
+        1,
+        json!({"offline_write_enabled": false, "ceilings": {}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let revoked = authorization_of(&w, &b).await.unwrap();
+    assert_eq!(
+        (revoked.1.as_str(), revoked.2.as_deref()),
+        ("revoked", Some("offline_disabled"))
+    );
+    assert_eq!(
+        authorization_of(&w, &a).await.unwrap().1,
+        "issued",
+        "what an AGENT already holds is limited by its validity only"
+    );
+    assert_eq!(
+        authorization_of(&w, &c).await.unwrap().1,
+        "issued",
+        "an online one is not touched"
+    );
+    // The dispatch hands out C (control) and not B; A's AGENT may still start (it holds the envelope).
+    let offers = w.poll().await.expect("poll");
+    assert!(offers.iter().any(|offer| offer.job_id == job_c));
+    assert!(offers.iter().all(|offer| offer.job_id != job_b));
+    assert!(matches!(
+        w.start(&job_a, offer_a.fencing_token).await,
+        Reply::Ok { .. }
+    ));
+}
+
+#[tokio::test]
+async fn the_dispatch_alone_does_not_hand_out_an_offline_change_while_the_policy_is_off() {
+    let Some(w) = signed().await else { return };
+    let mut tx = w.lab.env.owner().await;
+    sqlx::query("INSERT INTO tarantula.write_policy(organization_id,offline_write_enabled) VALUES ($1,true)")
+        .bind(w.org())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let asset = w.asset().await;
+    let (change, digest) = w.request(&w.lab.operator, &asset, vlan()).await;
+    let (status, body) = confirm_with(
+        &w,
+        &w.lab.operator,
+        &change,
+        &digest,
+        json!({"allow_offline": true}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    w.finish_collection(&asset, GOOD, &[("mode", json!("a"))])
+        .await;
+    changes::advance(&w.lab.env.db.runtime, w.org(), &change)
+        .await
+        .expect("advance");
+    let job = w.apply_job(&change).await.expect("prepared");
+    // The policy goes off WITHOUT the revocation (the trigger is off in this transaction): the dispatch is the other layer.
+    let mut tx = w.lab.env.owner().await;
+    sqlx::query("ALTER TABLE tarantula.write_policy DISABLE TRIGGER write_policy_switched_off")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query(
+        "UPDATE tarantula.write_policy SET offline_write_enabled=false WHERE organization_id=$1",
+    )
+    .bind(w.org())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    assert!(
+        !w.poll_in(&mut tx, &job).await,
+        "an offline change is not handed out while the organization keeps offline writing off"
+    );
+    // Control: with the policy on again the same job is handed out.
+    sqlx::query(
+        "UPDATE tarantula.write_policy SET offline_write_enabled=true WHERE organization_id=$1",
+    )
+    .bind(w.org())
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    assert!(w.poll_in(&mut tx, &job).await);
+    tx.rollback().await.unwrap();
+}
+
+impl World {
+    /// Whether `dispatch_candidates` lists `job` for the lab's AGENT, inside a transaction that sees the owner's edits.
+    async fn poll_in(
+        &self,
+        tx: &mut sqlx::Transaction<'static, sqlx::Postgres>,
+        job: &str,
+    ) -> bool {
+        sqlx::query("SELECT set_config('tarantula.organization_id',$1,true)")
+            .bind(self.org())
+            .execute(&mut **tx)
+            .await
+            .unwrap();
+        let rows: Vec<String> =
+            sqlx::query_scalar("SELECT job_id FROM tarantula.dispatch_candidates($1,1,$2,16)")
+                .bind(&self.lab.agent)
+                .bind(self.org())
+                .fetch_all(&mut **tx)
+                .await
+                .unwrap();
+        rows.iter().any(|candidate| candidate == job)
+    }
+}
+
+#[tokio::test]
+async fn a_suspended_organization_fails_closed_end_to_end() {
+    let Some(w) = signed().await else { return };
+    let asset = w.asset().await;
+    let (change, job) = w.prepared(&asset, vlan()).await;
+    w.lab.env.set_org_status(w.org(), "suspended").await;
+    // Not handed out (DEC-071 does not cover writing to equipment), and the authorization is not revoked by it.
+    let offers = w.poll().await;
+    assert!(
+        offers.map_or(true, |offers| offers
+            .iter()
+            .all(|offer| offer.job_id != job)),
+        "a suspended organization is handed no write"
+    );
+    assert_eq!(w.job_state(&job).await.0, "accepted");
     assert_eq!(authorization_of(&w, &change).await.unwrap().1, "issued");
+    // Control: active again, the same job is handed out.
+    w.lab.env.set_org_status(w.org(), "active").await;
+    handed_out(&w, &job).await;
+}
+
+#[tokio::test]
+async fn the_first_write_policy_of_two_writers_is_a_412_not_a_503() {
+    let Some(w) = signed().await else { return };
+    // Another writer inserted the first row and has not committed: the PUT waits on it and finds the row.
+    let mut tx = w.lab.env.owner().await;
+    sqlx::query("INSERT INTO tarantula.write_policy(organization_id,offline_write_enabled) VALUES ($1,false)")
+        .bind(w.org())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let app = w.app.clone();
+    let (token, org) = (w.lab.admin.token.clone(), w.org().to_owned());
+    let put = tokio::spawn(async move {
+        org_fixture::call_on(
+            &app,
+            "PUT",
+            &format!("/api/v1/organizations/{org}/write-policy"),
+            Some(&token),
+            &[("If-Match", "\"1\"")],
+            json!({"offline_write_enabled": false, "ceilings": {}}),
+        )
+        .await
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(!put.is_finished(), "the second writer waits for the first");
+    tx.commit().await.unwrap();
+    let (status, _, body) = put.await.unwrap();
+    assert_eq!(status, StatusCode::PRECONDITION_FAILED, "{body}");
+}
+
+#[tokio::test]
+async fn a_switch_off_that_races_an_issuance_waits_for_it_and_revokes_what_it_issued() {
+    let Some(w) = World::new().await else { return };
+    let mut tx = w.lab.env.owner().await;
+    sqlx::query("INSERT INTO tarantula.write_policy(organization_id,offline_write_enabled) VALUES ($1,true)")
+        .bind(w.org())
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let asset = w.asset().await;
+    let (change, digest) = w.request(&w.lab.operator, &asset, vlan()).await;
+    w.confirm_core(&change, &digest, true)
+        .await
+        .expect("confirm offline");
+    let (issued, until): (i64, i64) = sqlx::query_as("SELECT floor(extract(epoch FROM authorized_at))::bigint,floor(extract(epoch FROM authorized_until))::bigint FROM tarantula.changes WHERE id=$1")
+        .bind(&change)
+        .fetch_one(&mut *w.lab.env.owner().await)
+        .await
+        .unwrap();
+    // The issuance (not yet committed) holds the policy row...
+    let mut issuing = w.lab.env.runtime_tx(&w.lab.operator, false, w.org()).await;
+    sqlx::query("SELECT tarantula.write_authorization_issue($1,$2,$3,$4,$5,$6,$7,$8)")
+        .bind(w.org())
+        .bind(&change)
+        .bind(random_bytes(16))
+        .bind(&w.lab.agent)
+        .bind(issued)
+        .bind(issued)
+        .bind(until)
+        .bind(b"envelope".as_slice())
+        .execute(&mut *issuing)
+        .await
+        .expect("issue");
+    // ...so a concurrent switch-off waits for it, instead of finishing before the commit and missing the new row.
+    let db = w.lab.env.db.migration.clone();
+    let org = w.org().to_owned();
+    let off = tokio::spawn(async move {
+        let mut tx = db.begin().await.unwrap();
+        sqlx::query("SELECT set_config('tarantula.global_administrator','true',true)")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE tarantula.write_policy SET offline_write_enabled=false WHERE organization_id=$1")
+            .bind(&org)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    });
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert!(!off.is_finished(), "the switch-off waits for the issuance");
+    issuing.commit().await.unwrap();
+    off.await.unwrap();
+    let row = authorization_of(&w, &change).await.expect("issued");
+    assert_eq!(
+        (row.1.as_str(), row.2.as_deref()),
+        ("revoked", Some("offline_disabled"))
+    );
 }
 
 /// The routine of the issuance called by hand (a transaction that is rolled back), for the AGENT given.
 async fn issue_by_hand(w: &World, change: &str, agent: Vec<u8>) -> Result<(), String> {
-    let mut tx = w.lab.env.runtime_tx(&w.lab.operator, false, w.org()).await;
+    issue_as(w, &w.lab.operator, change, agent).await
+}
+
+/// The same, as `who`.
+async fn issue_as(w: &World, who: &Person, change: &str, agent: Vec<u8>) -> Result<(), String> {
+    let mut tx = w.lab.env.runtime_tx(who, false, w.org()).await;
     let now = common::now() as i64;
     sqlx::query("SELECT tarantula.write_authorization_issue($1,$2,$3,$4,$5,$6,$7,$8)")
         .bind(w.org())

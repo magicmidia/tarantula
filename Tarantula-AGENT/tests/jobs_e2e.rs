@@ -2222,6 +2222,28 @@ async fn prepared_change(
     published: &Published,
     offline_ok: bool,
 ) -> Prepared {
+    prepared_change_over(
+        world,
+        organization,
+        asset,
+        published,
+        offline_ok,
+        [6_u8; 16],
+        json!({"id": "10"}),
+    )
+    .await
+}
+
+/// The same, over the version `base` (the one the preview was computed over) and with the parameters `params`.
+async fn prepared_change_over(
+    world: &World,
+    organization: &str,
+    asset: &str,
+    published: &Published,
+    offline_ok: bool,
+    base: [u8; 16],
+    params: serde_json::Value,
+) -> Prepared {
     let model = published.sha256;
     let mut tx = world.db.migration.begin().await.unwrap();
     sqlx::query("SELECT set_config('tarantula.user_id',$1,true),set_config('tarantula.organization_id',$2,true)")
@@ -2258,7 +2280,7 @@ async fn prepared_change(
     sqlx::query("INSERT INTO tarantula.change_steps_def(organization_id,change_id,ord,action,params) VALUES ($1,$2,1,'set_vlan',$3)")
         .bind(organization)
         .bind(&change)
-        .bind(json!({"id": "10"}))
+        .bind(&params)
         .execute(&mut *tx)
         .await
         .unwrap();
@@ -2268,7 +2290,7 @@ async fn prepared_change(
         .bind(&world.user)
         .bind(offline_ok)
         .bind([5_u8; 32].as_slice())
-        .bind([6_u8; 16].as_slice())
+        .bind(base.as_slice())
         .bind(&collection)
         .execute(&mut *tx)
         .await
@@ -2282,7 +2304,7 @@ async fn prepared_change(
         .unwrap();
     let payload = json!({
         "kind": "change.apply", "change_id": change, "model_sha256": hex(&model), "transport": "telnet",
-        "steps": [{"action": "set_vlan", "params": {"id": "10"}}],
+        "steps": [{"action": "set_vlan", "params": params}],
     });
     let job: String = sqlx::query_scalar("INSERT INTO tarantula.jobs(organization_id,kind,payload,asset_id,authorized_until) SELECT $1,'change.apply',$2,$3,authorized_until FROM tarantula.changes WHERE organization_id=$1 AND id=$4 RETURNING id")
         .bind(organization)
@@ -2349,6 +2371,7 @@ async fn authorize_change(
     spec.not_before = at - 10;
     spec.valid_until = at + 900;
     adjust(&mut spec);
+    record_authorization(world, &prepared.change, &spec.id, offline_ok).await;
     sqlx::query(
         "UPDATE tarantula.changes SET write_authorization=$3 WHERE organization_id=$1 AND id=$2",
     )
@@ -2359,6 +2382,26 @@ async fn authorize_change(
     .await
     .unwrap();
     spec
+}
+
+/// The row of the authorization the SERVER keeps (what `write_authorizations::issue` writes with the signed bytes): the
+/// dispatch hands the job out only against it, in the name of this AGENT, and the report names its id (04-T7 review).
+async fn record_authorization(world: &World, change: &str, id: &[u8; 16], offline_ok: bool) {
+    if offline_ok {
+        sqlx::query("INSERT INTO tarantula.write_policy(organization_id,offline_write_enabled) VALUES ($1,true) ON CONFLICT (organization_id) DO UPDATE SET offline_write_enabled=true")
+            .bind(&world.org)
+            .execute(&world.db.migration)
+            .await
+            .unwrap();
+    }
+    sqlx::query("INSERT INTO tarantula.write_authorizations(id,organization_id,change_id,asset_id,agent_instance_id,origin,authorized_by,action_type,offline_ok,issued_at,not_before,valid_until) SELECT $3,c.organization_id,c.id,c.asset_id,$4,c.origin,c.authorized_by,c.action_type,c.offline_ok,now()-interval '1 second',now()-interval '1 second',now()+interval '10 minutes' FROM tarantula.changes c WHERE c.organization_id=$1 AND c.id=$2")
+        .bind(&world.org)
+        .bind(change)
+        .bind(id.as_slice())
+        .bind(world.agent_id.as_slice())
+        .execute(&world.db.migration)
+        .await
+        .expect("the row of the authorization");
 }
 
 /// The clock of the AGENT of these tests: proven time like `clock_at(0)`, plus two hooks. It tells whether a session
@@ -2856,4 +2899,300 @@ async fn the_server_takes_every_outcome_with_the_frame_that_goes_with_it() {
         );
         world.shutdown().await;
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// 04-T7 (review 8a-c): the authorization the SERVER really issues, through the real session
+// ---------------------------------------------------------------------------------------------
+
+/// A version of the configuration as the SERVER records it (three representations and their hashes) whose normalized
+/// hash is the one the AGENT computes from the device: what the preview was over, so that `issue` has a base to sign.
+async fn recorded_version(
+    world: &World,
+    asset: &str,
+    model: &[u8; 32],
+    normalized: [u8; 32],
+) -> [u8; 16] {
+    let fresh = || -> [u8; 16] {
+        digest(&SHA256, random_hex().as_bytes()).as_ref()[..16]
+            .try_into()
+            .unwrap()
+    };
+    let mut ids = Vec::new();
+    for (representation, sha) in [
+        ("raw", [1_u8; 32]),
+        ("normalized", normalized),
+        ("sanitized", [3_u8; 32]),
+    ] {
+        let id = fresh();
+        sqlx::query("INSERT INTO tarantula.config_artifacts(id,organization_id,asset_id,representation,sha256,size_bytes) VALUES ($1,$2,$3,$4,$5,10)")
+            .bind(id.as_slice())
+            .bind(&world.org)
+            .bind(asset)
+            .bind(representation)
+            .bind(sha.as_slice())
+            .execute(&world.db.migration)
+            .await
+            .expect("artifact");
+        ids.push(id);
+    }
+    let version = fresh();
+    sqlx::query("INSERT INTO tarantula.config_versions(id,organization_id,asset_id,sequence_number,observed_at,device_model_sha256,raw_artifact_id,normalized_artifact_id,sanitized_artifact_id,raw_sha256,normalized_sha256,sanitized_sha256,logical_bytes) VALUES ($1,$2,$3,1,clock_timestamp(),$4,$5,$6,$7,$8,$9,$10,30)")
+        .bind(version.as_slice())
+        .bind(&world.org)
+        .bind(asset)
+        .bind(model.as_slice())
+        .bind(ids[0].as_slice())
+        .bind(ids[1].as_slice())
+        .bind(ids[2].as_slice())
+        .bind([1_u8; 32].as_slice())
+        .bind(normalized.as_slice())
+        .bind([3_u8; 32].as_slice())
+        .execute(&world.db.migration)
+        .await
+        .expect("version");
+    version
+}
+
+/// A change over a real base, with the authorization issued by `write_authorizations::issue` (not a fixture): the person
+/// who confirmed it is the one in the context, the window is the 10 minutes asked for.
+async fn issued_change(
+    world: &World,
+    lab: &DeviceLab,
+    params: serde_json::Value,
+) -> (Prepared, String) {
+    let (asset, published) = change_asset(world, &world.org, lab).await;
+    let mut collector = Collector::new(
+        &published,
+        change_support::SimTransport::new(&lab.device),
+        collector_support::credentials(),
+        collector_support::config(),
+    )
+    .unwrap();
+    let base = collector.run_flow("config").await.unwrap();
+    let version = recorded_version(
+        world,
+        &asset,
+        &published.sha256,
+        tarantula_device_model::sha256(base.captures[0].normalized.as_bytes()),
+    )
+    .await;
+    let prepared = prepared_change_over(
+        world, &world.org, &asset, &published, false, version, params,
+    )
+    .await;
+    let signer = tarantula_server::write_authorizations::WriteSigner::new(
+        PackageSigner::from_seed(&[SEED; 32]).unwrap(),
+    );
+    let mut tx = world.db.migration.begin().await.unwrap();
+    sqlx::query("SELECT set_config('tarantula.user_id',$1,true),set_config('tarantula.organization_id',$2,true)")
+        .bind(&world.user)
+        .bind(&world.org)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tarantula_server::write_authorizations::issue(
+        &mut tx,
+        &signer,
+        &world.org,
+        &prepared.change,
+        now(),
+        now() + 600,
+    )
+    .await
+    .expect("the SERVER issues the authorization");
+    tx.commit().await.unwrap();
+    (prepared, asset)
+}
+
+async fn authorization_row(world: &World, change: &str) -> (String, String) {
+    sqlx::query_as(
+        "SELECT encode(id,'hex'),state FROM tarantula.write_authorizations WHERE change_id=$1",
+    )
+    .bind(change)
+    .fetch_one(&world.db.migration)
+    .await
+    .unwrap()
+}
+
+async fn authorization_reports(world: &World, change: &str) -> Vec<(String, String, bool)> {
+    sqlx::query_as("SELECT outcome,state_at_arrival,late_unverified FROM tarantula.write_authorization_reports WHERE change_id=$1 ORDER BY received_at")
+        .bind(change)
+        .fetch_all(&world.db.migration)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn the_authorization_the_server_issues_runs_through_the_real_session_and_the_agent_takes_it()
+{
+    let Some(world) = world(test_dispatch()).await else {
+        return;
+    };
+    let lab = change_support::lab(change_support::device()).await;
+    // An integer and a text with `{}` as parameters: they travel by `jobs.payload` and `JobAssignment.change_steps`
+    // (the SERVER renders the digest it signs from them, the AGENT recomputes it from what it was handed).
+    let (prepared, _asset) = issued_change(&world, &lab, json!({"id": "10", "text": "a{b}"})).await;
+    let (id, state) = authorization_row(&world, &prepared.change).await;
+    assert_eq!(state, "issued");
+    let (agent, _probe, _log) = change_agent(&world, Duration::from_secs(1)).await;
+    // Session 1: the job is handed out with the envelope `issue` signed; the AGENT verifies it (signature, scope,
+    // model, digest, base, time), the SERVER answers the start, and the write runs.
+    agent.sync(&world).await;
+    assert_eq!(change_state(&world, &prepared.change).await.0, "started");
+    let done = final_intent(&agent, &prepared.change).await;
+    assert_eq!(done.state, IntentState::Done, "{:?}", done.refusal_code);
+    let result = parse_report(done.report.as_deref().unwrap()).unwrap();
+    assert_eq!(result.outcome, Outcome::Applied);
+    assert_eq!(
+        result.authorization_id, id,
+        "the AGENT reports the id the SERVER issued"
+    );
+    assert_eq!(writes(&lab), 4);
+    assert!(lab.device.lock().unwrap().vlans.contains(&10));
+    // Session 2: the SERVER takes the report: the authorization is used once, the report is on record.
+    agent.sync(&world).await;
+    assert_eq!(change_state(&world, &prepared.change).await.0, "verifying");
+    assert_eq!(authorization_row(&world, &prepared.change).await.1, "used");
+    assert_eq!(
+        authorization_reports(&world, &prepared.change).await,
+        vec![("applied".to_owned(), "issued".to_owned(), false)]
+    );
+    // Nothing is written twice.
+    agent.sync(&world).await;
+    assert_eq!(writes(&lab), 4);
+    world.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_refusal_of_the_agent_is_taken_by_the_server_with_the_id_and_with_zeros() {
+    // With the id: the equipment changed after the preview, the AGENT refuses the authorization it verified.
+    let Some(world) = world(test_dispatch()).await else {
+        return;
+    };
+    let lab = change_support::lab(change_support::device()).await;
+    let (prepared, _asset) = issued_change(&world, &lab, json!({"id": "10", "text": "x"})).await;
+    let (id, _) = authorization_row(&world, &prepared.change).await;
+    lab.device.lock().unwrap().vlans.insert(99);
+    let (agent, _probe, _log) = change_agent(&world, Duration::from_secs(1)).await;
+    agent.sync(&world).await;
+    let refused = final_intent(&agent, &prepared.change).await;
+    assert_eq!(refused.state, IntentState::Refused);
+    assert_eq!(refused.refusal_code.as_deref(), Some("precondition_failed"));
+    let result = parse_report(refused.report.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        result.authorization_id, id,
+        "a verified authorization is named"
+    );
+    agent.sync(&world).await;
+    assert_eq!(
+        change_state(&world, &prepared.change).await,
+        ("failed".to_owned(), Some("precondition_failed".to_owned()))
+    );
+    assert_eq!(job_state(&world, &prepared.job).await, "failed");
+    assert_eq!(
+        authorization_reports(&world, &prepared.change).await,
+        vec![("refused".to_owned(), "issued".to_owned(), false)]
+    );
+    assert_eq!(writes(&lab), 0);
+    world.shutdown().await;
+
+    // With zeros: an authorization the AGENT cannot verify (signed with another key) names no id; the SERVER takes the
+    // refusal all the same and closes the change; nothing is recorded against an authorization nobody verified.
+    let Some(world) = world_again().await else {
+        return;
+    };
+    let s = setup(&world, change_support::device(), false, |spec| {
+        spec.seed = 0x99;
+    })
+    .await;
+    let (agent, _probe, _log) = change_agent(&world, Duration::from_secs(1)).await;
+    agent.sync(&world).await;
+    let refused = final_intent(&agent, &s.prepared.change).await;
+    assert_eq!(refused.refusal_code.as_deref(), Some("not_authorized"));
+    let result = parse_report(refused.report.as_deref().unwrap()).unwrap();
+    assert_eq!(result.authorization_id, "0".repeat(32));
+    agent.sync(&world).await;
+    assert_eq!(
+        change_state(&world, &s.prepared.change).await,
+        ("failed".to_owned(), Some("not_authorized".to_owned()))
+    );
+    assert!(
+        authorization_reports(&world, &s.prepared.change)
+            .await
+            .is_empty()
+    );
+    assert_eq!(writes(&s.lab), 0);
+    world.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_revocation_and_the_start_race_either_way_and_nothing_is_written_that_the_server_refused()
+{
+    // Revoked between the poll and the start: the SERVER answers `CancelRequested`, the AGENT refuses, nothing is opened.
+    let Some(world) = world(test_dispatch()).await else {
+        return;
+    };
+    let s = setup(&world, change_support::device(), false, |_| {}).await;
+    let (agent, probe, _log) = change_agent(&world, Duration::from_secs(1)).await;
+    probe.inject.lock().unwrap().push(
+        "UPDATE tarantula.write_authorizations SET state='revoked',revoked_code='agent_revoked' WHERE organization_id='{org}' AND state='issued'"
+            .to_owned(),
+    );
+    agent.sync(&world).await;
+    assert!(
+        probe.inject.lock().unwrap().is_empty(),
+        "revoked between the poll and the start"
+    );
+    let refused = final_intent(&agent, &s.prepared.change).await;
+    assert_eq!(refused.state, IntentState::Refused);
+    assert_eq!(refused.refusal_code.as_deref(), Some("revoked"));
+    assert_eq!(
+        (s.lab.connections.load(Ordering::SeqCst), writes(&s.lab)),
+        (0, 0)
+    );
+    assert_ne!(change_state(&world, &s.prepared.change).await.0, "started");
+    agent.sync(&world).await;
+    assert_eq!(change_state(&world, &s.prepared.change).await.0, "failed");
+    assert_eq!(
+        authorization_reports(&world, &s.prepared.change).await,
+        vec![("refused".to_owned(), "revoked".to_owned(), false)]
+    );
+    world.shutdown().await;
+
+    // Revoked AFTER the start: the write runs (the SERVER could not take it back) and its report is taken and registered
+    // against the revoked authorization, which stays revoked (the mark of "applied after revocation" is a debt of 04-T7).
+    let Some(world) = world_again().await else {
+        return;
+    };
+    let s = setup(&world, change_support::device(), false, |_| {}).await;
+    let (agent, _probe, _log) = change_agent(&world, Duration::from_secs(1)).await;
+    agent.sync(&world).await;
+    assert_eq!(change_state(&world, &s.prepared.change).await.0, "started");
+    sqlx::query("UPDATE tarantula.write_authorizations SET state='revoked',revoked_code='agent_revoked' WHERE change_id=$1")
+        .bind(&s.prepared.change)
+        .execute(&world.db.migration)
+        .await
+        .unwrap();
+    let done = final_intent(&agent, &s.prepared.change).await;
+    assert_eq!(done.state, IntentState::Done);
+    agent.sync(&world).await;
+    assert_eq!(
+        change_state(&world, &s.prepared.change).await.0,
+        "verifying"
+    );
+    assert_eq!(
+        authorization_reports(&world, &s.prepared.change).await,
+        vec![("applied".to_owned(), "revoked".to_owned(), false)]
+    );
+    assert_eq!(
+        authorization_row(&world, &s.prepared.change).await.1,
+        "revoked"
+    );
+    assert_eq!(writes(&s.lab), 4);
+    world.shutdown().await;
+}
+
+async fn world_again() -> Option<World> {
+    world(test_dispatch()).await
 }
