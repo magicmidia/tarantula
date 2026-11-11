@@ -46,8 +46,8 @@ pub const MAX_BLOCK_BYTES: u32 = 1024 * 1024;
 /// Teto provisorio por artefato (configuravel): 64 MiB.
 pub const DEFAULT_MAX_ARTIFACT_BYTES: u64 = 64 * 1024 * 1024;
 
-const MAGIC: &[u8; 8] = b"TARCFG01";
-const HEADER_LEN: u64 = 8 + 4 + 8;
+pub(crate) const MAGIC: &[u8; 8] = b"TARCFG01";
+pub(crate) const HEADER_LEN: u64 = 8 + 4 + 8;
 const NONCE_LEN: usize = 12;
 const TAG_LEN: usize = 16;
 /// indice (8) + tamanho do cifrado (4) + nonce.
@@ -154,7 +154,7 @@ pub struct Candidate {
     pub kind: FileKind,
     /// Ticket (staging) ou artefato (final).
     pub id: [u8; 16],
-    key: String,
+    pub(crate) key: String,
 }
 
 /// Uma sessao de upload em andamento (um escritor por ticket).
@@ -195,14 +195,14 @@ pub trait ArtifactBackend: Send + Sync {
 }
 
 #[derive(Clone, Copy)]
-struct Layout {
-    size: u64,
-    block_size: u64,
-    total_blocks: u64,
+pub(crate) struct Layout {
+    pub(crate) size: u64,
+    pub(crate) block_size: u64,
+    pub(crate) total_blocks: u64,
 }
 
 impl Layout {
-    fn new(size: u64, block_size: u32) -> Result<Self, StoreError> {
+    pub(crate) fn new(size: u64, block_size: u32) -> Result<Self, StoreError> {
         if size == 0
             || size > (1 << 40)
             || !(MIN_BLOCK_BYTES..=MAX_BLOCK_BYTES).contains(&block_size)
@@ -217,7 +217,7 @@ impl Layout {
         })
     }
 
-    fn plain_len(&self, index: u64) -> u64 {
+    pub(crate) fn plain_len(&self, index: u64) -> u64 {
         if index + 1 < self.total_blocks {
             self.block_size
         } else {
@@ -225,20 +225,20 @@ impl Layout {
         }
     }
 
-    fn record_len(&self, index: u64) -> u64 {
+    pub(crate) fn record_len(&self, index: u64) -> u64 {
         RECORD_PREFIX + self.plain_len(index) + TAG_LEN as u64
     }
 }
 
 /// Chave e AAD de um artefato: tudo que liga um registro ao seu dono.
-struct Sealer {
+pub(crate) struct Sealer {
     key: LessSafeKey,
     aad_prefix: Vec<u8>,
-    layout: Layout,
+    pub(crate) layout: Layout,
 }
 
 impl Sealer {
-    fn new(
+    pub(crate) fn new(
         master: &[u8; 32],
         organization_id: &str,
         artifact_id: &[u8; 16],
@@ -281,7 +281,7 @@ impl Sealer {
     }
 
     /// Registro completo (prefixo + cifrado + tag) do bloco `index`.
-    fn seal(&self, index: u64, data: &[u8]) -> Result<Vec<u8>, StoreError> {
+    pub(crate) fn seal(&self, index: u64, data: &[u8]) -> Result<Vec<u8>, StoreError> {
         let mut nonce = [0_u8; NONCE_LEN];
         SystemRandom::new()
             .fill(&mut nonce)
@@ -303,7 +303,7 @@ impl Sealer {
     }
 
     /// Abre o registro `index` (bytes completos). Qualquer divergencia e `Integrity`.
-    fn open(&self, index: u64, record: &[u8]) -> Result<Zeroizing<Vec<u8>>, StoreError> {
+    pub(crate) fn open(&self, index: u64, record: &[u8]) -> Result<Zeroizing<Vec<u8>>, StoreError> {
         let plain_len = self.layout.plain_len(index);
         if record.len() as u64 != self.layout.record_len(index)
             || record[..8] != index.to_be_bytes()
@@ -331,7 +331,7 @@ impl Sealer {
     }
 }
 
-fn header_bytes(layout: Layout) -> [u8; HEADER_LEN as usize] {
+pub(crate) fn header_bytes(layout: Layout) -> [u8; HEADER_LEN as usize] {
     let mut header = [0_u8; HEADER_LEN as usize];
     header[..8].copy_from_slice(MAGIC);
     header[8..12].copy_from_slice(&(layout.block_size as u32).to_be_bytes());
@@ -339,7 +339,7 @@ fn header_bytes(layout: Layout) -> [u8; HEADER_LEN as usize] {
     header
 }
 
-fn hex(bytes: &[u8]) -> String {
+pub(crate) fn hex(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     bytes.iter().fold(String::new(), |mut text, byte| {
         let _ = write!(text, "{byte:02x}");
@@ -347,7 +347,7 @@ fn hex(bytes: &[u8]) -> String {
     })
 }
 
-fn unhex16(name: &str) -> Option<[u8; 16]> {
+pub(crate) fn unhex16(name: &str) -> Option<[u8; 16]> {
     if name.len() != 32
         || !name
             .bytes()
@@ -879,7 +879,7 @@ impl BlockSource for LocalReader {
 // Sistema de arquivos: diretorios privados, durabilidade, ACL.
 // ---------------------------------------------------------------------------------------------
 
-fn create_private_dir_all(path: &Path) -> io::Result<()> {
+pub(crate) fn create_private_dir_all(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::DirBuilderExt;

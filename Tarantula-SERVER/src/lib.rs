@@ -7,6 +7,7 @@ pub mod agent_logs_api;
 pub mod agents;
 pub mod alerts;
 pub mod alerts_api;
+pub mod artifact_s3;
 pub mod artifact_service;
 pub mod artifact_store;
 pub mod artifacts;
