@@ -10,8 +10,11 @@ use crate::error::CliError;
 pub const MAX_SECRET_BYTES: usize = 64 * 1024;
 
 pub trait Io {
-    /// `true` so quando stdin **e** stdout sao terminais (regra 4 do contrato).
+    /// `true` so quando stdin **e** stdout sao terminais (regra 4 do contrato): ha uma pessoa para perguntar.
     fn is_tty(&self) -> bool;
+    /// A saida padrao e um terminal, qualquer que seja a entrada. E ESTE que decide se bytes crus do SERVER (um
+    /// download) podem sair: `cmd < /dev/null` num terminal tem `is_tty()` falso e a tela continua sendo a destino.
+    fn stdout_is_tty(&self) -> bool;
     fn out(&mut self, text: &str);
     fn err(&mut self, text: &str);
     fn out_bytes(&mut self, bytes: &[u8]) -> io::Result<()>;
@@ -31,6 +34,10 @@ pub struct RealIo {
 impl Io for RealIo {
     fn is_tty(&self) -> bool {
         io::stdin().is_terminal() && io::stdout().is_terminal()
+    }
+
+    fn stdout_is_tty(&self) -> bool {
+        io::stdout().is_terminal()
     }
 
     fn out(&mut self, text: &str) {

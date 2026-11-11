@@ -3,9 +3,13 @@
 //! emitida e a CLI recusa envia-la a outra (o `api-client` confere).
 //!
 //! - Windows: DPAPI (`CurrentUser`), como o AGENT (`key_provider.rs`).
-//! - Unix: arquivo 0600 em diretorio 0700, criado com `O_EXCL` e modo 0600 desde a criacao; a leitura e RECUSADA
-//!   se o modo, o dono ou o tipo estiverem fora do esperado. `systemd-creds` e opcional por perfil e falha
-//!   fechada (nunca cai em arquivo sozinho).
+//! - Unix: arquivo 0600 em diretorio 0700, criado com `O_EXCL` e modo 0600 desde a criacao e gravado por
+//!   *atomic replace* com `fsync` do arquivo e do diretorio; a leitura e RECUSADA se o modo, o dono ou o tipo
+//!   estiverem fora do esperado. `systemd-creds` e opcional por perfil e falha fechada (nunca cai em arquivo
+//!   sozinho).
+//! - Arquivo de segredo dado de fora (`--token-file`, `--secret-file`): em Unix, sem bit de grupo/outros e do
+//!   usuario ou de root (segredo montado por Kubernetes/Docker); em Windows a ACL NAO e examinada (melhor esforco
+//!   declarado no contrato).
 //!
 //! DPAPI e o arquivo 0600 protegem contra outro usuario e contra a copia do arquivo; NAO contra codigo rodando
 //! como o mesmo usuario (limite do proprio mecanismo).
@@ -116,6 +120,12 @@ pub fn mode_is_private(mode: u32) -> bool {
     mode & 0o077 == 0
 }
 
+/// O dono aceito de um arquivo: o usuario que roda a CLI e, so quando o segredo vem de fora (`allow_root`: montado
+/// por Kubernetes/Docker como arquivo de root), o root. Os arquivos do proprio armazenamento nunca sao de root.
+pub fn owner_is_trusted(uid: u32, euid: u32, allow_root: bool) -> bool {
+    uid == euid || (allow_root && uid == 0)
+}
+
 fn insecure(what: &str) -> CliError {
     CliError::StoreInsecure(format!(
         "{what}: permissão larga ou dono diferente; recusado (corrija com chmod 600/700 ou apague e execute `tarantula login` de novo)"
@@ -185,7 +195,8 @@ pub fn write_private(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), CliErro
         let mut file = options.open(&temp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
-        fs::rename(&temp, dir.join(name))
+        fs::rename(&temp, dir.join(name))?;
+        sync_dir(dir)
     };
     write().map_err(|error| {
         let _ = fs::remove_file(&temp);
@@ -193,17 +204,40 @@ pub fn write_private(dir: &Path, name: &str, bytes: &[u8]) -> Result<(), CliErro
     })
 }
 
-/// Le um arquivo regular de ate 64 KiB. Em Unix recusa (`credential_store_insecure`) o que tem modo largo, dono
-/// diferente ou e link simbolico. Em Windows confere so que e um arquivo regular: a ACL nao e examinada (melhor
-/// esforco declarado no contrato; o arquivo do armazenamento e cifrado por DPAPI).
-pub fn read_private(path: &Path, strict_acl: bool) -> Result<Zeroizing<Vec<u8>>, CliError> {
-    let _ = strict_acl;
+/// Torna duravel o `rename` (sem isto, uma queda de energia logo depois pode deixar o nome antigo). Windows nao
+/// abre diretorio como arquivo: o `rename` de la fica como esta.
+#[cfg(unix)]
+fn sync_dir(dir: &Path) -> std::io::Result<()> {
+    fs::File::open(dir)?.sync_all()
+}
+
+#[cfg(not(unix))]
+fn sync_dir(_dir: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Le um arquivo de segredo dado de fora (`--token-file`, `--secret-file`), regular, de ate 64 KiB. Em Unix recusa
+/// (`credential_store_insecure`) o que tem modo largo, dono que nao e o usuario nem root, ou e link simbolico. Em
+/// Windows confere so que e um arquivo regular: a ACL nao e examinada (melhor esforco declarado no contrato).
+pub fn read_private(path: &Path) -> Result<Zeroizing<Vec<u8>>, CliError> {
+    read_file(path, true)
+}
+
+/// O mesmo para os arquivos do armazenamento (`profiles.json`, credenciais): so do proprio usuario.
+fn read_own(path: &Path) -> Result<Zeroizing<Vec<u8>>, CliError> {
+    read_file(path, false)
+}
+
+fn read_file(path: &Path, allow_root: bool) -> Result<Zeroizing<Vec<u8>>, CliError> {
+    #[cfg(not(unix))]
+    let _ = allow_root;
     let mut options = fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+        // `O_NONBLOCK`: um FIFO nao trava a abertura (e depois nao passa por `is_file`).
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
     }
     let file = options.open(path).map_err(|error| match error.kind() {
         std::io::ErrorKind::NotFound => CliError::Input("arquivo não encontrado".into()),
@@ -221,7 +255,7 @@ pub fn read_private(path: &Path, strict_acl: bool) -> Result<Zeroizing<Vec<u8>>,
         use std::os::unix::fs::MetadataExt;
         // SAFETY: `geteuid` nao tem pre-condicao nem efeito.
         let euid = unsafe { libc::geteuid() };
-        if !mode_is_private(meta.mode()) || meta.uid() != euid {
+        if !mode_is_private(meta.mode()) || !owner_is_trusted(meta.uid(), euid, allow_root) {
             return Err(insecure("arquivo de segredo"));
         }
     }
@@ -245,7 +279,7 @@ pub fn load_profiles(dir: &Path) -> Result<Profiles, CliError> {
     if !path.exists() {
         return Ok(Profiles::default());
     }
-    let bytes = read_private(&path, false)?;
+    let bytes = read_own(&path)?;
     serde_json::from_slice(&bytes).map_err(|_| CliError::Input("profiles.json inválido".into()))
 }
 
@@ -284,7 +318,7 @@ pub fn load_credential(
     if !path.exists() {
         return Ok(None);
     }
-    let blob = read_private(&path, true)?;
+    let blob = read_own(&path)?;
     let plain: Zeroizing<Vec<u8>> = match kind {
         StoreKind::File => blob,
         StoreKind::Dpapi => unprotect(&blob)?,
@@ -466,6 +500,19 @@ mod tests {
     }
 
     #[test]
+    fn only_the_user_or_root_for_a_mounted_secret_owns_a_secret_file() {
+        // O usuario 1000 roda a CLI.
+        assert!(owner_is_trusted(1000, 1000, false));
+        assert!(owner_is_trusted(1000, 1000, true));
+        // Outro usuario comum: nunca.
+        assert!(!owner_is_trusted(1001, 1000, false));
+        assert!(!owner_is_trusted(1001, 1000, true));
+        // Root: so em segredo montado de fora, nunca no armazenamento da propria CLI.
+        assert!(owner_is_trusted(0, 1000, true));
+        assert!(!owner_is_trusted(0, 1000, false));
+    }
+
+    #[test]
     fn profile_names_are_safe_file_names() {
         for good in ["prod", "lab-1", "a_b", "0x"] {
             assert!(valid_profile_name(good), "{good}");
@@ -519,6 +566,52 @@ mod tests {
             load_credential(dir.path(), "prod", StoreKind::Dpapi),
             Err(CliError::StoreInsecure(_))
         ));
+    }
+
+    /// Roda no Linux (checklist em docs/desenvolvimento/CLI-LINUX-VERIFICACAO.md); nunca compilou no Windows.
+    #[cfg(unix)]
+    #[test]
+    fn a_secret_file_is_refused_when_wide_or_a_link_and_a_linked_config_dir_is_refused() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("token.txt");
+        fs::write(
+            &file, "tsa_x
+",
+        )
+        .unwrap();
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        // Controle positivo: 0600 e do usuario e lido (o 0400 de um segredo montado tambem).
+        assert!(read_private(&file).is_ok());
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o400)).unwrap();
+        assert!(read_private(&file).is_ok());
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(matches!(
+            read_private(&file),
+            Err(CliError::StoreInsecure(_))
+        ));
+        // Link simbolico de arquivo (mesmo apontando para um 0600 valido): recusado.
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o600)).unwrap();
+        let link = root.path().join("link.txt");
+        symlink(&file, &link).unwrap();
+        assert!(matches!(
+            read_private(&link),
+            Err(CliError::StoreInsecure(_))
+        ));
+        // Link simbolico no lugar do diretorio de configuracao: recusado ao gravar.
+        let real = root.path().join("real");
+        fs::create_dir(&real).unwrap();
+        fs::set_permissions(&real, fs::Permissions::from_mode(0o700)).unwrap();
+        let linked = root.path().join("cfg");
+        symlink(&real, &linked).unwrap();
+        assert!(matches!(
+            save_credential(&linked, "prod", StoreKind::File, &sample()),
+            Err(CliError::StoreInsecure(_))
+        ));
+        assert!(
+            fs::read_dir(&real).unwrap().next().is_none(),
+            "nada pode ser gravado atras do link"
+        );
     }
 
     #[cfg(unix)]

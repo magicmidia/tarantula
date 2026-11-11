@@ -945,3 +945,262 @@ async fn an_organization_given_by_name_is_resolved_and_an_unknown_one_is_code_6(
     .await;
     assert_eq!(code, 6, "{}", io.err);
 }
+
+// ---- revisao do Senior (CLI2) ------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_secret_destination_is_reserved_before_the_request_and_never_left_behind() {
+    let dir = tempfile::tempdir().unwrap();
+    let token = token_file(dir.path(), TOKEN);
+    let secret = "enroll-planted-secret-0123";
+    let body = format!(
+        r#"{{"grant_id":"g1","status":"active","expires_at_unix_seconds":1700000000,"enrollment_token":"{secret}"}}"#
+    );
+    let ok = Fake::start(move |_| Plan::Answer(Answer::json(201, &body))).await;
+    let run = |url: String, out: String| {
+        let dir = dir.path().to_path_buf();
+        let token = token.clone();
+        async move {
+            let mut io = TestIo::plain();
+            let code = cli(
+                &mut io,
+                &dir,
+                &[
+                    "agents",
+                    "enrollment-grants",
+                    "issue",
+                    "--server",
+                    &url,
+                    "--token-file",
+                    &token,
+                    "-o",
+                    ORG,
+                    "--secret-out",
+                    &out,
+                ],
+            )
+            .await;
+            (code, io)
+        }
+    };
+    let text = |path: &std::path::Path| path.to_string_lossy().into_owned();
+    // Um diretorio no lugar do arquivo e uma pasta que nao existe: 3 e NADA enviado (antes, o pedido saia e o valor
+    // emitido se perdia na hora de gravar).
+    let a_dir = dir.path().join("a-dir");
+    std::fs::create_dir(&a_dir).unwrap();
+    let missing = dir.path().join("nope").join("x.secret");
+    for bad in [a_dir, missing] {
+        let (code, io) = run(ok.url(), text(&bad)).await;
+        assert_eq!((code, ok.requests().len()), (3, 0), "{}", io.err);
+    }
+    // Um link simbolico QUEBRADO (`exists()` diz "nao existe"): recusado antes de enviar e o alvo nao e criado.
+    #[cfg(unix)]
+    {
+        let link = dir.path().join("link.secret");
+        let target = dir.path().join("nowhere.secret");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        let (code, io) = run(ok.url(), text(&link)).await;
+        assert_eq!((code, ok.requests().len()), (3, 0), "{}", io.err);
+        assert!(!target.exists(), "o link quebrado foi seguido");
+    }
+    // O pedido falha (403): o destino reservado sai do disco, nao fica um arquivo vazio parecendo o segredo.
+    let denied =
+        Fake::start(|_| Plan::Answer(Answer::problem(403, "forbidden", "Forbidden"))).await;
+    let out = dir.path().join("denied.secret");
+    let (code, io) = run(denied.url(), text(&out)).await;
+    assert_eq!(code, 5, "{}", io.err);
+    assert!(
+        !out.exists(),
+        "destino reservado sobrou apos o pedido falhar"
+    );
+    // Controle positivo: com sucesso o arquivo existe, com o valor (e 0600 em Unix, mesmo com umask frouxa).
+    let out = dir.path().join("good.secret");
+    let (code, io) = run(ok.url(), text(&out)).await;
+    assert_eq!((code, ok.requests().len()), (0, 1), "{}", io.err);
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), secret);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(&out).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
+    // Resposta repetida (valor nulo): nada a gravar, e o destino reservado tambem sai.
+    let replay = Fake::start(|_| {
+        Plan::Answer(Answer::json(
+            201,
+            r#"{"grant_id":"g1","status":"active","expires_at_unix_seconds":1700000000,"enrollment_token":null}"#,
+        ))
+    })
+    .await;
+    let out = dir.path().join("replay.secret");
+    let (code, io) = run(replay.url(), text(&out)).await;
+    assert_eq!(code, 0, "{}", io.err);
+    assert!(!out.exists(), "arquivo vazio sobrou numa resposta repetida");
+}
+
+#[tokio::test]
+async fn an_unknown_outcome_only_says_to_repeat_with_the_key_when_the_command_has_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let token = token_file(dir.path(), TOKEN);
+    let fake = Fake::start(|_| Plan::DropAfterRequest).await;
+    let run = |args: Vec<&'static str>| {
+        let dir = dir.path().to_path_buf();
+        let url = fake.url();
+        let token = token.clone();
+        async move {
+            let mut io = TestIo::plain();
+            let mut line: Vec<&str> = args;
+            line.extend(["--server", &url, "--token-file", &token, "-o", ORG, "--yes"]);
+            let code = cli(&mut io, &dir, &line).await;
+            (code, io)
+        }
+    };
+    // `sites delete` declara `Idempotency-Key`: a chave existe e o flag tambem.
+    let (code, io) = run(vec!["sites", "delete", "s1", "--if-match", "1"]).await;
+    let error = error_of(&io);
+    assert_eq!(code, 9, "{}", io.err);
+    assert_eq!(error["outcome_unknown"], true);
+    assert!(error["idempotency_key"].is_string(), "{error}");
+    let title = error["title"].as_str().unwrap();
+    assert!(title.contains("--idempotency-key"), "{title}");
+    // `collections cancel` e idempotente por natureza: sem chave e sem o flag. Mandar repetir "com a chave" seria
+    // mandar usar um flag que nao existe: diz o que verificar.
+    let (code, io) = run(vec!["collections", "cancel", "c1"]).await;
+    let error = error_of(&io);
+    assert_eq!(code, 9, "{}", io.err);
+    assert_eq!(error["outcome_unknown"], true);
+    assert!(error["idempotency_key"].is_null(), "{error}");
+    let title = error["title"].as_str().unwrap();
+    assert!(!title.contains("--idempotency-key"), "{title}");
+    assert!(title.contains("consulte o recurso"), "{title}");
+}
+
+#[tokio::test]
+async fn login_to_another_server_keeps_neither_the_old_ca_nor_organization_and_shows_the_origin_first()
+ {
+    let dir = tempfile::tempdir().unwrap();
+    let login_ok = format!(
+        r#"{{"token":"{}","token_type":"Bearer","expires_in":28800,"must_change_password":false}}"#,
+        &TOKEN["tsa_".len()..]
+    );
+    let new_server = Fake::start(move |_| Plan::Answer(Answer::json(200, &login_ok))).await;
+    let profiles = dir.path().join("profiles.json");
+    let read = || -> Value { serde_json::from_slice(&std::fs::read(&profiles).unwrap()).unwrap() };
+    // Um perfil com o SERVER antigo, um CA que nem existe mais e uma organizacao.
+    let mut io = TestIo::plain();
+    let code = cli(
+        &mut io,
+        dir.path(),
+        &[
+            "profile",
+            "add",
+            "lab",
+            "--server",
+            "http://127.0.0.1:9",
+            "--ca-file",
+            "/nao/existe/ca-antigo.pem",
+            "--organization",
+            ORG,
+        ],
+    )
+    .await;
+    assert_eq!(code, 0, "{}", io.err);
+    // `lab` -> outro SERVER: o CA e a organizacao antigos NAO vem junto (com o CA herdado o login nem comecaria:
+    // o arquivo nao existe), e a ORIGEM nova e o aviso saem ANTES do prompt da senha.
+    let mut io = TestIo::tty(&[], &["senha-qualquer", "123456"]);
+    let code = cli(
+        &mut io,
+        dir.path(),
+        &[
+            "login",
+            "--profile",
+            "lab",
+            "--server",
+            &new_server.url(),
+            "--username",
+            "admin",
+            "--output",
+            "json",
+        ],
+    )
+    .await;
+    assert_eq!(code, 0, "{}", io.err);
+    let before_password = &io
+        .err_seen
+        .iter()
+        .find(|(label, _)| label == "Senha")
+        .unwrap()
+        .1;
+    assert!(
+        before_password.contains(&new_server.url()),
+        "{before_password}"
+    );
+    assert!(
+        before_password.contains("NÃO foram mantidos"),
+        "{before_password}"
+    );
+    let saved = read();
+    let lab = &saved["profiles"]["lab"];
+    assert_eq!(lab["server"], new_server.url());
+    assert!(
+        lab["ca_file"].is_null() && lab["organization"].is_null(),
+        "{lab}"
+    );
+    // Controle positivo: o MESMO servidor (a mesma origem) mantem a organizacao do perfil.
+    let mut io = TestIo::plain();
+    let code = cli(
+        &mut io,
+        dir.path(),
+        &[
+            "profile",
+            "add",
+            "same",
+            "--server",
+            &new_server.url(),
+            "--organization",
+            ORG,
+        ],
+    )
+    .await;
+    assert_eq!(code, 0, "{}", io.err);
+    let mut io = TestIo::tty(&[], &["senha-qualquer", "123456"]);
+    let code = cli(
+        &mut io,
+        dir.path(),
+        &[
+            "login",
+            "--profile",
+            "same",
+            "--server",
+            &new_server.url(),
+            "--username",
+            "admin",
+            "--output",
+            "json",
+        ],
+    )
+    .await;
+    assert_eq!(code, 0, "{}", io.err);
+    assert_eq!(read()["profiles"]["same"]["organization"], ORG);
+    assert!(!io.err.contains("NÃO foram mantidos"), "{}", io.err);
+}
+
+#[tokio::test]
+async fn a_change_that_moved_since_if_match_is_not_confirmed_and_nothing_is_sent() {
+    let dir = tempfile::tempdir().unwrap();
+    let token = token_file(dir.path(), TOKEN);
+    let change = r#"{"id":"c1","asset_id":"a1","origin":"manual","state":"proposed","row_version":2,"steps_count":1}"#;
+    // O SERVER mostra a revisao 2; a pessoa viu a 1 (`--if-match 1`).
+    let fake =
+        Fake::start(move |_| Plan::Answer(Answer::json(200, change).header("etag", "\"2\""))).await;
+    let mut io = TestIo::tty(&["CONFIRMAR"], &["123456"]);
+    let code = confirm_change(&mut io, dir.path(), &fake.url(), &token, true).await;
+    assert_eq!(code, 7, "{}", io.err);
+    assert!(
+        fake.requests().iter().all(|s| s.method == "GET"),
+        "nenhum POST pode sair"
+    );
+    assert!(!io.asked, "nem a palavra nem o TOTP sao pedidos");
+}
