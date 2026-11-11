@@ -1,0 +1,50 @@
+> Parte do [CONTRATO-CLI](../CONTRATO-CLI.md) (índice, matriz de permissões, regras transversais, arquivos compartilhados e perguntas abertas). Um arquivo por tarefa: trilhas paralelas editam arquivos diferentes. **Rascunho (06-T1); nada implementado. Revisão do Sênior não obrigatória.**
+
+## Ferramenta de paridade `check_parity.py` (06-T7)
+
+Fontes: roadmap 3.6 e 5.4 (critério 3: "toda operação da OpenAPI tem teste de servidor, matriz de autorização T-04, evento de auditoria, CLI e TUI (paridade)"), 0.3 T-05 (Python só em ferramentas), [06-T4](06-T4-cli.md) (manifesto `parity.json`, inventário), [06-T5](06-T5-tui.md) (registro de telas), `Tarantula-SERVER/tools/openapi_lint.py` (leitor de YAML **sem biblioteca**; funções `ler_contrato` e `_operacoes`, reaproveitadas), `tools/verificar.py` e [QUALIDADE](../../desenvolvimento/QUALIDADE.md) (como o lint entra na verificação). Código novo: `Tarantula-SERVER/tools/check_parity.py` e `Tarantula-SERVER/tools/test_check_parity.py` (dono: T7). Dependências: **nenhuma** (biblioteca padrão do Python; `import openapi_lint` da mesma pasta, sem PyYAML).
+
+### O que a ferramenta decide
+
+Entradas: `Tarantula-SERVER/protocol/admin.openapi.yaml` (via `openapi_lint.ler_contrato`) e `Tarantula-SERVER/crates/cli/parity.json`. **Falha (código 1)** quando:
+
+1. **Operação sem entrada** no manifesto (OpenAPI nova sem comando/tela/isenção): lista as `operationId`.
+2. **Sem CLI e sem isenção de CLI** (`cli` ausente e sem `exempt.cli`), ou **sem TUI e sem isenção de TUI**. Isenção citada tem de existir em `exemptions` com `text`, `decision` (DEC ou Pergunta) e `approved_by`; isenção **órfã** (código sem uso) também falha.
+3. **Entrada obsoleta:** chave do manifesto sem operação na OpenAPI (rota removida/renomeada).
+4. **`x-service-access` ausente** em operação ([T2](06-T2-contas-de-servico.md)), ou valor fora de `role`/`denied`/`self`.
+5. **Colisão:** dois comandos CLI iguais para operações diferentes sem `shared: true` justificado (a exceção é o par `whoami`, que une duas operações de propósito).
+6. **`pending` mal formado:** item de `pending` (capacidade prevista e ainda sem operação) sem onda e sem data, ou que **já** tem operação na OpenAPI (passou a existir: precisa sair de `pending`).
+
+Saída: relatório por categoria com contagens (`operações`, `com CLI`, `com TUI`, `isenções`, `pending`) e as `operationId` faltantes; **sem** segredo nem trecho do corpo da OpenAPI. Códigos de saída: `0` conforme, `1` violações, `2` documento ou manifesto fora do subconjunto lido (nenhuma regra avaliada), igual ao `openapi_lint.py`.
+
+```
+python -X utf8 Tarantula-SERVER/tools/check_parity.py [--estrito | --informativo] [--tabela] [--verificar-doc] [--json]
+python -X utf8 Tarantula-SERVER/tools/check_parity.py --autoteste
+```
+
+- `--informativo` (**padrão até o aceite da OND-06**): imprime as lacunas e sai com `0`; roda desde já no `tools/verificar.py` (roadmap, calendário das ondas: "já roda em modo informativo desde a 03, para que a OND-06 não encontre dívida"). `--estrito`: falha com `1` (o **CI**); vira o padrão no aceite ([T11](06-T11-aceite.md)).
+- `--tabela`: gera a tabela de inventário (a mesma de [06-T4](06-T4-cli.md), entre `<!-- parity:begin -->` e `<!-- parity:end -->`) a partir da OpenAPI e do manifesto.
+- `--verificar-doc`: compara o trecho entre os marcadores de `06-T4-cli.md` com o que `--tabela` geraria e **falha** se divergir (impede o inventário de envelhecer, [LICOES](../../desenvolvimento/LICOES-REVISAO.md) 17). Em modo `--estrito` o trecho divergente é violação.
+- `--autoteste`: casos embutidos (como `openapi_lint.py --autoteste`) que provam cada regra com um par **bom/ruim** (a ferramenta falha no ruim e passa no bom).
+
+### Duas pontas, um manifesto
+
+O Python liga **OpenAPI ↔ manifesto**. A ponta **manifesto ↔ código** é de **testes Rust**: T4 prova que toda folha do `clap` está no manifesto e todo comando do manifesto existe; T5 prova o mesmo para telas. Nenhum dos três depende de compilar o outro, e o Python **não** exige binário construído (a CI do manifesto roda em segundos, sem banco). Se alguém editar só o `clap`, o teste Rust falha; só o manifesto, o teste Rust ou o Python falha; só a OpenAPI, o Python falha.
+
+### Integração
+
+- `tools/verificar.py`: nova suíte `parity` (`python … --informativo`, `--estrito` no `--completo` depois do aceite) e regra de `--afetados`: tocar `admin.openapi.yaml`, `crates/cli/parity.json` ou `tools/check_parity.py` roda a suíte; é arquivo compartilhado (Integrador).
+- **Operações novas das ondas seguintes** (OND-05: descoberta, topologia, terminal) entram no manifesto **na mesma mudança** que as cria na OpenAPI; a trilha dona da operação entrega a linha; o `--estrito` impede esquecer.
+
+### Provas exigidas
+
+- **Autoteste:** uma OpenAPI mínima e um manifesto mínimo por regra (1–6), cada um com o caso que **falha** e o caso irmão que **passa** (controle positivo): operação sem CLI; sem TUI; isenção inexistente; isenção órfã; entrada obsoleta; `x-service-access` ausente; colisão; `pending` já existente.
+- **Sobre os arquivos reais:** com `parity.json` completo e o OpenAPI atual a execução `--estrito` sai `0` e imprime o total de operações (**o número vem da saída**, não deste texto: 214 antes da T2, 224 depois, em 11/11/2026); remover **uma** entrada de teste do manifesto falha com exatamente aquela `operationId` (**mutação**); acrescentar uma operação falsa à OpenAPI temporária falha.
+- **`--verificar-doc`:** alterar uma célula do inventário em cópia do `06-T4-cli.md` falha; restaurar passa (confere por hash).
+- **Mutações provadas (até 4, é ferramenta pequena):** (M1) aceitar operação sem entrada; (M2) aceitar isenção sem decisão; (M3) ignorar entrada obsoleta; (M4) `--estrito` saindo com `0`.
+
+### Dívidas e riscos
+
+- A ferramenta só enxerga o que a **OpenAPI** descreve: capacidades que ainda não têm operação (backend S3, escopo de descoberta, sessão de terminal, backup) ficam em `pending` **com a onda dona**, e o relatório as lista (não as declara cobertas).
+- Paridade de **nomes e telas**, não de **comportamento**: a equivalência de comportamento entre CLI, TUI e WEB é do [T8](06-T8-continuidade-sem-web.md) e do [T11](06-T11-aceite.md).
+- O `openapi_lint.py` lê um **subconjunto** de YAML; um recurso do YAML fora dele dá código `2` (não é ignorado em silêncio).
