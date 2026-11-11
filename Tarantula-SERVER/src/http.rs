@@ -61,6 +61,8 @@ pub struct AppState {
     pub(crate) write_signer: Option<Arc<crate::write_authorizations::WriteSigner>>,
     /// The rate limiter of the service tokens (06-T2): in memory, so it starts empty on a restart (declared limit).
     pub(crate) service_limiter: Arc<crate::service_accounts::ServiceLimiter>,
+    /// The remote terminal (05-T7): limits, the cap of unauthenticated WebSockets, the recording key, the AGENT links.
+    pub(crate) terminal: crate::terminal_api::TerminalState,
 }
 
 /// Simultaneous CSV exports (each keeps a database connection for the whole transfer).
@@ -87,6 +89,7 @@ impl AppState {
             service_limiter: Arc::new(crate::service_accounts::ServiceLimiter::new(
                 crate::service_accounts::ServiceLimits::default(),
             )),
+            terminal: crate::terminal_api::TerminalState::default(),
         }
     }
 
@@ -110,7 +113,15 @@ impl AppState {
             service_limiter: Arc::new(crate::service_accounts::ServiceLimiter::new(
                 crate::service_accounts::ServiceLimits::default(),
             )),
+            terminal: crate::terminal_api::TerminalState::default(),
         }
+    }
+
+    /// Replaces what the remote terminal runs with (05-T7): the suites give it short times, their own cap of
+    /// unauthenticated WebSockets and a recording key.
+    pub fn with_terminal(mut self, terminal: crate::terminal_api::TerminalState) -> Self {
+        self.terminal = terminal;
+        self
     }
 
     /// Gives the Git export routes the exporter that runs and tests the destinations (03-T17).
@@ -259,6 +270,8 @@ pub fn router(state: AppState) -> Router {
         .nest("/api/v1", crate::schedules_api::routes())
         .nest("/api/v1", crate::sessions::routes())
         .nest("/api/v1", crate::sites::routes())
+        .nest("/api/v1", crate::terminal_api::routes())
+        .nest("/api/v1", crate::terminal_ws::routes())
         .nest("/api/v1", crate::topology_api::routes())
         .nest("/api/v1", crate::transport_policy::routes())
         .nest("/api/v1", crate::credential_policy::routes())

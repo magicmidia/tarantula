@@ -3042,6 +3042,138 @@ pub static GET_ASSET_NEIGHBORS: Operation = Operation {
     service_access: "role",
 };
 
+pub static CREATE_TERMINAL_SESSION: Operation = Operation {
+    id: "createTerminalSession",
+    method: "POST",
+    path: "/organizations/{organizationId}/assets/{assetId}/terminal-sessions",
+    idempotency_key: true,
+    if_match: false,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "denied",
+};
+
+pub static GET_TERMINAL_AVAILABILITY: Operation = Operation {
+    id: "getTerminalAvailability",
+    method: "GET",
+    path: "/organizations/{organizationId}/assets/{assetId}/terminal-availability",
+    idempotency_key: false,
+    if_match: false,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "denied",
+};
+
+pub static GET_TERMINAL_CREDENTIALS: Operation = Operation {
+    id: "getTerminalCredentials",
+    method: "GET",
+    path: "/organizations/{organizationId}/assets/{assetId}/terminal-credentials",
+    idempotency_key: false,
+    if_match: false,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "denied",
+};
+
+pub static PUT_TERMINAL_CREDENTIALS: Operation = Operation {
+    id: "putTerminalCredentials",
+    method: "PUT",
+    path: "/organizations/{organizationId}/assets/{assetId}/terminal-credentials",
+    idempotency_key: true,
+    if_match: true,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "denied",
+};
+
+pub static LIST_TERMINAL_SESSIONS: Operation = Operation {
+    id: "listTerminalSessions",
+    method: "GET",
+    path: "/organizations/{organizationId}/terminal-sessions",
+    idempotency_key: false,
+    if_match: false,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "denied",
+};
+
+pub static GET_TERMINAL_SESSION: Operation = Operation {
+    id: "getTerminalSession",
+    method: "GET",
+    path: "/organizations/{organizationId}/terminal-sessions/{sessionId}",
+    idempotency_key: false,
+    if_match: false,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "denied",
+};
+
+pub static CLOSE_TERMINAL_SESSION: Operation = Operation {
+    id: "closeTerminalSession",
+    method: "POST",
+    path: "/organizations/{organizationId}/terminal-sessions/{sessionId}/close",
+    idempotency_key: true,
+    if_match: false,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "denied",
+};
+
+pub static DOWNLOAD_TERMINAL_RECORDING: Operation = Operation {
+    id: "downloadTerminalRecording",
+    method: "GET",
+    path: "/organizations/{organizationId}/terminal-sessions/{sessionId}/recording",
+    idempotency_key: false,
+    if_match: false,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "denied",
+};
+
+pub static GET_TERMINAL_SETTINGS: Operation = Operation {
+    id: "getTerminalSettings",
+    method: "GET",
+    path: "/organizations/{organizationId}/terminal-settings",
+    idempotency_key: false,
+    if_match: false,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "denied",
+};
+
+pub static PUT_TERMINAL_SETTINGS: Operation = Operation {
+    id: "putTerminalSettings",
+    method: "PUT",
+    path: "/organizations/{organizationId}/terminal-settings",
+    idempotency_key: true,
+    if_match: true,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "denied",
+};
+
+pub static CONNECT_TERMINAL_WEB_SOCKET: Operation = Operation {
+    id: "connectTerminalWebSocket",
+    method: "GET",
+    path: "/terminal/ws",
+    idempotency_key: false,
+    if_match: false,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: false,
+    service_access: "denied",
+};
+
 pub static OPERATIONS: &[&Operation] = &[
     &LOGIN,
     &CHANGE_CURRENT_PASSWORD,
@@ -3296,4 +3428,15 @@ pub static OPERATIONS: &[&Operation] = &[
     &GET_TOPOLOGY_SETTINGS,
     &PUT_TOPOLOGY_SETTINGS,
     &GET_ASSET_NEIGHBORS,
+    &CREATE_TERMINAL_SESSION,
+    &GET_TERMINAL_AVAILABILITY,
+    &GET_TERMINAL_CREDENTIALS,
+    &PUT_TERMINAL_CREDENTIALS,
+    &LIST_TERMINAL_SESSIONS,
+    &GET_TERMINAL_SESSION,
+    &CLOSE_TERMINAL_SESSION,
+    &DOWNLOAD_TERMINAL_RECORDING,
+    &GET_TERMINAL_SETTINGS,
+    &PUT_TERMINAL_SETTINGS,
+    &CONNECT_TERMINAL_WEB_SOCKET,
 ];

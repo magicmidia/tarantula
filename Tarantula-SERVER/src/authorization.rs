@@ -220,6 +220,18 @@ pub enum Capability, name {
     /// staleness setting (05-T5): administrators only (provisional, Pergunta 10). Refreshing the neighbors is not this: it
     /// is `collection.run`, a grant per asset.
     TopologyLinkManage => "topology_link.manage",
+    /// Listing and reading the sessions of the remote terminal (05-T7): administrators see every session of the organization, an
+    /// operator only its own (the handler narrows it); a reader has none. Metadata only: never a key or a byte of output.
+    TerminalSessionRead => "terminal_session.read",
+    /// Ending the session of SOMEBODY ELSE (05-T7): administrators only. Whoever opened a session always ends its own (that
+    /// needs only the vinculo), and the ending is audited with the actor and the target.
+    TerminalSessionTerminate => "terminal_session.terminate",
+    /// Downloading the recording of a session, when the organization records (05-T7): administrators only. A recording may
+    /// hold what the equipment printed (a secret included): it is sealed, restricted and every reading is audited first.
+    TerminalRecordingRead => "terminal_recording.read",
+    /// Telnet and recording of the terminal, and the ceilings of idleness and duration (05-T7): administrators only; turning
+    /// Telnet or the recording ON needs a TOTP code. The read-only credential of an asset is `credential.manage`.
+    TerminalPolicyManage => "terminal_policy.manage",
 }
 }
 
@@ -365,12 +377,16 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
             | DiscoveryRead
             | DiscoveryScopeManage
             | DiscoveryTriage
-            | TopologyLinkManage,
+            | TopologyLinkManage
+            | TerminalSessionRead
+            | TerminalSessionTerminate
+            | TerminalRecordingRead
+            | TerminalPolicyManage,
         )
         | (
             Operator,
             AssetCreate | AssetUpdate | AlertAcknowledge | AgentLogRead | ProblemReportCreate
-            | DiscoveryRead | DiscoveryTriage,
+            | DiscoveryRead | DiscoveryTriage | TerminalSessionRead,
         ) => RoleRule::Allowed,
         (Operator, AssetDelete | AssetRestore) => {
             RoleRule::NeedsGrant(GrantCapability::AssetDelete)
@@ -439,7 +455,11 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
             | DiscoveryRead
             | DiscoveryScopeManage
             | DiscoveryTriage
-            | TopologyLinkManage,
+            | TopologyLinkManage
+            | TerminalSessionRead
+            | TerminalSessionTerminate
+            | TerminalRecordingRead
+            | TerminalPolicyManage,
         )
         | (
             Operator,
@@ -473,7 +493,10 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
             | ServiceAccountRead
             | ServiceAccountManage
             | DiscoveryScopeManage
-            | TopologyLinkManage,
+            | TopologyLinkManage
+            | TerminalSessionTerminate
+            | TerminalRecordingRead
+            | TerminalPolicyManage,
         )
         | (OrganizationAdministrator, OrganizationManage) => RoleRule::Denied,
     }

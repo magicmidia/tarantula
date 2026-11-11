@@ -35,7 +35,7 @@ REGRAS = {
     "OAS-01": ("ALTA", "openapi 3.1.x; servers[0].url = /api/v1; nenhum caminho repete /api/v1; info.version com versão principal 1 (DEC-064: versão principal explícita)."),
     "YAML-01": ("ALTA", "o texto é lido com o significado do YAML padrão: em fluxo {...}, vírgula não citada dentro de um valor encerra o valor e cria chaves espúrias (o texto da descrição se perde), e ': ' (ou ':' no fim) num escalar não citado é um erro de sintaxe para um parser estrito (PyYAML). Citar o valor."),
     "ERR-01": ("ALTA", "toda resposta 4xx/5xx referencia components.responses.Problem; Problem usa application/problem+json e exige type, title, status, detail e code (RFC 9457, DEC-064)."),
-    "SEC-01": ("ALTA", "operação sem security explícito é pública; a única pública é POST /auth/login (default global vazio)."),
+    "SEC-01": ("ALTA", "operação sem security explícito é pública; a única pública é POST /auth/login (default global vazio), e GET /terminal/ws, o WebSocket do terminal, que se autentica por ticket no primeiro quadro (05-T7)."),
     "SEC-02": ("ALTA", "operação autenticada declara 401."),
     "SEC-03": ("ALTA", "operação autenticada declara 403 (password_change_required), exceto GET /auth/me, POST /auth/logout, POST /auth/password e GET/PATCH /organizations/{organizationId}/password-check (lista do texto de components.responses.Problem)."),
     "ERR-02": ("ALTA", "operação com corpo, parâmetro de consulta ou de caminho declara 400 (texto de components.responses.Problem)."),
@@ -59,6 +59,9 @@ SERVICE_ACCESS = ("role", "denied", "self")
 METODOS = ("get", "put", "post", "delete", "options", "head", "patch", "trace")
 MUTACOES = ("post", "put", "patch", "delete")
 LOGIN = ("post", "/auth/login")
+# 05-T7: the WebSocket of the terminal. It is not REST: no bearer (the ticket of the first frame is the only credential),
+# and the success of the handshake is `101`, not a 2xx. It is the only one, and still declares `x-service-access`.
+UPGRADE = ("get", "/terminal/ws")
 EXENTAS_DO_GATE = {
     ("get", "/auth/me"),
     ("post", "/auth/logout"),
@@ -547,7 +550,7 @@ def verificar(doc, avisos=()):
         tem_corpo = "requestBody" in op
         tem_if_match = ("If-Match", "header") in params
 
-        if not seg and (metodo, caminho) != LOGIN:
+        if not seg and (metodo, caminho) not in (LOGIN, UPGRADE):
             add("SEC-01", rotulo, "sem autenticação: operação pública fora de POST /auth/login", linha)
         for req in seg:
             if isinstance(req, dict):
@@ -570,7 +573,7 @@ def verificar(doc, avisos=()):
             if str(codigo)[:1] in ("4", "5") and not _eh_problem(resp):
                 add("ERR-01", rotulo, f"resposta {codigo} sem $ref para components.responses.Problem", linha)
 
-        if not any(str(c).startswith("2") for c in respostas):
+        if not any(str(c).startswith("2") for c in respostas) and not ((metodo, caminho) == UPGRADE and "101" in respostas):
             add("RES-01", rotulo, "sem resposta 2xx", linha)
         for codigo in ("200", "201"):
             if (

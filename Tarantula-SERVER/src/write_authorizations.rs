@@ -57,6 +57,18 @@ pub struct WriteSigner {
 }
 
 impl WriteSigner {
+    /// 05-T7: the terminal authorization is signed by the SAME key under ITS OWN domain label (the caller builds the
+    /// signing input with `tarantula_contracts::terminal::signing_input`); no key is created or kept by the terminal.
+    pub(crate) fn sign(&self, message: &[u8]) -> Vec<u8> {
+        self.signer.sign(message)
+    }
+
+    pub(crate) fn key_id(&self) -> [u8; KEY_ID_LEN] {
+        self.key_id
+    }
+}
+
+impl WriteSigner {
     pub fn new(signer: PackageSigner) -> Self {
         let key_id = key_id_of(&signer.public_key());
         Self { signer, key_id }

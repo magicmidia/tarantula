@@ -153,6 +153,14 @@ fn label(capability: Capability) -> &'static str {
         Capability::TopologyLinkManage => {
             "Gerenciar a topologia (enlaces manuais, decisão sobre conflitos, vínculo de vizinhos e obsolescência)"
         }
+        Capability::TerminalSessionRead => {
+            "Consultar as sessões do terminal remoto (administrador: todas; operador: só as próprias)"
+        }
+        Capability::TerminalSessionTerminate => "Encerrar sessões de terminal de outras pessoas",
+        Capability::TerminalRecordingRead => "Baixar a gravação de uma sessão de terminal",
+        Capability::TerminalPolicyManage => {
+            "Gerenciar o terminal (Telnet, gravação e limites de inatividade e duração)"
+        }
     }
 }
 

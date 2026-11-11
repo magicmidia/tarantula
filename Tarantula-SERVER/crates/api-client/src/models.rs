@@ -7038,3 +7038,175 @@ impl ListTopologyNodesQuery {
         pairs
     }
 }
+
+/// OpenAPI `TerminalSessionInput`: the request of a read-only terminal session (`mode` is `read` or absent; `write` is
+/// `422 terminal_mode_unsupported`).
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct TerminalSessionInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mode: Option<String>,
+    pub reason: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transport: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cols: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rows: Option<i64>,
+}
+
+/// OpenAPI `TerminalSessionCreated`. The `ticket` is a secret shown once (`None` in a repetition of the same
+/// `Idempotency-Key`): it goes in the first frame of the WebSocket, never in a URL.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct TerminalSessionCreated {
+    pub id: String,
+    pub asset_id: String,
+    pub state: String,
+    pub mode: String,
+    pub transport: String,
+    #[serde(default)]
+    pub ticket: Option<Secret>,
+    pub ticket_expires_at_unix_seconds: i64,
+    pub ws_path: String,
+    pub subprotocol: String,
+    pub idle_seconds: i64,
+    pub max_seconds: i64,
+    pub recording: bool,
+}
+
+/// The `read` member of `TerminalAvailability`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct TerminalReadAvailability {
+    pub available: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
+}
+
+/// OpenAPI `TerminalAvailability`: information for the screen, never authorization.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct TerminalAvailability {
+    pub agent_online: bool,
+    pub read: TerminalReadAvailability,
+    pub telnet_available: bool,
+}
+
+/// One credential of `TerminalCredentials`. `label` is "leitura declarada pelo administrador": the SERVER cannot
+/// verify the privilege at the equipment.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct TerminalCredential {
+    pub credential_id: String,
+    pub name: String,
+    pub kind: String,
+    pub priority: i64,
+    pub declared_by: String,
+    pub declared_at_unix_seconds: i64,
+    pub label: String,
+}
+
+/// OpenAPI `TerminalCredentials`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct TerminalCredentials {
+    pub credentials: Vec<TerminalCredential>,
+    pub revision: i64,
+}
+
+/// OpenAPI `TerminalCredentialsInput`: the declaration needs `declaration: true` and a fresh TOTP code.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct TerminalCredentialsInput {
+    pub credential_ids: Vec<String>,
+    pub declaration: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp_code: Option<Secret>,
+}
+
+/// OpenAPI `TerminalSession`: metadata and counts of bytes only (never a key or an output).
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct TerminalSession {
+    pub id: String,
+    pub asset_id: String,
+    pub user_id: String,
+    pub mode: String,
+    pub transport: String,
+    pub reason: String,
+    pub state: String,
+    #[serde(default)]
+    pub close_reason: Option<String>,
+    pub idle_seconds: i64,
+    pub max_seconds: i64,
+    pub recording: bool,
+    pub bytes_in: i64,
+    pub bytes_out: i64,
+    pub created_at_unix_seconds: i64,
+    #[serde(default)]
+    pub opened_at_unix_seconds: Option<i64>,
+    #[serde(default)]
+    pub ended_at_unix_seconds: Option<i64>,
+}
+
+/// OpenAPI `TerminalSessionPage`.
+pub type TerminalSessionPage = Page<TerminalSession>;
+
+/// OpenAPI `TerminalSessionClosing`: `closing` while the relay closes it, or the final state.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct TerminalSessionClosing {
+    pub id: String,
+    pub state: String,
+}
+
+/// OpenAPI `TerminalSettings`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct TerminalSettings {
+    pub telnet_enabled: bool,
+    pub recording_enabled: bool,
+    pub idle_seconds: i64,
+    pub max_seconds: i64,
+    pub revision: i64,
+    pub recording_available: bool,
+}
+
+/// OpenAPI `TerminalSettingsInput`: turning Telnet or the recording ON needs a fresh TOTP code.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct TerminalSettingsInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub telnet_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recording_enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub idle_seconds: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_seconds: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp_code: Option<Secret>,
+}
+
+/// Query parameters of `listTerminalSessions`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ListTerminalSessionsQuery {
+    pub cursor: Option<String>,
+    pub limit: Option<i64>,
+    pub state: Option<String>,
+    pub asset: Option<String>,
+    pub user: Option<String>,
+    pub mode: Option<String>,
+}
+
+impl ListTerminalSessionsQuery {
+    pub(crate) fn pairs(&self) -> Vec<(&'static str, String)> {
+        let mut pairs = Vec::new();
+        push(&mut pairs, "cursor", &self.cursor);
+        push(&mut pairs, "limit", &self.limit);
+        push(&mut pairs, "state", &self.state);
+        push(&mut pairs, "asset", &self.asset);
+        push(&mut pairs, "user", &self.user);
+        push(&mut pairs, "mode", &self.mode);
+        pairs
+    }
+}
+
+/// Where the WebSocket of the terminal is. A REST client does not speak WebSocket: it says where to connect and with
+/// which subprotocol, and the caller opens the socket with a WebSocket library, sending `{"t":"hello","ticket":"..."}` as
+/// the first frame (the ticket never goes in the URL).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TerminalWebSocket {
+    pub url: String,
+    pub subprotocol: &'static str,
+}

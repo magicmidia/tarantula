@@ -298,6 +298,17 @@ impl agent_session_server::AgentSession for AgentSessionService {
             .await
             .map_err(|_| Status::unavailable("session response queue closed"))?;
 
+        // 05-T7: the flow of an AGENT that negotiated the terminal is where its sessions are relayed. The registration
+        // starts the pump toward the AGENT (a task of its own); the guard ends every session of this flow when it drops.
+        let terminal_link = tarantula_contracts::job_kind::terminal_supported(negotiated_minor)
+            .then(|| {
+                crate::terminal::links().register(
+                    &session.agent_id,
+                    session_epoch,
+                    negotiated_minor,
+                    outbound.clone(),
+                )
+            });
         let context = SessionContext {
             database: self.database.clone(),
             artifacts: Arc::clone(&self.artifacts),
@@ -315,6 +326,8 @@ impl agent_session_server::AgentSession for AgentSessionService {
             log_frames: AtomicU32::new(0),
         };
         tokio::spawn(async move {
+            // Held for the life of the flow: dropping it (any way out of this task) ends the terminal sessions.
+            let _terminal_link = terminal_link;
             // Each package in its own frame, right after `Accepted` (the AGENT reads exactly
             // `package_frames` of them before it sends anything). Sent from here, not before the
             // response is returned: more organizations than the queue holds must not block the handler.
@@ -522,16 +535,25 @@ impl SessionContext {
                 // 05-T2: a batch of a discovery run is a job frame (same ceiling, same lease and fencing).
                 | agent_frame::Body::DiscoveryResult(_)),
             ) => self.job_step(body).await,
-            // 05-T0: the terminal frames of OND-05 exist in the protocol, but nothing serves them yet (05-T7
-            // replaces this arm): a frame of this group ends the session closed.
+            // 05-T7: the terminal frames go to the session they name (or are ignored and counted). NOTHING here waits
+            // (H3): `handle_agent_frame` is not `async`; this arm must never gain an `.await`, or a slow browser would
+            // stop the jobs and the heartbeat of every organization of this AGENT (a test reads this arm).
             Some(
-                agent_frame::Body::TerminalOpenResult(_)
+                body @ (agent_frame::Body::TerminalOpenResult(_)
                 | agent_frame::Body::TerminalData(_)
                 | agent_frame::Body::TerminalClose(_)
-                | agent_frame::Body::TerminalWindow(_),
-            ) => Step::Reply(Err(Status::invalid_argument(
-                "this frame is not served by this SERVER",
-            ))),
+                | agent_frame::Body::TerminalWindow(_)),
+            ) => match crate::terminal::links().handle_agent_frame(
+                &self.agent_id,
+                self.epoch,
+                self.negotiated_minor,
+                body,
+            ) {
+                crate::terminal::Verdict::Handled => Step::Continue,
+                crate::terminal::Verdict::Violation => Step::Reply(Err(Status::invalid_argument(
+                    "this frame is not served by this SERVER",
+                ))),
+            },
             Some(agent_frame::Body::Hello(_)) | None => Step::Reply(Err(Status::invalid_argument(
                 "hello is valid only as the first frame",
             ))),
