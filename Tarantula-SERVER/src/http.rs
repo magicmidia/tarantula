@@ -59,6 +59,8 @@ pub struct AppState {
     /// The signer of the `WriteAuthorization` (04-T7). Absent (the default): a confirmation issues nothing and the
     /// job of the change is never handed out (fail closed); `serve` wires it from the package-signing key.
     pub(crate) write_signer: Option<Arc<crate::write_authorizations::WriteSigner>>,
+    /// The rate limiter of the service tokens (06-T2): in memory, so it starts empty on a restart (declared limit).
+    pub(crate) service_limiter: Arc<crate::service_accounts::ServiceLimiter>,
 }
 
 /// Simultaneous CSV exports (each keeps a database connection for the whole transfer).
@@ -82,6 +84,9 @@ impl AppState {
             policy_quotas: crate::policies::Quotas::default(),
             change_writable: crate::changes::nothing_is_writable,
             write_signer: None,
+            service_limiter: Arc::new(crate::service_accounts::ServiceLimiter::new(
+                crate::service_accounts::ServiceLimits::default(),
+            )),
         }
     }
 
@@ -102,6 +107,9 @@ impl AppState {
             policy_quotas: crate::policies::Quotas::default(),
             change_writable: crate::changes::nothing_is_writable,
             write_signer: None,
+            service_limiter: Arc::new(crate::service_accounts::ServiceLimiter::new(
+                crate::service_accounts::ServiceLimits::default(),
+            )),
         }
     }
 
@@ -161,6 +169,15 @@ impl AppState {
         signer: Arc<crate::write_authorizations::WriteSigner>,
     ) -> Self {
         self.write_signer = Some(signer);
+        self
+    }
+
+    /// Replaces the rate limiter of the service tokens (06-T2): the suites give it a clock they move by hand.
+    pub fn with_service_limiter(
+        mut self,
+        limiter: crate::service_accounts::ServiceLimiter,
+    ) -> Self {
+        self.service_limiter = Arc::new(limiter);
         self
     }
 
@@ -244,10 +261,17 @@ pub fn router(state: AppState) -> Router {
         .nest("/api/v1", crate::transport_policy::routes())
         .nest("/api/v1", crate::credential_policy::routes())
         .nest("/api/v1", crate::users::routes())
+        .nest("/api/v1", crate::service_accounts_api::routes())
         // Keep these two LAST: `method_not_allowed_fallback` applies only to the routes registered
         // before it, so a route added below this line would answer 405 with an empty body.
         .fallback(unknown_route)
         .method_not_allowed_fallback(wrong_method)
+        // 06-T2: the layer of the service tokens wraps every route above (and the fallbacks): with no `tsa_` token in
+        // the request it does nothing.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::service_accounts::service_gate,
+        ))
         .with_state(state)
 }
 

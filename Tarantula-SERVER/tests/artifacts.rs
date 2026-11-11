@@ -1203,6 +1203,7 @@ async fn read_all(
     let subject = Subject {
         user_id: person.id.clone(),
         global,
+        service: None,
     };
     let artifact: [u8; 16] = artifact.try_into().unwrap();
     let mut opened = open_artifact(&mut tx, &*scene.backend, &subject, org, &artifact, now())
@@ -1375,6 +1376,7 @@ async fn a_stored_file_that_was_replaced_never_reads_as_intact() {
     let subject = Subject {
         user_id: people.admin.id.clone(),
         global: false,
+        service: None,
     };
     let artifact: [u8; 16] = one.artifact_id.clone().try_into().unwrap();
     let mut opened = open_artifact(&mut tx, &*scene.backend, &subject, &org, &artifact, now())

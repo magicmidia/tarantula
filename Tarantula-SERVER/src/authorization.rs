@@ -20,7 +20,7 @@
 
 use sqlx::{Postgres, Transaction};
 
-use crate::{auth::Identity, http::Problem};
+use crate::{auth::Identity, http::Problem, service_accounts::ServiceContext};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum OrganizationRole {
@@ -197,10 +197,48 @@ pub enum Capability, name {
     /// the organization administrator's act is enough (DEC-130 #2). The global administrator is DENIED until
     /// the owner answers Pergunta 19 (the matrix of the index says `G`): fail closed.
     AutomationManage => "automation.manage",
+    /// Listing and reading the service accounts of an organization and the metadata of their tokens, never the
+    /// value (06-T2): administrators only. Administrative: not an operation on equipment, so no grant.
+    ServiceAccountRead => "service_account.read",
+    /// Creating, narrowing, adopting and revoking service accounts, issuing and revoking their tokens (06-T2):
+    /// administrators only. Issuing and adopting also need a TOTP code of the person (a human session).
+    ServiceAccountManage => "service_account.manage",
 }
 }
 
 impl Capability {
+    pub fn from_name(value: &str) -> Option<Self> {
+        Self::ALL.iter().copied().find(|c| c.name() == value)
+    }
+
+    /// What a service token may ever be scoped to (06-T2, DEC-131): the reads, the creation and edition of assets,
+    /// the acknowledgement of alerts, the AGENT logs, and the two operations that a grant of the OWNER backs.
+    /// Everything else stays human: deleting, the raw configuration, the terminal, discovery, the notifications and
+    /// problem reports of the PERSON, the automation and every administration. The SQL vocabulary of
+    /// `service_scopes_valid` (migration 0500) repeats this list and a test compares them.
+    pub fn service_eligible(self) -> bool {
+        matches!(
+            self,
+            Self::AssetRead
+                | Self::SiteRead
+                | Self::AgentRead
+                | Self::TransportPolicyRead
+                | Self::ArtifactRead
+                | Self::RetentionRead
+                | Self::CollectionRead
+                | Self::ScheduleRead
+                | Self::PolicyRead
+                | Self::AlertRead
+                | Self::ChangeRead
+                | Self::AssetCreate
+                | Self::AssetUpdate
+                | Self::AlertAcknowledge
+                | Self::AgentLogRead
+                | Self::CollectionRun
+                | Self::ChangeApply
+        )
+    }
+
     /// The grant capability that can authorize this one for an operator, if any. A capability
     /// missing here is caught by `capability_tables_agree` (unit test), not by the compiler.
     pub fn grant_capability(self) -> Option<GrantCapability> {
@@ -302,7 +340,9 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
             | NotificationManage
             | ChangeManage
             | WritePolicyManage
-            | AutomationManage,
+            | AutomationManage
+            | ServiceAccountRead
+            | ServiceAccountManage,
         )
         | (
             Operator,
@@ -369,7 +409,9 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
             | NotificationManage
             | ChangeManage
             | WritePolicyManage
-            | AutomationManage,
+            | AutomationManage
+            | ServiceAccountRead
+            | ServiceAccountManage,
         )
         | (
             Operator,
@@ -399,7 +441,9 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
             | NotificationManage
             | ChangeManage
             | WritePolicyManage
-            | AutomationManage,
+            | AutomationManage
+            | ServiceAccountRead
+            | ServiceAccountManage,
         )
         | (OrganizationAdministrator, OrganizationManage) => RoleRule::Denied,
     }
@@ -484,8 +528,11 @@ pub fn grant_authorizes(
 /// Who is asking, taken from the authenticated session (never from the request body).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Subject {
+    /// For a service token: the OWNER (the token acts as them, restricted by `service`).
     pub user_id: String,
     pub global: bool,
+    /// A request authenticated by a service token (06-T2): the organization pin and the scopes of the token.
+    pub service: Option<ServiceContext>,
 }
 
 impl Subject {
@@ -493,6 +540,7 @@ impl Subject {
         Self {
             user_id: identity.id.clone(),
             global: identity.global,
+            service: identity.service.clone(),
         }
     }
 }
@@ -516,6 +564,17 @@ pub async fn require(
     now: i64,
 ) -> Result<Access, Problem> {
     let organization_id = target.organization_id();
+    // A service token (06-T2) never leaves its organization (another one is a plain 404, like a missing one) and
+    // never does what is outside its scopes or its role; what is left is decided below for the OWNER it acts as, so
+    // the effective power is the account's role ∩ the scopes ∩ what the owner can do now.
+    if let Some(service) = &subject.service {
+        if service.organization_id != organization_id {
+            return Err(Problem::not_found());
+        }
+        if !service.allows(capability) {
+            return Err(Problem::forbidden());
+        }
+    }
     let row = sqlx::query_as::<_, (String, Option<String>)>(
         "SELECT organization.status,membership.role FROM tarantula.organizations organization LEFT JOIN tarantula.memberships membership ON membership.organization_id=organization.id AND membership.user_id=$2 AND membership.status='active' WHERE organization.id=$1",
     )

@@ -197,6 +197,8 @@ const DETAIL_KEYS: &[&str] = &[
     "purpose",
     // account.recovery_denied, password_change.denied_*
     "reason",
+    // service_token.rejected (how many presentations the row stands for)
+    "rejected_count",
     // problem_report.created, problem_report.downloaded
     "report_id",
     // diff.compared
@@ -223,10 +225,14 @@ const DETAIL_KEYS: &[&str] = &[
     "schedule_id",
     // audit.read
     "scope",
+    // service_account.created (how many scopes it has)
+    "scope_count",
     // operator_grant.created
     "scope_kind",
     // config.version_created
     "sequence",
+    // service_account.*, service_token.*, and whatever a service token did (06-T2)
+    "service_account_id",
     // auth.session_revoked, user.session_revoked
     "session_id",
     // policy.simulated, policy.simulation_*
@@ -249,6 +255,8 @@ const DETAIL_KEYS: &[&str] = &[
     "to",
     // policy.diff_generated
     "to_version",
+    // service_token.*, and whatever a service token did (06-T2)
+    "token_id",
     // asset.summarized
     "total",
     // change_settings.updated

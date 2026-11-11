@@ -52,7 +52,9 @@ REGRAS = {
     "CONC-03": ("MÉDIA", "operação com If-Match tem revisão legível no caminho: ETag em alguma resposta do caminho ou campo revision num schema de resposta."),
     "PAG-01": ("MÉDIA", "listagem (operationId list*) declara os parâmetros cursor e limit (DEC-064: paginação por cursor). Isenção: x-bounded-list com o limite e o motivo em texto não vazio (PAG-01 e PAG-02)."),
     "PAG-02": ("MÉDIA", "resposta 200 de listagem tem schema com data e next_cursor (envelope de página)."),
+    "SVC-01": ("ALTA", "toda operação declara x-service-access com um dos valores role (um token de serviço a alcança e o papel, o escopo e o dono decidem), denied (fechada a token) ou self (só token); operação nova sem a classificação deixaria a camada que fecha rotas a tokens sem saber o que fazer (06-T2)."),
 }
+SERVICE_ACCESS = ("role", "denied", "self")
 
 METODOS = ("get", "put", "post", "delete", "options", "head", "patch", "trace")
 MUTACOES = ("post", "put", "patch", "delete")
@@ -595,6 +597,9 @@ def verificar(doc, avisos=()):
             if not _caminho_tem_revisao(doc, caminho):
                 add("CONC-03", rotulo, "If-Match sem revisão legível (ETag ou revision) no caminho", linha)
 
+        if op.get("x-service-access") not in SERVICE_ACCESS:
+            add("SVC-01", rotulo, f"x-service-access ausente ou fora de {list(SERVICE_ACCESS)}: {op.get('x-service-access')!r}", linha)
+
         if oid.startswith("list") and metodo == "get" and not _motivo(op, "x-bounded-list"):
             tem_cursor = ("cursor", "query") in params
             tem_limite = ("limit", "query") in params
@@ -628,6 +633,7 @@ paths:
   /auth/login:
     post:
       operationId: login
+      x-service-access: denied
       requestBody:
         required: true
         content:
@@ -642,6 +648,7 @@ paths:
       - {name: thingId, in: path, required: true, schema: {type: string}}
     get:
       operationId: getThing
+      x-service-access: role
       security: [{bearerAuth: []}]
       responses:
         '200': {description: ok, headers: {ETag: {schema: {type: string}}}, content: {application/json: {schema: {$ref: '#/components/schemas/Thing'}}}}
@@ -650,6 +657,7 @@ paths:
         '403': {$ref: '#/components/responses/Problem'}
     patch:
       operationId: patchThing
+      x-service-access: denied
       security: [{bearerAuth: []}]
       parameters:
         - {name: If-Match, in: header, required: true, schema: {type: string}}
@@ -866,6 +874,26 @@ def _isencoes(erros):
     print(f"autoteste: isenções com motivo, {len(casos)} casos")
 
 
+def _service_access(erros):
+    """SVC-01: com a classificação válida não dispara; ausente ou com valor desconhecido dispara (controle positivo)."""
+    casos = [
+        ("role", "x-service-access: role", False),
+        ("denied", "x-service-access: denied", False),
+        ("self", "x-service-access: self", False),
+        ("ausente", "", True),
+        ("valor desconhecido", "x-service-access: maybe", True),
+        ("booleano", "x-service-access: true", True),
+    ]
+    for nome, linha, dispara in casos:
+        sem_linha = "      x-service-access: role" + chr(10)
+        texto = _LIMPO.replace(sem_linha, f"      {linha}" + chr(10) if linha else "")
+        doc, av = ler_contrato(texto)
+        obtido = any(regra == "SVC-01" for regra, _a, _m, _l in verificar(doc, av))
+        if obtido != dispara:
+            erros.append(f"SVC-01 '{nome}': disparou={obtido}, esperado={dispara}")
+    print(f"autoteste: SVC-01 (x-service-access), {len(casos)} casos")
+
+
 def _autoteste():
     erros = []
     casos = [
@@ -907,7 +935,7 @@ def _autoteste():
     esperadas = {
         "OAS-01", "YAML-01", "ERR-01", "SEC-01", "SEC-02", "SEC-03", "ERR-02", "ERR-03", "ID-01",
         "ID-02", "PAR-01", "REF-01", "RES-01", "RES-02", "IDEM-01", "CONC-01", "CONC-02", "CONC-03",
-        "PAG-01", "PAG-02",
+        "PAG-01", "PAG-02", "SVC-01",
     }
     faltam = sorted(esperadas - disparadas)
     if faltam:
@@ -920,6 +948,7 @@ def _autoteste():
             erros.append(f"YAML-01 (': ' em fluxo) com deve={deve} falhou para {texto!r}")
     print("autoteste: YAML-01, ': ' em escalar de fluxo")
     _isencoes(erros)
+    _service_access(erros)
     for e in erros:
         print("FALHA:", e)
     print("autoteste:", "OK" if not erros else f"{len(erros)} falha(s)")

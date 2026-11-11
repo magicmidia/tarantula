@@ -104,6 +104,7 @@ impl Scene {
         let subject = Subject {
             user_id: person.id.clone(),
             global: false,
+            service: None,
         };
         let result = match asset {
             Some(asset) => {

@@ -169,6 +169,9 @@ pub(crate) struct Identity {
     /// Derived from the database on every request (never session state): the account has an active
     /// link to an active organization with the remote check on and its password was not checked.
     pub(crate) password_change_required: bool,
+    /// Set when the request came with a service token (06-T2): then `id` is the OWNER the token acts as, `global` is
+    /// false and the context carries the account, the scopes and the organization the token is pinned to.
+    pub(crate) service: Option<crate::service_accounts::ServiceContext>,
 }
 
 async fn login(
@@ -1568,6 +1571,10 @@ pub(crate) async fn ensure_can_manage_members(
     identity: &Identity,
     organization_id: &str,
 ) -> Result<(), Problem> {
+    // Administration is human (06-T2): the owner being an administrator must not lend that to the token.
+    if identity.service.is_some() {
+        return Err(Problem::forbidden());
+    }
     let allowed: bool = sqlx::query_scalar(
         "SELECT EXISTS(SELECT 1 FROM tarantula.organizations organization WHERE organization.id=$1 AND (organization.status='active' OR $2)) AND ($2 OR EXISTS(SELECT 1 FROM tarantula.memberships membership WHERE membership.organization_id=$1 AND membership.user_id=$3 AND membership.status='active' AND membership.role='organization_administrator'))",
     )
@@ -1648,6 +1655,15 @@ pub(crate) async fn authenticate_unrestricted(
     database: &PgPool,
     headers: &HeaderMap,
 ) -> Result<Identity, Problem> {
+    // A service token (06-T2) is another credential: same answer to every refusal, `global` never true.
+    if let Some(service) = crate::service_accounts::authenticate(database, headers).await? {
+        return Ok(Identity {
+            id: service.owner_id.clone(),
+            global: false,
+            password_change_required: false,
+            service: Some(service),
+        });
+    }
     let token_hash = bearer_hash(headers)?;
     let account = sqlx::query_as::<_, (String, bool, String, bool)>(
         "SELECT user_id,is_global_administrator,account_status,tarantula.session_password_change_required($1,user_id) FROM tarantula.resolve_session($1) WHERE expires_at > clock_timestamp() AND last_activity_at > clock_timestamp() - interval '15 minutes'")
@@ -1662,6 +1678,7 @@ pub(crate) async fn authenticate_unrestricted(
         id,
         global,
         password_change_required,
+        service: None,
     })
 }
 
@@ -1688,6 +1705,11 @@ pub(crate) async fn refresh_session(
 }
 
 pub(crate) fn bearer_hash(headers: &HeaderMap) -> Result<Vec<u8>, Problem> {
+    // A service token hashes like a session (SHA-256 of its 32 bytes): the context of the transaction, the audit
+    // trigger and `refresh_session` (which finds no session for it) keep working for every handler.
+    if let Some(hash) = crate::service_accounts::bearer_token_hash(headers) {
+        return hash.ok_or_else(Problem::unauthorized);
+    }
     let value = headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())

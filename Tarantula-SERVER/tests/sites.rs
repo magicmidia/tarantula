@@ -754,6 +754,7 @@ async fn a_site_scoped_grant_names_a_site_of_this_organization_and_covers_only_i
             let subject = Subject {
                 user_id: operator.id.clone(),
                 global: false,
+                service: None,
             };
             require(
                 &mut tx,

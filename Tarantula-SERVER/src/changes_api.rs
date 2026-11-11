@@ -341,6 +341,10 @@ pub(crate) async fn reauthenticate(
     organization_id: &str,
     code: Option<&str>,
 ) -> Result<(), Problem> {
+    // A token has no TOTP and never proves a person (06-T2): mechanism (4) of the closing of the service tokens.
+    if identity.service.is_some() {
+        return Err(Problem::forbidden());
+    }
     let failed = || {
         Problem::new(
             StatusCode::FORBIDDEN,
