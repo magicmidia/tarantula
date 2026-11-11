@@ -42,7 +42,7 @@ impl Remote {
     }
 }
 
-fn host_ok(host: &str) -> bool {
+pub(crate) fn host_ok(host: &str) -> bool {
     if let Some(inner) = host
         .strip_prefix('[')
         .and_then(|rest| rest.strip_suffix(']'))
@@ -201,7 +201,7 @@ const NEVER_NAMES: [&str; 6] = [
 /// A host written as a number in any of the forms `getaddrinfo`/`inet_aton` read as an IPv4
 /// address: the last label is only digits (`127.1`, `2130706433`, `017700000001`) or `0x` and hex
 /// digits (`0x7f.1`). Such a host is decided here, never by a name rule.
-fn numeric_form(host: &str) -> bool {
+pub(crate) fn numeric_form(host: &str) -> bool {
     let last = host.rsplit('.').next().unwrap_or("");
     !last.is_empty()
         && (last.bytes().all(|byte| byte.is_ascii_digit())
@@ -212,7 +212,7 @@ fn numeric_form(host: &str) -> bool {
 
 /// `a.b.c.d` with no leading zeros, nothing else (`Ipv4Addr::from_str` is strict; the round trip
 /// makes sure the text is the canonical one).
-fn canonical_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
+pub(crate) fn canonical_ipv4(host: &str) -> Option<std::net::Ipv4Addr> {
     host.parse::<std::net::Ipv4Addr>()
         .ok()
         .filter(|ip| ip.to_string() == host)
@@ -259,7 +259,7 @@ pub fn valid_allowed_host(entry: &str) -> bool {
     !never_reachable(name)
 }
 
-fn listed(host: &str, allowed: &[String]) -> bool {
+pub(crate) fn listed(host: &str, allowed: &[String]) -> bool {
     allowed.iter().any(|entry| match entry.strip_prefix("*.") {
         Some(suffix) => host.len() > suffix.len() + 1 && host.ends_with(&format!(".{suffix}")),
         None => host.eq_ignore_ascii_case(entry),

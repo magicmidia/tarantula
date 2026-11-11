@@ -49,6 +49,8 @@ pub struct AppState {
     /// The Git export (03-T17): absent, the routes that run or test a destination answer 503 and the
     /// rest of the destination API still works.
     pub(crate) git_exporter: Option<Arc<crate::git_export::GitExporter>>,
+    /// The notification sender (04-T9): absent, the test of a channel answers 503 and the rest of the API works.
+    pub(crate) notifier: Option<Arc<crate::notifications::Notifier>>,
     /// Provisional quotas of the policies (04-T2 review); the defaults are the constants of `policies`.
     pub(crate) policy_quotas: crate::policies::Quotas,
 }
@@ -70,6 +72,7 @@ impl AppState {
             messaging: crate::bus::Health::default(),
             artifacts: None,
             git_exporter: None,
+            notifier: None,
             policy_quotas: crate::policies::Quotas::default(),
         }
     }
@@ -87,6 +90,7 @@ impl AppState {
             messaging: crate::bus::Health::default(),
             artifacts: None,
             git_exporter: None,
+            notifier: None,
             policy_quotas: crate::policies::Quotas::default(),
         }
     }
@@ -94,6 +98,12 @@ impl AppState {
     /// Gives the Git export routes the exporter that runs and tests the destinations (03-T17).
     pub fn with_git_exporter(mut self, exporter: Arc<crate::git_export::GitExporter>) -> Self {
         self.git_exporter = Some(exporter);
+        self
+    }
+
+    /// Gives the test of a notification channel the sender that delivers it (04-T9).
+    pub fn with_notifier(mut self, notifier: Arc<crate::notifications::Notifier>) -> Self {
+        self.notifier = Some(notifier);
         self
     }
 
@@ -188,6 +198,7 @@ pub fn router(state: AppState) -> Router {
         .nest("/api/v1", crate::rest_trust::routes())
         .nest("/api/v1", crate::instance::routes())
         .nest("/api/v1", crate::models::routes())
+        .nest("/api/v1", crate::notifications_api::routes())
         .nest("/api/v1", crate::operator_grants::routes())
         .nest("/api/v1", crate::organizations::routes())
         .nest("/api/v1", crate::password_check::routes())

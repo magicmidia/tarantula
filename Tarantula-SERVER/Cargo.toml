@@ -22,6 +22,10 @@ axum = "=0.8.9"
 http-body-util = "=0.1.5"
 hyper = { version = "=1.12.0", default-features = false, features = ["client", "http1"] }
 hyper-util = { version = "=0.1.21", default-features = false, features = ["tokio"] }
+# SMTP (DEC-130 #10; relatorio P-01 em docs/arquitetura/ond04/04-T9-notificacoes-externas.md): so o cliente
+# SMTP assincrono sobre rustls+ring (as mesmas raizes webpki do resto do SERVER); sem native-tls, sem
+# aws-lc-rs, sem pool, sem sendmail/file, sem DKIM.
+lettre = { version = "=0.11.23", default-features = false, features = ["smtp-transport", "builder", "tokio1-rustls-tls"] }
 ring = "=0.17.14"
 rpassword = "=7.5.4"
 rustls = { version = "=0.23.45", default-features = false, features = ["ring", "std", "tls12"] }

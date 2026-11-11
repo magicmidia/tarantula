@@ -5488,6 +5488,453 @@ paths:
         '413': { $ref: '#/components/responses/Problem' }
         '428': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/notification-channels:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listNotificationChannels
+      x-bounded-list: "At most 20 channels per organization (a trigger of the database holds the limit), so the answer is one page and `next_cursor` is always null."
+      summary: The notification channels of an organization (04-T9)
+      description: >-
+        Administrators only (`notification.manage`): the URL of a webhook and the recipients are infrastructure. A
+        channel is an e-mail (`email.to`, 1 to 20 recipients, plain text) or a webhook (`webhook.url`, `format`
+        `generic` or `slack_text`, and the `credential_profile_id` that holds its secret). A channel never carries a
+        secret. Read audit (DEC-105): `notification_channel.listed` only for a global administrator without an active
+        membership.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The channels and `next_cursor` (always null).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/NotificationChannelPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: createNotificationChannel
+      summary: Create a notification channel (04-T9)
+      description: >-
+        Administrators only. `schema` is `tarantula.channel/v1`; an unknown key is refused. The name is unique without
+        regard to case in the organization (`409 channel_name_exists`) and an organization has at most 20 channels
+        (`409 channel_limit_reached`). E-mail: 1 to 20 recipients, syntax checked, any control character refused
+        (header injection), duplicates collapse; `subject_prefix` at most 40 characters. Webhook: `https` only,
+        no user information, query or fragment; the HOST is judged against the installation's list when a message is
+        sent (the list can change), not here. The `credential_profile_id` must be a profile of this organization made
+        for notifications (`purpose` `notification`, type `https_token`): another purpose is `400
+        purpose_not_allowed` here and again in the database. In `generic` the profile's token is the HMAC key; in
+        `slack_text` it is the PATH of the incoming webhook (the channel keeps only `https://host`, so a URL with a
+        path is `400 path_not_allowed`). Audit `notification_channel.created` with the host, never the URL, a
+        recipient or a secret.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NotificationChannelInput' }
+      responses:
+        '201':
+          description: Created.
+          headers:
+            ETag: { schema: { type: string, example: '"1"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/NotificationChannel' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/notification-channels/{channelId}:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: channelId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getNotificationChannel
+      summary: One notification channel (04-T9)
+      description: >-
+        Administrators only. A channel of another organization is `404`, exactly as one that does not exist. The
+        `ETag` is the revision.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The channel.
+          headers:
+            ETag: { schema: { type: string, example: '"1"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/NotificationChannel' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    put:
+      operationId: replaceNotificationChannel
+      summary: Replace a notification channel (04-T9)
+      description: >-
+        Administrators only. The whole document, as in the creation; the kind never changes (`400 kind immutable`).
+        `If-Match` is the revision read (`412` when stale, `428` without it). Audit `notification_channel.updated`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NotificationChannelInput' }
+      responses:
+        '200':
+          description: Replaced; the revision is incremented.
+          headers:
+            ETag: { schema: { type: string, example: '"2"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/NotificationChannel' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    delete:
+      operationId: deleteNotificationChannel
+      summary: Delete a notification channel (04-T9)
+      description: >-
+        Administrators only. A channel that a rule still sends to is `409 channel_in_use`. Its deliveries go with it.
+        `If-Match` is the revision read. Audit `notification_channel.deleted`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      responses:
+        '204': { description: Deleted. }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/notification-channels/{channelId}/test:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: channelId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: testNotificationChannel
+      x-idempotent-by-nature: "A test sends an identified `test` message and changes no stored state except the counter of the limit (6 a minute per organization), so a replay is a new test by design and the limit, not a stored key, is what contains it."
+      summary: Send a test message through a channel (04-T9)
+      description: >-
+        Administrators only. Goes through the SAME path as a delivery (list of destinations, address rules, verified TLS,
+        signature). At most 6 a minute per organization (`429 notification_test_rate_limited`), one at a time for a
+        channel and a few in the SERVER (`503 notification_busy`). Whatever depends on what the remote or the DNS
+        answered (unreachable, an address that is blocked, a bad certificate, a refusal) is the SAME `502
+        remote_unreachable`: the test is no oracle for the internal network. What does not depend on the network is
+        said as it is: `422 destination_not_allowed` (the host is not in the installation's list), `422
+        credential_unavailable`, `503 smtp_not_configured`. Audit `notification_channel.tested` with the result.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The message was accepted by the destination.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [result]
+                properties:
+                  result: { type: string, enum: [ok] }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '429': { $ref: '#/components/responses/Problem' }
+        '502': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/notification-rules:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listNotificationRules
+      x-bounded-list: "At most 100 rules per organization (checked at creation), so the answer is one page and `next_cursor` is always null."
+      summary: The notification rules of an organization (04-T9)
+      description: >-
+        Administrators only. A rule says which alerts (`alert_types`, a list of catalog codes or `all`, from
+        `min_severity` up) go to which channels (1 to 5), `immediate` or in the `daily_digest` (one message a day at
+        08:00 UTC with the counts by severity and the alerts of the last 24 hours; a day with no open alert and no new
+        one sends nothing).
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The rules and `next_cursor` (always null).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/NotificationRulePage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: createNotificationRule
+      summary: Create a notification rule (04-T9)
+      description: >-
+        Administrators only. A channel of another organization is `404`; an unknown alert type is `400`; the name is
+        unique without regard to case (`409 rule_name_exists`); at most 100 rules (`409 rule_limit_reached`). Audit
+        `notification_rule.created`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NotificationRuleInput' }
+      responses:
+        '201':
+          description: Created.
+          headers:
+            ETag: { schema: { type: string, example: '"1"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/NotificationRule' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/notification-rules/{ruleId}:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: ruleId, in: path, required: true, schema: { type: string } }
+    put:
+      operationId: replaceNotificationRule
+      summary: Replace a notification rule (04-T9)
+      description: >-
+        Administrators only. The whole document. `If-Match` is the revision read (`412` stale, `428` without it).
+        Audit `notification_rule.updated`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NotificationRuleInput' }
+      responses:
+        '200':
+          description: Replaced; the revision is incremented.
+          headers:
+            ETag: { schema: { type: string, example: '"2"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/NotificationRule' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    delete:
+      operationId: deleteNotificationRule
+      summary: Delete a notification rule (04-T9)
+      description: Administrators only. `If-Match` is the revision read. Audit `notification_rule.deleted`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      responses:
+        '204': { description: Deleted. }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/notification-deliveries:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listNotificationDeliveries
+      summary: The deliveries of the notifications, newest first (04-T9)
+      description: >-
+        Administrators only. `state` is `pending`, `sending`, `retry`, `delivered`, `dead` (8 attempts or 24 hours,
+        then it stays here and can be resent) or `suppressed` (closed before sending, with `last_error`: `silenced`,
+        `superseded` by a newer revision of the alert, `alert_resolved`, `channel_disabled`, `organization_suspended`
+        or `rate_limited`, the visible counter of the anti-spam limit: 60 e-mails an hour per organization, 120
+        webhooks an hour per channel). `last_error` is a code, never text of the remote. Newest first with an opaque
+        keyset cursor; `state`, `channel` and `alert` filter. Read audit (DEC-105): `notification_delivery.listed`
+        only for a global administrator without an active membership.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
+        - { name: state, in: query, required: false, schema: { type: string, enum: [pending, sending, retry, delivered, dead, suppressed] } }
+        - { name: channel, in: query, required: false, schema: { type: string, maxLength: 64 } }
+        - { name: alert, in: query, required: false, schema: { type: string, maxLength: 64 } }
+      responses:
+        '200':
+          description: Deliveries and the optional cursor of the next page.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/NotificationDeliveryPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/notification-deliveries/{deliveryId}/retry:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: deliveryId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: retryNotificationDelivery
+      summary: Resend a dead delivery (04-T9)
+      description: >-
+        Administrators only. Only a `dead` delivery, and one at a time (`409 delivery_not_dead` otherwise). A dead
+        delivery is never reopened: the resend is a NEW delivery (new id, `manual_of` the dead one) that goes through the
+        same rules again. Audit `notification_delivery.retried`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      responses:
+        '201':
+          description: The new delivery.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/NotificationDelivery' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /notification-destinations:
+    get:
+      operationId: listNotificationDestinations
+      x-bounded-list: "At most 200 entries in the installation's list (checked at creation), so the answer is one page and `next_cursor` is always null."
+      summary: The hosts a webhook may reach, for the whole installation (04-T9, P-43)
+      description: >-
+        ONLY the global administrator; outside any organization (an organization administrator, an operator and a reader
+        get `403`). The list is closed by default: with no entry, no webhook leaves the SERVER.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The entries and `next_cursor` (always null).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/NotificationDestinationPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: createNotificationDestination
+      x-idempotent-by-nature: "The pair (host, port) is unique: a repeated call answers `409 destination_exists` and changes nothing, so a stored Idempotency-Key would add nothing."
+      summary: Add a host to the list of destinations (04-T9, P-43)
+      description: >-
+        Only the global administrator. `host` is a name, `*.suffix` (any host under the suffix, not the suffix itself) or
+        a canonical IPv4 literal (it matches only that exact literal). Never accepted: `localhost` and its subdomains,
+        the metadata names (`metadata`, `metadata.*`), an IPv6 literal, loopback, link-local or unspecified literals and a
+        numeric host in any spelling that is not the canonical one. `port` defaults to 443. `allow_private` (default
+        false) frees loopback, link-local and private ranges for this entry ONLY; the metadata and translation ranges are
+        never freed. At most 200 entries (`409 destination_limit_reached`). Audit `notification_destination.created`,
+        without an organization.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NotificationDestinationInput' }
+      responses:
+        '201':
+          description: Added.
+          headers:
+            ETag: { schema: { type: string, example: '"1"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/NotificationDestination' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /notification-destinations/{destinationId}:
+    parameters:
+      - { name: destinationId, in: path, required: true, schema: { type: string } }
+    put:
+      operationId: replaceNotificationDestination
+      x-idempotent-by-nature: "`If-Match` names the revision, so a replay of a change that was applied answers `412` and changes nothing."
+      summary: Replace an entry of the list of destinations (04-T9)
+      description: >-
+        Only the global administrator. The whole entry, as in the creation. `If-Match` is the revision read (`412` stale,
+        `428` without it). Audit `notification_destination.updated`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/NotificationDestinationInput' }
+      responses:
+        '200':
+          description: Replaced; the revision is incremented.
+          headers:
+            ETag: { schema: { type: string, example: '"2"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/NotificationDestination' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    delete:
+      operationId: deleteNotificationDestination
+      x-idempotent-by-nature: "`If-Match` names the revision, so a replay of a delete that was applied answers `404` and changes nothing."
+      summary: Remove an entry from the list of destinations (04-T9)
+      description: >-
+        Only the global administrator. `If-Match` is the revision read. Deliveries that were already waiting for a host
+        that is no longer listed fail with `destination_not_allowed` and retry until they die or the host is listed again.
+        Audit `notification_destination.deleted`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IfMatch' }
+      responses:
+        '204': { description: Removed. }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
 components:
   parameters:
     Cursor:
@@ -7753,6 +8200,144 @@ components:
           minItems: 1
           maxItems: 64
           items: { $ref: '#/components/schemas/AlertSettingInput' }
+    NotificationChannel:
+      type: object
+      required: [schema, id, name, enabled, kind, revision, created_at_unix_seconds, updated_at_unix_seconds]
+      properties:
+        schema: { type: string, enum: [tarantula.channel/v1] }
+        id: { type: string }
+        name: { type: string }
+        enabled: { type: boolean }
+        kind: { type: string, enum: [webhook, email] }
+        revision: { type: integer, format: int64 }
+        created_at_unix_seconds: { type: integer, format: int64 }
+        updated_at_unix_seconds: { type: integer, format: int64 }
+        webhook:
+          type: object
+          properties:
+            url: { type: string }
+            format: { type: string, enum: [generic, slack_text] }
+            credential_profile_id: { type: string }
+        email:
+          type: object
+          properties:
+            to: { type: array, items: { type: string } }
+            subject_prefix: { type: string }
+    NotificationChannelInput:
+      type: object
+      additionalProperties: false
+      required: [schema, name, kind]
+      properties:
+        schema: { type: string, enum: [tarantula.channel/v1] }
+        name: { type: string, minLength: 1, maxLength: 80 }
+        enabled: { type: boolean, default: true }
+        kind: { type: string, enum: [webhook, email] }
+        webhook:
+          type: object
+          additionalProperties: false
+          required: [url, format, credential_profile_id]
+          properties:
+            url: { type: string, maxLength: 300 }
+            format: { type: string, enum: [generic, slack_text] }
+            credential_profile_id: { type: string }
+        email:
+          type: object
+          additionalProperties: false
+          required: [to]
+          properties:
+            to: { type: array, minItems: 1, maxItems: 20, items: { type: string, maxLength: 120 } }
+            subject_prefix: { type: string, maxLength: 40 }
+    NotificationChannelPage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/NotificationChannel' } }
+        next_cursor: { type: [string, 'null'] }
+    NotificationRule:
+      type: object
+      required: [id, name, channel_ids, alert_types, min_severity, mode, enabled, revision]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        channel_ids: { type: array, items: { type: string } }
+        alert_types:
+          description: The string `all`, or a list of catalog codes.
+          oneOf:
+            - { type: string, enum: [all] }
+            - { type: array, items: { type: string } }
+        min_severity: { type: string, enum: [critical, medium, low] }
+        mode: { type: string, enum: [immediate, daily_digest] }
+        enabled: { type: boolean }
+        revision: { type: integer, format: int64 }
+    NotificationRuleInput:
+      type: object
+      additionalProperties: false
+      required: [name, channel_ids, alert_types]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 80 }
+        channel_ids: { type: array, minItems: 1, maxItems: 5, items: { type: string } }
+        alert_types:
+          oneOf:
+            - { type: string, enum: [all] }
+            - { type: array, minItems: 1, maxItems: 32, items: { type: string } }
+        min_severity: { type: string, enum: [critical, medium, low], default: low }
+        mode: { type: string, enum: [immediate, daily_digest], default: immediate }
+        enabled: { type: boolean, default: true }
+    NotificationRulePage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/NotificationRule' } }
+        next_cursor: { type: [string, 'null'] }
+    NotificationDelivery:
+      type: object
+      required: [id, channel_id, event, state, attempts, created_at_unix_seconds, next_attempt_at_unix_seconds]
+      properties:
+        id: { type: string }
+        channel_id: { type: string }
+        alert_id: { type: [string, 'null'] }
+        event: { type: string, enum: [opened, escalated, silence_expired, resolved, digest] }
+        state: { type: string, enum: [pending, sending, retry, delivered, dead, suppressed] }
+        attempts: { type: integer }
+        last_error: { type: [string, 'null'], description: 'A code, never text of the remote.' }
+        manual_of: { type: [string, 'null'] }
+        created_at_unix_seconds: { type: integer, format: int64 }
+        delivered_at_unix_seconds: { type: [integer, 'null'], format: int64 }
+        next_attempt_at_unix_seconds: { type: integer, format: int64 }
+    NotificationDeliveryPage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/NotificationDelivery' } }
+        next_cursor: { type: [string, 'null'] }
+    NotificationDestination:
+      type: object
+      required: [id, kind, host, port, allow_private, note, revision, created_at_unix_seconds]
+      properties:
+        id: { type: string }
+        kind: { type: string, enum: [webhook] }
+        host: { type: string }
+        port: { type: integer }
+        allow_private: { type: boolean }
+        note: { type: string }
+        revision: { type: integer, format: int64 }
+        created_at_unix_seconds: { type: integer, format: int64 }
+    NotificationDestinationInput:
+      type: object
+      additionalProperties: false
+      required: [host]
+      properties:
+        kind: { type: string, enum: [webhook] }
+        host: { type: string, maxLength: 253 }
+        port: { type: integer, minimum: 1, maximum: 65535, default: 443 }
+        allow_private: { type: boolean, default: false }
+        note: { type: string, maxLength: 200 }
+    NotificationDestinationPage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/NotificationDestination' } }
+        next_cursor: { type: [string, 'null'] }
   responses:
     Problem:
       description: >-
