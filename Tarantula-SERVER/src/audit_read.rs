@@ -185,10 +185,10 @@ const DETAIL_KEYS: &[&str] = &[
     "sequence",
     // auth.session_revoked, user.session_revoked
     "session_id",
-    // agent_logs.downloaded
-    "since_unix_seconds",
     // policy.simulated, policy.simulation_*
     "simulation_id",
+    // agent_logs.downloaded
+    "since_unix_seconds",
     // site.*
     "site_id",
     // policy.reference_imported, policy.diff_generated (lines left out, never their text)
