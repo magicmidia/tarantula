@@ -932,7 +932,7 @@ struct CredentialInput {
     name: String,
     #[serde(rename = "type")]
     kind: String,
-    /// `asset` (default) or `git_export`; never changes afterwards.
+    /// `asset` (default), `git_export` or `notification`; never changes afterwards.
     purpose: Option<String>,
     description: Option<String>,
     username: Option<String>,
@@ -965,12 +965,17 @@ async fn create_credential(
     let purpose = match input.purpose.as_deref() {
         None | Some("asset") => "asset",
         Some("git_export") => "git_export",
+        Some("notification") => "notification",
         Some(_) => {
             errors.add("purpose", "invalid_value");
             "asset"
         }
     };
     if purpose == "git_export" && kind.is_some_and(|kind| !git_export_type(kind)) {
+        errors.add("type", "not_allowed_for_purpose");
+    }
+    // The secret of a notification channel (04-T9): the HMAC key of a webhook or the path with its token.
+    if purpose == "notification" && kind.is_some_and(|kind| kind != Kind::HttpsToken) {
         errors.add("type", "not_allowed_for_purpose");
     }
     let description = errors.check("description", check_description(input.description));

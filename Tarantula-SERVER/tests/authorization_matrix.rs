@@ -112,6 +112,8 @@ fn allowed(role: Role, capability: Capability) -> bool {
         // equipment); the settings of the types and thresholds are the administrators'.
         AssetCreate | AssetUpdate | AlertAcknowledge => role != Reader,
         AlertConfigManage => administrator,
+        // 04-T9: the channels, rules and deliveries of the external notifications: administrators only.
+        NotificationManage => administrator,
         AssetDelete | AssetRestore => administrator || role == OperatorGranted,
         // Tags and site are what grants are scoped by, and the recycle bin lists everybody's
         // deletions: administrators only, whatever grants an operator holds.
@@ -437,6 +439,12 @@ enum Endpoint {
     ResolveAlert,
     GetAlertSettings,
     PutAlertSettings,
+    /// 04-T9: the channels, rules and deliveries of the external notifications are the administrators' (reading too:
+    /// a webhook URL and the recipients are infrastructure). The list of destinations of the installation is
+    /// global-only and outside any organization: `notifications.rs` proves it role by role.
+    ListNotificationChannels,
+    CreateNotificationChannel,
+    ListNotificationDeliveries,
     /// 04-T11: the log of an AGENT (administrators and operators, never a reader) and the problem
     /// report (generate, list, read and download the OWN ones: the matrix makes each person the author
     /// of the report it asks for; `read_all` and the others' reports are in `problem_reports.rs`).
@@ -463,6 +471,9 @@ const ENDPOINTS: &[Endpoint] = &[
     Endpoint::ResolveAlert,
     Endpoint::GetAlertSettings,
     Endpoint::PutAlertSettings,
+    Endpoint::ListNotificationChannels,
+    Endpoint::CreateNotificationChannel,
+    Endpoint::ListNotificationDeliveries,
     Endpoint::SimulatePolicy,
     Endpoint::GetPolicySimulation,
     Endpoint::ListSimulationAffected,
@@ -715,6 +726,9 @@ impl Endpoint {
                 Capability::AlertAcknowledge
             }
             Self::GetAlertSettings | Self::PutAlertSettings => Capability::AlertConfigManage,
+            Self::ListNotificationChannels
+            | Self::CreateNotificationChannel
+            | Self::ListNotificationDeliveries => Capability::NotificationManage,
             Self::CreatePolicy
             | Self::SavePolicyDraft
             | Self::RestorePolicyDraft
@@ -1647,6 +1661,29 @@ async fn call_for(
                 body,
             }
         }
+        Endpoint::ListNotificationChannels => Call {
+            method: "GET",
+            uri: format!("{base}/notification-channels"),
+            headers: vec![],
+            body: Value::Null,
+        },
+        Endpoint::ListNotificationDeliveries => Call {
+            method: "GET",
+            uri: format!("{base}/notification-deliveries"),
+            headers: vec![],
+            body: Value::Null,
+        },
+        Endpoint::CreateNotificationChannel => Call {
+            method: "POST",
+            uri: format!("{base}/notification-channels"),
+            headers: vec![idem("Idempotency-Key")],
+            body: json!({
+                "schema": "tarantula.channel/v1",
+                "name": format!("matrix-{}", common::random_hex()),
+                "kind": "email",
+                "email": {"to": ["noc@example.org"]},
+            }),
+        },
         Endpoint::GetAlertSettings => Call {
             method: "GET",
             uri: format!("{base}/alert-settings"),

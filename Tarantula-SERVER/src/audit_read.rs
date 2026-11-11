@@ -67,18 +67,24 @@ const DETAIL_KEYS: &[&str] = &[
     "alert_id",
     // alert.acknowledged, alert.silenced, alert.resolved_manual
     "alert_type",
+    // notification_destination.*
+    "allow_private",
     // retention.purged, retention.run_requested
     "artifacts",
     // collection.accepted
     "asset_count",
     // asset.*, status_schedule.*
     "asset_id",
+    // notification_delivery.dead
+    "attempts",
     // git_destination.updated
     "base_dir_changed",
     // retention.purged, retention.files_removed, retention.run_requested
     "bytes",
     // operator_grant.*, operator_grant_limit.updated
     "capability",
+    // notification_channel.*, notification_delivery.dead
+    "channel_id",
     // config.version_created, config.collection_failed
     "collection_id",
     // retention.purged, retention.run_requested
@@ -89,6 +95,8 @@ const DETAIL_KEYS: &[&str] = &[
     "current",
     // asset.purged
     "deleted_at_unix_seconds",
+    // notification_delivery.*
+    "delivery_id",
     // git_destination.*, git_export.*
     "destination_id",
     // organization.password_check_*
@@ -121,6 +129,8 @@ const DETAIL_KEYS: &[&str] = &[
     "from_version",
     // operator_grant.*, agent_enrollment_grant.*, asset.deleted
     "grant_id",
+    // notification_channel.*, notification_destination.* (the host, never the URL)
+    "host",
     // user.created
     "is_global_administrator",
     // job.*, collection.*
@@ -131,6 +141,8 @@ const DETAIL_KEYS: &[&str] = &[
     "kind",
     // config.version_created, config.collection_failed
     "late",
+    // notification_delivery.retried
+    "manual_of",
     // account.recovered_with_material
     "material_revision",
     // retention_policy.updated
@@ -151,6 +163,8 @@ const DETAIL_KEYS: &[&str] = &[
     "password_changed",
     // policy.*, policy_exception.*
     "policy_id",
+    // notification_destination.*
+    "port",
     // credential.created (asset or git_export; never a secret)
     "purpose",
     // account.recovery_denied, password_change.denied_*
@@ -159,6 +173,8 @@ const DETAIL_KEYS: &[&str] = &[
     "report_id",
     // diff.compared
     "representation",
+    // notification_channel.tested
+    "result",
     // model.evidence_attached
     "result_sha256",
     // asset.purged

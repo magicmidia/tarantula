@@ -175,6 +175,10 @@ pub enum Capability, name {
     ProblemReportCreate => "problem_report.create",
     /// Reading the problem reports of everybody in the organization: administrators only.
     ProblemReportReadAll => "problem_report.read_all",
+    /// Channels (e-mail, webhook), rules and deliveries of the external notifications of an organization, and
+    /// resending a dead one (04-T9, P-44): administrators only. The hosts a webhook may reach are the installation's,
+    /// set by the global administrator alone and outside any organization (P-43).
+    NotificationManage => "notification.manage",
 }
 }
 
@@ -275,7 +279,8 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
             | AlertConfigManage
             | AgentLogRead
             | ProblemReportCreate
-            | ProblemReportReadAll,
+            | ProblemReportReadAll
+            | NotificationManage,
         )
         | (
             Operator,
@@ -338,7 +343,8 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
             | AlertConfigManage
             | AgentLogRead
             | ProblemReportCreate
-            | ProblemReportReadAll,
+            | ProblemReportReadAll
+            | NotificationManage,
         )
         | (
             Operator,
@@ -364,7 +370,8 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
             | GitExportManage
             | ScheduleManage
             | AlertConfigManage
-            | ProblemReportReadAll,
+            | ProblemReportReadAll
+            | NotificationManage,
         )
         | (OrganizationAdministrator, OrganizationManage) => RoleRule::Denied,
     }

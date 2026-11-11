@@ -118,6 +118,9 @@ fn label(capability: Capability) -> &'static str {
         Capability::ProblemReportReadAll => {
             "Consultar e baixar os relatórios de problema de todos da organização"
         }
+        Capability::NotificationManage => {
+            "Configurar canais, regras e entregas das notificações externas (e-mail e webhook)"
+        }
     }
 }
 
