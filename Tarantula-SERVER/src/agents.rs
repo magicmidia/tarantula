@@ -68,6 +68,24 @@ const MAX_JOB_FRAMES: u32 = 4_096;
 /// `LogBatch` frames served per session (04-T11): each one costs a transaction even when the database
 /// refuses it, so a session that goes beyond is ignored (best effort: the AGENT loses logs, never data).
 const MAX_LOG_FRAMES: u32 = 1_024;
+
+/// What the cap of `LogBatch` frames makes of the Nth frame of a session (`previous` = frames before it).
+#[derive(Debug, Eq, PartialEq)]
+enum LogFrame {
+    Serve,
+    /// The first one over the cap: it is ignored but COUNTED as a refused batch, once, so the loss shows
+    /// on the screen without letting the flood cost a transaction per frame.
+    CountLoss,
+    Ignore,
+}
+
+fn log_frame_verdict(previous: u32) -> LogFrame {
+    match previous.cmp(&MAX_LOG_FRAMES) {
+        std::cmp::Ordering::Less => LogFrame::Serve,
+        std::cmp::Ordering::Equal => LogFrame::CountLoss,
+        std::cmp::Ordering::Greater => LogFrame::Ignore,
+    }
+}
 const MAX_PENDING_REFS: usize = 10_000;
 const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
 const OUTBOUND_CAPACITY: usize = 32;
@@ -954,7 +972,8 @@ impl SessionContext {
                 "log batches need protocol 1.4",
             )));
         }
-        if self.log_frames.fetch_add(1, Ordering::SeqCst) >= MAX_LOG_FRAMES {
+        let verdict = log_frame_verdict(self.log_frames.fetch_add(1, Ordering::SeqCst));
+        if verdict == LogFrame::Ignore {
             return Step::Continue;
         }
         let (Ok(organization), Ok(epoch)) = (
@@ -967,6 +986,10 @@ impl SessionContext {
             agent_id: &self.agent_id,
             epoch,
         };
+        if verdict == LogFrame::CountLoss {
+            agent_logs::count_rejected(&self.database, &session, organization).await;
+            return Step::Continue;
+        }
         let _ = agent_logs::ingest(&self.database, &session, organization, &batch.payload).await;
         Step::Continue
     }
@@ -1678,6 +1701,15 @@ mod tests {
             enrollment_token: Vec::new(),
             packages_held: Vec::new(),
         }
+    }
+
+    #[test]
+    fn the_log_frame_cap_serves_up_to_the_limit_counts_the_first_loss_once_and_ignores_the_rest() {
+        assert_eq!(log_frame_verdict(0), LogFrame::Serve);
+        assert_eq!(log_frame_verdict(MAX_LOG_FRAMES - 1), LogFrame::Serve);
+        assert_eq!(log_frame_verdict(MAX_LOG_FRAMES), LogFrame::CountLoss);
+        assert_eq!(log_frame_verdict(MAX_LOG_FRAMES + 1), LogFrame::Ignore);
+        assert_eq!(log_frame_verdict(u32::MAX), LogFrame::Ignore);
     }
 
     #[test]

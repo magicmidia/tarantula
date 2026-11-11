@@ -11,17 +11,23 @@
 use std::sync::Arc;
 
 use tarantula_agent::{
+    collector::telnet::{TelnetConfig, TelnetTransport, TransportPolicy},
     log::{Field, Level, Logger},
     log_shipper::{LogHub, append, commit_shipped, flush, prepare},
     spool::{OrganizationId, OrganizationStore},
 };
 use tarantula_contracts::agent_log::{
     Batch, CODES, Entry, MAX_BATCH_BYTES, MAX_ENTRIES, MAX_ENTRIES_PER_MINUTE, RING_MAX_ENTRIES,
+    Scope, scope_of,
 };
 use zeroize::Zeroizing;
 
 const SECRET: &str = "hunter2";
 const T0: i64 = 1_800_000_000_000;
+const BOTH: TransportPolicy = TransportPolicy {
+    telnet_organization_enabled: true,
+    telnet_asset_enabled: true,
+};
 
 async fn store(directory: &std::path::Path, name: &str) -> Arc<OrganizationStore> {
     Arc::new(
@@ -60,7 +66,7 @@ async fn ring_count(store: &OrganizationStore) -> i64 {
             return total;
         }
         commit_shipped(store, &prepared, now).await.unwrap();
-        now += 20_000;
+        now += 30_000;
     }
 }
 
@@ -178,7 +184,7 @@ async fn an_organization_ships_only_its_own_entries_and_the_agent_level_ones() {
             ("job", Field::Str(job_a)),
         ],
     );
-    logger.info("storage_purged", &[("purged", Field::Num(3))]);
+    logger.info("storage_paused", &[("bytes", Field::Num(3))]);
     flush(&hub, &[Arc::clone(&a), Arc::clone(&b)]).await;
     let for_a = prepare(&a, T0).await.unwrap().unwrap();
     let for_b = prepare(&b, T0).await.unwrap().unwrap();
@@ -190,7 +196,7 @@ async fn an_organization_ships_only_its_own_entries_and_the_agent_level_ones() {
         1,
         "B gets only the AGENT-level entry"
     );
-    assert_eq!(batch_b.entries[0].code, "storage_purged");
+    assert_eq!(batch_b.entries[0].code, "storage_paused");
     assert!(batch_b.entries[0].organization_id.is_none());
     let text_b = String::from_utf8_lossy(&for_b.payload);
     assert!(
@@ -229,14 +235,14 @@ async fn a_batch_respects_200_entries_and_48_kib_and_the_rest_waits_for_the_next
     );
     assert!(first.entries > 50);
     commit_shipped(&store, &first, T0 + 1_000).await.unwrap();
-    // The next batch (10 s later) continues where this one stopped: nothing was lost.
+    // The next batch (21 s later) continues where this one stopped: nothing was lost.
     let mut shipped = first.entries;
-    let mut now = T0 + 20_000;
+    let mut now = T0 + 30_000;
     while let Some(next) = prepare(&store, now).await.unwrap() {
         assert!(next.payload.len() <= MAX_BATCH_BYTES);
         shipped += next.entries;
         commit_shipped(&store, &next, now).await.unwrap();
-        now += 20_000;
+        now += 30_000;
         if next.entries == 0 {
             break;
         }
@@ -251,7 +257,7 @@ async fn a_batch_respects_200_entries_and_48_kib_and_the_rest_waits_for_the_next
 }
 
 #[tokio::test]
-async fn at_most_one_batch_per_ten_seconds_and_losses_during_it_are_not_forgotten() {
+async fn at_most_one_batch_per_interval_and_losses_during_it_are_not_forgotten() {
     let dir = tempfile::tempdir().unwrap();
     let store = store(dir.path(), "org-interval").await;
     let one = entry(Some("org-interval"), "job_collected");
@@ -263,10 +269,14 @@ async fn at_most_one_batch_per_ten_seconds_and_losses_during_it_are_not_forgotte
     // More losses happen between the preparation and the shipment.
     append(&store, &[&one], T0 + 1_000).await.unwrap();
     commit_shipped(&store, &first, T0 + 2_000).await.unwrap();
-    // Too soon: nothing, however much there is to say. On the tenth second: the next batch, which
-    // tells the loss that was not in the first one (1), not the 100 already told.
+    // Too soon: nothing, however much there is to say. Not even after 10 s, the SERVER's own floor:
+    // the AGENT waits 21 s so that 200 entries per batch fit the 600 per minute the SERVER accepts.
     assert!(prepare(&store, T0 + 5_000).await.unwrap().is_none());
-    let next = prepare(&store, T0 + 12_000).await.unwrap().unwrap();
+    assert!(prepare(&store, T0 + 12_000).await.unwrap().is_none());
+    assert!(prepare(&store, T0 + 22_000).await.unwrap().is_none());
+    // After it: the next batch, which tells the loss that was not in the first one (1), not the 100
+    // already told.
+    let next = prepare(&store, T0 + 23_500).await.unwrap().unwrap();
     assert_eq!(next.dropped, 1);
     // A clock that went back never blocks the shipping for long.
     assert!(prepare(&store, T0 - 5_000).await.unwrap().is_some());
@@ -285,55 +295,99 @@ async fn without_a_session_the_entries_accumulate_in_the_ring_and_nothing_is_con
     assert_ne!(first.payload, again.payload, "each batch has its own id");
 }
 
-/// Every event the AGENT logs is a code of the catalog (the catalog is a contract and grows with each
-/// module): a new `log.info("...")` that nobody added to `agent_log::CODES` would ship as `unknown`.
-#[test]
-fn every_event_the_agent_logs_is_in_the_catalog() {
-    fn sources(directory: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+/// The events a source text logs: `(event, the text of the call)` for every `.info("event"` /
+/// `.warn(` / `.error(` (and their line-broken forms).
+fn logged_events(text: &str) -> Vec<(String, String)> {
+    let mut found = Vec::new();
+    for kind in [".info(", ".warn(", ".error("] {
+        let mut from = 0;
+        while let Some(at) = text[from..].find(kind) {
+            let start = from + at + kind.len();
+            from = start;
+            let rest = text[start..].trim_start();
+            let Some(literal) = rest.strip_prefix('"') else {
+                continue;
+            };
+            let Some(end) = literal.find('"') else {
+                continue;
+            };
+            let event = &literal[..end];
+            if !event
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b == b'_' || b.is_ascii_digit())
+            {
+                continue;
+            }
+            let mut depth = 1_usize;
+            let call_end = text[start..]
+                .char_indices()
+                .find(|(_, c)| {
+                    match c {
+                        '(' => depth += 1,
+                        ')' => depth -= 1,
+                        _ => {}
+                    }
+                    depth == 0
+                })
+                .map_or(text.len(), |(offset, _)| start + offset);
+            found.push((event.to_owned(), text[start..call_end].to_owned()));
+        }
+    }
+    found
+}
+
+/// The files whose logger is the one of a collection (`Logger::scoped` by the organization, in
+/// `jobs.rs`): their events do not name the organization themselves.
+const COLLECTOR_FILES: [&str; 2] = ["telnet.rs", "rest.rs"];
+
+/// The calls of a code of an organization that do not carry the `"organization"` field.
+fn organization_less(file: &str, text: &str) -> Vec<String> {
+    logged_events(text)
+        .into_iter()
+        .filter(|(event, call)| {
+            scope_of(event) == Some(Scope::Organization)
+                && !call.contains("\"organization\"")
+                && !COLLECTOR_FILES.contains(&file)
+        })
+        .map(|(event, _)| format!("{file}: {event}"))
+        .collect()
+}
+
+fn agent_sources() -> Vec<std::path::PathBuf> {
+    fn walk(directory: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
         for entry in std::fs::read_dir(directory).unwrap() {
             let path = entry.unwrap().path();
             if path.is_dir() {
-                sources(&path, found);
+                walk(&path, found);
             } else if path.extension().is_some_and(|ext| ext == "rs") {
                 found.push(path);
             }
         }
     }
     let mut files = Vec::new();
-    sources(
+    walk(
         &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
         &mut files,
     );
-    let catalog: Vec<&str> = CODES.iter().map(|(code, _)| *code).collect();
+    files
+}
+
+/// Every event the AGENT logs is a code of the catalog (the catalog is a contract and grows with each
+/// module): a new `log.info("...")` that nobody added to `agent_log::CODES` would ship as `unknown`.
+#[test]
+fn every_event_the_agent_logs_is_in_the_catalog() {
+    let catalog: Vec<&str> = CODES.iter().map(|(code, _, _)| *code).collect();
     let mut unknown = Vec::new();
     let mut seen = 0;
-    for file in files {
+    for file in agent_sources() {
         let name = file.file_name().unwrap().to_string_lossy().into_owned();
         if name == "log.rs" || name == "log_shipper.rs" {
             continue;
         }
-        let text = std::fs::read_to_string(&file).unwrap();
-        // `.info("event"` / `.warn(` / `.error(` and their line-broken forms.
-        for kind in [".info(", ".warn(", ".error("] {
-            let mut from = 0;
-            while let Some(at) = text[from..].find(kind) {
-                let start = from + at + kind.len();
-                from = start;
-                let rest = text[start..].trim_start();
-                if let Some(literal) = rest.strip_prefix('"')
-                    && let Some(end) = literal.find('"')
-                {
-                    let event = &literal[..end];
-                    if event
-                        .bytes()
-                        .all(|b| b.is_ascii_lowercase() || b == b'_' || b.is_ascii_digit())
-                    {
-                        seen += 1;
-                        if !catalog.contains(&event) {
-                            unknown.push(format!("{name}: {event}"));
-                        }
-                    }
-                }
+        for (event, _) in logged_events(&std::fs::read_to_string(&file).unwrap()) {
+            seen += 1;
+            if !catalog.contains(&event.as_str()) {
+                unknown.push(format!("{name}: {event}"));
             }
         }
     }
@@ -342,6 +396,108 @@ fn every_event_the_agent_logs_is_in_the_catalog() {
         unknown.is_empty(),
         "events missing from agent_log::CODES: {unknown:?}"
     );
+}
+
+/// A code of an organization is only shipped with its organization, so every module that logs one
+/// either names the organization in the call or logs through the scoped logger of a collection.
+#[test]
+fn every_emitter_of_a_code_of_an_organization_names_the_organization() {
+    // The check finds what it must: a call without the field is flagged, with it is not.
+    assert_eq!(
+        organization_less(
+            "x.rs",
+            r#"log.warn("job_collected", &[("job", Field::Str(j))]);"#
+        ),
+        ["x.rs: job_collected"]
+    );
+    assert!(
+        organization_less(
+            "x.rs",
+            r#"log.warn("job_collected", &[("organization", Field::Str(o))]);"#
+        )
+        .is_empty()
+    );
+    // A code of the AGENT needs none.
+    assert!(organization_less("x.rs", r#"log.warn("shutdown_started", &[]);"#).is_empty());
+
+    let mut missing = Vec::new();
+    let mut jobs_scope_seen = false;
+    for file in agent_sources() {
+        let name = file.file_name().unwrap().to_string_lossy().into_owned();
+        if name == "log.rs" || name == "log_shipper.rs" {
+            continue;
+        }
+        let text = std::fs::read_to_string(&file).unwrap();
+        missing.extend(organization_less(&name, &text));
+        if name == "jobs.rs" {
+            // The collectors' logger is the organization's own.
+            jobs_scope_seen = text.contains("self.inner.log.scoped(");
+        }
+    }
+    assert!(jobs_scope_seen, "the logger of a collection must be scoped");
+    assert!(
+        missing.is_empty(),
+        "emitters of a code of an organization without the organization: {missing:?}"
+    );
+}
+
+/// The collectors log through the logger of the collection: what a Telnet session says about itself
+/// belongs to the organization of that collection and to no other of a shared AGENT.
+#[tokio::test]
+async fn a_collector_event_of_one_organization_is_never_shipped_to_another() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = store(dir.path(), "org-a").await;
+    let b = store(dir.path(), "org-b").await;
+    let hub = LogHub::new();
+    let base = Logger::memory().0.with_hub(hub.clone());
+    let (stream, _device) = tokio::io::duplex(64);
+    // The transport of the collection of A (the logger is the one `jobs.rs` hands to a collector).
+    TelnetTransport::new(
+        stream,
+        &BOTH,
+        "10.0.0.1:23",
+        &base.scoped("org-a"),
+        TelnetConfig::default(),
+    )
+    .unwrap();
+    flush(&hub, &[Arc::clone(&a), Arc::clone(&b)]).await;
+    let for_a = prepare(&a, T0).await.unwrap().unwrap();
+    let batch_a = Batch::decode(&for_a.payload, "org-a").unwrap().0;
+    assert_eq!(batch_a.entries.len(), 1);
+    assert_eq!(batch_a.entries[0].code, "telnet_cleartext_session");
+    assert_eq!(batch_a.entries[0].organization_id.as_deref(), Some("org-a"));
+    assert!(
+        prepare(&b, T0).await.unwrap().is_none(),
+        "B must receive nothing of A's collection"
+    );
+    // A collector that was handed the bare logger (no organization) ships nothing to anyone.
+    let (stream, _device) = tokio::io::duplex(64);
+    TelnetTransport::new(stream, &BOTH, "10.0.0.2:23", &base, TelnetConfig::default()).unwrap();
+    flush(&hub, &[Arc::clone(&a), Arc::clone(&b)]).await;
+    assert!(prepare(&b, T0 + 100_000).await.unwrap().is_none());
+    assert_eq!(hub.lost(), 1, "the entry with no organization is counted");
+    let again = prepare(&a, T0 + 100_000).await.unwrap().unwrap();
+    assert_eq!(again.entries, 1, "A still holds only the first entry");
+}
+
+#[tokio::test]
+async fn an_entry_for_an_organization_with_no_store_is_counted_as_lost() {
+    let dir = tempfile::tempdir().unwrap();
+    let a = store(dir.path(), "org-a").await;
+    let hub = LogHub::new();
+    let logger = Logger::memory().0.with_hub(hub.clone());
+    logger.warn(
+        "sync_unavailable",
+        &[("organization", Field::Str("org-zzz"))],
+    );
+    flush(&hub, &[Arc::clone(&a)]).await;
+    assert_eq!(hub.lost(), 1);
+    assert!(prepare(&a, T0).await.unwrap().is_none());
+    // Controle positivo: an entry for a store this AGENT has is kept and not counted.
+    logger.warn("sync_unavailable", &[("organization", Field::Str("org-a"))]);
+    flush(&hub, &[Arc::clone(&a)]).await;
+    assert_eq!(hub.lost(), 1);
+    assert_eq!(prepare(&a, T0).await.unwrap().unwrap().entries, 1);
 }
 
 #[tokio::test]

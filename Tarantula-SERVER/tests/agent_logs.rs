@@ -139,7 +139,7 @@ async fn a_batch_is_stored_as_the_vocabulary_with_the_central_instant_and_counte
     let batch = payload(
         1,
         7,
-        vec![old, entry(None, "storage_purged", &[("purged", "3")])],
+        vec![old, entry(None, "storage_paused", &[("bytes", "3")])],
     );
     assert_eq!(send(&c.env, &c.agent, &c.org, &batch).await, Ingest::Stored);
     assert_eq!(
@@ -150,7 +150,7 @@ async fn a_batch_is_stored_as_the_vocabulary_with_the_central_instant_and_counte
                 r#"{"job": "0123abcd-0123-0123-0123-0123456789ab", "outcome": "completed"}"#
                     .to_owned()
             ),
-            ("storage_purged".to_owned(), r#"{"purged": "3"}"#.to_owned()),
+            ("storage_paused".to_owned(), r#"{"bytes": "3"}"#.to_owned()),
         ]
     );
     assert_eq!(counters(&c.env, &c.org, &c.agent).await, (2, 7, 0, 0));
@@ -269,6 +269,39 @@ async fn an_entry_of_another_organization_refuses_the_whole_batch_and_is_counted
     // Controle positivo: the same entries without the foreign one are stored.
     let clean = payload(6, 0, vec![entry(Some(&c.org), "job_collected", &[])]);
     assert_eq!(send(&c.env, &c.agent, &c.org, &clean).await, Ingest::Stored);
+}
+
+#[tokio::test]
+async fn a_code_of_an_organization_without_one_refuses_the_batch_and_is_counted() {
+    let Some(c) = ctx().await else { return };
+    // The AGENT would tell it to every organization it serves: the SERVER does not take it either.
+    let without = payload(
+        11,
+        0,
+        vec![entry(
+            None,
+            "telnet_cleartext_session",
+            &[("risk", "credentials_and_data_in_clear")],
+        )],
+    );
+    assert_eq!(
+        send(&c.env, &c.agent, &c.org, &without).await,
+        Ingest::Rejected("missing_organization")
+    );
+    assert!(rows(&c.env, &c.org).await.is_empty());
+    assert_eq!(counters(&c.env, &c.org, &c.agent).await, (0, 0, 1, 0));
+    // Controle positivo: the same event with its organization is stored.
+    let with = payload(
+        12,
+        0,
+        vec![entry(
+            Some(&c.org),
+            "telnet_cleartext_session",
+            &[("risk", "credentials_and_data_in_clear")],
+        )],
+    );
+    assert_eq!(send(&c.env, &c.agent, &c.org, &with).await, Ingest::Stored);
+    assert_eq!(rows(&c.env, &c.org).await.len(), 1);
 }
 
 #[tokio::test]
@@ -497,6 +530,14 @@ async fn retention_is_thirty_days_by_the_central_instant_and_goes_item_by_item()
             .bind(org).bind(agent).execute(&mut *tx).await.expect("state");
         tx.commit().await.expect("commit rows");
     }
+    // More orphan batches (no entry) than one call of the routine removes (1 000): the loop must go on
+    // for them too, not only while ENTRIES hit the limit.
+    {
+        let mut tx = c.env.owner().await;
+        sqlx::query("INSERT INTO tarantula.agent_log_batches(organization_id,agent_instance_id,batch_id,received_at,entry_count) SELECT $1,$2,decode(lpad(to_hex(g), 32, '0'), 'hex'),clock_timestamp()-interval '31 days',0 FROM generate_series(1000,3499) g")
+            .bind(&c.org).bind(&c.agent).execute(&mut *tx).await.expect("orphan batches");
+        tx.commit().await.expect("commit orphan batches");
+    }
     c.env.set_org_status(&suspended, "suspended").await;
     // One organization whose purge FAILS (an item that cannot be removed): the others go on.
     {
@@ -532,6 +573,10 @@ async fn retention_is_thirty_days_by_the_central_instant_and_goes_item_by_item()
         .collect();
     assert_eq!(codes, ["job_reported", "job_stopped"]);
     assert_eq!(counters(&c.env, &c.org, &c.agent).await.0, 2);
+    assert!(
+        report.batches_removed >= 2_500,
+        "every orphan batch went, not only the first thousand: {report:?}"
+    );
     // The batch whose entries are all gone and that is old is gone too (the memory of a replay ends).
     {
         let mut tx = c.env.owner().await;
@@ -542,7 +587,7 @@ async fn retention_is_thirty_days_by_the_central_instant_and_goes_item_by_item()
         .fetch_one(&mut *tx)
         .await
         .expect("batches");
-        // Only the recent batch is left: the old one has no entry and is older than 30 days.
+        // Only the recent batch is left: the old ones have no entry and are older than 30 days.
         assert_eq!(left, 1);
     }
     // The failing one kept everything (the failure is its own); the suspended one is left alone (DEC-067).
@@ -587,6 +632,40 @@ async fn a_row_is_immutable_leaves_only_through_the_routines_and_the_application
             .await
             .expect_err("batch delete refused");
     assert_eq!(sqlstate(&batch_delete), "42501");
+    drop(tx);
+    // TRUNCATE fires no row trigger: it has its own guard, on the three tables, for the owner too. The
+    // batches are referenced by the entries, so they go in the same statement (alone, the foreign key
+    // refuses first). The tests of this file share the database: a lock cycle with one of them (40P01)
+    // is not the answer being asked about, so it is tried again.
+    for statement in [
+        "TRUNCATE tarantula.agent_log_entries",
+        "TRUNCATE tarantula.agent_log_batches, tarantula.agent_log_entries",
+        "TRUNCATE tarantula.agent_log_state",
+    ] {
+        let mut state = String::new();
+        for _ in 0..20 {
+            let mut tx = c.env.owner().await;
+            let truncate = sqlx::query(statement)
+                .execute(&mut *tx)
+                .await
+                .expect_err(statement);
+            state = sqlstate(&truncate);
+            drop(tx);
+            if state != "40P01" {
+                break;
+            }
+        }
+        assert_eq!(state, "42501", "{statement}");
+    }
+    // The retention finds who to purge by the BATCHES (indexed by age), never by walking the entries.
+    let mut tx = c.env.owner().await;
+    let source: String = sqlx::query_scalar(
+        "SELECT prosrc FROM pg_proc WHERE proname = 'agent_log_purge_targets' AND pronamespace = 'tarantula'::regnamespace",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .expect("source");
+    assert!(source.contains("agent_log_batches") && !source.contains("agent_log_entries"));
     drop(tx);
     let mut tx = c.env.owner().await;
     sqlx::query("SELECT set_config('tarantula.agent_log_maintenance','on',true)")

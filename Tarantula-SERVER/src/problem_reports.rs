@@ -4,7 +4,7 @@
 //! INTO the package and what the person may write in it.
 //!
 //! What it holds (`tarantula.problem-report/v1`, at most 1 MiB): the versions of the SERVER and of the
-//! protocol, what the AGENT reported about itself, the readiness of the database, the counts of jobs by
+//! protocol, what the AGENT reported about itself, the counts of jobs by
 //! state of THE ORGANIZATION OF THE CONTEXT, the counters and the last 200 entries of the log of the
 //! AGENT the person chose (already sanitized: closed vocabulary), and the screen and the description the
 //! person wrote (a secret scan; a suspicion refuses the report so the person edits it).
@@ -12,7 +12,7 @@
 //! What it NEVER holds, because the builder never reads it: the configuration of equipment, commands,
 //! evidence, secrets, certificates, the address of an asset (the log carries ids only), the e-mail or the
 //! login of any user, the content hashes of a configuration (CONTRATO-OND-04, rule 12). The open alerts
-//! and the effective thresholds are listed as `omitted` (the alerts of 04-T8 are not integrated): a
+//! and the effective thresholds, and the readiness of the components (the SERVER has no measured one to put here: a constant "ok" would be a claim nobody checked), are listed as `omitted` (the alerts of 04-T8 are not integrated): a
 //! missing item is said, never silently absent.
 
 use serde_json::{Value, json};
@@ -163,11 +163,11 @@ pub async fn build(
             "protocol": format!("{}.{}", crate::agents::PROTOCOL_MAJOR, crate::agents::PROTOCOL_MINOR),
             "reported": reported,
         },
-        "readiness": {"database": "ok"},
         "jobs_by_state": Value::Object(by_state),
         "agent": agent,
         "report": {"screen": draft.screen, "description": draft.description},
         "omitted": [
+            {"item": "readiness", "reason": "not_available"},
             {"item": "open_alert_codes", "reason": "not_available"},
             {"item": "effective_thresholds", "reason": "not_available"},
         ],

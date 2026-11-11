@@ -32,6 +32,7 @@ impl Level {
     }
 }
 
+#[derive(Clone, Copy)]
 pub enum Field<'a> {
     Str(&'a str),
     Num(u64),
@@ -44,6 +45,9 @@ pub struct Logger {
     /// 04-T11: when present, every event is also SANITIZED to the vocabulary and staged for the ring
     /// that ships to the SERVER. The raw line above stays local (stderr).
     hub: Option<Arc<LogHub>>,
+    /// The organization an event of this logger belongs to when it does not name one itself (the
+    /// logger of a collection): a code of an organization is shipped only with its organization.
+    organization: Option<Arc<str>>,
 }
 
 #[derive(Clone)]
@@ -57,6 +61,7 @@ impl Logger {
         Self {
             sink: Sink::Stderr,
             hub: None,
+            organization: None,
         }
     }
 
@@ -64,6 +69,16 @@ impl Logger {
     pub fn with_hub(mut self, hub: Arc<LogHub>) -> Self {
         self.hub = Some(hub);
         self
+    }
+
+    /// The same logger for the work of ONE organization: its events carry that organization (an event
+    /// that names one keeps its own), so the collectors, which know nothing of organizations, never ship
+    /// an entry of an organization that does not say whose it is.
+    pub fn scoped(&self, organization: &str) -> Self {
+        Self {
+            organization: Some(Arc::from(organization)),
+            ..self.clone()
+        }
     }
 
     pub fn hub(&self) -> Option<Arc<LogHub>> {
@@ -77,14 +92,26 @@ impl Logger {
             Self {
                 sink: Sink::Memory(Arc::clone(&buffer)),
                 hub: None,
+                organization: None,
             },
             buffer,
         )
     }
 
     pub fn log(&self, level: Level, event: &'static str, fields: &[(&'static str, Field<'_>)]) {
+        let owner = self
+            .organization
+            .as_deref()
+            .filter(|_| !fields.iter().any(|(key, _)| *key == "organization"));
         if let Some(hub) = &self.hub {
-            hub.record(level, event, fields);
+            match owner {
+                Some(organization) => {
+                    let mut all = fields.to_vec();
+                    all.push(("organization", Field::Str(organization)));
+                    hub.record(level, event, &all);
+                }
+                None => hub.record(level, event, fields),
+            }
         }
         let mut record = Map::new();
         // Hora local so para correlacao humana; nao e prova de tempo (DEC-036).
@@ -94,6 +121,9 @@ impl Logger {
         record.insert("ts_ms".into(), millis.into());
         record.insert("level".into(), level.as_str().into());
         record.insert("event".into(), event.into());
+        if let Some(organization) = owner {
+            record.insert("organization".into(), organization.into());
+        }
         for (key, value) in fields {
             let value = match value {
                 Field::Str(text) => {

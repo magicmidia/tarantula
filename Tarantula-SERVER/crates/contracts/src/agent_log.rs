@@ -27,9 +27,17 @@ pub const MAX_ENTRIES: usize = 200;
 pub const MAX_ENTRY_BYTES: usize = 512;
 pub const MAX_FIELDS: usize = 8;
 pub const MAX_VALUE_CHARS: usize = 64;
-/// Taxa por vinculo de organizacao: um lote por 10 s e 600 entradas por minuto.
+/// Taxa por vinculo de organizacao que o SERVER faz cumprir: um lote por 10 s e 600 entradas por minuto.
 pub const MIN_BATCH_INTERVAL_SECONDS: u64 = 10;
 pub const MAX_ENTRIES_PER_MINUTE: usize = 600;
+/// Intervalo entre lotes do AGENT: com 200 entradas por lote, 21 s dao no maximo 571 entradas por
+/// minuto, abaixo do orcamento do SERVER com folga para a latencia da rede (um lote a cada 10 s
+/// passaria dos 600/min e o excesso seria recusado depois de o AGENT ja ter apagado o anel).
+pub const SHIP_INTERVAL_SECONDS: u64 = 21;
+const _: () = assert!(
+    SHIP_INTERVAL_SECONDS > MIN_BATCH_INTERVAL_SECONDS
+        && MAX_ENTRIES as u64 * 60 <= MAX_ENTRIES_PER_MINUTE as u64 * SHIP_INTERVAL_SECONDS
+);
 /// Anel local do AGENT.
 pub const RING_MAX_ENTRIES: usize = 10_000;
 pub const RING_MAX_BYTES: usize = 8 * 1024 * 1024;
@@ -48,73 +56,111 @@ pub const COMPONENTS: [&str; 8] = [
     "change",
 ];
 
+/// De quem e um codigo. `Organization`: o evento diz respeito a UMA organizacao e so e valido com
+/// `organization_id` (sem ela e DESCARTADO e contado, nunca entregue: o anel de um AGENT compartilhado
+/// recebe a entrada "do AGENT" em todas as organizacoes). `Agent`: evento do processo (partida, tempo,
+/// disco), entregue a cada organizacao vinculada e sem identificador de nenhuma.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Scope {
+    Agent,
+    Organization,
+}
+
 /// O catalogo de codigos (o contrato do AGENT: um codigo novo entra aqui junto com o modulo que o
 /// emite; um teste do AGENT confere que todo evento de log do codigo-fonte esta aqui). O nome do
 /// evento do `Logger` e o codigo.
-pub const CODES: &[(&str, &str)] = &[
-    ("agent_started", "session"),
-    ("agent_failed", "session"),
-    ("all_organization_tasks_stopped", "session"),
-    ("config_invalid", "session"),
-    ("config_valid", "session"),
-    ("enroll_complete", "session"),
-    ("enroll_failed", "session"),
-    ("init_complete", "session"),
-    ("init_failed", "session"),
-    ("organization_service_stopped", "session"),
-    ("organization_task_panicked", "session"),
-    ("renewal_candidate_failed", "session"),
-    ("renewal_certificate_received", "session"),
-    ("renewal_certificate_refused", "session"),
-    ("renewal_denied", "session"),
-    ("renewal_discard_failed", "session"),
-    ("renewal_discarded", "session"),
-    ("renewal_request_failed", "session"),
-    ("renewal_state_unreadable", "session"),
-    ("runtime_unavailable", "session"),
-    ("shutdown_complete", "session"),
-    ("shutdown_grace_exceeded", "session"),
-    ("shutdown_started", "session"),
-    ("signal_handlers_unavailable", "session"),
-    ("stop_signal_received", "session"),
-    ("sync_completed", "session"),
-    ("sync_restored", "session"),
-    ("sync_service_stopped", "session"),
-    ("sync_unavailable", "session"),
-    ("job_collected", "collector"),
-    ("job_failed_before_start", "collector"),
-    ("job_not_started", "collector"),
-    ("job_reported", "collector"),
-    ("job_stopped", "collector"),
-    ("rest_invalid_config", "collector"),
-    ("rest_request", "collector"),
-    ("rest_request_failed", "collector"),
-    ("telnet_cleartext_session", "collector"),
-    ("telnet_protocol_violation", "collector"),
-    ("occurrence_refused_result_kept", "scheduler"),
-    ("schedule_materialized", "scheduler"),
-    ("schedule_occurrence_not_started", "scheduler"),
-    ("schedule_occurrence_waits", "scheduler"),
-    ("schedule_tick_failed", "scheduler"),
-    ("storage_diagnostic_deferred", "storage"),
-    ("storage_diagnostic_recorded", "storage"),
-    ("storage_paused", "storage"),
-    ("storage_purge_failed", "storage"),
-    ("storage_purged", "storage"),
-    ("storage_reserve_released", "storage"),
-    ("storage_resumed", "storage"),
-    ("time_anchor_persist_failed", "time"),
-    ("time_anchor_regression", "time"),
-    ("time_anchor_reset", "time"),
-    ("time_reset_complete", "time"),
-    ("time_sample_rejected", "time"),
-    ("time_trusted", "time"),
-    ("operations_resumed", "package"),
-    ("operations_suspended", "package"),
-    ("package_installed", "package"),
-    ("package_rejected", "package"),
-    ("package_sections_dropped", "package"),
-    ("package_withheld", "package"),
+pub const CODES: &[(&str, &str, Scope)] = &[
+    ("agent_started", "session", Scope::Agent),
+    ("agent_failed", "session", Scope::Agent),
+    ("all_organization_tasks_stopped", "session", Scope::Agent),
+    ("config_invalid", "session", Scope::Agent),
+    ("config_valid", "session", Scope::Agent),
+    ("enroll_complete", "session", Scope::Agent),
+    ("enroll_failed", "session", Scope::Agent),
+    ("init_complete", "session", Scope::Agent),
+    ("init_failed", "session", Scope::Agent),
+    (
+        "organization_service_stopped",
+        "session",
+        Scope::Organization,
+    ),
+    ("organization_task_panicked", "session", Scope::Agent),
+    ("renewal_candidate_failed", "session", Scope::Agent),
+    ("renewal_certificate_received", "session", Scope::Agent),
+    ("renewal_certificate_refused", "session", Scope::Agent),
+    ("renewal_denied", "session", Scope::Agent),
+    ("renewal_discard_failed", "session", Scope::Agent),
+    ("renewal_discarded", "session", Scope::Agent),
+    ("renewal_request_failed", "session", Scope::Agent),
+    ("renewal_state_unreadable", "session", Scope::Agent),
+    ("runtime_unavailable", "session", Scope::Agent),
+    ("shutdown_complete", "session", Scope::Agent),
+    ("shutdown_grace_exceeded", "session", Scope::Agent),
+    ("shutdown_started", "session", Scope::Agent),
+    ("signal_handlers_unavailable", "session", Scope::Agent),
+    ("stop_signal_received", "session", Scope::Agent),
+    ("sync_completed", "session", Scope::Organization),
+    ("sync_restored", "session", Scope::Organization),
+    ("sync_service_stopped", "session", Scope::Agent),
+    ("sync_unavailable", "session", Scope::Organization),
+    ("job_collected", "collector", Scope::Organization),
+    ("job_failed_before_start", "collector", Scope::Organization),
+    ("job_not_started", "collector", Scope::Organization),
+    ("job_reported", "collector", Scope::Organization),
+    ("job_stopped", "collector", Scope::Organization),
+    ("rest_invalid_config", "collector", Scope::Organization),
+    ("rest_request", "collector", Scope::Organization),
+    ("rest_request_failed", "collector", Scope::Organization),
+    ("telnet_cleartext_session", "collector", Scope::Organization),
+    (
+        "telnet_protocol_violation",
+        "collector",
+        Scope::Organization,
+    ),
+    (
+        "occurrence_refused_result_kept",
+        "scheduler",
+        Scope::Organization,
+    ),
+    ("schedule_materialized", "scheduler", Scope::Organization),
+    (
+        "schedule_occurrence_not_started",
+        "scheduler",
+        Scope::Organization,
+    ),
+    (
+        "schedule_occurrence_waits",
+        "scheduler",
+        Scope::Organization,
+    ),
+    ("schedule_tick_failed", "scheduler", Scope::Organization),
+    (
+        "storage_diagnostic_deferred",
+        "storage",
+        Scope::Organization,
+    ),
+    (
+        "storage_diagnostic_recorded",
+        "storage",
+        Scope::Organization,
+    ),
+    ("storage_paused", "storage", Scope::Agent),
+    ("storage_purge_failed", "storage", Scope::Organization),
+    ("storage_purged", "storage", Scope::Organization),
+    ("storage_reserve_released", "storage", Scope::Agent),
+    ("storage_resumed", "storage", Scope::Agent),
+    ("time_anchor_persist_failed", "time", Scope::Agent),
+    ("time_anchor_regression", "time", Scope::Agent),
+    ("time_anchor_reset", "time", Scope::Agent),
+    ("time_reset_complete", "time", Scope::Agent),
+    ("time_sample_rejected", "time", Scope::Agent),
+    ("time_trusted", "time", Scope::Agent),
+    ("operations_resumed", "package", Scope::Organization),
+    ("operations_suspended", "package", Scope::Organization),
+    ("package_installed", "package", Scope::Organization),
+    ("package_rejected", "package", Scope::Organization),
+    ("package_sections_dropped", "package", Scope::Organization),
+    ("package_withheld", "package", Scope::Organization),
 ];
 
 /// Classe do valor de uma chave.
@@ -181,8 +227,15 @@ const SECRET_WORDS: [&str; 7] = [
 pub fn component_of(code: &str) -> Option<&'static str> {
     CODES
         .iter()
-        .find(|(known, _)| *known == code)
-        .map(|(_, component)| *component)
+        .find(|(known, _, _)| *known == code)
+        .map(|(_, component, _)| *component)
+}
+
+pub fn scope_of(code: &str) -> Option<Scope> {
+    CODES
+        .iter()
+        .find(|(known, _, _)| *known == code)
+        .map(|(_, _, scope)| *scope)
 }
 
 pub fn key_of(name: &str) -> Option<(Kind, bool)> {
@@ -273,6 +326,8 @@ pub enum BatchError {
     BadComponent,
     BadCode,
     ForeignOrganization,
+    /// Codigo de escopo de organizacao sem `organization_id`.
+    MissingOrganization,
 }
 
 impl BatchError {
@@ -290,6 +345,7 @@ impl BatchError {
             Self::BadComponent => "bad_component",
             Self::BadCode => "bad_code",
             Self::ForeignOrganization => "foreign_organization",
+            Self::MissingOrganization => "missing_organization",
         }
     }
 }
@@ -356,6 +412,10 @@ impl Batch {
             {
                 return Err(BatchError::ForeignOrganization);
             }
+            if entry.organization_id.is_none() && scope_of(&entry.code) == Some(Scope::Organization)
+            {
+                return Err(BatchError::MissingOrganization);
+            }
             match component_of(&entry.code) {
                 Some(component) => entry.component = component.to_owned(),
                 None => {
@@ -419,7 +479,7 @@ mod tests {
     #[test]
     fn every_code_has_a_known_component_and_the_vocabulary_is_unique() {
         let mut seen = std::collections::BTreeSet::new();
-        for (code, component) in CODES {
+        for (code, component, _) in CODES {
             assert!(COMPONENTS.contains(component), "{code}");
             assert!(seen.insert(*code), "duplicate {code}");
             assert!(
@@ -504,12 +564,31 @@ mod tests {
         assert_eq!(rewritten, 1);
         // Controle positivo: o codigo do catalogo segue com os campos.
         let known = batch(vec![entry(
-            "job_collected",
+            "time_trusted",
             None,
             &[("outcome", "completed")],
         )]);
         let (decoded, _) = Batch::decode(&known.encode().expect("encodes"), ORG).expect("decodes");
         assert_eq!(decoded.entries[0].fields.len(), 1);
+    }
+
+    #[test]
+    fn an_entry_of_an_organization_code_without_organization_refuses_the_batch() {
+        // The code is of one organization: with no organization it would be told to all of them.
+        let without = batch(vec![entry("telnet_cleartext_session", None, &[])]);
+        assert_eq!(
+            Batch::decode(&without.encode().expect("encodes"), ORG).unwrap_err(),
+            BatchError::MissingOrganization
+        );
+        // Controle positivo: the same code with the organization, and an AGENT-level code without one.
+        let with = batch(vec![
+            entry("telnet_cleartext_session", Some(ORG), &[]),
+            entry("time_trusted", None, &[]),
+        ]);
+        assert!(Batch::decode(&with.encode().expect("encodes"), ORG).is_ok());
+        assert_eq!(scope_of("job_collected"), Some(Scope::Organization));
+        assert_eq!(scope_of("time_trusted"), Some(Scope::Agent));
+        assert_eq!(scope_of("brand_new_thing"), None);
     }
 
     #[test]

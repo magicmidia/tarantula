@@ -360,6 +360,30 @@ async fn filters_cursor_and_live_polling() {
 }
 
 #[tokio::test]
+async fn a_poll_without_a_cursor_is_limited_like_one_with_it() {
+    let Some(c) = ctx().await else { return };
+    c.seed(&c.agent, &[("info", "session", "agent_started", 5)])
+        .await;
+    // The first page, asked again and again, is a poll too: a loop that never carries `after` does not
+    // escape the limit of one per second per session and AGENT.
+    let poller = c.another_admin("logapi-nocursor").await;
+    let first = c.get("", &poller).await;
+    assert_eq!(first.0, StatusCode::OK);
+    assert_eq!(codes(&first), ["agent_started"]);
+    let again = c.get("", &poller).await;
+    assert_eq!(again.0, StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        again.1.get("retry-after").map(|v| v.to_str().unwrap()),
+        Some("1")
+    );
+    // Controle positivo: another session is not limited, and the same one is served after a second.
+    let other = c.another_admin("logapi-nocursor2").await;
+    assert_eq!(c.get("", &other).await.0, StatusCode::OK);
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    assert_eq!(c.get("", &poller).await.0, StatusCode::OK);
+}
+
+#[tokio::test]
 async fn hostile_cursors_and_ranges_fail_closed() {
     let Some(c) = ctx().await else { return };
     c.seed(&c.agent, &[("info", "session", "agent_started", 5)])

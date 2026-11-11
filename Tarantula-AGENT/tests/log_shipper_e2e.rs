@@ -24,17 +24,19 @@ use tarantula_agent::{
     jobs::{JobConfig, JobSync, OrgJobs},
     key_provider::ClientTlsIdentity,
     log::{Field, Logger},
-    log_shipper::{LogHub, flush, prepare},
+    log_shipper::{LogHub, append, commit_shipped, flush, prepare},
     package::PackageVerifier,
     session::{AgentSyncClient, AgentSyncError, PackageSync, StoreSync},
     spool::{OrganizationId, OrganizationStore},
     vault::{CredentialSource, ExpirationScope, LocalVault, OrganizationVaultPolicy, VaultMode},
 };
+use tarantula_contracts::agent_log::Entry;
 use tarantula_server::{
+    agent_logs::{self, Ingest},
     agents::{self, SessionOptions},
     artifacts::ArtifactStore as EventStore,
     credential_delivery::PackageSigner,
-    dispatch::DispatchConfig,
+    dispatch::{AgentSession, DispatchConfig},
     operation_package::OperationPackages,
     pki::PkiMode,
 };
@@ -452,7 +454,7 @@ async fn the_log_of_the_agent_reaches_the_server_sanitized_and_each_organization
     );
     agent
         .log
-        .info("storage_purged", &[("purged", Field::Num(3))]);
+        .info("storage_paused", &[("bytes", Field::Num(3))]);
     flush(&agent.hub, &agent.stores).await;
     agent.sync(&world).await;
 
@@ -462,7 +464,7 @@ async fn the_log_of_the_agent_reaches_the_server_sanitized_and_each_organization
     let codes_a: Vec<&str> = for_a.iter().map(|(code, _)| code.as_str()).collect();
     assert_eq!(
         codes_a,
-        ["job_not_started", "unknown", "storage_purged"],
+        ["job_not_started", "unknown", "storage_paused"],
         "{for_a:?}"
     );
     assert_eq!(
@@ -470,7 +472,7 @@ async fn the_log_of_the_agent_reaches_the_server_sanitized_and_each_organization
             .iter()
             .map(|(code, _)| code.as_str())
             .collect::<Vec<_>>(),
-        ["storage_purged"],
+        ["storage_paused"],
         "B gets only the AGENT-level entry: {for_b:?}"
     );
     // The vocabulary survived; the free text did not.
@@ -514,5 +516,89 @@ async fn the_log_of_the_agent_reaches_the_server_sanitized_and_each_organization
     )
     .await;
     assert_eq!(state.len(), 2);
+    world.shutdown().await;
+}
+
+/// What the AGENT ships must fit what the SERVER accepts: a full ring (10 000 entries) drains at the
+/// pace of the AGENT, with a short sync cycle (1 s), into the real ingestion and the real rate limiter
+/// of the SERVER without a single refusal (a refused batch is lost: the AGENT already emptied the ring).
+/// The clocks are virtual: the AGENT's own (`prepare` takes the instant) and the SERVER's limiter, whose
+/// stamps are moved back by the virtual time that passes between two shipments (a real run is 17 min).
+#[tokio::test]
+async fn a_full_ring_drains_into_the_server_at_the_shipping_pace_without_a_refusal() {
+    let Some(world) = world().await else { return };
+    let organization = world.org_a.clone();
+    let store = open_store(world.agent_root.path(), &organization).await;
+    let one = Entry {
+        ts_unix: now(),
+        level: "info".into(),
+        component: "collector".into(),
+        code: "job_collected".into(),
+        organization_id: Some(organization.clone()),
+        fields: [("outcome".to_owned(), "completed".to_owned())].into(),
+    };
+    // The ring is filled at the pace it accepts (600 per minute): 16 minutes of 600 and 400 more.
+    let mut at = now() * 1_000;
+    for minute in 0..17 {
+        let count = if minute < 16 { 600 } else { 400 };
+        let window: Vec<&Entry> = (0..count).map(|_| &one).collect();
+        append(&store, &window, at).await.unwrap();
+        at += 61_000;
+    }
+    let epoch: i64 = sqlx::query_scalar(
+        "SELECT session_epoch FROM tarantula.agent_identities WHERE agent_instance_id=$1",
+    )
+    .bind(world.agent_id.as_slice())
+    .fetch_one(&world.db.migration)
+    .await
+    .unwrap();
+    let session = AgentSession {
+        agent_id: &world.agent_id,
+        epoch,
+    };
+    let (mut shipped, mut batches, mut last_shipment) = (0_usize, 0_usize, None::<i64>);
+    for _ in 0..5_000 {
+        at += 1_000;
+        let Some(prepared) = prepare(&store, at).await.unwrap() else {
+            continue;
+        };
+        if let Some(previous) = last_shipment {
+            sqlx::query("UPDATE tarantula.agent_log_state SET last_batch_at = last_batch_at - $3 * interval '1 millisecond', window_started_at = window_started_at - $3 * interval '1 millisecond' WHERE organization_id=$1 AND agent_instance_id=$2")
+                .bind(&organization)
+                .bind(world.agent_id.as_slice())
+                .bind((at - previous) as f64)
+                .execute(&world.db.migration)
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            agent_logs::ingest(
+                &world.db.runtime,
+                &session,
+                &organization,
+                &prepared.payload
+            )
+            .await,
+            Ingest::Stored,
+            "refused after {shipped} entries in {batches} batches"
+        );
+        commit_shipped(&store, &prepared, at).await.unwrap();
+        last_shipment = Some(at);
+        shipped += prepared.entries;
+        batches += 1;
+        if shipped >= 10_000 {
+            break;
+        }
+    }
+    assert_eq!((shipped, batches), (10_000, 50));
+    let (stored, rejected): (i64, i64) = sqlx::query_as(
+        "SELECT stored, rejected_batches FROM tarantula.agent_log_state WHERE organization_id=$1 AND agent_instance_id=$2",
+    )
+    .bind(&organization)
+    .bind(world.agent_id.as_slice())
+    .fetch_one(&world.db.migration)
+    .await
+    .unwrap();
+    assert_eq!((stored, rejected), (10_000, 0));
     world.shutdown().await;
 }
