@@ -44,6 +44,8 @@ pub mod password_policy;
 pub mod pki;
 pub mod policies;
 pub mod policies_api;
+pub mod policy_simulation;
+pub mod policy_simulation_api;
 pub mod rest_trust;
 pub mod protocol {
     pub use tarantula_contracts::agent_session;
