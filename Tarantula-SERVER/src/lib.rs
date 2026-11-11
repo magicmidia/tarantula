@@ -2,6 +2,8 @@ pub mod agent_admin;
 pub mod agent_enroll_http;
 pub mod agent_enrollment;
 pub mod agent_lifecycle;
+pub mod agent_logs;
+pub mod agent_logs_api;
 pub mod agents;
 pub mod artifact_service;
 pub mod artifact_store;
@@ -42,6 +44,8 @@ pub mod password_policy;
 pub mod pki;
 pub mod policies;
 pub mod policies_api;
+pub mod problem_reports;
+pub mod problem_reports_api;
 pub mod rest_trust;
 pub mod protocol {
     pub use tarantula_contracts::agent_session;

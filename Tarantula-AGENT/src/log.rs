@@ -11,6 +11,8 @@ use std::{
 
 use serde_json::{Map, Value};
 
+use crate::log_shipper::LogHub;
+
 const MAX_STRING_CHARS: usize = 200;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -39,6 +41,9 @@ pub enum Field<'a> {
 #[derive(Clone)]
 pub struct Logger {
     sink: Sink,
+    /// 04-T11: when present, every event is also SANITIZED to the vocabulary and staged for the ring
+    /// that ships to the SERVER. The raw line above stays local (stderr).
+    hub: Option<Arc<LogHub>>,
 }
 
 #[derive(Clone)]
@@ -49,7 +54,20 @@ enum Sink {
 
 impl Logger {
     pub fn stderr() -> Self {
-        Self { sink: Sink::Stderr }
+        Self {
+            sink: Sink::Stderr,
+            hub: None,
+        }
+    }
+
+    /// The same logger, also feeding the shipping ring (04-T11).
+    pub fn with_hub(mut self, hub: Arc<LogHub>) -> Self {
+        self.hub = Some(hub);
+        self
+    }
+
+    pub fn hub(&self) -> Option<Arc<LogHub>> {
+        self.hub.clone()
     }
 
     /// Logger em memoria para testes.
@@ -58,12 +76,16 @@ impl Logger {
         (
             Self {
                 sink: Sink::Memory(Arc::clone(&buffer)),
+                hub: None,
             },
             buffer,
         )
     }
 
     pub fn log(&self, level: Level, event: &'static str, fields: &[(&'static str, Field<'_>)]) {
+        if let Some(hub) = &self.hub {
+            hub.record(level, event, fields);
+        }
         let mut record = Map::new();
         // Hora local so para correlacao humana; nao e prova de tempo (DEC-036).
         let millis = SystemTime::now()

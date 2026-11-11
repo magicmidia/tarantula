@@ -108,6 +108,11 @@ fn label(capability: Capability) -> &'static str {
         Capability::DiscoveryRun => "Iniciar descoberta",
         Capability::TerminalOpen => "Abrir terminal remoto",
         Capability::ChangeApply => "Aplicar mudanças",
+        Capability::AgentLogRead => "Consultar e baixar os logs dos AGENTs",
+        Capability::ProblemReportCreate => "Gerar e baixar o próprio relatório de problema",
+        Capability::ProblemReportReadAll => {
+            "Consultar e baixar os relatórios de problema de todos da organização"
+        }
     }
 }
 

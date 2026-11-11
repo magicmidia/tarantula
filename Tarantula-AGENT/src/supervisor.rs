@@ -340,6 +340,14 @@ pub async fn run(
             ));
         }
     }
+    // 04-T11: o log sanitizado do AGENT vai para o anel de cada organizacao (e dali, em lote, ao SERVER).
+    if let Some(hub) = log.hub() {
+        tasks.spawn(crate::log_shipper::run_writer(
+            hub,
+            stores.iter().map(|(_, store)| Arc::clone(store)).collect(),
+            internal_receiver.clone(),
+        ));
+    }
     // Uma unica sessao por identidade cobre todas as organizacoes (DEC-124).
     tasks.spawn(sync_loop(
         Arc::clone(&context),

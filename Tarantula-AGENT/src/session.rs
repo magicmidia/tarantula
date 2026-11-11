@@ -694,6 +694,13 @@ impl AgentSyncClient {
             jobs.drive(&self.channel, &sender, &mut response, &organizations)
                 .await?;
         }
+        // The log of the AGENT (04-T11): one best-effort batch per organization that has something to say
+        // and is due (at most one per 10 s), only with 1.4 negotiated; no reply is expected.
+        if self.negotiated_minor >= tarantula_contracts::agent_log::MIN_PROTOCOL_MINOR {
+            for plan in plans.iter().filter(|plan| plan.failure.is_none()) {
+                crate::log_shipper::ship(&sender, plan.store).await;
+            }
+        }
         drop(sender);
         if response.message().await?.is_some() {
             return Err(AgentSyncError::UnexpectedFrame);

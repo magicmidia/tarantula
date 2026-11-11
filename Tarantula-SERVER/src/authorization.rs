@@ -157,6 +157,14 @@ pub enum Capability, name {
     DiscoveryRun => "discovery.run",
     TerminalOpen => "terminal.open",
     ChangeApply => "change.apply",
+    /// Reading the structured log an AGENT of the organization sent, and downloading it (04-T11, P-46):
+    /// administrators and operators (Pergunta 9, provisional); a reader does not.
+    AgentLogRead => "agent_log.read",
+    /// Generating a problem report (the sanitized diagnostic package) and reading, and downloading, the
+    /// ones the person made (04-T11): administrators and operators.
+    ProblemReportCreate => "problem_report.create",
+    /// Reading the problem reports of everybody in the organization: administrators only.
+    ProblemReportReadAll => "problem_report.read_all",
 }
 }
 
@@ -252,9 +260,14 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
             | RetentionManage
             | GitExportRead
             | GitExportManage
-            | ScheduleManage,
+            | ScheduleManage
+            | AgentLogRead
+            | ProblemReportCreate
+            | ProblemReportReadAll,
         )
-        | (Operator, AssetCreate | AssetUpdate) => RoleRule::Allowed,
+        | (Operator, AssetCreate | AssetUpdate | AgentLogRead | ProblemReportCreate) => {
+            RoleRule::Allowed
+        }
         (Operator, AssetDelete | AssetRestore) => {
             RoleRule::NeedsGrant(GrantCapability::AssetDelete)
         }
@@ -307,7 +320,10 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
             | ScheduleManage
             | DiscoveryRun
             | TerminalOpen
-            | ChangeApply,
+            | ChangeApply
+            | AgentLogRead
+            | ProblemReportCreate
+            | ProblemReportReadAll,
         )
         | (
             Operator,
@@ -331,7 +347,8 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
             | RetentionManage
             | GitExportRead
             | GitExportManage
-            | ScheduleManage,
+            | ScheduleManage
+            | ProblemReportReadAll,
         )
         | (OrganizationAdministrator, OrganizationManage) => RoleRule::Denied,
     }
