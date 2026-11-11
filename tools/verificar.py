@@ -424,12 +424,14 @@ def claim_target(force: bool = False, log=say) -> None:
 
 
 def migrations_hash() -> tuple[str, int]:
-    """SHA-256 dos arquivos de migração com CRLF -> LF (o checkout do Windows pode gravar CRLF) + contagem."""
+    """SHA-256 dos BYTES dos arquivos de migração + contagem. Sem normalizar CRLF: o sqlx confere o checksum dos
+    bytes, então um banco-modelo construído por uma árvore com outro fim de linha (worktree LF x principal CRLF)
+    não pode ser reaproveitado (VersionMismatch)."""
     files = sorted((ROOT / "Tarantula-SERVER" / "migrations").glob("*.sql"))
     digest = hashlib.sha256()
     for file in files:
         digest.update(file.name.encode())
-        digest.update(file.read_bytes().replace(b"\r\n", b"\n"))
+        digest.update(file.read_bytes())
     return digest.hexdigest()[:12], len(files)
 
 
@@ -1556,7 +1558,7 @@ def selftest_command() -> int:
                 owners = support_dir_suites(crate, path) or {path.stem}
                 need_group |= owners
     check("nextest: binários com trava em memória estão nos grupos", need_group <= grouped, str(sorted(need_group - grouped)))
-    check("migrações: hash independe de CRLF", migrations_hash()[1] > 0)
+    check("migrações: hash dos bytes das migrações", migrations_hash()[1] > 0)
     check("dependências lidas do Cargo.toml", dependents("contracts") == {"server", "agent"} and dependents("server") == {"agent"} and dependents("agent") == set(), str(dependents("contracts")))
     width = max(len(n) for n, _, _ in checks)
     for name, ok, detail in checks:
