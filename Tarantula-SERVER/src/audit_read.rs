@@ -59,6 +59,8 @@ const DETAIL_KEYS: &[&str] = &[
     "aborted",
     // schedule.occurrence_claimed
     "absorbed",
+    // topology.refresh_requested
+    "accepted_count",
     // write_authorization.issued
     "action_type",
     // model.* (the console, no user session)
@@ -165,6 +167,8 @@ const DETAIL_KEYS: &[&str] = &[
     "kind",
     // config.version_created, config.collection_failed
     "late",
+    // topology.link_*
+    "link_id",
     // notification_delivery.retried
     "manual_of",
     // account.recovered_with_material
@@ -179,6 +183,8 @@ const DETAIL_KEYS: &[&str] = &[
     "model_id",
     // model.*
     "model_sha256",
+    // topology.node_bound, topology.node_unbound
+    "node_id",
     // change.confirmed
     "offline_ok",
     // write_policy.updated
@@ -201,8 +207,10 @@ const DETAIL_KEYS: &[&str] = &[
     "purpose",
     // account.recovery_denied, password_change.denied_*
     "reason",
-    // discovery.* refusals
+    // discovery.* refusals, topology.ingest_failed
     "refusal_code",
+    // topology.refresh_requested
+    "refused_count",
     // service_token.rejected (how many presentations the row stands for)
     "rejected_count",
     // problem_report.created, problem_report.downloaded

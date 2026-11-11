@@ -84,6 +84,8 @@ pub mod service_accounts_api;
 pub mod service_routes;
 pub mod sessions;
 pub mod sites;
+pub mod topology;
+pub mod topology_api;
 pub mod transport_policy;
 pub mod users;
 pub mod write_authorizations;

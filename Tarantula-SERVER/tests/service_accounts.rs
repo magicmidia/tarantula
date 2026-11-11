@@ -1397,6 +1397,8 @@ async fn closed_routes_are_403_to_every_token_and_the_open_ones_follow_the_scope
         "listCollections",
         "getCollection",
         "createCollection",
+        // 05-T5: the refresh of the neighbors is `collection.run` (a grant of the owner decides, per asset).
+        "refreshTopology",
         "listSites",
         "getSite",
     ];
@@ -1413,6 +1415,7 @@ async fn closed_routes_are_403_to_every_token_and_the_open_ones_follow_the_scope
         "previewExistingChange",
         "createChange",
         "createCollection",
+        "refreshTopology",
     ];
     let mut outcomes: BTreeMap<String, (StatusCode, String)> = BTreeMap::new();
     let mut classes = (0, 0, 0);

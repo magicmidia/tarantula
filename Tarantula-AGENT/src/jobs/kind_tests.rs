@@ -248,8 +248,10 @@ fn only_the_vocabulary_runs_and_everything_else_is_refused_with_a_closed_code() 
     for kind in ["", "config.collect", "facts.collect", "change.apply"] {
         assert_eq!(kind_refusal(kind), None, "{kind:?} is an established kind");
     }
+    // 05-T5: the neighbors collection is executed by this build (control of the two lines below).
+    assert_eq!(kind_refusal("neighbors.collect"), None);
     // The kinds of protocol 1.5 that this build does not execute yet: refused by name, not as unknown.
-    for kind in ["discovery.run", "port.check", "neighbors.collect"] {
+    for kind in ["discovery.run", "port.check"] {
         assert_eq!(kind_refusal(kind), Some(KIND_NOT_IMPLEMENTED), "{kind:?}");
     }
     for kind in [
@@ -313,12 +315,11 @@ async fn a_kind_of_protocol_1_5_that_the_agent_does_not_run_yet_is_refused_by_na
     let offer = vec![
         assignment("job-discovery", "discovery.run"),
         assignment("job-ports", "port.check"),
-        assignment("job-neighbors", "neighbors.collect"),
     ];
     let mut world = harness(Vec::new(), offer).await;
     world.poll().await;
     let finishes = world.finishes();
-    assert_eq!(finishes.len(), 3, "every one is closed: {finishes:?}");
+    assert_eq!(finishes.len(), 2, "every one is closed: {finishes:?}");
     for (job, outcome, code, report) in finishes {
         assert_eq!(outcome, JobOutcome::Failed as i32, "{job}");
         assert_eq!(code, KIND_NOT_IMPLEMENTED, "{job}");
@@ -362,4 +363,38 @@ async fn a_terminal_frame_that_was_not_negotiated_is_a_counted_protocol_error() 
         Err(AgentSyncError::UnexpectedFrame)
     ));
     assert_eq!(protocol_errors(), before + 1);
+}
+
+/// 05-T5: the local table (`agent_jobs`) keeps the job of the neighbors (migration 0035 rebuilt it with the new CHECK),
+/// still refuses a kind outside the vocabulary, keeps its rows across a second opening, and the kind that reaches the
+/// executor is the one the SERVER handed out.
+#[tokio::test]
+async fn the_local_table_keeps_a_neighbors_job_and_still_refuses_a_kind_it_does_not_know() {
+    let volume = tempfile::tempdir().unwrap();
+    let organization = OrganizationId::new("org-neighbors-table".to_owned()).unwrap();
+    let key = Zeroizing::new([0x29; 32]);
+    let store = OrganizationStore::open(volume.path(), organization.clone(), key.clone())
+        .await
+        .unwrap();
+    assert!(insert_started(&store, "job-n", "asset-1", 1, 5, "neighbors.collect").await);
+    assert!(insert_started(&store, "job-f", "asset-1", 1, 6, "facts.collect").await);
+    // Control: a kind outside the vocabulary is refused by the CHECK, whoever writes.
+    assert!(!insert_started(&store, "job-x", "asset-1", 1, 7, "x.novo").await);
+    let kinds: Vec<(String, String)> = local_jobs(&store)
+        .await
+        .into_iter()
+        .map(|job| (job.job_id, job.kind))
+        .collect();
+    assert!(
+        kinds.contains(&("job-n".to_owned(), "neighbors.collect".to_owned())),
+        "{kinds:?}"
+    );
+    drop(store);
+    // A second opening runs the migrations again: nothing is lost and nothing fails.
+    let reopened = OrganizationStore::open(volume.path(), organization, key)
+        .await
+        .unwrap();
+    assert_eq!(local_jobs(&reopened).await.len(), 2);
+    assert_eq!(kind_of("neighbors.collect"), "neighbors.collect");
+    assert_eq!(kind_of(""), "config.collect");
 }

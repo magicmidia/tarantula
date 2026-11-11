@@ -147,6 +147,12 @@ fn label(capability: Capability) -> &'static str {
         Capability::DiscoveryTriage => {
             "Ignorar, restaurar e registrar candidatos da descoberta no inventário"
         }
+        Capability::TopologyRead => {
+            "Consultar a topologia (grafo, enlaces, nós e vizinhos de um ativo)"
+        }
+        Capability::TopologyLinkManage => {
+            "Gerenciar a topologia (enlaces manuais, decisão sobre conflitos, vínculo de vizinhos e obsolescência)"
+        }
     }
 }
 

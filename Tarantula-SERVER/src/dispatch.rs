@@ -55,7 +55,7 @@ use crate::{
     changes,
     config_ingest::{self, CollectionReport, CollectionResult, IngestError},
     jobs::{self, Granted, JobError, Lease, State},
-    schedules,
+    schedules, topology,
 };
 
 /// Provisional values (DEC-015/127: nothing here is a capacity). The lease must outlive the
@@ -344,6 +344,8 @@ pub async fn accept_collection_job(
     // `facts.collect` jobs); anything else is the collection of a configuration.
     let kind = match job.payload.get("kind").and_then(Value::as_str) {
         Some("facts.collect") => "facts.collect",
+        // The per-asset collection of the neighbors table (05-T5): its own kind, reported in its own report.
+        Some(job_kind::NEIGHBORS_COLLECT) => job_kind::NEIGHBORS_COLLECT,
         _ => "config.collect",
     };
     let (job_id, accepted_at): (String, i64) = sqlx::query_as(
@@ -425,6 +427,17 @@ pub async fn poll_negotiated(
 ) -> Result<Vec<Assignment>, Reply> {
     let limit = capacity.clamp(1, config.max_offers);
     let mut transaction = begin(database, session, organization_id).await?;
+    // 05-T5 (H2): what an AGENT negotiated, kept for `topology/refresh` (a minor of 0 is a caller with no session).
+    if negotiated_minor > 0 {
+        sqlx::query("SELECT tarantula.record_agent_protocol_minor($1,$2,$3,$4)")
+            .bind(session.agent_id)
+            .bind(session.epoch)
+            .bind(organization_id)
+            .bind(i32::try_from(negotiated_minor).unwrap_or(i32::MAX))
+            .execute(&mut *transaction)
+            .await
+            .map_err(|_| Reply::Unavailable)?;
+    }
     type Row = (String, String, String, i32, Value, Option<Vec<u8>>);
     let candidates: Vec<Row> = sqlx::query_as(
         "SELECT job_id,asset_id,host,attempt,payload,rest_sha256 FROM tarantula.dispatch_candidates($1,$2,$3,$4)",
@@ -436,8 +449,25 @@ pub async fn poll_negotiated(
     .fetch_all(&mut *transaction)
     .await
     .map_err(|_| Reply::Unavailable)?;
-    let mut offers = Vec::with_capacity(candidates.len());
-    for (job_id, asset_id, host, _, payload, anchor) in candidates {
+    // `neighbors.collect` has its own routine, with the negotiated minor IN the query: the queue of an outdated AGENT is
+    // not selected, so it cannot hide what comes behind it (05-T0, debt 2). `dispatch_candidates` does not return it.
+    let neighbors: Vec<Row> = sqlx::query_as(
+        "SELECT job_id,asset_id,host,attempt,payload,rest_sha256 FROM tarantula.neighbors_dispatch_candidates($1,$2,$3,$4,$5,$6)",
+    )
+    .bind(session.agent_id)
+    .bind(session.epoch)
+    .bind(organization_id)
+    .bind(i32::try_from(limit).unwrap_or(1))
+    .bind(i32::try_from(negotiated_minor).unwrap_or(i32::MAX))
+    .bind(i32::try_from(job_kind::NEIGHBORS_MIN_MINOR).unwrap_or(i32::MAX))
+    .fetch_all(&mut *transaction)
+    .await
+    .map_err(|_| Reply::Unavailable)?;
+    let mut offers = Vec::with_capacity(candidates.len() + neighbors.len());
+    for (job_id, asset_id, host, _, payload, anchor) in candidates.into_iter().chain(neighbors) {
+        if offers.len() >= limit as usize {
+            break;
+        }
         // A job whose parameters are not what `collections_api` writes is not handed out (it waits
         // until its authorization ends): the AGENT is never asked to interpret what it cannot trust.
         let kind = match payload_text(&payload, "kind") {
@@ -762,6 +792,20 @@ pub async fn finish(
         finish,
     )
     .await;
+    // A refused report of neighbors (05-T5) leaves a trace OUTSIDE the transaction the refusal undid: the code and the asset.
+    if reply == Reply::Rejected
+        && let Some(payload) = finish.report
+        && topology::is_neighbors_payload(payload)
+    {
+        topology::record_ingest_failed(
+            database,
+            session,
+            organization_id,
+            job_id,
+            topology::refusal_code(payload),
+        )
+        .await;
+    }
     if reply == Reply::Rejected && matches!(finish.outcome, Outcome::Completed | Outcome::Failed) {
         close_as_rejected(database, session, organization_id, job_id, fencing_token).await;
     }
@@ -982,6 +1026,24 @@ async fn ingest(
     let agent: [u8; 16] = session.agent_id.try_into().map_err(|_| Reply::Rejected)?;
     // The facts of a `facts.collect` job (03-T14) have a report of their own; a configuration report
     // is the report of a `config.collect` job only (checked below).
+    // The neighbors of 05-T5 are reconciled by the topology: its report is the report of a `neighbors.collect` job only.
+    if topology::is_neighbors_payload(payload) {
+        if outcome != Outcome::Completed {
+            return Err(Reply::Rejected);
+        }
+        let tolerance = i64::try_from(config.skew_tolerance.as_secs()).unwrap_or(i64::MAX);
+        return topology::ingest_report(
+            transaction,
+            organization_id,
+            session.agent_id,
+            job_id,
+            payload,
+            tolerance,
+        )
+        .await
+        .map(|_| ())
+        .map_err(|failure| topology::reply_of(&failure));
+    }
     if payload.starts_with(schedules::FACTS_PREFIX) {
         return schedules::ingest_facts(
             transaction,
@@ -1015,7 +1077,7 @@ async fn ingest(
     .fetch_one(&mut **transaction)
     .await
     .map_err(|_| Reply::Unavailable)?;
-    if job_kind == "facts.collect" {
+    if job_kind == "facts.collect" || job_kind == job_kind::NEIGHBORS_COLLECT {
         return Err(Reply::Rejected);
     }
     if job_asset.as_deref() != Some(report.asset_id.as_str())
