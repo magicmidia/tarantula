@@ -495,6 +495,19 @@ async fn serve() -> Result<(), Box<dyn Error>> {
         .await;
         Ok(())
     });
+    // The state machine of the changes to equipment (04-T5): snapshot, lease and verification. Nothing is
+    // writable in production until the model carries `error_patterns` (the rule `changes::Writable`), so the
+    // worker only expires and verifies what a test or a future model opens.
+    let (change_pool, change_stop) = (database.clone(), shutdown_tx.subscribe());
+    tasks.spawn(async move {
+        tarantula_server::changes::run_worker(
+            change_pool,
+            std::time::Duration::from_secs(5),
+            change_stop,
+        )
+        .await;
+        Ok(())
+    });
     let notification_stop = shutdown_tx.subscribe();
     tasks.spawn(async move {
         tarantula_server::notifications::run_worker(

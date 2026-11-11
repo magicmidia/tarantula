@@ -266,7 +266,8 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
         (
             _,
             AssetRead | SiteRead | AgentRead | TransportPolicyRead | ArtifactRead | RetentionRead
-            | CollectionRead | ScheduleRead | PolicyRead | AlertRead | NotificationRead | ChangeRead,
+            | CollectionRead | ScheduleRead | PolicyRead | AlertRead | NotificationRead
+            | ChangeRead,
         ) => RoleRule::Allowed,
         (
             OrganizationAdministrator,
