@@ -4075,7 +4075,7 @@ paths:
       parameters:
         - { $ref: '#/components/parameters/Cursor' }
         - { $ref: '#/components/parameters/PageLimit' }
-        - { name: kind, in: query, required: false, schema: { type: string, enum: [config, facts, status] } }
+        - { name: kind, in: query, required: false, schema: { type: string, enum: [config, facts, policy_evaluation, status] } }
         - { name: state, in: query, required: false, schema: { type: string, enum: [active, paused, removed] } }
         - { name: asset_id, in: query, required: false, schema: { type: string, maxLength: 64 } }
       responses:
@@ -4114,6 +4114,15 @@ paths:
         schedules, the removed ones of the last 60 days included (`too_many_schedules`), 16 distinct models of
         the active ones (`too_many_models`) and 16 distinct time zones of the active cron ones
         (`too_many_time_zones`); all with `limit`. Revision 1; the `ETag` names it.
+
+
+        **Kind `policy_evaluation` (04-T12): a schedule the SERVER runs itself.** It re-evaluates ONE policy
+        (`policy_id`, an active policy of the organization: `422 policy_not_found`) or, without it, every active
+        policy, from data already stored: it touches no equipment, so it asks for NO `collection.run` grant (the
+        role `schedule.manage` and the authorization of the administrator, with the same maximum, are enough),
+        names no model, flow or asset (`errors.model_sha256` = `not_allowed_for_kind`, `errors.kind` =
+        `target_not_allowed_for_kind`) and never reaches the operation package of an AGENT. A policy that is
+        published with a `frequency_seconds` keeps such a schedule for itself (`managed_by: policy`).
       security: [{ bearerAuth: [] }]
       parameters:
         - { $ref: '#/components/parameters/IdempotencyKey' }
@@ -4327,15 +4336,25 @@ paths:
         collection are left out (`409 nothing_to_collect` when none is left, with the counts), a schedule that
         matches more than 200 assets is `422 batch_too_large`, one that matches none `422 no_assets_match`.
         `202` after the request, the jobs, their audit and events are committed in one transaction.
+
+
+        **A schedule of the SERVER (`policy_evaluation`, 04-T12): "evaluate now".** The act of the administrator,
+        with NO collection grant and no job: it asks one execution of the SERVER at this second
+        (`GET .../executions` lists it, `source: manual`); `409 execution_open` while one is open,
+        `409 organization_suspended` in a suspended organization (the global administrator included),
+        `409 schedule_paused`/`schedule_removed`, `422 authorization_expired` (it never renews it).
       security: [{ bearerAuth: [] }]
       parameters:
         - { $ref: '#/components/parameters/IdempotencyKey' }
       responses:
         '202':
-          description: Accepted. The receipt (`id` of the request and `id` of each job).
+          description: Accepted. The receipt (`id` of the request and `id` of each job), or, for a schedule of the SERVER, the id of the execution.
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/ScheduleRunReceipt' }
+              schema:
+                oneOf:
+                  - { $ref: '#/components/schemas/ScheduleRunReceipt' }
+                  - { $ref: '#/components/schemas/ScheduleServerRunReceipt' }
         '400': { $ref: '#/components/responses/Problem' }
         '401': { $ref: '#/components/responses/Problem' }
         '403': { $ref: '#/components/responses/Problem' }
@@ -4355,7 +4374,9 @@ paths:
         executed from its signed package and the SERVER adopted (its id is the deterministic occurrence id, the
         id of the job; `absorbed_slots` counts the missed slots coalesced into it), a `manual` one is a run now.
         `state`, `failure_code`, `closed_reason` and `result` are those of the job. A status schedule has no
-        executions here. Opaque cursor, ordered by arrival.
+        executions here. Opaque cursor, ordered by arrival. For a schedule of the SERVER (`policy_evaluation`) the
+        items are `ServerRun` (`state`, `planned`, `done`, `failed`, `absorbed_slots`, `failure_code`, a failed
+        run `authorization_expired` is recorded once per revision).
       security: [{ bearerAuth: [] }]
       parameters:
         - { $ref: '#/components/parameters/Cursor' }
@@ -4371,6 +4392,244 @@ paths:
         '401': { $ref: '#/components/responses/Problem' }
         '403': { $ref: '#/components/responses/Problem' }
         '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/schedules/{scheduleId}/executions/{executionId}/cancel:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: scheduleId, in: path, required: true, schema: { type: string } }
+      - { name: executionId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: cancelScheduleExecution
+      summary: Cancel an execution in progress (administrators; 04-T12)
+      description: >-
+        `schedule.manage`; asks for no collection grant (cancelling only shrinks what an authorization allowed).
+        For a schedule of the SERVER the run stops BETWEEN assets or batches and ends `cancelled` with the counts
+        it had (what was already evaluated or purged stays; `state: cancel_requested` until it stops). For a
+        schedule of the AGENT the execution is its job: cancelled at once when it has not started, REQUESTED
+        (`state: cancel_requested`) when it is running and the AGENT confirms: a running job is never killed by
+        force. No artifact or version already received is erased. Repeating the request is harmless; an execution
+        that is over is `409 execution_finished`; one that is not of this schedule is `404`.
+        Audit `schedule.execution_cancelled`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      responses:
+        '200':
+          description: The execution after the request.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ScheduleExecutionCancel' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/server-runs:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listServerRuns
+      summary: Every execution the SERVER made itself, newest first (04-T12)
+      description: >-
+        Every member (`schedule.read`), read only. The policy evaluations of the schedules of kind
+        `policy_evaluation` and the INTERNAL daily purge of the status history older than 90 days
+        (`kind: retention_purge`, `internal: true`: it has no schedule and cannot be created, edited or removed
+        here; it never touches the receipts of the events or the status the asset shows today). Opaque cursor.
+        Read audit (DEC-105): `schedule.executions_listed` only for a global administrator without an active
+        membership.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
+        - { name: kind, in: query, required: false, schema: { type: string, enum: [policy_evaluation, retention_purge] } }
+        - { name: source, in: query, required: false, schema: { type: string, enum: [scheduled, manual] } }
+      responses:
+        '200':
+          description: Executions and the optional cursor of the next page.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ServerRunPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/change-windows:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listChangeWindows
+      summary: The change windows of an organization (04-T12, P-41)
+      description: >-
+        Every member (`schedule.read`). A window only SIGNALS: it never blocks a collection, a change or a
+        correction; it feeds the alert `change_outside_window` and the warning "outside the window" of a change.
+        Ordered by id with a keyset cursor; removed windows stay readable as tombstones. Read audit (DEC-105):
+        `change_window.listed` only for a global administrator without an active membership.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
+        - { name: state, in: query, required: false, schema: { type: string, enum: [active, removed] } }
+        - { name: enabled, in: query, required: false, schema: { type: boolean } }
+      responses:
+        '200':
+          description: Windows and the optional cursor of the next page.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ChangeWindowPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: createChangeWindow
+      summary: Create a change window (administrators; 04-T12, P-40/P-41)
+      description: >-
+        `schedule.manage`. A window is a cron expression of five fields in an IANA zone and a duration of 1 to
+        10 080 minutes: an instant is inside when some slot `s` has `s <= t < s + duration`, with the same cron,
+        zone and daylight-saving rules as the schedules (an hour that exists twice counts once, on its first
+        time; a local time that does not exist runs at the instant the offset before the change gives). The
+        scope is `all`, `tags_any`, `sites` or `assets` (up to 100 values); an asset that NO enabled window covers
+        has the concept inactive for it and is never "outside". Revision 1; at most 200 windows that are not
+        removed per organization (`409 too_many_windows`, with `limit`; provisional). Audit `change_window.created`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ChangeWindowInput' }
+      responses:
+        '201':
+          description: Window created; a replay of the same key and content returns the same window.
+          headers:
+            ETag: { schema: { type: string, example: '"1"' } }
+            Location: { schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ChangeWindow' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/change-windows/evaluate:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: evaluateChangeWindows
+      summary: Does an instant fall inside a change window of an asset? (04-T12, diagnostic)
+      description: >-
+        Every member (`schedule.read`). Pure: it changes nothing and a member's read is not audited. `at`
+        defaults to now; a past instant is judged by THAT instant, never by the moment of the question. `applicable`
+        is false when no enabled window covers the asset (then `inside` is null and the asset is never "outside").
+        `outside_all` is the case that raises the signal. `404` for an asset that is not of the organization;
+        `422 window_zone_unavailable` when a window that applies names a time zone the database has no rules for.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: asset, in: query, required: true, schema: { type: string, maxLength: 64 } }
+        - { name: at, in: query, required: false, schema: { type: integer, minimum: 0, maximum: 4102444800 } }
+      responses:
+        '200':
+          description: The verdict.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ChangeWindowEvaluation' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/change-windows/{windowId}:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: windowId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getChangeWindow
+      summary: Read one change window (04-T12)
+      description: >-
+        Every member (`schedule.read`). A removed window stays readable as a tombstone (`state: removed`). The
+        `ETag` is the revision. Read audit (DEC-105): `change_window.read` only for a global administrator
+        without an active membership.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The window.
+          headers:
+            ETag: { schema: { type: string, example: '"1"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ChangeWindow' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    put:
+      operationId: replaceChangeWindow
+      summary: Replace a change window with a new revision (administrators; 04-T12)
+      description: >-
+        `schedule.manage`. A revision is immutable history: this records the NEXT one (`If-Match` names the
+        current one: `412`, `428`); a removed window is final (`409 window_removed`). Audit `change_window.updated`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ChangeWindowInput' }
+      responses:
+        '200':
+          description: The window after the change.
+          headers:
+            ETag: { schema: { type: string, example: '"2"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ChangeWindow' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    delete:
+      operationId: removeChangeWindow
+      summary: Remove a change window with a final tombstone revision (administrators; 04-T12)
+      description: >-
+        `schedule.manage`. The window is never deleted: a tombstone revision (`state: removed`) is recorded and
+        its id is never reused; removing again is `409 window_removed`. `If-Match` names the current revision.
+        Audit `change_window.removed`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      responses:
+        '200':
+          description: The tombstone.
+          headers:
+            ETag: { schema: { type: string, example: '"2"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ChangeWindow' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
   /organizations/{organizationId}/schedule-policy:
     parameters:
@@ -7008,11 +7267,12 @@ components:
     ScheduleInput:
       type: object
       additionalProperties: false
-      required: [name, kind, model_sha256, cadence, valid_for_seconds]
+      required: [name, kind, cadence, valid_for_seconds]
       properties:
         name: { type: string, minLength: 1, maxLength: 120 }
-        kind: { type: string, enum: [config, facts] }
-        model_sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        kind: { type: string, enum: [config, facts, policy_evaluation] }
+        model_sha256: { type: string, pattern: '^[0-9a-f]{64}$', description: 'Required for config and facts; not allowed for policy_evaluation.' }
+        policy_id: { type: string, maxLength: 64, description: 'policy_evaluation only: the policy to evaluate; absent means every active policy.' }
         flow: { type: string, maxLength: 64 }
         asset_id: { type: string, maxLength: 64 }
         filter:
@@ -7036,7 +7296,7 @@ components:
       required: [id, kind, name, state, effective_state, revision, target, cadence, authorization, managed_by]
       properties:
         id: { type: string }
-        kind: { type: string, enum: [config, facts, status] }
+        kind: { type: string, enum: [config, facts, policy_evaluation, status] }
         name: { type: string }
         state: { type: string, enum: [active, paused, removed] }
         effective_state:
@@ -7049,6 +7309,7 @@ components:
           type: object
           properties:
             asset_id: { type: string }
+            policy_id: { type: [string, 'null'], description: 'policy_evaluation: the policy, or null for every active policy.' }
             filter:
               type: object
               properties:
@@ -7076,7 +7337,7 @@ components:
         created_by: { type: [string, 'null'] }
         created_at_unix_seconds: { type: integer }
         updated_at_unix_seconds: { type: integer }
-        managed_by: { type: string, enum: [schedules, status_schedules] }
+        managed_by: { type: string, enum: [schedules, status_schedules, policy] }
     SchedulePage:
       type: object
       required: [data, next_cursor]
@@ -7136,8 +7397,121 @@ components:
       properties:
         data:
           type: array
-          items: { $ref: '#/components/schemas/ScheduleExecution' }
+          items:
+            oneOf:
+              - { $ref: '#/components/schemas/ScheduleExecution' }
+              - { $ref: '#/components/schemas/ServerRun' }
         next_cursor: { type: [string, 'null'] }
+    ScheduleServerRunReceipt:
+      type: object
+      required: [schedule_id, execution_id, state]
+      properties:
+        schedule_id: { type: string }
+        execution_id: { type: string }
+        state: { type: string, enum: [pending] }
+    ScheduleExecutionCancel:
+      type: object
+      required: [id, schedule_id, state]
+      properties:
+        id: { type: string }
+        schedule_id: { type: string }
+        state: { type: string, enum: [cancelled, cancel_requested] }
+    ServerRun:
+      type: object
+      required: [id, kind, internal, source, state, planned, done, failed, absorbed_slots]
+      properties:
+        id: { type: string, description: 'The deterministic occurrence id (32 hexadecimals) for a scheduled run.' }
+        kind: { type: string, enum: [policy_evaluation, retention_purge] }
+        internal: { type: boolean, description: 'True for the daily purge: read only, it has no schedule.' }
+        schedule_id: { type: [string, 'null'] }
+        revision: { type: [integer, 'null'] }
+        source: { type: string, enum: [scheduled, manual] }
+        scheduled_at_unix_seconds: { type: integer, description: 'The slot of the occurrence; for a manual run, the second it was asked.' }
+        absorbed_slots: { type: integer, description: 'Slots that came due while a run was open or before a restart, coalesced into this one.' }
+        state: { type: string, enum: [pending, running, cancel_requested, completed, failed, cancelled] }
+        planned: { type: integer, description: 'policy_evaluation: the policies asked for; retention_purge: the events examined so far.' }
+        done: { type: integer }
+        failed: { type: integer }
+        failure_code: { type: [string, 'null'], description: 'For example authorization_expired, policy_not_evaluable.' }
+        recorded_at_unix_seconds: { type: integer }
+        started_at_unix_seconds: { type: [integer, 'null'] }
+        finished_at_unix_seconds: { type: [integer, 'null'] }
+    ServerRunPage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/ServerRun' }
+        next_cursor: { type: [string, 'null'] }
+    ChangeWindowScope:
+      type: object
+      additionalProperties: false
+      required: [kind]
+      properties:
+        kind: { type: string, enum: [all, tags_any, sites, assets] }
+        values: { type: array, maxItems: 100, items: { type: string, maxLength: 64 } }
+    ChangeWindowInput:
+      type: object
+      additionalProperties: false
+      required: [name, scope, cron, time_zone, duration_minutes]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 120 }
+        scope: { $ref: '#/components/schemas/ChangeWindowScope' }
+        cron: { type: string, minLength: 9, maxLength: 128 }
+        time_zone: { type: string, maxLength: 64 }
+        duration_minutes: { type: integer, minimum: 1, maximum: 10080 }
+        valid_from_unix_seconds: { type: integer, minimum: 0, maximum: 4102444800 }
+        valid_until_unix_seconds: { type: integer, minimum: 0, maximum: 4102444800 }
+        enabled: { type: boolean, default: true }
+    ChangeWindow:
+      type: object
+      required: [id, name, state, enabled, revision, scope, cron, time_zone, duration_minutes]
+      properties:
+        id: { type: string }
+        name: { type: string }
+        state: { type: string, enum: [active, removed] }
+        enabled: { type: boolean }
+        revision: { type: integer, minimum: 1 }
+        scope:
+          type: object
+          properties:
+            kind: { type: string, enum: [all, tags_any, sites, assets] }
+            values: { type: array, items: { type: string } }
+        cron: { type: string }
+        time_zone: { type: string }
+        duration_minutes: { type: integer }
+        valid_from_unix_seconds: { type: [integer, 'null'] }
+        valid_until_unix_seconds: { type: [integer, 'null'] }
+        created_by: { type: string }
+        created_at_unix_seconds: { type: integer }
+        updated_at_unix_seconds: { type: integer }
+    ChangeWindowPage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/ChangeWindow' }
+        next_cursor: { type: [string, 'null'] }
+    ChangeWindowEvaluation:
+      type: object
+      required: [asset_id, at_unix_seconds, applicable, inside, outside_all, windows]
+      properties:
+        asset_id: { type: string }
+        at_unix_seconds: { type: integer }
+        applicable: { type: boolean }
+        inside: { type: [boolean, 'null'] }
+        outside_all: { type: boolean }
+        windows:
+          type: array
+          items:
+            type: object
+            properties:
+              id: { type: string }
+              revision: { type: integer }
+              name: { type: string }
+              inside: { type: boolean }
     SchedulePolicy:
       type: object
       required: [max_authorization_seconds, default, revision]

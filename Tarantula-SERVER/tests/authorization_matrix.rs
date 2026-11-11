@@ -399,6 +399,18 @@ enum Endpoint {
     ListScheduleExecutions,
     GetSchedulePolicy,
     PutSchedulePolicy,
+    /// 04-T12: the schedules the SERVER runs itself (a policy evaluation asks no collection grant), their
+    /// executions and the change windows. Every member reads; administrators write.
+    CreatePolicyEvaluationSchedule,
+    RunPolicyEvaluationSchedule,
+    CancelScheduleExecution,
+    ListServerRuns,
+    ListChangeWindows,
+    GetChangeWindow,
+    CreateChangeWindow,
+    PutChangeWindow,
+    DeleteChangeWindow,
+    EvaluateChangeWindow,
     /// 04-T2: the policies. Every member reads; administrators write (an operator holding every grant
     /// still cannot: a capability is not a grant). One variant per route.
     ListPolicies,
@@ -496,6 +508,16 @@ const ENDPOINTS: &[Endpoint] = &[
     Endpoint::ListScheduleExecutions,
     Endpoint::GetSchedulePolicy,
     Endpoint::PutSchedulePolicy,
+    Endpoint::CreatePolicyEvaluationSchedule,
+    Endpoint::RunPolicyEvaluationSchedule,
+    Endpoint::CancelScheduleExecution,
+    Endpoint::ListServerRuns,
+    Endpoint::ListChangeWindows,
+    Endpoint::GetChangeWindow,
+    Endpoint::CreateChangeWindow,
+    Endpoint::PutChangeWindow,
+    Endpoint::DeleteChangeWindow,
+    Endpoint::EvaluateChangeWindow,
     Endpoint::GetRetentionPolicy,
     Endpoint::PutRetentionPolicy,
     Endpoint::GetRetentionEstimate,
@@ -688,11 +710,21 @@ impl Endpoint {
             Self::ListCollectionSchedules
             | Self::GetCollectionSchedule
             | Self::ListScheduleExecutions
-            | Self::GetSchedulePolicy => Capability::ScheduleRead,
+            | Self::GetSchedulePolicy
+            | Self::ListServerRuns
+            | Self::ListChangeWindows
+            | Self::GetChangeWindow
+            | Self::EvaluateChangeWindow => Capability::ScheduleRead,
             Self::CreateCollectionSchedule
             | Self::PauseCollectionSchedule
             | Self::RunCollectionSchedule
-            | Self::PutSchedulePolicy => Capability::ScheduleManage,
+            | Self::PutSchedulePolicy
+            | Self::CreatePolicyEvaluationSchedule
+            | Self::RunPolicyEvaluationSchedule
+            | Self::CancelScheduleExecution
+            | Self::CreateChangeWindow
+            | Self::PutChangeWindow
+            | Self::DeleteChangeWindow => Capability::ScheduleManage,
             Self::ListPolicies
             | Self::GetPolicy
             | Self::ListPolicyRevisions
@@ -907,6 +939,71 @@ async fn fresh_schedule(world: &World, org: &str) -> (String, i64) {
         .expect("revision fixture");
     tx.commit().await.expect("commit schedule");
     (id, 1)
+}
+
+/// A schedule of the SERVER (a policy evaluation over every policy; revision 1, active, authorized for an
+/// hour), inserted as the organization's administrator would. Returns its id.
+async fn fresh_server_schedule(world: &World, org: &str) -> String {
+    let env = &world.env;
+    let admin = &world.grantors[org];
+    let mut tx = env.owner_as(admin).await;
+    let id: String = sqlx::query_scalar(
+        "INSERT INTO tarantula.schedules(organization_id,kind,created_by) VALUES ($1,'policy_evaluation',$2) RETURNING id",
+    )
+    .bind(org)
+    .bind(admin)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("server schedule fixture");
+    sqlx::query("INSERT INTO tarantula.schedule_revisions(organization_id,schedule_id,revision,name,state,cadence,interval_seconds,anchor_at,starts_at,authorized_by,authorized_at,authorized_until,changed_by) VALUES ($1,$2,1,'matrix','active','interval',3600,date_trunc('second',clock_timestamp()),clock_timestamp(),$3,clock_timestamp(),clock_timestamp()+interval '1 hour',$3)")
+        .bind(org)
+        .bind(&id)
+        .bind(admin)
+        .execute(&mut *tx)
+        .await
+        .expect("server revision fixture");
+    tx.commit().await.expect("commit server schedule");
+    id
+}
+
+/// A pending execution of the SERVER of a fresh schedule. Returns the schedule id and the execution id.
+async fn fresh_server_run(world: &World, org: &str) -> (String, String) {
+    let schedule = fresh_server_schedule(world, org).await;
+    let run = format!("{}{}", common::random_hex(), &common::random_hex()[..8]);
+    let mut tx = world.env.owner().await;
+    sqlx::query("INSERT INTO tarantula.schedule_server_runs(id,organization_id,kind,schedule_id,revision,slot) VALUES ($1,$2,'policy_evaluation',$3,1,$4)")
+        .bind(&run)
+        .bind(org)
+        .bind(&schedule)
+        .bind(1_i64)
+        .execute(&mut *tx)
+        .await
+        .expect("server run fixture");
+    tx.commit().await.expect("commit server run");
+    (schedule, run)
+}
+
+/// A change window of the organization (revision 1, active, every asset). Returns its id.
+async fn fresh_window(world: &World, org: &str) -> String {
+    let admin = &world.grantors[org];
+    let mut tx = world.env.owner_as(admin).await;
+    let id: String = sqlx::query_scalar(
+        "INSERT INTO tarantula.change_windows(organization_id,created_by) VALUES ($1,$2) RETURNING id",
+    )
+    .bind(org)
+    .bind(admin)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("window fixture");
+    sqlx::query("INSERT INTO tarantula.change_window_revisions(organization_id,window_id,revision,name,state,enabled,scope_kind,cron_expression,time_zone,duration_minutes,changed_by) VALUES ($1,$2,1,'matrix','active',true,'all','0 2 * * *','UTC',60,$3)")
+        .bind(org)
+        .bind(&id)
+        .bind(admin)
+        .execute(&mut *tx)
+        .await
+        .expect("window revision fixture");
+    tx.commit().await.expect("commit window");
+    id
 }
 
 struct Call {
@@ -1460,6 +1557,93 @@ async fn call_for(
                 body: json!({"max_authorization_seconds": 7_776_000}),
             }
         }
+        Endpoint::CreatePolicyEvaluationSchedule => Call {
+            method: "POST",
+            uri: format!("{base}/schedules"),
+            headers: vec![idem("Idempotency-Key")],
+            body: json!({
+                "name": "matrix", "kind": "policy_evaluation", "valid_for_seconds": 3600,
+                "cadence": {"type": "interval", "seconds": 3600},
+            }),
+        },
+        Endpoint::RunPolicyEvaluationSchedule => {
+            let id = fresh_server_schedule(world, org).await;
+            Call {
+                method: "POST",
+                uri: format!("{base}/schedules/{id}/run"),
+                headers: vec![idem("Idempotency-Key")],
+                body: Value::Null,
+            }
+        }
+        Endpoint::CancelScheduleExecution => {
+            let (schedule, run) = fresh_server_run(world, org).await;
+            Call {
+                method: "POST",
+                uri: format!("{base}/schedules/{schedule}/executions/{run}/cancel"),
+                headers: vec![idem("Idempotency-Key")],
+                body: Value::Null,
+            }
+        }
+        Endpoint::ListServerRuns => Call {
+            method: "GET",
+            uri: format!("{base}/server-runs"),
+            headers: vec![],
+            body: Value::Null,
+        },
+        Endpoint::ListChangeWindows => Call {
+            method: "GET",
+            uri: format!("{base}/change-windows"),
+            headers: vec![],
+            body: Value::Null,
+        },
+        Endpoint::GetChangeWindow => {
+            let id = fresh_window(world, org).await;
+            Call {
+                method: "GET",
+                uri: format!("{base}/change-windows/{id}"),
+                headers: vec![],
+                body: Value::Null,
+            }
+        }
+        Endpoint::CreateChangeWindow => Call {
+            method: "POST",
+            uri: format!("{base}/change-windows"),
+            headers: vec![idem("Idempotency-Key")],
+            body: json!({
+                "name": "matrix", "scope": {"kind": "all"}, "cron": "0 2 * * *",
+                "time_zone": "UTC", "duration_minutes": 60,
+            }),
+        },
+        Endpoint::PutChangeWindow => {
+            let id = fresh_window(world, org).await;
+            Call {
+                method: "PUT",
+                uri: format!("{base}/change-windows/{id}"),
+                headers: vec![idem("Idempotency-Key"), ("If-Match", "\"1\"".to_owned())],
+                body: json!({
+                    "name": "matrix 2", "scope": {"kind": "all"}, "cron": "0 3 * * *",
+                    "time_zone": "UTC", "duration_minutes": 30,
+                }),
+            }
+        }
+        Endpoint::DeleteChangeWindow => {
+            let id = fresh_window(world, org).await;
+            Call {
+                method: "DELETE",
+                uri: format!("{base}/change-windows/{id}"),
+                headers: vec![idem("Idempotency-Key"), ("If-Match", "\"1\"".to_owned())],
+                body: Value::Null,
+            }
+        }
+        Endpoint::EvaluateChangeWindow => {
+            let asset = env.asset_with_ip(org).await;
+            Call {
+                method: "GET",
+                uri: format!("{base}/change-windows/evaluate?asset={asset}"),
+                headers: vec![],
+                body: Value::Null,
+            }
+        }
         Endpoint::GetRetentionPolicy => Call {
             method: "GET",
             uri: format!("{base}/retention-policy"),
@@ -1993,6 +2177,13 @@ fn expected(endpoint: Endpoint, role: Role, cond: Cond) -> Expect {
                 && matches!(endpoint, Endpoint::CreateSchedule | Endpoint::PatchSchedule) =>
         {
             Expect::Status(StatusCode::BAD_REQUEST)
+        }
+        // 04-T12: a suspended organization starts no new execution of the SERVER (the global administrator
+        // included); cancelling and the windows are administrative and stay.
+        Cond::SuspendedOrganization
+            if role.is_global() && matches!(endpoint, Endpoint::RunPolicyEvaluationSchedule) =>
+        {
+            Expect::Status(StatusCode::CONFLICT)
         }
         // 04-T11: a suspended organization generates no problem report, the global administrator
         // included (reading what exists stays, DEC-067).
