@@ -763,16 +763,17 @@ impl ArtifactGrpc {
         match committed {
             Ok((artifact_id, central_commit_id, committed_at, deduplicated, sha256, size)) => {
                 if deduplicated && artifact_id != spec.artifact_id {
-                    // Perdeu a corrida contra o mesmo conteudo do mesmo ativo: guarda uma copia so.
+                    // Perdeu a corrida contra o mesmo conteudo do mesmo ativo: guarda uma copia so. A remocao
+                    // NAO e aguardada (o commit ja valeu; um backend remoto lento nao atrasa o recibo): se
+                    // falhar, a varredura de orfaos recolhe a copia.
                     let (backend, organization, artifact) = (
                         Arc::clone(&self.backend),
                         organization_id.to_owned(),
                         spec.artifact_id,
                     );
-                    let _ = tokio::task::spawn_blocking(move || {
-                        backend.remove(&organization, &artifact)
-                    })
-                    .await;
+                    drop(tokio::task::spawn_blocking(move || {
+                        let _ = backend.remove(&organization, &artifact);
+                    }));
                 }
                 UploadResult {
                     body: Some(upload_result::Body::Committed(UploadCommitted {

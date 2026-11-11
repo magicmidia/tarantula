@@ -138,6 +138,18 @@ fn issue(directory: &Path, name: &str) -> (Vec<u8>, CertificateDer<'static>, Vec
     )
 }
 
+impl Pki {
+    /// O PEM da CA que assinou o certificado do S3 falso (para `TARANTULA_ARTIFACT_S3_CA_FILE`).
+    pub fn trusted_root_pem(&self) -> std::path::PathBuf {
+        self._dir.path().join("trusted-ca.pem")
+    }
+
+    /// O PEM de OUTRA CA, que nao assinou nada do S3 falso confiavel.
+    pub fn rogue_root_pem(&self) -> std::path::PathBuf {
+        self._dir.path().join("rogue-ca.pem")
+    }
+}
+
 pub fn pki() -> &'static Pki {
     static PKI: OnceLock<Pki> = OnceLock::new();
     PKI.get_or_init(|| {
@@ -281,6 +293,9 @@ struct State {
     list_page: usize,
     connections: usize,
     secret: String,
+    /// Roda UMA vez, no proximo PUT ja autenticado e antes de guardar o objeto (simula algo que acontece
+    /// no meio do envio, como a retencao removendo o artefato).
+    on_put: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 pub struct FakeS3 {
@@ -317,6 +332,7 @@ impl FakeS3 {
             list_page: 1000,
             connections: 0,
             secret: SECRET.to_owned(),
+            on_put: None,
         }));
         let task = runtime.spawn({
             let state = Arc::clone(&state);
@@ -364,6 +380,11 @@ impl FakeS3 {
             fault,
             remaining: times,
         });
+    }
+
+    /// O proximo PUT autenticado executa `hook` antes de ser guardado (uma vez so).
+    pub fn on_put(&self, hook: impl Fn() + Send + Sync + 'static) {
+        self.state.lock().unwrap().on_put = Some(Arc::new(hook));
     }
 
     pub fn clear_faults(&self) {
@@ -687,6 +708,10 @@ async fn serve(mut tls: Tls, state: Arc<Mutex<State>>) -> io::Result<()> {
 
     match (method.as_str(), object.as_deref()) {
         ("PUT", Some(object)) => {
+            let hook = state.lock().unwrap().on_put.take();
+            if let Some(hook) = hook {
+                tokio::task::block_in_place(|| hook());
+            }
             let stored = if let Some(Fault::LiePut) = fault {
                 body[..body.len() / 2].to_vec()
             } else {

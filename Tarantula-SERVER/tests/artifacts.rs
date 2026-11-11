@@ -64,6 +64,8 @@ struct Flaky {
     full: Arc<AtomicBool>,
     /// A validacao (a operacao mais pesada) leva 400 ms: prova que ela nao prende o runtime.
     slow_validate: Arc<AtomicBool>,
+    /// `remove` leva 1,5 s (um backend remoto lento): o recibo do commit nao pode esperar por ele.
+    slow_remove: Arc<AtomicBool>,
 }
 
 struct FlakySession {
@@ -117,6 +119,9 @@ impl ArtifactBackend for Flaky {
         self.inner.open_read(organization_id, artifact_id)
     }
     fn remove(&self, organization_id: &str, artifact_id: &[u8; 16]) -> Result<(), StoreError> {
+        if self.slow_remove.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(1500));
+        }
         self.inner.remove(organization_id, artifact_id)
     }
     fn candidates(&self, older_than: Duration) -> Result<Vec<Candidate>, StoreError> {
@@ -150,6 +155,7 @@ impl Scene {
             inner: LocalBackend::open(root.path().join("artifacts"), &[0x5A; 32]).unwrap(),
             full: Arc::new(AtomicBool::new(false)),
             slow_validate: Arc::new(AtomicBool::new(false)),
+            slow_remove: Arc::new(AtomicBool::new(false)),
         });
         let config = ArtifactConfig {
             block_size: BLOCK,
@@ -237,6 +243,25 @@ impl Scene {
                 },
             )
             .await
+    }
+
+    /// Os arquivos finais do armazenamento, esperando (ate 10 s) que sejam `expected`: a remocao da copia
+    /// duplicada roda em segundo plano.
+    async fn final_files_eventually(&self, expected: usize) -> Vec<Candidate> {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let finals: Vec<_> = self
+                .backend
+                .candidates(Duration::ZERO)
+                .unwrap()
+                .into_iter()
+                .filter(|c| c.kind == FileKind::Final)
+                .collect();
+            if finals.len() == expected || std::time::Instant::now() > deadline {
+                return finals;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
 
     async fn artifacts_in_org(&self) -> i64 {
@@ -973,14 +998,52 @@ async fn two_tickets_for_the_same_new_content_keep_a_single_file() {
     let second = committed(scene.upload(&two, &org, &content).await);
     assert!(!first.deduplicated && second.deduplicated);
     assert_eq!(second.artifact_id, first.artifact_id);
-    let finals: Vec<_> = scene
-        .backend
-        .candidates(Duration::ZERO)
-        .unwrap()
-        .into_iter()
-        .filter(|c| c.kind == FileKind::Final)
-        .collect();
+    let finals = scene.final_files_eventually(1).await;
     assert_eq!(finals.len(), 1, "the duplicate copy is removed");
+    assert_eq!(finals[0].id.as_slice(), first.artifact_id.as_slice());
+}
+
+/// A3: a remocao da copia duplicada NAO e aguardada antes do recibo (um backend remoto lento nao atrasa o
+/// commit); a copia sai depois (ou a varredura de orfaos a recolhe).
+#[tokio::test]
+async fn the_duplicate_removal_is_not_awaited_before_the_receipt() {
+    let Some(scene) = Scene::new().await else {
+        return;
+    };
+    let content = data(BLOCK as usize + 1, 13);
+    let asset = scene.env.asset(&scene.org.clone(), "active", &[]).await;
+    let (agent, org) = (scene.agent.clone(), scene.org.clone());
+    let one = scene
+        .issue(
+            &agent,
+            &org,
+            Some(&asset),
+            Representation::Sanitized,
+            &content,
+        )
+        .await;
+    let two = scene
+        .issue(
+            &agent,
+            &org,
+            Some(&asset),
+            Representation::Sanitized,
+            &content,
+        )
+        .await;
+    let first = committed(scene.upload(&one, &org, &content).await);
+    scene.backend.slow_remove.store(true, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    let second = committed(scene.upload(&two, &org, &content).await);
+    assert!(second.deduplicated);
+    assert!(
+        started.elapsed() < Duration::from_millis(1200),
+        "the receipt waited for the slow removal: {:?}",
+        started.elapsed()
+    );
+    // A copia duplicada sai mesmo assim, em segundo plano.
+    let finals = scene.final_files_eventually(1).await;
+    assert_eq!(finals.len(), 1);
     assert_eq!(finals[0].id.as_slice(), first.artifact_id.as_slice());
 }
 

@@ -894,7 +894,7 @@ pub(crate) fn create_private_dir_all(path: &Path) -> io::Result<()> {
 
 /// Sincroniza os metadados de um diretorio. No Windows a durabilidade do renome vem do
 /// `MOVEFILE_WRITE_THROUGH` em `rename_durable`; nao ha fsync de diretorio.
-fn sync_dir(path: &Path) -> io::Result<()> {
+pub(crate) fn sync_dir(path: &Path) -> io::Result<()> {
     #[cfg(unix)]
     {
         File::open(path)?.sync_all()
@@ -906,7 +906,7 @@ fn sync_dir(path: &Path) -> io::Result<()> {
     }
 }
 
-fn rename_durable(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_durable(from: &Path, to: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {
         windows_acl::move_file_write_through(from, to)
