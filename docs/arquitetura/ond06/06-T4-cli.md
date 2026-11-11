@@ -1,4 +1,4 @@
-> Parte do [CONTRATO-CLI](../CONTRATO-CLI.md) (índice, matriz de permissões, regras transversais, arquivos compartilhados e perguntas abertas). Um arquivo por tarefa: trilhas paralelas editam arquivos diferentes. **Rascunho (06-T1); nada implementado. Revisão do Sênior sim (armazenamento da credencial, segredo em `argv`): ainda não feita.**
+> Parte do [CONTRATO-CLI](../CONTRATO-CLI.md) (índice, matriz de permissões, regras transversais, arquivos compartilhados e perguntas abertas). Um arquivo por tarefa: trilhas paralelas editam arquivos diferentes. **Contrato (06-T1) e implementação da crate `tarantula-cli` (06-T4, ver "Implementação" no fim). Revisão do Sênior sim (armazenamento da credencial, segredo em `argv`): ainda não feita.**
 
 ## CLI `tarantula` (06-T4)
 
@@ -362,3 +362,104 @@ Contagem (do mesmo script, 11/11/2026): **214** operações atuais com comando C
 - Sessão humana de 15 min de inatividade torna o uso interativo esporádico mais chato que a WEB; a mitigação é o token de serviço para automação; renovação aguarda decisão (índice).
 - DPAPI protege contra outro usuário e contra cópia do arquivo para outra máquina, **não** contra código rodando como o mesmo usuário (limite do próprio DPAPI); idem para o arquivo `0600`. Declarado.
 - `systemd-creds` (se escolhido) depende da versão do `systemd` (opção `--user`); a T4 detecta e falha fechada, sem prometer compatibilidade.
+
+## Implementação (06-T4): o que entrou, provado, não provado, dívidas
+
+Estado: **crate `tarantula-cli` (binário `tarantula`) implementada e testada em Windows (E1: banco descartável em loopback, SERVER real); revisão do Sênior (armazenamento da credencial, segredo em `argv`) ainda não feita.** Sem migração e sem alteração do SERVER além de `Cargo.toml` da raiz (membro), `Cargo.lock` (clap e 3 transitivas) e `tools/verificar.py` (`CRATES` e a asserção de `dependents` do selftest). Fontes dos números: os comandos citados, em 11/11/2026.
+
+### O que entrou (`Tarantula-SERVER/crates/cli/`)
+
+| Arquivo | Conteúdo |
+|---|---|
+| `src/table.rs` | `COMMANDS`: **uma linha por operação** da OpenAPI (257 em 11/11/2026): palavras do comando, `operationId`, método, `2xx` declarado, ids de caminho, parâmetros de consulta tipados, `If-Match`, `Idempotency-Key`, forma do corpo/da resposta, bandeiras `CONFIRM`/`TTY`/`TOTP`/`SPECIAL`, `R`/`D`/`T`. O primeiro texto saiu de um script descartável (como no T3); desde então é mantido à mão e **conferido por teste** contra a OpenAPI |
+| `src/dispatch.rs`, `src/queries.rs` | a camada `ops` do contrato: **um ponteiro de função por operação** (250; as 7 de login/sessão/senha/TOTP são de `local.rs`) que chama o método do `api-client` com os argumentos já montados; `queries.rs` monta as 43 estruturas de consulta tipadas dos `--flags` |
+| `src/tree.rs` | a árvore do `clap` (builder, sem `derive`) montada **da tabela** mais os comandos locais; globais e flags por folha |
+| `src/app.rs` | `run`: perfil, credencial, organização (ID ou nome), corpo (`--data-file`/`--set`), confirmação, `--all`/`--max-items`, `--wait`, download, entrega única de segredo emitido, saída e código de saída |
+| `src/local.rs` | `login`/`logout`/`whoami`, `account password change`, `account totp rotate`, `users create` (segredo TOTP gerado no cliente), `profile *`, `token store/forget`, `doctor`, `status`, `version`, `sync` |
+| `src/store.rs` | perfis e armazenamento protegido: **DPAPI** (Windows), **arquivo 0600 em diretório 0700** com `O_EXCL`/`O_NOFOLLOW` e leitura recusada com modo largo ou dono diferente (Unix), `systemd-creds` opcional sem queda silenciosa (Unix) |
+| `src/render.rs`, `src/error.rs`, `src/args.rs`, `src/io.rs` | envelopes `tarantula.cli.*/v1`, tabela e árvore em texto, sanitização, códigos de saída 0–13, `Args`/`Out`, `Io` (a fronteira com o terminal: TTY, prompts e entrada padrão, trocável nos testes) |
+| `schema/*.json` | os 7 esquemas (`result`, `list`, `accepted`, `empty`, `error`, `whoami`, `doctor`) no subconjunto `type`/`required`/`properties`/`enum`/`const`/`items`/`additionalProperties` |
+| `parity.json` | o manifesto `operationId -> {cli, tui}` que a [T7](06-T7-paridade.md) consome (`exemptions` com `E-TUI-1`; `pending` vazio). A coluna `tui` vem do inventário acima; as **33** operações que o inventário não tinha (descoberta, verificador de portas, topologia) **ficam sem `tui`**: a T5 as completa |
+| `tests/` | `offline.rs` (SERVER falso), `binary.rs` (o executável como processo), `coverage.rs`, `schemas.rs`, `download.rs`, `live.rs` (SERVER real), `support_io/` (terminal de mentira) |
+
+### Relatório P-01 da dependência `clap` (DEC-131; pendente de merge pelo responsável)
+
+| Item | Valor |
+|---|---|
+| Crate, versão | `clap =4.6.7` (versão fixa com `=`) |
+| Licença | MIT OR Apache-2.0 (`Cargo.toml` da crate no registro local) |
+| Mantenedor | organização `clap-rs` (https://github.com/clap-rs/clap) |
+| Tamanho do código-fonte | 562 KiB `clap` + 1 116 KiB `clap_builder` + 70 KiB `clap_lex` + 107 KiB `anstyle` (`du -sk` do registro local, 11/11/2026) |
+| Árvore transitiva **nova** no `Cargo.lock` | `clap_builder 4.6.7`, `clap_lex 1.1.1`, `anstyle 1.0.14` (**3** além do `clap`; `git diff Cargo.lock`: só essas 4 mais o membro `tarantula-cli`; `cargo tree -p clap@4.6.7 -e normal,features`) |
+| Features | `default-features = false`, `std`, `help`, `usage`, `error-context`, `string` (ids e nomes montados em tempo de execução). **Sem** `derive` (o `clap_derive`, `syn` e `proc-macro2` novos ficam fora: a árvore sai da tabela), sem `color`/`anstream`, sem `suggestions` (`strsim`), sem `env` (nenhuma variável de ambiente carrega segredo) |
+| `cargo audit` | **não rodou** (`cargo-audit` não está instalado) |
+| `cargo deny` (0.20.2, `--offline`, banco de avisos de 23/10/2026) | `check advisories` falha por **7 avisos RUSTSEC em dependências que já existiam** (`RUSTSEC-2026-0346/0347/0348/0349/0381/0382/0385`: pilha TLS e raízes, usadas também pelo `api-client`); **nenhuma menção a `clap`, `clap_builder`, `clap_lex` ou `anstyle`** (`grep` = 0). `check licenses` não é conclusivo: **não há `deny.toml`** no repositório (sem lista de licenças permitidas) |
+| Justificativa | a CLI tem **257 comandos de operação** (contagem de `COMMANDS` em 11/11/2026, conferida contra a OpenAPI pelo teste) mais os locais; um analisador manual repetiria ajuda, validação de uso, conflitos (`--all` × `--cursor`) e erros 257 vezes, com custo alto de paridade (Pergunta 3); com o builder dinâmico o `clap` custa 3 transitivas e nenhuma macro. Alternativa não escolhida: analisador manual como em `collections_cli.rs` (a ajuda por comando e a validação sairiam à mão) |
+
+### Decisões de implementação (o Gerente confirma ou corrige)
+
+1. **Tabela de dados, não `derive`.** O `clap` é usado pelo builder, a partir de `COMMANDS` (uma fonte). O teste `coverage.rs` liga **OpenAPI ↔ tabela ↔ despacho ↔ manifesto ↔ árvore**: operação sem comando, comando fantasma, folha sem manifesto, método/`2xx`/ids de caminho divergentes e *folha que também é ramo* falham.
+2. **`ops` = `dispatch.rs` + o pipeline de `app::run_api`.** A TUI (T5) reaproveita `dispatch::call(&client, "listSites", &args)`, `Args` e `Out`; não existem funções nomeadas `ops::sites::list`. O despacho é uma **tabela de ponteiros de função** (cada operação com corpo próprio) porque um `match` único somava os 250 futuros no quadro da função e **estourava a pilha em modo debug** (visto nos testes, Windows). Cada chamada vai para o *heap* (`Box::pin`).
+3. **Nomes de comando que divergem da tabela do contrato**, para a árvore do `clap` ter folha **ou** ramo (nunca os dois): `changes preview-existing` (era `changes preview ID`), `users sessions revoke-all` (era `… revoke --all`), `audit installation` (era `audit list --installation`), `schedules executions list` (era `schedules executions`). `whoami` une `getCurrentIdentity` e `getOwnServiceToken` (escolhe pelo tipo da credencial: `tsa_` ou sessão). As **33** operações sem nome no inventário ganharam: `discovery scopes|runs|candidates …`, `port-checks list|create|get|cancel`, `topology graph|links …|nodes …|refresh|settings get|set`, `assets neighbors`. `sync` é atalho de `collections create`. **`tarantula tui` não está registrado** (é da T5; a árvore aceita folha local nova sem mexer na tabela).
+4. **Corpo: `--data-file ARQ|-` e `--set CHAVE=VALOR`** (valor JSON se for JSON, senão texto), sem formulário. `--set` **recusa** chave com `password`, `secret`, `token`, `totp`, `private`, `community` ou `passphrase` (iria para `argv`): código 2 e nada enviado. O erro de desserialização do corpo apaga o texto entre aspas (o `serde` cita o valor recebido).
+5. **`--if-match` é obrigatório nas operações com revisão** (a CLI **não** lê a revisão sozinha antes de escrever: manter a concorrência otimista explícita). O contrato dizia "lê a revisão atual e a mostra": ficou como `sites get` mostrando o `ETag`.
+6. **A saída `data` é o modelo tipado do `api-client` re-serializado**, não os bytes do SERVER: campos que o cliente não conhece são descartados, as chaves saem em ordem alfabética e o `status` do envelope é o **`2xx` que a OpenAPI declara** (o cliente não expõe o status real, p. ex. `201` × `200`). Desvio do "corpo do SERVER sem renomear" do contrato; o conteúdo, os nomes e os valores são os do SERVER.
+7. **Variáveis de ambiente lidas**: `TARANTULA_PROFILE`, `TARANTULA_SERVER`, `TARANTULA_TOKEN_FILE` (um caminho) e `TARANTULA_CONFIG_DIR` (**nova**, um caminho: testes e instalações; nenhuma carrega segredo). Prova: o binário ignora `TARANTULA_TOKEN`, `TARANTULA_API_TOKEN`, `TARANTULA_PASSWORD`, `TARANTULA_TOTP` e `TARANTULA_SESSION` plantados.
+8. **Prompts e avisos vão a stderr**, stdout só tem dado. Segredo emitido (`agents enrollment-grants issue`, `service-accounts tokens issue`): sem TTY e sem `--secret-out` e sem `--output json` explícito é **código 11 antes de enviar** (o valor se perderia); `--secret-out` recusa arquivo existente **antes** de enviar.
+9. **`--wait`** consulta o estado final em 4 operações: `collections create` (todas as tarefas finais), `discovery runs create`, `port-checks create` e `policies simulate`. Em outra operação aceita (`problem-reports create`, `schedules run`, `topology refresh`) é uso inválido (2), nada enviado. Final = `completed`/`partial`/`failed`/`cancelled`/`expired`/`uncertain`; só `completed` sai com 0, o resto e o tempo esgotado saem com **12**.
+10. **`login` cria o perfil** quando `--server` é dado e o perfil não existe; só guarda o **token da sessão** (nunca a senha nem o TOTP) com a origem e `expires_at`. `logout` apaga a credencial local **mesmo se o SERVER não responder** (avisa em stderr; código 0).
+11. **`doctor`/`status`**: o `api-client` não expõe `GET /healthz/ready` nem o cabeçalho `Date`; o `status` usa o handshake `GET /api/v1`, e o `doctor` marca `clock` como `skipped` (`date_header_unavailable`). O código de saída do `doctor` é o da primeira falha (3, 4, 9, 10), 0 se só há `ok`/`warn`/`skipped`.
+12. **Sem cor**: `--no-color` é aceito e não faz nada (a saída nunca usa cor; o estado leva rótulo textual `[OK]`/`[ALERTA]`/`[CRIT]`/`[FALHA]`/`[INCERTO]`). Datas `*_unix_seconds` aparecem em ISO 8601 UTC com `Z` no texto; o JSON mantém o número do SERVER. No JSON, DEL, C1 e os caracteres invisíveis/bidi saem como `\uXXXX`.
+13. **Ajuda das operações** é o `summary` da OpenAPI (inglês); mensagens, ajuda dos comandos locais e erros da CLI em português; os **erros de uso do `clap` saem em inglês e em texto** mesmo com `--output json` (código 2).
+
+### Provado (executado)
+
+Todos em 11/11/2026, Windows 11, `CARGO_TARGET_DIR=C:/tarantula-target-e3`, banco descartável em loopback pelo `tools/verificar.py`:
+
+- `python -X utf8 tools/verificar.py run --suites cli/lib,cli/offline,cli/coverage,cli/binary,cli/schemas,cli/download,cli/live`: **fmt ok, clippy(cli) ok, 42 passaram, 0 falharam, 0 ignorados** (10 lib + 5 coverage + 14 offline + 3 binary + 4 schemas + 1 download + 5 live). `cargo fmt --all -- --check`: sem diferenças.
+- **Códigos de saída**: um teste por linha da tabela. `400/413/415/422` ⇒ 3, `401` ⇒ 4, `403` ⇒ 5, `404/410` ⇒ 6, `409/412/428` ⇒ 7, `429` (com `Retry-After` acima do teto de espera) ⇒ 8 e o número no JSON, `5xx` ⇒ 9, SERVER parado (porta fechada) ⇒ 9, JSON mutilado ⇒ 10, redirecionamento ⇒ 10 **sem enviar nada ao destino**, corpo que não é Problem ⇒ 10 sem repassar o texto, sem TTY e sem `--yes` ⇒ 11, `--wait` com final `failed` ⇒ 12 (com `completed` ⇒ 0), `--all` com teto ⇒ 13, uso inválido ⇒ 2, `--version`/`--help` ⇒ 0. Contra o **SERVER real**: `401`, `403` (leitor), `404`, `409` (`site_name_exists`), `412` (com **nada alterado**), `400/422`, SERVER parado ⇒ 9.
+- **Sem segredo em `argv`**: (a) teste estático da árvore (`no_argument_takes_a_secret_value`, lista de exceções vazia; só `*-stdin` booleano e `*-file`/`*-out` com caminho; identificador posicional `token-id` é de registro, não segredo); (b) **varredura do processo** em execução: o token entra por `--token-stdin`, o SERVER falso o recebe em `Authorization`, e a linha de comando lida via `Win32_Process.CommandLine` **não o contém**; **controle positivo**: o mesmo observador **acha** o segredo num processo auxiliar que o recebeu como argumento; (c) `--set password=…` e as 8 chaves de segredo testadas ⇒ 2, nada enviado, e o valor não volta na mensagem.
+- **Sem TTY**: nunca pergunta (`asked` falso em todos os cenários sem TTY e também sem credencial **com** TTY: a CLI orienta `login`, não abre prompt); sem credencial ⇒ 4 sem enviar nada; `--token-file`/`--token-stdin` rodam; duas linhas em `--token-stdin` ⇒ 3; `login`, `account password change`, `users create` ⇒ 11; com a entrada fechada o **binário** nunca bloqueia.
+- **Credencial**: DPAPI — o *blob* **não** contém o token plantado e o texto de controle **contém**; *blob* adulterado ⇒ recusado; sessão e token de serviço guardados e usados; **a credencial emitida para a origem A nunca vai à B** (código 3, 0 conexões em B; controle: para A vai); `profiles.json` sem o token; `token forget` ⇒ depois 4. Contra o SERVER real: `login` por prompt mascarado (só a senha e o TOTP são perguntados), `whoami`, `sites list` com a credencial guardada, TOTP errado ⇒ 4 sem alterar a credencial guardada, `logout` ⇒ o **SERVER passa a recusar o token antigo** (401).
+- **TOTP gerado no cliente**: `users create` (SERVER real) mostra o segredo base32 e a URI `otpauth://` **uma vez** em stderr, nunca no JSON; o **login do usuário novo com o código desse segredo passa** (o SERVER registrou exatamente o que foi mostrado); `account password change` ⇒ o SERVER encerra todas as sessões (o `whoami` seguinte dá 4), a senha antiga deixa de servir e a nova serve.
+- **Saída**: golden de `sites get` (JSON byte a byte); toda saída valida contra `schema/*.json` (`result`, `list`, `accepted`, `empty`, `error`, `whoami`, `doctor`), com um validador de teste que **rejeita** tipo errado, campo a mais e campo faltando; erro em stderr com stdout vazio; `ndjson` com uma linha por item; `--all` em três páginas (2+2+1) sem repetir nem pular, **no falso e no SERVER real** (5 sites com `--limit 2`); `--max-items 3` ⇒ `truncated:true` e 13; tabela em TTY com `ID`/`STATE`, rótulo `failed [FALHA]` e data em ISO 8601 UTC.
+- **Sanitização**: um nome com `ESC ] 52 ; c ; … BEL`, `ESC [ 2 J`, CSI de 8 bits (U+009B) e bidi U+202E fica **inerte** em texto e **escapado** em JSON (o JSON preserva o texto exato); controle positivo: o texto cru contém o ESC.
+- **Idempotência e `If-Match`**: duas chamadas com a mesma `--idempotency-key` ⇒ **um** efeito (SERVER real), a mesma chave com outro corpo ⇒ 7; `sites update` com a revisão antiga ⇒ 7/412 e o nome **não muda**; sem `--if-match` ⇒ 2 e nada enviado.
+- **Confirmações**: `sites delete` sem `--yes` e sem TTY ⇒ 11 e nada enviado; com TTY, `n` ⇒ 11, `s` ⇒ enviado; `--yes` ⇒ enviado. `changes confirm`: **`--yes` não dispensa**: palavra errada ⇒ 11 e **nenhum POST**; sem TTY (mesmo com `--yes`) ⇒ 11; com `CONFIRMAR` o POST sai com o TOTP do prompt no corpo.
+- **Segredo emitido uma vez**: sem TTY e sem destino ⇒ 11 e **nada enviado**; `--secret-out` grava o valor em arquivo novo e a saída **não** o tem; arquivo existente ⇒ 3 **antes** de enviar; resposta repetida (`null`) ⇒ "não pode ser exibido de novo" e nada na saída.
+- **Download**: `assets export` num terminal sem `--out` ⇒ 11 e nada enviado; num pipe os bytes vão para stdout; `--out` cria arquivo novo e **não toca** o que existe (3).
+- **Organização por nome**: nome sem distinção de caixa resolvido por `organizations list` (a rota do pedido usa o ID); nome desconhecido ⇒ 6.
+- **Token de serviço (SERVER real)**: conta e token emitidos, `whoami` ⇒ `kind: service_token`, `sites list` roda sem TTY, `sites create` ⇒ 403 ⇒ 5 (leitor), `token store` + uso pelo perfil.
+- **Cobertura**: toda `operationId` da OpenAPI tem comando, despacho e linha em `parity.json` (257); o método, o `2xx` e a quantidade de ids de caminho da tabela conferem com a OpenAPI; toda folha da árvore está no manifesto e todo comando do manifesto existe na árvore; `Command::debug_assert` do `clap` passa; nenhum nome é folha e ramo.
+
+### Mutações (8, só predicados de segurança): todas mortas
+
+Cada uma aplicada sozinha, a suíte indicada rodada, arquivo restaurado e conferido por SHA-256 (idêntico), 11/11/2026:
+
+| # | Mutação | Morta por |
+|---|---|---|
+| M1 | aceitar `--password VALOR` (login) | `no_argument_takes_a_secret_value` |
+| M2 | ler o token de `TARANTULA_TOKEN` | `token_and_password_variables_are_never_read_only_the_token_file_path_is` |
+| M3 | o predicado de modo aceita permissão larga (`mode_is_private` sempre verdadeiro) | `store::tests::only_a_mode_without_group_or_other_bits_is_private` |
+| M4 | enviar a credencial à origem errada (origem ignorada) | `a_credential_stored_for_one_origin_is_never_sent_to_another` |
+| M5 | `--yes` dispensa o `CONFIRMAR` de `changes confirm` | `confirming_a_change_always_needs_the_typed_word_and_yes_does_not_waive_it` |
+| M6 | imprimir o segredo emitido mesmo com `--secret-out` | `an_issued_secret_is_delivered_once_and_never_on_a_replay` |
+| M7 | deixar o ESC passar ao terminal (`clean` sem sanitizar) | `render::tests::hostile_text_is_inert_in_human_and_escaped_in_json` e `text_from_the_server_is_inert_in_human_output_and_escaped_in_json` |
+| M8 | mapear 409 para o código 0 | `error::tests::every_problem_status_has_the_exit_code_of_the_table` e `every_http_status_has_the_exit_code_of_the_contract_and_stdout_stays_empty` |
+
+**Não mutado (declarado):** a criação do arquivo de credencial com modo largo (a **M3 do contrato**) vive em código `#[cfg(unix)]` que **não compila neste ambiente** (ver abaixo); a M3 acima prova o predicado, não a criação com `O_EXCL` e modo `0600`. Os de `--wait` e de `--all` (a lógica de espera e de truncar) têm teste, não mutação.
+
+### Não provado, impedido, dívidas e limites declarados
+
+- **Unix não foi compilado nem executado** (só Windows; sem o alvo `x86_64-unknown-linux-gnu` instalado e sem Rust no WSL). Isso vale para o armazenamento em **arquivo 0600/diretório 0700** (`O_EXCL`, `O_NOFOLLOW`, `geteuid`), a recusa de leitura com modo largo (o teste `the_file_store_is_born_private_and_a_wide_mode_is_refused` e o da varredura de `/proc/<pid>/cmdline` existem em `#[cfg(unix)]` e **não rodaram**), `systemd-creds` (**nunca** executado; sem `systemd` aqui) e o `--token-file` com modo largo ⇒ recusado. **Antes do aceite: rodar a suíte `cli` em Linux (WSL ou contêiner com Rust)**; o código foi revisto à mão, não verificado.
+- **ACL no Windows** do `--token-file` e de `--secret-file`: **não examinada** (melhor esforço do contrato; só confere que é arquivo regular de até 64 KiB). O armazenamento da credencial no Windows é DPAPI, não depende de ACL.
+- **Memória**: o `Secret` e o `Zeroizing` zeram o que controlam, mas o token e o TOTP passam por `String`/`serde_json::Value` (o corpo com `totp_code`) e pelos *buffers* de `hyper`/`rpassword` que **não** são zerados (limite declarado como no `api-client`). DPAPI e arquivo 0600 não protegem de código rodando como o mesmo usuário.
+- **Sessão ociosa**: 15 min de inatividade ⇒ 401 ⇒ 4 com a mensagem "sem credencial/execute `tarantula login`"; a mensagem não distingue sessão vencida de ausente (o `expires_at` guardado não é consultado antes de enviar).
+- **Colunas da tabela em texto** são genéricas (id, nome, título, estado, status... primeiro; até 6 campos escalares preenchidos), não curadas por comando como o contrato prevê; o `--output json` tem tudo.
+- **Tipos × SERVER** (herdado do T3): a CLI usa os modelos tipados; só os modelos exercitados por `live.rs`/testes de fio foram vistos de verdade (Site, Asset, Account, ServiceAccount/Token, Identity, as configurações lidas, e os de descoberta/verificador de portas só por falso). Um modelo errado de outra área só aparece quando a operação for usada; a CLI então responde 10 (`malformed_response`).
+- **Erros de `clap`** em inglês e sempre em texto; `--output json` não os embrulha.
+- **`status` não chama `/healthz/ready`**; **`doctor` não confere o relógio** (ver decisão 11).
+- **Sem `tarantula tui`**; **`parity.json` sem a coluna `tui` para 33 operações** (decisão 3).
+- **`--all` junta só `data` e `next_cursor`**: se o SERVER pusesse outros membros numa página, `--all` os descartaria (hoje nenhum).
+- **Sem `tests/` Unix de permissão do `--secret-out`** (modo 0600 do arquivo novo no Unix é código de `write_new_private`, `#[cfg(unix)]`, não executado).
+- `cargo deny` sem `deny.toml` e `cargo audit` ausente (ver P-01); os 7 avisos RUSTSEC de dependências existentes ficam para o Gerente (afetam o `api-client` e o SERVER também).

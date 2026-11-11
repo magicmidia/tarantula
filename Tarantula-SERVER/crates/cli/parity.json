@@ -1,0 +1,1014 @@
+{
+  "version": 1,
+  "operations": {
+    "acknowledgeAlert": {
+      "cli": "alerts acknowledge",
+      "tui": "alerts.detail:confirm"
+    },
+    "acknowledgeGitDestinationDivergence": {
+      "cli": "git-destinations acknowledge-divergence",
+      "tui": "settings.git-export:confirm"
+    },
+    "adoptServiceAccount": {
+      "cli": "service-accounts adopt",
+      "tui": "settings.service-accounts:secret"
+    },
+    "bindTopologyNode": {
+      "cli": "topology nodes bind"
+    },
+    "cancelChange": {
+      "cli": "changes cancel",
+      "tui": "compliance.changes:confirm"
+    },
+    "cancelCollection": {
+      "cli": "collections cancel",
+      "tui": "devices.collections:confirm"
+    },
+    "cancelDiscoveryRun": {
+      "cli": "discovery runs cancel"
+    },
+    "cancelPolicySimulation": {
+      "cli": "policies simulations cancel",
+      "tui": "compliance.policy:confirm"
+    },
+    "cancelPortCheck": {
+      "cli": "port-checks cancel"
+    },
+    "cancelScheduleExecution": {
+      "cli": "schedules executions cancel",
+      "tui": "schedules.detail:confirm"
+    },
+    "changeCurrentPassword": {
+      "cli": "account password change",
+      "tui": "settings.security:secret"
+    },
+    "changeInstanceSettings": {
+      "cli": "instance set",
+      "tui": "settings.general:form"
+    },
+    "changeOrganizationPasswordCheck": {
+      "cli": "organizations password-check set",
+      "tui": "settings.organizations:form"
+    },
+    "changePasswordCheckSettings": {
+      "cli": "password-check set",
+      "tui": "settings.general:form"
+    },
+    "comparePolicyRevisions": {
+      "cli": "policies revisions diff",
+      "tui": "compliance.policy:view"
+    },
+    "compareTexts": {
+      "cli": "diff texts",
+      "tui": "devices.versions:doc"
+    },
+    "confirmChange": {
+      "cli": "changes confirm",
+      "tui": "compliance.changes:secret"
+    },
+    "createChange": {
+      "cli": "changes create",
+      "tui": "compliance.changes:form"
+    },
+    "createChangeWindow": {
+      "cli": "change-windows create",
+      "tui": "schedules.windows:form"
+    },
+    "createCollection": {
+      "cli": "collections create",
+      "tui": "devices.list:confirm"
+    },
+    "createCredential": {
+      "cli": "credentials create",
+      "tui": "credentials.list:secret"
+    },
+    "createDiscoveryRun": {
+      "cli": "discovery runs create"
+    },
+    "createDiscoveryScope": {
+      "cli": "discovery scopes create"
+    },
+    "createGitDestination": {
+      "cli": "git-destinations create",
+      "tui": "settings.git-export:form"
+    },
+    "createNotificationChannel": {
+      "cli": "notification-channels create",
+      "tui": "settings.notifications:doc"
+    },
+    "createNotificationDestination": {
+      "cli": "notification-destinations create",
+      "tui": "settings.notification-destinations:form"
+    },
+    "createNotificationRule": {
+      "cli": "notification-rules create",
+      "tui": "settings.notifications:form"
+    },
+    "createOperatorGrant": {
+      "cli": "operator-grants create",
+      "tui": "settings.organizations:form"
+    },
+    "createOrganization": {
+      "cli": "organizations create",
+      "tui": "settings.organizations:form"
+    },
+    "createOrganizationAsset": {
+      "cli": "assets create",
+      "tui": "devices.list:form"
+    },
+    "createOrganizationMembership": {
+      "cli": "members add",
+      "tui": "settings.organizations:form"
+    },
+    "createPolicy": {
+      "cli": "policies create",
+      "tui": "compliance.policies:doc"
+    },
+    "createPolicyException": {
+      "cli": "policies exceptions create",
+      "tui": "compliance.policy:form"
+    },
+    "createPortCheck": {
+      "cli": "port-checks create"
+    },
+    "createProblemReport": {
+      "cli": "problem-reports create",
+      "tui": "reports.problem:form"
+    },
+    "createSchedule": {
+      "cli": "schedules create",
+      "tui": "schedules.list:doc"
+    },
+    "createServiceAccount": {
+      "cli": "service-accounts create",
+      "tui": "settings.service-accounts:form"
+    },
+    "createSite": {
+      "cli": "sites create",
+      "tui": "settings.sites:form"
+    },
+    "createStatusSchedule": {
+      "cli": "status-schedules create",
+      "tui": "schedules.status:form"
+    },
+    "createTopologyLink": {
+      "cli": "topology links create"
+    },
+    "createUser": {
+      "cli": "users create",
+      "tui": "users.list:secret"
+    },
+    "decideAssetHostKey": {
+      "cli": "assets host-keys decide",
+      "tui": "devices.hostkeys:confirm"
+    },
+    "deleteCredential": {
+      "cli": "credentials delete",
+      "tui": "credentials.list:confirm"
+    },
+    "deleteGitDestination": {
+      "cli": "git-destinations delete",
+      "tui": "settings.git-export:confirm"
+    },
+    "deleteNotificationChannel": {
+      "cli": "notification-channels delete",
+      "tui": "settings.notifications:confirm"
+    },
+    "deleteNotificationDestination": {
+      "cli": "notification-destinations delete",
+      "tui": "settings.notification-destinations:confirm"
+    },
+    "deleteNotificationRule": {
+      "cli": "notification-rules delete",
+      "tui": "settings.notifications:confirm"
+    },
+    "deleteOrganizationAsset": {
+      "cli": "assets delete",
+      "tui": "devices.detail:confirm"
+    },
+    "deleteSite": {
+      "cli": "sites delete",
+      "tui": "settings.sites:confirm"
+    },
+    "deleteTopologyLink": {
+      "cli": "topology links delete"
+    },
+    "discardPolicyDraft": {
+      "cli": "policies draft discard",
+      "tui": "compliance.policy:confirm"
+    },
+    "downloadAgentLogs": {
+      "cli": "agents logs download",
+      "exempt": {
+        "tui": "E-TUI-1"
+      }
+    },
+    "downloadProblemReport": {
+      "cli": "problem-reports download",
+      "exempt": {
+        "tui": "E-TUI-1"
+      }
+    },
+    "duplicatePolicy": {
+      "cli": "policies duplicate",
+      "tui": "compliance.policy:form"
+    },
+    "evaluateChangeWindows": {
+      "cli": "change-windows evaluate",
+      "tui": "schedules.windows:view"
+    },
+    "exportOrganizationAssets": {
+      "cli": "assets export",
+      "exempt": {
+        "tui": "E-TUI-1"
+      }
+    },
+    "generatePolicyFromDiff": {
+      "cli": "policies from-diff",
+      "tui": "compliance.policy:doc"
+    },
+    "getAgent": {
+      "cli": "agents get",
+      "tui": "settings.agents:view"
+    },
+    "getAgentBindings": {
+      "cli": "agents bindings",
+      "tui": "settings.agents:list"
+    },
+    "getAgentLogs": {
+      "cli": "agents logs show",
+      "tui": "alerts.agent-logs:list"
+    },
+    "getAlert": {
+      "cli": "alerts get",
+      "tui": "alerts.detail:view"
+    },
+    "getAlertSettings": {
+      "cli": "alert-settings get",
+      "tui": "alerts.settings:view"
+    },
+    "getAssetConfiguration": {
+      "cli": "assets configuration",
+      "tui": "devices.configuration:view"
+    },
+    "getAssetCredentials": {
+      "cli": "assets credentials list",
+      "tui": "devices.credentials:list"
+    },
+    "getAssetNeighbors": {
+      "cli": "assets neighbors"
+    },
+    "getAssetRestTrust": {
+      "cli": "assets rest-trust get",
+      "tui": "devices.resttrust:view"
+    },
+    "getAssetTransportPolicy": {
+      "cli": "assets transport-policy get",
+      "tui": "devices.transport:view"
+    },
+    "getAssetVersion": {
+      "cli": "assets versions get",
+      "tui": "devices.versions:view"
+    },
+    "getAssetVersionContent": {
+      "cli": "assets versions content",
+      "tui": "devices.versions:view"
+    },
+    "getChange": {
+      "cli": "changes get",
+      "tui": "compliance.changes:view"
+    },
+    "getChangeSettings": {
+      "cli": "change-settings get",
+      "tui": "compliance.settings:view"
+    },
+    "getChangeWindow": {
+      "cli": "change-windows get",
+      "tui": "schedules.windows:view"
+    },
+    "getChangelog": {
+      "cli": "changelog",
+      "tui": "about.changelog:view"
+    },
+    "getCollection": {
+      "cli": "collections get",
+      "tui": "devices.collections:view"
+    },
+    "getComplianceSummary": {
+      "cli": "compliance summary",
+      "tui": "compliance.overview:view"
+    },
+    "getCredential": {
+      "cli": "credentials get",
+      "tui": "credentials.list:view"
+    },
+    "getCredentialDeliveryPolicy": {
+      "cli": "credential-policy get",
+      "tui": "settings.credential-policy:view"
+    },
+    "getCurrentIdentity": {
+      "cli": "whoami",
+      "tui": "settings.security:view"
+    },
+    "getDeviceModel": {
+      "cli": "models get",
+      "tui": "settings.general:view"
+    },
+    "getDiscoveryCandidate": {
+      "cli": "discovery candidates get"
+    },
+    "getDiscoveryRun": {
+      "cli": "discovery runs get"
+    },
+    "getDiscoveryScope": {
+      "cli": "discovery scopes get"
+    },
+    "getGitDestination": {
+      "cli": "git-destinations get",
+      "tui": "settings.git-export:view"
+    },
+    "getInstanceSettings": {
+      "cli": "instance get",
+      "tui": "settings.general:view"
+    },
+    "getNotificationChannel": {
+      "cli": "notification-channels get",
+      "tui": "settings.notifications:view"
+    },
+    "getOperatorGrant": {
+      "cli": "operator-grants get",
+      "tui": "settings.organizations:view"
+    },
+    "getOrganization": {
+      "cli": "organizations get",
+      "tui": "settings.organizations:view"
+    },
+    "getOrganizationAsset": {
+      "cli": "assets get",
+      "tui": "devices.detail:view"
+    },
+    "getOrganizationPasswordCheck": {
+      "cli": "organizations password-check get",
+      "tui": "settings.organizations:view"
+    },
+    "getOrganizationTransportPolicy": {
+      "cli": "transport-policy get",
+      "tui": "settings.organizations:view"
+    },
+    "getOwnServiceToken": {
+      "cli": "whoami",
+      "tui": "settings.security:view"
+    },
+    "getPasswordCheckSettings": {
+      "cli": "password-check get",
+      "tui": "settings.general:view"
+    },
+    "getPolicy": {
+      "cli": "policies get",
+      "tui": "compliance.policy:view"
+    },
+    "getPolicyRevision": {
+      "cli": "policies revisions get",
+      "tui": "compliance.policy:view"
+    },
+    "getPolicySimulation": {
+      "cli": "policies simulations get",
+      "tui": "compliance.policy:view"
+    },
+    "getPortCheck": {
+      "cli": "port-checks get"
+    },
+    "getProblemReport": {
+      "cli": "problem-reports get",
+      "tui": "reports.problem:view"
+    },
+    "getRecoveryMaterialState": {
+      "cli": "recovery-material status",
+      "tui": "settings.security:view"
+    },
+    "getRetentionEstimate": {
+      "cli": "retention estimate",
+      "tui": "settings.retention:view"
+    },
+    "getRetentionPolicy": {
+      "cli": "retention policy get",
+      "tui": "settings.retention:view"
+    },
+    "getRoleCatalog": {
+      "cli": "roles list",
+      "tui": "settings.organizations:list"
+    },
+    "getSchedule": {
+      "cli": "schedules get",
+      "tui": "schedules.detail:view"
+    },
+    "getSchedulePolicy": {
+      "cli": "schedule-policy get",
+      "tui": "schedules.list:view"
+    },
+    "getServiceAccount": {
+      "cli": "service-accounts get",
+      "tui": "settings.service-accounts:view"
+    },
+    "getSite": {
+      "cli": "sites get",
+      "tui": "settings.sites:view"
+    },
+    "getTopologyGraph": {
+      "cli": "topology graph"
+    },
+    "getTopologyLink": {
+      "cli": "topology links get"
+    },
+    "getTopologySettings": {
+      "cli": "topology settings get"
+    },
+    "getUnreadNotificationCount": {
+      "cli": "notifications unread-count",
+      "tui": "bell:view"
+    },
+    "getUser": {
+      "cli": "users get",
+      "tui": "users.detail:view"
+    },
+    "getWriteAuthorization": {
+      "cli": "write-authorizations get",
+      "tui": "compliance.settings:view"
+    },
+    "getWritePolicy": {
+      "cli": "write-policy get",
+      "tui": "compliance.settings:view"
+    },
+    "ignoreDiscoveryCandidate": {
+      "cli": "discovery candidates ignore"
+    },
+    "importOrganizationAssets": {
+      "cli": "assets import",
+      "tui": "devices.import:doc"
+    },
+    "importPolicyReference": {
+      "cli": "policies import-reference",
+      "tui": "compliance.policy:doc"
+    },
+    "issueAgentEnrollmentGrant": {
+      "cli": "agents enrollment-grants issue",
+      "tui": "settings.agents:secret"
+    },
+    "issueServiceAccountToken": {
+      "cli": "service-accounts tokens issue",
+      "tui": "settings.service-accounts:secret"
+    },
+    "linkAssetCredential": {
+      "cli": "assets credentials link",
+      "tui": "devices.credentials:form"
+    },
+    "listAgentEnrollmentGrants": {
+      "cli": "agents enrollment-grants list",
+      "tui": "settings.agents:list"
+    },
+    "listAgents": {
+      "cli": "agents list",
+      "tui": "settings.agents:list"
+    },
+    "listAlerts": {
+      "cli": "alerts list",
+      "tui": "alerts.list:list"
+    },
+    "listAssetCompliance": {
+      "cli": "assets compliance",
+      "tui": "devices.compliance:list"
+    },
+    "listAssetFacts": {
+      "cli": "assets facts",
+      "tui": "devices.facts:list"
+    },
+    "listAssetHostKeys": {
+      "cli": "assets host-keys list",
+      "tui": "devices.hostkeys:list"
+    },
+    "listAssetVersions": {
+      "cli": "assets versions list",
+      "tui": "devices.versions:list"
+    },
+    "listAuditEvents": {
+      "cli": "audit installation",
+      "tui": "settings.activity:list"
+    },
+    "listChangeCycleBlocks": {
+      "cli": "change-cycle-blocks list",
+      "tui": "compliance.changes:list"
+    },
+    "listChangeWindows": {
+      "cli": "change-windows list",
+      "tui": "schedules.windows:list"
+    },
+    "listChanges": {
+      "cli": "changes list",
+      "tui": "compliance.changes:list"
+    },
+    "listCollections": {
+      "cli": "collections list",
+      "tui": "devices.collections:list"
+    },
+    "listComplianceChanges": {
+      "cli": "compliance changes",
+      "tui": "compliance.overview:list"
+    },
+    "listCredentials": {
+      "cli": "credentials list",
+      "tui": "credentials.list:list"
+    },
+    "listDeviceModels": {
+      "cli": "models list",
+      "tui": "settings.general:list"
+    },
+    "listDiscoveryCandidates": {
+      "cli": "discovery candidates list"
+    },
+    "listDiscoveryRunCandidates": {
+      "cli": "discovery runs candidates"
+    },
+    "listDiscoveryRuns": {
+      "cli": "discovery runs list"
+    },
+    "listDiscoveryScopes": {
+      "cli": "discovery scopes list"
+    },
+    "listGitDestinationExports": {
+      "cli": "git-destinations exports",
+      "tui": "settings.git-export:list"
+    },
+    "listGitDestinations": {
+      "cli": "git-destinations list",
+      "tui": "settings.git-export:list"
+    },
+    "listMyOperatorGrants": {
+      "cli": "account grants",
+      "tui": "settings.security:list"
+    },
+    "listNotificationChannels": {
+      "cli": "notification-channels list",
+      "tui": "settings.notifications:list"
+    },
+    "listNotificationDeliveries": {
+      "cli": "notification-deliveries list",
+      "tui": "settings.notifications:list"
+    },
+    "listNotificationDestinations": {
+      "cli": "notification-destinations list",
+      "tui": "settings.notification-destinations:list"
+    },
+    "listNotificationRules": {
+      "cli": "notification-rules list",
+      "tui": "settings.notifications:list"
+    },
+    "listNotifications": {
+      "cli": "notifications list",
+      "tui": "bell:list"
+    },
+    "listOperatorGrantLimits": {
+      "cli": "operator-grants limits list",
+      "tui": "settings.organizations:list"
+    },
+    "listOperatorGrants": {
+      "cli": "operator-grants list",
+      "tui": "settings.organizations:list"
+    },
+    "listOrganizationAssets": {
+      "cli": "assets list",
+      "tui": "devices.list:list"
+    },
+    "listOrganizationAuditEvents": {
+      "cli": "audit list",
+      "tui": "settings.activity:list"
+    },
+    "listOrganizationMemberships": {
+      "cli": "members list",
+      "tui": "settings.organizations:list"
+    },
+    "listOrganizations": {
+      "cli": "organizations list",
+      "tui": "settings.organizations:list"
+    },
+    "listOwnSessions": {
+      "cli": "account sessions list",
+      "tui": "settings.security:list"
+    },
+    "listPolicies": {
+      "cli": "policies list",
+      "tui": "compliance.policies:list"
+    },
+    "listPolicyExceptions": {
+      "cli": "policies exceptions list",
+      "tui": "compliance.policy:list"
+    },
+    "listPolicyResults": {
+      "cli": "policies results",
+      "tui": "compliance.policy:list"
+    },
+    "listPolicyRevisions": {
+      "cli": "policies revisions list",
+      "tui": "compliance.policy:list"
+    },
+    "listPolicySimulationAffected": {
+      "cli": "policies simulations affected",
+      "tui": "compliance.policy:list"
+    },
+    "listPortChecks": {
+      "cli": "port-checks list"
+    },
+    "listProblemReports": {
+      "cli": "problem-reports list",
+      "tui": "reports.problem:list"
+    },
+    "listScheduleExecutions": {
+      "cli": "schedules executions list",
+      "tui": "schedules.detail:list"
+    },
+    "listSchedules": {
+      "cli": "schedules list",
+      "tui": "schedules.list:list"
+    },
+    "listServerRuns": {
+      "cli": "server-runs list",
+      "tui": "schedules.runs:list"
+    },
+    "listServiceAccountTokens": {
+      "cli": "service-accounts tokens list",
+      "tui": "settings.service-accounts:list"
+    },
+    "listServiceAccounts": {
+      "cli": "service-accounts list",
+      "tui": "settings.service-accounts:list"
+    },
+    "listSites": {
+      "cli": "sites list",
+      "tui": "settings.sites:list"
+    },
+    "listStatusAgents": {
+      "cli": "status-agents list",
+      "tui": "schedules.status:list"
+    },
+    "listStatusSchedules": {
+      "cli": "status-schedules list",
+      "tui": "schedules.status:list"
+    },
+    "listTopologyLinks": {
+      "cli": "topology links list"
+    },
+    "listTopologyNodes": {
+      "cli": "topology nodes list"
+    },
+    "listUserMemberships": {
+      "cli": "users memberships",
+      "tui": "users.detail:list"
+    },
+    "listUserSessions": {
+      "cli": "users sessions list",
+      "tui": "users.detail:list"
+    },
+    "listUsers": {
+      "cli": "users list",
+      "tui": "users.list:list"
+    },
+    "listWriteAuthorizations": {
+      "cli": "write-authorizations list",
+      "tui": "compliance.settings:list"
+    },
+    "login": {
+      "cli": "login",
+      "tui": "auth.login:secret"
+    },
+    "logout": {
+      "cli": "logout",
+      "tui": "auth.login:confirm"
+    },
+    "patchAssetTransportPolicy": {
+      "cli": "assets transport-policy set",
+      "tui": "devices.transport:form"
+    },
+    "pauseSchedule": {
+      "cli": "schedules pause",
+      "tui": "schedules.detail:confirm"
+    },
+    "previewChange": {
+      "cli": "changes preview",
+      "tui": "compliance.changes:view"
+    },
+    "previewExistingChange": {
+      "cli": "changes preview-existing",
+      "tui": "compliance.changes:view"
+    },
+    "protectConfigVersion": {
+      "cli": "assets versions protect",
+      "tui": "devices.versions:confirm"
+    },
+    "publishPolicy": {
+      "cli": "policies publish",
+      "tui": "compliance.policy:confirm"
+    },
+    "putAlertSettings": {
+      "cli": "alert-settings set",
+      "tui": "alerts.settings:form"
+    },
+    "putChangeSettings": {
+      "cli": "change-settings set",
+      "tui": "compliance.settings:secret"
+    },
+    "putCredentialDeliveryPolicy": {
+      "cli": "credential-policy set",
+      "tui": "settings.credential-policy:form"
+    },
+    "putOrganizationTransportPolicy": {
+      "cli": "transport-policy set",
+      "tui": "settings.organizations:form"
+    },
+    "putRetentionPolicy": {
+      "cli": "retention policy set",
+      "tui": "settings.retention:form"
+    },
+    "putTopologySettings": {
+      "cli": "topology settings set"
+    },
+    "putWritePolicy": {
+      "cli": "write-policy set",
+      "tui": "compliance.settings:secret"
+    },
+    "readAllNotifications": {
+      "cli": "notifications read-all",
+      "tui": "bell:confirm"
+    },
+    "readNotification": {
+      "cli": "notifications read",
+      "tui": "bell:confirm"
+    },
+    "refreshTopology": {
+      "cli": "topology refresh"
+    },
+    "registerAssetHostKey": {
+      "cli": "assets host-keys register",
+      "tui": "devices.hostkeys:form"
+    },
+    "registerDiscoveryCandidate": {
+      "cli": "discovery candidates register"
+    },
+    "releaseChangeCycleBlock": {
+      "cli": "change-cycle-blocks release",
+      "tui": "compliance.changes:confirm"
+    },
+    "removeChangeWindow": {
+      "cli": "change-windows remove",
+      "tui": "schedules.windows:confirm"
+    },
+    "removeDiscoveryScope": {
+      "cli": "discovery scopes remove"
+    },
+    "removeSchedule": {
+      "cli": "schedules remove",
+      "tui": "schedules.detail:confirm"
+    },
+    "replaceChangeWindow": {
+      "cli": "change-windows replace",
+      "tui": "schedules.windows:form"
+    },
+    "replaceCredentialSecret": {
+      "cli": "credentials set-secret",
+      "tui": "credentials.list:secret"
+    },
+    "replaceNotificationChannel": {
+      "cli": "notification-channels replace",
+      "tui": "settings.notifications:doc"
+    },
+    "replaceNotificationDestination": {
+      "cli": "notification-destinations replace",
+      "tui": "settings.notification-destinations:form"
+    },
+    "replaceNotificationRule": {
+      "cli": "notification-rules replace",
+      "tui": "settings.notifications:form"
+    },
+    "replaceSchedule": {
+      "cli": "schedules replace",
+      "tui": "schedules.detail:doc"
+    },
+    "resolveAlert": {
+      "cli": "alerts resolve",
+      "tui": "alerts.detail:confirm"
+    },
+    "resolveChange": {
+      "cli": "changes resolve",
+      "tui": "compliance.changes:secret"
+    },
+    "resolveTopologyLink": {
+      "cli": "topology links resolve"
+    },
+    "resolveUncertainJob": {
+      "cli": "collections resolve",
+      "tui": "devices.collections:confirm"
+    },
+    "restoreDiscoveryCandidate": {
+      "cli": "discovery candidates restore"
+    },
+    "restoreOrganizationAsset": {
+      "cli": "assets restore",
+      "tui": "devices.list:confirm"
+    },
+    "restorePolicyDraft": {
+      "cli": "policies draft restore",
+      "tui": "compliance.policy:confirm"
+    },
+    "resumeSchedule": {
+      "cli": "schedules resume",
+      "tui": "schedules.detail:confirm"
+    },
+    "retirePolicy": {
+      "cli": "policies retire",
+      "tui": "compliance.policy:confirm"
+    },
+    "retryNotificationDelivery": {
+      "cli": "notification-deliveries retry",
+      "tui": "settings.notifications:confirm"
+    },
+    "revokeAgentEnrollmentGrant": {
+      "cli": "agents enrollment-grants revoke",
+      "tui": "settings.agents:confirm"
+    },
+    "revokeAssetRestTrust": {
+      "cli": "assets rest-trust revoke",
+      "tui": "devices.resttrust:confirm"
+    },
+    "revokeOperatorGrant": {
+      "cli": "operator-grants revoke",
+      "tui": "settings.organizations:confirm"
+    },
+    "revokeOtherSessions": {
+      "cli": "account sessions revoke-others",
+      "tui": "settings.security:confirm"
+    },
+    "revokeOwnSession": {
+      "cli": "account sessions revoke",
+      "tui": "settings.security:confirm"
+    },
+    "revokePolicyException": {
+      "cli": "policies exceptions revoke",
+      "tui": "compliance.policy:confirm"
+    },
+    "revokeServiceAccount": {
+      "cli": "service-accounts revoke",
+      "tui": "settings.service-accounts:confirm"
+    },
+    "revokeServiceAccountToken": {
+      "cli": "service-accounts tokens revoke",
+      "tui": "settings.service-accounts:confirm"
+    },
+    "revokeStatusSchedule": {
+      "cli": "status-schedules revoke",
+      "tui": "schedules.status:confirm"
+    },
+    "revokeUserSession": {
+      "cli": "users sessions revoke",
+      "tui": "users.detail:confirm"
+    },
+    "revokeUserSessions": {
+      "cli": "users sessions revoke-all",
+      "tui": "users.detail:confirm"
+    },
+    "revokeWriteAuthorization": {
+      "cli": "write-authorizations revoke",
+      "tui": "compliance.settings:confirm"
+    },
+    "rotateCurrentTotp": {
+      "cli": "account totp rotate",
+      "tui": "settings.security:secret"
+    },
+    "runGitDestination": {
+      "cli": "git-destinations run",
+      "tui": "settings.git-export:confirm"
+    },
+    "runRetention": {
+      "cli": "retention run",
+      "tui": "settings.retention:confirm"
+    },
+    "runSchedule": {
+      "cli": "schedules run",
+      "tui": "schedules.detail:confirm"
+    },
+    "setAssetRestTrust": {
+      "cli": "assets rest-trust set",
+      "tui": "devices.resttrust:doc"
+    },
+    "setOperatorGrantLimit": {
+      "cli": "operator-grants limits set",
+      "tui": "settings.organizations:form"
+    },
+    "silenceAlert": {
+      "cli": "alerts silence",
+      "tui": "alerts.detail:form"
+    },
+    "simulatePolicy": {
+      "cli": "policies simulate",
+      "tui": "compliance.policy:confirm"
+    },
+    "summarizeOrganizationAssets": {
+      "cli": "assets summary",
+      "tui": "overview:view"
+    },
+    "testGitDestination": {
+      "cli": "git-destinations test",
+      "tui": "settings.git-export:confirm"
+    },
+    "testNotificationChannel": {
+      "cli": "notification-channels test",
+      "tui": "settings.notifications:confirm"
+    },
+    "unbindTopologyNode": {
+      "cli": "topology nodes unbind"
+    },
+    "unlinkAssetCredential": {
+      "cli": "assets credentials unlink",
+      "tui": "devices.credentials:confirm"
+    },
+    "unprotectConfigVersion": {
+      "cli": "assets versions unprotect",
+      "tui": "devices.versions:confirm"
+    },
+    "updateAgent": {
+      "cli": "agents update",
+      "tui": "settings.agents:form"
+    },
+    "updateAssetCredential": {
+      "cli": "assets credentials update",
+      "tui": "devices.credentials:form"
+    },
+    "updateCredential": {
+      "cli": "credentials update",
+      "tui": "credentials.list:form"
+    },
+    "updateDiscoveryScope": {
+      "cli": "discovery scopes replace"
+    },
+    "updateGitDestination": {
+      "cli": "git-destinations update",
+      "tui": "settings.git-export:form"
+    },
+    "updateOperatorGrant": {
+      "cli": "operator-grants update",
+      "tui": "settings.organizations:form"
+    },
+    "updateOrganization": {
+      "cli": "organizations update",
+      "tui": "settings.organizations:form"
+    },
+    "updateOrganizationAsset": {
+      "cli": "assets update",
+      "tui": "devices.detail:form"
+    },
+    "updateOrganizationMembership": {
+      "cli": "members update",
+      "tui": "settings.organizations:form"
+    },
+    "updateOwnProfile": {
+      "cli": "account profile update",
+      "tui": "settings.security:form"
+    },
+    "updatePolicyDraft": {
+      "cli": "policies draft put",
+      "tui": "compliance.policy:doc"
+    },
+    "updateSchedulePolicy": {
+      "cli": "schedule-policy set",
+      "tui": "schedules.list:form"
+    },
+    "updateServiceAccount": {
+      "cli": "service-accounts update",
+      "tui": "settings.service-accounts:form"
+    },
+    "updateSite": {
+      "cli": "sites update",
+      "tui": "settings.sites:form"
+    },
+    "updateStatusSchedule": {
+      "cli": "status-schedules update",
+      "tui": "schedules.status:form"
+    },
+    "updateTopologyLink": {
+      "cli": "topology links update"
+    },
+    "updateUser": {
+      "cli": "users update",
+      "tui": "users.detail:form"
+    },
+    "whatIfRetention": {
+      "cli": "retention what-if",
+      "tui": "settings.retention:form"
+    }
+  },
+  "exemptions": {
+    "E-TUI-1": {
+      "text": "Operacao que entrega arquivo: a TUI mostra a mesma informacao pela leitura paginada e a CLI grava o arquivo (PROVISORIO, Pergunta 4).",
+      "decision": "CONTRATO-CLI Pergunta 4",
+      "approved_by": "pendente (recomendacao adotada como provisoria)"
+    }
+  },
+  "pending": []
+}

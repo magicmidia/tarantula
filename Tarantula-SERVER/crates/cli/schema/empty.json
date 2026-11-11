@@ -1,0 +1,17 @@
+{
+  "$comment": "subconjunto: type/required/properties/enum/const/items/additionalProperties (validador minimo em tests/schemas.rs)",
+  "type": "object",
+  "required": [
+    "schema",
+    "status"
+  ],
+  "properties": {
+    "schema": {
+      "const": "tarantula.cli.empty/v1"
+    },
+    "status": {
+      "type": "integer"
+    }
+  },
+  "additionalProperties": false
+}
