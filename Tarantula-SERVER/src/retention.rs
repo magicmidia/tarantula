@@ -490,7 +490,12 @@ pub async fn run_cycle_for(
     let mut report = CycleReport::default();
     for organization in organizations {
         report.organizations += 1;
-        match run_organization(pool, backend, organization, Origin::Scheduled, options).await {
+        let outcome =
+            run_organization(pool, backend, organization, Origin::Scheduled, options).await;
+        // 04-T8: how the run ended is an event for the alerts (its own transaction; the run has committed).
+        let ended_well = outcome.as_ref().is_ok_and(|done| done.files_failed == 0);
+        crate::alerts::announce_retention(pool, organization, ended_well).await;
+        match outcome {
             Ok(done) => {
                 report.versions += done.versions;
                 report.files_removed += done.files_removed;
@@ -509,6 +514,10 @@ pub async fn run_cycle_for(
         .await
         .is_err()
     {
+        report.failures += 1;
+    }
+    // 04-T8 (P-46): resolved alerts and their trail, 365 days after they were resolved.
+    if crate::alerts::purge(pool).await.is_err() {
         report.failures += 1;
     }
     report

@@ -462,6 +462,20 @@ async fn register_host_key(
                 json!({"asset_id": asset_id, "host_key_id": row.id, "algorithm": row.algorithm, "fingerprint": row.fingerprint, "approved_fingerprint": expected}),
             )
             .await?;
+            // 04-T8: the alert is raised by the consumer of this event, never in this transaction.
+            crate::outbox::enqueue(
+                &mut transaction,
+                &crate::outbox::NewEvent {
+                    organization_id: &organization_id,
+                    aggregate_type: "asset",
+                    aggregate_id: &asset_id,
+                    event_type: "asset_host_key.changed",
+                    dedupe_key: &format!("asset_host_key_changed:{}", row.id),
+                    payload: &json!({"asset_id": asset_id, "host_key_id": row.id, "algorithm": row.algorithm, "fingerprint": row.fingerprint}),
+                },
+            )
+            .await
+            .map_err(|_| Problem::unavailable())?;
         }
         (StatusCode::CREATED, row, changed_from)
     };

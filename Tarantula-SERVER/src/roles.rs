@@ -108,6 +108,11 @@ fn label(capability: Capability) -> &'static str {
         Capability::DiscoveryRun => "Iniciar descoberta",
         Capability::TerminalOpen => "Abrir terminal remoto",
         Capability::ChangeApply => "Aplicar mudanças",
+        Capability::AlertRead => "Consultar alertas e o histórico de cada um",
+        Capability::AlertAcknowledge => {
+            "Reconhecer, silenciar e resolver à mão alertas (silêncio de operador até 7 dias)"
+        }
+        Capability::AlertConfigManage => "Configurar tipos e limiares de alerta",
     }
 }
 

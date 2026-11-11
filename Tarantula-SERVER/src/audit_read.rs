@@ -63,6 +63,10 @@ const DETAIL_KEYS: &[&str] = &[
     "actor",
     // agent.read, agent.bindings_listed, agent.label_changed
     "agent_id",
+    // alert.acknowledged, alert.silenced, alert.resolved_manual
+    "alert_id",
+    // alert.acknowledged, alert.silenced, alert.resolved_manual
+    "alert_type",
     // retention.purged, retention.run_requested
     "artifacts",
     // collection.accepted
@@ -189,6 +193,10 @@ const DETAIL_KEYS: &[&str] = &[
     "transport",
     // evaluation.run_*
     "trigger",
+    // alert_settings.updated
+    "types",
+    // alert.silenced
+    "until_unix_seconds",
     // membership.*, user.*, operator_grant.*, account.recovered_*
     "user_id",
     // operator_grant.created

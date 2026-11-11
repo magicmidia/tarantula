@@ -157,6 +157,16 @@ pub enum Capability, name {
     DiscoveryRun => "discovery.run",
     TerminalOpen => "terminal.open",
     ChangeApply => "change.apply",
+    /// Seeing the alerts of an organization, their trail and the counts for the bell (04-T8): every
+    /// member, readers included.
+    AlertRead => "alert.read",
+    /// Acknowledging, silencing (an operator for at most 7 days, an administrator for at most 30) and
+    /// resolving by hand the alerts that resolve by hand (04-T8): administrators and operators; a reader
+    /// only reads. Not an operation on equipment, so it needs no grant.
+    AlertAcknowledge => "alert.acknowledge",
+    /// Turning alert types on or off and moving their thresholds inside the limits of each type
+    /// (04-T8, P-45): administrators only.
+    AlertConfigManage => "alert_config.manage",
 }
 }
 
@@ -226,7 +236,7 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
         (
             _,
             AssetRead | SiteRead | AgentRead | TransportPolicyRead | ArtifactRead | RetentionRead
-            | CollectionRead | ScheduleRead | PolicyRead,
+            | CollectionRead | ScheduleRead | PolicyRead | AlertRead,
         ) => RoleRule::Allowed,
         (
             OrganizationAdministrator,
@@ -252,9 +262,11 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
             | RetentionManage
             | GitExportRead
             | GitExportManage
-            | ScheduleManage,
+            | ScheduleManage
+            | AlertAcknowledge
+            | AlertConfigManage,
         )
-        | (Operator, AssetCreate | AssetUpdate) => RoleRule::Allowed,
+        | (Operator, AssetCreate | AssetUpdate | AlertAcknowledge) => RoleRule::Allowed,
         (Operator, AssetDelete | AssetRestore) => {
             RoleRule::NeedsGrant(GrantCapability::AssetDelete)
         }
@@ -307,7 +319,9 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
             | ScheduleManage
             | DiscoveryRun
             | TerminalOpen
-            | ChangeApply,
+            | ChangeApply
+            | AlertAcknowledge
+            | AlertConfigManage,
         )
         | (
             Operator,
@@ -331,7 +345,8 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
             | RetentionManage
             | GitExportRead
             | GitExportManage
-            | ScheduleManage,
+            | ScheduleManage
+            | AlertConfigManage,
         )
         | (OrganizationAdministrator, OrganizationManage) => RoleRule::Denied,
     }

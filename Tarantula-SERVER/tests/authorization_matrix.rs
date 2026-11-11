@@ -16,6 +16,7 @@
 //!    line + a request in `call_for`/`expected`; no HTTP route (yet)? list it in `COVERED_ELSEWHERE`;
 //! 3. `every_capability_has_a_matrix_row_or_a_stated_reason` fails until step 2 is done.
 
+mod alerts_support;
 mod collection_support;
 mod common;
 mod org_fixture;
@@ -105,8 +106,11 @@ fn allowed(role: Role, capability: Capability) -> bool {
     let administrator = matches!(role, Global | GlobalGranted | OrgAdmin | OrgAdminGranted);
     match capability {
         AssetRead | SiteRead | AgentRead | TransportPolicyRead | ArtifactRead | RetentionRead
-        | CollectionRead | ScheduleRead | PolicyRead => true,
-        AssetCreate | AssetUpdate => role != Reader,
+        | CollectionRead | ScheduleRead | PolicyRead | AlertRead => true,
+        // 04-T8: operators and administrators acknowledge and silence alerts (no grant: it operates no
+        // equipment); the settings of the types and thresholds are the administrators'.
+        AssetCreate | AssetUpdate | AlertAcknowledge => role != Reader,
+        AlertConfigManage => administrator,
         AssetDelete | AssetRestore => administrator || role == OperatorGranted,
         // Tags and site are what grants are scoped by, and the recycle bin lists everybody's
         // deletions: administrators only, whatever grants an operator holds.
@@ -413,9 +417,25 @@ enum Endpoint {
     ListPolicyResults,
     GetComplianceSummary,
     ListComplianceChanges,
+    /// 04-T8: the alerts. Every member reads; operators and administrators acknowledge, silence and resolve by
+    /// hand; the settings are the administrators'.
+    ListAlerts,
+    GetAlert,
+    AcknowledgeAlert,
+    SilenceAlert,
+    ResolveAlert,
+    GetAlertSettings,
+    PutAlertSettings,
 }
 
 const ENDPOINTS: &[Endpoint] = &[
+    Endpoint::ListAlerts,
+    Endpoint::GetAlert,
+    Endpoint::AcknowledgeAlert,
+    Endpoint::SilenceAlert,
+    Endpoint::ResolveAlert,
+    Endpoint::GetAlertSettings,
+    Endpoint::PutAlertSettings,
     Endpoint::ListAssetCompliance,
     Endpoint::ListPolicyResults,
     Endpoint::GetComplianceSummary,
@@ -649,6 +669,11 @@ impl Endpoint {
             | Self::ListPolicyResults
             | Self::GetComplianceSummary
             | Self::ListComplianceChanges => Capability::PolicyRead,
+            Self::ListAlerts | Self::GetAlert => Capability::AlertRead,
+            Self::AcknowledgeAlert | Self::SilenceAlert | Self::ResolveAlert => {
+                Capability::AlertAcknowledge
+            }
+            Self::GetAlertSettings | Self::PutAlertSettings => Capability::AlertConfigManage,
             Self::CreatePolicy
             | Self::SavePolicyDraft
             | Self::RestorePolicyDraft
@@ -1491,6 +1516,75 @@ async fn call_for(world: &World, endpoint: Endpoint, org: &str) -> Call {
                 uri: format!("{base}/assets/{asset}/host-keys/{id}"),
                 headers: vec![idem("Idempotency-Key"), ("If-Match", "\"1\"".to_owned())],
                 body: json!({"state": "approved"}),
+            }
+        }
+        Endpoint::ListAlerts => Call {
+            method: "GET",
+            uri: format!("{base}/alerts"),
+            headers: vec![],
+            body: Value::Null,
+        },
+        Endpoint::GetAlert => {
+            let id = alerts_support::insert_alert(env, org, "collection_failing").await;
+            Call {
+                method: "GET",
+                uri: format!("{base}/alerts/{id}"),
+                headers: vec![],
+                body: Value::Null,
+            }
+        }
+        Endpoint::AcknowledgeAlert | Endpoint::SilenceAlert | Endpoint::ResolveAlert => {
+            // Resolving needs a type that resolves by hand; the others any.
+            let manual = matches!(endpoint, Endpoint::ResolveAlert);
+            let id = alerts_support::insert_alert(
+                env,
+                org,
+                if manual {
+                    "change_failed"
+                } else {
+                    "collection_failing"
+                },
+            )
+            .await;
+            let (action, body) = match endpoint {
+                Endpoint::AcknowledgeAlert => ("acknowledge", Value::Null),
+                Endpoint::SilenceAlert => (
+                    "silence",
+                    json!({"until_unix_seconds": common::now() as i64 + 3600}),
+                ),
+                _ => ("resolve", Value::Null),
+            };
+            Call {
+                method: "POST",
+                uri: format!("{base}/alerts/{id}/{action}"),
+                headers: vec![idem("Idempotency-Key"), ("If-Match", "\"1\"".to_owned())],
+                body,
+            }
+        }
+        Endpoint::GetAlertSettings => Call {
+            method: "GET",
+            uri: format!("{base}/alert-settings"),
+            headers: vec![],
+            body: Value::Null,
+        },
+        Endpoint::PutAlertSettings => {
+            // One document per organization: each accepted change moves its revision, so name the current one.
+            let mut tx = env.owner().await;
+            let revision: i64 = sqlx::query_scalar(
+                "SELECT COALESCE(max(revision),1) FROM tarantula.alert_settings WHERE organization_id=$1",
+            )
+            .bind(org)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("settings revision");
+            Call {
+                method: "PUT",
+                uri: format!("{base}/alert-settings"),
+                headers: vec![
+                    idem("Idempotency-Key"),
+                    ("If-Match", format!("\"{revision}\"")),
+                ],
+                body: json!({"settings": [{"type": "agent_offline", "threshold": 10}]}),
             }
         }
         Endpoint::ListPolicies => Call {

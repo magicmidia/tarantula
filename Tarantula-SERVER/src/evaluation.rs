@@ -505,6 +505,9 @@ pub async fn evaluate_pair(
     .fetch_one(&mut **transaction)
     .await
     .map_err(|error| map_database(&error))?;
+    if changed + removed > 0 {
+        announce_change(transaction, organization_id, asset_id, policy_id).await?;
+    }
     Ok(PairReport {
         changed,
         unchanged,
@@ -512,6 +515,41 @@ pub async fn evaluate_pair(
         skipped: false,
         outcomes,
     })
+}
+
+/// 04-T8: tells the consumer of the alerts that the state of a pair changed (an outbox event in the transaction of
+/// the evaluation, as `config_ingest` does; the alert is raised by the consumer, in its own transaction, so that
+/// an alert that fails never undoes an evaluation). The consumer reads the CURRENT state of the pair, so the
+/// event carries identifiers only and the order of arrival does not matter.
+async fn announce_change(
+    transaction: &mut Transaction<'_, Postgres>,
+    organization_id: &str,
+    asset_id: &str,
+    policy_id: &str,
+) -> Result<(), EvaluationError> {
+    // The key is the pair and the central instant in microseconds: two changes of the same pair are two events.
+    let (pair, micros): (String, i64) = sqlx::query_as(
+        "SELECT left(encode(sha256(convert_to($1 || ':' || $2,'UTF8')),'hex'),32),floor(extract(epoch FROM clock_timestamp())*1000000)::bigint",
+    )
+    .bind(asset_id)
+    .bind(policy_id)
+    .fetch_one(&mut **transaction)
+    .await
+    .map_err(|error| map_database(&error))?;
+    crate::outbox::enqueue(
+        transaction,
+        &crate::outbox::NewEvent {
+            organization_id,
+            aggregate_type: "asset",
+            aggregate_id: asset_id,
+            event_type: "compliance.changed",
+            dedupe_key: &format!("compliance_change:{pair}:{micros}"),
+            payload: &json!({"asset_id": asset_id, "policy_id": policy_id}),
+        },
+    )
+    .await
+    .map_err(|_| EvaluationError::Database)?;
+    Ok(())
 }
 
 /// Evaluates the asset against every active policy whose scope contains it.
