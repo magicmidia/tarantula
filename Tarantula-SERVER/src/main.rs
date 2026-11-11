@@ -484,6 +484,17 @@ async fn serve() -> Result<(), Box<dyn Error>> {
             Ok(())
         });
     }
+    // Schedules whose executor is the SERVER (04-T12): the policy evaluation and the internal runs.
+    let (schedule_pool, schedule_stop) = (database.clone(), shutdown_tx.subscribe());
+    tasks.spawn(async move {
+        tarantula_server::schedules_server::run_worker(
+            schedule_pool,
+            std::time::Duration::from_secs(30),
+            schedule_stop,
+        )
+        .await;
+        Ok(())
+    });
     let notification_stop = shutdown_tx.subscribe();
     tasks.spawn(async move {
         tarantula_server::notifications::run_worker(
