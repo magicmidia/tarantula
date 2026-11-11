@@ -252,3 +252,51 @@ Executado em 10/11/2026 (banco descartável do `tools/verificar.py`, `CARGO_TARG
 - **Eventos perdidos** (`lost_events()`) e pares não gravados (`unrecorded_failures()`) são contadores de processo, sem exposição operacional ainda.
 - A política `quantifier` não foi escrita no `04-T2-politicas.md` (arquivo de outra tarefa); está aqui e no OpenAPI. Não há tela WEB para o campo (a T13 é a dona da WEB de políticas).
 - O que já constava como não provado na entrega original segue valendo (10 000 ativos, memória, vazão com vários processos, NATS real, `main.rs`).
+
+## Fechamento (migração 0212)
+
+Trilha E3c. As migrações 0210 e 0211 são imutáveis: tudo está em `Tarantula-SERVER/migrations/0212_compliance_followup.sql`, em `src/evaluation.rs` e em `tests/evaluation_followup.rs` (novo). Decisão do Gerente: a purga de ativo pela retenção (cascata SQL) **não** anuncia `compliance.changed`; a T8 fecha o alerta por reconciliação.
+
+### O que mudou, por item
+
+| # | Achado | Correção | Prova |
+|---|---|---|---|
+| R1 | A poda de escopo e a varredura de política retirada tiravam resultados sem avisar ninguém | `compliance_prune_scope` devolve uma linha por ativo podado (`r_asset_id`, `r_changes`) e `compliance_retired_sweep` uma por par (`r_organization_id`, `r_asset_id`, `r_policy_id`, `r_policy_revision`, `r_changes`), com as linhas `removed` que o gatilho gravou (mesmo formato de `compliance_record`; identificadas por `at = instante` da chamada e `to_outcome = 'removed'`). O Rust anuncia `compliance.changed` por par com o mesmo `announce` (SAVEPOINT próprio; falha ao enfileirar só perde o evento e soma em `lost_events()`). A varredura não tem contexto de organização: ela fixa a organização do par antes de anunciar. A revisão do evento da poda é a corrente; a da varredura é a maior entre as linhas removidas. Os retornos mudaram (`DROP` e `CREATE`, privilégios repetidos); o formato do evento não mudou | `an_asset_pruned_from_the_scope_is_announced_removed_and_the_one_that_stays_is_not`, `the_results_of_a_retired_policy_are_announced_for_each_pair_under_its_own_organization` (organização, política, revisão e regras de cada ativo; a política viva não anuncia), `a_failed_announcement_of_a_removal_undoes_neither_the_sweep_nor_its_record` |
+| R2 | Erro transitório do banco virava `error` gravado e o par ficava errado até a próxima avaliação | `EvaluationError::Transient` (SQLSTATE classe 40, `55P03`, `57014`; função `is_transient`) não é gravado: `evaluate_pair_guarded` o propaga, o consumidor devolve `HandlerError("transient")` e a mensagem é reentregue (a transação cai inteira, sem linha de inbox). Falha determinística segue gravando `error` | unitário `only_the_sqlstates_that_say_try_again_are_transient`; banco `a_transient_failure_is_redelivered_and_a_deterministic_one_is_still_recorded` (gatilho que levanta `40001`: `ApplyError::Handler("transient")`, nada gravado nem para a outra política, sem inbox; controle: a mesma mensagem reentregue com o banco bom processa; controle 2: `P0001` segue em `error`/`database`) |
+| R3 | A poda lia o escopo, esperava a trava do par e podava mesmo se o ativo tivesse voltado ao escopo nesse meio tempo | depois do `pg_advisory_xact_lock` a poda reconfere o escopo e pula o ativo que voltou. O teste de escopo virou uma função única, `compliance_asset_in_scope` (a lista e a reconferência usam a mesma definição; sem `EXECUTE` para ninguém) | `an_asset_that_came_back_into_the_scope_while_the_pruning_waited_for_the_lock_is_not_pruned` (determinístico: transação externa segura a trava, `pg_locks` confirma a espera, o ativo volta ao escopo, a trava é solta; o outro ativo da mesma chamada é podado: controle) |
+| R6 | A varredura apagava o carimbo (`compliance_asset_state`) de **toda** política retirada de **toda** organização a cada chamada (o comentário do cabeçalho da 0211 não diz isso; a 0211 não se edita, a correção e este registro estão aqui) | só os pares do lote apagado. Não precisou de índice: a junção parte das poucas políticas retiradas e usa `compliance_results_by_policy`; o carimbo é apagado pela chave primária | o segundo teste do R1 (um carimbo de par retirado sem resultado no lote sobrevive; os dos pares varridos somem) |
+| R9 | `compliance_expired_exceptions` aceitava sessão de pessoa | `current_user_id() IS NOT NULL` ⇒ `42501`, como as demais rotinas do sistema | `the_sweep_of_ended_exceptions_refuses_the_session_of_a_person` (controle: sem usuário responde) |
+| R8 | O instante do gatilho `removed` vinha de uma GUC sem limite | o gatilho só honra `tarantula.compliance_at` se for um timestamp entre 5 min antes e 1 min depois do relógio central (a janela do `compliance_record`); texto fora do formato, antigo ou futuro ⇒ `clock_timestamp()`. Sem bloco de exceção (custaria uma subtransação por linha apagada). A poda zera a GUC no início e a varredura a fixa uma vez por lote | `the_instant_the_trigger_writes_is_ignored_outside_a_window_of_the_central_clock` (controle: um minuto atrás é honrado; 2001, 2999 e texto inválido não) |
+
+### Mutações (8; uma proteção por vez, restauração conferida por sha256 do arquivo antes e depois)
+
+| # | Mutação | Resultado |
+|---|---|---|
+| 1 | a poda não anuncia (Rust) | morta (`an_asset_pruned_from_the_scope_is_announced_…`) |
+| 2 | a varredura não anuncia (Rust) | morta (`the_results_of_a_retired_policy_are_announced_…` e `a_failed_announcement_of_a_removal_…`) |
+| 3 | o erro transitório volta a ser `Database` (Rust) | morta (`a_transient_failure_is_redelivered_…`; o clippy também acusou código morto) |
+| 4 | sem a reconferência do escopo sob a trava (0212) | morta (`an_asset_that_came_back_into_the_scope_…`) |
+| 5 | `compliance_expired_exceptions` sem a recusa de sessão (0212) | morta (`the_sweep_of_ended_exceptions_refuses_…`) |
+| 6 | a varredura apaga o carimbo de toda política retirada (0212) | morta (`the_results_of_a_retired_policy_are_announced_…`) |
+| 7 | o gatilho honra qualquer valor da GUC (0212) | morta (`the_instant_the_trigger_writes_…`) |
+| 8 | a varredura não fixa a organização do par antes de anunciar (Rust) | morta (`the_results_of_a_retired_policy_are_announced_…`) |
+
+Sobreviventes: nenhum. Sem mutação própria: o zerar da GUC no início da poda (a poda a fixa de novo logo antes de apagar, então não há observável distinto) e o filtro `to_outcome = 'removed'` das listas.
+
+### Limitações e dívidas deste fechamento
+
+- **Lote inteiro pulado pela reconferência (R3):** a poda devolve só os ativos podados e o worker chama até não voltar linha; se todos os 200 candidatos de uma chamada forem pulados (voltaram ao escopo), o laço termina cedo e os demais candidatos ficam para a corrida seguinte. Não perde dado.
+- **Par cortado pelo limite da varredura:** o lote é de **linhas** (500), não de pares; um par cortado volta na chamada seguinte com o resto e gera um segundo evento (chave de dedupe e regras diferentes).
+- **Ativo que sai do escopo por expurgo de retenção** continua sem anúncio (decisão do Gerente).
+- **Registradas e não implementadas (pedido do Gerente):** R4, subtransações por par no consumidor (medir com N políticas por ativo); R5, a poda partir de `compliance_asset_state` em vez de `DISTINCT` em `compliance_results`; R7 (do relatório do Sênior; o brief o citou sem detalhar); gatilho `removed` `FOR EACH STATEMENT` com tabela de transição em vez de `FOR EACH ROW`.
+- Contadores `lost_events()` e `unrecorded_failures()` seguem sem exposição operacional.
+- Um erro transitório numa corrida (`process_run`) conta como erro do ativo naquela corrida (a corrida seguinte reavalia); só o consumidor reentrega.
+
+### Executado, não executado, impedido
+
+Executado em 11/11/2026 (banco descartável do `tools/verificar.py`, `CARGO_TARGET_DIR=C:/tarantula-target-p2b`):
+
+- `python -X utf8 tools/verificar.py run --suites evaluation_followup` (sem mutação): `RESUMO: VERDE | passou 7, falhou 0, ignorado 0 | puladas 0 em 0 suíte(s) | impedidas 0 | 15s`. Os oito testes de mutação rodaram com a mesma suíte (uma falha cada, ver acima).
+- `python -X utf8 tools/verificar.py run --afetados` (fmt, clippy `-D warnings`, 69 suítes compartilhadas do SERVER, as dedicadas, `agent`): `RESUMO: FALHOU | passou 1199, falhou 1, ignorado 0` (`server/lib` ×1 e `agent/schedule_e2e` ×1 puladas, as de sempre). A **única falha** é `alerts_sources::a_critical_violation_raises_through_the_evaluation_event_and_clears_when_the_configuration_is_fixed` (`tests/alerts_sources.rs:338`): ela compara o payload de `compliance.changed` com `{asset_id, policy_id}` e o payload do `announce` já tinha `policy_revision` e `changes` desde a 0211 (`src/evaluation.rs` no HEAD, linha do `json!`); não vem desta trilha (o arquivo é da T8, não foi tocado) e não foi rodada em um HEAD limpo para confirmar. `migrations_checksums` e as demais suítes da área passaram.
+
+**Não executado:** concorrência real de dois processos na poda (o teste usa uma trava externa no mesmo processo); volume (a varredura e a poda com milhares de pares); o anúncio contra um NATS real; a retenção (cascata) anunciando (decisão: não anuncia). **Impedido:** nada.

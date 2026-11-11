@@ -22,7 +22,12 @@
 //!   `error` for every rule of the revision when it can be (and counted when it cannot), and the other
 //!   policies of the asset are kept; the message is never poison because of one pair.
 //! * **Announcing.** A recorded change leaves an outbox event `compliance.changed` (see [`CHANGED_EVENT`]);
-//!   a failure to enqueue it never undoes the evaluation.
+//!   a failure to enqueue it never undoes the evaluation. The pruning of the scope and the sweep of retired
+//!   policies announce each pair they removed (`to = removed`) the same way. The purge of an asset by the
+//!   retention (cascade) does NOT: the alerts of 04-T8 close that case by reconciliation.
+//! * **Transient failures.** A serialization failure, a deadlock, a lock or statement timeout
+//!   ([`EvaluationError::Transient`]) is not recorded as `error`: it fails the consumer's message, which is
+//!   redelivered. Only a deterministic failure becomes an `error` result.
 //! * **No secret.** The evidence comes from the sanitized representation and each evidence line is scanned
 //!   (`git_export::scan`) by the core before it is kept.
 
@@ -106,6 +111,10 @@ pub enum EvaluationError {
     Invalid,
     /// The run was taken over by another worker (its lease expired and a newer claim holds it).
     Lost,
+    /// A transient failure of the database (serialization, deadlock, lock or statement timeout): never an
+    /// `error` result, because the same inputs will evaluate fine later. The consumer hands it back so the
+    /// message is redelivered.
+    Transient,
     Database,
 }
 
@@ -121,9 +130,16 @@ impl EvaluationError {
             Self::PolicyUnusable => "policy_unusable",
             Self::Invalid => "invalid_evaluation",
             Self::Lost => "run_lost",
+            Self::Transient => "transient",
             Self::Database => "database",
         }
     }
+}
+
+/// SQLSTATEs that say "try again", not "this pair is broken": class 40 (serialization failure, deadlock),
+/// 55P03 (lock not available) and 57014 (statement canceled, e.g. a timeout).
+fn is_transient(sqlstate: &str) -> bool {
+    sqlstate.starts_with("40") || matches!(sqlstate, "55P03" | "57014")
 }
 
 fn map_database(error: &sqlx::Error) -> EvaluationError {
@@ -139,6 +155,7 @@ fn map_database(error: &sqlx::Error) -> EvaluationError {
         Some("PTA44") => EvaluationError::Newer,
         Some("PTA42" | "PTA43" | "22023") => EvaluationError::Invalid,
         Some("PTA46") => EvaluationError::Lost,
+        Some(other) if is_transient(other) => EvaluationError::Transient,
         _ => EvaluationError::Database,
     }
 }
@@ -791,7 +808,8 @@ async fn record_failure(
 
 /// One pair under a SAVEPOINT: a failure undoes that pair alone (never the other policies of the asset),
 /// is recorded as `error` when it can be and is counted when it cannot. Only a wrong organization context
-/// (a bug) or a dead connection fails the whole transaction.
+/// (a bug), a dead connection or a TRANSIENT database failure (serialization, deadlock, lock or statement
+/// timeout: the pair is not at fault) fails the whole transaction, and the message is redelivered.
 async fn evaluate_pair_guarded(
     transaction: &mut Transaction<'_, Postgres>,
     backend: &Arc<dyn ArtifactBackend>,
@@ -826,7 +844,10 @@ async fn evaluate_pair_guarded(
                 .await
                 .map_err(|error| map_database(&error))?;
             match error {
-                EvaluationError::Context | EvaluationError::Lost => Err(error),
+                // A transient failure is not a verdict on the pair: the whole message goes back to be redelivered.
+                EvaluationError::Context | EvaluationError::Lost | EvaluationError::Transient => {
+                    Err(error)
+                }
                 EvaluationError::AssetNotFound
                 | EvaluationError::PolicyGone
                 | EvaluationError::Superseded
@@ -1046,7 +1067,8 @@ async fn renew(
 }
 
 /// At the end of a run: the pairs of assets that left the scope of the revision leave the current state, on
-/// record (a batch of assets per call, until none is left).
+/// record (a batch of assets per call, until none is left), and each pruned pair is announced
+/// (`compliance.changed`, `to = removed`) in the transaction that pruned it, like an evaluation is.
 async fn prune_out_of_scope(
     pool: &PgPool,
     organization_id: &str,
@@ -1056,23 +1078,35 @@ async fn prune_out_of_scope(
     let mut total = 0_usize;
     loop {
         let mut transaction = organization_transaction(pool, organization_id).await?;
-        let pruned: i32 =
-            sqlx::query_scalar("SELECT tarantula.compliance_prune_scope($1,$2,$3,$4)")
-                .bind(organization_id)
-                .bind(policy_id)
-                .bind(revision)
-                .bind(PRUNE_BATCH)
-                .fetch_one(&mut *transaction)
-                .await
-                .map_err(|error| map_database(&error))?;
+        let pruned: Vec<(String, Value)> = sqlx::query_as(
+            "SELECT r_asset_id,r_changes FROM tarantula.compliance_prune_scope($1,$2,$3,$4)",
+        )
+        .bind(organization_id)
+        .bind(policy_id)
+        .bind(revision)
+        .bind(PRUNE_BATCH)
+        .fetch_all(&mut *transaction)
+        .await
+        .map_err(|error| map_database(&error))?;
+        for (asset_id, changes) in &pruned {
+            announce(
+                &mut transaction,
+                organization_id,
+                asset_id,
+                policy_id,
+                revision,
+                changes,
+            )
+            .await;
+        }
         transaction
             .commit()
             .await
             .map_err(|error| map_database(&error))?;
-        if pruned == 0 {
+        if pruned.is_empty() {
             return Ok(total);
         }
-        total += usize::try_from(pruned).unwrap_or(0);
+        total += pruned.len();
     }
 }
 
@@ -1261,19 +1295,51 @@ pub async fn sweep_expired_exceptions(
 }
 
 /// The results of RETIRED policies leave the current state, on record, in batches (a bounded number of
-/// batches per pass; the rest goes on at the next one).
+/// batches per pass; the rest goes on at the next one). Each pair that left is announced
+/// (`compliance.changed`, `to = removed`) in the transaction of its batch, under the organization of the pair
+/// (the sweep itself has no context). Returns the number of results removed.
 pub async fn sweep_retired(pool: &PgPool) -> Result<usize, EvaluationError> {
     let mut total = 0_usize;
     for _ in 0..RETIRED_BATCHES_PER_PASS {
-        let removed: i32 = sqlx::query_scalar("SELECT tarantula.compliance_retired_sweep($1)")
-            .bind(RETIRED_BATCH)
-            .fetch_one(pool)
+        let mut transaction = pool.begin().await.map_err(|error| map_database(&error))?;
+        let pairs: Vec<(String, String, String, i64, Value)> = sqlx::query_as(
+            "SELECT r_organization_id,r_asset_id,r_policy_id,r_policy_revision,r_changes FROM tarantula.compliance_retired_sweep($1)",
+        )
+        .bind(RETIRED_BATCH)
+        .fetch_all(&mut *transaction)
+        .await
+        .map_err(|error| map_database(&error))?;
+        for (organization_id, asset_id, policy_id, revision, changes) in &pairs {
+            // The outbox is tenant data: its context is the pair's organization (a failure here is the
+            // announcement's alone, as in `announce`).
+            if set_organization(&mut transaction, organization_id)
+                .await
+                .is_ok()
+            {
+                announce(
+                    &mut transaction,
+                    organization_id,
+                    asset_id,
+                    policy_id,
+                    *revision,
+                    changes,
+                )
+                .await;
+            } else {
+                LOST_EVENTS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        transaction
+            .commit()
             .await
             .map_err(|error| map_database(&error))?;
-        if removed == 0 {
+        if pairs.is_empty() {
             break;
         }
-        total += usize::try_from(removed).unwrap_or(0);
+        total += pairs
+            .iter()
+            .map(|pair| pair.4.as_array().map_or(0, Vec::len))
+            .sum::<usize>();
     }
     Ok(total)
 }
@@ -1426,5 +1492,17 @@ mod tests {
             compiled_for(b"{}", [9; 32]).err(),
             Some(EvaluationError::PolicyUnusable)
         );
+    }
+    #[test]
+    fn only_the_sqlstates_that_say_try_again_are_transient() {
+        for retry in ["40001", "40P01", "55P03", "57014"] {
+            assert!(is_transient(retry), "{retry}");
+        }
+        // The deterministic ones stay what they were: an `error` for the pair (or a refusal of the call).
+        for settled in [
+            "P0001", "23505", "22023", "PTA44", "42501", "55006", "57P01", "08006",
+        ] {
+            assert!(!is_transient(settled), "{settled}");
+        }
     }
 }
