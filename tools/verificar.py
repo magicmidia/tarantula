@@ -167,6 +167,14 @@ SERVER_MODULE_SUITES = {
     "service_accounts": ["service_accounts", "service_access_contract", "authorization_matrix", "roles"],
     "service_accounts_api": ["service_accounts", "service_access_contract", "authorization_matrix", "roles"],
     "service_routes": ["service_accounts", "service_access_contract", "authorization_matrix"],
+    "discovery": ["discovery", "discovery_runs", "discovery_candidates", "discovery_agent", "discovery_credential_delivery", "authorization_matrix"],
+    "discovery_api": ["discovery", "discovery_runs", "discovery_candidates", "service_access_contract", "authorization_matrix"],
+    "doctor": ["doctor"],
+    "server_config": ["doctor"],
+    "port_checks": ["port_checks", "discovery_runs", "authorization_matrix"],
+    "port_checks_api": ["port_checks", "service_access_contract", "authorization_matrix"],
+    "topology": ["topology", "dispatch", "authorization_matrix"],
+    "topology_api": ["topology", "service_access_contract", "authorization_matrix"],
 }
 AGENT_E2E = ["artifacts_e2e", "credential_delivery_e2e", "enroll_e2e", "jobs_e2e", "lifecycle_e2e", "managed_pki_e2e",
              "package_e2e", "schedule_e2e", "server_mtls_e2e"]
