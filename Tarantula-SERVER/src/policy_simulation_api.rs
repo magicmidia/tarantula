@@ -12,8 +12,11 @@
 //!   then the headers and the body (`400`/`413`), the policy/simulation/asset/version (`404`) and the state.
 //! * `POST simulate` needs an `Idempotency-Key`: the same key and body return the same simulation (`202`) and
 //!   never count against the limits (`429 simulation_busy`: 2 live per organization, 1 per policy).
+//! * Without an artifact storage `POST simulate` is `503 artifact_storage_unavailable` (the worker reads the
+//!   artifacts: an accepted simulation would sit `running` until it expired and hold the limits for an hour).
 //! * An asset or version of another organization is `404`, the same as a missing one. A version whose
-//!   sanitized artifact is no longer committed is `410 version_gone`.
+//!   sanitized artifact is no longer committed is `410 version_gone`; one whose artifact is not the SANITIZED
+//!   representation of that asset is never read (`503`).
 //! * Audit with identifiers and counts, NEVER the text of a line, a candidate or a hit (DEC-105).
 
 use axum::{
@@ -36,7 +39,7 @@ use tarantula_device_model::hex;
 use tokio::sync::Semaphore;
 
 use crate::{
-    artifact_service::open_artifact,
+    artifact_service::{Representation, open_artifact},
     assets::{
         IdempotencyRecord, decode_cursor, encode_cursor, lock_idempotency, replay, save_idempotency,
     },
@@ -369,6 +372,11 @@ async fn simulate(
             "policy_retired",
         ));
     }
+    // The worker reads the artifacts: with no storage a simulation would stay `running` until it expired and hold
+    // the limits for an hour, so it is not accepted at all.
+    if state.artifacts.is_none() {
+        return Err(storage_unavailable());
+    }
     let id: String = sqlx::query_scalar("SELECT tarantula.policy_simulation_create($1,$2,$3,$4)")
         .bind(&organization_id)
         .bind(&policy_id)
@@ -654,6 +662,15 @@ struct VersionText {
     volatile: Vec<String>,
 }
 
+fn storage_unavailable() -> Problem {
+    Problem::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Artifact storage unavailable",
+        "The artifact storage is not configured on this SERVER.",
+        "artifact_storage_unavailable",
+    )
+}
+
 fn gone() -> Problem {
     Problem::new(
         StatusCode::GONE,
@@ -727,14 +744,7 @@ async fn read_version(
     if !committed {
         return Err(gone());
     }
-    let backend = state.artifacts.as_ref().ok_or_else(|| {
-        Problem::new(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "Artifact storage unavailable",
-            "The artifact storage is not configured on this SERVER.",
-            "artifact_storage_unavailable",
-        )
-    })?;
+    let backend = state.artifacts.as_ref().ok_or_else(storage_unavailable)?;
     let opened = open_artifact(
         transaction,
         backend.as_ref(),
@@ -744,6 +754,13 @@ async fn read_version(
         state.now(),
     )
     .await?;
+    // The version names its artifact; what was opened must be the SANITIZED representation of THIS asset (a
+    // row that points elsewhere is never read: a raw or normalized text may hold a secret the model missed).
+    if opened.representation != Representation::Sanitized
+        || opened.asset_id.as_deref() != Some(asset_id)
+    {
+        return Err(Problem::unavailable());
+    }
     if opened.size > MAX_CONTENT_BYTES {
         return Err(Problem::new(
             StatusCode::PAYLOAD_TOO_LARGE,

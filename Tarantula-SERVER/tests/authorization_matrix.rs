@@ -19,10 +19,11 @@
 mod alerts_support;
 mod collection_support;
 mod common;
+mod evaluation_support;
 mod org_fixture;
 mod policies_support;
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, sync::Arc};
 
 use axum::{http::StatusCode, response::IntoResponse};
 use org_fixture::{Env, Person, key};
@@ -191,12 +192,18 @@ async fn world() -> Option<World> {
     let mut env = Env::new().await?;
     // The matrix makes a policy per cell in the same few organizations (hundreds): the provisional
     // quotas of 04-T2 are not what it tests (`tests/policies.rs` has them, at their real values).
-    env.app = common::app_with_state(env.db.runtime.clone(), |state| {
-        state.with_policy_quotas(tarantula_server::policies::Quotas {
-            policies: i64::MAX,
-            revisions: i64::MAX,
-            active_exceptions: i64::MAX,
-        })
+    // A SERVER without an artifact storage refuses to accept a simulation (`503`, 04-T4/S4b): the matrix asks
+    // for the role, not for the storage, so it has one (an empty one: `simulate` never reads it).
+    let backend: Arc<dyn tarantula_server::artifact_store::ArtifactBackend> =
+        Arc::new(evaluation_support::Fake::default());
+    env.app = common::app_with_state(env.db.runtime.clone(), move |state| {
+        state
+            .with_policy_quotas(tarantula_server::policies::Quotas {
+                policies: i64::MAX,
+                revisions: i64::MAX,
+                active_exceptions: i64::MAX,
+            })
+            .with_artifact_backend(backend)
     });
     let org_a = env.org("matrix-a").await;
     let org_b = env.org("matrix-b").await;
