@@ -1,4 +1,4 @@
-> Parte do [CONTRATO-OND-05](../CONTRATO-OND-05.md) (índice, matriz de permissões, regras transversais e perguntas abertas). Um arquivo por tarefa: trilhas paralelas editam arquivos diferentes. **Rascunho (05-T1).**
+> Parte do [CONTRATO-OND-05](../CONTRATO-OND-05.md) (índice, matriz de permissões, regras transversais e perguntas abertas). Um arquivo por tarefa: trilhas paralelas editam arquivos diferentes. **Rascunho (05-T1, revisto em 05-T1b). O terminal da v1 é SOMENTE LEITURA (decisão do Gerente, provisória): os cenários de escrita (D5-W) ficam fora do aceite da OND-05 e só entram com o T7-W/T8-W/T9-W. T11 começa já em T2 (laboratório) e fecha depois de tudo.**
 
 ## Aceite da OND-05 (05-T11, Júnior; o Pleno revisa os testes)
 
@@ -20,26 +20,38 @@ Tudo é **E2/E3**: automatizado e contra simuladores do laboratório. **Não** �
 
 ### Cenários (um por linha; cada recusa tem **controle positivo** no mesmo cenário; "negativo" quer dizer que o teste precisa **falhar** se a proteção for removida)
 
+**F. Protocolo (05-T0; roda antes de A–E)**
+
+| # | Cenário | Passa quando |
+|---|---|---|
+| F1 | despacho por *minor* | AGENT com *minor* abaixo: `discovery.run`/`port.check`/`neighbors.collect` **não** são entregues e ficam `queued` com `agent_outdated`; no *minor* suficiente são entregues (controle); mutação do filtro falha |
+| F2 | `unknown_kind` | `kind` desconhecido ⇒ job fechado `unknown_kind` com 0 coletas e 0 sockets; `kind` vazio ⇒ coleta de configuração; `facts.collect` ⇒ fatos (controles); mutação que restaura o *fallback* falha |
+| F3 | terminal por *minor* | AGENT sem o *minor* de terminal ⇒ `409 terminal_agent_outdated`, 0 tickets, 0 quadros enviados; a tela mostra "AGENT desatualizado" |
+| F4 | compatibilidade e numeração | mensagem nova decodifica num decodificador sem os campos; nenhum número de campo reutilizado |
+
 **A. Descoberta**
 
 | # | Cenário | Passa quando |
 |---|---|---|
 | A1 | alvo fora do escopo | API `422`; `INSERT` direto recusado; pedido **forjado** ao AGENT recusa o job inteiro com **0 sockets** (espião); alvo dentro do escopo e do grant funciona |
-| A2 | exclusão e lista de negação | IP excluído, 127.0.0.1, 169.254.169.254, multicast nunca sondados, mesmo com escopo que os inclua |
+| A2 | exclusão e lista de negação | IP excluído, 127.0.0.1, 169.254.169.254, **100.100.100.200** (L3), multicast nunca sondados, mesmo com escopo que os inclua; um IP vizinho de 100.64.0.0/10 é sondável (controle da lista exata) |
 | A3 | grant | sem grant (Administrador global e da organização incluídos) recusa; grant `site` de outro site não cobre; grant vencido não inicia |
-| A4 | duas organizações, faixa sobreposta, AGENT compartilhado | candidatos separados; nenhum campo (inclusive MAC) cruza; relatório da outra organização recusado |
-| A5 | candidatos e ambiguidade | `known` por serial; `ambiguous` (dois ativos; só IP); registro `create`/`link` idempotente sob corrida; `create` em `known` recusado |
+| A4 | duas organizações, faixa sobreposta, AGENT compartilhado | candidatos separados; nenhum campo (inclusive MAC) cruza; relatório da outra organização recusado. **Dois sites da mesma organização com a mesma faixa (M5):** candidatos separados e correspondência por IP só com ativo do mesmo site |
+| A5 | candidatos e ambiguidade | (a regra forte por `chassis_id` é provada com **fixture** e declarada inerte em produção até 05-D1, L10) `known` por serial; `ambiguous` (dois ativos; só IP); registro `create`/`link` idempotente sob corrida; `create` em `known` recusado |
 | A6 | taxa, concorrência, teto | ≤ 50 inícios/s e ≤ 64 simultâneas (tempo pausado, contador); `effective_hosts` 4.096 aceito e 4.097 recusado; nada perdido nas recusas |
-| A7 | cancelamento e janela | novo IP não é sondado após cancelar (≤ 1 s); lote parcial chega; janela fechando ⇒ `partial`; tempo não comprovado não inicia |
+| A7 | cancelamento e janela | novo IP não é sondado após cancelar (≤ 1 s); lote parcial chega; janela fechando ⇒ `partial`; tempo não comprovado não inicia; revisão do escopo no pacote **maior** que a pedida ⇒ `scope_changed` com 0 sockets (L6) |
 | A8 | queda e durabilidade | AGENT morto no meio: lotes não confirmados reenviados com o mesmo `seq`, sem duplicar; disco cheio pausa **nova** execução sem perder o pendente |
 | A9 | ICMP sem privilégio | sem permissão: `icmp_unavailable` e a vivacidade segue por TCP; varredura do código sem socket cru/SYN |
-| A10 | SNMP | uma tentativa por credencial; v2c recusado sem a marca; *community* plantada **não** aparece em nenhum quadro/tabela/log/arquivo (e **aparece** quando plantada de propósito: controle) |
+| A10 | SNMP | perfil de coleta (finalidade `asset`) recusado como credencial de escopo, só finalidade `discovery` (M7); uma tentativa por credencial; v2c recusado sem a marca; *community* plantada **não** aparece em nenhum quadro/tabela/log/arquivo (e **aparece** quando plantada de propósito: controle) |
+
+| A11 | leitura do Operador e contas de serviço (L4, M9) | Operador com grant do site A só lista/abre o que é do site A; sem grant lista vazia; token de serviço não inicia varredura nem registra candidato (`403 service_token_not_allowed`), e `GET` com token `operator` e grant do dono funciona (controles) |
 
 **B. Verificador de portas**
 
 | # | Cenário | Passa quando |
 |---|---|---|
 | B1 | alvo fora de escopo / sem grant / forma `asset` com endereço diferente do pacote | recusado nas três camadas; 0 conexões no AGENT |
+| B3 | forma `asset` e escopo (H4, L5) | ativo com IP público, 169.254.169.254, 100.100.100.200 ou privado **fora de todo escopo de descoberta** do AGENT: recusado nas três camadas, 0 sockets; ativo dentro de um escopo `enabled` do AGENT e com grant por ativo: aceito (controle); forma `scope` sem `scope_id` ⇒ `422` |
 | B2 | resultado | `open`/`closed`/`filtered` (2 s, tempo pausado)/`unreachable`; 16/17 portas; 7ª verificação no minuto `429` |
 
 **C. Topologia**
@@ -51,26 +63,29 @@ Tudo é **E2/E3**: automatizado e contra simuladores do laboratório. **Não** �
 | C3 | identidade | renomear/trocar IP do ativo mantém enlaces; vizinho com chassis mantém o nó; sem chassis, renome = nó novo (sem inferência) |
 | C4 | manual | enlace manual não é sobrescrito por observação; divergência ⇒ conflito |
 | C5 | obsolescência e limites | `stale` derivado do instante central (relógio do AGENT adiantado não rejuvenesce); 512/513 vizinhos; grafo 500/501 e agrupamento por site; `truncated` |
-| C6 | `refresh` | grant por ativo; `accepted`/`refused` coerentes; nada some |
+| C6 | `refresh` | grant por ativo; `accepted`/`refused` coerentes; AGENT sem o *minor* ⇒ `refused: agent_outdated`; token de serviço só com o grant do dono (M9); nada some |
 | C7 | isolamento | mesmo chassis em duas organizações ⇒ nós distintos; IDOR em todas as rotas |
+| C9 | vínculo e anúncios forjados (M6) | anúncio unilateral ⇒ `medium` e sugestão; vínculo e `high` só com o enlace reverso do próprio ativo; terceiro forjando o chassis não vincula; 8º/9º nó vizinho não vinculado na porta recusado visivelmente; purga dos obsoletos; Leitor vê o vizinho sem endereço de gestão e sem chassis (L4) |
 | C8 | medição | grafo sintético de 1.200 nós/2.000 enlaces: tempo de layout e quadros por segundo **medidos e registrados** (máquina, data), sem limiar |
 
-**D. Terminal (revisão conjunta T7/T8/T9)**
+**D. Terminal da v1: SOMENTE LEITURA (revisão conjunta T7/T8/T9)**
 
 | # | Cenário | Passa quando |
 |---|---|---|
 | D1 | ticket | reusado, vencido (60 s, tempo pausado), outra organização, outro usuário, sessão web revogada: recusados; ticket certo abre; duas conexões com o mesmo ticket: uma vence; ticket **nunca** na URL/log/auditoria |
-| D2 | `Origin` | ausente, `null`, esquema/porta/host diferentes, `public_url` vazia: recusa antes do aperto; correto abre |
-| D3 | autorização | sem `terminal.open`, grant de outro ativo, vencido, Administrador global e da organização sem grant, operador só com `terminal.open` pedindo escrita: recusados; matriz T-04 completa |
+| D2 | `Origin` e aperto | ausente, `null`, esquema/porta/host diferentes, `public_url` vazia: recusa antes do aperto; **equivalentes por URL interpretada** (`https://x`, `https://x:443`, `HTTPS://X`) abrem (L2); permessage-deflate não negociado; quadro > 8 KiB / mensagem > 16 KiB fecham; 65º WebSocket não autenticado (global) e 9º por origem ⇒ `429` (M4) |
+| D3 | autorização | sem `terminal.open`, grant de outro ativo, vencido, Administrador global e da organização sem grant, **`mode: write` ⇒ `422 terminal_mode_unsupported`**, **token de serviço** (`denied`; controle: sessão humana abre): recusados; matriz T-04 completa |
 | D4 | revogação durante a sessão | grant, vínculo, usuário, **organização suspensa**, sessão web, ativo excluído, AGENT deixa de servir: encerra ≤ 10 s com o código certo; sem revogar, segue aberta |
-| D5 | leitura × escrita | leitura sem credencial somente-leitura ⇒ `409`; com ela abre e **o AGENT recusa leitura com credencial de escrita**; escrita exige interruptor, grant `change.apply` no mesmo ativo, TOTP, motivo e a `TerminalAuthorization`; cada ingrediente removido ⇒ recusa; **nenhuma** escrita pelo terminal sem as duas travas |
-| D6 | gate do AGENT | assinatura (1 byte), rótulo do pacote e da `WriteAuthorization`, chave revogada, replay (inclusive após reinício), endereço ≠ pacote, 127.0.0.1/169.254.169.254, porta livre, chave de host não aprovada (**a persona nunca recebe a senha**), relógio não comprovado, pacote vazio: recusados, **0 sockets** |
+| D5 | leitura imposta e ausência de escrita (H1) | leitura sem credencial somente-leitura ⇒ `409`; com ela abre; vínculo exige **TOTP** e grava a declaração; **mesmo perfil em `asset_credentials` do ativo** ⇒ recusado por gatilho nas duas tabelas (SQL direto e dono) e **o AGENT recusa `READ`** com essa credencial; `INSERT` com `mode = 'write'` ⇒ `CHECK`; o AGENT recusa `mode = WRITE` com assinatura íntegra; a tela rotula "leitura declarada pelo administrador"; **nenhuma escrita é possível pelo terminal na v1** |
+| D5-W | escrita (T7-W) | **fora do aceite da OND-05**: só com a decisão do responsável e as condições H5, H6, H7, M1, M13, H1 e a prova E2E do T7-W |
+| D6 | gate do AGENT | assinatura (1 byte), rótulo do pacote e da `WriteAuthorization`, chave revogada, replay (inclusive após reinício), endereço ≠ pacote, 127.0.0.1/169.254.169.254/100.100.100.200, porta livre, `mode = WRITE` com assinatura íntegra (`mode_unsupported`), `READ` com credencial também presente na lista de coleta/escrita (H1), chave de host não aprovada (**a persona nunca recebe a senha**), relógio não comprovado, pacote vazio: recusados, **0 sockets** |
 | D7 | terminal sem acesso ao hospedeiro | varredura do código sem processo/PTY local; a persona SSH vê só `pty-req`/`shell`; nada de `exec`/encaminhamento |
-| D8 | limites e fluxo | N-ésima sessão abre e N+1ª não (usuário, ativo, AGENT, organização) em corrida determinística; `idle_timeout` 10 min e `max_duration` 4 h com relógio injetado; saída gigante limita memória e fecha com o código; consumidor lento fecha; fim do fluxo do AGENT fecha em ≤ 1 s; silêncio do SERVER fecha aos 45 s |
+| D8 | limites e fluxo | N-ésima sessão abre e N+1ª não (usuário, ativo, AGENT, organização) em corrida determinística; `idle_timeout` 10 min e `max_duration` (mínimo entre 4 h e a validade restante do grant, L7) com relógio injetado; saída gigante limita memória e fecha com o código; **navegador sem `ack` ⇒ `slow_consumer` aos 30 s; `ack` inválido ⇒ `protocol_error` (M2)**; fim do fluxo do AGENT fecha em ≤ 1 s; silêncio do SERVER fecha aos 45 s; cliente espera ≥ 20 s por `ready` (M3) |
+| D8b | relé não bloqueia o laço gRPC (H3) | **32 sessões no teto de saída** com navegadores lentos: `JobFinish` e *heartbeat* do mesmo fluxo continuam reconhecidos em **limite medido e registrado**; excesso de crédito do AGENT ⇒ `protocol_error` só da sessão; mutação `send().await` falha |
 | D9 | reconexão | derrubar o WebSocket fecha a sessão do equipamento; reconectar não reenvia teclas nem retoma; bytes de uma sessão não chegam à outra |
 | D10 | AGENT offline | `409 terminal_agent_offline`; a tela mostra indisponível; nenhuma sessão simulada |
 | D11 | Telnet | cada chave de DEC-038 desligada sozinha ⇒ recusa; as duas + `telnet_enabled` ⇒ abre; mudar `management_ip` desliga o Telnet; `0xFF` do usuário escapado; `ENVIRON` recusada |
-| D12 | gravação | desligada por padrão; ligada: só saída, cifrada, adulteração/chave de outra organização detectadas, teto e falha fecham a sessão, operador/leitor `403`, leitura auditada |
+| D12 | gravação | desligada por padrão; ligada: só saída, cifrada com **subchave por (organização, sessão)** e *nonce* = índice do pedaço, adulteração/chave de outra organização/**subchave de outra sessão** detectadas, teto e falha fecham a sessão, operador/leitor `403`, leitura auditada; **download repassado em fluxo pelo WEB sem acumular** (pico de memória medido, nenhum arquivo temporário/log com o texto) (M12) |
 | D13 | saída hostil no navegador (E2E Playwright) | OSC 52 não toca o clipboard; a persona **não recebe** nenhuma resposta a consultas; links/título ignorados; colagem multilinha exige confirmação |
 | D14 | segredo e auditoria | senha e teclas plantadas: varredura de todas as tabelas, quadros, logs, auditoria e gravação decifrada as **acha** quando plantadas em lugar proibido (controle) e **não** no uso normal; auditoria só com códigos e contagens |
 | D15 | SERVER reinicia | sessões `active` viram `closed(server_restart)` ao subir, auditadas |
@@ -81,8 +96,9 @@ Tudo é **E2/E3**: automatizado e contra simuladores do laboratório. **Não** �
 |---|---|---|
 | E1 | matriz de autorização | todas as rotas novas: 4 papéis × própria, outra organização, suspensa, vínculo revogado, sem sessão, sessão revogada |
 | E2 | migrações | `migrations_checksums`, `migrate` duas vezes, faixas `0400–0499` e AGENT `0030–0049` sem colisão, contagem de capacidades por `Capability::ALL` |
-| E3 | OpenAPI | lint com 0 violações |
-| E4 | WEB | as telas T6/T9/T10 sem "Em breve" e sem literais do mockup; gates visuais |
+| E3 | OpenAPI | lint com 0 violações, **inclusive "toda operação declara `x-service-access`"** com os valores desta onda (M9): terminal, `POST` de descoberta/portas/triagem `denied`; `GET` de descoberta/portas/topologia e `topology/refresh` `role` |
+| E4 | WEB | as telas T6/T9/T10 sem "Em breve" e sem literais do mockup; gates visuais; `@xterm/headless` só em `devDependencies` e ausente do *bundle* de produção |
+| E5 | dependência `chassis_id` (L10) | a pendência 05-D1 consta no `STATUS`; os testes que dependem de `chassis_id` usam fixture e dizem isso no relatório |
 
 ### Medições registradas (sem limiar prometido; DEC-015)
 
