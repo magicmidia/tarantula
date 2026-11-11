@@ -3,6 +3,7 @@
 //! (login, perfis, doctor...) e de `local.rs`. Nada aqui decide regra: o SERVER decide.
 
 use std::{
+    io::Write as _,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -193,10 +194,13 @@ impl Ctx<'_> {
                 )
             })?;
         let mut config = Config::new(&server)?;
+        // O CA e a organizacao do perfil valem para o SERVER do perfil: com `--server` de outra origem nao sao
+        // herdados (a credencial tambem nao: ela leva a origem e o cliente recusa a troca).
+        let inherited = profile.filter(|p| same_origin(&p.server, &server));
         let ca_file = self
             .text("ca-file")
             .map(str::to_owned)
-            .or_else(|| profile.and_then(|p| p.ca_file.clone()));
+            .or_else(|| inherited.and_then(|p| p.ca_file.clone()));
         if let Some(path) = ca_file {
             config = config.ca_pem(
                 std::fs::read(&path)
@@ -216,7 +220,7 @@ impl Ctx<'_> {
         let org = self
             .text("organization")
             .map(str::to_owned)
-            .or_else(|| profile.and_then(|p| p.organization.clone()));
+            .or_else(|| inherited.and_then(|p| p.organization.clone()));
         Ok((Client::new(config)?, org))
     }
 
@@ -237,7 +241,7 @@ impl Ctx<'_> {
             .map(str::to_owned)
             .or_else(|| self.env.token_file.clone());
         if let Some(path) = file {
-            let bytes = store::read_private(Path::new(&path), true)?;
+            let bytes = store::read_private(Path::new(&path))?;
             let secret = one_line(&bytes)?;
             self.service_token = secret.expose().starts_with("tsa_");
             return Ok((secret, None));
@@ -250,6 +254,14 @@ impl Ctx<'_> {
             }
         }
         Err(CliError::NoCredential)
+    }
+}
+
+/// As duas URLs apontam para a mesma origem (`esquema://host:porta` normalizado)? URL invalida nunca e igual.
+pub(crate) fn same_origin(a: &str, b: &str) -> bool {
+    match (Config::new(a), Config::new(b)) {
+        (Ok(a), Ok(b)) => a.origin() == b.origin(),
+        _ => false,
     }
 }
 
@@ -389,7 +401,7 @@ fn credential_secret(ctx: &mut Ctx<'_>) -> Result<Value, CliError> {
                 .map_err(|e| CliError::Input(format!("entrada padrão ilegível: {e}")))?,
         ))
     } else if let Some(path) = ctx.text("secret-file").map(str::to_owned) {
-        Some(store::read_private(Path::new(&path), true)?)
+        Some(store::read_private(Path::new(&path))?)
     } else {
         None
     };
@@ -493,9 +505,18 @@ pub(crate) async fn run_api(ctx: &mut Ctx<'_>, cmd: &'static Cmd) -> Result<i32,
             "esta operação não tem consulta de estado final: --wait não é suportado nela".into(),
         ));
     }
-    if cmd.ret == Ret::Download && ctx.text("out").is_none() && ctx.io.is_tty() {
+    // Pela SAIDA padrao, nao por `is_tty()`: `cmd < /dev/null` num terminal nao tem TTY de entrada e a tela
+    // continua sendo o destino dos bytes crus do SERVER (nome de ativo com OSC 52, por exemplo).
+    if cmd.ret == Ret::Download && ctx.text("out").is_none() && ctx.io.stdout_is_tty() {
         return Err(CliError::Interaction(
             "informe --out ARQUIVO: o conteúdo não vai a um terminal".into(),
+        ));
+    }
+    if let Some(path) = ctx.text("out")
+        && std::fs::symlink_metadata(path).is_ok()
+    {
+        return Err(CliError::Input(
+            "o arquivo --out já existe: escolha um caminho novo (nada foi enviado)".into(),
         ));
     }
     let out_secret = secret_output_field(cmd.op);
@@ -508,14 +529,12 @@ pub(crate) async fn run_api(ctx: &mut Ctx<'_>, cmd: &'static Cmd) -> Result<i32,
             "esta operação devolve um segredo uma única vez: use --secret-out ARQUIVO, um TTY ou --output json explícito (nada foi enviado)".into(),
         ));
     }
-    if let Some(path) = ctx.text("secret-out")
-        && Path::new(path).exists()
-    {
-        // Antes de enviar: depois da emissao o valor so existe nesta resposta.
-        return Err(CliError::Input(
-            "o arquivo --secret-out já existe: escolha um caminho novo (nada foi enviado)".into(),
-        ));
-    }
+    // Antes de enviar: depois da emissao o valor so existe nesta resposta, entao o destino tem de estar garantido
+    // (criado, `O_EXCL`) e sai do disco se o pedido falhar.
+    let secret_out = match ctx.text("secret-out").map(str::to_owned) {
+        Some(path) => Some(SecretOut::reserve(&path)?),
+        None => None,
+    };
     let (client, default_org) = ctx.client(true)?;
     let mut args = Args::default();
     if cmd.org {
@@ -709,7 +728,7 @@ pub(crate) async fn run_api(ctx: &mut Ctx<'_>, cmd: &'static Cmd) -> Result<i32,
             }
         }
     };
-    let shown = secret_delivery(ctx, out_secret, shown)?;
+    let shown = secret_delivery(ctx, cmd.op, secret_out, shown)?;
     ctx.emit(&shown);
     Ok(exit)
 }
@@ -718,8 +737,24 @@ pub(crate) async fn run_api(ctx: &mut Ctx<'_>, cmd: &'static Cmd) -> Result<i32,
 async fn confirm_change(ctx: &mut Ctx<'_>, client: &Client, args: &Args) -> Result<(), CliError> {
     ctx.require_tty("confirmar uma correção")?;
     let summary = match dispatch::call(client, "getChange", args).await? {
-        Out::Value(v) | Out::Versioned(v, _) => v,
-        _ => Value::Null,
+        Out::Versioned(v, etag) => {
+            // O que a pessoa le e o que ela autoriza tem de ser a mesma revisao: o resumo vem do SERVER agora, o
+            // `--if-match` e o que ela viu antes. Divergiu: nada e enviado.
+            let shown = Revision::parse(&etag).ok();
+            if shown.is_none() || shown.as_ref() != args.rev.as_ref() {
+                return Err(CliError::Conflict(format!(
+                    "a correção mudou desde a revisão informada em --if-match (agora {}): releia com `changes get` e confirme de novo (nada foi enviado)",
+                    render::clean(&etag)
+                )));
+            }
+            v
+        }
+        // Sem ETag nao ha o que comparar: falha fechada.
+        _ => {
+            return Err(CliError::Internal(
+                "o SERVER não devolveu a revisão da correção".into(),
+            ));
+        }
     };
     let text = render::human(&Shown::Result {
         status: 200,
@@ -742,14 +777,106 @@ async fn confirm_change(ctx: &mut Ctx<'_>, client: &Client, args: &Args) -> Resu
     }
 }
 
-/// O segredo que a operacao devolve (uma vez): em arquivo novo 0600 (`--secret-out`), no TTY, ou no JSON explicito.
-/// Replay (`null`) diz que o valor nao pode ser exibido de novo.
+/// O destino de `--secret-out`, criado ANTES do pedido (`O_EXCL`, modo 0600 em Unix): o valor emitido so existe na
+/// resposta, entao o lugar onde ele vai ficar tem de estar garantido antes de pedir. Um link simbolico (inclusive
+/// quebrado), um diretorio ou uma pasta sem escrita falham aqui, antes de enviar. Sai do disco se o pedido ou a
+/// gravacao falham; so `commit` o deixa. (Windows: o arquivo herda a ACL da pasta; nao ha exame de ACL.)
+struct SecretOut {
+    path: PathBuf,
+    file: Option<std::fs::File>,
+    keep: bool,
+}
+
+impl SecretOut {
+    fn reserve(path: &str) -> Result<Self, CliError> {
+        let file = create_new_private(Path::new(path)).map_err(|e| {
+            CliError::Input(format!(
+                "não foi possível criar o arquivo --secret-out (já existe? é um link? a pasta aceita escrita?): {e}; nada foi enviado"
+            ))
+        })?;
+        Ok(Self {
+            path: PathBuf::from(path),
+            file: Some(file),
+            keep: false,
+        })
+    }
+
+    /// Grava e torna duravel; so entao o arquivo fica.
+    fn commit(mut self, bytes: &[u8]) -> std::io::Result<()> {
+        let file = self
+            .file
+            .as_mut()
+            .ok_or_else(|| std::io::Error::other("arquivo já usado"))?;
+        file.write_all(bytes)?;
+        file.sync_all()?;
+        self.keep = true;
+        Ok(())
+    }
+}
+
+impl Drop for SecretOut {
+    fn drop(&mut self) {
+        if !self.keep {
+            drop(self.file.take());
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Arquivo novo (recusa se existe), modo 0600 desde a criacao em Unix.
+fn create_new_private(path: &Path) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    options.open(path)
+}
+
+/// O que o operador precisa para REVOGAR um valor emitido que nao pode mais ser entregue (nunca o valor).
+fn revoke_hint(op: &str, map: &Map<String, Value>) -> String {
+    let get = |key: &str| {
+        render::clean(
+            map.get(key)
+                .and_then(Value::as_str)
+                .unwrap_or("(desconhecido)"),
+        )
+    };
+    if op == "issueAgentEnrollmentGrant" {
+        let id = get("grant_id");
+        format!("revogue o pedido {id} com `tarantula agents enrollment-grants revoke {id}`")
+    } else {
+        let (id, account) = (get("id"), get("service_account_id"));
+        format!(
+            "revogue o token {id} com `tarantula service-accounts tokens revoke {account} {id}`"
+        )
+    }
+}
+
+/// Grava o valor emitido no destino reservado. Se a gravacao falha o valor esta perdido: o erro diz o ID para
+/// revogar (nunca o valor).
+fn write_issued(out: SecretOut, secret: &str, hint: &str) -> Result<(), CliError> {
+    let shown = render::clean(&out.path.to_string_lossy());
+    out.commit(secret.as_bytes()).map_err(|error| {
+        CliError::Input(format!(
+            "o SERVER EMITIU o valor, mas ele não pôde ser gravado em {shown} ({error}) e foi perdido: {hint}"
+        ))
+    })
+}
+
+/// O segredo que a operacao devolve (uma vez): em arquivo novo 0600 (`--secret-out`, ja reservado), no TTY, ou no
+/// JSON explicito. Replay (`null`) diz que o valor nao pode ser exibido de novo (e o destino reservado sai).
 fn secret_delivery(
     ctx: &mut Ctx<'_>,
-    field: Option<&'static str>,
+    op: &str,
+    secret_out: Option<SecretOut>,
     mut shown: Shown,
 ) -> Result<Shown, CliError> {
-    let Some(field) = field else { return Ok(shown) };
+    let Some(field) = secret_output_field(op) else {
+        return Ok(shown);
+    };
     let Shown::Result { data, .. } = &mut shown else {
         return Ok(shown);
     };
@@ -758,12 +885,15 @@ fn secret_delivery(
     };
     match map.get(field).cloned() {
         Some(Value::String(secret)) => {
-            if let Some(path) = ctx.text("secret-out").map(str::to_owned) {
+            let secret = zeroize::Zeroizing::new(secret);
+            if let Some(out) = secret_out {
                 map.remove(field);
-                write_new_private(Path::new(&path), secret.as_bytes())?;
+                let hint = revoke_hint(op, map);
+                let path = out.path.clone();
+                write_issued(out, &secret, &hint)?;
                 ctx.io.err(&format!(
-                    "O valor emitido foi gravado em {} (modo 0600) e não será exibido de novo.\n",
-                    render::clean(&path)
+                    "O valor emitido foi gravado em {} (modo 0600 em Unix) e não será exibido de novo.\n",
+                    render::clean(&path.to_string_lossy())
                 ));
             } else {
                 ctx.io.err(
@@ -778,37 +908,28 @@ fn secret_delivery(
     Ok(shown)
 }
 
-/// Arquivo novo (recusa se existe), modo 0600 desde a criacao em Unix.
-pub fn write_new_private(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
-    use std::io::Write;
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    let mut file = options.open(path).map_err(|e| {
-        CliError::Input(format!(
-            "não foi possível criar o arquivo (já existe?): {e}"
-        ))
-    })?;
-    file.write_all(bytes)
-        .and_then(|()| file.sync_all())
-        .map_err(|e| CliError::Input(format!("falha ao gravar: {e}")))
-}
-
-/// O conteudo de um download: em arquivo novo (`--out`, removido se a transferencia falha: nunca arquivo curto) ou na
-/// saida padrao quando ela nao e um terminal.
+/// O conteudo de um download: em arquivo novo (`--out`) ou na saida padrao quando ela nao e um terminal. O arquivo
+/// e gravado num temporario ao lado (`.NOME.PID.part`) e so recebe o nome final por `rename` depois de gravado e
+/// sincronizado: transferencia que cai ou disco cheio nunca deixam arquivo curto com o nome final.
 async fn save_download(ctx: &mut Ctx<'_>, mut download: Download) -> Result<(), CliError> {
     if let Some(path) = ctx.text("out").map(str::to_owned) {
+        let target = PathBuf::from(&path);
+        let name = target
+            .file_name()
+            .ok_or_else(|| CliError::Input("--out deve ser o caminho de um arquivo".into()))?
+            .to_string_lossy()
+            .into_owned();
+        let temp = target.with_file_name(format!(".{name}.{}.part", std::process::id()));
         let mut file = tokio::fs::OpenOptions::new()
             .write(true)
             .create_new(true)
-            .open(&path)
+            .open(&temp)
             .await
             .map_err(|_| {
-                CliError::Input("não foi possível criar o arquivo --out (já existe?)".into())
+                CliError::Input(
+                    "não foi possível criar o arquivo --out (já existe? a pasta aceita escrita?)"
+                        .into(),
+                )
             })?;
         let result: Result<u64, CliError> = async {
             let mut total = 0_u64;
@@ -821,17 +942,32 @@ async fn save_download(ctx: &mut Ctx<'_>, mut download: Download) -> Result<(), 
             file.flush()
                 .await
                 .map_err(|e| CliError::Input(format!("falha ao gravar: {e}")))?;
+            file.sync_all()
+                .await
+                .map_err(|e| CliError::Input(format!("falha ao gravar: {e}")))?;
             Ok(total)
         }
         .await;
         drop(file);
+        let result = result.and_then(|total| {
+            // O que apareceu com este nome durante a transferencia nao e tocado.
+            if std::fs::symlink_metadata(&target).is_ok() {
+                return Err(CliError::Input(
+                    "o arquivo --out passou a existir durante a transferência: nada foi sobrescrito"
+                        .into(),
+                ));
+            }
+            std::fs::rename(&temp, &target)
+                .map(|()| total)
+                .map_err(|e| CliError::Input(format!("falha ao gravar: {e}")))
+        });
         match result {
             Ok(total) => ctx.io.err(&format!(
                 "{total} bytes gravados em {}\n",
                 render::clean(&path)
             )),
             Err(error) => {
-                let _ = std::fs::remove_file(&path);
+                let _ = std::fs::remove_file(&temp);
                 return Err(error);
             }
         }
@@ -896,6 +1032,8 @@ pub async fn run(args: &[String], env: &Env, io: &mut dyn Io) -> i32 {
         service_token: false,
     };
     let joined = words.join(" ");
+    // O comando tem `--idempotency-key`? (a folha do `clap` a define so nas operacoes que a aceitam)
+    let can_repeat_with_key = leaf.try_contains_id("idempotency-key").is_ok();
     let result = match tree::leaves()
         .into_iter()
         .find(|(w, _)| *w == joined)
@@ -911,10 +1049,70 @@ pub async fn run(args: &[String], env: &Env, io: &mut dyn Io) -> i32 {
     match result {
         Ok(code) => code,
         Err(error) => {
-            let report = error.report();
+            let report = error.report_for(can_repeat_with_key);
             let style = ctx.style;
             render::emit_error(ctx.io, style, &report);
             report.exit_code
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    fn reserved(path: &Path, writable: bool) -> SecretOut {
+        let file = if writable {
+            create_new_private(path).unwrap()
+        } else {
+            // Um arquivo que ja existe, aberto so para leitura: gravar nele falha (disco cheio, quota, I/O).
+            std::fs::write(path, b"").unwrap();
+            std::fs::OpenOptions::new().read(true).open(path).unwrap()
+        };
+        SecretOut {
+            path: path.to_path_buf(),
+            file: Some(file),
+            keep: false,
+        }
+    }
+
+    #[test]
+    fn a_write_that_fails_after_the_issue_names_what_to_revoke_never_the_secret_and_leaves_no_file()
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("emitido.secret");
+        let secret = "planted-issued-secret-9f3";
+        let ids = json!({"grant_id": "g-77", "id": "tok-5", "service_account_id": "sa-9"});
+        let map = ids.as_object().unwrap();
+        let hint = revoke_hint("issueAgentEnrollmentGrant", map);
+        let error = write_issued(reserved(&path, false), secret, &hint).unwrap_err();
+        let text = error.report().title;
+        assert!(text.contains("EMITIU"), "{text}");
+        assert!(
+            text.contains("enrollment-grants revoke g-77"),
+            "o ID para revogar tem de aparecer: {text}"
+        );
+        assert!(!text.contains(secret), "o valor nunca vai na mensagem");
+        assert!(!path.exists(), "o arquivo da gravacao que falhou sobrou");
+        // O token de servico: a conta e o token, na ordem que o comando de revogacao pede.
+        let hint = revoke_hint("issueServiceAccountToken", map);
+        assert!(hint.contains("tokens revoke sa-9 tok-5"), "{hint}");
+        // Controle positivo: com o arquivo gravavel o valor fica la, e o arquivo tambem.
+        write_issued(reserved(&path, true), secret, &hint).unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), secret);
+    }
+
+    #[test]
+    fn a_reserved_destination_that_is_dropped_without_commit_leaves_the_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("reservado.secret");
+        let out = SecretOut::reserve(&path.to_string_lossy()).unwrap();
+        assert!(path.exists());
+        // Um segundo pedido para o mesmo caminho e recusado enquanto a reserva existe (`O_EXCL`).
+        assert!(SecretOut::reserve(&path.to_string_lossy()).is_err());
+        drop(out);
+        assert!(!path.exists());
     }
 }

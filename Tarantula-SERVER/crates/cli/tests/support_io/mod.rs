@@ -13,6 +13,9 @@ use tarantula_cli::{
 #[derive(Default)]
 pub struct TestIo {
     pub tty: bool,
+    /// A saida padrao e um terminal. Sem valor, acompanha `tty` (o caso comum); com valor, separa os dois (stdin
+    /// redirecionado de `/dev/null` com a saida ainda na tela).
+    pub stdout_terminal: Option<bool>,
     pub stdin: Vec<u8>,
     stdin_used: bool,
     pub lines: VecDeque<String>,
@@ -23,6 +26,8 @@ pub struct TestIo {
     pub err: String,
     pub bytes: Vec<u8>,
     pub prompts: Vec<String>,
+    /// O que ja estava em `err` quando cada prompt foi feito (`(rotulo, err)`): prova a ORDEM dos avisos.
+    pub err_seen: Vec<(String, String)>,
     pub asked: bool,
 }
 
@@ -51,6 +56,10 @@ impl Io for TestIo {
         self.tty
     }
 
+    fn stdout_is_tty(&self) -> bool {
+        self.stdout_terminal.unwrap_or(self.tty)
+    }
+
     fn out(&mut self, text: &str) {
         self.out.push_str(text);
     }
@@ -77,6 +86,7 @@ impl Io for TestIo {
     fn prompt_secret(&mut self, label: &str) -> io::Result<Secret> {
         self.asked = true;
         self.prompts.push(label.to_owned());
+        self.err_seen.push((label.to_owned(), self.err.clone()));
         if let Some(answer) = self.hook.and_then(|hook| hook(label, &self.err)) {
             return Ok(Secret::new(answer));
         }
@@ -89,6 +99,7 @@ impl Io for TestIo {
     fn prompt_line(&mut self, label: &str) -> io::Result<String> {
         self.asked = true;
         self.prompts.push(label.to_owned());
+        self.err_seen.push((label.to_owned(), self.err.clone()));
         self.lines
             .pop_front()
             .ok_or_else(|| io::Error::other("sem resposta de teste"))

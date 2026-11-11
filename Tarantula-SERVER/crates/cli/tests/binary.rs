@@ -43,8 +43,10 @@ fn command_line(pid: u32) -> String {
 fn spawn_with_secret_in_argv(secret: &str) -> std::process::Child {
     #[cfg(unix)]
     let mut command = {
+        // O segredo e um argumento do proprio `sh` (`$1`). `exit 0` por ultimo: sem ele o `sh` pode fazer `exec`
+        // do `sleep` e a linha de comando passaria a ser `sleep 8`, sem o segredo (o controle positivo falharia).
         let mut c = Command::new("sh");
-        c.args(["-c", &format!("sleep 8 # {secret}")]);
+        c.args(["-c", "sleep 8; exit 0", "tarantula-aux", secret]);
         c
     };
     #[cfg(windows)]

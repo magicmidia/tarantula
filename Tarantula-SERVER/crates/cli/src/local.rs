@@ -14,7 +14,7 @@ use tarantula_api_client::{
 };
 
 use crate::{
-    app::{Ctx, run_api},
+    app::{Ctx, run_api, same_origin},
     args::{Args, Out},
     dispatch,
     error::{CliError, EXIT_OK},
@@ -115,6 +115,62 @@ fn new_password(ctx: &mut Ctx<'_>) -> Result<Secret, CliError> {
 async fn login(ctx: &mut Ctx<'_>) -> Result<i32, CliError> {
     ctx.require_tty("o login")?;
     let (client, _) = ctx.client(false)?;
+    // O perfil e a ORIGEM ficam definidos e mostrados ANTES de qualquer prompt: a senha so e digitada sabendo
+    // para onde ela vai.
+    let dir = ctx.dir()?;
+    let mut profiles = store::load_profiles(&dir)?;
+    let name = ctx
+        .profile_name(&profiles)
+        .unwrap_or_else(|| "default".to_owned());
+    if !valid_profile_name(&name) {
+        return Err(CliError::Input(
+            "nome de perfil inválido (use a-z, 0-9, - e _)".into(),
+        ));
+    }
+    let server = ctx
+        .text("server")
+        .map(str::to_owned)
+        .or_else(|| ctx.env.server.clone());
+    let new_profile = |ctx: &Ctx<'_>, server: String, credential_store: String| Profile {
+        server,
+        ca_file: ctx.text("ca-file").map(str::to_owned),
+        organization: ctx.text("organization").map(str::to_owned),
+        credential_store,
+    };
+    let (profile, moved_from) = match (profiles.profiles.remove(&name), server) {
+        // Outro SERVER: o CA e a organizacao do perfil antigo valem para o antigo e NAO sao herdados.
+        (Some(existing), Some(server)) if !same_origin(&existing.server, &server) => {
+            let from = existing.server.clone();
+            (
+                new_profile(ctx, server, existing.credential_store),
+                Some(from),
+            )
+        }
+        (Some(mut existing), Some(server)) => {
+            existing.server = server;
+            (existing, None)
+        }
+        (Some(existing), None) => (existing, None),
+        (None, Some(server)) => (
+            new_profile(ctx, server, StoreKind::platform_default().name().to_owned()),
+            None,
+        ),
+        (None, None) => {
+            return Err(CliError::Input(
+                "informe --server URL para criar o perfil".into(),
+            ));
+        }
+    };
+    ctx.io.err(&format!(
+        "Entrando em {} (perfil '{name}').\n",
+        render::clean(client.origin())
+    ));
+    if let Some(from) = moved_from {
+        ctx.io.err(&format!(
+            "ATENÇÃO: o perfil '{name}' apontava para {}; passa a apontar para a origem acima. O CA e a organização do perfil anterior NÃO foram mantidos (informe --ca-file e --organization se precisar).\n",
+            render::clean(&from)
+        ));
+    }
     let username = match ctx.text("username") {
         Some(name) => name.to_owned(),
         None => prompt_text(ctx, "Login")?,
@@ -137,38 +193,6 @@ async fn login(ctx: &mut Ctx<'_>) -> Result<i32, CliError> {
         )
         .await?;
     // So o token da sessao fica guardado (nunca a senha nem o TOTP), com a origem para a qual foi emitido.
-    let dir = ctx.dir()?;
-    let mut profiles = store::load_profiles(&dir)?;
-    let name = ctx
-        .profile_name(&profiles)
-        .unwrap_or_else(|| "default".to_owned());
-    if !valid_profile_name(&name) {
-        return Err(CliError::Input(
-            "nome de perfil inválido (use a-z, 0-9, - e _)".into(),
-        ));
-    }
-    let server = ctx
-        .text("server")
-        .map(str::to_owned)
-        .or_else(|| ctx.env.server.clone());
-    let profile = match (profiles.profiles.remove(&name), server) {
-        (Some(mut existing), Some(server)) => {
-            existing.server = server;
-            existing
-        }
-        (Some(existing), None) => existing,
-        (None, Some(server)) => Profile {
-            server,
-            ca_file: ctx.text("ca-file").map(str::to_owned),
-            organization: ctx.text("organization").map(str::to_owned),
-            credential_store: StoreKind::platform_default().name().to_owned(),
-        },
-        (None, None) => {
-            return Err(CliError::Input(
-                "informe --server URL para criar o perfil".into(),
-            ));
-        }
-    };
     let kind = StoreKind::parse(&profile.credential_store)?;
     let stored = Stored {
         origin: client.origin().to_owned(),
@@ -478,7 +502,7 @@ fn token_store(ctx: &mut Ctx<'_>) -> Result<i32, CliError> {
             .map(str::to_owned)
             .or_else(|| ctx.env.token_file.clone())
             .unwrap_or_default();
-        crate::io::one_line(&store::read_private(std::path::Path::new(&path), true)?)?
+        crate::io::one_line(&store::read_private(std::path::Path::new(&path))?)?
     };
     // Confere a forma e a origem antes de guardar: `Config::credential` recusa o que nao e sessao nem token de servico.
     let config = Config::new(&server)?.credential(token.clone(), None)?;

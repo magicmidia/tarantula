@@ -33,6 +33,8 @@ pub enum CliError {
     Input(String),
     /// Recurso local que nao existe, por exemplo uma organizacao pelo nome (codigo 6).
     NotFound(String),
+    /// A CLI achou a divergencia ANTES de enviar: a revisao pedida nao e a que o SERVER mostra (codigo 7).
+    Conflict(String),
     /// Sem credencial para o perfil (codigo 4).
     NoCredential,
     /// O armazenamento da credencial esta com permissao larga, dono errado ou ilegivel (codigo 4).
@@ -116,10 +118,17 @@ fn transport_text(kind: TransportKind) -> &'static str {
 
 impl CliError {
     pub fn report(&self) -> Report {
+        self.report_for(true)
+    }
+
+    /// `can_repeat_with_key`: o comando executado tem `--idempotency-key`. Sem ele, uma falha de desfecho
+    /// desconhecido nao pode mandar repetir "com a chave": diz o que verificar.
+    pub fn report_for(&self, can_repeat_with_key: bool) -> Report {
         match self {
             Self::Usage(text) => Report::plain(EXIT_USAGE, "usage", text.clone()),
             Self::Input(text) => Report::plain(EXIT_REFUSED, "invalid_input", text.clone()),
             Self::NotFound(text) => Report::plain(EXIT_NOT_FOUND, "not_found", text.clone()),
+            Self::Conflict(text) => Report::plain(EXIT_CONFLICT, "conflict", text.clone()),
             Self::NoCredential => Report::plain(
                 EXIT_UNAUTHENTICATED,
                 "no_credential",
@@ -134,7 +143,7 @@ impl CliError {
                 Report::plain(EXIT_INTERACTION, "interaction_required", text.clone())
             }
             Self::Internal(text) => Report::plain(EXIT_INTERNAL, "internal", text.clone()),
-            Self::Api(error) => api_report(error),
+            Self::Api(error) => api_report(error, can_repeat_with_key),
         }
     }
 
@@ -143,7 +152,7 @@ impl CliError {
     }
 }
 
-fn api_report(error: &Error) -> Report {
+fn api_report(error: &Error, can_repeat_with_key: bool) -> Report {
     match error {
         Error::Config(config) => {
             let (exit, code, text) = match config {
@@ -254,11 +263,17 @@ fn api_report(error: &Error) -> Report {
             idempotency_key: None,
         },
         Error::OutcomeUnknown { key, cause, later } => {
+            // So manda repetir com a chave quando ela existe E o comando a aceita; senao nao ha repeticao segura.
+            let advice = if key.is_some() && can_repeat_with_key {
+                "repita com --idempotency-key (a chave está no relatório) para obter o mesmo efeito"
+            } else {
+                "este comando não tem chave de idempotência: consulte o recurso (comando get/list) para ver se a operação foi aplicada antes de repetir"
+            };
             let mut report = Report::plain(
                 EXIT_UNAVAILABLE,
                 "outcome_unknown",
                 format!(
-                    "{}; não se sabe se a operação foi aplicada: repita com --idempotency-key para obter o mesmo efeito",
+                    "{}; não se sabe se a operação foi aplicada: {advice}",
                     transport_text(cause.kind)
                 ),
             );
@@ -309,6 +324,31 @@ impl fmt::Display for Report {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_unknown_outcome_tells_to_repeat_with_the_key_only_when_there_is_a_key_and_the_flag() {
+        let unknown = |key: Option<&str>| {
+            CliError::Api(Error::OutcomeUnknown {
+                key: key.map(|k| tarantula_api_client::IdempotencyKey::new(k).unwrap()),
+                cause: tarantula_api_client::TransportError {
+                    kind: TransportKind::Closed(std::io::ErrorKind::UnexpectedEof),
+                    request_may_have_been_sent: true,
+                },
+                later: None,
+            })
+        };
+        let advice = |error: CliError, flag: bool| error.report_for(flag).title;
+        // Controle positivo: chave e flag: manda repetir com a chave, que vai no relatorio.
+        let with_both = unknown(Some("k-1")).report_for(true);
+        assert!(with_both.title.contains("--idempotency-key"));
+        assert_eq!(with_both.idempotency_key.as_deref(), Some("k-1"));
+        // Sem o flag no comando, ou sem chave: nao manda usar o que nao existe; diz o que verificar.
+        for (key, flag) in [(Some("k-1"), false), (None, true), (None, false)] {
+            let title = advice(unknown(key), flag);
+            assert!(!title.contains("--idempotency-key"), "{title}");
+            assert!(title.contains("consulte o recurso"), "{title}");
+        }
+    }
 
     #[test]
     fn every_problem_status_has_the_exit_code_of_the_table() {
