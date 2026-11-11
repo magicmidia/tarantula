@@ -113,6 +113,9 @@ impl Coverage {
 pub enum CoverageError {
     /// A window names a zone the database can no longer give rules for (nothing is guessed).
     ZoneUnavailable,
+    /// The asset does not exist in the organization, is deleted, or the context of the transaction does not see
+    /// it. NOT "no window covers it": that answer would silence the signal for an asset nobody could read.
+    AssetNotVisible,
     Database,
 }
 
@@ -134,14 +137,31 @@ struct Applicable {
     w_valid_until: Option<i64>,
 }
 
-/// The windows that apply to `asset_id` and the verdict of each at `at`. Runs with the rights of the
-/// transaction (RLS applies: a member of another organization sees nothing). Pure of effects.
+/// The windows that apply to `asset_id` and the verdict of each at `at`. Pure of effects.
+///
+/// **Context.** It runs with the rights of the transaction, and row security applies: the caller must be in a
+/// context that reads the assets AND the windows of the organization (a member, or the system's elevation with the
+/// organization set, as the consumer of the change flow of 04-T5 runs). In any other context the asset is not
+/// visible and the answer is `Err(AssetNotVisible)`, never an empty `Coverage` (which would mean "the concept is
+/// inactive for this asset" and silence a signal that was only unreadable). An organization whose windows are
+/// not visible but whose asset is would still read as inactive: ask the context first.
 pub async fn coverage(
     transaction: &mut Transaction<'_, Postgres>,
     organization_id: &str,
     asset_id: &str,
     at: i64,
 ) -> Result<Coverage, CoverageError> {
+    let visible: bool = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM tarantula.assets WHERE organization_id=$1 AND id=$2 AND deleted_at IS NULL)",
+    )
+    .bind(organization_id)
+    .bind(asset_id)
+    .fetch_one(&mut **transaction)
+    .await
+    .map_err(|_| CoverageError::Database)?;
+    if !visible {
+        return Err(CoverageError::AssetNotVisible);
+    }
     let applicable: Vec<Applicable> =
         sqlx::query_as("SELECT * FROM tarantula.change_window_applicable($1,$2)")
             .bind(organization_id)
@@ -938,6 +958,7 @@ async fn evaluate_window(
                 "A window that applies to the asset names a time zone the database has no rules for.",
                 "window_zone_unavailable",
             ),
+            CoverageError::AssetNotVisible => Problem::not_found(),
             CoverageError::Database => Problem::unavailable(),
         })?;
     if !access.member {

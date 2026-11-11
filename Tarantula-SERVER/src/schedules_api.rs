@@ -421,6 +421,14 @@ fn legacy_status() -> Problem {
     )
 }
 
+fn managed_by_policy() -> Problem {
+    conflict(
+        "Managed by policy",
+        "This schedule belongs to a policy: pause it, or change the policy.",
+        "managed_by_policy",
+    )
+}
+
 fn removed() -> Problem {
     conflict(
         "Schedule removed",
@@ -1391,6 +1399,11 @@ async fn replace_schedule(
     if current.state == "removed" {
         return Err(removed());
     }
+    // The schedule a policy keeps for itself is the policy's (its frequency, its renewal on republication and
+    // its removal on retirement): a person pauses it, nothing else.
+    if current.automatic {
+        return Err(managed_by_policy());
+    }
     // The kind of a schedule never changes.
     if current.kind != definition.kind.as_str() {
         return Err(Problem::invalid_field("kind", "cannot_change"));
@@ -1558,6 +1571,9 @@ async fn change_state(
     let current = lock_current(&mut transaction, &organization_id, &schedule_id, expected).await?;
     if current.state == "removed" {
         return Err(removed());
+    }
+    if change == Change::Remove && current.automatic {
+        return Err(managed_by_policy());
     }
     let mut zones = HashMap::new();
     // Already in the wanted state: nothing to record (and no new revision).

@@ -34,8 +34,9 @@ pub const STATUS_HISTORY_DAYS: i32 = 90;
 pub const PURGE_BATCH: i32 = 200;
 /// Batches one tick runs for one purge before leaving the rest to the next tick.
 const MAX_BATCHES_PER_TICK: usize = 50;
-const MAX_CANDIDATES: i32 = 1_000;
-const MAX_OPEN_RUNS: i32 = 200;
+/// Rows of one page of schedules or open runs: a page, never a ceiling (the pass goes on, by key, until a page is
+/// not full).
+const PAGE: i32 = 500;
 /// The longest catch-up a restart looks back over (the zone rules of PostgreSQL cover 800 days).
 const LOOKBACK_SECONDS: i64 = 700 * 86_400;
 
@@ -207,6 +208,45 @@ pub struct Started {
     pub purges: usize,
 }
 
+/// What one schedule has due: the occurrence and, apart, the expiry of its authorization. A bad schedule never
+/// stops the others.
+async fn serve(pool: &PgPool, candidate: &Candidate, now: i64, report: &mut Started) {
+    let Ok(cadence) = cadence_of(
+        &candidate.r_cadence,
+        candidate.r_cron.as_deref(),
+        candidate.r_interval,
+        candidate.r_anchor,
+    ) else {
+        return;
+    };
+    let Some(rules) = rules_for(pool, candidate, &cadence, now).await else {
+        return;
+    };
+    let planned = plan(
+        &cadence,
+        &rules,
+        candidate.r_covered,
+        candidate.r_starts,
+        candidate.r_ends,
+        candidate.r_authorized_until,
+        now,
+    );
+    for (slot, absorbed) in planned
+        .regular
+        .map(|due| (due.slot, i64::try_from(due.absorbed).unwrap_or(i64::MAX)))
+        .into_iter()
+        .chain(planned.expired.map(|slot| (slot, 0)))
+    {
+        match start(pool, candidate, slot, absorbed).await.as_deref() {
+            Ok("started") => report.started += 1,
+            Ok("busy") => report.absorbed_by_open += 1,
+            Ok("expired") => report.expired += 1,
+            Ok("stale" | "lapsed") => report.refused += 1,
+            _ => {}
+        }
+    }
+}
+
 /// Starts what came due at `now` (epoch seconds) for the schedules of the SERVER and the daily purge. `only`
 /// restricts the pass to one organization (a worker that serves a single organization, and the suites,
 /// whose databases are shared by tests that run together); `None` is every organization.
@@ -215,56 +255,50 @@ pub async fn start_due(
     now: i64,
     only: Option<&str>,
 ) -> Result<Started, ServerError> {
+    start_due_paged(pool, now, only, PAGE).await
+}
+
+/// [`start_due`] with the size of the page of schedules it reads at a time. The schedules come by the key
+/// (organization, id) and the pass goes on until a page is not full: none is left out, whatever their number
+/// (DEC-015: no arbitrary ceiling).
+pub async fn start_due_paged(
+    pool: &PgPool,
+    now: i64,
+    only: Option<&str>,
+    page: i32,
+) -> Result<Started, ServerError> {
     let mut report = Started::default();
-    let candidates: Vec<Candidate> =
-        sqlx::query_as("SELECT * FROM tarantula.schedule_server_candidates($1,$2)")
-            .bind(MAX_CANDIDATES)
-            .bind(only)
-            .fetch_all(pool)
-            .await
-            .map_err(|error| database(&error))?;
-    for candidate in &candidates {
-        let Ok(cadence) = cadence_of(
-            &candidate.r_cadence,
-            candidate.r_cron.as_deref(),
-            candidate.r_interval,
-            candidate.r_anchor,
-        ) else {
-            continue;
-        };
-        let Some(rules) = rules_for(pool, candidate, &cadence, now).await else {
-            continue;
-        };
-        let planned = plan(
-            &cadence,
-            &rules,
-            candidate.r_covered,
-            candidate.r_starts,
-            candidate.r_ends,
-            candidate.r_authorized_until,
-            now,
-        );
-        for (slot, absorbed) in planned
-            .regular
-            .map(|due| (due.slot, i64::try_from(due.absorbed).unwrap_or(i64::MAX)))
-            .into_iter()
-            .chain(planned.expired.map(|slot| (slot, 0)))
-        {
-            // One bad schedule never stops the others.
-            match start(pool, candidate, slot, absorbed).await.as_deref() {
-                Ok("started") => report.started += 1,
-                Ok("busy") => report.absorbed_by_open += 1,
-                Ok("expired") => report.expired += 1,
-                Ok("stale" | "lapsed") => report.refused += 1,
-                _ => {}
+    let mut after: Option<(String, String)> = None;
+    loop {
+        let candidates: Vec<Candidate> =
+            sqlx::query_as("SELECT * FROM tarantula.schedule_server_candidates($1,$2,$3,$4)")
+                .bind(page)
+                .bind(only)
+                .bind(
+                    after
+                        .as_ref()
+                        .map(|(organization, _)| organization.as_str()),
+                )
+                .bind(after.as_ref().map(|(_, id)| id.as_str()))
+                .fetch_all(pool)
+                .await
+                .map_err(|error| database(&error))?;
+        for candidate in &candidates {
+            serve(pool, candidate, now, &mut report).await;
+        }
+        match candidates.last() {
+            Some(last) if candidates.len() >= usize::try_from(page).unwrap_or(usize::MAX) => {
+                after = Some((last.r_organization_id.clone(), last.r_schedule_id.clone()));
             }
+            _ => break,
         }
     }
     let day = now - now.rem_euclid(86_400);
     let organizations: Vec<String> = sqlx::query_scalar(
-        "SELECT r_organization_id FROM tarantula.schedule_server_organizations($1)",
+        "SELECT r_organization_id FROM tarantula.schedule_server_organizations($1,$2)",
     )
     .bind(only)
+    .bind(day)
     .fetch_all(pool)
     .await
     .map_err(|error| database(&error))?;
@@ -329,33 +363,56 @@ pub async fn tick_in(
     now: i64,
     only: Option<&str>,
 ) -> Result<TickReport, ServerError> {
-    let started = start_due(pool, now, only).await?;
-    let open: Vec<(String, String, String)> = sqlx::query_as(
-        "SELECT r_organization_id,r_run_id,r_kind FROM tarantula.schedule_server_runs_open($1,$2)",
-    )
-    .bind(MAX_OPEN_RUNS)
-    .bind(only)
-    .fetch_all(pool)
-    .await
-    .map_err(|error| database(&error))?;
+    tick_paged(pool, now, only, PAGE).await
+}
+
+/// [`tick_in`] with the size of the page of schedules and of open runs (see [`start_due_paged`]).
+pub async fn tick_paged(
+    pool: &PgPool,
+    now: i64,
+    only: Option<&str>,
+    page: i32,
+) -> Result<TickReport, ServerError> {
+    let started = start_due_paged(pool, now, only, page).await?;
     let mut steps = 0;
-    for (organization_id, run, kind) in open {
-        // A policy run mirrors the evaluation runs once per pass; a purge goes on batch by batch.
-        let batches = if kind == "retention_purge" {
-            MAX_BATCHES_PER_TICK
-        } else {
-            1
-        };
-        for _ in 0..batches {
-            match step(pool, &organization_id, &run, STATUS_HISTORY_DAYS).await {
-                Ok(state) => {
-                    steps += 1;
-                    if state != "running" {
-                        break;
+    let mut after: Option<(String, String)> = None;
+    loop {
+        let open: Vec<(String, String, String)> = sqlx::query_as(
+            "SELECT r_organization_id,r_run_id,r_kind FROM tarantula.schedule_server_runs_open($1,$2,$3,$4)",
+        )
+        .bind(page)
+        .bind(only)
+        .bind(after.as_ref().map(|(organization, _)| organization.as_str()))
+        .bind(after.as_ref().map(|(_, id)| id.as_str()))
+        .fetch_all(pool)
+        .await
+        .map_err(|error| database(&error))?;
+        for (organization_id, run, kind) in &open {
+            // A policy run mirrors the evaluation runs once per pass; a purge goes on batch by batch.
+            let batches = if kind == "retention_purge" {
+                MAX_BATCHES_PER_TICK
+            } else {
+                1
+            };
+            for _ in 0..batches {
+                match step(pool, organization_id, run, STATUS_HISTORY_DAYS).await {
+                    Ok(state) => {
+                        steps += 1;
+                        if state != "running" {
+                            break;
+                        }
                     }
+                    Err(_) => break,
                 }
-                Err(_) => break,
             }
+        }
+        match open.last() {
+            Some((organization, run, _))
+                if open.len() >= usize::try_from(page).unwrap_or(usize::MAX) =>
+            {
+                after = Some((organization.clone(), run.clone()));
+            }
+            _ => break,
         }
     }
     Ok(TickReport { started, steps })

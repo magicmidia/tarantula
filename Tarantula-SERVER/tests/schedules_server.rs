@@ -1797,3 +1797,595 @@ async fn the_purge_of_a_suspended_organization_is_not_started_and_the_system_rou
         Some("42501")
     );
 }
+
+// =============================================================================================
+// Review of the Senior (migration 0301)
+// =============================================================================================
+
+impl Scene {
+    /// A new published revision of the policy (what the publication does), by a person.
+    async fn republish(&self, policy: &str, revision: i64) {
+        let mut tx = self.env.owner_as(&self.admin.id).await;
+        sqlx::query("INSERT INTO tarantula.policy_revisions(organization_id,policy_id,revision,status,canonical) SELECT organization_id,policy_id,$2,'draft',canonical FROM tarantula.policy_revisions WHERE policy_id=$1 AND revision=1")
+            .bind(policy)
+            .bind(revision)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE tarantula.policy_revisions SET status='published' WHERE policy_id=$1 AND revision=$2")
+            .bind(policy)
+            .bind(revision)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query("UPDATE tarantula.policy_state SET current_revision=$2 WHERE policy_id=$1")
+            .bind(policy)
+            .bind(revision)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    /// The schedule the policy keeps for itself.
+    async fn automatic_schedule(&self, policy: &str) -> Value {
+        let (_, _, listed) = self
+            .call(
+                "GET",
+                "schedules?kind=policy_evaluation",
+                &self.admin,
+                &[],
+                Value::Null,
+            )
+            .await;
+        listed["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|schedule| schedule["target"]["policy_id"] == json!(policy))
+            .cloned()
+            .expect("the automatic schedule of the policy")
+    }
+}
+
+/// A schedule of the SERVER in another organization, made as that organization's administrator would.
+async fn schedule_of(s: &Scene, org: &str, admin: &str) -> String {
+    let mut tx = s.env.owner_as(admin).await;
+    let id: String = sqlx::query_scalar("INSERT INTO tarantula.schedules(organization_id,kind,created_by) VALUES ($1,'policy_evaluation',$2) RETURNING id")
+        .bind(org)
+        .bind(admin)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO tarantula.schedule_revisions(organization_id,schedule_id,revision,name,state,cadence,interval_seconds,anchor_at,starts_at,authorized_by,authorized_at,authorized_until,changed_by) VALUES ($1,$2,1,'outra','active','interval',60,clock_timestamp(),clock_timestamp(),$3,clock_timestamp(),clock_timestamp()+interval '1 day',$3)")
+        .bind(org)
+        .bind(&id)
+        .bind(admin)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    id
+}
+
+#[tokio::test]
+async fn every_schedule_is_served_whatever_their_number_and_their_organization() {
+    let Some(s) = scene().await else { return };
+    // Three schedules here and one in a SECOND organization (made so that its id sorts after this one's: the
+    // organizations are told apart by the key, never by their order of arrival).
+    let first = s.server_schedule(None, 60).await;
+    let second = s.server_schedule(None, 60).await;
+    let third = s.server_schedule(None, 60).await;
+    let other_org = s.env.org("segunda").await;
+    let other_admin = s
+        .env
+        .person(
+            "segunda-admin",
+            Some((&other_org, "organization_administrator")),
+        )
+        .await;
+    let foreign = schedule_of(&s, &other_org, &other_admin.id).await;
+    let keys = vec![
+        (s.org.clone(), first.clone()),
+        (s.org.clone(), second.clone()),
+        (s.org.clone(), third.clone()),
+        (other_org.clone(), foreign.clone()),
+    ];
+    // The page of the database, one row at a time: walking by the key reaches every one of them, in order, once.
+    let mut walked: Vec<(String, String)> = Vec::new();
+    let mut after: Option<(String, String)> = None;
+    loop {
+        let mut tx = s.env.db.runtime.begin().await.unwrap();
+        let page: Vec<(String, String)> = sqlx::query_as("SELECT r_organization_id,r_schedule_id FROM tarantula.schedule_server_candidates(1,NULL,$1,$2)")
+            .bind(after.as_ref().map(|key| key.0.clone()))
+            .bind(after.as_ref().map(|key| key.1.clone()))
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+        let Some(next) = page.into_iter().next() else {
+            break;
+        };
+        walked.push(next.clone());
+        after = Some(next);
+    }
+    // (The order is the database's own collation: what matters here is that none is repeated or skipped.)
+    let unique: std::collections::BTreeSet<&(String, String)> = walked.iter().collect();
+    assert_eq!(unique.len(), walked.len(), "no key is read twice");
+    for key in &keys {
+        assert!(walked.contains(key), "{key:?} was never reached");
+    }
+    // The pass of the worker, with a page of ONE schedule: every due schedule of the organization starts.
+    for schedule in [&first, &second, &third] {
+        s.age(schedule, 3_600, false).await;
+    }
+    let report =
+        schedules_server::start_due_paged(&s.env.db.runtime, common::now() as i64, Some(&s.org), 1)
+            .await
+            .unwrap();
+    assert_eq!(report.started, 3, "{report:?}");
+    for schedule in [&first, &second, &third] {
+        assert_eq!(s.runs(schedule).await.len(), 1, "{schedule}");
+    }
+    // The control: a schedule that comes due later is served by the ordinary pass (the default page).
+    let more = s.server_schedule(None, 60).await;
+    s.age(&more, 3_600, false).await;
+    let report = s.tick().await;
+    assert!(report.started.started >= 1, "{report:?}");
+    assert_eq!(s.runs(&more).await.len(), 1);
+}
+
+#[tokio::test]
+async fn the_cursor_of_an_occurrence_is_served_by_an_index() {
+    let Some(s) = scene().await else { return };
+    let mut tx = s.env.owner().await;
+    let definition: String = sqlx::query_scalar("SELECT indexdef FROM pg_indexes WHERE schemaname='tarantula' AND indexname='schedule_server_runs_by_cursor'")
+        .fetch_one(&mut *tx)
+        .await
+        .expect("the index of the cursor exists");
+    assert!(
+        definition.contains("(schedule_id, revision, slot DESC)"),
+        "{definition}"
+    );
+    // The planner uses it for the very question the candidates ask (the table is tiny, so sequential scans are
+    // turned off to see which access path exists).
+    sqlx::query("SET LOCAL enable_seqscan = off")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let plan: Vec<String> = sqlx::query_scalar("EXPLAIN SELECT max(slot) FROM tarantula.schedule_server_runs WHERE schedule_id='x' AND revision=1")
+        .fetch_all(&mut *tx)
+        .await
+        .unwrap();
+    assert!(
+        plan.iter()
+            .any(|line| line.contains("schedule_server_runs_by_cursor")),
+        "{plan:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_history_of_the_executions_leaves_after_ninety_days_except_the_cursor() {
+    let Some(s) = scene().await else { return };
+    let _policy = s.policy("historia").await;
+    let schedule = s.server_schedule(None, 3_600).await;
+    let recent_schedule = s.server_schedule(None, 3_600).await;
+    // Three finished executions of one schedule 100 days ago (the latest of the three is the cursor), one of another
+    // finished yesterday, and an internal purge of 100 days ago. The items of each go with it.
+    let run_id = || format!("{}{}", common::random_hex(), &common::random_hex()[..8]);
+    let (old_a, old_b, cursor, recent, internal, recent_old) =
+        (run_id(), run_id(), run_id(), run_id(), run_id(), run_id());
+    {
+        let mut tx = s.env.owner().await;
+        for (id, schedule_id, slot, days) in [
+            (&old_a, Some(&schedule), 1_000_i64, 100_i32),
+            (&old_b, Some(&schedule), 2_000, 100),
+            (&cursor, Some(&schedule), 3_000, 100),
+            (&recent_old, Some(&recent_schedule), 500, 1),
+            (&recent, Some(&recent_schedule), 1_000, 1),
+        ] {
+            sqlx::query("INSERT INTO tarantula.schedule_server_runs(id,organization_id,kind,schedule_id,revision,slot,state,planned,done,started_at,finished_at) VALUES ($1,$2,'policy_evaluation',$3,1,$4,'completed',1,1,clock_timestamp()-make_interval(days=>$5::integer),clock_timestamp()-make_interval(days=>$5::integer))")
+                .bind(id)
+                .bind(&s.org)
+                .bind(schedule_id)
+                .bind(slot)
+                .bind(days)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        sqlx::query("INSERT INTO tarantula.schedule_server_runs(id,organization_id,kind,slot,state,started_at,finished_at) VALUES ($1,$2,'retention_purge',500,'completed',clock_timestamp()-interval '100 days',clock_timestamp()-interval '100 days')")
+            .bind(&internal)
+            .bind(&s.org)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        for id in [&old_a, &cursor, &recent] {
+            let policy_id: String = sqlx::query_scalar(
+                "SELECT id FROM tarantula.policies WHERE organization_id=$1 LIMIT 1",
+            )
+            .bind(&s.org)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+            sqlx::query("INSERT INTO tarantula.schedule_server_run_items(run_id,organization_id,policy_id,failure_code) VALUES ($1,$2,$3,'evaluation_not_requested')")
+                .bind(id)
+                .bind(&s.org)
+                .bind(policy_id)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+        }
+        tx.commit().await.unwrap();
+    }
+    // Nobody but the routine removes one: not the owner, with the setting or without it for an open run.
+    {
+        let mut tx = s.env.owner().await;
+        // (Row security out of the way, so that the trigger is what answers.)
+        sqlx::query("ALTER TABLE tarantula.schedule_server_runs NO FORCE ROW LEVEL SECURITY")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        let refused = sqlx::query("DELETE FROM tarantula.schedule_server_runs WHERE id=$1")
+            .bind(&old_a)
+            .execute(&mut *tx)
+            .await
+            .expect_err("a final execution is not removed outside the retention");
+        assert_eq!(
+            refused
+                .as_database_error()
+                .and_then(|db| db.code())
+                .as_deref(),
+            Some("42501")
+        );
+    }
+    s.tick().await;
+    let left = |id: &String| {
+        let id = id.clone();
+        let org = s.org.clone();
+        let s = &s;
+        async move {
+            count(
+                s,
+                "SELECT count(*) FROM tarantula.schedule_server_runs WHERE id=$1 AND organization_id=$2",
+                &[&id, &org],
+            )
+            .await
+        }
+    };
+    assert_eq!(
+        left(&old_a).await,
+        0,
+        "older than the retention, with a newer one after it"
+    );
+    assert_eq!(left(&old_b).await, 0);
+    assert_eq!(
+        left(&internal).await,
+        0,
+        "the internal purge of 100 days ago"
+    );
+    assert_eq!(
+        left(&cursor).await,
+        1,
+        "the latest of the revision stays: it is the cursor of the next occurrence"
+    );
+    assert_eq!(
+        left(&recent).await,
+        1,
+        "a recent execution stays (the control)"
+    );
+    assert_eq!(
+        left(&recent_old).await,
+        1,
+        "a recent execution that is not the latest stays too: only the age decides"
+    );
+    assert_eq!(
+        count(&s, "SELECT count(*) FROM tarantula.schedule_server_run_items WHERE run_id=ANY(string_to_array($1,','))", &[&format!("{old_a},{cursor}")]).await,
+        1,
+        "the items go with their execution and only with it"
+    );
+}
+
+#[tokio::test]
+async fn the_automatic_schedule_of_a_policy_is_the_policys_and_a_pause_by_a_person_stays() {
+    let Some(s) = scene().await else { return };
+    let policy = s.policy("dela").await;
+    let automatic = s.automatic_schedule(&policy).await;
+    let id = automatic["id"].as_str().unwrap().to_owned();
+    assert_eq!(automatic["managed_by"], "policy");
+    // Nobody changes it by hand, nor removes it (the control is a schedule of the same kind that is not the policy's).
+    let (status, body) = s
+        .act("PUT", &id, "", 1, server_body(Some(&policy), 7_200))
+        .await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "managed_by_policy");
+    let (status, body) = s.act("DELETE", &id, "", 1, Value::Null).await;
+    assert_eq!(status, StatusCode::CONFLICT, "{body}");
+    assert_eq!(body["code"], "managed_by_policy");
+    let manual = s.server_schedule(Some(&policy), 7_200).await;
+    let (status, body) = s
+        .act("PUT", &manual, "", 1, server_body(Some(&policy), 3_600))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let (status, body) = s.act("DELETE", &manual, "", 2, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    // A person pauses it (allowed) ...
+    let (status, paused) = s.act("POST", &id, "/pause", 1, Value::Null).await;
+    assert_eq!(status, StatusCode::OK, "{paused}");
+    assert_eq!(paused["state"], "paused");
+    let until_then = paused["authorization"]["authorized_until_unix_seconds"]
+        .as_i64()
+        .unwrap();
+    // ... the republication renews the authorization but does not wake it up.
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    s.republish(&policy, 2).await;
+    let renewed = s.get(&id).await;
+    assert_eq!(renewed["revision"], 3);
+    assert_eq!(
+        renewed["state"], "paused",
+        "a pause is the person's, not the publication's"
+    );
+    assert!(
+        renewed["authorization"]["authorized_until_unix_seconds"]
+            .as_i64()
+            .unwrap()
+            > until_then,
+        "the authorization is renewed"
+    );
+    // Retiring the policy removes it, paused or not.
+    {
+        let mut tx = s.env.owner_as(&s.admin.id).await;
+        sqlx::query("UPDATE tarantula.policy_state SET status='retired',retired_at=clock_timestamp(),retired_by=$2 WHERE policy_id=$1")
+            .bind(&policy)
+            .bind(&s.admin.id)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+    let gone = s.get(&id).await;
+    assert_eq!(gone["state"], "removed");
+    // The control of the whole: an automatic schedule that nobody paused is woken... no, it was never asleep; a
+    // republication of a policy whose schedule is active leaves it active.
+    let live = s.policy("viva2").await;
+    let live_schedule = s.automatic_schedule(&live).await;
+    s.republish(&live, 2).await;
+    assert_eq!(
+        s.get(live_schedule["id"].as_str().unwrap()).await["state"],
+        "active"
+    );
+}
+
+#[tokio::test]
+async fn an_evaluation_that_was_cancelled_did_not_conclude_and_one_execution_never_cancels_anothers_run()
+ {
+    let Some(s) = scene().await else { return };
+    // (a) Two schedules wait for the SAME evaluation run (one open run per policy and revision): cancelling the
+    // first execution leaves the evaluation alone, the second still needs it.
+    let policy = s.policy("compartilhada2").await;
+    s.close_publication_run(&policy).await;
+    let a = s.server_schedule(Some(&policy), 60).await;
+    let b = s.server_schedule(Some(&policy), 60).await;
+    for schedule in [&a, &b] {
+        s.age(schedule, 3_600, false).await;
+    }
+    s.tick().await;
+    let (run_a, run_b) = (
+        s.runs(&a).await[0].id.clone(),
+        s.runs(&b).await[0].id.clone(),
+    );
+    let evaluations: Vec<String> = {
+        let mut tx = s.env.owner().await;
+        sqlx::query_scalar("SELECT id FROM tarantula.evaluation_runs WHERE policy_id=$1 AND trigger='schedule' AND status='pending'")
+            .bind(&policy)
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap()
+    };
+    assert_eq!(
+        evaluations.len(),
+        1,
+        "one open run per policy and revision, shared"
+    );
+    let (status, body) = s.cancel(&s.admin, &a, &run_a).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let status_of_evaluation = |id: String| {
+        let s = &s;
+        async move {
+            let mut tx = s.env.owner().await;
+            sqlx::query_scalar::<_, String>(
+                "SELECT status FROM tarantula.evaluation_runs WHERE id=$1",
+            )
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(
+        status_of_evaluation(evaluations[0].clone()).await,
+        "pending",
+        "the other execution still waits for it"
+    );
+    // It ends for both when it ends: the cancelled one as cancelled, the other as completed.
+    s.finish_evaluations(&policy).await;
+    s.tick().await;
+    let runs_a = s.runs(&a).await;
+    let runs_b = s.runs(&b).await;
+    assert_eq!(runs_a[0].state, "cancelled", "{runs_a:?}");
+    assert_eq!(
+        (runs_b[0].state.as_str(), runs_b[0].done),
+        ("completed", 1),
+        "{runs_b:?} {run_b}"
+    );
+    // The control: when NO other open execution waits for it, cancelling does stop it.
+    let lone = s.policy("sozinha").await;
+    s.close_publication_run(&lone).await;
+    let c = s.server_schedule(Some(&lone), 60).await;
+    s.age(&c, 3_600, false).await;
+    s.tick().await;
+    let run_c = s.runs(&c).await[0].id.clone();
+    assert_eq!(s.cancel(&s.admin, &c, &run_c).await.0, StatusCode::OK);
+    let evaluation_c: String = {
+        let mut tx = s.env.owner().await;
+        sqlx::query_scalar("SELECT status FROM tarantula.evaluation_runs WHERE policy_id=$1 AND trigger='schedule' ORDER BY created_at DESC LIMIT 1")
+            .bind(&lone)
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap()
+    };
+    assert_eq!(evaluation_c, "cancelled");
+
+    // (b) The evaluation is cancelled by something else (a newer revision of the policy): the execution did not
+    // conclude, it ends FAILED, not completed.
+    let swapped = s.policy("trocada").await;
+    s.close_publication_run(&swapped).await;
+    let d = s.server_schedule(Some(&swapped), 60).await;
+    s.age(&d, 3_600, false).await;
+    s.tick().await;
+    assert_eq!(s.runs(&d).await[0].state, "running");
+    s.republish(&swapped, 2).await;
+    s.tick().await;
+    let end = &s.runs(&d).await[0];
+    assert_eq!(
+        (end.state.as_str(), end.planned, end.done, end.failed),
+        ("failed", 1, 0, 1),
+        "{end:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_verdict_of_a_window_is_an_error_when_the_asset_cannot_be_read() {
+    let Some(s) = scene().await else { return };
+    let asset = s.env.asset_with_ip(&s.org).await;
+    let at = common::now() as i64;
+    // In the context of the organization: a verdict ("no window applies": the concept is inactive).
+    let mut tx = s.env.runtime_tx(&s.admin, false, &s.org).await;
+    let own = tarantula_server::change_windows::coverage(&mut tx, &s.org, &asset, at)
+        .await
+        .expect("a member reads its own asset");
+    assert!(!own.applicable());
+    drop(tx);
+    // The asset of an organization the context does not see, a deleted one and one that does not exist: an
+    // ERROR, never an empty verdict.
+    let other_org = s.env.org("alheia").await;
+    let outsider = s
+        .env
+        .person("alheio", Some((&other_org, "organization_administrator")))
+        .await;
+    let deleted = s.env.deleted_asset(&s.org, &s.admin.id, 1).await;
+    for (who, org, asset) in [
+        (&outsider, &other_org, asset.clone()),
+        (&s.admin, &s.org, deleted),
+        (&s.admin, &s.org, "no-such-asset".to_owned()),
+    ] {
+        let mut tx = s.env.runtime_tx(who, false, org).await;
+        let found = tarantula_server::change_windows::coverage(&mut tx, org, &asset, at).await;
+        assert_eq!(
+            found,
+            Err(tarantula_server::change_windows::CoverageError::AssetNotVisible),
+            "{org} {asset}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_publication_that_could_not_renew_its_schedule_says_so() {
+    let Some(s) = scene().await else { return };
+    let policy = s.policy("renova").await;
+    assert!(
+        s.audit_of("schedule.policy_sync_failed").await.is_empty(),
+        "the control: a sync that works leaves no failure"
+    );
+    {
+        let mut tx = s.env.owner().await;
+        sqlx::query("CREATE FUNCTION tarantula.refuse_sync() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused'; END $$")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE TRIGGER zz_refuse_sync BEFORE INSERT ON tarantula.schedule_revisions FOR EACH ROW WHEN (NEW.organization_id = '{}') EXECUTE FUNCTION tarantula.refuse_sync()",
+            s.org
+        )))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+        tx.commit().await.unwrap();
+    }
+    s.republish(&policy, 2).await;
+    let published: i64 = count(
+        &s,
+        "SELECT count(*) FROM tarantula.policy_state WHERE policy_id=$1 AND current_revision=2",
+        &[&policy],
+    )
+    .await;
+    assert_eq!(published, 1, "the publication is not undone");
+    let traces = s.audit_of("schedule.policy_sync_failed").await;
+    assert_eq!(traces.len(), 1, "{traces:?}");
+    assert_eq!(traces[0]["policy_id"], json!(policy));
+    assert_eq!(
+        traces[0]["reason"], "P0001",
+        "the SQLSTATE and nothing else of the error"
+    );
+    {
+        let mut tx = s.env.owner().await;
+        sqlx::query("DROP TRIGGER zz_refuse_sync ON tarantula.schedule_revisions")
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn the_purge_of_the_events_is_called_by_the_step_and_a_day_with_a_purge_is_not_asked_again() {
+    let Some(s) = scene().await else { return };
+    // The runtime has no direct EXECUTE on the purge of the events (only the step, a definer, calls it).
+    let mut tx = s.env.db.runtime.begin().await.unwrap();
+    sqlx::query("SELECT set_config('tarantula.organization_id',$1,true)")
+        .bind(&s.org)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let refused =
+        sqlx::query("SELECT * FROM tarantula.agent_status_history_purge($1,90,10,NULL,NULL)")
+            .bind(&s.org)
+            .execute(&mut *tx)
+            .await
+            .expect_err("no direct EXECUTE");
+    assert_eq!(
+        refused
+            .as_database_error()
+            .and_then(|db| db.code())
+            .as_deref(),
+        Some("42501")
+    );
+    drop(tx);
+    // The organizations without a purge of the day: this one is listed until its purge exists, and not after.
+    let day = (common::now() as i64 / 86_400) * 86_400;
+    let listed = |day: i64| {
+        let s = &s;
+        async move {
+            let mut tx = s.env.db.runtime.begin().await.unwrap();
+            let found: Vec<String> = sqlx::query_scalar(
+                "SELECT r_organization_id FROM tarantula.schedule_server_organizations($1,$2)",
+            )
+            .bind(&s.org)
+            .bind(day)
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap();
+            found
+        }
+    };
+    assert_eq!(listed(day).await, vec![s.org.clone()]);
+    s.tick().await;
+    assert!(
+        listed(day).await.is_empty(),
+        "today's purge exists: it is not asked again"
+    );
+    assert_eq!(
+        listed(day - 86_400).await,
+        vec![s.org.clone()],
+        "the control: yesterday's does not"
+    );
+}
