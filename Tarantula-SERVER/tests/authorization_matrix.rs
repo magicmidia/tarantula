@@ -408,9 +408,18 @@ enum Endpoint {
     ListPolicyExceptions,
     CreatePolicyException,
     RevokePolicyException,
+    /// 04-T3: the compliance results. Every member reads; nothing here writes.
+    ListAssetCompliance,
+    ListPolicyResults,
+    GetComplianceSummary,
+    ListComplianceChanges,
 }
 
 const ENDPOINTS: &[Endpoint] = &[
+    Endpoint::ListAssetCompliance,
+    Endpoint::ListPolicyResults,
+    Endpoint::GetComplianceSummary,
+    Endpoint::ListComplianceChanges,
     Endpoint::ListPolicies,
     Endpoint::CreatePolicy,
     Endpoint::GetPolicy,
@@ -635,7 +644,11 @@ impl Endpoint {
             | Self::ListPolicyRevisions
             | Self::GetPolicyRevision
             | Self::DiffPolicyRevisions
-            | Self::ListPolicyExceptions => Capability::PolicyRead,
+            | Self::ListPolicyExceptions
+            | Self::ListAssetCompliance
+            | Self::ListPolicyResults
+            | Self::GetComplianceSummary
+            | Self::ListComplianceChanges => Capability::PolicyRead,
             Self::CreatePolicy
             | Self::SavePolicyDraft
             | Self::RestorePolicyDraft
@@ -1397,6 +1410,45 @@ async fn call_for(world: &World, endpoint: Endpoint, org: &str) -> Call {
                 body: json!({"telnet_enabled": true}),
             }
         }
+        Endpoint::ListAssetCompliance => {
+            let asset = env.asset(org, "active", &[]).await;
+            Call {
+                method: "GET",
+                uri: format!("{base}/assets/{asset}/compliance"),
+                headers: vec![],
+                body: Value::Null,
+            }
+        }
+        Endpoint::ListPolicyResults => {
+            let name = policies_support::unique_name("m");
+            let id = policies_support::make(
+                env,
+                org,
+                &world.grantors[org],
+                &name,
+                policies_support::Seed::Published,
+            )
+            .await;
+            Call {
+                method: "GET",
+                uri: format!("{base}/policies/{id}/results"),
+                headers: vec![],
+                body: Value::Null,
+            }
+        }
+        Endpoint::GetComplianceSummary | Endpoint::ListComplianceChanges => Call {
+            method: "GET",
+            uri: format!(
+                "{base}/compliance/{}",
+                if matches!(endpoint, Endpoint::GetComplianceSummary) {
+                    "summary"
+                } else {
+                    "changes"
+                }
+            ),
+            headers: vec![],
+            body: Value::Null,
+        },
         Endpoint::ListAssetVersions
         | Endpoint::GetAssetConfiguration
         | Endpoint::ListAssetFacts => {

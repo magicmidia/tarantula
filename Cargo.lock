@@ -3252,6 +3252,7 @@ version = "0.1.0"
 dependencies = [
  "prost",
  "protoc-bin-vendored",
+ "regex",
  "ring",
  "serde",
  "serde_json",
