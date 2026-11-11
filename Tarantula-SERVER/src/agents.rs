@@ -12,6 +12,7 @@ use crate::agent_lifecycle::{
     GrantedSession, RenewalDenial, RenewalError, RenewingSession, SessionStart, SessionState,
     begin_session, consume_binding_grant, diagnose_session, end_session, renew_certificate,
 };
+use crate::agent_logs;
 use crate::artifact_service::{ArtifactGrpc, ArtifactUploads};
 use crate::artifacts::{ArtifactError, ArtifactStore, MAX_EVENT_PAYLOAD_BYTES};
 use crate::credential_delivery::{
@@ -52,18 +53,21 @@ use tonic::{
 };
 use zeroize::Zeroizing;
 
-const PROTOCOL_MAJOR: u32 = 1;
+pub(crate) const PROTOCOL_MAJOR: u32 = 1;
 /// 1.1: renovacao do certificado na sessao e rejeicoes tipadas (aditivo sobre 1.0).
 /// 1.2: entrega de credenciais (`CredentialRequest`/`CredentialBundle`/`CredentialAck`, 03-T10).
 /// 1.3: pacote de operacao assinado, um `ServerFrame` por organizacao logo apos `SessionAccepted`, e
 /// `PackageAck` (02-T13).
 /// 1.4: jobs de coleta (`JobPoll`/`JobStart`/`JobProgress`/`JobFinish`, bilhetes de artefato; 03-T13).
-const PROTOCOL_MINOR: u32 = 4;
+pub(crate) const PROTOCOL_MINOR: u32 = 4;
 /// Primeira versao menor com jobs.
 const JOBS_MIN_MINOR: u32 = 4;
 /// Quadros de job por sessao: cada `JobPoll` custa uma transacao e, no maximo, o despacho de varios
 /// jobs; acima disso o SERVER responde "tente depois" sem consultar nada.
 const MAX_JOB_FRAMES: u32 = 4_096;
+/// `LogBatch` frames served per session (04-T11): each one costs a transaction even when the database
+/// refuses it, so a session that goes beyond is ignored (best effort: the AGENT loses logs, never data).
+const MAX_LOG_FRAMES: u32 = 1_024;
 const MAX_PENDING_REFS: usize = 10_000;
 const MAX_FRAME_BYTES: usize = 2 * 1024 * 1024;
 const OUTBOUND_CAPACITY: usize = 32;
@@ -145,6 +149,7 @@ struct SessionContext {
     package_acks: std::sync::Mutex<HashSet<(Vec<u8>, u64)>>,
     /// Quadros de job desta sessao (03-T13).
     job_frames: AtomicU32,
+    log_frames: AtomicU32,
 }
 
 /// Recusas de renovacao toleradas por sessao (cada pedido recusado ainda custa uma assinatura).
@@ -264,6 +269,7 @@ impl agent_session_server::AgentSession for AgentSessionService {
             credentials_requested: AtomicU32::new(0),
             package_acks: std::sync::Mutex::new(HashSet::new()),
             job_frames: AtomicU32::new(0),
+            log_frames: AtomicU32::new(0),
         };
         tokio::spawn(async move {
             // Each package in its own frame, right after `Accepted` (the AGENT reads exactly
@@ -462,6 +468,7 @@ impl SessionContext {
             }
             Some(agent_frame::Body::CredentialAck(ack)) => self.credential_ack_step(ack).await,
             Some(agent_frame::Body::PackageAck(ack)) => self.package_ack_step(ack).await,
+            Some(agent_frame::Body::LogBatch(batch)) => self.log_step(batch).await,
             Some(
                 body @ (agent_frame::Body::JobPoll(_)
                 | agent_frame::Body::JobStart(_)
@@ -934,6 +941,34 @@ impl SessionContext {
             }
             _ => Step::Reply(Err(Status::invalid_argument("not a job frame"))),
         }
+    }
+}
+
+/// `LogBatch` (v1.4, 04-T11): the AGENT's own structured log, best effort. There is NO reply (a refused,
+/// rate-limited or lost batch is counted in the database, and the AGENT does not resend what it lost);
+/// the organization of the frame is validated against the binding by the database, like every frame.
+impl SessionContext {
+    async fn log_step(&self, batch: tarantula_contracts::agent_session::LogBatch) -> Step {
+        if self.negotiated_minor < tarantula_contracts::agent_log::MIN_PROTOCOL_MINOR {
+            return Step::Reply(Err(Status::invalid_argument(
+                "log batches need protocol 1.4",
+            )));
+        }
+        if self.log_frames.fetch_add(1, Ordering::SeqCst) >= MAX_LOG_FRAMES {
+            return Step::Continue;
+        }
+        let (Ok(organization), Ok(epoch)) = (
+            validate_organization_id(&batch.organization_id),
+            i64::try_from(self.epoch),
+        ) else {
+            return Step::Continue;
+        };
+        let session = AgentSession {
+            agent_id: &self.agent_id,
+            epoch,
+        };
+        let _ = agent_logs::ingest(&self.database, &session, organization, &batch.payload).await;
+        Step::Continue
     }
 }
 

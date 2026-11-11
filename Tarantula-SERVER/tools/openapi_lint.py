@@ -410,11 +410,13 @@ def _schema_json(doc, resposta):
 
 
 def _schema_csv(doc, resposta):
-    """Schema de um corpo text/csv (a exportação de ativos, 01R-T8): isenta a RES-02."""
+    """Schema de um corpo text/csv (a exportação de ativos, 01R-T8) ou NDJSON (o download do log do AGENT,
+    04-T11): isenta a RES-02."""
     r = _resolver(doc, resposta)
     if not isinstance(r, dict):
         return None
-    return ((r.get("content") or {}).get("text/csv") or {}).get("schema")
+    conteudo = r.get("content") or {}
+    return (conteudo.get("text/csv") or conteudo.get("application/x-ndjson") or {}).get("schema")
 
 
 def _tem_campo(doc, schema, campo, prof=0):

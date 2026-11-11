@@ -10,6 +10,7 @@ pub mod instance_lock;
 pub mod jobs;
 pub mod key_provider;
 pub mod log;
+pub mod log_shipper;
 pub mod nts_time;
 pub mod package;
 pub mod renewal;

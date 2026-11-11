@@ -2640,6 +2640,189 @@ paths:
         '403': { $ref: '#/components/responses/Problem' }
         '404': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/agents/{agentId}/logs:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: agentId, in: path, required: true, schema: { type: string, pattern: '^[0-9a-fA-F]{32}$' } }
+    get:
+      operationId: getAgentLogs
+      summary: Read the structured log an AGENT sent (04-T11)
+      description: >-
+        `agent_log.read`: administrators and operators of an active organization (a reader gets `403`),
+        and the global administrator, who may read a suspended organization; without a vinculo that
+        reading leaves `agent_log.listed` in the audit trail (DEC-105). Order of the answers: `401`,
+        the organization (`404`), the capability (`403`), the AGENT (`404`: an AGENT bound only to
+        another organization is a missing one), then the query (`400`) and the rate (`429`). The log is
+        STRUCTURED with a closed vocabulary (a stable `code`, a `component`, a few short scalar
+        `fields`), sanitized by the AGENT and again by the SERVER: it never carries a secret, a
+        configuration or the output of equipment. Entries come in the order of receipt, by the CENTRAL
+        instant (`received_at_unix_seconds`); what the AGENT's own clock said
+        (`observed_at_unix_seconds`) is evidence only. Retention is 30 days (P-46). `after` is the opaque
+        position returned as `next_cursor` (more pages of the same query) or as `cursor` (where the live
+        view continues: poll it every 2 s); a value that is not a cursor is `400`, one beyond the newest
+        entry is an empty page. An answer that caught up (no `next_cursor`) is followed by `429` with
+        `Retry-After: 1` for another request of the same session and AGENT within a second.
+        `counters` is what the screen shows about what was not kept: `dropped` by the AGENT (ring or rate),
+        `rejected_batches` by the SERVER and `evicted` by the ceiling of 200 000 rows per organization and AGENT.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: level, in: query, required: false, schema: { type: string, enum: [error, warn, info] } }
+        - { name: component, in: query, required: false, schema: { type: string, enum: [session, collector, scheduler, vault, storage, time, package, change] } }
+        - { name: code, in: query, required: false, schema: { type: string, minLength: 1, maxLength: 48 } }
+        - { name: since, in: query, required: false, description: Inclusive start by the central instant (Unix seconds)., schema: { type: integer, minimum: 0, maximum: 4102444800 } }
+        - { name: until, in: query, required: false, description: Exclusive end by the central instant; not after `since` is `400`., schema: { type: integer, minimum: 0, maximum: 4102444800 } }
+        - { name: after, in: query, required: false, schema: { type: string, maxLength: 64 } }
+        - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 200, default: 50 } }
+      responses:
+        '200':
+          description: Entries, the position for more pages and for the live view, and the counters.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AgentLogPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '429': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/agents/{agentId}/logs/download:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: agentId, in: path, required: true, schema: { type: string, pattern: '^[0-9a-fA-F]{32}$' } }
+    get:
+      operationId: downloadAgentLogs
+      summary: Download the log of an AGENT as NDJSON (04-T11)
+      description: >-
+        Same visibility and order of answers as `getAgentLogs`. One JSON entry per line, in the order of
+        receipt, for a range of at most 7 days (`since` and `until`, by the central instant; by default
+        the last 24 hours) and at most 10 MiB: more than either is `413 range_too_large` and nothing is cut
+        in silence. Every download is audited (`agent_logs.downloaded`, with the AGENT, the range and the
+        size, never the content).
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: level, in: query, required: false, schema: { type: string, enum: [error, warn, info] } }
+        - { name: component, in: query, required: false, schema: { type: string, enum: [session, collector, scheduler, vault, storage, time, package, change] } }
+        - { name: code, in: query, required: false, schema: { type: string, minLength: 1, maxLength: 48 } }
+        - { name: since, in: query, required: false, schema: { type: integer, minimum: 0, maximum: 4102444800 } }
+        - { name: until, in: query, required: false, schema: { type: integer, minimum: 0, maximum: 4102444800 } }
+      responses:
+        '200':
+          description: The entries, one per line, as an attachment (`Content-Disposition`).
+          content:
+            application/x-ndjson:
+              schema: { $ref: '#/components/schemas/AgentLogEntry' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/problem-reports:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listProblemReports
+      summary: List the problem reports you may read (04-T11)
+      description: >-
+        `problem_report.create` (administrators and operators) lists THE OWN reports; whoever also holds
+        `problem_report.read_all` (administrators) lists everybody's in the organization. Newest first, keyset
+        cursor. A report lives 24 hours by the central clock and an organization keeps 200: older ones are not listed.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
+      responses:
+        '200':
+          description: Reports and optional next-page cursor.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProblemReportPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: createProblemReport
+      summary: Generate a sanitized diagnostic package (04-T11)
+      description: >-
+        `problem_report.create` (administrators and operators); an active organization (a suspended one is
+        `403`, the global administrator included). The package is JSON `tarantula.problem-report/v1`, at most 1 MiB,
+        built from the state of THIS organization: versions of the SERVER and of the protocol, what the chosen AGENT
+        reported about itself, the readiness of the database, counts of jobs by state, the counters and the newest 200
+        entries of the log of the chosen AGENT (already sanitized), and the screen and the description the person
+        wrote. It NEVER holds the configuration of equipment, commands, evidence, secrets, certificates, the addresses of
+        assets (only ids), the e-mails or logins of other users or content hashes; what is not available yet (open alert
+        codes, effective thresholds) is listed under `omitted`. A description (at most 2 000 characters) that looks like
+        it holds a secret is `400` with `errors.description = secret_suspected`: the person edits it. The same
+        `Idempotency-Key` with the same content answers the same report (`409` with another content). Audited
+        (`problem_report.created`, with the id and the size). The package is ready when the answer comes
+        (`state` is `ready`); the optional webhook destination is not available yet.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ProblemReportRequest' }
+      responses:
+        '202':
+          description: The report (ready for download for 24 hours).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProblemReport' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/problem-reports/{reportId}:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: reportId, in: path, required: true, schema: { type: string, maxLength: 64 } }
+    get:
+      operationId: getProblemReport
+      summary: The state of one problem report (04-T11)
+      description: >-
+        The author reads their own report; whoever holds `problem_report.read_all` reads any of the organization.
+        A report that is not yours, that expired or that does not exist is the same `404`, so its existence is not told.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The report.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProblemReport' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/problem-reports/{reportId}/download:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: reportId, in: path, required: true, schema: { type: string, maxLength: 64 } }
+    get:
+      operationId: downloadProblemReport
+      summary: Download the package of a problem report (04-T11)
+      description: >-
+        Same visibility as `getProblemReport`. Audited (`problem_report.downloaded`, with the id, the size and
+        `via`: `author` or `read_all`).
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The package, as an attachment (`Content-Disposition`).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ProblemReportPackage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
   /organizations/{organizationId}/audit-events:
     parameters:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
@@ -5913,6 +6096,71 @@ components:
       properties:
         data: { type: array, maxItems: 1, items: { $ref: '#/components/schemas/AgentBinding' } }
         next_cursor: { type: 'null' }
+    AgentLogEntry:
+      type: object
+      required: [id, received_at_unix_seconds, observed_at_unix_seconds, level, component, code, fields]
+      properties:
+        id: { type: string, description: Opaque position of the entry in the order of receipt. }
+        received_at_unix_seconds: { type: integer }
+        observed_at_unix_seconds: { type: [integer, 'null'], description: What the AGENT's clock said; evidence only. }
+        level: { type: string, enum: [error, warn, info] }
+        component: { type: string, enum: [session, collector, scheduler, vault, storage, time, package, change] }
+        code: { type: string, maxLength: 48, description: 'A stable code of the catalog of the AGENT, or `unknown`.' }
+        fields: { type: object, maxProperties: 8, additionalProperties: { type: string, maxLength: 64 } }
+    AgentLogCounters:
+      type: object
+      required: [stored, dropped, rejected_batches, evicted, last_batch_at_unix_seconds]
+      properties:
+        stored: { type: integer }
+        dropped: { type: integer, description: Entries the AGENT dropped (ring full or rate) as it reported them. }
+        rejected_batches: { type: integer }
+        evicted: { type: integer, description: Entries that fell to the ceiling of 200 000 per organization and AGENT. }
+        last_batch_at_unix_seconds: { type: [integer, 'null'] }
+    AgentLogPage:
+      type: object
+      required: [data, next_cursor, cursor, counters]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/AgentLogEntry' } }
+        next_cursor: { type: [string, 'null'], description: More pages of the same query; pass it as `after`. }
+        cursor: { type: [string, 'null'], description: Where the live view continues. }
+        counters: { $ref: '#/components/schemas/AgentLogCounters' }
+    ProblemReportRequest:
+      type: object
+      additionalProperties: false
+      required: [screen]
+      properties:
+        agent_id: { type: string, pattern: '^[0-9a-fA-F]{32}$', description: An AGENT bound to the organization whose log goes into the package. }
+        screen: { type: string, minLength: 1, maxLength: 64, pattern: '^[A-Za-z0-9_./-]+$' }
+        description: { type: string, maxLength: 2000 }
+    ProblemReport:
+      type: object
+      required: [id, state, created_at_unix_seconds, expires_at_unix_seconds, size_bytes, agent_id, mine]
+      properties:
+        id: { type: string }
+        state: { type: string, enum: [ready] }
+        created_at_unix_seconds: { type: integer }
+        expires_at_unix_seconds: { type: integer }
+        size_bytes: { type: integer, maximum: 1048576 }
+        agent_id: { type: [string, 'null'] }
+        mine: { type: boolean }
+    ProblemReportPage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/ProblemReport' } }
+        next_cursor: { type: [string, 'null'] }
+    ProblemReportPackage:
+      type: object
+      required: [schema, generated_at_unix_seconds, versions, readiness, jobs_by_state, agent, report, omitted]
+      properties:
+        schema: { type: string, enum: [tarantula.problem-report/v1] }
+        generated_at_unix_seconds: { type: integer }
+        versions: { type: object }
+        readiness: { type: object }
+        jobs_by_state: { type: object, additionalProperties: { type: integer } }
+        agent: { type: [object, 'null'], description: 'The chosen AGENT, its log counters and the newest 200 sanitized entries.' }
+        report: { type: object, description: The screen and the description the person wrote. }
+        omitted: { type: array, items: { type: object } }
     Problem:
       type: object
       required: [type, title, status, detail, code]

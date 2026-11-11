@@ -153,6 +153,8 @@ const DETAIL_KEYS: &[&str] = &[
     "purpose",
     // account.recovery_denied, password_change.denied_*
     "reason",
+    // problem_report.created, problem_report.downloaded
+    "report_id",
     // diff.compared
     "representation",
     // model.evidence_attached
@@ -181,6 +183,8 @@ const DETAIL_KEYS: &[&str] = &[
     "sequence",
     // auth.session_revoked, user.session_revoked
     "session_id",
+    // agent_logs.downloaded
+    "since_unix_seconds",
     // site.*
     "site_id",
     // membership.updated, organization.status_changed, status_schedule
@@ -195,7 +199,7 @@ const DETAIL_KEYS: &[&str] = &[
     "trigger",
     // alert_settings.updated
     "types",
-    // alert.silenced
+    // alert.silenced, agent_logs.downloaded
     "until_unix_seconds",
     // membership.*, user.*, operator_grant.*, account.recovered_*
     "user_id",
@@ -209,6 +213,8 @@ const DETAIL_KEYS: &[&str] = &[
     "version_id",
     // retention.purged, retention.run_requested
     "versions",
+    // problem_report.downloaded (the author, or whoever holds problem_report.read_all)
+    "via",
 ];
 
 /// A value that is safe to show: a scalar, or a short list of short scalars. Objects and long text

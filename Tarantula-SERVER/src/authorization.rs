@@ -167,6 +167,14 @@ pub enum Capability, name {
     /// Turning alert types on or off and moving their thresholds inside the limits of each type
     /// (04-T8, P-45): administrators only.
     AlertConfigManage => "alert_config.manage",
+    /// Reading the structured log an AGENT of the organization sent, and downloading it (04-T11, P-46):
+    /// administrators and operators (Pergunta 9, provisional); a reader does not.
+    AgentLogRead => "agent_log.read",
+    /// Generating a problem report (the sanitized diagnostic package) and reading, and downloading, the
+    /// ones the person made (04-T11): administrators and operators.
+    ProblemReportCreate => "problem_report.create",
+    /// Reading the problem reports of everybody in the organization: administrators only.
+    ProblemReportReadAll => "problem_report.read_all",
 }
 }
 
@@ -264,9 +272,15 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
             | GitExportManage
             | ScheduleManage
             | AlertAcknowledge
-            | AlertConfigManage,
+            | AlertConfigManage
+            | AgentLogRead
+            | ProblemReportCreate
+            | ProblemReportReadAll,
         )
-        | (Operator, AssetCreate | AssetUpdate | AlertAcknowledge) => RoleRule::Allowed,
+        | (
+            Operator,
+            AssetCreate | AssetUpdate | AlertAcknowledge | AgentLogRead | ProblemReportCreate,
+        ) => RoleRule::Allowed,
         (Operator, AssetDelete | AssetRestore) => {
             RoleRule::NeedsGrant(GrantCapability::AssetDelete)
         }
@@ -321,7 +335,10 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
             | TerminalOpen
             | ChangeApply
             | AlertAcknowledge
-            | AlertConfigManage,
+            | AlertConfigManage
+            | AgentLogRead
+            | ProblemReportCreate
+            | ProblemReportReadAll,
         )
         | (
             Operator,
@@ -346,7 +363,8 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
             | GitExportRead
             | GitExportManage
             | ScheduleManage
-            | AlertConfigManage,
+            | AlertConfigManage
+            | ProblemReportReadAll,
         )
         | (OrganizationAdministrator, OrganizationManage) => RoleRule::Denied,
     }

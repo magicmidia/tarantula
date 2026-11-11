@@ -113,6 +113,11 @@ fn label(capability: Capability) -> &'static str {
             "Reconhecer, silenciar e resolver à mão alertas (silêncio de operador até 7 dias)"
         }
         Capability::AlertConfigManage => "Configurar tipos e limiares de alerta",
+        Capability::AgentLogRead => "Consultar e baixar os logs dos AGENTs",
+        Capability::ProblemReportCreate => "Gerar e baixar o próprio relatório de problema",
+        Capability::ProblemReportReadAll => {
+            "Consultar e baixar os relatórios de problema de todos da organização"
+        }
     }
 }
 

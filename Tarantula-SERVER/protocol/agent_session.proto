@@ -28,6 +28,9 @@ message AgentFrame {
     // 03-T14 (still protocol 1.4, unreleased): the AGENT reports an occurrence of a schedule it executed
     // from its signed package, possibly while the SERVER was absent. Numbers from 40.
     ScheduleOccurrenceClaim schedule_claim = 40;
+    // 04-T11 (still protocol 1.4, unreleased): a best-effort batch of the AGENT's own structured log, with no
+    // reply (the SERVER is idempotent by batch id; what is lost is not resent). Numbers from 60.
+    LogBatch log_batch = 60;
   }
 }
 
@@ -450,4 +453,12 @@ message ScheduleOccurrenceClaim {
   string asset_id = 5;
   int64 scheduled_at_unix_seconds = 6; // The slot (UTC).
   uint64 absorbed = 7; // Earlier slots coalesced into this execution.
+}
+
+// 04-T11. A batch of the AGENT's log for ONE organization of the session (best effort, no reply). `payload` is
+// TARANTULA_AGENT_LOG_V1 + JSON (tarantula-contracts, agent_log): a closed vocabulary, at most 200 entries and
+// 48 KiB. The SERVER checks the whole batch again; an entry of another organization refuses it.
+message LogBatch {
+  bytes organization_id = 1;
+  bytes payload = 2;
 }

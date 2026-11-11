@@ -3,7 +3,7 @@
 pub struct AgentFrame {
     #[prost(
         oneof = "agent_frame::Body",
-        tags = "1, 2, 3, 4, 5, 6, 7, 20, 21, 22, 23, 24, 40"
+        tags = "1, 2, 3, 4, 5, 6, 7, 20, 21, 22, 23, 24, 40, 60"
     )]
     pub body: ::core::option::Option<agent_frame::Body>,
 }
@@ -45,6 +45,10 @@ pub mod agent_frame {
         /// from its signed package, possibly while the SERVER was absent. Numbers from 40.
         #[prost(message, tag = "40")]
         ScheduleClaim(super::ScheduleOccurrenceClaim),
+        /// 04-T11 (still protocol 1.4, unreleased): a best-effort batch of the AGENT's own structured log, with no
+        /// reply (the SERVER is idempotent by batch id; what is lost is not resent). Numbers from 60.
+        #[prost(message, tag = "60")]
+        LogBatch(super::LogBatch),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -701,6 +705,16 @@ pub struct ScheduleOccurrenceClaim {
     /// Earlier slots coalesced into this execution.
     #[prost(uint64, tag = "7")]
     pub absorbed: u64,
+}
+/// 04-T11. A batch of the AGENT's log for ONE organization of the session (best effort, no reply). `payload` is
+/// TARANTULA_AGENT_LOG_V1 + JSON (tarantula-contracts, agent_log): a closed vocabulary, at most 200 entries and
+/// 48 KiB. The SERVER checks the whole batch again; an entry of another organization refuses it.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct LogBatch {
+    #[prost(bytes = "vec", tag = "1")]
+    pub organization_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub payload: ::prost::alloc::vec::Vec<u8>,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]

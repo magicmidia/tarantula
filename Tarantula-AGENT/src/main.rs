@@ -243,6 +243,8 @@ fn acquire_lock(config: &Config, log: &Logger) -> Result<InstanceLock, ExitCode>
 }
 
 fn run(config: Config, log: Logger) -> ExitCode {
+    // 04-T11: the service also ships its sanitized log (the other commands run and exit).
+    let log = log.with_hub(tarantula_agent::log_shipper::LogHub::new());
     let _lock = match acquire_lock(&config, &log) {
         Ok(lock) => lock,
         Err(code) => return code,

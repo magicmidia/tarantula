@@ -510,6 +510,11 @@ pub async fn run_cycle_for(
         Ok(purged) => report.assets_purged = purged,
         Err(_) => report.failures += 1,
     }
+    // 04-T11 (P-46): the log of the AGENTs (30 days, item by item) and the problem reports that expired.
+    report.failures += crate::agent_logs::purge_expired(pool).await.failures;
+    if crate::problem_reports::purge_expired(pool).await.is_err() {
+        report.failures += 1;
+    }
     if crate::artifact_service::sweep_orphans(pool, backend.as_ref(), ORPHAN_AGE)
         .await
         .is_err()

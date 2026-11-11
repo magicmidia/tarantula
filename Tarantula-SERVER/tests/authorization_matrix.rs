@@ -117,6 +117,10 @@ fn allowed(role: Role, capability: Capability) -> bool {
         AssetReclassify | AssetListDeleted => administrator,
         SiteManage | StatusScheduleManage | OperatorGrantManage | MembershipManage => administrator,
         PolicyManage | AuditRead | AgentManage | TransportPolicyManage => administrator,
+        // 04-T11 (Pergunta 9): administrators and operators read the log of the AGENTs and make
+        // problem reports; only administrators read the reports of everybody.
+        AgentLogRead | ProblemReportCreate => role != Reader,
+        ProblemReportReadAll => administrator,
         // 03-T14 (P-40): the administrator's act authorizes a schedule; every member reads them.
         ScheduleManage => administrator,
         // 03-T11 (P-14): raw and normalized configurations may hold secrets: administrators only.
@@ -426,6 +430,15 @@ enum Endpoint {
     ResolveAlert,
     GetAlertSettings,
     PutAlertSettings,
+    /// 04-T11: the log of an AGENT (administrators and operators, never a reader) and the problem
+    /// report (generate, list, read and download the OWN ones: the matrix makes each person the author
+    /// of the report it asks for; `read_all` and the others' reports are in `problem_reports.rs`).
+    ListAgentLogs,
+    DownloadAgentLogs,
+    CreateProblemReport,
+    ListProblemReports,
+    GetProblemReport,
+    DownloadProblemReport,
 }
 
 const ENDPOINTS: &[Endpoint] = &[
@@ -440,6 +453,12 @@ const ENDPOINTS: &[Endpoint] = &[
     Endpoint::ListPolicyResults,
     Endpoint::GetComplianceSummary,
     Endpoint::ListComplianceChanges,
+    Endpoint::ListAgentLogs,
+    Endpoint::DownloadAgentLogs,
+    Endpoint::CreateProblemReport,
+    Endpoint::ListProblemReports,
+    Endpoint::GetProblemReport,
+    Endpoint::DownloadProblemReport,
     Endpoint::ListPolicies,
     Endpoint::CreatePolicy,
     Endpoint::GetPolicy,
@@ -568,6 +587,10 @@ const COVERED_ELSEWHERE: &[(Capability, &str)] = &[
         Capability::ChangeApply,
         "no HTTP route yet; decision proved in operations_require_grant.rs and operator_grants.rs",
     ),
+    (
+        Capability::ProblemReportReadAll,
+        "reading the reports of OTHER authors needs two people: problem_reports.rs, role by role",
+    ),
 ];
 
 #[test]
@@ -683,6 +706,11 @@ impl Endpoint {
             | Self::DuplicatePolicy
             | Self::CreatePolicyException
             | Self::RevokePolicyException => Capability::PolicyManage,
+            Self::ListAgentLogs | Self::DownloadAgentLogs => Capability::AgentLogRead,
+            Self::CreateProblemReport
+            | Self::ListProblemReports
+            | Self::GetProblemReport
+            | Self::DownloadProblemReport => Capability::ProblemReportCreate,
             Self::ListOperatorGrants
             | Self::CreateOperatorGrant
             | Self::ListGrantLimits
@@ -844,7 +872,12 @@ struct Call {
 
 /// A request that, if authorized, finds every resource it needs (so a 404 can only mean "you may
 /// not even see this organization"). Fresh resources per call: destructive cells do not interfere.
-async fn call_for(world: &World, endpoint: Endpoint, org: &str) -> Call {
+async fn call_for(
+    world: &World,
+    endpoint: Endpoint,
+    org: &str,
+    viewer: Option<&org_fixture::Person>,
+) -> Call {
     let env = &world.env;
     let base = format!("/api/v1/organizations/{org}");
     let idem = |name: &'static str| (name, key());
@@ -1759,6 +1792,59 @@ async fn call_for(world: &World, endpoint: Endpoint, org: &str) -> Call {
                 }
             }
         }
+        Endpoint::ListAgentLogs | Endpoint::DownloadAgentLogs => {
+            let hex: String = world.agents[org]
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            let leaf = if matches!(endpoint, Endpoint::ListAgentLogs) {
+                "logs"
+            } else {
+                "logs/download"
+            };
+            Call {
+                method: "GET",
+                uri: format!("{base}/agents/{hex}/{leaf}"),
+                headers: vec![],
+                body: Value::Null,
+            }
+        }
+        Endpoint::CreateProblemReport => Call {
+            method: "POST",
+            uri: format!("{base}/problem-reports"),
+            headers: vec![idem("Idempotency-Key")],
+            body: json!({"screen": "agents", "description": "matrix"}),
+        },
+        Endpoint::ListProblemReports => Call {
+            method: "GET",
+            uri: format!("{base}/problem-reports"),
+            headers: vec![],
+            body: Value::Null,
+        },
+        Endpoint::GetProblemReport | Endpoint::DownloadProblemReport => {
+            // A report whose author is the person who asks (or the grantor, for a request without a
+            // session): so the table is about the capability, not about whose report it is.
+            let author = viewer.map_or_else(|| world.actor.clone(), |person| person.id.clone());
+            let mut tx = env.owner().await;
+            let id: String = sqlx::query_scalar("INSERT INTO tarantula.problem_reports(organization_id,author_id,expires_at,size_bytes,content) VALUES ($1,$2,clock_timestamp()+interval '1 hour',2,'{}') RETURNING id")
+                .bind(org)
+                .bind(&author)
+                .fetch_one(&mut *tx)
+                .await
+                .expect("report fixture");
+            tx.commit().await.expect("commit report");
+            let leaf = if matches!(endpoint, Endpoint::GetProblemReport) {
+                ""
+            } else {
+                "/download"
+            };
+            Call {
+                method: "GET",
+                uri: format!("{base}/problem-reports/{id}{leaf}"),
+                headers: vec![],
+                body: Value::Null,
+            }
+        }
         Endpoint::GetAgent | Endpoint::ListAgentBindings | Endpoint::PatchAgent => {
             // A fresh agent per call: the label change below moves its revision.
             let agent = env.agent(org).await;
@@ -1808,6 +1894,13 @@ fn expected(endpoint: Endpoint, role: Role, cond: Cond) -> Expect {
                 && matches!(endpoint, Endpoint::CreateSchedule | Endpoint::PatchSchedule) =>
         {
             Expect::Status(StatusCode::BAD_REQUEST)
+        }
+        // 04-T11: a suspended organization generates no problem report, the global administrator
+        // included (reading what exists stays, DEC-067).
+        Cond::SuspendedOrganization
+            if role.is_global() && matches!(endpoint, Endpoint::CreateProblemReport) =>
+        {
+            Expect::Status(StatusCode::FORBIDDEN)
         }
         // 04-T2 (CONTRATO-OND-04): a suspended organization changes no policy; the routines and the
         // handler refuse it for the global administrator too (reading stays, DEC-067). The two things
@@ -1879,7 +1972,7 @@ async fn every_organization_endpoint_matches_the_authorization_table_in_every_ce
             for cond in CONDS {
                 let person = world.people[&(role, cond)].as_ref();
                 let org = world.path_org(cond).to_owned();
-                let call = call_for(&world, *endpoint, &org).await;
+                let call = call_for(&world, *endpoint, &org, person).await;
                 let headers: Vec<(&str, &str)> = call
                     .headers
                     .iter()

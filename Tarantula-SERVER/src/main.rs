@@ -334,7 +334,50 @@ async fn serve() -> Result<(), Box<dyn Error>> {
             .await
             .map_err(|error| error.to_string())
     });
+    // Backend of the configuration artifacts, shared by the retention scheduler and the policy
+    // evaluation (04-T3); both exist only when the AGENT channel (and so the artifact key) is set up.
+    let evaluation_backend = retention
+        .as_ref()
+        .map(|(backend, _)| std::sync::Arc::clone(backend));
     if let Some(bus) = bus {
+        // The inbox consumers (03-T2 outbox): each one has its own durable name and its own
+        // transactional inbox, so a redelivered message produces no second effect.
+        if let Some(backend) = evaluation_backend.clone() {
+            let (pool, bus, stop) = (
+                database.clone(),
+                std::sync::Arc::clone(&bus),
+                shutdown_tx.subscribe(),
+            );
+            tasks.spawn(async move {
+                tarantula_server::outbox::run_consumer(
+                    pool,
+                    bus,
+                    tarantula_server::evaluation::CONSUMER,
+                    tarantula_server::evaluation::EvaluationConsumer { backend },
+                    tarantula_server::outbox::ConsumerOptions::default(),
+                    stop,
+                )
+                .await
+                .map_err(str::to_owned)
+            });
+        }
+        let (alerts_pool, alerts_bus, alerts_stop) = (
+            database.clone(),
+            std::sync::Arc::clone(&bus),
+            shutdown_tx.subscribe(),
+        );
+        tasks.spawn(async move {
+            tarantula_server::outbox::run_consumer(
+                alerts_pool,
+                alerts_bus,
+                tarantula_server::alerts::CONSUMER,
+                tarantula_server::alerts::AlertConsumer,
+                tarantula_server::outbox::ConsumerOptions::default(),
+                alerts_stop,
+            )
+            .await
+            .map_err(str::to_owned)
+        });
         let publisher = tarantula_server::outbox::Publisher::new(
             database.clone(),
             bus,
@@ -346,6 +389,32 @@ async fn serve() -> Result<(), Box<dyn Error>> {
             Ok(())
         });
     }
+    // Worker of the policy evaluation (runs, expired exceptions, daily roll-up) and sweeper of the alerts
+    // (the sources that have no event); neither needs the broker.
+    if let Some(backend) = evaluation_backend {
+        let (pool, stop) = (database.clone(), shutdown_tx.subscribe());
+        tasks.spawn(async move {
+            tarantula_server::evaluation::run_worker(
+                pool,
+                backend,
+                tarantula_server::evaluation::Options::default(),
+                std::time::Duration::from_secs(30),
+                stop,
+            )
+            .await;
+            Ok(())
+        });
+    }
+    let (sweeper_pool, sweeper_stop) = (database.clone(), shutdown_tx.subscribe());
+    tasks.spawn(async move {
+        tarantula_server::alerts::run_sweeper(
+            sweeper_pool,
+            tarantula_server::alerts::SWEEP_EVERY,
+            sweeper_stop,
+        )
+        .await;
+        Ok(())
+    });
     if let Some((backend, options)) = retention {
         let (retention_database, retention_shutdown) = (database.clone(), shutdown_tx.subscribe());
         tasks.spawn(async move {
