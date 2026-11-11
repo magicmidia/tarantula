@@ -160,6 +160,75 @@ async fn administrators_and_operators_read_and_the_others_do_not() {
 }
 
 #[tokio::test]
+async fn the_unbound_global_administrators_reading_is_audited_once_per_session_and_agent_in_a_window()
+ {
+    let Some(c) = ctx().await else { return };
+    let second_agent = c.env.agent(&c.org).await;
+    let global = c.env.global_person("logapi-gl1").await;
+    let listed = |audit: &[(String, Value)]| -> Vec<String> {
+        audit
+            .iter()
+            .filter(|(action, _)| action == "agent_log.listed")
+            .map(|(_, details)| details["agent_id"].as_str().unwrap_or_default().to_owned())
+            .collect()
+    };
+    // The first reading of the window is audited; the polling limiter needs a second between two readings.
+    assert_eq!(c.get("", &global).await.0, StatusCode::OK);
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    assert_eq!(c.get("", &global).await.0, StatusCode::OK);
+    tokio::time::sleep(std::time::Duration::from_millis(1_100)).await;
+    assert_eq!(c.get("?level=error", &global).await.0, StatusCode::OK);
+    assert_eq!(
+        listed(&c.env.audit(&c.org).await),
+        [hex(&c.agent)],
+        "the same session and AGENT inside the window audits once"
+    );
+    // Control: another session, another AGENT, each audits again.
+    let other_session = c.env.global_person("logapi-gl2").await;
+    assert_eq!(c.get("", &other_session).await.0, StatusCode::OK);
+    let through_second = format!(
+        "/api/v1/organizations/{}/agents/{}/logs",
+        c.org,
+        hex(&second_agent)
+    );
+    let reply = c
+        .env
+        .call(
+            "GET",
+            &through_second,
+            Some(&global.token),
+            &[],
+            Value::Null,
+        )
+        .await;
+    assert_eq!(reply.0, StatusCode::OK, "{}", reply.2);
+    let audit = listed(&c.env.audit(&c.org).await);
+    assert_eq!(audit.len(), 3, "{audit:?}");
+    assert_eq!(audit.iter().filter(|a| **a == hex(&c.agent)).count(), 2);
+    assert_eq!(
+        audit.iter().filter(|a| **a == hex(&second_agent)).count(),
+        1
+    );
+    // The download is always audited, however many times.
+    let download = format!("{}/download", c.url(""));
+    for _ in 0..2 {
+        let reply = c
+            .env
+            .call("GET", &download, Some(&global.token), &[], Value::Null)
+            .await;
+        assert_eq!(reply.0, StatusCode::OK);
+    }
+    let downloads = c
+        .env
+        .audit(&c.org)
+        .await
+        .iter()
+        .filter(|(action, _)| action == "agent_logs.downloaded")
+        .count();
+    assert_eq!(downloads, 2);
+}
+
+#[tokio::test]
 async fn an_agent_of_another_organization_is_a_missing_one_and_the_order_of_answers_holds() {
     let Some(c) = ctx().await else { return };
     let other_org = c.env.org("logapi-b").await;

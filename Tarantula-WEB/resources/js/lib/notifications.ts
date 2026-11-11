@@ -51,11 +51,11 @@ export type Channel = {
 };
 export type Rule = { id: string; name: string; channel_ids: string[]; alert_types: 'all' | string[]; min_severity: Severity; mode: 'immediate' | 'daily_digest'; enabled: boolean; revision: number };
 
-/** O webhook só mostra o host (o caminho pode ser o segredo do Slack); o campo de edição começa em `https://host`. */
+/** O webhook só mostra o host (o caminho pode ser o segredo do Slack): o campo do endereço começa VAZIO na edição (o PHP reaproveita o do SERVER se vier vazio). */
 export function channelDraft(channel: Channel | null) {
   const webhook = channel?.webhook;
   return {
-    name: channel?.name ?? '', enabled: channel?.enabled ?? true, kind: channel?.kind ?? 'email' as 'webhook' | 'email', url: webhook?.host ? `https://${webhook.host}` : '',
+    name: channel?.name ?? '', enabled: channel?.enabled ?? true, kind: channel?.kind ?? 'email' as 'webhook' | 'email', url: '',
     format: webhook?.format ?? 'generic', credential_profile_id: webhook?.credential_profile_id ?? '', to: channel?.email?.to.join('\n') ?? '', subject_prefix: channel?.email?.subject_prefix ?? '',
     revision: channel?.revision ?? 1,
   };

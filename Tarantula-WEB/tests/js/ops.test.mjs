@@ -7,7 +7,7 @@ import test from 'node:test';
 import { actionsFor, ago, countFor, isSilenced, settingChanges, silenceCeilingHours, silenceOptionsFor, subjectText, typeLabel, unavailableText } from '../../resources/js/lib/alerts.ts';
 import { lineText, mergeLines, MAX_LINES, pollQuery } from '../../resources/js/lib/agentLogs.ts';
 import { badgeText, bellHref, channelDraft, errorText, ruleDraft } from '../../resources/js/lib/notifications.ts';
-import { nextDelay, startPolling, STALE_AFTER } from '../../resources/js/lib/polling.ts';
+import { IDLE_AFTER_MS, nextDelay, startPolling, STALE_AFTER } from '../../resources/js/lib/polling.ts';
 import { cadenceText, cancellable, durationText, scheduleActions, scopeText, targetText } from '../../resources/js/lib/schedules.ts';
 
 // ------------------------------------------------------------------ polling
@@ -33,8 +33,14 @@ test('"desatualizado" só depois de 3 falhas seguidas', () => {
 function fakeEnv(hidden = false) {
   const timers = [];
   const listeners = [];
+  const activity = [];
   const env = {
     hidden,
+    clock: 0,
+    now: () => env.clock,
+    onActivity: (listener) => { activity.push(listener); return () => activity.splice(activity.indexOf(listener), 1); },
+    interact: () => activity.slice().forEach((l) => l()),
+    activityListeners: activity,
     isHidden: () => env.hidden,
     onVisibility: (listener) => { listeners.push(listener); return () => listeners.splice(listeners.indexOf(listener), 1); },
     setTimer: (callback, ms) => { const timer = { callback, ms, cancelled: false }; timers.push(timer); return timer; },
@@ -76,6 +82,31 @@ test('esconder a aba cancela o próximo ciclo e parar remove o ouvinte', async (
   stop();
   assert.equal(env.live().length, 0);
   assert.equal(env.listeners.length, 0, 'parar remove o ouvinte de visibilidade');
+});
+
+test('sem interação há 10 min o polling para de consultar (a sessão não é mantida viva) e volta ao interagir', async () => {
+  const env = fakeEnv(false);
+  let calls = 0;
+  const stop = startPolling({ baseMs: 30_000, env, tick: async () => { calls++; return { ok: true }; } });
+  await new Promise((r) => setImmediate(r));
+  assert.equal(calls, 1);
+  // Controle positivo: com interação a cada 5 min, segue consultando bem depois dos 10 min.
+  for (let i = 0; i < 4; i++) { env.clock += 5 * 60_000; env.interact(); await env.fire(); }
+  assert.equal(calls, 5, 'quem interage continua sendo atualizado');
+  // Sem nenhuma interação: o ciclo que vence os 10 min não consulta e não agenda mais nada.
+  env.clock += IDLE_AFTER_MS - 1;
+  await env.fire();
+  assert.equal(calls, 6, 'um instante antes do limite ainda consulta');
+  env.clock += 1;
+  await env.fire();
+  assert.equal(calls, 6, 'no limite de inatividade não consulta');
+  assert.equal(env.live().length, 0, 'e não deixa temporizador pendente');
+  env.interact();
+  await new Promise((r) => setImmediate(r));
+  assert.equal(calls, 7, 'ao interagir consulta de imediato');
+  assert.equal(env.live().length, 1, 'e volta a agendar');
+  stop();
+  assert.equal(env.activityListeners.length, 0, 'parar remove os ouvintes de interação');
 });
 
 test('a próxima consulta só é agendada depois da resposta (nada empilha) e falhas seguidas recuam e avisam', async () => {
@@ -171,7 +202,7 @@ test('abrir uma notificação leva ao alerta; a de entrega morta, às entregas; 
 
 test('o rascunho de um canal só conhece o host do webhook: o caminho (segredo do Slack) e a chave nunca entram', () => {
   const draft = channelDraft({ id: 'c', name: 'plantão', enabled: true, kind: 'webhook', revision: 4, webhook: { host: 'hooks.example.net', format: 'slack_text', credential_profile_id: 'cred-n' }, email: null });
-  assert.equal(draft.url, 'https://hooks.example.net');
+  assert.equal(draft.url, '', 'editar não pré-preenche o endereço: um host sem caminho trocaria a URL inteira do SERVER');
   assert.equal(draft.revision, 4);
   assert.equal(JSON.stringify(draft).includes('xoxb'), false);
   assert.deepEqual(Object.keys(draft).sort(), ['credential_profile_id', 'enabled', 'format', 'kind', 'name', 'revision', 'subject_prefix', 'to', 'url']);

@@ -127,3 +127,7 @@ Decisões de desenho dentro do contrato: **todas as mutações são JSON** (`fet
 - Polling da simulação é de 2 s e o da mudança de 3 s, sem recuo exponencial; ambos páram em falha de leitura (a pessoa recarrega).
 - "Corrigir tudo" cobre as violações corrigíveis **da página carregada** do ativo (até 20 passos; o excedente é dito); a Pergunta 13 (entre ativos) segue fora da v1.
 - Aba do ativo lê `GET policies/{id}` de cada política com violação (em paralelo) só para extrair a referência de correção da revisão **vigente**; resultado de revisão antiga não oferece correção.
+
+### Revisão do Sênior (WEB), correção WEBFIX
+
+- **Mutação com 503 não é recusa definitiva** (`RelaysCompliance`): 5xx numa mutação (POST de `changes`, `changes/{id}/confirm`, `policies/{id}/publish` e as demais) é sempre `uncertain`, **inclusive 503 `database_unavailable`**, que pode ser falha no COMMIT depois da escrita. Só uma lista FECHADA de códigos que o contrato documenta como "nada gravado" vira recusa (`refused`, com o código à vista): `artifact_storage_unavailable` e `artifact_corrupt` (o armazenamento é lido antes de qualquer escrita). Leitura com 5xx continua `unavailable`. `lib/compliance.ts`: o texto do 503 recusado agora diz "recusou antes de gravar" e os dois códigos têm mensagem própria; um 503 com código novo cai em "incerta", nunca em "nada foi gravado". Prova: `ComplianceScreenTest::test_a_503_on_a_mutation_is_uncertain_unless_the_code_is_on_the_closed_nothing_written_list` (três mutações × `database_unavailable`, sem código, código da lista e código novo).

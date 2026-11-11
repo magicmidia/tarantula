@@ -69,7 +69,7 @@ const kb = (bytes: number) => `${Math.max(1, Math.round(bytes / 1024))} KiB`;
             <option value="">Nenhum (só o estado do SERVER)</option>
             <option v-for="agent in agents?.data ?? []" :key="agent.id" :value="agent.id">{{ agent.label ?? agent.id.slice(0, 8) }}{{ agent.binding_status === 'active' ? '' : ' (vínculo encerrado)' }}</option>
           </select></span>
-          <p class="field-hint">{{ agents && agents.state !== 'ready' ? 'Não foi possível listar os AGENTs agora; o relatório sai sem o diagnóstico de AGENT.' : 'Leva os contadores e as últimas 200 entradas já sanitizadas do log do AGENT.' }}</p>
+          <p class="field-hint">{{ agents && agents.state !== 'ready' ? 'Não foi possível listar os AGENTs agora; o relatório sai sem o diagnóstico de AGENT.' : `Leva os contadores e as últimas 200 entradas já sanitizadas do log do AGENT.${agents && agents.data.length >= 100 ? ' A lista mostra só os 100 primeiros AGENTs; os demais não aparecem aqui.' : ''}` }}</p>
           <FieldError :id="`${id}-agent-error`" :message="errors.agent_id" />
         </div>
         <p v-if="errors.report" class="notice wide" data-tone="err" role="alert">{{ errors.report }}</p>

@@ -5,7 +5,8 @@
 //!
 //! * `agent_log.read` is the administrators and the operators (a reader never reads a log: the capability
 //!   AND the row policy). The global administrator reads any organization; without a vinculo the reading
-//!   is audited (`agent_log.listed`, DEC-105), and the download always is (`agent_logs.downloaded`,
+//!   is audited (`agent_log.listed`, DEC-105; once per session and AGENT in a 5-minute window, because the
+//!   page polls), and the download always is (`agent_logs.downloaded`,
 //!   without the content).
 //! * Order of the answers: `401`, then the organization (`404`), the capability (`403`), and only then
 //!   the AGENT (`404`: an AGENT of another organization is told as a missing one), the headers and the
@@ -57,6 +58,9 @@ const DOWNLOAD_MAX_BYTES: usize = 10 * 1024 * 1024;
 /// One poll per second per (session, AGENT).
 const POLL_INTERVAL: Duration = Duration::from_secs(1);
 const POLL_TABLE_LIMIT: usize = 10_000;
+/// The reading of the global administrator without a vinculo is audited once per (session, AGENT) in this
+/// window: the page polls (live view, filters, pages) and one audit row per poll would drown the trail.
+const AUDIT_WINDOW: Duration = Duration::from_secs(300);
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -217,6 +221,41 @@ fn poll_mark(token_hash: &[u8], agent_id: &[u8]) {
     }
 }
 
+/// When each (session, AGENT) last had its `agent_log.listed` audited (committed). In memory: a restart
+/// forgets, and forgetting only means one more audit row (never fewer). Bounded like the poll table.
+fn audited() -> &'static PollTable {
+    static LAST: OnceLock<PollTable> = OnceLock::new();
+    LAST.get_or_init(Default::default)
+}
+
+/// True while the (session, AGENT) was audited less than `AUDIT_WINDOW` before `now`. A poisoned lock
+/// says false: when in doubt, audit.
+fn audited_within_window(
+    table: &PollTable,
+    token_hash: &[u8],
+    agent_id: &[u8],
+    now: Instant,
+) -> bool {
+    let Ok(table) = table.lock() else {
+        return false;
+    };
+    table
+        .get(&(token_hash.to_vec(), agent_id.to_vec()))
+        .is_some_and(|at| now.saturating_duration_since(*at) < AUDIT_WINDOW)
+}
+
+fn audit_mark(table: &PollTable, token_hash: &[u8], agent_id: &[u8], now: Instant) {
+    let Ok(mut table) = table.lock() else {
+        return;
+    };
+    if table.len() >= POLL_TABLE_LIMIT {
+        table.retain(|_, at| now.saturating_duration_since(*at) < AUDIT_WINDOW);
+    }
+    if table.len() < POLL_TABLE_LIMIT {
+        table.insert((token_hash.to_vec(), agent_id.to_vec()), now);
+    }
+}
+
 fn too_many_polls() -> Response {
     let mut response = Problem::new(
         StatusCode::TOO_MANY_REQUESTS,
@@ -311,7 +350,9 @@ async fn list_logs(
     .await
     .map_err(|_| Problem::unavailable())?
     .unwrap_or((0, 0, 0, 0, None));
-    if !access.member {
+    let audit_now =
+        !access.member && !audited_within_window(audited(), &token_hash, &agent, Instant::now());
+    if audit_now {
         record_member_audit(
             &mut transaction,
             &identity,
@@ -326,6 +367,9 @@ async fn list_logs(
         .commit()
         .await
         .map_err(|_| Problem::unavailable())?;
+    if audit_now {
+        audit_mark(audited(), &token_hash, &agent, Instant::now());
+    }
     let body = json!({
         "data": rows.iter().map(entry_json).collect::<Vec<_>>(),
         // More pages of the same query (walk with `after`).
@@ -436,4 +480,32 @@ async fn download_logs(
             .insert(header::CONTENT_DISPOSITION, value);
     }
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_audit_window_is_per_session_and_agent_and_ends() {
+        let table = PollTable::default();
+        let start = Instant::now();
+        assert!(!audited_within_window(&table, b"s1", b"a1", start));
+        audit_mark(&table, b"s1", b"a1", start);
+        assert!(audited_within_window(
+            &table,
+            b"s1",
+            b"a1",
+            start + Duration::from_secs(299)
+        ));
+        // Control: another session, another AGENT, and the end of the window all audit again.
+        assert!(!audited_within_window(&table, b"s2", b"a1", start));
+        assert!(!audited_within_window(&table, b"s1", b"a2", start));
+        assert!(!audited_within_window(
+            &table,
+            b"s1",
+            b"a1",
+            start + AUDIT_WINDOW
+        ));
+    }
 }

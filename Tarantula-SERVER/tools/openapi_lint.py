@@ -33,7 +33,7 @@ from pathlib import Path
 # id: (severidade, regra). Mantida no início do arquivo por pedido do roadmap.
 REGRAS = {
     "OAS-01": ("ALTA", "openapi 3.1.x; servers[0].url = /api/v1; nenhum caminho repete /api/v1; info.version com versão principal 1 (DEC-064: versão principal explícita)."),
-    "YAML-01": ("ALTA", "o texto é lido com o significado do YAML padrão: em fluxo {...}, vírgula não citada dentro de um valor encerra o valor e cria chaves espúrias (o texto da descrição se perde). Citar o valor."),
+    "YAML-01": ("ALTA", "o texto é lido com o significado do YAML padrão: em fluxo {...}, vírgula não citada dentro de um valor encerra o valor e cria chaves espúrias (o texto da descrição se perde), e ': ' (ou ':' no fim) num escalar não citado é um erro de sintaxe para um parser estrito (PyYAML). Citar o valor."),
     "ERR-01": ("ALTA", "toda resposta 4xx/5xx referencia components.responses.Problem; Problem usa application/problem+json e exige type, title, status, detail e code (RFC 9457, DEC-064)."),
     "SEC-01": ("ALTA", "operação sem security explícito é pública; a única pública é POST /auth/login (default global vazio)."),
     "SEC-02": ("ALTA", "operação autenticada declara 401."),
@@ -74,7 +74,8 @@ class ErroYAML(Exception):
     pass
 
 
-# (linha, chave) de entradas de fluxo sem ':'. Viram o achado YAML-01 em verificar().
+# (linha, trecho, tipo) de entradas de fluxo que o YAML padrão leria de outra forma: `sem_dois_pontos` (vírgula não citada) ou
+# `dois_pontos` (': ' dentro de escalar não citado). Viram o achado YAML-01 em verificar().
 AVISOS = []
 
 
@@ -146,7 +147,10 @@ def _valor_fluxo(s, p, n):
         q += 1
     if q >= len(s):
         raise ErroYAML(f"linha {n}: fluxo não fechado na mesma linha (multilinha não suportado)")
-    return _converter(s[p:q].strip()), q
+    texto = s[p:q].strip()
+    if ": " in texto or texto.endswith(":"):
+        AVISOS.append((n, texto, "dois_pontos"))
+    return _converter(texto), q
 
 
 def _fluxo(s, p, n):
@@ -167,7 +171,7 @@ def _fluxo(s, p, n):
             if s[p : p + 1] in (",", fecha):
                 # Entrada sem ':' (típico de vírgula não citada num valor): o YAML padrão a lê como chave nula.
                 valor[chave] = None
-                AVISOS.append((n, chave))
+                AVISOS.append((n, chave, "sem_dois_pontos"))
             else:
                 if s[p : p + 1] != ":":
                     raise ErroYAML(f"linha {n}: esperado ':' dentro de {{...}}")
@@ -480,8 +484,11 @@ def verificar(doc, avisos=()):
     def add(regra, alvo, msg, linha=0):
         achados.append((regra, alvo, msg, linha))
 
-    for linha, chave in avisos:
-        add("YAML-01", "(fluxo {...})", f"entrada {chave!r} sem ':' dentro de fluxo: o YAML padrão a lê como chave nula; o texto depois da vírgula não é o valor", linha)
+    for linha, trecho, tipo in avisos:
+        if tipo == "dois_pontos":
+            add("YAML-01", "(fluxo {...})", f"valor {trecho!r} não citado com ': ' dentro de fluxo: um parser YAML estrito (PyYAML) recusa o documento; citar o valor", linha)
+        else:
+            add("YAML-01", "(fluxo {...})", f"entrada {trecho!r} sem ':' dentro de fluxo: o YAML padrão a lê como chave nula; o texto depois da vírgula não é o valor", linha)
 
     # Raiz, servidores e versão.
     if not str(doc.get("openapi", "")).startswith("3.1"):
@@ -906,6 +913,12 @@ def _autoteste():
     if faltam:
         erros.append(f"regras que deveriam disparar e não dispararam: {faltam}")
     print(f"autoteste: documento com violações, {len(disparadas & esperadas)}/{len(esperadas)} regras disparadas")
+    # YAML-01, ': ' em escalar não citado dentro de fluxo: dispara; o mesmo valor citado (controle) não.
+    for texto, deve in (("a: { description: Always false: the person chooses. }\n", True), ("a: { description: 'Always false: the person chooses.' }\n", False)):
+        _doc, avisos = ler_contrato(texto)
+        if bool([a for a in avisos if a[2] == "dois_pontos"]) != deve:
+            erros.append(f"YAML-01 (': ' em fluxo) com deve={deve} falhou para {texto!r}")
+    print("autoteste: YAML-01, ': ' em escalar de fluxo")
     _isencoes(erros)
     for e in erros:
         print("FALHA:", e)

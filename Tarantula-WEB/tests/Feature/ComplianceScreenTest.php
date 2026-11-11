@@ -330,6 +330,33 @@ class ComplianceScreenTest extends TestCase
         $this->api('POST', '/policies/pol-1/retire', ['idempotency_key' => 'key-0123456789'])->assertStatus(401)->assertJson(['state' => 'unauthorized']);
     }
 
+    public function test_a_503_on_a_mutation_is_uncertain_unless_the_code_is_on_the_closed_nothing_written_list(): void
+    {
+        $key = 'key-0123456789';
+        $mutations = [
+            ['POST', '/changes', '*/organizations/org-1/changes', ['preview_id' => 'prev-1', 'digest' => str_repeat('d', 64), 'reason' => 'janela aprovada', 'idempotency_key' => $key]],
+            ['POST', '/changes/chg-1/confirm', '*/organizations/org-1/changes/chg-1/confirm', ['row_version' => 1, 'digest' => str_repeat('d', 64), 'reason' => 'janela aprovada', 'totp_code' => '123456', 'idempotency_key' => $key]],
+            ['POST', '/policies/pol-1/publish', '*/organizations/org-1/policies/pol-1/publish', ['row_version' => 3, 'idempotency_key' => $key]],
+        ];
+        foreach ($mutations as [$method, $path, $pattern, $body]) {
+            // 503 `database_unavailable` pode ser falha no COMMIT: o SERVER pode ter gravado.
+            $this->fake([$pattern => Http::response(['code' => 'database_unavailable'], 503)]);
+            $this->api($method, $path, $body)->assertOk()->assertJson(['ok' => false, 'state' => 'uncertain']);
+            // 503 sem código também.
+            $this->fake([$pattern => Http::response([], 503)]);
+            $this->api($method, $path, $body)->assertOk()->assertJson(['ok' => false, 'state' => 'uncertain']);
+            // Controle positivo: código da lista fechada "nada gravado" é recusa definitiva, com o código à vista.
+            $this->fake([$pattern => Http::response(['code' => 'artifact_storage_unavailable'], 503)]);
+            $this->api($method, $path, $body)->assertStatus(503)->assertJson(['ok' => false, 'state' => 'refused', 'status' => 503, 'code' => 'artifact_storage_unavailable']);
+            // Um código novo, fora da lista, nunca vira "nada gravado".
+            $this->fake([$pattern => Http::response(['code' => 'qualquer_outro'], 503)]);
+            $this->api($method, $path, $body)->assertOk()->assertJson(['ok' => false, 'state' => 'uncertain']);
+        }
+        // Leitura com 503 continua "indisponível".
+        $this->fake(['*/organizations/org-1/policies/pol-1/simulations/sim-1' => Http::response(['code' => 'database_unavailable'], 503)]);
+        $this->api('GET', '/policies/pol-1/simulations/sim-1')->assertJson(['ok' => false, 'state' => 'unavailable']);
+    }
+
     public function test_the_forced_url_of_someone_who_cannot_gets_the_servers_403_without_text(): void
     {
         $this->fake(['*/organizations/org-1/policies/pol-1/publish' => Http::response(['code' => 'forbidden', 'detail' => 'segredo interno do SERVER'], 403)]);

@@ -7,7 +7,7 @@ import { forgetIdempotencyKey, idempotencyKey } from '../lib/idempotency';
 import { channelDraft, FORMATS, type Channel } from '../lib/notifications';
 
 // Criar ou editar um canal. O segredo do webhook NUNCA é digitado aqui: é um perfil de credencial de finalidade `notification` (criado em
-// Credenciais) que o canal só referencia. Na edição o servidor guarda só o host; informe a URL completa de novo. O tipo não muda depois de criado.
+// Credenciais) que o canal só referencia. Na edição a tela só conhece o host; deixe o endereço em branco para manter o atual. O tipo não muda depois de criado.
 const props = defineProps<{ organizationId: string; channel: Channel | null; profiles: { id: string; name: string; state: string }[]; profilesState: string; notice?: string }>();
 const emit = defineEmits<{ close: []; stale: [message: string] }>();
 
@@ -74,12 +74,12 @@ async function submit() {
             <FieldError :id="`${id}-format-error`" :message="errors.format" />
           </div>
           <div class="field wide">
-            <label :for="`${id}-url`">Endereço (https) <span class="req" aria-hidden="true">*</span></label>
-            <input :id="`${id}-url`" v-model="form.url" class="ui-input mono" required maxlength="300" spellcheck="false" placeholder="https://hooks.exemplo.net" :aria-invalid="Boolean(errors.url)" :aria-describedby="errors.url ? `${id}-url-error` : `${id}-url-hint`">
+            <label :for="`${id}-url`">Endereço (https) <span v-if="!editing" class="req" aria-hidden="true">*</span></label>
+            <input :id="`${id}-url`" v-model="form.url" class="ui-input mono" :required="!editing" maxlength="300" spellcheck="false" :placeholder="editing ? `Em branco mantém o atual (${channel?.webhook?.host ?? 'host'})` : 'https://hooks.exemplo.net'" :aria-invalid="Boolean(errors.url)" :aria-describedby="errors.url ? `${id}-url-error` : `${id}-url-hint`">
             <p :id="`${id}-url-hint`" class="field-hint">
               Só https, sem usuário, query ou fragmento. O host precisa estar na lista de destinos da instalação (administrador global); o SERVER confere a cada envio.
               <template v-if="slack"> No formato Slack informe apenas <span class="mono">https://host</span>: o caminho do webhook é o segredo e fica no perfil de credencial.</template>
-              <template v-if="editing"> Por segurança a tela só conhece o host do canal: informe o endereço completo de novo.</template>
+              <template v-if="editing"> Por segurança a tela só conhece o host do canal ({{ channel?.webhook?.host ?? '—' }}). Em branco, o endereço atual é mantido; para trocar, informe o endereço completo.</template>
             </p>
             <FieldError :id="`${id}-url-error`" :message="errors.url" />
           </div>

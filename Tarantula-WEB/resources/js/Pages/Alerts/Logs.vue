@@ -85,7 +85,9 @@ const kb = (bytes: number) => `${Math.max(1, Math.round(bytes / 1024))} KiB`;
           <div class="w4-bar-group">
             <button class="chip" type="button" :aria-pressed="live" :disabled="!selected || logs.state !== 'ready'" title="Consulta o SERVER a cada 2 s, só com esta aba visível" @click="live = !live">{{ live ? 'Ao vivo: ligado' : 'Ao vivo' }}</button>
             <label class="sr-only" for="log-agent">AGENT</label>
-            <span class="ui-select"><select id="log-agent" class="ui-input alert-type" :value="selected ?? ''" @change="visit({ agent: ($event.target as HTMLSelectElement).value, after: null })">
+            <span class="ui-select"><select id="log-agent" class="ui-input alert-type" :value="selected ?? ''" @change="visit({ agent: ($event.target as HTMLSelectElement).value || null, after: null })">
+              <option v-if="!selected" value="" disabled>Escolha um AGENT</option>
+              <option v-else-if="!agents.data.some((agent) => agent.id === selected)" :value="selected">AGENT {{ selected.slice(0, 8) }} (fora da lista)</option>
               <option v-for="agent in agents.data" :key="agent.id" :value="agent.id">{{ agentName(agent) }}{{ agent.binding_status === 'active' ? '' : ' (vínculo encerrado)' }}</option>
             </select></span>
             <a v-if="downloadHref" class="chip" :href="downloadHref" download title="Baixa em NDJSON o período escolhido (até 7 dias e 10 MiB)">Baixar</a>
@@ -110,7 +112,9 @@ const kb = (bytes: number) => `${Math.max(1, Math.round(bytes / 1024))} KiB`;
 
         <p v-if="liveError" class="notice" data-tone="warn" role="alert">{{ liveError }}</p>
         <p v-if="stale" class="notice" data-tone="warn" role="status">“Ao vivo” desatualizado: as últimas consultas ao SERVER falharam. Tentando de novo com intervalo crescente.</p>
-        <div v-if="logs.state !== 'ready'" class="state state-error" role="alert"><strong>{{ logs.state === 'forbidden' ? 'Sem permissão' : 'Não foi possível consultar o log' }}</strong><span>O SERVER não respondeu ou recusou a consulta{{ logs.state === 'busy' && logs.retryAfter ? ` (espere ${logs.retryAfter} s)` : '' }}. O log não é mostrado como vazio.</span><button class="ui-btn ui-btn-outline" type="button" @click="router.reload()">Tentar novamente</button></div>
+        <div v-if="logs.state === 'idle'" class="state" role="status"><strong>Escolha um AGENT</strong><span>O log só é lido quando você escolhe o AGENT: cada leitura fica registrada na auditoria do SERVER.</span></div>
+        <div v-else-if="logs.state === 'not_found'" class="state state-error" role="alert"><strong>AGENT não encontrado nesta organização</strong><span>O SERVER não conhece este AGENT aqui (a lista mostra só os 100 primeiros). Escolha outro AGENT da lista.</span></div>
+        <div v-else-if="logs.state !== 'ready'" class="state state-error" role="alert"><strong>{{ logs.state === 'forbidden' ? 'Sem permissão' : 'Não foi possível consultar o log' }}</strong><span>O SERVER não respondeu ou recusou a consulta{{ logs.state === 'busy' && logs.retryAfter ? ` (espere ${logs.retryAfter} s)` : '' }}. O log não é mostrado como vazio.</span><button class="ui-btn ui-btn-outline" type="button" @click="router.reload()">Tentar novamente</button></div>
         <div v-else ref="box" class="log-box" role="log" aria-label="Entradas do log do AGENT" :aria-live="live ? 'off' : undefined" tabindex="0">
           <p v-if="lines.length === 0" class="log-empty">Nenhuma entrada neste período{{ filters.level || filters.component || filters.code ? ' com estes filtros' : '' }}. O AGENT envia o log em lotes; uma lista vazia aqui não prova que ele está parado.</p>
           <div v-for="entry in lines" :key="entry.id" class="log-line" :data-level="entry.level">

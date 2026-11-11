@@ -45,9 +45,10 @@ class AgentLogController extends Controller
         $agentList = $agentsRead['data'];
         $agents = $agentsRead['state'] === 'ready' ? $agentList : null;
 
-        $ids = array_column($agentList, 'id');
+        // Só lê o log de um AGENT escolhido (cada leitura é auditada pelo SERVER). O id hex pedido vale como veio, mesmo fora da primeira página
+        // de 100 AGENTs: o SERVER decide (404 se não é desta organização); nunca se troca em silêncio por outro AGENT.
         $asked = $request->query('agent');
-        $selected = is_string($asked) && in_array($asked, $ids, true) ? $asked : ($ids[0] ?? null);
+        $selected = is_string($asked) && preg_match('/^[0-9a-fA-F]{32}$/D', $asked) === 1 ? $asked : null;
         $filters = $this->filters($request);
         $logs = ['state' => $agents === null ? $agentsRead['state'] : 'idle', 'data' => [], 'cursor' => null, 'nextCursor' => null, 'counters' => null, 'retryAfter' => null];
         if ($selected !== null) {
@@ -119,7 +120,7 @@ class AgentLogController extends Controller
         $filters = $this->filters($request);
         $query = ['since' => time() - self::PERIODS[$filters['period']]] + array_filter(['level' => $filters['level'], 'component' => $filters['component'], 'code' => $filters['code']], fn ($v) => $v !== null);
         try {
-            $response = $api->request($token)->get('/api/v1/organizations/'.rawurlencode($organizationId).'/agents/'.$agentId.'/logs/download?'.http_build_query($query));
+            $response = $api->request($token, slow: true)->get('/api/v1/organizations/'.rawurlencode($organizationId).'/agents/'.$agentId.'/logs/download?'.http_build_query($query));
         } catch (\Throwable) {
             return back()->with('logDownloadError', 'Não foi possível baixar o log: o SERVER não respondeu. Nada foi baixado.');
         }
@@ -131,7 +132,7 @@ class AgentLogController extends Controller
                 413 => 'O log passa do limite de download (7 dias ou 10 MiB). Escolha um período menor: nada foi cortado em silêncio.',
                 403 => 'Sua conta não pode ler o log deste AGENT.',
                 404 => 'AGENT ou organização não encontrado.',
-                default => 'O SERVER recusou o download do log.',
+                default => $response->serverError() ? 'O SERVER não conseguiu entregar o log agora. Tente de novo; nada foi baixado.' : 'O SERVER recusou o download do log.',
             });
         }
 

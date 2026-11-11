@@ -60,7 +60,7 @@ class ScheduleController extends Controller
 
         $list = match ($tab) {
             'execucoes' => $this->list($api, $token, $base.'/server-runs?'.http_build_query($page + ($kind === 'policy_evaluation' ? ['kind' => $kind] : [])), self::EXECUTION),
-            'janelas' => $this->list($api, $token, $base.'/change-windows?'.http_build_query($page + ['state' => 'active']), self::WINDOW),
+            'janelas' => $this->list($api, $token, $base.'/change-windows?'.http_build_query($page + ['state' => 'active']), self::WINDOW, $this->window(...)),
             default => $this->list($api, $token, $base.'/schedules?'.http_build_query($page + array_filter(['kind' => $kind, 'state' => $state], fn ($v) => $v !== null)), self::SCHEDULE),
         };
         $executions = null;
@@ -291,15 +291,33 @@ class ScheduleController extends Controller
      * @param  array<string,string>  $spec
      * @return array{state:string,data:list<array<string,mixed>>,nextCursor:?string,retryAfter:?int}
      */
-    private function list(ServerApi $api, string $token, string $path, array $spec): array
+    private function list(ServerApi $api, string $token, string $path, array $spec, ?callable $reduce = null): array
     {
         $read = OpsRead::get($api, $token, $path);
-        $rows = $read['state'] === 'ready' ? OpsRead::rows($read['json']['data'] ?? null, $spec) : null;
+        $rows = $read['state'] === 'ready' ? OpsRead::rows($read['json']['data'] ?? null, $spec, $reduce) : null;
         $state = $read['state'] === 'ready' && $rows === null ? 'unavailable' : $read['state'];
         $next = $read['json']['next_cursor'] ?? null;
         $rows = array_map(fn (array $r): array => $this->tidy($r), $rows ?? []);
 
         return ['state' => $state, 'data' => $state === 'ready' ? $rows : [], 'nextCursor' => $state === 'ready' && is_string($next) && $next !== '' ? $next : null, 'retryAfter' => $read['retryAfter']];
+    }
+
+    /**
+     * Janela com o escopo reduzido a `kind` (vocabulário fechado) e `values` (textos curtos); forma inesperada invalida a lista.
+     *
+     * @param  array<string,mixed>  $window
+     * @return array<string,mixed>|null
+     */
+    private function window(array $window): ?array
+    {
+        $scope = $window['scope'];
+        $kind = $scope['kind'] ?? null;
+        if (! is_string($kind) || ! in_array($kind, ['all', 'tags_any', 'sites', 'assets'], true)) {
+            return null;
+        }
+        $values = OpsRead::strings($scope['values'] ?? [], 100, 200);
+
+        return $values === null ? null : ['scope' => ['kind' => $kind] + ($values === [] ? [] : ['values' => $values])] + $window;
     }
 
     /** @param array<string,mixed> $row */

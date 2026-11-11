@@ -57,7 +57,7 @@ class NotificationSettingsController extends Controller
         $channelFilter = is_string($channelFilter) && preg_match('/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/D', $channelFilter) === 1 ? $channelFilter : null;
         $cursor = OpsRead::cursor($request->query('cursor'));
         $query = ['limit' => self::PAGE] + array_filter(['state' => $filter, 'channel' => $channelFilter, 'cursor' => $cursor], fn ($v) => $v !== null);
-        $rules = $channels['state'] === 'forbidden' ? $channels : $this->list($api, $token, $base.'/notification-rules', self::RULE);
+        $rules = $channels['state'] === 'forbidden' ? $channels : $this->list($api, $token, $base.'/notification-rules', self::RULE, $this->rule(...));
         $deliveries = $channels['state'] === 'forbidden' ? $channels : $this->list($api, $token, $base.'/notification-deliveries?'.http_build_query($query), self::DELIVERY);
         $profiles = $channels['state'] === 'ready' ? CredentialList::load($api, $token, $organizationId, maxPages: 3) : ['status' => 'unavailable', 'data' => [], 'truncated' => false];
         if ($profiles['status'] === 'expired' || $rules['state'] === 'expired' || $deliveries['state'] === 'expired') {
@@ -101,6 +101,19 @@ class NotificationSettingsController extends Controller
             return $built;
         }
         [$body, $input] = $built;
+        if (($body['webhook'] ?? null) !== null && $body['webhook']['url'] === null) {
+            // PUT é substituição completa e a tela só conhece o host: sem endereço novo a WEB relê o canal no SERVER e reaproveita o endereço
+            // inteiro, que nunca passa pelo navegador.
+            $read = OpsRead::get($api, (string) $request->session()->get('server_token'), $this->base($organizationId).'/notification-channels/'.rawurlencode($channelId));
+            if ($read['state'] === 'expired') {
+                return $this->expired($request);
+            }
+            $current = $read['state'] === 'ready' && ($read['json']['kind'] ?? null) === 'webhook' && is_string($read['json']['webhook']['url'] ?? null) ? $read['json']['webhook']['url'] : null;
+            if ($current === null) {
+                return back()->withErrors(['url' => 'Não foi possível reaproveitar o endereço atual do canal: informe o endereço completo.']);
+            }
+            $body['webhook']['url'] = $current;
+        }
         $response = $this->mutateV4($request, $api, 'PUT', $this->base($organizationId).'/notification-channels/'.rawurlencode($channelId), $body, [
             'If-Match' => '"'.$input['revision'].'"', 'Idempotency-Key' => $input['idempotency_key'],
         ], 'channel', self::CHANNEL_FIELDS, [
@@ -208,7 +221,7 @@ class NotificationSettingsController extends Controller
     {
         $validator = Validator::make($request->all(), [
             'name' => ['required', 'string', 'max:80'], 'enabled' => ['required', 'boolean'], 'kind' => ['required', 'in:webhook,email'],
-            'url' => ['required_if:kind,webhook', 'nullable', 'string', 'max:300'], 'format' => ['required_if:kind,webhook', 'nullable', 'in:generic,slack_text'],
+            'url' => [$replacing ? 'nullable' : 'required_if:kind,webhook', 'nullable', 'string', 'max:300'], 'format' => ['required_if:kind,webhook', 'nullable', 'in:generic,slack_text'],
             'credential_profile_id' => ['required_if:kind,webhook', 'nullable', 'string', 'regex:/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/D'],
             'to' => ['required_if:kind,email', 'nullable', 'string', 'max:2500'], 'subject_prefix' => ['nullable', 'string', 'max:40'],
             'revision' => [$replacing ? 'required' : 'nullable', 'integer', 'min:1'], 'idempotency_key' => self::idempotencyKeyRules(),
@@ -219,7 +232,7 @@ class NotificationSettingsController extends Controller
         $input = $validator->validated();
         $body = ['schema' => 'tarantula.channel/v1', 'name' => $input['name'], 'enabled' => (bool) $input['enabled'], 'kind' => $input['kind']];
         if ($input['kind'] === 'webhook') {
-            $body['webhook'] = ['url' => $input['url'], 'format' => $input['format'], 'credential_profile_id' => $input['credential_profile_id']];
+            $body['webhook'] = ['url' => ($input['url'] ?? '') === '' ? null : $input['url'], 'format' => $input['format'], 'credential_profile_id' => $input['credential_profile_id']];
         } else {
             $to = array_values(array_filter(array_map('trim', preg_split('/[\s,;]+/', (string) $input['to']) ?: []), fn (string $v): bool => $v !== ''));
             $body['email'] = ['to' => $to] + (($input['subject_prefix'] ?? '') !== '' ? ['subject_prefix' => $input['subject_prefix']] : []);
@@ -272,16 +285,31 @@ class NotificationSettingsController extends Controller
 
     /**
      * @param  array<string,string>  $spec
+     * @param  (callable(array<string,mixed>):(array<string,mixed>|null))|null  $reduce
      * @return array{state:string,data:list<array<string,mixed>>,nextCursor:?string,retryAfter:?int}
      */
-    private function list(ServerApi $api, string $token, string $path, array $spec): array
+    private function list(ServerApi $api, string $token, string $path, array $spec, ?callable $reduce = null): array
     {
         $read = OpsRead::get($api, $token, $path);
-        $rows = $read['state'] === 'ready' ? OpsRead::rows($read['json']['data'] ?? null, $spec) : null;
+        $rows = $read['state'] === 'ready' ? OpsRead::rows($read['json']['data'] ?? null, $spec, $reduce) : null;
         $state = $read['state'] === 'ready' && $rows === null ? 'unavailable' : $read['state'];
         $next = $read['json']['next_cursor'] ?? null;
 
         return ['state' => $state, 'data' => $state === 'ready' ? $rows : [], 'nextCursor' => $state === 'ready' && is_string($next) && $next !== '' ? $next : null, 'retryAfter' => $read['retryAfter']];
+    }
+
+    /**
+     * Regra com as listas aninhadas reduzidas a textos curtos (`alert_types` é `all` ou lista); forma inesperada invalida a lista.
+     *
+     * @param  array<string,mixed>  $rule
+     * @return array<string,mixed>|null
+     */
+    private function rule(array $rule): ?array
+    {
+        $ids = OpsRead::strings($rule['channel_ids'], 5);
+        $types = $rule['alert_types'] === 'all' ? 'all' : OpsRead::strings($rule['alert_types'], 32);
+
+        return $ids === null || $types === null ? null : ['channel_ids' => $ids, 'alert_types' => $types] + $rule;
     }
 
     /**
