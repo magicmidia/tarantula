@@ -69,7 +69,10 @@ use crate::{
     vault::{
         CredentialMaterial, CredentialSource, CredentialUnavailable, TimeSource, Validity, judge,
     },
+    write_gate::WriteVerifier,
 };
+
+mod change;
 
 /// Protocol minor that carries jobs.
 pub const JOBS_MIN_MINOR: u32 = 4;
@@ -112,6 +115,9 @@ pub struct JobConfig {
     pub sync_interval: Duration,
     pub engine: EngineConfig,
     pub log: Logger,
+    /// Verifies the signed `WriteAuthorization` of a change (04-T6). `None`: every change job is refused
+    /// (`not_authorized`, fail closed).
+    pub write_verifier: Option<WriteVerifier>,
 }
 
 impl JobConfig {
@@ -132,6 +138,7 @@ impl JobConfig {
             sync_interval: Duration::from_secs(30),
             engine: EngineConfig::default(),
             log,
+            write_verifier: None,
         }
     }
 }
@@ -152,6 +159,11 @@ struct Inner {
     log: Logger,
     /// The collections running in this process, by job id.
     running: Mutex<HashMap<String, Running>>,
+    write_verifier: Option<WriteVerifier>,
+    /// The changes running in this process, by change id (04-T6).
+    changes: Mutex<HashMap<String, change::RunningChange>>,
+    /// Change jobs whose gate said to wait (time not proven, disk paused): decided again later (04-T6).
+    deferred: Mutex<Vec<change::Deferred>>,
 }
 
 /// The hand of the session on a running collection.
@@ -390,7 +402,7 @@ pub fn facts_report(
 
 /// One configuration out of the captures of a flow: the only capture as it is; several, in order, each
 /// after a header line naming it (the header is part of all three representations).
-fn combine(outcome: &CollectionOutcome) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+pub(crate) fn combine(outcome: &CollectionOutcome) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)> {
     if outcome.captures.is_empty() || outcome.captures.iter().any(|c| !c.complete) {
         return None;
     }
@@ -1124,6 +1136,9 @@ impl JobSync {
                 engine: config.engine,
                 log: config.log,
                 running: Mutex::new(HashMap::new()),
+                write_verifier: config.write_verifier,
+                changes: Mutex::new(HashMap::new()),
+                deferred: Mutex::new(Vec::new()),
             }),
         }
     }
@@ -1152,11 +1167,15 @@ impl JobSync {
                 continue;
             };
             self.recover(jobs).await;
+            self.recover_changes(jobs).await;
             self.release_closed(jobs).await;
             self.adopt(jobs, out, input).await?;
             self.flush(jobs, &mut uploader, out, input).await?;
+            self.flush_changes(jobs, out, input).await?;
             self.renew(jobs, out, input).await?;
+            self.renew_changes(jobs, out, input).await?;
             self.warm_credentials(jobs, out, input).await?;
+            self.retry_deferred(jobs, Some((out, &mut *input))).await?;
             self.poll(jobs, out, input).await?;
         }
         Ok(())
@@ -1785,7 +1804,7 @@ impl JobSync {
     ) -> Result<(), AgentSyncError> {
         let organization = jobs.store.organization_id();
         let held_all: usize = {
-            let mut total = 0;
+            let mut total = self.running_changes();
             for other in self.inner.organizations.values() {
                 total += holding_count(&other.store).await;
             }
@@ -1826,6 +1845,10 @@ impl JobSync {
         out: Out<'_>,
         input: In<'_>,
     ) -> Result<(), AgentSyncError> {
+        // A change to equipment (04-T6) has its own conversation: gate, intent, start, execution, report.
+        if assignment.kind == "change.apply" {
+            return self.take_change(jobs, assignment, Some((out, input))).await;
+        }
         let organization = jobs.store.organization_id();
         let job_id = assignment.job_id.clone();
         let token = assignment.fencing_token;
@@ -2007,7 +2030,6 @@ impl JobSync {
         assignment: &crate::protocol::JobAssignment,
         session: Option<(Out<'_>, In<'_>)>,
     ) -> Result<Result<Task, Refusal>, AgentSyncError> {
-        let organization = jobs.store.organization_id();
         let time = &self.inner.time;
         // 0. The lease is renewed once per session: one shorter than the interval plus the margin would
         //    stop the collection by itself before the first renewal. The job fails (nothing touched)
@@ -2059,6 +2081,28 @@ impl JobSync {
         if transport == TransportKind::Snmp {
             return Ok(Err(Refusal::Fail("transport_unsupported".to_owned())));
         }
+        self.prepare_target(
+            jobs,
+            assignment,
+            (published, transport, assignment.flow.clone(), job_kind),
+            &view,
+            session,
+        )
+        .await
+    }
+
+    /// Steps 4 and 5 of the preparation, shared with the change jobs (04-T6): the target and the credential.
+    /// `what` is the published model, the transport the job runs over, the flow it reads and the kind.
+    async fn prepare_target(
+        &self,
+        jobs: &OrgJobs,
+        assignment: &crate::protocol::JobAssignment,
+        what: (Published, TransportKind, String, schedule::Kind),
+        view: &package::PackageView,
+        session: Option<(Out<'_>, In<'_>)>,
+    ) -> Result<Result<Task, Refusal>, AgentSyncError> {
+        let (published, transport, flow, job_kind) = what;
+        let organization = jobs.store.organization_id();
         // 4. The target: the address of the inventory, a port, never anything from the equipment.
         let Ok(ip) = assignment.host.parse::<IpAddr>() else {
             return Ok(Err(Refusal::Fail("invalid_target".to_owned())));
@@ -2153,7 +2197,7 @@ impl JobSync {
             asset_id: assignment.asset_id.clone(),
             attempt: assignment.attempt,
             published,
-            flow: assignment.flow.clone(),
+            flow,
             address: SocketAddr::new(ip, port),
             host: assignment.host.clone(),
             rest_pin,

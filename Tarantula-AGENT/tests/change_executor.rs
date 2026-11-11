@@ -1,0 +1,1011 @@
+//! 04-T6: o executor de mudancas contra um "equipamento" de laboratorio que conta o que recebe e falha, cala,
+//! trava ou fecha onde o teste manda, com o SQLite real por organizacao. As fronteiras de queda sao provadas
+//! COM TRANSPORTE FALSO (sem laboratorio): o equipamento trava depois de RECEBER o comando `i`, o teste mata a
+//! tarefa (a "queda do processo"), reabre a partida e confere que ficou `uncertain` e que NADA foi reenviado.
+//! Cada recusa tem o controle positivo no mesmo cenario.
+
+mod change_support;
+mod collector_support;
+
+use std::{
+    collections::{BTreeMap, HashSet},
+    sync::Arc,
+    time::Duration,
+};
+
+use change_support::{NOW, Shared, SimTransport, device, model, trusted};
+use collector_support::{PASSWORD, config, credentials};
+use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
+use tarantula_agent::{
+    change_executor::{Job, Plan, Stop, recover, report_of, run, seal},
+    collector::Collector,
+    intent_log::{self, NewIntent, State},
+    spool::{OrganizationId, OrganizationStore},
+};
+use tarantula_contracts::change::{ChangeResult, Outcome, REPORT_PREFIX, TimeProof, parse_report};
+use tarantula_device_model::{Published, hex, sha256};
+use zeroize::Zeroizing;
+
+type Steps = Vec<(String, BTreeMap<String, String>)>;
+
+fn clock() -> impl Fn() -> Option<tarantula_agent::trusted_time::TrustedTime> + Sync {
+    let now = trusted(NOW, NOW);
+    move || Some(now)
+}
+
+fn steps(list: &[(&str, &[(&str, &str)])]) -> Steps {
+    list.iter()
+        .map(|(action, params)| {
+            (
+                (*action).to_owned(),
+                params
+                    .iter()
+                    .map(|(name, value)| ((*name).to_owned(), (*value).to_owned()))
+                    .collect(),
+            )
+        })
+        .collect()
+}
+
+fn vlan10() -> Steps {
+    steps(&[("set_vlan", &[("id", "10")])])
+}
+
+async fn store(root: &std::path::Path, organization: &str) -> OrganizationStore {
+    OrganizationStore::open(
+        root,
+        OrganizationId::new(organization).unwrap(),
+        Zeroizing::new([7; 32]),
+    )
+    .await
+    .expect("store")
+}
+
+/// The hash the SERVER would have put in `expected_base_sha256`: the normalized configuration of the device now.
+async fn base_of(published: &Published, device: &Shared) -> [u8; 32] {
+    let mut collector = Collector::new(
+        published,
+        SimTransport::new(device),
+        credentials(),
+        config(),
+    )
+    .expect("collector");
+    let outcome = collector.run_flow("config").await.expect("config flow");
+    sha256(outcome.captures[0].normalized.as_bytes())
+}
+
+struct World {
+    _dir: tempfile::TempDir,
+    root: std::path::PathBuf,
+    store: Arc<OrganizationStore>,
+    device: Shared,
+    published: Arc<Published>,
+}
+
+async fn world() -> World {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path().to_path_buf();
+    World {
+        store: Arc::new(store(&root, "org-a").await),
+        _dir: dir,
+        root,
+        device: device(),
+        published: Arc::new(model(true)),
+    }
+}
+
+fn job<'a>(change: &'a str, job_id: &'a str, auth: u8, base: [u8; 32]) -> Job<'a> {
+    Job {
+        change_id: change,
+        job_id,
+        attempt: 1,
+        fencing_token: 5,
+        authorization_id: [auth; 16],
+        asset_id: "asset-1",
+        expected_base: base,
+        config_flow: "config",
+        offline: false,
+        verify_read: true,
+    }
+}
+
+impl World {
+    async fn execute(&self, steps: &Steps, job: &Job<'_>) -> Result<(), Stop> {
+        let plan = Plan::build(&self.published, steps).expect("plan");
+        let mut collector = Collector::new(
+            &self.published,
+            SimTransport::new(&self.device),
+            credentials(),
+            config(),
+        )
+        .expect("collector");
+        run(
+            &self.store,
+            &mut collector,
+            &self.published,
+            &plan,
+            job,
+            &clock(),
+        )
+        .await
+    }
+
+    async fn base(&self) -> [u8; 32] {
+        base_of(&self.published, &self.device).await
+    }
+
+    /// The lines that are WRITES (the device counts the others as reads).
+    fn writes(&self) -> Vec<String> {
+        self.device
+            .lock()
+            .unwrap()
+            .received
+            .iter()
+            .filter(|line| !line.starts_with("show "))
+            .cloned()
+            .collect()
+    }
+
+    fn knobs(&self, change: impl FnOnce(&mut change_support::Knobs)) {
+        change(&mut self.device.lock().unwrap().knobs);
+    }
+
+    async fn result(&self, change: &str) -> ChangeResult {
+        let intent = intent_log::get(&self.store, change)
+            .await
+            .unwrap()
+            .expect("intent");
+        parse_report(intent.report.as_deref().expect("a report is kept"))
+            .expect("the SERVER's parser accepts it")
+    }
+}
+
+// ---- o caminho feliz ----------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_change_is_read_written_in_order_read_again_and_reported_with_counters_and_hashes_only() {
+    let world = world().await;
+    let base = world.base().await;
+    world
+        .execute(&vlan10(), &job("c1", "j1", 1, base))
+        .await
+        .expect("applied");
+    assert_eq!(
+        world.writes(),
+        ["configure terminal", "vlan 10", "name v10", "end"]
+    );
+    let reads: Vec<String> = world
+        .device
+        .lock()
+        .unwrap()
+        .received
+        .iter()
+        .filter(|line| line.starts_with("show "))
+        .cloned()
+        .collect();
+    // read before: the configuration and the fact of the precondition; read after: the configuration
+    assert_eq!(
+        reads,
+        [
+            "show running-config", // the evaluation of the base (this test's, before the change)
+            "show running-config",
+            "show version",
+            "show running-config"
+        ]
+    );
+    let result = world.result("c1").await;
+    assert_eq!(result.outcome, Outcome::Applied);
+    assert_eq!((result.steps_total, result.steps_applied), (1, 1));
+    assert_eq!(
+        (
+            result.commands_total,
+            result.commands_attempted,
+            result.commands_acked
+        ),
+        (4, 4, 4)
+    );
+    assert_eq!(result.base_sha256.as_deref(), Some(hex(&base).as_str()));
+    // the device changed: the hash after is another one
+    let post = result.post_sha256.clone().expect("verify read");
+    assert_ne!(post, hex(&base));
+    assert_eq!(post, hex(&world.base().await));
+    assert_eq!(result.time_proof, TimeProof::Trusted);
+    assert_eq!(result.output, "", "no text of the equipment ever leaves");
+    assert_eq!(result.authorization_id, hex(&[1; 16]));
+    assert!(!result.offline);
+    let intent = intent_log::get(&world.store, "c1").await.unwrap().unwrap();
+    assert_eq!(
+        (intent.state, intent.report_state.as_str()),
+        (State::Done, "pending")
+    );
+}
+
+#[tokio::test]
+async fn two_steps_count_their_own_commands() {
+    let world = world().await;
+    let base = world.base().await;
+    let two = steps(&[("set_vlan", &[("id", "10")]), ("set_vlan", &[("id", "20")])]);
+    world
+        .execute(&two, &job("c1", "j1", 1, base))
+        .await
+        .expect("applied");
+    assert_eq!(world.writes().len(), 8);
+    let result = world.result("c1").await;
+    assert_eq!(
+        (
+            result.steps_total,
+            result.steps_applied,
+            result.commands_total
+        ),
+        (2, 2, 8)
+    );
+}
+
+// ---- a recusa do equipamento --------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_first_refused_command_stops_the_change_and_the_report_says_partial_or_rejected_by_the_index()
+ {
+    // refused at the 2nd command: one command had effect -> partial, and nothing after is sent
+    let world = world().await;
+    let base = world.base().await;
+    world.knobs(|knobs| knobs.fail_on = Some("vlan 10".into()));
+    world
+        .execute(&vlan10(), &job("c1", "j1", 1, base))
+        .await
+        .expect("final");
+    assert_eq!(world.writes(), ["configure terminal", "vlan 10"]);
+    let result = world.result("c1").await;
+    assert_eq!(result.outcome, Outcome::Partial);
+    assert_eq!(result.first_failed_index, Some(1));
+    assert_eq!(
+        (
+            result.commands_attempted,
+            result.commands_acked,
+            result.steps_applied
+        ),
+        (2, 1, 0)
+    );
+    assert_eq!(result.post_sha256, None, "no read after a failed write");
+    assert_eq!(result.output, "");
+    assert!(
+        !String::from_utf8_lossy(
+            &intent_log::get(&world.store, "c1")
+                .await
+                .unwrap()
+                .unwrap()
+                .report
+                .unwrap()
+        )
+        .contains("Invalid")
+    );
+    // refused at the 1st command: NO command had effect -> rejected
+    let other = tempfile::tempdir().unwrap();
+    let second = store(other.path(), "org-a").await;
+    let dev = device();
+    dev.lock().unwrap().knobs.fail_on = Some("configure terminal".into());
+    let published = model(true);
+    let base = base_of(&published, &dev).await;
+    let plan = Plan::build(&published, &vlan10()).unwrap();
+    let mut collector =
+        Collector::new(&published, SimTransport::new(&dev), credentials(), config()).unwrap();
+    run(
+        &second,
+        &mut collector,
+        &published,
+        &plan,
+        &job("c2", "j2", 2, base),
+        &clock(),
+    )
+    .await
+    .expect("final");
+    let intent = intent_log::get(&second, "c2").await.unwrap().unwrap();
+    let result = parse_report(intent.report.as_deref().unwrap()).unwrap();
+    assert_eq!(result.outcome, Outcome::Rejected);
+    assert_eq!(
+        (result.first_failed_index, result.commands_acked),
+        (Some(0), 0)
+    );
+}
+
+#[tokio::test]
+async fn an_answer_that_is_not_a_prompt_or_a_closed_session_is_uncertain_never_rejected() {
+    // Controle positivo: o mesmo cenario sem a falha aplica.
+    let world = world().await;
+    let base = world.base().await;
+    world
+        .execute(&vlan10(), &job("ok", "jok", 9, base))
+        .await
+        .unwrap();
+    assert_eq!(world.result("ok").await.outcome, Outcome::Applied);
+    // a 3rd command answered without a prompt: ambiguous
+    let silent = tokio::time::timeout(Duration::from_secs(20), async {
+        let world = world_with_knobs(|knobs| knobs.silent_on_write = Some(2)).await;
+        let base = world.base().await;
+        world
+            .execute(&vlan10(), &job("c1", "j1", 1, base))
+            .await
+            .unwrap();
+        (world.writes(), world.result("c1").await)
+    })
+    .await
+    .expect("the executor ends");
+    assert_eq!(silent.0.len(), 3, "nothing after the doubt is sent");
+    assert_eq!(silent.1.outcome, Outcome::Uncertain);
+    assert_eq!(
+        (
+            silent.1.commands_attempted,
+            silent.1.commands_acked,
+            silent.1.first_failed_index
+        ),
+        (3, 2, Some(2))
+    );
+    // the session closes after the 2nd command arrived
+    let world = world_with_knobs(|knobs| knobs.close_on_write = Some(1)).await;
+    let base = world.base().await;
+    world
+        .execute(&vlan10(), &job("c1", "j1", 1, base))
+        .await
+        .unwrap();
+    assert_eq!(world.writes().len(), 2);
+    let result = world.result("c1").await;
+    assert_eq!(result.outcome, Outcome::Uncertain);
+    assert_eq!((result.commands_attempted, result.commands_acked), (2, 1));
+}
+
+async fn world_with_knobs(change: impl FnOnce(&mut change_support::Knobs)) -> World {
+    let world = world().await;
+    world.knobs(change);
+    world
+}
+
+// ---- a queda do processo ------------------------------------------------------------------------
+
+/// Runs the change in a task, waits until the device has RECEIVED command `index` (and hangs), then kills the task
+/// where it stands: the death of the process. Returns the world with the intent as the dead process left it.
+async fn crash_after_receiving(index: usize) -> World {
+    let world = world_with_knobs(|knobs| knobs.hang_on_write = Some(index)).await;
+    let base = world.base().await;
+    let (store, device, published) = (
+        Arc::clone(&world.store),
+        Arc::clone(&world.device),
+        Arc::clone(&world.published),
+    );
+    let task = tokio::spawn(async move {
+        let plan = Plan::build(&published, &vlan10()).unwrap();
+        let mut collector = Collector::new(
+            &published,
+            SimTransport::new(&device),
+            credentials(),
+            config(),
+        )
+        .unwrap();
+        let _ = run(
+            &store,
+            &mut collector,
+            &published,
+            &plan,
+            &job("c1", "j1", 1, base),
+            &clock(),
+        )
+        .await;
+    });
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while world.device.lock().unwrap().writes <= index {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the device receives the command");
+    task.abort();
+    let _ = task.await;
+    world
+}
+
+#[tokio::test]
+async fn a_crash_after_a_command_left_is_uncertain_on_restart_and_nothing_is_sent_again_at_every_boundary()
+ {
+    // the 1st command, a middle one and the LAST (before its acknowledgement)
+    for index in [0_usize, 1, 3] {
+        let world = crash_after_receiving(index).await;
+        // what the dead process left: `sending(index)` durable BEFORE the byte (the device already has it)
+        let intent = intent_log::get(&world.store, "c1").await.unwrap().unwrap();
+        assert_eq!(intent.state, State::Sending, "index {index}");
+        assert_eq!(
+            (intent.commands_attempted, intent.commands_acked),
+            (index as u32 + 1, index as u32),
+            "index {index}"
+        );
+        assert_eq!(intent.report, None);
+        let before = world.writes();
+        assert_eq!(before.len(), index + 1);
+        // the next start: every intent that is not final becomes `uncertain`, with its report
+        let closed = recover(&world.store, &clock(), &HashSet::new()).await;
+        assert_eq!(closed, 1);
+        let intent = intent_log::get(&world.store, "c1").await.unwrap().unwrap();
+        assert_eq!(intent.state, State::Uncertain);
+        assert_eq!(intent.first_failed_index, Some(index as u32));
+        let result = world.result("c1").await;
+        assert_eq!(result.outcome, Outcome::Uncertain);
+        assert_eq!(result.commands_attempted, index as u32 + 1);
+        assert_eq!(result.commands_acked, index as u32);
+        // ZERO resend: the device received nothing after the crash and the recovery
+        assert_eq!(world.writes(), before, "index {index}");
+        // a second start is a no-op
+        assert_eq!(recover(&world.store, &clock(), &HashSet::new()).await, 0);
+        // and a second delivery of the same change is never started (the intent is unique)
+        let base = world.base().await;
+        let again = world.execute(&vlan10(), &job("c1", "j1", 1, base)).await;
+        assert_eq!(again, Err(Stop::Refused("replay")));
+        assert_eq!(
+            world.writes(),
+            before,
+            "no write after the re-delivery either"
+        );
+    }
+}
+
+#[tokio::test]
+async fn every_state_a_dead_process_can_leave_becomes_uncertain_and_the_executor_never_resumes() {
+    for (label, sent, acked, expected_attempted) in [
+        // intent durable, no byte left
+        ("intent_recorded", 0_u32, 0_u32, 0_u32),
+        // `sending(0)` durable, the byte may or may not have left
+        ("sending", 1, 0, 1),
+        // every command acknowledged but `done` never written: not "applied" by omission
+        ("acked_all", 4, 4, 4),
+    ] {
+        let world = world().await;
+        let id = [3_u8; 16];
+        intent_log::record(
+            &world.store,
+            &NewIntent {
+                change_id: "c1",
+                job_id: "j1",
+                attempt: 1,
+                fencing_token: 5,
+                authorization_id: &id,
+                asset_id: "asset-1",
+                step_commands: &[4],
+                base_sha256: None,
+                offline: false,
+                now_unix: NOW,
+            },
+        )
+        .await
+        .unwrap();
+        for index in 0..sent {
+            intent_log::sending(&world.store, "c1", index, NOW)
+                .await
+                .unwrap();
+            if index < acked {
+                intent_log::acked(&world.store, "c1", index, NOW)
+                    .await
+                    .unwrap();
+            }
+        }
+        assert_eq!(
+            recover(&world.store, &clock(), &HashSet::new()).await,
+            1,
+            "{label}"
+        );
+        let result = world.result("c1").await;
+        assert_eq!(result.outcome, Outcome::Uncertain, "{label}");
+        assert_eq!(result.commands_attempted, expected_attempted, "{label}");
+        assert_eq!(result.commands_acked, acked, "{label}");
+        assert_eq!(
+            world.writes(),
+            Vec::<String>::new(),
+            "{label}: nothing was sent"
+        );
+    }
+}
+
+#[tokio::test]
+async fn recovery_does_not_touch_what_an_executor_of_this_process_is_running() {
+    let world = world().await;
+    let id = [3_u8; 16];
+    intent_log::record(
+        &world.store,
+        &NewIntent {
+            change_id: "c1",
+            job_id: "j1",
+            attempt: 1,
+            fencing_token: 5,
+            authorization_id: &id,
+            asset_id: "asset-1",
+            step_commands: &[4],
+            base_sha256: None,
+            offline: false,
+            now_unix: NOW,
+        },
+    )
+    .await
+    .unwrap();
+    let alive = HashSet::from(["c1".to_owned()]);
+    assert_eq!(
+        recover(&world.store, &clock(), &alive).await,
+        0,
+        "alive: untouched"
+    );
+    let intent = intent_log::get(&world.store, "c1").await.unwrap().unwrap();
+    assert_eq!(intent.state, State::IntentRecorded);
+    // controle positivo: sem o executor vivo, vira incerta
+    assert_eq!(recover(&world.store, &clock(), &HashSet::new()).await, 1);
+}
+
+// ---- antes de escrever --------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_base_that_is_not_the_one_the_server_evaluated_writes_nothing() {
+    let world = world().await;
+    let base = world.base().await;
+    // someone changed the device after the evaluation
+    world.device.lock().unwrap().vlans.insert(99);
+    assert_eq!(
+        world.execute(&vlan10(), &job("c1", "j1", 1, base)).await,
+        Err(Stop::Refused("precondition_failed"))
+    );
+    assert_eq!(world.writes(), Vec::<String>::new());
+    assert!(
+        intent_log::get(&world.store, "c1").await.unwrap().is_none(),
+        "no intent, no use"
+    );
+    // controle positivo: com a base de agora, escreve
+    let now = world.base().await;
+    world
+        .execute(&vlan10(), &job("c2", "j2", 2, now))
+        .await
+        .expect("applied");
+    assert_eq!(world.writes().len(), 4);
+}
+
+#[tokio::test]
+async fn a_precondition_of_the_action_that_does_not_hold_or_cannot_be_read_writes_nothing() {
+    let world = world().await;
+    let base = world.base().await;
+    // the fact `firmware` cannot be found: not proof of anything
+    world.device.lock().unwrap().firmware = String::new();
+    assert_eq!(
+        world.execute(&vlan10(), &job("c1", "j1", 1, base)).await,
+        Err(Stop::Refused("precondition_failed"))
+    );
+    assert_eq!(world.writes(), Vec::<String>::new());
+    world.device.lock().unwrap().firmware = "15.2".to_owned();
+    world.device.lock().unwrap().received.clear();
+    world
+        .execute(&vlan10(), &job("c1", "j1", 1, base))
+        .await
+        .expect("controle positivo");
+    assert_eq!(world.writes().len(), 4);
+}
+
+// ---- unicidade ----------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_change_an_authorization_and_an_asset_are_each_used_once() {
+    let world = world().await;
+    let base = world.base().await;
+    world
+        .execute(&vlan10(), &job("c1", "j1", 1, base))
+        .await
+        .unwrap();
+    let writes = world.writes().len();
+    let base = world.base().await;
+    // the same change again, even with a fresh authorization
+    assert_eq!(
+        world.execute(&vlan10(), &job("c1", "j9", 8, base)).await,
+        Err(Stop::Refused("replay"))
+    );
+    // the same authorization for another change
+    assert_eq!(
+        world.execute(&vlan10(), &job("c2", "j2", 1, base)).await,
+        Err(Stop::Refused("replay"))
+    );
+    assert_eq!(world.writes().len(), writes, "nothing was written");
+    // an asset whose earlier change is not final is busy ...
+    let id = [5_u8; 16];
+    intent_log::record(
+        &world.store,
+        &NewIntent {
+            change_id: "open",
+            job_id: "jopen",
+            attempt: 1,
+            fencing_token: 1,
+            authorization_id: &id,
+            asset_id: "asset-1",
+            step_commands: &[1],
+            base_sha256: None,
+            offline: false,
+            now_unix: NOW,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(
+        world.execute(&vlan10(), &job("c3", "j3", 3, base)).await,
+        Err(Stop::Refused("busy"))
+    );
+    assert_eq!(world.writes().len(), writes);
+    // ... and free again once it is final (controle positivo)
+    intent_log::uncertain(&world.store, "open", NOW)
+        .await
+        .unwrap();
+    world
+        .execute(&vlan10(), &job("c3", "j3", 3, base))
+        .await
+        .unwrap();
+    assert_eq!(world.writes().len(), writes + 4);
+}
+
+// ---- segredo e injecao --------------------------------------------------------------------------
+
+/// Every text column of the local state, as text, with the blobs as text too (a secret anywhere shows up).
+async fn dump(store: &OrganizationStore) -> String {
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(SqliteConnectOptions::new().filename(store.directory().join("state.sqlite")))
+        .await
+        .unwrap();
+    let mut text = String::new();
+    for table in ["change_intents", "write_authorization_uses"] {
+        for row in sqlx::query(sqlx::AssertSqlSafe(format!("SELECT * FROM {table}")))
+            .fetch_all(&pool)
+            .await
+            .unwrap()
+        {
+            use sqlx::{Column, Row};
+            for column in row.columns() {
+                let name = column.name();
+                if let Ok(value) = row.try_get::<String, _>(name) {
+                    text.push_str(&value);
+                } else if let Ok(value) = row.try_get::<Vec<u8>, _>(name) {
+                    text.push_str(&String::from_utf8_lossy(&value));
+                }
+                text.push('|');
+            }
+        }
+    }
+    text
+}
+
+#[tokio::test]
+async fn a_secret_in_the_answer_of_the_equipment_reaches_no_row_and_no_report_and_the_scan_finds_a_planted_one()
+ {
+    let world = world().await;
+    let base = world.base().await;
+    // the device echoes the password of the session in its error text
+    world.knobs(|knobs| {
+        knobs.fail_on = Some("vlan 10".into());
+        knobs.error_text = format!("tried password {PASSWORD}");
+    });
+    world
+        .execute(&vlan10(), &job("c1", "j1", 1, base))
+        .await
+        .unwrap();
+    let rows = dump(&world.store).await;
+    assert!(
+        rows.contains("change-") || rows.contains("c1"),
+        "the dump reads the rows"
+    );
+    assert!(!rows.contains(PASSWORD), "no row holds the secret");
+    // controle: a planted secret IS found by the same scan
+    intent_log::record(
+        &world.store,
+        &NewIntent {
+            change_id: PASSWORD,
+            job_id: "j-plant",
+            attempt: 1,
+            fencing_token: 1,
+            authorization_id: &[6; 16],
+            asset_id: "asset-2",
+            step_commands: &[1],
+            base_sha256: None,
+            offline: false,
+            now_unix: NOW,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        dump(&world.store).await.contains(PASSWORD),
+        "the scan finds what is planted"
+    );
+}
+
+#[tokio::test]
+async fn a_parameter_that_looks_like_a_placeholder_is_sent_as_text_and_never_receives_a_credential()
+{
+    let world = world().await;
+    let base = world.base().await;
+    let plan = steps(&[("describe", &[("text", "{{password}}")])]);
+    world
+        .execute(&plan, &job("c1", "j1", 1, base))
+        .await
+        .unwrap();
+    let writes = world.writes();
+    assert_eq!(
+        writes[1], "description {{password}}",
+        "the value is literal text"
+    );
+    assert!(writes.iter().all(|line| !line.contains(PASSWORD)));
+    assert_eq!(world.result("c1").await.outcome, Outcome::Applied);
+}
+
+// ---- o plano ------------------------------------------------------------------------------------
+
+#[test]
+fn the_plan_is_rendered_from_the_signed_model_and_a_model_without_error_patterns_is_not_writable() {
+    let writable = model(true);
+    let plan = Plan::build(&writable, &vlan10()).expect("writable");
+    assert_eq!(
+        plan.steps[0].commands,
+        ["configure terminal", "vlan 10", "name v10", "end"]
+    );
+    assert_eq!(
+        plan.digest(),
+        tarantula_contracts::write_authorization::action_digest(&[vec![
+            "configure terminal".into(),
+            "vlan 10".into(),
+            "name v10".into(),
+            "end".into()
+        ]])
+    );
+    // the same model without `error_patterns`: fail closed
+    assert_eq!(
+        Plan::build(&model(false), &vlan10()).err(),
+        Some("action_not_writable")
+    );
+    assert_eq!(
+        Plan::build(&writable, &steps(&[("ghost", &[])])).err(),
+        Some("action_not_writable")
+    );
+    // a value the model does not accept yields no commands: the digest cannot match
+    assert_eq!(
+        Plan::build(&writable, &steps(&[("set_vlan", &[("id", "0")])])).err(),
+        Some("digest_mismatch")
+    );
+    assert_eq!(
+        Plan::build(&writable, &steps(&[("set_vlan", &[])])).err(),
+        Some("digest_mismatch")
+    );
+    // 1 to 20 steps; one transport
+    assert_eq!(Plan::build(&writable, &Vec::new()).err(), Some("scope"));
+    let many = (0..21).map(|_| vlan10().remove(0)).collect::<Steps>();
+    assert_eq!(Plan::build(&writable, &many).err(), Some("scope"));
+    assert!(Plan::build(&writable, &many[..20]).is_ok());
+    let mixed = steps(&[
+        ("set_vlan", &[("id", "10")]),
+        ("via_telnet", &[("id", "10")]),
+    ]);
+    assert_eq!(Plan::build(&writable, &mixed).err(), Some("scope"));
+}
+
+// ---- o relatorio e o estado local ---------------------------------------------------------------
+
+#[tokio::test]
+async fn the_report_is_written_before_it_is_sent_kept_until_the_receipt_and_never_rewritten() {
+    let world = world().await;
+    let base = world.base().await;
+    world
+        .execute(&vlan10(), &job("c1", "j1", 1, base))
+        .await
+        .unwrap();
+    let pending = intent_log::pending_reports(&world.store).await.unwrap();
+    assert_eq!(pending.len(), 1);
+    let first = pending[0].report.clone().unwrap();
+    assert!(first.starts_with(REPORT_PREFIX));
+    // sealing again (a restart in between) keeps the report as it was
+    seal(&world.store, "c1", &clock()).await.unwrap();
+    assert_eq!(
+        intent_log::get(&world.store, "c1")
+            .await
+            .unwrap()
+            .unwrap()
+            .report
+            .unwrap(),
+        first
+    );
+    // the receipt: no longer pending, the row is kept
+    intent_log::receipted(&world.store, "c1", NOW)
+        .await
+        .unwrap();
+    assert!(
+        intent_log::pending_reports(&world.store)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        intent_log::get(&world.store, "c1")
+            .await
+            .unwrap()
+            .unwrap()
+            .report_state,
+        "receipted"
+    );
+    // a report the SERVER declined for good is kept and never offered again
+    let id = [7_u8; 16];
+    let _ = intent_log::record(
+        &world.store,
+        &NewIntent {
+            change_id: "c2",
+            job_id: "j2",
+            attempt: 1,
+            fencing_token: 1,
+            authorization_id: &id,
+            asset_id: "asset-1",
+            step_commands: &[1],
+            base_sha256: None,
+            offline: true,
+            now_unix: NOW,
+        },
+    )
+    .await;
+    intent_log::uncertain(&world.store, "c2", NOW)
+        .await
+        .unwrap();
+    seal(&world.store, "c2", &clock()).await.unwrap();
+    assert!(world.result("c2").await.offline);
+    intent_log::declined(&world.store, "c2", NOW).await.unwrap();
+    assert!(
+        intent_log::pending_reports(&world.store)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[tokio::test]
+async fn an_unproven_clock_still_reports_but_says_so() {
+    let world = world().await;
+    let id = [4_u8; 16];
+    intent_log::record(
+        &world.store,
+        &NewIntent {
+            change_id: "c1",
+            job_id: "j1",
+            attempt: 1,
+            fencing_token: 1,
+            authorization_id: &id,
+            asset_id: "asset-1",
+            step_commands: &[2],
+            base_sha256: None,
+            offline: false,
+            now_unix: NOW,
+        },
+    )
+    .await
+    .unwrap();
+    intent_log::uncertain(&world.store, "c1", NOW)
+        .await
+        .unwrap();
+    let intent = intent_log::get(&world.store, "c1").await.unwrap().unwrap();
+    let untrusted = report_of(&intent, NOW + 5, TimeProof::Untrusted).unwrap();
+    assert_eq!(
+        parse_report(&untrusted).unwrap().time_proof,
+        TimeProof::Untrusted
+    );
+    let trusted = report_of(&intent, NOW + 5, TimeProof::Trusted).unwrap();
+    assert_eq!(
+        parse_report(&trusted).unwrap().time_proof,
+        TimeProof::Trusted
+    );
+    // the instants are evidence, never earlier than the start
+    assert!(
+        parse_report(&report_of(&intent, NOW - 1_000, TimeProof::Trusted).unwrap())
+            .unwrap()
+            .finished_at_unix
+            >= NOW
+    );
+}
+
+#[tokio::test]
+async fn the_database_refuses_what_the_code_never_does() {
+    let world = world().await;
+    let base = world.base().await;
+    world
+        .execute(&vlan10(), &job("c1", "j1", 1, base))
+        .await
+        .unwrap();
+    // a separate connection to the file: what a local attacker (or a bug) would have
+    let raw = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            SqliteConnectOptions::new().filename(world.store.directory().join("state.sqlite")),
+        )
+        .await
+        .unwrap();
+    // a final state never changes
+    let back = sqlx::query("UPDATE change_intents SET state='sending' WHERE change_id='c1'")
+        .execute(&raw)
+        .await;
+    assert!(back.is_err(), "done -> sending must be refused");
+    // counters never go back
+    let counter = sqlx::query("UPDATE change_intents SET commands_acked=0 WHERE change_id='c1'")
+        .execute(&raw)
+        .await;
+    assert!(counter.is_err());
+    // no delete before the receipt (DEC-025) ...
+    let early = sqlx::query("DELETE FROM change_intents WHERE change_id='c1'")
+        .execute(&raw)
+        .await;
+    assert!(
+        early.is_err(),
+        "a result is kept until the SERVER receipts it"
+    );
+    // ... and the row can go after it (controle positivo)
+    intent_log::receipted(&world.store, "c1", NOW)
+        .await
+        .unwrap();
+    sqlx::query("DELETE FROM change_intents WHERE change_id='c1'")
+        .execute(&raw)
+        .await
+        .expect("receipted rows may be purged");
+}
+
+#[tokio::test]
+async fn two_organizations_in_one_agent_keep_their_changes_apart() {
+    let world = world().await;
+    let other = store(&world.root, "org-b").await;
+    let base = world.base().await;
+    world
+        .execute(&vlan10(), &job("c1", "j1", 1, base))
+        .await
+        .unwrap();
+    assert!(intent_log::get(&world.store, "c1").await.unwrap().is_some());
+    assert!(
+        intent_log::get(&other, "c1").await.unwrap().is_none(),
+        "another database"
+    );
+    assert!(
+        intent_log::pending_reports(&other)
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    // the same change id and the same authorization id are free in the other organization (controle positivo)
+    let dev = device();
+    let published = model(true);
+    let base_b = base_of(&published, &dev).await;
+    let plan = Plan::build(&published, &vlan10()).unwrap();
+    let mut collector =
+        Collector::new(&published, SimTransport::new(&dev), credentials(), config()).unwrap();
+    run(
+        &other,
+        &mut collector,
+        &published,
+        &plan,
+        &job("c1", "j1", 1, base_b),
+        &clock(),
+    )
+    .await
+    .expect("applied in org-b");
+    assert_eq!(
+        intent_log::get(&other, "c1").await.unwrap().unwrap().state,
+        State::Done
+    );
+}
+
+#[test]
+fn a_failure_before_any_write_is_reported_with_the_closed_code_that_names_its_cause() {
+    use tarantula_agent::change_executor::refusal_of;
+    use tarantula_contracts::change::REFUSAL_CODES;
+    for (raw, code) in [
+        ("host_key_changed", "host_key_changed"),
+        ("host_key_unapproved", "host_key_changed"),
+        ("host_key_revoked", "host_key_changed"),
+        ("auth_rejected", "credential_unavailable"),
+        ("auth_blocked", "credential_unavailable"),
+        ("missing_credential", "credential_unavailable"),
+        ("connect_refused", "precondition_failed"),
+        ("step_timeout", "precondition_failed"),
+        ("transport_closed", "precondition_failed"),
+    ] {
+        assert_eq!(refusal_of(raw), code, "{raw}");
+        assert!(
+            REFUSAL_CODES.contains(&code),
+            "{code} is in the closed list the SERVER accepts"
+        );
+    }
+}

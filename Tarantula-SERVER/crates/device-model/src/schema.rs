@@ -168,7 +168,9 @@ pub fn json_schema() -> Value {
                 "description": text(limits::MAX_TEXT_CHARS),
                 "params": named_map(reference("Param"), limits::MAX_PARAMS_PER_ACTION),
                 "preconditions": list(reference("Precondition"), limits::MAX_PRECONDITIONS),
-                "commands": {"type": "array", "items": text(limits::MAX_COMMAND_CHARS), "minItems": 1, "maxItems": limits::MAX_COMMANDS_PER_ACTION}
+                "commands": {"type": "array", "items": text(limits::MAX_COMMAND_CHARS), "minItems": 1, "maxItems": limits::MAX_COMMANDS_PER_ACTION},
+                "error_patterns": list(pattern_text(), limits::MAX_ERROR_PATTERNS),
+                "prompt": pattern_text()
             }), &["transport", "commands"]),
             "Param": {"oneOf": [
                 {"type": "object", "additionalProperties": false,
