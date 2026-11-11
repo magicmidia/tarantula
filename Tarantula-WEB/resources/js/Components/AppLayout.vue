@@ -2,6 +2,8 @@
 import { Head, Link, router, usePage } from '@inertiajs/vue3';
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
 import BrandMark from './BrandMark.vue';
+import NotificationBell from './NotificationBell.vue';
+import ProblemReportDialog from './ProblemReportDialog.vue';
 import { applyDensity, applyTheme, currentDensity, currentTheme } from '../theme';
 import { initials as initialsOf } from '../lib/labels';
 
@@ -52,7 +54,8 @@ const orgBase = computed(() => (activeId.value ? `/organizations/${encodeURIComp
 const hrefs = computed<Partial<Record<NavKey, string>>>(() => ({
   overview: '/',
   devices: orgBase.value ? `${orgBase.value}/assets` : '/',
-  schedules: orgBase.value ? `${orgBase.value}/status-schedules` : '/',
+  schedules: orgBase.value ? `${orgBase.value}/schedules` : '/', // 04-T14: lista unificada (a de status legada tem link na própria tela)
+  alerts: orgBase.value ? `${orgBase.value}/alerts` : '/', // 04-T14
   credentials: orgBase.value ? `${orgBase.value}/credentials` : '/', // V4
   users: '/users',
   settings: '/settings/general',
@@ -68,7 +71,9 @@ const activeKey = computed<NavKey | null>(() => {
   if (/^\/organizations\/[^/]+\/credentials(\/|$)/.test(p) || /^\/organizations\/[^/]+\/assets\/[^/]+\/credentials(\/|$)/.test(p)) return 'credentials'; // V4: antes de Dispositivos
   if (/^\/organizations\/[^/]+\/(retention|credential-policy)(\/|$)/.test(p)) return 'settings'; // V4: seções de Configurações
   if (/^\/organizations\/[^/]+\/assets(\/|$)/.test(p)) return 'devices';
-  if (/^\/organizations\/[^/]+\/status-schedules(\/|$)/.test(p)) return 'schedules';
+  if (/^\/organizations\/[^/]+\/(status-schedules|schedules)(\/|$)/.test(p)) return 'schedules';
+  if (/^\/organizations\/[^/]+\/(alerts|agent-logs)(\/|$)/.test(p)) return 'alerts'; // 04-T14
+  if (/^\/organizations\/[^/]+\/settings\/notifications(\/|$)/.test(p)) return 'settings'; // 04-T14
   if (p.startsWith('/users') || /^\/organizations\/[^/]+\/members(\/|$)/.test(p)) return 'users';
   if (p.startsWith('/settings') || p === '/organizations' || p.startsWith('/account') || /^\/organizations\/[^/]+\/agent-enrollment-grants(\/|$)/.test(p)) return 'settings';
   if (/^\/organizations\/[^/]+\/sites(\/|$)/.test(p)) return 'settings'; // W2
@@ -78,7 +83,7 @@ const activeKey = computed<NavKey | null>(() => {
 
 function switchOrganization(event: Event) {
   const value = (event.target as HTMLSelectElement).value;
-  const section = path.value.match(/^\/organizations\/[^/]+\/(assets|status-schedules|members|agent-enrollment-grants|sites|activity|credentials|retention|credential-policy)(\/|$)/)?.[1]; // W2: sites; W3: activity; V4: credentials, retention, credential-policy
+  const section = path.value.match(/^\/organizations\/[^/]+\/(assets|status-schedules|members|agent-enrollment-grants|sites|activity|credentials|retention|credential-policy|alerts|agent-logs|schedules|settings\/notifications)(\/|$)/)?.[1]; // W2: sites; W3: activity; V4: credentials, retention, credential-policy
   const query = `active_organization=${encodeURIComponent(value)}`;
   if (section && value !== 'all') router.visit(`/organizations/${encodeURIComponent(value)}/${section}`);
   else router.visit(section ? `/?${query}` : `${path.value}?${query}`);
@@ -108,8 +113,14 @@ const THEME_ICON = { dark: 'M12 3v2M12 19v2M3 12h2M19 12h2M5.6 5.6l1.4 1.4M17 17
 const densityIcon = computed(() => density.value === 'compact' ? 'M4 7h16M4 12h16M4 17h16' : 'M4 6h16M4 18h16');
 
 const notifOpen = ref(false);
-const notifButton = ref<HTMLButtonElement | null>(null);
-function closeNotifications() { notifOpen.value = false; notifButton.value?.focus(); }
+function closeNotifications() { notifOpen.value = false; }
+
+// 04-T14: relatório de problema (o SERVER monta o pacote sanitizado; sem Bugtracker nem envio a terceiros). `screen` = rota sem ids de dispositivo.
+const reportOpen = ref(false);
+const reportScreen = computed(() => {
+  const screen = path.value.replace(/^\/organizations\/[^/]+/, '/o').replace(/\/(assets|users|alerts|schedules)\/[^/]+/, '/$1/_').replace(/[^A-Za-z0-9_./-]/g, '').slice(0, 64);
+  return screen === '' ? '/' : screen;
+});
 
 // Móvel (< 768 px): o seletor de organização e a conta ficam no painel do avatar, fora do fluxo do topo (a altura do topo é a do mockup).
 // No desktop o painel não existe como painel: só o seletor aparece, na barra (CSS: display: contents).
@@ -183,16 +194,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
         <button class="icon-button theme-button" type="button" :title="theme === 'dark' ? 'Mudar para modo claro' : 'Mudar para modo escuro'" :aria-label="theme === 'dark' ? 'Mudar para modo claro' : 'Mudar para modo escuro'" @click="toggleTheme">
           <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path :d="THEME_ICON[theme]" /></svg>
         </button>
-        <button ref="notifButton" class="icon-button" type="button" title="Notificações" aria-label="Notificações" aria-controls="painel-notificacoes" :aria-expanded="notifOpen" @click="notifOpen = !notifOpen; accountOpen = false">
-          <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 16V11a6 6 0 0112 0v5l2 2H4zM10 21h4" /></svg>
-        </button>
-        <template v-if="notifOpen">
-          <div class="notif-backdrop" @click="closeNotifications"></div>
-          <div id="painel-notificacoes" class="notif-panel" role="region" aria-label="Notificações">
-            <div class="notif-head">Notificações</div>
-            <p class="notif-empty">Nenhuma notificação. Os alertas do SERVER aparecerão aqui quando estiverem disponíveis.</p>
-          </div>
-        </template>
+        <NotificationBell v-model:open="notifOpen" :organization-id="activeId" @toggled="accountOpen = false" />
         <button ref="accountButton" class="avatar header-avatar" type="button" :title="accountLabel" :aria-label="accountLabel" aria-haspopup="true" aria-controls="painel-conta" :aria-expanded="accountOpen" @click="toggleAccount">{{ initials }}</button>
 
         <div v-if="accountOpen" class="account-backdrop" @click="closeAccount(false)"></div>
@@ -224,8 +226,15 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
 
       <footer class="app-footer">
         <span :title="copyright">{{ copyright }}</span>
+        <span class="footer-actions">
+          <button class="footer-bug" type="button" :disabled="!activeId" :title="activeId ? 'Reportar problema' : 'Selecione uma organização para reportar um problema'" aria-label="Reportar problema" @click="reportOpen = true">
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2l1.9 1.9M16 2l-1.9 1.9M12 5a5 5 0 015 5v5a5 5 0 01-10 0v-5a5 5 0 015-5zM3 13h4M17 13h4M4 7l3.5 2M20 7l-3.5 2M4 20l3.5-2M20 20l-3.5-2M12 10v10" /></svg>
+          </button>
         <Link v-if="shell?.version" class="footer-version" href="/changelog" title="Versão do build. Abre as notas da versão" :aria-label="`v${shell.version}, abrir as notas da versão`">v{{ shell.version }}</Link>
+        </span>
       </footer>
+
+      <ProblemReportDialog v-if="reportOpen && activeId" :organization-id="activeId" :screen="reportScreen" @close="reportOpen = false" />
 
       <nav class="mobile-nav" aria-label="Principal (móvel)">
         <template v-for="item in mobileItems" :key="item.key">

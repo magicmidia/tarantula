@@ -43,6 +43,18 @@ trait SendsV4Mutations
         'credentials_in_url' => 'Não ponha usuário e senha no endereço: use o perfil de credencial.',
         'invalid_host_key' => 'Chave de host inválida: informe “tipo base64”, como no known_hosts.',
         'host_key_algorithm_not_allowed' => 'Este tipo de chave de host não é aceito.',
+        // --- 04-T14: alertas, notificações, agendas, janelas e relatório de problema ---
+        'secret_suspected' => 'O texto parece conter um segredo (senha, token ou chave). Remova-o: nada disso deve ir no relatório.',
+        'path_not_allowed' => 'Neste formato o endereço não leva caminho: o caminho do webhook fica no perfil de credencial.',
+        'cron_invalid' => 'Expressão cron inválida (cinco campos: minuto hora dia mês dia-da-semana).',
+        'cron_never_fires' => 'Esta expressão nunca dispara.',
+        'time_zone_invalid' => 'Fuso horário inválido.',
+        'time_zone_unknown' => 'Fuso horário desconhecido.',
+        'exactly_one_of_asset_id_or_filter' => 'Informe um dispositivo OU um filtro (site, etiqueta, modelo), não os dois nem nenhum.',
+        'not_allowed_for_kind' => 'Este campo não vale para este tipo de agenda.',
+        'target_not_allowed_for_kind' => 'Este tipo de agenda não escolhe dispositivo nem filtro.',
+        'cannot_change' => 'O tipo não pode mudar.',
+        'unknown' => 'Valor desconhecido.',
     ];
 
     /**

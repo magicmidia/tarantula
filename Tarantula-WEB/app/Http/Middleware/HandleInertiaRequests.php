@@ -46,6 +46,8 @@ class HandleInertiaRequests extends Middleware
         return [
             ...parent::share($request),
             'shell' => fn () => $this->shell($request),
+            // 04-T14: resultado do relatório de problema (flash de uma visita), para o diálogo do rodapé.
+            'problemReport' => fn () => $request->hasSession() ? $request->session()->get('problemReport') : null,
         ];
     }
 

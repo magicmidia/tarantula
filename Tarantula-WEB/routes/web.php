@@ -1,6 +1,8 @@
 <?php
 
 use App\Http\Controllers\AgentEnrollmentController;
+use App\Http\Controllers\AgentLogController;
+use App\Http\Controllers\AlertController;
 use App\Http\Controllers\AssetController;
 use App\Http\Controllers\AssetCredentialController;
 use App\Http\Controllers\AssetOperationsController;
@@ -11,13 +13,18 @@ use App\Http\Controllers\CredentialPolicyController;
 use App\Http\Controllers\GitExportController;
 use App\Http\Controllers\InstanceController;
 use App\Http\Controllers\MembershipController;
+use App\Http\Controllers\NotificationBellController;
+use App\Http\Controllers\NotificationDestinationController;
+use App\Http\Controllers\NotificationSettingsController;
 use App\Http\Controllers\OperatorGrantController;
 use App\Http\Controllers\OrganizationController;
 use App\Http\Controllers\OverviewController;
 use App\Http\Controllers\PasswordCheckController;
 use App\Http\Controllers\PasswordController;
+use App\Http\Controllers\ProblemReportController;
 use App\Http\Controllers\ProfileController;
 use App\Http\Controllers\RetentionController;
+use App\Http\Controllers\ScheduleController;
 use App\Http\Controllers\SessionController;
 use App\Http\Controllers\SiteController;
 use App\Http\Controllers\StatusScheduleController;
@@ -155,4 +162,61 @@ Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->
     Route::post('/destinations/{destinationId}/test', [GitExportController::class, 'test'])->name('git-export.test');
     Route::post('/destinations/{destinationId}/run', [GitExportController::class, 'run'])->name('git-export.run');
     Route::post('/destinations/{destinationId}/acknowledge-divergence', [GitExportController::class, 'acknowledge'])->name('git-export.acknowledge');
+});
+
+// --- 04-T14 (trilha WEB-T14: Alertas, Notificações, Agendas e janelas, Logs do AGENT e Relatório de problema). Bloco próprio, no fim, para a integração. ---
+foreach (['alertId', 'notificationId', 'channelId', 'ruleId', 'deliveryId', 'reportId', 'windowId', 'executionId'] as $parameter) {
+    Route::pattern($parameter, '[A-Za-z0-9][A-Za-z0-9._-]{0,63}');
+}
+Route::pattern('agentId', '[0-9a-fA-F]{32}');
+Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->prefix('/organizations/{organizationId}')->group(function (): void {
+    // `alerts/settings` antes de `alerts/{alertId}` (o detalhe aceitaria "settings" como id).
+    Route::get('/alerts', [AlertController::class, 'index'])->name('alerts.index');
+    Route::get('/alerts/settings', [AlertController::class, 'settings'])->name('alerts.settings');
+    Route::put('/alerts/settings', [AlertController::class, 'updateSettings'])->name('alerts.settings.update');
+    Route::get('/alerts/{alertId}', [AlertController::class, 'show'])->name('alerts.show');
+    Route::post('/alerts/{alertId}/acknowledge', [AlertController::class, 'acknowledge'])->name('alerts.acknowledge');
+    Route::post('/alerts/{alertId}/silence', [AlertController::class, 'silence'])->name('alerts.silence');
+    Route::post('/alerts/{alertId}/resolve', [AlertController::class, 'resolve'])->name('alerts.resolve');
+
+    Route::get('/agent-logs', [AgentLogController::class, 'index'])->name('agent-logs.index');
+    Route::get('/agents/list', [AgentLogController::class, 'agentList'])->name('agents.list');
+    Route::get('/agents/{agentId}/logs/poll', [AgentLogController::class, 'poll'])->name('agent-logs.poll');
+    Route::get('/agents/{agentId}/logs/download', [AgentLogController::class, 'download'])->name('agent-logs.download');
+    Route::post('/problem-reports', [ProblemReportController::class, 'store'])->name('problem-reports.store');
+    Route::get('/problem-reports/{reportId}/download', [ProblemReportController::class, 'download'])->name('problem-reports.download');
+
+    // Sino: só repassa a sessão e a organização (o SERVER entrega as notificações de quem chama; nada de `user_id`).
+    Route::get('/bell/count', [NotificationBellController::class, 'count'])->name('bell.count');
+    Route::get('/bell/items', [NotificationBellController::class, 'items'])->name('bell.items');
+    Route::post('/bell/read-all', [NotificationBellController::class, 'readAll'])->name('bell.read-all');
+    Route::post('/bell/{notificationId}/read', [NotificationBellController::class, 'read'])->name('bell.read');
+
+    Route::get('/settings/notifications', [NotificationSettingsController::class, 'show'])->name('notifications.settings');
+    Route::post('/notification-channels', [NotificationSettingsController::class, 'storeChannel'])->name('notification-channels.store');
+    Route::put('/notification-channels/{channelId}', [NotificationSettingsController::class, 'updateChannel'])->name('notification-channels.update');
+    Route::delete('/notification-channels/{channelId}', [NotificationSettingsController::class, 'destroyChannel'])->name('notification-channels.destroy');
+    Route::post('/notification-channels/{channelId}/test', [NotificationSettingsController::class, 'testChannel'])->name('notification-channels.test');
+    Route::post('/notification-rules', [NotificationSettingsController::class, 'storeRule'])->name('notification-rules.store');
+    Route::put('/notification-rules/{ruleId}', [NotificationSettingsController::class, 'updateRule'])->name('notification-rules.update');
+    Route::delete('/notification-rules/{ruleId}', [NotificationSettingsController::class, 'destroyRule'])->name('notification-rules.destroy');
+    Route::post('/notification-deliveries/{deliveryId}/retry', [NotificationSettingsController::class, 'retryDelivery'])->name('notification-deliveries.retry');
+
+    Route::get('/schedules', [ScheduleController::class, 'index'])->name('schedules.index');
+    Route::post('/schedules', [ScheduleController::class, 'store'])->name('schedules.store');
+    Route::post('/schedules/{scheduleId}/pause', [ScheduleController::class, 'pause'])->name('schedules.pause');
+    Route::post('/schedules/{scheduleId}/resume', [ScheduleController::class, 'resume'])->name('schedules.resume');
+    Route::post('/schedules/{scheduleId}/run', [ScheduleController::class, 'run'])->name('schedules.run');
+    Route::delete('/schedules/{scheduleId}', [ScheduleController::class, 'destroy'])->name('schedules.destroy');
+    Route::post('/schedules/{scheduleId}/executions/{executionId}/cancel', [ScheduleController::class, 'cancelExecution'])->name('schedules.executions.cancel');
+    Route::post('/change-windows', [ScheduleController::class, 'storeWindow'])->name('change-windows.store');
+    Route::put('/change-windows/{windowId}', [ScheduleController::class, 'updateWindow'])->name('change-windows.update');
+    Route::delete('/change-windows/{windowId}', [ScheduleController::class, 'destroyWindow'])->name('change-windows.destroy');
+});
+// Destinos de webhook da INSTALAÇÃO (só o administrador global; o SERVER recusa os demais).
+Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->group(function (): void {
+    Route::get('/settings/notification-destinations', [NotificationDestinationController::class, 'show'])->name('notification-destinations.show');
+    Route::post('/settings/notification-destinations', [NotificationDestinationController::class, 'store'])->name('notification-destinations.store');
+    Route::put('/settings/notification-destinations/{destinationId}', [NotificationDestinationController::class, 'update'])->name('notification-destinations.update');
+    Route::delete('/settings/notification-destinations/{destinationId}', [NotificationDestinationController::class, 'destroy'])->name('notification-destinations.destroy');
 });
