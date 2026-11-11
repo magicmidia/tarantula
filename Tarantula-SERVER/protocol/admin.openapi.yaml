@@ -6839,6 +6839,499 @@ paths:
         '412': { $ref: '#/components/responses/Problem' }
         '428': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/discovery-scopes:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listDiscoveryScopes
+      summary: List the discovery scopes of an organization (05-T2)
+      description: >-
+        `discovery.read`: administrators, and operators limited to the scopes of the sites their own and current
+        `discovery.run` grants cover (a grant of the organization covers every scope; a scope with no site needs one);
+        an operator with no grant gets an empty list (`200`, not `403`). A reader does not see them (`403`). The
+        CURRENT revision of each scope that is not removed, ordered by lower(name), id with a keyset cursor. No
+        secret: `snmp_credentials` are ids of profiles of the purpose `discovery`. A global administrator reading
+        without a vinculo leaves `discovery_scope.listed` (DEC-105).
+      x-service-access: role
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
+      responses:
+        '200':
+          description: Scopes and the optional cursor of the next page.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DiscoveryScopePage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: createDiscoveryScope
+      summary: Create a discovery scope (administrators)
+      description: >-
+        `discovery_scope.manage`. A scope says what MAY be probed and by which AGENT; it reaches the AGENT only through
+        the signed operation package. Refusals are `422` with a stable `code`: `cidr_invalid`, `ipv6_unsupported`,
+        `range_not_private` (only RFC 1918 and 100.64.0.0/10), `range_denied` (the fixed denial list: 0.0.0.0/8,
+        127.0.0.0/8, 169.254.0.0/16, 100.100.100.200/32, 224.0.0.0/4, 240.0.0.0/4, 255.255.255.255 and anything that
+        crosses it), `too_many_entries` (64 allowed ranges, 256 exclusions, 16 ports, 3 credentials), `port_invalid`,
+        `protocol_invalid`, `window_invalid`, `limit_over_ceiling` (4096 hosts, 50 hosts per second, 64 probes),
+        `credential_not_allowed` (only profiles of the purpose `discovery`, SNMP v3, or v2c with `allow_snmp_v2c`),
+        `agent_not_bound`, `site_not_found`. The name is unique among the scopes that are not removed
+        (`409 scope_name_taken`). The same rules are in the database.
+      x-service-access: role
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DiscoveryScopeInput' }
+      responses:
+        '201':
+          description: Scope created (revision 1); a replay of the same key and content returns the same scope.
+          headers:
+            ETag: { schema: { type: string, example: '"1"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DiscoveryScope' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/discovery-scopes/{scopeId}:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: scopeId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getDiscoveryScope
+      summary: Read one discovery scope (its current revision)
+      description: >-
+        `discovery.read`. A scope the reader is not covered for is `404`, exactly as one that does not exist (L4).
+        The `ETag` is the revision. A removed scope is still readable (`state: removed`).
+      x-service-access: role
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The scope.
+          headers:
+            ETag: { schema: { type: string, example: '"2"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DiscoveryScope' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    put:
+      operationId: updateDiscoveryScope
+      summary: Write the next revision of a discovery scope
+      description: >-
+        `discovery_scope.manage`. The body is the WHOLE scope; a revision is immutable history and this writes the next
+        one (`If-Match` is the current revision: `412` when stale). `state` is `enabled` (default) or `disabled`. A
+        disabled or changed scope is a tombstone or a newer revision in the next package; a run asked on an older
+        revision is never handed out and closes `scope_changed`. A removed scope is final (`409 scope_removed`).
+      x-service-access: role
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DiscoveryScopeInput' }
+      responses:
+        '200':
+          description: The new revision.
+          headers:
+            ETag: { schema: { type: string, example: '"3"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DiscoveryScope' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    delete:
+      operationId: removeDiscoveryScope
+      summary: Remove a discovery scope (a tombstone revision)
+      description: >-
+        `discovery_scope.manage`. Writes the next revision with `state: removed` and the content of the last one; the
+        id is never reused and the scope stops being served to its AGENT (a tombstone in the package). Runs already
+        written keep their history.
+      x-service-access: role
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      responses:
+        '200':
+          description: The tombstone.
+          headers:
+            ETag: { schema: { type: string, example: '"4"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DiscoveryScope' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/discovery-runs:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listDiscoveryRuns
+      summary: List the discovery runs of an organization (05-T2)
+      description: >-
+        `discovery.read` (an operator only the runs of the scopes its own grants cover). Newest first with a keyset
+        cursor. `state` is `queued`, `running`, `completed`, `partial` (it stopped early and says why in
+        `stopped_reason`), `failed` (`failure_code`: `agent_lost`, `agent_out_of_scope`, `scope_changed`,
+        `authorization_expired`, `report_rejected`, ...), `cancelled` or `expired`. A queued run says why it waits in
+        `wait_reason`: `waiting_agent`, `agent_outdated` (the AGENT did not negotiate protocol 1.5),
+        `waiting_package`, `waiting_window`, `waiting_slot` or `organization_suspended`.
+      x-service-access: role
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
+        - { name: state, in: query, required: false, schema: { type: string, enum: [queued, running, completed, partial, failed, cancelled, expired] } }
+        - { name: scope, in: query, required: false, schema: { type: string, maxLength: 64 } }
+      responses:
+        '200':
+          description: Runs and the optional cursor of the next page.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DiscoveryRunPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: createDiscoveryRun
+      summary: Ask for a discovery run over targets inside a scope (a grant for every role)
+      description: >-
+        `discovery.run` is an operation on equipment: EVERY role needs an explicit grant (organization or the site of the
+        scope; a grant by tag or asset covers no scope) with scope and validity, administrators and the global
+        administrator included (DEC-126 #4); the grant is decided again under lock and its end becomes the validity
+        of the run (`authorized_until_unix_seconds`, DEC-071: never handed out or started after it). `422` with a
+        stable `code`: `target_out_of_scope` (every target must lie INSIDE a permitted range: a neighbour, a parent,
+        a part or `/0` are out), `over_host_limit` (more effective hosts than `min(max_hosts, 4096)`),
+        `no_effective_hosts`, `cidr_invalid`, `ipv6_unsupported`, `port_invalid`, `protocol_invalid`, `range_denied`.
+        `409 scope_disabled`, `429 discovery_limit_reached` (two open runs per organization, one per scope). The
+        answer is the receipt (`202`); a replay of the same key returns it even after the grant ended. Nothing is
+        probed here: the run is a job for the AGENT of the scope, which checks it against its signed package.
+      x-service-access: denied
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DiscoveryRunRequest' }
+      responses:
+        '202':
+          description: Accepted (durable); the run is queued.
+          headers:
+            Location: { schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DiscoveryRunReceipt' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '429': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/discovery-runs/{runId}:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: runId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getDiscoveryRun
+      summary: Read one discovery run
+      description: >-
+        `discovery.read`; a run the reader is not covered for is `404`. The `ETag` is the revision (it moves when the
+        state or the waiting reason does). `summary` has counts only: `received_hosts`, `batches`, `sanitized_fields`
+        (text fields from which a control character was removed) and, from the AGENT, `probed`, `alive` and
+        `icmp_unavailable`.
+      x-service-access: role
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The run.
+          headers:
+            ETag: { schema: { type: string, example: '"2"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DiscoveryRun' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/discovery-runs/{runId}/cancel:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: runId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: cancelDiscoveryRun
+      summary: Cancel a discovery run
+      description: >-
+        Whoever asked for the run, or a `discovery_scope.manage` administrator. A run not handed out yet is cancelled
+        at once; one the AGENT holds is only asked to stop (`cancel_requested`): the AGENT keeps what it already
+        sent and confirms. Idempotent: a run that is final answers `200` unchanged. `If-Match` is the revision of the
+        run (`412` when stale; not asked of a run that is already final).
+      x-service-access: denied
+      x-idempotent-by-nature: "cancelling a run that is already cancelled or finished changes nothing"
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IfMatch' }
+      responses:
+        '200':
+          description: The run after the cancellation (or as it already was).
+          headers:
+            ETag: { schema: { type: string, example: '"3"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DiscoveryRun' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/discovery-runs/{runId}/candidates:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: runId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listDiscoveryRunCandidates
+      summary: List the candidates a run saw
+      description: >-
+        `discovery.read`; the candidates with an observation from this run, in the order of their address. The filters
+        of `GET discovery-candidates` apply.
+      x-service-access: role
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
+        - { name: state, in: query, required: false, schema: { type: string, enum: [new, known, ambiguous, ignored, registered] } }
+        - { name: network, in: query, required: false, schema: { type: string, maxLength: 18 } }
+      responses:
+        '200':
+          description: Candidates and the optional cursor of the next page.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DiscoveryCandidatePage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/discovery-candidates:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listDiscoveryCandidates
+      summary: List the candidates of an organization
+      description: >-
+        `discovery.read` (an operator sees a candidate only if some observation of it came from a run of a scope its own
+        grants cover; a reader never sees candidates: they are reconnaissance of hosts that are not in the
+        inventory). One live row per (organization, AGENT, IP): the same private range in two organizations, or in
+        two sites served by different AGENTs, are different rows and never merge. `state` is `new`, `known` (exactly
+        one asset by a STRONG rule: serial or chassis, and nobody else by any rule), `ambiguous` (several assets, a
+        strong and a weak rule pointing at different assets, or only the address, which never identifies),
+        `ignored` or `registered`. `evidence` is DATA from the network: show it as text. Ordered by address.
+      x-service-access: role
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
+        - { name: state, in: query, required: false, schema: { type: string, enum: [new, known, ambiguous, ignored, registered] } }
+        - { name: scope, in: query, required: false, schema: { type: string, maxLength: 64 } }
+        - { name: run, in: query, required: false, schema: { type: string, maxLength: 64 } }
+        - { name: network, in: query, required: false, schema: { type: string, maxLength: 18 }, description: 'An IPv4 range such as 10.0.0.0/24 (`errors.network = invalid_format`).' }
+      responses:
+        '200':
+          description: Candidates and the optional cursor of the next page.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DiscoveryCandidatePage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/discovery-candidates/{candidateId}:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: candidateId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getDiscoveryCandidate
+      summary: Read one candidate with its last observations
+      description: >-
+        `discovery.read`; a candidate the reader is not covered for is `404`. Up to 20 observations (newest first, the
+        evidence of each sighting, kept 90 days). The `ETag` is the revision.
+      x-service-access: role
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The candidate.
+          headers:
+            ETag: { schema: { type: string, example: '"2"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DiscoveryCandidate' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/discovery-candidates/{candidateId}/ignore:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: candidateId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: ignoreDiscoveryCandidate
+      summary: Ignore a candidate
+      description: >-
+        `discovery.triage`. Idempotent: an ignored candidate stays ignored. An ignored candidate stays ignored while
+        its identity (serial, chassis) is the same and comes back when it changes. A registered candidate is final
+        (`409 candidate_registered`). `If-Match` is the revision of the candidate.
+      x-service-access: denied
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      responses:
+        '200':
+          description: The candidate.
+          headers:
+            ETag: { schema: { type: string, example: '"3"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DiscoveryCandidate' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/discovery-candidates/{candidateId}/restore:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: candidateId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: restoreDiscoveryCandidate
+      summary: Restore an ignored candidate
+      description: >-
+        `discovery.triage`. The candidate goes back to the state the inventory says (`new`, `known` or `ambiguous`).
+        Idempotent. A registered candidate is final (`409 candidate_registered`).
+      x-service-access: denied
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      responses:
+        '200':
+          description: The candidate.
+          headers:
+            ETag: { schema: { type: string, example: '"4"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DiscoveryCandidate' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/discovery-candidates/{candidateId}/register:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: candidateId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: registerDiscoveryCandidate
+      summary: Register a candidate in the inventory (create an asset or link one)
+      description: >-
+        `discovery.triage` and `asset.create` (`create`) or `asset.update` (`link`). The match with the inventory is
+        recomputed UNDER the lock of the candidate; nothing is linked by itself. `create` makes an asset with the
+        inventory's own creation path in the same transaction: the address is the candidate's (it cannot be typed), the
+        serial only if the person confirms it (`use_serial`), the site is the scope's when omitted; refused over a
+        `known` candidate (`409 already_known`: link it), over an `ambiguous` one without `acknowledge_ambiguity`
+        (`409 ambiguity_not_acknowledged`), over an ignored one (`409 candidate_ignored`) and when the hostname is
+        taken (`409 hostname_taken`). `link` associates the candidate with ONE asset the match named
+        (`422 asset_not_matched` otherwise) and fills only fields that are EMPTY (`serial_number`, `management_ip`),
+        listing them in `filled`; it never overwrites. Idempotent per candidate: a second call with the same
+        resolution returns `200` with the same asset, even with another key and a stale `If-Match`; two concurrent
+        calls end in one asset (`201` for the one that created it).
+      x-service-access: denied
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/DiscoveryRegisterInput' }
+      responses:
+        '200':
+          description: Linked, or already registered the same way.
+          headers:
+            ETag: { schema: { type: string, example: '"5"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DiscoveryRegisterResult' }
+        '201':
+          description: The asset was created.
+          headers:
+            ETag: { schema: { type: string, example: '"5"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/DiscoveryRegisterResult' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
 components:
   parameters:
     Cursor:
@@ -9640,6 +10133,182 @@ components:
           required: [cancel]
           properties:
             cancel: { type: string, enum: [done, requested] }
+    DiscoveryWindow:
+      type: object
+      additionalProperties: false
+      required: [days_mask, start_minute_utc, end_minute_utc]
+      description: >-
+        When a run may start: the days as a bit mask (bit 0 Monday to bit 6 Sunday, 1 to 127) and the start and end
+        as minutes of the UTC day (0 to 1439, start before end). Outside it a run waits (`waiting_window`).
+      properties:
+        days_mask: { type: integer, minimum: 1, maximum: 127 }
+        start_minute_utc: { type: integer, minimum: 0, maximum: 1439 }
+        end_minute_utc: { type: integer, minimum: 0, maximum: 1439 }
+    DiscoveryScopeInput:
+      type: object
+      additionalProperties: false
+      required: [name, agent_id, allow, protocols]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 120 }
+        site_id: { type: [string, 'null'], maxLength: 64 }
+        agent_id: { type: string, pattern: '^[0-9a-f]{32}$', description: The AGENT that probes; it must be bound to the organization and active. }
+        allow: { type: array, minItems: 1, maxItems: 64, items: { type: string, description: 'IPv4 range in canonical form, private only (10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16, 100.64.0.0/10) and never crossing the fixed denial list.' } }
+        exclude: { type: array, maxItems: 256, items: { type: string } }
+        tcp_ports: { type: array, maxItems: 16, items: { type: integer, minimum: 1, maximum: 65535 } }
+        protocols: { type: array, minItems: 1, maxItems: 5, items: { type: string, enum: [icmp, tcp, ssh_banner, telnet_banner, snmp] } }
+        snmp_credentials: { type: array, maxItems: 3, items: { type: string }, description: Ids of credential profiles of the purpose `discovery` (the order is the priority). }
+        allow_snmp_v2c: { type: boolean, default: false, description: The community of v2c travels in the clear to every host that answers. }
+        window: { oneOf: [{ $ref: '#/components/schemas/DiscoveryWindow' }, { type: 'null' }] }
+        max_hosts: { type: integer, minimum: 1, maximum: 4096, default: 256 }
+        rate_hosts_per_second: { type: integer, minimum: 1, maximum: 50, default: 10 }
+        concurrency: { type: integer, minimum: 1, maximum: 64, default: 16 }
+        state: { type: string, enum: [enabled, disabled], default: enabled }
+    DiscoveryScope:
+      type: object
+      required: [id, revision, state, name, site_id, agent_id, allow, exclude, tcp_ports, protocols, snmp_credentials, allow_snmp_v2c, window, max_hosts, rate_hosts_per_second, concurrency, changed_by, created_at_unix_seconds, updated_at_unix_seconds]
+      properties:
+        id: { type: string }
+        revision: { type: integer, minimum: 1 }
+        state: { type: string, enum: [enabled, disabled, removed] }
+        name: { type: string }
+        site_id: { type: [string, 'null'] }
+        agent_id: { type: string }
+        allow: { type: array, items: { type: string } }
+        exclude: { type: array, items: { type: string } }
+        tcp_ports: { type: array, items: { type: integer } }
+        protocols: { type: array, items: { type: string } }
+        snmp_credentials: { type: array, items: { type: string } }
+        allow_snmp_v2c: { type: boolean }
+        window: { oneOf: [{ $ref: '#/components/schemas/DiscoveryWindow' }, { type: 'null' }] }
+        max_hosts: { type: integer }
+        rate_hosts_per_second: { type: integer }
+        concurrency: { type: integer }
+        changed_by: { type: string }
+        created_at_unix_seconds: { type: integer }
+        updated_at_unix_seconds: { type: integer }
+    DiscoveryScopePage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/DiscoveryScope' } }
+        next_cursor: { type: [string, 'null'] }
+    DiscoveryRunRequest:
+      type: object
+      additionalProperties: false
+      required: [scope_id, targets]
+      properties:
+        scope_id: { type: string, maxLength: 64 }
+        targets: { type: array, minItems: 1, maxItems: 64, items: { type: string, description: 'IPv4 range that lies INSIDE a range of the scope.' } }
+        tcp_ports: { type: array, maxItems: 16, items: { type: integer }, description: A subset of the ports of the scope (omitted - all of them). }
+        protocols: { type: array, items: { type: string }, description: A subset of the protocols of the scope (omitted - all of them). }
+    DiscoveryRunReceipt:
+      type: object
+      required: [id, state, wait_reason, scope_id, scope_revision, effective_hosts, authorized_until_unix_seconds, created_at_unix_seconds]
+      properties:
+        id: { type: string }
+        state: { type: string, enum: [queued] }
+        wait_reason: { type: string }
+        scope_id: { type: string }
+        scope_revision: { type: integer }
+        effective_hosts: { type: integer, minimum: 1, maximum: 4096 }
+        authorized_until_unix_seconds: { type: integer, description: The first second WITHOUT the permission of the grant that authorized the run. }
+        created_at_unix_seconds: { type: integer }
+    DiscoveryRun:
+      type: object
+      required: [id, scope_id, scope_revision, scope_name, state, wait_reason, progress, cancel_requested, targets, tcp_ports, protocols, effective_hosts, summary, failure_code, stopped_reason, requested_by, authorized_until_unix_seconds, created_at_unix_seconds, started_at_unix_seconds, finished_at_unix_seconds, revision]
+      properties:
+        id: { type: string }
+        scope_id: { type: string }
+        scope_revision: { type: integer }
+        scope_name: { type: string }
+        state: { type: string, enum: [queued, running, completed, partial, failed, cancelled, expired] }
+        wait_reason: { type: [string, 'null'], enum: [agent_outdated, waiting_agent, waiting_package, waiting_window, waiting_slot, organization_suspended, null] }
+        progress: { type: integer, minimum: 0, maximum: 100 }
+        cancel_requested: { type: boolean }
+        targets: { type: array, items: { type: string } }
+        tcp_ports: { type: array, items: { type: integer } }
+        protocols: { type: array, items: { type: string } }
+        effective_hosts: { type: integer }
+        summary: { type: object, description: 'Counts only: received_hosts, batches, sanitized_fields and, from the AGENT, probed, alive, icmp_unavailable, refused.' }
+        failure_code: { type: [string, 'null'] }
+        stopped_reason: { type: [string, 'null'], enum: [window_closed, deadline, agent_limit, null] }
+        requested_by: { type: string }
+        authorized_until_unix_seconds: { type: integer }
+        created_at_unix_seconds: { type: integer }
+        started_at_unix_seconds: { type: [integer, 'null'] }
+        finished_at_unix_seconds: { type: [integer, 'null'] }
+        revision: { type: integer, minimum: 1 }
+    DiscoveryRunPage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/DiscoveryRun' } }
+        next_cursor: { type: [string, 'null'] }
+    DiscoveryCandidate:
+      type: object
+      required: [id, ip, scope_id, site_id, state, match_kind, matched_asset_ids, registered_asset_id, registered_resolution, first_seen_at_unix_seconds, last_seen_at_unix_seconds, seen_count, evidence, identity_changed_at_unix_seconds, revision]
+      properties:
+        id: { type: string }
+        ip: { type: string }
+        scope_id: { type: string }
+        site_id: { type: [string, 'null'] }
+        state: { type: string, enum: [new, known, ambiguous, ignored, registered] }
+        match_kind: { type: [string, 'null'], enum: [serial, chassis, serial_chassis, ip_only, multiple, conflict, null] }
+        matched_asset_ids: { type: array, items: { type: string } }
+        registered_asset_id: { type: [string, 'null'] }
+        registered_resolution: { type: [string, 'null'], enum: [create, link, null] }
+        first_seen_at_unix_seconds: { type: integer }
+        last_seen_at_unix_seconds: { type: integer }
+        seen_count: { type: integer }
+        evidence: { type: object, description: 'The last evidence of the network: ip, via, ports, banners, snmp (sys_object_id, sys_descr, sys_name, serial, chassis_id), mac (not verified: never an identity). DATA: show it as text.' }
+        identity_changed_at_unix_seconds: { type: [integer, 'null'] }
+        revision: { type: integer, minimum: 1 }
+        observations: { type: array, maxItems: 20, items: { type: object } }
+    DiscoveryCandidatePage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/DiscoveryCandidate' } }
+        next_cursor: { type: [string, 'null'] }
+    DiscoveryAssetDraft:
+      type: object
+      additionalProperties: false
+      required: [hostname]
+      description: What a person types to create the asset of a candidate. The management address is the candidate's and cannot be typed.
+      properties:
+        hostname: { type: string }
+        display_name: { type: [string, 'null'] }
+        vendor: { type: [string, 'null'] }
+        platform: { type: [string, 'null'] }
+        model: { type: [string, 'null'] }
+        os_version: { type: [string, 'null'] }
+        site_id: { type: [string, 'null'] }
+        rack: { type: [string, 'null'] }
+        tenant: { type: [string, 'null'] }
+        asset_role: { type: [string, 'null'] }
+        environment: { type: [string, 'null'] }
+        criticality: { type: [string, 'null'] }
+        status: { type: [string, 'null'] }
+        tags: { type: [array, 'null'], items: { type: string } }
+        custom_fields: { type: [object, 'null'] }
+        use_serial: { type: boolean, default: false, description: Set the serial number the evidence showed (the person confirms it). }
+    DiscoveryRegisterInput:
+      type: object
+      additionalProperties: false
+      required: [resolution]
+      properties:
+        resolution: { type: string, enum: [create, link] }
+        asset: { oneOf: [{ $ref: '#/components/schemas/DiscoveryAssetDraft' }, { type: 'null' }], description: Required for `create`. }
+        asset_id: { type: [string, 'null'], description: Required for `link`; one of the assets the match named. }
+        acknowledge_ambiguity: { type: boolean, default: false }
+    DiscoveryRegisterResult:
+      type: object
+      required: [candidate, asset_id, resolution, filled]
+      properties:
+        candidate: { $ref: '#/components/schemas/DiscoveryCandidate' }
+        asset_id: { type: string }
+        resolution: { type: string, enum: [create, link] }
+        filled: { type: array, items: { type: string, enum: [serial_number, management_ip] }, description: The empty fields a `link` filled. }
   responses:
     Problem:
       description: >-

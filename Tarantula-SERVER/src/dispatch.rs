@@ -45,7 +45,7 @@ use ring::{
     rand::{SecureRandom, SystemRandom},
 };
 use serde_json::{Value, json};
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{Acquire, PgPool, Postgres, Transaction};
 use tarantula_contracts::job_kind;
 use tarantula_device_model::{decode_sha256, hex};
 use zeroize::Zeroizing;
@@ -112,6 +112,8 @@ pub struct Assignment {
     pub change_id: String,
     pub steps: Vec<(String, Vec<(String, String)>)>,
     pub write_authorization: Vec<u8>,
+    /// `discovery.run` only (05-T2): the run the AGENT is given (the other fields are empty for it).
+    pub discovery: Option<crate::discovery::Offer>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -528,7 +530,27 @@ pub async fn poll_negotiated(
             change_id,
             steps,
             write_authorization,
+            discovery: None,
         });
+    }
+    // 05-T2: the runs of discovery have their own candidate routine (never `dispatch_candidates`), which takes the
+    // negotiated minor and filters by it IN the query. It runs in a savepoint: a failure in it never takes the
+    // collection offers of this poll with it.
+    let room = limit.saturating_sub(u32::try_from(offers.len()).unwrap_or(u32::MAX));
+    if room > 0
+        && let Ok(mut savepoint) = transaction.begin().await
+        && let Ok(found) = crate::discovery::poll(
+            &mut savepoint,
+            config,
+            session,
+            organization_id,
+            room,
+            negotiated_minor,
+        )
+        .await
+        && savepoint.commit().await.is_ok()
+    {
+        offers.extend(found);
     }
     transaction.commit().await.map_err(|_| Reply::Unavailable)?;
     Ok(offers)
@@ -807,6 +829,30 @@ async fn finish_in_one_transaction(
             fencing_token,
             finish.outcome,
             finish.report,
+        )
+        .await
+        {
+            Ok(()) => match transaction.commit().await {
+                Ok(()) => Reply::Ok { lease_seconds: 0 },
+                Err(_) => Reply::Unavailable,
+            },
+            Err(reply) => reply,
+        };
+    }
+    // A discovery run closes by its own rules (05-T2): the summary of the AGENT, not a collection report.
+    let discovery_job =
+        match crate::discovery::is_run_job(&mut transaction, organization_id, job_id).await {
+            Ok(is) => is,
+            Err(reply) => return reply,
+        };
+    if discovery_job {
+        return match crate::discovery::finish_job(
+            &mut transaction,
+            session,
+            organization_id,
+            job_id,
+            fencing_token,
+            finish,
         )
         .await
         {
@@ -1229,6 +1275,10 @@ pub async fn sweep(database: &PgPool, limit: i32) -> Result<Swept, Reply> {
                 "supervisor: job {job_id} of organization {organization_id} ({reason}) not closed: {reply:?}"
             ),
         }
+    }
+    // 05-T2: the runs of discovery (their own routine: item by item, the events in the same transaction).
+    if let Err(error) = crate::discovery::sweep(database, limit).await {
+        eprintln!("supervisor: the discovery pass failed: {error}");
     }
     Ok(swept)
 }

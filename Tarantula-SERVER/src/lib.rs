@@ -34,6 +34,8 @@ pub mod credential_profiles;
 pub mod credentials;
 pub mod diff;
 pub mod diff_api;
+pub mod discovery;
+pub mod discovery_api;
 pub mod dispatch;
 pub mod egress;
 pub mod evaluation;

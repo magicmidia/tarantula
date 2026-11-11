@@ -220,6 +220,7 @@ pub fn router(state: AppState) -> Router {
         .nest("/api/v1", crate::config_versions::routes())
         .nest("/api/v1", crate::credential_profiles::routes())
         .nest("/api/v1", crate::diff_api::routes())
+        .nest("/api/v1", crate::discovery_api::routes())
         .nest("/api/v1", crate::evaluation_api::routes())
         .nest("/api/v1", crate::host_keys::routes())
         .nest("/api/v1", crate::rest_trust::routes())

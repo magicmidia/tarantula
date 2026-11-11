@@ -34,8 +34,8 @@ use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 use tarantula_contracts::{
     agent_session::{
-        AssetAssignment, CredentialReference, ExpirationPolicy, HostKeyEntry, OperationPackage,
-        OperationPackageBody, PackageAck, StatusScheduleAssignment,
+        AssetAssignment, CredentialReference, DiscoveryScopeEntry, ExpirationPolicy, HostKeyEntry,
+        OperationPackage, OperationPackageBody, PackageAck, StatusScheduleAssignment,
     },
     operation_package::{
         AGENT_ID_LEN, KEY_ID_LEN, MAX_ASSETS, MAX_BODY_BYTES, MAX_CREDENTIAL_REFERENCES,
@@ -171,9 +171,19 @@ impl OperationPackages {
         let Some(snapshot) = snapshot else {
             return Ok(None);
         };
-        let snapshot: Snapshot =
+        let mut snapshot: Snapshot =
             serde_json::from_str(&snapshot).map_err(|_| PackageError::Unavailable)?;
         let counts = snapshot.counts();
+        // 05-T2: the discovery scopes of this AGENT (None when it has none at all: then the content, and so its
+        // hash, is exactly what it was before discovery existed).
+        let scopes = crate::discovery::package_scopes(
+            &mut transaction,
+            agent,
+            session_epoch,
+            organization_id,
+        )
+        .await
+        .map_err(unavailable)?;
         // 03-T14: the collection schedules of this AGENT (None when there are none: then the content,
         // and so its hash, is exactly what it was before schedules existed).
         let schedule_snapshot = schedules::package_snapshot(
@@ -193,6 +203,11 @@ impl OperationPackages {
             hashed.extend(
                 serde_json::to_vec(schedule_snapshot).map_err(|_| PackageError::Unavailable)?,
             );
+        }
+        if let Some((document, entries)) = scopes {
+            hashed.extend_from_slice(b" discovery-scopes ");
+            hashed.extend(serde_json::to_vec(&document).map_err(|_| PackageError::Unavailable)?);
+            snapshot.discovery_scopes = entries;
         }
         hashed.extend_from_slice(&self.key_id);
         let content_sha256 = digest(&SHA256, &hashed);
@@ -429,6 +444,10 @@ struct Snapshot {
     status_schedules: Vec<SnapshotSchedule>,
     host_keys: Vec<SnapshotHostKey>,
     credentials: Vec<SnapshotCredential>,
+    /// 05-T2: the discovery scopes of this AGENT. Not part of the document of `operation_package_snapshot` (it is
+    /// read by `discovery::package_scopes` and hashed on its own, like the schedule sections).
+    #[serde(skip)]
+    discovery_scopes: Vec<DiscoveryScopeEntry>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -642,11 +661,16 @@ impl Snapshot {
                 .map(|sections| sections.models.clone())
                 .unwrap_or_default(),
             schedule_zones: sections.map(|sections| sections.zones).unwrap_or_default(),
-            // 05-T2 (discovery scopes) and 05-T7 (read-only credentials of the terminal) fill these; whoever does
-            // applies `contracts::operation_package::check_ond05_sections` to the body before it is sealed.
-            discovery_scopes: Vec::new(),
+            // 05-T2 fills the discovery scopes; 05-T7 the read-only credentials of the terminal.
+            discovery_scopes: self.discovery_scopes,
             terminal_read_credentials: Vec::new(),
         };
+        // `check_ond05_sections` is the AGENT's own check too: a scope that fails it (it cannot, the database holds
+        // the same rules) leaves the discovery sections OUT, fail closed, and the rest of the package stays valid.
+        if let Err(field) = tarantula_contracts::operation_package::check_ond05_sections(&body) {
+            eprintln!("operation package: discovery scopes left out ({field})");
+            body.discovery_scopes.clear();
+        }
         let mut bytes = encode_body(&body);
         if bytes.len() > MAX_BODY_BYTES
             && let Some(mut overflow) = held_back
@@ -699,6 +723,7 @@ mod tests {
             status_schedules: Vec::new(),
             host_keys: Vec::new(),
             credentials: Vec::new(),
+            discovery_scopes: Vec::new(),
         }
     }
 
@@ -787,6 +812,7 @@ mod tests {
                     expires_at_unix_seconds: 1_900_000_000,
                 })
                 .collect(),
+            discovery_scopes: Vec::new(),
         }
     }
 

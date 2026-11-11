@@ -132,6 +132,15 @@ fn label(capability: Capability) -> &'static str {
         Capability::AutomationManage => {
             "Gerenciar a automação de correções e liberar bloqueios de ciclo"
         }
+        Capability::DiscoveryRead => {
+            "Consultar escopos, execuções e candidatos da descoberta de rede (operador: só os sites das suas permissões)"
+        }
+        Capability::DiscoveryScopeManage => {
+            "Gerenciar escopos de descoberta (faixas, exclusões, protocolos, limites, janela e credenciais SNMP)"
+        }
+        Capability::DiscoveryTriage => {
+            "Ignorar, restaurar e registrar candidatos da descoberta no inventário"
+        }
     }
 }
 
