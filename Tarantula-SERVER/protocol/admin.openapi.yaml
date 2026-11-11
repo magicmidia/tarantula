@@ -4816,6 +4816,214 @@ paths:
         '409': { $ref: '#/components/responses/Problem' }
         '413': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/policies/{policyId}/simulate:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: policyId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: simulatePolicy
+      summary: Ask for the simulation of a draft or of a published revision of a policy (administrators; 04-T4)
+      description: >-
+        `policy.manage` (administrators; `policy.read` is not enough: a simulation reveals which assets violate a
+        rule). `source` is `"draft"` or `{"revision": n}` of a published revision. It answers `202` and the
+        simulation runs apart: read it with `getPolicySimulation`. It has NO effect: it writes no compliance
+        result, run, change, alert, notification or outbox event and touches no equipment; it evaluates with the
+        same engine as production. The document is copied when it is asked for. At most 2 simulations are live per
+        organization and 1 per policy (`429 simulation_busy`); the same `Idempotency-Key` and body return the same
+        simulation and never count against the limits. A simulation lives one hour. No draft, no such revision:
+        `404`; a retired policy: `409 policy_retired`; a suspended organization: `403`. Audited as
+        `policy.simulated` with identifiers, never the document.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PolicySimulationInput' }
+      responses:
+        '202':
+          description: The simulation, asked for (`running`).
+          headers:
+            Location: { schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PolicySimulation' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '429': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/policies/{policyId}/simulations/{simulationId}:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: policyId, in: path, required: true, schema: { type: string } }
+      - { name: simulationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getPolicySimulation
+      summary: The state and the counts of a simulation (administrators; 04-T4)
+      description: >-
+        `policy.manage`. `status` is `running`, `completed`, `failed` (the document does not parse as a whole:
+        `error_code = document_invalid`, or the worker was lost three times) or `cancelled`. Per rule the counts are
+        EXACT by the five outcomes (`insufficient_data` is shown, never counted as compliance); `affected` is
+        violations plus insufficient data plus errors, `kept` how many of them are listed
+        (`listPolicySimulationAffected`; at most 5000 per rule) and `truncated` whether `kept` is below `affected`.
+        `assets_in_scope` is what was evaluated so far (evaluated plus errored); `assets_covered_elsewhere` those
+        that another active policy also covers. A rule of the document that does not parse is in `parse_errors`
+        (`pointer` is the JSON pointer of the rule) and is not evaluated; the others are. Another organization's
+        simulation, an expired one (one hour) and an unknown one are `404`. A global administrator without an
+        active membership is audited (`policy.simulation_read`).
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The simulation.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PolicySimulation' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/policies/{policyId}/simulations/{simulationId}/affected:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: policyId, in: path, required: true, schema: { type: string } }
+      - { name: simulationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listPolicySimulationAffected
+      summary: The (rule, asset) pairs of a simulation that need attention (administrators; 04-T4)
+      description: >-
+        `policy.manage`. One row per (rule, asset) whose outcome is `violation`, `insufficient_data` or `error`,
+        ordered by rule and asset with an opaque keyset cursor; `rule` and `outcome` filter. The evidence is the
+        explanation (code and parameters) and at most five lines of the SANITIZED representation; a line that looks
+        like a secret is replaced by `[redacted:suspected_secret]`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
+        - { name: rule, in: query, required: false, schema: { type: string, pattern: '^[a-z][a-z0-9_]{0,31}$' } }
+        - { name: outcome, in: query, required: false, schema: { type: string, enum: [violation, insufficient_data, error] } }
+      responses:
+        '200':
+          description: Pairs and the optional cursor of the next page.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PolicySimulationHitPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/policies/{policyId}/simulations/{simulationId}/cancel:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: policyId, in: path, required: true, schema: { type: string } }
+      - { name: simulationId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: cancelPolicySimulation
+      summary: Cancel a simulation (administrators; 04-T4)
+      description: >-
+        `policy.manage`. One nobody is running is cancelled at once; one a worker holds stops between batches of
+        200 assets (the answer is then `running` with `cancel_requested`). Cancelling a cancelled simulation answers
+        the same; one that completed or failed is `409 simulation_final`. Cancelling only reduces what runs, so the
+        global administrator may do it in a suspended organization too.
+      x-idempotent-by-nature: Cancelling twice is the same answer as cancelling once.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The simulation after the request.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PolicySimulation' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/policies/{policyId}/import-reference:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: policyId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: importPolicyReference
+      summary: Candidates of rules from the configuration of an asset (administrators; 04-T4)
+      description: >-
+        `policy.manage` and `artifact.read`. Nothing is stored: the answer is a list of CANDIDATES the person
+        reviews and puts in the draft (`PUT draft`). They come from the SANITIZED representation of one version of
+        the asset (the current one when `version_id` is omitted): each block of the top level becomes a
+        `block_present` (its `open` is the header with every metacharacter escaped, so no text of the device is a
+        pattern; its indented lines are `contains`), each line alone a `lines_present` of the lines that start with
+        the same word. Every line is `match: exact`; a candidate never carries a regular expression of the device,
+        a correction or a parameter, and `selected` is always false. At most 200 candidates (`omitted` counts the
+        rest). A line the secret scan finds suspicious is dropped (`skipped_sensitive`, a block with one goes
+        whole), a line the model marks volatile too (`skipped_volatile`), and a line that cannot be a rule of the
+        document is `skipped_invalid`. An asset or version of another organization is `404`; an asset with no
+        version `422 no_version`; a version whose sanitized artifact was removed `410 version_gone`; a text above
+        4 MiB `413`. Audited as `policy.reference_imported` with identifiers and counts, never a line.
+      x-read-only: true
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PolicyImportInput' }
+      responses:
+        '200':
+          description: The candidates.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PolicyCandidates' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '410': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '429': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/policies/{policyId}/from-diff:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: policyId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: generatePolicyFromDiff
+      summary: Candidates of rules from the difference of two versions of an asset (administrators; 04-T4)
+      description: >-
+        `policy.manage` and `artifact.read`. As `importPolicyReference` but from the difference of two versions of
+        the same asset (the comparison of 03-T15 on the SANITIZED representations, the volatile lines of the model
+        of `to_version` out of both sides): the lines added become `lines_present`, the lines removed
+        `lines_absent`, grouped by the first word, all `match: exact`. A line the comparison shows escaped (it holds
+        a control or direction character) is not verbatim and is `skipped_invalid`. A comparison above 2 MiB or
+        50000 lines per side is `413 diff_input_too_large`; one that exceeds its time budget `422
+        diff_budget_exceeded`. Audited as `policy.diff_generated` with identifiers and counts.
+      x-read-only: true
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PolicyDiffInput' }
+      responses:
+        '200':
+          description: The candidates.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PolicyCandidates' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '410': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '429': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
   /organizations/{organizationId}/policies/{policyId}/exceptions:
     parameters:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
@@ -7149,6 +7357,132 @@ components:
           type: array
           items: { $ref: '#/components/schemas/PolicyException' }
         next_cursor: { type: [string, 'null'] }
+    PolicySimulationInput:
+      type: object
+      additionalProperties: false
+      required: [source]
+      properties:
+        source:
+          description: '`"draft"` or the number of a published revision.'
+          oneOf:
+            - { type: string, enum: [draft] }
+            - type: object
+              additionalProperties: false
+              required: [revision]
+              properties:
+                revision: { type: integer, minimum: 1 }
+    PolicySimulationRuleCounts:
+      type: object
+      required: [compliant, violation, not_applicable, insufficient_data, error]
+      properties:
+        compliant: { type: integer, minimum: 0 }
+        violation: { type: integer, minimum: 0 }
+        not_applicable: { type: integer, minimum: 0 }
+        insufficient_data: { type: integer, minimum: 0 }
+        error: { type: integer, minimum: 0 }
+    PolicySimulationRule:
+      type: object
+      required: [rule_id, counts, affected, kept, truncated]
+      properties:
+        rule_id: { type: string }
+        counts: { $ref: '#/components/schemas/PolicySimulationRuleCounts' }
+        affected: { type: integer, minimum: 0, description: Violations plus insufficient data plus errors. }
+        kept: { type: integer, minimum: 0, maximum: 5000, description: How many of the affected pairs are listed. }
+        truncated: { type: boolean, description: '`kept` is below `affected`: the counts stay exact, the list is cut.' }
+    PolicySimulationIssue:
+      type: object
+      required: [pointer, code]
+      properties:
+        pointer: { type: string, description: 'JSON pointer of the rule (`/rules/3`); empty for the whole document.' }
+        code: { type: string }
+    PolicySimulation:
+      type: object
+      required: [id, policy_id, source, source_revision, document_sha256, status, error_code, cancel_requested, assets_in_scope, assets_evaluated, assets_errored, assets_covered_elsewhere, rules, parse_errors, created_at_unix_seconds, expires_at_unix_seconds, finished_at_unix_seconds]
+      properties:
+        id: { type: string }
+        policy_id: { type: string }
+        source: { type: string, enum: [draft, revision] }
+        source_revision: { type: integer, minimum: 1, description: The number of the draft or of the published revision that was simulated. }
+        document_sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        status: { type: string, enum: [running, completed, failed, cancelled] }
+        error_code: { type: [string, 'null'] }
+        cancel_requested: { type: boolean }
+        assets_in_scope: { type: integer, minimum: 0 }
+        assets_evaluated: { type: integer, minimum: 0 }
+        assets_errored: { type: integer, minimum: 0 }
+        assets_covered_elsewhere: { type: integer, minimum: 0 }
+        rules:
+          type: array
+          items: { $ref: '#/components/schemas/PolicySimulationRule' }
+        parse_errors:
+          type: array
+          items: { $ref: '#/components/schemas/PolicySimulationIssue' }
+        created_at_unix_seconds: { type: integer }
+        expires_at_unix_seconds: { type: integer }
+        finished_at_unix_seconds: { type: [integer, 'null'] }
+    PolicySimulationHit:
+      type: object
+      required: [rule_id, asset_id, hostname, outcome, severity, reason, evidence]
+      properties:
+        rule_id: { type: string }
+        asset_id: { type: string }
+        hostname: { type: [string, 'null'] }
+        outcome: { type: string, enum: [violation, insufficient_data, error] }
+        severity: { type: string, enum: [critical, medium, low] }
+        reason: { type: [string, 'null'] }
+        evidence: { $ref: '#/components/schemas/ComplianceEvidence' }
+    PolicySimulationHitPage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/PolicySimulationHit' }
+        next_cursor: { type: [string, 'null'] }
+    PolicyImportInput:
+      type: object
+      additionalProperties: false
+      required: [asset_id]
+      properties:
+        asset_id: { type: string, minLength: 1, maxLength: 64 }
+        version_id: { type: string, pattern: '^[0-9a-f]{32}$', description: A version of the asset; the current one when omitted. }
+    PolicyDiffInput:
+      type: object
+      additionalProperties: false
+      required: [asset_id, from_version, to_version]
+      properties:
+        asset_id: { type: string, minLength: 1, maxLength: 64 }
+        from_version: { type: string, pattern: '^[0-9a-f]{32}$' }
+        to_version: { type: string, pattern: '^[0-9a-f]{32}$' }
+    PolicyCandidate:
+      type: object
+      required: [selected, line, rule]
+      properties:
+        selected: { type: boolean, description: Always false: the person chooses. }
+        line: { type: integer, minimum: 0, description: 'The line it comes from in the representation (in the compared text for a difference).' }
+        rule:
+          type: object
+          description: >-
+            A rule of the document `tarantula.policy/v1` (`id`, `title`, `kind`, `lines`/`open`/`extent`/`contains`):
+            every line `match: exact`; never `remediation`, `auto` or a pattern of the device.
+          additionalProperties: true
+    PolicyCandidates:
+      type: object
+      required: [candidates, omitted, skipped_sensitive, skipped_volatile, skipped_invalid, policy_id, asset_id]
+      properties:
+        candidates:
+          type: array
+          maxItems: 200
+          items: { $ref: '#/components/schemas/PolicyCandidate' }
+        omitted: { type: integer, minimum: 0, description: Candidates that did not fit in the 200. }
+        skipped_sensitive: { type: integer, minimum: 0 }
+        skipped_volatile: { type: integer, minimum: 0 }
+        skipped_invalid: { type: integer, minimum: 0 }
+        policy_id: { type: string }
+        asset_id: { type: string }
+        version_id: { type: string, description: The version read (`importPolicyReference`). }
+        from_version: { type: string }
+        to_version: { type: string }
     ComplianceOutcome:
       type: string
       enum: [compliant, violation, not_applicable, insufficient_data, error]

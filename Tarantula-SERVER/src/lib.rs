@@ -48,6 +48,8 @@ pub mod password_policy;
 pub mod pki;
 pub mod policies;
 pub mod policies_api;
+pub mod policy_simulation;
+pub mod policy_simulation_api;
 pub mod problem_reports;
 pub mod problem_reports_api;
 pub mod rest_trust;

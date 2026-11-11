@@ -439,6 +439,13 @@ enum Endpoint {
     ListProblemReports,
     GetProblemReport,
     DownloadProblemReport,
+    /// 04-T4: the simulation of a policy. Administrators only, for reading too (it reveals which assets
+    /// violate a rule); cancelling only reduces what runs. (Importing a reference and generating from a
+    /// difference read artifacts and are proved role by role in `policy_simulation.rs`.)
+    SimulatePolicy,
+    GetPolicySimulation,
+    ListSimulationAffected,
+    CancelPolicySimulation,
 }
 
 const ENDPOINTS: &[Endpoint] = &[
@@ -449,6 +456,10 @@ const ENDPOINTS: &[Endpoint] = &[
     Endpoint::ResolveAlert,
     Endpoint::GetAlertSettings,
     Endpoint::PutAlertSettings,
+    Endpoint::SimulatePolicy,
+    Endpoint::GetPolicySimulation,
+    Endpoint::ListSimulationAffected,
+    Endpoint::CancelPolicySimulation,
     Endpoint::ListAssetCompliance,
     Endpoint::ListPolicyResults,
     Endpoint::GetComplianceSummary,
@@ -705,7 +716,11 @@ impl Endpoint {
             | Self::RetirePolicy
             | Self::DuplicatePolicy
             | Self::CreatePolicyException
-            | Self::RevokePolicyException => Capability::PolicyManage,
+            | Self::RevokePolicyException
+            | Self::SimulatePolicy
+            | Self::GetPolicySimulation
+            | Self::ListSimulationAffected
+            | Self::CancelPolicySimulation => Capability::PolicyManage,
             Self::ListAgentLogs | Self::DownloadAgentLogs => Capability::AgentLogRead,
             Self::CreateProblemReport
             | Self::ListProblemReports
@@ -767,6 +782,10 @@ impl Endpoint {
     /// 04-T2: a suspended organization changes no policy, the global administrator included.
     fn is_policy_mutation(self) -> bool {
         self.capability() == Some(Capability::PolicyManage)
+            && !matches!(
+                self,
+                Self::GetPolicySimulation | Self::ListSimulationAffected
+            )
     }
 }
 
@@ -833,6 +852,33 @@ async fn git_destination(env: &Env, org: &str) -> (String, i64) {
     .expect("destination fixture");
     tx.commit().await.expect("commit");
     found
+}
+
+/// Removes the live simulations of the organization (the matrix would otherwise fill the limit of two).
+async fn clear_simulations(env: &Env, org: &str) {
+    let mut tx = env.owner().await;
+    sqlx::query("DELETE FROM tarantula.policy_simulations WHERE organization_id=$1")
+        .bind(org)
+        .execute(&mut *tx)
+        .await
+        .expect("clear simulations");
+    tx.commit().await.expect("commit");
+}
+
+/// A simulation of revision 1 of the policy, running and held by nobody, inserted as the schema owner.
+async fn make_simulation(env: &Env, org: &str, admin: &str, policy_id: &str) -> String {
+    let mut tx = env.owner_as(admin).await;
+    let id: String = sqlx::query_scalar(
+        "INSERT INTO tarantula.policy_simulations(organization_id,policy_id,source,source_revision,document,scope,created_by) SELECT $1,$2,'revision',1,r.canonical,'{\"all\":true}'::jsonb,$3 FROM tarantula.policy_revisions r WHERE r.policy_id=$2 AND r.revision=1 RETURNING id",
+    )
+    .bind(org)
+    .bind(policy_id)
+    .bind(admin)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("simulation fixture");
+    tx.commit().await.expect("commit simulation");
+    id
 }
 
 /// A schedule of the organization (revision 1, active, an interval on a fresh usable asset),
@@ -1845,6 +1891,59 @@ async fn call_for(
                 body: Value::Null,
             }
         }
+        Endpoint::SimulatePolicy => {
+            // At most two live simulations per organization: the matrix asks many times, so it starts clean.
+            clear_simulations(&world.env, org).await;
+            let name = policies_support::unique_name("m");
+            let id = policies_support::make(
+                env,
+                org,
+                &world.grantors[org],
+                &name,
+                policies_support::Seed::Published,
+            )
+            .await;
+            Call {
+                method: "POST",
+                uri: format!("{base}/policies/{id}/simulate"),
+                headers: vec![idem("Idempotency-Key")],
+                body: json!({"source": {"revision": 1}}),
+            }
+        }
+        Endpoint::GetPolicySimulation
+        | Endpoint::ListSimulationAffected
+        | Endpoint::CancelPolicySimulation => {
+            let name = policies_support::unique_name("m");
+            let id = policies_support::make(
+                env,
+                org,
+                &world.grantors[org],
+                &name,
+                policies_support::Seed::Published,
+            )
+            .await;
+            let simulation = make_simulation(env, org, &world.grantors[org], &id).await;
+            match endpoint {
+                Endpoint::GetPolicySimulation => Call {
+                    method: "GET",
+                    uri: format!("{base}/policies/{id}/simulations/{simulation}"),
+                    headers: vec![],
+                    body: Value::Null,
+                },
+                Endpoint::ListSimulationAffected => Call {
+                    method: "GET",
+                    uri: format!("{base}/policies/{id}/simulations/{simulation}/affected"),
+                    headers: vec![],
+                    body: Value::Null,
+                },
+                _ => Call {
+                    method: "POST",
+                    uri: format!("{base}/policies/{id}/simulations/{simulation}/cancel"),
+                    headers: vec![],
+                    body: Value::Null,
+                },
+            }
+        }
         Endpoint::GetAgent | Endpoint::ListAgentBindings | Endpoint::PatchAgent => {
             // A fresh agent per call: the label change below moves its revision.
             let agent = env.agent(org).await;
@@ -1911,7 +2010,9 @@ fn expected(endpoint: Endpoint, role: Role, cond: Cond) -> Expect {
                 && endpoint.is_policy_mutation()
                 && !matches!(
                     endpoint,
-                    Endpoint::RetirePolicy | Endpoint::RevokePolicyException
+                    Endpoint::RetirePolicy
+                        | Endpoint::RevokePolicyException
+                        | Endpoint::CancelPolicySimulation
                 ) =>
         {
             Expect::Status(StatusCode::FORBIDDEN)

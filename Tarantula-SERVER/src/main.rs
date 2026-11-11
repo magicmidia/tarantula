@@ -392,6 +392,23 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     // Worker of the policy evaluation (runs, expired exceptions, daily roll-up) and sweeper of the alerts
     // (the sources that have no event); neither needs the broker.
     if let Some(backend) = evaluation_backend {
+        // Worker of the simulations of a policy draft (04-T4): no effect on the canonical tables.
+        let (sim_pool, sim_backend, sim_stop) = (
+            database.clone(),
+            std::sync::Arc::clone(&backend),
+            shutdown_tx.subscribe(),
+        );
+        tasks.spawn(async move {
+            tarantula_server::policy_simulation::run_worker(
+                sim_pool,
+                sim_backend,
+                tarantula_server::policy_simulation::Options::default(),
+                std::time::Duration::from_secs(5),
+                sim_stop,
+            )
+            .await;
+            Ok(())
+        });
         let (pool, stop) = (database.clone(), shutdown_tx.subscribe());
         tasks.spawn(async move {
             tarantula_server::evaluation::run_worker(

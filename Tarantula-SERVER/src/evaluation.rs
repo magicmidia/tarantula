@@ -87,7 +87,7 @@ pub fn lost_events() -> u64 {
     LOST_EVENTS.load(Ordering::Relaxed)
 }
 
-static BATCH_SLOTS: Semaphore = Semaphore::const_new(MAX_PARALLEL_BATCHES);
+pub(crate) static BATCH_SLOTS: Semaphore = Semaphore::const_new(MAX_PARALLEL_BATCHES);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum EvaluationError {
@@ -500,7 +500,6 @@ pub async fn compute_pair(
         Some(seconds) => seconds.saturating_mul(1_000_000),
         None => central_micros(transaction).await?,
     };
-    let seconds = evaluated_at_micros.div_euclid(1_000_000);
     let loaded: Option<(i64, Vec<u8>, Vec<u8>)> = sqlx::query_as(
         "SELECT r_revision,r_canonical,r_sha256 FROM tarantula.compliance_policy_inputs($1,$2)",
     )
@@ -516,6 +515,41 @@ pub async fn compute_pair(
         .try_into()
         .map_err(|_| EvaluationError::PolicyUnusable)?;
     let compiled = compiled_for(&canonical, sha256)?;
+    let results = compute_for(
+        transaction,
+        backend,
+        organization_id,
+        asset_id,
+        policy_id,
+        revision,
+        &compiled,
+        evaluated_at_micros,
+    )
+    .await?;
+    Ok(Some(Computed {
+        revision,
+        evaluated_at_micros,
+        compiled,
+        results,
+    }))
+}
+
+/// The engine for one asset against a policy document the CALLER holds (a published revision, or the
+/// draft the simulation of 04-T4 evaluates): reads the inputs in the caller's transaction (organization
+/// context already set) and writes nothing. [`compute_pair`] is this with the current published revision;
+/// the simulation must not have a second implementation of evaluation, so it calls this one.
+#[allow(clippy::too_many_arguments)]
+pub async fn compute_for(
+    transaction: &mut Transaction<'_, Postgres>,
+    backend: &Arc<dyn ArtifactBackend>,
+    organization_id: &str,
+    asset_id: &str,
+    policy_id: &str,
+    revision: i64,
+    compiled: &Arc<Compiled>,
+    evaluated_at_micros: i64,
+) -> Result<Vec<RuleResult>, EvaluationError> {
+    let seconds = evaluated_at_micros.div_euclid(1_000_000);
     let (content, collection) =
         load_content(transaction, backend, organization_id, asset_id).await?;
     let data = AssetData {
@@ -530,9 +564,9 @@ pub async fn compute_pair(
         asset_id.to_owned(),
         policy_id.to_owned(),
     );
-    let blocking = Arc::clone(&compiled);
+    let blocking = Arc::clone(compiled);
     // CPU only, bounded by the work budget of the core: off the async executor.
-    let results = tokio::task::spawn_blocking(move || {
+    tokio::task::spawn_blocking(move || {
         compute(
             &blocking,
             &data,
@@ -544,13 +578,7 @@ pub async fn compute_pair(
         )
     })
     .await
-    .map_err(|_| EvaluationError::Database)?;
-    Ok(Some(Computed {
-        revision,
-        evaluated_at_micros,
-        compiled,
-        results,
-    }))
+    .map_err(|_| EvaluationError::Database)
 }
 
 fn outcome_counts(results: &[RuleResult]) -> std::collections::BTreeMap<&'static str, u32> {

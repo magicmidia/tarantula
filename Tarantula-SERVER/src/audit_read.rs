@@ -117,6 +117,8 @@ const DETAIL_KEYS: &[&str] = &[
     "from",
     // policy.duplicated, policy.draft_restored
     "from_revision",
+    // policy.diff_generated
+    "from_version",
     // operator_grant.*, agent_enrollment_grant.*, asset.deleted
     "grant_id",
     // user.created
@@ -185,12 +187,20 @@ const DETAIL_KEYS: &[&str] = &[
     "session_id",
     // agent_logs.downloaded
     "since_unix_seconds",
+    // policy.simulated, policy.simulation_*
+    "simulation_id",
     // site.*
     "site_id",
+    // policy.reference_imported, policy.diff_generated (lines left out, never their text)
+    "skipped_sensitive",
+    // policy.simulated (draft or revision)
+    "source",
     // membership.updated, organization.status_changed, status_schedule
     "status",
     // organization.renamed
     "to",
+    // policy.diff_generated
+    "to_version",
     // asset.summarized
     "total",
     // transport_policy.*
