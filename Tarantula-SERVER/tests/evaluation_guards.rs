@@ -269,7 +269,11 @@ async fn the_routines_need_the_context_the_catalog_is_closed_and_row_security_is
     for sql in [
         "SELECT * FROM tarantula.compliance_record($1,$2,$3,1,clock_timestamp(),'[{}]'::jsonb)",
         "SELECT tarantula.evaluation_run_claim($1,$2||$3,60)",
-        "SELECT tarantula.evaluation_run_finish($1,$2||$3,'finished')",
+        "SELECT tarantula.evaluation_run_finish($1,$2||$3,1,'finished')",
+        "SELECT tarantula.evaluation_run_renew($1,$2||$3,1,60)",
+        "SELECT tarantula.evaluation_run_progress($1,$2||$3,1,NULL,0,0,0,60)",
+        "SELECT tarantula.compliance_prune_scope($1,$3,1,10) WHERE $2::text IS NOT NULL",
+        "SELECT tarantula.compliance_retired_sweep(10) WHERE $1::text <> $2::text AND $3::text IS NOT NULL",
         "SELECT tarantula.compliance_daily_rollup($1,DATE '2001-01-01') WHERE $2::text <> $3::text",
     ] {
         let mut tx = lab.env.runtime_tx(&lab.admin, false, &lab.org).await;

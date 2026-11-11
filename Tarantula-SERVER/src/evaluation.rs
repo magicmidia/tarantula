@@ -11,25 +11,33 @@
 //!   cancellable between batches, each asset in its own transaction; a schedule asks for a run with
 //!   [`request_run`] (04-T12 calls it); [`sweep_expired_exceptions`] re-evaluates the pairs whose exception
 //!   ended; [`rollup_closed_days`] aggregates the closed UTC days. [`tick`]/[`run_worker`] do all of it.
-//! * **Time.** `evaluated_at` is the central clock (`clock_timestamp()`) read BEFORE the inputs, handed to the
-//!   core as an argument; the routine refuses a value far from the central clock and an older one than the
-//!   evaluation already recorded for the pair. The only clock in the worker is the watchdog (30 s per asset,
+//! * **Time.** `evaluated_at` is the central clock (`clock_timestamp()`, in MICROSECONDS) read BEFORE the
+//!   inputs; the core gets it in whole seconds as an argument and the routine refuses a value far from the
+//!   central clock and one that is not NEWER than the evaluation already recorded for the pair. The only clock in the worker is the watchdog (30 s per asset,
 //!   provisional): when it fires the asset's evaluation is dropped WITHOUT recording anything (not even an
 //!   `error`), counted in the run as aborted, tried up to 3 times.
 //! * **Failure is never conformance.** An artifact that is missing, altered (hash or size) or not text is
-//!   `error` (`version_unreadable`); a policy document that no longer parses is an error of the pair.
+//!   `error` (`version_unreadable`); a policy document that no longer parses is an error of the pair. The
+//!   consumer evaluates each pair under a SAVEPOINT: a pair that fails is rolled back alone, recorded as
+//!   `error` for every rule of the revision when it can be (and counted when it cannot), and the other
+//!   policies of the asset are kept; the message is never poison because of one pair.
+//! * **Announcing.** A recorded change leaves an outbox event `compliance.changed` (see [`CHANGED_EVENT`]);
+//!   a failure to enqueue it never undoes the evaluation.
 //! * **No secret.** The evidence comes from the sanitized representation and each evidence line is scanned
 //!   (`git_export::scan`) by the core before it is kept.
 
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{
+    Arc, Mutex, OnceLock,
+    atomic::{AtomicU64, Ordering},
+};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{Acquire, PgPool, Postgres, Transaction};
 use tarantula_contracts::{
     evaluation::{
-        self, AssetInput, Compiled, Config, ConfigInput, Exception, Fact, MAX_INPUT_BYTES,
-        RuleResult, severity_str,
+        self, AssetInput, Collection, Compiled, Config, ConfigInput, Exception, Fact,
+        MAX_INPUT_BYTES, RuleResult, severity_str,
     },
     policy,
 };
@@ -40,7 +48,7 @@ use crate::{
     artifact_store::ArtifactBackend,
     bus::Event,
     git_export::scan,
-    outbox::{Handler, HandlerError},
+    outbox::{self, Handler, HandlerError, NewEvent},
 };
 
 pub const CONSUMER: &str = "policy_evaluation";
@@ -54,6 +62,30 @@ pub const WATCHDOG_TRIES: u32 = 3;
 pub const LEASE_SECONDS: i32 = 300;
 const CACHE_ENTRIES: usize = 64;
 const DAYS_BACK: i64 = 7;
+/// Assets per call of the pruning of a run (the run calls until it returns 0).
+const PRUNE_BATCH: i32 = 200;
+/// Rows per batch of the sweep of retired policies, and batches per pass of the worker.
+const RETIRED_BATCH: i32 = 500;
+const RETIRED_BATCHES_PER_PASS: usize = 20;
+/// The outbox event of a recorded change. Payload (the contract the alerts of 04-T8 read): `asset_id`,
+/// `policy_id`, `policy_revision` and `changes`, a list of `{id, rule_id, from, to, severity, reason}` in the
+/// order of `id` (`from` is null for the first result of a rule, `to` is `removed` when the rule left the
+/// current state); aggregate `asset`/the asset id; dedupe key `compliance_changes:<greatest id>`. The ids
+/// are those of `compliance_changes` and are NOT in commit order: read the rows by id, never poll by id.
+pub const CHANGED_EVENT: &str = "compliance.changed";
+
+/// Pairs the consumer could not evaluate nor record as `error`, and events it could not enqueue (diagnostics:
+/// the operational reading of a failed pair is its `error` result; of a lost event, the next evaluation).
+static UNRECORDED_FAILURES: AtomicU64 = AtomicU64::new(0);
+static LOST_EVENTS: AtomicU64 = AtomicU64::new(0);
+
+pub fn unrecorded_failures() -> u64 {
+    UNRECORDED_FAILURES.load(Ordering::Relaxed)
+}
+
+pub fn lost_events() -> u64 {
+    LOST_EVENTS.load(Ordering::Relaxed)
+}
 
 static BATCH_SLOTS: Semaphore = Semaphore::const_new(MAX_PARALLEL_BATCHES);
 
@@ -72,6 +104,8 @@ pub enum EvaluationError {
     PolicyUnusable,
     /// The results do not match the revision, or the instant is out of the window: a bug, not data.
     Invalid,
+    /// The run was taken over by another worker (its lease expired and a newer claim holds it).
+    Lost,
     Database,
 }
 
@@ -86,6 +120,7 @@ impl EvaluationError {
             Self::Newer => "newer_evaluation",
             Self::PolicyUnusable => "policy_unusable",
             Self::Invalid => "invalid_evaluation",
+            Self::Lost => "run_lost",
             Self::Database => "database",
         }
     }
@@ -103,6 +138,7 @@ fn map_database(error: &sqlx::Error) -> EvaluationError {
         Some("PTA41") => EvaluationError::Superseded,
         Some("PTA44") => EvaluationError::Newer,
         Some("PTA42" | "PTA43" | "22023") => EvaluationError::Invalid,
+        Some("PTA46") => EvaluationError::Lost,
         _ => EvaluationError::Database,
     }
 }
@@ -128,11 +164,13 @@ async fn organization_transaction(
     Ok(transaction)
 }
 
-/// The central instant, in whole seconds (`clock_timestamp()`, never the clock of this process).
-pub async fn central_now(
+/// The central instant, in MICROSECONDS since the epoch (`clock_timestamp()`, never the clock of this
+/// process). The stamp of a pair is in microseconds: at whole seconds a worker that read v1 first and the
+/// consumer of v2 tied, and the worker overwrote v2.
+pub async fn central_micros(
     transaction: &mut Transaction<'_, Postgres>,
 ) -> Result<i64, EvaluationError> {
-    sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()))::bigint")
+    sqlx::query_scalar("SELECT floor(extract(epoch FROM clock_timestamp()) * 1000000)::bigint")
         .fetch_one(&mut **transaction)
         .await
         .map_err(|error| map_database(&error))
@@ -192,6 +230,8 @@ enum Content {
 
 struct AssetData {
     content: Content,
+    /// The last SUCCESSFUL collection (what `present`/`absent` judge).
+    collection: Option<Collection>,
     facts: Vec<Fact>,
     exceptions: Vec<Exception>,
 }
@@ -232,7 +272,7 @@ async fn load_content(
     backend: &Arc<dyn ArtifactBackend>,
     organization_id: &str,
     asset_id: &str,
-) -> Result<Content, EvaluationError> {
+) -> Result<(Content, Option<Collection>), EvaluationError> {
     let state: Option<StateRow> = sqlx::query_as(
         "SELECT current_version_id,floor(extract(epoch FROM last_collected_at))::bigint,last_attempt_ok FROM tarantula.asset_configuration_state WHERE organization_id=$1 AND asset_id=$2",
     )
@@ -242,18 +282,7 @@ async fn load_content(
     .await
     .map_err(|error| map_database(&error))?;
     let Some((Some(version_id), last_collected, last_attempt_ok)) = state else {
-        return Ok(Content::Missing);
-    };
-    let artifact: Option<ArtifactRow> = sqlx::query_as(
-        "SELECT v.sanitized_artifact_id,v.sanitized_sha256,a.size_bytes,a.state FROM tarantula.config_versions v JOIN tarantula.config_artifacts a ON a.organization_id=v.organization_id AND a.id=v.sanitized_artifact_id WHERE v.organization_id=$1 AND v.id=$2",
-    )
-    .bind(organization_id)
-    .bind(&version_id)
-    .fetch_optional(&mut **transaction)
-    .await
-    .map_err(|error| map_database(&error))?;
-    let Some((artifact_id, sha256, size, state)) = artifact else {
-        return Ok(Content::Unreadable(version_id));
+        return Ok((Content::Missing, None));
     };
     let received_at: Option<i64> = sqlx::query_scalar(
         "SELECT floor(extract(epoch FROM received_at))::bigint FROM tarantula.config_collections WHERE organization_id=$1 AND asset_id=$2 AND outcome<>'failed' ORDER BY observed_at DESC,received_at DESC LIMIT 1",
@@ -263,17 +292,34 @@ async fn load_content(
     .fetch_optional(&mut **transaction)
     .await
     .map_err(|error| map_database(&error))?;
+    // `last_collected_at` is the newest SUCCESSFUL collection (with or without new content): a stable
+    // configuration collected every hour is never stale because its version is old.
+    let collection = last_collected.map(|observed_at| Collection {
+        observed_at,
+        received_at,
+    });
+    let artifact: Option<ArtifactRow> = sqlx::query_as(
+        "SELECT v.sanitized_artifact_id,v.sanitized_sha256,a.size_bytes,a.state FROM tarantula.config_versions v JOIN tarantula.config_artifacts a ON a.organization_id=v.organization_id AND a.id=v.sanitized_artifact_id WHERE v.organization_id=$1 AND v.id=$2",
+    )
+    .bind(organization_id)
+    .bind(&version_id)
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(|error| map_database(&error))?;
+    let Some((artifact_id, sha256, size, state)) = artifact else {
+        return Ok((Content::Unreadable(version_id), collection));
+    };
     if usize::try_from(size).map_or(true, |size| size > MAX_INPUT_BYTES) {
-        return Ok(Content::Oversized(version_id));
+        return Ok((Content::Oversized(version_id), collection));
     }
     let (Ok(artifact_id), Ok(sha256)) = (
         <[u8; 16]>::try_from(artifact_id.as_slice()),
         <[u8; 32]>::try_from(sha256.as_slice()),
     ) else {
-        return Ok(Content::Unreadable(version_id));
+        return Ok((Content::Unreadable(version_id), collection));
     };
     if state != "committed" {
-        return Ok(Content::Unreadable(version_id));
+        return Ok((Content::Unreadable(version_id), collection));
     }
     let backend = Arc::clone(backend);
     let organization = organization_id.to_owned();
@@ -282,18 +328,19 @@ async fn load_content(
     })
     .await
     .map_err(|_| EvaluationError::Database)?;
-    Ok(match read {
-        Some(text) => Content::Text {
-            version_id,
-            text,
-            // `last_collected_at` is the newest SUCCESSFUL collection (with or without new content): a
-            // stable configuration collected every hour is never stale because its version is old.
-            observed_at: last_collected.unwrap_or(0),
-            received_at,
-            last_attempt_failed: last_attempt_ok == Some(false),
+    Ok((
+        match read {
+            Some(text) => Content::Text {
+                version_id,
+                text,
+                observed_at: last_collected.unwrap_or(0),
+                received_at,
+                last_attempt_failed: last_attempt_ok == Some(false),
+            },
+            None => Content::Unreadable(version_id),
         },
-        None => Content::Unreadable(version_id),
-    })
+        collection,
+    ))
 }
 
 async fn load_facts(
@@ -400,6 +447,7 @@ fn compute(
         policy_id,
         revision,
         config,
+        collection: data.collection,
         facts: &data.facts,
         exceptions: &data.exceptions,
     };
@@ -425,21 +473,34 @@ fn results_json(results: &[RuleResult]) -> Value {
     )
 }
 
-/// Evaluates one asset against one policy in the caller's transaction (organization context already set)
-/// and records what changed. `evaluated_at` is the central instant (read here when `None`; a test may hand
-/// one near the central clock, which the routine bounds).
-pub async fn evaluate_pair(
+/// What the engine decides for one pair at one instant. Reading only: nothing is written (the simulation
+/// of 04-T4 calls [`compute_pair`] and compares; [`evaluate_pair`] records it).
+pub struct Computed {
+    pub revision: i64,
+    /// The central instant the inputs were read at, in microseconds (the stamp of the pair).
+    pub evaluated_at_micros: i64,
+    pub compiled: Arc<Compiled>,
+    /// One result per rule of the revision, in the order of the rule id.
+    pub results: Vec<RuleResult>,
+}
+
+/// Reads the inputs of the pair in the caller's transaction (organization context already set) and
+/// evaluates them with the core; writes nothing. `Ok(None)`: the policy has no current published revision
+/// (retired, never published). `evaluated_at` is in whole seconds and is read from the central clock when
+/// `None` (a test may hand one near the central clock, which the recording routine bounds).
+pub async fn compute_pair(
     transaction: &mut Transaction<'_, Postgres>,
     backend: &Arc<dyn ArtifactBackend>,
     organization_id: &str,
     asset_id: &str,
     policy_id: &str,
     evaluated_at: Option<i64>,
-) -> Result<PairReport, EvaluationError> {
-    let evaluated_at = match evaluated_at {
-        Some(at) => at,
-        None => central_now(transaction).await?,
+) -> Result<Option<Computed>, EvaluationError> {
+    let evaluated_at_micros = match evaluated_at {
+        Some(seconds) => seconds.saturating_mul(1_000_000),
+        None => central_micros(transaction).await?,
     };
+    let seconds = evaluated_at_micros.div_euclid(1_000_000);
     let loaded: Option<(i64, Vec<u8>, Vec<u8>)> = sqlx::query_as(
         "SELECT r_revision,r_canonical,r_sha256 FROM tarantula.compliance_policy_inputs($1,$2)",
     )
@@ -449,78 +510,329 @@ pub async fn evaluate_pair(
     .await
     .map_err(|error| map_database(&error))?;
     let Some((revision, canonical, sha256)) = loaded else {
-        return Ok(PairReport {
-            skipped: true,
-            ..PairReport::default()
-        });
+        return Ok(None);
     };
     let sha256: [u8; 32] = sha256
         .try_into()
         .map_err(|_| EvaluationError::PolicyUnusable)?;
     let compiled = compiled_for(&canonical, sha256)?;
+    let (content, collection) =
+        load_content(transaction, backend, organization_id, asset_id).await?;
     let data = AssetData {
-        content: load_content(transaction, backend, organization_id, asset_id).await?,
+        content,
+        collection,
         facts: load_facts(transaction, organization_id, asset_id).await?,
-        exceptions: load_exceptions(
-            transaction,
-            organization_id,
-            policy_id,
-            asset_id,
-            evaluated_at,
-        )
-        .await?,
+        exceptions: load_exceptions(transaction, organization_id, policy_id, asset_id, seconds)
+            .await?,
     };
     let (org, asset, policy_name) = (
         organization_id.to_owned(),
         asset_id.to_owned(),
         policy_id.to_owned(),
     );
+    let blocking = Arc::clone(&compiled);
     // CPU only, bounded by the work budget of the core: off the async executor.
     let results = tokio::task::spawn_blocking(move || {
         compute(
-            &compiled,
+            &blocking,
             &data,
             &org,
             &asset,
             &policy_name,
             revision,
-            evaluated_at,
+            seconds,
         )
     })
     .await
     .map_err(|_| EvaluationError::Database)?;
+    Ok(Some(Computed {
+        revision,
+        evaluated_at_micros,
+        compiled,
+        results,
+    }))
+}
+
+fn outcome_counts(results: &[RuleResult]) -> std::collections::BTreeMap<&'static str, u32> {
     let mut outcomes = std::collections::BTreeMap::new();
-    for result in &results {
+    for result in results {
         *outcomes.entry(result.outcome.as_str()).or_insert(0_u32) += 1;
     }
-    let (changed, unchanged, removed): (i32, i32, i32) = sqlx::query_as(
-        "SELECT r_changed,r_unchanged,r_removed FROM tarantula.compliance_record($1,$2,$3,$4,to_timestamp($5::double precision),$6)",
+    outcomes
+}
+
+/// Records `results` through `compliance_record`; the changes it made come back as a JSON list.
+async fn record(
+    transaction: &mut Transaction<'_, Postgres>,
+    organization_id: &str,
+    asset_id: &str,
+    policy_id: &str,
+    revision: i64,
+    evaluated_at_micros: i64,
+    results: &[RuleResult],
+) -> Result<(i32, i32, i32, Value), EvaluationError> {
+    sqlx::query_as(
+        "SELECT r_changed,r_unchanged,r_removed,r_changes FROM tarantula.compliance_record($1,$2,$3,$4,timestamptz 'epoch' + $5::bigint * interval '1 microsecond',$6)",
     )
     .bind(organization_id)
     .bind(asset_id)
     .bind(policy_id)
     .bind(revision)
-    .bind(evaluated_at as f64)
-    .bind(results_json(&results))
+    .bind(evaluated_at_micros)
+    .bind(results_json(results))
     .fetch_one(&mut **transaction)
     .await
-    .map_err(|error| map_database(&error))?;
+    .map_err(|error| map_database(&error))
+}
+
+/// The outbox event of the changes one evaluation recorded, in the same transaction. A failure to enqueue it
+/// (the payload, the table) is rolled back ALONE and counted: the evaluation is never undone by it, and the
+/// next change announces itself.
+async fn announce(
+    transaction: &mut Transaction<'_, Postgres>,
+    organization_id: &str,
+    asset_id: &str,
+    policy_id: &str,
+    revision: i64,
+    changes: &Value,
+) {
+    let Some(last) = changes
+        .as_array()
+        .and_then(|list| list.iter().filter_map(|change| change["id"].as_i64()).max())
+    else {
+        return;
+    };
+    let Ok(mut savepoint) = transaction.begin().await else {
+        LOST_EVENTS.fetch_add(1, Ordering::Relaxed);
+        return;
+    };
+    let payload = json!({
+        "asset_id": asset_id, "policy_id": policy_id, "policy_revision": revision, "changes": changes,
+    });
+    let queued = outbox::enqueue(
+        &mut savepoint,
+        &NewEvent {
+            organization_id,
+            aggregate_type: "asset",
+            aggregate_id: asset_id,
+            event_type: CHANGED_EVENT,
+            dedupe_key: &format!("compliance_changes:{last}"),
+            payload: &payload,
+        },
+    )
+    .await;
+    let kept = match queued {
+        Ok(_) => savepoint.commit().await.is_ok(),
+        Err(_) => {
+            let _ = savepoint.rollback().await;
+            false
+        }
+    };
+    if !kept {
+        LOST_EVENTS.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Evaluates one asset against one policy in the caller's transaction (organization context already set)
+/// and records what changed. `evaluated_at` as in [`compute_pair`].
+pub async fn evaluate_pair(
+    transaction: &mut Transaction<'_, Postgres>,
+    backend: &Arc<dyn ArtifactBackend>,
+    organization_id: &str,
+    asset_id: &str,
+    policy_id: &str,
+    evaluated_at: Option<i64>,
+) -> Result<PairReport, EvaluationError> {
+    let Some(computed) = compute_pair(
+        transaction,
+        backend,
+        organization_id,
+        asset_id,
+        policy_id,
+        evaluated_at,
+    )
+    .await?
+    else {
+        return Ok(PairReport {
+            skipped: true,
+            ..PairReport::default()
+        });
+    };
+    let (changed, unchanged, removed, changes) = record(
+        transaction,
+        organization_id,
+        asset_id,
+        policy_id,
+        computed.revision,
+        computed.evaluated_at_micros,
+        &computed.results,
+    )
+    .await?;
+    announce(
+        transaction,
+        organization_id,
+        asset_id,
+        policy_id,
+        computed.revision,
+        &changes,
+    )
+    .await;
     Ok(PairReport {
         changed,
         unchanged,
         removed,
         skipped: false,
-        outcomes,
+        outcomes: outcome_counts(&computed.results),
     })
 }
 
-/// Evaluates the asset against every active policy whose scope contains it.
+/// What became of one pair of an asset in the consumer.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PairOutcome {
+    Evaluated(PairReport),
+    /// Nothing to do, by a harmless race: the asset or the policy is gone, the revision was superseded or a
+    /// newer evaluation of the pair is already recorded.
+    Skipped(EvaluationError),
+    /// The pair failed and was rolled back alone. `recorded`: it was written as `error` for every rule of
+    /// the revision (visible); otherwise it was only counted ([`unrecorded_failures`]).
+    Failed {
+        code: &'static str,
+        recorded: bool,
+    },
+}
+
+/// Writes every rule of the pair as `error` with the code of the failure, in its own savepoint. `false`
+/// when it could not be (no usable policy, the write refused).
+async fn record_failure(
+    transaction: &mut Transaction<'_, Postgres>,
+    organization_id: &str,
+    asset_id: &str,
+    policy_id: &str,
+    code: &'static str,
+) -> bool {
+    let Ok(mut savepoint) = transaction.begin().await else {
+        return false;
+    };
+    let written = async {
+        let loaded: Option<(i64, Vec<u8>, Vec<u8>)> = sqlx::query_as(
+            "SELECT r_revision,r_canonical,r_sha256 FROM tarantula.compliance_policy_inputs($1,$2)",
+        )
+        .bind(organization_id)
+        .bind(policy_id)
+        .fetch_optional(&mut *savepoint)
+        .await
+        .map_err(|error| map_database(&error))?;
+        let (revision, canonical, sha256) = loaded.ok_or(EvaluationError::PolicyGone)?;
+        let sha256: [u8; 32] = sha256
+            .try_into()
+            .map_err(|_| EvaluationError::PolicyUnusable)?;
+        let compiled = compiled_for(&canonical, sha256)?;
+        let input = AssetInput {
+            organization_id,
+            asset_id,
+            policy_id,
+            revision,
+            config: ConfigInput::Missing,
+            collection: None,
+            facts: &[],
+            exceptions: &[],
+        };
+        let results = evaluation::evaluate_failed(&compiled, &input, code);
+        let at = central_micros(&mut savepoint).await?;
+        record(
+            &mut savepoint,
+            organization_id,
+            asset_id,
+            policy_id,
+            revision,
+            at,
+            &results,
+        )
+        .await
+        .map(|_| ())
+    }
+    .await;
+    match written {
+        Ok(()) => savepoint.commit().await.is_ok(),
+        Err(_) => {
+            let _ = savepoint.rollback().await;
+            false
+        }
+    }
+}
+
+/// One pair under a SAVEPOINT: a failure undoes that pair alone (never the other policies of the asset),
+/// is recorded as `error` when it can be and is counted when it cannot. Only a wrong organization context
+/// (a bug) or a dead connection fails the whole transaction.
+async fn evaluate_pair_guarded(
+    transaction: &mut Transaction<'_, Postgres>,
+    backend: &Arc<dyn ArtifactBackend>,
+    organization_id: &str,
+    asset_id: &str,
+    policy_id: &str,
+) -> Result<PairOutcome, EvaluationError> {
+    let mut savepoint = transaction
+        .begin()
+        .await
+        .map_err(|error| map_database(&error))?;
+    let outcome = evaluate_pair(
+        &mut savepoint,
+        backend,
+        organization_id,
+        asset_id,
+        policy_id,
+        None,
+    )
+    .await;
+    match outcome {
+        Ok(report) => {
+            savepoint
+                .commit()
+                .await
+                .map_err(|error| map_database(&error))?;
+            Ok(PairOutcome::Evaluated(report))
+        }
+        Err(error) => {
+            savepoint
+                .rollback()
+                .await
+                .map_err(|error| map_database(&error))?;
+            match error {
+                EvaluationError::Context | EvaluationError::Lost => Err(error),
+                EvaluationError::AssetNotFound
+                | EvaluationError::PolicyGone
+                | EvaluationError::Superseded
+                | EvaluationError::Newer => Ok(PairOutcome::Skipped(error)),
+                failed => {
+                    let recorded = record_failure(
+                        transaction,
+                        organization_id,
+                        asset_id,
+                        policy_id,
+                        failed.code(),
+                    )
+                    .await;
+                    if !recorded {
+                        UNRECORDED_FAILURES.fetch_add(1, Ordering::Relaxed);
+                    }
+                    Ok(PairOutcome::Failed {
+                        code: failed.code(),
+                        recorded,
+                    })
+                }
+            }
+        }
+    }
+}
+
+/// Evaluates the asset against every active policy whose scope contains it, each pair under its own
+/// savepoint (see [`evaluate_pair_guarded`]).
 pub async fn evaluate_asset(
     transaction: &mut Transaction<'_, Postgres>,
     backend: &Arc<dyn ArtifactBackend>,
     organization_id: &str,
     asset_id: &str,
-) -> Result<Vec<(String, PairReport)>, EvaluationError> {
+) -> Result<Vec<(String, PairOutcome)>, EvaluationError> {
     let policies: Vec<(String, i64)> = sqlx::query_as(
         "SELECT r_policy_id,r_revision FROM tarantula.compliance_asset_policies($1,$2)",
     )
@@ -531,16 +843,10 @@ pub async fn evaluate_asset(
     .map_err(|error| map_database(&error))?;
     let mut reports = Vec::with_capacity(policies.len());
     for (policy_id, _) in policies {
-        let report = evaluate_pair(
-            transaction,
-            backend,
-            organization_id,
-            asset_id,
-            &policy_id,
-            None,
-        )
-        .await?;
-        reports.push((policy_id, report));
+        let outcome =
+            evaluate_pair_guarded(transaction, backend, organization_id, asset_id, &policy_id)
+                .await?;
+        reports.push((policy_id, outcome));
     }
     Ok(reports)
 }
@@ -621,8 +927,10 @@ pub enum RunOutcome {
         errored: i64,
         aborted: i64,
     },
-    /// Cancelled between batches.
+    /// Cancelled between assets.
     Cancelled,
+    /// Another worker took the run over (this one's lease had expired): it stops without finishing it.
+    Lost,
 }
 
 /// A run of the CURRENT revision of an active policy for a schedule (04-T12) or an exception expiry. An
@@ -684,7 +992,65 @@ async fn evaluate_one(
     Ok(None)
 }
 
-/// Evaluates the scope of a run, resumable after the last finished batch and cancellable between batches.
+/// The lease of the run, renewed after EACH asset (200 assets of up to 3 x 30 s do not fit in one lease, and
+/// a live run must not look dead to another worker). `false`: a cancellation was requested.
+async fn renew(
+    pool: &PgPool,
+    organization_id: &str,
+    run_id: &str,
+    attempt: i32,
+    options: &Options,
+) -> Result<bool, EvaluationError> {
+    let mut transaction = organization_transaction(pool, organization_id).await?;
+    let go_on: bool = sqlx::query_scalar("SELECT tarantula.evaluation_run_renew($1,$2,$3,$4)")
+        .bind(organization_id)
+        .bind(run_id)
+        .bind(attempt)
+        .bind(options.lease_seconds)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(|error| map_database(&error))?;
+    transaction
+        .commit()
+        .await
+        .map_err(|error| map_database(&error))?;
+    Ok(go_on)
+}
+
+/// At the end of a run: the pairs of assets that left the scope of the revision leave the current state, on
+/// record (a batch of assets per call, until none is left).
+async fn prune_out_of_scope(
+    pool: &PgPool,
+    organization_id: &str,
+    policy_id: &str,
+    revision: i64,
+) -> Result<usize, EvaluationError> {
+    let mut total = 0_usize;
+    loop {
+        let mut transaction = organization_transaction(pool, organization_id).await?;
+        let pruned: i32 =
+            sqlx::query_scalar("SELECT tarantula.compliance_prune_scope($1,$2,$3,$4)")
+                .bind(organization_id)
+                .bind(policy_id)
+                .bind(revision)
+                .bind(PRUNE_BATCH)
+                .fetch_one(&mut *transaction)
+                .await
+                .map_err(|error| map_database(&error))?;
+        transaction
+            .commit()
+            .await
+            .map_err(|error| map_database(&error))?;
+        if pruned == 0 {
+            return Ok(total);
+        }
+        total += usize::try_from(pruned).unwrap_or(0);
+    }
+}
+
+/// Evaluates the scope of a run, resumable after the last finished asset and cancellable between assets.
+/// The run is FENCED by the attempt that claimed it: progress, renewal and finish carry it, and a worker
+/// whose run another claim took over stops with [`RunOutcome::Lost`] instead of processing it twice.
 pub async fn process_run(
     pool: &PgPool,
     backend: &Arc<dyn ArtifactBackend>,
@@ -706,7 +1072,7 @@ pub async fn process_run(
         .commit()
         .await
         .map_err(|error| map_database(&error))?;
-    let Some((policy_id, revision, mut after, _)) = claimed else {
+    let Some((policy_id, revision, mut after, attempt)) = claimed else {
         return Ok(RunOutcome::NotRun);
     };
     let (mut evaluated, mut errored, mut aborted) = (0_i64, 0_i64, 0_i64);
@@ -731,64 +1097,96 @@ pub async fn process_run(
             break;
         }
         let (mut batch_evaluated, mut batch_errored, mut batch_aborted) = (0_i32, 0_i32, 0_i32);
-        let mut superseded = false;
+        let mut stop = false;
         for asset in &assets {
             match evaluate_one(pool, backend, organization_id, asset, &policy_id, options).await {
                 Ok(Some(_)) => batch_evaluated += 1,
                 Ok(None) => batch_aborted += 1,
                 // The revision is no longer current (or the policy was retired): stop, nothing more to do.
                 Err(EvaluationError::Superseded | EvaluationError::PolicyGone) => {
-                    superseded = true;
+                    stop = true;
                     break;
                 }
                 // A bad asset is an error of the run, visible in its counters; the rest goes on.
                 Err(_) => batch_errored += 1,
             }
+            after = Some(asset.clone());
+            match renew(pool, organization_id, run_id, attempt, options).await {
+                Ok(true) => {}
+                Ok(false) => {
+                    stop = true;
+                    break;
+                }
+                Err(EvaluationError::Lost) => return Ok(RunOutcome::Lost),
+                Err(error) => return Err(error),
+            }
         }
         evaluated += i64::from(batch_evaluated);
         errored += i64::from(batch_errored);
         aborted += i64::from(batch_aborted);
-        after = assets.last().cloned();
         let mut progress = organization_transaction(pool, organization_id).await?;
-        let go_on: bool =
-            sqlx::query_scalar("SELECT tarantula.evaluation_run_progress($1,$2,$3,$4,$5,$6,$7)")
-                .bind(organization_id)
-                .bind(run_id)
-                .bind(after.as_deref())
-                .bind(batch_evaluated)
-                .bind(batch_errored)
-                .bind(batch_aborted)
-                .bind(options.lease_seconds)
-                .fetch_one(&mut *progress)
-                .await
-                .map_err(|error| map_database(&error))?;
+        let go_on = sqlx::query_scalar::<_, bool>(
+            "SELECT tarantula.evaluation_run_progress($1,$2,$3,$4,$5,$6,$7,$8)",
+        )
+        .bind(organization_id)
+        .bind(run_id)
+        .bind(attempt)
+        .bind(after.as_deref())
+        .bind(batch_evaluated)
+        .bind(batch_errored)
+        .bind(batch_aborted)
+        .bind(options.lease_seconds)
+        .fetch_one(&mut *progress)
+        .await;
+        let go_on = match go_on {
+            Ok(go_on) => go_on,
+            Err(error) => match map_database(&error) {
+                EvaluationError::Lost => return Ok(RunOutcome::Lost),
+                other => return Err(other),
+            },
+        };
         progress
             .commit()
             .await
             .map_err(|error| map_database(&error))?;
-        if superseded || !go_on {
-            finish(pool, organization_id, run_id, "cancelled").await?;
-            return Ok(RunOutcome::Cancelled);
+        if stop || !go_on {
+            return finish(pool, organization_id, run_id, attempt, "cancelled")
+                .await
+                .map(|()| RunOutcome::Cancelled)
+                .or_else(lost_is_an_outcome);
         }
     }
-    finish(pool, organization_id, run_id, "finished").await?;
-    Ok(RunOutcome::Finished {
-        evaluated,
-        errored,
-        aborted,
-    })
+    // The scope was walked to its end: what left it leaves the current state too.
+    prune_out_of_scope(pool, organization_id, &policy_id, revision).await?;
+    match finish(pool, organization_id, run_id, attempt, "finished").await {
+        Ok(()) => Ok(RunOutcome::Finished {
+            evaluated,
+            errored,
+            aborted,
+        }),
+        Err(error) => lost_is_an_outcome(error),
+    }
+}
+
+fn lost_is_an_outcome(error: EvaluationError) -> Result<RunOutcome, EvaluationError> {
+    match error {
+        EvaluationError::Lost => Ok(RunOutcome::Lost),
+        other => Err(other),
+    }
 }
 
 async fn finish(
     pool: &PgPool,
     organization_id: &str,
     run_id: &str,
+    attempt: i32,
     status: &str,
 ) -> Result<(), EvaluationError> {
     let mut transaction = organization_transaction(pool, organization_id).await?;
-    sqlx::query("SELECT tarantula.evaluation_run_finish($1,$2,$3)")
+    sqlx::query("SELECT tarantula.evaluation_run_finish($1,$2,$3,$4)")
         .bind(organization_id)
         .bind(run_id)
+        .bind(attempt)
         .bind(status)
         .execute(&mut *transaction)
         .await
@@ -832,6 +1230,24 @@ pub async fn sweep_expired_exceptions(
         }
     }
     Ok(done)
+}
+
+/// The results of RETIRED policies leave the current state, on record, in batches (a bounded number of
+/// batches per pass; the rest goes on at the next one).
+pub async fn sweep_retired(pool: &PgPool) -> Result<usize, EvaluationError> {
+    let mut total = 0_usize;
+    for _ in 0..RETIRED_BATCHES_PER_PASS {
+        let removed: i32 = sqlx::query_scalar("SELECT tarantula.compliance_retired_sweep($1)")
+            .bind(RETIRED_BATCH)
+            .fetch_one(pool)
+            .await
+            .map_err(|error| map_database(&error))?;
+        if removed == 0 {
+            break;
+        }
+        total += usize::try_from(removed).unwrap_or(0);
+    }
+    Ok(total)
 }
 
 /// Dates travel as `YYYY-MM-DD` text, so that no date crate is needed.
@@ -880,10 +1296,11 @@ pub async fn rollup_closed_days(pool: &PgPool) -> Result<usize, EvaluationError>
 pub struct TickReport {
     pub runs: usize,
     pub swept: usize,
+    pub retired: usize,
     pub rolled_up: usize,
 }
 
-/// One pass of the worker: open runs, expired exceptions, closed days. A failure of one run does not stop
+/// One pass of the worker: open runs, expired exceptions, retired policies, closed days. A failure of one run does not stop
 /// the rest (it stays open and is tried again at the next pass).
 pub async fn tick(
     pool: &PgPool,
@@ -900,7 +1317,7 @@ pub async fn tick(
     for (organization_id, run_id) in open {
         if matches!(
             process_run(pool, backend, &organization_id, &run_id, options).await,
-            Ok(RunOutcome::Finished { .. } | RunOutcome::Cancelled)
+            Ok(RunOutcome::Finished { .. } | RunOutcome::Cancelled | RunOutcome::Lost)
         ) {
             runs += 1;
         }
@@ -908,10 +1325,12 @@ pub async fn tick(
     let swept = sweep_expired_exceptions(pool, backend, options)
         .await
         .unwrap_or(0);
+    let retired = sweep_retired(pool).await.unwrap_or(0);
     let rolled_up = rollup_closed_days(pool).await.unwrap_or(0);
     Ok(TickReport {
         runs,
         swept,
+        retired,
         rolled_up,
     })
 }

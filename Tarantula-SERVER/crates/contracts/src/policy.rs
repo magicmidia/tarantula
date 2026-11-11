@@ -155,6 +155,15 @@ pub struct Extent {
     pub close: Option<String>,
 }
 
+/// Quantos dos blocos que casam com `open` (`block_present`) precisam satisfazer `contains`/`forbids`:
+/// `all` (o padrao, quando omitido) todos; `any` pelo menos um.
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Quantifier {
+    Any,
+    All,
+}
+
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Op {
@@ -202,6 +211,8 @@ pub struct Rule {
     pub open: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub extent: Option<Extent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quantifier: Option<Quantifier>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub contains: Option<Vec<Line>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -503,6 +514,7 @@ fn validate_rule(rule: &Rule, regexes: &mut Regexes) -> Result<(), &'static str>
         rule.lines.is_some(),
         rule.open.is_some()
             || rule.extent.is_some()
+            || rule.quantifier.is_some()
             || rule.contains.is_some()
             || rule.forbids.is_some(),
         rule.pattern.is_some() || rule.min.is_some() || rule.max.is_some(),
@@ -533,7 +545,7 @@ fn validate_rule(rule: &Rule, regexes: &mut Regexes) -> Result<(), &'static str>
             }
             let inner = rule.contains.is_some() || rule.forbids.is_some();
             // `block_absent` diz so que o bloco nao existe: sem linhas de dentro (evita ambiguidade).
-            if rule.kind == Kind::BlockAbsent && inner {
+            if rule.kind == Kind::BlockAbsent && (inner || rule.quantifier.is_some()) {
                 return Err("fields_do_not_match_kind");
             }
             validate_lines(rule.contains.as_deref().unwrap_or_default(), regexes, false)?;
@@ -892,6 +904,41 @@ mod tests {
         assert_eq!(code(&with_rule(bad_extent)), "invalid_extent");
         let bad_extent = json!({"id":"a","title":"t","kind":"block_present","open":"^a","extent":{"by":"indent","close":"x"}});
         assert_eq!(code(&with_rule(bad_extent)), "invalid_extent");
+    }
+
+    #[test]
+    fn the_block_quantifier_is_optional_and_only_for_block_present() {
+        let block = |kind: &str, quantifier: Option<&str>| {
+            let mut rule = json!({"id":"a","title":"t","kind":kind,"open":"^line vty","extent":{"by":"indent"}});
+            if let Some(quantifier) = quantifier {
+                rule["quantifier"] = json!(quantifier);
+            }
+            with_rule(rule)
+        };
+        // Omitido = `all`: a forma canonica nao ganha campo (as revisoes ja guardadas nao mudam de hash).
+        let omitted = parsed(&block("block_present", None)).expect("valid");
+        assert!(!String::from_utf8_lossy(&omitted.canonical).contains("quantifier"));
+        assert!(parsed(&block("block_present", Some("all"))).is_ok());
+        let any = parsed(&block("block_present", Some("any"))).expect("valid");
+        assert_eq!(
+            any.policy.rules[0].quantifier,
+            Some(Quantifier::Any),
+            "and it is read back from the canonical form"
+        );
+        assert_eq!(
+            parse(&any.canonical).expect("reparse").policy.rules[0].quantifier,
+            Some(Quantifier::Any)
+        );
+        // Fora de `block_present` e vocabulario fechado: recusado.
+        assert_eq!(
+            code(&block("block_absent", Some("all"))),
+            "fields_do_not_match_kind"
+        );
+        assert_eq!(code(&block("block_present", Some("some"))), "invalid_value");
+        let count = with_rule(
+            json!({"id":"a","title":"t","kind":"count","pattern":"x","min":1,"quantifier":"all"}),
+        );
+        assert_eq!(code(&count), "fields_do_not_match_kind");
     }
 
     #[test]
