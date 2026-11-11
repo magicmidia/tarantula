@@ -732,7 +732,11 @@ pub async fn run_storage_monitor<F, Fut>(
                 i64::try_from(guard.policy().local_retention.as_secs()).unwrap_or(i64::MAX);
             for monitored in &stores {
                 match monitored.store.purge_confirmed(retention, now).await {
-                    Ok(report) if report.purged > 0 || report.skipped_invalid > 0 => {
+                    Ok(report)
+                        if report.purged > 0
+                            || report.skipped_invalid > 0
+                            || report.changes > 0 =>
+                    {
                         log.info(
                             "storage_purged",
                             &[
@@ -741,6 +745,7 @@ pub async fn run_storage_monitor<F, Fut>(
                                     Field::Str(monitored.store.organization_id()),
                                 ),
                                 ("purged", Field::Num(report.purged as u64)),
+                                ("changes", Field::Num(report.changes as u64)),
                                 ("skipped_invalid", Field::Num(report.skipped_invalid as u64)),
                             ],
                         );

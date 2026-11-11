@@ -1152,6 +1152,111 @@ async fn the_database_refuses_what_the_code_never_does() {
         .expect("receipted rows may be purged");
 }
 
+/// 04-T6 review L7 (DEC-025): the local retention purges the results the SERVER receipted, after the common
+/// period and never before the 7 days an authorization can live, and NEVER a result the SERVER has not taken
+/// (`pending`) or declined: without the purge the table grows by one row per change forever.
+#[tokio::test]
+async fn the_retention_purges_only_old_receipted_changes_and_keeps_every_result_not_synchronized() {
+    const DAY: i64 = 86_400;
+    let world = world().await;
+    let store = &world.store;
+    // (change, authorization, the day it was used, what the SERVER did with the report, the day it did it)
+    let rows: [(&str, u8, i64, &str, i64); 5] = [
+        ("old-receipted", 1, 9, "receipted", 8),
+        ("recent-receipted", 2, 4, "receipted", 3),
+        ("old-pending", 3, 9, "pending", 0),
+        ("old-declined", 4, 9, "declined", 8),
+        ("old-receipted-2", 5, 12, "receipted", 10),
+    ];
+    for (index, (change, auth, used, state, answered)) in rows.iter().enumerate() {
+        let (job_id, authorization) = (format!("j{index}"), [*auth; 16]);
+        intent_log::record(
+            store,
+            &NewIntent {
+                change_id: change,
+                job_id: &job_id,
+                attempt: 1,
+                fencing_token: 1,
+                authorization_id: &authorization,
+                asset_id: "asset-1",
+                step_commands: &[1],
+                base_sha256: None,
+                offline: false,
+                now_unix: NOW - used * DAY,
+            },
+        )
+        .await
+        .unwrap();
+        intent_log::uncertain(store, change, NOW - used * DAY)
+            .await
+            .unwrap();
+        seal(store, change, &clock()).await.unwrap();
+        let at = NOW - answered * DAY;
+        match *state {
+            "receipted" => intent_log::receipted(store, change, at).await.unwrap(),
+            "declined" => intent_log::declined(store, change, at).await.unwrap(),
+            _ => {}
+        }
+    }
+    // a retention SHORTER than the ceiling of an authorization (1 hour) does not go below it: 7 days
+    let report = store.purge_confirmed(3_600, NOW).await.unwrap();
+    assert_eq!(
+        report.changes, 2,
+        "the two receipted ones older than 7 days"
+    );
+    for (change, kept) in [
+        ("old-receipted", false),
+        ("old-receipted-2", false),
+        ("recent-receipted", true),
+        ("old-pending", true),
+        ("old-declined", true),
+    ] {
+        assert_eq!(
+            intent_log::get(store, change).await.unwrap().is_some(),
+            kept,
+            "{change}"
+        );
+    }
+    // the use of an authorization goes with its intent; the ones whose intent stays keep theirs (replay)
+    for (auth, used) in [(1, false), (5, false), (2, true), (3, true), (4, true)] {
+        assert_eq!(
+            intent_log::authorization_used(store, &[auth; 16]).await,
+            used,
+            "authorization {auth}"
+        );
+    }
+    // a second pass has nothing left to purge, and the result not synchronized is still offered
+    assert_eq!(store.purge_confirmed(3_600, NOW).await.unwrap().changes, 0);
+    let pending: Vec<_> = intent_log::pending_reports(store)
+        .await
+        .unwrap()
+        .into_iter()
+        .map(|intent| intent.change_id)
+        .collect();
+    assert_eq!(pending, ["old-pending"]);
+    // later the recent one ages too (controle positivo: it was kept for its age, not by accident)
+    let later = store.purge_confirmed(3_600, NOW + 5 * DAY).await.unwrap();
+    assert_eq!(later.changes, 1);
+    assert!(
+        intent_log::get(store, "recent-receipted")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        intent_log::get(store, "old-pending")
+            .await
+            .unwrap()
+            .is_some()
+    );
+    assert!(
+        intent_log::get(store, "old-declined")
+            .await
+            .unwrap()
+            .is_some()
+    );
+}
+
 #[tokio::test]
 async fn two_organizations_in_one_agent_keep_their_changes_apart() {
     let world = world().await;
@@ -1199,21 +1304,79 @@ async fn two_organizations_in_one_agent_keep_their_changes_apart() {
 fn a_failure_before_any_write_is_reported_with_the_closed_code_that_names_its_cause() {
     use tarantula_agent::change_executor::refusal_of;
     use tarantula_contracts::change::REFUSAL_CODES;
-    for (raw, code) in [
+    // Every error code the transports and the flow engine can raise BEFORE a write, each with the closed code
+    // it is reported with (04-T7 debt: `unreachable`). The four causes stay apart: a host key that is not the
+    // approved one, a credential that does not open, an equipment that does not answer, and what the read could
+    // not prove. A code nobody listed is `precondition_failed` (fail closed, never a "network" accusation).
+    let table: &[(&str, &str)] = &[
+        // the host key (SshError::HostKey): the store failing is not a key that changed
         ("host_key_changed", "host_key_changed"),
         ("host_key_unapproved", "host_key_changed"),
+        ("host_key_pending_approval", "host_key_changed"),
         ("host_key_revoked", "host_key_changed"),
+        ("host_key_unsupported", "host_key_changed"),
+        ("host_key_store_unavailable", "precondition_failed"),
+        // the credential
         ("auth_rejected", "credential_unavailable"),
         ("auth_blocked", "credential_unavailable"),
+        ("authentication_failed", "credential_unavailable"),
         ("missing_credential", "credential_unavailable"),
-        ("connect_refused", "precondition_failed"),
+        ("invalid_credential", "credential_unavailable"),
+        ("credential_unavailable", "credential_unavailable"),
+        // this AGENT's own Telnet switch
+        ("telnet_not_allowed", "telnet_not_enabled"),
+        // the equipment did not answer, or the session fell (connection, handshake, channel, read)
+        ("connect_timeout", "unreachable"),
+        ("connect_refused", "unreachable"),
+        ("connect_io", "unreachable"),
+        ("handshake_io", "unreachable"),
+        ("handshake_disconnected", "unreachable"),
+        ("handshake_timeout", "unreachable"),
+        ("handshake_protocol", "unreachable"),
+        ("auth_timeout", "unreachable"),
+        ("channel_open_failed", "unreachable"),
+        ("channel_timeout", "unreachable"),
+        ("shell_closed", "unreachable"),
+        ("shell_timeout", "unreachable"),
+        ("telnet_connect_failed", "unreachable"),
+        ("telnet_io", "unreachable"),
+        ("telnet_write_timeout", "unreachable"),
+        ("transport_closed", "unreachable"),
+        ("transport_timeout", "unreachable"),
+        // what the read could not prove: the flow, a limit, a refused shell, a key that cannot be used
         ("step_timeout", "precondition_failed"),
-        ("transport_closed", "precondition_failed"),
-    ] {
-        assert_eq!(refusal_of(raw), code, "{raw}");
+        ("unknown_flow", "precondition_failed"),
+        ("limit_bytes", "precondition_failed"),
+        ("limit_duration", "precondition_failed"),
+        ("empty_read", "precondition_failed"),
+        ("oversized_read", "precondition_failed"),
+        ("no_common_algorithm", "precondition_failed"),
+        ("bad_server_signature", "precondition_failed"),
+        ("shell_denied", "precondition_failed"),
+        ("shell_flood", "precondition_failed"),
+        ("ssh_store_error", "precondition_failed"),
+        ("telnet_protocol_violation", "precondition_failed"),
+        // never heard of: not blamed on the network
+        ("a_code_nobody_listed", "precondition_failed"),
+        ("", "precondition_failed"),
+    ];
+    for (raw, code) in table {
+        assert_eq!(refusal_of(raw), *code, "{raw}");
         assert!(
-            REFUSAL_CODES.contains(&code),
+            REFUSAL_CODES.contains(code),
             "{code} is in the closed list the SERVER accepts"
         );
     }
+    // every code the function can answer with is exercised by the table
+    let answered: HashSet<&str> = table.iter().map(|(_, code)| *code).collect();
+    assert_eq!(
+        answered,
+        HashSet::from([
+            "host_key_changed",
+            "credential_unavailable",
+            "telnet_not_enabled",
+            "unreachable",
+            "precondition_failed"
+        ])
+    );
 }

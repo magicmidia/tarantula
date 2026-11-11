@@ -1406,6 +1406,62 @@ async fn a_change_job_goes_only_to_the_agent_its_authorization_names_and_only_wh
     assert_eq!(w.state(&change2).await.0, "started");
 }
 
+/// 04-T7 N6 (resolves the "surviving mutation" of the review): `mark_started` refuses a start whose authorization is
+/// not issued in the name of the AGENT, and the DATABASE refuses it by itself too (trigger
+/// `changes_started_needs_authorization`, 0251), for every state that is not `issued`. So the clause of the Rust
+/// code has no case the database lets through for a revoked or used authorization (and the other AGENT is stopped
+/// earlier, by the lease: only the named AGENT is ever handed the job). Control: the same change with the
+/// authorization issued starts.
+#[tokio::test]
+async fn the_database_alone_refuses_a_start_for_every_authorization_that_is_not_issued() {
+    let Some(w) = signed().await else { return };
+    for (state, code) in [("revoked", Some("agent_revoked")), ("used", None)] {
+        let asset = w.asset().await;
+        let (change, job) = w.prepared(&asset, vlan()).await;
+        let offer = handed_out(&w, &job).await;
+        let mut tx = w.lab.env.owner().await;
+        sqlx::query("UPDATE tarantula.write_authorizations SET state=$2, revoked_at=CASE WHEN $3::text IS NULL THEN NULL ELSE now() END, revoked_code=$3 WHERE change_id=$1")
+            .bind(&change)
+            .bind(state)
+            .bind(code)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        // The database, without a line of the SERVER's code in between (the owner of the schema, as a bug would be).
+        let mut tx = w.lab.env.owner().await;
+        let error = sqlx::query("UPDATE tarantula.changes SET state='started' WHERE id=$1")
+            .bind(&change)
+            .execute(&mut *tx)
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("a start needs an issued authorization"),
+            "{state}: {error}"
+        );
+        drop(tx);
+        // Through the SERVER the same refusal is the cancellation the AGENT understands, and nothing moved.
+        assert!(
+            matches!(
+                w.start(&job, offer.fencing_token).await,
+                Reply::CancelRequested
+            ),
+            "{state}"
+        );
+        assert_eq!(w.state(&change).await.0, "prepared", "{state}");
+    }
+    // Control: with the authorization issued the same path starts.
+    let asset = w.asset().await;
+    let (change, job) = w.prepared(&asset, vlan()).await;
+    let offer = handed_out(&w, &job).await;
+    assert!(matches!(
+        w.start(&job, offer.fencing_token).await,
+        Reply::Ok { .. }
+    ));
+    assert_eq!(w.state(&change).await.0, "started");
+}
+
 #[tokio::test]
 async fn the_report_routine_is_the_systems_and_checks_the_agent_and_that_something_was_issued() {
     let Some(w) = signed().await else { return };

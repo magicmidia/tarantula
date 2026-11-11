@@ -109,6 +109,8 @@ pub struct PurgeReport {
     pub purged: usize,
     /// Recibos que nao conferiram com o evento (adulterados/ilegiveis): nada foi apagado.
     pub skipped_invalid: usize,
+    /// Mudancas ja recibadas pelo SERVER e purgadas (`intent_log::purge_receipted`, 04-T6 L7).
+    pub changes: usize,
 }
 
 const PURGE_BATCH: i64 = 256;
@@ -1167,7 +1169,10 @@ impl OrganizationStore {
                 break;
             }
         }
-        if report.purged > 0 {
+        // O resultado de uma mudanca que o SERVER ja recibou tambem e historico local (04-T6 L7).
+        report.changes =
+            crate::intent_log::purge_receipted(self, retention_seconds, now_unix).await?;
+        if report.purged > 0 || report.changes > 0 {
             // Devolve paginas livres ao volume (bases novas) e encolhe o WAL.
             sqlx::query("PRAGMA incremental_vacuum")
                 .execute(&self.pool)

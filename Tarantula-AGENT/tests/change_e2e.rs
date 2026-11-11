@@ -900,6 +900,150 @@ async fn the_deferred_change_that_does_not_fit_is_dropped_with_an_event_of_its_o
     );
 }
 
+/// How many changes the local state of organization `index` keeps waiting.
+async fn waiting(agent: &Agent, index: usize) -> usize {
+    intent_log::deferrals(agent.store(index))
+        .await
+        .unwrap()
+        .len()
+}
+
+/// Revisao M4 (04-T6), divida obrigatoria antes de `offline_ok`: a espera sobrevive ao reinicio. A mudanca que
+/// esperava prova de tempo e retomada pelo processo novo, dentro da validade, escreve UMA vez e a linha some.
+#[tokio::test]
+async fn a_deferred_change_survives_a_restart_runs_once_and_leaves_no_row() {
+    let lab = lab(device()).await;
+    let first = agent(&["org-a"], &Options::open(), false).await;
+    let change = change_named("org-a", "c1", &lab, |spec| spec.valid_until = NOW + 100).await;
+    first.clock.set(None);
+    first.offer("org-a", &change).await;
+    first.absent(0, "c1").await;
+    assert_eq!(waiting(&first, 0).await, 1, "the wait is durable");
+    // "the process dies" before the proof of time came back; a new one starts over the same state, with time proven
+    let second = agent_over(&first.root, &["org-a"], &Options::open(), false, None).await;
+    assert_eq!(writes(&lab), 0);
+    second.jobs.run_deferred_changes("org-a").await;
+    let intent = second.finished(0, "c1").await;
+    assert_eq!(intent.state, State::Done);
+    assert_eq!(writes(&lab), 4, "written once");
+    assert_eq!(waiting(&second, 0).await, 0, "decided: the row is gone");
+    // the SERVER offers it again, and a tick again: never started a second time
+    second.offer("org-a", &change).await;
+    second.jobs.run_deferred_changes("org-a").await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(writes(&lab), 4);
+    assert_eq!(lab.connections.load(Ordering::SeqCst), 1);
+}
+
+/// A espera que volta depois do prazo nao ganhou tempo: o portao julga a validade de novo e a recusa e `expired`,
+/// sem socket, sem gasto, e a linha some. (O controle positivo, dentro do prazo, e o teste acima.)
+#[tokio::test]
+async fn a_deferred_change_that_comes_back_after_its_window_is_refused_expired_after_a_restart() {
+    let lab = lab(device()).await;
+    let first = agent(&["org-a"], &Options::open(), false).await;
+    let change = change_named("org-a", "c1", &lab, |spec| spec.valid_until = NOW + 100).await;
+    first.clock.set(None);
+    first.offer("org-a", &change).await;
+    assert_eq!(waiting(&first, 0).await, 1);
+    let second = agent_over(&first.root, &["org-a"], &Options::open(), false, None).await;
+    second.clock.set(Some(trusted(NOW + 5_000, NOW + 5_000)));
+    second.jobs.run_deferred_changes("org-a").await;
+    let intent = second.finished(0, "c1").await;
+    assert_eq!(intent.refusal_code.as_deref(), Some("expired"));
+    assert_eq!(lab.connections.load(Ordering::SeqCst), 0);
+    assert_eq!(writes(&lab), 0);
+    assert!(!intent_log::authorization_used(second.store(0), &change.spec.id).await);
+    assert_eq!(waiting(&second, 0).await, 0);
+}
+
+/// Um adiado cuja mudanca JA tem intencao (o processo anterior a iniciou e caiu antes de apagar a linha) nunca e
+/// retomado: a intencao `sending` vira `uncertain` e NADA e escrito.
+#[tokio::test]
+async fn a_waiting_row_of_a_change_that_has_an_intent_is_never_resumed_and_the_doubt_stays() {
+    let lab = lab(device()).await;
+    let first = agent(&["org-a"], &Options::open(), false).await;
+    let change = change_named("org-a", "c1", &lab, |_| {}).await;
+    first.clock.set(None);
+    first.offer("org-a", &change).await;
+    assert_eq!(waiting(&first, 0).await, 1);
+    // the previous process had started it (command 0 may have left) and died with the row still there
+    intent_log::record(
+        first.store(0),
+        &NewIntent {
+            change_id: "c1",
+            job_id: "job-c1",
+            attempt: 1,
+            fencing_token: 5,
+            authorization_id: &change.spec.id,
+            asset_id: "asset-1",
+            step_commands: &[4],
+            base_sha256: None,
+            offline: true,
+            now_unix: NOW,
+        },
+    )
+    .await
+    .unwrap();
+    intent_log::sending(first.store(0), "c1", 0, NOW)
+        .await
+        .unwrap();
+    let second = agent_over(&first.root, &["org-a"], &Options::open(), false, None).await;
+    second.jobs.run_deferred_changes("org-a").await;
+    let intent = second.finished(0, "c1").await;
+    assert_eq!(intent.state, State::Uncertain);
+    assert_eq!(writes(&lab), 0, "nothing was sent");
+    assert_eq!(lab.connections.load(Ordering::SeqCst), 0);
+    assert_eq!(waiting(&second, 0).await, 0, "the residue row is dropped");
+    assert!(contains(&second.log, "change_deferral_dropped"));
+}
+
+/// Estouro de `MAX_DEFERRED` na leitura de volta: cabem 64; o resto e dito no log e a linha sai (nao fica uma linha
+/// que ninguem retoma); as que ficam seguem esperando (nada e escrito, o tempo continua nao comprovado).
+#[tokio::test]
+async fn more_waiting_rows_than_the_list_holds_are_dropped_with_an_event_and_the_rest_keep_waiting()
+{
+    use prost::Message;
+    let lab = lab(device()).await;
+    let first = agent(&["org-a"], &Options::open(), false).await;
+    for index in 0..66 {
+        let change = change_named("org-a", &format!("c{index}"), &lab, |_| {}).await;
+        intent_log::defer(
+            first.store(0),
+            &change.assignment.change_id,
+            &change.assignment.encode_to_vec(),
+            NOW,
+        )
+        .await
+        .unwrap();
+    }
+    // a row that is not a JobAssignment of its own change is dropped too
+    intent_log::defer(
+        first.store(0),
+        "garbage",
+        b"\xff\xff\xff not a message",
+        NOW,
+    )
+    .await
+    .unwrap();
+    assert_eq!(waiting(&first, 0).await, 67);
+    let second = agent_over(&first.root, &["org-a"], &Options::open(), false, None).await;
+    second.clock.set(None);
+    second.jobs.run_deferred_changes("org-a").await;
+    let log = String::from_utf8_lossy(&second.log.lock().unwrap()).into_owned();
+    assert_eq!(
+        log.matches("change_deferral_dropped").count(),
+        3,
+        "two that do not fit and one that does not decode"
+    );
+    assert_eq!(
+        waiting(&second, 0).await,
+        64,
+        "the ones that fit keep waiting"
+    );
+    assert_eq!(lab.connections.load(Ordering::SeqCst), 0);
+    assert_eq!(writes(&lab), 0);
+}
+
 /// Revisao L5: uma recusa que nao consegue ser gravada (aqui o id da mudanca nao cabe na tabela) e DITA no log com
 /// o codigo, nao se perde em silencio; a recusa comum e gravada e nao gera o aviso.
 #[tokio::test]
@@ -980,4 +1124,36 @@ async fn an_expired_credential_is_never_used_and_the_policy_of_the_package_decid
             }
         }
     }
+}
+
+/// 04-T7 debt: an equipment that does not answer is `unreachable` (not `precondition_failed`, which says the
+/// read proved something wrong); nothing is written, no intent is opened and the authorization is not spent.
+#[tokio::test]
+async fn an_equipment_that_does_not_answer_is_unreachable_and_nothing_is_written_or_spent() {
+    let lab = lab(device()).await;
+    let agent = agent(&["org-a"], &Options::open(), false).await;
+    let mut unreachable = change_named("org-a", "c1", &lab, |_| {}).await;
+    // a loopback port nobody listens on: the connection is refused
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    unreachable.assignment.port = u32::from(closed);
+    agent.offer("org-a", &unreachable).await;
+    let intent = agent.finished(0, "c1").await;
+    assert_eq!(intent.state, State::Refused);
+    assert_eq!(intent.refusal_code.as_deref(), Some("unreachable"));
+    let result = parse_report(intent.report.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        (result.outcome, result.commands_attempted),
+        (Outcome::Refused, 0)
+    );
+    assert_eq!(writes(&lab), 0);
+    assert!(!intent_log::authorization_used(agent.store(0), &unreachable.spec.id).await);
+    // controle positivo: the same change at the address that answers writes
+    let reachable = change_named("org-a", "c2", &lab, |_| {}).await;
+    agent.offer("org-a", &reachable).await;
+    assert_eq!(agent.finished(0, "c2").await.state, State::Done);
+    assert_eq!(writes(&lab), 4);
 }

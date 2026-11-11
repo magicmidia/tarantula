@@ -12,6 +12,7 @@
 //! The row holds no command, no value, no credential and no answer of the equipment.
 
 use sqlx::Row;
+use tarantula_contracts::write_authorization::MAX_WRITE_AUTH_SECONDS;
 
 use crate::spool::OrganizationStore;
 
@@ -475,6 +476,91 @@ pub async fn without_report(store: &OrganizationStore) -> Result<Vec<Intent>, In
 /// Reports waiting for the SERVER's receipt.
 pub async fn pending_reports(store: &OrganizationStore) -> Result<Vec<Intent>, IntentError> {
     select(store, "report_state = 'pending'").await
+}
+
+// ---- the waiting changes (04-T6 review M4: a deferral survives a restart) ---------------------------
+
+/// A change job whose gate said to wait: the `JobAssignment` as the SERVER handed it out (`prost` bytes).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct Deferral {
+    pub change_id: String,
+    pub assignment: Vec<u8>,
+}
+
+/// Keeps a waiting change durable. Idempotent: a change already kept keeps its row (and its first instant).
+pub async fn defer(
+    store: &OrganizationStore,
+    change_id: &str,
+    assignment: &[u8],
+    now_unix: i64,
+) -> Result<(), IntentError> {
+    sqlx::query("INSERT INTO change_deferrals (change_id, assignment, deferred_at_unix) VALUES (?1, ?2, ?3) ON CONFLICT(change_id) DO NOTHING")
+        .bind(change_id)
+        .bind(assignment)
+        .bind(now_unix)
+        .execute(store.pool())
+        .await?;
+    Ok(())
+}
+
+/// The change is no longer waiting (started, refused, expired or dropped): its row, with the values of its
+/// parameters, goes away.
+pub async fn undefer(store: &OrganizationStore, change_id: &str) -> Result<(), IntentError> {
+    sqlx::query("DELETE FROM change_deferrals WHERE change_id = ?1")
+        .bind(change_id)
+        .execute(store.pool())
+        .await?;
+    Ok(())
+}
+
+/// What was waiting when the process stopped, oldest first (small: the writer keeps at most 64 per process).
+pub async fn deferrals(store: &OrganizationStore) -> Result<Vec<Deferral>, IntentError> {
+    let rows = sqlx::query(
+        "SELECT change_id, assignment FROM change_deferrals ORDER BY deferred_at_unix, change_id LIMIT 200",
+    )
+    .fetch_all(store.pool())
+    .await?;
+    Ok(rows
+        .iter()
+        .filter_map(|row| {
+            Some(Deferral {
+                change_id: row.try_get("change_id").ok()?,
+                assignment: row.try_get("assignment").ok()?,
+            })
+        })
+        .collect())
+}
+
+// ---- retention (04-T6 review L7; DEC-025) -----------------------------------------------------------
+
+/// Purges what the SERVER already receipted, `retention_seconds` after the receipt, and never less than the
+/// ceiling of an authorization (7 days: an authorization used before that cannot be presented again, it has
+/// run out, so its use record is not needed to refuse a replay). **Only `receipted` rows**: a result the SERVER
+/// has not taken (`none`, `pending`) or declined (`declined`) is a result that was never synchronized and is
+/// never discarded to make room (DEC-025); the table also refuses that to a second writer (trigger of 0016).
+/// A use record goes only when its intent is gone. Returns how many intents were purged.
+pub async fn purge_receipted(
+    store: &OrganizationStore,
+    retention_seconds: i64,
+    now_unix: i64,
+) -> Result<usize, sqlx::Error> {
+    let cutoff = now_unix.saturating_sub(retention_seconds.max(MAX_WRITE_AUTH_SECONDS));
+    let mut transaction = store.pool().begin().await?;
+    let purged = sqlx::query(
+        "DELETE FROM change_intents WHERE report_state = 'receipted' AND updated_at_unix <= ?1",
+    )
+    .bind(cutoff)
+    .execute(&mut *transaction)
+    .await?
+    .rows_affected();
+    sqlx::query(
+        "DELETE FROM write_authorization_uses WHERE used_at_unix <= ?1 AND change_id NOT IN (SELECT change_id FROM change_intents)",
+    )
+    .bind(cutoff)
+    .execute(&mut *transaction)
+    .await?;
+    transaction.commit().await?;
+    Ok(usize::try_from(purged).unwrap_or(usize::MAX))
 }
 
 #[cfg(test)]

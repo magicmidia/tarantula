@@ -8,8 +8,9 @@
 //! * **Refusal is terminal, deferral is not.** A refusal (`refused` + code, nothing opened on the equipment) is
 //!   recorded and reported. `time_untrusted`, `not_yet_valid` and `storage_paused` are NOT refusals (DEC-036,
 //!   DEC-025): the job waits here (`Inner.deferred`), is decided again at every session and every scheduler
-//!   tick, and the authorization gains no time. A deferred job is not persisted: a restart loses the wait, and
-//!   the SERVER's own window closes it (nothing was written, so nothing is lost but the attempt).
+//!   tick, and the authorization gains no time. The wait is also persisted (`change_deferrals`, review M4): a
+//!   restart reads it back and the gate judges it again (validity, replay), so an `offline_ok` change does not
+//!   depend on the process that deferred it.
 //! * **Never repeated.** The intent of a change is unique (`change_intents`); a second delivery of the same
 //!   change, or the same authorization, is never started. A restart in the middle leaves `uncertain` and the
 //!   AGENT does not send anything again.
@@ -20,6 +21,7 @@
 
 use std::collections::HashSet;
 
+use prost::Message;
 use tokio::net::TcpStream;
 
 use tarantula_contracts::change::MAX_STEPS;
@@ -358,7 +360,7 @@ impl JobSync {
             Judged::Go(ready) => self.start_change(jobs, assignment, *ready, session).await,
             // Without a session a retry cannot tell `offline_ok`: the job keeps waiting for one.
             Judged::Refuse("offline_not_allowed", _) if retrying && session.is_none() => {
-                self.defer(jobs, assignment, "waiting_for_session");
+                self.defer(jobs, assignment, "waiting_for_session").await;
                 Ok(())
             }
             Judged::Refuse(code, id) => {
@@ -366,13 +368,20 @@ impl JobSync {
                     .await
             }
             Judged::Defer(why) => {
-                self.defer(jobs, assignment, why);
+                self.defer(jobs, assignment, why).await;
                 Ok(())
             }
         }
     }
 
-    fn defer(&self, jobs: &OrgJobs, assignment: crate::protocol::JobAssignment, why: &'static str) {
+    /// The change waits: in memory for the next decision and in the local state, so that a restart does not lose
+    /// it (04-T6 review M4; only an authorization with `offline_ok` can be decided again without a session).
+    async fn defer(
+        &self,
+        jobs: &OrgJobs,
+        assignment: crate::protocol::JobAssignment,
+        why: &'static str,
+    ) {
         self.inner.log.warn(
             "change_deferred",
             &[
@@ -381,31 +390,141 @@ impl JobSync {
                 ("reason", Field::Str(why)),
             ],
         );
-        let Ok(mut deferred) = self.inner.deferred.lock() else {
-            return;
-        };
         let organization = jobs.store.organization_id();
-        if deferred.iter().any(|held| {
-            held.organization == organization && held.assignment.change_id == assignment.change_id
-        }) {
-            return;
-        }
-        if deferred.len() >= MAX_DEFERRED {
-            // Not kept: nothing was written and the SERVER's window closes the job, but it is said (review M4).
-            self.inner.log.warn(
-                "change_deferral_dropped",
-                &[
-                    ("organization", Field::Str(organization)),
-                    ("job", Field::Str(&assignment.job_id)),
-                    ("reason", Field::Str(why)),
-                ],
+        let kept = {
+            let Ok(mut deferred) = self.inner.deferred.lock() else {
+                return;
+            };
+            if deferred.iter().any(|held| {
+                held.organization == organization
+                    && held.assignment.change_id == assignment.change_id
+            }) {
+                return;
+            }
+            if deferred.len() >= MAX_DEFERRED {
+                // Not kept: nothing was written and the SERVER's window closes the job, but it is said (review M4).
+                self.inner.log.warn(
+                    "change_deferral_dropped",
+                    &[
+                        ("organization", Field::Str(organization)),
+                        ("job", Field::Str(&assignment.job_id)),
+                        ("reason", Field::Str(why)),
+                    ],
+                );
+                return;
+            }
+            let kept = (assignment.change_id.clone(), assignment.encode_to_vec());
+            deferred.push(Deferred {
+                organization: organization.to_owned(),
+                assignment,
+            });
+            kept
+        };
+        if intent_log::defer(
+            &jobs.store,
+            &kept.0,
+            &kept.1,
+            observed_now(&*self.inner.time),
+        )
+        .await
+        .is_err()
+        {
+            // Still waits in memory (as before the persistence existed), but a restart would lose it: said.
+            self.inner.log.error(
+                "change_deferral_not_persisted",
+                &[("organization", Field::Str(organization))],
             );
+        }
+    }
+
+    /// The change is not waiting any more (it started, was refused or was dropped): its row goes away.
+    async fn settle(&self, jobs: &OrgJobs, change_id: &str) {
+        let organization = jobs.store.organization_id();
+        // An unreadable list is "still waiting": the row stays, which is the safe side.
+        let waiting = self.inner.deferred.lock().map_or(true, |deferred| {
+            deferred.iter().any(|held| {
+                held.organization == organization && held.assignment.change_id == change_id
+            })
+        });
+        if !waiting {
+            let _ = intent_log::undefer(&jobs.store, change_id).await;
+        }
+    }
+
+    /// Reads back, once per process and organization, the changes that were waiting when the previous process
+    /// stopped. A change that already has an intent is NOT resumed (the intent decides: a doubt stays `uncertain`,
+    /// a final one is final); what does not decode, or does not fit the list, is dropped, said in the log. What
+    /// stays waits for the same decision as any other: the gate judges the validity again.
+    async fn reload_deferred(&self, jobs: &OrgJobs) {
+        let organization = jobs.store.organization_id();
+        let first = self
+            .inner
+            .reloaded
+            .lock()
+            .is_ok_and(|mut reloaded| reloaded.insert(organization.to_owned()));
+        if !first {
             return;
         }
-        deferred.push(Deferred {
-            organization: organization.to_owned(),
-            assignment,
-        });
+        let rows = match intent_log::deferrals(&jobs.store).await {
+            Ok(rows) => rows,
+            Err(_) => {
+                // Try again at the next pass: a change that waits is never forgotten for want of one read.
+                if let Ok(mut reloaded) = self.inner.reloaded.lock() {
+                    reloaded.remove(organization);
+                }
+                self.inner.log.error(
+                    "change_deferrals_not_loaded",
+                    &[("organization", Field::Str(organization))],
+                );
+                return;
+            }
+        };
+        for row in rows {
+            let assignment = crate::protocol::JobAssignment::decode(row.assignment.as_slice())
+                .ok()
+                .filter(|assignment| assignment.change_id == row.change_id);
+            let decided = !matches!(intent_log::get(&jobs.store, &row.change_id).await, Ok(None));
+            let (Some(assignment), false) = (assignment, decided) else {
+                self.inner.log.warn(
+                    "change_deferral_dropped",
+                    &[
+                        ("organization", Field::Str(organization)),
+                        ("change", Field::Str(&row.change_id)),
+                        ("reason", Field::Str("unreadable_or_already_held")),
+                    ],
+                );
+                let _ = intent_log::undefer(&jobs.store, &row.change_id).await;
+                continue;
+            };
+            let kept = self.inner.deferred.lock().is_ok_and(|mut deferred| {
+                // Waiting already (it was offered again before this read): one entry, one row.
+                if deferred.iter().any(|held| {
+                    held.organization == organization
+                        && held.assignment.change_id == assignment.change_id
+                }) {
+                    return true;
+                }
+                if deferred.len() >= MAX_DEFERRED {
+                    return false;
+                }
+                deferred.push(Deferred {
+                    organization: organization.to_owned(),
+                    assignment: assignment.clone(),
+                });
+                true
+            });
+            if !kept {
+                self.inner.log.warn(
+                    "change_deferral_dropped",
+                    &[
+                        ("organization", Field::Str(organization)),
+                        ("job", Field::Str(&assignment.job_id)),
+                        ("reason", Field::Str("deferred_list_full")),
+                    ],
+                );
+                let _ = intent_log::undefer(&jobs.store, &row.change_id).await;
+            }
+        }
     }
 
     /// Marks the organizations a session is about to drive until the guard is dropped.
@@ -458,9 +577,21 @@ impl JobSync {
             }
             Err(_) => return Ok(()),
         };
-        for held in waiting {
-            self.dispatch_change(jobs, held.assignment, reborrow(&mut session), true)
-                .await?;
+        let mut waiting = waiting.into_iter();
+        while let Some(held) = waiting.next() {
+            let change_id = held.assignment.change_id.clone();
+            let result = self
+                .dispatch_change(jobs, held.assignment, reborrow(&mut session), true)
+                .await;
+            // Decided (or waiting again, which `defer` kept): either way the row says the truth.
+            self.settle(jobs, &change_id).await;
+            if let Err(error) = result {
+                // The session failed: the ones not reached keep waiting (their rows are still here).
+                if let Ok(mut deferred) = self.inner.deferred.lock() {
+                    deferred.extend(waiting);
+                }
+                return Err(error);
+            }
         }
         Ok(())
     }
@@ -566,7 +697,7 @@ impl JobSync {
                     .await;
             }
             Validity::Unproven => {
-                self.defer(jobs, assignment, "time_untrusted");
+                self.defer(jobs, assignment, "time_untrusted").await;
                 return Ok(());
             }
         }
@@ -636,7 +767,8 @@ impl JobSync {
             }
             Start::Offline => false,
             Start::Wait => {
-                self.defer(jobs, assignment.clone(), "start_unanswered");
+                self.defer(jobs, assignment.clone(), "start_unanswered")
+                    .await;
                 true
             }
             Start::Refuse(code) => {
@@ -723,6 +855,8 @@ impl JobSync {
             })
             .unwrap_or_default();
         let closed = change_executor::recover(&jobs.store, &*self.inner.time, &alive).await;
+        // After the doubts are closed: a waiting change whose intent exists is never resumed.
+        self.reload_deferred(jobs).await;
         if closed > 0 {
             self.inner.log.warn(
                 "changes_closed_in_doubt",
