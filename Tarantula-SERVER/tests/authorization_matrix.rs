@@ -19,6 +19,7 @@
 mod collection_support;
 mod common;
 mod org_fixture;
+mod policies_support;
 
 use std::collections::BTreeMap;
 
@@ -104,7 +105,7 @@ fn allowed(role: Role, capability: Capability) -> bool {
     let administrator = matches!(role, Global | GlobalGranted | OrgAdmin | OrgAdminGranted);
     match capability {
         AssetRead | SiteRead | AgentRead | TransportPolicyRead | ArtifactRead | RetentionRead
-        | CollectionRead | ScheduleRead => true,
+        | CollectionRead | ScheduleRead | PolicyRead => true,
         AssetCreate | AssetUpdate => role != Reader,
         AssetDelete | AssetRestore => administrator || role == OperatorGranted,
         // Tags and site are what grants are scoped by, and the recycle bin lists everybody's
@@ -379,9 +380,41 @@ enum Endpoint {
     ListScheduleExecutions,
     GetSchedulePolicy,
     PutSchedulePolicy,
+    /// 04-T2: the policies. Every member reads; administrators write (an operator holding every grant
+    /// still cannot: a capability is not a grant). One variant per route.
+    ListPolicies,
+    CreatePolicy,
+    GetPolicy,
+    ListPolicyRevisions,
+    GetPolicyRevision,
+    DiffPolicyRevisions,
+    SavePolicyDraft,
+    RestorePolicyDraft,
+    DiscardPolicyDraft,
+    PublishPolicy,
+    RetirePolicy,
+    DuplicatePolicy,
+    ListPolicyExceptions,
+    CreatePolicyException,
+    RevokePolicyException,
 }
 
 const ENDPOINTS: &[Endpoint] = &[
+    Endpoint::ListPolicies,
+    Endpoint::CreatePolicy,
+    Endpoint::GetPolicy,
+    Endpoint::ListPolicyRevisions,
+    Endpoint::GetPolicyRevision,
+    Endpoint::DiffPolicyRevisions,
+    Endpoint::SavePolicyDraft,
+    Endpoint::RestorePolicyDraft,
+    Endpoint::DiscardPolicyDraft,
+    Endpoint::PublishPolicy,
+    Endpoint::RetirePolicy,
+    Endpoint::DuplicatePolicy,
+    Endpoint::ListPolicyExceptions,
+    Endpoint::CreatePolicyException,
+    Endpoint::RevokePolicyException,
     Endpoint::ListGitDestinations,
     Endpoint::PatchGitDestination,
     Endpoint::ListGitExports,
@@ -462,10 +495,6 @@ const ENDPOINTS: &[Endpoint] = &[
 /// must appear here or behind an `Endpoint` (see the header), or
 /// `every_capability_has_a_matrix_row_or_a_stated_reason` fails.
 const COVERED_ELSEWHERE: &[(Capability, &str)] = &[
-    (
-        Capability::PolicyManage,
-        "no route of its own; collections_api.rs: cancelling another user's collection",
-    ),
     (
         Capability::OrganizationManage,
         "global-only organization routes check the global flag; role table in authorization.rs/roles.rs",
@@ -587,6 +616,21 @@ impl Endpoint {
             | Self::PauseCollectionSchedule
             | Self::RunCollectionSchedule
             | Self::PutSchedulePolicy => Capability::ScheduleManage,
+            Self::ListPolicies
+            | Self::GetPolicy
+            | Self::ListPolicyRevisions
+            | Self::GetPolicyRevision
+            | Self::DiffPolicyRevisions
+            | Self::ListPolicyExceptions => Capability::PolicyRead,
+            Self::CreatePolicy
+            | Self::SavePolicyDraft
+            | Self::RestorePolicyDraft
+            | Self::DiscardPolicyDraft
+            | Self::PublishPolicy
+            | Self::RetirePolicy
+            | Self::DuplicatePolicy
+            | Self::CreatePolicyException
+            | Self::RevokePolicyException => Capability::PolicyManage,
             Self::ListOperatorGrants
             | Self::CreateOperatorGrant
             | Self::ListGrantLimits
@@ -623,6 +667,11 @@ impl Endpoint {
 
     fn org_scoped(self) -> bool {
         !matches!(self, Self::MyGrants)
+    }
+
+    /// 04-T2: a suspended organization changes no policy, the global administrator included.
+    fn is_policy_mutation(self) -> bool {
+        self.capability() == Some(Capability::PolicyManage)
     }
 }
 
@@ -1357,6 +1406,178 @@ async fn call_for(world: &World, endpoint: Endpoint, org: &str) -> Call {
                 body: json!({"state": "approved"}),
             }
         }
+        Endpoint::ListPolicies => Call {
+            method: "GET",
+            uri: format!("{base}/policies"),
+            headers: vec![],
+            body: Value::Null,
+        },
+        Endpoint::CreatePolicy => Call {
+            method: "POST",
+            uri: format!("{base}/policies"),
+            headers: vec![idem("Idempotency-Key")],
+            body: policies_support::document(&policies_support::unique_name("m")),
+        },
+        Endpoint::GetPolicy
+        | Endpoint::ListPolicyRevisions
+        | Endpoint::GetPolicyRevision
+        | Endpoint::DiffPolicyRevisions
+        | Endpoint::ListPolicyExceptions => {
+            let name = policies_support::unique_name("m");
+            let id = policies_support::make(
+                env,
+                org,
+                &world.grantors[org],
+                &name,
+                policies_support::Seed::Published,
+            )
+            .await;
+            let leaf = match endpoint {
+                Endpoint::GetPolicy => "",
+                Endpoint::ListPolicyRevisions => "/revisions",
+                Endpoint::GetPolicyRevision => "/revisions/1",
+                Endpoint::DiffPolicyRevisions => "/revisions/diff?from=1&to=1",
+                _ => "/exceptions",
+            };
+            Call {
+                method: "GET",
+                uri: format!("{base}/policies/{id}{leaf}"),
+                headers: vec![],
+                body: Value::Null,
+            }
+        }
+        Endpoint::SavePolicyDraft => {
+            let name = policies_support::unique_name("m");
+            let id = policies_support::make(
+                env,
+                org,
+                &world.grantors[org],
+                &name,
+                policies_support::Seed::Draft,
+            )
+            .await;
+            Call {
+                method: "PUT",
+                uri: format!("{base}/policies/{id}/draft"),
+                headers: vec![idem("Idempotency-Key"), ("If-Match", "\"1\"".to_owned())],
+                body: policies_support::document(&name),
+            }
+        }
+        Endpoint::RestorePolicyDraft => {
+            let name = policies_support::unique_name("m");
+            let id = policies_support::make(
+                env,
+                org,
+                &world.grantors[org],
+                &name,
+                policies_support::Seed::Published,
+            )
+            .await;
+            Call {
+                method: "POST",
+                uri: format!("{base}/policies/{id}/draft"),
+                headers: vec![idem("Idempotency-Key")],
+                body: json!({"from_revision": 1}),
+            }
+        }
+        Endpoint::DiscardPolicyDraft => {
+            let name = policies_support::unique_name("m");
+            let id = policies_support::make(
+                env,
+                org,
+                &world.grantors[org],
+                &name,
+                policies_support::Seed::PublishedWithDraft,
+            )
+            .await;
+            Call {
+                method: "DELETE",
+                uri: format!("{base}/policies/{id}/draft"),
+                headers: vec![idem("Idempotency-Key")],
+                body: Value::Null,
+            }
+        }
+        Endpoint::PublishPolicy => {
+            let name = policies_support::unique_name("m");
+            let id = policies_support::make(
+                env,
+                org,
+                &world.grantors[org],
+                &name,
+                policies_support::Seed::Draft,
+            )
+            .await;
+            Call {
+                method: "POST",
+                uri: format!("{base}/policies/{id}/publish"),
+                headers: vec![idem("Idempotency-Key"), ("If-Match", "\"1\"".to_owned())],
+                body: Value::Null,
+            }
+        }
+        Endpoint::RetirePolicy | Endpoint::DuplicatePolicy => {
+            let name = policies_support::unique_name("m");
+            let id = policies_support::make(
+                env,
+                org,
+                &world.grantors[org],
+                &name,
+                policies_support::Seed::Published,
+            )
+            .await;
+            match endpoint {
+                Endpoint::RetirePolicy => Call {
+                    method: "POST",
+                    uri: format!("{base}/policies/{id}/retire"),
+                    headers: vec![idem("Idempotency-Key")],
+                    body: Value::Null,
+                },
+                _ => Call {
+                    method: "POST",
+                    uri: format!("{base}/policies/{id}/duplicate"),
+                    headers: vec![idem("Idempotency-Key")],
+                    body: json!({"name": policies_support::unique_name("copy")}),
+                },
+            }
+        }
+        Endpoint::CreatePolicyException | Endpoint::RevokePolicyException => {
+            let name = policies_support::unique_name("m");
+            let id = policies_support::make(
+                env,
+                org,
+                &world.grantors[org],
+                &name,
+                policies_support::Seed::Published,
+            )
+            .await;
+            let asset = env.asset(org, "active", &[]).await;
+            match endpoint {
+                Endpoint::CreatePolicyException => Call {
+                    method: "POST",
+                    uri: format!("{base}/policies/{id}/exceptions"),
+                    headers: vec![idem("Idempotency-Key")],
+                    body: json!({
+                        "asset_id": asset, "reason": "matrix",
+                        "valid_until_unix_seconds": common::now() as i64 + 3600
+                    }),
+                },
+                _ => {
+                    let exception = policies_support::make_exception(
+                        env,
+                        org,
+                        &world.grantors[org],
+                        &id,
+                        &asset,
+                    )
+                    .await;
+                    Call {
+                        method: "DELETE",
+                        uri: format!("{base}/policies/{id}/exceptions/{exception}"),
+                        headers: vec![idem("Idempotency-Key")],
+                        body: Value::Null,
+                    }
+                }
+            }
+        }
         Endpoint::GetAgent | Endpoint::ListAgentBindings | Endpoint::PatchAgent => {
             // A fresh agent per call: the label change below moves its revision.
             let agent = env.agent(org).await;
@@ -1406,6 +1627,11 @@ fn expected(endpoint: Endpoint, role: Role, cond: Cond) -> Expect {
                 && matches!(endpoint, Endpoint::CreateSchedule | Endpoint::PatchSchedule) =>
         {
             Expect::Status(StatusCode::BAD_REQUEST)
+        }
+        // 04-T2 (CONTRATO-OND-04): a suspended organization changes no policy; the routines and the
+        // handler refuse it for the global administrator too (reading stays, DEC-067).
+        Cond::SuspendedOrganization if role.is_global() && endpoint.is_policy_mutation() => {
+            Expect::Status(StatusCode::FORBIDDEN)
         }
         // FINDING (agent_enrollment.rs, not this trilha): issuing an enrollment grant in a suspended
         // organization is refused inside `issue_agent_enrollment_grant`, and the handler reports

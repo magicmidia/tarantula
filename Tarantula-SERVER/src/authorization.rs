@@ -89,6 +89,10 @@ pub enum Capability, name {
     OperatorGrantManage => "operator_grant.manage",
     MembershipManage => "membership.manage",
     PolicyManage => "policy.manage",
+    /// Seeing the policies of an organization, their revisions, drafts, history and exceptions (04-T2):
+    /// every member, readers included. `policy.manage` (administrators only, P-40, DEC-074) is not a
+    /// grant: an operator holding `change.apply` still cannot change a policy.
+    PolicyRead => "policy.read",
     OrganizationManage => "organization.manage",
     /// Reading the audit trail of an organization (01R-T9, DEC-121): administrators only.
     AuditRead => "audit.read",
@@ -220,7 +224,7 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
         (
             _,
             AssetRead | SiteRead | AgentRead | TransportPolicyRead | ArtifactRead | RetentionRead
-            | CollectionRead | ScheduleRead,
+            | CollectionRead | ScheduleRead | PolicyRead,
         ) => RoleRule::Allowed,
         (
             OrganizationAdministrator,

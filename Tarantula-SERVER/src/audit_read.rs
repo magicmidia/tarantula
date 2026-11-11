@@ -93,14 +93,18 @@ const DETAIL_KEYS: &[&str] = &[
     "error_code",
     // model.evidence_attached, model.maturity_changed
     "evidence_id",
+    // policy_exception.*
+    "exception_id",
     // agent_enrollment_grant.issued
     "expires_at_unix_seconds",
     // user.profile_updated, auth.profile_updated, *.settings_updated
     "fields",
     // retention.files_removed, retention.run_requested
     "files",
-    // organization.renamed
+    // organization.renamed, policy.duplicated (the source policy)
     "from",
+    // policy.duplicated, policy.draft_restored
+    "from_revision",
     // operator_grant.*, agent_enrollment_grant.*, asset.deleted
     "grant_id",
     // user.created
@@ -131,6 +135,8 @@ const DETAIL_KEYS: &[&str] = &[
     "outcome",
     // account.recovered_with_material
     "password_changed",
+    // policy.*, policy_exception.*
+    "policy_id",
     // credential.created (asset or git_export; never a secret)
     "purpose",
     // account.recovery_denied, password_change.denied_*
@@ -145,6 +151,12 @@ const DETAIL_KEYS: &[&str] = &[
     "revision",
     // membership.*
     "role",
+    // policy.* (the draft: its row version)
+    "row_version",
+    // policy.created, policy.draft_updated, policy.duplicated, policy.published
+    "rule_count",
+    // policy_exception.created
+    "rule_id",
     // status_schedule.*
     "schedule_id",
     // audit.read
