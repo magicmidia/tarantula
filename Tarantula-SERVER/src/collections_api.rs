@@ -49,6 +49,7 @@ use crate::{
     dispatch::{self, NewCollectionJob},
     http::{AppState, FieldErrors, Problem, json_body, path_param, query_params},
     jobs::{self, CancelOutcome, Granted, JobError, Resolution},
+    service_accounts::refuse_service,
     transport_policy,
 };
 
@@ -1142,6 +1143,7 @@ async fn cancel_collection(
     headers: HeaderMap,
 ) -> Result<Json<Value>, Problem> {
     let identity = authenticate(&state.database, &headers).await?;
+    refuse_service(&identity)?;
     let (organization_id, collection_id) = path_param(ids)?;
     let token_hash = bearer_hash(&headers)?;
     let (mut transaction, _) = begin(
@@ -1432,6 +1434,7 @@ async fn resolve_job(
     body: Result<Json<ResolveInput>, JsonRejection>,
 ) -> Result<impl IntoResponse, Problem> {
     let identity = authenticate(&state.database, &headers).await?;
+    refuse_service(&identity)?;
     let (organization_id, collection_id, job_id) = path_param(ids)?;
     let token_hash = bearer_hash(&headers)?;
     // 404 stranger, 403 suspended organization or no vinculo: before anything about the job.

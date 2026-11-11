@@ -35,6 +35,7 @@ use crate::{
     changes::{self, Cancelled},
     changes_api::{begin, conflict, database, etag, finish, read_audit, reauthenticate},
     http::{AppState, FieldErrors, Problem, json_body, path_param, query_params},
+    service_accounts::refuse_service,
 };
 
 const DEFAULT_PAGE: i64 = 50;
@@ -177,6 +178,7 @@ async fn put_policy(
     body: Result<Json<PolicyInput>, JsonRejection>,
 ) -> Result<impl IntoResponse, Problem> {
     let identity = authenticate(&state.database, &headers).await?;
+    refuse_service(&identity)?;
     let organization_id = path_param(path)?;
     let token_hash = bearer_hash(&headers)?;
     let (mut transaction, _) = begin(
