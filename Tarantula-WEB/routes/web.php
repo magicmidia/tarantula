@@ -6,6 +6,8 @@ use App\Http\Controllers\AssetCredentialController;
 use App\Http\Controllers\AssetOperationsController;
 use App\Http\Controllers\AuditController;
 use App\Http\Controllers\ChangelogController;
+use App\Http\Controllers\ComplianceApiController;
+use App\Http\Controllers\ComplianceController;
 use App\Http\Controllers\CredentialController;
 use App\Http\Controllers\CredentialPolicyController;
 use App\Http\Controllers\GitExportController;
@@ -155,4 +157,45 @@ Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->
     Route::post('/destinations/{destinationId}/test', [GitExportController::class, 'test'])->name('git-export.test');
     Route::post('/destinations/{destinationId}/run', [GitExportController::class, 'run'])->name('git-export.run');
     Route::post('/destinations/{destinationId}/acknowledge-divergence', [GitExportController::class, 'acknowledge'])->name('git-export.acknowledge');
+});
+
+// --- 04-T13 (trilha WEB-T13: Conformidade — políticas, resultados, simulação/importação e mudanças). Bloco próprio, no fim, para a integração. ---
+foreach (['policyId', 'simulationId', 'exceptionId', 'changeId'] as $parameter) {
+    Route::pattern($parameter, '[A-Za-z0-9][A-Za-z0-9._-]{0,63}');
+}
+Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->prefix('/organizations/{organizationId}/compliance')->group(function (): void {
+    Route::get('/', [ComplianceController::class, 'index'])->name('compliance.index');
+    Route::get('/changes', [ComplianceController::class, 'changes'])->name('compliance.changes');
+    Route::get('/policies/{policyId}', [ComplianceController::class, 'show'])->name('compliance.policies.show');
+    // JSON: o navegador chama estas rotas para ler e operar sem recarregar a página; cada uma só repassa ao SERVER.
+    Route::prefix('/api')->group(function (): void {
+        Route::get('/pickers', [ComplianceApiController::class, 'pickers'])->name('compliance.api.pickers');
+        Route::get('/overview', [ComplianceApiController::class, 'overview'])->name('compliance.api.overview');
+        Route::get('/assets', [ComplianceApiController::class, 'assets'])->name('compliance.api.assets');
+        Route::post('/policies', [ComplianceApiController::class, 'create'])->name('compliance.api.policies.create');
+        Route::put('/policies/{policyId}/draft', [ComplianceApiController::class, 'saveDraft'])->name('compliance.api.draft.save');
+        Route::post('/policies/{policyId}/draft', [ComplianceApiController::class, 'restoreDraft'])->name('compliance.api.draft.restore');
+        Route::delete('/policies/{policyId}/draft', [ComplianceApiController::class, 'discardDraft'])->name('compliance.api.draft.discard');
+        Route::post('/policies/{policyId}/publish', [ComplianceApiController::class, 'publish'])->name('compliance.api.publish');
+        Route::post('/policies/{policyId}/retire', [ComplianceApiController::class, 'retire'])->name('compliance.api.retire');
+        Route::post('/policies/{policyId}/duplicate', [ComplianceApiController::class, 'duplicate'])->name('compliance.api.duplicate');
+        Route::get('/policies/{policyId}/revisions-diff', [ComplianceApiController::class, 'revisionsDiff'])->name('compliance.api.revisions-diff');
+        Route::post('/policies/{policyId}/exceptions', [ComplianceApiController::class, 'createException'])->name('compliance.api.exceptions.create');
+        Route::delete('/policies/{policyId}/exceptions/{exceptionId}', [ComplianceApiController::class, 'revokeException'])->name('compliance.api.exceptions.revoke');
+        Route::post('/policies/{policyId}/simulate', [ComplianceApiController::class, 'simulate'])->name('compliance.api.simulate');
+        Route::get('/policies/{policyId}/simulations/{simulationId}', [ComplianceApiController::class, 'simulation'])->name('compliance.api.simulation');
+        Route::get('/policies/{policyId}/simulations/{simulationId}/affected', [ComplianceApiController::class, 'affected'])->name('compliance.api.affected');
+        Route::post('/policies/{policyId}/simulations/{simulationId}/cancel', [ComplianceApiController::class, 'cancelSimulation'])->name('compliance.api.simulation.cancel');
+        Route::post('/policies/{policyId}/import-reference', [ComplianceApiController::class, 'importReference'])->name('compliance.api.import-reference');
+        Route::post('/policies/{policyId}/from-diff', [ComplianceApiController::class, 'fromDiff'])->name('compliance.api.from-diff');
+        Route::post('/changes/preview', [ComplianceApiController::class, 'previewChange'])->name('compliance.api.changes.preview');
+        Route::post('/changes', [ComplianceApiController::class, 'createChange'])->name('compliance.api.changes.create');
+        Route::get('/changes/{changeId}', [ComplianceApiController::class, 'change'])->name('compliance.api.changes.show');
+        Route::post('/changes/{changeId}/preview', [ComplianceApiController::class, 'previewExisting'])->name('compliance.api.changes.preview-existing');
+        Route::post('/changes/{changeId}/confirm', [ComplianceApiController::class, 'confirmChange'])->name('compliance.api.changes.confirm');
+        Route::post('/changes/{changeId}/cancel', [ComplianceApiController::class, 'cancelChange'])->name('compliance.api.changes.cancel');
+        Route::post('/changes/{changeId}/resolve', [ComplianceApiController::class, 'resolveChange'])->name('compliance.api.changes.resolve');
+        Route::get('/change-settings', [ComplianceApiController::class, 'settings'])->name('compliance.api.settings.show');
+        Route::put('/change-settings', [ComplianceApiController::class, 'updateSettings'])->name('compliance.api.settings.update');
+    });
 });
