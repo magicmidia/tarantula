@@ -332,13 +332,13 @@ async fn a_critical_violation_raises_through_the_evaluation_event_and_clears_whe
     lab.evaluate(&asset, &policy, None)
         .await
         .expect("evaluates");
-    // The evaluation announced the change in its own transaction; the identifiers are all it carries.
+    // The evaluation announced the change in its own transaction; the consumer reads only the two
+    // identifiers (the event also carries the revision and the changes, 04-T3).
     let events = outbox_events(&lab.env, &lab.org, "compliance.changed").await;
     assert_eq!(events.len(), 1);
-    assert_eq!(
-        serde_json::from_slice::<Value>(&events[0].payload).unwrap(),
-        json!({"asset_id": asset, "policy_id": policy})
-    );
+    let payload = serde_json::from_slice::<Value>(&events[0].payload).unwrap();
+    assert_eq!(payload["asset_id"], json!(asset));
+    assert_eq!(payload["policy_id"], json!(policy));
     // Evaluating again with the same inputs changes nothing and announces nothing.
     lab.evaluate(&asset, &policy, None)
         .await
