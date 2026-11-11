@@ -554,6 +554,8 @@ async fn canonical_snapshot(lab: &Lab) -> Vec<(String, String)> {
         "compliance_asset_state",
         "compliance_changes",
         "compliance_daily",
+        "alerts",
+        "alert_events",
         "evaluation_runs",
         "outbox",
         "inbox",
@@ -1222,15 +1224,17 @@ async fn the_database_refuses_more_than_five_thousand_hits_of_a_rule_whatever_th
         json!({"rule_id": "ntp", "asset_id": asset, "outcome": "violation", "severity": "low",
             "reason": null, "evidence": {"explanation": {"code": "x", "params": {}}, "lines": [], "omitted": 0, "redacted": 0}})
     };
-    let progress = |hits: Vec<Value>| {
+    // `kept`: what the counters say the rule keeps after this call (the database checks it).
+    let progress = |hits: Vec<Value>, kept: u64| {
         let (org, id) = (lab.org.clone(), id.clone());
         async move {
             let mut tx = system().await;
             let result = sqlx::query_scalar::<_, bool>(
-                "SELECT tarantula.policy_simulation_progress($1,$2,1,NULL,0,0,0,'{}'::jsonb,$3,300)",
+                "SELECT tarantula.policy_simulation_progress($1,$2,1,NULL,0,0,0,$3,$4,300)",
             )
             .bind(org)
             .bind(id)
+            .bind(json!({"ntp": {"kept": kept}}))
             .bind(Value::Array(hits))
             .fetch_one(&mut *tx)
             .await;
@@ -1240,13 +1244,17 @@ async fn the_database_refuses_more_than_five_thousand_hits_of_a_rule_whatever_th
             result
         }
     };
-    // 5 000 are accepted (the control); one more is refused and leaves nothing behind.
-    assert!(
-        progress(assets[..5000].iter().map(|a| hit(a)).collect())
-            .await
-            .is_ok()
-    );
-    let refused = progress(vec![hit(&assets[5000])])
+    // 5 000 are accepted, in the parts a worker writes (the control); one more is refused and leaves nothing
+    // behind.
+    for (from, to) in [(0, 2000), (2000, 4000), (4000, 5000)] {
+        assert!(
+            progress(assets[from..to].iter().map(|a| hit(a)).collect(), to as u64)
+                .await
+                .is_ok(),
+            "{from}..{to}"
+        );
+    }
+    let refused = progress(vec![hit(&assets[5000])], 5001)
         .await
         .expect_err("over the ceiling");
     assert_eq!(
@@ -2227,6 +2235,701 @@ fn measure_a_reference_of_four_mebibytes_of_distinct_words() {
         text.len(),
         found.candidates.len(),
         found.omitted,
+        started.elapsed()
+    );
+}
+
+// =================================================================================================
+// Review of the Senior (migration 0221)
+// =================================================================================================
+
+/// `how_many` assets of the organization that violate `telnet` (one hit each), by id.
+async fn violators(lab: &Lab, how_many: usize) -> Vec<String> {
+    let mut assets = Vec::new();
+    for _ in 0..how_many {
+        let asset = lab.asset(&["core"]).await;
+        lab.collect(&asset, "transport input telnet\n", &[], now() - 60)
+            .await;
+        assets.push(asset);
+    }
+    assets.sort();
+    assets
+}
+
+/// While the artifact is read, the lease of the simulation "expires" and another worker takes it over: the
+/// worker that is reading finds out at its next write and stops (`Outcome::Lost`).
+fn lose_the_lease_on_read(lab: &Lab, artifact: [u8; 16], simulation: &str) {
+    let handle = tokio::runtime::Handle::current();
+    let (migration, runtime, org, simulation) = (
+        lab.env.db.migration.clone(),
+        lab.env.db.runtime.clone(),
+        lab.org.clone(),
+        simulation.to_owned(),
+    );
+    lab.fake.on_read(
+        artifact,
+        Box::new(move || {
+            handle.block_on(async {
+                sqlx::query("UPDATE tarantula.policy_simulations SET claimed_until=clock_timestamp()-interval '1 minute' WHERE id=$1")
+                    .bind(&simulation)
+                    .execute(&migration)
+                    .await
+                    .expect("expire");
+                let mut tx = runtime.begin().await.expect("tx");
+                sqlx::query("SELECT set_config('tarantula.organization_id',$1,true)")
+                    .bind(&org)
+                    .execute(&mut *tx)
+                    .await
+                    .expect("context");
+                sqlx::query("SELECT * FROM tarantula.policy_simulation_claim($1,$2,300)")
+                    .bind(&org)
+                    .bind(&simulation)
+                    .execute(&mut *tx)
+                    .await
+                    .expect("takeover");
+                tx.commit().await.expect("commit");
+            });
+        }),
+    );
+}
+
+/// What a simulation stored so far: the resume point, assets evaluated, hits and the evidence bytes of its
+/// row, and the evidence bytes of its hits as the database measures them.
+async fn stored(lab: &Lab, simulation: &str) -> (Option<String>, i64, i64, i64, i64) {
+    sqlx::query_as(
+        "SELECT s.resume_after, s.assets_evaluated, (SELECT count(*) FROM tarantula.policy_simulation_hits h WHERE h.simulation_id=s.id), s.evidence_bytes, \
+         (SELECT COALESCE(sum(octet_length(h.evidence::text)),0)::bigint FROM tarantula.policy_simulation_hits h WHERE h.simulation_id=s.id) \
+         FROM tarantula.policy_simulations s WHERE s.id=$1",
+    )
+    .bind(simulation)
+    .fetch_one(&lab.env.db.migration)
+    .await
+    .expect("stored")
+}
+
+#[tokio::test]
+async fn a_batch_is_written_in_parts_and_a_restart_resumes_after_the_last_part_with_exact_counts() {
+    // The worker loses the simulation while it reads the third asset of ONE batch of five. What it already
+    // WROTE is what survives: with a write per part (more than one hit, or more than one byte, waiting) the
+    // first two assets are in the database; with one write per batch (the control) nothing is. One
+    // organization per scenario (an organization holds two live simulations at most).
+    for (label, options, written) in [
+        (
+            "hits",
+            Options {
+                flush_hits: 1,
+                ..Options::default()
+            },
+            2,
+        ),
+        (
+            "bytes",
+            Options {
+                flush_bytes: 1,
+                ..Options::default()
+            },
+            2,
+        ),
+        (
+            "control: the defaults write at the end of the batch",
+            Options::default(),
+            0,
+        ),
+    ] {
+        let Some(lab) = Lab::new().await else { return };
+        let app = app(&lab);
+        let assets = violators(&lab, 5).await;
+        let third = lab.sanitized_artifact(&assets[2]).await;
+        let policy = lab.policy(Lab::doc(json!([telnet()])), false).await;
+        let id = asked(&lab, &app, &policy, json!("draft")).await;
+        lose_the_lease_on_read(&lab, third, &id);
+        assert_eq!(run(&lab, &id, &options).await, Outcome::Lost, "{label}");
+        let (resume_after, evaluated, hits, _, _) = stored(&lab, &id).await;
+        assert_eq!((evaluated, hits), (written, written), "{label}");
+        assert_eq!(
+            resume_after,
+            (written > 0).then(|| assets[1].clone()),
+            "{label}"
+        );
+        if label != "hits" {
+            continue;
+        }
+        // A restart (the new holder died too) resumes after the second asset: the other three are evaluated
+        // once, and the totals are those of five assets, never double counted.
+        lab.fake.on_read(third, Box::new(|| {}));
+        sqlx::query("UPDATE tarantula.policy_simulations SET claimed_until=clock_timestamp()-interval '1 minute' WHERE id=$1")
+            .bind(&id)
+            .execute(&lab.env.db.migration)
+            .await
+            .expect("expire");
+        assert_eq!(
+            run(&lab, &id, &options).await,
+            Outcome::Completed {
+                evaluated: 3,
+                errored: 0
+            }
+        );
+        let (_, view) = read(&lab, &app, &lab.admin, &policy, &id).await;
+        assert_eq!(view["assets_evaluated"], json!(5));
+        assert_eq!(counts(&view, "telnet"), [0, 5, 0, 0, 0]);
+        assert_eq!(rule(&view, "telnet")["kept"], json!(5));
+        assert_eq!(rule(&view, "telnet")["truncated"], json!(false));
+        let (_, evaluated, hits, row_bytes, hit_bytes) = stored(&lab, &id).await;
+        assert_eq!((evaluated, hits), (5, 5));
+        assert!(
+            row_bytes > 0 && row_bytes == hit_bytes,
+            "{row_bytes} vs {hit_bytes}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_simulation_keeps_evidence_up_to_its_ceiling_and_the_rest_is_truncated_with_exact_counts()
+{
+    let Some(lab) = Lab::new().await else { return };
+    let app = app(&lab);
+    let policy = lab.policy(Lab::doc(json!([telnet()])), false).await;
+    violators(&lab, 4).await;
+    // Control: the default ceiling keeps all four, and every hit weighs the same as the database measures.
+    let whole = asked(&lab, &app, &policy, json!("draft")).await;
+    assert!(matches!(
+        run(&lab, &whole, &Options::default()).await,
+        Outcome::Completed { .. }
+    ));
+    let (_, full) = read(&lab, &app, &lab.admin, &policy, &whole).await;
+    assert_eq!(rule(&full, "telnet")["kept"], json!(4));
+    assert_eq!(rule(&full, "telnet")["truncated"], json!(false));
+    let (_, _, hits, row_bytes, hit_bytes) = stored(&lab, &whole).await;
+    assert!(hits == 4 && row_bytes == hit_bytes && hit_bytes % 4 == 0);
+    let size = hit_bytes / 4;
+    // A ceiling of exactly two hits keeps two (the measure of the worker is the one of the database), and
+    // one byte less keeps one: the counters stay exact and the rule says `truncated`.
+    for (ceiling, kept) in [(2 * size, 2_u64), (2 * size - 1, 1)] {
+        let id = asked(&lab, &app, &policy, json!("draft")).await;
+        let options = Options {
+            max_evidence_bytes: ceiling as u64,
+            ..Options::default()
+        };
+        assert!(matches!(
+            run(&lab, &id, &options).await,
+            Outcome::Completed { .. }
+        ));
+        let (_, view) = read(&lab, &app, &lab.admin, &policy, &id).await;
+        assert_eq!(
+            counts(&view, "telnet"),
+            [0, 4, 0, 0, 0],
+            "ceiling {ceiling}"
+        );
+        assert_eq!(
+            rule(&view, "telnet")["kept"],
+            json!(kept),
+            "ceiling {ceiling}"
+        );
+        assert_eq!(rule(&view, "telnet")["truncated"], json!(true));
+        let (_, _, hits, row_bytes, hit_bytes) = stored(&lab, &id).await;
+        assert_eq!(hits as u64, kept);
+        assert_eq!(row_bytes, hit_bytes);
+        assert!(row_bytes <= ceiling);
+    }
+}
+
+/// The system's context (no person) in the organization of the lab.
+async fn system_tx(lab: &Lab) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut tx = lab.env.db.runtime.begin().await.expect("tx");
+    sqlx::query("SELECT set_config('tarantula.organization_id',$1,true)")
+        .bind(&lab.org)
+        .execute(&mut *tx)
+        .await
+        .expect("context");
+    tx
+}
+
+fn code_of(error: &sqlx::Error) -> Option<String> {
+    error
+        .as_database_error()
+        .and_then(|e| e.code())
+        .map(|code| code.into_owned())
+}
+
+/// A simulation asked for and claimed by the system (attempt 1), with `count` assets that have no work of
+/// their own: the rows a worker would write hits for.
+async fn claimed_with_assets(lab: &Lab, count: i64) -> (String, Vec<String>) {
+    let app = app(lab);
+    let policy = lab.policy(Lab::doc(json!([ntp()])), false).await;
+    let id = asked(lab, &app, &policy, json!("draft")).await;
+    let mut owner = lab.env.owner().await;
+    let assets: Vec<String> = sqlx::query_scalar(
+        "INSERT INTO tarantula.assets(organization_id,hostname,display_name,status) SELECT $1,'rev'||g||'.example.net','rev'||g,'active' FROM generate_series(1,$2) g RETURNING id",
+    )
+    .bind(&lab.org)
+    .bind(count)
+    .fetch_all(&mut *owner)
+    .await
+    .expect("assets");
+    owner.commit().await.expect("commit");
+    let mut tx = system_tx(lab).await;
+    let claimed: Option<(String,)> =
+        sqlx::query_as("SELECT r_policy_id FROM tarantula.policy_simulation_claim($1,$2,300)")
+            .bind(&lab.org)
+            .bind(&id)
+            .fetch_optional(&mut *tx)
+            .await
+            .expect("claim");
+    tx.commit().await.expect("commit");
+    assert!(claimed.is_some());
+    (id, assets)
+}
+
+/// `progress` as attempt 1 with `rules` rules (`r0001`...) hit on each of `assets`, `declared` the `kept`
+/// every rule declares; the evidence of each hit is `padding` bytes of text. Built in the database.
+async fn progress_of(
+    lab: &Lab,
+    id: &str,
+    assets: &[String],
+    rules: std::ops::RangeInclusive<i32>,
+    declared: i32,
+    padding: i32,
+) -> Result<bool, sqlx::Error> {
+    let mut tx = system_tx(lab).await;
+    let result = sqlx::query_scalar::<_, bool>(
+        "SELECT tarantula.policy_simulation_progress($1,$2,1,NULL,0,0,0, \
+           (SELECT COALESCE(jsonb_object_agg('r'||lpad(g::text,4,'0'), jsonb_build_object('kept', $5::int)), '{}'::jsonb) FROM generate_series($3::int,$4::int) g), \
+           (SELECT COALESCE(jsonb_agg(jsonb_build_object('rule_id','r'||lpad(g::text,4,'0'),'asset_id',a,'outcome','violation','severity','low','reason',NULL,'evidence',jsonb_build_object('p',repeat('a',$6::int)))), '[]'::jsonb) \
+              FROM generate_series($3::int,$4::int) g CROSS JOIN unnest($7::text[]) AS a), 300)",
+    )
+    .bind(&lab.org)
+    .bind(id)
+    .bind(*rules.start())
+    .bind(*rules.end())
+    .bind(declared)
+    .bind(padding)
+    .bind(assets)
+    .fetch_one(&mut *tx)
+    .await;
+    if result.is_ok() {
+        tx.commit().await.expect("commit");
+    }
+    result
+}
+
+#[tokio::test]
+async fn the_database_checks_what_arrives_and_not_the_counter_the_worker_declares() {
+    let Some(lab) = Lab::new().await else { return };
+    let (id, assets) = claimed_with_assets(&lab, 2).await;
+    let first = &assets[..1];
+    // Control: one hit of one rule that declares one kept is what a worker writes.
+    assert!(progress_of(&lab, &id, first, 1..=1, 1, 10).await.is_ok());
+    // The same hit again would make two kept (the primary key refuses it anyway), so use the other asset and
+    // lie: declaring that the rule keeps one (the stored count) when two will be stored, or three, or the
+    // stored one while none arrives, or a rule the call has no hit for, or a rule it does not declare.
+    let second = &assets[1..];
+    for (what, declared) in [("fewer than stored + arriving", 1), ("more", 3)] {
+        let refused = progress_of(&lab, &id, second, 1..=1, declared, 10)
+            .await
+            .expect_err(what);
+        assert_eq!(code_of(&refused).as_deref(), Some("22023"), "{what}");
+    }
+    // An inflated counter of a rule nothing arrives for (rule 2 never kept anything).
+    let mut tx = system_tx(&lab).await;
+    let inflated = sqlx::query_scalar::<_, bool>(
+        "SELECT tarantula.policy_simulation_progress($1,$2,1,NULL,0,0,0,'{\"r0001\":{\"kept\":1},\"r0002\":{\"kept\":7}}'::jsonb,'[]'::jsonb,300)",
+    )
+    .bind(&lab.org)
+    .bind(&id)
+    .fetch_one(&mut *tx)
+    .await
+    .expect_err("inflated");
+    assert_eq!(code_of(&inflated).as_deref(), Some("22023"));
+    drop(tx);
+    // A hit of a rule the counters do not declare.
+    let mut tx = system_tx(&lab).await;
+    let undeclared = sqlx::query_scalar::<_, bool>(
+        "SELECT tarantula.policy_simulation_progress($1,$2,1,NULL,0,0,0,'{\"r0001\":{\"kept\":1}}'::jsonb,jsonb_build_array(jsonb_build_object('rule_id','r0009','asset_id',$3::text,'outcome','violation','severity','low','reason',NULL,'evidence','{}'::jsonb)),300)",
+    )
+    .bind(&lab.org)
+    .bind(&id)
+    .bind(&second[0])
+    .fetch_one(&mut *tx)
+    .await
+    .expect_err("undeclared");
+    assert_eq!(code_of(&undeclared).as_deref(), Some("22023"));
+    drop(tx);
+    // Control: the honest second hit (stored 1 + arriving 1 = declared 2) is accepted, and nothing refused left
+    // a trace: two hits are stored.
+    assert!(progress_of(&lab, &id, second, 1..=1, 2, 10).await.is_ok());
+    let (_, _, hits, _, _) = stored(&lab, &id).await;
+    assert_eq!(hits, 2);
+}
+
+#[tokio::test]
+async fn a_single_write_carries_at_most_two_thousand_hits() {
+    let Some(lab) = Lab::new().await else { return };
+    let (id, assets) = claimed_with_assets(&lab, 1).await;
+    // 2 001 hits of 2 001 rules, each rule declaring its own `kept`: valid in every way but the size of the call.
+    let refused = progress_of(&lab, &id, &assets, 1..=2001, 1, 10)
+        .await
+        .expect_err("too many");
+    assert_eq!(code_of(&refused).as_deref(), Some("22023"));
+    // Control: 2 000 are accepted.
+    assert!(
+        progress_of(&lab, &id, &assets, 1..=2000, 1, 10)
+            .await
+            .is_ok()
+    );
+    let (_, _, hits, _, _) = stored(&lab, &id).await;
+    assert_eq!(hits, 2000);
+}
+
+/// Measurement of the cost is in the test below: 27 calls of 600 hits of about 4 KiB each.
+#[tokio::test]
+async fn the_database_refuses_a_simulation_that_passes_its_evidence_ceiling_whatever_the_worker_says()
+ {
+    let Some(lab) = Lab::new().await else { return };
+    let (id, assets) = claimed_with_assets(&lab, 28).await;
+    // Each hit weighs 4 089 bytes of `evidence::text`; a call of 600 rules on one asset is 2 453 400 bytes. The
+    // ceiling is 64 MiB + 1 MiB (68 157 440): 27 calls are accepted (66 241 800), the 28th is not.
+    for (n, asset) in assets.iter().enumerate().take(27) {
+        let call = progress_of(
+            &lab,
+            &id,
+            std::slice::from_ref(asset),
+            1..=600,
+            n as i32 + 1,
+            4080,
+        )
+        .await;
+        assert!(call.is_ok(), "call {}: {call:?}", n + 1);
+    }
+    let (_, _, hits, row_bytes, hit_bytes) = stored(&lab, &id).await;
+    assert_eq!(
+        (hits, row_bytes, hit_bytes),
+        (27 * 600, 27 * 600 * 4089, 27 * 600 * 4089)
+    );
+    let refused = progress_of(&lab, &id, &assets[27..], 1..=600, 28, 4080)
+        .await
+        .expect_err("past the ceiling");
+    assert_eq!(code_of(&refused).as_deref(), Some("22023"));
+    // The refusal left nothing behind.
+    let (_, _, hits, row_bytes, _) = stored(&lab, &id).await;
+    assert_eq!((hits, row_bytes), (27 * 600, 27 * 600 * 4089));
+}
+
+#[tokio::test]
+async fn the_listings_and_the_claim_of_the_worker_are_the_systems_and_a_stale_attempt_cannot_write()
+{
+    let Some(w) = world().await else { return };
+    let (lab, app) = (&w.lab, &w.app);
+    let id = asked(lab, app, &w.policy, json!("draft")).await;
+    // A person (an administrator of the organization) is refused by every routine of the worker, the listings
+    // across organizations included; the system's context is not (the controls).
+    let person = |sql: &'static str| {
+        let id = id.clone();
+        async move {
+            let mut tx = lab.env.runtime_tx(&lab.admin, false, &lab.org).await;
+            sqlx::query(sql)
+                .bind(&lab.org)
+                .bind(&id)
+                .execute(&mut *tx)
+                .await
+        }
+    };
+    for sql in [
+        "SELECT * FROM tarantula.policy_simulation_claim($1,$2,300)",
+        "SELECT * FROM tarantula.policy_simulation_scope_assets($1,$2,1,NULL,10)",
+        "SELECT tarantula.policy_simulation_progress($1,$2,1,NULL,0,0,0,'{}'::jsonb,'[]'::jsonb,300)",
+    ] {
+        let error = person(sql).await.expect_err(sql);
+        assert_eq!(code_of(&error).as_deref(), Some("42501"), "{sql}");
+    }
+    for sql in [
+        "SELECT * FROM tarantula.policy_simulations_open(10)",
+        "SELECT * FROM tarantula.policy_simulations_expired(10)",
+    ] {
+        let mut tx = lab.env.runtime_tx(&lab.admin, false, &lab.org).await;
+        let error = sqlx::query(sql).execute(&mut *tx).await.expect_err(sql);
+        assert_eq!(code_of(&error).as_deref(), Some("42501"), "{sql}");
+        drop(tx);
+        // The global administrator is a person too.
+        let mut tx = lab.env.runtime_tx(&lab.global, true, &lab.org).await;
+        let error = sqlx::query(sql).execute(&mut *tx).await.expect_err(sql);
+        assert_eq!(code_of(&error).as_deref(), Some("42501"), "global {sql}");
+        drop(tx);
+        // Control: the system lists them.
+        let mut tx = lab.env.db.runtime.begin().await.expect("tx");
+        assert!(
+            sqlx::query(sql).execute(&mut *tx).await.is_ok(),
+            "system {sql}"
+        );
+        drop(tx);
+    }
+    let listed: Vec<(String,)> =
+        sqlx::query_as("SELECT r_id FROM tarantula.policy_simulations_open(1000)")
+            .fetch_all(&lab.env.db.runtime)
+            .await
+            .expect("open");
+    assert!(listed.iter().any(|(listed,)| *listed == id));
+    // The system claims it once; a second claim of a live lease takes nothing.
+    let claim = || async {
+        let mut tx = system_tx(lab).await;
+        let rows = sqlx::query("SELECT * FROM tarantula.policy_simulation_claim($1,$2,300)")
+            .bind(&lab.org)
+            .bind(&id)
+            .fetch_all(&mut *tx)
+            .await
+            .expect("claim");
+        tx.commit().await.expect("commit");
+        rows.len()
+    };
+    assert_eq!((claim().await, claim().await), (1, 0));
+    // A worker of another attempt cannot read the scope or write progress; attempt 1 can.
+    for (sql, attempt) in [
+        (
+            "SELECT * FROM tarantula.policy_simulation_scope_assets($1,$2,$3,NULL,10)",
+            7,
+        ),
+        (
+            "SELECT tarantula.policy_simulation_progress($1,$2,$3,NULL,0,0,0,'{}'::jsonb,'[]'::jsonb,300)",
+            7,
+        ),
+        (
+            "SELECT * FROM tarantula.policy_simulation_scope_assets($1,$2,$3,NULL,10)",
+            1,
+        ),
+        (
+            "SELECT tarantula.policy_simulation_progress($1,$2,$3,NULL,0,0,0,'{}'::jsonb,'[]'::jsonb,300)",
+            1,
+        ),
+    ] {
+        let mut tx = system_tx(lab).await;
+        let result = sqlx::query(sql)
+            .bind(&lab.org)
+            .bind(&id)
+            .bind(attempt)
+            .execute(&mut *tx)
+            .await;
+        match attempt {
+            7 => assert_eq!(
+                code_of(&result.expect_err(sql)).as_deref(),
+                Some("PTS04"),
+                "{sql}"
+            ),
+            _ => assert!(result.is_ok(), "{sql}: {result:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn without_an_artifact_storage_a_simulation_is_not_accepted_and_leaves_nothing() {
+    let Some(w) = world().await else { return };
+    let lab = &w.lab;
+    let without = common::app(lab.env.db.runtime.clone());
+    let uri = format!("{}/policies/{}/simulate", lab.base(), w.policy);
+    let one_key = key();
+    let headers = [("Idempotency-Key", one_key.as_str())];
+    let (status, body) = call(
+        &without,
+        "POST",
+        &uri,
+        Some(&lab.admin),
+        &headers,
+        json!({"source": "draft"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert_eq!(body["code"], json!("artifact_storage_unavailable"));
+    // Control: with the storage the same request (same key: nothing was recorded) is accepted, and it is the
+    // only simulation of the policy (the refusal did not take the policy's place).
+    let (status, body) = call(
+        &w.app,
+        "POST",
+        &uri,
+        Some(&lab.admin),
+        &headers,
+        json!({"source": "draft"}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let count: i64 =
+        sqlx::query_scalar("SELECT count(*) FROM tarantula.policy_simulations WHERE policy_id=$1")
+            .bind(&w.policy)
+            .fetch_one(&lab.env.db.migration)
+            .await
+            .expect("count");
+    assert_eq!(count, 1);
+}
+
+#[tokio::test]
+async fn a_version_that_points_at_another_representation_or_another_asset_is_never_read() {
+    let Some(w) = world().await else { return };
+    let (lab, app) = (&w.lab, &w.app);
+    let uri = format!("{}/policies/{}/import-reference", lab.base(), w.policy);
+    let import = || async {
+        call(
+            app,
+            "POST",
+            &uri,
+            Some(&lab.admin),
+            &[],
+            json!({"asset_id": w.a}),
+        )
+        .await
+    };
+    // Control: the version of the asset is its sanitized representation, and it is read.
+    let (status, body) = import().await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let artifact = lab.sanitized_artifact(&w.a).await;
+    let original_sha: String = sqlx::query_scalar(
+        "SELECT encode(sha256,'hex') FROM tarantula.config_artifacts WHERE id=$1",
+    )
+    .bind(artifact.as_slice())
+    .fetch_one(&lab.env.db.migration)
+    .await
+    .expect("sha");
+    // The identity of an artifact is immutable by a trigger: the test lifts it for ONE transaction (nobody
+    // else sees it lifted) to plant what a corrupted or hostile row would say.
+    let edit = |clause: String| {
+        let (migration, org) = (lab.env.db.migration.clone(), lab.org.clone());
+        async move {
+            let mut tx = migration.begin().await.expect("tx");
+            sqlx::query("SELECT set_config('tarantula.global_administrator','true',true)")
+                .execute(&mut *tx)
+                .await
+                .expect("context");
+            for sql in [
+                "ALTER TABLE tarantula.config_artifacts DISABLE TRIGGER config_artifacts_guard"
+                    .to_owned(),
+                format!(
+                    "UPDATE tarantula.config_artifacts SET {clause} WHERE organization_id=$1 AND id=$2"
+                ),
+                "ALTER TABLE tarantula.config_artifacts ENABLE TRIGGER config_artifacts_guard"
+                    .to_owned(),
+            ] {
+                let mut query = sqlx::query(sqlx::AssertSqlSafe(sql.clone()));
+                if sql.starts_with("UPDATE") {
+                    query = query.bind(&org).bind(artifact.as_slice());
+                }
+                query.execute(&mut *tx).await.expect("plant");
+            }
+            tx.commit().await.expect("commit");
+        }
+    };
+    // The artifact the version names says it is the normalized representation (which may hold what the model
+    // missed): nothing of it is read. (The hash is changed too, so the row does not collide with the real
+    // normalized one.)
+    edit("representation='normalized', sha256=decode(repeat('ab',32),'hex')".to_owned()).await;
+    let (status, body) = import().await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    edit(format!(
+        "representation='sanitized', sha256=decode('{original_sha}','hex')"
+    ))
+    .await;
+    // The artifact belongs to another asset: not read either.
+    edit(format!("asset_id='{}'", w.b)).await;
+    let (status, body) = import().await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    // Control: put back, it is read again.
+    edit(format!("asset_id='{}'", w.a)).await;
+    let (status, _) = import().await;
+    assert_eq!(status, StatusCode::OK);
+}
+
+// =================================================================================================
+// Pure, review of the Senior: an import is bounded whatever the input looks like
+// =================================================================================================
+
+#[test]
+fn a_hostile_reference_of_minimal_refused_blocks_is_refused_before_the_parser_compiles_anything() {
+    // Each block is a header and one line the document refuses (an invisible character): 5 000 of them.
+    let hostile = "a\n \u{200b}\n".repeat(5_000);
+    let found = from_reference(&hostile, &[]).expect("candidates");
+    assert_eq!(found.parse_attempts, 0, "no pattern was compiled for them");
+    assert_eq!(
+        (found.candidates.len(), found.skipped_invalid, found.omitted),
+        (0, 5_000, 0)
+    );
+    // Control: the same shape with ordinary lines reaches the parser once per candidate, and is accepted.
+    let ordinary: String = (0..150)
+        .map(|n| format!("interface Port{n}\n description d{n}\n"))
+        .collect();
+    let found = from_reference(&ordinary, &[]).expect("candidates");
+    assert_safe_candidates(&found);
+    assert_eq!(
+        (
+            found.candidates.len(),
+            found.parse_attempts,
+            found.skipped_invalid
+        ),
+        (150, 150, 0)
+    );
+    // The refused ones between good ones cost nothing and take nobody's place; the good ones stop at the
+    // ceiling and the parser is never asked more often than there are candidates.
+    let mixed = format!("{hostile}{}", {
+        let more: String = (0..300)
+            .map(|n| format!("interface Eth{n}\n description e{n}\n"))
+            .collect();
+        more
+    });
+    let found = from_reference(&mixed, &[]).expect("candidates");
+    assert_eq!(
+        (
+            found.candidates.len(),
+            found.parse_attempts,
+            found.skipped_invalid,
+            found.omitted
+        ),
+        (MAX_CANDIDATES, MAX_CANDIDATES, 5_000, 100)
+    );
+    assert!(found.parse_attempts <= policy_simulation::MAX_PARSE_ATTEMPTS);
+}
+
+#[test]
+fn a_line_or_a_header_the_document_cannot_hold_is_refused_without_the_parser() {
+    // A line of a configuration that is too long for a rule, a header too long for a pattern (every
+    // character is escaped, so it grows), a header with a control character: all invalid, none parsed.
+    let long_line = format!("hostname {}", "x".repeat(600));
+    let long_header = format!("{}\n description d\n", "[".repeat(300));
+    let control = "banner\u{7}x\n description d\n";
+    for (what, text) in [
+        ("line", long_line),
+        ("header", long_header),
+        ("control", control.to_owned()),
+    ] {
+        let found = from_reference(&text, &[]).expect("candidates");
+        assert_eq!(found.parse_attempts, 0, "{what}");
+        assert!(
+            found.candidates.is_empty() && found.skipped_invalid >= 1,
+            "{what}"
+        );
+    }
+    // Control: a line and a header of the largest size the document accepts are candidates.
+    let largest = format!(
+        "hostname {}\ninterface {}\n description d\n",
+        "x".repeat(500),
+        "y".repeat(400)
+    );
+    let found = from_reference(&largest, &[]).expect("candidates");
+    assert_eq!(
+        (found.candidates.len(), found.parse_attempts),
+        (2, 2),
+        "{}",
+        dump(&found)
+    );
+}
+
+/// Measurement, not a gate (`-- --ignored --nocapture`): 4 MiB of the minimal refused blocks, the worst case of
+/// the import before the review (each one used to compile a pattern).
+#[test]
+#[ignore = "measurement"]
+fn measure_four_mebibytes_of_minimal_refused_blocks() {
+    let block = "a\n \u{200b}\n";
+    let text = block.repeat(4 * 1024 * 1024 / block.len());
+    let started = std::time::Instant::now();
+    let found = from_reference(&text, &[]).expect("candidates");
+    println!(
+        "perf: {} bytes, {} refused, {} parse attempts, {:?} (profile dev)",
+        text.len(),
+        found.skipped_invalid,
+        found.parse_attempts,
         started.elapsed()
     );
 }

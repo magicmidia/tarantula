@@ -1,4 +1,4 @@
-> Parte do [CONTRATO-OND-04](../CONTRATO-OND-04.md) (índice, matriz de permissões, regras transversais e perguntas abertas). Um arquivo por tarefa: trilhas paralelas editam arquivos diferentes. **Rascunho (04-T1). Implementado em 04-T4 (Pleno): ver [Implementação e prova](#implementação-e-prova-04-t4-pleno); o texto acima segue sendo o contrato e o que a implementação decidiu diferente está lá. Revisão do Sênior ainda não feita.**
+> Parte do [CONTRATO-OND-04](../CONTRATO-OND-04.md) (índice, matriz de permissões, regras transversais e perguntas abertas). Um arquivo por tarefa: trilhas paralelas editam arquivos diferentes. **Rascunho (04-T1). Implementado em 04-T4 (Pleno): ver [Implementação e prova](#implementação-e-prova-04-t4-pleno); o texto acima segue sendo o contrato e o que a implementação decidiu diferente está lá. Revisão do Sênior aplicada na trilha S4b (migração 0221): ver [Revisão do Sênior](#revisão-do-sênior-migração-0221); o Sênior ainda revisará de novo.**
 
 ## Simulação e importação de referência (04-T4)
 
@@ -70,7 +70,7 @@ Simulação de escopo muito grande ocupa o worker: limitada pelos mesmos semáfo
 
 ## Implementação e prova (04-T4, Pleno)
 
-Estado: implementado e provado contra o banco descartável (resultados abaixo). **A revisão do Sênior (RLS, rotinas `SECURITY DEFINER`, parser/varredura de entrada, isolamento) ainda não foi feita.** Nada aqui toca a WEB (04-T13), os alertas (04-T8) nem a correção (04-T5).
+Estado: implementado e provado contra o banco descartável (resultados abaixo). A revisão do Sênior (RLS, rotinas `SECURITY DEFINER`, parser/varredura de entrada, isolamento) foi aplicada na migração 0221 (seção [Revisão do Sênior](#revisão-do-sênior-migração-0221)); as tabelas e linhas abaixo descrevem o estado da migração 0220 e o que a 0221 mudou está nessa seção. Nada aqui toca a WEB (04-T13), os alertas (04-T8) nem a correção (04-T5).
 
 ### O que entrou, por arquivo
 
@@ -85,7 +85,7 @@ Estado: implementado e provado contra o banco descartável (resultados abaixo). 
 
 ### Decisões que o contrato deixava em aberto (o Gerente confirma; as numéricas são provisórias)
 
-1. **A API só pede; um worker executa** (como T3). O estado público é `running → completed|failed|cancelled`; "na fila" e "em andamento" são ambos `running` (a posse é o `claimed_until`). **O worker não está ligado em `main.rs`** (integração do Gerente, junto com o de avaliação): sem ele a simulação fica `running` até expirar (1 h) e ocupa o limite.
+1. **A API só pede; um worker executa** (como T3). O estado público é `running → completed|failed|cancelled`; "na fila" e "em andamento" são ambos `running` (a posse é o `claimed_until`). **O worker está ligado em `main.rs`** (commit de integração 862edf2, junto com o de avaliação, só quando há backend de artefatos): sem ele a simulação ficaria `running` até expirar (1 h) e ocuparia o limite, por isso `POST simulate` responde `503 artifact_storage_unavailable` quando não há backend (0221/S4b).
 2. **Acerto** = par (regra, ativo) com `violation`, `insufficient_data` ou `error`; `compliant` e `not_applicable` só entram nos contadores. O teto de 5 000 vale por regra; `truncated` = `kept < affected`; a contagem total é exata. O teto é também conferido no banco (`22023`).
 3. **Evidência do acerto**: a da engine, cortada em 5 linhas (o excedente vai para `omitted`) e em ≤ 4 000 bytes medidos como o `CHECK`. A varredura de segredos é a da engine (linha suspeita vira `[redacted:suspected_secret]`).
 4. **Documento simulado = cópia** tirada ao pedir (o rascunho pode mudar depois); escopo idem. As exceções vigentes da política **valem** na simulação (mesmo motor).
@@ -150,17 +150,87 @@ Sem mutação própria (cobertos por teste com controle): fencing por tentativa 
 
 ### Executado, não executado, impedido
 
-Executado: o acima. **Não executado:** o worker ligado a `main.rs` e rodando contra o `tick` de produção (o `tick` não é exercitado pelos testes, só `process`/`purge_expired`); dois processos disputando a mesma simulação (a posse é testada por SQL e por gancho de leitura no mesmo processo); 10 000 ativos; NATS (não usado); injeção de conector que falha o teste (**não aplicável**: o motor só toca o banco e o backend de artefatos, e a prova de efeito nulo é o resumo das tabelas e a contagem de leituras); a tela WEB (04-T13). **Impedido:** nada.
+Executado: o acima. **Não executado:** o worker ligado a `main.rs` e rodando no processo real (o `tick` passou a ser exercitado em `tests/policy_simulation_tick.rs`, S4b; o laço `run_worker` e a ligação em `main.rs` não); dois processos disputando a mesma simulação (a posse é testada por SQL e por gancho de leitura no mesmo processo); 10 000 ativos; NATS (não usado); injeção de conector que falha o teste (**não aplicável**: o motor só toca o banco e o backend de artefatos, e a prova de efeito nulo é o resumo das tabelas e a contagem de leituras); a tela WEB (04-T13). **Impedido:** nada.
 
 ### Não provado e dívidas
 
-- **Worker não ligado** (decisão 1) e **sem rodízio estrito com a avaliação** (decisão 11).
-- Se nenhum worker roda, simulações ficam `running` até vencer e **bloqueiam o limite** por até 1 h.
+- **Sem rodízio estrito com a avaliação** (decisão 11). O worker foi ligado em `main.rs` (decisão 1).
+- Se o worker morre, simulações ficam `running` até vencer e **bloqueiam o limite** por até 1 h (sem backend de artefatos a API nem as aceita: S4b).
 - A auditoria `policy.simulated` não leva as contagens agregadas (decisão 6).
 - A simulação não avisa de referências inválidas (decisão 5).
-- Um lote pode produzir até 200 ativos × 200 regras = 40 000 acertos numa só chamada de `progress` (dezenas de MiB de JSON); a conferência do teto no banco varre até 5 000 linhas por regra tocada a cada lote. Sem medição.
+- ~~Um lote pode produzir até 40 000 acertos numa só chamada de `progress`~~ e ~~a conferência do teto varre as linhas já gravadas~~: corrigidos na migração 0221 (seção abaixo).
 - "Já cobertos por outra política" lê os escopos das outras políticas uma vez por página, mas avalia cada ativo contra todos; sem medição em 10 000 ativos.
 - A varredura de segredos é `git_export::scan` (melhor esforço, por linha), como em T2/T3; um segredo que a heurística não conhece vira candidato (o usuário revê, e a publicação varre de novo os valores literais, não os padrões).
 - Os candidatos refletem o estado de **um** ativo (não provam que é o padrão certo); por isso nascem desmarcados.
 - O número de linha de um candidato de diferença é o do texto **filtrado** (sem as linhas voláteis).
 - Perguntas 4 (política em vários escopos: só "cobertos por outra" informativo) e 15/16 seguem como estavam.
+
+## Revisão do Sênior (migração 0221)
+
+Trilha S4b (Pleno), sobre a revisão do Sênior da 04-T4. A 0220 é imutável (checksum): a correção é a `0221_policy_simulation_review.sql`. **O Sênior ainda revisará de novo**; o que está abaixo é o que foi feito e provado, não uma aprovação.
+
+### O que mudou, por achado
+
+| Achado | Correção | Onde |
+|---|---|---|
+| **M1** uma chamada de `progress` sem limite de bytes (lote de 200 ativos × 200 regras = 40 000 acertos, 100-160 MB de JSON) | O worker grava em **partes**: dentro do laço por ativo, quando passam de `FLUSH_HITS` (1 000) acertos ou `FLUSH_BYTES` (4 MiB) de evidência esperando, chama `progress`; cada parte termina num ativo cujos resultados estão **todos** nela (o ponto de retomada), com os contadores desse instante e o delta de ativos avaliados/erros/cobertos desde a última gravação. O corpo vai por `sqlx::types::Json(&[Value])`, sem clonar. O banco recusa uma chamada com mais de 2 000 acertos (`22023`). Cancelamento é honrado em cada parte, não só no fim do lote. | `policy_simulation.rs` (`drive`, `write`, `Kept`), 0221 |
+| **Teto de produto** (decisão do Gerente): 64 MiB de evidência por simulação | `policy_simulations.evidence_bytes` (coluna nova), somada **pelo banco** a partir dos acertos que chegam (`octet_length(evidence::text)`). O worker mede em Rust (`jsonb_text_len`, a mesma medida do `CHECK` de 4 096 B) e, ao passar `MAX_EVIDENCE_TOTAL_BYTES`, para de guardar acertos novos (`full`); a **contagem total continua exata** e a regra diz `truncated: true` (`kept < affected`: não há campo novo, a OpenAPI não mudou). O banco recusa o que passar de 64 MiB **+ 1 MiB de margem** (a medida do worker e a do banco podem diferir em bytes) com `22023`. O `claim` devolve `r_evidence_bytes`: uma simulação retomada continua a conta. | `policy_simulation.rs` (`tally`, `Options.max_evidence_bytes`), 0221 |
+| **M2** `import-reference`: bloco recusado não conta no teto de 200 aceitos e cada bloco compilava o regex `open` (4 MiB de blocos mínimos recusados prendiam as 4 vagas `SLOTS`) | Antes do parser: cada texto de linha passa por `policy::plain(text, MAX_TEXT_CHARS)` (e `len <= 4 × MAX_TEXT_CHARS`) e o `open` escapado por `len <= MAX_PATTERN_BYTES` e sem caractere de controle; recusa conta em `skipped_invalid` **sem parse**. Além disso, no máximo `MAX_PARSE_ATTEMPTS` (= 4 × `MAX_CANDIDATES`) candidatos chegam ao parser; o excedente vai para `omitted`. `Candidates.parse_attempts` expõe a contagem. | `policy_simulation.rs` (`well_formed`, `push`) |
+| **B1** o teto de 5 000 conferia as linhas já gravadas a cada lote | O banco confere **só o que chega**: para cada regra, o `kept` declarado em `p_counts` tem de ser igual ao `kept` guardado em `counts` + os acertos da chamada, e nunca passar de 5 000; regra com acerto e sem contador declarado, ou contador inflado sem acerto, é recusada (`22023`). Não confia no contador do worker e não varre a tabela. | 0221 (`policy_simulation_progress`) |
+| **B2** `policy_simulations_open` e `_expired` listavam simulações de **todas** as organizações para qualquer sessão | Viraram `plpgsql` e recusam sessão de pessoa com `42501` (como as demais rotinas do worker). | 0221 |
+| **B3** `simulate` aceitava sem backend de artefatos (a simulação ficaria `running` 1 h e ocuparia o limite); `tick`/`run_worker` engoliam erro | `simulate` responde `503 artifact_storage_unavailable` (mesmo problema de `read_version`, agora numa função só). `TickReport` ganhou `failed` e `purge_failed` (inclui o passe de purga inteiro que falhou) e `failures()`; `run_worker` escreve em stderr, **só com contagens** (nenhum documento, configuração ou identificador), como `alerts::run_sweeper`. | `policy_simulation_api.rs`, `policy_simulation.rs` |
+| **B4** o teste de efeito nulo não olhava alertas | `alerts` e `alert_events` entraram no resumo de tabelas (`compliance_changes` já estava). | `tests/policy_simulation.rs` (`canonical_snapshot`) |
+| **B8** `read_version` não conferia o que `open_artifact` abriu | Depois de `open_artifact`, `opened.representation` tem de ser `Sanitized` e `opened.asset_id` o ativo pedido; senão `503` e nada é lido (uma linha que aponte para um artefato `raw`/`normalized` ou de outro ativo nunca vira candidato). | `policy_simulation_api.rs` |
+
+Detalhes que a 0221 decide (numéricos, provisórios): lote de escrita de 1 000 acertos / 4 MiB; no máximo 2 000 acertos por chamada; 64 MiB (+1 MiB de margem no banco); 4 × 200 tentativas de parse. `policy_simulation_claim` mudou o tipo de retorno e foi recriado (`DROP` + `CREATE`, com `REVOKE`/`GRANT`); só o worker e os testes a chamam. `policy_simulation_progress` manteve a assinatura (`CREATE OR REPLACE`).
+
+### Provas (executado em 11/11/2026, banco descartável do `tools/verificar.py`, `CARGO_TARGET_DIR=C:/tarantula-target-p2b`, `TARANTULA_TEST_REQUIRE_DB=1`)
+
+| Caso | Teste |
+|---|---|
+| M1: lote de 5 ativos gravado em partes (por acertos e por bytes), a simulação perdida no 3.º ativo deixa 2 ativos e 2 acertos gravados, retomada **depois da última parte** avalia os outros 3 e fecha com contagens exatas (5 violações, `kept` 5, sem dupla contagem, `evidence_bytes` da linha = soma medida pelo banco); **controle**: com os padrões (uma gravação por lote) nada foi gravado | `a_batch_is_written_in_parts_and_a_restart_resumes_after_the_last_part_with_exact_counts` |
+| Teto de evidência no worker: um teto de exatamente 2 acertos guarda 2, um byte a menos guarda 1, contagem exata (4), `truncated`, e a medida do worker é a do banco; **controle**: o teto padrão guarda os 4 | `a_simulation_keeps_evidence_up_to_its_ceiling_and_the_rest_is_truncated_with_exact_counts` |
+| Teto de evidência no banco: 27 chamadas de 600 acertos de 4 089 B (66 241 800 B) aceitas, a 28.ª (passaria de 68 157 440) recusada com `22023` e sem deixar nada | `the_database_refuses_a_simulation_that_passes_its_evidence_ceiling_whatever_the_worker_says` |
+| B1: contador declarado menor ou maior que guardado + chegando, contador inflado de regra sem acerto, acerto de regra não declarada: `22023`; **controle**: o acerto honesto é aceito e só ele fica; o teste antigo dos 5 000 passou a mandar os contadores e a gravar em partes de ≤ 2 000 | `the_database_checks_what_arrives_and_not_the_counter_the_worker_declares`, `the_database_refuses_more_than_five_thousand_hits_of_a_rule_whatever_the_worker_says` |
+| Limite por chamada: 2 001 acertos recusados (válidos em tudo mais), 2 000 aceitos | `a_single_write_carries_at_most_two_thousand_hits` |
+| B2: sessão de administrador da organização **e** do administrador global recusada (`42501`) em `open`, `expired`, `claim`, `scope_assets` e `progress`; **controle**: o sistema lista e a posse é de um só (2.ª tomada de um lease vivo não devolve nada); tentativa velha (7) recusada com `PTS04` em `scope_assets` e `progress`, a tentativa 1 aceita | `the_listings_and_the_claim_of_the_worker_are_the_systems_and_a_stale_attempt_cannot_write` |
+| B3: sem backend `503 artifact_storage_unavailable` e nada gravado; **controle**: a mesma requisição (mesma chave) com backend é `202` e é a única simulação da política | `without_an_artifact_storage_a_simulation_is_not_accepted_and_leaves_nothing` |
+| B3: um passe do worker roda a simulação aberta, remove a vencida, **conta** a simulação que não pôde ser tomada (`failed`) e a vencida que não pôde ser removida (`purge_failed`); **controle**: sem os obstáculos o passe seguinte conclui a simulação e remove a vencida | `tests/policy_simulation_tick.rs` (binário só dele: um passe trabalha em TODAS as simulações abertas do banco) |
+| B8: versão cujo artefato diz ser `normalized`, ou é de outro ativo: `503`, nada lido; **controle**: o artefato correto é lido (antes e depois) | `a_version_that_points_at_another_representation_or_another_asset_is_never_read` |
+| M2: 5 000 blocos mínimos recusados (`a\n \u{200b}\n`) terminam com 0 tentativas de parse e 5 000 em `skipped_invalid`; **controle**: 150 blocos normais, 150 candidatos, 150 tentativas; misto: 200 candidatos, 200 tentativas, 100 em `omitted`; linha longa demais, cabeçalho longo demais e caractere de controle recusados sem parser; controle: linha e cabeçalho do tamanho máximo entram | `a_hostile_reference_of_minimal_refused_blocks_…`, `a_line_or_a_header_the_document_cannot_hold_…` |
+
+Saída literal (ver "Executado" abaixo para o comando completo). Medição (`#[ignore]`, `--ignored --nocapture`, perfil `dev`, só o trecho puro): `perf: 4194302 bytes, 599186 refused, 0 parse attempts, 4.746719s`; a medição anterior da 04-T4 (palavras distintas) segue em `1.399s`. **Sem a prefiltragem** o mesmo pior caso compilaria um regex por bloco (599 186 compilações); a linha de base não foi medida.
+
+### Mutações (8; uma por vez, `--suites policy_simulation,policy_simulation_tick`, restauração conferida por sha256 do arquivo)
+
+| # | Mutação | Resultado |
+|---|---|---|
+| 1 | nunca gravar no meio do lote (`Kept::due` falso) | morta (`a_batch_is_written_in_parts…`) |
+| 2 | sem o teto de evidência no worker | morta (`a_simulation_keeps_evidence_up_to_its_ceiling…`) |
+| 3 | sem a conferência por regra no banco (`WHERE false`) | morta (2 testes: B1 e o dos 5 000) |
+| 4 | sem o teto de 64 MiB no banco | morta (`the_database_refuses_a_simulation_that_passes…`) |
+| 5 | `open`/`expired` sem a recusa de pessoa | morta (`the_listings_and_the_claim_of_the_worker…`) |
+| 6 | sem a prefiltragem `well_formed` | morta (2 testes; também o clippy por código morto) |
+| 7 | sem a conferência de representação/ativo em `read_version` | morta (`a_version_that_points_at_another…`; o clippy também acusa o `import` não usado) |
+| 8 | `simulate` aceita sem backend | morta (`without_an_artifact_storage…`) |
+
+**Sem mutação própria (cobertos por teste, não mutados):** a contagem do `tick` (`failed`/`purge_failed`), o limite de 2 000 acertos por chamada, o limite `MAX_PARSE_ATTEMPTS`. Este último é **defesa em profundidade que a entrada não alcança hoje**: com a prefiltragem, o que chega ao parser só seria recusado pela camada (b) (`scan_secrets` do documento) e não construí entrada que a alcance depois da varredura da linha crua; os testes afirmam `parse_attempts <= MAX_PARSE_ATTEMPTS`, mas nenhum faz o teto morder.
+
+### Não provado e dívidas (sem implementar nesta trilha)
+
+- **B6** o predicado de escopo (`compliance_in_scope(...)` sobre tags, ativo, site e modelo, mais `deleted_at IS NULL AND status <> 'decommissioned'`) está **triplicado** (0210, 0211, 0220): extrair uma função comum numa migração futura, com teste que prove a equivalência.
+- **B7** o corpo de um bloco com mais de 50 linhas é cortado (`LINES_PER_RULE`) **sem contagem**, e mais de 128 candidatos de bloco estouram `MAX_REGEXES` do documento quando o usuário os põe todos no rascunho: avisar na tela 04-T13 (a rota devolve o que é válido isoladamente, não a soma).
+- **Fila única entre organizações**: o worker percorre `policy_simulations_open(100)` em ordem de criação, sem equidade entre organizações; uma organização com muitas simulações grandes atrasa as outras. Sem medição.
+- O `tick` roda sobre o banco inteiro: com `nextest` (processo por teste) o binário `policy_simulation_tick` precisa entrar num grupo serial de `.config/nextest.toml` (arquivo que não é desta trilha). Sob `cargo test` o binário roda sozinho e não concorre com os outros.
+- A margem de 1 MiB entre a medida do worker e a do banco foi escolhida, não medida; nenhuma diferença foi observada (o teste de teto exige igualdade exata dos dois).
+- Não medido: simulação com milhares de ativos e 64 MiB gravados de verdade pelo worker (a prova do teto no banco usa 27 chamadas geradas no SQL, não o laço completo).
+
+### Executado, não executado, impedido (S4b)
+
+- **Executado (11/11/2026, `CARGO_TARGET_DIR=C:/tarantula-target-p2b`, banco descartável do `tools/verificar.py`, `TARANTULA_TEST_REQUIRE_DB=1`):**
+  - `python -X utf8 tools/verificar.py run --suites authorization_matrix,policy_simulation,policy_simulation_tick,migrations_checksums,audit_read` (depois de todas as edições): `RESUMO: VERDE | passou 68, falhou 0, ignorado 2 | puladas 0 em 0 suíte(s) | impedidas 0 | 71s` (os 2 ignorados são as medições `#[ignore]`; fmt e `clippy -D warnings` do SERVER verdes).
+  - `python -X utf8 tools/verificar.py run --afetados` (antes da correção do teste do `tick` e da matriz; fmt, clippy, `server/lib`, 71 suítes do SERVER, `agent`): `RESUMO: FALHOU | passou 1237, falhou 3, ignorado 2 | puladas 2 em 2 suíte(s) | impedidas 0 | 1169s`. As 3 falhas: (1) `server/lib audit_read::tests::detail_keys_are_sorted_and_unique` (`"since_unix_seconds" must come before "simulation_id"`): **anterior a esta trilha** (`audit_read.rs` não foi tocado; o teste falha na base da integração: a lista `DETAIL_KEYS` perdeu a ordem); **não corrigido aqui** (arquivo alheio); (2) `authorization_matrix`: 8 células de `simulate` passaram a `503` porque o app da matriz não tinha backend de artefatos: corrigido dando-lhe um backend vazio (`tests/authorization_matrix.rs`, **fora da lista da trilha, edição mínima e necessária**; o Gerente pode refazê-la); (3) `policy_simulation_tick`: bug do **meu teste** (a função do gatilho de teste devolvia `OLD` num `BEFORE UPDATE`, desfazendo em silêncio todo `UPDATE`, inclusive o que segura as simulações alheias): corrigido, e o teste segura as simulações de outras suítes antes do passe. As 2 puladas são as de sempre (`TARANTULA_TEST_SMALL_VOLUME` e `agent/schedule_e2e`).
+  - `python -X utf8 Tarantula-SERVER/tools/openapi_lint.py`: `119 caminhos, 169 operações, 20 regras; Resumo: 0 violação(ões)` (a OpenAPI **não** foi alterada).
+- **Não executado:** `--afetados` completo **depois** das últimas edições de teste (só as suítes acima; as demais não dependem do que mudou depois); `--nextest`; o laço `run_worker` e a ligação em `main.rs`; nenhuma carga real de 64 MiB pelo worker.
+- **Impedido:** nada.
+- **Para o Gerente:** (a) `protocol/admin.openapi.yaml` (`simulatePolicy`) deveria listar `503 artifact_storage_unavailable` (não é arquivo desta trilha); (b) `audit_read.rs`: reordenar `DETAIL_KEYS`; (c) com `nextest`, `policy_simulation_tick` entra em `db-serial` (`.config/nextest.toml`).

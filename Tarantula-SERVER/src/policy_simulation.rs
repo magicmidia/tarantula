@@ -10,10 +10,13 @@
 //!   a slow asset could corrupt, and it is cancelled between batches of [`BATCH`] assets.
 //! * **Worker.** The API only asks ([`crate::policy_simulation_api`]); [`tick`] / [`run_worker`] claim the open
 //!   simulations, walk the scope in batches (one transaction per asset, a lease renewed after each, fenced by
-//!   the attempt that claimed it) and write each batch, with its hits and counters, in ONE routine call.
-//!   Counters are exact whatever the ceiling; at most [`MAX_HITS_PER_RULE`] hits per rule are kept
-//!   (`kept < violation + insufficient_data + error` is `truncated`). The scope is the one of the document
-//!   that was asked about (a copy), never the policy's current one.
+//!   the attempt that claimed it) and write the hits and counters in PARTS: one routine call per batch, and
+//!   one more whenever more than [`FLUSH_HITS`] hits or [`FLUSH_BYTES`] of evidence wait (a batch of 200
+//!   assets x 200 rules would be 40 000 hits), each part ending at an asset whose results are all in it (the
+//!   resume point). Counters are exact whatever the ceilings; at most [`MAX_HITS_PER_RULE`] hits per rule and
+//!   [`MAX_EVIDENCE_TOTAL_BYTES`] of evidence per simulation are kept (`kept < violation + insufficient_data +
+//!   error` is `truncated`). The scope is the one of the document that was asked about (a copy), never the
+//!   policy's current one.
 //! * **Expiry.** A simulation lives one hour; [`purge_expired`] removes the expired ones ITEM BY ITEM (one that
 //!   fails does not stop the others), hits included (cascade).
 //! * **Parse errors.** A document that does not parse as a whole fails the simulation (`failed`,
@@ -25,7 +28,10 @@
 //!   `exact` text, blocks as `block_present` whose `open` is the header ESCAPED whole (no metacharacter of the
 //!   device is ever a pattern), `selected: false`, at most [`MAX_CANDIDATES`]. Text of the device is DATA: it
 //!   is never a regular expression, a correction or a parameter. A line the secret scan finds suspicious, and
-//!   a line the model marks volatile, never become a candidate (they are counted, not shown).
+//!   a line the model marks volatile, never become a candidate (they are counted, not shown). The work is
+//!   bounded whatever the input: a rule the document cannot hold (a line `policy::plain` refuses, a header too
+//!   long for a pattern) is refused BEFORE the parser compiles anything, and at most [`MAX_PARSE_ATTEMPTS`]
+//!   candidates reach the parser.
 
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -38,9 +44,9 @@ use serde_json::{Map, Value, json};
 use sqlx::{PgPool, Postgres, Transaction};
 use tarantula_contracts::{
     evaluation::{Compiled, REDACTED_LINE, RuleResult, jsonb_text_len, severity_str},
-    policy::{self, Parsed},
+    policy::{self, MAX_TEXT_CHARS, Parsed},
 };
-use tarantula_device_model::pattern;
+use tarantula_device_model::{limits::MAX_PATTERN_BYTES, pattern};
 use tokio::sync::watch;
 
 use crate::{
@@ -59,7 +65,17 @@ pub const MAX_HITS_PER_RULE: u64 = 5_000;
 pub const MAX_EVIDENCE_LINES: usize = 5;
 /// The evidence of a hit never exceeds what the CHECK of the table accepts (4 096), with margin.
 const MAX_EVIDENCE_BYTES: usize = 4_000;
+/// Evidence kept by ONE simulation (product ceiling): past it no new hit is kept, `truncated` says so and the
+/// counters stay exact. The database refuses more than this plus 1 MiB of margin (`0221`).
+pub const MAX_EVIDENCE_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+/// A write of hits ("progress") is made when more than this many hits, or this many bytes of evidence, are
+/// waiting: the call never carries the 40 000 hits a whole batch can produce.
+pub const FLUSH_HITS: usize = 1_000;
+pub const FLUSH_BYTES: usize = 4 * 1024 * 1024;
 pub const MAX_CANDIDATES: usize = 200;
+/// Candidates that reached the parser, at most (refused ones included): the parser compiles a pattern, so the
+/// work of an import is bounded whatever the input looks like.
+pub const MAX_PARSE_ATTEMPTS: usize = 4 * MAX_CANDIDATES;
 /// Lines of a candidate rule (the limit of a `lines` list in the document).
 const LINES_PER_RULE: usize = 50;
 const EXPIRED_PER_PASS: i32 = 200;
@@ -121,6 +137,11 @@ pub struct Options {
     /// Hits kept per rule; the database refuses more than [`MAX_HITS_PER_RULE`] whatever this says (a test
     /// lowers it to reach the ceiling with a few assets).
     pub max_hits_per_rule: u64,
+    /// Evidence kept per simulation; the database refuses more than [`MAX_EVIDENCE_TOTAL_BYTES`] (+ margin).
+    pub max_evidence_bytes: u64,
+    /// A write is made when more than this many hits, or bytes of evidence, are waiting.
+    pub flush_hits: usize,
+    pub flush_bytes: usize,
 }
 
 impl Default for Options {
@@ -129,6 +150,9 @@ impl Default for Options {
             batch: BATCH,
             lease_seconds: LEASE_SECONDS,
             max_hits_per_rule: MAX_HITS_PER_RULE,
+            max_evidence_bytes: MAX_EVIDENCE_TOTAL_BYTES,
+            flush_hits: FLUSH_HITS,
+            flush_bytes: FLUSH_BYTES,
         }
     }
 }
@@ -236,13 +260,31 @@ pub fn hit_evidence(result: &RuleResult) -> Value {
     }
 }
 
-/// Adds the results of ONE asset to the counters and, while the ceiling allows, to the hits of the batch.
+/// The hits that wait for the next write, and how much evidence the simulation keeps in all.
+#[derive(Default)]
+struct Kept {
+    pending: Vec<Value>,
+    pending_bytes: usize,
+    /// Evidence of every hit kept so far (also the ones already written, and the ones of a previous attempt).
+    evidence_bytes: u64,
+    /// The ceiling of evidence was reached: no new hit is kept (the counters go on).
+    full: bool,
+}
+
+impl Kept {
+    fn due(&self, options: &Options) -> bool {
+        self.pending.len() > options.flush_hits || self.pending_bytes > options.flush_bytes
+    }
+}
+
+/// Adds the results of ONE asset to the counters and, while the ceilings allow (hits per rule, evidence per
+/// simulation), to the hits waiting for the next write. What is not kept is still counted.
 fn tally(
     counts: &mut BTreeMap<String, RuleCounts>,
-    hits: &mut Vec<Value>,
+    kept: &mut Kept,
     asset_id: &str,
     results: &[RuleResult],
-    ceiling: u64,
+    options: &Options,
 ) {
     for result in results {
         let entry = counts.entry(result.rule_id.clone()).or_default();
@@ -254,19 +296,31 @@ fn tally(
             "insufficient_data" => entry.insufficient_data += 1,
             _ => entry.error += 1,
         }
-        if matches!(outcome, "violation" | "insufficient_data" | "error")
-            && entry.kept < ceiling.min(MAX_HITS_PER_RULE)
+        if !matches!(outcome, "violation" | "insufficient_data" | "error")
+            || kept.full
+            || entry.kept >= options.max_hits_per_rule.min(MAX_HITS_PER_RULE)
         {
-            entry.kept += 1;
-            hits.push(json!({
-                "rule_id": result.rule_id,
-                "asset_id": asset_id,
-                "outcome": outcome,
-                "severity": severity_str(result.severity),
-                "reason": result.reason,
-                "evidence": hit_evidence(result),
-            }));
+            continue;
         }
+        let evidence = hit_evidence(result);
+        let size = jsonb_text_len(&evidence);
+        if kept.evidence_bytes + size as u64
+            > options.max_evidence_bytes.min(MAX_EVIDENCE_TOTAL_BYTES)
+        {
+            kept.full = true;
+            continue;
+        }
+        entry.kept += 1;
+        kept.evidence_bytes += size as u64;
+        kept.pending_bytes += size;
+        kept.pending.push(json!({
+            "rule_id": result.rule_id,
+            "asset_id": asset_id,
+            "outcome": outcome,
+            "severity": severity_str(result.severity),
+            "reason": result.reason,
+            "evidence": evidence,
+        }));
     }
 }
 
@@ -300,7 +354,7 @@ struct Job<'a> {
     options: &'a Options,
 }
 
-type Claimed = (String, i64, Vec<u8>, Option<String>, i32, Value);
+type Claimed = (String, i64, Vec<u8>, Option<String>, i32, Value, i64);
 
 /// Runs one simulation to its end (or until a cancellation, a lost lease or its expiry).
 pub async fn process(
@@ -312,7 +366,7 @@ pub async fn process(
 ) -> Result<Outcome, SimulationError> {
     let mut transaction = organization_transaction(pool, organization_id).await?;
     let claimed: Option<Claimed> = sqlx::query_as(
-        "SELECT r_policy_id,r_revision,r_document,r_resume_after,r_attempts,r_counts FROM tarantula.policy_simulation_claim($1,$2,$3)",
+        "SELECT r_policy_id,r_revision,r_document,r_resume_after,r_attempts,r_counts,r_evidence_bytes FROM tarantula.policy_simulation_claim($1,$2,$3)",
     )
     .bind(organization_id)
     .bind(id)
@@ -324,7 +378,9 @@ pub async fn process(
         .commit()
         .await
         .map_err(|error| map_database(&error))?;
-    let Some((policy_id, revision, document, resume_after, attempt, counts)) = claimed else {
+    let Some((policy_id, revision, document, resume_after, attempt, counts, evidence_bytes)) =
+        claimed
+    else {
         return Ok(Outcome::NotRun);
     };
     let job = Job {
@@ -335,22 +391,33 @@ pub async fn process(
         attempt,
         options,
     };
-    match drive(&job, &policy_id, revision, &document, resume_after, counts).await {
+    let start = Start {
+        policy_id: &policy_id,
+        revision,
+        document: &document,
+        resume_after,
+        counts_json: counts,
+        evidence_bytes: u64::try_from(evidence_bytes).unwrap_or(0),
+    };
+    match drive(&job, start).await {
         Err(SimulationError::Lost) => Ok(Outcome::Lost),
         Err(SimulationError::Gone) => Ok(Outcome::Gone),
         other => other,
     }
 }
 
-async fn drive(
-    job: &Job<'_>,
-    policy_id: &str,
+/// What a claim hands the worker.
+struct Start<'a> {
+    policy_id: &'a str,
     revision: i64,
-    document: &[u8],
+    document: &'a [u8],
     resume_after: Option<String>,
     counts_json: Value,
-) -> Result<Outcome, SimulationError> {
-    let (parsed, issues) = match parse_tolerant(document) {
+    evidence_bytes: u64,
+}
+
+async fn drive(job: &Job<'_>, start: Start<'_>) -> Result<Outcome, SimulationError> {
+    let (parsed, issues) = match parse_tolerant(start.document) {
         Ok(parsed) => parsed,
         Err(code) => {
             let issues = [Issue {
@@ -363,8 +430,12 @@ async fn drive(
     };
     let compiled = Arc::new(Compiled::new(parsed.policy, parsed.sha256));
     let mut counts: BTreeMap<String, RuleCounts> =
-        serde_json::from_value(counts_json).unwrap_or_default();
-    let mut after = resume_after;
+        serde_json::from_value(start.counts_json).unwrap_or_default();
+    let mut after = start.resume_after;
+    let mut kept = Kept {
+        evidence_bytes: start.evidence_bytes,
+        ..Kept::default()
+    };
     // The rules are listed from the start (with zeros), also for an empty scope.
     if counts.is_empty() {
         for rule in &compiled.policy().rules {
@@ -375,6 +446,7 @@ async fn drive(
             return Ok(Outcome::Cancelled);
         }
     }
+    let (policy_id, revision) = (start.policy_id, start.revision);
     let (mut evaluated, mut errored) = (0_i64, 0_i64);
     loop {
         // Same semaphore as the evaluation of production: a simulation waits its turn in the same queue.
@@ -390,8 +462,8 @@ async fn drive(
         read.rollback()
             .await
             .map_err(|error| map_database(&error))?;
-        let (mut batch_evaluated, mut batch_errored, mut batch_covered) = (0_i32, 0_i32, 0_i32);
-        let mut hits = Vec::new();
+        // `(evaluated, errored, covered)` since the last write.
+        let mut since = (0_i32, 0_i32, 0_i32);
         for (asset_id, covered) in &page {
             let mut transaction = organization_transaction(job.pool, job.organization_id).await?;
             let computed = evaluation::compute_for(
@@ -409,40 +481,52 @@ async fn drive(
             let _ = transaction.rollback().await;
             match computed {
                 Ok(results) => {
-                    tally(
-                        &mut counts,
-                        &mut hits,
-                        asset_id,
-                        &results,
-                        job.options.max_hits_per_rule,
-                    );
-                    batch_evaluated += 1;
+                    tally(&mut counts, &mut kept, asset_id, &results, job.options);
+                    since.0 += 1;
+                    evaluated += 1;
                 }
                 Err(EvaluationError::Context) => return Err(SimulationError::Context),
                 // One asset that cannot be judged is counted, never hidden, and the others go on.
-                Err(_) => batch_errored += 1,
+                Err(_) => {
+                    since.1 += 1;
+                    errored += 1;
+                }
             }
-            batch_covered += i32::from(*covered);
+            since.2 += i32::from(*covered);
             after = Some(asset_id.clone());
             renew(job).await?;
+            // A batch can hold 200 assets x 200 rules of evidence: it is written in parts, each ending at an
+            // asset whose results are ALL in it (the resume point), never with an unbounded call.
+            if kept.due(job.options)
+                && !write(job, after.as_deref(), &mut since, &counts, &mut kept).await?
+            {
+                finish(job, "cancelled", None, &issues).await?;
+                return Ok(Outcome::Cancelled);
+            }
         }
-        evaluated += i64::from(batch_evaluated);
-        errored += i64::from(batch_errored);
-        let go_on = progress(
-            job,
-            after.as_deref(),
-            (batch_evaluated, batch_errored, batch_covered),
-            &counts,
-            &hits,
-        )
-        .await?;
-        if !go_on {
+        if !write(job, after.as_deref(), &mut since, &counts, &mut kept).await? {
             finish(job, "cancelled", None, &issues).await?;
             return Ok(Outcome::Cancelled);
         }
     }
     finish(job, "completed", None, &issues).await?;
     Ok(Outcome::Completed { evaluated, errored })
+}
+
+/// Writes what waits (hits and the counters since the last write) and starts the next part. `false`: a
+/// cancellation was asked.
+async fn write(
+    job: &Job<'_>,
+    after: Option<&str>,
+    since: &mut (i32, i32, i32),
+    counts: &BTreeMap<String, RuleCounts>,
+    kept: &mut Kept,
+) -> Result<bool, SimulationError> {
+    let go_on = progress(job, after, *since, counts, &kept.pending).await?;
+    *since = (0, 0, 0);
+    kept.pending.clear();
+    kept.pending_bytes = 0;
+    Ok(go_on)
 }
 
 async fn scope_page(
@@ -505,7 +589,7 @@ async fn progress(
     .bind(batch.1)
     .bind(batch.2)
     .bind(serde_json::to_value(counts).unwrap_or(Value::Null))
-    .bind(Value::Array(hits.to_vec()))
+    .bind(sqlx::types::Json(hits))
     .bind(job.options.lease_seconds)
     .fetch_one(&mut *transaction)
     .await
@@ -578,13 +662,25 @@ pub async fn purge_expired(pool: &PgPool) -> Result<(usize, usize), SimulationEr
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct TickReport {
+    /// Simulations the pass worked on (run, found held, final or gone: no error).
     pub simulations: usize,
+    /// Simulations whose pass ended in an error (the database, the context): they stay as they are and are
+    /// tried again when their lease runs out.
+    pub failed: usize,
     pub purged: usize,
+    /// Expired simulations that could not be removed, plus one when the whole purge pass failed.
     pub purge_failed: usize,
 }
 
+impl TickReport {
+    pub fn failures(&self) -> usize {
+        self.failed + self.purge_failed
+    }
+}
+
 /// One pass of the worker: the open simulations, then the expired ones. A simulation that fails stays as it
-/// is (its lease runs out and it is tried again, up to three times, then it fails visibly).
+/// is (its lease runs out and it is tried again, up to three times, then it fails visibly) and is COUNTED in
+/// the report; so is a purge pass that failed.
 pub async fn tick(
     pool: &PgPool,
     backend: &Arc<dyn ArtifactBackend>,
@@ -595,24 +691,26 @@ pub async fn tick(
             .fetch_all(pool)
             .await
             .map_err(|error| map_database(&error))?;
-    let mut simulations = 0;
+    let mut report = TickReport::default();
     for (organization_id, id) in open {
-        if process(pool, backend, &organization_id, &id, options)
-            .await
-            .is_ok()
-        {
-            simulations += 1;
+        match process(pool, backend, &organization_id, &id, options).await {
+            Ok(_) => report.simulations += 1,
+            Err(_) => report.failed += 1,
         }
     }
-    let (purged, purge_failed) = purge_expired(pool).await.unwrap_or((0, 0));
-    Ok(TickReport {
-        simulations,
-        purged,
-        purge_failed,
-    })
+    match purge_expired(pool).await {
+        Ok((purged, failed)) => {
+            report.purged = purged;
+            report.purge_failed = failed;
+        }
+        Err(_) => report.purge_failed = 1,
+    }
+    Ok(report)
 }
 
-/// The worker loop: a pass every `interval` until `shutdown` turns true (started by `main.rs`).
+/// The worker loop: a pass every `interval` until `shutdown` turns true (started by `main.rs`). A pass that
+/// failed in part, or could not even list the work, is said on stderr with COUNTS only (never a document, a
+/// configuration or an identifier), the way the other loops do.
 pub async fn run_worker(
     pool: PgPool,
     backend: Arc<dyn ArtifactBackend>,
@@ -624,7 +722,16 @@ pub async fn run_worker(
         if *shutdown.borrow() {
             return;
         }
-        let _ = tick(&pool, &backend, &options).await;
+        match tick(&pool, &backend, &options).await {
+            Ok(report) if report.failures() == 0 => {}
+            Ok(report) => eprintln!(
+                "Policy simulation pass: {} simulation(s) failed and {} expired one(s) could not be removed; the next pass tries again.",
+                report.failed, report.purge_failed
+            ),
+            Err(_) => eprintln!(
+                "Policy simulation pass could not list the open simulations; the next pass tries again."
+            ),
+        }
         tokio::select! {
             () = tokio::time::sleep(interval) => {}
             changed = shutdown.changed() => {
@@ -651,8 +758,11 @@ pub struct Candidates {
     pub skipped_sensitive: usize,
     /// Lines the model marks volatile (clocks, counters).
     pub skipped_volatile: usize,
-    /// Lines that cannot be a rule of the document (too long, a character the document refuses).
+    /// Lines that cannot be a rule of the document (too long, a character the document refuses): refused
+    /// BEFORE the parser, so they cost no pattern compilation.
     pub skipped_invalid: usize,
+    /// Candidates that reached the parser (at most [`MAX_PARSE_ATTEMPTS`]; past it they are `omitted`).
+    pub parse_attempts: usize,
 }
 
 /// A rule the person may put in the draft. `selected` is always false.
@@ -850,13 +960,36 @@ enum Rejected {
     Invalid,
 }
 
+/// What the parser would refuse about a rule of ours without compiling anything: a text the document does not
+/// show (`plain`: control, direction or invisible characters, or too long) and a pattern that is too long or
+/// has a control character. Checked first, so a hostile configuration of minimal refused blocks costs a scan
+/// and not a regex compilation each.
+fn well_formed(rule: &Value) -> bool {
+    let mut texts = ["lines", "contains"]
+        .into_iter()
+        .filter_map(|key| rule[key].as_array())
+        .flatten();
+    texts.all(|line| {
+        line["text"].as_str().is_some_and(|text| {
+            text.len() <= MAX_TEXT_CHARS * 4 && policy::plain(text, MAX_TEXT_CHARS)
+        })
+    }) && rule["open"]
+        .as_str()
+        .is_none_or(|open| open.len() <= MAX_PATTERN_BYTES && !open.chars().any(char::is_control))
+}
+
 /// Puts a rule in the result: refused when it is not a rule of the document or looks like a secret, counted
-/// as omitted past the ceiling.
+/// as omitted past the ceiling of candidates or of attempts at the parser.
 fn push(out: &mut Candidates, line: usize, rule: Value) {
-    if out.candidates.len() >= MAX_CANDIDATES {
+    if out.candidates.len() >= MAX_CANDIDATES || out.parse_attempts >= MAX_PARSE_ATTEMPTS {
         out.omitted += 1;
         return;
     }
+    if !well_formed(&rule) {
+        out.skipped_invalid += 1;
+        return;
+    }
+    out.parse_attempts += 1;
     match parses_as_rule(&rule) {
         Ok(()) => out.candidates.push(Candidate { line, rule }),
         Err(Rejected::Sensitive) => out.skipped_sensitive += 1,
