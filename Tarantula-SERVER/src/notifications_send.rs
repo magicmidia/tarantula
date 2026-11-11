@@ -121,7 +121,7 @@ impl Transport {
         }
     }
 
-    fn tls_config(&self) -> Result<ClientConfig, SendFailure> {
+    pub(crate) fn tls_config(&self) -> Result<ClientConfig, SendFailure> {
         let mut roots = RootCertStore::empty();
         roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
         for der in &self.extra_roots {
@@ -327,7 +327,7 @@ impl Transport {
     }
 }
 
-async fn connect_any(addresses: &[SocketAddr]) -> Result<TcpStream, SendFailure> {
+pub(crate) async fn connect_any(addresses: &[SocketAddr]) -> Result<TcpStream, SendFailure> {
     for address in addresses {
         if let Ok(stream) = TcpStream::connect(address).await {
             return Ok(stream);
