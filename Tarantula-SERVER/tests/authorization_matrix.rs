@@ -111,6 +111,11 @@ fn allowed(role: Role, capability: Capability) -> bool {
         // equipment); the settings of the types and thresholds are the administrators'.
         AssetCreate | AssetUpdate | AlertAcknowledge => role != Reader,
         AlertConfigManage => administrator,
+        // 04-T5: every member reads the changes; the settings of writing, the cancelling of other people's
+        // changes, the decision about an uncertain one and the release of a cycle block are administrators'
+        // (acts, not grants: `change.apply` below is the grant).
+        ChangeRead => true,
+        ChangeManage | WritePolicyManage | AutomationManage => administrator,
         AssetDelete | AssetRestore => administrator || role == OperatorGranted,
         // Tags and site are what grants are scoped by, and the recycle bin lists everybody's
         // deletions: administrators only, whatever grants an operator holds.
@@ -446,6 +451,11 @@ enum Endpoint {
     GetPolicySimulation,
     ListSimulationAffected,
     CancelPolicySimulation,
+    /// 04-T5: the changes to equipment. Every member reads the list; the settings of writing are the
+    /// administrators'. (Preview, request, confirm, cancel, resolve and the release of a cycle block need real
+    /// changes, grants and TOTP: `changes.rs` and `changes_guard.rs` prove them role by role.)
+    ListChanges,
+    GetChangeSettings,
 }
 
 const ENDPOINTS: &[Endpoint] = &[
@@ -460,6 +470,8 @@ const ENDPOINTS: &[Endpoint] = &[
     Endpoint::GetPolicySimulation,
     Endpoint::ListSimulationAffected,
     Endpoint::CancelPolicySimulation,
+    Endpoint::ListChanges,
+    Endpoint::GetChangeSettings,
     Endpoint::ListAssetCompliance,
     Endpoint::ListPolicyResults,
     Endpoint::GetComplianceSummary,
@@ -596,7 +608,15 @@ const COVERED_ELSEWHERE: &[(Capability, &str)] = &[
     ),
     (
         Capability::ChangeApply,
-        "no HTTP route yet; decision proved in operations_require_grant.rs and operator_grants.rs",
+        "preview, request and confirm need a model, a base version and TOTP: changes.rs, role by role, and operations_require_grant.rs",
+    ),
+    (
+        Capability::ChangeManage,
+        "cancelling somebody else's change and resolving an uncertain one need real changes and TOTP: changes.rs and changes_guard.rs",
+    ),
+    (
+        Capability::AutomationManage,
+        "releasing a cycle block needs a block raised by the system: changes_guard.rs, role by role",
     ),
     (
         Capability::ProblemReportReadAll,
@@ -708,6 +728,8 @@ impl Endpoint {
                 Capability::AlertAcknowledge
             }
             Self::GetAlertSettings | Self::PutAlertSettings => Capability::AlertConfigManage,
+            Self::ListChanges => Capability::ChangeRead,
+            Self::GetChangeSettings => Capability::WritePolicyManage,
             Self::CreatePolicy
             | Self::SavePolicyDraft
             | Self::RestorePolicyDraft
@@ -1643,6 +1665,18 @@ async fn call_for(
         Endpoint::GetAlertSettings => Call {
             method: "GET",
             uri: format!("{base}/alert-settings"),
+            headers: vec![],
+            body: Value::Null,
+        },
+        Endpoint::ListChanges => Call {
+            method: "GET",
+            uri: format!("{base}/changes"),
+            headers: vec![],
+            body: Value::Null,
+        },
+        Endpoint::GetChangeSettings => Call {
+            method: "GET",
+            uri: format!("{base}/change-settings"),
             headers: vec![],
             body: Value::Null,
         },

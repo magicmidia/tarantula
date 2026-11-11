@@ -549,7 +549,7 @@ pub struct JobPoll {
     #[prost(uint32, tag = "2")]
     pub capacity: u32,
 }
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct JobAssignment {
     #[prost(string, tag = "1")]
     pub job_id: ::prost::alloc::string::String,
@@ -581,9 +581,36 @@ pub struct JobAssignment {
     /// REST only: hex SHA-256 of the device certificate that anchors the trust.
     #[prost(string, tag = "12")]
     pub rest_tls_sha256: ::prost::alloc::string::String,
-    /// config.collect (empty means the same) or facts.collect (03-T14).
+    /// config.collect (empty means the same), facts.collect (03-T14) or change.apply (04-T5).
     #[prost(string, tag = "13")]
     pub kind: ::prost::alloc::string::String,
+    /// change.apply only (04-T5, additive; the executor is 04-T6). `flow` is empty: the model of the job holds the
+    /// actions. The AGENT renders each step from the model it verified (only declared `{{param}}`, only a value the
+    /// type accepts), compares the digest of the commands with the one in the signed authorization and refuses if
+    /// they differ. Never a command, never a secret.
+    #[prost(string, tag = "14")]
+    pub change_id: ::prost::alloc::string::String,
+    /// 1 to 20, in the order they run.
+    #[prost(message, repeated, tag = "15")]
+    pub change_steps: ::prost::alloc::vec::Vec<ChangeStep>,
+    /// The signed WriteAuthorization envelope (04-T7). Empty: not handed out (the SERVER does not dispatch without it).
+    #[prost(bytes = "vec", tag = "16")]
+    pub write_authorization: ::prost::alloc::vec::Vec<u8>,
+}
+/// One step of a change: an action published in the model and the literal value of each of its parameters.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct ChangeStep {
+    #[prost(string, tag = "1")]
+    pub action: ::prost::alloc::string::String,
+    #[prost(message, repeated, tag = "2")]
+    pub params: ::prost::alloc::vec::Vec<ChangeParam>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct ChangeParam {
+    #[prost(string, tag = "1")]
+    pub name: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub value: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct JobOffer {

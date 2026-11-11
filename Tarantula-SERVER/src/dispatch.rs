@@ -27,6 +27,11 @@
 //!   execution the job had, may close a job the supervisor made uncertain while it was away (tickets,
 //!   renewal answered "no lease", `finish`); nothing runs again. **A refused report closes the job**
 //!   (M6): `failed`/`report_rejected`. A run has a ceiling (`max_collection_job_seconds`).
+//! * **The job of a change** (`kind = change.apply`, 04-T5) is the exception to all of the above that could repeat a
+//!   write: it is handed out ONCE (never again by a lease, nor by the supervisor), only for a prepared change that
+//!   has its signed authorization; the AGENT that may have written offline is never closed by a lease; its report
+//!   (`TARANTULA_AGENT_CHANGE_RESULT_V1`) closes the change and the job in one transaction and a late one is
+//!   welcome. The generic supervisor leaves these jobs to `changes::advance`.
 //! * **The TLS anchor of a REST asset** is the asset's (`rest_trust`), handed out only while it is
 //!   approved for the address the asset has; the request carries neither anchor nor port.
 //! * **A clock behind** (`observed_skewed`): the AGENT's instant is trusted only if it is not earlier
@@ -46,6 +51,7 @@ use zeroize::Zeroizing;
 
 use crate::{
     artifact_service::ArtifactConfig,
+    changes,
     config_ingest::{self, CollectionReport, CollectionResult, IngestError},
     jobs::{self, Granted, JobError, Lease, State},
     schedules,
@@ -100,6 +106,11 @@ pub struct Assignment {
     /// `config.collect` or `facts.collect` (03-T14): what the flow is for, so the AGENT checks the
     /// capability of the flow it was given.
     pub kind: String,
+    /// `change.apply` only (04-T5): the change, its steps (action and literal parameters, never a command) and the
+    /// signed authorization the AGENT verifies before it writes (04-T7 fills it; empty for any other kind).
+    pub change_id: String,
+    pub steps: Vec<(String, Vec<(String, String)>)>,
+    pub write_authorization: Vec<u8>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -229,6 +240,71 @@ async fn late_eligible(
     .unwrap_or(false)
 }
 
+/// Whether `job_id` is the job of a change (04-T5) of this organization.
+async fn is_change_job(
+    transaction: &mut Transaction<'_, Postgres>,
+    organization_id: &str,
+    job_id: &str,
+) -> bool {
+    sqlx::query_scalar::<_, bool>(
+        "SELECT EXISTS(SELECT 1 FROM tarantula.jobs WHERE organization_id=$1 AND id=$2 AND kind='change.apply')",
+    )
+    .bind(organization_id)
+    .bind(job_id)
+    .fetch_one(&mut **transaction)
+    .await
+    .unwrap_or(false)
+}
+
+type ChangeAssignment = (String, Vec<(String, Vec<(String, String)>)>, Vec<u8>);
+
+/// The change, the steps and the signed authorization of a change job being handed out. `None`: the payload is
+/// not what `changes` writes, or the authorization is missing (the job is then not handed out at all).
+async fn change_assignment(
+    transaction: &mut Transaction<'_, Postgres>,
+    organization_id: &str,
+    job_id: &str,
+    payload: &Value,
+) -> Result<Option<ChangeAssignment>, Reply> {
+    let Some(change_id) = payload_text(payload, "change_id") else {
+        return Ok(None);
+    };
+    let authorization: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT write_authorization FROM tarantula.changes WHERE organization_id=$1 AND id=$2 AND apply_job_id=$3 AND write_authorization IS NOT NULL",
+    )
+    .bind(organization_id)
+    .bind(change_id)
+    .bind(job_id)
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(|_| Reply::Unavailable)?;
+    let Some(authorization) = authorization else {
+        return Ok(None);
+    };
+    let steps = payload
+        .get("steps")
+        .and_then(Value::as_array)
+        .map(|steps| {
+            steps
+                .iter()
+                .filter_map(|step| {
+                    let action = step.get("action")?.as_str()?.to_owned();
+                    let params = step
+                        .get("params")?
+                        .as_object()?
+                        .iter()
+                        .filter_map(|(name, value)| {
+                            Some((name.clone(), value.as_str()?.to_owned()))
+                        })
+                        .collect();
+                    Some((action, params))
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(Some((change_id.to_owned(), steps, authorization)))
+}
+
 fn lease_of(session: &AgentSession<'_>, fencing_token: i64) -> Lease {
     Lease {
         holder: hex(session.agent_id),
@@ -335,14 +411,18 @@ pub async fn poll(
     for (job_id, asset_id, host, _, payload, anchor) in candidates {
         // A job whose parameters are not what `collections_api` writes is not handed out (it waits
         // until its authorization ends): the AGENT is never asked to interpret what it cannot trust.
-        let Some(flow) = payload_text(&payload, "flow").map(str::to_owned) else {
-            continue;
-        };
         let kind = match payload_text(&payload, "kind") {
             Some("facts.collect") => "facts.collect",
+            Some("change.apply") => "change.apply",
             _ => "config.collect",
         }
         .to_owned();
+        let Some(flow) = payload_text(&payload, "flow")
+            .map(str::to_owned)
+            .or_else(|| (kind == "change.apply").then(String::new))
+        else {
+            continue;
+        };
         let Some(model_hash) = payload_text(&payload, "model_sha256")
             .and_then(decode_sha256)
             .map(|hash| hash.to_vec())
@@ -361,7 +441,7 @@ pub async fn poll(
             continue;
         };
         let moved: Option<(i32, i64, i64)> = sqlx::query_as(
-            "UPDATE tarantula.jobs SET state='dispatched', fencing_token=fencing_token+1, lease_holder=$3, lease_expires_at=clock_timestamp()+make_interval(secs=>$4), agent_instance_id=$5 WHERE organization_id=$1 AND id=$2 AND cancel_requested_at IS NULL AND (state='accepted' OR (state='dispatched' AND lease_expires_at<=clock_timestamp())) RETURNING attempt,fencing_token,floor(extract(epoch from authorized_until))::bigint",
+            "UPDATE tarantula.jobs SET state='dispatched', fencing_token=fencing_token+1, lease_holder=$3, lease_expires_at=clock_timestamp()+make_interval(secs=>$4), agent_instance_id=$5 WHERE organization_id=$1 AND id=$2 AND cancel_requested_at IS NULL AND (state='accepted' OR (kind<>'change.apply' AND state='dispatched' AND lease_expires_at<=clock_timestamp())) RETURNING attempt,fencing_token,floor(extract(epoch from authorized_until))::bigint",
         )
         .bind(organization_id)
         .bind(&job_id)
@@ -384,6 +464,16 @@ pub async fn poll(
         )
         .await
         .map_err(|_| Reply::Unavailable)?;
+        let (change_id, steps, write_authorization) = if kind == "change.apply" {
+            let Some(change) =
+                change_assignment(&mut transaction, organization_id, &job_id, &payload).await?
+            else {
+                continue;
+            };
+            change
+        } else {
+            Default::default()
+        };
         offers.push(Assignment {
             job_id,
             asset_id,
@@ -397,6 +487,9 @@ pub async fn poll(
             host,
             rest_tls_sha256,
             kind,
+            change_id,
+            steps,
+            write_authorization,
         });
     }
     transaction.commit().await.map_err(|_| Reply::Unavailable)?;
@@ -427,6 +520,18 @@ pub async fn start(
     let lease = lease_of(session, fencing_token);
     // Starting moves the lease to `running`: it is renewed from now for the same length.
     let outcome = jobs::start(&mut transaction, organization_id, job_id, &lease).await;
+    // The job of a change moves the change in the same transaction (the database refuses it without the signed
+    // authorization, after the window, or with a cancellation pending): no start, no write.
+    if outcome.is_ok()
+        && is_change_job(&mut transaction, organization_id, job_id).await
+        && let Err(error) = changes::mark_started(&mut transaction, organization_id, job_id).await
+    {
+        drop(transaction);
+        return match error {
+            changes::ChangeError::Database => Reply::Unavailable,
+            _ => Reply::Stale,
+        };
+    }
     let renewed = match outcome {
         Ok(()) => {
             jobs::progress(
@@ -605,6 +710,10 @@ async fn close_as_rejected(
     let Ok(mut transaction) = begin(database, session, organization_id).await else {
         return;
     };
+    // A refused report never closes the job of a change: the lease, the supervisor and a person decide.
+    if is_change_job(&mut transaction, organization_id, job_id).await {
+        return;
+    }
     let lease = lease_of(session, fencing_token);
     if jobs::fail(
         &mut transaction,
@@ -633,6 +742,26 @@ async fn finish_in_one_transaction(
         Ok(transaction) => transaction,
         Err(reply) => return reply,
     };
+    // The job of a change has its own closing (04-T5): the report decides the change and the job together.
+    if is_change_job(&mut transaction, organization_id, job_id).await {
+        return match changes::finish_job(
+            &mut transaction,
+            session,
+            organization_id,
+            job_id,
+            fencing_token,
+            finish.outcome,
+            finish.report,
+        )
+        .await
+        {
+            Ok(()) => match transaction.commit().await {
+                Ok(()) => Reply::Ok { lease_seconds: 0 },
+                Err(_) => Reply::Unavailable,
+            },
+            Err(reply) => reply,
+        };
+    }
     let lease = lease_of(session, fencing_token);
     let closed = match finish.outcome {
         Outcome::Completed => {

@@ -5488,6 +5488,383 @@ paths:
         '413': { $ref: '#/components/responses/Problem' }
         '428': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/changes/preview:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: previewChange
+      summary: The preview of new steps on an asset (04-T5)
+      description: >-
+        `change.apply` with a grant that covers the asset (every role, the administrators included: DEC-126 #4). The
+        command is the one the published model renders for each step (`{{param}}` declared, value accepted by the
+        type), never text from the request. `blocked` lists what stops the change (`param_rejected`, `param_missing`,
+        `param_unknown`, `action_unknown`, `action_not_writable`, `transport_not_writable`, `mixed_transports`,
+        `telnet_not_enabled`, `precondition_unmet`, `rule_unknown`, `no_base_version`, `asset_unavailable`); a blocked preview has
+        no `preview` and cannot be confirmed. A confirmable one is saved for 10 minutes and its `digest` is what the
+        confirmation must repeat. No hash of content is ever shown. Free text of a parameter passes the scan for
+        secrets (`400 secret_suspected`). Audit `change.previewed`. `restore` does not exist in v1.
+      security: [{ bearerAuth: [] }]
+      x-idempotent-by-nature: the preview changes nothing a person acts on; a repetition computes the same digest over the same state
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ChangePreviewInput' }
+      responses:
+        '200':
+          description: The preview.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ChangePreview' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/changes:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listChanges
+      summary: The changes of the organization (04-T5)
+      description: >-
+        `change.read` (every member). A page by keyset cursor, newest first; filters `state`, `asset`, `origin`,
+        `rule`. The hashes of content are not in the list nor in the detail unless the caller is an administrator.
+        Read audit (DEC-105): `change.listed` only for a global administrator without an active membership.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
+        - { name: state, in: query, required: false, schema: { type: string, enum: [requested, authorized, prepared, started, verifying, completed, failed, uncertain, cancelled] } }
+        - { name: asset, in: query, required: false, schema: { type: string, maxLength: 64 } }
+        - { name: origin, in: query, required: false, schema: { type: string, enum: [manual, approval, automatic] } }
+        - { name: rule, in: query, required: false, schema: { type: string, maxLength: 32 } }
+      responses:
+        '200':
+          description: A page of changes.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ChangePage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: createChange
+      summary: Request a manual change from a saved preview (04-T5)
+      description: >-
+        `change.apply` with a grant over the asset of the preview. The preview must be the caller's, unexpired and
+        still the one the SERVER computes now (`409 preview_stale`); one change per asset at a time (`409
+        asset_busy`). The row is `requested`: nothing reaches the AGENT. A reason of 3 to 300 characters passes the
+        scan for secrets. Audit `change.requested`. `Idempotency-Key` repeats the same answer.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ChangeCreateInput' }
+      responses:
+        '201':
+          description: Requested.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ChangeRef' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/changes/{changeId}:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: changeId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getChange
+      summary: A change with its steps, commands and history (04-T5)
+      description: >-
+        `change.read`. The steps with the commands the model renders (no secret exists in them), the immutable list
+        of transitions, and, ONLY for an administrator, the hashes of the normalized configuration before and after
+        (`evidence`). Read audit (DEC-105): `change.read` for a global administrator without a membership.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The change.
+          headers:
+            ETag: { schema: { type: string, example: '"3"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Change' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/changes/{changeId}/preview:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: changeId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: previewExistingChange
+      summary: A new preview of the frozen steps of a requested change (04-T5)
+      description: >-
+        `change.apply` with a grant over the asset. Only for a change in `requested` (the one the system asked for
+        has no preview at all, and a stale one cannot be refreshed any other way): recomputes the preview of the
+        frozen steps over today's state and saves it for the change; the confirmation accepts only the digest of
+        the latest valid one. Never changes the steps, the requester or the origin.
+      security: [{ bearerAuth: [] }]
+      x-idempotent-by-nature: the preview changes nothing a person acts on; a repetition computes the same digest over the same state
+      responses:
+        '200':
+          description: The preview.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ChangePreview' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/changes/{changeId}/confirm:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: changeId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: confirmChange
+      summary: Confirm a change (the accept, 04-T5)
+      description: >-
+        `change.apply` with a grant over the asset, decided again under the lock of the asset and held until commit
+        (a revocation waits): after the accept only the accepted window counts. The `digest` is recomputed with today's
+        state (`409 preview_stale`); a fresh TOTP code is required unless the organization turned it off (`403
+        reauthentication_failed`; five wrong codes in 15 minutes lock the person for 15 minutes: `429
+        reauthentication_locked` with `Retry-After`); `allow_offline` is refused (`403 offline_write_not_enabled`)
+        while the organization has not enabled it (DEC-020). Accepts the snapshot collection of the asset in the same
+        transaction; the change becomes `authorized`. The repetition with the same key returns the same answer and
+        never confirms twice.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ChangeConfirmInput' }
+      responses:
+        '200':
+          description: Authorized.
+          headers:
+            ETag: { schema: { type: string, example: '"2"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ChangeConfirmed' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '429': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/changes/{changeId}/cancel:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: changeId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: cancelChange
+      summary: Cancel a change that has not started (04-T5)
+      description: >-
+        The requester while they still hold the grant, or `change.manage`. `requested`, `authorized` and a `prepared`
+        change whose job was never handed out are `cancelled` at once. A `prepared` change that was handed out is NOT
+        cancelled: the cancellation is requested (`cancel: requested`), the signed authorization is revoked (04-T7) and
+        the change closes only with proof that nothing was written (the refusal of the AGENT, or, without offline
+        writing, the end of the lease). `started`, `verifying` and `uncertain` are `409 change_in_progress`
+        (cancelling does not undo a write); a finished one `409 change_closed`.
+      security: [{ bearerAuth: [] }]
+      x-idempotent-by-nature: a second cancellation finds the change closed or the request already recorded and changes nothing
+      parameters:
+        - { $ref: '#/components/parameters/IfMatch' }
+      responses:
+        '200':
+          description: Cancelled, or the cancellation is requested.
+          headers:
+            ETag: { schema: { type: string, example: '"4"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ChangeCancelled' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/changes/{changeId}/resolve:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: changeId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: resolveChange
+      summary: Decide an uncertain change (04-T5)
+      description: >-
+        `change.manage` (administrators) with a fresh TOTP code (always; the lock of wrong codes applies). Only an
+        `uncertain` change: `decision` is `completed` or `failed` (there is no retry: nothing runs again) and the
+        note (3 to 500 characters, scanned for secrets) is kept with the person. The job of the change is closed with
+        the decision and the lock of the asset is freed.
+      security: [{ bearerAuth: [] }]
+      x-idempotent-by-nature: a second decision finds the change closed (`409 change_closed`) and changes nothing
+      parameters:
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ChangeResolveInput' }
+      responses:
+        '200':
+          description: Decided.
+          headers:
+            ETag: { schema: { type: string, example: '"6"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ChangeCancelled' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '429': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/change-cycle-blocks:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listChangeCycleBlocks
+      summary: The rules blocked by the cycle of corrections (04-T5)
+      description: >-
+        `change.read`. The blocks raised when the 4th non-manual change of a rule on an asset in 24 running hours did
+        not exist (P-47), open or released (`released`). At most 200, newest first.
+      security: [{ bearerAuth: [] }]
+      x-bounded-list: at most 200 blocks, newest first; a block is released by an administrator, so the open ones are few
+      parameters:
+        - { name: released, in: query, required: false, schema: { type: boolean } }
+      responses:
+        '200':
+          description: The blocks.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ChangeCycleBlockList' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/change-cycle-blocks/{blockId}/release:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: blockId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: releaseChangeCycleBlock
+      summary: Release the block of a correction cycle (04-T5)
+      description: >-
+        `automation.manage` (the organization administrator; the act is enough and is audited, DEC-130 #2). The
+        operator who acknowledges the alert has no say: acknowledging or silencing the alert releases nothing. A
+        reason of 3 to 300 characters (scanned for secrets); the count of the rule on the asset starts over. A
+        released block is history (`409 block_released`). Audit `change.cycle_released`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ChangeCycleReleaseInput' }
+      responses:
+        '200':
+          description: Released.
+          headers:
+            ETag: { schema: { type: string, example: '"2"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ChangeCycleBlockReleased' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/change-settings:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getChangeSettings
+      summary: The settings of writing to equipment (04-T5)
+      description: >-
+        `write_policy.manage` (administrators). `totp_required` is ON by default (P-42): confirming a change that
+        writes needs a fresh TOTP code. The document has one revision (the `ETag`; 1 while nothing was adjusted).
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The settings.
+          headers:
+            ETag: { schema: { type: string, example: '"1"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ChangeSettings' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    put:
+      operationId: putChangeSettings
+      summary: Turn the TOTP of the confirmation on or off (04-T5)
+      description: >-
+        `write_policy.manage`. Turning it OFF needs a fresh TOTP code (the lock of wrong codes applies) and is
+        audited (`change_settings.updated`, with the previous value); turning it on needs none. `If-Match` is the
+        revision of the document.
+      security: [{ bearerAuth: [] }]
+      x-idempotent-by-nature: the document is replaced by the same value; a repetition carries a stale If-Match and answers 412
+      parameters:
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ChangeSettingsInput' }
+      responses:
+        '200':
+          description: Changed.
+          headers:
+            ETag: { schema: { type: string, example: '"2"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ChangeSettings' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '429': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
 components:
   parameters:
     Cursor:
@@ -7753,6 +8130,177 @@ components:
           minItems: 1
           maxItems: 64
           items: { $ref: '#/components/schemas/AlertSettingInput' }
+    ChangeStep:
+      type: object
+      required: [action]
+      additionalProperties: false
+      properties:
+        action: { type: string, pattern: '^[a-z][a-z0-9_]{0,63}$' }
+        params: { type: object, additionalProperties: { type: string, maxLength: 256 } }
+        rule_id: { type: string, nullable: true }
+        policy_id: { type: string, nullable: true }
+    ChangePreviewInput:
+      type: object
+      required: [asset_id, steps]
+      additionalProperties: false
+      properties:
+        asset_id: { type: string, maxLength: 64 }
+        steps: { type: array, minItems: 1, maxItems: 20, items: { $ref: '#/components/schemas/ChangeStep' } }
+    ChangePreview:
+      type: object
+      required: [asset_id, steps, blocked]
+      properties:
+        asset_id: { type: string }
+        model_sha256: { type: string, nullable: true, description: Identity of the published model that collected the base version. }
+        base_version_id: { type: string, nullable: true }
+        steps: { type: array, items: { type: object } }
+        preconditions: { type: array, items: { type: object } }
+        transport: { type: string, nullable: true, enum: [ssh, telnet] }
+        max_duration_ms: { type: integer, nullable: true }
+        blocked: { type: array, items: { type: string } }
+        preview:
+          type: object
+          nullable: true
+          description: Present only when nothing blocks the change.
+          properties:
+            id: { type: string }
+            digest: { type: string, pattern: '^[0-9a-f]{64}$' }
+            expires_at_unix_seconds: { type: integer }
+    ChangeCreateInput:
+      type: object
+      required: [preview_id, digest, reason]
+      additionalProperties: false
+      properties:
+        preview_id: { type: string, maxLength: 64 }
+        digest: { type: string, pattern: '^[0-9a-f]{64}$' }
+        reason: { type: string, minLength: 3, maxLength: 300 }
+    ChangeRef:
+      type: object
+      required: [id, asset_id, state, row_version]
+      properties:
+        id: { type: string }
+        asset_id: { type: string }
+        state: { type: string, enum: [requested] }
+        row_version: { type: integer, minimum: 1 }
+    ChangeConfirmInput:
+      type: object
+      required: [digest, reason]
+      additionalProperties: false
+      properties:
+        digest: { type: string, pattern: '^[0-9a-f]{64}$' }
+        reason: { type: string, minLength: 3, maxLength: 300 }
+        totp_code: { type: string, pattern: '^[0-9]{6}$' }
+        allow_offline: { type: boolean, default: false }
+    ChangeConfirmed:
+      type: object
+      required: [id, state, row_version, authorized_until_unix_seconds, snapshot_collection_id, offline_ok]
+      properties:
+        id: { type: string }
+        state: { type: string, enum: [authorized] }
+        row_version: { type: integer, minimum: 1 }
+        authorized_until_unix_seconds: { type: integer }
+        snapshot_collection_id: { type: string }
+        offline_ok: { type: boolean }
+    ChangeCancelled:
+      type: object
+      required: [id, state, row_version]
+      properties:
+        id: { type: string }
+        state: { type: string }
+        cancel: { type: string, enum: [done, requested] }
+        row_version: { type: integer, minimum: 1 }
+    ChangeResolveInput:
+      type: object
+      required: [decision, note]
+      additionalProperties: false
+      properties:
+        decision: { type: string, enum: [completed, failed] }
+        note: { type: string, minLength: 3, maxLength: 500 }
+        totp_code: { type: string, pattern: '^[0-9]{6}$' }
+    Change:
+      type: object
+      required: [id, asset_id, origin, state, row_version, steps_count]
+      properties:
+        id: { type: string }
+        asset_id: { type: string }
+        origin: { type: string, enum: [manual, approval, automatic] }
+        state: { type: string, enum: [requested, authorized, prepared, started, verifying, completed, failed, uncertain, cancelled] }
+        row_version: { type: integer, minimum: 1 }
+        requested_by: { type: string, nullable: true }
+        authorized_by: { type: string, nullable: true }
+        code: { type: string, nullable: true }
+        closed_code: { type: string, nullable: true }
+        action_type: { type: string, enum: [manual, remediation, restore] }
+        reason: { type: string, nullable: true }
+        offline_ok: { type: boolean }
+        partial_effect: { type: boolean }
+        reconciled: { type: boolean }
+        steps_count: { type: integer }
+        authorized_until_unix_seconds: { type: integer, nullable: true }
+        started_at_unix_seconds: { type: integer, nullable: true }
+        cancel_requested_at_unix_seconds: { type: integer, nullable: true }
+        created_at_unix_seconds: { type: integer }
+        apply_job_id: { type: string, nullable: true }
+        snapshot_collection_id: { type: string, nullable: true }
+        steps: { type: array, items: { type: object } }
+        events: { type: array, items: { type: object } }
+        evidence:
+          type: object
+          description: Hashes of the normalized configuration before and after. Present only for an administrator.
+          properties:
+            base_sha256: { type: string, nullable: true }
+            post_sha256: { type: string, nullable: true }
+    ChangePage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/Change' } }
+        next_cursor: { type: string, nullable: true }
+    ChangeCycleBlock:
+      type: object
+      required: [id, asset_id, policy_id, rule_id, blocked_at_unix_seconds, row_version]
+      properties:
+        id: { type: string }
+        asset_id: { type: string }
+        policy_id: { type: string }
+        rule_id: { type: string }
+        blocked_at_unix_seconds: { type: integer }
+        released_by: { type: string, nullable: true }
+        released_at_unix_seconds: { type: integer, nullable: true }
+        release_reason: { type: string, nullable: true }
+        row_version: { type: integer, minimum: 1 }
+    ChangeCycleBlockList:
+      type: object
+      required: [data]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/ChangeCycleBlock' } }
+    ChangeCycleReleaseInput:
+      type: object
+      required: [reason]
+      additionalProperties: false
+      properties:
+        reason: { type: string, minLength: 3, maxLength: 300 }
+    ChangeCycleBlockReleased:
+      type: object
+      required: [id, released, row_version]
+      properties:
+        id: { type: string }
+        released: { type: boolean }
+        row_version: { type: integer, minimum: 1 }
+    ChangeSettings:
+      type: object
+      required: [totp_required, row_version]
+      properties:
+        totp_required: { type: boolean }
+        row_version: { type: integer, minimum: 1 }
+        updated_by: { type: string, nullable: true }
+    ChangeSettingsInput:
+      type: object
+      required: [totp_required]
+      additionalProperties: false
+      properties:
+        totp_required: { type: boolean }
+        totp_code: { type: string, pattern: '^[0-9]{6}$' }
   responses:
     Problem:
       description: >-

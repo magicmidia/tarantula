@@ -1369,6 +1369,8 @@ impl JobSync {
             port: 0,
             rest_tls_sha256: resolved.rest_pin.map(|pin| hex(&pin)).unwrap_or_default(),
             kind: occurrence.kind.job_kind().to_owned(),
+            // The fields of a change job (04-T5) do not exist for a schedule: the executor is 04-T6.
+            ..Default::default()
         };
         // Offline: no session, so no credential is asked of the SERVER (the vault's copy is all there is).
         let task = match self.prepare(jobs, &assignment, None).await {

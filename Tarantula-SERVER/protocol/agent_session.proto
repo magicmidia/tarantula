@@ -358,7 +358,26 @@ message JobAssignment {
   string host = 10; // The management address of the asset (inventory); never read from the equipment.
   uint32 port = 11; // 0: the port of the model's transport, or the protocol default.
   string rest_tls_sha256 = 12; // REST only: hex SHA-256 of the device certificate that anchors the trust.
-  string kind = 13; // config.collect (empty means the same) or facts.collect (03-T14).
+  string kind = 13; // config.collect (empty means the same), facts.collect (03-T14) or change.apply (04-T5).
+  // change.apply only (04-T5, additive; the executor is 04-T6). `flow` is empty: the model of the job holds the
+  // actions. The AGENT renders each step from the model it verified (only declared `{{param}}`, only a value the
+  // type accepts), compares the digest of the commands with the one in the signed authorization and refuses if
+  // they differ. Never a command, never a secret.
+  string change_id = 14;
+  repeated ChangeStep change_steps = 15; // 1 to 20, in the order they run.
+  // The signed WriteAuthorization envelope (04-T7). Empty: not handed out (the SERVER does not dispatch without it).
+  bytes write_authorization = 16;
+}
+
+// One step of a change: an action published in the model and the literal value of each of its parameters.
+message ChangeStep {
+  string action = 1;
+  repeated ChangeParam params = 2;
+}
+
+message ChangeParam {
+  string name = 1;
+  string value = 2;
 }
 
 message JobOffer {

@@ -31,10 +31,10 @@ use std::sync::{
     atomic::{AtomicU32, Ordering},
 };
 use tarantula_contracts::agent_session::{
-    AgentEvent, AgentFrame, AgentHello, ArtifactTicketGrant, ArtifactTicketRequest, CredentialAck,
-    CredentialRequest, DurableReceipt, HeartbeatResponse, JobAssignment, JobFinish, JobOffer,
-    JobOutcome, JobPoll, JobProgress, JobReply, JobReplyCode, JobStart, PackageAck,
-    PackageWithheld, RenewalRequest, RenewalResponse, ServerFrame, SessionAccepted,
+    AgentEvent, AgentFrame, AgentHello, ArtifactTicketGrant, ArtifactTicketRequest, ChangeParam,
+    ChangeStep, CredentialAck, CredentialRequest, DurableReceipt, HeartbeatResponse, JobAssignment,
+    JobFinish, JobOffer, JobOutcome, JobPoll, JobProgress, JobReply, JobReplyCode, JobStart,
+    PackageAck, PackageWithheld, RenewalRequest, RenewalResponse, ServerFrame, SessionAccepted,
     SessionErrorCode, SessionRejected, StatusScheduleAssignment, agent_frame, agent_session_server,
     server_frame,
 };
@@ -1036,6 +1036,19 @@ fn job_assignment(assignment: dispatch::Assignment) -> Option<JobAssignment> {
         port: 0,
         rest_tls_sha256: assignment.rest_tls_sha256,
         kind: assignment.kind,
+        change_id: assignment.change_id,
+        change_steps: assignment
+            .steps
+            .into_iter()
+            .map(|(action, params)| ChangeStep {
+                action,
+                params: params
+                    .into_iter()
+                    .map(|(name, value)| ChangeParam { name, value })
+                    .collect(),
+            })
+            .collect(),
+        write_authorization: assignment.write_authorization,
     })
 }
 

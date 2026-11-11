@@ -3,6 +3,7 @@ pub mod agent_session {
 }
 
 pub mod agent_log;
+pub mod change;
 pub mod credential_bundle;
 pub mod evaluation;
 pub mod operation_package;

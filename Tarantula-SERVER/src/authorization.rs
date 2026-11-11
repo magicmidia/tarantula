@@ -175,6 +175,20 @@ pub enum Capability, name {
     ProblemReportCreate => "problem_report.create",
     /// Reading the problem reports of everybody in the organization: administrators only.
     ProblemReportReadAll => "problem_report.read_all",
+    /// Seeing the changes to equipment of an organization, their steps, history and the blocks of the
+    /// correction cycle (04-T5): every member, readers included. Never the hashes of content, which only
+    /// administrators know (index, rule 12).
+    ChangeRead => "change.read",
+    /// Cancelling the change of somebody else and deciding an `uncertain` one (04-T5): administrators only.
+    /// `change.apply` (a grant) is what previews, requests and confirms.
+    ChangeManage => "change.manage",
+    /// Offline writing, the ceilings of validity, the TOTP that confirms and the automation of the
+    /// organization (04-T5 `change-settings`, 04-T7): administrators only.
+    WritePolicyManage => "write_policy.manage",
+    /// Releasing the block of a correction cycle, and the authorizations of automation (04-T5, 04-T7):
+    /// administrators only; the act of the organization administrator is enough (DEC-130 #2). The global
+    /// administrator without a grant is admitted here for now: the matrix of the index says `G` (Pergunta 19).
+    AutomationManage => "automation.manage",
 }
 }
 
@@ -244,7 +258,7 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
         (
             _,
             AssetRead | SiteRead | AgentRead | TransportPolicyRead | ArtifactRead | RetentionRead
-            | CollectionRead | ScheduleRead | PolicyRead | AlertRead,
+            | CollectionRead | ScheduleRead | PolicyRead | AlertRead | ChangeRead,
         ) => RoleRule::Allowed,
         (
             OrganizationAdministrator,
@@ -275,7 +289,10 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
             | AlertConfigManage
             | AgentLogRead
             | ProblemReportCreate
-            | ProblemReportReadAll,
+            | ProblemReportReadAll
+            | ChangeManage
+            | WritePolicyManage
+            | AutomationManage,
         )
         | (
             Operator,
@@ -338,7 +355,10 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
             | AlertConfigManage
             | AgentLogRead
             | ProblemReportCreate
-            | ProblemReportReadAll,
+            | ProblemReportReadAll
+            | ChangeManage
+            | WritePolicyManage
+            | AutomationManage,
         )
         | (
             Operator,
@@ -364,7 +384,10 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
             | GitExportManage
             | ScheduleManage
             | AlertConfigManage
-            | ProblemReportReadAll,
+            | ProblemReportReadAll
+            | ChangeManage
+            | WritePolicyManage
+            | AutomationManage,
         )
         | (OrganizationAdministrator, OrganizationManage) => RoleRule::Denied,
     }
