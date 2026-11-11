@@ -346,8 +346,10 @@ async fn get_graph(
     let (stale, _, revision, latest) =
         settings_of(&mut opened.transaction, &organization_id).await?;
     let now = state.now();
-    let stale_links: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM tarantula.topology_links WHERE organization_id=$1 AND source<>'manual' AND state='active' AND last_observed_at < to_timestamp($2::double precision) - make_interval(secs=>$3::double precision)",
+    // Dois derivados do relogio que a revisao do grafo nao ve: enlaces observados que ficaram obsoletos e enlaces `high`
+    // cuja ponta mais velha venceu (a leitura os mostra como `medium`: decaimento de confianca).
+    let (stale_links, decayed_links): (i64, i64) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE source<>'manual' AND state='active' AND last_observed_at < to_timestamp($2::double precision) - make_interval(secs=>$3::double precision)), count(*) FILTER (WHERE confidence='high' AND LEAST(observed_by_a,observed_by_b) < to_timestamp($2::double precision) - make_interval(secs=>$3::double precision)) FROM tarantula.topology_links WHERE organization_id=$1",
     )
     .bind(&organization_id)
     .bind(now as f64)
@@ -372,7 +374,7 @@ async fn get_graph(
         .as_bytes(),
     );
     let tag = format!(
-        "{revision}.{stale_links}.{}",
+        "{revision}.{stale_links}.{decayed_links}.{}",
         query_hash
             .as_ref()
             .iter()
@@ -1598,17 +1600,14 @@ async fn unbind_node(
     topology::lock_organization(&mut opened.transaction, &organization_id)
         .await
         .map_err(unavailable)?;
-    topology::ensure_settings(&mut opened.transaction, &organization_id)
+    let stale = topology::ensure_settings(&mut opened.transaction, &organization_id)
         .await
         .map_err(unavailable)?;
-    let released: Option<String> = sqlx::query_scalar(
-        "UPDATE tarantula.topology_nodes SET bound_asset_id=NULL, bound_by=NULL WHERE organization_id=$1 AND id=$2 AND kind='neighbor' AND bound_asset_id IS NOT NULL RETURNING id",
-    )
-    .bind(&organization_id)
-    .bind(&node_id)
-    .fetch_optional(&mut *opened.transaction)
-    .await
-    .map_err(unavailable)?;
+    // A recusa persistente do par e a volta dos enlaces ao vizinho vivem na rotina (A2).
+    let released =
+        topology::unbind_node(&mut opened.transaction, &organization_id, &node_id, stale)
+            .await
+            .map_err(unavailable)?;
     if released.is_none() {
         let exists: bool = sqlx::query_scalar("SELECT EXISTS(SELECT 1 FROM tarantula.topology_nodes WHERE organization_id=$1 AND id=$2)")
             .bind(&organization_id)

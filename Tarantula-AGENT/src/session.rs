@@ -691,8 +691,14 @@ impl AgentSyncClient {
                 .filter(|plan| plan.failure.is_none())
                 .map(|plan| plan.store.organization_id().to_owned())
                 .collect();
-            jobs.drive(&self.channel, &sender, &mut response, &organizations)
-                .await?;
+            jobs.drive(
+                &self.channel,
+                &sender,
+                &mut response,
+                &organizations,
+                self.negotiated_minor,
+            )
+            .await?;
         }
         // The log of the AGENT (04-T11): one best-effort batch per organization that has something to say
         // and is due (at most one per 10 s), only with 1.4 negotiated; no reply is expected.
