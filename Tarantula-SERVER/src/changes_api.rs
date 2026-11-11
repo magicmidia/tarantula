@@ -279,8 +279,9 @@ fn preview_json(
 // The TOTP that confirms
 // ---------------------------------------------------------------------------------------------
 
-/// Proves a fresh TOTP code in a transaction of its own (a failure is committed before the answer: it counts
-/// toward the lock). A locked person gets `429` with `Retry-After`; a wrong, absent or reused code `403`; the
+/// Proves a fresh TOTP code in a transaction of its own. The attempts of one person are SERIAL and counted BEFORE the
+/// code is checked (`reauth_begin` holds the row of the person until the commit): parallel guesses cannot all be checked
+/// before the lock closes (a failure is committed before the answer: it counts toward the lock). A locked person gets `429` with `Retry-After`; a wrong, absent or reused code `403`; the
 /// right one is consumed (one code, one use). After the lock ends the right code is accepted again.
 async fn reauthenticate(
     state: &AppState,
@@ -305,7 +306,7 @@ async fn reauthenticate(
         .await
         .map_err(|_| Problem::unavailable())?;
     set_organization_context(&mut transaction, identity, token_hash, organization_id).await?;
-    let locked: i32 = sqlx::query_scalar("SELECT tarantula.reauth_locked_seconds($1)")
+    let locked: i32 = sqlx::query_scalar("SELECT tarantula.reauth_begin($1)")
         .bind(organization_id)
         .fetch_one(&mut *transaction)
         .await
@@ -356,7 +357,7 @@ async fn reauthenticate(
         None => false,
     };
     if !consumed {
-        let locked_now: i32 = sqlx::query_scalar("SELECT tarantula.reauth_record_failure($1)")
+        let locked_now: i32 = sqlx::query_scalar("SELECT tarantula.reauth_fail($1)")
             .bind(organization_id)
             .fetch_one(&mut *transaction)
             .await
@@ -1207,16 +1208,9 @@ async fn get_change(
         .await
         .map_err(problem)?;
     // The commands of the steps as the model renders them (display only; nothing is writable by this call).
-    let commands = changes::compute(
-        &mut transaction,
-        &organization_id,
-        &row.asset_id,
-        &steps,
-        |_, _| true,
-    )
-    .await
-    .map(|computed| computed.commands)
-    .unwrap_or_default();
+    let commands = changes::render_for(&mut transaction, &organization_id, &change_id)
+        .await
+        .unwrap_or_default();
     body["steps"] = json!(steps.iter().enumerate().map(|(index, step)| json!({
         "ord": index + 1, "action": step.action, "params": step.params, "rule_id": step.rule_id,
         "policy_id": step.policy_id, "commands": commands.get(index).cloned().unwrap_or_default(),

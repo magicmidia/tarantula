@@ -186,8 +186,8 @@ pub enum Capability, name {
     /// organization (04-T5 `change-settings`, 04-T7): administrators only.
     WritePolicyManage => "write_policy.manage",
     /// Releasing the block of a correction cycle, and the authorizations of automation (04-T5, 04-T7):
-    /// administrators only; the act of the organization administrator is enough (DEC-130 #2). The global
-    /// administrator without a grant is admitted here for now: the matrix of the index says `G` (Pergunta 19).
+    /// the organization administrator's act is enough (DEC-130 #2). The global administrator is DENIED until
+    /// the owner answers Pergunta 19 (the matrix of the index says `G`): fail closed.
     AutomationManage => "automation.manage",
 }
 }
@@ -515,6 +515,11 @@ pub async fn require(
     let Some((status, role)) = row else {
         return Err(Problem::not_found());
     };
+    // `automation.manage` is the organization administrator's act (DEC-130 #2). The matrix of the index says `G` for the
+    // global administrator (Pergunta 19, still open): until the owner answers it is DENIED to the global one, closed.
+    if subject.global && capability == Capability::AutomationManage {
+        return Err(Problem::forbidden());
+    }
     if subject.global && !capability.is_operation() {
         // The global administrator keeps administrative access to a suspended organization
         // (DEC-060/067). A suspended organization does not make the grant an active membership.

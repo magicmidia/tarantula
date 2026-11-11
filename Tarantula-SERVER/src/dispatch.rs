@@ -245,7 +245,8 @@ async fn is_change_job(
     transaction: &mut Transaction<'_, Postgres>,
     organization_id: &str,
     job_id: &str,
-) -> bool {
+) -> Result<bool, Reply> {
+    // A failed read is NOT "no": a change job read as an ordinary one would be closed by the rules of a collection.
     sqlx::query_scalar::<_, bool>(
         "SELECT EXISTS(SELECT 1 FROM tarantula.jobs WHERE organization_id=$1 AND id=$2 AND kind='change.apply')",
     )
@@ -253,7 +254,7 @@ async fn is_change_job(
     .bind(job_id)
     .fetch_one(&mut **transaction)
     .await
-    .unwrap_or(false)
+    .map_err(|_| Reply::Unavailable)
 }
 
 type ChangeAssignment = (String, Vec<(String, Vec<(String, String)>)>, Vec<u8>);
@@ -440,6 +441,18 @@ pub async fn poll(
         let Some(model) = model else {
             continue;
         };
+        // What a change job carries is read BEFORE the job is handed out: a job whose payload or authorization cannot be
+        // read must not burn its one dispatch.
+        let (change_id, steps, write_authorization) = if kind == "change.apply" {
+            let Some(change) =
+                change_assignment(&mut transaction, organization_id, &job_id, &payload).await?
+            else {
+                continue;
+            };
+            change
+        } else {
+            Default::default()
+        };
         let moved: Option<(i32, i64, i64)> = sqlx::query_as(
             "UPDATE tarantula.jobs SET state='dispatched', fencing_token=fencing_token+1, lease_holder=$3, lease_expires_at=clock_timestamp()+make_interval(secs=>$4), agent_instance_id=$5 WHERE organization_id=$1 AND id=$2 AND cancel_requested_at IS NULL AND (state='accepted' OR (kind<>'change.apply' AND state='dispatched' AND lease_expires_at<=clock_timestamp())) RETURNING attempt,fencing_token,floor(extract(epoch from authorized_until))::bigint",
         )
@@ -464,16 +477,6 @@ pub async fn poll(
         )
         .await
         .map_err(|_| Reply::Unavailable)?;
-        let (change_id, steps, write_authorization) = if kind == "change.apply" {
-            let Some(change) =
-                change_assignment(&mut transaction, organization_id, &job_id, &payload).await?
-            else {
-                continue;
-            };
-            change
-        } else {
-            Default::default()
-        };
         offers.push(Assignment {
             job_id,
             asset_id,
@@ -522,8 +525,15 @@ pub async fn start(
     let outcome = jobs::start(&mut transaction, organization_id, job_id, &lease).await;
     // The job of a change moves the change in the same transaction (the database refuses it without the signed
     // authorization, after the window, or with a cancellation pending): no start, no write.
-    if outcome.is_ok()
-        && is_change_job(&mut transaction, organization_id, job_id).await
+    let change_job = if outcome.is_ok() {
+        match is_change_job(&mut transaction, organization_id, job_id).await {
+            Ok(is) => is,
+            Err(reply) => return reply,
+        }
+    } else {
+        false
+    };
+    if change_job
         && let Err(error) = changes::mark_started(&mut transaction, organization_id, job_id).await
     {
         drop(transaction);
@@ -711,7 +721,10 @@ async fn close_as_rejected(
         return;
     };
     // A refused report never closes the job of a change: the lease, the supervisor and a person decide.
-    if is_change_job(&mut transaction, organization_id, job_id).await {
+    if is_change_job(&mut transaction, organization_id, job_id)
+        .await
+        .unwrap_or(true)
+    {
         return;
     }
     let lease = lease_of(session, fencing_token);
@@ -743,7 +756,11 @@ async fn finish_in_one_transaction(
         Err(reply) => return reply,
     };
     // The job of a change has its own closing (04-T5): the report decides the change and the job together.
-    if is_change_job(&mut transaction, organization_id, job_id).await {
+    let change_job = match is_change_job(&mut transaction, organization_id, job_id).await {
+        Ok(is) => is,
+        Err(reply) => return reply,
+    };
+    if change_job {
         return match changes::finish_job(
             &mut transaction,
             session,

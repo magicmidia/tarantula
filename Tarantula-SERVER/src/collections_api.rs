@@ -459,7 +459,7 @@ async fn ensure_room(
     adding: i64,
 ) -> Result<(), Problem> {
     let open_jobs: i64 = sqlx::query_scalar(
-        "SELECT count(*) FROM tarantula.jobs WHERE organization_id=$1 AND asset_id IS NOT NULL AND state IN ('accepted','dispatched','running')",
+        "SELECT count(*) FROM tarantula.jobs WHERE organization_id=$1 AND asset_id IS NOT NULL AND kind<>'change.apply' AND state IN ('accepted','dispatched','running')",
     )
     .bind(organization_id)
     .fetch_one(&mut **transaction)
@@ -720,7 +720,7 @@ async fn create_collection(
     };
     let ids: Vec<&str> = candidates.iter().map(|c| c.facts.id.as_str()).collect();
     let open: Vec<String> = sqlx::query_scalar(
-        "SELECT asset_id FROM tarantula.jobs WHERE organization_id=$1 AND asset_id=ANY($2) AND state IN ('accepted','dispatched','running')",
+        "SELECT asset_id FROM tarantula.jobs WHERE organization_id=$1 AND asset_id=ANY($2) AND kind<>'change.apply' AND state IN ('accepted','dispatched','running')",
     )
     .bind(&organization_id)
     .bind(&ids)
@@ -1327,7 +1327,7 @@ async fn accept_again(
     )
     .await?;
     let open: Vec<String> = sqlx::query_scalar(
-        "SELECT asset_id FROM tarantula.jobs WHERE organization_id=$1 AND asset_id=$2 AND state IN ('accepted','dispatched','running')",
+        "SELECT asset_id FROM tarantula.jobs WHERE organization_id=$1 AND asset_id=$2 AND kind<>'change.apply' AND state IN ('accepted','dispatched','running')",
     )
     .bind(organization_id)
     .bind(asset_id)

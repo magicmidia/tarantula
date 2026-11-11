@@ -312,7 +312,7 @@ async fn who_may_make_which_transition_and_what_a_write_needs() {
     // The work of the system crosses organizations: a person's session does not list it (positive control: the
     // system, with no person, does).
     let mut tx = w.lab.env.runtime_tx(&w.lab.operator, false, w.org()).await;
-    let listed = sqlx::query("SELECT * FROM tarantula.changes_due(10)")
+    let listed = sqlx::query("SELECT * FROM tarantula.changes_due(10, NULL, NULL, NULL)")
         .fetch_all(&mut *tx)
         .await;
     assert!(
@@ -321,7 +321,11 @@ async fn who_may_make_which_transition_and_what_a_write_needs() {
             .is_some_and(|e| e.to_string().contains("does not list the work"))
     );
     drop(tx);
-    assert!(changes::tick(&w.lab.env.db.runtime, 1).await.is_ok());
+    assert!(
+        changes::tick_in(&w.lab.env.db.runtime, 1, Some(w.org()))
+            .await
+            .is_ok()
+    );
     // A person does not make the system's transitions; the system does not confirm.
     let authorized = change_in(&w, State::Authorized).await;
     let mut tx = w.lab.env.runtime_tx(&w.lab.operator, false, w.org()).await;
@@ -700,9 +704,14 @@ async fn the_fourth_correction_of_a_rule_in_a_day_does_not_exist_and_only_the_ad
             org_fixture::call_on(&app, "POST", &uri, Some(&token), &refs, body).await
         }
     };
-    for who in [&w.lab.operator, &w.lab.reader] {
+    for who in [&w.lab.operator, &w.lab.reader, &w.lab.global] {
         let (status, _, _) = call(who, block.1, body.clone()).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{}", who.username);
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "{} (the global administrator is denied: Pergunta 19)",
+            who.username
+        );
     }
     let (status, _, _) = call(&w.lab.other_admin, block.1, body.clone()).await;
     assert_eq!(status, StatusCode::NOT_FOUND);

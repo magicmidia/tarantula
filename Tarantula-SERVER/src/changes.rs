@@ -670,7 +670,20 @@ pub async fn request_system(
     }
     lock_asset_changes(tx, organization_id, asset_id).await?;
     let prior = elevate(tx).await?;
-    let computed = compute(tx, organization_id, asset_id, steps, writable).await;
+    let status: Result<Option<String>> =
+        sqlx::query_scalar("SELECT status FROM tarantula.organizations WHERE id=$1")
+            .bind(organization_id)
+            .fetch_optional(&mut **tx)
+            .await
+            .map_err(|e| db(&e));
+    let computed = match status {
+        // A suspended organization accepts no new work (DEC-067); what was accepted before goes on.
+        Ok(Some(status)) if status == "active" => {
+            compute(tx, organization_id, asset_id, steps, writable).await
+        }
+        Ok(_) => Err(ChangeError::Refused),
+        Err(error) => Err(error),
+    };
     restore(tx, &prior).await?;
     let computed = computed?;
     let Some(model) = computed.model_sha256 else {
@@ -1565,8 +1578,39 @@ pub(crate) async fn finish_job(
         return Err(Reply::Rejected);
     }
     let state = State::parse(&change_state).ok_or(Reply::Unavailable)?;
-    // A repetition after the report was accepted: acknowledged, nothing written (the job is closed).
+    // The job is closed. A repetition of the report that closed it is acknowledged and nothing is written; a report
+    // that arrives AFTER the SERVER closed it another way (a lease, a cancellation, a decision) is a late report:
+    // acknowledged, audited with the code of its result (never its text) and the change is NOT reopened (DEC-071).
     if matches!(job_state.as_str(), "completed" | "failed" | "cancelled") {
+        let repeat = matches!(
+            (job_state.as_str(), report.outcome),
+            ("completed", Outcome::Applied)
+                | (
+                    "failed",
+                    Outcome::Rejected | Outcome::Partial | Outcome::Refused
+                )
+        );
+        if !repeat {
+            let code = report.refusal_code.clone().unwrap_or_else(|| {
+                match report.outcome {
+                    Outcome::Applied => "applied",
+                    Outcome::Rejected => "rejected",
+                    Outcome::Partial => "partial",
+                    Outcome::Uncertain => "uncertain",
+                    Outcome::Refused => "refused",
+                }
+                .to_owned()
+            });
+            audit_system(
+                tx,
+                organization_id,
+                "change.late_report",
+                "completed",
+                json!({"change_id": change_id, "asset_id": asset_id, "state": change_state, "code": code, "reopened": false}),
+            )
+            .await
+            .map_err(reply)?;
+        }
         return Ok(());
     }
     let late = state == State::Uncertain;
@@ -2110,10 +2154,6 @@ async fn advance_verifying(
     change_id: &str,
     row: &Row,
 ) -> Result<Advanced> {
-    let Some(collection_id) = row.verify_collection_id.as_deref() else {
-        start_verification(tx, organization_id, change_id, row).await?;
-        return Ok(Advanced::Waiting);
-    };
     let fail_code = if row.has_rules {
         "verification_failed"
     } else {
@@ -2122,6 +2162,31 @@ async fn advance_verifying(
     let window_over = row
         .verification_age_seconds
         .is_some_and(|age| age > VERIFY_WINDOW_SECONDS);
+    let Some(collection_id) = row.verify_collection_id.as_deref() else {
+        // No verification collection yet. The window is the limit of the wait (a busy asset, a model that cannot
+        // collect): past it the change fails visibly, as it does when the collection itself does not come.
+        let started = if window_over {
+            Err(ChangeError::Refused)
+        } else {
+            start_verification(tx, organization_id, change_id, row).await
+        };
+        return match started {
+            Ok(()) => Ok(Advanced::Waiting),
+            // A failure of the database is tried again at the next pass.
+            Err(ChangeError::Database) => Err(ChangeError::Database),
+            Err(_) => {
+                transition(
+                    tx,
+                    organization_id,
+                    change_id,
+                    State::Verifying,
+                    Move::to(State::Failed, fail_code),
+                )
+                .await?;
+                Ok(Advanced::Moved(State::Failed))
+            }
+        };
+    };
     let version = match collection_result(tx, organization_id, collection_id).await? {
         CollectionResult::Open if !window_over => return Ok(Advanced::Waiting),
         CollectionResult::Open | CollectionResult::Failed => {
@@ -2211,7 +2276,30 @@ async fn advance_verifying(
 
 /// The verification collection: in the name of the person who authorized the change (as a schedule runs in the
 /// name of its administrator), inside a short window of its own.
+/// Under a savepoint: a statement that fails (the asset is busy with another collection) must not poison the
+/// transaction of the change, which still has to move.
 async fn start_verification(
+    tx: &mut Transaction<'_, Postgres>,
+    organization_id: &str,
+    change_id: &str,
+    row: &Row,
+) -> Result<()> {
+    let mut savepoint = sqlx::Acquire::begin(&mut *tx).await.map_err(|e| db(&e))?;
+    match start_verification_inner(&mut savepoint, organization_id, change_id, row).await {
+        Ok(()) => savepoint.commit().await.map_err(|e| db(&e)),
+        // The asset is busy with another collection: try again at the next pass, inside the window.
+        Err(ChangeError::AssetBusy) => {
+            savepoint.rollback().await.map_err(|e| db(&e))?;
+            Ok(())
+        }
+        Err(other) => {
+            let _ = savepoint.rollback().await;
+            Err(other)
+        }
+    }
+}
+
+async fn start_verification_inner(
     tx: &mut Transaction<'_, Postgres>,
     organization_id: &str,
     change_id: &str,
@@ -2219,10 +2307,10 @@ async fn start_verification(
 ) -> Result<()> {
     let model: [u8; 32] = sha_of(&row.model_sha256).ok_or(ChangeError::Database)?;
     let Some(published) = load_model(tx, &model).await? else {
-        return Ok(());
+        return Err(ChangeError::Blocked(vec!["model_invalid".to_owned()]));
     };
     let Some(actor) = row.authorized_by.as_deref() else {
-        return Ok(());
+        return Err(ChangeError::Blocked(vec!["no_authorizer".to_owned()]));
     };
     let (flow, transport) = choose_flow(
         &published.model,
@@ -2267,17 +2355,13 @@ async fn start_verification(
         Ok::<String, ChangeError>(collection_id)
     }
     .await;
-    // The person of the context is back to none before anything else (the next transition is the system's).
+    // The savepoint is rolled back on an error (the person of the context with it); on success the person of the
+    // context is back to none before anything else (the next transition is the system's).
+    let collection_id = created?;
     sqlx::query("SELECT set_config('tarantula.user_id','',true)")
         .execute(&mut **tx)
         .await
         .map_err(|e| db(&e))?;
-    let collection_id = match created {
-        Ok(id) => id,
-        // The asset is busy with another collection: try again at the next pass, inside the window.
-        Err(ChangeError::AssetBusy) => return Ok(()),
-        Err(other) => return Err(other),
-    };
     sqlx::query("UPDATE tarantula.changes SET verify_collection_id=$3 WHERE organization_id=$1 AND id=$2 AND state='verifying' AND verify_collection_id IS NULL")
         .bind(organization_id)
         .bind(change_id)
@@ -2298,23 +2382,84 @@ async fn unix_now(tx: &mut Transaction<'_, Postgres>) -> Result<i64> {
 /// One pass of the worker over every organization: each due change in its own transaction, so a change that
 /// cannot be advanced is reported and the others go on.
 pub async fn tick(database: &PgPool, limit: i32) -> Result<usize> {
-    let due: Vec<(String, String)> =
-        sqlx::query_as("SELECT organization_id,change_id FROM tarantula.changes_due($1)")
-            .bind(limit)
-            .fetch_all(database)
-            .await
-            .map_err(|e| db(&e))?;
+    tick_in(database, limit, None).await
+}
+
+/// Pages of at most this many, at most this many of them, in one pass (a pass is bounded; the next one goes on).
+const MAX_PAGES: usize = 100;
+
+/// `tick` for one organization (`Some`) or every one (`None`). The due list is read by cursor (`updated_at`, `id`)
+/// and followed until it empties: what waits in front (a change that cannot move yet) never starves the ones behind.
+pub async fn tick_in(database: &PgPool, limit: i32, organization: Option<&str>) -> Result<usize> {
     let mut moved = 0;
-    for (organization_id, change_id) in due {
-        match advance(database, &organization_id, &change_id).await {
-            Ok(Advanced::Moved(_)) => moved += 1,
-            Ok(Advanced::Waiting) => {}
-            Err(error) => eprintln!(
-                "changes: change {change_id} of organization {organization_id} not advanced: {error:?}"
-            ),
+    let mut after: Option<(i64, String)> = None;
+    for _ in 0..MAX_PAGES {
+        let (after_micros, after_id) = match &after {
+            Some((micros, id)) => (Some(*micros), Some(id.as_str())),
+            None => (None, None),
+        };
+        let due: Vec<(String, String, i64)> = sqlx::query_as(
+            "SELECT organization_id,change_id,(extract(epoch FROM updated_at)*1000000)::bigint FROM tarantula.changes_due($1,$2,CASE WHEN $3::bigint IS NULL THEN NULL ELSE timestamptz 'epoch' + $3::bigint * interval '1 microsecond' END,$4)",
+        )
+        .bind(limit)
+        .bind(organization)
+        .bind(after_micros)
+        .bind(after_id)
+        .fetch_all(database)
+        .await
+        .map_err(|e| db(&e))?;
+        let full = due.len() >= usize::try_from(limit).unwrap_or(usize::MAX);
+        after = due.last().map(|(_, id, micros)| (*micros, id.clone()));
+        for (organization_id, change_id, _) in due {
+            match advance(database, &organization_id, &change_id).await {
+                Ok(Advanced::Moved(_)) => moved += 1,
+                Ok(Advanced::Waiting) => {}
+                Err(error) => eprintln!(
+                    "changes: change {change_id} of organization {organization_id} not advanced: {error:?}"
+                ),
+            }
+        }
+        if !full {
+            break;
         }
     }
     Ok(moved)
+}
+
+/// The commands of the steps of a change as the model that was CONFIRMED renders them (`changes.model_sha256`, not
+/// the model that collects the asset today): what the detail shows is what the AGENT was told to run. A step the model
+/// no longer renders shows no command.
+pub async fn render_for(
+    tx: &mut Transaction<'_, Postgres>,
+    organization_id: &str,
+    change_id: &str,
+) -> Result<Vec<Vec<String>>> {
+    let model: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT model_sha256 FROM tarantula.changes WHERE organization_id=$1 AND id=$2",
+    )
+    .bind(organization_id)
+    .bind(change_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|e| db(&e))?;
+    let Some(model) = model.as_deref().and_then(sha_of) else {
+        return Err(ChangeError::NotFound);
+    };
+    let steps = steps_of(tx, organization_id, change_id).await?;
+    let Some(published) = load_model(tx, &model).await? else {
+        return Ok(vec![Vec::new(); steps.len()]);
+    };
+    Ok(steps
+        .iter()
+        .map(|step| {
+            published
+                .model
+                .actions
+                .get(&step.action)
+                .and_then(|action| render_commands(action, &step.params).ok())
+                .unwrap_or_default()
+        })
+        .collect())
 }
 
 /// The worker loop of `serve`: a pass every `interval` until `shutdown`.

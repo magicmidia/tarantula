@@ -36,6 +36,11 @@ pub fn never(_: &Published, _: &str) -> bool {
 /// A model with a collection flow, the action `set_vlan(vlan, name)` over SSH, one over Telnet and a fact the
 /// action `guarded` needs.
 pub async fn publish_actions_model(lab: &Lab) -> [u8; 32] {
+    publish_actions_model_with(lab, json!(["vlan {{vlan}}", "name {{name}}"])).await
+}
+
+/// The same model with other commands for `set_vlan` (a model that changed after a change was confirmed).
+pub async fn publish_actions_model_with(lab: &Lab, set_vlan_commands: Value) -> [u8; 32] {
     let document = json!({
         "schema": "tarantula.model/v1",
         "id": format!("chg-{}", common::random_hex()),
@@ -53,7 +58,7 @@ pub async fn publish_actions_model(lab: &Lab) -> [u8; 32] {
                     "vlan": {"type": "integer", "min": 1, "max": 4094},
                     "name": {"type": "string", "pattern": "[a-z]{1,8}", "max_len": 8}
                 },
-                "commands": ["vlan {{vlan}}", "name {{name}}"]
+                "commands": set_vlan_commands
             },
             "set_ntp": {
                 "transport": "ssh",

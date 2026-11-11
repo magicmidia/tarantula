@@ -115,7 +115,9 @@ fn allowed(role: Role, capability: Capability) -> bool {
         // changes, the decision about an uncertain one and the release of a cycle block are administrators'
         // (acts, not grants: `change.apply` below is the grant).
         ChangeRead => true,
-        ChangeManage | WritePolicyManage | AutomationManage => administrator,
+        ChangeManage | WritePolicyManage => administrator,
+        // The act of the ORGANIZATION administrator; the global administrator is denied until Pergunta 19 is answered.
+        AutomationManage => matches!(role, OrgAdmin | OrgAdminGranted),
         AssetDelete | AssetRestore => administrator || role == OperatorGranted,
         // Tags and site are what grants are scoped by, and the recycle bin lists everybody's
         // deletions: administrators only, whatever grants an operator holds.
@@ -616,7 +618,7 @@ const COVERED_ELSEWHERE: &[(Capability, &str)] = &[
     ),
     (
         Capability::AutomationManage,
-        "releasing a cycle block needs a block raised by the system: changes_guard.rs, role by role",
+        "releasing a cycle block needs a block raised by the system: changes_guard.rs, role by role (global administrator denied)",
     ),
     (
         Capability::ProblemReportReadAll,
@@ -2267,6 +2269,10 @@ async fn the_central_decision_matches_the_table_for_every_capability_role_and_st
                         } else {
                             Verdict::Denied(StatusCode::FORBIDDEN)
                         }
+                    } else if capability == Capability::AutomationManage {
+                        // The act of the ORGANIZATION administrator (DEC-130 #2): the global one is denied, whatever
+                        // vinculo it has, until Pergunta 19 is answered (04-T5 review, C4).
+                        Verdict::Denied(StatusCode::FORBIDDEN)
                     } else {
                         Verdict::Allowed
                     }
