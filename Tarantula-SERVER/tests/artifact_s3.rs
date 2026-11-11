@@ -10,14 +10,14 @@
 mod s3_support;
 
 use std::{
-    sync::Arc,
+    sync::{Arc, atomic::AtomicBool},
     time::{Duration, SystemTime},
 };
 
 use ring::digest::{SHA256, digest};
 use s3_support::{ACCESS, BUCKET, FakeS3, Fault, HOST, Names, REGION, SECRET, VHOST, pki};
 use tarantula_server::{
-    artifact_s3::{HealthStatus, S3Backend, S3Config},
+    artifact_s3::{DrainReport, HealthStatus, S3Backend, S3Config, config_for_boot},
     artifact_store::{
         ArtifactBackend, BlockSource, FileKind, LocalBackend, StoreError, UploadSession, UploadSpec,
     },
@@ -147,6 +147,11 @@ fn lab_with(rogue: bool, tweak: impl FnOnce(&mut S3Config)) -> Lab {
 }
 
 impl Lab {
+    /// Envia o que esta pendente: `finalize` nunca toca o S3, o unico caminho de envio e o `drain`.
+    fn send(&self) -> DrainReport {
+        self.backend.drain(50)
+    }
+
     fn stored(&self, org: &str, artifact: &[u8; 16]) -> Option<Vec<u8>> {
         self.fake.object(BUCKET, &object_key(org, artifact))
     }
@@ -371,6 +376,9 @@ fn the_object_is_the_encrypted_local_format_under_a_key_per_organization() {
     data[1000..1000 + marker.len()].copy_from_slice(marker);
     let spec_a = spec(&data);
     upload(&lab.backend, &spec_a, &data);
+    // O aceite so deixou o arquivo local e o marcador; o S3 e do `drain`.
+    assert!(lab.fake.seen().is_empty());
+    assert_eq!(lab.send().pushed, 1);
 
     let object = lab.stored(ORG, &spec_a.artifact_id).expect("object pushed");
     assert_eq!(
@@ -398,6 +406,7 @@ fn the_object_is_the_encrypted_local_format_under_a_key_per_organization() {
     // Outra organizacao com o MESMO ID de artefato: outra chave; o ID da organizacao nunca aparece nela.
     let spec_b = spec_for("org-b", 5, 2, &data, BLOCK);
     upload(&lab.backend, &spec_b, &data);
+    lab.send();
     let keys = lab.fake.keys();
     assert_eq!(keys.len(), 2);
     assert!(
@@ -417,6 +426,7 @@ fn an_object_copied_to_another_organization_key_does_not_authenticate() {
     let data = content(2 * 4096 + 5, 11);
     let spec = spec(&data);
     upload(&lab.backend, &spec, &data);
+    lab.send();
     let object = lab.stored(ORG, &spec.artifact_id).unwrap();
     // Um operador do bucket (ou um erro de copia) poe o objeto de A na chave de B.
     lab.fake.put_object(
@@ -442,6 +452,7 @@ fn path_style_and_virtual_host_addressing_and_the_prefix() {
     let data = content(4096 + 7, 12);
     let spec = spec(&data);
     upload(&path.backend, &spec, &data);
+    path.send();
     let put = &path.fake.seen_of("PUT")[0];
     assert_eq!(put.host, format!("{HOST}:{}", path.fake.port));
     assert!(
@@ -465,6 +476,7 @@ fn path_style_and_virtual_host_addressing_and_the_prefix() {
     // virtual-host: o bucket vai para o nome do host, o caminho e so a chave
     let virtual_host = lab_with(false, |c| c.path_style = false);
     upload(&virtual_host.backend, &spec, &data);
+    virtual_host.send();
     let put = &virtual_host.fake.seen_of("PUT")[0];
     assert_eq!(put.host, format!("{VHOST}:{}", virtual_host.fake.port));
     assert!(put.target.starts_with("/blobs/"), "{}", put.target);
@@ -480,6 +492,7 @@ fn every_request_is_signed_and_the_server_checks_it_on_the_bytes_it_got() {
     let data = content(2 * 4096, 13);
     let spec = spec(&data);
     upload(&lab.backend, &spec, &data);
+    lab.send();
     read_all(&lab.backend, ORG, &spec.artifact_id).unwrap();
     let seen = lab.fake.seen();
     assert!(seen.iter().any(|s| s.method == "PUT") && seen.iter().any(|s| s.method == "GET"));
@@ -501,6 +514,7 @@ fn every_request_is_signed_and_the_server_checks_it_on_the_bytes_it_got() {
         .set_secret("another-secret-the-client-does-not-have");
     let again = spec_for(ORG, 7, 8, &data, BLOCK);
     upload(&lab.backend, &again, &data);
+    assert_eq!(lab.send().pushed, 0);
     assert!(lab.stored(ORG, &again.artifact_id).is_none());
 }
 
@@ -511,12 +525,14 @@ fn a_revoked_credential_is_refused_once_and_the_artifact_is_still_accepted_local
     // Controle positivo: com a credencial certa o envio e imediato.
     let first = spec_for(ORG, 1, 2, &data, BLOCK);
     upload(&lab.backend, &first, &data);
+    assert_eq!(lab.send().pushed, 1);
     assert_eq!(lab.backend.health().status(), HealthStatus::Ok);
 
     lab.fake.set_secret("rotated-on-the-provider-side");
     let puts_before = lab.fake.seen_of("PUT").len();
     let second = spec_for(ORG, 3, 4, &data, BLOCK);
     upload(&lab.backend, &second, &data);
+    assert_eq!(lab.send().failed, 1);
     assert_eq!(
         lab.fake.seen_of("PUT").len() - puts_before,
         1,
@@ -534,7 +550,7 @@ fn a_revoked_credential_is_refused_once_and_the_artifact_is_still_accepted_local
 
     // A credencial volta: o drain envia e limpa.
     lab.fake.set_secret(SECRET);
-    let report = lab.backend.drain(10);
+    let report = lab.send();
     assert_eq!((report.pushed, report.failed), (1, 0));
     assert_eq!(health.pending(), 0);
     assert_eq!(lab.backend.health().status(), HealthStatus::Ok);
@@ -560,10 +576,12 @@ fn the_secret_never_leaves_the_process_except_as_a_signature() {
     let spec = spec(&data);
     let mut shown = String::new();
     upload(&lab.backend, &spec, &data);
+    lab.send();
     // Falhas de varios tipos, para olhar os erros e a saude.
     lab.fake.inject("PUT", Fault::Status(403), 1);
     let failing = spec_for(ORG, 3, 4, &data, BLOCK);
     upload(&lab.backend, &failing, &data);
+    lab.send();
     shown.push_str(&format!("{:?}", lab.backend.health().reason()));
     lab.fake.inject("GET", Fault::Status(500), 3);
     let error = read_all(&lab.backend, ORG, &spec.artifact_id).unwrap_err();
@@ -611,6 +629,7 @@ fn a_transient_error_is_retried_and_a_permanent_one_is_not() {
     // 503 duas vezes e depois ok (tres tentativas): o envio conclui.
     lab.fake.inject("PUT", Fault::Status(503), 2);
     upload(&lab.backend, &one, &data);
+    assert_eq!(lab.send().pushed, 1);
     assert_eq!(lab.fake.seen_of("PUT").len(), 3);
     assert!(lab.stored(ORG, &one.artifact_id).is_some());
     assert_eq!(lab.backend.health().pending(), 0);
@@ -620,6 +639,7 @@ fn a_transient_error_is_retried_and_a_permanent_one_is_not() {
     let before = lab.fake.seen_of("PUT").len();
     lab.fake.inject("PUT", Fault::Status(503), 3);
     upload(&lab.backend, &two, &data);
+    assert_eq!(lab.send().failed, 1);
     assert_eq!(lab.fake.seen_of("PUT").len() - before, 3);
     assert_eq!(lab.backend.health().reason(), Some("server_error"));
     assert_eq!(lab.backend.health().pending(), 1);
@@ -634,32 +654,74 @@ fn a_transient_error_is_retried_and_a_permanent_one_is_not() {
     let before = lab.fake.seen_of("PUT").len();
     lab.fake.inject("PUT", Fault::Status(400), 5);
     upload(&lab.backend, &three, &data);
+    lab.send();
     assert_eq!(lab.fake.seen_of("PUT").len() - before, 1);
     assert_eq!(lab.backend.health().reason(), Some("rejected"));
 }
 
+/// A1: o aceite NUNCA espera o S3. Com o servidor mudo e os prazos e tentativas PADRAO (30 s x 3 = 90 s
+/// por envio), `finalize` volta na hora e nem toca a rede; quem envia e o `drain`, que o faz depois.
 #[test]
-fn a_silent_server_times_out_without_blocking_the_acceptance() {
+fn the_acceptance_never_waits_for_a_silent_s3_and_the_drain_sends_it_later() {
     let lab = lab_with(false, |c| {
-        c.timeout = Duration::from_secs(1);
-        c.attempts = 1;
+        c.timeout = tarantula_server::artifact_s3::DEFAULT_TIMEOUT;
+        c.attempts = tarantula_server::artifact_s3::DEFAULT_ATTEMPTS;
+        c.retry_base = tarantula_server::artifact_s3::DEFAULT_RETRY_BASE;
     });
     let data = content(2 * 4096, 17);
     let spec = spec(&data);
-    lab.fake.inject("PUT", Fault::Silent, 1);
+    lab.fake.inject("PUT", Fault::Silent, 3);
     let started = std::time::Instant::now();
     upload(&lab.backend, &spec, &data);
     assert!(
-        started.elapsed() < Duration::from_secs(4),
+        started.elapsed() < Duration::from_secs(2),
         "{:?}",
         started.elapsed()
     );
-    assert_eq!(lab.backend.health().reason(), Some("timeout"));
+    assert!(lab.fake.seen().is_empty(), "the acceptance made no request");
+    // O que ficou: o arquivo local (legivel) e um marcador duravel (sem temporario esquecido).
     assert_eq!(lab.backend.health().pending(), 1);
+    let names: Vec<String> = std::fs::read_dir(lab.pending_dir())
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name().to_string_lossy().into_owned())
+        .filter(|name| !name.starts_with("s3-in-use"))
+        .collect();
+    assert_eq!(names.len(), 1, "{names:?}");
+    assert!(names[0].ends_with(".pending"), "{names:?}");
     assert_eq!(
         read_all(&lab.backend, ORG, &spec.artifact_id).unwrap(),
         data
     );
+    // Depois, quando o S3 responde, o drain envia (as falhas injetadas nao se aplicam mais).
+    lab.fake.clear_faults();
+    assert_eq!(lab.send().pushed, 1);
+    assert!(lab.stored(ORG, &spec.artifact_id).is_some());
+    assert_eq!(lab.backend.health().pending(), 0);
+}
+
+/// Um `finalize` que nao consegue gravar o marcador nao se diz concluido (senao o artefato jamais subiria),
+/// e repetir depois que o disco volta funciona. Controle positivo: com o diretorio no lugar, funciona.
+#[test]
+fn a_finalize_that_cannot_record_its_marker_fails_visibly_and_can_be_retried() {
+    let lab = lab();
+    let data = content(2 * 4096, 34);
+    let spec = spec(&data);
+    let mut session = lab.backend.open_upload(&spec).unwrap();
+    put_all(&mut *session, &data, BLOCK, 0);
+    session.validate().unwrap();
+    std::fs::remove_dir_all(lab.pending_dir()).unwrap();
+    assert!(session.finalize().is_err());
+    assert_eq!(lab.backend.health().pending(), 0);
+    drop(session);
+    std::fs::create_dir_all(lab.pending_dir()).unwrap();
+    // O arquivo local ja existe (a sessao nasce finalizada) e o novo `finalize` grava o marcador.
+    let mut again = lab.backend.open_upload(&spec).unwrap();
+    assert!(again.progress().finalized);
+    again.finalize().unwrap();
+    assert_eq!(lab.backend.health().pending(), 1);
+    assert_eq!(lab.send().pushed, 1);
+    assert!(lab.stored(ORG, &spec.artifact_id).is_some());
 }
 
 #[test]
@@ -669,6 +731,7 @@ fn a_partial_upload_leaves_no_visible_object_and_the_local_copy_survives() {
     let spec = spec(&data);
     lab.fake.inject("PUT", Fault::CutPut, 3); // as tres tentativas caem no meio do corpo
     upload(&lab.backend, &spec, &data);
+    assert_eq!(lab.send().failed, 1);
     let puts = lab.fake.seen_of("PUT");
     assert_eq!(puts.len(), 3);
     assert!(
@@ -703,6 +766,7 @@ fn a_200_that_stored_less_is_not_a_delivery() {
     let spec = spec(&data);
     lab.fake.inject("PUT", Fault::LiePut, 1);
     upload(&lab.backend, &spec, &data);
+    assert_eq!(lab.send().failed, 1);
     assert_eq!(lab.backend.health().reason(), Some("verify_failed"));
     assert_eq!(lab.backend.health().pending(), 1);
     // A copia local NAO foi apagada, e a leitura vem dela (nunca do objeto truncado).
@@ -712,7 +776,7 @@ fn a_200_that_stored_less_is_not_a_delivery() {
         data
     );
     // O drain reenvia por cima e so entao a copia local sai.
-    assert_eq!(lab.backend.drain(10).pushed, 1);
+    assert_eq!(lab.send().pushed, 1);
     assert!(matches!(
         lab.local.open_read(ORG, &spec.artifact_id),
         Err(StoreError::NotFound)
@@ -729,6 +793,7 @@ fn a_truncated_response_is_retried_and_never_returns_partial_data() {
     let data = content(3 * 4096 + 100, 20);
     let spec = spec(&data);
     upload(&lab.backend, &spec, &data);
+    lab.send();
     // Uma resposta cortada passa na retentativa.
     lab.fake.inject("GET", Fault::TruncateGet, 1);
     assert_eq!(
@@ -762,6 +827,7 @@ fn a_tampered_object_never_yields_plaintext() {
     let data = content(3 * 4096 + 100, 21);
     let spec = spec(&data);
     upload(&lab.backend, &spec, &data);
+    lab.send();
     let key = object_key(ORG, &spec.artifact_id);
     assert_eq!(
         read_all(&lab.backend, ORG, &spec.artifact_id).unwrap(),
@@ -788,6 +854,7 @@ fn an_object_longer_or_shorter_than_its_header_says_is_refused() {
     let data = content(3 * 4096 + 100, 32);
     let spec = spec(&data);
     upload(&lab.backend, &spec, &data);
+    lab.send();
     let key = object_key(ORG, &spec.artifact_id);
     let object = lab.stored(ORG, &spec.artifact_id).unwrap();
     let now = SystemTime::now();
@@ -820,6 +887,7 @@ fn large_objects_are_read_in_bounded_windows() {
     let data = content(9 * block as usize + 123, 22);
     let spec = spec_for(ORG, 1, 2, &data, block);
     upload(&lab.backend, &spec, &data);
+    lab.send();
     let before = lab.fake.seen_of("GET").len();
     assert_eq!(
         read_all(&lab.backend, ORG, &spec.artifact_id).unwrap(),
@@ -872,7 +940,7 @@ fn one_bad_pending_item_does_not_stop_the_others() {
     bytes[at] ^= 1;
     std::fs::write(&files[0], bytes).unwrap();
     lab.fake.set_secret(SECRET);
-    let report = lab.backend.drain(10);
+    let report = lab.send();
     assert_eq!((report.pushed, report.failed), (2, 1), "{report:?}");
     assert_eq!(lab.fake.keys().len(), 2, "the corrupt one was never sent");
     assert_eq!(lab.backend.health().pending(), 1);
@@ -884,6 +952,7 @@ fn an_object_above_the_limit_is_kept_locally_and_visibly() {
     let data = content(3 * 4096, 23);
     let spec = spec(&data);
     upload(&lab.backend, &spec, &data);
+    assert_eq!(lab.send().failed, 1);
     assert!(lab.fake.seen_of("PUT").is_empty(), "nothing was sent");
     assert_eq!(lab.backend.health().reason(), Some("too_large"));
     assert_eq!(lab.backend.health().pending(), 1);
@@ -891,6 +960,30 @@ fn an_object_above_the_limit_is_kept_locally_and_visibly() {
         read_all(&lab.backend, ORG, &spec.artifact_id).unwrap(),
         data
     );
+}
+
+/// A10: o aviso `too_large` NAO some quando outro envio da certo (a chamada bem-sucedida chama `ok()`), e
+/// some quando uma rodada completa nao o encontra mais. Os artefatos ficam em ordem de ID: o grande
+/// (ID 1) e processado ANTES do pequeno (ID 2), que e o caso em que um `ok()` ingenuo apagaria o aviso.
+#[test]
+fn the_too_large_warning_survives_a_successful_send_until_the_artifact_is_gone() {
+    let lab = lab_with(false, |c| c.max_object_bytes = 8192);
+    let large = content(3 * 4096, 40);
+    let small = content(1000, 41);
+    let big_spec = spec_for(ORG, 1, 1, &large, BLOCK);
+    let small_spec = spec_for(ORG, 2, 2, &small, BLOCK);
+    upload(&lab.backend, &big_spec, &large);
+    upload(&lab.backend, &small_spec, &small);
+    let report = lab.send();
+    assert_eq!((report.pushed, report.failed), (1, 1), "{report:?}");
+    assert!(lab.stored(ORG, &small_spec.artifact_id).is_some());
+    let health = lab.backend.health();
+    assert_eq!(health.status(), HealthStatus::Degraded);
+    assert_eq!(health.reason(), Some("too_large"));
+    // Controle positivo: o grande sai (retencao) e a proxima rodada completa limpa o aviso.
+    lab.backend.remove(ORG, &big_spec.artifact_id).unwrap();
+    lab.send();
+    assert_eq!(lab.backend.health().status(), HealthStatus::Ok);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -904,21 +997,30 @@ fn with_the_s3_down_the_server_keeps_accepting_reading_and_removing() {
     let data = content(3 * 4096 + 100, 24);
     let first = spec_for(ORG, 1, 2, &data, BLOCK);
     upload(&lab.backend, &first, &data);
+    assert_eq!(lab.send().pushed, 1);
     assert_eq!(lab.backend.health().status(), HealthStatus::Ok);
+    assert!(
+        lab.names.resolutions() > 0,
+        "control: the network is used while it answers"
+    );
     lab.fake.stop();
 
     let started = std::time::Instant::now();
     let second = spec_for(ORG, 3, 4, &data, BLOCK);
     upload(&lab.backend, &second, &data);
     assert!(
-        started.elapsed() < Duration::from_secs(5),
-        "{:?}",
+        started.elapsed() < Duration::from_secs(1),
+        "the acceptance does not touch the network: {:?}",
         started.elapsed()
     );
+    assert_eq!(lab.send().failed, 1);
     let health = lab.backend.health();
     assert_eq!(health.status(), HealthStatus::Degraded);
     assert_eq!(health.reason(), Some("unreachable"));
     assert_eq!(health.pending(), 1);
+    // A3: depois da falha de rede o cliente nao toca mais a rede (disjuntor aberto): ler o que so esta no
+    // S3, remover e varrer devolvem o erro na hora, sem nova resolucao de nome.
+    let resolved = lab.names.resolutions();
     // O aceite e a leitura do que esta no destino local seguem; o do S3 falha limpo, sem dado parcial.
     assert_eq!(
         read_all(&lab.backend, ORG, &second.artifact_id).unwrap(),
@@ -928,6 +1030,7 @@ fn with_the_s3_down_the_server_keeps_accepting_reading_and_removing() {
         read_all(&lab.backend, ORG, &first.artifact_id),
         Err(StoreError::Io(_))
     ));
+    assert_eq!(lab.send().failed, 1);
     // Os candidatos locais nao somem por causa do S3.
     let abandoned = spec_for(ORG, 9, 10, &data, BLOCK);
     let mut writer = lab.backend.open_upload(&abandoned).unwrap();
@@ -947,6 +1050,50 @@ fn with_the_s3_down_the_server_keeps_accepting_reading_and_removing() {
         lab.local.open_read(ORG, &second.artifact_id),
         Err(StoreError::NotFound)
     ));
+    assert_eq!(
+        lab.names.resolutions(),
+        resolved,
+        "no call touched the network while the circuit was open"
+    );
+}
+
+/// A3 (a janela e a recuperacao): uma falha de TEMPO tambem abre o disjuntor; dentro da janela as chamadas
+/// devolvem o erro na hora e sem requisicao; passada a janela, a rede e tentada de novo e o envio conclui.
+#[test]
+fn the_circuit_opens_after_a_network_failure_and_closes_after_its_window() {
+    let lab = lab_with(false, |c| {
+        c.timeout = Duration::from_secs(1);
+        c.attempts = 1;
+        c.circuit_open = Duration::from_millis(1500);
+    });
+    let data = content(2 * 4096, 42);
+    let spec = spec(&data);
+    upload(&lab.backend, &spec, &data);
+    lab.fake.inject("PUT", Fault::Silent, 1);
+    assert_eq!(lab.send().failed, 1);
+    assert_eq!(lab.backend.health().reason(), Some("timeout"));
+    assert_eq!(lab.fake.seen_of("PUT").len(), 1);
+
+    // Dentro da janela: erro imediato (muito antes do prazo de 1 s), nenhuma requisicao nova.
+    let started = std::time::Instant::now();
+    assert_eq!(lab.send().failed, 1);
+    assert!(
+        started.elapsed() < Duration::from_millis(500),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        lab.fake.seen_of("PUT").len(),
+        1,
+        "no request inside the window"
+    );
+    assert_eq!(lab.backend.health().reason(), Some("timeout"));
+
+    // Passada a janela (e com o S3 de volta) o envio conclui.
+    std::thread::sleep(Duration::from_millis(1700));
+    assert_eq!(lab.send().pushed, 1);
+    assert!(lab.stored(ORG, &spec.artifact_id).is_some());
+    assert_eq!(lab.backend.health().status(), HealthStatus::Ok);
 }
 
 #[test]
@@ -1039,6 +1186,7 @@ fn a_destination_that_resolves_to_metadata_or_loopback_is_never_contacted() {
     // Controle positivo: o laboratorio comum envia.
     let ok = spec_for(ORG, 1, 2, &data, BLOCK);
     upload(&lab.backend, &ok, &data);
+    assert_eq!(lab.send().pushed, 1);
     assert!(lab.stored(ORG, &ok.artifact_id).is_some());
     let contacted = lab.fake.connections();
 
@@ -1046,6 +1194,7 @@ fn a_destination_that_resolves_to_metadata_or_loopback_is_never_contacted() {
     lab.names.set(HOST, &["169.254.169.254"]);
     let spec = spec_for(ORG, 3, 4, &data, BLOCK);
     upload(&lab.backend, &spec, &data);
+    assert_eq!(lab.send().failed, 1);
     assert_eq!(lab.fake.connections(), contacted);
     assert_eq!(lab.backend.health().reason(), Some("destination_refused"));
     assert_eq!(
@@ -1064,6 +1213,7 @@ fn a_destination_that_resolves_to_metadata_or_loopback_is_never_contacted() {
     let closed = lab_with(false, |c| c.allow_private = false);
     let spec2 = spec_for(ORG, 5, 6, &data, BLOCK);
     upload(&closed.backend, &spec2, &data);
+    assert_eq!(closed.send().failed, 1);
     assert_eq!(closed.fake.connections(), 0);
     assert_eq!(
         closed.backend.health().reason(),
@@ -1078,6 +1228,7 @@ fn a_redirect_is_never_followed() {
     let spec = spec(&data);
     lab.fake.inject("PUT", Fault::Redirect, 5);
     upload(&lab.backend, &spec, &data);
+    assert_eq!(lab.send().failed, 1);
     assert_eq!(
         lab.fake.seen_of("PUT").len(),
         1,
@@ -1097,6 +1248,7 @@ fn a_certificate_from_another_authority_is_refused_and_not_retried() {
     let data = content(2 * 4096, 30);
     let spec = spec(&data);
     upload(&lab.backend, &spec, &data);
+    assert_eq!(lab.send().failed, 1);
     assert_eq!(lab.backend.health().reason(), Some("tls_failed"));
     assert_eq!(
         lab.fake.connections(),
@@ -1182,8 +1334,13 @@ fn the_synchronous_interface_works_from_any_calling_context() {
         .unwrap();
     current.block_on(async {
         upload(&*backend, &spec, &data);
+        assert_eq!(backend.drain(10).pushed, 1);
         assert_eq!(read_all(&*backend, ORG, &spec.artifact_id).unwrap(), data);
     });
+    assert!(
+        !lab.fake.seen_of("GET").is_empty(),
+        "the read came from the S3, not from the local copy"
+    );
 
     // Dentro de um worker de runtime multi-thread (o `open_artifact` do SERVER le assim) e em
     // `spawn_blocking` (o que o servico de upload faz).
@@ -1208,4 +1365,246 @@ fn the_synchronous_interface_works_from_any_calling_context() {
         .unwrap();
         assert_eq!(in_blocking.unwrap(), data);
     });
+}
+
+// ---------------------------------------------------------------------------------------------
+// Revisao do Senior (S3C): rodizio e limite do drain, retencao no meio do envio, CA do operador, parada
+// ---------------------------------------------------------------------------------------------
+
+fn local_file(lab: &Lab, org: &str, artifact: &[u8; 16]) -> std::path::PathBuf {
+    lab.dir
+        .path()
+        .join("config")
+        .join("blobs")
+        .join(hex(digest(&SHA256, org.as_bytes()).as_ref()))
+        .join(format!("{}.tab", hex(artifact)))
+}
+
+/// A5: o limite do `drain` conta TENTATIVAS de envio. Sessenta marcadores ilegiveis que vem ANTES dos
+/// validos (ordem de nome) nao ocupam as vagas: com o limite antigo (os primeiros N marcadores) nenhum
+/// valido seria tentado.
+#[test]
+fn unreadable_markers_never_consume_the_drain_limit() {
+    let lab = lab();
+    let data = content(2 * 4096, 43);
+    let specs: Vec<_> = (1..=3u8)
+        .map(|n| spec_for(ORG, n, n, &data, BLOCK))
+        .collect();
+    for spec in &specs {
+        upload(&lab.backend, spec, &data);
+    }
+    for n in 0..60 {
+        std::fs::write(
+            lab.pending_dir().join(format!("!junk-{n:02}.pending")),
+            "not a marker",
+        )
+        .unwrap();
+    }
+    let report = lab.backend.drain(5);
+    assert_eq!(
+        (
+            report.attempted,
+            report.pushed,
+            report.failed,
+            report.invalid
+        ),
+        (3, 3, 0, 60),
+        "{report:?}"
+    );
+    assert_eq!(lab.fake.keys().len(), 3);
+    // Os ilegiveis ficam onde estao (nunca apagados) e continuam sem consumir o limite.
+    assert_eq!(lab.backend.drain(5).attempted, 0);
+    assert_eq!(std::fs::read_dir(lab.pending_dir()).unwrap().count(), 61);
+}
+
+/// A5: marcadores PRESOS de verdade (o arquivo local nao autentica) rodam em rodizio: cada rodada comeca
+/// onde a anterior parou, entao os validos que vem depois deles tambem sao tentados.
+#[test]
+fn stuck_markers_rotate_so_the_valid_ones_behind_them_are_sent() {
+    let lab = lab();
+    let data = content(2 * 4096, 44);
+    let specs: Vec<_> = (1..=8u8)
+        .map(|n| spec_for(ORG, n, n, &data, BLOCK))
+        .collect();
+    for spec in &specs {
+        upload(&lab.backend, spec, &data);
+    }
+    // Os seis primeiros (por nome de marcador) deixam de autenticar.
+    for spec in &specs[..6] {
+        let file = local_file(&lab, ORG, &spec.artifact_id);
+        let mut bytes = std::fs::read(&file).unwrap();
+        let at = bytes.len() - 5;
+        bytes[at] ^= 1;
+        std::fs::write(&file, bytes).unwrap();
+    }
+    let mut pushed = 0;
+    for _ in 0..3 {
+        pushed += lab.backend.drain(3).pushed;
+    }
+    assert_eq!(pushed, 2, "the two valid ones were reached in three rounds");
+    assert_eq!(lab.fake.keys().len(), 2);
+    assert_eq!(lab.backend.health().pending(), 6);
+}
+
+/// A9: se a retencao remove o artefato (arquivo local, marcador e S3) NO MEIO do PUT, o objeto que o PUT
+/// recriou e lixo: o `drain` o apaga, em vez de deixa-lo para a varredura de orfaos.
+#[test]
+fn an_object_recreated_by_a_put_that_raced_with_a_removal_is_deleted() {
+    let lab = lab();
+    let data = content(2 * 4096, 45);
+    let spec = spec(&data);
+    upload(&lab.backend, &spec, &data);
+    let (pending, local, id) = (lab.pending_dir(), Arc::clone(&lab.local), spec.artifact_id);
+    lab.fake.on_put(move || {
+        // O que `remove` faz, ate o marcador (o DELETE no S3 vem antes de o PUT guardar o objeto).
+        local.remove(ORG, &id).unwrap();
+        for entry in std::fs::read_dir(&pending).unwrap().flatten() {
+            if entry.path().extension().is_some_and(|ext| ext == "pending") {
+                std::fs::remove_file(entry.path()).unwrap();
+            }
+        }
+    });
+    let report = lab.send();
+    assert_eq!((report.pushed, report.gone), (0, 1), "{report:?}");
+    assert!(
+        lab.stored(ORG, &spec.artifact_id).is_none(),
+        "the recreated object was deleted"
+    );
+    assert_eq!(lab.fake.seen_of("DELETE").len(), 1);
+    // Controle positivo: sem a corrida, o mesmo caminho entrega e o objeto fica.
+    let other = spec_for(ORG, 5, 6, &data, BLOCK);
+    upload(&lab.backend, &other, &data);
+    assert_eq!(lab.send().pushed, 1);
+    assert!(lab.stored(ORG, &other.artifact_id).is_some());
+}
+
+/// A10: o sinal de parada interrompe o `drain` entre dois itens (nada e tentado), e sem o sinal o mesmo
+/// pendente e enviado.
+#[test]
+fn the_stop_signal_interrupts_the_drain_between_items() {
+    let lab = lab();
+    let data = content(2 * 4096, 46);
+    let spec = spec(&data);
+    upload(&lab.backend, &spec, &data);
+    let stopped = lab.backend.drain_until(10, &AtomicBool::new(true));
+    assert_eq!((stopped.attempted, stopped.pushed), (0, 0));
+    assert!(lab.fake.seen().is_empty());
+    assert_eq!(
+        lab.backend.drain_until(10, &AtomicBool::new(false)).pushed,
+        1
+    );
+}
+
+/// A1/A5: o laco do `drain` repete SEM dormir enquanto a rodada usa todo o limite sem falha (intervalo de
+/// uma hora aqui: se dormisse, so o primeiro lote sairia) e para com o sinal de desligamento.
+#[test]
+fn the_drain_loop_repeats_while_rounds_are_full_and_stops_on_shutdown() {
+    let lab = lab();
+    let data = content(2 * 4096, 47);
+    for n in 1..=5u8 {
+        upload(&lab.backend, &spec_for(ORG, n, n, &data, BLOCK), &data);
+    }
+    let backend = Arc::new(lab.backend);
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        let (stop, shutdown) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(tarantula_server::artifact_s3::run_drain(
+            Arc::clone(&backend),
+            2,
+            Duration::from_secs(3600),
+            shutdown,
+        ));
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while lab.fake.keys().len() < 5 {
+            assert!(std::time::Instant::now() < deadline, "the loop slept");
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        stop.send(true).unwrap();
+        tokio::time::timeout(Duration::from_secs(10), task)
+            .await
+            .expect("the loop stops on shutdown")
+            .unwrap();
+    });
+    assert_eq!(backend.health().pending(), 0);
+}
+
+fn backend_from_environment(
+    lab_dir: &std::path::Path,
+    fake: &FakeS3,
+    names: &Arc<Names>,
+    ca_file: Option<&std::path::Path>,
+) -> S3Backend {
+    let mut environment = vec![
+        ("TARANTULA_ARTIFACT_S3_ENDPOINT", fake.endpoint()),
+        ("TARANTULA_ARTIFACT_S3_REGION", REGION.to_owned()),
+        ("TARANTULA_ARTIFACT_S3_BUCKET", BUCKET.to_owned()),
+        ("TARANTULA_ARTIFACT_S3_ACCESS_KEY_ID", ACCESS.to_owned()),
+        ("TARANTULA_ARTIFACT_S3_SECRET_ACCESS_KEY", SECRET.to_owned()),
+        ("TARANTULA_ARTIFACT_S3_ALLOW_PRIVATE", "true".to_owned()),
+    ];
+    if let Some(ca_file) = ca_file {
+        environment.push((
+            "TARANTULA_ARTIFACT_S3_CA_FILE",
+            ca_file.to_string_lossy().into_owned(),
+        ));
+    }
+    let mut config = S3Config::from_environment(|name| {
+        environment
+            .iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| value.clone())
+    })
+    .unwrap()
+    .unwrap();
+    config.retry_base = Duration::from_millis(1);
+    config.timeout = Duration::from_secs(5);
+    // O transporte do teste NAO leva a CA do laboratorio: so o arquivo do operador pode confiar nela.
+    let transport = Transport {
+        resolver: names.clone(),
+        extra_roots: Vec::new(),
+        timeout: Duration::from_secs(5),
+    };
+    let local = Arc::new(LocalBackend::open(lab_dir.join("config"), &MASTER).unwrap());
+    S3Backend::new(config, transport, local, &MASTER, lab_dir.join("pending")).unwrap()
+}
+
+/// A7: `TARANTULA_ARTIFACT_S3_CA_FILE` soma a CA do operador as raizes, e so isso: sem o arquivo, o mesmo
+/// S3 (certificado de uma CA propria) e recusado; com o arquivo de OUTRA CA, tambem. Nada pula a verificacao.
+#[test]
+fn the_operator_ca_file_adds_a_root_and_never_skips_verification() {
+    let data = content(2 * 4096, 48);
+    let fake = FakeS3::start(false);
+    let names = Names::loopback();
+    let try_send = |ca: Option<&std::path::Path>| {
+        let dir = tempfile::tempdir().unwrap();
+        let backend = backend_from_environment(dir.path(), &fake, &names, ca);
+        let spec = spec(&data);
+        upload(&backend, &spec, &data);
+        let report = backend.drain(5);
+        (report, backend.health().reason())
+    };
+    // Controle positivo: com a CA que assinou o S3, o envio conclui.
+    let (report, _) = try_send(Some(&pki().trusted_root_pem()));
+    assert_eq!(report.pushed, 1, "{report:?}");
+    assert!(fake.keys().len() == 1);
+    // Sem a CA do operador: so as raizes publicas, que nao conhecem o laboratorio.
+    let (report, reason) = try_send(None);
+    assert_eq!((report.pushed, reason), (0, Some("tls_failed")));
+    // Com a CA errada: recusado do mesmo jeito.
+    let (report, reason) = try_send(Some(&pki().rogue_root_pem()));
+    assert_eq!((report.pushed, reason), (0, Some("tls_failed")));
+}
+
+/// A2: abrir o backend registra, duravelmente, que o S3 foi usado; subir o SERVER sem a configuracao depois
+/// disso e recusado (os artefatos so-S3 ficariam inacessiveis), e um diretorio sem uso sobe sem o S3.
+#[test]
+fn opening_the_backend_records_the_use_and_a_boot_without_s3_is_then_refused() {
+    let fresh = tempfile::tempdir().unwrap();
+    assert!(config_for_boot(|_| None, fresh.path()).unwrap().is_none());
+    let lab = lab();
+    assert!(config_for_boot(|_| None, &lab.pending_dir()).is_err());
 }

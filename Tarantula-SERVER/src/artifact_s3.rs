@@ -3,11 +3,11 @@
 //! modulo o ENVOLVE, nunca o substitui, e nada aqui e requisito para o SERVER subir ou operar.
 //!
 //! * **Camadas.** O staging (blocos recebidos, retomada, `validate`) e sempre local e duravel: um
-//!   `UploadSession` do backend local. Em `finalize` o arquivo final nasce localmente (duravel) e so entao
-//!   e enviado ao S3 (um PUT; o contrato limita o artefato a 64 MiB, entao nao ha multipart). Enquanto o
-//!   envio nao conclui, o artefato fica no destino local e um marcador em `pending_dir` o registra: a
-//!   indisponibilidade do S3 NAO bloqueia o recebimento nem o commit (DEC-071: trabalho aceito fica
-//!   pendente) e aparece em [`S3Health`]. [`S3Backend::drain`] reenvia os pendentes.
+//!   `UploadSession` do backend local. Em `finalize` o arquivo final nasce localmente (duravel) e um
+//!   marcador em `pending_dir` (com `fsync` do arquivo e do diretorio) o registra; `finalize` NUNCA espera
+//!   o S3 (DEC-071: aceita local, envia depois). Quem envia (um PUT por artefato; o contrato limita o
+//!   artefato a 64 MiB, entao nao ha multipart) e SOMENTE [`S3Backend::drain`], em serie: nunca ha mais de
+//!   um objeto em memoria nem rajada de PUTs. A indisponibilidade do S3 aparece em [`S3Health`].
 //! * **Leitura.** Local primeiro (artefatos ainda nao enviados e os anteriores a ativacao do S3), depois o
 //!   S3. Ativar o S3 numa instalacao com artefatos locais nao os perde.
 //! * **Formato do objeto.** O mesmo arquivo do backend local (cabecalho + registros AES-256-GCM por
@@ -29,13 +29,14 @@
 use std::{
     fmt,
     future::Future,
-    io,
+    io::{self, Write as _},
+    net::SocketAddr,
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicU8, AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering},
     },
-    time::{Duration, SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use http_body_util::{BodyExt, Full};
@@ -50,8 +51,11 @@ use ring::{
     digest::{SHA256, digest},
     hmac,
 };
-use rustls::{ClientConfig, pki_types::ServerName};
-use tokio::{runtime::Runtime, time};
+use rustls::{
+    ClientConfig,
+    pki_types::{CertificateDer, ServerName, pem::PemObject},
+};
+use tokio::{net::TcpStream, runtime::Runtime, sync::watch, time};
 use tokio_rustls::TlsConnector;
 use zeroize::Zeroizing;
 
@@ -59,15 +63,26 @@ use crate::{
     artifact_store::{
         ArtifactBackend, BlockSource, Candidate, FileKind, HEADER_LEN, Layout, MAGIC, Sealer,
         StoreError, UploadSession, UploadSpec, create_private_dir_all, directory_is_private,
-        header_bytes, hex, unhex16,
+        header_bytes, hex, rename_durable, sync_dir, unhex16,
     },
     egress::{self, DEFAULT_PORT, Entry, Refused, resolve_checked},
-    notifications_send::{Transport, connect_any},
+    notifications_send::Transport,
 };
 
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(30);
 pub const DEFAULT_ATTEMPTS: u32 = 3;
 pub const DEFAULT_RETRY_BASE: Duration = Duration::from_millis(200);
+/// Depois de uma falha de rede (sem conexao ou sem resposta, ja esgotadas as tentativas) o cliente nao
+/// toca a rede por este tempo: cada chamada seguinte devolve o mesmo erro na hora (A3: a retencao nao fica
+/// presa em prazos de rede, uma chamada por arquivo).
+pub const DEFAULT_CIRCUIT_OPEN: Duration = Duration::from_secs(60);
+/// Prazo para conectar a UM endereco (um IP que descarta pacotes nao consome o prazo dos outros).
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Arquivo de PEM de autoridades certificadoras: teto de tamanho e de certificados.
+const MAX_CA_FILE_BYTES: usize = 256 * 1024;
+const MAX_CA_CERTIFICATES: usize = 16;
+/// Nome (em `pending_dir`) do arquivo que prova que o S3 ja foi usado nesta instalacao.
+const IN_USE_FILE: &str = "s3-in-use";
 /// Teto de um objeto (cabecalho + registros): um PUT e a leitura em janelas. O contrato limita o artefato
 /// a 64 MiB (`ArtifactConfig::max_artifact_bytes`); este teto e a margem do backend, nao um requisito.
 pub const DEFAULT_MAX_OBJECT_BYTES: u64 = 128 * 1024 * 1024;
@@ -102,6 +117,11 @@ pub struct S3Config {
     pub attempts: u32,
     pub retry_base: Duration,
     pub max_object_bytes: u64,
+    /// Quanto o cliente fica sem tocar a rede depois de uma falha de rede (`ZERO` desliga o disjuntor).
+    pub circuit_open: Duration,
+    /// Autoridades certificadoras ADICIONAIS (DER) para o S3 de uma CA propria (MinIO etc.); vem de
+    /// `TARANTULA_ARTIFACT_S3_CA_FILE`. Soma-se as raizes publicas; nunca substitui nem pula a verificacao.
+    pub extra_roots: Vec<Vec<u8>>,
 }
 
 impl fmt::Debug for S3Config {
@@ -138,6 +158,8 @@ impl S3Config {
             attempts: DEFAULT_ATTEMPTS,
             retry_base: DEFAULT_RETRY_BASE,
             max_object_bytes: DEFAULT_MAX_OBJECT_BYTES,
+            circuit_open: DEFAULT_CIRCUIT_OPEN,
+            extra_roots: Vec::new(),
         }
     }
 
@@ -181,7 +203,10 @@ impl S3Config {
         if self.prefix.len() > 64
             || self.prefix.starts_with('/')
             || self.prefix.contains("//")
-            || self.prefix.split('/').any(|part| part == "..")
+            || self
+                .prefix
+                .split('/')
+                .any(|part| part == ".." || part == ".")
             || (!self.prefix.is_empty() && !self.prefix.ends_with('/'))
             || !self
                 .prefix
@@ -204,6 +229,7 @@ impl S3Config {
         if !(1..=6).contains(&self.attempts)
             || !(Duration::from_secs(1)..=Duration::from_secs(600)).contains(&self.timeout)
             || self.retry_base > Duration::from_secs(10)
+            || self.circuit_open > Duration::from_secs(600)
             || !(1024..=MAX_OBJECT_BYTES_LIMIT).contains(&self.max_object_bytes)
         {
             return Err("S3 timeout, attempts or object limit out of range");
@@ -211,20 +237,42 @@ impl S3Config {
         Ok((shape.host, shape.port))
     }
 
-    /// Le o S3 do ambiente do SERVER. Sem `TARANTULA_ARTIFACT_S3_ENDPOINT` o S3 esta desligado
-    /// (`Ok(None)`: o armazenamento local segue sozinho). Presente e invalido: `Err` (quem chama decide;
-    /// a recomendacao e registrar e seguir so com o local, nunca derrubar o padrao).
+    /// Le o S3 do ambiente do SERVER. Sem NENHUMA variavel `TARANTULA_ARTIFACT_S3_*` o S3 esta desligado
+    /// (`Ok(None)`: o armazenamento local segue sozinho). Qualquer variavel presente e invalida (ou uma delas
+    /// sem o `..._ENDPOINT`) e `Err`, e quem sobe o SERVER ABORTA: uma configuracao errada nunca vira "so
+    /// local" em silencio (A2).
     ///
-    /// `..._REGION`, `..._BUCKET`, `..._ACCESS_KEY_ID`, `..._SECRET_ACCESS_KEY` sao obrigatorias;
-    /// `..._PREFIX`, `..._ADDRESSING` (`path`, padrao, ou `virtual`), `..._ALLOW_PRIVATE` (`true`/`false`),
-    /// `..._TIMEOUT_SECONDS` e `..._MAX_OBJECT_BYTES` sao opcionais.
+    /// `..._REGION`, `..._BUCKET`, `..._ACCESS_KEY_ID` e o segredo (`..._SECRET_ACCESS_KEY` ou
+    /// `..._SECRET_ACCESS_KEY_FILE`, nunca os dois) sao obrigatorios; `..._PREFIX`, `..._ADDRESSING`
+    /// (`path`, padrao, ou `virtual`), `..._ALLOW_PRIVATE` (`true`/`false`), `..._TIMEOUT_SECONDS`,
+    /// `..._MAX_OBJECT_BYTES` e `..._CA_FILE` (PEM de uma CA propria, somada as raizes publicas) sao opcionais.
     pub fn from_environment(
         get: impl Fn(&str) -> Option<String>,
     ) -> Result<Option<Self>, &'static str> {
         let Some(endpoint) = get("TARANTULA_ARTIFACT_S3_ENDPOINT") else {
+            if ENV_VARIABLES.iter().any(|name| get(name).is_some()) {
+                return Err(
+                    "TARANTULA_ARTIFACT_S3_ENDPOINT is required when any other TARANTULA_ARTIFACT_S3_* variable is set",
+                );
+            }
             return Ok(None);
         };
         let need = |name: &'static str, reason: &'static str| get(name).ok_or(reason);
+        let secret = match (
+            get("TARANTULA_ARTIFACT_S3_SECRET_ACCESS_KEY"),
+            get("TARANTULA_ARTIFACT_S3_SECRET_ACCESS_KEY_FILE"),
+        ) {
+            (Some(_), Some(_)) => {
+                return Err(
+                    "TARANTULA_ARTIFACT_S3_SECRET_ACCESS_KEY and ..._FILE are mutually exclusive",
+                );
+            }
+            (Some(secret), None) => Zeroizing::new(secret),
+            (None, Some(path)) => read_secret_file(&path)?,
+            (None, None) => {
+                return Err("TARANTULA_ARTIFACT_S3_SECRET_ACCESS_KEY (or ..._FILE) is required");
+            }
+        };
         let mut config = Self::new(
             endpoint.trim(),
             need(
@@ -239,11 +287,9 @@ impl S3Config {
                 "TARANTULA_ARTIFACT_S3_ACCESS_KEY_ID",
                 "TARANTULA_ARTIFACT_S3_ACCESS_KEY_ID is required",
             )?,
-            need(
-                "TARANTULA_ARTIFACT_S3_SECRET_ACCESS_KEY",
-                "TARANTULA_ARTIFACT_S3_SECRET_ACCESS_KEY is required",
-            )?,
+            "",
         );
+        config.secret_access_key = secret;
         config.prefix = get("TARANTULA_ARTIFACT_S3_PREFIX").unwrap_or_default();
         config.path_style = match get("TARANTULA_ARTIFACT_S3_ADDRESSING").as_deref() {
             None | Some("path") => true,
@@ -266,9 +312,78 @@ impl S3Config {
                 .parse()
                 .map_err(|_| "TARANTULA_ARTIFACT_S3_MAX_OBJECT_BYTES must be a number")?;
         }
+        if let Some(path) = get("TARANTULA_ARTIFACT_S3_CA_FILE") {
+            config.extra_roots = read_ca_file(&path)?;
+        }
         config.validate()?;
         Ok(Some(config))
     }
+}
+
+/// Todas as variaveis (alem do endereco) que ligam ou ajustam o S3: presentes sem o endereco e erro.
+const ENV_VARIABLES: [&str; 11] = [
+    "TARANTULA_ARTIFACT_S3_REGION",
+    "TARANTULA_ARTIFACT_S3_BUCKET",
+    "TARANTULA_ARTIFACT_S3_ACCESS_KEY_ID",
+    "TARANTULA_ARTIFACT_S3_SECRET_ACCESS_KEY",
+    "TARANTULA_ARTIFACT_S3_SECRET_ACCESS_KEY_FILE",
+    "TARANTULA_ARTIFACT_S3_PREFIX",
+    "TARANTULA_ARTIFACT_S3_ADDRESSING",
+    "TARANTULA_ARTIFACT_S3_ALLOW_PRIVATE",
+    "TARANTULA_ARTIFACT_S3_TIMEOUT_SECONDS",
+    "TARANTULA_ARTIFACT_S3_MAX_OBJECT_BYTES",
+    "TARANTULA_ARTIFACT_S3_CA_FILE",
+];
+
+/// O segredo de um arquivo (como `TARANTULA_NATS_TOKEN_FILE`): sem fim de linha; o caminho e o conteudo
+/// nunca entram na mensagem.
+fn read_secret_file(path: &str) -> Result<Zeroizing<String>, &'static str> {
+    const BAD: &str =
+        "TARANTULA_ARTIFACT_S3_SECRET_ACCESS_KEY_FILE must name a readable file with the secret";
+    let bytes = Zeroizing::new(std::fs::read(path).map_err(|_| BAD)?);
+    let text = std::str::from_utf8(&bytes).map_err(|_| BAD)?;
+    let text = Zeroizing::new(text.trim_end_matches(['\r', '\n']).to_owned());
+    if text.is_empty() || text.len() > 1024 {
+        return Err(BAD);
+    }
+    Ok(text)
+}
+
+/// As autoridades (DER) de um PEM de CA propria. Arquivo ilegivel, vazio ou com algo que nao e certificado
+/// e erro: a verificacao do certificado do S3 nunca fica mais fraca por causa de uma configuracao ruim.
+fn read_ca_file(path: &str) -> Result<Vec<Vec<u8>>, &'static str> {
+    const BAD: &str =
+        "TARANTULA_ARTIFACT_S3_CA_FILE must name a readable PEM file with 1 to 16 certificates";
+    let bytes = std::fs::read(path).map_err(|_| BAD)?;
+    if bytes.len() > MAX_CA_FILE_BYTES {
+        return Err(BAD);
+    }
+    let roots: Vec<Vec<u8>> = CertificateDer::pem_slice_iter(&bytes)
+        .map(|certificate| certificate.map(|der| der.as_ref().to_vec()))
+        .collect::<Result<_, _>>()
+        .map_err(|_| BAD)?;
+    if roots.is_empty() || roots.len() > MAX_CA_CERTIFICATES {
+        return Err(BAD);
+    }
+    Ok(roots)
+}
+
+/// Configuracao do S3 na SUBIDA do SERVER (A2): `Ok(None)` so quando o S3 esta desligado e nunca foi
+/// usado nesta instalacao. Variavel invalida, ou S3 desligado depois de ja ter sido usado (os artefatos que
+/// so existem no S3 ficariam inacessiveis), e `Err`: quem chama ABORTA. Para aposentar de proposito um S3
+/// usado, o operador apaga `s3-in-use` do diretorio de pendentes, sabendo que o que esta so no S3 some da
+/// vista do SERVER.
+pub fn config_for_boot(
+    get: impl Fn(&str) -> Option<String>,
+    pending_dir: &Path,
+) -> Result<Option<S3Config>, &'static str> {
+    let config = S3Config::from_environment(get)?;
+    if config.is_none() && pending_dir.join(IN_USE_FILE).exists() {
+        return Err(
+            "S3 artifact storage was used before but is not configured now; configure it again (artifacts only in S3 would be unreachable) or delete s3-in-use from the S3 pending directory to confirm it is retired",
+        );
+    }
+    Ok(config)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -300,6 +415,9 @@ struct HealthState {
     state: AtomicU8,
     reason: Mutex<Option<&'static str>>,
     pending: AtomicU64,
+    /// Ha artefato acima do teto de objeto: o aviso `too_large` sobrevive a chamadas bem-sucedidas ate a
+    /// proxima rodada completa do `drain` que nao o encontre mais (A10).
+    too_large: AtomicBool,
 }
 
 /// Vista compartilhada para a sonda de prontidao: so codigos fixos, nunca endereco nem texto do remoto.
@@ -331,9 +449,26 @@ impl S3Health {
     }
 
     fn ok(&self) {
+        if self.0.too_large.load(Ordering::Relaxed) {
+            self.degraded("too_large");
+            return;
+        }
         self.0.state.store(1, Ordering::Relaxed);
         if let Ok(mut slot) = self.0.reason.lock() {
             *slot = None;
+        }
+    }
+
+    fn mark_too_large(&self) {
+        self.0.too_large.store(true, Ordering::Relaxed);
+        self.degraded("too_large");
+    }
+
+    /// Fim de uma rodada completa do `drain`: `seen` diz se algum artefato ainda excede o teto.
+    fn finish_round(&self, seen: bool) {
+        let was = self.0.too_large.swap(seen, Ordering::Relaxed);
+        if was && !seen && self.reason() == Some("too_large") {
+            self.ok();
         }
     }
 
@@ -364,10 +499,13 @@ pub struct SigningInput<'a> {
     pub secret_access_key: &'a str,
 }
 
-fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
-    hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), data)
-        .as_ref()
-        .to_vec()
+/// As chaves derivadas (data, regiao, servico, assinatura) sao segredo: apagadas ao sair de escopo.
+fn hmac_sha256(key: &[u8], data: &[u8]) -> Zeroizing<Vec<u8>> {
+    Zeroizing::new(
+        hmac::sign(&hmac::Key::new(hmac::HMAC_SHA256, key), data)
+            .as_ref()
+            .to_vec(),
+    )
 }
 
 /// A requisicao canonica do SigV4 e a lista de cabecalhos assinados (`a;b;c`).
@@ -642,11 +780,34 @@ struct Client {
     transport: Transport,
     tls: Arc<ClientConfig>,
     health: S3Health,
+    /// Disjuntor (A3): ate quando as chamadas devolvem o erro de rede sem tocar a rede, e qual erro.
+    circuit: Mutex<Option<(Instant, S3Error)>>,
+}
+
+/// Conecta aos enderecos verificados, um por vez, cada um com o seu prazo.
+async fn connect_each(
+    addresses: &[SocketAddr],
+    per_address: Duration,
+) -> Result<TcpStream, S3Error> {
+    for address in addresses {
+        if let Ok(Ok(stream)) = time::timeout(per_address, TcpStream::connect(address)).await {
+            return Ok(stream);
+        }
+    }
+    Err(S3Error::Connect)
 }
 
 impl Client {
-    fn new(cfg: S3Config, transport: Transport, health: S3Health) -> Result<Self, &'static str> {
+    fn new(
+        cfg: S3Config,
+        mut transport: Transport,
+        health: S3Health,
+    ) -> Result<Self, &'static str> {
         let (host, port) = cfg.validate()?;
+        // As CAs do operador somam-se as raizes publicas (e as do teste); nada pula a verificacao.
+        transport
+            .extra_roots
+            .extend(cfg.extra_roots.iter().cloned());
         let tls = Arc::new(
             transport
                 .tls_config()
@@ -659,7 +820,28 @@ impl Client {
             transport,
             tls,
             health,
+            circuit: Mutex::new(None),
         })
+    }
+
+    /// O erro de rede guardado, enquanto o disjuntor esta aberto.
+    fn circuit_error(&self) -> Option<S3Error> {
+        let mut slot = self.circuit.lock().ok()?;
+        match *slot {
+            Some((until, error)) if Instant::now() < until => Some(error),
+            _ => {
+                *slot = None;
+                None
+            }
+        }
+    }
+
+    fn set_circuit(&self, error: Option<S3Error>) {
+        if let Ok(mut slot) = self.circuit.lock() {
+            *slot = error
+                .filter(|_| !self.cfg.circuit_open.is_zero())
+                .map(|error| (Instant::now() + self.cfg.circuit_open, error));
+        }
     }
 
     /// `<prefixo>blobs/<sha256 da organizacao>/<artefato>.tab` (o prefixo do operador entra aqui).
@@ -713,9 +895,7 @@ impl Client {
         })?;
         let server_name =
             ServerName::try_from(matched.host.clone()).map_err(|_| S3Error::Config)?;
-        let tcp = connect_any(&addresses)
-            .await
-            .map_err(|_| S3Error::Connect)?;
+        let tcp = connect_each(&addresses, self.cfg.timeout.min(CONNECT_TIMEOUT)).await?;
         let tls = TlsConnector::from(Arc::clone(&self.tls))
             .connect(server_name, tcp)
             .await
@@ -828,6 +1008,12 @@ impl Client {
     /// Uma operacao com timeout por tentativa e retentativa com recuo so para erro transitorio. Todas as
     /// operacoes usadas aqui sao idempotentes (PUT da mesma chave, GET, HEAD, DELETE, LIST).
     async fn call(&self, req: Req) -> Result<Reply, S3Error> {
+        // Disjuntor aberto: a rede acabou de falhar; nao se gasta outro prazo (e nao se enfileiram
+        // chamadas) ate passar a janela.
+        if let Some(error) = self.circuit_error() {
+            self.health.degraded(error.code());
+            return Err(error);
+        }
         let mut last = S3Error::Protocol;
         for attempt in 0..self.cfg.attempts {
             if attempt > 0 {
@@ -852,6 +1038,7 @@ impl Client {
             });
             match outcome {
                 Ok(reply) => {
+                    self.set_circuit(None);
                     self.health.ok();
                     return Ok(reply);
                 }
@@ -863,6 +1050,9 @@ impl Client {
             }
         }
         self.health.degraded(last.code());
+        if matches!(last, S3Error::Connect | S3Error::Timeout) {
+            self.set_circuit(Some(last));
+        }
         Err(last)
     }
 
@@ -1033,14 +1223,23 @@ fn parse_final_key(rest: &str) -> Option<[u8; 16]> {
 /// Resultado de [`S3Backend::drain`].
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct DrainReport {
-    /// Enviados ao S3 e removidos do destino local.
+    /// Marcadores validos em que se tentou o envio nesta rodada (o limite do `drain` conta isto).
+    pub attempted: usize,
+    /// Enviados ao S3 (e conferidos) e removidos do destino local.
     pub pushed: usize,
     /// O envio falhou (ficam pendentes; o primeiro erro de rede para a rodada).
     pub failed: usize,
     /// O arquivo local ja nao existe (retencao/varredura o removeu): marcador descartado.
     pub gone: usize,
-    /// Marcador ilegivel: ignorado, nunca apagado.
+    /// Marcador ilegivel: ignorado, nunca apagado e sem consumir o limite.
     pub invalid: usize,
+}
+
+impl DrainReport {
+    /// A rodada usou todo o limite sem falha: provavelmente ha mais pendentes esperando.
+    pub fn saturated(&self, limit: usize) -> bool {
+        self.attempted >= limit && self.failed == 0
+    }
 }
 
 struct Shared {
@@ -1049,6 +1248,9 @@ struct Shared {
     master: Zeroizing<[u8; 32]>,
     pending_dir: PathBuf,
     health: S3Health,
+    /// Ultimo marcador examinado pelo `drain`: a rodada seguinte comeca depois dele, entao marcadores
+    /// presos (que nunca saem) nao ocupam sempre as mesmas vagas.
+    cursor: Mutex<Option<PathBuf>>,
     /// Proprio do backend: o cliente roda aqui, e as chamadas sincronas da interface esperam o resultado
     /// por um canal, de qualquer contexto (thread comum, `spawn_blocking`, worker do runtime do SERVER).
     runtime: Option<Runtime>,
@@ -1085,9 +1287,10 @@ impl S3Backend {
         )
     }
 
-    /// `transport` leva o resolvedor e as raizes extras (so os testes as usam); o prazo que vale e o de
-    /// `config.timeout`. `pending_dir` guarda os marcadores dos artefatos ainda nao enviados e e privado
-    /// (modo 0700 / DACL), como o resto do armazenamento.
+    /// `transport` leva o resolvedor e as raizes extras (so os testes as usam; as do operador vem em
+    /// `config.extra_roots`); o prazo que vale e o de `config.timeout`. `pending_dir` guarda os marcadores
+    /// dos artefatos ainda nao enviados e e privado (modo 0700 / DACL), como o resto do armazenamento.
+    /// Abrir registra, duravelmente, que o S3 foi usado nesta instalacao (`config_for_boot`).
     pub fn new(
         config: S3Config,
         transport: Transport,
@@ -1103,6 +1306,8 @@ impl S3Backend {
         }
         let health = S3Health::default();
         let client = Arc::new(Client::new(config, transport, health.clone())?);
+        write_durable(&pending_dir, IN_USE_FILE, "tarantula-s3-in-use/v1\n")
+            .map_err(|_| "the S3 pending directory is not writable")?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
             .thread_name("artifact-s3")
@@ -1115,6 +1320,7 @@ impl S3Backend {
             master: Zeroizing::new(*master_key),
             pending_dir,
             health: health.clone(),
+            cursor: Mutex::new(None),
             runtime: Some(runtime),
         };
         health
@@ -1130,11 +1336,79 @@ impl S3Backend {
         self.shared.health.clone()
     }
 
-    /// Reenvia ao S3 os artefatos aceitos que ainda so existem no destino local (ate `limit`). Sincrona,
-    /// pensada para `spawn_blocking`; chamada no inicio e periodicamente por quem sobe o SERVER.
+    /// Envia ao S3, em serie, os artefatos aceitos que ainda so existem no destino local: ate `limit`
+    /// TENTATIVAS por chamada (marcador ilegivel nao consome o limite; os presos rodam em rodizio). E a
+    /// UNICA via de envio. Sincrona, pensada para `spawn_blocking`; veja [`run_drain`].
     pub fn drain(&self, limit: usize) -> DrainReport {
-        self.shared.drain(limit)
+        self.drain_until(limit, &AtomicBool::new(false))
     }
+
+    /// Como [`S3Backend::drain`], parando entre dois itens quando `stop` vira verdadeiro.
+    pub fn drain_until(&self, limit: usize, stop: &AtomicBool) -> DrainReport {
+        self.shared.drain(limit, stop)
+    }
+}
+
+/// Grava `dir/name` de forma duravel: arquivo temporario com `fsync`, renome (com escrita direta no
+/// Windows) e `fsync` do diretorio. `true` se o arquivo ja existia.
+fn write_durable(dir: &Path, name: &str, text: &str) -> io::Result<bool> {
+    let path = dir.join(name);
+    let temporary = path.with_extension("tmp");
+    {
+        let mut file = std::fs::File::create(&temporary)?;
+        file.write_all(text.as_bytes())?;
+        file.sync_all()?;
+    }
+    let existed = path.exists();
+    rename_durable(&temporary, &path)?;
+    sync_dir(dir)?;
+    Ok(existed)
+}
+
+/// Roda o `drain` em ciclos ate `shutdown`: a primeira rodada sai ja, as seguintes a cada `every`; uma
+/// rodada que usou todo o `limit` sem falha repete SEM dormir (ha mais esperando). O sinal de parada
+/// tambem interrompe uma rodada entre dois artefatos. So fatos fixos vao ao log, nunca endereco nem texto
+/// do remoto.
+pub async fn run_drain(
+    backend: Arc<S3Backend>,
+    limit: usize,
+    every: Duration,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let limit = limit.max(1);
+    let stop = Arc::new(AtomicBool::new(false));
+    let watcher = tokio::spawn({
+        let (stop, mut shutdown) = (Arc::clone(&stop), shutdown.clone());
+        async move {
+            let _ = shutdown.wait_for(|stopped| *stopped).await;
+            stop.store(true, Ordering::SeqCst);
+        }
+    });
+    loop {
+        let (worker, flag) = (Arc::clone(&backend), Arc::clone(&stop));
+        let report = tokio::task::spawn_blocking(move || worker.drain_until(limit, &flag))
+            .await
+            .unwrap_or_default();
+        if stop.load(Ordering::SeqCst) {
+            break;
+        }
+        if report.failed > 0 {
+            let health = backend.health();
+            eprintln!(
+                "S3 artifact storage: {} artifact(s) could not be sent yet ({}); they stay stored locally and are retried.",
+                health.pending(),
+                health.reason().unwrap_or("unknown")
+            );
+        }
+        if report.saturated(limit) {
+            continue;
+        }
+        tokio::select! {
+            () = time::sleep(every) => {}
+            _ = shutdown.wait_for(|stopped| *stopped) => break,
+        }
+    }
+    watcher.abort();
 }
 
 /// Um marcador de envio pendente: organizacao, artefato e a forma do conteudo.
@@ -1176,36 +1450,42 @@ impl Shared {
         ))
     }
 
-    fn marker_path(&self, organization_id: &str, artifact_id: &[u8; 16]) -> PathBuf {
-        self.pending_dir.join(format!(
+    fn marker_name(organization_id: &str, artifact_id: &[u8; 16]) -> String {
+        format!(
             "{}-{}.pending",
             hex(digest(&SHA256, organization_id.as_bytes()).as_ref()),
             hex(artifact_id)
-        ))
+        )
     }
 
+    fn marker_path(&self, organization_id: &str, artifact_id: &[u8; 16]) -> PathBuf {
+        self.pending_dir
+            .join(Self::marker_name(organization_id, artifact_id))
+    }
+
+    /// Marcadores em ordem de nome (estavel: o rodizio do `drain` depende disso).
     fn pending_markers(&self) -> Vec<PathBuf> {
-        std::fs::read_dir(&self.pending_dir)
+        let mut markers: Vec<PathBuf> = std::fs::read_dir(&self.pending_dir)
             .into_iter()
             .flatten()
             .flatten()
             .map(|entry| entry.path())
             .filter(|path| path.extension().is_some_and(|ext| ext == "pending"))
-            .collect()
+            .collect();
+        markers.sort();
+        markers
     }
 
+    /// Registra, duravelmente, que o artefato (ja no destino local) aguarda o envio ao S3.
     fn write_marker(&self, spec: &UploadSpec) -> io::Result<()> {
-        let path = self.marker_path(&spec.organization_id, &spec.artifact_id);
-        let temporary = path.with_extension("tmp");
-        std::fs::write(
-            &temporary,
-            format!(
+        let existed = write_durable(
+            &self.pending_dir,
+            &Self::marker_name(&spec.organization_id, &spec.artifact_id),
+            &format!(
                 "{MARKER_HEADER}\n{}\n{}\n{}\n",
                 spec.organization_id, spec.size, spec.block_size
             ),
         )?;
-        let existed = path.exists();
-        std::fs::rename(&temporary, &path)?;
         if !existed {
             self.health.0.pending.fetch_add(1, Ordering::Relaxed);
         }
@@ -1248,8 +1528,8 @@ impl Shared {
         })
     }
 
-    /// Le o arquivo final LOCAL (autenticando cada bloco), refaz o objeto e o envia; confere o tamanho no
-    /// servidor. So depois remove a copia local. Qualquer falha deixa tudo como esta.
+    /// Le o arquivo final LOCAL (autenticando cada bloco), refaz o objeto, envia e confere o tamanho no
+    /// servidor. NAO mexe no que e local: quem chama decide (o `drain`).
     fn push(
         &self,
         organization_id: &str,
@@ -1260,98 +1540,121 @@ impl Shared {
         let layout = Layout::new(size, block_size).map_err(|_| PushError::Local)?;
         let sealer = Sealer::new(&self.master, organization_id, artifact_id, layout)
             .map_err(|_| PushError::Local)?;
-        let mut reader = self
-            .local
-            .open_read(organization_id, artifact_id)
-            .map_err(|error| match error {
-                StoreError::NotFound => PushError::Gone,
-                _ => PushError::Local,
-            })?;
         let mut object = header_bytes(layout).to_vec();
-        let mut index = 0;
-        while let Some(block) = reader.next_block().map_err(|_| PushError::Local)? {
-            if index >= layout.total_blocks || block.len() as u64 != layout.plain_len(index) {
+        {
+            let mut reader = self.local.open_read(organization_id, artifact_id).map_err(
+                |error| match error {
+                    StoreError::NotFound => PushError::Gone,
+                    _ => PushError::Local,
+                },
+            )?;
+            let mut index = 0;
+            while let Some(block) = reader.next_block().map_err(|_| PushError::Local)? {
+                if index >= layout.total_blocks || block.len() as u64 != layout.plain_len(index) {
+                    return Err(PushError::Local);
+                }
+                object
+                    .extend_from_slice(&sealer.seal(index, &block).map_err(|_| PushError::Local)?);
+                index += 1;
+                if object.len() as u64 > self.client.cfg.max_object_bytes {
+                    self.health.mark_too_large();
+                    return Err(PushError::TooLarge);
+                }
+            }
+            if index != layout.total_blocks {
                 return Err(PushError::Local);
             }
-            object.extend_from_slice(&sealer.seal(index, &block).map_err(|_| PushError::Local)?);
-            index += 1;
-            if object.len() as u64 > self.client.cfg.max_object_bytes {
-                self.health.degraded("too_large");
-                return Err(PushError::TooLarge);
-            }
-        }
-        if index != layout.total_blocks {
-            return Err(PushError::Local);
         }
         let key = self.final_key(organization_id, artifact_id);
         let length = object.len() as u64;
         let client = Arc::clone(&self.client);
-        let verified = self
-            .block_on(async move {
-                client.put(&key, object).await?;
-                // Um PUT que responde 2xx mas guardou menos (servidor com defeito) nao e envio.
-                match client.head(&key).await? {
-                    Some(stored) if stored == length => Ok(()),
-                    _ => {
-                        client.health.degraded("verify_failed");
-                        Err(S3Error::Protocol)
-                    }
+        self.block_on(async move {
+            client.put(&key, object).await?;
+            // Um PUT que responde 2xx mas guardou menos (servidor com defeito) nao e envio.
+            match client.head(&key).await? {
+                Some(stored) if stored == length => Ok(()),
+                _ => {
+                    client.health.degraded("verify_failed");
+                    Err(S3Error::Protocol)
                 }
-            })
-            .and_then(|result| result)
-            .map_err(|_| PushError::Remote);
-        verified?;
-        // Enviado e conferido: a copia local deixa de ser a unica. Falhar aqui so deixa uma copia a mais.
-        let _ = self.local.remove(organization_id, artifact_id);
-        Ok(())
+            }
+        })
+        .and_then(|result| result)
+        .map_err(|_| PushError::Remote)
     }
 
-    /// Chamado por `finalize`: o artefato JA esta durável no destino local; tenta o envio e, se nao der,
-    /// deixa o marcador para o `drain`. Nunca falha para quem chama (DEC-071).
-    fn push_or_park(&self, spec: &UploadSpec) {
-        let marked = self.write_marker(spec).is_ok();
+    /// Depois de um envio conferido: a copia local deixa de ser a unica e o marcador sai. Se o marcador
+    /// SUMIU durante o PUT (a retencao removeu o artefato no meio), o objeto que o PUT recriou e lixo:
+    /// apaga-o (A9).
+    fn settle(&self, marker: &Marker, report: &mut DrainReport) {
+        if !marker.path.exists() {
+            let key = self.final_key(&marker.organization_id, &marker.artifact_id);
+            let client = Arc::clone(&self.client);
+            let _ = self.block_on(async move { client.delete(&key).await });
+            report.gone += 1;
+            return;
+        }
         if self
-            .push(
-                &spec.organization_id,
-                &spec.artifact_id,
-                spec.size,
-                spec.block_size,
-            )
+            .local
+            .remove(&marker.organization_id, &marker.artifact_id)
             .is_ok()
-            && marked
         {
-            self.remove_marker(&self.marker_path(&spec.organization_id, &spec.artifact_id));
+            self.remove_marker(&marker.path);
+            report.pushed += 1;
+        } else {
+            // Nao deu para tirar a copia local: o marcador fica e a proxima rodada repete (idempotente).
+            report.failed += 1;
         }
     }
 
-    fn drain(&self, limit: usize) -> DrainReport {
+    fn drain(&self, limit: usize, stop: &AtomicBool) -> DrainReport {
         let mut report = DrainReport::default();
-        for path in self.pending_markers().into_iter().take(limit) {
-            let Some(marker) = self.read_marker(&path) else {
+        let markers = self.pending_markers();
+        let start = {
+            let last = self.cursor.lock().ok().and_then(|slot| slot.clone());
+            last.map_or(0, |last| markers.partition_point(|path| *path <= last))
+        };
+        let (mut complete, mut saw_too_large) = (true, false);
+        for offset in 0..markers.len() {
+            if stop.load(Ordering::SeqCst) || report.attempted >= limit {
+                complete = false;
+                break;
+            }
+            let path = &markers[(start + offset) % markers.len()];
+            if let Ok(mut slot) = self.cursor.lock() {
+                *slot = Some(path.clone());
+            }
+            let Some(marker) = self.read_marker(path) else {
                 report.invalid += 1;
                 continue;
             };
+            report.attempted += 1;
             match self.push(
                 &marker.organization_id,
                 &marker.artifact_id,
                 marker.size,
                 marker.block_size,
             ) {
-                Ok(()) => {
-                    self.remove_marker(&marker.path);
-                    report.pushed += 1;
-                }
+                Ok(()) => self.settle(&marker, &mut report),
                 Err(PushError::Gone) => {
                     self.remove_marker(&marker.path);
                     report.gone += 1;
                 }
-                Err(PushError::Local | PushError::TooLarge) => report.failed += 1,
+                Err(PushError::Local) => report.failed += 1,
+                Err(PushError::TooLarge) => {
+                    saw_too_large = true;
+                    report.failed += 1;
+                }
                 // O S3 nao respondeu: nao adianta insistir em cada um dos pendentes agora.
                 Err(PushError::Remote) => {
                     report.failed += 1;
+                    complete = false;
                     break;
                 }
             }
+        }
+        if complete {
+            self.health.finish_round(saw_too_large);
         }
         report
     }
@@ -1470,11 +1773,16 @@ impl UploadSession for S3Upload {
         self.inner.validate()
     }
 
+    /// O arquivo nasce duravel no destino local e o marcador (duravel) o poe na fila do `drain`; o S3 nao
+    /// e tocado aqui, nunca (DEC-071). Se o marcador nao puder ser gravado, o aceite falha visivel (a
+    /// sessao repete `finalize`; o arquivo local ja esta la): senao o artefato jamais subiria.
     fn finalize(&mut self) -> Result<(), StoreError> {
         self.inner.finalize()?;
         if !self.sent {
+            self.shared
+                .write_marker(&self.spec)
+                .map_err(StoreError::from)?;
             self.sent = true;
-            self.shared.push_or_park(&self.spec);
         }
         Ok(())
     }
@@ -1611,7 +1919,8 @@ mod tests {
     use crate::artifact_store::LocalBackend;
 
     const EXAMPLE_KEY: &str = "AKIAIOSFODNN7EXAMPLE";
-    const EXAMPLE_SECRET: &str = "wJalrXUtnFEi/K7MDENG/bPxRfiCYEXAMPLEKEY";
+    /// A chave secreta de exemplo publicada pela AWS na documentacao do SigV4 (nao e segredo de ninguem).
+    const EXAMPLE_SECRET: &str = "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY";
 
     fn headers(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
         pairs
@@ -1649,7 +1958,7 @@ mod tests {
 
     /// A forma canonica e o ponto delicado do SigV4 (ordem e aparo de cabecalhos, codificacao do caminho):
     /// o SHA-256 da requisicao canonica dos dois exemplos da documentacao da AWS para o S3 e publicado.
-    /// A cadeia HMAC e a do RFC 2104 sobre `ring` (conferida abaixo contra uma referencia externa).
+    /// A cadeia HMAC (RFC 2104 sobre `ring`) e conferida no teste seguinte, contra as assinaturas finais.
     #[test]
     fn the_canonical_request_hashes_match_the_published_aws_s3_examples() {
         let hash = |input: &SigningInput<'_>| {
@@ -1663,34 +1972,43 @@ mod tests {
         // "PUT Object": chave com `$` (codificada) e um cabecalho extra assinado.
         let path = uri_encode("/test$file.text", true);
         assert_eq!(path, "/test%24file.text");
-        let put_headers = headers(&[
+        let list = put_headers();
+        assert_eq!(
+            hash(&put_example(&path, &list)),
+            "9e0e90d9c76de8fa5b200d8c849cd5b8dc7a3be3951ddb7f6a76b4158342019d"
+        );
+    }
+
+    /// Exemplo "PUT Object" da mesma documentacao (corpo "Welcome to Amazon S3.").
+    fn put_headers() -> Vec<(String, String)> {
+        headers(&[
             ("date", "Fri, 24 May 2013 00:00:00 GMT"),
             ("host", "examplebucket.s3.amazonaws.com"),
             ("x-amz-content-sha256", PAYLOAD),
             ("x-amz-date", "20130524T000000Z"),
             ("x-amz-storage-class", "REDUCED_REDUNDANCY"),
-        ]);
-        let put = SigningInput {
+        ])
+    }
+
+    fn put_example<'a>(path: &'a str, list: &'a [(String, String)]) -> SigningInput<'a> {
+        SigningInput {
             method: "PUT",
-            path: &path,
+            path,
             query: "",
-            headers: &put_headers,
+            headers: list,
             payload_sha256: PAYLOAD,
             amz_date: "20130524T000000Z",
             region: "us-east-1",
             access_key_id: EXAMPLE_KEY,
             secret_access_key: EXAMPLE_SECRET,
-        };
-        assert_eq!(
-            hash(&put),
-            "9e0e90d9c76de8fa5b200d8c849cd5b8dc7a3be3951ddb7f6a76b4158342019d"
-        );
+        }
     }
 
-    /// Assinatura de referencia calculada fora do produto (Python `hmac` e `openssl dgst -hmac`, as mesmas
-    /// entradas): pega erro na cadeia da chave (data, regiao, servico, `aws4_request`).
+    /// As DUAS assinaturas finais publicadas pela AWS para o S3 (Signature Version 4, exemplos "GET Object"
+    /// com `Range` e "PUT Object"), com a chave de exemplo publicada: nao depende do codigo do produto para
+    /// o valor esperado (o servidor falso confere com a mesma funcao; este teste fecha o circulo).
     #[test]
-    fn the_signature_equals_an_independent_hmac_chain() {
+    fn the_signatures_equal_the_two_values_published_by_aws() {
         let list = get_headers();
         let signed = authorization(&get_example(&list));
         assert!(
@@ -1699,9 +2017,24 @@ mod tests {
         assert!(signed.contains("SignedHeaders=host;range;x-amz-content-sha256;x-amz-date"));
         assert!(
             signed.ends_with(
-                "Signature=ab91ab3a26583463d6155965959a85c470c32ede55120ac021d064fa51040ea6"
+                "Signature=f0e8bdb87c964420e857bd35b5d6ed310bd44f0170aba48dd91039c6036bdb41"
             ),
             "{signed}"
+        );
+        let path = uri_encode("/test$file.text", true);
+        let list = put_headers();
+        let signed_put = authorization(&put_example(&path, &list));
+        assert!(
+            signed_put.contains(
+                "SignedHeaders=date;host;x-amz-content-sha256;x-amz-date;x-amz-storage-class"
+            ),
+            "{signed_put}"
+        );
+        assert!(
+            signed_put.ends_with(
+                "Signature=98ad721746da40c64f1a55b78f14c238d841ea1380cd77a1b5971af0ece108bd"
+            ),
+            "{signed_put}"
         );
         // Outro segredo, outra regiao ou outra data: outra assinatura.
         let mut other_secret = get_example(&list);
@@ -1811,9 +2144,13 @@ mod tests {
         let mut with_port = valid();
         with_port.endpoint = "https://minio.lan:9000".to_owned();
         assert_eq!(with_port.validate(), Ok(("minio.lan".to_owned(), 9000)));
+        // Controle positivo do prefixo: pontos dentro de um segmento sao nome, nao navegacao.
+        let mut dotted = valid();
+        dotted.prefix = "tenant.1/a.b/".to_owned();
+        assert!(dotted.validate().is_ok());
 
         type Break = fn(&mut S3Config);
-        let breaks: [(&str, Break); 16] = [
+        let breaks: [(&str, Break); 18] = [
             ("http", |c| c.endpoint = "http://s3.example.org".to_owned()),
             ("user info", |c| {
                 c.endpoint = "https://user:pw@s3.example.org".to_owned()
@@ -1834,6 +2171,8 @@ mod tests {
             ("bucket", |c| c.bucket = "Bad..Bucket".to_owned()),
             ("short bucket", |c| c.bucket = "ab".to_owned()),
             ("prefix dots", |c| c.prefix = "../x/".to_owned()),
+            ("prefix dot segment", |c| c.prefix = "a/./b/".to_owned()),
+            ("prefix single dot", |c| c.prefix = "./".to_owned()),
             ("prefix no slash", |c| c.prefix = "tenant".to_owned()),
             ("blank key", |c| {
                 c.access_key_id = Zeroizing::new("a b".to_owned())
@@ -1898,6 +2237,161 @@ mod tests {
             ("TARANTULA_ARTIFACT_S3_ALLOW_PRIVATE", "yes"),
         ];
         assert!(S3Config::from_environment(vars(bad)).is_err());
+    }
+
+    fn lookup(pairs: Vec<(&'static str, String)>) -> impl Fn(&str) -> Option<String> {
+        move |name: &str| {
+            pairs
+                .iter()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| v.clone())
+        }
+    }
+
+    fn base_environment() -> Vec<(&'static str, String)> {
+        [
+            ("TARANTULA_ARTIFACT_S3_ENDPOINT", "https://s3.example.org"),
+            ("TARANTULA_ARTIFACT_S3_REGION", "us-east-1"),
+            ("TARANTULA_ARTIFACT_S3_BUCKET", "my-bucket"),
+            ("TARANTULA_ARTIFACT_S3_ACCESS_KEY_ID", "AKIAEXAMPLEKEY"),
+        ]
+        .into_iter()
+        .map(|(name, value)| (name, value.to_owned()))
+        .collect()
+    }
+
+    /// A2: uma configuracao errada nunca vira "S3 desligado": variavel solta sem o endereco (um erro de
+    /// digitacao no nome do endereco) e erro, e o S3 ja usado nao some em silencio.
+    #[test]
+    fn a_misconfigured_s3_never_turns_into_local_only() {
+        // Controle positivo: nenhuma variavel = desligado, sem erro.
+        assert!(
+            S3Config::from_environment(lookup(vec![]))
+                .unwrap()
+                .is_none()
+        );
+        for name in ENV_VARIABLES {
+            let alone = lookup(vec![(name, "x".to_owned())]);
+            assert!(
+                S3Config::from_environment(alone).is_err(),
+                "{name} alone must not mean \"off\""
+            );
+        }
+        // Subida: desligado e nunca usado = ok; usado antes e desligado agora = erro (a menos que o operador
+        // apague a prova de uso); configurado = ok e ativo.
+        let directory = tempfile::tempdir().unwrap();
+        assert!(
+            config_for_boot(lookup(vec![]), directory.path())
+                .unwrap()
+                .is_none()
+        );
+        std::fs::write(directory.path().join(IN_USE_FILE), "x").unwrap();
+        assert!(config_for_boot(lookup(vec![]), directory.path()).is_err());
+        let mut configured = base_environment();
+        configured.push((
+            "TARANTULA_ARTIFACT_S3_SECRET_ACCESS_KEY",
+            "SuperSecret-9".to_owned(),
+        ));
+        assert!(
+            config_for_boot(lookup(configured), directory.path())
+                .unwrap()
+                .is_some()
+        );
+        std::fs::remove_file(directory.path().join(IN_USE_FILE)).unwrap();
+        assert!(
+            config_for_boot(lookup(vec![]), directory.path())
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn the_secret_may_come_from_a_file_and_a_bad_file_or_ca_is_refused() {
+        let directory = tempfile::tempdir().unwrap();
+        let secret_file = directory.path().join("secret");
+        std::fs::write(&secret_file, "FileSecret-9\r\n").unwrap();
+        let with = |extra: Vec<(&'static str, String)>| {
+            let mut environment = base_environment();
+            environment.extend(extra);
+            S3Config::from_environment(lookup(environment))
+        };
+        let path = secret_file.to_string_lossy().into_owned();
+        let config = with(vec![(
+            "TARANTULA_ARTIFACT_S3_SECRET_ACCESS_KEY_FILE",
+            path.clone(),
+        )])
+        .unwrap()
+        .unwrap();
+        assert_eq!(&**config.secret_access_key, "FileSecret-9");
+        assert!(!format!("{config:?}").contains("FileSecret-9"));
+        // Os dois ao mesmo tempo, nenhum, arquivo ausente ou vazio: erro.
+        assert!(
+            with(vec![
+                ("TARANTULA_ARTIFACT_S3_SECRET_ACCESS_KEY_FILE", path.clone()),
+                (
+                    "TARANTULA_ARTIFACT_S3_SECRET_ACCESS_KEY",
+                    "x-secret".to_owned()
+                ),
+            ])
+            .is_err()
+        );
+        assert!(with(vec![]).is_err());
+        let missing = directory
+            .path()
+            .join("missing")
+            .to_string_lossy()
+            .into_owned();
+        assert!(
+            with(vec![(
+                "TARANTULA_ARTIFACT_S3_SECRET_ACCESS_KEY_FILE",
+                missing
+            )])
+            .is_err()
+        );
+        let empty = directory.path().join("empty");
+        std::fs::write(&empty, "\n").unwrap();
+        let empty = empty.to_string_lossy().into_owned();
+        assert!(
+            with(vec![(
+                "TARANTULA_ARTIFACT_S3_SECRET_ACCESS_KEY_FILE",
+                empty
+            )])
+            .is_err()
+        );
+
+        // CA: ausente, sem certificado ou com lixo = erro (nunca "sem CA" em silencio).
+        let secret = (
+            "TARANTULA_ARTIFACT_S3_SECRET_ACCESS_KEY",
+            "SuperSecret-9".to_owned(),
+        );
+        let ca = |content: Option<&str>| {
+            let file = directory.path().join("ca.pem");
+            if let Some(content) = content {
+                std::fs::write(&file, content).unwrap();
+            }
+            with(vec![
+                secret.clone(),
+                (
+                    "TARANTULA_ARTIFACT_S3_CA_FILE",
+                    directory
+                        .path()
+                        .join("nope.pem")
+                        .to_string_lossy()
+                        .into_owned(),
+                ),
+            ])
+            .is_err()
+                && with(vec![
+                    secret.clone(),
+                    (
+                        "TARANTULA_ARTIFACT_S3_CA_FILE",
+                        file.to_string_lossy().into_owned(),
+                    ),
+                ])
+                .is_err()
+        };
+        assert!(ca(Some("this is not a certificate")));
+        assert!(ca(Some("")));
     }
 
     struct CountingResolver(AtomicUsize);

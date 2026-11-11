@@ -8,6 +8,10 @@ use tokio::net::TcpListener;
 // the release artifact must include the complete ordered migration set.
 static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 
+/// Artifacts the S3 drain tries per round (03-T18); a round that sends this many without failure repeats
+/// at once, a smaller one waits a minute.
+const S3_DRAIN_BATCH: usize = 50;
+
 #[tokio::main]
 async fn main() {
     if let Err(error) = run().await {
@@ -213,6 +217,8 @@ async fn serve() -> Result<(), Box<dyn Error>> {
 
     // Retention (03-T16) needs the artifact storage, which exists only with the AGENT channel.
     let mut retention = None;
+    // The optional S3 backend of the artifacts (03-T18): its drain is the only thing that sends to S3.
+    let mut s3_drain = None;
     // The Git export (03-T17) reads the same storage; without `git` in the PATH it stays visible as
     // unavailable and never blocks the central backup.
     let mut git_export = None;
@@ -233,12 +239,36 @@ async fn serve() -> Result<(), Box<dyn Error>> {
             let artifact_root =
                 env::var("TARANTULA_ARTIFACT_DIR").unwrap_or_else(|_| "data/artifacts".to_owned());
             // 03-T11: artefatos de configuracao (local por padrao, DEC-044) numa subpasta da mesma raiz.
-            let config_artifacts: std::sync::Arc<
-                dyn tarantula_server::artifact_store::ArtifactBackend,
-            > = std::sync::Arc::new(tarantula_server::artifact_store::LocalBackend::open(
+            let local = std::sync::Arc::new(tarantula_server::artifact_store::LocalBackend::open(
                 std::path::Path::new(&artifact_root).join("config"),
                 &artifact_key,
             )?);
+            // 03-T18: o S3 e opcional (sem TARANTULA_ARTIFACT_S3_* nada muda), mas uma configuracao S3
+            // errada, ou o S3 ja usado e agora desligado, ABORTA a subida: nunca vira "so local" em silencio.
+            let s3_pending = std::path::Path::new(&artifact_root).join("config-s3-pending");
+            let s3_config = tarantula_server::artifact_s3::config_for_boot(
+                |name| env::var(name).ok(),
+                &s3_pending,
+            )
+            .map_err(|reason| -> Box<dyn Error> { reason.into() })?;
+            let config_artifacts: std::sync::Arc<
+                dyn tarantula_server::artifact_store::ArtifactBackend,
+            > = match s3_config {
+                None => local,
+                Some(config) => {
+                    let backend = std::sync::Arc::new(
+                        tarantula_server::artifact_s3::S3Backend::open(
+                            config,
+                            local,
+                            &artifact_key,
+                            &s3_pending,
+                        )
+                        .map_err(|reason| -> Box<dyn Error> { reason.into() })?,
+                    );
+                    s3_drain = Some(std::sync::Arc::clone(&backend));
+                    backend
+                }
+            };
             let artifacts = std::sync::Arc::new(tarantula_server::artifacts::ArtifactStore::new(
                 artifact_root,
                 &artifact_key,
@@ -536,6 +566,19 @@ async fn serve() -> Result<(), Box<dyn Error>> {
                 backend,
                 options,
                 retention_shutdown,
+            )
+            .await;
+            Ok(())
+        });
+    }
+    if let Some(backend) = s3_drain {
+        let s3_shutdown = shutdown_tx.subscribe();
+        tasks.spawn(async move {
+            tarantula_server::artifact_s3::run_drain(
+                backend,
+                S3_DRAIN_BATCH,
+                std::time::Duration::from_secs(60),
+                s3_shutdown,
             )
             .await;
             Ok(())
