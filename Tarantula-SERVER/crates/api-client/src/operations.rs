@@ -2801,6 +2801,54 @@ pub static CANCEL_DISCOVERY_RUN: Operation = Operation {
     service_access: "denied",
 };
 
+pub static LIST_PORT_CHECKS: Operation = Operation {
+    id: "listPortChecks",
+    method: "GET",
+    path: "/organizations/{organizationId}/port-checks",
+    idempotency_key: false,
+    if_match: false,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "role",
+};
+
+pub static CREATE_PORT_CHECK: Operation = Operation {
+    id: "createPortCheck",
+    method: "POST",
+    path: "/organizations/{organizationId}/port-checks",
+    idempotency_key: true,
+    if_match: false,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "denied",
+};
+
+pub static GET_PORT_CHECK: Operation = Operation {
+    id: "getPortCheck",
+    method: "GET",
+    path: "/organizations/{organizationId}/port-checks/{checkId}",
+    idempotency_key: false,
+    if_match: false,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "role",
+};
+
+pub static CANCEL_PORT_CHECK: Operation = Operation {
+    id: "cancelPortCheck",
+    method: "POST",
+    path: "/organizations/{organizationId}/port-checks/{checkId}/cancel",
+    idempotency_key: false,
+    if_match: true,
+    idempotent_by_nature: true,
+    read_only: false,
+    authenticated: true,
+    service_access: "denied",
+};
+
 pub static LIST_DISCOVERY_RUN_CANDIDATES: Operation = Operation {
     id: "listDiscoveryRunCandidates",
     method: "GET",
@@ -3276,6 +3324,10 @@ pub static OPERATIONS: &[&Operation] = &[
     &CREATE_DISCOVERY_RUN,
     &GET_DISCOVERY_RUN,
     &CANCEL_DISCOVERY_RUN,
+    &LIST_PORT_CHECKS,
+    &CREATE_PORT_CHECK,
+    &GET_PORT_CHECK,
+    &CANCEL_PORT_CHECK,
     &LIST_DISCOVERY_RUN_CANDIDATES,
     &LIST_DISCOVERY_CANDIDATES,
     &GET_DISCOVERY_CANDIDATE,

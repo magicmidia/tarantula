@@ -5550,6 +5550,134 @@ pub type DiscoveryScopePage = Page<DiscoveryScope>;
 /// OpenAPI `DiscoveryRunPage`: a page of a list.
 pub type DiscoveryRunPage = Page<DiscoveryRun>;
 
+open_enum! {
+    /// OpenAPI `PortCheckMode`; a value this client does not know is kept as `Other`.
+    PortCheckMode {
+        Scope = "scope",
+        Asset = "asset",
+    }
+}
+
+/// OpenAPI `PortCheckRequest`: the `scope` form (`scope_id` and `ip`) or the `asset` form (`asset_id`).
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct PortCheckRequest {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_id: Option<String>,
+    pub ports: Vec<i64>,
+}
+
+open_enum! {
+    /// OpenAPI `PortCheckReceiptState`; a value this client does not know is kept as `Other`.
+    PortCheckReceiptState {
+        Queued = "queued",
+    }
+}
+
+/// OpenAPI `PortCheckReceipt`: the check was accepted (durable), not done.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct PortCheckReceipt {
+    pub id: String,
+    pub state: PortCheckReceiptState,
+    pub wait_reason: String,
+    pub mode: PortCheckMode,
+    pub scope_id: String,
+    pub scope_revision: i64,
+    pub authorized_until_unix_seconds: i64,
+    pub created_at_unix_seconds: i64,
+}
+
+open_enum! {
+    /// OpenAPI `PortCheckState`; a value this client does not know is kept as `Other`.
+    PortCheckState {
+        Queued = "queued",
+        Running = "running",
+        Completed = "completed",
+        Failed = "failed",
+        Cancelled = "cancelled",
+        Expired = "expired",
+    }
+}
+
+open_enum! {
+    /// OpenAPI `PortCheckWaitReason`; a value this client does not know is kept as `Other`.
+    PortCheckWaitReason {
+        AgentOutdated = "agent_outdated",
+        WaitingAgent = "waiting_agent",
+        OrganizationSuspended = "organization_suspended",
+    }
+}
+
+open_enum! {
+    /// OpenAPI `PortCheckResultState`; a value this client does not know is kept as `Other`.
+    PortCheckResultState {
+        Open = "open",
+        Closed = "closed",
+        Filtered = "filtered",
+        Unreachable = "unreachable",
+    }
+}
+
+/// One port of the result of a check (`PortCheck.results`).
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct PortCheckResult {
+    pub port: i64,
+    pub state: PortCheckResultState,
+    #[serde(default)]
+    pub latency_ms: Option<i64>,
+}
+
+/// OpenAPI `PortCheck`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct PortCheck {
+    pub id: String,
+    pub mode: PortCheckMode,
+    pub scope_id: String,
+    pub scope_revision: i64,
+    #[serde(default)]
+    pub asset_id: Option<String>,
+    pub ip: String,
+    pub ports: Vec<i64>,
+    pub state: PortCheckState,
+    #[serde(default)]
+    pub wait_reason: Option<PortCheckWaitReason>,
+    #[serde(default)]
+    pub failure_code: Option<String>,
+    pub results: Vec<PortCheckResult>,
+    pub requested_by: String,
+    pub authorized_until_unix_seconds: i64,
+    pub created_at_unix_seconds: i64,
+    #[serde(default)]
+    pub started_at_unix_seconds: Option<i64>,
+    #[serde(default)]
+    pub finished_at_unix_seconds: Option<i64>,
+    pub revision: i64,
+}
+
+/// OpenAPI `PortCheckPage`: a page of a list.
+pub type PortCheckPage = Page<PortCheck>;
+
+/// Query parameters of `listPortChecks`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ListPortChecksQuery {
+    pub cursor: Option<String>,
+    pub limit: Option<i64>,
+    pub state: Option<String>,
+}
+
+impl ListPortChecksQuery {
+    pub(crate) fn pairs(&self) -> Vec<(&'static str, String)> {
+        let mut pairs = Vec::new();
+        push(&mut pairs, "cursor", &self.cursor);
+        push(&mut pairs, "limit", &self.limit);
+        push(&mut pairs, "state", &self.state);
+        pairs
+    }
+}
+
 /// OpenAPI `DiscoveryCandidatePage`: a page of a list.
 pub type DiscoveryCandidatePage = Page<DiscoveryCandidate>;
 

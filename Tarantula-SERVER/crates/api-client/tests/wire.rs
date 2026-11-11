@@ -1211,3 +1211,54 @@ async fn a_topology_link_is_changed_with_if_match_and_the_graph_etag_is_not_a_re
         "{target}"
     );
 }
+
+#[tokio::test]
+async fn a_port_check_is_accepted_not_done_and_its_cancel_carries_the_revision() {
+    use tarantula_api_client::models::{PortCheckMode, PortCheckReceiptState, PortCheckRequest};
+    let receipt = r#"{"id":"pc-1","state":"queued","wait_reason":"waiting_agent","mode":"scope","scope_id":"d-1","scope_revision":3,"authorized_until_unix_seconds":99,"created_at_unix_seconds":1}"#;
+    let check = r#"{"id":"pc-1","mode":"scope","scope_id":"d-1","scope_revision":3,"asset_id":null,"ip":"10.0.0.5","ports":[22],"state":"cancelled","wait_reason":null,"failure_code":null,"results":[{"port":22,"state":"banner","latency_ms":null}],"requested_by":"u-1","authorized_until_unix_seconds":99,"created_at_unix_seconds":1,"started_at_unix_seconds":null,"finished_at_unix_seconds":2,"revision":3}"#;
+    let fake = Fake::start(move |n| match n {
+        0 => Plan::Answer(
+            Answer::json(202, receipt)
+                .header("location", "/api/v1/organizations/org/port-checks/pc-1"),
+        ),
+        _ => Plan::Answer(Answer::json(200, check).header("etag", "\"3\"")),
+    })
+    .await;
+    let client = client(&fake.url(), Some(TOKEN));
+    let request = PortCheckRequest {
+        scope_id: Some("d-1".into()),
+        ip: Some("10.0.0.5".into()),
+        asset_id: None,
+        ports: vec![22],
+    };
+    let accepted = client
+        .create_port_check("org", &request)
+        .await
+        .expect("accepted");
+    assert_eq!(accepted.receipt.state, PortCheckReceiptState::Queued);
+    assert_eq!(accepted.receipt.mode, PortCheckMode::Scope);
+    let cancelled = client
+        .cancel_port_check("org", "pc-1", &Revision::parse("2").unwrap())
+        .await
+        .expect("cancelled");
+    assert_eq!(cancelled.value.revision, 3);
+    // A state this client does not know is kept, not an error.
+    assert_eq!(cancelled.value.results[0].state.as_str(), "banner");
+    let seen = fake.requests();
+    assert!(seen[0].header("idempotency-key").is_some());
+    assert_eq!(
+        (seen[1].method.as_str(), seen[1].target.as_str()),
+        ("POST", "/api/v1/organizations/org/port-checks/pc-1/cancel")
+    );
+    assert_eq!(seen[1].header("if-match"), Some("\"2\""));
+    assert!(
+        seen[1].header("idempotency-key").is_none(),
+        "idempotent by nature"
+    );
+    let body: serde_json::Value = serde_json::from_slice(&seen[0].body).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({"scope_id": "d-1", "ip": "10.0.0.5", "ports": [22]})
+    );
+}
