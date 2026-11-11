@@ -22,6 +22,7 @@ binary(=dispatch) | binary(=outbox) | binary(=diff_api) | binary(=recovery_mater
 | binary(=retention) | binary(=git_export) | binary(=runtime_guard) | binary(=models) | binary(=agent_path_owner)
 | binary(=agent_admin) | binary(=agent_lifecycle) | binary(=audit_read) | binary(=changelog)
 | binary(=organization_rename) | binary(=roles) | binary(=sessions_api) | binary(=users_profile)
+| binary(=service_accounts)
 '''
 test-group = "db-serial"
 
