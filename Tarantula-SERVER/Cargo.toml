@@ -45,6 +45,14 @@ unicode-normalization = "=0.1.25"
 webpki-roots = "=1.0.9"
 zeroize = { version = "=1.9.1", features = ["alloc"] }
 
+# 06-T6 (doctor, espaço livre do volume de artefatos): as MESMAS versões já fixadas pelo AGENT, sem crate
+# nova no lockfile; só promovidas a dependência direta do SERVER.
+[target.'cfg(unix)'.dependencies]
+libc = "=0.2.190"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
 [dev-dependencies]
 tempfile = "=3.27.0"
 # Verificador independente dos certificados emitidos (DEC-126); ja no lockfile via AGENT.

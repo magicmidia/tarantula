@@ -1,4 +1,4 @@
-> Parte do [CONTRATO-CLI](../CONTRATO-CLI.md) (índice, matriz de permissões, regras transversais, arquivos compartilhados e perguntas abertas). Um arquivo por tarefa: trilhas paralelas editam arquivos diferentes. **Rascunho (06-T1); nada implementado. Revisão do Sênior sim (sanitização, sem segredo): ainda não feita.**
+> Parte do [CONTRATO-CLI](../CONTRATO-CLI.md) (índice, matriz de permissões, regras transversais, arquivos compartilhados e perguntas abertas). Um arquivo por tarefa: trilhas paralelas editam arquivos diferentes. **Implementado (06-T6, 11/11/2026; ver "Implementação" ao fim). Revisão do Sênior (sanitização, sem segredo): ainda não feita.**
 
 ## Comandos do próprio SERVER: `doctor`, `config check`, `migrate status` (06-T6)
 
@@ -73,3 +73,52 @@ Cada linha vira um item `{id, capability, status, detail_code, métricas}` no es
 - **`database.migrations` exige a credencial de manutenção** (maior privilégio): o comando falha fechado e a documenta; o `doctor` marca `skipped(not_configured)` quando ela não está no ambiente, não a procura em disco.
 - Limiares de espaço e de relógio são provisórios; **medir** antes de afirmar (DEC-015).
 - `server_config` refatora `serve()` (arquivo compartilhado `main.rs`): o Integrador aplica; a T6 entrega o módulo e a prova de equivalência, e **não** muda comportamento de `serve` fora do necessário para chamar o novo analisador.
+
+## Implementação, provado, não provado e dívidas (06-T6)
+
+### O que entrou
+
+- `Tarantula-SERVER/src/doctor.rs`: os três comandos, a saída (texto e `--json`), os códigos de saída e `migration_state` (só leitura). `Tarantula-SERVER/src/server_config.rs`: as regras de `config check`. `Tarantula-SERVER/tests/doctor.rs`: 15 testes pelo binário real.
+- Aditivo e mínimo em arquivos compartilhados: `src/lib.rs` (2 linhas `pub mod`), `src/main.rs` (só o despacho de `migrate`, `doctor` e `config`), `Tarantula-SERVER/Cargo.toml` (`libc`/`windows-sys`, Dívida 1) e `Cargo.lock` (2 linhas).
+- **`migrate` (decisão):** sem argumento continua aplicando (comportamento atual, agora explícito no código); o **único** argumento aceito é `status [--json]`; qualquer outro (`migrate statu`, `migrate --json`, `migrate status x`) sai com **2** antes de abrir conexão e sem aplicar nada. Mensagem de uso em stderr, nada em stdout.
+- **Esquemas JSON:** `tarantula.server.doctor/v1` (`status`, `build{version,api_version,os,arch}`, `checks[{id,capability,status,detail_code,metrics}]`, `readiness{capacidade:estado}`), `tarantula.server.config_check/v1` (`status`, `rules[{rule_id,status,detail_code}]`) e `tarantula.server.migrate_status/v1` (`status`, `detail_code`, `applied`, `latest_applied`, `pending[{version,description}]`, `checksum_mismatch[]`, `missing_in_binary[]`, `dirty[]`). O briefing citava `tarantula.cli.doctor/v1`; esse é do `tarantula doctor` do **cliente** (T4), e o do SERVER segue este documento. Estados de prontidão: `ready`, `degraded`, `disabled`, `unavailable` e **`unknown`** (acrescentado: grupo só com linhas `skipped`, ou com `--offline`, não é declarado pronto).
+- **Códigos de saída** (do binário do SERVER): `0` ok; `3` ao menos um `warn`; `4` ao menos um `fail` (em `migrate status`: pendente = 3; divergência, ausente no binário, incompleta, banco inalcançável ou sem URL = 4); `2` uso; `1` falha ao escrever o relatório (provada com stdout fechado).
+- **Sanitização por construção:** a linha só tem `&'static str` e inteiros; nenhum erro de biblioteca vira texto (o erro do `sqlx` é convertido em `connection_failed` ou `timeout`). O texto humano vem de uma tabela fixa `explain(detail_code)`.
+- **Só leitura:** toda conexão de banco usa `default_transaction_read_only=on` (`doctor::read_only`); nenhum arquivo ou diretório é criado. `database.connect` abre o login de *runtime* como o `serve` (`SET ROLE tarantula_runtime` e `verify_runtime_role`) em vez de chamar `connect_runtime`, porque este abre leitura e escrita e imprime o aviso do dono do schema (nome de papel) em stderr.
+- **`config check`:** cada regra chama o leitor que o `serve` usa (carregadores de chave de `bootstrap`, `resolve_agent_tls`, `BusConfig::from_lookup`, `relay_from_environment`, `config_for_boot` do S3, `parse_allowed_hosts` e `parse_interval` do Git, `ArtifactConfig` e `SchedulerOptions::from_env`, lista de senhas). Só o bind de loopback e a independência das chaves são condições escritas aqui, porque no `serve` vivem soltas no corpo de `serve()`. As regras do canal de AGENT (chave de artefatos, bind do AGENT, S3, Git, retenção, PKI gerenciada) só valem com o canal ligado, como no `serve`.
+
+### Provado (executado em 11/11/2026)
+
+- Rodada completa: `python -X utf8 tools/verificar.py run --suites doctor`: 15 testes passaram, 0 falharam, 0 ignorados (clone principal e banco de atualização reais, NATS descartável, `TARANTULA_TEST_REQUIRE_DB=1`).
+- **Sem segredo:** `no_command_prints_a_secret_on_success_or_failure_and_none_creates_a_file` roda 6 formas de comando em 4 ambientes (banco inalcançável, URL ilegível, chave inválida, arquivo de segredo ausente), com canários em todas as variáveis, prefixos de chave (16 hex), senha de URL, endereço do banco e trechos de erro cru (`Connection refused`, `os error`), e varre stdout e stderr; compara também a listagem do diretório antes e depois. **Controle positivo:** `the_scanner_finds_a_planted_secret_so_a_clean_sweep_means_something`.
+- **Só leitura:** com migração pendente (a última some do banco), `migrate status` e `doctor` não a aplicam (contagem de linhas igual, diretório igual); a conexão do comando informa `default_transaction_read_only=on` e recusa `CREATE TABLE`; em banco vazio `status` não cria `_sqlx_migrations`.
+- **`migrate`:** argumento desconhecido sai com 2 e **não aplica** (banco vazio continua vazio); controle positivo: `migrate` puro aplica e `status` passa a dizer 0 com todas aplicadas. Cada estado provocado no banco real: pendente (3), checksum alterado (4), incompleta (4), banco à frente do binário (4), restaurado (0).
+- **Um só analisador:** 9 fixtures (chave TOTP inválida, bind fora do loopback, chave de credencial e de assinatura repetidas, NATS com usuário e token, SMTP inválido, os dois modos de PKI, `PKI_DIR` sem `PKI_KEY`, chave de artefatos repetida): `config check` falha por **uma** regra com o código esperado e o `serve` real recusa a mesma fixture com a mensagem correspondente; o ambiente-base passa inteiro (controle positivo).
+- **Capacidade independente:** com o NATS parado a administração segue `ready` e só `messaging` fica `degraded` (saída 3); com o NATS no ar, `ok`. Login de banco superusuário: `role_privileged` pelo `runtime_guard` (saída 4), sem imprimir a URL.
+- **Sem conexão a ativos:** ativo com `management_ip` em loopback, AGENT vinculado e agenda apontando a um *listener* de armadilha: após `doctor` completo, 0 conexões; controle positivo: o teste conecta e a armadilha conta 1.
+- **JSON estável (golden):** lista ordenada de `rule_id`; lista de `id`, `status` e `detail_code` e a prontidão do `doctor --offline`; só `build` e `metrics` variam por máquina.
+
+### Mutações (8, todas mortas; quebrar, rodar, restaurar, conferir por hash; 0 sobreviventes)
+
+| # | Mutação | Resultado |
+|---|---|---|
+| M1 | erro cru do `sqlx` vira o `detail_code` de `migrate status` | morta: `no_command_prints_a_secret_...` |
+| M2 | prefixo (16 hex) da chave TOTP impresso em `config check` | morta: `no_command_prints_a_secret_...` |
+| M3 | conexão sem `default_transaction_read_only` | morta: `migrate_status_reads_the_banks_state_...` (`SHOW` volta `off`) |
+| M4 | bind fora do loopback aceito | morta: `config_check_accepts_a_valid_environment_...` |
+| M5 | `migrate` com argumento desconhecido aplica | morta: `migrate_refuses_everything_but_status_...` |
+| M6 | `warn` sai com 0 | morta: `exit_code_follows_the_worst_status` (unidade) |
+| M7 | `time.nts` como `ok` | morta: `the_offline_doctor_..._json_is_stable` (golden) |
+| M8 | divergência de checksum não detectada | morta: `migrate_status_reads_the_banks_state_...` (esperava 4 e `checksum_mismatch`) |
+
+### Não provado e dívidas
+
+1. **Dependências:** `libc =0.2.190` (Unix) e `windows-sys =0.61.2` (Windows, features `Win32_Foundation` e `Win32_Storage_FileSystem`) viraram dependências **diretas** do SERVER para `artifacts.space`: mesmas versões já fixadas pelo AGENT, nenhuma crate nova no lockfile (o contrato desta tarefa já previa isso, e o briefing dizia "sem dependência nova": o Gerente confirma ou manda reverter, caso em que `artifacts.space` vira `skipped`). Só o caminho Windows foi executado; o `statvfs` (Unix) **compila por `cfg` mas não foi executado** (sem Linux nesta máquina).
+2. **`serve` não chama `server_config`:** a equivalência é provada por fixtures contra o binário real, não por código compartilhado, e as duas condições escritas em `server_config` (loopback, independência) duplicam as de `serve()`. Refatorar `serve()` para chamar o módulo é do Integrador (arquivo compartilhado).
+3. **`credentials.vault` não compara com a chave registrada:** a única rotina que a lê (`register_credential_key_check`) **grava** na primeira chamada, e o `doctor` é só leitura. Ele confere só a forma e a independência (detail `read_only_no_registration_check`). Uma rotina de leitura exigiria migração (fora desta tarefa).
+4. **`messaging.nats` não confere o *stream*:** `Bus` só oferece `ensure_stream`, que cria. O `doctor` mede só a conexão (5 s). **`remote_password_check.config`** fica `skipped(stored_in_database)`: a configuração mora no banco, não no ambiente.
+5. **Validade do certificado do SERVER:** lida pelo parser interno (perfil P-256 da PKI do projeto); certificado externo de outro tipo sai `skipped(certificate_not_parsable)`. Na PKI gerenciada, a validade da intermediária e da raiz vem de `pki::cli::status`. `agents.tls` foi exercitado só com arquivos ausentes e com a configuração `external`; **sem teste com certificado real**.
+6. **`role_peer_member` não tem teste** (exige papel de teste no cluster). A classificação do erro do `runtime_guard` depende do texto de suas mensagens (prefixo e a frase "é membro de"): se elas mudarem, o código cai em `role_privileged` (falha fechada, só perde precisão).
+7. **Armadilha de ativo:** o `doctor` não tem código que leia inventário; a prova cobre o endereço de ativo e de agenda. O S3 e o SMTP não puderam ser apontados à armadilha (a validação recusa loopback), então para eles vale a ausência de código de rede (só configuração).
+8. Limiares (espaço 10 %, 5 GiB e 1 GiB; relógio 2 s e 30 s; validade 30 dias; 5 s por destino) são **PROVISÓRIOS** (DEC-015, nada foi medido). A suíte leva cerca de 2 a 3 min, quase tudo em esperas de 5 s por destino.
+9. `migrate` (aplicar) continua imprimindo o erro da biblioteca em falha (`main.rs`, comportamento anterior, fora do escopo deste comando de leitura).
