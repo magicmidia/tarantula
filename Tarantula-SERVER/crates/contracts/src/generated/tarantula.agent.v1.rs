@@ -3,7 +3,7 @@
 pub struct AgentFrame {
     #[prost(
         oneof = "agent_frame::Body",
-        tags = "1, 2, 3, 4, 5, 6, 7, 20, 21, 22, 23, 24, 40, 60"
+        tags = "1, 2, 3, 4, 5, 6, 7, 20, 21, 22, 23, 24, 40, 60, 80, 90, 91, 92, 93"
     )]
     pub body: ::core::option::Option<agent_frame::Body>,
 }
@@ -49,6 +49,22 @@ pub mod agent_frame {
         /// reply (the SERVER is idempotent by batch id; what is lost is not resent). Numbers from 60.
         #[prost(message, tag = "60")]
         LogBatch(super::LogBatch),
+        /// 05-T0 (protocol 1.5): everything OND-05 adds, in ONE place with the numbers frozen (docs/arquitetura/ond05/05-T0-protocolo.md).
+        /// Only after the session negotiated protocol_minor >= 5 (contracts::job_kind): the SERVER answers a frame
+        /// of these groups from a session below that with a closed error. Numbers from 80.
+        ///
+        /// 05-T3: a batch of a discovery run (idempotent by run and seq).
+        #[prost(message, tag = "80")]
+        DiscoveryResult(super::DiscoveryResult),
+        /// 05-T8
+        #[prost(message, tag = "90")]
+        TerminalOpenResult(super::TerminalOpenResult),
+        #[prost(message, tag = "91")]
+        TerminalData(super::TerminalData),
+        #[prost(message, tag = "92")]
+        TerminalClose(super::TerminalClose),
+        #[prost(message, tag = "93")]
+        TerminalWindow(super::TerminalWindow),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -124,7 +140,10 @@ pub struct AgentHeartbeat {
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ServerFrame {
-    #[prost(oneof = "server_frame::Body", tags = "1, 2, 3, 4, 5, 6, 7, 8, 20, 21, 22")]
+    #[prost(
+        oneof = "server_frame::Body",
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 20, 21, 22, 40, 41, 42, 43, 44"
+    )]
     pub body: ::core::option::Option<server_frame::Body>,
 }
 /// Nested message and enum types in `ServerFrame`.
@@ -160,6 +179,19 @@ pub mod server_frame {
         /// v1.4: answers an ArtifactTicketRequest.
         #[prost(message, tag = "22")]
         ArtifactTicketGrant(super::ArtifactTicketGrant),
+        /// 05-T0 (protocol 1.5): the terminal relay (05-T7/T8). The SERVER sends these ONLY to a session that
+        /// negotiated protocol_minor >= TERMINAL_MIN_MINOR; an AGENT that receives one it did not negotiate
+        /// counts a protocol error and drops the session. Numbers from 40.
+        #[prost(message, tag = "40")]
+        TerminalOpen(super::TerminalOpen),
+        #[prost(message, tag = "41")]
+        TerminalData(super::TerminalData),
+        #[prost(message, tag = "42")]
+        TerminalResize(super::TerminalResize),
+        #[prost(message, tag = "43")]
+        TerminalClose(super::TerminalClose),
+        #[prost(message, tag = "44")]
+        TerminalWindow(super::TerminalWindow),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -398,6 +430,14 @@ pub struct OperationPackageBody {
     pub schedule_models: ::prost::alloc::vec::Vec<ScheduleModel>,
     #[prost(message, repeated, tag = "22")]
     pub schedule_zones: ::prost::alloc::vec::Vec<ScheduleZoneRules>,
+    /// 05-T0 (protocol 1.5, additive). The discovery scopes this AGENT may probe (only `enabled` ones; a disabled
+    /// or removed one is a tombstone) and the read-only credentials of the terminal (the same shape as a
+    /// credential reference: never a secret). The AGENT checks a discovery job and a terminal against THESE, never
+    /// against the request. Filled by 05-T2 and 05-T7.
+    #[prost(message, repeated, tag = "23")]
+    pub discovery_scopes: ::prost::alloc::vec::Vec<DiscoveryScopeEntry>,
+    #[prost(message, repeated, tag = "24")]
+    pub terminal_read_credentials: ::prost::alloc::vec::Vec<CredentialReference>,
 }
 /// One schedule: the latest revision. `state` removed is a TOMBSTONE (the schedule is gone; its id is
 /// never reused). A paused or removed entry carries no assets.
@@ -494,6 +534,11 @@ pub struct AssetAssignment {
     pub site_id: ::prost::alloc::string::String,
     #[prost(bool, tag = "3")]
     pub telnet_asset_enabled: bool,
+    /// 05-T0 (protocol 1.5). The management address the SERVER APPROVED for the asset (IPv4 literal from the
+    /// inventory; empty: none). The port check of the `asset` form and the terminal check what they are asked to
+    /// reach against it, never against a request. Filled by 05-T4.
+    #[prost(string, tag = "4")]
+    pub management_address: ::prost::alloc::string::String,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct HostKeyEntry {
@@ -581,7 +626,7 @@ pub struct JobAssignment {
     /// REST only: hex SHA-256 of the device certificate that anchors the trust.
     #[prost(string, tag = "12")]
     pub rest_tls_sha256: ::prost::alloc::string::String,
-    /// config.collect (empty means the same), facts.collect (03-T14) or change.apply (04-T5).
+    /// config.collect (empty means the same), facts.collect (03-T14), change.apply (04-T5) or, from 1.5, discovery.run, port.check, neighbors.collect (05-T0). Any other value: the AGENT refuses (unknown_kind).
     #[prost(string, tag = "13")]
     pub kind: ::prost::alloc::string::String,
     /// change.apply only (04-T5, additive; the executor is 04-T6). `flow` is empty: the model of the job holds the
@@ -596,6 +641,16 @@ pub struct JobAssignment {
     /// The signed WriteAuthorization envelope (04-T7). Empty: not handed out (the SERVER does not dispatch without it).
     #[prost(bytes = "vec", tag = "16")]
     pub write_authorization: ::prost::alloc::vec::Vec<u8>,
+    /// 05-T0 (protocol 1.5, additive). `kind` also says `discovery.run` (05-T2/T3), `port.check` (05-T4) and
+    /// `neighbors.collect` (05-T5; the same per-asset pipeline as facts.collect: flow, model and host above, no
+    /// extra field). The two messages below are set ONLY for their kind. 19 is free (not reserved).
+    /// The SERVER hands these kinds only to a session that negotiated protocol_minor >= the minor of the kind
+    /// (contracts::job_kind); the AGENT closes a kind it does not know with `unknown_kind` and never reads it as a
+    /// collection of a configuration.
+    #[prost(message, optional, tag = "17")]
+    pub discovery: ::core::option::Option<DiscoveryAssignment>,
+    #[prost(message, optional, tag = "18")]
+    pub port_check: ::core::option::Option<PortCheckAssignment>,
 }
 /// One step of a change: an action published in the model and the literal value of each of its parameters.
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -742,6 +797,255 @@ pub struct LogBatch {
     pub organization_id: ::prost::alloc::vec::Vec<u8>,
     #[prost(bytes = "vec", tag = "2")]
     pub payload: ::prost::alloc::vec::Vec<u8>,
+}
+/// `JobAssignment.kind = "discovery.run"` (05-T2/T3). A PROPOSAL of the SERVER: the AGENT checks it against the
+/// scope of its signed package (same scope_id and REVISION) and refuses the whole job if anything is outside it.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct DiscoveryAssignment {
+    #[prost(string, tag = "1")]
+    pub run_id: ::prost::alloc::string::String,
+    #[prost(string, tag = "2")]
+    pub scope_id: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "3")]
+    pub scope_revision: u64,
+    /// IPv4 CIDRs, at most 64.
+    #[prost(string, repeated, tag = "4")]
+    pub targets: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// At most 16.
+    #[prost(uint32, repeated, tag = "5")]
+    pub tcp_ports: ::prost::alloc::vec::Vec<u32>,
+    /// icmp, tcp, ssh_banner, telnet_banner, snmp.
+    #[prost(string, repeated, tag = "6")]
+    pub protocols: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    #[prost(uint32, tag = "7")]
+    pub max_hosts: u32,
+    #[prost(uint32, tag = "8")]
+    pub rate_hosts_per_second: u32,
+    #[prost(uint32, tag = "9")]
+    pub concurrency: u32,
+    #[prost(uint32, tag = "10")]
+    pub deadline_seconds: u32,
+}
+/// `JobAssignment.kind = "port.check"` (05-T4). `scope_id` and `scope_revision` are ALWAYS set: both forms are
+/// checked against a discovery scope of the package.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct PortCheckAssignment {
+    #[prost(string, tag = "1")]
+    pub check_id: ::prost::alloc::string::String,
+    /// scope or asset.
+    #[prost(string, tag = "2")]
+    pub mode: ::prost::alloc::string::String,
+    #[prost(string, tag = "3")]
+    pub scope_id: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "4")]
+    pub scope_revision: u64,
+    /// asset form only.
+    #[prost(string, tag = "5")]
+    pub asset_id: ::prost::alloc::string::String,
+    /// IPv4 literal.
+    #[prost(string, tag = "6")]
+    pub ip: ::prost::alloc::string::String,
+    /// At most 16.
+    #[prost(uint32, repeated, tag = "7")]
+    pub ports: ::prost::alloc::vec::Vec<u32>,
+}
+/// One scope of the signed package (05-T2). `state`: enabled, disabled or removed (a tombstone: no lists).
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct DiscoveryScopeEntry {
+    #[prost(string, tag = "1")]
+    pub scope_id: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "2")]
+    pub revision: u64,
+    #[prost(string, tag = "3")]
+    pub state: ::prost::alloc::string::String,
+    /// IPv4 CIDRs, at most 64.
+    #[prost(string, repeated, tag = "4")]
+    pub allow: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// At most 256.
+    #[prost(string, repeated, tag = "5")]
+    pub exclude: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// At most 16.
+    #[prost(uint32, repeated, tag = "6")]
+    pub tcp_ports: ::prost::alloc::vec::Vec<u32>,
+    #[prost(string, repeated, tag = "7")]
+    pub protocols: ::prost::alloc::vec::Vec<::prost::alloc::string::String>,
+    /// At most 3, purpose `discovery`; never a secret.
+    #[prost(message, repeated, tag = "8")]
+    pub credentials: ::prost::alloc::vec::Vec<DiscoveryCredentialRef>,
+    /// The community of v2c travels in the clear: off unless the administrator turned it on.
+    #[prost(bool, tag = "9")]
+    pub allow_snmp_v2c: bool,
+    /// Absent: no window.
+    #[prost(message, optional, tag = "10")]
+    pub window: ::core::option::Option<DiscoveryWindow>,
+    #[prost(uint32, tag = "11")]
+    pub max_hosts: u32,
+    #[prost(uint32, tag = "12")]
+    pub rate_hosts_per_second: u32,
+    #[prost(uint32, tag = "13")]
+    pub concurrency: u32,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct DiscoveryCredentialRef {
+    #[prost(string, tag = "1")]
+    pub credential_id: ::prost::alloc::string::String,
+    /// 1 first.
+    #[prost(uint32, tag = "2")]
+    pub priority: u32,
+    #[prost(uint64, tag = "3")]
+    pub secret_revision: u64,
+    /// 0: none.
+    #[prost(int64, tag = "4")]
+    pub expires_at_unix_seconds: i64,
+}
+/// Days of the week as a bit mask (bit 0 Monday ... bit 6 Sunday), and the start and end as minutes of the UTC day.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct DiscoveryWindow {
+    #[prost(uint32, tag = "1")]
+    pub days_mask: u32,
+    #[prost(uint32, tag = "2")]
+    pub start_minute_utc: u32,
+    #[prost(uint32, tag = "3")]
+    pub end_minute_utc: u32,
+}
+/// 05-T3. A batch of one discovery run: at most 200 hosts and 128 KiB. `payload` is
+/// TARANTULA_AGENT_DISCOVERY_V1 + JSON (tarantula-contracts, discovery_result). The SERVER answers a JobReply;
+/// a resend with the same (job, seq) is idempotent.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct DiscoveryResult {
+    #[prost(bytes = "vec", tag = "1")]
+    pub organization_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(string, tag = "2")]
+    pub job_id: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "3")]
+    pub fencing_token: u64,
+    #[prost(uint64, tag = "4")]
+    pub seq: u64,
+    #[prost(bytes = "vec", tag = "5")]
+    pub payload: ::prost::alloc::vec::Vec<u8>,
+}
+/// The signed envelope. `body` is a serialized TerminalAuthorizationBody and the Ed25519 signature covers EXACTLY
+/// those bytes with the domain label of tarantula-contracts (terminal): the AGENT verifies BEFORE it decodes.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct TerminalAuthorization {
+    #[prost(bytes = "vec", tag = "1")]
+    pub body: ::prost::alloc::vec::Vec<u8>,
+    /// Ed25519, 64 bytes.
+    #[prost(bytes = "vec", tag = "2")]
+    pub signature: ::prost::alloc::vec::Vec<u8>,
+    /// The first 16 bytes of the SHA-256 of the signing PUBLIC key: it only SELECTS the key.
+    #[prost(bytes = "vec", tag = "3")]
+    pub key_id: ::prost::alloc::vec::Vec<u8>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct TerminalAuthorizationBody {
+    /// 16 random bytes; single use in the AGENT.
+    #[prost(bytes = "vec", tag = "1")]
+    pub id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub session_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "3")]
+    pub organization_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "4")]
+    pub agent_instance_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(string, tag = "5")]
+    pub asset_id: ::prost::alloc::string::String,
+    /// Informative: the local record of the AGENT.
+    #[prost(string, tag = "6")]
+    pub user_id: ::prost::alloc::string::String,
+    #[prost(enumeration = "TerminalMode", tag = "7")]
+    pub mode: i32,
+    #[prost(enumeration = "TerminalTransport", tag = "8")]
+    pub transport: i32,
+    /// Decided by the SERVER; equal to the management address of the package.
+    #[prost(string, tag = "9")]
+    pub host: ::prost::alloc::string::String,
+    /// The port of the transport; never a user value.
+    #[prost(uint32, tag = "10")]
+    pub port: u32,
+    /// One of terminal_read_credentials.
+    #[prost(string, tag = "11")]
+    pub credential_id: ::prost::alloc::string::String,
+    #[prost(uint32, tag = "12")]
+    pub idle_seconds: u32,
+    #[prost(uint32, tag = "13")]
+    pub max_seconds: u32,
+    #[prost(int64, tag = "14")]
+    pub issued_at_unix_seconds: i64,
+    #[prost(int64, tag = "15")]
+    pub not_before_unix_seconds: i64,
+    #[prost(int64, tag = "16")]
+    pub valid_until_unix_seconds: i64,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct TerminalOpen {
+    #[prost(bytes = "vec", tag = "1")]
+    pub session_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub organization_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(message, optional, tag = "3")]
+    pub authorization: ::core::option::Option<TerminalAuthorization>,
+    #[prost(uint32, tag = "4")]
+    pub cols: u32,
+    #[prost(uint32, tag = "5")]
+    pub rows: u32,
+}
+/// The answer to TerminalOpen. `code` is the closed vocabulary of 05-T8 ("ok" when `ok`).
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct TerminalOpenResult {
+    #[prost(bytes = "vec", tag = "1")]
+    pub session_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub organization_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bool, tag = "3")]
+    pub ok: bool,
+    #[prost(string, tag = "4")]
+    pub code: ::prost::alloc::string::String,
+}
+/// Bytes of the session: the input of the user (SERVER to AGENT, at most 8 KiB) or the output of the equipment
+/// (AGENT to SERVER, at most 16 KiB, only while there is credit).
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct TerminalData {
+    #[prost(bytes = "vec", tag = "1")]
+    pub session_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub organization_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "3")]
+    pub data: ::prost::alloc::vec::Vec<u8>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct TerminalResize {
+    #[prost(bytes = "vec", tag = "1")]
+    pub session_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub organization_id: ::prost::alloc::vec::Vec<u8>,
+    /// 20 to 500.
+    #[prost(uint32, tag = "3")]
+    pub cols: u32,
+    /// 5 to 200.
+    #[prost(uint32, tag = "4")]
+    pub rows: u32,
+}
+/// Either side ends the session; `reason` is the closed vocabulary of 05-T7/T8.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct TerminalClose {
+    #[prost(bytes = "vec", tag = "1")]
+    pub session_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub organization_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(string, tag = "3")]
+    pub reason: ::prost::alloc::string::String,
+}
+/// Credit for the OTHER side to send `credit_bytes` more of data (the initial window is 256 KiB). Zero is the
+/// keep-alive the SERVER sends at least every 15 s.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct TerminalWindow {
+    #[prost(bytes = "vec", tag = "1")]
+    pub session_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bytes = "vec", tag = "2")]
+    pub organization_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(uint32, tag = "3")]
+    pub credit_bytes: u32,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
@@ -944,6 +1248,70 @@ impl JobReplyCode {
             "JOB_REPLY_UNAVAILABLE" => Some(Self::JobReplyUnavailable),
             "JOB_REPLY_EXPIRED" => Some(Self::JobReplyExpired),
             "JOB_REPLY_REFUSED" => Some(Self::JobReplyRefused),
+            _ => None,
+        }
+    }
+}
+/// The terminal relay (05-T7 SERVER, 05-T8 AGENT). Every frame names the session (16 bytes) and the
+/// organization; the SERVER delivers a frame of the AGENT only to the session whose (session, flow epoch,
+/// organization) match.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum TerminalMode {
+    /// Malformed: the AGENT refuses.
+    Unspecified = 0,
+    /// The only mode of v1.
+    Read = 1,
+    /// The format holds it for a later step; the AGENT of v1 refuses it even with a valid signature.
+    Write = 2,
+}
+impl TerminalMode {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "TERMINAL_MODE_UNSPECIFIED",
+            Self::Read => "TERMINAL_MODE_READ",
+            Self::Write => "TERMINAL_MODE_WRITE",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "TERMINAL_MODE_UNSPECIFIED" => Some(Self::Unspecified),
+            "TERMINAL_MODE_READ" => Some(Self::Read),
+            "TERMINAL_MODE_WRITE" => Some(Self::Write),
+            _ => None,
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
+#[repr(i32)]
+pub enum TerminalTransport {
+    Unspecified = 0,
+    Ssh = 1,
+    Telnet = 2,
+}
+impl TerminalTransport {
+    /// String value of the enum field names used in the ProtoBuf definition.
+    ///
+    /// The values are not transformed in any way and thus are considered stable
+    /// (if the ProtoBuf definition does not change) and safe for programmatic use.
+    pub fn as_str_name(&self) -> &'static str {
+        match self {
+            Self::Unspecified => "TERMINAL_TRANSPORT_UNSPECIFIED",
+            Self::Ssh => "TERMINAL_TRANSPORT_SSH",
+            Self::Telnet => "TERMINAL_TRANSPORT_TELNET",
+        }
+    }
+    /// Creates an enum from field names used in the ProtoBuf definition.
+    pub fn from_str_name(value: &str) -> ::core::option::Option<Self> {
+        match value {
+            "TERMINAL_TRANSPORT_UNSPECIFIED" => Some(Self::Unspecified),
+            "TERMINAL_TRANSPORT_SSH" => Some(Self::Ssh),
+            "TERMINAL_TRANSPORT_TELNET" => Some(Self::Telnet),
             _ => None,
         }
     }

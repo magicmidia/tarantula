@@ -1,0 +1,483 @@
+syntax = "proto3";
+
+package tarantula.agent.v1;
+
+// This is the single source for the SERVER and AGENT Rust wire types.
+// A successful TLS handshake authenticates the peer certificate; the SERVER
+// still resolves its fingerprint and validates each organization binding.
+service AgentSession {
+  rpc StreamSession(stream AgentFrame) returns (stream ServerFrame);
+}
+
+message AgentFrame {
+  oneof body {
+    AgentHello hello = 1;
+    AgentEvent event = 2;
+    AgentHeartbeat heartbeat = 3;
+    RenewalRequest renewal = 4; // v1.1: only after the session negotiated protocol_minor >= 1.
+    CredentialRequest credential_request = 5; // v1.2: only after protocol_minor >= 2.
+    CredentialAck credential_ack = 6; // v1.2: only after protocol_minor >= 2.
+    PackageAck package_ack = 7; // v1.3: only after protocol_minor >= 3.
+    // v1.4 (collection jobs, 03-T13): only after protocol_minor >= 4. The numbers start at 20 so that
+    // other additive work on the low numbers does not collide with this block.
+    JobPoll job_poll = 20;
+    JobStart job_start = 21;
+    JobProgress job_progress = 22;
+    JobFinish job_finish = 23;
+    ArtifactTicketRequest artifact_ticket_request = 24;
+    // 03-T14 (still protocol 1.4, unreleased): the AGENT reports an occurrence of a schedule it executed
+    // from its signed package, possibly while the SERVER was absent. Numbers from 40.
+    ScheduleOccurrenceClaim schedule_claim = 40;
+    // 04-T11 (still protocol 1.4, unreleased): a best-effort batch of the AGENT's own structured log, with no
+    // reply (the SERVER is idempotent by batch id; what is lost is not resent). Numbers from 60.
+    LogBatch log_batch = 60;
+  }
+}
+
+message AgentHello {
+  uint32 protocol_major = 1;
+  uint32 protocol_minor = 2;
+  bytes agent_instance_id = 3; // 16-byte ID; must match the mTLS certificate binding.
+  bytes boot_id = 4; // 16-byte ID, changes on process/host boot as specified by runtime.
+  repeated PendingEventRef pending = 5; // Replay keeps these IDs; it never creates new events.
+  repeated bytes organizations = 6; // Organization stores this client is synchronizing; server revalidates each binding.
+  bytes enrollment_token = 7; // Optional one-time grant; accepted only with a trusted mTLS certificate.
+  repeated PackageHeld packages_held = 8; // v1.3: the package revision this client holds per organization.
+}
+
+// v1.3. The revision of the operation package the AGENT has installed and verified for one
+// organization (0 or absent: none). The SERVER does not resend a package the AGENT already holds.
+message PackageHeld {
+  bytes organization_id = 1;
+  uint64 revision = 2;
+}
+
+message PendingEventRef {
+  bytes organization_id = 1;
+  bytes event_id = 2; // 16 bytes
+  bytes payload_sha256 = 3; // 32 bytes
+}
+
+message AgentEvent {
+  bytes organization_id = 1;
+  bytes event_id = 2;
+  bytes payload_sha256 = 3;
+  bytes payload = 4; // Bounded event envelope (64 KiB); larger artifacts use the separate HTTPS path.
+  bytes boot_id = 5;
+  int64 observed_at_unix_seconds = 6; // Evidence only; never grants temporal authorization.
+  uint64 binding_revision = 7;
+}
+
+message AgentHeartbeat {
+  bytes boot_id = 1;
+  uint64 sequence = 2;
+}
+
+message ServerFrame {
+  oneof body {
+    SessionAccepted accepted = 1;
+    DurableReceipt receipt = 2;
+    SessionRejected rejected = 3;
+    HeartbeatResponse heartbeat = 4;
+    RenewalResponse renewal = 5; // v1.1: answers a RenewalRequest.
+    CredentialBundle credential_bundle = 6; // v1.2: answers a CredentialRequest.
+    OperationPackage operation_package = 7; // v1.3: right after Accepted, one frame per organization whose package changed.
+    PackageWithheld package_withheld = 8; // v1.3: right after Accepted, an organization whose package the SERVER could not issue.
+    JobOffer job_offer = 20; // v1.4: answers a JobPoll.
+    JobReply job_reply = 21; // v1.4: answers a JobStart, JobProgress, JobFinish or a refused ArtifactTicketRequest.
+    ArtifactTicketGrant artifact_ticket_grant = 22; // v1.4: answers an ArtifactTicketRequest.
+  }
+}
+
+message SessionAccepted {
+  uint32 protocol_major = 1;
+  uint32 protocol_minor = 2;
+  bytes session_epoch = 3; // Opaque server-issued epoch; it is not an offline lease.
+  int64 server_time_unix_seconds = 4; // Informational until the approved time proof is applied.
+  // v1.0-1.2, and 1.3 when the SERVER does not sign packages. From 1.3 with signing the schedules
+  // travel INSIDE the signed package and this list is empty.
+  repeated StatusScheduleAssignment status_schedules = 5;
+  // Field 6 carried every organization's package in this one frame (the client's message ceiling then
+  // limited the SUM of the organizations). Packages now follow in their own ServerFrame.
+  reserved 6;
+  reserved "operation_packages";
+  // v1.3: how many ServerFrames (operation_package or package_withheld) follow this one, before any
+  // reply to the AGENT's events. At most one per organization of the hello.
+  uint32 package_frames = 7;
+}
+
+message StatusScheduleAssignment {
+  bytes organization_id = 1;
+  string schedule_id = 2;
+  uint64 revision = 3;
+  string asset_id = 4;
+  string host = 5; // IP literal from the current asset inventory, not an arbitrary agent-provided hostname.
+  uint32 port = 6;
+  uint64 interval_seconds = 7;
+  int64 next_due_at_unix_seconds = 8;
+  int64 expires_at_unix_seconds = 9;
+  uint32 timeout_millis = 10;
+  string status = 11; // active or revoked; revoked assignments cancel the local offline copy.
+}
+
+message DurableReceipt {
+  bytes organization_id = 1;
+  bytes event_id = 2;
+  bytes payload_sha256 = 3;
+  bytes central_commit_id = 4;
+  int64 committed_at_unix_seconds = 5;
+}
+
+enum SessionErrorCode {
+  SESSION_ERROR_UNSPECIFIED = 0;
+  SESSION_ERROR_PROTOCOL_VERSION = 1;
+  SESSION_ERROR_CERTIFICATE_REVOKED = 2;
+  SESSION_ERROR_AGENT_DISABLED = 3;
+  SESSION_ERROR_BINDING_REVOKED = 4;
+  SESSION_ERROR_EVENT_CONFLICT = 5;
+  SESSION_ERROR_TEMPORARY = 6;
+  SESSION_ERROR_INVALID_EVENT = 7;
+  SESSION_ERROR_ASSET_NOT_FOUND = 8;
+  // v1.1 (additive). Revocation keeps the v1.0 codes: CERTIFICATE_REVOKED (certificate), AGENT_DISABLED
+  // (identity) and BINDING_REVOKED (organization binding).
+  SESSION_ERROR_ENROLLMENT_REQUIRED = 9; // The certificate is expired or no longer valid: re-enroll with a new grant (ID and spool are kept).
+  SESSION_ERROR_PACKAGE_EXPIRED = 10; // Reserved for the signed operation package (02-T13).
+  SESSION_ERROR_TIME_UNTRUSTED = 11; // Reserved for the trusted-time state (02-T14).
+  SESSION_ERROR_SUPERSEDED = 12; // A newer session (retryable) or a newer certificate (not retryable) replaced this one.
+  SESSION_ERROR_RENEWAL_DENIED = 13; // The RenewalRequest was refused; safe_message names the reason.
+  SESSION_ERROR_CREDENTIAL_UNAVAILABLE = 14; // v1.2: the CredentialRequest was refused (not linked, expired, deleted, or the key is not configured).
+}
+
+message SessionRejected {
+  SessionErrorCode code = 1;
+  bool retryable = 2;
+  string safe_message = 3;
+}
+
+message HeartbeatResponse {
+  bytes boot_id = 1;
+  uint64 sequence = 2;
+  int64 server_time_unix_seconds = 3;
+}
+
+// v1.1. The CSR carries a NEW key (never any SPKI already issued to the identity). It is accepted only
+// on a session authenticated by the identity's most recent active certificate, once the remaining
+// validity is within the renewal window. The new certificate authenticates only after it is first used
+// to open a session; the previous ones are then superseded and rejected.
+message RenewalRequest {
+  string csr_pem = 1; // PKCS#10 PEM, at most 4 KiB, ECDSA P-256 with SHA-256, signed by the new key.
+}
+
+message RenewalResponse {
+  string certificate_chain_pem = 1; // Leaf first, then the issuing intermediate.
+  int64 not_after_unix_seconds = 2;
+}
+
+// v1.2 (additive). The AGENT asks for one credential profile of one organization. The key
+// agreement key is EPHEMERAL (X25519, one per request, held only in the AGENT's memory): the SERVER
+// seals the secret to it (ECIES: X25519 + HKDF-SHA256 + AES-256-GCM) and signs the bundle with its
+// dedicated Ed25519 package-signing key. The canonical bytes of the signature and of the AAD are
+// fixed in tarantula-contracts (credential_bundle); the AGENT verifies the signature, organization,
+// destination, request, validity and revision BEFORE it opens or stores anything.
+message CredentialRequest {
+  bytes organization_id = 1;
+  string credential_id = 2;
+  bytes request_id = 3; // 16 random bytes, fresh per request; a bundle answers exactly one.
+  bytes agreement_public_key = 4; // 32-byte X25519 public key, ephemeral.
+}
+
+message CredentialBundle {
+  bytes organization_id = 1;
+  string credential_id = 2;
+  bytes request_id = 3;
+  bytes agent_instance_id = 4; // 16 bytes: the only AGENT that may use this bundle.
+  uint64 secret_revision = 5; // Monotonic per profile: the AGENT refuses to go back.
+  int64 issued_at_unix_seconds = 6;
+  int64 valid_until_unix_seconds = 7; // Never beyond the profile's own expiry.
+  bytes server_public_key = 8; // 32-byte X25519 ephemeral public key of the SERVER.
+  bytes nonce = 9; // 12 bytes.
+  bytes ciphertext = 10; // AES-256-GCM of the credential JSON (with tag).
+  bytes signature = 11; // Ed25519 (64 bytes) over the canonical bytes of fields 1-10 and the AGENT's key.
+}
+
+// The outcome of storing a bundle, for the audit trail; it carries no secret.
+message CredentialAck {
+  bytes request_id = 1;
+  string credential_id = 2;
+  uint64 secret_revision = 3;
+  bool stored = 4;
+  string reason_code = 5; // Closed list of stable codes when stored is false.
+}
+
+// v1.3 (additive). The signed operation package of one organization of one AGENT (02-T13,
+// DEC-041). `body` is a serialized OperationPackageBody and the Ed25519 signature covers EXACTLY
+// those bytes (with the domain label fixed in tarantula-contracts, operation_package): the AGENT
+// verifies the signature BEFORE it decodes anything, so no field is trusted that the seal does not
+// cover. The package is a full snapshot: whatever it does not list is no longer authorized.
+message OperationPackage {
+  bytes body = 1;
+  bytes signature = 2; // Ed25519, 64 bytes.
+  // The first 16 bytes of the SHA-256 of the signing PUBLIC key. The AGENT trusts up to two keys (key
+  // rotation); the id only SELECTS which one verifies: a wrong id never makes a package valid.
+  bytes key_id = 3;
+}
+
+// v1.3. The SERVER has a package for the organization but cannot issue it (it exceeds the ceilings of
+// tarantula-contracts). The AGENT keeps the package it holds and reports the reason locally.
+message PackageWithheld {
+  bytes organization_id = 1;
+  string reason_code = 2; // Closed list: too_large.
+}
+
+enum ExpirationPolicy {
+  EXPIRATION_POLICY_UNSPECIFIED = 0; // Malformed: the AGENT refuses the package.
+  EXPIRATION_POLICY_AFFECTED_OPERATIONS = 1; // DEC-026 default: only what depends on the expired item stops.
+  EXPIRATION_POLICY_ORGANIZATION = 2; // DEC-026 alternative: every operation of the organization stops.
+}
+
+message OperationPackageBody {
+  bytes agent_instance_id = 1; // 16 bytes: the only AGENT that may install this package.
+  bytes organization_id = 2; // The only organization this package speaks for.
+  uint64 package_revision = 3; // Strictly increasing per (AGENT, organization): the AGENT keeps a floor and never goes back.
+  uint64 binding_revision = 4; // Assignment epoch: the revision of the AGENT-organization binding.
+  int64 issued_at_unix_seconds = 5;
+  int64 valid_until_unix_seconds = 6; // First second WITHOUT validity.
+  ExpirationPolicy expiration_policy = 7;
+  bool telnet_organization_enabled = 8; // DEC-038: one of the TWO switches; the asset carries the other.
+  repeated AssetAssignment assets = 9; // The assets this AGENT serves for the organization.
+  repeated StatusScheduleAssignment status_schedules = 10; // Active and revoked (tombstones), by schedule id.
+  repeated HostKeyEntry host_keys = 11; // Approved and revoked SSH host keys of the assigned assets.
+  repeated CredentialReference credentials = 12; // Which profiles an asset uses; never a secret.
+  // 03-T14 (additive; numbers from 20): the collection schedules (config and facts) this AGENT runs by
+  // itself for the assets it serves, the published models they name and the offsets of the time
+  // zones of their cron expressions over the window of the package. The SERVER evaluates the very
+  // same slots (tarantula-contracts, schedule).
+  repeated CollectionScheduleEntry collection_schedules = 20;
+  repeated ScheduleModel schedule_models = 21;
+  repeated ScheduleZoneRules schedule_zones = 22;
+}
+
+// One schedule: the latest revision. `state` removed is a TOMBSTONE (the schedule is gone; its id is
+// never reused). A paused or removed entry carries no assets.
+message CollectionScheduleEntry {
+  string schedule_id = 1;
+  uint64 revision = 2;
+  string kind = 3; // config or facts.
+  string state = 4; // active, paused or removed.
+  bytes model_sha256 = 5; // 32 bytes: a model of schedule_models.
+  string flow = 6;
+  string cadence = 7; // cron or interval.
+  string cron_expression = 8; // cron: five fields, evaluated in time_zone.
+  string time_zone = 9; // cron: an IANA zone present in schedule_zones.
+  uint32 interval_seconds = 10; // interval: slots are anchor + k * interval (UTC).
+  int64 anchor_unix_seconds = 11;
+  int64 starts_at_unix_seconds = 12; // No slot before this.
+  int64 ends_at_unix_seconds = 13; // No slot at or after this; 0: none.
+  int64 effective_from_unix_seconds = 14; // The revision exists from here: no slot at or before it.
+  int64 authorized_until_unix_seconds = 15; // The authorization of the administrator ends here (first second without).
+  repeated ScheduleAssetRef assets = 16;
+}
+
+message ScheduleAssetRef {
+  string asset_id = 1;
+  bytes rest_tls_sha256 = 2; // 32 bytes (the approved pin of a REST asset), or empty.
+}
+
+message ScheduleModel {
+  bytes sha256 = 1;
+  bytes canonical = 2; // The canonical bytes of the published model; the AGENT checks them against sha256.
+}
+
+message ScheduleZoneRules {
+  string name = 1;
+  int64 valid_from_unix_seconds = 2;
+  int64 valid_to_unix_seconds = 3;
+  int32 initial_offset_seconds = 4; // From valid_from until the first transition.
+  repeated ZoneTransition transitions = 5;
+}
+
+message ZoneTransition {
+  int64 at_unix_seconds = 1;
+  int32 offset_seconds = 2; // In force from at (inclusive) to the next transition.
+}
+
+message AssetAssignment {
+  string asset_id = 1;
+  string site_id = 2; // Empty: the asset has no site.
+  bool telnet_asset_enabled = 3;
+}
+
+message HostKeyEntry {
+  string asset_id = 1;
+  string algorithm = 2; // The canonical key types (ssh-ed25519, ecdsa-sha2-nistp256|384|521, ssh-rsa).
+  string fingerprint = 3; // SHA256: followed by 43 base64 characters.
+  string state = 4; // approved or revoked.
+  uint64 revision = 5; // The SERVER's revision of this key: inside what the AGENT's seal authenticates.
+}
+
+message CredentialReference {
+  string asset_id = 1;
+  string credential_id = 2;
+  uint32 priority = 3; // 1 first.
+  uint64 secret_revision = 4; // The revision the AGENT's local copy must reach.
+  int64 expires_at_unix_seconds = 5; // The profile's own expiry; 0 none.
+}
+
+// The outcome of installing a package, for the SERVER's records; it carries no secret.
+message PackageAck {
+  bytes organization_id = 1;
+  uint64 package_revision = 2;
+  bool stored = 3;
+  string reason_code = 4; // Closed list of stable codes when stored is false.
+}
+
+// ---------------------------------------------------------------------------------------------
+// v1.4 (additive): collection jobs (03-T13). Everything below happens INSIDE a session; the holder of
+// a job is always the AGENT of the authenticated session, never a field of a frame. A job is handed
+// out with a lease and a FENCING TOKEN; every later frame names (job, token) and an older token is
+// answered STALE: the AGENT must stop. Nothing carries a secret: the credentials come through
+// CredentialRequest, the artifacts through the artifact channel with a ticket issued here.
+// ---------------------------------------------------------------------------------------------
+
+// The AGENT asks for work of one organization. `capacity` is how many jobs it can take now (1 to 8).
+message JobPoll {
+  bytes organization_id = 1;
+  uint32 capacity = 2;
+}
+
+message JobAssignment {
+  string job_id = 1;
+  string asset_id = 2;
+  uint32 attempt = 3;
+  uint64 fencing_token = 4;
+  uint32 lease_seconds = 5; // The AGENT stops by itself when it is this long without a renewal (minus its margin).
+  int64 authorized_until_unix_seconds = 6; // The authorization the job was accepted with ends here: never start after it.
+  string flow = 7;
+  bytes model_sha256 = 8;
+  bytes model = 9; // The canonical bytes of the published model; the AGENT checks them against model_sha256.
+  string host = 10; // The management address of the asset (inventory); never read from the equipment.
+  uint32 port = 11; // 0: the port of the model's transport, or the protocol default.
+  string rest_tls_sha256 = 12; // REST only: hex SHA-256 of the device certificate that anchors the trust.
+  string kind = 13; // config.collect (empty means the same), facts.collect (03-T14) or change.apply (04-T5).
+  // change.apply only (04-T5, additive; the executor is 04-T6). `flow` is empty: the model of the job holds the
+  // actions. The AGENT renders each step from the model it verified (only declared `{{param}}`, only a value the
+  // type accepts), compares the digest of the commands with the one in the signed authorization and refuses if
+  // they differ. Never a command, never a secret.
+  string change_id = 14;
+  repeated ChangeStep change_steps = 15; // 1 to 20, in the order they run.
+  // The signed WriteAuthorization envelope (04-T7). Empty: not handed out (the SERVER does not dispatch without it).
+  bytes write_authorization = 16;
+}
+
+// One step of a change: an action published in the model and the literal value of each of its parameters.
+message ChangeStep {
+  string action = 1;
+  repeated ChangeParam params = 2;
+}
+
+message ChangeParam {
+  string name = 1;
+  string value = 2;
+}
+
+message JobOffer {
+  bytes organization_id = 1;
+  repeated JobAssignment assignments = 2; // Possibly empty.
+}
+
+// "I am about to act on the equipment." Must be answered OK before the AGENT touches it.
+message JobStart {
+  bytes organization_id = 1;
+  string job_id = 2;
+  uint64 fencing_token = 3;
+}
+
+// Renews the lease and reports progress (0 to 100, never backwards).
+message JobProgress {
+  bytes organization_id = 1;
+  string job_id = 2;
+  uint64 fencing_token = 3;
+  uint32 percent = 4;
+}
+
+enum JobOutcome {
+  JOB_OUTCOME_UNSPECIFIED = 0;
+  JOB_OUTCOME_COMPLETED = 1;
+  JOB_OUTCOME_FAILED = 2;
+  JOB_OUTCOME_UNCERTAIN = 3; // The AGENT cannot tell whether the collection took effect.
+  JOB_OUTCOME_CANCELLED = 4; // The AGENT stopped because a cancellation was requested.
+}
+
+// Closes the job. For COMPLETED and FAILED `report` is the TARANTULA_AGENT_COLLECTION_V1 payload of
+// the collection (the artifacts it names are already committed); the SERVER ingests it in the same
+// transaction that closes the job.
+message JobFinish {
+  bytes organization_id = 1;
+  string job_id = 2;
+  uint64 fencing_token = 3;
+  JobOutcome outcome = 4;
+  string code = 5; // [a-z][a-z0-9_]{0,47}, never output of the equipment.
+  bytes report = 6;
+}
+
+enum JobReplyCode {
+  JOB_REPLY_UNSPECIFIED = 0;
+  JOB_REPLY_OK = 1;
+  JOB_REPLY_STALE = 2; // The token, the holder or the state is not current: stop and drop the job.
+  JOB_REPLY_CANCEL_REQUESTED = 3; // Stop and close the job as CANCELLED.
+  JOB_REPLY_PENDING = 4; // The artifacts of the report are not committed yet: try again.
+  JOB_REPLY_REJECTED = 5; // The frame or the report is wrong and will not become right: do not repeat it.
+  JOB_REPLY_UNAVAILABLE = 6; // Transient: try again.
+  JOB_REPLY_EXPIRED = 7; // The lease or the authorization ended: stop.
+  JOB_REPLY_REFUSED = 8; // The session or the binding is not valid for this organization.
+}
+
+message JobReply {
+  bytes organization_id = 1;
+  string job_id = 2;
+  uint64 fencing_token = 3;
+  JobReplyCode code = 4;
+  uint32 lease_seconds = 5; // On OK to a start or a renewal: the new lease.
+}
+
+// Asks for the ticket of one representation of the collection of a RUNNING job (the asset is the
+// job's). The SERVER answers ArtifactTicketGrant, or a JobReply with the reason.
+message ArtifactTicketRequest {
+  bytes organization_id = 1;
+  string job_id = 2;
+  uint64 fencing_token = 3;
+  string representation = 4; // raw, normalized or sanitized.
+  bytes sha256 = 5; // 32 bytes.
+  uint64 size_bytes = 6;
+}
+
+message ArtifactTicketGrant {
+  bytes organization_id = 1;
+  string job_id = 2;
+  string representation = 3;
+  bytes token = 4; // 32 bytes: the secret of the upload ticket (the SERVER keeps only its SHA-256).
+  int64 expires_at_unix_seconds = 5;
+}
+
+// 03-T14. "I executed this occurrence of a schedule, from my signed package." Answered with a JobReply:
+// OK carries the fencing token (and the lease) of the job the SERVER adopted it as; the AGENT then renews,
+// uploads the artifacts and closes it as for any job of the SERVER. STALE: the occurrence is not one this
+// AGENT may report (drop the local copy). UNAVAILABLE: try again later. The id is deterministic
+// (organization, asset, schedule, revision, slot): see tarantula-contracts, schedule.
+message ScheduleOccurrenceClaim {
+  bytes organization_id = 1;
+  string occurrence_id = 2; // 32 lowercase hexadecimals; also the id of the job.
+  string schedule_id = 3;
+  uint64 revision = 4;
+  string asset_id = 5;
+  int64 scheduled_at_unix_seconds = 6; // The slot (UTC).
+  uint64 absorbed = 7; // Earlier slots coalesced into this execution.
+}
+
+// 04-T11. A batch of the AGENT's log for ONE organization of the session (best effort, no reply). `payload` is
+// TARANTULA_AGENT_LOG_V1 + JSON (tarantula-contracts, agent_log): a closed vocabulary, at most 200 entries and
+// 48 KiB. The SERVER checks the whole batch again; an entry of another organization refuses it.
+message LogBatch {
+  bytes organization_id = 1;
+  bytes payload = 2;
+}

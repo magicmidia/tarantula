@@ -124,6 +124,56 @@ impl Scene {
         receipt.job_id
     }
 
+    /// A job of `kind` (05-T0): the row `accept_collection_job` writes for a collection, with the kind of the test.
+    /// Written by hand because the receipt only knows the kinds of 03-T14.
+    async fn accept_kind(&self, asset: &str, kind: &str) -> String {
+        let mut tx = self.env.runtime_tx(&self.operator, false, &self.org).await;
+        let collection: String = sqlx::query_scalar(
+            "INSERT INTO tarantula.collection_requests(organization_id,requested_by,mode,request,model_sha256,flow,asset_count) VALUES ($1,$2,'asset','{}'::jsonb,$3,'dump',1) RETURNING id",
+        )
+        .bind(&self.org)
+        .bind(&self.operator.id)
+        .bind(self.model.as_slice())
+        .fetch_one(&mut *tx)
+        .await
+        .expect("collection request");
+        let payload = json!({
+            "kind": kind,
+            "model_sha256": hex(&self.model),
+            "flow": "dump",
+            "transport": "ssh",
+            "asset_id": asset,
+        });
+        let job: String = sqlx::query_scalar(
+            "INSERT INTO tarantula.jobs(organization_id,kind,payload,requested_by,asset_id,collection_id,authorized_until) VALUES ($1,$2,$3,$4,$5,$6,to_timestamp($7::double precision)) RETURNING id",
+        )
+        .bind(&self.org)
+        .bind(kind)
+        .bind(&payload)
+        .bind(&self.operator.id)
+        .bind(asset)
+        .bind(&collection)
+        .bind(common::now() as f64 + 3600.0)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("job of the kind");
+        tx.commit().await.expect("commit");
+        job
+    }
+
+    async fn poll_with_minor(&self, minor: u32) -> Vec<Assignment> {
+        dispatch::poll_negotiated(
+            &self.env.db.runtime,
+            &self.config,
+            &self.session(),
+            &self.org,
+            8,
+            minor,
+        )
+        .await
+        .expect("poll")
+    }
+
     async fn poll(&self) -> Result<Vec<Assignment>, Reply> {
         dispatch::poll(
             &self.env.db.runtime,
@@ -1624,4 +1674,81 @@ async fn only_the_unique_rule_of_open_collections_is_a_conflict() {
     )
     .await;
     assert_eq!(refused.map(|_| ()), Err(jobs::JobError::Invalid("payload")));
+}
+
+// 05-T0 (H2): the protocol minor gates what the SERVER hands out.
+
+#[tokio::test]
+async fn a_job_of_protocol_1_5_waits_for_an_agent_that_negotiated_it_and_the_established_ones_do_not()
+ {
+    use tarantula_contracts::job_kind::{LATEST_MINOR, NEIGHBORS_MIN_MINOR};
+    let Some(s) = scene().await else { return };
+    let established_asset = s.served_asset(&s.agent).await;
+    let neighbors_asset = s.served_asset(&s.agent).await;
+    let established = s.accept(&established_asset, 3600).await;
+    let neighbors = s.accept_kind(&neighbors_asset, "neighbors.collect").await;
+
+    // An AGENT that did not negotiate the kind (it still announces 1.4): it receives the established job and
+    // NOT the new one, which waits `accepted` (neither failed nor dispatched).
+    let old_minor = NEIGHBORS_MIN_MINOR - 1;
+    let offered = s.poll_with_minor(old_minor).await;
+    assert_eq!(
+        offered
+            .iter()
+            .map(|a| a.job_id.as_str())
+            .collect::<Vec<_>>(),
+        [established.as_str()],
+        "only the established kind reaches the old AGENT"
+    );
+    assert_eq!(
+        s.state(&neighbors).await,
+        "accepted",
+        "it waits, it is not failed"
+    );
+    // The oldest session of all (the caller that carries no minor) is the same: fail closed.
+    assert!(s.poll().await.unwrap().is_empty());
+    assert_eq!(s.state(&neighbors).await, "accepted");
+
+    // The AGENT reconnects with the newer minor and receives exactly what was waiting for it, as that kind.
+    let offered = s.poll_with_minor(NEIGHBORS_MIN_MINOR).await;
+    assert_eq!(offered.len(), 1, "{offered:?}");
+    assert_eq!(offered[0].job_id, neighbors);
+    assert_eq!(offered[0].kind, "neighbors.collect");
+    assert_eq!(offered[0].asset_id, neighbors_asset);
+    assert_eq!(s.state(&neighbors).await, "dispatched");
+    assert!(
+        s.poll_with_minor(LATEST_MINOR).await.is_empty(),
+        "handed out once"
+    );
+}
+
+#[tokio::test]
+async fn a_kind_this_routine_does_not_serve_is_never_handed_out_and_never_as_a_configuration() {
+    use tarantula_contracts::job_kind::LATEST_MINOR;
+    let Some(s) = scene().await else { return };
+    // `discovery.run` and `port.check` have their own routines (05-T2/T4); `x.novo` has none: not even the
+    // newest session gets them from this one, and none is read as the collection of a configuration.
+    let mut foreign = Vec::new();
+    for kind in ["discovery.run", "port.check", "x.novo"] {
+        let asset = s.served_asset(&s.agent).await;
+        foreign.push(s.accept_kind(&asset, kind).await);
+    }
+    // Control in the same poll: an established job on another asset IS handed out.
+    let asset = s.served_asset(&s.agent).await;
+    let established = s.accept(&asset, 3600).await;
+    let offered = s.poll_with_minor(LATEST_MINOR).await;
+    assert_eq!(
+        offered
+            .iter()
+            .map(|a| a.job_id.as_str())
+            .collect::<Vec<_>>(),
+        [established.as_str()]
+    );
+    for job in foreign {
+        assert_eq!(
+            s.state(&job).await,
+            "accepted",
+            "{job} was never dispatched"
+        );
+    }
 }

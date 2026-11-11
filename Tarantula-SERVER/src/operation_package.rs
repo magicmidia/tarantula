@@ -582,6 +582,8 @@ impl Snapshot {
                     asset_id: asset.asset_id,
                     site_id: asset.site_id,
                     telnet_asset_enabled: asset.telnet_asset_enabled,
+                    // 05-T4 fills the approved management address (`check_ond05_sections` is the check).
+                    management_address: String::new(),
                 })
                 .collect(),
             status_schedules: self
@@ -640,6 +642,10 @@ impl Snapshot {
                 .map(|sections| sections.models.clone())
                 .unwrap_or_default(),
             schedule_zones: sections.map(|sections| sections.zones).unwrap_or_default(),
+            // 05-T2 (discovery scopes) and 05-T7 (read-only credentials of the terminal) fill these; whoever does
+            // applies `contracts::operation_package::check_ond05_sections` to the body before it is sealed.
+            discovery_scopes: Vec::new(),
+            terminal_read_credentials: Vec::new(),
         };
         let mut bytes = encode_body(&body);
         if bytes.len() > MAX_BODY_BYTES
