@@ -242,12 +242,17 @@ pub fn test_blocklist() -> SignedPasswordBlocklist {
 
 /// Application router with a throwaway signed password blocklist.
 pub fn app(runtime: PgPool) -> Router {
-    router(
+    app_with_state(runtime, |state| state)
+}
+
+/// `app`, with the state adjusted first (a suite that needs one setting different from the default).
+pub fn app_with_state(runtime: PgPool, adjust: impl FnOnce(AppState) -> AppState) -> Router {
+    router(adjust(
         AppState::with_totp_key(runtime, TOTP_KEY)
             .with_credential_key(&CREDENTIAL_KEY)
             .expect("credential key")
             .with_password_blocklist(test_blocklist()),
-    )
+    ))
 }
 
 /// Application router whose remote password check (DEC-098) is the given fake.

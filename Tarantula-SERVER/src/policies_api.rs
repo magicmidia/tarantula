@@ -50,8 +50,9 @@ use crate::{
     http::{AppState, FieldErrors, Problem, path_param, query_params},
     policies::{
         Operation, RevisionRow, check_references, conflict, database_problem, document_problem,
-        draft_changed, ensure_active, load_policy, load_revision, load_view, lock_policy,
-        revision_select, routine_problem, scan_secrets, stored, unprocessable,
+        draft_changed, ensure_active, ensure_exception_quota, ensure_policy_quota,
+        ensure_revision_quota, load_policy, load_revision, load_view, lock_policy, revision_select,
+        routine_problem, scan_secrets, stored, unprocessable, without_documents,
     },
 };
 
@@ -146,12 +147,15 @@ async fn begin(
     Ok((transaction, access))
 }
 
-/// A mutation: the capability, then an ACTIVE organization (for the global administrator too).
+/// A mutation: the capability, then an ACTIVE organization (for the global administrator too). Only
+/// what REDUCES what is in force (`reduces`: retiring a policy, revoking an exception) is left to the
+/// global administrator in a suspended organization; the routines of the database decide the same.
 async fn begin_manage(
     state: &AppState,
     identity: &Identity,
     token_hash: &[u8],
     organization_id: &str,
+    reduces: bool,
 ) -> Result<Transaction<'static, Postgres>, Problem> {
     let (mut transaction, _) = begin(
         state,
@@ -161,7 +165,9 @@ async fn begin_manage(
         Capability::PolicyManage,
     )
     .await?;
-    ensure_active(&mut transaction, organization_id).await?;
+    if !(reduces && identity.global) {
+        ensure_active(&mut transaction, organization_id).await?;
+    }
     Ok(transaction)
 }
 
@@ -270,6 +276,7 @@ async fn remember(
     status: i16,
     body: &Value,
 ) -> Result<(), Problem> {
+    // The summary, without the documents: what is kept per request does not grow with the document.
     save_idempotency(
         transaction,
         IdempotencyRecord {
@@ -279,7 +286,7 @@ async fn remember(
             key,
             request_hash: hash.as_ref(),
             status,
-            body,
+            body: &without_documents(body),
         },
     )
     .await
@@ -328,10 +335,10 @@ async fn create_policy(
     let identity = authenticate(&state.database, &headers).await?;
     let organization_id = path_param(path)?;
     let token_hash = bearer_hash(&headers)?;
-    let mut transaction = begin_manage(&state, &identity, &token_hash, &organization_id).await?;
+    let mut transaction =
+        begin_manage(&state, &identity, &token_hash, &organization_id, false).await?;
     let key = idempotency_key(&headers)?;
     let parsed = document(body)?;
-    check_references(&mut transaction, &organization_id, &parsed.policy).await?;
     let hash = request_hash(&json!(hex(&parsed.sha256)));
     if let Some((status, saved)) = replayed(
         &mut transaction,
@@ -352,6 +359,14 @@ async fn create_policy(
             saved,
         ));
     }
+    // After the repetition: what was served is not judged again against a world that moved.
+    check_references(&mut transaction, &organization_id, &parsed.policy).await?;
+    ensure_policy_quota(
+        &mut transaction,
+        &organization_id,
+        state.policy_quotas.policies,
+    )
+    .await?;
     let policy_id: String = sqlx::query_scalar("SELECT tarantula.policy_create($1,$2,$3)")
         .bind(&organization_id)
         .bind(&parsed.policy.name)
@@ -793,7 +808,8 @@ async fn save_draft(
     let identity = authenticate(&state.database, &headers).await?;
     let (organization_id, policy_id) = path_param(ids)?;
     let token_hash = bearer_hash(&headers)?;
-    let mut transaction = begin_manage(&state, &identity, &token_hash, &organization_id).await?;
+    let mut transaction =
+        begin_manage(&state, &identity, &token_hash, &organization_id, false).await?;
     let key = idempotency_key(&headers)?;
     let expected = if_match_revision(&headers)?;
     let parsed = document(body)?;
@@ -802,7 +818,6 @@ async fn save_draft(
     if parsed.policy.name != found.name {
         return Err(Problem::invalid_field("document", "name_immutable"));
     }
-    check_references(&mut transaction, &organization_id, &parsed.policy).await?;
     let operation = format!("policies.draft.save:{policy_id}");
     let hash = request_hash(&json!([expected, hex(&parsed.sha256)]));
     if let Some((_, saved)) = replayed(
@@ -818,6 +833,8 @@ async fn save_draft(
         finish(transaction, &identity, &token_hash).await?;
         return Ok(reply(StatusCode::OK, etag_of(&saved), None, saved));
     }
+    // After the repetition: what was served is not judged again against a world that moved.
+    check_references(&mut transaction, &organization_id, &parsed.policy).await?;
     if found.status != "active" {
         return Err(retired());
     }
@@ -872,7 +889,8 @@ async fn restore_draft(
     let identity = authenticate(&state.database, &headers).await?;
     let (organization_id, policy_id) = path_param(ids)?;
     let token_hash = bearer_hash(&headers)?;
-    let mut transaction = begin_manage(&state, &identity, &token_hash, &organization_id).await?;
+    let mut transaction =
+        begin_manage(&state, &identity, &token_hash, &organization_id, false).await?;
     let key = idempotency_key(&headers)?;
     let input: RestoreInput = small_body(body)?;
     if input.from_revision < 1 {
@@ -899,6 +917,10 @@ async fn restore_draft(
             saved,
         ));
     }
+    // Under the lock of the policy (the routine takes the same one): the count and the new revision
+    // are one decision.
+    lock_policy(&mut transaction, &policy_id).await?;
+    ensure_revision_quota(&mut transaction, &policy_id, state.policy_quotas.revisions).await?;
     let revision: i64 = sqlx::query_scalar("SELECT tarantula.policy_draft_restore($1,$2,$3)")
         .bind(&organization_id)
         .bind(&policy_id)
@@ -938,7 +960,8 @@ async fn discard_draft(
     let identity = authenticate(&state.database, &headers).await?;
     let (organization_id, policy_id) = path_param(ids)?;
     let token_hash = bearer_hash(&headers)?;
-    let mut transaction = begin_manage(&state, &identity, &token_hash, &organization_id).await?;
+    let mut transaction =
+        begin_manage(&state, &identity, &token_hash, &organization_id, false).await?;
     let key = idempotency_key(&headers)?;
     // Optional here: when the person names the row version they saw, a draft saved meanwhile is not
     // discarded under them.
@@ -1012,7 +1035,8 @@ async fn publish_policy(
     let identity = authenticate(&state.database, &headers).await?;
     let (organization_id, policy_id) = path_param(ids)?;
     let token_hash = bearer_hash(&headers)?;
-    let mut transaction = begin_manage(&state, &identity, &token_hash, &organization_id).await?;
+    let mut transaction =
+        begin_manage(&state, &identity, &token_hash, &organization_id, false).await?;
     let key = idempotency_key(&headers)?;
     let expected = if_match_revision(&headers)?;
     let found = require_policy(&mut transaction, &organization_id, &policy_id).await?;
@@ -1096,7 +1120,8 @@ async fn retire_policy(
     let identity = authenticate(&state.database, &headers).await?;
     let (organization_id, policy_id) = path_param(ids)?;
     let token_hash = bearer_hash(&headers)?;
-    let mut transaction = begin_manage(&state, &identity, &token_hash, &organization_id).await?;
+    let mut transaction =
+        begin_manage(&state, &identity, &token_hash, &organization_id, true).await?;
     let key = idempotency_key(&headers)?;
     require_policy(&mut transaction, &organization_id, &policy_id).await?;
     let operation = format!("policies.retire:{policy_id}");
@@ -1159,7 +1184,8 @@ async fn duplicate_policy(
     let identity = authenticate(&state.database, &headers).await?;
     let (organization_id, policy_id) = path_param(ids)?;
     let token_hash = bearer_hash(&headers)?;
-    let mut transaction = begin_manage(&state, &identity, &token_hash, &organization_id).await?;
+    let mut transaction =
+        begin_manage(&state, &identity, &token_hash, &organization_id, false).await?;
     let key = idempotency_key(&headers)?;
     let input: DuplicateInput = small_body(body)?;
     if !policy::plain(&input.name, policy::MAX_NAME_CHARS) {
@@ -1194,6 +1220,12 @@ async fn duplicate_policy(
         None => load_revision(&mut transaction, &policy_id, None).await?,
     }
     .ok_or_else(Problem::unavailable)?;
+    ensure_policy_quota(
+        &mut transaction,
+        &organization_id,
+        state.policy_quotas.policies,
+    )
+    .await?;
     let mut copy = stored(&source.canonical)?;
     copy.name = input.name;
     let canonical = policy::canonical_of(&copy).map_err(document_problem)?;
@@ -1389,7 +1421,8 @@ async fn create_exception(
     let identity = authenticate(&state.database, &headers).await?;
     let (organization_id, policy_id) = path_param(ids)?;
     let token_hash = bearer_hash(&headers)?;
-    let mut transaction = begin_manage(&state, &identity, &token_hash, &organization_id).await?;
+    let mut transaction =
+        begin_manage(&state, &identity, &token_hash, &organization_id, false).await?;
     let key = idempotency_key(&headers)?;
     let input: ExceptionInput = small_body(body)?;
     let mut errors = FieldErrors::default();
@@ -1466,6 +1499,12 @@ async fn create_exception(
             saved,
         ));
     }
+    ensure_exception_quota(
+        &mut transaction,
+        &organization_id,
+        state.policy_quotas.active_exceptions,
+    )
+    .await?;
     let exception_id: String = sqlx::query_scalar(
         "SELECT tarantula.policy_exception_create($1,$2,$3,$4,$5,to_timestamp($6::double precision))",
     )
@@ -1520,7 +1559,8 @@ async fn revoke_exception(
     let identity = authenticate(&state.database, &headers).await?;
     let (organization_id, policy_id, exception_id) = path_param(ids)?;
     let token_hash = bearer_hash(&headers)?;
-    let mut transaction = begin_manage(&state, &identity, &token_hash, &organization_id).await?;
+    let mut transaction =
+        begin_manage(&state, &identity, &token_hash, &organization_id, true).await?;
     let key = idempotency_key(&headers)?;
     require_policy(&mut transaction, &organization_id, &policy_id).await?;
     let operation = format!("policies.exception.revoke:{policy_id}:{exception_id}");

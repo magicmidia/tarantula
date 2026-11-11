@@ -180,7 +180,16 @@ async fn grant_everything(env: &Env, organization_id: &str, user_id: &str, admin
 }
 
 async fn world() -> Option<World> {
-    let env = Env::new().await?;
+    let mut env = Env::new().await?;
+    // The matrix makes a policy per cell in the same few organizations (hundreds): the provisional
+    // quotas of 04-T2 are not what it tests (`tests/policies.rs` has them, at their real values).
+    env.app = common::app_with_state(env.db.runtime.clone(), |state| {
+        state.with_policy_quotas(tarantula_server::policies::Quotas {
+            policies: i64::MAX,
+            revisions: i64::MAX,
+            active_exceptions: i64::MAX,
+        })
+    });
     let org_a = env.org("matrix-a").await;
     let org_b = env.org("matrix-b").await;
     let org_s = env.org("matrix-s").await;
@@ -1655,8 +1664,17 @@ fn expected(endpoint: Endpoint, role: Role, cond: Cond) -> Expect {
             Expect::Status(StatusCode::BAD_REQUEST)
         }
         // 04-T2 (CONTRATO-OND-04): a suspended organization changes no policy; the routines and the
-        // handler refuse it for the global administrator too (reading stays, DEC-067).
-        Cond::SuspendedOrganization if role.is_global() && endpoint.is_policy_mutation() => {
+        // handler refuse it for the global administrator too (reading stays, DEC-067). The two things
+        // that only REDUCE what is in force, retiring a policy and revoking an exception, are the
+        // global administrator's (0201): the general rule below gives them `Success`.
+        Cond::SuspendedOrganization
+            if role.is_global()
+                && endpoint.is_policy_mutation()
+                && !matches!(
+                    endpoint,
+                    Endpoint::RetirePolicy | Endpoint::RevokePolicyException
+                ) =>
+        {
             Expect::Status(StatusCode::FORBIDDEN)
         }
         // FINDING (agent_enrollment.rs, not this trilha): issuing an enrollment grant in a suspended

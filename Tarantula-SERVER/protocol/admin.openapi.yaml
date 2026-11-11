@@ -4285,13 +4285,18 @@ paths:
         code and the same ceilings as the AGENT). `errors.document` carries a stable code and, when it is a
         rule's, `rule_index` is its position; nothing of the document is echoed. A literal value that looks like a
         secret is `400 secret_suspected` (best effort: exact line texts, fact values and correction parameters
-        are scanned; a pattern, a name, a title and a description are not). A site that is not of the organization
+        are scanned, and so are the plain words of a regular expression, a word with a metacharacter counting as
+        a pattern; a name, a title and a description are not). A site that is not of the organization
         is `404` (`site_index`), a model that is not published `422 model_not_found` (`model_index`), a correction
         that names an action the models in scope do not have, with other parameters than the declared ones or
         with a value the type refuses is `422 remediation_action_unknown`, `remediation_params_mismatch` or
         `remediation_param_invalid` (`rule_index`). The name is unique per organization ignoring case
         (`409 policy_name_exists`) and is the identity of the policy. Revision 1 is a draft; the `ETag` is its
-        row version. A suspended organization changes no policy (`403`), the global administrator included.
+        row version (a counter of the policy that never goes back). A suspended organization creates and edits no
+        policy (`403`), the global administrator included. An organization keeps at most 200 policies for now
+        (provisional): over it, `409 policy_quota_exceeded` with `limit`. What is saved for a repetition of the
+        same `Idempotency-Key` is the answer WITHOUT the documents (identifiers, hashes and version): the repetition
+        answers with that summary.
       security: [{ bearerAuth: [] }]
       parameters:
         - { $ref: '#/components/parameters/IdempotencyKey' }
@@ -4327,8 +4332,10 @@ paths:
       description: >-
         Every member (`policy.read`). `current` is the newest published revision (null until the first
         publication), `draft` the draft being written (null when there is none), each with its document. The `ETag`
-        is the `row_version` of the draft when there is one (it moves with EVERY save, unlike the number of the
-        draft's revision) and the hash of the current revision otherwise. Read audit (DEC-105): `policy.read` only for
+        is the `row_version` of the draft when there is one and the hash of the current revision otherwise. The
+        `row_version` is a counter of the POLICY that only grows: a new draft takes the next value, every save moves
+        it by one and a discard does not give a value back, so a version that was read never names another draft
+        (neither does the number of the draft's revision, which a discard and a restore repeat). Read audit (DEC-105): `policy.read` only for
         a global administrator without an active membership.
       security: [{ bearerAuth: [] }]
       responses:
@@ -4471,7 +4478,8 @@ paths:
         Creates a NEW draft whose document is that of the published revision `from_revision`; the old revision is not
         touched, and publishing the draft makes it the next revision. `409 draft_exists` when the policy already has
         a draft, `404` when the revision is not a published one of this policy, `409 policy_retired` for a retired
-        policy.
+        policy, `409 policy_quota_exceeded` (with `limit`) when the policy already has 500 revisions (provisional).
+        The `ETag` of the answer is the next value of the counter of the policy (it does not start again at 1).
       security: [{ bearerAuth: [] }]
       parameters:
         - { $ref: '#/components/parameters/IdempotencyKey' }
@@ -4569,7 +4577,9 @@ paths:
       summary: Retire a policy for good (administrators; 04-T2)
       description: >-
         Retired is final: no new evaluation, no new revision, no restore, no exception and no reactivation; results
-        and history stay and can be read. Retiring a retired policy is `409 policy_retired`.
+        and history stay and can be read. Retiring a retired policy is `409 policy_retired`. In a SUSPENDED
+        organization only the global administrator may retire (it only reduces what is in force); everything else
+        that changes a policy stays `403` there.
       security: [{ bearerAuth: [] }]
       parameters:
         - { $ref: '#/components/parameters/IdempotencyKey' }
@@ -4597,7 +4607,8 @@ paths:
       description: >-
         A new policy named `name` (unique per organization ignoring case: `409 policy_name_exists`) whose first draft
         is the current published revision of this one (the draft of a policy never published). The source is not
-        touched; a retired policy can be copied. What the copy names is checked again when it is published.
+        touched; a retired policy can be copied. What the copy names is checked again when it is published. A copy
+        is a policy: over the quota of the organization, `409 policy_quota_exceeded`.
       security: [{ bearerAuth: [] }]
       parameters:
         - { $ref: '#/components/parameters/IdempotencyKey' }
@@ -4655,8 +4666,9 @@ paths:
         `valid_until_unix_seconds` is mandatory, in the future and at most 180 days ahead by the central clock
         (`422 validity_out_of_range`; provisional ceiling). `rule_id` null exempts every rule; otherwise it must be
         a rule of the current revision (`422 rule_not_found`). The asset must be of the organization (`404`), the
-        policy published (`422 policy_not_published`) and active (`409 policy_retired`). The reason is scanned for
-        secrets (`400 secret_suspected`). While it lasts the rule is `not_applicable` for the asset, never
+        policy published (`422 policy_not_published`) and active (`409 policy_retired`). An organization keeps at
+        most 1000 exceptions in force (not revoked, not expired) for now (provisional): over it,
+        `409 policy_quota_exceeded` with `limit`. The reason is scanned for secrets (`400 secret_suspected`). While it lasts the rule is `not_applicable` for the asset, never
         `compliant` (04-T3).
       security: [{ bearerAuth: [] }]
       parameters:
@@ -4691,7 +4703,8 @@ paths:
       description: >-
         The exception is never deleted: it is marked revoked (the only change it takes) and stays in the history.
         Revoking a revoked one answers the same, once audited. Allowed on a retired policy too: taking an exemption
-        away is never refused.
+        away is never refused, and in a SUSPENDED organization the global administrator may do it (it only reduces
+        what is in force).
       security: [{ bearerAuth: [] }]
       parameters:
         - { $ref: '#/components/parameters/IdempotencyKey' }

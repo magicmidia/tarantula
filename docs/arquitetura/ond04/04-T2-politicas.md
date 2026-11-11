@@ -58,7 +58,7 @@ Rascunho abandonado não se apaga: `DELETE …/draft` (só `draft`, só quem tem
 
 ### Dados (migração 0200)
 
-`policies` (identidade: id, organização, nome único sem caixa, criador), `policy_revisions` (id, política, `revision`, `status`, `row_version` (só do rascunho: +1 a cada `PUT`), `document` jsonb, `document_sha256`, autor, `published_at`; conteúdo congelado por gatilho depois de `published`; no máximo um `draft` por política; revisão = próxima), `policy_state` (política, `status active|retired`, `current_revision`, `retired_at/by`), `policy_exceptions` (id, política, regra ou nulo = todas, ativo, motivo ≤ 300, `valid_until` **obrigatório**, `created_by`, `revoked_at/by`). Exceção: validade ≤ 180 dias (provisório), no futuro; dentro da validade a regra vira `not_applicable (excepted)` (T3, nunca `compliant`).
+`policies` (identidade: id, organização, nome único sem caixa, criador), `policy_revisions` (id, política, `revision`, `status`, `row_version` (só do rascunho: contador da política, `policy_state.draft_seq`; +1 a cada `PUT`, ver "API"), `document` jsonb, `document_sha256`, autor, `published_at`; conteúdo congelado por gatilho depois de `published`; no máximo um `draft` por política; revisão = próxima), `policy_state` (política, `status active|retired`, `current_revision`, `retired_at/by`), `policy_exceptions` (id, política, regra ou nulo = todas, ativo, motivo ≤ 300, `valid_until` **obrigatório**, `created_by`, `revoked_at/by`). Exceção: validade ≤ 180 dias (provisório), no futuro; dentro da validade a regra vira `not_applicable (excepted)` (T3, nunca `compliant`).
 RLS `FORCE`; runtime sem `UPDATE` de conteúdo, sem `DELETE` (salvo o `draft` por rotina). Rotinas `SECURITY DEFINER` com `search_path` fixo e `PTA20`: `policy_publish`, `policy_retire`, `policy_restore_draft`, `policy_draft_discard`.
 
 ### API (sob `/api/v1/organizations/{o}/`)
@@ -67,7 +67,7 @@ RLS `FORCE`; runtime sem `UPDATE` de conteúdo, sem `DELETE` (salvo o `draft` po
 |---|---|---|
 | `GET policies` | `policy.read` | lista com cursor; filtros `status`, `q`, `mode`; revisão corrente, contagem de regras |
 | `POST policies` | `policy.manage` | cria política + rascunho 1 (`Idempotency-Key`) |
-| `GET policies/{p}` | `policy.read` | política, revisão corrente, rascunho existente; `ETag` = `row_version` do rascunho (incrementa a **cada** `PUT`; o `revision` do rascunho é o número da próxima revisão e não muda entre `PUT`s, logo não serve de ETag) ou, sem rascunho, `document_sha256` da revisão corrente |
+| `GET policies/{p}` | `policy.read` | política, revisão corrente, rascunho existente; `ETag` = `row_version` do rascunho ou, sem rascunho, `document_sha256` da revisão corrente. O `row_version` é um **contador monotônico por política** (`policy_state.draft_seq`, migração 0201): o rascunho novo nasce com `seq+1`, cada `PUT` soma 1 e o descarte **não devolve** valor. O número da revisão não serve de ETag (não muda entre `PUT`s e **se repete** depois de descarte), e um `row_version` que recomeçasse em 1 a cada rascunho deixava um ETag lido valer para outro rascunho (ABA) |
 | `GET policies/{p}/revisions` e `…/{n}` | `policy.read` | histórico e documento (cursor) |
 | `GET policies/{p}/revisions/diff?from=&to=` | `policy.read` | diff de texto do JSON canônico (módulo 03-T15; sem lógica nova) |
 | `PUT policies/{p}/draft` | `policy.manage` | substitui o rascunho (`If-Match`) |
@@ -100,7 +100,7 @@ Células da matriz de teste: cada rota × 4 papéis × (própria, B, suspensa, v
 3. Nada de segredo: varredura na escrita; os campos livres (`title`, `text`, `params`, `reason`) têm tamanho e vocabulário limitados.
 4. Revisão publicada congelada **no banco**: o teste conecta como runtime **e como dono** e tenta `UPDATE`/`DELETE`.
 5. Concorrência: duas publicações simultâneas do mesmo rascunho produzem uma só revisão (trava por política, recalculo sob a trava).
-6. Organização suspensa: leitura segue conforme DEC-067; criação/edição/publicação `403`.
+6. Organização suspensa: leitura segue conforme DEC-067; criação/edição/publicação `403`, **exceto** o que só reduz o que está em vigor e só para o Administrador global: `retire` e revogação de exceção (revisão do Sênior, migração 0201; `policy_authorize(.., p_reduces)`).
 
 ### Provas exigidas
 
@@ -112,7 +112,7 @@ Regras por bloco dependem de indentação e podem errar em CLIs com formatos pr�
 
 ## Implementação e prova (04-T2, Pleno)
 
-Estado: implementado e provado contra o banco descartável (resultados abaixo); **a revisão do Sênior (migrações/RLS, parser de regex, isolamento) ainda não foi feita**. Nada aqui avalia política (T3), importa/simula (T4) nem aplica correção (T5).
+Estado: implementado e provado contra o banco descartável (resultados abaixo, de antes da revisão; os da revisão estão em "Revisão do Sênior (migração 0201)"). Nada aqui avalia política (T3), importa/simula (T4) nem aplica correção (T5).
 
 ### O que entrou, por arquivo
 
@@ -129,13 +129,13 @@ Estado: implementado e provado contra o banco descartável (resultados abaixo); 
 ### Decisões que o contrato deixava abertas (o Gerente confirma; as numéricas são provisórias)
 
 1. **O nome é a identidade.** O documento de toda revisão traz o nome da própria política (o gatilho confere); um `PUT` com outro nome é `400 name_immutable`. Não há renomear na v1.
-2. **Organização suspensa: toda mutação é `403`, inclusive para o Administrador global** (invariante 6). É mais estrito que `sites`/agendas, onde o global ainda muta; a leitura do global segue e é auditada (`policy.read`/`policy.listed`). Está na matriz como linha própria.
-3. **Segredos: só valores literais** (texto exato de linha, valor de fato, parâmetro de correção, motivo de exceção). Nome, título, descrição e **fonte de regex não** são varridos: a heurística de `git_export::scan` recusaria "enable secret configurado" num título. Um segredo digitado ali, ou dentro de um padrão, **não é detectado** (melhor esforço, como o scan).
+2. **Organização suspensa: toda mutação é `403`, inclusive para o Administrador global** (invariante 6), **exceto `retire` e a revogação de exceção para o global** (revisão do Sênior, "Revisão do Sênior (0201)" abaixo). É mais estrito que `sites`/agendas, onde o global ainda muta; a leitura do global segue e é auditada (`policy.read`/`policy.listed`). Está na matriz como linha própria.
+3. **Segredos: valores literais e as palavras simples das regex** (texto exato de linha, valor de fato, parâmetro de correção, motivo de exceção; e, desde a revisão, as fontes de regex, ver abaixo). Nome, título e descrição **não** são varridos: a heurística de `git_export::scan` recusaria "enable secret configurado" num título. Um segredo digitado ali, ou escrito como padrão escapado, **não é detectado** (melhor esforço, como o scan).
 4. **`scope.models`** são ids de modelo (`model_id`); a ação da correção é conferida na **versão mais nova** publicada de cada um, e os parâmetros têm de ser exatamente os declarados, cada valor passando por `Param::accepts`. Modelo desconhecido `422 model_not_found`; site de outra organização `404` (com `site_index`). Sem `scope.models` a referência não é conferida aqui (T5).
 5. `block_absent` não aceita `contains`/`forbids` (o bloco simplesmente não existe); campo que não é do tipo da regra é `fields_do_not_match_kind`. Tetos novos: `when` ≤ 10, `count` ≤ 100 000, texto/valor ≤ 512/256, `max_data_age_seconds` 60 a 2 592 000 (30 d, provisório, DEC-014).
 6. **`DELETE …/draft`**: `If-Match` opcional (o lint CONC-01 o exige onde o caminho devolve ETag); só o rascunho; a **única** revisão de uma política nunca publicada não é descartada (`409 only_revision`).
 7. **Diff** aceita `draft` como lado; compara o documento canônico formatado (uma chave por linha) com o mesmo `diff::compare`, sem lógica nova.
-8. **`Idempotency-Key` em toda mutação**; a repetição devolve o corpo salvo (a visão da política, que traz até 2 documentos: o registro de idempotência pode chegar a ~512 KiB; dívida).
+8. **`Idempotency-Key` em toda mutação**; a repetição devolve o corpo salvo. Desde a revisão o salvo é a visão **sem os documentos** (identificadores, hashes, versão): a repetição devolve o resumo, e o registro não cresce com o documento (antes podia chegar a ~512 KiB).
 9. **Exceção**: `rule_id` tem de existir na revisão corrente; a política tem de estar publicada e ativa; revogar é a única mudança e vale também em política retirada; teto de 180 dias pelo relógio central (gatilho e pré-checagem com motivo).
 10. **Ordem das respostas**: `401`, organização `404`, capacidade `403`, organização suspensa `403`, e só então `Idempotency-Key`/`If-Match` (`400`/`428`) e corpo (`413`/`400`/`404`/`422`).
 11. **Correção automática (P-47)**: T2 só **declara** (`mode` sem padrão, `auto` por regra e só com `remediation`); o opt-in da organização é de T7 e **não existe ainda**: a prova aqui é só do lado da regra.
@@ -189,11 +189,58 @@ Fora do limite de 8, **sem mutação** (cobertos pelos testes acima, mas não qu
 
 ### Não provado e dívidas
 
-- **Revisão do Sênior pendente** (RLS, rotinas `SECURITY DEFINER`, parser de regex, isolamento). Não houve revisão cruzada.
-- Auditoria de **mutação negada** (o contrato lista "negadas"): não existe molde no SERVER para auditar `403` de capacidade; só leitura do global sem vínculo (`policy.read`/`policy.listed`) e mutações concluídas são auditadas. Decisão do Gerente se entra.
-- A varredura de segredos é melhor esforço e **não cobre** nome, título, descrição nem fonte de regex (decisão 3); um falso positivo é possível em valor literal como "snmp-server community public" e obriga a reescrever como regex.
-- O registro de idempotência guarda a visão da política (até 2 documentos de 256 KiB): custo de armazenamento sem retenção própria (a das chaves de idempotência é de outra área).
+- (A revisão do Sênior foi feita e aplicada: ver "Revisão do Sênior (migração 0201)".)
+- Auditoria de **mutação negada** (o contrato lista "negadas"): não existe molde no SERVER para auditar `403` de capacidade; só leitura do global sem vínculo (`policy.read`/`policy.listed`) e mutações concluídas são auditadas. **Dívida transversal**: a auditoria de mutação negada pertence a `authorization::require` (vale para todas as áreas), não a esta tarefa; não é implementada aqui.
+- A varredura de segredos é melhor esforço e **não cobre** nome, título nem descrição (decisão 3); a fonte de regex passou a ser varrida na revisão (só as palavras sem metacaractere); um falso positivo é possível em valor literal como "snmp-server community public".
+- (Resolvido na revisão: o registro de idempotência guardava a visão inteira, até 2 documentos de 256 KiB; agora guarda o resumo sem documentos. A retenção das chaves de idempotência continua sendo de outra área.)
 - Sem comparação de versão de firmware em `fact` (reservado, contrato); regra por bloco depende de indentação e de CLIs; nada disso foi exercitado contra equipamento (E3 só no laboratório; nada aqui declara compatibilidade).
 - `max_data_age_seconds`, `when` ≤ 10, teto de 180 dias e demais tetos são provisórios (DEC-015: sem capacidade medida); sem teto de escopo ou de política por organização (DEC-015).
 - O nome não pode ser alterado (decisão 1); renomear exigiria uma tabela de nomes por revisão e a unicidade a acompanhar.
 - Telas WEB (04-T13) e avaliação (04-T3) dependem desta API e não foram tocadas.
+
+## Revisão do Sênior (migração 0201)
+
+A 0200 é integrada e imutável (checksum): toda correção de banco está em `0201_policies_review.sql` (manifesto com a linha nova). Cada item abaixo tem teste em `tests/policies.rs` com controle positivo no mesmo cenário.
+
+| # | Achado | Correção | Prova |
+|---|---|---|---|
+| 1 | ABA no ETag: o `row_version` recomeçava em 1 a cada rascunho e o número da revisão se repete após descarte; um ETag lido valia para **outro** rascunho (`PUT` e `DELETE …/draft`, e a publicação) | contador **monotônico por política** (`policy_state.draft_seq`): rascunho novo nasce com `seq+1` (o gatilho decide, o que o chamador escreve não vale), cada salvamento é exatamente o próximo valor e o descarte não devolve valor; o ETag do rascunho é esse contador; o guarda do estado recusa `draft_seq` que volta, salta ou muda junto com outra coluna; `draft_seq` das políticas existentes parte do maior `row_version` já usado | `a_version_that_was_read_is_never_handed_out_again`: descarte+restauração e publicação+restauração com o ETag velho dão `412` (`PUT`, `DELETE`) e `409 policy_draft_changed` (publicar); o ETag do rascunho que existe publica; `UPDATE` do dono em `draft_seq` (−1, +2, +1 com `current_revision`) `42501`; `INSERT` do dono com `row_version=1` nasce com `seq+1` |
+| 2 | Sem proteção contra `TRUNCATE` | `BEFORE TRUNCATE … FOR EACH STATEMENT` que recusa (`42501`) nas quatro tabelas (função `policy_refuse_truncate`, precedente 0070) | `the_four_tables_refuse_truncate`: o catálogo mostra o gatilho (a função) nas quatro tabelas e o dono é recusado em uma tabela de teste com o mesmo gatilho (um `TRUNCATE` nas tabelas reais seguraria trava exclusiva que as outras suítes usam; um pai pode ser recusado pelo gatilho do filho, o que esconderia um gatilho ausente) |
+| 3 | No ramo de publicação do gatilho `RETURN NEW` vinha antes de derivar `mode`, `rule_count`, `updated_at`: o dono publicava com `mode='fix_automatically'` para um documento `alert` | no ramo de publicação `mode`, `rule_count` e `updated_at` são os do rascunho (derivados do documento quando foi salvo). **T3/T5 leem o `mode` do DOCUMENTO**, nunca da coluna escrita por outro caminho | `a_publication_keeps_what_was_derived_from_the_document`: `UPDATE … SET status='published', mode='fix_automatically', rule_count=7, updated_at='2000-01-01'` publica e a linha fica com o `mode` do documento, a contagem real e `updated_at` recente |
+| 4 | `match: regex` contornava a varredura de segredos (a fonte de regex ficava de fora) | `Policy::regex_sources()` (`lines`/`contains`/`forbids` com `regex`, `open`, `close`, `pattern`, `matches` de fato e de `when`); o SERVER varre as palavras simples (sem metacaractere, `^`/`$` nas pontas descartados); palavra com metacaractere vira o marcador `<redacted>` (mantém a vizinhança: `community \S+ RO` não é uma comunidade `RO`); `matches` deixou de entrar em `literals()` (era varrido inteiro) | `a_secret_inside_a_regular_expression_is_refused_and_a_pattern_is_not`: `snmp-server community s3cr3t RO` com `match: regex` é `400 secret_suspected` (também `open`, `close`, `forbids`, `pattern`, `matches`, `PUT`); controles aceitos: `enable secret \S+`, `^snmp-server community \S+ RO$`, `^interface \S+$`, `matches ^enable secret \S+$`. Título e descrição seguem fora (dívida) |
+| 5 | Armazenamento sem teto | o registro de idempotência guarda a resposta **sem os documentos** (a repetição devolve o resumo); cotas provisórias, constantes nomeadas em `policies.rs` (`MAX_POLICIES_PER_ORGANIZATION` 200, `MAX_REVISIONS_PER_POLICY` 500, `MAX_ACTIVE_EXCEPTIONS_PER_ORGANIZATION` 1 000: "provisório, DEC-015 não limita ativos, só políticas"), conferidas pela API sob trava (consultiva por organização, ou a da política), excesso `409 policy_quota_exceeded` com `limit`; só exceção em vigor conta (revogada ou vencida não) | `a_repeated_request_is_answered_from_what_was_saved_without_the_document` (a tabela de idempotência não tem o marcador do documento; a repetição tem o mesmo `id`, ETag e `201`); `an_organization_has_a_provisional_quota_of_policies`, `a_policy_has_a_provisional_quota_of_revisions`, `an_organization_has_a_provisional_quota_of_active_exceptions` (a última vaga é concedida, a seguinte `409`; duplicar conta; outra organização não é afetada; a repetição de quem tomou a última vaga é respondida; revogar libera) |
+| 6 | `create_policy` e `save_draft` conferiam referências antes da repetição: um site que sumisse dava `404` na repetição | a repetição é conferida logo após a autorização e antes de `check_references` | `a_repeated_request_does_not_look_at_the_world_again`: com o site apagado, a repetição de `POST` e de `PUT` devolve a resposta salva; uma requisição **nova** com o site apagado segue `404` |
+| 7 | Organização suspensa | a mutação continua `403`, **exceto** `retire` e a revogação de exceção para o Administrador global (só reduzem): API (`begin_manage(.., reduces)`) e banco (`policy_authorize(org, true)`, `PTA30` para o resto); o Administrador da organização suspensa não reduz | `a_suspended_organization_changes_no_policy_except_that_the_global_administrator_may_reduce`: criar, restaurar e excetuar `403` para ambos; o administrador da organização `403` até em `retire`/revogar; a rotina de restaurar `PTA30` para o global; o global revoga e retira (`200`, auditado); ativa de novo, o administrador da organização retira (controle) |
+
+### Decisões e dívidas registradas
+
+- **T3/T5 leem o modo do DOCUMENTO** (a coluna `mode` é cache derivado para listar). T3 deve também guardar o regex compilado em cache por `document_sha256` e **ignorar** a exceção de regra ausente na revisão corrente (o `rule_id` é conferido na criação, mas uma revisão nova pode removê-lo) e a de `rule_id` **reaproveitado** por regra diferente (o id é estável, mas o conteúdo pode ser outro): nota do Sênior, **não implementada aqui** (avaliação é T3).
+- **Toques em arquivos compartilhados nesta revisão** (para o Integrador conferir na fusão): `src/http.rs` (campo `policy_quotas` e `with_policy_quotas` no `AppState`, três trechos pequenos), `tests/common/mod.rs` (`app_with_state`, `app` passa a chamá-la) e `tests/authorization_matrix.rs` (limite alto de cota no mundo da matriz; `retire` e revogação de exceção passam a `Success` para o global na organização suspensa), além do manifesto de migrações.
+- **Auditoria de mutação NEGADA** é tarefa transversal em `authorization::require` (toda área nega com `403` sem registro); não implementada aqui.
+- As cotas são **constantes provisórias** (valores a medir, DEC-015) e **configuráveis por instalação** (`AppState::with_policy_quotas(Quotas)`, como `with_export_limit`; o padrão são as constantes); **não** são configuráveis por organização nem lidas de arquivo de configuração (isso é decisão do Gerente). A matriz de autorização usa limite alto, porque faz centenas de políticas por organização (uma por célula); `tests/policies.rs` prova os valores reais. São conferidas pela API sob trava, **não pelo banco**: o dono do esquema as contorna (as suítes enchem as tabelas assim).
+- A varredura de regex é melhor esforço: palavra com metacaractere (`enable\s+secret`) vira marcador e **não** é inspecionada; segredo escapado dentro de um padrão passa. Título, descrição e nome seguem sem varredura.
+- Idempotência: a repetição devolve o **resumo** (sem o `document`), não mais a visão completa; quem precisar do documento lê a política.
+
+### Mutações (8; uma proteção por vez, `--suites policies`, restauração conferida por hash)
+
+| # | Mutação | Resultado |
+|---|---|---|
+| M1 | 0201: o rascunho novo volta a nascer com `row_version = 1` (sem o contador) | **morta** (4 testes: `a_version_that_was_read_is_never_handed_out_again`, `a_published_revision_is_frozen_…`, `every_mutation_is_audited_…`) |
+| M2 | 0201: sem o gatilho de `TRUNCATE` em `policy_state` | **morta** (`the_four_tables_refuse_truncate`, catálogo) |
+| M3 | 0201: a publicação deixa de fixar o `mode` do rascunho | **morta** (`a_publication_keeps_what_was_derived_from_the_document`) |
+| M4 | `scan_secrets` não varre as fontes de regex | **morta** (`a_secret_inside_a_regular_expression_…`) |
+| M5 | o resumo de idempotência volta a guardar o documento | **sobreviveu na 1.ª tentativa** só pelo teste da repetição, porque a contagem direta da tabela de idempotência (e o `sweep` das suítes anteriores) lia **sem contexto, sob RLS `FORCE`, e contava 0 sempre**; a contagem agora lê como dono no contexto global, com controle positivo (acha a resposta salva pelo `id`), e a mutação **morreu** na asserção direta. O `sweep` da suíte inteira ganhou o mesmo contexto (antes, o "varre tudo e acha 0" valia só para revisões e exceções) |
+| M6 | `create_policy` confere as referências antes da repetição | **morta** (`a_repeated_request_does_not_look_at_the_world_again`) |
+| M7 | a cota de exceções conta as revogadas | **morta** (`an_organization_has_a_provisional_quota_of_active_exceptions`, o controle "revogar libera") |
+| M8 | a API nega `retire`/revogação ao global em organização suspensa | **morta** (`a_suspended_organization_changes_no_policy_except_…`) |
+
+Sem mutação (cobertos por teste com controle, não quebrados de propósito): a cota de políticas e a de revisões (a última vaga é concedida e a seguinte `409`; um `>=` virando `>` falha no controle), e a camada do banco do item 7 (`p_reduces`: a rotina de restaurar do global em organização suspensa dá `PTA30`; a de `retire` só passa com `p_reduces`).
+
+### Prova (executado em 10/11/2026)
+
+Banco descartável do `tools/verificar.py` (Podman, loopback), `TARANTULA_TEST_REQUIRE_DB=1`, `CARGO_TARGET_DIR=C:/tarantula-target-p2b`; a saída é a do comando, não escrita à mão:
+
+- `python -X utf8 tools/verificar.py run --afetados`: `RESUMO: VERDE COM RESSALVAS | passou 1335, falhou 0, ignorado 0 | puladas 2 em 2 suíte(s) | impedidas 0 | 844s` (puladas: `server/lib` `TARANTULA_TEST_SMALL_VOLUME` não definida; `agent/schedule_e2e` sem mudança de fuso nos próximos 40 dias; ambas de outra área). `server/compartilhado(56)`: `passou 661 falhou 0 ignorado 0` (inclui as 24 de `policies`, a matriz de autorização e `migrations_checksums`); `fmt` e `clippy(agent,contracts,server)` limpos.
+- `python -X utf8 Tarantula-SERVER/tools/openapi_lint.py`: `98 caminhos, 146 operações, 20 regras; Resumo: 0 violação(ões)`.
+- Uma primeira execução do `--afetados` falhou numa célula da matriz que **a própria revisão tornou errada** (12 de 3780: `retire`/revogação do global em organização suspensa passaram a `200`, e a matriz fazia centenas de políticas numa organização e batia na cota de 200): a matriz foi ajustada (ver "Toques em arquivos compartilhados") e a execução acima é a seguinte.
+- Não executado: as suítes do AGENT além das afetadas (e2e, coletores, laboratório); WEB (nenhuma tela de políticas existe ainda, 04-T13); nada contra equipamento real.
