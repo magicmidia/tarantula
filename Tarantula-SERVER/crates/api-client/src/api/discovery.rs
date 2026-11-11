@@ -228,3 +228,60 @@ impl Client {
         self.versioned(call).await
     }
 }
+
+impl Client {
+    /// List the port checks of an organization, newest first.
+    pub async fn list_port_checks(
+        &self,
+        organization_id: &str,
+        query: &ListPortChecksQuery,
+    ) -> Result<PortCheckPage> {
+        let path = [organization_id];
+        let call = Call::new(&operations::LIST_PORT_CHECKS)
+            .path(&path)
+            .query(query.pairs());
+        self.json(call).await
+    }
+
+    /// Check up to 16 TCP ports of ONE address inside a discovery scope (needs an explicit grant, for every role).
+    ///
+    /// `202`: the check was accepted, not done; nothing is probed here.
+    ///
+    /// Mutation: carries an `Idempotency-Key`, generated once and reused in every repetition.
+    pub async fn create_port_check(
+        &self,
+        organization_id: &str,
+        body: &PortCheckRequest,
+    ) -> Result<Accepted<PortCheckReceipt>> {
+        let path = [organization_id];
+        let call = Call::new(&operations::CREATE_PORT_CHECK)
+            .path(&path)
+            .json(body)?;
+        self.accepted(call).await
+    }
+
+    /// Read one port check.
+    pub async fn get_port_check(
+        &self,
+        organization_id: &str,
+        check_id: &str,
+    ) -> Result<Versioned<PortCheck>> {
+        let path = [organization_id, check_id];
+        let call = Call::new(&operations::GET_PORT_CHECK).path(&path);
+        self.versioned(call).await
+    }
+
+    /// Cancel a port check (idempotent by nature: a final check answers unchanged).
+    pub async fn cancel_port_check(
+        &self,
+        organization_id: &str,
+        check_id: &str,
+        revision: &Revision,
+    ) -> Result<Versioned<PortCheck>> {
+        let path = [organization_id, check_id];
+        let call = Call::new(&operations::CANCEL_PORT_CHECK)
+            .path(&path)
+            .if_match(revision);
+        self.versioned(call).await
+    }
+}
