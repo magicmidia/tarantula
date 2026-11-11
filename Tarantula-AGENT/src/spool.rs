@@ -1444,7 +1444,11 @@ impl OrganizationStore {
         )
     }
 
-    fn encrypt_with_aad(&self, aad: &[u8], plaintext: &[u8]) -> Result<Vec<u8>, SpoolError> {
+    pub(crate) fn encrypt_with_aad(
+        &self,
+        aad: &[u8],
+        plaintext: &[u8],
+    ) -> Result<Vec<u8>, SpoolError> {
         let key = LessSafeKey::new(
             UnboundKey::new(&AES_256_GCM, &self.key[..]).map_err(|_| SpoolError::Crypto)?,
         );
@@ -1473,7 +1477,11 @@ impl OrganizationStore {
         self.decrypt_with_aad(&aad(&self.organization.0, event_id, hash), ciphertext)
     }
 
-    fn decrypt_with_aad(&self, aad: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>, SpoolError> {
+    pub(crate) fn decrypt_with_aad(
+        &self,
+        aad: &[u8],
+        ciphertext: &[u8],
+    ) -> Result<Vec<u8>, SpoolError> {
         if ciphertext.len() < NONCE_LEN + 16 {
             return Err(SpoolError::InvalidPayload);
         }
@@ -1765,10 +1773,10 @@ mod storage_capacity_tests {
             .await
             .unwrap();
         assert!(
-            page_count < 64,
+            page_count < 128,
             "test database unexpectedly exceeds page cap"
         );
-        let _: i64 = sqlx::query_scalar("PRAGMA max_page_count = 64")
+        let _: i64 = sqlx::query_scalar("PRAGMA max_page_count = 128")
             .fetch_one(&store.pool)
             .await
             .unwrap();
