@@ -1,4 +1,4 @@
-> Parte do [CONTRATO-CLI](../CONTRATO-CLI.md) (índice, matriz de permissões, regras transversais, arquivos compartilhados e perguntas abertas). Um arquivo por tarefa: trilhas paralelas editam arquivos diferentes. **Rascunho (06-T1); nada implementado. Revisão do Sênior sim (credencial, TLS, parser de resposta): ainda não feita.**
+> Parte do [CONTRATO-CLI](../CONTRATO-CLI.md) (índice, matriz de permissões, regras transversais, arquivos compartilhados e perguntas abertas). Um arquivo por tarefa: trilhas paralelas editam arquivos diferentes. **Contrato (06-T1) e implementação da crate (06-T3, ver "Implementação" no fim). Revisão do Sênior sim (credencial, TLS, parser de resposta): ainda não feita.**
 
 ## Crate `api-client` (06-T3)
 
@@ -65,3 +65,76 @@ Teste `tests/coverage.rs` da crate (sem banco): lê `protocol/admin.openapi.yaml
 - **Derivação da OpenAPI:** tipos escritos à mão podem divergir do esquema; o teste de cobertura trava rota/método/cabeçalhos, **não** cada campo. Mitigação: testes de ida e volta contra o SERVER real por área e o T8; campo novo opcional do SERVER não quebra.
 - Sem proxy de saída, sem loja de certificados do sistema, sem HTTP/2 (HTTP/1.1 basta para REST administrativo).
 - `Idempotency-Key` repetida depois de reinício do processo só se a pessoa a fornecer; o cliente não persiste chaves (decisão: simplicidade; o `outcome_unknown` mostra a chave).
+
+## Implementação (06-T3): o que entrou, provado, não provado, dívidas
+
+Estado: **crate `tarantula-api-client` implementada e testada (E1: Windows, banco descartável em loopback); revisão do Sênior (credencial, TLS, parser de resposta) ainda não feita.** Nenhuma dependência nova: o `Cargo.lock` só ganhou o membro (versões exatas do SERVER; `hyper`, `hyper-util`, `http-body-util`, `rustls`, `tokio-rustls`, `webpki-roots`, `ring`, `serde`, `serde_json`, `tokio`, `zeroize`; *dev*: `tarantula-server`, `axum`, `sqlx`, `totp-rs`, `tower`, `tempfile`). Sem migração, sem OpenAPI alterada. Fontes dos números: os comandos citados, em 11/11/2026.
+
+### O que entrou (`Tarantula-SERVER/crates/api-client/`)
+
+| Arquivo | Conteúdo |
+|---|---|
+| `src/config.rs` | `Config` (URL base só com origem; `http://` só loopback; credencial com forma validada e **origem** conferida; `ca_pem`; tempos 10 s/30 s/10 min/60 s ocioso e teto de 16 MiB **PROVISÓRIOS** e configuráveis) |
+| `src/transport.rs` | HTTP/1.1 sobre TCP ou `tokio-rustls` (`webpki-roots` + `ca_pem`, sem opção de pular verificação, sem loja do sistema, sem proxy, **sem seguir redirecionamento**), uma conexão por troca (`Connection: close`), corpo enviado zerado ao descartar, falha classificada em **antes/depois** do primeiro byte |
+| `src/client.rs` | `Client`, `Call`, repetição (regras abaixo), chave de idempotência gerada **uma vez** e reutilizada, `If-Match`, `Download` em fluxo, `api_info()` (handshake `GET /api/v1`, versão ≠ `v1` ⇒ `UnsupportedApiVersion`) |
+| `src/error.rs` | `Error` (`Config`, `InvalidInput`, `Transport`, `Redirect`, `ResponseTooLarge`, `MalformedResponse`, `UnexpectedStatus`, `UnsupportedApiVersion`, `Problem`, `OutcomeUnknown{key}`), `Problem` + `ProblemKind` (400, 401, 403, 404, 409, 412 `RevisionConflict`, 413, 422, 428 `RevisionRequired`, 429, 5xx), `sanitize_for_terminal` |
+| `src/secret.rs`, `src/idempotency.rs`, `src/page.rs` | `Secret` (`Zeroizing`, `Debug` redigido, comparação em tempo constante); `IdempotencyKey` (128 bits), `Revision` (ETag entre aspas); `Page`, `Versioned`, `Accepted`, `Pager`/`collect_pages` (teto 10 000, `truncated`, ciclo de cursor é erro), `poll_until` |
+| `src/operation.rs`, `src/operations.rs` | a tabela `OPERATIONS`: **224 linhas** (uma por `operationId`: método, rota, `Idempotency-Key`, `If-Match`, `x-idempotent-by-nature`, `x-read-only`, `security`, `x-service-access`) |
+| `src/api/*.rs` (20 áreas), `src/models.rs` | **224 métodos** `Client::<operationId em snake_case>` com tipos de entrada e de saída; ~6 000 linhas de modelos |
+| `tests/coverage.rs`, `wire.rs`, `tls.rs`, `live.rs`, `tests/support/` | provas abaixo |
+
+### Decisões de implementação (o Gerente confirma ou corrige)
+
+1. **Métodos planos, sem fachadas por área:** `client.list_sites(&org, &ListSitesQuery{…})`, não `client.sites().list(…)`. O nome é `snake_case(operationId)`, o que o teste de cobertura confere mecanicamente (método sem operação e operação sem método falham). Os arquivos de `src/api/` seguem as áreas do contrato.
+2. **Escrita dos tipos:** o primeiro texto de `models.rs`, `operations.rs` e `src/api/` saiu de um *script* descartável (não versionado) que leu a OpenAPI; desde então é **mantido à mão** (nenhuma geração em tempo de compilação, e a OpenAPI continua a única descrição). Regras: `enum` de texto ⇒ tipo aberto com `Other(String)`; `oneOf` de `$ref` ⇒ *enum* `untagged`; `oneOf` inline e objeto livre ⇒ `serde_json::Value`; objeto com `additionalProperties` ⇒ `BTreeMap`; campo desconhecido ignorado; obrigatório ausente ⇒ `MalformedResponse`; senha, TOTP, `token` e `enrollment_token` ⇒ `Secret`. Parâmetro de consulta com `enum` é `String` (o SERVER valida).
+3. **Nulo × ausente:** em corpos de pedido, campo opcional e anulável é `Option<Option<T>>` (`Some(None)` envia `null`), **exceto** nos esquemas com `clear_fields` (ativo, site, credencial, AGENT, instância): ali o campo é `Option<T>` e se limpa por `clear_fields`. Motivo: `tests/live.rs` mostrou que o SERVER lê `management_ip: null` como "ausente" (a edição passa e o campo **não** é limpo), o que enganaria quem lê o tipo.
+4. **`Versioned<T>` só onde a OpenAPI declara `ETag` (101 operações).** Onde ela não declara (criar/editar/excluir/restaurar ativo, por exemplo) o método devolve o próprio objeto, cujo membro `revision` vira `Revision::parse(&revision.to_string())`. **Achado para o dono da OpenAPI (T9):** a OpenAPI declara `ETag` de forma assimétrica (só na leitura do ativo, não na criação nem na edição); se o SERVER envia o cabeçalho nelas, é só declarar. `"0"` é uma revisão válida de leitura (`getRecoveryMaterialState` com material inexistente); a OpenAPI diz `^"[1-9]…"` só para `If-Match`.
+5. **Repetição (diferenças e precisões em relação ao texto do contrato):** repete-se com a **mesma chave**, no máximo 2 vezes, só (a) antes do primeiro byte (DNS, conexão, tempo de conexão; **não** erro de certificado), (b) `429` com `Retry-After` ≤ 30 s em **qualquer** operação (o SERVER não a executou), `503` com `Retry-After` ≤ 30 s em leitura e em mutação com chave ou `x-idempotent-by-nature`, (c) falha ambígua (tempo esgotado ou conexão fechada depois do envio) **só** em mutação com chave ou `x-idempotent-by-nature` (as 28 com `x-idempotent-by-nature` e as com chave; leituras e `POST` somente-leitura **não** repetem em (c), como no contrato). Depois de (c) sem sucesso: `OutcomeUnknown{key}` (`key = None` quando a operação não tem chave). Hoje a única mutação sem chave **e** sem `x-idempotent-by-nature` é `login`: nunca é reenviada depois de ambígua.
+6. **`UnexpectedStatus{status}`** foi acrescentado à lista de erros do contrato: um `4xx/5xx` que não é Problem Details (HTML de proxy) vira isso, sem repassar o corpo.
+7. **`sanitize_for_terminal` aqui e na apresentação:** o contrato deixava a sanitização para T4/T5; a crate a exporta e o `Display` de `Error`/`Problem` a aplica (ESC, C0/C1, CSI, OSC, DCS/SOS/PM/APC com o conteúdo, bidirecionais), mantendo **crus** os campos (`detail`, `title`) para quem quer o texto original.
+8. **Cobertura sem dependência de YAML:** `tests/coverage.rs` lê `protocol/admin.openapi.yaml` por linhas (o mesmo padrão de `tests/contract.rs`); não depende do `check_parity.py` (T7), que confere o mesmo conjunto por fora. Há um teste do próprio teste (deriva simulada de método, rota, cabeçalho, `security`, linha faltante e sobrando) e outro com fatos conhecidos do documento.
+9. **Harness dos testes com o SERVER real:** `tests/live.rs` inclui por `#[path]` o `tests/common` e o `tests/org_fixture` do SERVER (sem cópia, sem ciclo: o SERVER não depende do cliente). **`tools/verificar.py` ainda não conhece a crate**: o Integrador acrescenta `"api-client": ("tarantula-api-client", "Tarantula-SERVER/crates/api-client")` a `CRATES` (e, se quiser, o mapa de suítes). Rodei `live` com um *script* descartável que usa o próprio `RunDatabases` do `verificar.py` (banco clonado do modelo, apagado ao fim).
+
+### Provado (executado)
+
+- `cargo fmt --all -- --check`: sem diferenças. `cargo clippy -p tarantula-api-client --all-targets --offline -- -D warnings`: 0 avisos.
+- `cargo test --offline -p tarantula-api-client --lib --test wire --test coverage --test tls`: **16 + 21 + 6 + 3 = 46 passaram, 0 falharam, 0 ignorados.** `live` com `TARANTULA_TEST_REQUIRE_DB=1` em banco descartável de loopback: **8 passaram, 0 ignorados**, bancos removidos.
+- **Cobertura:** as 224 operações da OpenAPI têm linha e método; método, rota, `Idempotency-Key`, `If-Match`, `x-idempotent-by-nature`, `x-read-only`, `security` e `x-service-access` conferem; cada método usa a **própria** linha; método de `If-Match` recebe `&Revision` e o envia; nada sobra.
+- **Idempotência:** conexão fechada depois do corpo (falso) e, contra o SERVER real, um *proxy* que deixa o SERVER executar e engole a resposta: o cliente repete com a **mesma chave** e o SERVER mostra **um** efeito (um só site, mesmo id); operação nova ⇒ chave nova; mesma chave e outro corpo ⇒ `409`; falha que não se resolve ⇒ `OutcomeUnknown` com a chave e 3 requisições com a mesma; chave dada pela pessoa é a enviada; `login` não é reenviado; `429`/`503` com `Retry-After` conforme a regra 5, `429` com `Retry-After` > 30 s relatado e não esperado.
+- **`If-Match`/ETag:** o cabeçalho sai com a revisão dada; `412` (falso e real) ⇒ `RevisionConflict`, **uma** requisição, nada alterado no SERVER; ETag ausente ou fraco ⇒ `MalformedResponse`.
+- **Cursor:** 3 páginas (2+2+1) sem repetir nem pular, no falso e no SERVER real; teto ⇒ `truncated`; cursor que volta ⇒ erro.
+- **Problem Details:** `400` com `errors`, `401`, `403`, `404` (inclusive de outra organização: IDOR), `409`, `412`, `413`, `422`, `428`, `429` com `Retry-After` real, `5xx`, cada um uma requisição; corpo que não é Problem (HTML, JSON sem `code`, tipo errado) ⇒ `UnexpectedStatus`, sem vazar o texto; texto hostil (ESC, OSC 52) cru no campo e limpo no `Display`.
+- **Tolerância:** membro novo e *enum* novo (`Other`) lidos; obrigatório ausente ⇒ `MalformedResponse`.
+- **Segredo:** token plantado nunca aparece em `Debug`/`Display` de erro, de configuração ou de resposta; no que o servidor recebeu aparece **uma** vez, em `Authorization` (controle positivo), nunca na URL nem no corpo; `login` e o handshake não levam o `Authorization` mesmo com credencial configurada; senha só no corpo do `login`; sem credencial nada sai; segmento de caminho com `/`, `..`, `?`, `%` é recusado antes de qualquer byte.
+- **Redirecionamento:** `301/302/303/307/308` ⇒ `Redirect`, o bearer chegou ao host **configurado** (controle) e **nada** ao destino (0 conexões); nunca repetido.
+- **TLS (PKI de teste com `openssl`):** raiz desconhecida ⇒ `UnknownIssuer` (uma tentativa, nenhuma requisição, nenhum bearer enviado); outra autoridade ⇒ idem; a autoridade certa em `ca_pem` ⇒ aceito (por IP e por `localhost`); certificado de outro nome ⇒ `NameMismatch`; `ca_pem` vazio ou inválido ⇒ erro de configuração. `http://` fora do loopback recusado já na URL (`192.0.2.1`, `10.x`, `0.0.0.0`, nome público).
+- **Limite:** corpo no limite aceito e 1 byte acima ⇒ `ResponseTooLarge`, com e sem `Content-Length`; *download* em fluxo e o que acaba antes do prometido é **erro**, nunca arquivo curto.
+- **Contra o SERVER real:** token de serviço emitido (valor uma vez; repetição ⇒ `token: null`), usado como credencial, `429` com `Retry-After` do limitador e o cliente que **espera** e conclui (e o que não espera quando o teto é menor); ciclo do ativo (criar, editar com `clear_fields`, desativar, excluir, restaurar), exportação CSV em fluxo e a mesma CSV enviada de volta em *dry-run*; **68 das 224 operações** chamadas ao SERVER real (contagem do `tests/live.rs`, 11/11/2026), das quais ~55 leituras de cada área.
+
+### Mutações (8, só predicados de segurança): todas mortas
+
+Cada uma aplicada sozinha, rodadas `lib`, `wire`, `coverage` e `tls`, arquivo restaurado e conferido por SHA-256 (idêntico), em 11/11/2026:
+
+| # | Mutação | Morta por |
+|---|---|---|
+| M1 | repetição regenera a chave | `a_repeated_mutation_carries_the_same_key…`, `an_unsettled_mutation…`, `silence_is_a_timeout…`, `throttling_and_unavailability…` |
+| M2 | `3xx` deixa de ser recusado | `a_redirect_is_an_error_and_the_bearer_goes_nowhere_else` |
+| M3 | `http://` aceito fora do loopback | `config::tests::plain_http_is_only_for_loopback`, `http_on_a_loopback_name…` |
+| M4 | `prepare` não envia o `If-Match` | `an_update_sends_the_revision_it_was_given…` |
+| M5 | `409`/`412` repetidos | `an_update_sends_the_revision…`, `refusals_are_typed_and_never_repeated` |
+| M6 | `Debug` do `Secret` em claro | `secret::tests::a_secret_is_never_printed`, `the_credential_never_leaves…`, `login_and_the_handshake…` |
+| M7 | teto de página sem `truncated` | `page::tests::the_ceiling_is_reported…`, `a_cursor_list_is_walked…` |
+| M8 | corpo > limite aceito | `an_answer_over_the_limit_fails_visibly…` |
+
+**Sobreviventes declarados (não mutados):** (a) o corte por `Content-Length` declarado em `Reply::collect` é redundante com o `Limited` (o teste cobre os dois casos, declarado e não declarado; só o `Limited` foi mutado); (b) a falta de `.if_match(revision)` num **método** (não em `prepare`) é pega por `coverage.rs` (e por `prepare`: `InvalidInput`), duas camadas deliberadas; (c) a conferência, na hora de conectar, de que **todos** os endereços de `http://localhost` são loopback não tem teste (exigiria injetar um resolvedor): defesa em profundidade sobre a regra da URL, que tem.
+
+### Não provado, dívidas e limites declarados
+
+- **Tipos × SERVER:** o teste de cobertura trava rota, método e cabeçalhos, **não** cada campo. Dos 224 métodos, 68 foram chamados ao SERVER real e a maioria das leituras voltou com lista **vazia**: os itens foram lidos de verdade só para `Site`, `Asset`, `Membership`, `Organization`, `ServiceAccount`, `ServiceToken(Issued)`, o catálogo de papéis, `Identity` e as configurações lidas. Um modelo errado nas outras áreas (políticas, agendas, alertas, mudanças, Git, notificações, coletas, AGENT) só aparece quando uma trilha as exercitar (T4/T8): trate como risco aberto e, ao achar, corrija o tipo **e** acrescente a prova em `live.rs`.
+- **`Versioned` estrito:** se o SERVER omitir o `ETag` que a OpenAPI declara, a leitura falha como `MalformedResponse(MissingRevision)`; nas 3 leituras que a prova exercitou isso não ocorreu (a de `recovery-material` devolve `"0"`).
+- **TLS:** `Expired`, `NotYetValid`, `Revoked` e TLS 1.2 × 1.3 estão mapeados mas **sem teste**; sem nome DNS público (só IP e `localhost`); sem proxy, sem a loja de certificados do sistema, sem HTTP/2, sem *keep-alive* (uma conexão por troca: custo de um *handshake* por chamada, aceitável para administração).
+- **Tempos e tetos PROVISÓRIOS:** 10 s, 30 s, 10 min, 60 s ocioso, 16 MiB, 1 s/2 s de recuo, 30 s de `Retry-After`, 10 000 itens. Os 3 *downloads* (`exportOrganizationAssets`, `downloadAgentLogs`, `downloadProblemReport`) entregam fluxo; os demais corpos passam por `ResponseTooLarge`.
+- **Memória:** `Secret` e o corpo do pedido são zerados ao descartar; os *buffers* internos do `hyper`, do `serde_json` e os valores de cabeçalho **não** são (limite declarado, como em `collections_cli.rs`). `limit` (1–100) e o tamanho de cada campo não são validados pelo cliente: o SERVER recusa.
+- **Chave de idempotência** não é persistida: depois de reinício só se a pessoa a der (`with_idempotency_key`); o `OutcomeUnknown` a mostra.
+- **Verificação por script:** `verificar.py run --afetados` **não** foi usado porque a crate não está na tabela `CRATES` (decisão 9); o resultado acima vem de `cargo` direto e do *script* descartável.
+- **Pontos para o Gerente:** confirmar as decisões 1, 3, 4 (e levar o achado de `ETag` assimétrico ao dono da OpenAPI), 5 e 7; incluir a crate em `tools/verificar.py`; a revisão do Sênior (credencial, TLS, parser) fica por fazer.

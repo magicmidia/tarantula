@@ -1,0 +1,81 @@
+//! Operations of the `instance` area.
+#![allow(clippy::too_many_arguments)]
+
+use crate::{
+    client::{Call, Client},
+    error::Result,
+    idempotency::Revision,
+    models::*,
+    operations,
+    page::Versioned,
+};
+
+impl Client {
+    /// Read the installation-wide general settings.
+    pub async fn get_instance_settings(&self) -> Result<Versioned<InstanceSettings>> {
+        let call = Call::new(&operations::GET_INSTANCE_SETTINGS);
+        self.versioned(call).await
+    }
+
+    /// Change the general settings (global administrator only).
+    ///
+    /// Mutation: carries an `Idempotency-Key`, generated once and reused in every repetition.
+    pub async fn change_instance_settings(
+        &self,
+        revision: &Revision,
+        body: &InstanceSettingsPatch,
+    ) -> Result<Versioned<InstanceSettings>> {
+        let call = Call::new(&operations::CHANGE_INSTANCE_SETTINGS)
+            .if_match(revision)
+            .json(body)?;
+        self.versioned(call).await
+    }
+
+    /// Read the installation settings of the remote password check (global administrator only).
+    pub async fn get_password_check_settings(&self) -> Result<Versioned<PasswordCheckSettings>> {
+        let call = Call::new(&operations::GET_PASSWORD_CHECK_SETTINGS);
+        self.versioned(call).await
+    }
+
+    /// Change the endpoint and/or timeout of the remote password check (global administrator only).
+    ///
+    /// Mutation: carries an `Idempotency-Key`, generated once and reused in every repetition.
+    pub async fn change_password_check_settings(
+        &self,
+        revision: &Revision,
+        body: &PasswordCheckSettingsPatch,
+    ) -> Result<Versioned<PasswordCheckSettings>> {
+        let call = Call::new(&operations::CHANGE_PASSWORD_CHECK_SETTINGS)
+            .if_match(revision)
+            .json(body)?;
+        self.versioned(call).await
+    }
+
+    /// Read whether the installation has an active recovery material (global administrator only).
+    pub async fn get_recovery_material_state(&self) -> Result<Versioned<RecoveryMaterialState>> {
+        let call = Call::new(&operations::GET_RECOVERY_MATERIAL_STATE);
+        self.versioned(call).await
+    }
+
+    /// Release notes of this build.
+    pub async fn get_changelog(&self) -> Result<Changelog> {
+        let call = Call::new(&operations::GET_CHANGELOG);
+        self.json(call).await
+    }
+
+    /// List the published device models (any signed-in account).
+    pub async fn list_device_models(
+        &self,
+        query: &ListDeviceModelsQuery,
+    ) -> Result<DeviceModelPage> {
+        let call = Call::new(&operations::LIST_DEVICE_MODELS).query(query.pairs());
+        self.json(call).await
+    }
+
+    /// Read one immutable device model version by the SHA-256 of its canonical bytes.
+    pub async fn get_device_model(&self, model_sha256: &str) -> Result<Versioned<DeviceModel>> {
+        let path = [model_sha256];
+        let call = Call::new(&operations::GET_DEVICE_MODEL).path(&path);
+        self.versioned(call).await
+    }
+}
