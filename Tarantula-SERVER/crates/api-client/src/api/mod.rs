@@ -9,6 +9,7 @@ mod auth;
 mod changes;
 mod collections;
 mod credentials;
+mod discovery;
 mod git;
 mod grants;
 mod instance;

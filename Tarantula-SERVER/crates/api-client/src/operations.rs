@@ -2693,6 +2693,186 @@ pub static GET_OWN_SERVICE_TOKEN: Operation = Operation {
     service_access: "self",
 };
 
+pub static LIST_DISCOVERY_SCOPES: Operation = Operation {
+    id: "listDiscoveryScopes",
+    method: "GET",
+    path: "/organizations/{organizationId}/discovery-scopes",
+    idempotency_key: false,
+    if_match: false,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "role",
+};
+
+pub static CREATE_DISCOVERY_SCOPE: Operation = Operation {
+    id: "createDiscoveryScope",
+    method: "POST",
+    path: "/organizations/{organizationId}/discovery-scopes",
+    idempotency_key: true,
+    if_match: false,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "role",
+};
+
+pub static GET_DISCOVERY_SCOPE: Operation = Operation {
+    id: "getDiscoveryScope",
+    method: "GET",
+    path: "/organizations/{organizationId}/discovery-scopes/{scopeId}",
+    idempotency_key: false,
+    if_match: false,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "role",
+};
+
+pub static UPDATE_DISCOVERY_SCOPE: Operation = Operation {
+    id: "updateDiscoveryScope",
+    method: "PUT",
+    path: "/organizations/{organizationId}/discovery-scopes/{scopeId}",
+    idempotency_key: true,
+    if_match: true,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "role",
+};
+
+pub static REMOVE_DISCOVERY_SCOPE: Operation = Operation {
+    id: "removeDiscoveryScope",
+    method: "DELETE",
+    path: "/organizations/{organizationId}/discovery-scopes/{scopeId}",
+    idempotency_key: true,
+    if_match: true,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "role",
+};
+
+pub static LIST_DISCOVERY_RUNS: Operation = Operation {
+    id: "listDiscoveryRuns",
+    method: "GET",
+    path: "/organizations/{organizationId}/discovery-runs",
+    idempotency_key: false,
+    if_match: false,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "role",
+};
+
+pub static CREATE_DISCOVERY_RUN: Operation = Operation {
+    id: "createDiscoveryRun",
+    method: "POST",
+    path: "/organizations/{organizationId}/discovery-runs",
+    idempotency_key: true,
+    if_match: false,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "denied",
+};
+
+pub static GET_DISCOVERY_RUN: Operation = Operation {
+    id: "getDiscoveryRun",
+    method: "GET",
+    path: "/organizations/{organizationId}/discovery-runs/{runId}",
+    idempotency_key: false,
+    if_match: false,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "role",
+};
+
+pub static CANCEL_DISCOVERY_RUN: Operation = Operation {
+    id: "cancelDiscoveryRun",
+    method: "POST",
+    path: "/organizations/{organizationId}/discovery-runs/{runId}/cancel",
+    idempotency_key: false,
+    if_match: true,
+    idempotent_by_nature: true,
+    read_only: false,
+    authenticated: true,
+    service_access: "denied",
+};
+
+pub static LIST_DISCOVERY_RUN_CANDIDATES: Operation = Operation {
+    id: "listDiscoveryRunCandidates",
+    method: "GET",
+    path: "/organizations/{organizationId}/discovery-runs/{runId}/candidates",
+    idempotency_key: false,
+    if_match: false,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "role",
+};
+
+pub static LIST_DISCOVERY_CANDIDATES: Operation = Operation {
+    id: "listDiscoveryCandidates",
+    method: "GET",
+    path: "/organizations/{organizationId}/discovery-candidates",
+    idempotency_key: false,
+    if_match: false,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "role",
+};
+
+pub static GET_DISCOVERY_CANDIDATE: Operation = Operation {
+    id: "getDiscoveryCandidate",
+    method: "GET",
+    path: "/organizations/{organizationId}/discovery-candidates/{candidateId}",
+    idempotency_key: false,
+    if_match: false,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "role",
+};
+
+pub static IGNORE_DISCOVERY_CANDIDATE: Operation = Operation {
+    id: "ignoreDiscoveryCandidate",
+    method: "POST",
+    path: "/organizations/{organizationId}/discovery-candidates/{candidateId}/ignore",
+    idempotency_key: true,
+    if_match: true,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "denied",
+};
+
+pub static RESTORE_DISCOVERY_CANDIDATE: Operation = Operation {
+    id: "restoreDiscoveryCandidate",
+    method: "POST",
+    path: "/organizations/{organizationId}/discovery-candidates/{candidateId}/restore",
+    idempotency_key: true,
+    if_match: true,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "denied",
+};
+
+pub static REGISTER_DISCOVERY_CANDIDATE: Operation = Operation {
+    id: "registerDiscoveryCandidate",
+    method: "POST",
+    path: "/organizations/{organizationId}/discovery-candidates/{candidateId}/register",
+    idempotency_key: true,
+    if_match: true,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "denied",
+};
+
 /// All of them, in the order of the OpenAPI document.
 pub static OPERATIONS: &[&Operation] = &[
     &LOGIN,
@@ -2919,4 +3099,19 @@ pub static OPERATIONS: &[&Operation] = &[
     &ISSUE_SERVICE_ACCOUNT_TOKEN,
     &REVOKE_SERVICE_ACCOUNT_TOKEN,
     &GET_OWN_SERVICE_TOKEN,
+    &LIST_DISCOVERY_SCOPES,
+    &CREATE_DISCOVERY_SCOPE,
+    &GET_DISCOVERY_SCOPE,
+    &UPDATE_DISCOVERY_SCOPE,
+    &REMOVE_DISCOVERY_SCOPE,
+    &LIST_DISCOVERY_RUNS,
+    &CREATE_DISCOVERY_RUN,
+    &GET_DISCOVERY_RUN,
+    &CANCEL_DISCOVERY_RUN,
+    &LIST_DISCOVERY_RUN_CANDIDATES,
+    &LIST_DISCOVERY_CANDIDATES,
+    &GET_DISCOVERY_CANDIDATE,
+    &IGNORE_DISCOVERY_CANDIDATE,
+    &RESTORE_DISCOVERY_CANDIDATE,
+    &REGISTER_DISCOVERY_CANDIDATE,
 ];
