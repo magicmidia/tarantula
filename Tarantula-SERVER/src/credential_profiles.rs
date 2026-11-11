@@ -499,6 +499,17 @@ impl SecretInput {
         found
     }
 
+    /// The secret of a notification channel is the HMAC key of a webhook (or the path with a Slack token): at least
+    /// [`NOTIFICATION_KEY_MIN`] bytes, so a short guessable key never signs anything (04-T9 review).
+    fn notification_key_problems(&self) -> Vec<(&'static str, &'static str)> {
+        match &self.token {
+            Some(token) if token.0.len() < NOTIFICATION_KEY_MIN => {
+                vec![("secret.token", "too_short")]
+            }
+            _ => Vec::new(),
+        }
+    }
+
     /// The shape of every value present, whatever the type: size and characters. It must hold
     /// BEFORE `plaintext`, which sizes its buffer for values that passed it (no control character
     /// can expand to six bytes, and no value is larger than the field maximum).
@@ -533,6 +544,9 @@ impl SecretInput {
         Ok(out)
     }
 }
+
+/// Minimum size, in bytes, of the secret of a profile made for notifications.
+const NOTIFICATION_KEY_MIN: usize = 32;
 
 fn check_secret_text(field: &str, value: &str) -> Result<(), &'static str> {
     let (maximum, multiline) = match field {
@@ -993,6 +1007,11 @@ async fn create_credential(
     {
         errors.add(field, code);
     }
+    if purpose == "notification" {
+        for (field, code) in input.secret.notification_key_problems() {
+            errors.add(field, code);
+        }
+    }
     errors.finish()?;
     let kind = kind.ok_or_else(Problem::invalid_request)?;
     let (mut transaction, _) = begin(
@@ -1427,6 +1446,19 @@ async fn replace_secret(
     let mut errors = FieldErrors::default();
     for (field, code) in input.secret.problems(kind) {
         errors.add(field, code);
+    }
+    let purpose: Option<String> = sqlx::query_scalar(
+        "SELECT purpose FROM tarantula.credential_profiles WHERE organization_id=$1 AND id=$2 AND deleted_at IS NULL",
+    )
+    .bind(&organization_id)
+    .bind(&credential_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|_| Problem::unavailable())?;
+    if purpose.as_deref() == Some("notification") {
+        for (field, code) in input.secret.notification_key_problems() {
+            errors.add(field, code);
+        }
     }
     errors.finish()?;
     let row = sqlx::query_as::<_, ProfileRow>(profile_select!(

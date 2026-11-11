@@ -7,12 +7,13 @@
 //! addresses returned (never to the name again), so a second DNS answer cannot redirect the connection.
 //!
 //! Address rules (an IP is judged after the name is resolved, whatever the name looked like):
-//! * [`Class::Never`]: cloud metadata, `0.0.0.0/8`, broadcast, multicast and reserved (`224.0.0.0/3`),
-//!   `198.18.0.0/15`, and every IPv6 range that carries or translates an IPv4 address (`::ffff:0:0/96`,
-//!   `::/96`, `64:ff9b::/96`, `2002::/16`), `fec0::/10`, `ff00::/8`, `::` and everything outside `2000::/3`
-//!   that is not unique-local or link-local. No list entry frees them.
-//! * [`Class::Private`]: loopback, link-local, RFC 1918, `100.64.0.0/10`, `fc00::/7`, `fe80::/10`. Blocked
-//!   unless the entry of the list says `allow_private` (the organization cannot say it).
+//! * [`Class::Never`]: cloud metadata (`169.254.0.0/16` whole, which holds the metadata of AWS, GCP and Azure and
+//!   every neighbour of it, and `168.63.129.16` of Azure), `0.0.0.0/8`, broadcast, multicast and reserved
+//!   (`224.0.0.0/3`), `198.18.0.0/15`, and every IPv6 range that carries or translates an IPv4 address
+//!   (`::ffff:0:0/96`, `::/96`, `64:ff9b::/96`, `2002::/16`), link-local `fe80::/10`, `fec0::/10`, `ff00::/8`, `::`
+//!   and everything outside `2000::/3` that is not unique-local. No list entry frees them.
+//! * [`Class::Private`]: loopback, RFC 1918, `100.64.0.0/10`, `fc00::/7`. Blocked unless the entry of the list says
+//!   `allow_private` (the organization cannot say it).
 //! * [`Class::Public`]: the rest.
 //!
 //! Every address the name resolves to must pass: one blocked address refuses the destination.
@@ -73,7 +74,8 @@ fn classify_v4(ip: Ipv4Addr) -> Class {
     let [a, b, c, d] = ip.octets();
     if a == 0
         || a >= 224 // multicast, reserved and broadcast
-        || (a, b, c, d) == (169, 254, 169, 254) // metadata of AWS, GCP, Azure
+        || (a == 169 && b == 254) // link-local: metadata of AWS, GCP and Azure (169.254.169.254) and its neighbours
+        || (a, b, c, d) == (168, 63, 129, 16) // Azure's virtual public address (wire server, DNS, health)
         || (a, b, c, d) == (100, 100, 100, 200) // metadata of Alibaba Cloud
         || (a, b, c, d) == (192, 0, 0, 192) // metadata of Oracle Cloud
         || (a == 198 && (b & 0xfe) == 18)
@@ -81,7 +83,6 @@ fn classify_v4(ip: Ipv4Addr) -> Class {
     {
         Class::Never
     } else if a == 127
-        || (a == 169 && b == 254)
         || a == 10
         || (a == 172 && (b & 0xf0) == 16)
         || (a == 192 && b == 168)
@@ -106,12 +107,13 @@ fn classify_v6(ip: Ipv6Addr) -> Class {
         || s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] // NAT64
         || s[0] == 0x2002 // 6to4
         || (s[0] & 0xffc0) == 0xfec0 // site-local, obsolete
+        || (s[0] & 0xffc0) == 0xfe80 // link-local (the metadata services of some clouds answer on it)
         || (s[0] & 0xff00) == 0xff00
     // multicast
     {
         return Class::Never;
     }
-    if (s[0] & 0xfe00) == 0xfc00 || (s[0] & 0xffc0) == 0xfe80 {
+    if (s[0] & 0xfe00) == 0xfc00 {
         return Class::Private;
     }
     // Global unicast only (and not Teredo): anything else is refused, which also covers NAT64 local-use.

@@ -165,6 +165,9 @@ struct Claimed {
     r_kind: String,
     r_config: Value,
     r_payload: Value,
+    /// The attempt this claim made: the report of the outcome names it, so a late report of an older attempt (its
+    /// lease ended and another worker has the delivery) changes nothing.
+    r_attempts: i32,
 }
 
 /// Removes the channel from the in-progress set on drop (a test that panics or is cancelled frees it).
@@ -424,11 +427,11 @@ impl Notifier {
     pub async fn deliver_due(self: &Arc<Self>, organization: Option<&str>) -> CycleReport {
         let mut report = CycleReport::default();
         let claimed: Vec<Claimed> = match sqlx::query_as(
-            "SELECT r_organization_id,r_delivery_id,r_channel_id,r_kind,r_config,r_payload FROM tarantula.notification_claim($1,$2,$3)",
+            "SELECT r_organization_id,r_delivery_id,r_channel_id,r_kind,r_config,r_payload,r_attempts FROM tarantula.notification_claim($1,$2,$3)",
         )
         .bind(CLAIM_BATCH)
         .bind(LEASE_SECONDS)
-        .bind(organization)
+        .bind(organization.map(|organization| vec![organization.to_owned()]))
         .fetch_all(&self.database)
         .await
         {
@@ -475,9 +478,10 @@ impl Notifier {
             .await
             .ok()?;
         let state: String =
-            sqlx::query_scalar("SELECT tarantula.notification_mark($1,$2,$3,$4,$5)")
+            sqlx::query_scalar("SELECT tarantula.notification_mark($1,$2,$3,$4,$5,$6)")
                 .bind(&item.r_organization_id)
                 .bind(&item.r_delivery_id)
+                .bind(item.r_attempts)
                 .bind(ok)
                 .bind(&code)
                 .bind(retry_after.map(|seconds| seconds.min(3_600) as i32))
@@ -495,16 +499,8 @@ impl Notifier {
 }
 
 /// Runs until `shutdown` turns true. Only static facts are logged, never an id, a URL or a destination.
-pub async fn run_worker(
-    notifier: Arc<Notifier>,
-    every: Duration,
-    mut shutdown: watch::Receiver<bool>,
-) {
-    loop {
-        tokio::select! {
-            () = tokio::time::sleep(every) => {}
-            _ = shutdown.wait_for(|stop| *stop) => return,
-        }
+pub async fn run_worker(notifier: Arc<Notifier>, every: Duration, shutdown: watch::Receiver<bool>) {
+    run_passes(every, shutdown, || async {
         let report = notifier.cycle().await;
         if report.dead > 0 {
             eprintln!(
@@ -512,6 +508,31 @@ pub async fn run_worker(
                 report.dead
             );
         }
+        report
+    })
+    .await;
+}
+
+/// The loop of the worker: a pass every `every`, and ANOTHER at once while a pass took a full batch (there may be
+/// more due; the organizations share each batch, so a long queue drains without waiting `every` between batches).
+pub async fn run_passes<F, Fut>(every: Duration, mut shutdown: watch::Receiver<bool>, mut pass: F)
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = CycleReport>,
+{
+    let mut more = false;
+    loop {
+        if more {
+            if *shutdown.borrow() {
+                return;
+            }
+        } else {
+            tokio::select! {
+                () = tokio::time::sleep(every) => {}
+                _ = shutdown.wait_for(|stop| *stop) => return,
+            }
+        }
+        more = pass().await.claimed >= CLAIM_BATCH as usize;
     }
 }
 

@@ -31,6 +31,16 @@ fn the_ranges_that_are_never_reachable_are_never_reachable() {
         "100.100.100.200",
         "192.0.0.192",
         "fd00:ec2::254",
+        // the whole link-local range (v4 and v6: some clouds answer metadata on neighbours of the well-known address)
+        // and the virtual public address of Azure
+        "169.254.0.1",
+        "169.254.1.1",
+        "169.254.170.2",
+        "169.254.255.254",
+        "fe80::1",
+        "fe80::a9fe:a9fe",
+        "febf::1",
+        "168.63.129.16",
         // this network, broadcast, multicast, reserved
         "0.0.0.0",
         "0.1.2.3",
@@ -73,11 +83,9 @@ fn private_ranges_need_the_entry_to_free_them_and_public_ones_do_not() {
         "172.31.255.255",
         "192.168.1.1",
         "100.64.0.1",
-        "169.254.1.1",
         "::1",
         "fc00::1",
         "fd12:3456::1",
-        "fe80::1",
     ] {
         assert_eq!(classify(ip(text)), Class::Private, "{text}");
         assert_eq!(check_ip(ip(text), false), Err(Refused::Blocked), "{text}");
@@ -96,6 +104,12 @@ fn private_ranges_need_the_entry_to_free_them_and_public_ones_do_not() {
         "100.128.0.1",
         "100.63.255.255",
         "198.20.0.1",
+        // the neighbours of the link-local range and of Azure's address are ordinary public addresses
+        "169.253.255.255",
+        "169.255.0.1",
+        "168.63.129.15",
+        "168.63.129.17",
+        "168.63.128.16",
         "2606:4700::1",
         "2a00:1450::1",
     ] {
