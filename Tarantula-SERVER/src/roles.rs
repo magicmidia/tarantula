@@ -132,6 +132,12 @@ fn label(capability: Capability) -> &'static str {
         Capability::AutomationManage => {
             "Gerenciar a automação de correções e liberar bloqueios de ciclo"
         }
+        Capability::ServiceAccountRead => {
+            "Consultar contas de serviço e os metadados de seus tokens"
+        }
+        Capability::ServiceAccountManage => {
+            "Gerenciar contas de serviço (criar, reduzir escopo, adotar, revogar) e emitir ou revogar seus tokens"
+        }
     }
 }
 
@@ -150,6 +156,9 @@ struct PermissionView {
     access: &'static str,
     /// Cross-organization use is audited (global administrator, DEC-060).
     audited: bool,
+    /// 06-T2: a service token may be scoped to it (`Capability::service_eligible`). The clients build the choice of
+    /// scopes from this, so the rule is the SERVER's alone.
+    service_eligible: bool,
 }
 
 #[derive(Serialize)]
@@ -201,6 +210,7 @@ fn catalog() -> Catalog {
                             label: label(*capability),
                             access,
                             audited,
+                            service_eligible: capability.service_eligible(),
                         })
                     })
                     .collect(),

@@ -127,6 +127,8 @@ fn allowed(role: Role, capability: Capability) -> bool {
         // Tags and site are what grants are scoped by, and the recycle bin lists everybody's
         // deletions: administrators only, whatever grants an operator holds.
         AssetReclassify | AssetListDeleted => administrator,
+        // 06-T2: the service accounts and the metadata of their tokens are the administrators' (a token never reads them).
+        ServiceAccountRead | ServiceAccountManage => administrator,
         SiteManage | StatusScheduleManage | OperatorGrantManage | MembershipManage => administrator,
         PolicyManage | AuditRead | AgentManage | TransportPolicyManage => administrator,
         // 04-T11 (Pergunta 9): administrators and operators read the log of the AGENTs and make
@@ -497,6 +499,13 @@ enum Endpoint {
     /// The revocation and the PUT need a real change and a TOTP code: `write_authorizations.rs`, role by role.
     ListWriteAuthorizations,
     GetWritePolicy,
+    /// 06-T2: the service accounts and their tokens. Administrators only, for reading too. (Creating, adopting and
+    /// issuing need a person with a vinculo of their own and, for the last two, a TOTP code: `service_accounts.rs`,
+    /// role by role. The column of the TOKEN, every operation of the OpenAPI against a token, is there too.)
+    ListServiceAccounts,
+    GetServiceAccount,
+    ListServiceAccountTokens,
+    RevokeServiceAccount,
 }
 
 const ENDPOINTS: &[Endpoint] = &[
@@ -521,6 +530,10 @@ const ENDPOINTS: &[Endpoint] = &[
     Endpoint::GetChangeSettings,
     Endpoint::ListWriteAuthorizations,
     Endpoint::GetWritePolicy,
+    Endpoint::ListServiceAccounts,
+    Endpoint::GetServiceAccount,
+    Endpoint::ListServiceAccountTokens,
+    Endpoint::RevokeServiceAccount,
     Endpoint::ListAssetCompliance,
     Endpoint::ListPolicyResults,
     Endpoint::GetComplianceSummary,
@@ -805,6 +818,10 @@ impl Endpoint {
             | Self::ReadAllNotifications => Capability::NotificationRead,
             Self::ListChanges | Self::ListWriteAuthorizations => Capability::ChangeRead,
             Self::GetChangeSettings | Self::GetWritePolicy => Capability::WritePolicyManage,
+            Self::ListServiceAccounts
+            | Self::GetServiceAccount
+            | Self::ListServiceAccountTokens => Capability::ServiceAccountRead,
+            Self::RevokeServiceAccount => Capability::ServiceAccountManage,
             Self::CreatePolicy
             | Self::SavePolicyDraft
             | Self::RestorePolicyDraft
@@ -1282,6 +1299,47 @@ async fn call_for(
                     method: "DELETE",
                     uri,
                     headers: vec![idem("Idempotency-Key"), ("If-Match", "\"1\"".to_owned())],
+                    body: Value::Null,
+                },
+            }
+        }
+        Endpoint::ListServiceAccounts => Call {
+            method: "GET",
+            uri: format!("{base}/service-accounts"),
+            headers: vec![],
+            body: Value::Null,
+        },
+        Endpoint::GetServiceAccount
+        | Endpoint::ListServiceAccountTokens
+        | Endpoint::RevokeServiceAccount => {
+            // The account of the administrator of the organization (the fixture owner of the grants), made fresh.
+            let mut tx = env.owner().await;
+            let id: String = sqlx::query_scalar("INSERT INTO tarantula.service_accounts(organization_id,name,role,scopes,owner_user_id,created_by) VALUES ($1,$2,'reader',ARRAY['asset.read'],$3,$3) RETURNING id")
+                .bind(org)
+                .bind(format!("matrix-{}", common::random_hex()))
+                .bind(&world.grantors[org])
+                .fetch_one(&mut *tx)
+                .await
+                .expect("service account fixture");
+            tx.commit().await.expect("commit service account");
+            let uri = format!("{base}/service-accounts/{id}");
+            match endpoint {
+                Endpoint::GetServiceAccount => Call {
+                    method: "GET",
+                    uri,
+                    headers: vec![],
+                    body: Value::Null,
+                },
+                Endpoint::ListServiceAccountTokens => Call {
+                    method: "GET",
+                    uri: format!("{uri}/tokens"),
+                    headers: vec![],
+                    body: Value::Null,
+                },
+                _ => Call {
+                    method: "DELETE",
+                    uri,
+                    headers: vec![("If-Match", "\"1\"".to_owned())],
                     body: Value::Null,
                 },
             }
@@ -2484,6 +2542,7 @@ async fn verdict(
     let subject = Subject {
         user_id: person.id.clone(),
         global: role.is_global(),
+        service: None,
     };
     let result = match asset {
         Some(asset) => {
@@ -2694,6 +2753,7 @@ async fn scoped_grants_admit_only_what_they_cover() {
                         let subject = Subject {
                             user_id: operator.id.clone(),
                             global,
+                            service: None,
                         };
                         let got = require(
                             &mut tx,

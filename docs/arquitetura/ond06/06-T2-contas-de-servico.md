@@ -1,4 +1,4 @@
-> Parte do [CONTRATO-CLI](../CONTRATO-CLI.md) (índice, matriz de permissões, regras transversais, arquivos compartilhados e perguntas abertas). Um arquivo por tarefa: trilhas paralelas editam arquivos diferentes. **Rascunho (06-T1); nada implementado. Revisão do Sênior obrigatória (autenticação, RLS, isolamento entre organizações, segredo): ainda não feita.**
+> Parte do [CONTRATO-CLI](../CONTRATO-CLI.md) (índice, matriz de permissões, regras transversais, arquivos compartilhados e perguntas abertas). Um arquivo por tarefa: trilhas paralelas editam arquivos diferentes. **Contrato (06-T1) e implementação do SERVER (06-T2, ver "Implementação" no fim). Revisão do Sênior obrigatória (autenticação, RLS, isolamento entre organizações, segredo): ainda não feita.**
 
 ## Contas de serviço e tokens (06-T2)
 
@@ -134,3 +134,82 @@ Cada recusa com **controle positivo** no mesmo cenário.
 - **Rebaixar o dono derruba os tokens** (mais severo que o necessário): fail closed; adoção resolve. Limitador de taxa em memória: não cobre instâncias múltiplas (HA não prometida).
 - Sem escopo por site/tag no token (Pergunta 7); o alcance sobre ativos é o do grant do dono: um dono com grant amplo empresta amplitude a um token de coleta. Registrado; mitigar pedindo ao Administrador um grant estreito a um dono dedicado.
 - Dependência nova nesta tarefa: **nenhuma** (`ring`, `sqlx`, `axum` já presentes).
+
+## Implementação (06-T2): o que entrou, provado, não provado, dívidas
+
+Estado: **SERVER implementado e testado; revisão do Sênior (obrigatória: autenticação, RLS, isolamento, segredo) ainda não feita.** Tela WEB (T10), `api-client` (T3) e CLI (T4) são de outras trilhas e **não** foram tocados. Sem dependência nova. Fonte de cada número abaixo: o comando citado, em 11/11/2026.
+
+### O que entrou
+
+| Arquivo | Conteúdo |
+|---|---|
+| `migrations/0500_service_accounts.sql` | tabelas `service_accounts` e `service_account_tokens` (RLS `FORCE`, só `SELECT` ao runtime, escrita só por rotinas `SECURITY DEFINER` com `search_path` fixo, `REVOKE … FROM PUBLIC` e `PTA20`), gatilhos que valem também para o dono do schema (só encolhe, revogado é final, nada muda além de estado e `last_used_at`, sem `DELETE`/`TRUNCATE`), CHECK de vocabulário e de janela (1 h a 90 d), `resolve_service_token(hash)` (a única leitura por hash; não devolve o hash), `service_token_issue` (conta sob `FOR UPDATE`, máx. 2 ativos, 10 emissões/h por organização sob trava consultiva), gatilho em `audit_events` que copia `service_account_id`/`token_id` para `details` num ponto só (pelo `session_token_hash` do contexto, sem editar os ~50 pontos de auditoria), auditoria agregada `service_token.rejected` (política de `INSERT` só do dono do schema) |
+| `src/service_accounts.rs` | `ServiceContext`, `NewToken` (opaco, `Zeroizing`, `Debug` redigido), `resolve`/`authenticate`, `ServiceLimiter` (balde por token, balde global dos inválidos, agregação das rejeições, relógio injetável), `service_gate` (camada da `router()`) |
+| `src/service_routes.rs` | tabela `ROUTES`: TODAS as operações do OpenAPI com `Role(capacidade)` / `Denied` / `SelfOnly`; falha fechada para o que não está nela |
+| `src/service_accounts_api.rs` | as 9 operações de contas e tokens + `getOwnServiceToken`; cursor, `ETag`/`If-Match`, `Idempotency-Key`, Problem Details; repetição da emissão devolve `200` com `token: null` e o registro de idempotência só guarda metadados |
+| `src/authorization.rs` | `ServiceAccountRead`/`ServiceAccountManage` dentro de `catalog!`, `Capability::service_eligible()`/`from_name`, `Subject.service`, pino de organização e de escopos em `require` |
+| `src/auth.rs`, `changes_api.rs` | `Identity.service`, `authenticate_unrestricted` e `bearer_hash` aceitam `tsa_`; `ensure_can_manage_members` e `reauthenticate` recusam identidade de serviço |
+| `src/roles.rs`, `src/audit_read.rs`, `src/http.rs`, `src/lib.rs` | `service_eligible` em `GET /roles`; chaves `rejected_count`, `scope_count`, `service_account_id`, `token_id`; limitador no `AppState`; camada e rotas |
+| `protocol/admin.openapi.yaml`, `tools/openapi_lint.py` | 10 operações novas, `x-service-access` em **todas** (224), regra **SVC-01** com autoteste; `Permission.service_eligible` |
+| `tests/service_accounts.rs`, `tests/service_access_contract.rs`, `tests/authorization_matrix.rs`, `tests/fixtures/migrations.sha256` | suítes novas, 4 linhas de rota na matriz T-04 e a linha da migração; `service: None` nas 8 construções de `Subject` de 6 suítes existentes |
+
+`main.rs` **não** foi editado: o limitador sobe em `AppState::new`/`with_totp_key`.
+
+### Decisões de desenho tomadas na implementação (o Gerente confirma ou corrige)
+
+1. **A tabela do gate leva a capacidade de cada rota** (não só "listada"): o gate para um token cujos escopos não têm a capacidade da rota (`403 service_scope_denied`) **antes** do handler. Motivo: 8 handlers antigos decidem por `ensure_can_manage_members`/`identity.global` e não por `require`; com o dono Administrador eles autorizariam um token de leitor. O gate é a primeira camada e `require` (pino + escopos) a segunda; `ensure_can_manage_members` e `reauthenticate` recusam identidade de serviço como terceira. A classificação continua a do contrato: 168 `role`, 55 `denied` (46 + as 9 de contas), 1 `self`.
+2. **Só o DONO emite token** (`403 service_account_owner_required` para outro administrador): um token atua como o dono, então outro administrador emitiria com os grants que não tem, o que contradiz "um token nunca tem mais poder que quem o criou". Quem quer a conta de outro a **adota** (revoga tudo e emite os seus). O contrato dizia "o ator", ambíguo.
+3. **`cancelChange` e `cancelCollection`/`resolveUncertainJob` ficam fechados a token** (a capacidade da linha é `change.manage`/`policy.manage`, não elegível): o contrato só abre "prévia e solicitação" e a coleta; cancelar mudança é ato de pessoa. Reabrir é uma linha.
+4. **`runtime_session_context_matches()` (0023) é a segunda trava no banco e só aceita sessão viva**: sem ajuste, um token não lia o catálogo de modelos (a coleta devolvia `model_not_found`) nem os AGENTs. A 0500 acrescenta `service_token_context_matches()` (token ativo, não vencido, conta ativa, o ator do contexto é o dono, ainda Administrador ativo, nunca global, organização do contexto = a do token) e `runtime_live_context_matches()` (sessão **ou** token), e troca **só** as 3 políticas de leitura de modelos (`DROP`/`CREATE POLICY`) e `agent_admin_access` (`CREATE OR REPLACE`, mesmo corpo, uma chamada trocada; ninguém mais o substituiu: conferido em `migrations/`). Sessões, perfil, senha, instância, recuperação e notificações da instalação continuam só com sessão: um token não os alcança nem por esquecimento de um handler.
+5. **Rejeição agregada**: a primeira rejeição de um token conhecido grava a linha na hora (contador 1); as seguintes só acumulam e a linha seguinte sai depois de 1 h, com `rejected_count` = todas desde a anterior (≤ 1 linha por token e hora). Desconhecidos: ≤ 1 por minuto, sem organização, sem o valor. O contador visível "atrasa" até a próxima linha.
+6. **Autenticação é resolvida duas vezes por pedido de token** (gate e handler) e só o gate cobra o limitador; o custo é uma consulta a mais por pedido (dívida abaixo).
+7. **`PATCH` de conta aceita subconjunto igual** (no-op de escopos) e `DELETE` de conta exige `If-Match` mas, já revogada, responde `200` sem checar a revisão (idempotente).
+8. `getOrganization` não tem capacidade (`Role(None)`): o pino de organização decide; um token lê a própria organização.
+
+### Provado (executado)
+
+- `python -X utf8 tools/verificar.py run --suites service_accounts,service_access_contract,authorization_matrix,roles,contract,migrations_checksums,authorization,rls,audit_read,operator_grants` (banco descartável em loopback, `TARANTULA_TEST_REQUIRE_DB=1` injetado pelo script): `VERDE | passou 98, falhou 0, ignorado 0`, fmt e clippy(server) ok. As suítes novas sozinhas: `service_accounts` 21 testes, `service_access_contract` 4. Outras suítes que o código compartilhado toca, em lotes: `operations_require_grant, sites, transport_policy, artifacts, sessions_api, api_identity, users_profile` (104 passaram), `collections_api, agent_enrollment, agent_logs_api, instance_settings, password_check, write_authorizations, changes, assets_api, administration_without_web, notifications_inapp` (124), `account_*, membership_lookup, agent_lifecycle, alerts_api, credential_profiles, policies, retention, host_keys` (146), `authorization_matrix, roles, contract, migrations_checksums, authorization, rls, runtime_guard, models, audit_read, agent_admin` (88); `cargo test --lib`: 254. `openapi_lint.py`: 0 violações (224 operações, 21 regras) e `--autoteste` OK.
+- **Token uma vez / hash em repouso:** emissão `201` com `Cache-Control: no-store`; repetição `200` com `token: null` e uma só linha; mesma chave com outro corpo `409`; `token_hash` = SHA-256 dos bytes; varredura de **todas** as tabelas do schema e das respostas (listas, leitura, auditoria da API, `whoami`) não acha o valor, e a mesma varredura **acha** o valor plantado numa tabela e o hash em `service_account_tokens` (controle positivo).
+- **Escopo ⊆ papel ⊆ dono:** leitor com escopo de operador, inexistente, repetido, 41, vazio, inelegível (`asset.delete`, `notification.read`, `terminal.open`, `service_account.manage`), de grant sem grant do dono, papel `administrator`: recusados, cada um com o irmão aceito; ampliar por `PATCH` `422 scope_not_narrower`; o gatilho do banco recusa ampliar também ao dono do schema e aceita encolher.
+- **Dono dormente:** rebaixado, suspenso e vínculo revogado ⇒ `401` imediato, e volta a valer quando o mesmo dono volta; a lista mostra `dormant`; o `401` é o mesmo de um token inventado (sem oráculo).
+- **Validade e revogação:** `expires_in_seconds` fora de 3 600–7 776 000 ⇒ `400`, nos limites aceito, padrão 30 d; token com fim a 2 s: válido, depois `401` pelo relógio do banco, com o relógio do chamador em 2100 e em 1970 sem efeito; revogar um token não afeta o outro; revogar conta revoga os tokens; adoção revoga **todos**, exige TOTP e vínculo, e o antigo dono não emite mais; repetir revogação não grava evento.
+- **TOTP:** código errado/malformado/ausente, trava após 5 (`429` + `Retry-After`) e o código certo aceito de novo quando a trava acaba; código de um uso.
+- **IDOR:** token de A em **todas** as operações `/organizations/{o}/…` (gerado do OpenAPI) com a organização B ⇒ `404`, igual a organização inexistente; ids de conta/token de outra organização ⇒ `404`.
+- **Rotas fechadas:** gerado do OpenAPI, as 55 `denied` ⇒ `403 service_token_not_allowed` com token `operator` e `reader`; as 168 `role` seguem uma lista de alcançáveis escrita à mão (independente da tabela): fora dela `403 service_scope_denied`, dentro dela nunca os dois `403` do gate, e o leitor perde as de operador; `PATCH /auth/me`, `POST /auth/password`, `/users`, `confirmChange`, criar/emitir/revogar conta com token ⇒ `403`; `getOwnServiceToken` só para token (sessão `403 service_token_required`).
+- **Equipamento exige o grant do dono:** `createCollection` com token de escopo `collection.run` ⇒ `202` com o grant do dono, `403` depois que o grant é revogado (e o dono, como pessoa, também `403`); `require` direto: pino de organização (`404`), escopos, papel da conta, grant em vigor/vencido/sem grant.
+- **Limites e taxa:** 3.º token `409` (e a corrida com **transação aberta** segurando a conta: a 2.ª emissão espera e vê 2 ativos), 51.ª conta `409`, 11.ª emissão `429 issuance_rate_limited`, 61.º pedido do token `429` com `Retry-After`, **outro token intacto**, o primeiro volta com o relógio avançado, apresentações inválidas em massa `401`→`429` sem afetar o token válido.
+- **Auditoria:** o que o token faz grava o **dono** como ator e `service_account_id`/`token_id` em `details` (e o mesmo ato da pessoa não leva as chaves); a API de auditoria mostra as duas chaves e nunca o valor; 30 recusas ⇒ 1 linha com `rejected_count` 1, e 1 h depois a seguinte com 30; organização suspensa ⇒ `403`, não `401`, e o token volta quando ela volta.
+- **Banco:** como runtime (`UPDATE`/`DELETE`/`INSERT` recusados) e como dono do schema (hash, validade, dica, papel, ampliar escopo, reabrir revogado, `TRUNCATE`: recusados; `DELETE`: nenhuma linha, nada apagado); CHECK de vocabulário (leitor com escopo de operador) e de janela (> 90 d); `resolve_service_token` não tem coluna de hash; rotinas recusam contexto de outra organização (`PTA20`) e quem não administra (`42501`), com o controle positivo.
+- **Contrato:** `tests/service_access_contract.rs` compara, nos dois sentidos, `x-service-access` de cada operação do OpenAPI com `ROUTES`; o vocabulário de escopos da migração com `service_eligible()` (e o do leitor com o que `role_rule` permite); o que tem de ficar fechado. `python -X utf8 tools/openapi_lint.py` em 0 violações (224 operações, 21 regras; `--autoteste` OK).
+- **Leitura real por token:** 19 rotas de leitura (ativos, sites, AGENTs, alertas, coletas, agendas, políticas, mudanças…) respondem `200` a um token, como à pessoa dona.
+
+### Mutações (8, só predicados de segurança): todas mortas
+
+Cada uma foi aplicada sozinha, rodadas `service_accounts` + `service_access_contract`, o arquivo restaurado e conferido por SHA-256 (idêntico ao de antes). Resultado de 11/11/2026:
+
+| # | Mutação | Morta por |
+|---|---|---|
+| M1 | `ServiceContext::allows` deixa de consultar `role_rule` da CONTA (escopo ⊆ papel no uso) | `require_pins_the_organization_and_the_scopes_of_a_token_by_itself` |
+| M2 | `resolve` ignora `owner_active` (dono dormente vale) | `an_owner_that_stops_administering_makes_every_token_answer_401_and_returns_when_they_do` |
+| M3 | `authorization::require` perde o pino de organização | `require_pins_…` (com o dono Administrador também da outra organização: sem o pino ele entraria) e a geração a partir do OpenAPI |
+| M4 | o registro de idempotência da emissão guarda o valor | varredura de todas as tabelas, em `a_token_is_shown_once_…` e `what_a_token_did_carries_…` |
+| M5 | token vencido vale | `validity_is_bounded_and_judged_by_the_clock_of_the_database` |
+| M6 | token revogado vale | `revoking_a_token_the_account_or_adopting_it_stops_the_next_request` |
+| M7 | `service_gate` desligado | 4 testes: rotas fechadas, IDOR (`getOrganizationPasswordCheck` só o gate protege: handler antigo), taxa e rejeições |
+| M8 | limitador de taxa desligado | `the_rate_is_per_token_…` e `rejections_are_aggregated_…` |
+
+**Sobreviventes declarados (não mutados, fora das 8):** a checagem REST de "escopo ⊆ papel" na criação (`parse_scopes`) tem o CHECK `service_scopes_valid` do banco atrás, com a mesma resposta (`422 scope_exceeds_role`): redundância deliberada (camadas REST e banco; o gatilho "só encolhe" também). `service_scopes_within_owner` (escopo de grant ⊆ grants do criador, no banco) é provada pelo `422 scope_exceeds_owner` com irmão aceito, mas não foi mutada.
+
+### Não provado, dívidas e limites declarados
+
+- **Revisão do Sênior pendente** (autenticação, RLS, isolamento, segredo). Nada aqui foi homologado em plataforma da matriz (E1: banco descartável em loopback, Windows).
+- **`verificar.py run --afetados` completo NÃO foi concluído:** a migração e `auth.rs`/`http.rs` mapeiam para as 84 suítes do servidor mais os e2e do AGENT; essa execução em uma só rodada esgotou as conexões do PostgreSQL compartilhado (`PoolTimedOut`, `AddrInUse`, banco-modelo apagado por outra trilha) e deu 526 falhas **todas** de ambiente (0 não ambientais, conferido em `ultimo.json`). As suítes foram então rodadas em lotes de até 10 (acima). Suítes fora desses lotes (por exemplo `git_export`, `schedules_*`, `evaluation_*`, `notifications`, `dispatch`, `jobs`, `outbox`) **não** foram reexecutadas depois da mudança; a mudança nelas é só o `Identity.service` e o `service: None` de `Subject`.
+- **Fumaça de conexões:** a suíte `service_accounts` limita a 3 cenários simultâneos (cada um abre dois pools); sem isso o servidor de teste responde `503` a pedidos corretos por falta de conexão.
+- **Limitador em memória** (uma instância; zera ao reiniciar). Valores **provisórios** (Pergunta 10): 300/min por token com rajada 60, 600/min para inválidos, 2 tokens, 50 contas, 10 emissões/h, 30 d padrão e 90 d máximo.
+- **Duas resoluções por pedido** (gate e handler): se o custo importar, o gate pode deixar o `ServiceContext` em `request.extensions()` e `authenticate_unrestricted` passar a ler de lá. Não medido.
+- **Comparação em tempo constante:** o token é achado por igualdade do SHA-256 (índice único do banco), não por comparação byte a byte do segredo; com 256 bits aleatórios a medida por tempo não ajuda o atacante (ele não controla o hash). Sem `subtle`.
+- **Chave de idempotência** compartilha o espaço do dono (sessão e token do mesmo dono): chave do cliente aleatória de 128 bits, colisão desprezível; registrado.
+- **Rotas ainda sem tela/CLI:** T10/T3/T4. `GET /roles` já traz `service_eligible` para elas.
+- **Sem purga** de tokens/contas (Pergunta 12); as linhas são âncora de auditoria e `DELETE`/`TRUNCATE` são recusados.
+- **Corrida do relógio de TOTP nas suítes:** a suíte rebobina `last_totp_step` (fixture) a cada emissão para poder emitir várias vezes em poucos segundos; a trava e o uso único do código são provados à parte, sem rebobinar.
+- **`migrate` duas vezes / upgrade fora de ordem** não foram rodados à parte: o banco-modelo do `verificar.py` aplica as 93 migrações num banco limpo (inclui a 0500) e `migrations_checksums` cobre o manifesto.

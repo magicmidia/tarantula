@@ -13,6 +13,7 @@ paths:
   /auth/login:
     post:
       operationId: login
+      x-service-access: denied
       summary: Authenticate with local password and TOTP
       parameters:
         - name: X-Client-Info
@@ -70,6 +71,7 @@ paths:
   /auth/password:
     post:
       operationId: changeCurrentPassword
+      x-service-access: denied
       x-idempotent-by-nature: "A success revokes every session of the account (including the one that authenticated the call) and moves the TOTP step forward, so a replay never reaches the service: it answers 401 (session) and, with a fresh session, the spent step or the new password fails the proof. A stored Idempotency-Key could not replay the 204."
       summary: Change the authenticated account password with current password and TOTP
       description: >-
@@ -115,6 +117,7 @@ paths:
   /auth/totp:
     post:
       operationId: rotateCurrentTotp
+      x-service-access: denied
       x-idempotent-by-nature: "A success revokes every session of the account and replaces the TOTP secret and step, so a replay answers 401 (session) and with a fresh session the old factor and spent step fail the proof. A stored Idempotency-Key could not replay the 204."
       summary: Rotate the authenticated account TOTP after proving both factors
       security: [{ bearerAuth: [] }]
@@ -141,6 +144,7 @@ paths:
   /auth/me:
     get:
       operationId: getCurrentIdentity
+      x-service-access: denied
       security: [{ bearerAuth: [] }]
       responses:
         '200':
@@ -184,6 +188,7 @@ paths:
         '401': { $ref: '#/components/responses/Problem' }
     patch:
       operationId: updateOwnProfile
+      x-service-access: denied
       summary: Edit the caller's own display name and e-mail (01R-T2)
       description: >-
         The login (`username`) is immutable and the other account fields are not editable here: a
@@ -223,6 +228,7 @@ paths:
   /auth/sessions:
     get:
       operationId: listOwnSessions
+      x-service-access: denied
       summary: Live sessions of the caller (01R-T3)
       description: >-
         Sessions not ended, inside their 8 h lifetime and active in the last 15 minutes, newest
@@ -244,6 +250,7 @@ paths:
   /auth/sessions/revoke-others:
     post:
       operationId: revokeOtherSessions
+      x-service-access: denied
       summary: End every other session of the caller, keeping the current one
       description: >-
         Idempotent by nature (a repeat ends nothing and still answers 204); the required
@@ -265,6 +272,7 @@ paths:
         schema: { type: string, format: uuid }
     delete:
       operationId: revokeOwnSession
+      x-service-access: denied
       summary: End one of the caller's sessions (the current one is a logout)
       description: >-
         A session of another account and one that does not exist answer the same 404, so the id
@@ -286,6 +294,7 @@ paths:
   /auth/logout:
     post:
       operationId: logout
+      x-service-access: denied
       x-idempotent-by-nature: "Revokes the very session that authenticates the call; the final state (session revoked) is the same however many times it is sent, and a replay answers 401 because the session is gone."
       security: [{ bearerAuth: [] }]
       responses:
@@ -294,6 +303,7 @@ paths:
   /users:
     get:
       operationId: listUsers
+      x-service-access: denied
       summary: List installation accounts (global administrator only)
       security: [{ bearerAuth: [] }]
       parameters:
@@ -310,6 +320,7 @@ paths:
         '403': { $ref: '#/components/responses/Problem' }
     post:
       operationId: createUser
+      x-service-access: denied
       summary: Create an account after validating its password and initial TOTP (global administrator only)
       security: [{ bearerAuth: [] }]
       parameters:
@@ -362,6 +373,7 @@ paths:
         schema: { type: string }
     get:
       operationId: getUser
+      x-service-access: denied
       summary: Read one account (global administrator only)
       description: >-
         Local roles never read accounts through this route, whatever the organization of the
@@ -382,6 +394,7 @@ paths:
         '404': { $ref: '#/components/responses/Problem' }
     patch:
       operationId: updateUser
+      x-service-access: denied
       summary: Edit an account's status, display name or e-mail (global administrator only)
       description: >-
         At least one of `status`, `display_name`, `email`; one request is one revision. The login
@@ -436,6 +449,7 @@ paths:
         schema: { type: string }
     get:
       operationId: listUserMemberships
+      x-service-access: denied
       summary: Memberships of one account across organizations (global administrator only)
       description: >-
         Revoked memberships and suspended organizations are listed with their state. Keyset
@@ -463,6 +477,7 @@ paths:
         schema: { type: string }
     get:
       operationId: listUserSessions
+      x-service-access: denied
       summary: Live sessions of one account (global administrator only)
       description: Same listing as `/auth/sessions` without `current`. The read is audited (`user.sessions_listed`).
       security: [{ bearerAuth: [] }]
@@ -481,6 +496,7 @@ paths:
         '404': { $ref: '#/components/responses/Problem' }
     delete:
       operationId: revokeUserSessions
+      x-service-access: denied
       summary: End every session of one account (global administrator only)
       description: Idempotent by nature (the required `Idempotency-Key` is validated, nothing is stored). Audited as `user.sessions_revoked` with the number ended.
       security: [{ bearerAuth: [] }]
@@ -504,6 +520,7 @@ paths:
         schema: { type: string, format: uuid }
     delete:
       operationId: revokeUserSession
+      x-service-access: denied
       summary: End one session of one account (global administrator only)
       description: >-
         The pair must match: a session of another account answers 404 and nothing changes.
@@ -521,6 +538,7 @@ paths:
   /roles:
     get:
       operationId: getRoleCatalog
+      x-service-access: denied
       summary: The fixed role catalog with its permissions (any signed-in account)
       description: >-
         The four system roles of the v1 (no custom roles, DEC-066/069/122), with the permissions of
@@ -540,6 +558,7 @@ paths:
   /instance:
     get:
       operationId: getInstanceSettings
+      x-service-access: denied
       summary: Read the installation-wide general settings
       description: >-
         Any active session may read name, locale and time zone (the name is shown in the
@@ -559,6 +578,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     patch:
       operationId: changeInstanceSettings
+      x-service-access: denied
       summary: Change the general settings (global administrator only)
       description: >-
         Omitted fields keep their value. `public_url` is cleared with `clear_fields: [public_url]`
@@ -595,6 +615,7 @@ paths:
   /password-check:
     get:
       operationId: getPasswordCheckSettings
+      x-service-access: denied
       summary: Read the installation settings of the remote password check (global administrator only)
       description: >-
         DEC-108. The endpoint and timeout are installation-wide; organizations only switch the
@@ -615,6 +636,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     patch:
       operationId: changePasswordCheckSettings
+      x-service-access: denied
       summary: Change the endpoint and/or timeout of the remote password check (global administrator only)
       description: >-
         Omitted fields keep their value; `null` or an empty `endpoint` clears the override. The
@@ -658,6 +680,7 @@ paths:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
     get:
       operationId: getOrganizationPasswordCheck
+      x-service-access: role
       summary: Read the remote password check switch of an organization
       description: >-
         Global administrator, or organization administrator with an active link to the (active)
@@ -684,6 +707,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     patch:
       operationId: changeOrganizationPasswordCheck
+      x-service-access: role
       summary: Switch the remote password check on or off for an organization
       description: >-
         Off by default. While on, every account with an active link to this (active) organization
@@ -728,6 +752,7 @@ paths:
   /recovery-material:
     get:
       operationId: getRecoveryMaterialState
+      x-service-access: denied
       summary: Read whether the installation has an active recovery material (global administrator only)
       description: >-
         DEC-097/DEC-107. Returns metadata only: whether an active recovery material exists, when
@@ -751,6 +776,7 @@ paths:
   /organizations:
     get:
       operationId: listOrganizations
+      x-service-access: denied
       security: [{ bearerAuth: [] }]
       parameters:
         - $ref: '#/components/parameters/Cursor'
@@ -766,6 +792,7 @@ paths:
         '403': { $ref: '#/components/responses/Problem' }
     post:
       operationId: createOrganization
+      x-service-access: denied
       summary: Create an organization (global administrator only)
       description: >-
         The name is trimmed and NFC-normalized (1 to 160 characters, no control or invisible/directional formatting
@@ -806,6 +833,7 @@ paths:
         schema: { type: string }
     get:
       operationId: getOrganization
+      x-service-access: role
       summary: Read one organization (members and global administrators)
       description: >-
         An organization the caller has no active link to answers the same 404 as one that does
@@ -826,6 +854,7 @@ paths:
         '404': { $ref: '#/components/responses/Problem' }
     patch:
       operationId: updateOrganization
+      x-service-access: role
       summary: Rename an organization and/or suspend or reactivate it (global administrator only)
       description: >-
         At least one of `name`, `status`; one request is one revision. Names are trimmed and
@@ -879,6 +908,7 @@ paths:
         schema: { type: string }
     get:
       operationId: listOrganizationMemberships
+      x-service-access: role
       summary: List members for a global or organization administrator
       description: >-
         Read audit (DEC-105): `membership.listed` only for a global administrator without an active
@@ -899,6 +929,7 @@ paths:
         '404': { $ref: '#/components/responses/Problem' }
     post:
       operationId: createOrganizationMembership
+      x-service-access: role
       summary: Link an existing active user and assign a local role
       security: [{ bearerAuth: [] }]
       parameters:
@@ -942,6 +973,7 @@ paths:
         schema: { type: string }
     patch:
       operationId: updateOrganizationMembership
+      x-service-access: role
       summary: Change a local role or revoke/reactivate a membership
       security: [{ bearerAuth: [] }]
       parameters:
@@ -987,6 +1019,7 @@ paths:
         schema: { type: string }
     get:
       operationId: summarizeOrganizationAssets
+      x-service-access: role
       summary: Inventory aggregates for the overview
       description: >-
         Counts computed in the database for the organization's live (not deleted) assets: total, per administrative status,
@@ -1019,6 +1052,7 @@ paths:
         schema: { type: string }
     get:
       operationId: listOrganizationAssets
+      x-service-access: role
       summary: List assets using organization-scoped keyset pagination
       description: >-
         Logically deleted assets never appear unless `deleted=only`. Read audit (DEC-105), same rule as the summary: it records `asset.listed` only when a global
@@ -1092,6 +1126,7 @@ paths:
         '404': { $ref: '#/components/responses/Problem' }
     post:
       operationId: createOrganizationAsset
+      x-service-access: role
       summary: Create an asset (global administrator, organization administrator, or operator)
       security: [{ bearerAuth: [] }]
       parameters:
@@ -1121,6 +1156,7 @@ paths:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
     get:
       operationId: exportOrganizationAssets
+      x-service-access: role
       summary: Export the live assets as CSV (01R-T8)
       description: >-
         Any member (Reader included), under the listing's filters (`q`, `status`, `observed_status`,
@@ -1178,6 +1214,7 @@ paths:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
     post:
       operationId: importOrganizationAssets
+      x-service-access: role
       summary: Import assets from CSV, dry run or all-or-nothing commit (01R-T8)
       description: >-
         Body `text/csv` (optionally `; charset=utf-8`, otherwise 415), UTF-8 (a BOM is accepted),
@@ -1258,6 +1295,7 @@ paths:
         schema: { type: string }
     get:
       operationId: getOrganizationAsset
+      x-service-access: role
       summary: Read one asset
       description: >-
         Any member (Reader included). A logically deleted asset answers 404 here. Read audit
@@ -1278,6 +1316,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     delete:
       operationId: deleteOrganizationAsset
+      x-service-access: role
       summary: Logically delete a decommissioned asset (DEC-075, P-11)
       description: >-
         Needs the capability `AssetDelete`: administrators by role; an operator only with an
@@ -1310,6 +1349,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     patch:
       operationId: updateOrganizationAsset
+      x-service-access: role
       summary: Edit an asset with optimistic revision and idempotency checks
       description: >-
         CHANGING the `tags`, the `site` or the `site_id` of an EXISTING asset (also by
@@ -1355,6 +1395,7 @@ paths:
       - { name: assetId, in: path, required: true, schema: { type: string } }
     post:
       operationId: restoreOrganizationAsset
+      x-service-access: role
       summary: Undo a logical deletion
       description: >-
         Needs `AssetRestore`: administrators by role; an operator with an `asset.delete` grant that
@@ -1385,6 +1426,7 @@ paths:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
     get:
       operationId: listStatusSchedules
+      x-service-access: role
       summary: List status schedules for an organization
       description: >-
         Restricted to the global administrator or an organization administrator. Uses keyset pagination.
@@ -1406,6 +1448,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     post:
       operationId: createStatusSchedule
+      x-service-access: role
       summary: Create an authorized TCP status schedule
       description: The destination is read from the asset management IP; a request cannot choose a host.
       security: [{ bearerAuth: [] }]
@@ -1444,6 +1487,7 @@ paths:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
     get:
       operationId: listAgentEnrollmentGrants
+      x-service-access: role
       summary: List enrollment grants without returning their secrets
       description: >-
         Restricted to the global administrator or an organization administrator. Tokens are never returned by list operations.
@@ -1470,6 +1514,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     post:
       operationId: issueAgentEnrollmentGrant
+      x-service-access: role
       summary: Issue a one-time enrollment grant
       description: The secret is returned only on first success. Replaying the same idempotency key and request returns metadata with a null token; revoke and issue a new grant if the original response was lost.
       security: [{ bearerAuth: [] }]
@@ -1515,6 +1560,7 @@ paths:
       - { name: grantId, in: path, required: true, schema: { type: string, pattern: '^[0-9a-fA-F]{32}$' } }
     delete:
       operationId: revokeAgentEnrollmentGrant
+      x-service-access: role
       x-idempotent-by-nature: "204 whether the grant was revoked now or was already revoked, expired, consumed or absent; the audit event is written only when something was revoked, so a repeat changes nothing."
       summary: Revoke an unused enrollment grant
       security: [{ bearerAuth: [] }]
@@ -1530,6 +1576,7 @@ paths:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
     get:
       operationId: listStatusAgents
+      x-service-access: role
       summary: List active agents that can receive status schedules
       description: >-
         Restricted to the global administrator or an organization administrator. Includes only active identity and organization bindings; last_seen_at_unix_seconds is null until the agent connects.
@@ -1556,6 +1603,7 @@ paths:
       - { name: scheduleId, in: path, required: true, schema: { type: string, minLength: 1, maxLength: 64 } }
     patch:
       operationId: updateStatusSchedule
+      x-service-access: role
       summary: Update or reactivate a status schedule
       description: Requires the current revision through If-Match. A successful update increments the revision and activates the schedule, including when its preceding revision was revoked.
       security: [{ bearerAuth: [] }]
@@ -1594,6 +1642,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     delete:
       operationId: revokeStatusSchedule
+      x-service-access: role
       summary: Revoke a status schedule
       description: Increments the revision; a tombstone is sent to the AGENT on its next successful mTLS synchronization.
       security: [{ bearerAuth: [] }]
@@ -1617,6 +1666,7 @@ paths:
   /auth/me/grants:
     get:
       operationId: listMyOperatorGrants
+      x-service-access: denied
       summary: The caller's own operator grants that can be used or will be
       description: >-
         "What may I do?" (01R-T5). Lists only grants of the authenticated user that are not revoked,
@@ -1643,6 +1693,7 @@ paths:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
     get:
       operationId: listOperatorGrants
+      x-service-access: role
       summary: List the operator grants of an organization
       description: >-
         Global administrator or administrator of the organization (`authorization::require`,
@@ -1670,6 +1721,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     post:
       operationId: createOperatorGrant
+      x-service-access: role
       summary: Give an operator an explicit, scoped, time-boxed permission
       description: >-
         DEC-074/075, P-10, DEC-126 #4. The holder must be an ACTIVE vinculo of an OPERATOR or of an
@@ -1717,6 +1769,7 @@ paths:
       - { name: grantId, in: path, required: true, schema: { type: string } }
     get:
       operationId: getOperatorGrant
+      x-service-access: role
       summary: Read one operator grant
       security: [{ bearerAuth: [] }]
       responses:
@@ -1734,6 +1787,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     patch:
       operationId: updateOperatorGrant
+      x-service-access: role
       summary: Change the end or the reason of an unrevoked grant
       description: >-
         Capability, scope, holder and start never change (create a new grant instead). A new end is
@@ -1767,6 +1821,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     delete:
       operationId: revokeOperatorGrant
+      x-service-access: role
       summary: Revoke a grant (immediate and final)
       description: >-
         The very next authorization decision no longer finds the grant. The row stays as history
@@ -1796,6 +1851,7 @@ paths:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
     get:
       operationId: listOperatorGrantLimits
+      x-service-access: role
       x-bounded-list: "Exactly one row per grantable capability (GrantCapability::ALL, 5), built in memory from a fixed catalog; it cannot grow."
       summary: Ceilings and defaults of operator grants for the five capabilities
       description: >-
@@ -1829,6 +1885,7 @@ paths:
       - { name: capability, in: path, required: true, schema: { $ref: '#/components/schemas/GrantCapability' } }
     put:
       operationId: setOperatorGrantLimit
+      x-service-access: role
       summary: Lower (or restore) the organization's ceiling for one capability
       description: >-
         An absolute replacement between 60 seconds and the installation ceiling (90 days): an
@@ -1866,6 +1923,7 @@ paths:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
     get:
       operationId: listSites
+      x-service-access: role
       summary: List the sites of an organization
       description: >-
         Any active member of an active organization (Reader, Operator, administrators); a global
@@ -1889,6 +1947,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     post:
       operationId: createSite
+      x-service-access: role
       summary: Create a site (global or organization administrator)
       description: >-
         The name is unique per organization without regard to case (`409 site_name_exists`). `cidrs`
@@ -1922,6 +1981,7 @@ paths:
       - { name: siteId, in: path, required: true, schema: { type: string } }
     get:
       operationId: getSite
+      x-service-access: role
       summary: Read one site
       security: [{ bearerAuth: [] }]
       responses:
@@ -1939,6 +1999,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     patch:
       operationId: updateSite
+      x-service-access: role
       summary: Rename a site or change its description or networks
       description: >-
         Omitted fields stay; `cidrs` replaces the whole list (`[]` clears it); the description is
@@ -1972,6 +2033,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     delete:
       operationId: deleteSite
+      x-service-access: role
       summary: Delete a site that nothing uses
       description: >-
         `409 site_in_use` while any asset (even a deleted one still within retention) points at the
@@ -2000,6 +2062,7 @@ paths:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
     get:
       operationId: listCredentials
+      x-service-access: role
       summary: List the credential profiles of an organization (administrators)
       description: >-
         Global and organization administrators only (`credential.read`; operators and readers get
@@ -2025,6 +2088,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     post:
       operationId: createCredential
+      x-service-access: role
       summary: Create a credential profile with its secret (administrators)
       description: >-
         The secret is encrypted by the SERVER (AES-256-GCM, bound to organization, profile and secret
@@ -2067,6 +2131,7 @@ paths:
       - { name: credentialId, in: path, required: true, schema: { type: string } }
     get:
       operationId: getCredential
+      x-service-access: role
       summary: Read one credential profile (metadata only)
       security: [{ bearerAuth: [] }]
       responses:
@@ -2084,6 +2149,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     patch:
       operationId: updateCredential
+      x-service-access: role
       summary: Change the metadata of a credential profile (not the secret, not the type)
       description: >-
         Omitted fields stay. `description`, `username` and `expires_at_unix_seconds` are cleared with
@@ -2118,6 +2184,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     delete:
       operationId: deleteCredential
+      x-service-access: role
       summary: Delete a credential profile that no asset uses (logical deletion)
       description: >-
         `409 credential_in_use` while any asset links to it, with the numeric members `linked_assets`
@@ -2149,6 +2216,7 @@ paths:
       - { name: credentialId, in: path, required: true, schema: { type: string } }
     put:
       operationId: replaceCredentialSecret
+      x-service-access: role
       summary: Replace the secret of a credential profile (rotation)
       description: >-
         Write-only. Encrypts the new secret for the next secret revision (`revision` and
@@ -2189,6 +2257,7 @@ paths:
       - { name: assetId, in: path, required: true, schema: { type: string } }
     get:
       operationId: getAssetCredentials
+      x-service-access: role
       summary: The credential profiles an asset uses, in the order they are tried
       description: >-
         Administrators only (`credential.read`). Ordered by `priority` (1 is tried first), then by who was
@@ -2214,6 +2283,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     post:
       operationId: linkAssetCredential
+      x-service-access: role
       summary: Link a credential profile to an asset
       description: >-
         The profile must belong to the same organization, not be deleted and not be expired; a profile of
@@ -2251,6 +2321,7 @@ paths:
       - { name: credentialId, in: path, required: true, schema: { type: string } }
     patch:
       operationId: updateAssetCredential
+      x-service-access: role
       summary: Change the priority of a link
       security: [{ bearerAuth: [] }]
       parameters:
@@ -2279,6 +2350,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     delete:
       operationId: unlinkAssetCredential
+      x-service-access: role
       summary: Remove the link between an asset and a credential profile
       description: The profile itself stays; unlinking the last asset is what lets it be deleted.
       security: [{ bearerAuth: [] }]
@@ -2304,6 +2376,7 @@ paths:
       - { name: assetId, in: path, required: true, schema: { type: string } }
     get:
       operationId: listAssetHostKeys
+      x-service-access: role
       x-bounded-list: "Hard LIMIT 200 rows per answer (LIST_LIMIT in src/host_keys.rs): candidates are capped at 8 per asset and approved keys at one per algorithm (5); revoked keys are not capped by the schema, but the order is approved, candidates, then revoked (most recently revoked first), so beyond 200 rows the cut only drops the oldest revoked keys, never the approved key or a candidate."
       summary: The SSH host keys seen for an asset (03-T5)
       description: >-
@@ -2334,6 +2407,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     post:
       operationId: registerAssetHostKey
+      x-service-access: role
       summary: Register a host key seen on an asset as a candidate (03-T5)
       description: >-
         Administrators only (`host_key.manage`). The key is never trusted by being registered: it starts as
@@ -2380,6 +2454,7 @@ paths:
       - { name: hostKeyId, in: path, required: true, schema: { type: string } }
     patch:
       operationId: decideAssetHostKey
+      x-service-access: role
       summary: Approve or revoke a host key (03-T5)
       description: >-
         Administrators only (`host_key.manage`). `candidate` to `approved` or `revoked`, `approved` to
@@ -2419,6 +2494,7 @@ paths:
       - { name: assetId, in: path, required: true, schema: { type: string } }
     get:
       operationId: getAssetRestTrust
+      x-service-access: role
       summary: The TLS anchor of a REST asset (03-T13)
       description: >-
         Administrators only (`host_key.read`). The SHA-256 of the device certificate that the AGENT must
@@ -2442,6 +2518,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     put:
       operationId: setAssetRestTrust
+      x-service-access: role
       summary: Approve the TLS anchor of a REST asset (03-T13)
       description: >-
         Administrators only (`host_key.manage`). The anchor is DATA OF THE ASSET: a collection request
@@ -2487,6 +2564,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     delete:
       operationId: revokeAssetRestTrust
+      x-service-access: role
       summary: Revoke the TLS anchor of a REST asset (03-T13)
       description: >-
         Administrators only (`host_key.manage`). The anchor stays as history (`state = revoked`,
@@ -2518,6 +2596,7 @@ paths:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
     get:
       operationId: listAgents
+      x-service-access: role
       summary: List the AGENTs bound to an organization, with presence (02-T16)
       description: >-
         Any active member of an active organization (Reader, Operator, administrators); a global
@@ -2558,6 +2637,7 @@ paths:
       - { name: agentId, in: path, required: true, schema: { type: string, pattern: '^[0-9a-fA-F]{32}$' } }
     get:
       operationId: getAgent
+      x-service-access: role
       summary: Read one AGENT of the organization
       description: >-
         Same visibility as the listing. An identifier that is malformed, unknown, or bound only to
@@ -2579,6 +2659,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     patch:
       operationId: updateAgent
+      x-service-access: role
       summary: Set or clear the label the organization gives the AGENT
       description: >-
         Administrators of the organization and the global administrator (`agent.manage`). The label
@@ -2621,6 +2702,7 @@ paths:
       - { name: agentId, in: path, required: true, schema: { type: string, pattern: '^[0-9a-fA-F]{32}$' } }
     get:
       operationId: getAgentBindings
+      x-service-access: role
       summary: The vinculo of the AGENT with this organization
       description: >-
         Same visibility as `getAgent`. The pair (AGENT, organization) has at most one vinculo, so the
@@ -2646,6 +2728,7 @@ paths:
       - { name: agentId, in: path, required: true, schema: { type: string, pattern: '^[0-9a-fA-F]{32}$' } }
     get:
       operationId: getAgentLogs
+      x-service-access: role
       summary: Read the structured log an AGENT sent (04-T11)
       description: >-
         `agent_log.read`: administrators and operators of an active organization (a reader gets `403`),
@@ -2691,6 +2774,7 @@ paths:
       - { name: agentId, in: path, required: true, schema: { type: string, pattern: '^[0-9a-fA-F]{32}$' } }
     get:
       operationId: downloadAgentLogs
+      x-service-access: role
       summary: Download the log of an AGENT as NDJSON (04-T11)
       description: >-
         Same visibility and order of answers as `getAgentLogs`. One JSON entry per line, in the order of
@@ -2722,6 +2806,7 @@ paths:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
     get:
       operationId: listProblemReports
+      x-service-access: denied
       summary: List the problem reports you may read (04-T11)
       description: >-
         `problem_report.create` (administrators and operators) lists THE OWN reports; whoever also holds
@@ -2744,6 +2829,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     post:
       operationId: createProblemReport
+      x-service-access: denied
       summary: Generate a sanitized diagnostic package (04-T11)
       description: >-
         `problem_report.create` (administrators and operators); an active organization (a suspended one is
@@ -2785,6 +2871,7 @@ paths:
       - { name: reportId, in: path, required: true, schema: { type: string, maxLength: 64 } }
     get:
       operationId: getProblemReport
+      x-service-access: denied
       summary: The state of one problem report (04-T11)
       description: >-
         The author reads their own report; whoever holds `problem_report.read_all` reads any of the organization.
@@ -2807,6 +2894,7 @@ paths:
       - { name: reportId, in: path, required: true, schema: { type: string, maxLength: 64 } }
     get:
       operationId: downloadProblemReport
+      x-service-access: denied
       summary: Download the package of a problem report (04-T11)
       description: >-
         Same visibility as `getProblemReport`. Audited (`problem_report.downloaded`, with the id, the size and
@@ -2828,6 +2916,7 @@ paths:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
     get:
       operationId: listOrganizationAuditEvents
+      x-service-access: role
       summary: Read the audit trail of one organization
       description: >-
         Administrators of THAT organization (active vinculo, active organization) and global
@@ -2868,6 +2957,7 @@ paths:
   /audit-events:
     get:
       operationId: listAuditEvents
+      x-service-access: denied
       summary: Read the audit trail of the whole installation (global administrator)
       description: >-
         Same filters, ordering, cursor and redaction as the organization listing, over every event,
@@ -2896,6 +2986,7 @@ paths:
   /changelog:
     get:
       operationId: getChangelog
+      x-service-access: denied
       summary: Release notes of this build
       description: >-
         Any signed-in account (01R-T10). The notes are `Tarantula-SERVER/CHANGELOG.md` embedded in the
@@ -2915,6 +3006,7 @@ paths:
   /models:
     get:
       operationId: listDeviceModels
+      x-service-access: denied
       summary: List the published device models (any signed-in account)
       description: >-
         Device models (`tarantula.model/v1`, OND-03) belong to the installation, not to an
@@ -2944,6 +3036,7 @@ paths:
       - { name: modelSha256, in: path, required: true, schema: { type: string, pattern: '^[0-9a-f]{64}$' } }
     get:
       operationId: getDeviceModel
+      x-service-access: denied
       summary: Read one immutable device model version by the SHA-256 of its canonical bytes
       description: >-
         The response carries the model document (`model`, JSON schema
@@ -2970,6 +3063,7 @@ paths:
       - { name: assetId, in: path, required: true, schema: { type: string } }
     get:
       operationId: listAssetVersions
+      x-service-access: role
       summary: The configuration versions of an asset, newest first (03-T12)
       description: >-
         Any active member (`artifact.read`; a global administrator may read a suspended organization). A
@@ -3007,6 +3101,7 @@ paths:
       - { name: versionId, in: path, required: true, schema: { type: string, pattern: '^[0-9a-f]{32}$' } }
     get:
       operationId: getAssetVersion
+      x-service-access: role
       summary: One configuration version (03-T12)
       description: >-
         Same visibility as the list. A version is immutable, but its body is not constant: `current`
@@ -3035,6 +3130,7 @@ paths:
       - { name: versionId, in: path, required: true, schema: { type: string, pattern: '^[0-9a-f]{32}$' } }
     get:
       operationId: getAssetVersionContent
+      x-service-access: role
       summary: The text of one representation of a version (03-T12)
       description: >-
         `representation` is `sanitized` (default; any active member), `normalized` or `raw`
@@ -3068,6 +3164,7 @@ paths:
       - { name: assetId, in: path, required: true, schema: { type: string } }
     get:
       operationId: getAssetConfiguration
+      x-service-access: role
       summary: The configuration state of an asset (03-T12)
       description: >-
         Same visibility as the versions. The current version, the freshness (`last_collected_at`: the
@@ -3095,6 +3192,7 @@ paths:
       - { name: assetId, in: path, required: true, schema: { type: string } }
     get:
       operationId: listAssetFacts
+      x-service-access: role
       x-bounded-list: "Hard LIMIT 256 rows per answer: the database keeps at most 256 distinct fact names per asset (the routine drops the names beyond it), so the answer is one bounded page."
       summary: The latest observed facts of an asset (03-T12)
       description: >-
@@ -3126,6 +3224,7 @@ paths:
         schema: { type: string }
     post:
       operationId: compareTexts
+      x-service-access: role
       x-read-only: true # POST por causa do corpo; não muda estado (o lint dispensa Idempotency-Key)
       summary: Line diff of two texts sent in the body (no storage involved)
       description: >-
@@ -3183,6 +3282,7 @@ paths:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
     get:
       operationId: getOrganizationTransportPolicy
+      x-service-access: role
       summary: Read the transport switches of an organization (Telnet)
       description: >-
         Any active member (`transport_policy.read`). Telnet is cleartext legacy transport (DEC-038):
@@ -3205,6 +3305,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     put:
       operationId: putOrganizationTransportPolicy
+      x-service-access: role
       summary: Switch Telnet on or off for the organization (administrators)
       description: >-
         Global and organization administrators only (`transport_policy.manage`); authorization is
@@ -3244,6 +3345,7 @@ paths:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
     get:
       operationId: getRetentionPolicy
+      x-service-access: role
       summary: Read the retention policy of the configuration history (03-T16)
       description: >-
         Any active member (`retention.read`). The policy is OFF by default and nothing is deleted
@@ -3266,6 +3368,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     put:
       operationId: putRetentionPolicy
+      x-service-access: role
       summary: Set the retention policy (administrators)
       description: >-
         Global and organization administrators only (`retention.manage`); authorization is decided
@@ -3313,6 +3416,7 @@ paths:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
     get:
       operationId: getRetentionEstimate
+      x-service-access: role
       summary: What the retention would remove right now, without removing anything (administrators)
       description: >-
         Global and organization administrators only (`retention.manage`). It is the very decision of
@@ -3338,6 +3442,7 @@ paths:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
     post:
       operationId: whatIfRetention
+      x-service-access: role
       x-idempotent-by-nature: "A read that happens to carry its question in a body: it writes no row and no event (a global administrator without a vinculo leaves only the read audit), so repeating it only repeats the answer and a stored Idempotency-Key would store nothing."
       summary: What a CANDIDATE retention policy would remove, protect and hold back, without saving or applying it (administrators)
       description: >-
@@ -3388,6 +3493,7 @@ paths:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
     post:
       operationId: runRetention
+      x-service-access: role
       x-idempotent-by-nature: "A run removes only what is due at that moment; a repeat finds nothing left, or continues where the previous one stopped at its limits. A stored Idempotency-Key could not make it safer."
       summary: Apply the retention now (administrators)
       description: >-
@@ -3421,6 +3527,7 @@ paths:
       - { name: versionId, in: path, required: true, schema: { type: string, pattern: '^[0-9a-f]{32}$' } }
     put:
       operationId: protectConfigVersion
+      x-service-access: role
       x-idempotent-by-nature: "Protecting an already protected version is the same state and writes no second audit event."
       summary: Protect a version from the retention (administrators)
       description: >-
@@ -3443,6 +3550,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     delete:
       operationId: unprotectConfigVersion
+      x-service-access: role
       x-idempotent-by-nature: "204 whether the protection was lifted now or the version was not protected; the audit event is written only when something was lifted."
       summary: Lift the protection of a version (administrators)
       description: >-
@@ -3462,6 +3570,7 @@ paths:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
     get:
       operationId: getCredentialDeliveryPolicy
+      x-service-access: role
       summary: Read whether the SERVER may deliver a local copy of the credentials to the AGENTs
       description: >-
         Global and organization administrators only (`credential_policy.manage`). DEC-021: a local
@@ -3485,6 +3594,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     put:
       operationId: putCredentialDeliveryPolicy
+      x-service-access: role
       summary: Authorize or forbid the delivery of a local copy of the credentials (administrators)
       description: >-
         Global and organization administrators only (`credential_policy.manage`); authorization is
@@ -3525,6 +3635,7 @@ paths:
       - { name: assetId, in: path, required: true, schema: { type: string } }
     get:
       operationId: getAssetTransportPolicy
+      x-service-access: role
       summary: Read the transport switch of an asset and whether Telnet is effectively allowed
       description: >-
         Any active member (`transport_policy.read`). `telnet_allowed` is the effective decision:
@@ -3546,6 +3657,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     patch:
       operationId: patchAssetTransportPolicy
+      x-service-access: role
       summary: Switch Telnet on or off for one asset (administrators)
       description: >-
         Global and organization administrators only (`transport_policy.manage`); an operator with
@@ -3584,6 +3696,7 @@ paths:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
     get:
       operationId: listCollections
+      x-service-access: role
       summary: The collection requests of an organization, newest first (03-T13)
       description: >-
         Every member (`collection.read`), readers included; a global administrator may read a suspended
@@ -3612,6 +3725,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     post:
       operationId: createCollection
+      x-service-access: role
       summary: Accept the collection of one asset or of a batch of assets (03-T13)
       description: >-
         Answers `202` with the receipt only after the request, one job per asset, their audit and their
@@ -3667,6 +3781,7 @@ paths:
       - { name: collectionId, in: path, required: true, schema: { type: string } }
     get:
       operationId: getCollection
+      x-service-access: role
       summary: One collection request with the state and progress of each job (03-T13)
       description: >-
         Every member (`collection.read`). A job that has not been handed out says WHY in
@@ -3696,6 +3811,7 @@ paths:
       - { name: collectionId, in: path, required: true, schema: { type: string } }
     post:
       operationId: cancelCollection
+      x-service-access: role
       summary: Cancel what has not started and ask the AGENT to stop what runs (03-T13)
       description: >-
         Who asked for the collection may cancel it (even after the grant ended: cancelling only shrinks
@@ -3724,6 +3840,7 @@ paths:
       - { name: jobId, in: path, required: true, schema: { type: string } }
     post:
       operationId: resolveUncertainJob
+      x-service-access: role
       summary: Decide a job whose result is uncertain, by repeating it as a new job or by discarding it (03-T13)
       description: >-
         A job that was running when its AGENT vanished, or that the AGENT reported it cannot tell about,
@@ -3776,6 +3893,7 @@ paths:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
     get:
       operationId: listGitDestinations
+      x-service-access: role
       x-bounded-list: "At most four destinations per organization (a trigger of the database refuses the fifth), so the answer is one bounded page."
       summary: List the Git export destinations of the organization with their state (03-T17)
       description: >-
@@ -3806,6 +3924,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     post:
       operationId: createGitDestination
+      x-service-access: role
       summary: Create a Git export destination (off by default)
       description: >-
         Global and organization administrators only (`git_export.manage`); authorization is decided
@@ -3856,6 +3975,7 @@ paths:
       - { name: destinationId, in: path, required: true, schema: { type: string } }
     get:
       operationId: getGitDestination
+      x-service-access: role
       summary: Read a Git export destination and its state
       description: >-
         Global and organization administrators only (`git_export.read`). `ETag` is the revision. A
@@ -3876,6 +3996,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     patch:
       operationId: updateGitDestination
+      x-service-access: role
       summary: Change a Git export destination or turn it on or off
       description: >-
         Global and organization administrators only (`git_export.manage`). Only the fields sent change;
@@ -3915,6 +4036,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     delete:
       operationId: deleteGitDestination
+      x-service-access: role
       summary: Delete a Git export destination
       description: >-
         Global and organization administrators only (`git_export.manage`). The queue and the status go
@@ -3938,6 +4060,7 @@ paths:
       - { name: destinationId, in: path, required: true, schema: { type: string } }
     post:
       operationId: testGitDestination
+      x-service-access: role
       x-idempotent-by-nature: "A test only asks the remote whether the branch exists; it changes no state of the destination and can be repeated."
       summary: Test the connection to the remote of a destination
       description: >-
@@ -3971,6 +4094,7 @@ paths:
       - { name: destinationId, in: path, required: true, schema: { type: string } }
     post:
       operationId: runGitDestination
+      x-service-access: role
       x-idempotent-by-nature: "A run exports what is queued at that moment; a repeat finds nothing left, or continues where the previous one stopped, and a version already on the remote is recognized by its commit trailer and never committed twice."
       summary: Export now (without waiting for the scheduler)
       description: >-
@@ -4003,6 +4127,7 @@ paths:
       - { name: destinationId, in: path, required: true, schema: { type: string } }
     post:
       operationId: acknowledgeGitDestinationDivergence
+      x-service-access: role
       x-idempotent-by-nature: "The state moves from diverged to idle once; a repeat finds the destination no longer diverged and answers 409 not_diverged without changing anything."
       summary: Accept the remote as it is after a divergence
       description: >-
@@ -4033,6 +4158,7 @@ paths:
       - { name: destinationId, in: path, required: true, schema: { type: string } }
     get:
       operationId: listGitDestinationExports
+      x-service-access: role
       summary: History of the export of each version, newest first
       description: >-
         Global and organization administrators only (`git_export.read`). One row per sanitized version
@@ -4061,6 +4187,7 @@ paths:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
     get:
       operationId: listSchedules
+      x-service-access: role
       summary: The schedules of an organization, every kind in one listing (03-T14)
       description: >-
         Every member (`schedule.read`). Ordered by id with a keyset cursor. Kinds `config` and `facts`
@@ -4091,6 +4218,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     post:
       operationId: createSchedule
+      x-service-access: role
       summary: Create a schedule of collection (administrators; 03-T14, P-40)
       description: >-
         The act of the administrator IS the authorization of the schedule: `valid_for_seconds` is explicit
@@ -4154,6 +4282,7 @@ paths:
       - { name: scheduleId, in: path, required: true, schema: { type: string } }
     get:
       operationId: getSchedule
+      x-service-access: role
       summary: Read one schedule (any kind) with its authorization and next run (03-T14)
       description: >-
         Every member (`schedule.read`; a status schedule only for administrators). A removed schedule stays
@@ -4175,6 +4304,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     put:
       operationId: replaceSchedule
+      x-service-access: role
       summary: Replace the definition and renew the authorization (administrators; 03-T14)
       description: >-
         A NEW revision with the whole definition (the kind cannot change: `errors.kind = cannot_change`) and a
@@ -4215,6 +4345,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     delete:
       operationId: removeSchedule
+      x-service-access: role
       summary: Remove a schedule with a final tombstone revision (administrators; 03-T14)
       description: >-
         The schedule is never deleted: a tombstone revision (`state: removed`) is recorded, its id is never
@@ -4250,6 +4381,7 @@ paths:
       - { name: scheduleId, in: path, required: true, schema: { type: string } }
     post:
       operationId: pauseSchedule
+      x-service-access: role
       summary: Pause a schedule with a new revision that keeps the authorization (administrators; 03-T14)
       description: >-
         Pausing an already paused schedule records nothing. A paused schedule is not run (`409 schedule_paused`)
@@ -4282,6 +4414,7 @@ paths:
       - { name: scheduleId, in: path, required: true, schema: { type: string } }
     post:
       operationId: resumeSchedule
+      x-service-access: role
       summary: Resume a paused schedule, optionally renewing its authorization (administrators; 03-T14)
       description: >-
         Without a body the authorization the revision has is kept (it needs no grant: the authorizer's own
@@ -4323,6 +4456,7 @@ paths:
       - { name: scheduleId, in: path, required: true, schema: { type: string } }
     post:
       operationId: runSchedule
+      x-service-access: role
       summary: Run a schedule now, one collection job per target asset (administrators; 03-T14)
       description: >-
         Needs an ACTIVE schedule whose authorization is in force (`409 schedule_paused`, `schedule_removed`,
@@ -4368,6 +4502,7 @@ paths:
       - { name: scheduleId, in: path, required: true, schema: { type: string } }
     get:
       operationId: listScheduleExecutions
+      x-service-access: role
       summary: The executions of a schedule, newest first (03-T14)
       description: >-
         Every member (`schedule.read`). One item per execution: a `scheduled` one is an occurrence the AGENT
@@ -4400,6 +4535,7 @@ paths:
       - { name: executionId, in: path, required: true, schema: { type: string } }
     post:
       operationId: cancelScheduleExecution
+      x-service-access: role
       summary: Cancel an execution in progress (administrators; 04-T12)
       description: >-
         `schedule.manage`; asks for no collection grant (cancelling only shrinks what an authorization allowed).
@@ -4431,6 +4567,7 @@ paths:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
     get:
       operationId: listServerRuns
+      x-service-access: role
       summary: Every execution the SERVER made itself, newest first (04-T12)
       description: >-
         Every member (`schedule.read`), read only. The policy evaluations of the schedules of kind
@@ -4461,6 +4598,7 @@ paths:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
     get:
       operationId: listChangeWindows
+      x-service-access: role
       summary: The change windows of an organization (04-T12, P-41)
       description: >-
         Every member (`schedule.read`). A window only SIGNALS: it never blocks a collection, a change or a
@@ -4486,6 +4624,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     post:
       operationId: createChangeWindow
+      x-service-access: role
       summary: Create a change window (administrators; 04-T12, P-40/P-41)
       description: >-
         `schedule.manage`. A window is a cron expression of five fields in an IANA zone and a duration of 1 to
@@ -4524,6 +4663,7 @@ paths:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
     get:
       operationId: evaluateChangeWindows
+      x-service-access: role
       summary: Does an instant fall inside a change window of an asset? (04-T12, diagnostic)
       description: >-
         Every member (`schedule.read`). Pure: it changes nothing and a member's read is not audited. `at`
@@ -4553,6 +4693,7 @@ paths:
       - { name: windowId, in: path, required: true, schema: { type: string } }
     get:
       operationId: getChangeWindow
+      x-service-access: role
       summary: Read one change window (04-T12)
       description: >-
         Every member (`schedule.read`). A removed window stays readable as a tombstone (`state: removed`). The
@@ -4574,6 +4715,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     put:
       operationId: replaceChangeWindow
+      x-service-access: role
       summary: Replace a change window with a new revision (administrators; 04-T12)
       description: >-
         `schedule.manage`. A revision is immutable history: this records the NEXT one (`If-Match` names the
@@ -4606,6 +4748,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     delete:
       operationId: removeChangeWindow
+      x-service-access: role
       summary: Remove a change window with a final tombstone revision (administrators; 04-T12)
       description: >-
         `schedule.manage`. The window is never deleted: a tombstone revision (`state: removed`) is recorded and
@@ -4636,6 +4779,7 @@ paths:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
     get:
       operationId: getSchedulePolicy
+      x-service-access: role
       summary: The longest authorization an administrator may give a schedule (03-T14)
       description: >-
         Every member. Without a stored policy the default (90 days) is shown at revision 1 (`default: true`).
@@ -4655,6 +4799,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     put:
       operationId: updateSchedulePolicy
+      x-service-access: role
       summary: Set the longest authorization of a schedule (administrators; 03-T14)
       description: >-
         3600 to 31536000 seconds. The first write names revision 1 in `If-Match` (the default). Lowering the
@@ -4690,6 +4835,7 @@ paths:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
     get:
       operationId: listPolicies
+      x-service-access: role
       summary: The policies of an organization (04-T2)
       description: >-
         Every member (`policy.read`). Ordered by id with a keyset cursor. `mode` and `rule_count` are those of
@@ -4716,6 +4862,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     post:
       operationId: createPolicy
+      x-service-access: role
       summary: Create a policy with its first draft (administrators; 04-T2, P-40)
       description: >-
         The body IS the document `tarantula.policy/v1` (see `PolicyDocument`). It is read strictly and refused
@@ -4770,6 +4917,7 @@ paths:
       - { name: policyId, in: path, required: true, schema: { type: string } }
     get:
       operationId: getPolicy
+      x-service-access: role
       summary: One policy with its current revision and its draft (04-T2)
       description: >-
         Every member (`policy.read`). `current` is the newest published revision (null until the first
@@ -4799,6 +4947,7 @@ paths:
       - { name: policyId, in: path, required: true, schema: { type: string } }
     get:
       operationId: listPolicyRevisions
+      x-service-access: role
       summary: The published revisions of a policy, newest first (04-T2)
       description: >-
         Every member (`policy.read`). The history is the PUBLISHED revisions (the draft is part of the policy, see
@@ -4825,6 +4974,7 @@ paths:
       - { name: policyId, in: path, required: true, schema: { type: string } }
     get:
       operationId: comparePolicyRevisions
+      x-service-access: role
       summary: A text diff between two revisions of a policy (04-T2)
       description: >-
         Every member (`policy.read`). `from` and `to` are the number of a published revision or `draft`. The
@@ -4855,6 +5005,7 @@ paths:
       - { name: revision, in: path, required: true, schema: { type: integer, minimum: 1 } }
     get:
       operationId: getPolicyRevision
+      x-service-access: role
       summary: One published revision of a policy with its document (04-T2)
       description: >-
         Every member (`policy.read`). A draft is not a revision of the history (`404`). The `ETag` is the hash of
@@ -4879,6 +5030,7 @@ paths:
       - { name: policyId, in: path, required: true, schema: { type: string } }
     put:
       operationId: updatePolicyDraft
+      x-service-access: role
       summary: Replace the draft of a policy (administrators; 04-T2)
       description: >-
         The body is the whole document, validated exactly as in `createPolicy` (the draft never holds an invalid
@@ -4915,6 +5067,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     post:
       operationId: restorePolicyDraft
+      x-service-access: role
       summary: Restore a published revision as a new draft (administrators; 04-T2)
       description: >-
         Creates a NEW draft whose document is that of the published revision `from_revision`; the old revision is not
@@ -4947,6 +5100,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     delete:
       operationId: discardPolicyDraft
+      x-service-access: role
       summary: Discard the draft of a policy (administrators; 04-T2)
       description: >-
         The only thing a policy lets go of: an abandoned draft. `If-Match` is optional here; when it names a row
@@ -4979,6 +5133,7 @@ paths:
       - { name: policyId, in: path, required: true, schema: { type: string } }
     post:
       operationId: publishPolicy
+      x-service-access: role
       summary: Publish the draft as the next revision (administrators; 04-T2)
       description: >-
         `If-Match` is the `row_version` of the draft the person saw. Under the lock of the policy: a draft that
@@ -5016,6 +5171,7 @@ paths:
       - { name: policyId, in: path, required: true, schema: { type: string } }
     post:
       operationId: retirePolicy
+      x-service-access: role
       summary: Retire a policy for good (administrators; 04-T2)
       description: >-
         Retired is final: no new evaluation, no new revision, no restore, no exception and no reactivation; results
@@ -5045,6 +5201,7 @@ paths:
       - { name: policyId, in: path, required: true, schema: { type: string } }
     post:
       operationId: duplicatePolicy
+      x-service-access: role
       summary: Copy a policy into a new one, as a draft (administrators; 04-T2)
       description: >-
         A new policy named `name` (unique per organization ignoring case: `409 policy_name_exists`) whose first draft
@@ -5081,6 +5238,7 @@ paths:
       - { name: policyId, in: path, required: true, schema: { type: string } }
     post:
       operationId: simulatePolicy
+      x-service-access: role
       summary: Ask for the simulation of a draft or of a published revision of a policy (administrators; 04-T4)
       description: >-
         `policy.manage` (administrators; `policy.read` is not enough: a simulation reveals which assets violate a
@@ -5123,6 +5281,7 @@ paths:
       - { name: simulationId, in: path, required: true, schema: { type: string } }
     get:
       operationId: getPolicySimulation
+      x-service-access: role
       summary: The state and the counts of a simulation (administrators; 04-T4)
       description: >-
         `policy.manage`. `status` is `running`, `completed`, `failed` (the document does not parse as a whole:
@@ -5154,6 +5313,7 @@ paths:
       - { name: simulationId, in: path, required: true, schema: { type: string } }
     get:
       operationId: listPolicySimulationAffected
+      x-service-access: role
       summary: The (rule, asset) pairs of a simulation that need attention (administrators; 04-T4)
       description: >-
         `policy.manage`. One row per (rule, asset) whose outcome is `violation`, `insufficient_data` or `error`,
@@ -5184,6 +5344,7 @@ paths:
       - { name: simulationId, in: path, required: true, schema: { type: string } }
     post:
       operationId: cancelPolicySimulation
+      x-service-access: role
       summary: Cancel a simulation (administrators; 04-T4)
       description: >-
         `policy.manage`. One nobody is running is cancelled at once; one a worker holds stops between batches of
@@ -5210,6 +5371,7 @@ paths:
       - { name: policyId, in: path, required: true, schema: { type: string } }
     post:
       operationId: importPolicyReference
+      x-service-access: role
       summary: Candidates of rules from the configuration of an asset (administrators; 04-T4)
       description: >-
         `policy.manage` and `artifact.read`. Nothing is stored: the answer is a list of CANDIDATES the person
@@ -5252,6 +5414,7 @@ paths:
       - { name: policyId, in: path, required: true, schema: { type: string } }
     post:
       operationId: generatePolicyFromDiff
+      x-service-access: role
       summary: Candidates of rules from the difference of two versions of an asset (administrators; 04-T4)
       description: >-
         `policy.manage` and `artifact.read`. As `importPolicyReference` but from the difference of two versions of
@@ -5289,6 +5452,7 @@ paths:
       - { name: policyId, in: path, required: true, schema: { type: string } }
     get:
       operationId: listPolicyExceptions
+      x-service-access: role
       summary: The exceptions of a policy (04-T2)
       description: >-
         Every member (`policy.read`). `state` is `active`, `expired` (its end passed, by the central clock) or
@@ -5311,6 +5475,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     post:
       operationId: createPolicyException
+      x-service-access: role
       summary: Exempt an asset from a rule or from the whole policy, until an explicit instant (administrators; 04-T2)
       description: >-
         `valid_until_unix_seconds` is mandatory, in the future and at most 180 days ahead by the central clock
@@ -5349,6 +5514,7 @@ paths:
       - { name: exceptionId, in: path, required: true, schema: { type: string } }
     delete:
       operationId: revokePolicyException
+      x-service-access: role
       summary: Revoke an exception (administrators; 04-T2)
       description: >-
         The exception is never deleted: it is marked revoked (the only change it takes) and stays in the history.
@@ -5375,6 +5541,7 @@ paths:
       - { name: assetId, in: path, required: true, schema: { type: string } }
     get:
       operationId: listAssetCompliance
+      x-service-access: role
       summary: The current compliance results of an asset, by policy and rule (04-T3)
       description: >-
         Every member (`policy.read`; operators and readers too). One row per (policy, rule), ordered by policy
@@ -5414,6 +5581,7 @@ paths:
       - { name: policyId, in: path, required: true, schema: { type: string } }
     get:
       operationId: listPolicyResults
+      x-service-access: role
       summary: The results of the current revision of a policy, by asset and rule (04-T3)
       description: >-
         Every member (`policy.read`). Only the rows of the CURRENT revision: right after a publication the
@@ -5446,6 +5614,7 @@ paths:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
     get:
       operationId: getComplianceSummary
+      x-service-access: role
       summary: Counts of the current results, by outcome, severity, policy and site (04-T3)
       description: >-
         Every member (`policy.read`). The counts are those of the ACTIVE policies at the revision each is on.
@@ -5476,6 +5645,7 @@ paths:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
     get:
       operationId: listComplianceChanges
+      x-service-access: role
       summary: The recent divergences, newest first (04-T3)
       description: >-
         Every member (`policy.read`). A divergence is a change of outcome (`from_outcome` is `null` for the
@@ -5508,6 +5678,7 @@ paths:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
     get:
       operationId: listAlerts
+      x-service-access: role
       summary: The alerts of an organization, newest first, and their counts (04-T8)
       description: >-
         Every member (`alert.read`; operators and readers too). An alert is the current instance of a condition: one
@@ -5552,6 +5723,7 @@ paths:
       - { name: alertId, in: path, required: true, schema: { type: string } }
     get:
       operationId: getAlert
+      x-service-access: role
       summary: One alert with its trail (04-T8)
       description: >-
         Every member (`alert.read`). The alert as in the list plus `events`, the IMMUTABLE trail of its transitions
@@ -5580,6 +5752,7 @@ paths:
       - { name: alertId, in: path, required: true, schema: { type: string } }
     post:
       operationId: acknowledgeAlert
+      x-service-access: role
       summary: Acknowledge an open alert (04-T8)
       description: >-
         Administrators and operators (`alert.acknowledge`; a reader only reads). Only an `open` alert is
@@ -5613,6 +5786,7 @@ paths:
       - { name: alertId, in: path, required: true, schema: { type: string } }
     post:
       operationId: silenceAlert
+      x-service-access: role
       summary: Silence an alert until an instant (04-T8)
       description: >-
         Administrators and operators (`alert.acknowledge`). `until_unix_seconds` must be in the future and at most 7
@@ -5655,6 +5829,7 @@ paths:
       - { name: alertId, in: path, required: true, schema: { type: string } }
     post:
       operationId: resolveAlert
+      x-service-access: role
       summary: Resolve by hand an alert that resolves by hand (04-T8)
       description: >-
         Administrators and operators (`alert.acknowledge`). Only a type with `resolution_mode = manual` is resolved
@@ -5687,6 +5862,7 @@ paths:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
     get:
       operationId: getAlertSettings
+      x-service-access: role
       summary: The alert types, their thresholds and whether the SERVER has a source for each (04-T8)
       description: >-
         Administrators only (`alert_config.manage`). The WHOLE catalog (fixed in code, not data of an
@@ -5713,6 +5889,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     put:
       operationId: putAlertSettings
+      x-service-access: role
       summary: Turn alert types on or off and move their thresholds (04-T8)
       description: >-
         Administrators only (`alert_config.manage`). Between 1 and 64 changes, each `{type, enabled?, threshold?}`;
@@ -5752,6 +5929,7 @@ paths:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
     get:
       operationId: listNotificationChannels
+      x-service-access: role
       x-bounded-list: "At most 20 channels per organization (a trigger of the database holds the limit), so the answer is one page and `next_cursor` is always null."
       summary: The notification channels of an organization (04-T9)
       description: >-
@@ -5774,6 +5952,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     post:
       operationId: createNotificationChannel
+      x-service-access: role
       summary: Create a notification channel (04-T9)
       description: >-
         Administrators only. `schema` is `tarantula.channel/v1`; an unknown key is refused. The name is unique without
@@ -5816,6 +5995,7 @@ paths:
       - { name: channelId, in: path, required: true, schema: { type: string } }
     get:
       operationId: getNotificationChannel
+      x-service-access: role
       summary: One notification channel (04-T9)
       description: >-
         Administrators only. A channel of another organization is `404`, exactly as one that does not exist. The
@@ -5836,6 +6016,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     put:
       operationId: replaceNotificationChannel
+      x-service-access: role
       summary: Replace a notification channel (04-T9)
       description: >-
         Administrators only. The whole document, as in the creation; the kind never changes (`400 kind immutable`).
@@ -5868,6 +6049,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     delete:
       operationId: deleteNotificationChannel
+      x-service-access: role
       summary: Delete a notification channel (04-T9)
       description: >-
         Administrators only. A channel that a rule still sends to is `409 channel_in_use`. Its deliveries go with it.
@@ -5892,6 +6074,7 @@ paths:
       - { name: channelId, in: path, required: true, schema: { type: string } }
     post:
       operationId: testNotificationChannel
+      x-service-access: role
       x-idempotent-by-nature: "A test sends an identified `test` message and changes no stored state except the counter of the limit (6 a minute per organization), so a replay is a new test by design and the limit, not a stored key, is what contains it."
       summary: Send a test message through a channel (04-T9)
       description: >-
@@ -5927,6 +6110,7 @@ paths:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
     get:
       operationId: listNotificationRules
+      x-service-access: role
       x-bounded-list: "At most 100 rules per organization (checked at creation), so the answer is one page and `next_cursor` is always null."
       summary: The notification rules of an organization (04-T9)
       description: >-
@@ -5948,6 +6132,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     post:
       operationId: createNotificationRule
+      x-service-access: role
       summary: Create a notification rule (04-T9)
       description: >-
         Administrators only. A channel of another organization is `404`; an unknown alert type is `400`; the name is
@@ -5982,6 +6167,7 @@ paths:
       - { name: ruleId, in: path, required: true, schema: { type: string } }
     put:
       operationId: replaceNotificationRule
+      x-service-access: role
       summary: Replace a notification rule (04-T9)
       description: >-
         Administrators only. The whole document. `If-Match` is the revision read (`412` stale, `428` without it).
@@ -6014,6 +6200,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     delete:
       operationId: deleteNotificationRule
+      x-service-access: role
       summary: Delete a notification rule (04-T9)
       description: Administrators only. `If-Match` is the revision read. Audit `notification_rule.deleted`.
       security: [{ bearerAuth: [] }]
@@ -6034,6 +6221,7 @@ paths:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
     get:
       operationId: listNotificationDeliveries
+      x-service-access: role
       summary: The deliveries of the notifications, newest first (04-T9)
       description: >-
         Administrators only. `state` is `pending`, `sending`, `retry`, `delivered`, `dead` (8 attempts or 24 hours,
@@ -6069,6 +6257,7 @@ paths:
       - { name: deliveryId, in: path, required: true, schema: { type: string } }
     post:
       operationId: retryNotificationDelivery
+      x-service-access: role
       summary: Resend a dead delivery (04-T9)
       description: >-
         Administrators only. Only a `dead` delivery, and one at a time (`409 delivery_not_dead` otherwise). A dead
@@ -6095,6 +6284,7 @@ paths:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
     get:
       operationId: listNotifications
+      x-service-access: denied
       summary: The bell, the notifications of the caller, newest first (04-T10)
       description: >-
         Every member (`notification.read`; readers too) but ALWAYS only the caller's OWN rows: the row level security of
@@ -6131,6 +6321,7 @@ paths:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
     get:
       operationId: getUnreadNotificationCount
+      x-service-access: denied
       summary: The unread notifications of the caller by severity (04-T10)
       description: >-
         Every member (`notification.read`), the caller's own rows only. `unread` counts the unread rows by severity and
@@ -6154,6 +6345,7 @@ paths:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
     post:
       operationId: readAllNotifications
+      x-service-access: denied
       x-idempotent-by-nature: "Marking as read is idempotent: a row that is already read is left as it was (a read one never goes back), so a repeated call marks nothing more."
       summary: Mark the caller's unread notifications as read (04-T10)
       description: >-
@@ -6184,6 +6376,7 @@ paths:
       - { name: notificationId, in: path, required: true, schema: { type: string } }
     post:
       operationId: readNotification
+      x-service-access: denied
       x-idempotent-by-nature: "Marking as read is idempotent: a row that is already read is returned as it was (a read one never goes back), so a repeated call changes nothing."
       summary: Mark one notification of the caller as read (04-T10)
       description: >-
@@ -6205,6 +6398,7 @@ paths:
   /notification-destinations:
     get:
       operationId: listNotificationDestinations
+      x-service-access: denied
       x-bounded-list: "At most 200 entries in the installation's list (checked at creation), so the answer is one page and `next_cursor` is always null."
       summary: The hosts a webhook may reach, for the whole installation (04-T9, P-43)
       description: >-
@@ -6223,6 +6417,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     post:
       operationId: createNotificationDestination
+      x-service-access: denied
       x-idempotent-by-nature: "The pair (host, port) is unique: a repeated call answers `409 destination_exists` and changes nothing, so a stored Idempotency-Key would add nothing."
       summary: Add a host to the list of destinations (04-T9, P-43)
       description: >-
@@ -6258,6 +6453,7 @@ paths:
       - { name: destinationId, in: path, required: true, schema: { type: string } }
     put:
       operationId: replaceNotificationDestination
+      x-service-access: denied
       x-idempotent-by-nature: "`If-Match` names the revision, so a replay of a change that was applied answers `412` and changes nothing."
       summary: Replace an entry of the list of destinations (04-T9)
       description: >-
@@ -6290,6 +6486,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     delete:
       operationId: deleteNotificationDestination
+      x-service-access: denied
       x-idempotent-by-nature: "`If-Match` names the revision, so a replay of a delete that was applied answers `404` and changes nothing."
       summary: Remove an entry from the list of destinations (04-T9)
       description: >-
@@ -6313,6 +6510,7 @@ paths:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
     post:
       operationId: previewChange
+      x-service-access: role
       summary: The preview of new steps on an asset (04-T5)
       description: >-
         `change.apply` with a grant that covers the asset (every role, the administrators included: DEC-126 #4). The
@@ -6347,6 +6545,7 @@ paths:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
     get:
       operationId: listChanges
+      x-service-access: role
       summary: The changes of the organization (04-T5)
       description: >-
         `change.read` (every member). A page by keyset cursor, newest first; filters `state`, `asset`, `origin`,
@@ -6373,6 +6572,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     post:
       operationId: createChange
+      x-service-access: role
       summary: Request a manual change from a saved preview (04-T5)
       description: >-
         `change.apply` with a grant over the asset of the preview. The preview must be the caller's, unexpired and
@@ -6406,6 +6606,7 @@ paths:
       - { name: changeId, in: path, required: true, schema: { type: string } }
     get:
       operationId: getChange
+      x-service-access: role
       summary: A change with its steps, commands and history (04-T5)
       description: >-
         `change.read`. The steps with the commands the model renders (no secret exists in them), the immutable list
@@ -6431,6 +6632,7 @@ paths:
       - { name: changeId, in: path, required: true, schema: { type: string } }
     post:
       operationId: previewExistingChange
+      x-service-access: role
       summary: A new preview of the frozen steps of a requested change (04-T5)
       description: >-
         `change.apply` with a grant over the asset. Only for a change in `requested` (the one the system asked for
@@ -6457,6 +6659,7 @@ paths:
       - { name: changeId, in: path, required: true, schema: { type: string } }
     post:
       operationId: confirmChange
+      x-service-access: denied
       summary: Confirm a change (the accept, 04-T5)
       description: >-
         `change.apply` with a grant over the asset, decided again under the lock of the asset and held until commit
@@ -6504,6 +6707,7 @@ paths:
       - { name: changeId, in: path, required: true, schema: { type: string } }
     post:
       operationId: cancelChange
+      x-service-access: role
       summary: Cancel a change that has not started (04-T5)
       description: >-
         The requester while they still hold the grant, or `change.manage`. `requested`, `authorized` and a `prepared`
@@ -6538,6 +6742,7 @@ paths:
       - { name: changeId, in: path, required: true, schema: { type: string } }
     post:
       operationId: resolveChange
+      x-service-access: denied
       summary: Decide an uncertain change (04-T5)
       description: >-
         `change.manage` (administrators) with a fresh TOTP code (always; the lock of wrong codes applies). Only an
@@ -6576,6 +6781,7 @@ paths:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
     get:
       operationId: listChangeCycleBlocks
+      x-service-access: role
       summary: The rules blocked by the cycle of corrections (04-T5)
       description: >-
         `change.read`. The blocks raised when the 4th non-manual change of a rule on an asset in 24 running hours did
@@ -6601,6 +6807,7 @@ paths:
       - { name: blockId, in: path, required: true, schema: { type: string } }
     post:
       operationId: releaseChangeCycleBlock
+      x-service-access: role
       summary: Release the block of a correction cycle (04-T5)
       description: >-
         `automation.manage` (the organization administrator; the act is enough and is audited, DEC-130 #2). The
@@ -6638,6 +6845,7 @@ paths:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
     get:
       operationId: getChangeSettings
+      x-service-access: role
       summary: The settings of writing to equipment (04-T5)
       description: >-
         `write_policy.manage` (administrators). `totp_required` is ON by default (P-42): confirming a change that
@@ -6658,6 +6866,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     put:
       operationId: putChangeSettings
+      x-service-access: denied
       summary: Turn the TOTP of the confirmation on or off (04-T5)
       description: >-
         `write_policy.manage`. Turning it OFF needs a fresh TOTP code (the lock of wrong codes applies) and is
@@ -6694,6 +6903,7 @@ paths:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
     get:
       operationId: getWritePolicy
+      x-service-access: role
       summary: The policy of writing to equipment and its ceilings of validity (04-T7)
       description: >-
         `write_policy.manage` (administrators). Writing while the SERVER is out of reach is OFF by default (DEC-020).
@@ -6718,6 +6928,7 @@ paths:
         '503': { $ref: '#/components/responses/Problem' }
     put:
       operationId: putWritePolicy
+      x-service-access: denied
       summary: Set the policy of writing offline and the ceilings (04-T7)
       description: >-
         `write_policy.manage`. Replaces the document; `ceilings` is required (a body without it never resets the
@@ -6759,6 +6970,7 @@ paths:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
     get:
       operationId: listWriteAuthorizations
+      x-service-access: role
       summary: The authorizations of write issued by the SERVER (04-T7)
       description: >-
         `change.read` (every member). A page by keyset cursor, newest first; filters `change` and `state`. The signed
@@ -6788,6 +7000,7 @@ paths:
       - { name: authorizationId, in: path, required: true, schema: { type: string, pattern: '^[0-9a-f]{32}$' } }
     get:
       operationId: getWriteAuthorization
+      x-service-access: role
       summary: One authorization of write (04-T7)
       description: >-
         `change.read`. The id is the one the AGENT reports; one that is not of this organization is `404`.
@@ -6811,6 +7024,7 @@ paths:
       - { name: authorizationId, in: path, required: true, schema: { type: string, pattern: '^[0-9a-f]{32}$' } }
     post:
       operationId: revokeWriteAuthorization
+      x-service-access: role
       summary: Revoke an authorization that was not used (04-T7)
       description: >-
         `change.manage` (administrators). Revoking is cancelling the change that carries the authorization (the
@@ -6838,6 +7052,313 @@ paths:
         '409': { $ref: '#/components/responses/Problem' }
         '412': { $ref: '#/components/responses/Problem' }
         '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/service-accounts:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listServiceAccounts
+      x-service-access: denied
+      summary: List the service accounts of an organization (administrators)
+      description: >-
+        `service_account.read` (organization and global administrators; operators, readers and service tokens get
+        `403`). Ordered by lower(name), id with a keyset cursor; `q` is a literal case-insensitive substring of the
+        name; `state` is `active`, `dormant` (the owner no longer administers the organization: every token of the
+        account answers `401`) or `revoked`. A global administrator reading without a vinculo leaves
+        `service_account.listed` (DEC-105). The value of a token is never listed.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
+        - { name: state, in: query, required: false, schema: { type: string, enum: [active, dormant, revoked] } }
+        - { name: q, in: query, required: false, schema: { type: string, maxLength: 120 } }
+      responses:
+        '200':
+          description: Service accounts and optional next-page cursor.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ServiceAccountPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: createServiceAccount
+      x-service-access: denied
+      summary: Create a service account (administrator with a vinculo)
+      description: >-
+        `service_account.manage`. The account belongs to the organization and to the administrator that creates it (the
+        owner); its tokens act as that administrator, restricted to the `role` (`reader` or `operator`, never an
+        administrator, immutable) and to the `scopes` (capabilities a token may have, `GET /roles` marks them with
+        `service_eligible`; 1 to 40, no repeat). A scope that depends on a grant (`collection.run`, `change.apply`) needs
+        the creator to hold an active grant of that kind now (`422 scope_exceeds_owner`); a scope the role does not allow
+        is `422 scope_exceeds_role`. `409 service_account_name_exists`, `409 service_account_limit_reached` (50 active
+        per organization, provisional); a global administrator without a vinculo of its own gets `403 membership_required`.
+        The account has no token: issuing one is the next step.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ServiceAccountInput' }
+      responses:
+        '201':
+          description: Service account created; a replay of the same key and content returns the same account.
+          headers:
+            ETag: { schema: { type: string, example: '"1"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ServiceAccount' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/service-accounts/{serviceAccountId}:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: serviceAccountId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getServiceAccount
+      x-service-access: denied
+      summary: Read one service account
+      description: >-
+        `service_account.read`. An account of another organization is `404`.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The service account.
+          headers:
+            ETag: { schema: { type: string, example: '"2"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ServiceAccount' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    patch:
+      operationId: updateServiceAccount
+      x-service-access: denied
+      summary: Rename a service account, describe it or REDUCE its scopes
+      description: >-
+        `service_account.manage`. The scopes only shrink (the effect is immediate on every token of the account):
+        widening is `422 scope_not_narrower` (make a new account). The role and the owner never change here (adopt).
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ServiceAccountPatch' }
+      responses:
+        '200':
+          description: Service account updated; the revision is incremented.
+          headers:
+            ETag: { schema: { type: string, example: '"3"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ServiceAccount' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    delete:
+      operationId: revokeServiceAccount
+      x-service-access: denied
+      x-idempotent-by-nature: "Revoking is final: a repetition finds the account already revoked and answers 200 with it, writing no new event."
+      summary: Revoke a service account and every token of it
+      description: >-
+        `service_account.manage`. The account and ALL its tokens are revoked in the same transaction; the next request
+        of any of them is `401`. A revoked account is final.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IfMatch' }
+      responses:
+        '200':
+          description: The revoked service account.
+          headers:
+            ETag: { schema: { type: string, example: '"4"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ServiceAccount' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/service-accounts/{serviceAccountId}/adopt:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: serviceAccountId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: adoptServiceAccount
+      x-service-access: denied
+      summary: Become the owner of a service account
+      description: >-
+        `service_account.manage`, an administrator with a vinculo of its own, with a fresh TOTP code of the person
+        (a human session; the same lock as confirming a change: `429 reauthentication_locked`, and the right code is
+        accepted again once it ends). The person becomes the owner; EVERY token of the account is revoked (a new owner
+        issues new ones) and the scopes that depend on a grant are judged against the grants of the new owner
+        (`422 scope_exceeds_owner`). `409 already_owner` when the person already owns it. The replay of an accepted
+        request comes before the code is judged.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ServiceAccountAdopt' }
+      responses:
+        '200':
+          description: The adopted service account (its tokens are revoked).
+          headers:
+            ETag: { schema: { type: string, example: '"5"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ServiceAccount' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '429': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/service-accounts/{serviceAccountId}/tokens:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: serviceAccountId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listServiceAccountTokens
+      x-service-access: denied
+      summary: List the tokens of a service account (metadata only)
+      description: >-
+        `service_account.read`. Newest first, keyset cursor. `hint` is the last four hexadecimal digits of the token:
+        enough to recognize it, never to rebuild it. NEVER the value.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
+      responses:
+        '200':
+          description: Tokens and optional next-page cursor.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ServiceTokenPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: issueServiceAccountToken
+      x-service-access: denied
+      summary: Issue a token (the only response that carries its value)
+      description: >-
+        `service_account.manage`, the OWNER of the account (a token acts as the owner: another administrator adopts the
+        account first, `403 service_account_owner_required`), with a fresh TOTP code of the person (a human session;
+        `429 reauthentication_locked`). The value (`tsa_` and 64 hexadecimal digits) is in this response ONLY, with
+        `Cache-Control: no-store`; the SERVER keeps its SHA-256. Repeating the request (same key and body) answers `200`
+        with `token: null` and issues nothing: if the value is lost, revoke the token and issue another. Validity is
+        mandatory, 3600 to 7776000 seconds, default 2592000 (30 days), no renewal (a new token is a new issue); at most
+        2 active tokens per account (`409 token_limit_reached`) and 10 issues per hour per organization
+        (`429 issuance_rate_limited`), all provisional. A revoked account is `409 service_account_revoked`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ServiceTokenIssue' }
+      responses:
+        '200':
+          description: A repetition of an accepted issue; `token` is null, the metadata is the same.
+          headers:
+            Cache-Control: { schema: { type: string, example: no-store } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ServiceTokenIssued' }
+        '201':
+          description: Token issued; `token` is the value, shown only now.
+          headers:
+            Cache-Control: { schema: { type: string, example: no-store } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ServiceTokenIssued' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '429': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/service-accounts/{serviceAccountId}/tokens/{tokenId}:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: serviceAccountId, in: path, required: true, schema: { type: string } }
+      - { name: tokenId, in: path, required: true, schema: { type: string } }
+    delete:
+      operationId: revokeServiceAccountToken
+      x-service-access: denied
+      x-idempotent-by-nature: "Revoking is final: a repetition finds the token already revoked and answers 200 with it, writing no new event."
+      summary: Revoke one token
+      description: >-
+        `service_account.manage`. The next request with the token is `401`. A token of another account or organization is
+        `404`.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The revoked token (metadata).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ServiceToken' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /auth/service-token:
+    get:
+      operationId: getOwnServiceToken
+      x-service-access: self
+      summary: What the service token that makes this call is
+      description: >-
+        Only a service token calls it (a session is `403 service_token_required`): the account, the organization, the
+        role, the scopes, the hint and the validity of the token. `tarantula whoami` and `doctor` use it. Never the value.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The token that authenticated the call.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OwnServiceToken' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
 components:
   parameters:
@@ -6897,6 +7418,11 @@ components:
     bearerAuth:
       type: http
       scheme: bearer
+      description: >-
+        A session (64 hexadecimal digits, from POST /auth/login) or a service token (`tsa_` and 64 hexadecimal digits, from
+        POST .../service-accounts/{id}/tokens). Every operation declares `x-service-access`: `role` (a token reaches it and
+        the account role, the scopes and the owner decide), `denied` (closed to a token: `403 service_token_not_allowed`) or
+        `self` (only a token, `GET /auth/service-token`).
   schemas:
     StatusSchedule:
       type: object
@@ -7074,7 +7600,7 @@ components:
         next_cursor: { type: [string, 'null'] }
     Permission:
       type: object
-      required: [id, label, access, audited]
+      required: [id, label, access, audited, service_eligible]
       properties:
         id: { type: string, examples: [asset.read] }
         label: { type: string, description: 'pt-BR text for screens and the CLI.' }
@@ -7083,6 +7609,7 @@ components:
           enum: [allowed, grant_required]
           description: '`grant_required`: only with an explicit grant of scope and validity (DEC-074/075).'
         audited: { type: boolean, description: 'Use across organizations is audited (global administrator, DEC-060).' }
+        service_eligible: { type: boolean, description: 'A service token may be scoped to it (06-T2); the clients build the choice of scopes from this flag. Eligible does not mean granted: the account role and the grants of the owner still decide.' }
     Role:
       type: object
       required: [id, name, description, scope, assignable, permissions]
@@ -7098,6 +7625,109 @@ components:
       required: [data]
       properties:
         data: { type: array, items: { $ref: '#/components/schemas/Role' } }
+    ServiceAccount:
+      type: object
+      required: [id, name, description, role, scopes, state, owner, active_tokens, revision, created_at_unix_seconds, updated_at_unix_seconds, revoked_at_unix_seconds]
+      properties:
+        id: { type: string }
+        name: { type: string, minLength: 1, maxLength: 120 }
+        description: { type: string, maxLength: 500 }
+        role: { type: string, enum: [reader, operator] }
+        scopes: { type: array, minItems: 1, maxItems: 40, items: { type: string, description: 'A capability a token may have (`service_eligible` in GET /roles), for example asset.read.' } }
+        state: { type: string, enum: [active, dormant, revoked], description: '`dormant`: the owner no longer administers the organization (suspended, link revoked or role lowered); every token answers 401 until the same owner returns or an administrator adopts the account.' }
+        owner:
+          type: object
+          required: [id, username]
+          properties:
+            id: { type: string }
+            username: { type: [string, 'null'] }
+        active_tokens: { type: integer, minimum: 0, maximum: 2 }
+        revision: { type: integer, minimum: 1 }
+        created_at_unix_seconds: { type: integer }
+        updated_at_unix_seconds: { type: integer }
+        revoked_at_unix_seconds: { type: [integer, 'null'] }
+    ServiceAccountPage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/ServiceAccount' } }
+        next_cursor: { type: [string, 'null'] }
+    ServiceAccountInput:
+      type: object
+      additionalProperties: false
+      required: [name, role, scopes]
+      properties:
+        name: { type: string, minLength: 1, maxLength: 120 }
+        description: { type: [string, 'null'], maxLength: 500 }
+        role: { type: string, enum: [reader, operator] }
+        scopes: { type: array, minItems: 1, maxItems: 40, items: { type: string } }
+    ServiceAccountPatch:
+      type: object
+      additionalProperties: false
+      properties:
+        name: { type: string, minLength: 1, maxLength: 120 }
+        description: { type: string, maxLength: 500 }
+        scopes: { type: array, minItems: 1, maxItems: 40, items: { type: string }, description: 'Only a subset of the current scopes (`422 scope_not_narrower` otherwise).' }
+    ServiceAccountAdopt:
+      type: object
+      additionalProperties: false
+      required: [totp_code]
+      properties:
+        totp_code: { type: string, pattern: '^\d{6}$' }
+    ServiceToken:
+      type: object
+      required: [id, service_account_id, hint, label, state, created_at_unix_seconds, expires_at_unix_seconds, last_used_at_unix_seconds, revoked_at_unix_seconds]
+      properties:
+        id: { type: string }
+        service_account_id: { type: string }
+        hint: { type: string, pattern: '^[0-9a-f]{4}$', description: 'The last four hexadecimal digits of the token.' }
+        label: { type: string, maxLength: 80 }
+        state: { type: string, enum: [active, expired, revoked] }
+        created_at_unix_seconds: { type: integer }
+        expires_at_unix_seconds: { type: integer }
+        last_used_at_unix_seconds: { type: [integer, 'null'], description: 'At most once a minute.' }
+        revoked_at_unix_seconds: { type: [integer, 'null'] }
+    ServiceTokenPage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/ServiceToken' } }
+        next_cursor: { type: [string, 'null'] }
+    ServiceTokenIssue:
+      type: object
+      additionalProperties: false
+      required: [totp_code]
+      properties:
+        label: { type: [string, 'null'], maxLength: 80 }
+        expires_in_seconds: { type: integer, minimum: 3600, maximum: 7776000, default: 2592000 }
+        totp_code: { type: string, pattern: '^\d{6}$' }
+    ServiceTokenIssued:
+      type: object
+      required: [id, service_account_id, hint, label, state, created_at_unix_seconds, expires_at_unix_seconds, last_used_at_unix_seconds, revoked_at_unix_seconds, token]
+      properties:
+        id: { type: string }
+        service_account_id: { type: string }
+        hint: { type: string, pattern: '^[0-9a-f]{4}$' }
+        label: { type: string, maxLength: 80 }
+        state: { type: string, enum: [active, expired, revoked] }
+        created_at_unix_seconds: { type: integer }
+        expires_at_unix_seconds: { type: integer }
+        last_used_at_unix_seconds: { type: [integer, 'null'] }
+        revoked_at_unix_seconds: { type: [integer, 'null'] }
+        token: { type: [string, 'null'], minLength: 68, maxLength: 68, pattern: '^tsa_[0-9a-f]{64}$', description: 'The value of the token, in the 201 that issues it and NEVER again (`null` in the 200 of a repetition).' }
+    OwnServiceToken:
+      type: object
+      required: [service_account_id, name, organization_id, role, scopes, token_id, hint, expires_at_unix_seconds, owner_state]
+      properties:
+        service_account_id: { type: string }
+        name: { type: string }
+        organization_id: { type: string }
+        role: { type: string, enum: [reader, operator] }
+        scopes: { type: array, items: { type: string } }
+        token_id: { type: string }
+        hint: { type: string, pattern: '^[0-9a-f]{4}$' }
+        expires_at_unix_seconds: { type: integer }
+        owner_state: { type: string, enum: [active], description: 'A token whose owner no longer administers the organization does not authenticate (401), so a token that answers is always `active`.' }
     LocalRole:
       type: string
       enum: [organization_administrator, operator, reader]
