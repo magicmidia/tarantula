@@ -640,3 +640,86 @@ async fn the_credential_of_a_scope_has_a_purpose_of_its_own_and_is_never_a_colle
         (StatusCode::CONFLICT, Some("credential_in_use"))
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// REV2 (review of the Senior)
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn an_agent_serves_sixteen_scopes_that_are_not_removed_and_the_seventeenth_is_refused_never_cut()
+ {
+    let Some(s) = scene().await else { return };
+    let scope =
+        |index: usize| s.scope_body(&format!("cap-{index}"), &[&format!("10.90.{index}.0/24")]);
+    let mut first = String::new();
+    for index in 0..16 {
+        let created = s.scope_with(scope(index)).await;
+        if index == 0 {
+            first = created["id"].as_str().unwrap().to_owned();
+        }
+    }
+    // The 17th: a stable code, nothing written.
+    let (status, _, answer) = s.post(&s.admin.token, "discovery-scopes", scope(16)).await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("too_many_entries")),
+        "{answer}"
+    );
+    // The database refuses it too, to its owner (the API is not the only door).
+    let mut tx = s.env.owner_as(&s.admin.id).await;
+    let id: String = sqlx::query_scalar(
+        "INSERT INTO tarantula.discovery_scopes(organization_id,created_by) VALUES ($1,$2) RETURNING id",
+    )
+    .bind(&s.org)
+    .bind(&s.admin.id)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("scope row");
+    let error = sqlx::query("INSERT INTO tarantula.discovery_scope_revisions(organization_id,scope_id,revision,state,name,agent_instance_id,allow,protocols,max_hosts,rate_hosts_per_second,concurrency,changed_by) VALUES ($1,$2,1,'enabled','cap-owner',$3,ARRAY['10.91.0.0/24']::cidr[],ARRAY['icmp'],256,10,16,$4)")
+        .bind(&s.org)
+        .bind(&id)
+        .bind(&s.agent)
+        .bind(&s.admin.id)
+        .execute(&mut *tx)
+        .await
+        .expect_err("the 17th");
+    assert_eq!(discovery_support::code_of(&error).as_deref(), Some("PTA46"));
+    drop(tx);
+    // The controls. Revising a scope at the cap is not a 17th (the scope does not count against itself)...
+    let (_, _, current) = s
+        .get(&s.admin.token, &format!("discovery-scopes/{first}"))
+        .await;
+    let (status, _, body) = s
+        .send(
+            "PUT",
+            &format!("discovery-scopes/{first}"),
+            &s.admin.token,
+            &[("If-Match", "\"1\"")],
+            scope(0),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{current} {body}");
+    // ...another AGENT has its own sixteen...
+    let other = s.second_agent().await;
+    let mut body = scope(17);
+    body["agent_id"] = json!(hex(&other));
+    s.scope_with(body).await;
+    // ...and a removed scope is a tombstone that frees its place.
+    let (status, _, body) = s
+        .send(
+            "DELETE",
+            &format!("discovery-scopes/{first}"),
+            &s.admin.token,
+            &[("If-Match", "\"2\"")],
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    s.scope_with(scope(16)).await;
+    let (status, _, answer) = s.post(&s.admin.token, "discovery-scopes", scope(18)).await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("too_many_entries")),
+        "full again: {answer}"
+    );
+}

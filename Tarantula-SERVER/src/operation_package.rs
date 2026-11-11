@@ -665,11 +665,15 @@ impl Snapshot {
             discovery_scopes: self.discovery_scopes,
             terminal_read_credentials: Vec::new(),
         };
-        // `check_ond05_sections` is the AGENT's own check too: a scope that fails it (it cannot, the database holds
-        // the same rules) leaves the discovery sections OUT, fail closed, and the rest of the package stays valid.
-        if let Err(field) = tarantula_contracts::operation_package::check_ond05_sections(&body) {
-            eprintln!("operation package: discovery scopes left out ({field})");
-            body.discovery_scopes.clear();
+        // `check_ond05_sections` is the AGENT's own check too, and the contract is "a section that fails it refuses
+        // the whole package: nothing is cut in silence". A scope that fails it cannot exist (the database holds the
+        // same rules: 16 scopes that are not removed per AGENT, IPv4 private ranges...), so reaching here is a defect
+        // that must be SEEN: the package is not issued and `record_operation_package_too_large` leaves the trace.
+        if tarantula_contracts::operation_package::check_ond05_sections(&body).is_err() {
+            return Err(SizeError::TooLarge {
+                kind: "items",
+                body_bytes: 0,
+            });
         }
         let mut bytes = encode_body(&body);
         if bytes.len() > MAX_BODY_BYTES

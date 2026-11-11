@@ -108,6 +108,21 @@ fn body(payload: &[u8]) -> Result<&[u8], &'static str> {
     payload.strip_prefix(PAYLOAD_PREFIX).ok_or("prefix")
 }
 
+/// Caractere que nao pode chegar a uma tela nem a um log (S2-8): controle (Cc), os de formato (Cf: marcas e
+/// sobreposicoes bidirecionais como U+202E e U+061C, largura zero, BOM, hifen opcional, tags) e os separadores de
+/// linha e de paragrafo (U+2028/U+2029, categorias Zl/Zp). Lista das faixas da categoria Cf do Unicode 16, sem
+/// dependencia nova.
+pub fn unsafe_char(character: char) -> bool {
+    character.is_control()
+        || matches!(
+            u32::from(character),
+            0x00AD | 0x0600..=0x0605 | 0x061C | 0x06DD | 0x070F | 0x0890..=0x0891 | 0x08E2 | 0x180E
+                | 0x200B..=0x200F | 0x2028..=0x202E | 0x2060..=0x2064 | 0x2066..=0x206F
+                | 0xFEFF | 0xFFF9..=0xFFFB | 0x110BD | 0x110CD | 0x13430..=0x1343F
+                | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A | 0xE0001 | 0xE0020..=0xE007F
+        )
+}
+
 /// Texto de evidencia: acima do teto (em bytes, ANTES de remover) o lote e recusado; depois, todo caractere de
 /// controle sai e o campo conta em `sanitized`.
 fn text(
@@ -122,8 +137,8 @@ fn text(
     if text.len() > maximum {
         return Err(field);
     }
-    if text.chars().any(char::is_control) {
-        text.retain(|character| !character.is_control());
+    if text.chars().any(unsafe_char) {
+        text.retain(|character| !unsafe_char(character));
         *sanitized += 1;
     }
     if text.is_empty() {
@@ -306,6 +321,36 @@ mod tests {
         );
         // Two text fields had controls; the serial (a space is not a control) did not.
         assert_eq!(parsed.sanitized_fields, 2);
+    }
+
+    #[test]
+    fn format_characters_that_disguise_text_are_removed_and_counted_too() {
+        // Bidi override (U+202E), Arabic letter mark (U+061C), zero width (U+200B), BOM (U+FEFF), line and paragraph
+        // separators (U+2028/2029): none of them is a control (Cc), all of them reach a screen unseen.
+        for (name, character) in [
+            ("bidi override", "\\u202e"),
+            ("arabic letter mark", "\\u061c"),
+            ("zero width space", "\\u200b"),
+            ("byte order mark", "\\ufeff"),
+            ("line separator", "\\u2028"),
+            ("paragraph separator", "\\u2029"),
+        ] {
+            let parsed = parse_batch(&with_text("ssh_banner", &format!("SSH{character}-2.0")))
+                .unwrap_or_else(|field| panic!("{name}: refused ({field})"));
+            assert_eq!(
+                parsed.hosts[0].ssh_banner.as_deref(),
+                Some("SSH-2.0"),
+                "{name}"
+            );
+            assert_eq!(parsed.sanitized_fields, 1, "{name}");
+        }
+        // The control: plain text, accents and a non-Latin script are kept and counted as clean.
+        let clean = parse_batch(&with_text("ssh_banner", "SSH-2.0-conexão-日本")).unwrap();
+        assert_eq!(
+            clean.hosts[0].ssh_banner.as_deref(),
+            Some("SSH-2.0-conexão-日本")
+        );
+        assert_eq!(clean.sanitized_fields, 0);
     }
 
     fn with_text(field: &str, value: &str) -> Vec<u8> {

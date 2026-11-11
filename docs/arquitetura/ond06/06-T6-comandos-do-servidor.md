@@ -121,4 +121,30 @@ Cada linha vira um item `{id, capability, status, detail_code, métricas}` no es
 6. **`role_peer_member` não tem teste** (exige papel de teste no cluster). A classificação do erro do `runtime_guard` depende do texto de suas mensagens (prefixo e a frase "é membro de"): se elas mudarem, o código cai em `role_privileged` (falha fechada, só perde precisão).
 7. **Armadilha de ativo:** o `doctor` não tem código que leia inventário; a prova cobre o endereço de ativo e de agenda. O S3 e o SMTP não puderam ser apontados à armadilha (a validação recusa loopback), então para eles vale a ausência de código de rede (só configuração).
 8. Limiares (espaço 10 %, 5 GiB e 1 GiB; relógio 2 s e 30 s; validade 30 dias; 5 s por destino) são **PROVISÓRIOS** (DEC-015, nada foi medido). A suíte leva cerca de 2 a 3 min, quase tudo em esperas de 5 s por destino.
-9. `migrate` (aplicar) continua imprimindo o erro da biblioteca em falha (`main.rs`, comportamento anterior, fora do escopo deste comando de leitura).
+9. (Corrigido em REV2) `migrate` (aplicar) imprimia o erro da biblioteca em falha; agora imprime só um código fixo.
+
+### Revisão do Sênior (REV2)
+
+Trilha `rv2`, 11/11/2026.
+
+**Corrigido:**
+
+1. **Não se declara pronto o que não foi provado.** `credentials.vault` (`read_only_no_registration_check`) passou de `ok` a `skipped`, e `agents.tls` (`certificate_not_parsable`) já era `skipped`; `readiness()` agora devolve `unknown` quando o grupo tem uma linha `skipped` cujo código **não** é `not_configured` (o que o doctor não leu, não o que falta configurar). Teste `a_line_the_doctor_cannot_prove_never_makes_its_group_ready`: com a chave de credenciais configurada o grupo `credentials` é `unknown`; sem ela, `disabled` (controle). O *golden* de `--offline` não mudou (a chave de credenciais não está no ambiente mínimo).
+2. **`migrate` puro** (`main.rs`, só o ponto de `migrate`): o erro cru da biblioteca virou código fixo do mesmo vocabulário de `migration_state` (`connection_failed`, `checksum_mismatch`, `dirty`, `missing_in_binary`, `migration_failed`, `migration_database_url_missing`) por `doctor::migrate_error_code`. O teste planta usuário, senha, banco e endereço (`CANARY`) na URL e exige `stopped: connection_failed` sem nenhum deles, nem "os error".
+3. O literal de quebra de linha partido em `doctor.rs` virou `"\n"`.
+
+**Mutações (3; quebrar, rodar a suíte `doctor`, restaurar, conferir por SHA-256):**
+
+| # | Mutação | Onde | Morta por |
+|---|---|---|---|
+| B1 | `readiness` ignora a linha `skipped` que não é `not_configured` (só o grupo todo `skipped` dá `unknown`) | `doctor.rs` | `a_line_the_doctor_cannot_prove_never_makes_its_group_ready` (o grupo `agents`: `package.signing` provada ao lado de `agents.tls` não lida) |
+| B2 | `credentials.vault` de volta a `ok` | `doctor.rs` | o mesmo teste (a linha e a prontidão `unknown`) |
+| B3 | `migrate` imprime o erro cru da biblioteca | `main.rs` | `migrate_refuses_everything_but_status_with_exit_2…` (o texto "pool timed out…" aparece no stderr) |
+
+As três **mortas**, arquivos restaurados e conferidos por SHA-256. A primeira versão do teste **não** matava B1 (o grupo `credentials` tem uma só linha, então `unknown` saía do ramo "tudo `skipped`"): o teste ganhou o grupo `agents`, em que a linha provada e a não provada convivem. O *golden* de `--offline` e o resto da suíte não mudaram.
+
+**Dívidas registradas (não corrigidas):**
+
+- `serve()` **não chama `server_config`**: a regra de loopback e a de independência de chaves existem duas vezes (em `serve()` e em `server_config`) e a equivalência só é provada por fixtures contra o binário real.
+- `role_peer_member` é classificado **por texto** da mensagem do `runtime_guard` (prefixo e a frase "é membro de"); se o texto mudar o código cai em `role_privileged` (falha fechada, perde precisão) e continua **sem teste** (exige papel de teste no cluster).
+- `agents.tls` com certificado real continua sem teste (só arquivo ausente e `external`).

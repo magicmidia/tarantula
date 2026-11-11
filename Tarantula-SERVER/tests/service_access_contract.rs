@@ -154,6 +154,12 @@ fn what_must_stay_closed_to_a_token_is_denied() {
         "listServiceAccountTokens",
         "issueServiceAccountToken",
         "revokeServiceAccountToken",
+        // 05-T2 review: a scope decides what the network may be probed with, an act of a person.
+        "createDiscoveryScope",
+        "updateDiscoveryScope",
+        "removeDiscoveryScope",
+        "createDiscoveryRun",
+        "registerDiscoveryCandidate",
     ];
     for id in denied_by_id {
         let operation = described

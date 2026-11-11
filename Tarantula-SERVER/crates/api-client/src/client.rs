@@ -27,7 +27,9 @@ use zeroize::Zeroizing;
 
 use crate::{
     config::{Config, MAX_PROBLEM_BYTES, Retry, Timeouts},
-    error::{ConfigError, Error, Malformed, Phase, Problem, TransportError, TransportKind},
+    error::{
+        ConfigError, Error, Malformed, Phase, Problem, TransportError, TransportKind, Unreadable,
+    },
     idempotency::{IdempotencyKey, Revision},
     operation::{API_INFO, Operation, Replay},
     page::{Accepted, Versioned},
@@ -153,6 +155,26 @@ enum Outcome {
     Stream(Reply),
 }
 
+/// What an answer that was read still needs to say if its body turns out unreadable: the operation changes
+/// something, and the key it carried.
+struct Applied {
+    mutates: bool,
+    key: Option<IdempotencyKey>,
+}
+
+/// An unreadable answer of a mutation the SERVER answered `2xx` is "applied, answer unreadable" (with the key and
+/// the status), never a plain contract error (a mutation that was applied must not look like one that was not).
+fn unreadable<T>(result: Result<T, Error>, applied: &Applied, status: u16) -> Result<T, Error> {
+    match result {
+        Err(Error::MalformedResponse(cause)) if applied.mutates => Err(Error::AppliedUnreadable {
+            key: applied.key.clone(),
+            status,
+            cause: Unreadable::Malformed(cause),
+        }),
+        other => other,
+    }
+}
+
 /// Why one attempt did not give an answer to return.
 enum Step {
     Transport(TransportError),
@@ -223,45 +245,51 @@ impl Client {
     // ---- typed answers -----------------------------------------------------------------------------
 
     pub(crate) async fn json<T: DeserializeOwned>(&self, call: Call<'_>) -> Result<T, Error> {
-        let (head, body) = self.buffered(call).await?;
-        parse_json(&head, &body)
+        let (head, body, applied) = self.buffered(call).await?;
+        unreadable(parse_json(&head, &body), &applied, head.status)
     }
 
     pub(crate) async fn versioned<T: DeserializeOwned>(
         &self,
         call: Call<'_>,
     ) -> Result<Versioned<T>, Error> {
-        let (head, body) = self.buffered(call).await?;
-        let value = parse_json(&head, &body)?;
-        let etag = head
-            .etag
-            .as_deref()
-            .ok_or(Error::MalformedResponse(Malformed::MissingRevision))
-            .and_then(|text| {
-                Revision::parse(text)
-                    .map_err(|_| Error::MalformedResponse(Malformed::MissingRevision))
-            })?;
-        Ok(Versioned { value, etag })
+        let (head, body, applied) = self.buffered(call).await?;
+        let read = || -> Result<Versioned<T>, Error> {
+            let value = parse_json(&head, &body)?;
+            let etag = head
+                .etag
+                .as_deref()
+                .ok_or(Error::MalformedResponse(Malformed::MissingRevision))
+                .and_then(|text| {
+                    Revision::parse(text)
+                        .map_err(|_| Error::MalformedResponse(Malformed::MissingRevision))
+                })?;
+            Ok(Versioned { value, etag })
+        };
+        unreadable(read(), &applied, head.status)
     }
 
     pub(crate) async fn accepted<T: DeserializeOwned>(
         &self,
         call: Call<'_>,
     ) -> Result<Accepted<T>, Error> {
-        let (head, body) = self.buffered(call).await?;
-        let receipt = parse_json(&head, &body)?;
-        let location = match head.location {
-            Some(text)
-                if text.starts_with('/')
-                    && text.len() <= 1024
-                    && !text.chars().any(char::is_control) =>
-            {
+        let (head, body, applied) = self.buffered(call).await?;
+        let read = || -> Result<Accepted<T>, Error> {
+            let receipt = parse_json(&head, &body)?;
+            let location = match head.location.clone() {
                 Some(text)
-            }
-            Some(_) => return Err(Error::MalformedResponse(Malformed::InvalidHeader)),
-            None => None,
+                    if text.starts_with('/')
+                        && text.len() <= 1024
+                        && !text.chars().any(char::is_control) =>
+                {
+                    Some(text)
+                }
+                Some(_) => return Err(Error::MalformedResponse(Malformed::InvalidHeader)),
+                None => None,
+            };
+            Ok(Accepted { receipt, location })
         };
-        Ok(Accepted { receipt, location })
+        unreadable(read(), &applied, head.status)
     }
 
     pub(crate) async fn nothing(&self, call: Call<'_>) -> Result<(), Error> {
@@ -270,25 +298,32 @@ impl Client {
 
     pub(crate) async fn open(&self, call: Call<'_>) -> Result<Download, Error> {
         match self.drive(call, true).await? {
-            Outcome::Stream(reply) => Ok(Download {
+            (Outcome::Stream(reply), _) => Ok(Download {
                 content_type: reply.head.content_type.clone(),
                 content_length: reply.head.content_length,
                 reply,
             }),
-            Outcome::Buffered(..) => Err(Error::InvalidInput("internal: a download was buffered")),
+            (Outcome::Buffered(..), _) => {
+                Err(Error::InvalidInput("internal: a download was buffered"))
+            }
         }
     }
 
-    async fn buffered(&self, call: Call<'_>) -> Result<(Head, Vec<u8>), Error> {
+    async fn buffered(&self, call: Call<'_>) -> Result<(Head, Vec<u8>, Applied), Error> {
+        let mutates = call.op.mutates();
         match self.drive(call, false).await? {
-            Outcome::Buffered(head, body) => Ok((head, body)),
-            Outcome::Stream(_) => Err(Error::InvalidInput("internal: an answer was streamed")),
+            (Outcome::Buffered(head, body), key) => Ok((head, body, Applied { mutates, key })),
+            (Outcome::Stream(_), _) => Err(Error::InvalidInput("internal: an answer was streamed")),
         }
     }
 
     // ---- sending and repeating ---------------------------------------------------------------------
 
-    async fn drive(&self, call: Call<'_>, stream: bool) -> Result<Outcome, Error> {
+    async fn drive(
+        &self,
+        call: Call<'_>,
+        stream: bool,
+    ) -> Result<(Outcome, Option<IdempotencyKey>), Error> {
         let op = call.op;
         let (prepared, key) = self.prepare(&call)?;
         let timeouts = self.inner.timeouts;
@@ -299,11 +334,20 @@ impl Client {
         };
         let retry = self.inner.retry;
         let mut attempt = 0;
+        // The first attempt of a mutation that may have reached the SERVER without an answer: from then on the
+        // outcome of the whole operation is unknown unless a `2xx` settles it.
+        let mut ambiguous: Option<TransportError> = None;
         loop {
-            match self.step(&prepared, deadline, idle, stream).await {
-                Ok(outcome) => return Ok(outcome),
-                Err(Step::Final(error)) => return Err(error),
+            match self
+                .step(&prepared, deadline, idle, stream, op.mutates())
+                .await
+            {
+                Ok(outcome) => return Ok((outcome, key)),
+                Err(Step::Final(error)) => return Err(settle(error, op, &key, ambiguous)),
                 Err(Step::Transport(failure)) => {
+                    if failure.request_may_have_been_sent && op.mutates() {
+                        ambiguous.get_or_insert(failure);
+                    }
                     let repeatable = if failure.request_may_have_been_sent {
                         op.replay() == Replay::Safe
                     } else {
@@ -320,13 +364,13 @@ impl Client {
                         attempt += 1;
                         continue;
                     }
-                    return Err(if failure.request_may_have_been_sent && op.mutates() {
-                        Error::OutcomeUnknown {
+                    return Err(match ambiguous {
+                        Some(cause) => Error::OutcomeUnknown {
                             key,
-                            cause: failure,
-                        }
-                    } else {
-                        Error::Transport(failure)
+                            cause,
+                            later: None,
+                        },
+                        None => Error::Transport(failure),
                     });
                 }
                 Err(Step::Again {
@@ -342,7 +386,7 @@ impl Client {
                         attempt += 1;
                         continue;
                     }
-                    return Err(error);
+                    return Err(settle(error, op, &key, ambiguous));
                 }
             }
         }
@@ -354,6 +398,7 @@ impl Client {
         deadline: Duration,
         idle: Option<Duration>,
         stream: bool,
+        mutates: bool,
     ) -> Result<Outcome, Step> {
         let reply = self
             .inner
@@ -370,10 +415,18 @@ impl Client {
                 return Ok(Outcome::Stream(reply));
             }
             let head = reply.head.clone();
-            let body = reply
-                .collect(self.inner.max_response_bytes)
-                .await
-                .map_err(Step::from_error)?;
+            let body = match reply.collect(self.inner.max_response_bytes).await {
+                Ok(body) => body,
+                // The SERVER answered `2xx`: the mutation was applied. The key is added by `settle`.
+                Err(Error::ResponseTooLarge { limit }) if mutates => {
+                    return Err(Step::Final(Error::AppliedUnreadable {
+                        key: None,
+                        status,
+                        cause: Unreadable::TooLarge { limit },
+                    }));
+                }
+                Err(other) => return Err(Step::from_error(other)),
+            };
             return Ok(Outcome::Buffered(head, body));
         }
         if !(400..600).contains(&status) {
@@ -496,6 +549,38 @@ impl Client {
             },
             key,
         ))
+    }
+}
+
+/// The final error of an operation. A mutation that had an ambiguous attempt and then got an answer that is not a
+/// `2xx` (a `412` or `409` that is the effect of the first attempt, a `429`/`503` out of repetitions, a proxy's
+/// error) is still `OutcomeUnknown`, with the key: nothing of what came later says whether the first attempt was
+/// applied. An applied-but-unreadable `2xx` gets its key here.
+fn settle(
+    error: Error,
+    op: &Operation,
+    key: &Option<IdempotencyKey>,
+    ambiguous: Option<TransportError>,
+) -> Error {
+    let later = match &error {
+        Error::Problem(problem) => Some(problem.status),
+        Error::UnexpectedStatus { status } | Error::Redirect { status } => Some(*status),
+        Error::AppliedUnreadable { status, cause, .. } => {
+            return Error::AppliedUnreadable {
+                key: key.clone(),
+                status: *status,
+                cause: *cause,
+            };
+        }
+        _ => return error,
+    };
+    match ambiguous {
+        Some(cause) if op.mutates() => Error::OutcomeUnknown {
+            key: key.clone(),
+            cause,
+            later,
+        },
+        _ => error,
     }
 }
 

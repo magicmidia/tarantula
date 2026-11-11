@@ -855,3 +855,304 @@ async fn ignore_and_restore_are_idempotent_and_never_touch_a_registered_candidat
         );
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// REV2 (review of the Senior)
+// ---------------------------------------------------------------------------------------------
+
+/// The actions the audit trail of the organization holds for this asset.
+async fn audit_of_asset(s: &Scene, asset: &str) -> Vec<(String, Value)> {
+    s.env
+        .audit(&s.org)
+        .await
+        .into_iter()
+        .filter(|(_, details)| details["asset_id"] == json!(asset))
+        .collect()
+}
+
+#[tokio::test]
+async fn link_goes_through_the_inventory_update_audited_and_only_to_an_asset_without_a_site_or_of_the_candidates_site()
+ {
+    let Some(s) = granted().await else { return };
+    let site_a = s.env.site(&s.org).await;
+    let site_b = s.env.site(&s.org).await;
+    let scope = snmp_scope(&s, Some(&site_a), "10.78.0.0/24").await;
+    let nosite_scope = snmp_scope(&s, None, "10.78.1.0/24").await;
+    let credential = credential_of(&s, &scope).await;
+    let nosite_credential = credential_of(&s, &nosite_scope).await;
+    // The same serial number names an asset of ANOTHER site: the strong rule ignores the site, so the candidate is
+    // `known`, and the link must still be refused (the same private range repeats between sites).
+    let other_site = s.asset_with(Some("S-B"), None, Some(&site_b)).await;
+    let same_site = s.asset_with(Some("S-A"), None, Some(&site_a)).await;
+    let without_site = s.asset_with(Some("S-N"), None, None).await;
+    s.observe(
+        &scope,
+        &["10.78.0.0/24"],
+        &evidence(
+            &credential,
+            vec![
+                with_serial("10.78.0.5", "S-B"),
+                with_serial("10.78.0.6", "S-A"),
+                with_serial("10.78.0.7", "S-N"),
+            ],
+        ),
+    )
+    .await;
+    let c = s.candidate("10.78.0.5").await;
+    assert_eq!(c["state"], "known", "{c}");
+    let (status, _, answer) = register(
+        &s,
+        &s.operator.token,
+        &c,
+        json!({"resolution": "link", "asset_id": other_site}),
+    )
+    .await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Some("asset_site_mismatch")
+        ),
+        "{answer}"
+    );
+    let (_, _, untouched) = s.get(&s.admin.token, &format!("assets/{other_site}")).await;
+    assert_eq!(
+        untouched["management_ip"],
+        Value::Null,
+        "the asset of another site was not touched"
+    );
+    // The controls: the asset of the candidate's own site, and an asset without a site, are linked.
+    let c = s.candidate("10.78.0.6").await;
+    let (status, _, linked) = register(
+        &s,
+        &s.operator.token,
+        &c,
+        json!({"resolution": "link", "asset_id": same_site}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{linked}");
+    assert_eq!(linked["filled"], json!(["management_ip"]));
+    let c = s.candidate("10.78.0.7").await;
+    let (status, _, linked) = register(
+        &s,
+        &s.operator.token,
+        &c,
+        json!({"resolution": "link", "asset_id": without_site}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{linked}");
+    // The update is the inventory's: audited as `asset.updated` (who, which revision, that it came from discovery).
+    let trail = audit_of_asset(&s, &same_site).await;
+    assert!(
+        trail
+            .iter()
+            .any(|(action, details)| action == "asset.updated"
+                && details["source"] == "discovery"
+                && details["revision"]
+                    .as_i64()
+                    .is_some_and(|revision| revision >= 2)),
+        "{trail:?}"
+    );
+    // A candidate of a scope WITHOUT a site does not link to an asset that has one.
+    let with_site = s.asset_with(Some("S-W"), None, Some(&site_a)).await;
+    s.observe(
+        &nosite_scope,
+        &["10.78.1.0/24"],
+        &evidence(&nosite_credential, vec![with_serial("10.78.1.5", "S-W")]),
+    )
+    .await;
+    let c = s.candidate("10.78.1.5").await;
+    assert_eq!(c["site_id"], Value::Null);
+    let (status, _, answer) = register(
+        &s,
+        &s.operator.token,
+        &c,
+        json!({"resolution": "link", "asset_id": with_site}),
+    )
+    .await;
+    assert_eq!(
+        (status, answer["code"].as_str()),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Some("asset_site_mismatch")
+        )
+    );
+}
+
+#[tokio::test]
+async fn creating_an_asset_from_a_candidate_is_audited_as_the_inventory_audits_a_creation() {
+    let Some(s) = granted().await else { return };
+    let scope = s.scope_id(&["10.78.2.0/24"]).await;
+    s.observe(&scope, &["10.78.2.0/24"], &hosts(vec![host("10.78.2.5")]))
+        .await;
+    let c = s.candidate("10.78.2.5").await;
+    let (status, _, created) = register(
+        &s,
+        &s.operator.token,
+        &c,
+        json!({"resolution": "create", "asset": {"hostname": format!("n{}.example.net", common::random_hex())}}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "{created}");
+    let asset = created["asset_id"].as_str().unwrap().to_owned();
+    let trail = audit_of_asset(&s, &asset).await;
+    assert!(
+        trail
+            .iter()
+            .any(|(action, details)| action == "asset.created" && details["source"] == "discovery"),
+        "{trail:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_detail_of_a_candidate_shows_an_operator_only_the_observations_of_the_sites_it_covers()
+{
+    let Some(s) = granted().await else { return };
+    let site_a = s.env.site(&s.org).await;
+    let site_b = s.env.site(&s.org).await;
+    // ONE AGENT serves two sites with the SAME range: one candidate row (organization, AGENT, IP), observed twice.
+    let mut body_a = s.scope_body("twin-a", &["10.79.0.0/24"]);
+    body_a["site_id"] = json!(site_a);
+    let scope_a = s.scope_with(body_a).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let mut body_b = s.scope_body("twin-b", &["10.79.0.0/24"]);
+    body_b["site_id"] = json!(site_b);
+    let scope_b = s.scope_with(body_b).await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let run_a = s
+        .observe(&scope_a, &["10.79.0.0/25"], &hosts(vec![host("10.79.0.5")]))
+        .await
+        .run_id;
+    s.observe(&scope_b, &["10.79.0.0/25"], &hosts(vec![host("10.79.0.5")]))
+        .await;
+    let c = s.candidate("10.79.0.5").await;
+    assert_eq!(
+        s.candidates().await.len(),
+        1,
+        "one candidate for the address"
+    );
+    let id = c["id"].as_str().unwrap();
+    // The control: an administrator sees both observations.
+    let (_, _, whole) = s
+        .get(&s.admin.token, &format!("discovery-candidates/{id}"))
+        .await;
+    assert_eq!(whole["observations"].as_array().map(Vec::len), Some(2));
+    // An operator holding the grant of site A only: the candidate is visible (one observation is of its site), the
+    // observation of site B is not.
+    let narrow = s
+        .env
+        .person("disc-narrow", Some((&s.org, "operator")))
+        .await;
+    s.grant(&narrow.id, GrantScope::Site(site_a), 3_600).await;
+    let (status, _, seen) = s
+        .get(&narrow.token, &format!("discovery-candidates/{id}"))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{seen}");
+    let observations = seen["observations"].as_array().expect("observations");
+    assert_eq!(observations.len(), 1, "{seen}");
+    assert_eq!(observations[0]["run_id"], json!(run_a));
+}
+
+#[tokio::test]
+async fn the_database_re_checks_a_registration_the_api_already_decided() {
+    let Some(s) = granted().await else { return };
+    let site_a = s.env.site(&s.org).await;
+    let site_b = s.env.site(&s.org).await;
+    let scope = snmp_scope(&s, Some(&site_a), "10.80.0.0/24").await;
+    let credential = credential_of(&s, &scope).await;
+    let matched = s.asset_with(Some("S-M"), None, Some(&site_a)).await;
+    let stranger = s.asset_with(Some("S-X"), None, Some(&site_a)).await;
+    let elsewhere = s.asset_with(Some("S-E"), None, Some(&site_b)).await;
+    let doomed = s.asset_with(Some("S-D"), None, Some(&site_a)).await;
+    s.observe(
+        &scope,
+        &["10.80.0.0/24"],
+        &evidence(
+            &credential,
+            vec![
+                with_serial("10.80.0.5", "S-M"),
+                with_serial("10.80.0.6", "S-E"),
+                with_serial("10.80.0.7", "S-D"),
+                with_serial("10.80.0.8", "S-FREE"),
+            ],
+        ),
+    )
+    .await;
+    let commit = |candidate: String, resolution: &'static str, asset: String| {
+        let s = &s;
+        async move {
+            let mut tx = s.env.runtime_tx(&s.operator, false, &s.org).await;
+            sqlx::query_scalar::<_, i64>("SELECT tarantula.discovery_register_commit($1,$2,$3)")
+                .bind(candidate)
+                .bind(resolution)
+                .bind(asset)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|error| discovery_support::code_of(&error))
+            // Dropped: rolled back, so every call sees the same candidates.
+        }
+    };
+    let id = |ip: &'static str| {
+        let s = &s;
+        async move { s.candidate(ip).await["id"].as_str().unwrap().to_owned() }
+    };
+    let known = id("10.80.0.5").await;
+    // The control: the asset the match named, of the candidate's own site: the database accepts.
+    assert!(commit(known.clone(), "link", matched.clone()).await.is_ok());
+    // An asset the match did not name; `create` over a candidate that is already `known`.
+    assert_eq!(
+        commit(known.clone(), "link", stranger.clone()).await,
+        Err(Some("PTA47".into()))
+    );
+    assert_eq!(
+        commit(known.clone(), "create", stranger).await,
+        Err(Some("PTA47".into()))
+    );
+    // An asset named by the match but of another site.
+    assert_eq!(
+        commit(id("10.80.0.6").await, "link", elsewhere).await,
+        Err(Some("PTA47".into()))
+    );
+    // An asset the match named that was deleted since.
+    let doomed_candidate = id("10.80.0.7").await;
+    assert!(
+        commit(doomed_candidate.clone(), "link", doomed.clone())
+            .await
+            .is_ok()
+    );
+    let mut tx = s.env.owner().await;
+    sqlx::query("UPDATE tarantula.assets SET status='decommissioned',deleted_at=clock_timestamp(),deleted_by=$2 WHERE id=$1")
+        .bind(&doomed)
+        .bind(&s.admin.id)
+        .execute(&mut *tx)
+        .await
+        .expect("delete");
+    tx.commit().await.expect("commit");
+    assert_eq!(
+        commit(doomed_candidate, "link", doomed).await,
+        Err(Some("PTA47".into()))
+    );
+    // An ignored candidate is not open.
+    let free = id("10.80.0.8").await;
+    let (status, _, _) = s
+        .send(
+            "POST",
+            &format!("discovery-candidates/{free}/ignore"),
+            &s.operator.token,
+            &[(
+                "If-Match",
+                &format!("\"{}\"", s.candidate("10.80.0.8").await["revision"]),
+            )],
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        commit(free, "create", matched).await,
+        Err(Some("PTA43".into()))
+    );
+}

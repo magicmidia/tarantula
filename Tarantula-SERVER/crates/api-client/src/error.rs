@@ -37,10 +37,32 @@ pub enum Error {
     /// the request could have reached the SERVER, and the retries did not settle it. Never resend without
     /// the SAME `key` (the SERVER then replays the first result instead of applying twice); `key` is `None`
     /// for an operation that has no key and is not idempotent by nature, so there is nothing safe to resend.
+    ///
+    /// Once a mutation had an ambiguous attempt, NO later answer that is not a `2xx` settles it: a `412` or a `409`
+    /// may be the effect of the first attempt (the revision moved because it WAS applied), and a `429`/`503` that
+    /// ran out of repetitions says nothing about the first. `cause` is the ambiguous failure and `later` the status
+    /// of the answer that came after it, if one did (REV2).
     OutcomeUnknown {
         key: Option<IdempotencyKey>,
         cause: TransportError,
+        later: Option<u16>,
     },
+    /// A mutation the SERVER answered with `2xx` (so it WAS applied) whose answer could not be read: too large, not
+    /// the media type of the contract, invalid JSON, a required member absent. Never an error without the key: it
+    /// is the one the person needs to look the result up or to repeat. `key` is `None` only for an operation that
+    /// has none.
+    AppliedUnreadable {
+        key: Option<IdempotencyKey>,
+        status: u16,
+        cause: Unreadable,
+    },
+}
+
+/// Why the answer of an applied mutation could not be read.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Unreadable {
+    TooLarge { limit: usize },
+    Malformed(Malformed),
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -63,6 +85,8 @@ pub enum Malformed {
     MissingRevision,
     InvalidHeader,
     CursorLoop,
+    /// A page with no item that still names a next page: a server that does not advance.
+    EmptyPageWithCursor,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -299,8 +323,24 @@ impl fmt::Display for Error {
                 sanitize_for_terminal(found)
             ),
             Self::Problem(problem) => problem.fmt(formatter),
-            Self::OutcomeUnknown { key, cause } => {
+            Self::AppliedUnreadable { key, status, cause } => {
+                write!(
+                    formatter,
+                    "the server applied the request (HTTP {status}) but the answer could not be read ({cause:?})"
+                )?;
+                if let Some(key) = key {
+                    write!(formatter, " (idempotency key {})", key.as_str())?;
+                }
+                Ok(())
+            }
+            Self::OutcomeUnknown { key, cause, later } => {
                 write!(formatter, "the outcome is unknown: {cause}")?;
+                if let Some(status) = later {
+                    write!(
+                        formatter,
+                        "; a later attempt was answered HTTP {status}, which does not settle it"
+                    )?;
+                }
                 if let Some(key) = key {
                     write!(
                         formatter,
@@ -336,7 +376,18 @@ pub fn sanitize_for_terminal(text: &str) -> String {
             '\u{9d}' | '\u{90}' | '\u{98}' | '\u{9e}' | '\u{9f}' => skip_string(&mut chars),
             '\n' | '\r' | '\t' => out.push(' '),
             c if c.is_control() => {}
-            '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{200e}' | '\u{200f}' => {}
+            // Bidirectional overrides and marks (U+061C included), zero-width characters, the byte order mark and the
+            // line and paragraph separators: none is a control, all of them reach a terminal unseen.
+            '\u{202a}'..='\u{202e}'
+            | '\u{2066}'..='\u{206f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{2060}'..='\u{2064}'
+            | '\u{061c}'
+            | '\u{feff}'
+            | '\u{00ad}'
+            | '\u{180e}' => {}
             c => out.push(c),
         }
     }
@@ -384,6 +435,26 @@ mod tests {
             sanitize_for_terminal("Ação [ok] ]52; 100%"),
             "Ação [ok] ]52; 100%"
         );
+    }
+
+    #[test]
+    fn invisible_format_characters_are_removed_too() {
+        for (name, character) in [
+            ("arabic letter mark", '\u{061c}'),
+            ("line separator", '\u{2028}'),
+            ("paragraph separator", '\u{2029}'),
+            ("zero width space", '\u{200b}'),
+            ("zero width joiner", '\u{200d}'),
+            ("word joiner", '\u{2060}'),
+            ("byte order mark", '\u{feff}'),
+            ("bidi isolate", '\u{2068}'),
+        ] {
+            assert_eq!(
+                sanitize_for_terminal(&format!("a{character}b")),
+                "ab",
+                "{name}"
+            );
+        }
     }
 
     #[test]

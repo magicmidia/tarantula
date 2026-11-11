@@ -98,6 +98,7 @@ async fn an_unsettled_mutation_is_an_unknown_outcome_with_the_key_and_is_never_r
     let Error::OutcomeUnknown {
         key: Some(key),
         cause,
+        ..
     } = &error
     else {
         panic!("expected OutcomeUnknown, got {error:?}");
@@ -858,8 +859,16 @@ async fn accepted_work_is_a_receipt_and_never_presented_as_done() {
         .run_schedule("org", "sc-1")
         .await
         .expect_err("foreign Location");
+    // The SERVER accepted the work (202): the header is untrusted, and the person still gets the key.
     assert!(
-        matches!(error, Error::MalformedResponse(Malformed::InvalidHeader)),
+        matches!(
+            error,
+            Error::AppliedUnreadable {
+                key: Some(_),
+                status: 202,
+                cause: tarantula_api_client::Unreadable::Malformed(Malformed::InvalidHeader)
+            }
+        ),
         "{error:?}"
     );
 }
@@ -1102,4 +1111,220 @@ async fn a_discovery_scope_update_sends_the_revision_and_the_whole_scope_and_kee
         .expect_err("stale");
     assert!(matches!(&error, Error::Problem(p) if p.kind == ProblemKind::RevisionConflict));
     assert_eq!(fake.requests().len(), 2);
+}
+
+// ---------------------------------------------------------------------------------------------
+// REV2 (review of the Senior)
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn after_an_ambiguous_attempt_no_answer_that_is_not_a_2xx_settles_the_outcome() {
+    let revision = Revision::parse("2").unwrap();
+    // The first attempt reaches the SERVER and the connection dies; the repetition meets a `409` (a keyed mutation),
+    // a `412` (idempotent by nature, with `If-Match`: the revision moved because the first attempt WAS applied) or an
+    // exhausted `429`/`503`: every one of them is `OutcomeUnknown`, never the plain refusal.
+    for (name, status, code, retry_after) in [
+        ("409", 409_u16, "conflict", None),
+        ("422", 422, "unprocessable", None),
+        ("429 out of repetitions", 429, "rate_limited", Some("0")),
+        ("503 out of repetitions", 503, "unavailable", Some("0")),
+    ] {
+        let fake = Fake::start(move |n| match n {
+            0 => Plan::DropAfterRequest,
+            _ => {
+                let answer = Answer::problem(status, code, "later");
+                Plan::Answer(match retry_after {
+                    Some(seconds) => answer.header("retry-after", seconds),
+                    None => answer,
+                })
+            }
+        })
+        .await;
+        let error = client(&fake.url(), Some(TOKEN))
+            .create_site("org", &site_input())
+            .await
+            .expect_err(name);
+        let seen = fake.requests();
+        let Error::OutcomeUnknown {
+            key: Some(key),
+            cause,
+            later,
+        } = &error
+        else {
+            panic!("{name}: expected OutcomeUnknown, got {error:?}");
+        };
+        assert!(cause.request_may_have_been_sent, "{name}");
+        assert_eq!(*later, Some(status), "{name}");
+        assert!(
+            seen.iter()
+                .all(|request| request.header("idempotency-key") == Some(key.as_str())),
+            "{name}: one key for every attempt"
+        );
+        assert!(error.to_string().contains(key.as_str()), "{name}");
+    }
+    // Idempotent by nature, with `If-Match`: the `412` after the ambiguous attempt carries no key (there is none) and
+    // is still unknown.
+    let fake = Fake::start(|n| match n {
+        0 => Plan::DropAfterRequest,
+        _ => Plan::Answer(Answer::problem(412, "precondition_failed", "stale")),
+    })
+    .await;
+    let error = client(&fake.url(), Some(TOKEN))
+        .cancel_change("org", "change-1", &revision)
+        .await
+        .expect_err("412 after the drop");
+    assert!(
+        matches!(
+            &error,
+            Error::OutcomeUnknown {
+                key: None,
+                later: Some(412),
+                ..
+            }
+        ),
+        "{error:?}"
+    );
+    // The controls: the same answers WITHOUT an ambiguous first attempt are the plain refusals, and a `2xx` after
+    // the ambiguous attempt settles it.
+    for (status, code) in [(409_u16, "conflict"), (412, "precondition_failed")] {
+        let fake = Fake::start(move |_| Plan::Answer(Answer::problem(status, code, "now"))).await;
+        let error = client(&fake.url(), Some(TOKEN))
+            .create_site("org", &site_input())
+            .await
+            .expect_err("plain refusal");
+        assert!(
+            matches!(&error, Error::Problem(problem) if problem.status == status),
+            "{error:?}"
+        );
+    }
+    let fake = Fake::start(|n| match n {
+        0 => Plan::DropAfterRequest,
+        _ => Plan::Answer(created()),
+    })
+    .await;
+    assert!(
+        client(&fake.url(), Some(TOKEN))
+            .create_site("org", &site_input())
+            .await
+            .is_ok()
+    );
+    // A read is never unknown: the same sequence on a read is a plain refusal.
+    let fake = Fake::start(|n| match n {
+        0 => Plan::DropAfterRequest,
+        _ => Plan::Answer(Answer::problem(404, "not_found", "no")),
+    })
+    .await;
+    let error = client(&fake.url(), Some(TOKEN))
+        .get_site("org", "s-1")
+        .await
+        .expect_err("a read");
+    assert!(matches!(error, Error::Transport(_)), "{error:?}");
+}
+
+#[tokio::test]
+async fn a_mutation_answered_2xx_whose_answer_cannot_be_read_is_applied_with_its_key_and_status() {
+    // Invalid JSON, wrong media type, a missing revision: the SERVER APPLIED it, so it is never a bare contract error.
+    let cases: [(&str, Answer, Malformed); 3] = [
+        (
+            "invalid json",
+            Answer::json(201, "{not json").header("etag", "\"1\""),
+            Malformed::InvalidJson,
+        ),
+        (
+            "wrong media type",
+            Answer {
+                status: 201,
+                headers: vec![("content-type".into(), "text/html".into())],
+                body: b"<html>".to_vec(),
+            },
+            Malformed::WrongContentType,
+        ),
+        (
+            "no etag",
+            Answer::json(201, SITE),
+            Malformed::MissingRevision,
+        ),
+    ];
+    for (name, answer, malformed) in cases {
+        let fake = Fake::start(move |_| Plan::Answer(answer.clone())).await;
+        let error = client(&fake.url(), Some(TOKEN))
+            .create_site("org", &site_input())
+            .await
+            .expect_err(name);
+        let seen = fake.requests();
+        let Error::AppliedUnreadable {
+            key: Some(key),
+            status,
+            cause,
+        } = &error
+        else {
+            panic!("{name}: {error:?}");
+        };
+        assert_eq!(*status, 201, "{name}");
+        assert_eq!(
+            *cause,
+            tarantula_api_client::Unreadable::Malformed(malformed),
+            "{name}"
+        );
+        assert_eq!(seen.len(), 1, "{name}: an applied mutation is not repeated");
+        assert_eq!(seen[0].header("idempotency-key"), Some(key.as_str()));
+        assert!(error.to_string().contains(key.as_str()), "{name}");
+    }
+    // Too large: the same, with the limit.
+    let limit = 1024;
+    let body = "x".repeat(limit + 1);
+    let bytes = format!(
+        "HTTP/1.1 201 Created\r\ncontent-type: application/json\r\netag: \"1\"\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .into_bytes();
+    let fake = Fake::start(move |_| Plan::Raw(bytes.clone())).await;
+    let error = client_with(&fake.url(), Some(TOKEN), |config| {
+        config.max_response_bytes(limit)
+    })
+    .create_site("org", &site_input())
+    .await
+    .expect_err("too large");
+    assert!(
+        matches!(
+            &error,
+            Error::AppliedUnreadable { key: Some(_), status: 201, cause: tarantula_api_client::Unreadable::TooLarge { limit: l } } if *l == limit
+        ),
+        "{error:?}"
+    );
+    // The controls: a READ with the same defects is the plain contract error (nothing was applied), and a readable
+    // answer of the mutation is a value.
+    let fake =
+        Fake::start(|_| Plan::Answer(Answer::json(200, "{not json").header("etag", "\"1\""))).await;
+    let error = client(&fake.url(), Some(TOKEN))
+        .get_site("org", "s-1")
+        .await
+        .expect_err("a read");
+    assert!(
+        matches!(error, Error::MalformedResponse(Malformed::InvalidJson)),
+        "{error:?}"
+    );
+    let fake = Fake::start(|_| Plan::Answer(created())).await;
+    assert!(
+        client(&fake.url(), Some(TOKEN))
+            .create_site("org", &site_input())
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn an_unknown_value_of_an_open_enum_is_terminal_safe_when_shown_and_raw_when_kept() {
+    use tarantula_api_client::models::StatusScheduleStatus;
+    let hostile = "\u{1b}[2Jrevoked\u{202e}\u{200b}\u{2028}x";
+    let status: StatusScheduleStatus =
+        serde_json::from_str(&serde_json::to_string(hostile).unwrap()).unwrap();
+    assert_eq!(status, StatusScheduleStatus::Other(hostile.to_owned()));
+    // Shown: nothing that moves the cursor, hides text or breaks the line.
+    assert_eq!(status.to_string(), "revokedx");
+    // Kept exactly as the SERVER sent it (a serialization back is faithful).
+    assert_eq!(status.as_str(), hostile);
+    // The control: a known value and an ordinary unknown one are shown as they are.
+    assert_eq!(StatusScheduleStatus::Active.to_string(), "active");
+    assert_eq!(StatusScheduleStatus::from("paused").to_string(), "paused");
 }

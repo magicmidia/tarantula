@@ -73,7 +73,9 @@ macro_rules! open_enum {
 
         impl fmt::Display for $name {
             fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str(self.as_str())
+                // A value the client does not know is text of the SERVER: terminal-safe when shown (`as_str` and
+                // the serialization keep it exactly as it came).
+                formatter.write_str(&crate::error::sanitize_for_terminal(self.as_str()))
             }
         }
 

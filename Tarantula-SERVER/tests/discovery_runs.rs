@@ -220,8 +220,8 @@ async fn a_run_needs_a_grant_of_its_scope_for_every_role_and_a_grant_of_the_wron
         ask(s.operator.token.clone(), scope_a.clone(), "10.21.0.0/25")
             .await
             .0,
-        StatusCode::FORBIDDEN,
-        "tag and asset grants cover no scope"
+        StatusCode::NOT_FOUND,
+        "tag and asset grants cover no scope: the person does not see it"
     );
     // The grant of a SITE covers the scopes of that site only.
     s.grant(&s.operator.id, GrantScope::Site(site_a.clone()), 3_600)
@@ -230,8 +230,8 @@ async fn a_run_needs_a_grant_of_its_scope_for_every_role_and_a_grant_of_the_wron
         ask(s.operator.token.clone(), scope_b.clone(), "10.21.1.0/25")
             .await
             .0,
-        StatusCode::FORBIDDEN,
-        "the grant of site A does not cover site B"
+        StatusCode::NOT_FOUND,
+        "the grant of site A does not cover site B: a scope of site B does not exist for this person"
     );
     let accepted = ask(s.operator.token.clone(), scope_a.clone(), "10.21.0.0/25").await;
     assert_eq!(
@@ -290,7 +290,7 @@ async fn a_run_needs_a_grant_of_its_scope_for_every_role_and_a_grant_of_the_wron
         ask(s.operator.token.clone(), scope_b.clone(), "10.21.1.0/25")
             .await
             .0,
-        StatusCode::FORBIDDEN
+        StatusCode::NOT_FOUND
     );
     let answer = ask(other.token.clone(), scope_b.clone(), "10.21.1.0/25").await;
     assert_eq!(answer.0, StatusCode::ACCEPTED, "{}", answer.2);
@@ -796,4 +796,106 @@ async fn the_scopes_reach_the_agent_only_through_the_signed_package() {
             .discovery_scopes
             .is_empty()
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// REV2 (review of the Senior)
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_person_cannot_tell_the_scope_of_another_site_from_a_scope_that_does_not_exist() {
+    let Some(s) = scene().await else { return };
+    let site_a = s.env.site(&s.org).await;
+    let site_b = s.env.site(&s.org).await;
+    let scope_in = |site: &str, name: &str, range: &str| {
+        let mut body = s.scope_body(name, &[range]);
+        body["site_id"] = json!(site);
+        body
+    };
+    let scope_a = s
+        .scope_with(scope_in(&site_a, "order-a", "10.25.0.0/24"))
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let scope_b = s
+        .scope_with(scope_in(&site_b, "order-b", "10.25.1.0/24"))
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    s.grant(&s.operator.id, GrantScope::Site(site_a), 3_600)
+        .await;
+    let ask = |scope: String, targets: Vec<&'static str>| {
+        let s = &s;
+        async move {
+            let (status, _, body) = s.request_run(&s.operator.token, &scope, &targets).await;
+            (status, body["code"].as_str().map(str::to_owned))
+        }
+    };
+    // A scope of site B, whatever the body (valid, outside the scope, not even a CIDR), and a scope that is not there:
+    // ONE answer, 404, with the same code: nothing tells them apart.
+    let unseen = [
+        ask(scope_b.clone(), vec!["10.25.1.0/25"]).await,
+        ask(scope_b.clone(), vec!["10.99.0.0/24"]).await,
+        ask(scope_b.clone(), vec!["not-a-cidr"]).await,
+        ask("no-such-scope".into(), vec!["10.25.1.0/25"]).await,
+    ];
+    for answer in &unseen {
+        assert_eq!(answer.0, StatusCode::NOT_FOUND, "{unseen:?}");
+    }
+    assert!(
+        unseen.iter().all(|answer| answer == &unseen[0]),
+        "{unseen:?}"
+    );
+    // The controls, on the scope of ITS site: the body is judged (422), and a valid one is accepted.
+    assert_eq!(
+        ask(scope_a.clone(), vec!["10.99.0.0/24"]).await,
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Some("target_out_of_scope".into())
+        )
+    );
+    assert_eq!(
+        ask(scope_a, vec!["10.25.0.0/25"]).await.0,
+        StatusCode::ACCEPTED
+    );
+    // An administrator SEES the scope of site B but holds no grant: 403 before the body is judged (never 422).
+    let (status, _, answer) = s
+        .request_run(&s.admin.token, &scope_b, &["10.99.0.0/24"])
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+}
+
+#[tokio::test]
+async fn the_database_does_not_trust_the_clock_the_api_decided_with() {
+    let Some(s) = scene().await else { return };
+    let scope = s.scope_id(&["10.26.0.0/24"]).await;
+    // A grant that ended 30 seconds ago and one that lives.
+    let ended = s.grant(&s.operator.id, GrantScope::Organization, -30).await;
+    let live = s
+        .grant(&s.operator.id, GrantScope::Organization, 3_600)
+        .await;
+    let create = |grant: String, until_seconds: i64| {
+        let (s, scope) = (&s, scope.clone());
+        async move {
+            let job = raw_job(s, &s.operator.id).await;
+            let mut tx = s.env.runtime_tx(&s.operator, false, &s.org).await;
+            sqlx::query_scalar::<_, String>("SELECT run_id FROM tarantula.discovery_run_create($1,gen_random_uuid()::text,$2,$3,ARRAY['10.26.0.0/25']::cidr[],'{}'::integer[],ARRAY['icmp'],$4,clock_timestamp()+make_interval(secs=>$5::double precision))")
+                .bind(&s.org)
+                .bind(scope)
+                .bind(job)
+                .bind(grant)
+                .bind(until_seconds as f64)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|error| code_of(&error))
+            // Dropped: rolled back.
+        }
+    };
+    // `p_authorized_until` equal to the end of the grant that ended: the comparison with the grant alone passes it;
+    // the clock of the database does not.
+    assert_eq!(create(ended, -30).await, Err(Some("PTA40".into())));
+    // The control: the live grant, with a validity inside it.
+    assert!(create(live, 100).await.is_ok());
 }

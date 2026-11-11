@@ -2006,6 +2006,72 @@ pub(crate) async fn create_for_discovery(
     }
 }
 
+/// What `fill_for_discovery` did.
+pub(crate) enum Fill {
+    /// No such asset (or it is deleted) in the organization.
+    Missing,
+    /// The asset belongs to another site than the candidate's: the same private range repeats between sites.
+    OtherSite,
+    /// The columns that were empty and now hold the evidence (`serial_number`, `management_ip`), and the revision.
+    Filled(Vec<&'static str>, i64),
+}
+
+/// The inventory's own update of an asset (the columns and the `revision`/`updated_at` of `PATCH /assets/{id}`), for
+/// the `link` of a discovery candidate (05-T2): it fills ONLY the columns that are empty, never overwrites a value the
+/// inventory already has, and only touches an asset that has no site or the site of the candidate. The row is locked
+/// until the commit. The caller writes the audit (`asset.updated`).
+pub(crate) async fn fill_for_discovery(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    organization_id: &str,
+    asset_id: &str,
+    serial: Option<&str>,
+    ip: &str,
+    candidate_site: Option<&str>,
+) -> Result<Fill, Problem> {
+    type Row = (Option<String>, Option<String>, Option<String>, i64);
+    let current: Option<Row> = sqlx::query_as(
+        "SELECT serial_number,management_ip,site_id,revision FROM tarantula.assets WHERE organization_id=$1 AND id=$2 AND deleted_at IS NULL FOR UPDATE",
+    )
+    .bind(organization_id)
+    .bind(asset_id)
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(|_| Problem::unavailable())?;
+    let Some((current_serial, current_ip, site, revision)) = current else {
+        return Ok(Fill::Missing);
+    };
+    if site
+        .as_deref()
+        .is_some_and(|site| Some(site) != candidate_site)
+    {
+        return Ok(Fill::OtherSite);
+    }
+    let empty = |value: &Option<String>| value.as_deref().is_none_or(|text| text.trim().is_empty());
+    let mut filled = Vec::new();
+    let fill_serial = empty(&current_serial).then_some(serial).flatten();
+    if fill_serial.is_some() {
+        filled.push("serial_number");
+    }
+    let fill_ip = empty(&current_ip).then_some(ip);
+    if fill_ip.is_some() {
+        filled.push("management_ip");
+    }
+    if filled.is_empty() {
+        return Ok(Fill::Filled(filled, revision));
+    }
+    let revision = sqlx::query_scalar::<_, i64>(
+        "UPDATE tarantula.assets SET serial_number=COALESCE($3,serial_number),management_ip=COALESCE($4,management_ip),revision=revision+1,updated_at=clock_timestamp() WHERE organization_id=$1 AND id=$2 RETURNING revision",
+    )
+    .bind(organization_id)
+    .bind(asset_id)
+    .bind(fill_serial)
+    .bind(fill_ip)
+    .fetch_one(&mut **transaction)
+    .await
+    .map_err(|_| Problem::unavailable())?;
+    Ok(Fill::Filled(filled, revision))
+}
+
 /// The site named by `site_id` and/or by the legacy `site` name, inside the organization of the
 /// request (a site of another organization is simply unknown). Both given must agree.
 async fn resolve_site(
