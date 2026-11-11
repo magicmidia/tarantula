@@ -59,6 +59,8 @@ const DETAIL_KEYS: &[&str] = &[
     "aborted",
     // schedule.occurrence_claimed
     "absorbed",
+    // write_authorization.issued
+    "action_type",
     // model.* (the console, no user session)
     "actor",
     // agent.read, agent.bindings_listed, agent.label_changed
@@ -77,6 +79,8 @@ const DETAIL_KEYS: &[&str] = &[
     "asset_id",
     // notification_delivery.dead
     "attempts",
+    // write_authorization.*
+    "authorization_id",
     // change.confirmed
     "authorization_kind",
     // git_destination.updated
@@ -173,6 +177,8 @@ const DETAIL_KEYS: &[&str] = &[
     "model_sha256",
     // change.confirmed
     "offline_ok",
+    // write_policy.updated
+    "offline_write_enabled",
     // recovery_material.*
     "origin",
     // model.evidence_attached

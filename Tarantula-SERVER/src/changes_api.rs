@@ -48,6 +48,7 @@ use crate::{
     changes::{self, Cancelled, ChangeError, Computed, Confirmation, Decision},
     credentials::{decrypt_totp_secret, verify_totp},
     http::{AppState, FieldErrors, Problem, json_body, path_param, query_params},
+    write_authorizations::{self, IssueError},
 };
 
 const DEFAULT_PAGE: i64 = 50;
@@ -105,7 +106,7 @@ pub fn routes() -> Router<AppState> {
 // Shared
 // ---------------------------------------------------------------------------------------------
 
-async fn begin(
+pub(crate) async fn begin(
     state: &AppState,
     identity: &Identity,
     token_hash: &[u8],
@@ -129,7 +130,7 @@ async fn begin(
     Ok((transaction, access))
 }
 
-async fn finish(
+pub(crate) async fn finish(
     mut transaction: Transaction<'static, Postgres>,
     identity: &Identity,
     token_hash: &[u8],
@@ -141,15 +142,15 @@ async fn finish(
         .map_err(|_| Problem::unavailable())
 }
 
-fn database(_: sqlx::Error) -> Problem {
+pub(crate) fn database(_: sqlx::Error) -> Problem {
     Problem::unavailable()
 }
 
-fn conflict(title: &'static str, detail: &'static str, code: &'static str) -> Problem {
+pub(crate) fn conflict(title: &'static str, detail: &'static str, code: &'static str) -> Problem {
     Problem::new(StatusCode::CONFLICT, title, detail, code)
 }
 
-fn etag(revision: i64) -> [(&'static str, String); 1] {
+pub(crate) fn etag(revision: i64) -> [(&'static str, String); 1] {
     [("ETag", format!("\"{revision}\""))]
 }
 
@@ -198,6 +199,56 @@ fn problem(error: ChangeError) -> Problem {
         ChangeError::InvalidSteps(field) => Problem::invalid_field(field, "invalid_value"),
         ChangeError::Refused => Problem::forbidden(),
         ChangeError::Database => Problem::unavailable(),
+    }
+}
+
+/// Why the authorization was not issued, as the confirmation answers (nothing was accepted: the transaction rolls back).
+fn issue_problem(error: IssueError) -> Problem {
+    match error {
+        IssueError::NoAgent => conflict(
+            "No AGENT serves the asset",
+            "The asset has no active AGENT with an active schedule; a write needs the AGENT that will verify the authorization.",
+            "asset_not_served",
+        ),
+        IssueError::AgentAmbiguous => conflict(
+            "More than one AGENT serves the asset",
+            "The authorization names one AGENT; leave only one serving the asset.",
+            "asset_agent_ambiguous",
+        ),
+        IssueError::NoBase => conflict(
+            "The configuration the preview was over has no hash on record",
+            "Collect the asset again and preview again.",
+            "base_missing",
+        ),
+        IssueError::HostKeys => conflict(
+            "Too many approved host keys",
+            "The authorization carries at most four approved host keys of the asset; revoke the ones in disuse.",
+            "host_keys_over_limit",
+        ),
+        IssueError::NotRenderable => conflict(
+            "The change cannot be rendered for the AGENT",
+            "A step is not rendered by the published model, or its transport does not write.",
+            "not_renderable",
+        ),
+        IssueError::Refused("offline_disabled") => Problem::new(
+            StatusCode::FORBIDDEN,
+            "Offline writing is not enabled",
+            "The organization did not enable writing while the SERVER is out of reach (DEC-020).",
+            "offline_write_not_enabled",
+        ),
+        IssueError::Refused("above_ceiling" | "window") => Problem::new(
+            StatusCode::BAD_REQUEST,
+            "The validity is above the ceiling",
+            "The window of the authorization is above the ceiling of its type (DEC-035).",
+            "above_ceiling",
+        ),
+        IssueError::Refused("already_issued") => conflict(
+            "An authorization was already issued",
+            "A change has one authorization; a renewal is a new change.",
+            "authorization_issued",
+        ),
+        IssueError::Refused(_) => Problem::forbidden(),
+        IssueError::Database => Problem::unavailable(),
     }
 }
 
@@ -283,7 +334,7 @@ fn preview_json(
 /// code is checked (`reauth_begin` holds the row of the person until the commit): parallel guesses cannot all be checked
 /// before the lock closes (a failure is committed before the answer: it counts toward the lock). A locked person gets `429` with `Retry-After`; a wrong, absent or reused code `403`; the
 /// right one is consumed (one code, one use). After the lock ends the right code is accepted again.
-async fn reauthenticate(
+pub(crate) async fn reauthenticate(
     state: &AppState,
     identity: &Identity,
     token_hash: &[u8],
@@ -403,24 +454,18 @@ async fn totp_required(
     Ok(row.unwrap_or(true))
 }
 
-/// Whether the organization enabled writing offline (DEC-020, 04-T7 `write_policy`): off by default, and while
-/// that table does not exist (04-T7 not integrated) it is off for everybody.
+/// Whether writing offline is allowed for this type of action (DEC-020/035, 04-T7): the organization turned it ON
+/// (`write_policy`, off by default) AND the ceiling of the type is above zero.
 async fn offline_write_enabled(
     transaction: &mut Transaction<'static, Postgres>,
     organization_id: &str,
+    action_type: &str,
 ) -> Result<bool, Problem> {
-    let exists: bool =
-        sqlx::query_scalar("SELECT to_regclass('tarantula.write_policy') IS NOT NULL")
-            .fetch_one(&mut **transaction)
-            .await
-            .map_err(database)?;
-    if !exists {
-        return Ok(false);
-    }
     sqlx::query_scalar::<_, bool>(
-        "SELECT COALESCE((SELECT offline_write_enabled FROM tarantula.write_policy WHERE organization_id=$1),false)",
+        "SELECT COALESCE((SELECT offline_write_enabled FROM tarantula.write_policy WHERE organization_id=$1),false) AND COALESCE(tarantula.write_ceiling_seconds($1,$2),0)>0",
     )
     .bind(organization_id)
+    .bind(action_type)
     .fetch_one(&mut **transaction)
     .await
     .map_err(database)
@@ -741,8 +786,8 @@ async fn post_confirm(
         let revision = saved.1["row_version"].as_i64().unwrap_or(1);
         return Ok((etag(revision), Json(saved.1)));
     }
-    let row: (String, i64) = sqlx::query_as(
-        "SELECT asset_id,row_version FROM tarantula.changes WHERE organization_id=$1 AND id=$2",
+    let row: (String, i64, String) = sqlx::query_as(
+        "SELECT asset_id,row_version,action_type FROM tarantula.changes WHERE organization_id=$1 AND id=$2",
     )
     .bind(&organization_id)
     .bind(&change_id)
@@ -768,7 +813,7 @@ async fn post_confirm(
     };
     let needs_totp = totp_required(&mut transaction, &organization_id).await?;
     let offline_ok = if input.allow_offline {
-        if !offline_write_enabled(&mut transaction, &organization_id).await? {
+        if !offline_write_enabled(&mut transaction, &organization_id, &row.2).await? {
             return Err(Problem::new(
                 StatusCode::FORBIDDEN,
                 "Offline writing is not enabled",
@@ -808,6 +853,20 @@ async fn post_confirm(
     )
     .await
     .map_err(problem)?;
+    // 04-T7, the second lock: the SERVER signs what the AGENT will verify, for the window just accepted. Without a
+    // signer (`AppState::with_write_signer`) nothing is issued and the job is never handed out (fail closed).
+    if let Some(signer) = &state.write_signer {
+        write_authorizations::issue(
+            &mut transaction,
+            signer,
+            &organization_id,
+            &change_id,
+            state.now(),
+            confirmed.authorized_until_unix,
+        )
+        .await
+        .map_err(issue_problem)?;
+    }
     let revision: i64 = sqlx::query_scalar(
         "SELECT row_version FROM tarantula.changes WHERE organization_id=$1 AND id=$2",
     )
@@ -1071,7 +1130,7 @@ struct ListQuery {
     rule: Option<String>,
 }
 
-async fn read_audit(
+pub(crate) async fn read_audit(
     transaction: &mut Transaction<'static, Postgres>,
     identity: &Identity,
     access: &Access,

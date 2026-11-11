@@ -78,3 +78,5 @@ pub mod sessions;
 pub mod sites;
 pub mod transport_policy;
 pub mod users;
+pub mod write_authorizations;
+pub mod write_authorizations_api;

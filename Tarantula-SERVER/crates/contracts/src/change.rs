@@ -363,7 +363,11 @@ pub enum TimeProof {
 }
 
 /// Só recusas TERMINAIS: `time_untrusted` e `storage_paused` adiam e nunca são relatadas (04-T6).
-pub const REFUSAL_CODES: [&str; 15] = [
+///
+/// `unreachable` (04-T7, pedido do Sênior da 04-T6): o equipamento não respondeu à leitura prévia (conexão recusada,
+/// tempo esgotado, sessão fechada) — nada foi escrito; é diferente de `precondition_failed`, em que o equipamento
+/// respondeu e o estado não é o avaliado.
+pub const REFUSAL_CODES: [&str; 16] = [
     "not_authorized",
     "expired",
     "revoked",
@@ -379,6 +383,7 @@ pub const REFUSAL_CODES: [&str; 15] = [
     "credential_unavailable",
     "action_not_writable",
     "busy",
+    "unreachable",
 ];
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -674,6 +679,22 @@ mod tests {
                 v["steps_applied"] = serde_json::json!(0);
             }))
             .is_ok()
+        );
+        // `unreachable` é recusa terminal da lista fechada (04-T7); um código fora dela continua inconsistente.
+        let refused = |code: &str| {
+            report(|v| {
+                v["outcome"] = serde_json::json!("refused");
+                v["refusal_code"] = serde_json::json!(code);
+                v["commands_attempted"] = serde_json::json!(0);
+                v["commands_acked"] = serde_json::json!(0);
+                v["steps_applied"] = serde_json::json!(0);
+            })
+        };
+        assert_eq!(REFUSAL_CODES.len(), 16);
+        assert!(parse_report(&refused("unreachable")).is_ok());
+        assert_eq!(
+            parse_report(&refused("not_reachable")),
+            Err(ReportError::Inconsistent)
         );
         // uma saída com caractere de controle (ESC) não passa
         assert_eq!(

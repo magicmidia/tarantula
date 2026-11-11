@@ -41,6 +41,7 @@ use crate::{
     jobs::{self, Granted, JobError},
     outbox::{self, NewEvent},
     transport_policy,
+    write_authorizations::{self, Reconciled},
 };
 
 /// Whether an action may be WRITTEN: the model has to say how a rejected command shows (`error_patterns`),
@@ -1013,15 +1014,29 @@ async fn record_transition(
 // Confirmation (the accept)
 // ---------------------------------------------------------------------------------------------
 
-/// The window of an accepted change when no `WriteAuthorization` narrows it (04-T7 does): online, the window of
-/// the authorization (15 minutes); offline, the ceiling of the type (provisional values of DEC-130 #3).
-pub fn window_seconds(offline: bool, action_type: &str) -> i64 {
+/// The window an accepted change is valid for, which is also the validity of its `WriteAuthorization` (04-T7): online,
+/// the 15 minutes of the online window; offline, the ceiling the organization set for the type of action (provisional
+/// defaults of DEC-130 #3 when it set none, `write_ceiling_seconds` in the database, 7 days at most). A type with a
+/// ceiling of zero has no offline writing: refused. Whether the organization turned offline writing ON is the caller's
+/// check (the API) and the database's (the trigger of the authorization).
+async fn window_seconds(
+    tx: &mut Transaction<'_, Postgres>,
+    organization_id: &str,
+    offline: bool,
+    action_type: &str,
+) -> Result<i64> {
     if !offline {
-        return change::ONLINE_WINDOW_SECONDS;
+        return Ok(change::ONLINE_WINDOW_SECONDS);
     }
-    match action_type {
-        "remediation" => 24 * 3600,
-        _ => 4 * 3600,
+    let ceiling: Option<i32> = sqlx::query_scalar("SELECT tarantula.write_ceiling_seconds($1,$2)")
+        .bind(organization_id)
+        .bind(action_type)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|e| db(&e))?;
+    match ceiling {
+        Some(seconds) if seconds > 0 => Ok(i64::from(seconds)),
+        _ => Err(ChangeError::Refused),
     }
 }
 
@@ -1107,7 +1122,7 @@ pub async fn confirm(
     if !live || saved.as_slice() != c.digest || now_digest != c.digest {
         return Err(ChangeError::PreviewStale);
     }
-    let window = window_seconds(c.offline_ok, &action_type);
+    let window = window_seconds(tx, organization_id, c.offline_ok, &action_type).await?;
     let until = grant_until.min(c.now_unix.saturating_add(window));
     // The snapshot: a plain collection of the asset (the model that collected the base picks the flow).
     let Some(published) = load_model(tx, &model).await? else {
@@ -1256,6 +1271,9 @@ pub async fn cancel(
                         .execute(&mut **tx)
                         .await
                         .map_err(|e| db(&e))?;
+                    write_authorizations::audit_revoked(tx, organization_id, actor, change_id)
+                        .await
+                        .map_err(job_error)?;
                     audit_user(
                         tx,
                         organization_id,
@@ -1288,6 +1306,9 @@ pub async fn cancel(
             .await
             .map_err(|e| db(&e))?;
     }
+    write_authorizations::audit_revoked(tx, organization_id, actor, change_id)
+        .await
+        .map_err(job_error)?;
     audit_user(
         tx,
         organization_id,
@@ -1588,6 +1609,21 @@ pub(crate) async fn finish_job(
         || i32::try_from(report.attempt) != Ok(attempt)
     {
         return Err(Reply::Rejected);
+    }
+    // 04-T7: the report names the authorization the SERVER issued for this change (a refusal that could not verify
+    // one names all zeros); it is registered even when that authorization had already expired or been revoked.
+    match write_authorizations::reconcile_report(
+        tx,
+        organization_id,
+        &change_id,
+        session.agent_id,
+        &report,
+    )
+    .await
+    {
+        Ok(Reconciled::Fine) => {}
+        Ok(Reconciled::Mismatch) => return Err(Reply::Rejected),
+        Err(_) => return Err(Reply::Unavailable),
     }
     let state = State::parse(&change_state).ok_or(Reply::Unavailable)?;
     // The job is closed. A repetition of the report that closed it is acknowledged and nothing is written; a report
