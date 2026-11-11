@@ -835,6 +835,8 @@ async fn post_confirm(
         )
         .await?;
     }
+    // One reading of the clock: the window of the accept and the instant the authorization is issued at are the same.
+    let now = state.now();
     let confirmed = changes::confirm(
         &mut transaction,
         &organization_id,
@@ -847,7 +849,7 @@ async fn post_confirm(
             totp_used: needs_totp,
             offline_ok,
             grant_id: &grant_id,
-            now_unix: state.now(),
+            now_unix: now,
         },
         state.change_writable,
     )
@@ -861,7 +863,7 @@ async fn post_confirm(
             signer,
             &organization_id,
             &change_id,
-            state.now(),
+            now,
             confirmed.authorized_until_unix,
         )
         .await

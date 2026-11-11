@@ -41,6 +41,8 @@ const DEFAULT_PAGE: i64 = 50;
 const MAX_PAGE: i64 = 100;
 /// The installation's maximum validity (`write_authorization::MAX_WRITE_AUTH_SECONDS`): 7 days.
 const MAX_CEILING_SECONDS: i32 = 7 * 86_400;
+/// The provisional defaults (DEC-130 #3; the database has the same in `write_ceiling_seconds`): manual, restore, remediation.
+const DEFAULT_CEILINGS: [i32; 3] = [14_400, 14_400, 86_400];
 /// The smallest ceiling that is not "no offline writing": 15 minutes.
 const MIN_CEILING_SECONDS: i32 = 900;
 
@@ -144,7 +146,7 @@ async fn get_policy(
     Ok((etag(row.4), Json(body)))
 }
 
-#[derive(Default, Deserialize)]
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Ceilings {
     manual: Option<i32>,
@@ -156,7 +158,7 @@ struct Ceilings {
 #[serde(deny_unknown_fields)]
 struct PolicyInput {
     offline_write_enabled: bool,
-    #[serde(default)]
+    /// Required: a body without it must not silently reset the ceilings to the defaults.
     ceilings: Ceilings,
     totp_code: Option<String>,
 }
@@ -202,8 +204,17 @@ async fn put_policy(
     if current.4 != expected {
         return Err(Problem::precondition_failed());
     }
-    // Turning offline writing ON is the decision that needs a fresh code (and is audited); turning it off needs none.
-    if !current.0 && input.offline_write_enabled {
+    // The decision that needs a fresh code (and is audited): turning offline writing ON, or, while it is on (or being
+    // turned on), any ceiling IN FORCE that grows (the default counts as what is in force; 0 -> more is growth).
+    // Turning it off, or lowering, needs none.
+    let grows = [
+        (current.1, input.ceilings.manual, DEFAULT_CEILINGS[0]),
+        (current.2, input.ceilings.restore, DEFAULT_CEILINGS[1]),
+        (current.3, input.ceilings.remediation, DEFAULT_CEILINGS[2]),
+    ]
+    .into_iter()
+    .any(|(was, now, default)| now.unwrap_or(default) > was.unwrap_or(default));
+    if input.offline_write_enabled && (!current.0 || grows) {
         reauthenticate(
             &state,
             &identity,
@@ -235,7 +246,8 @@ async fn put_policy(
             return Err(Problem::precondition_failed());
         }
     } else {
-        sqlx::query("INSERT INTO tarantula.write_policy(organization_id,offline_write_enabled,manual_ceiling_seconds,restore_ceiling_seconds,remediation_ceiling_seconds) VALUES ($1,$2,$3,$4,$5)")
+        // Two first writers: the one that loses the race finds the row and answers 412, not 503.
+        let inserted = sqlx::query("INSERT INTO tarantula.write_policy(organization_id,offline_write_enabled,manual_ceiling_seconds,restore_ceiling_seconds,remediation_ceiling_seconds) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (organization_id) DO NOTHING")
             .bind(&organization_id)
             .bind(input.offline_write_enabled)
             .bind(input.ceilings.manual)
@@ -244,6 +256,9 @@ async fn put_policy(
             .execute(&mut *transaction)
             .await
             .map_err(database)?;
+        if inserted.rows_affected() == 0 {
+            return Err(Problem::precondition_failed());
+        }
     }
     // What changed, by name: the values are not on the audit trail.
     let mut fields = Vec::new();

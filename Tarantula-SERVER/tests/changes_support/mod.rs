@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 
 use axum::{Router, http::StatusCode};
 use serde_json::{Value, json};
-use tarantula_device_model::{Published, parse_source};
+use tarantula_device_model::{Published, hex, parse_source};
 use tarantula_server::{
     authorization::Access,
     changes::{self, Confirmation},
@@ -597,10 +597,24 @@ impl World {
         (change, job)
     }
 
-    /// The signed authorization 04-T7 will issue: here an opaque envelope set by the owner.
+    /// The signed authorization of 04-T7 as a fixture: an opaque envelope in `changes` and, as `issue` does, the row of
+    /// the authorization in the name of the lab's AGENT (its id is `authorization_id(change)`, which `report` names; an
+    /// offline change also gets the organization's switch ON). A change that has one already keeps it.
     pub async fn authorize_write(&self, change: &str) {
         let mut tx = self.lab.env.owner().await;
-        sqlx::query("UPDATE tarantula.changes SET write_authorization=$2 WHERE id=$1")
+        sqlx::query("INSERT INTO tarantula.write_policy(organization_id,offline_write_enabled) SELECT organization_id,true FROM tarantula.changes WHERE id=$1 AND offline_ok ON CONFLICT (organization_id) DO UPDATE SET offline_write_enabled=true")
+            .bind(change)
+            .execute(&mut *tx)
+            .await
+            .expect("offline switch");
+        sqlx::query("INSERT INTO tarantula.write_authorizations(id,organization_id,change_id,asset_id,agent_instance_id,origin,authorized_by,action_type,offline_ok,issued_at,not_before,valid_until) SELECT $2,c.organization_id,c.id,c.asset_id,$3,c.origin,c.authorized_by,c.action_type,c.offline_ok,c.authorized_at,c.authorized_at,c.authorized_until FROM tarantula.changes c WHERE c.id=$1 AND NOT EXISTS (SELECT 1 FROM tarantula.write_authorizations w WHERE w.change_id=c.id)")
+            .bind(change)
+            .bind(authorization_bytes(change).as_slice())
+            .bind(&self.lab.agent)
+            .execute(&mut *tx)
+            .await
+            .expect("authorization row");
+        sqlx::query("UPDATE tarantula.changes SET write_authorization=$2 WHERE id=$1 AND write_authorization IS NULL")
             .bind(change)
             .bind(b"signed-envelope-of-04-t7".as_slice())
             .execute(&mut *tx)
@@ -621,6 +635,18 @@ impl World {
 }
 
 /// `TARANTULA_AGENT_CHANGE_RESULT_V1` of a change: `outcome` is applied, rejected, partial, uncertain or refused.
+/// The id of the authorization the fixture of a change records (the first 16 bytes of the SHA-256 of the change id).
+pub fn authorization_bytes(change: &str) -> [u8; 16] {
+    let digest = ring::digest::digest(&ring::digest::SHA256, change.as_bytes());
+    let mut out = [0_u8; 16];
+    out.copy_from_slice(&digest.as_ref()[..16]);
+    out
+}
+
+pub fn authorization_id(change: &str) -> String {
+    hex(&authorization_bytes(change))
+}
+
 pub fn report(job: &str, change: &str, asset: &str, outcome: &str, offline: bool) -> Vec<u8> {
     report_output(job, change, asset, outcome, offline, "ok")
 }
@@ -642,7 +668,7 @@ pub fn report_output(
     };
     let mut body = json!({
         "v": 1, "job_id": job, "change_id": change, "attempt": 1,
-        "authorization_id": "a".repeat(32), "asset_id": asset, "outcome": outcome,
+        "authorization_id": authorization_id(change), "asset_id": asset, "outcome": outcome,
         "refusal_code": null, "steps_total": 1, "steps_applied": if outcome == "applied" { 1 } else { 0 },
         "commands_total": 2, "commands_attempted": attempted, "commands_acked": acked,
         "first_failed_index": null, "base_sha256": "b".repeat(64), "post_sha256": "c".repeat(64),

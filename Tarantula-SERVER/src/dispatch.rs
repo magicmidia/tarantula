@@ -534,11 +534,14 @@ pub async fn start(
         false
     };
     if change_job
-        && let Err(error) = changes::mark_started(&mut transaction, organization_id, job_id).await
+        && let Err(error) =
+            changes::mark_started(&mut transaction, organization_id, job_id, session.agent_id).await
     {
         drop(transaction);
         return match error {
             changes::ChangeError::Database => Reply::Unavailable,
+            // No issued authorization in the name of this AGENT (revoked, or another AGENT's): it does not start.
+            changes::ChangeError::Refused => Reply::CancelRequested,
             _ => Reply::Stale,
         };
     }

@@ -6720,11 +6720,14 @@ paths:
       operationId: putWritePolicy
       summary: Set the policy of writing offline and the ceilings (04-T7)
       description: >-
-        `write_policy.manage`. Replaces the document: an omitted ceiling is the default. A ceiling is `0` (no offline
-        writing for the type) or 900 to 604800 seconds (`400` otherwise). Turning offline writing ON needs a fresh
-        TOTP code (the lock of wrong codes applies) and is audited (`write_policy.updated`, by field name, never the
-        values); turning it off needs none. Lowering a ceiling shortens nothing already issued, only the next
-        authorizations. `If-Match` is the revision of the document.
+        `write_policy.manage`. Replaces the document; `ceilings` is required (a body without it never resets the
+        ceilings), and an omitted ceiling inside it is the default. A ceiling is `0` (no offline writing for the type)
+        or 900 to 604800 seconds (`400` otherwise). A fresh TOTP code (the lock of wrong codes applies) is needed to
+        turn offline writing ON and, while it is on, whenever a ceiling IN FORCE grows (the default counts; 0 to more
+        is growth); the change is audited (`write_policy.updated`, by field name, never the values). Turning it off,
+        or lowering a ceiling, needs none. Turning it OFF revokes the offline authorizations not yet handed to an
+        AGENT (and the dispatch stops handing out an offline change); what an AGENT already holds is limited by its
+        validity only. Lowering a ceiling shortens nothing already issued. `If-Match` is the revision of the document.
       security: [{ bearerAuth: [] }]
       x-idempotent-by-nature: the document is replaced by the same value; a repetition carries a stale If-Match and answers 412
       parameters:
@@ -9599,7 +9602,7 @@ components:
         remediation: { type: integer, nullable: true, minimum: 0, maximum: 604800 }
     WritePolicyInput:
       type: object
-      required: [offline_write_enabled]
+      required: [offline_write_enabled, ceilings]
       additionalProperties: false
       properties:
         offline_write_enabled: { type: boolean }
