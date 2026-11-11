@@ -240,6 +240,11 @@ pub const ROUTES: &[(&str, &str, Access)] = &[
     ),
     (
         "GET",
+        "/organizations/{organizationId}/assets/{assetId}/neighbors",
+        Access::Role(Some(Capability::TopologyRead)),
+    ),
+    (
+        "GET",
         "/organizations/{organizationId}/assets/{assetId}/rest-trust",
         Access::Role(Some(Capability::HostKeyRead)),
     ),
@@ -962,6 +967,71 @@ pub const ROUTES: &[(&str, &str, Access)] = &[
         "PATCH",
         "/organizations/{organizationId}/status-schedules/{scheduleId}",
         Access::Role(Some(Capability::StatusScheduleManage)),
+    ),
+    (
+        "GET",
+        "/organizations/{organizationId}/topology-settings",
+        Access::Role(Some(Capability::TopologyLinkManage)),
+    ),
+    (
+        "PUT",
+        "/organizations/{organizationId}/topology-settings",
+        Access::Role(Some(Capability::TopologyLinkManage)),
+    ),
+    (
+        "GET",
+        "/organizations/{organizationId}/topology/graph",
+        Access::Role(Some(Capability::TopologyRead)),
+    ),
+    (
+        "GET",
+        "/organizations/{organizationId}/topology/links",
+        Access::Role(Some(Capability::TopologyRead)),
+    ),
+    (
+        "POST",
+        "/organizations/{organizationId}/topology/links",
+        Access::Role(Some(Capability::TopologyLinkManage)),
+    ),
+    (
+        "DELETE",
+        "/organizations/{organizationId}/topology/links/{linkId}",
+        Access::Role(Some(Capability::TopologyLinkManage)),
+    ),
+    (
+        "GET",
+        "/organizations/{organizationId}/topology/links/{linkId}",
+        Access::Role(Some(Capability::TopologyRead)),
+    ),
+    (
+        "PATCH",
+        "/organizations/{organizationId}/topology/links/{linkId}",
+        Access::Role(Some(Capability::TopologyLinkManage)),
+    ),
+    (
+        "POST",
+        "/organizations/{organizationId}/topology/links/{linkId}/resolve",
+        Access::Role(Some(Capability::TopologyLinkManage)),
+    ),
+    (
+        "GET",
+        "/organizations/{organizationId}/topology/nodes",
+        Access::Role(Some(Capability::TopologyRead)),
+    ),
+    (
+        "POST",
+        "/organizations/{organizationId}/topology/nodes/{nodeId}/bind",
+        Access::Role(Some(Capability::TopologyLinkManage)),
+    ),
+    (
+        "POST",
+        "/organizations/{organizationId}/topology/nodes/{nodeId}/unbind",
+        Access::Role(Some(Capability::TopologyLinkManage)),
+    ),
+    (
+        "POST",
+        "/organizations/{organizationId}/topology/refresh",
+        Access::Role(Some(Capability::CollectionRun)),
     ),
     (
         "GET",

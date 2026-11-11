@@ -1105,7 +1105,7 @@ async fn connect(task: &Task, access: Access) -> Result<Link, &'static str> {
         .await
         .map(|transport| Link::Telnet(Box::new(transport)))
         .map_err(|error| CollectError::Transport(error).code()),
-        Access::Rest(_) => Err("transport_unsupported"),
+        Access::Rest(_) | Access::Snmp(_) => Err("transport_unsupported"),
     }
 }
 

@@ -7360,6 +7360,413 @@ paths:
         '401': { $ref: '#/components/responses/Problem' }
         '403': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/topology/graph:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getTopologyGraph
+      x-service-access: role
+      summary: The topology graph of an organization (limited, grouped by site when large)
+      description: >-
+        `topology.read` (every member). Nodes and links that are alive (`active` or `conflict`; the obsolete ones only with `include_stale`),
+        at most 500 nodes per answer; above 300 nodes (or with `group=site`) the answer is the clusters by site and `expand=<site>` brings one site.
+        `truncated` says that something was left out (never silently). The ETag is the revision of the graph; `If-None-Match` answers `304`.
+        A Reader (and a Reader service account) gets an unmanaged neighbor without `mgmt_address` and without `chassis_id`. No utilization of links exists (P-52).
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: site, in: query, required: false, schema: { type: string, maxLength: 64 } }
+        - { name: focus, in: query, required: false, schema: { type: string, maxLength: 64 }, description: 'A node id or an asset id.' }
+        - { name: depth, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 3, default: 1 } }
+        - { name: include_stale, in: query, required: false, schema: { type: boolean, default: false } }
+        - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 500, default: 500 } }
+        - { name: group, in: query, required: false, schema: { type: string, enum: [site] } }
+        - { name: expand, in: query, required: false, schema: { type: string, maxLength: 64 } }
+        - { name: If-None-Match, in: header, required: false, schema: { type: string } }
+      responses:
+        '200':
+          description: The graph.
+          headers:
+            ETag: { schema: { type: string, example: '"3"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TopologyGraph' }
+        '304': { description: The graph did not change since the ETag of If-None-Match. }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/topology/links:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listTopologyLinks
+      x-service-access: role
+      summary: List the links of the topology
+      description: >-
+        `topology.read`. Filters `state`, `source`, `confidence`, `asset` (a link that has this asset as an end) and `include_stale` (default true here: the listing shows everything).
+        `stale` is derived at read time from the last observation and the staleness setting of the organization; a manual link never gets stale.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
+        - { name: state, in: query, required: false, schema: { type: string, enum: [active, conflict, rejected, removed, replaced] } }
+        - { name: source, in: query, required: false, schema: { type: string, enum: [lldp, cdp, snmp_lldp_mib, inferred, manual] } }
+        - { name: confidence, in: query, required: false, schema: { type: string, enum: [high, medium, low, asserted] } }
+        - { name: asset, in: query, required: false, schema: { type: string, maxLength: 64 } }
+        - { name: include_stale, in: query, required: false, schema: { type: boolean, default: true } }
+      responses:
+        '200':
+          description: Links and the optional cursor of the next page.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TopologyLinkPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: createTopologyLink
+      x-service-access: role
+      summary: Create a manual link (administrator)
+      description: >-
+        `topology_link.manage`. A manual link is never overwritten by an observation: a divergent observation on the same port turns both into `conflict`.
+        Each end is a node of the organization or an asset (its node is created); the same two ends cannot have two live links (`409 link_exists`).
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TopologyLinkInput' }
+      responses:
+        '201':
+          description: Link created.
+          headers:
+            ETag: { schema: { type: string, example: '"3"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TopologyLink' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/topology/links/{linkId}:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: linkId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getTopologyLink
+      x-service-access: role
+      summary: Read one link with its latest observations
+      description: >-
+        `topology.read`. Up to 20 observations; the chassis and the management address of the neighbor only for who sees them (not a Reader).
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The link.
+          headers:
+            ETag: { schema: { type: string, example: '"3"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TopologyLinkDetail' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    patch:
+      operationId: updateTopologyLink
+      x-service-access: role
+      summary: Change the note of a manual link
+      description: >-
+        `topology_link.manage`. Only a live manual link has a note (`409 link_not_manual`).
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TopologyLinkPatch' }
+      responses:
+        '200':
+          description: Link updated; the revision is incremented.
+          headers:
+            ETag: { schema: { type: string, example: '"3"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TopologyLink' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    delete:
+      operationId: deleteTopologyLink
+      x-service-access: role
+      summary: Remove a manual link (the history stays)
+      description: >-
+        `topology_link.manage`. Only a manual link is removed (`state = removed`); an observed one is rejected with `resolve`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      responses:
+        '200':
+          description: The removed link.
+          headers:
+            ETag: { schema: { type: string, example: '"3"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TopologyLink' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/topology/links/{linkId}/resolve:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: linkId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: resolveTopologyLink
+      x-service-access: role
+      summary: Decide on a conflict or on an observed link (administrator)
+      description: >-
+        `topology_link.manage`. `reject` takes the link out of the graph and no observation reopens it; `accept` reopens a rejected one (or confirms a conflict until the next observation: to end a conflict, reject the other link).
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TopologyResolveInput' }
+      responses:
+        '200':
+          description: Decision recorded; the revision is incremented.
+          headers:
+            ETag: { schema: { type: string, example: '"3"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TopologyLink' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/topology/nodes:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listTopologyNodes
+      x-service-access: role
+      summary: List the nodes of the topology
+      description: >-
+        `topology.read`. `unbound=true` lists the unmanaged neighbors that were not bound to an asset (`suggested_asset_id` is a suggestion without effect on the graph).
+        A Reader gets an unmanaged neighbor without `mgmt_address` and `chassis_id`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
+        - { name: kind, in: query, required: false, schema: { type: string, enum: [asset, neighbor] } }
+        - { name: unbound, in: query, required: false, schema: { type: boolean } }
+      responses:
+        '200':
+          description: Nodes and the optional cursor of the next page.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TopologyNodePage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/topology/nodes/{nodeId}/bind:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: nodeId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: bindTopologyNode
+      x-service-access: role
+      summary: Bind an unmanaged neighbor node to an asset (administrator)
+      description: >-
+        `topology_link.manage`. The links of the node move to the node of the asset (links already on the asset side are merged). Audited as `topology.node_bound` with `via = manual`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TopologyBindInput' }
+      responses:
+        '200':
+          description: Node bound.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TopologyBindResult' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/topology/nodes/{nodeId}/unbind:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: nodeId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: unbindTopologyNode
+      x-service-access: role
+      summary: Release the binding of a neighbor node (administrator)
+      description: >-
+        `topology_link.manage`. Only clears the binding (the links already moved stay on the asset); a later observation may bind it again by evidence.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      responses:
+        '200':
+          description: Node unbound.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TopologyBindResult' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/topology/refresh:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: refreshTopology
+      x-service-access: role
+      summary: Rediscover the neighbors (one `neighbors.collect` job per covered asset)
+      description: >-
+        `collection.run` with a grant that covers each asset (scope and validity), for EVERY role (DEC-126 #4); the decision is per asset and what does not enter goes in `refused` with the reason
+        (`not_authorized`, `not_served`, `model_without_neighbors`, `agent_outdated`, `already_running`). If nothing enters the answer is `409` with the list. A service token needs the current grant of its OWNER.
+        The request names the published model (there is still no asset-to-model link), like a collection.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TopologyRefreshInput' }
+      responses:
+        '202':
+          description: Jobs accepted (receipt) and the assets that were not.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TopologyRefreshResult' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/topology-settings:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getTopologySettings
+      x-service-access: role
+      summary: Read the staleness setting of the topology (administrator)
+      description: >-
+        `topology_link.manage`.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The setting.
+          headers:
+            ETag: { schema: { type: string, example: '"3"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TopologySettings' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    put:
+      operationId: putTopologySettings
+      x-service-access: role
+      summary: Set after how long an observed link is obsolete (administrator)
+      description: >-
+        `topology_link.manage`. From 1 hour to 30 days (default 72 hours).
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TopologySettingsInput' }
+      responses:
+        '200':
+          description: Setting updated; the revision is incremented.
+          headers:
+            ETag: { schema: { type: string, example: '"3"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TopologySettings' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/assets/{assetId}/neighbors:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: assetId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getAssetNeighbors
+      x-service-access: role
+      summary: The neighbors of an asset (the panel Vizinhos)
+      description: >-
+        `topology.read`. The live links of the asset with the neighbor, the ports, the protocol, the source, the confidence and `last_refresh_at` (the last neighbors collection that completed).
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The neighbors.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AssetNeighbors' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
 components:
   parameters:
     Cursor:
@@ -10270,6 +10677,194 @@ components:
           required: [cancel]
           properties:
             cancel: { type: string, enum: [done, requested] }
+    TopologyEnd:
+      type: object
+      required: [node_id, port, name, kind, asset_id]
+      properties:
+        node_id: { type: string }
+        port: { type: string, maxLength: 64 }
+        name: { type: [string, 'null'] }
+        kind: { type: string, enum: [asset, neighbor] }
+        asset_id: { type: [string, 'null'] }
+    TopologyLink:
+      type: object
+      required: [id, a, b, source, protocol, confidence, state, stale, first_observed_at_unix_seconds, last_observed_at_unix_seconds, observed_by_a_unix_seconds, observed_by_b_unix_seconds, note, revision]
+      properties:
+        id: { type: string }
+        a: { $ref: '#/components/schemas/TopologyEnd' }
+        b: { $ref: '#/components/schemas/TopologyEnd' }
+        source: { type: string, enum: [lldp, cdp, snmp_lldp_mib, inferred, manual] }
+        protocol: { type: [string, 'null'], enum: [lldp, cdp, null] }
+        confidence: { type: string, enum: [high, medium, low, asserted], description: '`high` only with both ends observed by the collection of their own asset; `medium` one end or a unilateral announcement.' }
+        state: { type: string, enum: [active, conflict, rejected, removed, replaced] }
+        stale: { type: boolean, description: 'Derived at read time: an observed active link whose last observation is older than the staleness setting.' }
+        first_observed_at_unix_seconds: { type: [integer, 'null'] }
+        last_observed_at_unix_seconds: { type: [integer, 'null'] }
+        observed_by_a_unix_seconds: { type: [integer, 'null'] }
+        observed_by_b_unix_seconds: { type: [integer, 'null'] }
+        note: { type: [string, 'null'], maxLength: 500 }
+        revision: { type: integer, minimum: 1 }
+    TopologyObservation:
+      type: object
+      required: [reporter_asset_id, source, complete, local_port, remote_port, remote_chassis_id, remote_mgmt_address, observed_at_unix_seconds]
+      properties:
+        reporter_asset_id: { type: string }
+        source: { type: string, enum: [snmp_lldp_mib, session_lldp, session_cdp] }
+        complete: { type: boolean }
+        local_port: { type: string }
+        remote_port: { type: string }
+        remote_chassis_id: { type: [string, 'null'] }
+        remote_mgmt_address: { type: [string, 'null'] }
+        observed_at_unix_seconds: { type: integer }
+    TopologyLinkDetail:
+      type: object
+      required: [id, a, b, source, protocol, confidence, state, stale, note, revision, observations]
+      properties:
+        id: { type: string }
+        a: { $ref: '#/components/schemas/TopologyEnd' }
+        b: { $ref: '#/components/schemas/TopologyEnd' }
+        source: { type: string, enum: [lldp, cdp, snmp_lldp_mib, inferred, manual] }
+        protocol: { type: [string, 'null'] }
+        confidence: { type: string, enum: [high, medium, low, asserted] }
+        state: { type: string, enum: [active, conflict, rejected, removed, replaced] }
+        stale: { type: boolean }
+        first_observed_at_unix_seconds: { type: [integer, 'null'] }
+        last_observed_at_unix_seconds: { type: [integer, 'null'] }
+        observed_by_a_unix_seconds: { type: [integer, 'null'] }
+        observed_by_b_unix_seconds: { type: [integer, 'null'] }
+        note: { type: [string, 'null'] }
+        revision: { type: integer, minimum: 1 }
+        observations: { type: array, maxItems: 20, items: { $ref: '#/components/schemas/TopologyObservation' } }
+    TopologyLinkPage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/TopologyLink' } }
+        next_cursor: { type: [string, 'null'] }
+    TopologyLinkInput:
+      type: object
+      additionalProperties: false
+      required: [a, b]
+      properties:
+        a: { $ref: '#/components/schemas/TopologyEndInput' }
+        b: { $ref: '#/components/schemas/TopologyEndInput' }
+        note: { type: string, minLength: 1, maxLength: 500 }
+    TopologyEndInput:
+      type: object
+      additionalProperties: false
+      description: Exactly one of `node_id` or `asset_id`.
+      properties:
+        node_id: { type: string, maxLength: 64 }
+        asset_id: { type: string, maxLength: 64 }
+        port: { type: string, minLength: 1, maxLength: 64 }
+    TopologyLinkPatch:
+      type: object
+      additionalProperties: false
+      required: [note]
+      properties:
+        note: { type: string, minLength: 1, maxLength: 500 }
+    TopologyResolveInput:
+      type: object
+      additionalProperties: false
+      required: [decision]
+      properties:
+        decision: { type: string, enum: [accept, reject] }
+        note: { type: string, minLength: 1, maxLength: 500 }
+    TopologyNode:
+      type: object
+      required: [id, kind, asset_id, name, site_id, chassis_id, mgmt_address, bound_asset_id, suggested_asset_id, bound_by, unbound, last_seen_at_unix_seconds]
+      properties:
+        id: { type: string }
+        kind: { type: string, enum: [asset, neighbor] }
+        asset_id: { type: [string, 'null'] }
+        name: { type: [string, 'null'] }
+        site_id: { type: [string, 'null'] }
+        chassis_id: { type: [string, 'null'], description: 'Null for an unmanaged neighbor when the caller is a Reader.' }
+        mgmt_address: { type: [string, 'null'], description: 'Null for an unmanaged neighbor when the caller is a Reader.' }
+        bound_asset_id: { type: [string, 'null'] }
+        suggested_asset_id: { type: [string, 'null'], description: 'A suggestion without effect on the graph (evidence without the reverse link confirmed by the asset itself).' }
+        bound_by: { type: [string, 'null'], enum: [evidence, manual, null] }
+        unbound: { type: boolean }
+        last_seen_at_unix_seconds: { type: integer }
+    TopologyNodePage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/TopologyNode' } }
+        next_cursor: { type: [string, 'null'] }
+    TopologyCluster:
+      type: object
+      required: [site_id, managed_nodes, unmanaged_nodes]
+      properties:
+        site_id: { type: [string, 'null'] }
+        managed_nodes: { type: integer }
+        unmanaged_nodes: { type: integer }
+    TopologyGraph:
+      type: object
+      required: [nodes, links, clusters, grouped, node_count, link_count, truncated, omitted_nodes, omitted_links, generated_at_unix_seconds, latest_observation_at_unix_seconds, stale_after_seconds]
+      properties:
+        nodes: { type: array, maxItems: 500, items: { $ref: '#/components/schemas/TopologyNode' } }
+        links: { type: array, items: { $ref: '#/components/schemas/TopologyLink' } }
+        clusters: { type: array, items: { $ref: '#/components/schemas/TopologyCluster' } }
+        grouped: { type: boolean }
+        node_count: { type: integer, description: 'Nodes of the graph before the limit.' }
+        link_count: { type: integer }
+        truncated: { type: boolean, description: 'Something was left out (nodes above the limit or more links than one answer loads); never silent.' }
+        omitted_nodes: { type: integer }
+        omitted_links: { type: integer }
+        generated_at_unix_seconds: { type: integer }
+        latest_observation_at_unix_seconds: { type: [integer, 'null'], description: 'The most recent neighbor observation of the organization (the "N minutes ago" of the screen).' }
+        stale_after_seconds: { type: integer }
+    TopologyBindInput:
+      type: object
+      additionalProperties: false
+      required: [asset_id]
+      properties:
+        asset_id: { type: string, maxLength: 64 }
+    TopologyBindResult:
+      type: object
+      required: [node_id]
+      properties:
+        node_id: { type: string }
+        asset_id: { type: string }
+        bound_by: { type: string }
+        unbound: { type: boolean }
+    TopologyRefreshInput:
+      type: object
+      additionalProperties: false
+      required: [model_sha256]
+      description: Exactly one of `asset_ids` (1 to 50) or `site_id`.
+      properties:
+        model_sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
+        flow: { type: string, minLength: 1, maxLength: 64 }
+        asset_ids: { type: array, minItems: 1, maxItems: 50, items: { type: string, maxLength: 64 } }
+        site_id: { type: string, maxLength: 64 }
+    TopologyRefreshResult:
+      type: object
+      required: [id, accepted_at_unix_seconds, accepted, refused]
+      properties:
+        id: { type: string, description: The collection request that holds the jobs. }
+        accepted_at_unix_seconds: { type: integer }
+        accepted: { type: array, items: { type: object, required: [asset_id, job_id], properties: { asset_id: { type: string }, job_id: { type: string } } } }
+        refused: { type: array, items: { type: object, required: [asset_id, reason], properties: { asset_id: { type: string }, reason: { type: string, enum: [not_authorized, not_served, model_without_neighbors, agent_outdated, already_running] } } } }
+    TopologySettings:
+      type: object
+      required: [stale_after_seconds, revision]
+      properties:
+        stale_after_seconds: { type: integer, minimum: 3600, maximum: 2592000 }
+        revision: { type: integer, minimum: 1 }
+    TopologySettingsInput:
+      type: object
+      additionalProperties: false
+      required: [stale_after_seconds]
+      properties:
+        stale_after_seconds: { type: integer, minimum: 3600, maximum: 2592000 }
+    AssetNeighbors:
+      type: object
+      required: [data, last_refresh_at_unix_seconds]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/TopologyLink' } }
+        last_refresh_at_unix_seconds: { type: [integer, 'null'] }
   responses:
     Problem:
       description: >-

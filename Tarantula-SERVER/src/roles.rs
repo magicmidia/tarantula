@@ -138,6 +138,12 @@ fn label(capability: Capability) -> &'static str {
         Capability::ServiceAccountManage => {
             "Gerenciar contas de serviço (criar, reduzir escopo, adotar, revogar) e emitir ou revogar seus tokens"
         }
+        Capability::TopologyRead => {
+            "Consultar a topologia (grafo, enlaces, nós e vizinhos de um ativo)"
+        }
+        Capability::TopologyLinkManage => {
+            "Gerenciar a topologia (enlaces manuais, decisão sobre conflitos, vínculo de vizinhos e obsolescência)"
+        }
     }
 }
 

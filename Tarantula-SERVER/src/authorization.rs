@@ -203,6 +203,13 @@ pub enum Capability, name {
     /// Creating, narrowing, adopting and revoking service accounts, issuing and revoking their tokens (06-T2):
     /// administrators only. Issuing and adopting also need a TOTP code of the person (a human session).
     ServiceAccountManage => "service_account.manage",
+    /// Seeing the topology of an organization: the graph, the links, the nodes and the neighbors of an asset (05-T5). Every
+    /// member, readers included; a reader sees an unmanaged neighbor without its management address and chassis (S5-14).
+    TopologyRead => "topology.read",
+    /// Manual links, deciding on a conflict or on an observed link, binding an unmanaged neighbor node to an asset and the
+    /// staleness setting (05-T5): administrators only (provisional, Pergunta 10). Refreshing the neighbors is not this: it
+    /// is `collection.run`, a grant per asset.
+    TopologyLinkManage => "topology_link.manage",
 }
 }
 
@@ -305,7 +312,7 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
             _,
             AssetRead | SiteRead | AgentRead | TransportPolicyRead | ArtifactRead | RetentionRead
             | CollectionRead | ScheduleRead | PolicyRead | AlertRead | NotificationRead
-            | ChangeRead,
+            | ChangeRead | TopologyRead,
         ) => RoleRule::Allowed,
         (
             OrganizationAdministrator,
@@ -342,7 +349,8 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
             | WritePolicyManage
             | AutomationManage
             | ServiceAccountRead
-            | ServiceAccountManage,
+            | ServiceAccountManage
+            | TopologyLinkManage,
         )
         | (
             Operator,
@@ -411,7 +419,8 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
             | WritePolicyManage
             | AutomationManage
             | ServiceAccountRead
-            | ServiceAccountManage,
+            | ServiceAccountManage
+            | TopologyLinkManage,
         )
         | (
             Operator,
@@ -443,7 +452,8 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
             | WritePolicyManage
             | AutomationManage
             | ServiceAccountRead
-            | ServiceAccountManage,
+            | ServiceAccountManage
+            | TopologyLinkManage,
         )
         | (OrganizationAdministrator, OrganizationManage) => RoleRule::Denied,
     }

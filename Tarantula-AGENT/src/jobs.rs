@@ -40,7 +40,7 @@ use sqlx::Row;
 use tarantula_contracts::job_kind::{self, KindClass};
 use tarantula_device_model::{
     Published, hex,
-    model::{Capability as ModelCapability, TransportKind},
+    model::{Capability as ModelCapability, SnmpVersion, TransportKind},
 };
 use tokio::sync::{mpsc, watch};
 use tonic::{Streaming, transport::Channel};
@@ -53,11 +53,16 @@ use crate::{
         CollectError, CollectionOutcome, Collector, Credentials, EngineConfig, Transport,
         host_keys::{HostKeyBinding, HostKeyPolicy},
         rest::{RestAuth, RestCollector, RestConfig, TlsTrust},
+        snmp::{
+            Limits as SnmpLimits, Policy as SnmpPolicy, Profile as SnmpProfile, SnmpClient,
+            SnmpError, WalkLimits,
+        },
         ssh::{AuthAttempts, SshAuth, SshConfig, SshTransport},
         telnet::{TelnetConfig, TelnetTransport, TransportPolicy},
     },
     credential_bundle::{BundleVerifier, PendingRequest, accept_into_vault, apply_refusal},
     log::{Field, Logger},
+    neighbors,
     package::{self, Suspension},
     protocol::{
         AgentFrame, ArtifactTicketRequest, CredentialAck, JobFinish, JobOutcome, JobPoll,
@@ -442,7 +447,7 @@ pub(crate) fn combine(outcome: &CollectionOutcome) -> Option<(Vec<u8>, Vec<u8>, 
 /// The kinds of protocol 1.5 (`contracts::job_kind`) this AGENT already executes. 05-T3 (`discovery.run`),
 /// 05-T4 (`port.check`) and 05-T5 (`neighbors.collect`) each add theirs when the executor exists; until then
 /// the AGENT refuses it with `kind_not_implemented` (never as a collection, never in silence).
-const IMPLEMENTED_PROTOCOL_1_5_KINDS: [&str; 0] = [];
+const IMPLEMENTED_PROTOCOL_1_5_KINDS: [&str; 1] = [job_kind::NEIGHBORS_COLLECT];
 
 /// Why the AGENT refuses a job of this kind BEFORE it touches anything (05-T0, H2), or `None` when it runs it.
 /// `unknown_kind`: a value outside the vocabulary (a newer SERVER, a bug, a forged offer) is NEVER read as the
@@ -469,6 +474,8 @@ fn kind_of(raw: &str) -> &'static str {
 fn schedule_kind_of(raw: &str) -> schedule::Kind {
     if raw == job_kind::FACTS_COLLECT {
         schedule::Kind::Facts
+    } else if raw == job_kind::NEIGHBORS_COLLECT {
+        schedule::Kind::Neighbors
     } else {
         schedule::Kind::Config
     }
@@ -853,6 +860,14 @@ enum Access {
     Ssh(SshAuth),
     Telnet,
     Rest(RestAuth),
+    /// SNMPv2c read (05-T5: the neighbors table). The community comes from the vault; the opt-in of the legacy version is
+    /// the model's (`snmp_versions` lists `v2c`) together with a credential of that kind.
+    Snmp(SnmpAccess),
+}
+
+struct SnmpAccess {
+    community: Zeroizing<String>,
+    policy: SnmpPolicy,
 }
 
 struct Task {
@@ -900,13 +915,59 @@ async fn run_text<T: Transport>(
 /// What the collection ended with, before it is stored.
 enum Ended {
     Collected(Box<CollectionOutcome>),
+    /// The report of the neighbors table (`TARANTULA_AGENT_NEIGHBORS_V1`).
+    Neighbors(Vec<u8>),
     Failed(String),
     /// The lease ran out under the collection: the AGENT cannot tell what the equipment did.
     Uncertain,
     Cancelled,
 }
 
+/// The neighbors table of the asset over SNMP (05-T5): read only, the same deadline and cancellation as any collection.
+async fn collect_neighbors(task: &mut Task) -> Ended {
+    let Access::Snmp(access) = std::mem::replace(&mut task.access, Access::Telnet) else {
+        return Ended::Failed("credential_kind_mismatch".to_owned());
+    };
+    let deadline = deadline_passed(task.deadline.clone());
+    let stop = cancelled(task.cancel.clone());
+    let task = &*task;
+    let work = async {
+        task.progress.store(10, Ordering::SeqCst);
+        let profile = SnmpProfile::v2c(&access.community).map_err(|_| "invalid_credential")?;
+        let mut client =
+            SnmpClient::connect(task.address, profile, access.policy, SnmpLimits::default())
+                .await
+                .map_err(|error| match error {
+                    SnmpError::Denied(_) => "snmp_denied",
+                    SnmpError::Timeout => "snmp_timeout",
+                    _ => "snmp_error",
+                })?;
+        task.progress.store(50, Ordering::SeqCst);
+        let read = neighbors::read(&mut client, &WalkLimits::default()).await?;
+        neighbors::report(
+            &task.asset_id,
+            &task.job_id,
+            task.attempt,
+            observed_now(&*task.time),
+            read,
+        )
+    };
+    tokio::pin!(work, deadline, stop);
+    tokio::select! {
+        biased;
+        () = &mut deadline => Ended::Uncertain,
+        () = &mut stop => Ended::Cancelled,
+        result = &mut work => match result {
+            Ok(payload) => Ended::Neighbors(payload),
+            Err(code) => Ended::Failed(code.to_owned()),
+        },
+    }
+}
+
 async fn collect(task: &mut Task) -> Ended {
+    if task.kind == schedule::Kind::Neighbors {
+        return collect_neighbors(task).await;
+    }
     let flow_transport = task
         .published
         .model
@@ -1026,21 +1087,38 @@ async fn execute(mut task: Task, stopped: Arc<AtomicBool>) {
         },
         Ended::Failed(code) => Collected {
             outcome: "failed",
-            report: Some(failure_report_of(
-                task.kind.job_kind(),
-                &task.asset_id,
-                &task.job_id,
-                task.attempt,
-                observed_at,
-                elapsed,
-                &code,
-            )),
+            // A failed neighbors job closes with its code and NO report: the SERVER reads a report of that kind only as the
+            // table it reconciles.
+            report: (task.kind != schedule::Kind::Neighbors).then(|| {
+                failure_report_of(
+                    task.kind.job_kind(),
+                    &task.asset_id,
+                    &task.job_id,
+                    task.attempt,
+                    observed_at,
+                    elapsed,
+                    &code,
+                )
+            }),
             code: Some(safe_code(&code)),
+            artifacts: [None; 3],
+        },
+        Ended::Neighbors(payload) => Collected {
+            outcome: "completed",
+            code: None,
+            report: Some(payload),
             artifacts: [None; 3],
         },
         Ended::Collected(outcome) => match task.kind {
             schedule::Kind::Config => store_result(&task, &outcome, observed_at, elapsed).await,
             schedule::Kind::Facts => facts_result(&task, &outcome, observed_at, elapsed),
+            // (Unreachable: a neighbors job ends as `Ended::Neighbors`.)
+            schedule::Kind::Neighbors => Collected {
+                outcome: "failed",
+                report: None,
+                code: Some("unsupported_source".to_owned()),
+                artifacts: [None; 3],
+            },
         },
     };
     if stopped.load(Ordering::SeqCst) {
@@ -2198,13 +2276,25 @@ impl JobSync {
         let wanted = match job_kind {
             schedule::Kind::Config => ModelCapability::ConfigCollect,
             schedule::Kind::Facts => ModelCapability::FactsCollect,
+            schedule::Kind::Neighbors => ModelCapability::NeighborsCollect,
         };
         let transport = match published.model.flows.get(&assignment.flow) {
             Some(flow) if flow.capability == wanted => flow.transport,
+            // The model of the asset has no neighbors flow (05-T5): its own code.
+            _ if job_kind == schedule::Kind::Neighbors => {
+                return Ok(Err(Refusal::Fail("model_without_neighbors".to_owned())));
+            }
             _ => return Ok(Err(Refusal::Fail("flow_unsupported".to_owned()))),
         };
-        if transport == TransportKind::Snmp {
-            return Ok(Err(Refusal::Fail("transport_unsupported".to_owned())));
+        // SNMP is the source of the neighbors (LLDP-MIB); the other kinds do not run over it yet. The neighbors of a text
+        // session need the additive extension of the model (Pergunta 9b of 05-T5): until it exists, `unsupported_source`.
+        if (transport == TransportKind::Snmp) != (job_kind == schedule::Kind::Neighbors) {
+            let code = if job_kind == schedule::Kind::Neighbors {
+                "unsupported_source"
+            } else {
+                "transport_unsupported"
+            };
+            return Ok(Err(Refusal::Fail(code.to_owned())));
         }
         self.prepare_target(
             jobs,
@@ -2241,6 +2331,7 @@ impl JobSync {
             .unwrap_or(match transport {
                 TransportKind::Ssh => 22,
                 TransportKind::Telnet => 23,
+                TransportKind::Snmp => 161,
                 _ => 443,
             });
         let port = u16::try_from(assignment.port)
@@ -2312,6 +2403,27 @@ impl JobSync {
                 Access::Rest(RestAuth::Basic),
                 material.into_collector_credentials().unwrap_or_default(),
             ),
+            // SNMPv2c: the legacy version is allowed only when the model lists it AND the credential is of that kind (SNMPv3
+            // needs the protocols of the profile, which the credential does not carry yet: `credential_kind_mismatch`).
+            (TransportKind::Snmp, "snmp_v2c") => {
+                let Some(community) = material.field("community") else {
+                    return Ok(Err(Refusal::Fail("missing_credential".to_owned())));
+                };
+                let allow_v2c = published.model.transports.iter().any(|candidate| {
+                    candidate.kind == TransportKind::Snmp
+                        && candidate.snmp_versions.contains(&SnmpVersion::V2c)
+                });
+                (
+                    Access::Snmp(SnmpAccess {
+                        community: Zeroizing::new(community.to_owned()),
+                        policy: SnmpPolicy {
+                            allow_v2c,
+                            ..SnmpPolicy::default()
+                        },
+                    }),
+                    Credentials::default(),
+                )
+            }
             _ => return Ok(Err(Refusal::Fail("credential_kind_mismatch".to_owned()))),
         };
         let (_, deadline_rx) = watch::channel(Instant::now());

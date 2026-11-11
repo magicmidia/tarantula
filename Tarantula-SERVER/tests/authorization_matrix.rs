@@ -108,6 +108,9 @@ fn allowed(role: Role, capability: Capability) -> bool {
     match capability {
         AssetRead | SiteRead | AgentRead | TransportPolicyRead | ArtifactRead | RetentionRead
         | CollectionRead | ScheduleRead | PolicyRead | AlertRead => true,
+        // 05-T5: every member reads the topology; manual links, decisions and the staleness setting are the administrators'.
+        TopologyRead => true,
+        TopologyLinkManage => administrator,
         // 04-T10: every member may read and mark its OWN notifications (a reader's list is empty, not forbidden).
         NotificationRead => true,
         // 04-T8: operators and administrators acknowledge and silence alerts (no grant: it operates no
@@ -345,6 +348,9 @@ enum Endpoint {
     CreateSite,
     PatchSite,
     DeleteSite,
+    GetTopologyGraph,
+    CreateTopologyLink,
+    GetTopologySettings,
     GetAsset,
     DeleteAsset,
     RestoreAsset,
@@ -623,6 +629,9 @@ const ENDPOINTS: &[Endpoint] = &[
     Endpoint::CreateOperatorGrant,
     Endpoint::ListGrantLimits,
     Endpoint::SetGrantLimit,
+    Endpoint::GetTopologyGraph,
+    Endpoint::CreateTopologyLink,
+    Endpoint::GetTopologySettings,
     Endpoint::ListSites,
     Endpoint::CreateSite,
     Endpoint::PatchSite,
@@ -760,6 +769,8 @@ impl Endpoint {
             Self::ListHostKeys => Capability::HostKeyRead,
             Self::RegisterHostKey | Self::DecideHostKey => Capability::HostKeyManage,
             Self::CreateSite | Self::PatchSite | Self::DeleteSite => Capability::SiteManage,
+            Self::GetTopologyGraph => Capability::TopologyRead,
+            Self::CreateTopologyLink | Self::GetTopologySettings => Capability::TopologyLinkManage,
             Self::GetOrgTransportPolicy | Self::GetAssetTransportPolicy => {
                 Capability::TransportPolicyRead
             }
@@ -1232,6 +1243,30 @@ async fn call_for(
                 uri: format!("{base}/assets/{id}/restore"),
                 headers: vec![idem("Idempotency-Key"), ("If-Match", "\"1\"".to_owned())],
                 body: Value::Null,
+            }
+        }
+        Endpoint::GetTopologyGraph => Call {
+            method: "GET",
+            uri: format!("{base}/topology/graph"),
+            headers: vec![],
+            body: Value::Null,
+        },
+        Endpoint::GetTopologySettings => Call {
+            method: "GET",
+            uri: format!("{base}/topology-settings"),
+            headers: vec![],
+            body: Value::Null,
+        },
+        Endpoint::CreateTopologyLink => {
+            let (a, b) = (
+                env.asset(org, "active", &[]).await,
+                env.asset(org, "active", &[]).await,
+            );
+            Call {
+                method: "POST",
+                uri: format!("{base}/topology/links"),
+                headers: vec![idem("Idempotency-Key")],
+                body: json!({"a": {"asset_id": a, "port": "p1"}, "b": {"asset_id": b, "port": "p2"}}),
             }
         }
         Endpoint::ListSites => Call {

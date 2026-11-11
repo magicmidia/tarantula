@@ -59,6 +59,9 @@ const OCCURRENCE_MEMORY_SECONDS: i64 = 35 * 86_400;
 pub enum Kind {
     Config,
     Facts,
+    /// The neighbors table of the asset (05-T5): a job of the SERVER, never an occurrence of a schedule here (`parse` does
+    /// not know it).
+    Neighbors,
 }
 
 impl Kind {
@@ -74,6 +77,7 @@ impl Kind {
         match self {
             Self::Config => "config",
             Self::Facts => "facts",
+            Self::Neighbors => "neighbors",
         }
     }
 
@@ -82,6 +86,7 @@ impl Kind {
         match self {
             Self::Config => "config.collect",
             Self::Facts => "facts.collect",
+            Self::Neighbors => tarantula_contracts::job_kind::NEIGHBORS_COLLECT,
         }
     }
 }
