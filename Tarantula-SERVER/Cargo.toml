@@ -28,7 +28,7 @@ hyper-util = { version = "=0.1.21", default-features = false, features = ["tokio
 lettre = { version = "=0.11.23", default-features = false, features = ["smtp-transport", "builder", "tokio1-rustls-tls"] }
 ring = "=0.17.14"
 rpassword = "=7.5.4"
-rustls = { version = "=0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 serde = { version = "=1.0.229", features = ["derive"] }
 serde_json = "=1.0.154"
 similar = { version = "=2.7.0", default-features = false }
@@ -42,7 +42,7 @@ tokio-stream = "=0.1.19"
 totp-rs = { version = "=6.0.0", features = ["otpauth", "gen_secret", "zeroize"] }
 # Already in the lockfile (via sqlx); promoted to a direct dependency for NFC of names shown to people.
 unicode-normalization = "=0.1.25"
-webpki-roots = "=1.0.9"
+webpki-roots = "=1.0.10"
 zeroize = { version = "=1.9.1", features = ["alloc"] }
 
 # 06-T6 (doctor, espaço livre do volume de artefatos): as MESMAS versões já fixadas pelo AGENT, sem crate

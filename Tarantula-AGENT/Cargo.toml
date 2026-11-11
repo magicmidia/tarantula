@@ -32,7 +32,7 @@ tarantula-device-model = { path = "../Tarantula-SERVER/crates/device-model" }
 regex = "=1.13.1"
 tokio = { version = "=1.53.3", features = ["rt-multi-thread", "macros", "net", "signal", "sync", "time", "io-util"] }
 # 02-T10 (P-01): cliente HTTPS do `enroll`. Mesmas versoes ja fixadas no SERVER e no lockfile; sem crate nova.
-rustls = { version = "=0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
 zeroize = { version = "=1.9.1", features = ["alloc"] }
 # 03-T5 (DEC-127, P-01): cliente SSH. Backend de cripto `ring` (ja no lockfile); sem `aws-lc-rs` (C/cmake), sem compressao.
