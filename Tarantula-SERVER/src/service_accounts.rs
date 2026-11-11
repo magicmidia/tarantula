@@ -432,13 +432,22 @@ impl fmt::Debug for ServiceLimiter {
 
 // ---- the gate ------------------------------------------------------------------------------------------------
 
-fn not_allowed() -> Problem {
+pub(crate) fn not_allowed() -> Problem {
     Problem::new(
         StatusCode::FORBIDDEN,
         "Closed to service tokens",
         "This operation is not available to a service token.",
         "service_token_not_allowed",
     )
+}
+
+/// What a human-only act asks first: a service identity is refused, whatever the gate and the TOTP do (the acts of a
+/// person: confirming or resolving a change, the policy of writing, releasing a block, cancelling).
+pub(crate) fn refuse_service(identity: &crate::auth::Identity) -> Result<(), Problem> {
+    if identity.service.is_some() {
+        return Err(not_allowed());
+    }
+    Ok(())
 }
 
 fn scope_missing() -> Problem {
@@ -481,8 +490,9 @@ pub(crate) async fn service_gate(
             .map(|path| path.as_str().to_owned()),
         path: request.uri().path().to_owned(),
     };
-    let token = token.to_owned();
-    match admit(&state, &token, &called).await {
+    // Only the hash crosses the awaits (never a copy of the secret); it is zeroed when the request is done.
+    let hash = token_hash(token).map(Zeroizing::new);
+    match admit(&state, hash, &called).await {
         Ok(()) => next.run(request).await,
         Err(problem) => problem.into_response(),
     }
@@ -495,18 +505,21 @@ struct Called {
     path: String,
 }
 
-async fn admit(state: &AppState, token: &str, called: &Called) -> Result<(), Problem> {
+async fn admit(
+    state: &AppState,
+    hash: Option<Zeroizing<Vec<u8>>>,
+    called: &Called,
+) -> Result<(), Problem> {
     let limiter = &state.service_limiter;
-    let hash = token_hash(token);
     let resolved = match &hash {
-        Some(hash) => resolve(&state.database, hash).await?,
+        Some(hash) => resolve(&state.database, hash.as_slice()).await?,
         None => Err(Rejected::Unknown),
     };
     let context = match resolved {
         Ok(context) => {
             let key: [u8; 32] = hash
-                .as_deref()
-                .and_then(|hash| hash.try_into().ok())
+                .as_ref()
+                .and_then(|hash| hash.as_slice().try_into().ok())
                 .ok_or_else(Problem::unauthorized)?;
             if let Err(retry_after) = limiter.check_token(key) {
                 audit_rejection(state, Some(&context.token_id)).await;

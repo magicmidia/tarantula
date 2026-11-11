@@ -48,6 +48,7 @@ use crate::{
     changes::{self, Cancelled, ChangeError, Computed, Confirmation, Decision},
     credentials::{decrypt_totp_secret, verify_totp},
     http::{AppState, FieldErrors, Problem, json_body, path_param, query_params},
+    service_accounts::refuse_service,
     write_authorizations::{self, IssueError},
 };
 
@@ -742,6 +743,7 @@ async fn post_confirm(
     body: Result<Json<ConfirmInput>, JsonRejection>,
 ) -> Result<impl IntoResponse, Problem> {
     let identity = authenticate(&state.database, &headers).await?;
+    refuse_service(&identity)?;
     let (organization_id, change_id) = path_param(ids)?;
     let token_hash = bearer_hash(&headers)?;
     let (mut transaction, _) = begin(
@@ -916,6 +918,7 @@ async fn post_cancel(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, Problem> {
     let identity = authenticate(&state.database, &headers).await?;
+    refuse_service(&identity)?;
     let (organization_id, change_id) = path_param(ids)?;
     let token_hash = bearer_hash(&headers)?;
     let (mut transaction, _) = begin(
@@ -1001,6 +1004,7 @@ async fn post_resolve(
     body: Result<Json<ResolveInput>, JsonRejection>,
 ) -> Result<impl IntoResponse, Problem> {
     let identity = authenticate(&state.database, &headers).await?;
+    refuse_service(&identity)?;
     let (organization_id, change_id) = path_param(ids)?;
     let token_hash = bearer_hash(&headers)?;
     let (mut transaction, _) = begin(
@@ -1395,6 +1399,7 @@ async fn post_release(
     body: Result<Json<ReleaseInput>, JsonRejection>,
 ) -> Result<impl IntoResponse, Problem> {
     let identity = authenticate(&state.database, &headers).await?;
+    refuse_service(&identity)?;
     let (organization_id, block_id) = path_param(ids)?;
     let token_hash = bearer_hash(&headers)?;
     // `automation.manage`: the Operator who may acknowledge the alert has no say here (DEC-074, P-40).
@@ -1558,6 +1563,7 @@ async fn put_settings(
     body: Result<Json<SettingsInput>, JsonRejection>,
 ) -> Result<impl IntoResponse, Problem> {
     let identity = authenticate(&state.database, &headers).await?;
+    refuse_service(&identity)?;
     let organization_id = path_param(path)?;
     let token_hash = bearer_hash(&headers)?;
     let (mut transaction, _) = begin(

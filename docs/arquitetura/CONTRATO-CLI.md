@@ -21,7 +21,7 @@ Administração **completa** pela API comum, sem WEB e sem acesso direto ao banc
 | DEC-105/121 | leitura sem vínculo é auditada; `details` da auditoria por lista fechada de chaves | [T2](ond06/06-T2-contas-de-servico.md) (auditoria) |
 | DEC-130 #2 | autorização de automação é ato do Administrador da organização | não muda: conta de serviço é outro conceito (T2, "Relação com a automação de correção") |
 
-**Responsável ainda não respondeu P-60 e P-61** (roadmap 3.6): o contrato **adota a recomendação como PROVISÓRIA** (Perguntas 1 e 2) e segue.
+**P-61 confirmado em DEC-131 (11/11/2026):** contas de serviço na v1, modelo delegado ao dono, papéis `reader` e `operator`. **P-60 (armazenamento da credencial da CLI) segue sem resposta:** o contrato adota a recomendação como PROVISÓRIA (Pergunta 1) e segue.
 
 ## Tarefas, dependências e faixas
 

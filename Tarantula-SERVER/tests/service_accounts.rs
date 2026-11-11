@@ -31,6 +31,7 @@ use serde_json::{Value, json};
 use sqlx::Row;
 use tarantula_server::{
     authorization::{AssetFacts, Capability, OrganizationRole, Subject, Target, require},
+    http::AppState,
     service_accounts::{ServiceContext, ServiceLimiter, ServiceLimits},
 };
 
@@ -793,21 +794,39 @@ async fn an_owner_that_stops_administering_makes_every_token_answer_401_and_retu
         .await;
     assert_eq!(ok(token.clone()).await, StatusCode::OK);
 
-    // Suspended user, then restored.
+    // Suspended user, then restored: the token of a COMPROMISED account never comes back (a new one is issued).
     s.env.set_user_status(&s.owner.id, "suspended").await;
     assert_eq!(ok(token.clone()).await, StatusCode::UNAUTHORIZED);
     s.env.set_user_status(&s.owner.id, "active").await;
-    assert_eq!(ok(token.clone()).await, StatusCode::OK);
+    assert_eq!(
+        ok(token.clone()).await,
+        StatusCode::UNAUTHORIZED,
+        "reactivating the person does not revive the token"
+    );
+    let fresh = s.token(&account).await;
+    assert_eq!(ok(fresh.clone()).await, StatusCode::OK, "a new token works");
 
-    // Vinculo revoked, then back.
+    // Vinculo revoked, then back: the same, for the tokens of that organization.
     s.env
         .change_link(&s.owner.id, &s.org, "organization_administrator", "revoked")
         .await;
-    assert_eq!(ok(token.clone()).await, StatusCode::UNAUTHORIZED);
+    assert_eq!(ok(fresh.clone()).await, StatusCode::UNAUTHORIZED);
     s.env
         .change_link(&s.owner.id, &s.org, "organization_administrator", "active")
         .await;
+    assert_eq!(
+        ok(fresh.clone()).await,
+        StatusCode::UNAUTHORIZED,
+        "reactivating the vinculo does not revive the token"
+    );
+    let token = s.token(&account).await;
     assert_eq!(ok(token.clone()).await, StatusCode::OK);
+    let causes: Vec<String> = sqlx::query_scalar("SELECT revoked_cause FROM tarantula.service_account_tokens WHERE service_account_id=$1 AND revoked_cause IS NOT NULL ORDER BY created_at")
+        .bind(&account)
+        .fetch_all(&s.env.db.migration)
+        .await
+        .expect("causes");
+    assert_eq!(causes[..2], ["owner_suspended", "membership_revoked"]);
     // The refusal is the very same 401 of a token that never existed (no oracle).
     s.env
         .change_link(&s.owner.id, &s.org, "operator", "active")
@@ -1938,7 +1957,7 @@ async fn a_race_for_the_last_slot_has_one_winner_decided_by_the_locks_not_by_luc
     let account = s.account("race", "reader", &["asset.read"]).await;
     s.token(&account).await;
     // A transaction holds the account (FOR UPDATE) and the slot: it issued the second token and has not committed.
-    let mut holder = s.env.runtime_tx(&s.owner, false, &s.org).await;
+    let mut holder = s.env.runtime_tx_with_session(&s.owner, false, &s.org).await;
     let hash = org_fixture::random_bytes(32);
     sqlx::query("SELECT tarantula.service_token_issue($1,$2,$3,'abcd','held',3600)")
         .bind(&s.org)
@@ -2410,7 +2429,10 @@ async fn the_routines_refuse_a_caller_outside_the_organization_of_the_context() 
     let Some(s) = scene().await else { return };
     let account = s.account("pta20", "reader", &["asset.read"]).await;
     // The context says organization B (the stranger administers it); the routine is asked about A.
-    let mut tx = s.env.runtime_tx(&s.stranger, false, &s.other_org).await;
+    let mut tx = s
+        .env
+        .runtime_tx_with_session(&s.stranger, false, &s.other_org)
+        .await;
     let result = sqlx::query("SELECT tarantula.service_account_revoke($1,$2)")
         .bind(&s.org)
         .bind(&account)
@@ -2423,7 +2445,10 @@ async fn the_routines_refuse_a_caller_outside_the_organization_of_the_context() 
     );
     drop(tx);
     // An operator of the right organization is no administrator: 42501.
-    let mut tx = s.env.runtime_tx(&s.operator, false, &s.org).await;
+    let mut tx = s
+        .env
+        .runtime_tx_with_session(&s.operator, false, &s.org)
+        .await;
     let result = sqlx::query("SELECT tarantula.service_account_revoke($1,$2)")
         .bind(&s.org)
         .bind(&account)
@@ -2439,7 +2464,7 @@ async fn the_routines_refuse_a_caller_outside_the_organization_of_the_context() 
     );
     drop(tx);
     // Controle: the administrator of the organization runs it.
-    let mut tx = s.env.runtime_tx(&s.owner, false, &s.org).await;
+    let mut tx = s.env.runtime_tx_with_session(&s.owner, false, &s.org).await;
     let changed: bool = sqlx::query_scalar("SELECT tarantula.service_account_revoke($1,$2)")
         .bind(&s.org)
         .bind(&account)
@@ -2519,6 +2544,414 @@ async fn a_token_reads_what_its_scopes_say_through_the_same_routes_as_a_person()
             as_token.2.get("data").is_some(),
             as_person.2.get("data").is_some(),
             "{tail}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn recovering_the_account_of_the_owner_revokes_every_token_for_good() {
+    let Some(s) = scene().await else { return };
+    let other = s.account("recovered", "reader", &["asset.read"]).await;
+    let token = s.token(&other).await;
+    let assets = s.uri("/assets");
+    assert_eq!(
+        s.call_with_token(&token, "GET", &assets, Value::Null)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    // The two recovery paths write their event in the same transaction as the new credentials; a trigger revokes.
+    let mut tx = s.env.owner_as(&s.owner.id).await;
+    sqlx::query("INSERT INTO tarantula.audit_events(actor_user_id,action,outcome,correlation_id,details) VALUES ($1,'account.recovered_with_material','completed','x',jsonb_build_object('user_id',$1::text))")
+        .bind(&s.owner.id)
+        .execute(&mut *tx)
+        .await
+        .expect("event");
+    tx.commit().await.expect("commit");
+    assert_eq!(
+        s.call_with_token(&token, "GET", &assets, Value::Null)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    let cause: String = sqlx::query_scalar(
+        "SELECT revoked_cause FROM tarantula.service_account_tokens WHERE service_account_id=$1",
+    )
+    .bind(&other)
+    .fetch_one(&s.env.db.migration)
+    .await
+    .expect("cause");
+    assert_eq!(cause, "owner_recovered");
+    // Controle: the event of ANOTHER person leaves the tokens of the owner alone.
+    let fresh = s.token(&other).await;
+    let mut tx = s.env.owner_as(&s.admin.id).await;
+    sqlx::query("INSERT INTO tarantula.audit_events(actor_user_id,action,outcome,correlation_id,details) VALUES ($1,'user.recovered','completed','y',jsonb_build_object('user_id',$1::text))")
+        .bind(&s.admin.id)
+        .execute(&mut *tx)
+        .await
+        .expect("event");
+    tx.commit().await.expect("commit");
+    assert_eq!(
+        s.call_with_token(&fresh, "GET", &assets, Value::Null)
+            .await
+            .0,
+        StatusCode::OK
+    );
+    // A role lowered and restored is the reversible case: the token comes back.
+    s.env
+        .change_link(&s.owner.id, &s.org, "operator", "active")
+        .await;
+    assert_eq!(
+        s.call_with_token(&fresh, "GET", &assets, Value::Null)
+            .await
+            .0,
+        StatusCode::UNAUTHORIZED
+    );
+    s.env
+        .change_link(&s.owner.id, &s.org, "organization_administrator", "active")
+        .await;
+    assert_eq!(
+        s.call_with_token(&fresh, "GET", &assets, Value::Null)
+            .await
+            .0,
+        StatusCode::OK
+    );
+}
+
+#[tokio::test]
+async fn the_owner_of_an_account_with_active_tokens_does_not_change_by_hand() {
+    let Some(s) = scene().await else { return };
+    let account = s.account("owner-guard", "reader", &["asset.read"]).await;
+    let change = |id: String| {
+        let s = &s;
+        let account = account.clone();
+        async move {
+            let mut tx = s.env.owner().await;
+            sqlx::query("UPDATE tarantula.service_accounts SET owner_user_id=$1 WHERE id=$2")
+                .bind(id)
+                .bind(account)
+                .execute(&mut *tx)
+                .await
+                .map(|_| tx)
+        }
+    };
+    // No active token: the owner can change (the controle); with one it cannot, not even for the owner of the schema.
+    let tx = change(s.admin.id.clone())
+        .await
+        .expect("no token, a change is accepted");
+    drop(tx);
+    s.token(&account).await;
+    assert!(
+        change(s.admin.id.clone()).await.is_err(),
+        "an active token pins the owner"
+    );
+    // `adopt` revokes first and then changes: the legitimate path still works.
+    let (_, _, current) = s
+        .call(
+            &s.owner,
+            "GET",
+            &s.uri(&format!("/service-accounts/{account}")),
+            &[],
+            Value::Null,
+        )
+        .await;
+    let revision = current["revision"].as_i64().unwrap();
+    let code = s.code_for(&s.admin).await;
+    let (status, _, body) = s
+        .call(
+            &s.admin,
+            "POST",
+            &s.uri(&format!("/service-accounts/{account}/adopt")),
+            &[
+                ("Idempotency-Key", &key()),
+                ("If-Match", &format!("\"{revision}\"")),
+            ],
+            json!({"totp_code": code}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+}
+
+// ---- review: the second lock of the database, reads with a token and writes only with a person ----------------------------
+
+/// Hex of the SHA-256 of the 32 bytes of a session or a token (what `auth::set_context` writes as `session_token_hash`).
+fn context_hash(secret: &str) -> String {
+    let raw: Vec<u8> = (0..32)
+        .map(|i| u8::from_str_radix(&raw_of_any(secret)[i * 2..i * 2 + 2], 16).expect("hex"))
+        .collect();
+    digest(&SHA256, &raw)
+        .as_ref()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn raw_of_any(secret: &str) -> &str {
+    secret.strip_prefix("tsa_").unwrap_or(secret)
+}
+
+const SET_CONTEXT: &str = "SELECT set_config('tarantula.user_id',$1,true),set_config('tarantula.global_administrator','false',true),set_config('tarantula.organization_id',$2,true),set_config('tarantula.session_token_hash',$3,true)";
+
+impl Scene {
+    /// What the database lets a context see: the device models (as the runtime) and `agent_admin_access` to read and to
+    /// administer (as the owner of the schema, which can call it; the context is the same GUCs the handlers write).
+    async fn probe(&self, user: &str, org: &str, secret: &str) -> (i64, bool, bool) {
+        let hash = context_hash(secret);
+        let mut tx = self.env.db.runtime.begin().await.expect("runtime");
+        sqlx::query(SET_CONTEXT)
+            .bind(user)
+            .bind(org)
+            .bind(&hash)
+            .execute(&mut *tx)
+            .await
+            .expect("context");
+        let models: i64 = sqlx::query_scalar("SELECT count(*) FROM tarantula.device_models")
+            .fetch_one(&mut *tx)
+            .await
+            .expect("models");
+        drop(tx);
+        let mut tx = self.env.db.migration.begin().await.expect("owner");
+        sqlx::query(SET_CONTEXT)
+            .bind(user)
+            .bind(org)
+            .bind(&hash)
+            .execute(&mut *tx)
+            .await
+            .expect("context");
+        let (read, administer): (bool, bool) = sqlx::query_as(
+            "SELECT tarantula.agent_admin_access($1,false),tarantula.agent_admin_access($1,true)",
+        )
+        .bind(org)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("access");
+        (models, read, administer)
+    }
+}
+
+#[tokio::test]
+async fn a_context_that_is_not_a_live_token_reads_nothing_and_a_token_never_administers() {
+    let Some(s) = scene().await else { return };
+    collection_support::publish_model(&s.env, "ssh").await;
+    let account = s.account("probe", "reader", &["asset.read"]).await;
+    let token = s.token(&account).await;
+    // Controle positivo: a live token reads (models, AGENTs) but does not administer; a live session does both.
+    let (models, read, administer) = s.probe(&s.owner.id, &s.org, &token).await;
+    assert!(models > 0, "a valid token reads the catalog of models");
+    assert!(
+        read && !administer,
+        "a valid token reads AGENTs, never administers them"
+    );
+    let (models, read, administer) = s.probe(&s.owner.id, &s.org, &s.owner.token).await;
+    assert!(
+        models > 0 && read && administer,
+        "a live session reads and administers"
+    );
+    // Another person with the token of the owner: the owner of the token is not the person of the context.
+    assert_eq!(
+        s.probe(&s.admin.id, &s.org, &token).await,
+        (0, false, false)
+    );
+    // Another organization: the token is pinned to its own (the owner administers both, so only the pin refuses).
+    s.env
+        .link(&s.owner.id, &s.other_org, "organization_administrator")
+        .await;
+    assert_eq!(
+        s.probe(&s.owner.id, &s.other_org, &token).await,
+        (0, false, false)
+    );
+    // Expired: a token whose end passed (inserted by hand: the end is immutable).
+    let expired = {
+        let raw = org_fixture::random_bytes(32);
+        let value = format!(
+            "tsa_{}",
+            raw.iter().map(|b| format!("{b:02x}")).collect::<String>()
+        );
+        let mut tx = s.env.owner().await;
+        sqlx::query("INSERT INTO tarantula.service_account_tokens(organization_id,service_account_id,token_hash,hint,created_by,created_at,expires_at) VALUES ($1,$2,$3,$4,$5,clock_timestamp()-interval '2 hours',clock_timestamp()-interval '1 hour')")
+            .bind(&s.org)
+            .bind(&account)
+            .bind(digest(&SHA256, &raw).as_ref())
+            .bind(&value[64..])
+            .bind(&s.owner.id)
+            .execute(&mut *tx)
+            .await
+            .expect("expired token");
+        tx.commit().await.expect("commit");
+        value
+    };
+    assert_eq!(
+        s.probe(&s.owner.id, &s.org, &expired).await,
+        (0, false, false)
+    );
+    // Revoked: through the API, then the SAME context is refused.
+    let (_, _, list) = s
+        .call(
+            &s.owner,
+            "GET",
+            &s.uri(&format!("/service-accounts/{account}/tokens")),
+            &[],
+            Value::Null,
+        )
+        .await;
+    let id = list["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|t| t["state"] == "active")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    s.call(
+        &s.owner,
+        "DELETE",
+        &s.uri(&format!("/service-accounts/{account}/tokens/{id}")),
+        &[],
+        Value::Null,
+    )
+    .await;
+    assert_eq!(
+        s.probe(&s.owner.id, &s.org, &token).await,
+        (0, false, false)
+    );
+    // No known hash at all: nothing.
+    assert_eq!(
+        s.probe(&s.owner.id, &s.org, &"00".repeat(32)).await,
+        (0, false, false)
+    );
+}
+
+#[tokio::test]
+async fn administering_is_refused_to_a_token_context_by_the_routines_themselves() {
+    let Some(s) = scene().await else { return };
+    let account = s.account("writes", "reader", &["asset.read"]).await;
+    let token = s.token(&account).await;
+    let agent = s.env.agent(&s.org).await;
+    let attempt = |secret: String| {
+        let (s, agent) = (&s, agent.clone());
+        async move {
+            let mut tx = s.env.db.runtime.begin().await.expect("runtime");
+            sqlx::query(SET_CONTEXT)
+                .bind(&s.owner.id)
+                .bind(&s.org)
+                .bind(context_hash(&secret))
+                .execute(&mut *tx)
+                .await
+                .expect("context");
+            let label = sqlx::query_scalar::<_, String>(
+                "SELECT tarantula.set_agent_binding_label($1,$2,1,'by hand')",
+            )
+            .bind(&s.org)
+            .bind(&agent)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| {
+                e.as_database_error()
+                    .and_then(|d| d.code().map(|c| c.into_owned()))
+            });
+            drop(tx);
+            let mut tx = s.env.db.runtime.begin().await.expect("runtime");
+            sqlx::query(SET_CONTEXT)
+                .bind(&s.owner.id)
+                .bind(&s.org)
+                .bind(context_hash(&secret))
+                .execute(&mut *tx)
+                .await
+                .expect("context");
+            let revoke = sqlx::query_scalar::<_, bool>(
+                "SELECT tarantula.service_account_revoke($1,'no-such')",
+            )
+            .bind(&s.org)
+            .fetch_one(&mut *tx)
+            .await
+            .map_err(|e| {
+                e.as_database_error()
+                    .and_then(|d| d.code().map(|c| c.into_owned()))
+            });
+            (label, revoke)
+        }
+    };
+    // Controle: with the live session of the owner the routines run (the label is changed; the account is not found).
+    let (label, revoke) = attempt(s.owner.token.clone()).await;
+    assert_eq!(label, Ok("updated".to_owned()));
+    assert_eq!(revoke, Err(Some("PTA70".to_owned())));
+    // With the context of a valid token both are `42501`.
+    let (label, revoke) = attempt(token).await;
+    assert_eq!(label, Err(Some("42501".to_owned())));
+    assert_eq!(revoke, Err(Some("42501".to_owned())));
+}
+
+#[tokio::test]
+async fn the_acts_of_a_person_are_refused_to_a_token_by_the_handler_without_the_gate() {
+    let Some(s) = scene().await else { return };
+    // Without the gate and with `totp_required = false` nothing else stops a token at these handlers: the explicit refusal
+    // at their start does (the gate, tested elsewhere, and the TOTP are not in play).
+    let mut tx = s.env.owner().await;
+    sqlx::query(
+        "INSERT INTO tarantula.change_settings(organization_id,totp_required) VALUES ($1,false)",
+    )
+    .bind(&s.org)
+    .execute(&mut *tx)
+    .await
+    .expect("settings");
+    tx.commit().await.expect("commit");
+    let account = s
+        .account("handlers", "operator", &["asset.read", "asset.create"])
+        .await;
+    let token = s.token(&account).await;
+    let state = || AppState::with_totp_key(s.env.db.runtime.clone(), common::TOTP_KEY);
+    let apps: [Router; 3] = [
+        tarantula_server::changes_api::routes().with_state(state()),
+        tarantula_server::write_authorizations_api::routes().with_state(state()),
+        tarantula_server::collections_api::routes().with_state(state()),
+    ];
+    let org = &s.org;
+    let calls: [(usize, &str, String); 8] = [
+        (0, "POST", format!("/organizations/{org}/changes/x/confirm")),
+        (0, "POST", format!("/organizations/{org}/changes/x/resolve")),
+        (0, "POST", format!("/organizations/{org}/changes/x/cancel")),
+        (0, "PUT", format!("/organizations/{org}/change-settings")),
+        (
+            0,
+            "POST",
+            format!("/organizations/{org}/change-cycle-blocks/x/release"),
+        ),
+        (1, "PUT", format!("/organizations/{org}/write-policy")),
+        (
+            2,
+            "POST",
+            format!("/organizations/{org}/collections/x/cancel"),
+        ),
+        (
+            2,
+            "POST",
+            format!("/organizations/{org}/collections/x/jobs/y/resolution"),
+        ),
+    ];
+    for (app, method, uri) in calls {
+        let headers = [("Idempotency-Key", "k-1"), ("If-Match", "\"1\"")];
+        let (status, _, body) =
+            call_on(&apps[app], method, &uri, Some(&token), &headers, json!({})).await;
+        assert_eq!(
+            (status, code_of(&body)),
+            (StatusCode::FORBIDDEN, "service_token_not_allowed"),
+            "{method} {uri}: {body}"
+        );
+        // Controle: the owner, as a person, is not refused by this layer (it answers about the request).
+        let (status, _, body) = call_on(
+            &apps[app],
+            method,
+            &uri,
+            Some(&s.owner.token),
+            &headers,
+            json!({}),
+        )
+        .await;
+        assert_ne!(
+            code_of(&body),
+            "service_token_not_allowed",
+            "{method} {uri} as a person: {status} {body}"
         );
     }
 }
