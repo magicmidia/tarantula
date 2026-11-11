@@ -3311,6 +3311,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "tarantula-api-client"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "ring",
+ "rustls",
+ "serde",
+ "serde_json",
+ "sqlx",
+ "tarantula-server",
+ "tempfile",
+ "tokio",
+ "tokio-rustls",
+ "totp-rs",
+ "tower",
+ "webpki-roots 1.0.9",
+ "zeroize",
+]
+
+[[package]]
 name = "tarantula-contracts"
 version = "0.1.0"
 dependencies = [

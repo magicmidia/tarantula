@@ -1,0 +1,35 @@
+[package]
+name = "tarantula-api-client"
+version = "0.1.0"
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[lib]
+name = "tarantula_api_client"
+path = "src/lib.rs"
+
+# 06-T3: cliente tipado da API administrativa. Nenhuma crate nova: so o que o SERVER ja fixa
+# (mesmas versoes exatas e mesmas features minimas; sem `reqwest`, sem `native-tls`, sem proxy).
+[dependencies]
+http-body-util = "=0.1.5"
+hyper = { version = "=1.12.0", default-features = false, features = ["client", "http1"] }
+hyper-util = { version = "=0.1.21", default-features = false, features = ["tokio"] }
+ring = "=0.17.14"
+rustls = { version = "=0.23.45", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+tokio = { version = "=1.53.3", features = ["rt", "net", "time", "sync"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
+webpki-roots = "=1.0.9"
+zeroize = { version = "=1.9.1", features = ["alloc"] }
+
+[dev-dependencies]
+# O SERVER real em loopback (sem ciclo: o SERVER nao depende do cliente) e o que o harness dele precisa.
+tarantula-server = { path = "../.." }
+axum = "=0.8.9"
+sqlx = { version = "=0.9.0", default-features = false, features = ["runtime-tokio", "tls-rustls-ring-webpki", "postgres", "migrate", "macros"] }
+totp-rs = { version = "=6.0.0", features = ["otpauth", "gen_secret", "zeroize"] }
+tower = { version = "=0.5.3", features = ["util"] }
+tempfile = "=3.27.0"
+tokio = { version = "=1.53.3", features = ["macros", "rt-multi-thread", "io-util", "net", "time", "sync"] }
