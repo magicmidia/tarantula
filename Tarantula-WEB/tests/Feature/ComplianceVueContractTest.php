@@ -98,10 +98,7 @@ class ComplianceVueContractTest extends TestCase
 
     public function test_buttons_are_tied_to_the_capability_hint_and_never_shown_to_everyone(): void
     {
-        $show = $this->source('Show.vue');
-        // Dentro de Compliance/Show.vue há dois arquivos com este nome (Assets e Compliance); o da política é o que tem as ações.
-        $policy = (string) file_get_contents(resource_path('js/Pages/Compliance/Show.vue'));
-        $this->assertNotSame('', $show);
+        $policy = $this->source('PolicyDetail.vue');
         // As ações de administração ficam dentro do bloco `access.manage`; fora dele só existe "Duplicar" (também de administrador).
         $start = strpos($policy, '<div v-if="access.manage && !retired" class="cmp-actions">');
         $this->assertNotFalse($start);
@@ -112,13 +109,17 @@ class ComplianceVueContractTest extends TestCase
         $this->assertMatchesRegularExpression('/v-if="access\.manage && !retired && policy\.current"[^>]*@click="openException">Nova exceção/', $policy);
         $this->assertMatchesRegularExpression('/v-if="access\.manage && !retired"[^>]*:disabled="!!policy\.draft \|\| busy"[^>]*>\{\{ restoring/', $policy);
         $index = (string) file_get_contents(resource_path('js/Pages/Compliance/Index.vue'));
-        $this->assertMatchesRegularExpression('/v-if="access\.manage"[^>]*>\s*<svg[^>]*>.*Nova política/s', $index);
+        $this->assertMatchesRegularExpression('/<button v-if="access\.manage" class="cmp-new"[^>]*>\+ Nova<\/button>/', $index);
         $tab = $this->source('AssetComplianceTab.vue');
         $this->assertStringContainsString('v-if="canApply && row.fix"', $tab);
         $this->assertStringContainsString('v-if="canApply && fixAll.steps.length"', $tab);
         $changes = (string) file_get_contents(resource_path('js/Pages/Compliance/Changes.vue'));
         $this->assertStringContainsString('v-if="access.manage" class="panel"', $changes);
         $this->assertStringContainsString(':can-resolve="access.manage"', $changes);
+        // Bloqueios de ciclo: a área só existe para administradores (liberar é `automation.manage`; o SERVER decide).
+        $this->assertStringContainsString('<CycleBlocks v-if="access.manage"', $changes);
+        $this->assertStringContainsString('/release`', $this->source('CycleBlocks.vue'));
+        $this->assertStringContainsString('reason: text', $this->source('CycleBlocks.vue'));
     }
 
     public function test_the_wizard_bodies_match_what_the_controller_accepts(): void
@@ -130,7 +131,7 @@ class ComplianceVueContractTest extends TestCase
         $this->assertStringContainsString('mutate<', $wizard);
         // O assistente não publica: `publish` só existe na página da política, com confirmação.
         $this->assertStringNotContainsString('/publish', $wizard);
-        $this->assertStringContainsString('/publish', (string) file_get_contents(resource_path('js/Pages/Compliance/Show.vue')));
+        $this->assertStringContainsString('/publish', (string) file_get_contents(resource_path('js/Components/Compliance/PolicyDetail.vue')));
         // Candidatos entram só na lista local: nenhuma chamada de gravação em CandidatePicker.
         $picker = $this->source('CandidatePicker.vue');
         $this->assertStringNotContainsString("'PUT'", $picker);

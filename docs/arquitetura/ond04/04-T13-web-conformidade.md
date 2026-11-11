@@ -72,18 +72,18 @@ Rascunho acima = contrato; esta seção registra o que entrou. Estado: código e
 | Componentes | `Components/Compliance/{PolicyWizard,SimulationPanel,CandidatePicker,ChangeFlow,ChangeTracker,EvidenceView}.vue` |
 | Libs | `lib/{compliance,policyDocument,changePreview,json}.ts`; CSS `css/w13-compliance.css` (só tokens existentes) |
 | Edições em arquivos compartilhados (aditivas) | `AppLayout.vue` (item Conformidade ativo + seção na troca de organização), `Assets/Show.vue` + `lib/configView.ts` (aba Conformidade), `AssetController`/`AssetConfigPanels` (leitura e whitelist da aba), `Overview/Index.vue` (2 cartões), `app.css` (import) |
-| Testes | `tests/Feature/ComplianceScreenTest.php` (24), `ComplianceVueContractTest.php` (6), `tests/js/compliance.test.mjs` |
+| Testes | `tests/Feature/ComplianceScreenTest.php` (28), `ComplianceVueContractTest.php` (6), `tests/js/compliance.test.mjs` |
 
 Decisões de desenho dentro do contrato: **todas as mutações são JSON** (`fetch` + CSRF do cookie XSRF, `Idempotency-Key` derivada do conteúdo) e a página recarrega do SERVER depois do sucesso; o PHP responde `{ok,state,status,code,errors,...}` com o **status HTTP real** do SERVER nas recusas (a URL forçada de quem não pode volta `403` sem texto do SERVER); falha de transporte/5xx/forma inesperada numa mutação é `uncertain`, numa leitura `unavailable`. Dicas de capacidade (`access`): `manage` = a lista de vínculos da organização responde 200 (como W2) ou administrador global; `apply` = alguma permissão `change.apply` ativa nesta organização em `GET /auth/me/grants` (o alcance sobre o ativo é julgado pelo SERVER na prévia/confirmação). Leitor nunca recebe nenhuma das duas.
 
 ### Provado (executado, saída literal em 2026-11-11)
 
-- `php artisan test` (suíte inteira): `Tests: 940 passed (7257 assertions)`; só os 3 arquivos novos: 24 + 6 + (JS abaixo).
+- `php artisan test` (suíte inteira, depois da revisão do Gerente): `Tests: 944 passed (7366 assertions)`; arquivos novos: 28 + 6 (+ JS abaixo).
 - `npm.cmd run test:unit`: `tests 109 / pass 109 / fail 0` (inclui `compliance.test.mjs`).
 - `npm.cmd run typecheck` (vue-tsc): sem erros. `npm.cmd run build`: `built in 2.77s`. `vendor/bin/pint --test`: `{"result":"passed"}`.
 - **Mutações (10, todas mortas e arquivo restaurado por hash):** botão Corrigir sem `canApply`; TOTP na URL do `confirm`; prévia bloqueada devolvendo a referência; percentual somando `insufficient_data`; `v-html` na evidência; polling que não pára em `completed`; criação de política sem `Idempotency-Key`; candidato que chega marcado; TOTP em `localStorage`; reenvio automático depois de `preview_stale`.
 - Estados lidos e testados: `forbidden`, `not_found`, `unavailable` (503, conexão, forma), `busy` (429 com `Retry-After`), expirada (401), vazio com causa, evidência com HTML plantado chegando como texto, `insufficient_data` separado de conforme (resumo e simulação), `412` do rascunho, `409 policy_draft_changed`, `preview_stale`, `asset_busy`, `reauthentication_failed/locked`, `offline_write_not_enabled`.
-- Visual no navegador embutido (SERVER **sintético** em loopback, `fake-server.mjs` só no scratchpad, nada no repositório): lista, detalhe (Regras e Resultados), assistente (3 etapas), aba do dispositivo, prévia **bloqueada** (`action_not_writable` explicado), acompanhamento de mudança (`prepared` com cancelamento solicitado) e Mudanças, em 1440×1000, e sem rolagem horizontal em 375 px nas três páginas. Mockup renderizado em 1440×1000 (loopback) e comparado a olho.
+- Visual no navegador embutido (SERVER **sintético** em loopback, `fake-server.mjs` só no scratchpad, nada no repositório): lista, detalhe (Regras e Resultados), assistente (3 etapas), aba do dispositivo, prévia **bloqueada** (`action_not_writable` explicado), acompanhamento de mudança (`prepared` com cancelamento solicitado) e Mudanças, em 1440×1000, e sem rolagem horizontal em 375 px nas três páginas. Mockup renderizado em 1440×1000 (loopback) e comparado a olho. Depois da revisão do Gerente: tela única (1440×1000, capturas do mockup e da WEB vistas em separado: lista+detalhe, aba Versões, Mudanças com bloqueios de ciclo), 800 px (coluna única, só a WEB) e 375 px (sem rolagem horizontal). NÃO comparado: tema escuro, densidade compacta, 800 px do mockup, assistente e diálogos do mockup lado a lado.
 
 ### Não provado / impedido
 
@@ -92,13 +92,23 @@ Decisões de desenho dentro do contrato: **todas as mutações são JSON** (`fet
 - Componentes Vue não rodam em teste (sem jsdom): a prova deles é o contrato por código-fonte (`ComplianceVueContractTest`) + inspeção visual.
 - Ambiente do worktree: `vendor/` copiado do checkout principal e `composer dump-autoload` local (o `vendor` ligado por junção carregava o `app/` do checkout principal), `node_modules` por junção, `.env` vazio local (ignorado pelo Git). Nada disso entra no commit.
 
-### Afastamentos do mockup (registrados; aguardam aprovação do Gerente)
+### Revisão do Gerente (2026-11-11): mestre-detalhe e bloqueios de ciclo
 
-1. Mestre-detalhe numa só tela → **páginas separadas** (lista em `/compliance`, política em `/compliance/policies/{id}`): URL compartilhável, aba por `?tab=`. Título da lista = "Padrões e conformidade", subtítulo calculado do SERVER.
-2. Campo "Fabricante / sistema" do assistente **omitido**: o documento `tarantula.policy/v1` não tem esse campo (o escopo por modelos o substitui).
-3. Cartão "Correções automáticas (7 d)" trocado por "Sem dados suficientes" (não há dado de correção automática); "Aderência ▲ em 7 d" sem a seta (a tendência fica na aba Resultados).
-4. A aba **Conformidade** do dispositivo fica logo depois de Cadastro (o mockup a põe primeira, mas a ordem das abas já divergia).
-5. Barra inferior móvel não ganhou "Conformidade" (DEC-103 só lista itens habilitados; mudar a barra mexe no gate visual).
+- **Tela única como o mockup** ("Padrões e conformidade"): KPIs, lista à esquerda (280 px a partir de 1000 px, uma coluna abaixo disso), política à direita com abas **Regras / Dispositivos / Versões** (+ Exceções e Escopo, que o mockup não tem). URL `?policy={id}&tab=` na MESMA página; escolher política, aba, filtro ou página é recarga **parcial** do Inertia (`only: selected, tab, detail`; lista e KPIs não são relidos). Sem `policy` na URL a primeira da lista fica escolhida. `compliance/policies/{id}` redireciona para a tela única. Testes ajustados (`detail.*`) e 3 novos (mestre-detalhe, recarga parcial, cartão automático).
+- **Correções automáticas (7 d)** agora com dado real: mudanças de origem `automatic` dos últimos 7 dias (`GET changes?origin=automatic`, até 100), com a nota "desligada por padrão". Zero é zero de verdade; falha de leitura mostra "—".
+- **Aderência ▲/▼ em 7 d**: diferença entre dois percentuais da tendência que o SERVER entregou (sem recálculo de conformidade).
+- **Bloqueios de ciclo** (`change-cycle-blocks`): área na página Mudanças só para administradores (`CycleBlocks.vue`): lista (abertos/liberados) e "Liberar" com motivo, `If-Match` e `Idempotency-Key`; a recusa do SERVER (403/409/412) chega com o código.
+- Rótulos do mockup: "+ Nova", chips Todas / Com violações (filtro sobre a lista carregada) / Retiradas, severidade em texto maiúsculo, ids `R1`, versões com selo `vN`, "Diff" (contra a versão anterior) e "Restaurar", "Importar de referência" e "+ Regra" na aba Regras (abrem o assistente na etapa 3, com a importação aberta).
+- **Selo do menu / KPI "Em conformidade" da Visão geral**: o shell (`HandleInertiaRequests`) só lê organizações, papéis e instância; não há leitura barata do resumo. Dívida registrada, não feito.
+
+### Afastamentos restantes do mockup
+
+1. Chips por fabricante (Cisco, Fortinet, Aruba) **omitidos**: a política não tem fabricante; o campo "Fabricante / sistema" do assistente também (aceito pelo Gerente).
+2. Por regra, o mockup mostra "N falhas" e um interruptor: **sem API** de falhas por regra nem de ligar/desligar regra; omitidos.
+3. Aba "Dispositivos": linhas por (dispositivo, regra) com selos e evidência, não o percentual por dispositivo (o SERVER não entrega esse agregado).
+4. Abas extras Exceções e Escopo (API existente, sem desenho no mockup).
+5. Barra inferior móvel sem Conformidade (DEC-103; aceito pelo Gerente).
+6. Aba Conformidade do dispositivo: o mockup a põe primeira; aqui fica depois de Cadastro, porque a ordem das abas já divergia (aceito pelo Gerente se o mockup não a tem na mesma ordem).
 
 ### Lacunas do SERVER / API (pendências, nenhuma rota inventada)
 
@@ -108,8 +118,7 @@ Decisões de desenho dentro do contrato: **todas as mutações são JSON** (`fet
 - `allow_offline` **não é oferecido** (não há como saber se a organização o habilitou; vai sempre `false`). Se o SERVER expuser um indicador, a tela passa a oferecer.
 - TOTP: administradores leem `change-settings`; para os demais o campo é opcional na tela e o SERVER recusa a confirmação sem código quando a organização exige (padrão). Um indicador de leitura para todos os membros evitaria esse caso.
 - `steps`/`events` de `getChange`, `steps`/`preconditions` da prévia são `object` sem esquema no OpenAPI: a tela mostra `command|rendered|text` quando string e, senão, os escalares; pedir esquema ao SERVER (T5).
-- Bloqueio de ciclo (`change-cycle-blocks`): a API existe e **não tem tela** (pergunta de design ao Gerente, como no contrato).
-- "Selo do menu" com o percentual: não feito (exigiria uma leitura do resumo em todo carregamento do shell; decisão do Gerente). KPI "Em conformidade" da Visão geral segue "sem dados" (os dois cartões da seção entraram).
+- "Selo do menu" com o percentual e o KPI "Em conformidade" da Visão geral: não feitos (sem leitura barata no shell). Os dois cartões da Visão geral entraram.
 - `quantifier` de `block_present` está no editor; `when` não é editável (é preservado ao salvar).
 
 ### Dívidas conhecidas

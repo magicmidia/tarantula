@@ -331,6 +331,23 @@ class ComplianceApiController extends Controller
             ['If-Match' => '"'.$input['row_version'].'"'], true, fn (mixed $json): ?array => ComplianceShapes::pick($json, ['totp_required' => 'b', 'row_version' => 'i', 'updated_by' => '?s']));
     }
 
+    /** Bloqueios de ciclo de correção (P-47): lista de quem lê mudanças; liberar é `automation.manage` (administrador da organização, decisão do SERVER). */
+    public function cycleBlocks(Request $request, string $organizationId, ServerApi $api): JsonResponse
+    {
+        $input = $this->input($request, ['released' => ['nullable', 'in:0,1']], idempotent: false);
+
+        return $input instanceof JsonResponse ? $input : $this->relay($request, $api, 'GET', $this->org($organizationId).'/change-cycle-blocks?'.http_build_query(['released' => ($input['released'] ?? '0') === '1' ? 'true' : 'false']),
+            null, [], false, fn (mixed $json): ?array => is_array($json) && ($rows = ComplianceShapes::list($json['data'] ?? null, ComplianceShapes::CYCLE_BLOCK)) !== null ? ['blocks' => $rows] : null);
+    }
+
+    public function releaseCycleBlock(Request $request, string $organizationId, string $blockId, ServerApi $api): JsonResponse
+    {
+        $input = $this->input($request, ['row_version' => ['required', 'integer', 'min:1'], 'reason' => ['required', 'string', 'min:3', 'max:300']]);
+
+        return $input instanceof JsonResponse ? $input : $this->relay($request, $api, 'POST', $this->org($organizationId).'/change-cycle-blocks/'.rawurlencode($blockId).'/release', ['reason' => $input['reason']],
+            ['Idempotency-Key' => $input['idempotency_key'], 'If-Match' => '"'.$input['row_version'].'"'], true, fn (mixed $json): ?array => ComplianceShapes::pick($json, ['id' => 's', 'released' => 'b', 'row_version' => 'i']));
+    }
+
     // ---------------------------------------------------------------- Apoio
 
     /** @return array<string,array<int,mixed>> */

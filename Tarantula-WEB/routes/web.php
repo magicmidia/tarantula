@@ -160,7 +160,7 @@ Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->
 });
 
 // --- 04-T13 (trilha WEB-T13: Conformidade — políticas, resultados, simulação/importação e mudanças). Bloco próprio, no fim, para a integração. ---
-foreach (['policyId', 'simulationId', 'exceptionId', 'changeId'] as $parameter) {
+foreach (['policyId', 'simulationId', 'exceptionId', 'changeId', 'blockId'] as $parameter) {
     Route::pattern($parameter, '[A-Za-z0-9][A-Za-z0-9._-]{0,63}');
 }
 Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->prefix('/organizations/{organizationId}/compliance')->group(function (): void {
@@ -195,6 +195,8 @@ Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->
         Route::post('/changes/{changeId}/confirm', [ComplianceApiController::class, 'confirmChange'])->name('compliance.api.changes.confirm');
         Route::post('/changes/{changeId}/cancel', [ComplianceApiController::class, 'cancelChange'])->name('compliance.api.changes.cancel');
         Route::post('/changes/{changeId}/resolve', [ComplianceApiController::class, 'resolveChange'])->name('compliance.api.changes.resolve');
+        Route::get('/change-cycle-blocks', [ComplianceApiController::class, 'cycleBlocks'])->name('compliance.api.cycle-blocks');
+        Route::post('/change-cycle-blocks/{blockId}/release', [ComplianceApiController::class, 'releaseCycleBlock'])->name('compliance.api.cycle-blocks.release');
         Route::get('/change-settings', [ComplianceApiController::class, 'settings'])->name('compliance.api.settings.show');
         Route::put('/change-settings', [ComplianceApiController::class, 'updateSettings'])->name('compliance.api.settings.update');
     });
