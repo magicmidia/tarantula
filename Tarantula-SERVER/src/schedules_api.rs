@@ -53,7 +53,7 @@ use crate::{
     collections_api::{MAX_BATCH_ASSETS, MAX_OPEN_JOBS, choose_flow},
     dispatch::{self, NewCollectionJob},
     http::{AppState, FieldErrors, Problem, json_body, path_param, query_params},
-    jobs::{self, Granted, JobError},
+    jobs::{self, CancelOutcome, Granted, JobError},
     schedules::{Kind, ZoneLookupError, cadence_of, zone_rules},
     transport_policy,
 };
@@ -90,6 +90,14 @@ pub fn routes() -> Router<AppState> {
             get(list_executions),
         )
         .route(
+            "/organizations/{organization_id}/schedules/{schedule_id}/executions/{execution_id}/cancel",
+            post(cancel_execution).layer(DefaultBodyLimit::max(1_024)),
+        )
+        .route(
+            "/organizations/{organization_id}/server-runs",
+            get(list_server_runs),
+        )
+        .route(
             "/organizations/{organization_id}/schedule-policy",
             get(read_policy)
                 .put(write_policy)
@@ -114,13 +122,17 @@ const RUN_NOW_WINDOW_SECONDS: i64 = 86_400;
 struct Input {
     name: String,
     kind: String,
-    /// SHA-256 (hex) of a published model.
-    model_sha256: String,
+    /// SHA-256 (hex) of a published model (collection kinds only).
+    #[serde(default)]
+    model_sha256: Option<String>,
     /// A flow of the model with the capability of the kind; default: the first of the model's
     /// transports that has one.
     flow: Option<String>,
     asset_id: Option<String>,
     filter: Option<FilterInput>,
+    /// `policy_evaluation` only: the policy to evaluate (absent: every active policy of the organization).
+    #[serde(default)]
+    policy_id: Option<String>,
     cadence: CadenceInput,
     starts_at_unix_seconds: Option<i64>,
     ends_at_unix_seconds: Option<i64>,
@@ -176,27 +188,51 @@ struct ExecutionsQuery {
     source: Option<String>,
 }
 
+/// The kinds of the API: the two that collect (an AGENT runs them) and the one the SERVER runs itself.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Which {
+    Collection(Kind),
+    PolicyEvaluation,
+}
+
+impl Which {
+    fn parse(text: &str) -> Option<Self> {
+        match text {
+            "policy_evaluation" => Some(Self::PolicyEvaluation),
+            other => Kind::parse(other).map(Self::Collection),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Collection(kind) => kind.as_str(),
+            Self::PolicyEvaluation => "policy_evaluation",
+        }
+    }
+}
+
 struct Definition {
     name: String,
-    kind: Kind,
-    model: [u8; 32],
+    kind: Which,
+    model: Option<[u8; 32]>,
     flow: Option<String>,
     asset_id: Option<String>,
     filter: Option<(Option<String>, Option<String>, Option<String>)>,
+    policy_id: Option<String>,
     cadence: CadenceInput,
     starts_at: Option<i64>,
     ends_at: Option<i64>,
     valid_for: i64,
 }
 
-fn token(value: &str) -> bool {
+pub(crate) fn token(value: &str) -> bool {
     (1..=64).contains(&value.len())
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
 }
 
-fn plain(value: &str, max: usize) -> bool {
+pub(crate) fn plain(value: &str, max: usize) -> bool {
     (1..=max).contains(&value.chars().count())
         && !value.chars().any(char::is_control)
         && value == value.trim()
@@ -207,21 +243,51 @@ fn validate(input: Input) -> Result<Definition, Problem> {
     if !plain(&input.name, 120) {
         errors.add("name", "invalid_format");
     }
-    let kind = Kind::parse(&input.kind);
+    let kind = Which::parse(&input.kind);
     if kind.is_none() {
         errors.add("kind", "invalid_value");
     }
-    let model = tarantula_device_model::decode_sha256(&input.model_sha256);
-    if model.is_none() {
-        errors.add("model_sha256", "invalid_format");
-    }
+    let server = kind == Some(Which::PolicyEvaluation);
+    let model = match (&input.model_sha256, server) {
+        (Some(text), false) => {
+            let decoded = tarantula_device_model::decode_sha256(text);
+            if decoded.is_none() {
+                errors.add("model_sha256", "invalid_format");
+            }
+            decoded
+        }
+        (None, false) => {
+            errors.add("model_sha256", "required");
+            None
+        }
+        // A schedule of the SERVER names no model, flow or asset: it never becomes a job of equipment.
+        (Some(_), true) => {
+            errors.add("model_sha256", "not_allowed_for_kind");
+            None
+        }
+        (None, true) => None,
+    };
     if input.flow.as_deref().is_some_and(|flow| {
         !(1..=64).contains(&flow.len()) || !flow.bytes().all(|b| b.is_ascii_graphic())
     }) {
         errors.add("flow", "invalid_format");
     }
+    if server && (input.flow.is_some() || input.asset_id.is_some() || input.filter.is_some()) {
+        errors.add("kind", "target_not_allowed_for_kind");
+    }
+    if !server && input.policy_id.is_some() {
+        errors.add("policy_id", "not_allowed_for_kind");
+    }
+    if input
+        .policy_id
+        .as_deref()
+        .is_some_and(|policy| !token(policy))
+    {
+        errors.add("policy_id", "invalid_format");
+    }
     let mut filter = None;
     match (&input.asset_id, input.filter) {
+        (_, _) if server => {}
         (Some(asset), None) => {
             if !token(asset) {
                 errors.add("asset_id", "invalid_format");
@@ -287,10 +353,15 @@ fn validate(input: Input) -> Result<Definition, Problem> {
     Ok(Definition {
         name: input.name,
         kind: kind.ok_or_else(Problem::invalid_request)?,
-        model: model.ok_or_else(Problem::invalid_request)?,
+        model: if server {
+            None
+        } else {
+            Some(model.ok_or_else(Problem::invalid_request)?)
+        },
         flow: input.flow,
         asset_id: input.asset_id,
         filter,
+        policy_id: input.policy_id,
         cadence: input.cadence,
         starts_at: input.starts_at_unix_seconds,
         ends_at: input.ends_at_unix_seconds,
@@ -298,7 +369,7 @@ fn validate(input: Input) -> Result<Definition, Problem> {
     })
 }
 
-fn request_hash(parts: &Value) -> [u8; 32] {
+pub(crate) fn request_hash(parts: &Value) -> [u8; 32] {
     let mut out = [0_u8; 32];
     out.copy_from_slice(digest(&SHA256, parts.to_string().as_bytes()).as_ref());
     out
@@ -308,10 +379,11 @@ fn definition_hash(definition: &Definition) -> Value {
     json!([
         definition.name,
         definition.kind.as_str(),
-        hex(&definition.model),
+        definition.model.as_ref().map(|model| hex(model)),
         definition.flow,
         definition.asset_id,
         definition.filter,
+        definition.policy_id,
         match &definition.cadence {
             CadenceInput::Cron {
                 expression,
@@ -329,11 +401,15 @@ fn definition_hash(definition: &Definition) -> Value {
 // Problems
 // ---------------------------------------------------------------------------------------------
 
-fn unprocessable(title: &'static str, detail: &'static str, code: &'static str) -> Problem {
+pub(crate) fn unprocessable(
+    title: &'static str,
+    detail: &'static str,
+    code: &'static str,
+) -> Problem {
     Problem::new(StatusCode::UNPROCESSABLE_ENTITY, title, detail, code)
 }
 
-fn conflict(title: &'static str, detail: &'static str, code: &'static str) -> Problem {
+pub(crate) fn conflict(title: &'static str, detail: &'static str, code: &'static str) -> Problem {
     Problem::new(StatusCode::CONFLICT, title, detail, code)
 }
 
@@ -353,7 +429,7 @@ fn removed() -> Problem {
     )
 }
 
-fn database_problem(_: sqlx::Error) -> Problem {
+pub(crate) fn database_problem(_: sqlx::Error) -> Problem {
     Problem::unavailable()
 }
 
@@ -408,13 +484,15 @@ struct Row {
     created_unix: i64,
     updated_unix: i64,
     legacy: bool,
+    policy_id: Option<String>,
+    automatic: bool,
 }
 
 /// One projection for the listing and the detail: the catalog view (every kind).
 macro_rules! row_select {
     ($tail:literal) => {
         concat!(
-            "SELECT schedule_id,kind,revision,name,state,model_sha256,flow,asset_id,filter_site_id,filter_tag,filter_model,cadence,cron_expression,time_zone,interval_seconds,floor(extract(epoch from anchor_at))::bigint AS anchor_unix,floor(extract(epoch from starts_at))::bigint AS starts_unix,floor(extract(epoch from ends_at))::bigint AS ends_unix,authorized_by,floor(extract(epoch from authorized_at))::bigint AS authorized_unix,floor(extract(epoch from authorized_until))::bigint AS authorized_until_unix,created_by,floor(extract(epoch from created_at))::bigint AS created_unix,floor(extract(epoch from updated_at))::bigint AS updated_unix,legacy FROM tarantula.schedule_catalog ",
+            "SELECT schedule_id,kind,revision,name,state,model_sha256,flow,asset_id,filter_site_id,filter_tag,filter_model,cadence,cron_expression,time_zone,interval_seconds,floor(extract(epoch from anchor_at))::bigint AS anchor_unix,floor(extract(epoch from starts_at))::bigint AS starts_unix,floor(extract(epoch from ends_at))::bigint AS ends_unix,authorized_by,floor(extract(epoch from authorized_at))::bigint AS authorized_unix,floor(extract(epoch from authorized_until))::bigint AS authorized_until_unix,created_by,floor(extract(epoch from created_at))::bigint AS created_unix,floor(extract(epoch from updated_at))::bigint AS updated_unix,legacy,policy_id,automatic FROM tarantula.schedule_catalog ",
             $tail
         )
     };
@@ -433,7 +511,10 @@ impl Row {
     }
 
     fn json(&self, now: i64, next_run: Option<i64>) -> Value {
-        let target = if self.asset_id.is_some() {
+        let target = if self.kind == "policy_evaluation" {
+            // `null`: every active policy of the organization.
+            json!({"policy_id": self.policy_id})
+        } else if self.asset_id.is_some() {
             json!({"asset_id": self.asset_id})
         } else {
             json!({"filter": {
@@ -477,12 +558,18 @@ impl Row {
             "created_by": self.created_by,
             "created_at_unix_seconds": self.created_unix,
             "updated_at_unix_seconds": self.updated_unix,
-            "managed_by": if self.legacy { "status_schedules" } else { "schedules" },
+            "managed_by": if self.legacy {
+                "status_schedules"
+            } else if self.automatic {
+                "policy"
+            } else {
+                "schedules"
+            },
         })
     }
 }
 
-fn etag(revision: i64) -> [(&'static str, String); 1] {
+pub(crate) fn etag(revision: i64) -> [(&'static str, String); 1] {
     [("ETag", format!("\"{revision}\""))]
 }
 
@@ -536,7 +623,7 @@ async fn next_run(
 // Common steps
 // ---------------------------------------------------------------------------------------------
 
-async fn begin(
+pub(crate) async fn begin(
     state: &AppState,
     identity: &Identity,
     token_hash: &[u8],
@@ -560,7 +647,7 @@ async fn begin(
     Ok((transaction, access))
 }
 
-async fn finish(
+pub(crate) async fn finish(
     mut transaction: Transaction<'static, Postgres>,
     identity: &Identity,
     token_hash: &[u8],
@@ -636,9 +723,13 @@ async fn check_model(
     transaction: &mut Transaction<'_, Postgres>,
     definition: &Definition,
 ) -> Result<String, Problem> {
+    // A schedule of the SERVER has no model and no flow.
+    let (Some(model), Which::Collection(kind)) = (definition.model, definition.kind) else {
+        return Ok(String::new());
+    };
     let canonical: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT canonical FROM tarantula.device_models WHERE model_sha256=$1")
-            .bind(definition.model.as_slice())
+            .bind(model.as_slice())
             .fetch_optional(&mut **transaction)
             .await
             .map_err(database_problem)?;
@@ -649,7 +740,7 @@ async fn check_model(
             "model_not_found",
         )
     })?;
-    let published = Published::open(&canonical, &definition.model).map_err(|_| {
+    let published = Published::open(&canonical, &model).map_err(|_| {
         unprocessable(
             "Unusable model",
             "The published model does not pass validation.",
@@ -659,7 +750,7 @@ async fn check_model(
     let (flow, _) = choose_flow(
         &published.model,
         definition.flow.as_deref(),
-        definition.kind.flow_capability(),
+        kind.flow_capability(),
     )?;
     Ok(flow)
 }
@@ -708,6 +799,50 @@ async fn check_asset(
     Ok(())
 }
 
+/// The policy a schedule of the SERVER names must be an active policy of the organization.
+async fn check_policy(
+    transaction: &mut Transaction<'_, Postgres>,
+    organization_id: &str,
+    definition: &Definition,
+) -> Result<(), Problem> {
+    if let Some(policy) = &definition.policy_id {
+        let found: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM tarantula.policy_state WHERE organization_id=$1 AND policy_id=$2 AND status='active')",
+        )
+        .bind(organization_id)
+        .bind(policy)
+        .fetch_one(&mut **transaction)
+        .await
+        .map_err(database_problem)?;
+        if !found {
+            return Err(unprocessable(
+                "Unknown policy",
+                "The organization has no active policy with this id.",
+                "policy_not_found",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Is the schedule one the SERVER runs itself? (No grant of collection is asked for it: it touches no
+/// equipment.) A schedule that does not exist is "not": the caller's own checks answer `404`.
+async fn is_server_schedule(
+    transaction: &mut Transaction<'_, Postgres>,
+    organization_id: &str,
+    schedule_id: &str,
+) -> Result<bool, Problem> {
+    let kind: Option<String> = sqlx::query_scalar(
+        "SELECT kind FROM tarantula.schedules WHERE organization_id=$1 AND id=$2",
+    )
+    .bind(organization_id)
+    .bind(schedule_id)
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(database_problem)?;
+    Ok(kind.as_deref() == Some("policy_evaluation"))
+}
+
 /// The policy's maximum, in seconds (the default when the organization has no row).
 async fn max_authorization(
     transaction: &mut Transaction<'_, Postgres>,
@@ -748,7 +883,7 @@ async fn check_package_ceilings(
         MAX_COLLECTION_SCHEDULES, MAX_SCHEDULE_MODELS, MAX_SCHEDULE_ZONES,
     };
     let (schedules, models, zones): (i64, i64, i64) = sqlx::query_as(
-        "SELECT count(*) FILTER (WHERE state<>'removed' OR updated_at>clock_timestamp()-interval '60 days'),count(DISTINCT model_sha256) FILTER (WHERE state='active'),count(DISTINCT time_zone) FILTER (WHERE state='active' AND cadence='cron') FROM tarantula.schedule_catalog WHERE organization_id=$1 AND NOT legacy",
+        "SELECT count(*) FILTER (WHERE state<>'removed' OR updated_at>clock_timestamp()-interval '60 days'),count(DISTINCT model_sha256) FILTER (WHERE state='active'),count(DISTINCT time_zone) FILTER (WHERE state='active' AND cadence='cron') FROM tarantula.schedule_catalog WHERE organization_id=$1 AND NOT legacy AND kind IN ('config','facts')",
     )
     .bind(organization_id)
     .fetch_one(&mut **transaction)
@@ -881,7 +1016,9 @@ async fn create_schedule(
     let identity = authenticate(&state.database, &headers).await?;
     let organization_id = path_param(path)?;
     let token_hash = bearer_hash(&headers)?;
-    // 401, then 404, then 403 (the role and the grant), and only then the body (400).
+    // 401, then 404, then 403 (the role and the grant), and only then the body (400). A schedule of the
+    // SERVER (a policy evaluation) touches no equipment and asks for no grant; whatever else the body is
+    // (a collection kind, an unknown kind, no body at all) asks for it first, as before.
     let (mut transaction, _) = begin(
         &state,
         &identity,
@@ -890,7 +1027,13 @@ async fn create_schedule(
         Capability::ScheduleManage,
     )
     .await?;
-    require_collection_grant(&mut transaction, &identity, &organization_id, state.now()).await?;
+    if !body
+        .as_ref()
+        .is_ok_and(|json| json.0.kind == "policy_evaluation")
+    {
+        require_collection_grant(&mut transaction, &identity, &organization_id, state.now())
+            .await?;
+    }
     let input = json_body(body)?;
     let key = idempotency_key(&headers)?;
     let definition = validate(input)?;
@@ -919,10 +1062,14 @@ async fn create_schedule(
         ));
     }
     let now = state.now();
-    lock_package_ceilings(&mut transaction, &organization_id).await?;
+    let server = definition.kind == Which::PolicyEvaluation;
+    if !server {
+        lock_package_ceilings(&mut transaction, &organization_id).await?;
+    }
     let flow = check_model(&mut transaction, &definition).await?;
     check_cadence(&mut transaction, &definition, now).await?;
     check_asset(&mut transaction, &organization_id, &definition).await?;
+    check_policy(&mut transaction, &organization_id, &definition).await?;
     let maximum = max_authorization(&mut transaction, &organization_id).await?;
     if definition.valid_for > maximum {
         return Err(too_long(maximum));
@@ -946,8 +1093,10 @@ async fn create_schedule(
         now,
     )
     .await?;
-    require_coverage(&mut transaction, &organization_id, &schedule_id, 1).await?;
-    check_package_ceilings(&mut transaction, &organization_id).await?;
+    if !server {
+        require_coverage(&mut transaction, &organization_id, &schedule_id, 1).await?;
+        check_package_ceilings(&mut transaction, &organization_id).await?;
+    }
     let row = load(&mut transaction, &organization_id, &schedule_id)
         .await?
         .ok_or_else(Problem::unavailable)?;
@@ -1026,16 +1175,17 @@ async fn insert_revision(
         CadenceInput::Interval { seconds } => (None, None, i32::try_from(*seconds).ok()),
     };
     let (site, tag, model) = definition.filter.clone().unwrap_or((None, None, None));
+    let collection = matches!(definition.kind, Which::Collection(_));
     sqlx::query(
-        "INSERT INTO tarantula.schedule_revisions(organization_id,schedule_id,revision,name,state,model_sha256,flow,asset_id,filter_site_id,filter_tag,filter_model,cadence,cron_expression,time_zone,interval_seconds,anchor_at,starts_at,ends_at,authorized_by,authorized_at,authorized_until,changed_by) \
-         VALUES ($1,$2,$3,$4,'active',$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,CASE WHEN $11='interval' THEN to_timestamp($15::double precision) END,COALESCE(to_timestamp($16::double precision),to_timestamp($15::double precision)),to_timestamp($17::double precision),$18,clock_timestamp(),clock_timestamp()+make_interval(secs=>$19::double precision),$18)",
+        "INSERT INTO tarantula.schedule_revisions(organization_id,schedule_id,revision,name,state,model_sha256,flow,asset_id,filter_site_id,filter_tag,filter_model,cadence,cron_expression,time_zone,interval_seconds,anchor_at,starts_at,ends_at,authorized_by,authorized_at,authorized_until,changed_by,policy_id) \
+         VALUES ($1,$2,$3,$4,'active',$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,CASE WHEN $11='interval' THEN to_timestamp($15::double precision) END,COALESCE(to_timestamp($16::double precision),to_timestamp($15::double precision)),to_timestamp($17::double precision),$18,clock_timestamp(),clock_timestamp()+make_interval(secs=>$19::double precision),$18,$20)",
     )
     .bind(organization_id)
     .bind(schedule_id)
     .bind(revision)
     .bind(&definition.name)
-    .bind(definition.model.as_slice())
-    .bind(flow)
+    .bind(definition.model.as_ref().map(|model| model.as_slice()))
+    .bind(collection.then_some(flow))
     .bind(&definition.asset_id)
     .bind(site)
     .bind(tag)
@@ -1052,6 +1202,7 @@ async fn insert_revision(
     .bind(definition.ends_at.map(|value| value as f64))
     .bind(user_id)
     .bind(definition.valid_for as f64)
+    .bind(&definition.policy_id)
     .execute(&mut **transaction)
     .await
     .map(|_| ())
@@ -1084,7 +1235,7 @@ async fn list_schedules(
     if query
         .kind
         .as_deref()
-        .is_some_and(|kind| !matches!(kind, "config" | "facts" | "status"))
+        .is_some_and(|kind| !matches!(kind, "config" | "facts" | "policy_evaluation" | "status"))
     {
         errors.add("kind", "invalid_value");
     }
@@ -1196,7 +1347,8 @@ async fn replace_schedule(
     let identity = authenticate(&state.database, &headers).await?;
     let (organization_id, schedule_id) = path_param(ids)?;
     let token_hash = bearer_hash(&headers)?;
-    // Replacing is a new act of authorization: the role and the grant first, then the body.
+    // Replacing is a new act of authorization: the role and the grant first, then the body (a schedule of
+    // the SERVER touches no equipment and asks for no grant).
     let (mut transaction, _) = begin(
         &state,
         &identity,
@@ -1205,7 +1357,10 @@ async fn replace_schedule(
         Capability::ScheduleManage,
     )
     .await?;
-    require_collection_grant(&mut transaction, &identity, &organization_id, state.now()).await?;
+    if !is_server_schedule(&mut transaction, &organization_id, &schedule_id).await? {
+        require_collection_grant(&mut transaction, &identity, &organization_id, state.now())
+            .await?;
+    }
     let input = json_body(body)?;
     let key = idempotency_key(&headers)?;
     let expected = if_match_revision(&headers)?;
@@ -1228,7 +1383,10 @@ async fn replace_schedule(
         return Ok((etag(revision), Json(saved.1)));
     }
     let now = state.now();
-    lock_package_ceilings(&mut transaction, &organization_id).await?;
+    let server = definition.kind == Which::PolicyEvaluation;
+    if !server {
+        lock_package_ceilings(&mut transaction, &organization_id).await?;
+    }
     let current = lock_current(&mut transaction, &organization_id, &schedule_id, expected).await?;
     if current.state == "removed" {
         return Err(removed());
@@ -1240,6 +1398,7 @@ async fn replace_schedule(
     let flow = check_model(&mut transaction, &definition).await?;
     check_cadence(&mut transaction, &definition, now).await?;
     check_asset(&mut transaction, &organization_id, &definition).await?;
+    check_policy(&mut transaction, &organization_id, &definition).await?;
     let maximum = max_authorization(&mut transaction, &organization_id).await?;
     if definition.valid_for > maximum {
         return Err(too_long(maximum));
@@ -1268,14 +1427,16 @@ async fn replace_schedule(
         anchor,
     )
     .await?;
-    require_coverage(
-        &mut transaction,
-        &organization_id,
-        &schedule_id,
-        current.revision + 1,
-    )
-    .await?;
-    check_package_ceilings(&mut transaction, &organization_id).await?;
+    if !server {
+        require_coverage(
+            &mut transaction,
+            &organization_id,
+            &schedule_id,
+            current.revision + 1,
+        )
+        .await?;
+        check_package_ceilings(&mut transaction, &organization_id).await?;
+    }
     let row = load(&mut transaction, &organization_id, &schedule_id)
         .await?
         .ok_or_else(Problem::unavailable)?;
@@ -1370,7 +1531,9 @@ async fn change_state(
     // Resuming with a new validity is a new act of authorization (a renewal): it needs the grant. Pausing,
     // removing and resuming under the authorization the revision already has do not.
     let renews = change == Change::Resume && renew_for.is_some();
-    if renews {
+    // (A schedule of the SERVER touches no equipment: its renewal asks for no grant.)
+    let server = is_server_schedule(&mut transaction, &organization_id, &schedule_id).await?;
+    if renews && !server {
         require_collection_grant(&mut transaction, identity, &organization_id, state.now()).await?;
     }
     lock_idempotency(&mut transaction, &identity.id, &organization_id, key).await?;
@@ -1389,7 +1552,7 @@ async fn change_state(
         return Ok((StatusCode::OK, etag(revision), saved.1));
     }
     let now = state.now();
-    if change == Change::Resume {
+    if change == Change::Resume && !server {
         lock_package_ceilings(&mut transaction, &organization_id).await?;
     }
     let current = lock_current(&mut transaction, &organization_id, &schedule_id, expected).await?;
@@ -1425,11 +1588,11 @@ async fn change_state(
         _ => None,
     };
     sqlx::query(
-        "INSERT INTO tarantula.schedule_revisions(organization_id,schedule_id,revision,name,state,model_sha256,flow,asset_id,filter_site_id,filter_tag,filter_model,cadence,cron_expression,time_zone,interval_seconds,anchor_at,starts_at,ends_at,authorized_by,authorized_at,authorized_until,changed_by) \
+        "INSERT INTO tarantula.schedule_revisions(organization_id,schedule_id,revision,name,state,model_sha256,flow,asset_id,filter_site_id,filter_tag,filter_model,cadence,cron_expression,time_zone,interval_seconds,anchor_at,starts_at,ends_at,authorized_by,authorized_at,authorized_until,changed_by,policy_id) \
          SELECT organization_id,schedule_id,revision+1,name,$3,model_sha256,flow,asset_id,filter_site_id,filter_tag,filter_model,cadence,cron_expression,time_zone,interval_seconds,anchor_at,starts_at,ends_at,\
                 CASE WHEN $4::double precision IS NOT NULL THEN $5 ELSE authorized_by END,\
                 CASE WHEN $4::double precision IS NOT NULL THEN clock_timestamp() ELSE authorized_at END,\
-                CASE WHEN $4::double precision IS NOT NULL THEN clock_timestamp()+make_interval(secs=>$4::double precision) ELSE authorized_until END,$5 \
+                CASE WHEN $4::double precision IS NOT NULL THEN clock_timestamp()+make_interval(secs=>$4::double precision) ELSE authorized_until END,$5,policy_id \
          FROM tarantula.schedule_revisions WHERE organization_id=$1 AND schedule_id=$2 AND revision=$6",
     )
     .bind(&organization_id)
@@ -1441,7 +1604,7 @@ async fn change_state(
     .execute(&mut *transaction)
     .await
     .map_err(revision_problem)?;
-    if renews {
+    if renews && !server {
         require_coverage(
             &mut transaction,
             &organization_id,
@@ -1450,7 +1613,7 @@ async fn change_state(
         )
         .await?;
     }
-    if change == Change::Resume {
+    if change == Change::Resume && !server {
         check_package_ceilings(&mut transaction, &organization_id).await?;
     }
     let row = load(&mut transaction, &organization_id, &schedule_id)
@@ -1592,6 +1755,75 @@ async fn run_schedule(
         return Ok((StatusCode::ACCEPTED, Json(saved.1)));
     }
     let now = state.now();
+    // "Evaluate now" of a schedule of the SERVER (04-T12): the act of the administrator, no grant (it
+    // touches no equipment) and no job.
+    if is_server_schedule(&mut transaction, &organization_id, &schedule_id).await? {
+        let (outcome, run): (String, Option<String>) = sqlx::query_as(
+            "SELECT r_outcome,r_run_id FROM tarantula.schedule_server_run_manual($1,$2)",
+        )
+        .bind(&organization_id)
+        .bind(&schedule_id)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(database_problem)?;
+        let run = match (outcome.as_str(), run) {
+            ("started", Some(run)) => run,
+            ("removed", _) => return Err(removed()),
+            ("paused", _) => {
+                return Err(conflict(
+                    "Schedule paused",
+                    "A paused schedule does not run; resume it first.",
+                    "schedule_paused",
+                ));
+            }
+            ("expired", _) => {
+                return Err(unprocessable(
+                    "Authorization expired",
+                    "The authorization of this schedule ended; renew it before running it.",
+                    "authorization_expired",
+                ));
+            }
+            ("suspended", _) => {
+                return Err(conflict(
+                    "Organization suspended",
+                    "A suspended organization starts no new execution.",
+                    "organization_suspended",
+                ));
+            }
+            ("busy", _) => {
+                return Err(conflict(
+                    "Execution open",
+                    "An execution of this schedule is still open.",
+                    "execution_open",
+                ));
+            }
+            _ => return Err(Problem::not_found()),
+        };
+        let body = json!({"schedule_id": schedule_id, "execution_id": run, "state": "pending"});
+        save_idempotency(
+            &mut transaction,
+            IdempotencyRecord {
+                actor_id: &identity.id,
+                organization_id: &organization_id,
+                operation: &operation,
+                key,
+                request_hash: hash.as_ref(),
+                status: 202,
+                body: &body,
+            },
+        )
+        .await?;
+        record_member_audit(
+            &mut transaction,
+            &identity,
+            &organization_id,
+            "schedule.run_requested",
+            json!({"schedule_id": schedule_id, "run_id": run}),
+        )
+        .await?;
+        finish(transaction, &identity, &token_hash).await?;
+        return Ok((StatusCode::ACCEPTED, Json(body)));
+    }
     let access =
         require_collection_grant(&mut transaction, &identity, &organization_id, now).await?;
     // The same ceiling as any collection: one request at a time creates jobs in an organization.
@@ -1895,6 +2127,336 @@ async fn run_schedule(
 }
 
 // ---------------------------------------------------------------------------------------------
+// The executions of the SERVER (04-T12)
+// ---------------------------------------------------------------------------------------------
+
+#[derive(FromRow)]
+struct ServerRunRow {
+    seq: i64,
+    id: String,
+    kind: String,
+    schedule_id: Option<String>,
+    revision: Option<i64>,
+    source: String,
+    slot: i64,
+    absorbed: i64,
+    state: String,
+    cancel_requested: bool,
+    planned: i64,
+    done: i64,
+    failed: i64,
+    failure_code: Option<String>,
+    created_unix: i64,
+    started_unix: Option<i64>,
+    finished_unix: Option<i64>,
+}
+
+impl ServerRunRow {
+    fn json(&self) -> Value {
+        // The API view of the states: a running execution whose cancellation was asked says so.
+        let state = if self.cancel_requested && matches!(self.state.as_str(), "pending" | "running")
+        {
+            "cancel_requested"
+        } else {
+            self.state.as_str()
+        };
+        json!({
+            "id": self.id,
+            "kind": self.kind,
+            // The daily purge of the status history belongs to the SERVER itself: read only.
+            "internal": self.kind == "retention_purge",
+            "schedule_id": self.schedule_id,
+            "revision": self.revision,
+            "source": self.source,
+            "scheduled_at_unix_seconds": self.slot,
+            "absorbed_slots": self.absorbed,
+            "state": state,
+            "planned": self.planned,
+            "done": self.done,
+            "failed": self.failed,
+            "failure_code": self.failure_code,
+            "recorded_at_unix_seconds": self.created_unix,
+            "started_at_unix_seconds": self.started_unix,
+            "finished_at_unix_seconds": self.finished_unix,
+        })
+    }
+}
+
+/// A page of the executions of the SERVER, newest first (`seq` is the cursor).
+async fn server_runs_page(
+    transaction: &mut Transaction<'_, Postgres>,
+    organization_id: &str,
+    schedule_id: Option<&str>,
+    kind: Option<&str>,
+    source: Option<&str>,
+    cursor: Option<i64>,
+    limit: i64,
+) -> Result<(Vec<Value>, Option<String>), Problem> {
+    let mut rows: Vec<ServerRunRow> = sqlx::query_as(
+        "SELECT seq,id,kind,schedule_id,revision,source,slot,absorbed,state,cancel_requested,planned,done,failed,failure_code,floor(extract(epoch from created_at))::bigint AS created_unix,floor(extract(epoch from started_at))::bigint AS started_unix,floor(extract(epoch from finished_at))::bigint AS finished_unix \
+         FROM tarantula.schedule_server_runs WHERE organization_id=$1 AND ($2::text IS NULL OR schedule_id=$2) AND ($3::text IS NULL OR kind=$3) AND ($4::text IS NULL OR source=$4) AND ($5::bigint IS NULL OR seq<$5) ORDER BY seq DESC LIMIT $6",
+    )
+    .bind(organization_id)
+    .bind(schedule_id)
+    .bind(kind)
+    .bind(source)
+    .bind(cursor)
+    .bind(limit + 1)
+    .fetch_all(&mut **transaction)
+    .await
+    .map_err(database_problem)?;
+    let has_more = rows.len() as i64 > limit;
+    if has_more {
+        rows.truncate(limit as usize);
+    }
+    let next_cursor = has_more
+        .then(|| {
+            rows.last()
+                .map(|row| encode_cursor("e", &row.seq.to_string()))
+        })
+        .flatten();
+    Ok((rows.iter().map(ServerRunRow::json).collect(), next_cursor))
+}
+
+#[derive(Deserialize)]
+struct ServerRunsQuery {
+    cursor: Option<String>,
+    limit: Option<u16>,
+    kind: Option<String>,
+    source: Option<String>,
+}
+
+/// `GET /organizations/{o}/server-runs`: every execution the SERVER made (the policy evaluations and the
+/// internal daily purge), read only. Every member reads.
+async fn list_server_runs(
+    State(state): State<AppState>,
+    path: Result<Path<String>, PathRejection>,
+    query: Result<Query<ServerRunsQuery>, QueryRejection>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, Problem> {
+    let identity = authenticate(&state.database, &headers).await?;
+    let organization_id = path_param(path)?;
+    let query = query_params(query)?;
+    let token_hash = bearer_hash(&headers)?;
+    let limit = i64::from(query.limit.unwrap_or(DEFAULT_PAGE as u16)).clamp(1, MAX_PAGE);
+    let mut errors = FieldErrors::default();
+    let cursor = match query.cursor.as_deref().map(decode_cursor).transpose() {
+        Ok(Some((_, seq))) => match seq.parse::<i64>() {
+            Ok(seq) if seq > 0 => Some(seq),
+            _ => {
+                errors.add("cursor", "invalid_format");
+                None
+            }
+        },
+        Ok(None) => None,
+        Err(_) => {
+            errors.add("cursor", "invalid_format");
+            None
+        }
+    };
+    if query
+        .kind
+        .as_deref()
+        .is_some_and(|kind| !matches!(kind, "policy_evaluation" | "retention_purge"))
+    {
+        errors.add("kind", "invalid_value");
+    }
+    if query
+        .source
+        .as_deref()
+        .is_some_and(|source| !matches!(source, "scheduled" | "manual"))
+    {
+        errors.add("source", "invalid_value");
+    }
+    errors.finish()?;
+    let (mut transaction, access) = begin(
+        &state,
+        &identity,
+        &token_hash,
+        &organization_id,
+        Capability::ScheduleRead,
+    )
+    .await?;
+    let (data, next_cursor) = server_runs_page(
+        &mut transaction,
+        &organization_id,
+        None,
+        query.kind.as_deref(),
+        query.source.as_deref(),
+        cursor,
+        limit,
+    )
+    .await?;
+    if !access.member {
+        record_member_audit(
+            &mut transaction,
+            &identity,
+            &organization_id,
+            "schedule.executions_listed",
+            json!({"count": data.len()}),
+        )
+        .await?;
+    }
+    finish(transaction, &identity, &token_hash).await?;
+    Ok(Json(json!({"data": data, "next_cursor": next_cursor})))
+}
+
+// ---------------------------------------------------------------------------------------------
+// POST /schedules/{id}/executions/{e}/cancel
+// ---------------------------------------------------------------------------------------------
+
+fn execution_finished() -> Problem {
+    conflict(
+        "Execution finished",
+        "The execution is already over: there is nothing to cancel.",
+        "execution_finished",
+    )
+}
+
+/// Cancels an execution: of the SERVER (the run stops between assets/batches, what was done stays done) or
+/// of the AGENT (the job: cancelled at once when it has not started, REQUESTED when it is running, and
+/// the AGENT confirms; a running job is never killed by force). Nothing already received is erased.
+/// Repeating the request is harmless; a finished execution is `409 execution_finished`.
+async fn cancel_execution(
+    State(state): State<AppState>,
+    ids: Result<Path<(String, String, String)>, PathRejection>,
+    headers: HeaderMap,
+) -> Result<impl IntoResponse, Problem> {
+    let identity = authenticate(&state.database, &headers).await?;
+    let (organization_id, schedule_id, execution_id) = path_param(ids)?;
+    let token_hash = bearer_hash(&headers)?;
+    let (mut transaction, _) = begin(
+        &state,
+        &identity,
+        &token_hash,
+        &organization_id,
+        Capability::ScheduleManage,
+    )
+    .await?;
+    let key = idempotency_key(&headers)?;
+    let operation = format!("schedules.cancel:{schedule_id}:{execution_id}");
+    let hash = request_hash(&json!([schedule_id, execution_id]));
+    lock_idempotency(&mut transaction, &identity.id, &organization_id, key).await?;
+    if let Some(saved) = replay(
+        &mut transaction,
+        &identity.id,
+        &organization_id,
+        &operation,
+        key,
+        hash.as_ref(),
+    )
+    .await?
+    {
+        finish(transaction, &identity, &token_hash).await?;
+        return Ok((StatusCode::OK, Json(saved.1)));
+    }
+    let schedule = load(&mut transaction, &organization_id, &schedule_id)
+        .await?
+        .ok_or_else(Problem::not_found)?;
+    if schedule.legacy {
+        return Err(legacy_status());
+    }
+    let (state_after, detail) = if schedule.kind == "policy_evaluation" {
+        let outcome: String =
+            sqlx::query_scalar("SELECT tarantula.schedule_server_run_cancel($1,$2,$3)")
+                .bind(&organization_id)
+                .bind(&schedule_id)
+                .bind(&execution_id)
+                .fetch_one(&mut *transaction)
+                .await
+                .map_err(database_problem)?;
+        match outcome.as_str() {
+            "cancelled" => (
+                "cancelled",
+                json!({"schedule_id": schedule_id, "run_id": execution_id}),
+            ),
+            "requested" => (
+                "cancel_requested",
+                json!({"schedule_id": schedule_id, "run_id": execution_id}),
+            ),
+            "finished" => return Err(execution_finished()),
+            _ => return Err(Problem::not_found()),
+        }
+    } else {
+        // An execution of the AGENT is its job; it must be one of THIS schedule's.
+        let mine: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM tarantula.schedule_executions WHERE organization_id=$1 AND schedule_id=$2 AND job_id=$3)",
+        )
+        .bind(&organization_id)
+        .bind(&schedule_id)
+        .bind(&execution_id)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(database_problem)?;
+        if !mine {
+            return Err(Problem::not_found());
+        }
+        match jobs::cancel(
+            &mut transaction,
+            &organization_id,
+            &execution_id,
+            &identity.id,
+        )
+        .await
+        {
+            Ok(CancelOutcome::Cancelled) => (
+                "cancelled",
+                json!({"schedule_id": schedule_id, "job_id": execution_id}),
+            ),
+            Ok(CancelOutcome::Requested) => (
+                "cancel_requested",
+                json!({"schedule_id": schedule_id, "job_id": execution_id}),
+            ),
+            Err(JobError::InvalidTransition(_) | JobError::CancelRequested) => {
+                // A job that already asked to stop is repeated harmlessly; one in a final state is finished.
+                let requested: bool = sqlx::query_scalar(
+                    "SELECT EXISTS(SELECT 1 FROM tarantula.jobs WHERE organization_id=$1 AND id=$2 AND cancel_requested_at IS NOT NULL AND state IN ('dispatched','running'))",
+                )
+                .bind(&organization_id)
+                .bind(&execution_id)
+                .fetch_one(&mut *transaction)
+                .await
+                .map_err(database_problem)?;
+                if requested {
+                    (
+                        "cancel_requested",
+                        json!({"schedule_id": schedule_id, "job_id": execution_id}),
+                    )
+                } else {
+                    return Err(execution_finished());
+                }
+            }
+            Err(JobError::NotFound) => return Err(Problem::not_found()),
+            Err(_) => return Err(Problem::unavailable()),
+        }
+    };
+    let body = json!({"id": execution_id, "schedule_id": schedule_id, "state": state_after});
+    save_idempotency(
+        &mut transaction,
+        IdempotencyRecord {
+            actor_id: &identity.id,
+            organization_id: &organization_id,
+            operation: &operation,
+            key,
+            request_hash: hash.as_ref(),
+            status: 200,
+            body: &body,
+        },
+    )
+    .await?;
+    record_member_audit(
+        &mut transaction,
+        &identity,
+        &organization_id,
+        "schedule.execution_cancelled",
+        detail,
+    )
+    .await?;
+    finish(transaction, &identity, &token_hash).await?;
+    Ok((StatusCode::OK, Json(body)))
+}
+
+// ---------------------------------------------------------------------------------------------
 // GET /schedules/{id}/executions
 // ---------------------------------------------------------------------------------------------
 
@@ -1963,6 +2525,30 @@ async fn list_executions(
     let exists = load(&mut transaction, &organization_id, &schedule_id)
         .await?
         .ok_or_else(Problem::not_found)?;
+    if exists.kind == "policy_evaluation" {
+        let (data, next_cursor) = server_runs_page(
+            &mut transaction,
+            &organization_id,
+            Some(&schedule_id),
+            None,
+            query.source.as_deref(),
+            cursor,
+            limit,
+        )
+        .await?;
+        if !access.member {
+            record_member_audit(
+                &mut transaction,
+                &identity,
+                &organization_id,
+                "schedule.executions_listed",
+                json!({"schedule_id": schedule_id, "count": data.len()}),
+            )
+            .await?;
+        }
+        finish(transaction, &identity, &token_hash).await?;
+        return Ok(Json(json!({"data": data, "next_cursor": next_cursor})));
+    }
     let mut rows: Vec<ExecutionRow> = if exists.legacy {
         Vec::new()
     } else {
@@ -2226,6 +2812,8 @@ mod tests {
             created_unix: 0,
             updated_unix: 0,
             legacy: false,
+            policy_id: None,
+            automatic: false,
         }
     }
 
@@ -2258,14 +2846,72 @@ mod tests {
     }
 
     #[test]
+    fn a_schedule_of_the_server_names_no_model_flow_or_asset_and_a_collection_one_no_policy() {
+        let server = || Input {
+            name: "Avaliar".into(),
+            kind: "policy_evaluation".into(),
+            model_sha256: None,
+            flow: None,
+            asset_id: None,
+            filter: None,
+            policy_id: Some("policy-1".into()),
+            cadence: CadenceInput::Interval { seconds: 600 },
+            starts_at_unix_seconds: None,
+            ends_at_unix_seconds: None,
+            valid_for_seconds: 86_400,
+        };
+        let parsed = validate(server())
+            .ok()
+            .expect("a policy evaluation is valid");
+        assert!(
+            parsed.model.is_none(),
+            "it never becomes a job of equipment"
+        );
+        assert_eq!(parsed.kind, Which::PolicyEvaluation);
+        // Without a policy: every active policy of the organization.
+        let mut all = server();
+        all.policy_id = None;
+        assert!(validate(all).is_ok());
+        // Anything that names equipment is refused for this kind (the controls are the accepted bodies above).
+        let mut with_model = server();
+        with_model.model_sha256 = Some("ab".repeat(32));
+        assert!(validate(with_model).is_err());
+        let mut with_asset = server();
+        with_asset.asset_id = Some("a".into());
+        assert!(validate(with_asset).is_err());
+        let mut with_flow = server();
+        with_flow.flow = Some("dump".into());
+        assert!(validate(with_flow).is_err());
+        // A collection schedule needs its model and names no policy.
+        let collection = |policy: Option<&str>, model: Option<&str>| Input {
+            name: "Backup".into(),
+            kind: "config".into(),
+            model_sha256: model.map(str::to_owned),
+            flow: None,
+            asset_id: Some("asset-1".into()),
+            filter: None,
+            policy_id: policy.map(str::to_owned),
+            cadence: CadenceInput::Interval { seconds: 600 },
+            starts_at_unix_seconds: None,
+            ends_at_unix_seconds: None,
+            valid_for_seconds: 86_400,
+        };
+        let hash = "ab".repeat(32);
+        assert!(validate(collection(None, Some(&hash))).is_ok());
+        assert!(validate(collection(None, None)).is_err());
+        assert!(validate(collection(Some("policy-1"), Some(&hash))).is_err());
+    }
+
+    #[test]
     fn a_definition_needs_exactly_one_target_a_real_expression_and_a_bounded_validity() {
         let good = || Input {
             name: "Backup".into(),
             kind: "config".into(),
-            model_sha256: "ab".repeat(32),
+            model_sha256: Some("ab".repeat(32)),
             flow: None,
             asset_id: Some("asset-1".into()),
             filter: None,
+            policy_id: None,
             cadence: CadenceInput::Cron {
                 expression: "0 2 * * *".into(),
                 time_zone: "America/Sao_Paulo".into(),

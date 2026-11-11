@@ -99,6 +99,8 @@ const DETAIL_KEYS: &[&str] = &[
     "delivery_id",
     // git_destination.*, git_export.*
     "destination_id",
+    // schedule.server_run_*
+    "done",
     // organization.password_check_*
     "enabled",
     // model.evidence_attached, model.maturity_changed
@@ -117,6 +119,8 @@ const DETAIL_KEYS: &[&str] = &[
     "expected",
     // agent_enrollment_grant.issued
     "expires_at_unix_seconds",
+    // schedule.server_run_*
+    "failed",
     // user.profile_updated, auth.profile_updated, *.settings_updated
     "fields",
     // retention.files_removed, retention.run_requested
@@ -161,6 +165,8 @@ const DETAIL_KEYS: &[&str] = &[
     "outcome",
     // account.recovered_with_material
     "password_changed",
+    // schedule.server_run_*
+    "planned",
     // policy.*, policy_exception.*
     "policy_id",
     // notification_destination.*
@@ -241,6 +247,8 @@ const DETAIL_KEYS: &[&str] = &[
     "versions",
     // problem_report.downloaded (the author, or whoever holds problem_report.read_all)
     "via",
+    // change_window.*
+    "window_id",
 ];
 
 /// A value that is safe to show: a scalar, or a short list of short scalars. Objects and long text
