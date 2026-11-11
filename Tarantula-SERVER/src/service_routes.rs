@@ -546,12 +546,12 @@ pub const ROUTES: &[(&str, &str, Access)] = &[
     (
         "POST",
         "/organizations/{organizationId}/discovery-scopes",
-        Access::Role(Some(Capability::DiscoveryScopeManage)),
+        Access::Denied,
     ),
     (
         "DELETE",
         "/organizations/{organizationId}/discovery-scopes/{scopeId}",
-        Access::Role(Some(Capability::DiscoveryScopeManage)),
+        Access::Denied,
     ),
     (
         "GET",
@@ -561,7 +561,7 @@ pub const ROUTES: &[(&str, &str, Access)] = &[
     (
         "PUT",
         "/organizations/{organizationId}/discovery-scopes/{scopeId}",
-        Access::Role(Some(Capability::DiscoveryScopeManage)),
+        Access::Denied,
     ),
     (
         "GET",

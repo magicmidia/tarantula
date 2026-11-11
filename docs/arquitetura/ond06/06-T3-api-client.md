@@ -141,3 +141,35 @@ Cada uma aplicada sozinha, rodadas `lib`, `wire`, `coverage` e `tls`, arquivo re
 - **Chave de idempotência** não é persistida: depois de reinício só se a pessoa a der (`with_idempotency_key`); o `OutcomeUnknown` a mostra.
 - **Verificação por script:** `verificar.py run --afetados` **não** foi usado porque a crate não está na tabela `CRATES` (decisão 9); o resultado acima vem de `cargo` direto e do *script* descartável.
 - **Pontos para o Gerente:** confirmar as decisões 1, 3, 4 (e levar o achado de `ETag` assimétrico ao dono da OpenAPI), 5 e 7; incluir a crate em `tools/verificar.py`; a revisão do Sênior (credencial, TLS, parser) fica por fazer.
+
+### Revisão do Sênior (REV2)
+
+Trilha `rv2`, 11/11/2026.
+
+**Corrigido (testes de fio em `tests/wire.rs`, unidade em `error.rs`/`page.rs`):**
+
+1. **Depois de qualquer tentativa ambígua numa mutação, nenhum final que não seja `2xx` a resolve.** Uma mutação cuja primeira tentativa pode ter chegado ao SERVER (conexão que cai ou estoura depois do envio) e cuja repetição recebe `409`, `412` (a revisão mudou porque a primeira **foi** aplicada), `422`, `429`/`503` esgotados (ou um erro de proxy) é `Error::OutcomeUnknown { key, cause, later }`: `cause` é a falha ambígua, `later` o status que veio depois, `key` a chave que a pessoa repete (ou `None` nas 28 operações `x-idempotent-by-nature`, que não têm). Controles no mesmo teste: as mesmas respostas **sem** a tentativa ambígua são o `Problem` de sempre; `2xx` depois da ambígua é sucesso; uma leitura nunca vira desfecho desconhecido.
+2. **Mutação com `2xx` e corpo ilegível** (JSON inválido, tipo de mídia errado, `ETag` ausente, `Location` de outro *host*, corpo acima do teto) é `Error::AppliedUnreadable { key, status, cause: Unreadable }`: aplicada, resposta ilegível, **com a chave e o status**, nunca um erro sem chave. Não é repetida (1 requisição). Controles: a mesma falha numa **leitura** continua `MalformedResponse`/`ResponseTooLarge`; a resposta legível da mutação é valor. O teste `accepted_work_is_a_receipt…` mudou: a `Location` estrangeira de um `202` agora é `AppliedUnreadable`.
+3. **`Pager`:** página **vazia com `next_cursor`** é `MalformedResponse(EmptyPageWithCursor)` (antes só o cursor **repetido** era erro: um servidor que muda o cursor a cada página vazia andava para sempre); lista vazia sem cursor é lista vazia (controle).
+4. **`Display` dos enums abertos** (`Other(String)`, macro `open_enum!`) passa por `sanitize_for_terminal`; `as_str()` e a serialização guardam o texto exato do SERVER.
+5. **`sanitize_for_terminal`** remove também U+061C, U+2028/2029, largura zero (U+200B..200F, U+2060..2064), BOM, hífen opcional, U+180E e os isolados *bidi* completos (U+2066..206F).
+
+Mudança de contrato do crate: `OutcomeUnknown` ganhou o campo `later`; `AppliedUnreadable` e `Unreadable` são novos e exportados. O `x-service-access` de `createDiscoveryScope`, `updateDiscoveryScope` e `removeDiscoveryScope` virou `denied` nas linhas de `operations.rs` (a trilha de descoberta REV2 o exige).
+
+**Mutações (5, só predicados de segurança; quebrar, rodar `lib` e `wire`, restaurar, conferir por SHA-256):**
+
+| # | Mutação | Morta por |
+|---|---|---|
+| C1 | `settle` devolve o erro como veio (sem `OutcomeUnknown` depois da tentativa ambígua) | `after_an_ambiguous_attempt_no_answer_that_is_not_a_2xx_settles_the_outcome` |
+| C2 | `unreadable` deixa de transformar o corpo ilegível de uma mutação `2xx` | `a_mutation_answered_2xx_whose_answer_cannot_be_read…` e `accepted_work_is_a_receipt…` |
+| C3 | `Pager` aceita página vazia com `next_cursor` | `page::tests::an_empty_page_that_names_a_next_page_is_an_error…` (a primeira versão do teste **não terminava** com a mutação: o servidor falso nunca acabava; agora ele é limitado e a asserção falha) |
+| C4 | `Display` dos enums abertos sem `sanitize_for_terminal` | `an_unknown_value_of_an_open_enum_is_terminal_safe…` |
+| C5 | `sanitize_for_terminal` sem U+2028/2029 e U+061C | `error::tests::invisible_format_characters_are_removed_too` e o teste dos enums |
+
+Todas **mortas**. **Não mutados:** a chave em `OutcomeUnknown`/`AppliedUnreadable` (coberta por asserção, não por mutação) e o corte de `later`.
+
+**Não provado / dívidas:**
+
+- `tests/coverage.rs` falha hoje por **operações de topologia** (`bindTopologyNode`, `createTopologyLink`, `deleteTopologyLink`, `getAssetNeighbors`, `getTopologyGraph`) que estão na OpenAPI da main e **sem linha** em `operations.rs`: é da trilha de topologia do `api-client` (fora desta). As linhas de descoberta que mudei passam.
+- Uma falha **de leitura do corpo** de um `2xx` no meio da transferência (conexão cai) continua sendo tratada como falha ambígua e repetida com a mesma chave (o SERVER repete o resultado); só o corpo ilegível **inteiro** vira `AppliedUnreadable`.
+- `later` guarda só o status; o `Problem` do final não é preservado no desfecho desconhecido (a chave e o status bastam para a pessoa decidir; o texto do SERVER depois de uma tentativa ambígua não prova nada).

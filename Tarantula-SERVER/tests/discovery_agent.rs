@@ -195,12 +195,10 @@ async fn a_queued_run_whose_authorization_ended_is_closed_by_the_supervisor_and_
                 && details["code"] == "authorization_expired"),
         "{audit:?}"
     );
-    // It is final: nothing reopens it (the operator's grant ended, so it no longer even sees the run: an
-    // administrator cancels, and nothing changes).
-    assert_eq!(
-        s.cancel(&s.operator.token, &run).await.0,
-        StatusCode::NOT_FOUND
-    );
+    // It is final: nothing reopens it. The operator's grant ended, so it no longer SEES the run (the read side
+    // follows the grant), but whoever asked for a run may still cancel it (the contract: "who asked or an
+    // administrator"): 200, idempotent, nothing changes. An operator that did not ask is 404 (REV2, A1).
+    assert_eq!(s.cancel(&s.operator.token, &run).await.0, StatusCode::OK);
     assert_eq!(s.cancel(&s.admin.token, &run).await.0, StatusCode::OK);
     assert_eq!(s.run_state(&run).await.0, "failed");
 }
@@ -965,4 +963,248 @@ async fn no_secret_reaches_a_row_an_audit_line_or_an_answer_and_the_scan_finds_w
         ));
         assert_eq!(planted, expected, "{table}: the planted marker");
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// REV2 (review of the Senior)
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn whoever_asked_for_a_run_cancels_it_after_the_grant_ended_and_another_operator_without_a_grant_cannot()
+ {
+    let Some(s) = scene().await else { return };
+    let grant = s
+        .grant(&s.operator.id, GrantScope::Organization, 3_600)
+        .await;
+    let scope = s.scope_id(&["10.57.0.0/24"]).await;
+    let run = s.run(&scope, &["10.57.0.0/25"]).await;
+    let stranger = s
+        .env
+        .person("disc-operator-rev2", Some((&s.org, "operator")))
+        .await;
+    // The grant is revoked (a revocation, unlike an expiry, is not something a concurrent supervisor closes the run
+    // for): the author no longer SEES the run, yet may cancel it.
+    let mut tx = s.env.owner_as(&s.admin2.id).await;
+    sqlx::query("UPDATE tarantula.operator_grants SET status='revoked',revoked_at=clock_timestamp(),revoked_by=$2,revoked_cause='administrator' WHERE id=$1")
+        .bind(&grant)
+        .bind(&s.admin2.id)
+        .execute(&mut *tx)
+        .await
+        .expect("revoke");
+    tx.commit().await.expect("commit");
+    assert_eq!(
+        s.get(&s.operator.token, &format!("discovery-runs/{run}"))
+            .await
+            .0,
+        StatusCode::NOT_FOUND,
+        "the read side follows the grant"
+    );
+    assert_eq!(
+        s.cancel(&stranger.token, &run).await.0,
+        StatusCode::NOT_FOUND,
+        "an operator that neither asked for it nor is covered does not even see it"
+    );
+    let (status, _, body) = s.cancel(&s.operator.token, &run).await;
+    assert_eq!(
+        (status, body["state"].as_str()),
+        (StatusCode::OK, Some("cancelled")),
+        "{body}"
+    );
+    assert_eq!(s.run_state(&run).await.0, "cancelled");
+}
+
+#[tokio::test]
+async fn a_run_is_never_given_more_hosts_than_it_asked_for_and_tcp_is_the_way_of_every_protocol_over_tcp()
+ {
+    let Some(s) = granted().await else { return };
+    let mut body = s.scope_body("tcp-only", &["10.59.0.0/24"]);
+    body["protocols"] = json!(["ssh_banner"]);
+    let scope = s.scope_with(body).await["id"].as_str().unwrap().to_owned();
+    // Two effective hosts: a /31. The run uses ONE protocol, `ssh_banner`, which runs over TCP.
+    let running = s.running(&scope, &["10.59.0.0/31"]).await;
+    let tcp = |ip: &str| json!({"ip": ip, "via": "tcp", "ports": [22]});
+    assert!(
+        matches!(
+            s.batch(
+                &running.job_id,
+                running.token,
+                1,
+                &hosts(vec![tcp("10.59.0.0")])
+            )
+            .await,
+            Reply::Ok { .. }
+        ),
+        "via tcp is the way of ssh_banner (no false agent_out_of_scope)"
+    );
+    // The control: at the ceiling (2 of 2) the batch is applied.
+    assert!(matches!(
+        s.batch(
+            &running.job_id,
+            running.token,
+            2,
+            &hosts(vec![tcp("10.59.0.1")])
+        )
+        .await,
+        Reply::Ok { .. }
+    ));
+    // One more host, though inside the targets (the same address, again): over the ceiling of the run.
+    assert_eq!(
+        s.batch(
+            &running.job_id,
+            running.token,
+            3,
+            &hosts(vec![tcp("10.59.0.1")])
+        )
+        .await,
+        Reply::Rejected
+    );
+    assert_eq!(
+        s.run_state(&running.run_id).await,
+        ("failed".into(), None, Some("agent_out_of_scope".into()))
+    );
+    assert_eq!(
+        s.count(
+            "SELECT count(*) FROM tarantula.outbox WHERE organization_id=$1 AND aggregate_id=$2 AND event_type='discovery.run_finished'",
+            &[&s.org, &running.run_id]
+        )
+        .await,
+        1,
+        "the event of the end of a run is written (it never was: the read was hidden by the row security)"
+    );
+    assert_eq!(
+        s.count(
+            "SELECT sum(seen_count)::bigint FROM tarantula.discovery_candidates WHERE organization_id=$1",
+            &[&s.org],
+        )
+        .await,
+        2,
+        "the refused batch wrote nothing"
+    );
+    assert_eq!(
+        s.count(
+            "SELECT count(*) FROM tarantula.discovery_batches WHERE organization_id=$1",
+            &[&s.org]
+        )
+        .await,
+        2
+    );
+    // `icmp` is itself: a run that does not use `icmp` is not answered by it.
+    let again = s.running(&scope, &["10.59.0.0/31"]).await;
+    assert_eq!(
+        s.batch(
+            &again.job_id,
+            again.token,
+            1,
+            &hosts(vec![host("10.59.0.0")])
+        )
+        .await,
+        Reply::Rejected,
+        "via icmp in a run that asked for ssh_banner only"
+    );
+}
+
+#[tokio::test]
+async fn evidence_text_loses_the_format_characters_that_disguise_it_and_they_are_counted() {
+    let Some(s) = granted().await else { return };
+    let scope = s.scope_id(&["10.60.8.0/24"]).await;
+    let running = s.running(&scope, &["10.60.8.0/25"]).await;
+    let entry = json!({"ip": "10.60.8.5", "via": "tcp", "ports": [22], "ssh_banner": "SSH-2.0-\u{202e}evil\u{200b}\u{2028}"});
+    assert!(matches!(
+        s.batch(&running.job_id, running.token, 1, &hosts(vec![entry]))
+            .await,
+        Reply::Ok { .. }
+    ));
+    let candidate = s.candidate("10.60.8.5").await;
+    assert_eq!(candidate["evidence"]["ssh_banner"], "SSH-2.0-evil");
+    let (_, _, run) = s
+        .get(
+            &s.admin.token,
+            &format!("discovery-runs/{}", running.run_id),
+        )
+        .await;
+    assert_eq!(run["summary"]["sanitized_fields"], 1);
+}
+
+#[tokio::test]
+async fn a_run_whose_events_fail_does_not_stop_the_supervisor_from_closing_and_reporting_the_others()
+ {
+    let Some(s) = scene().await else { return };
+    s.grant(&s.operator.id, GrantScope::Organization, 3_600)
+        .await;
+    let bad_scope = s.scope_id(&["10.61.0.0/24"]).await;
+    let good_scope = s.scope_id(&["10.61.1.0/24"]).await;
+    let bad = s.run(&bad_scope, &["10.61.0.0/25"]).await;
+    let good = s.run(&good_scope, &["10.61.1.0/25"]).await;
+    let (bad_job, good_job) = (s.job_of(&bad).await, s.job_of(&good).await);
+    // A trigger that refuses the events of ONE job: a bad row in the middle of the pass.
+    let mut tx = s.env.owner().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE OR REPLACE FUNCTION tarantula.rv2_poison_outbox() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN IF NEW.aggregate_id = '{bad_job}' THEN RAISE EXCEPTION 'poisoned row'; END IF; RETURN NEW; END $$"
+    )))
+    .execute(&mut *tx)
+    .await
+    .expect("function");
+    sqlx::query("DROP TRIGGER IF EXISTS rv2_poison_outbox ON tarantula.outbox")
+        .execute(&mut *tx)
+        .await
+        .expect("drop");
+    sqlx::query("CREATE TRIGGER rv2_poison_outbox BEFORE INSERT ON tarantula.outbox FOR EACH ROW EXECUTE FUNCTION tarantula.rv2_poison_outbox()")
+        .execute(&mut *tx)
+        .await
+        .expect("trigger");
+    tx.commit().await.expect("commit");
+    // Both runs become due at once (the validity of their grant ends: the guard is switched off for the statement,
+    // as in the 24-hour test, and the pass follows at once so that no other pass takes them first).
+    let mut tx = s.env.owner().await;
+    sqlx::query("ALTER TABLE tarantula.discovery_runs DISABLE TRIGGER discovery_runs_guard")
+        .execute(&mut *tx)
+        .await
+        .expect("disable");
+    sqlx::query("UPDATE tarantula.discovery_runs SET authorized_until=clock_timestamp()-interval '1 second' WHERE id=ANY($1)")
+        .bind(vec![bad.clone(), good.clone()])
+        .execute(&mut *tx)
+        .await
+        .expect("due");
+    sqlx::query("ALTER TABLE tarantula.discovery_runs ENABLE TRIGGER discovery_runs_guard")
+        .execute(&mut *tx)
+        .await
+        .expect("enable");
+    tx.commit().await.expect("commit due");
+    let swept = discovery::sweep(&s.env.db.runtime, 100).await;
+    let mut tx = s.env.owner().await;
+    sqlx::query("DROP TRIGGER IF EXISTS rv2_poison_outbox ON tarantula.outbox")
+        .execute(&mut *tx)
+        .await
+        .expect("cleanup");
+    tx.commit().await.expect("commit cleanup");
+    let swept = swept.expect("one bad row does not fail the pass");
+    assert!(
+        swept.event_errors >= 1,
+        "{swept:?}: the bad row is reported"
+    );
+    // Both runs were closed by the routine; the events of the good one were written and committed, the bad one's
+    // were rolled back to its savepoint.
+    for run in [&bad, &good] {
+        assert_eq!(
+            s.run_state(run).await,
+            ("failed".into(), None, Some("authorization_expired".into()))
+        );
+    }
+    let events = |aggregate: String| {
+        let s = &s;
+        async move {
+            s.count(
+                "SELECT count(*) FROM tarantula.outbox WHERE organization_id=$1 AND aggregate_id=$2 AND event_type IN ('job.cancelled','job.failed','discovery.run_finished')",
+                &[&s.org, &aggregate],
+            )
+            .await
+        }
+    };
+    assert!(
+        events(good_job).await >= 1,
+        "the good row has its job event"
+    );
+    assert_eq!(events(good.clone()).await, 1, "and its run event");
+    assert_eq!(events(bad_job).await, 0);
+    assert_eq!(events(bad).await, 0);
 }

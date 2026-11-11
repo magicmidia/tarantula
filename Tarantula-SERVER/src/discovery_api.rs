@@ -25,8 +25,8 @@ use sqlx::{FromRow, Postgres, Transaction};
 
 use crate::{
     assets::{
-        IdempotencyRecord, create_for_discovery, decode_cursor, encode_cursor, lock_idempotency,
-        replay, save_idempotency,
+        Fill, IdempotencyRecord, create_for_discovery, decode_cursor, encode_cursor,
+        fill_for_discovery, lock_idempotency, replay, save_idempotency,
     },
     auth::{
         Identity, authenticate, bearer_hash, idempotency_key, if_match_revision,
@@ -434,6 +434,8 @@ fn scope_write_error(error: &sqlx::Error) -> Problem {
         ),
         Some("PTA44") => unprocessable("agent_not_bound"),
         Some("PTA45") => unprocessable("credential_not_allowed"),
+        // The signed package of an AGENT holds 16 scopes that are not removed: the 17th is refused, never cut.
+        Some("PTA46") => unprocessable("too_many_entries"),
         Some("23503") => unprocessable("site_not_found"),
         Some("23514") => unprocessable("scope_invalid"),
         // The guard says "exactly the next revision": somebody else wrote one first.
@@ -1109,12 +1111,27 @@ async fn create_run(
         // The key was used with ANOTHER body: `replay` answers that above; reaching here would mean the record vanished.
         return Err(Problem::conflict());
     }
-    let coverage = Coverage::All;
+    // 404 first: a scope the person does not see (the cover of ITS grants) is a scope that does not exist, so a
+    // person cannot tell the 404, the 403 and the 422 of a scope of another site apart. Then the grant of THIS
+    // scope (403), and only then the body against the scope (422).
+    let coverage = ctx.coverage(&state).await?;
     let scope = load_scope(
         &mut ctx.transaction,
         &ctx.organization_id,
         &input.scope_id,
         &coverage,
+    )
+    .await?;
+    let target = Target::DiscoveryScope {
+        organization_id: &ctx.organization_id,
+        site_id: scope.site_id.as_deref(),
+    };
+    let access = require(
+        &mut ctx.transaction,
+        &Subject::of(&ctx.identity),
+        Capability::DiscoveryRun,
+        &target,
+        state.now(),
     )
     .await?;
     if scope.state != "enabled" {
@@ -1131,18 +1148,6 @@ async fn create_run(
         },
     )
     .map_err(refusal)?;
-    let target = Target::DiscoveryScope {
-        organization_id: &ctx.organization_id,
-        site_id: scope.site_id.as_deref(),
-    };
-    let access = require(
-        &mut ctx.transaction,
-        &Subject::of(&ctx.identity),
-        Capability::DiscoveryRun,
-        &target,
-        state.now(),
-    )
-    .await?;
     let Some(grant_id) = access.grant_id.clone() else {
         // `require` admits an operation only through a grant (DEC-126 #4): no grant, no run.
         return Err(Problem::forbidden());
@@ -1257,16 +1262,25 @@ async fn cancel_run(
     )
     .await?;
     let expected = if_match_revision(&headers)?;
-    let coverage = ctx.coverage(&state).await?;
+    // Whoever asked for the run may cancel it even after the grant that authorized it ended or was revoked
+    // ("who asked or an administrator": the coverage of the READ side, which follows the grant, does not apply to
+    // the author of the run). Anyone else needs to see the run (404 otherwise) and to manage discovery (403).
     let run = load_run(
         &mut ctx.transaction,
         &ctx.organization_id,
         &run_id,
-        &coverage,
+        &Coverage::All,
     )
     .await?;
-    // Whoever asked for the run, or an administrator of discovery (a scope manager).
     if run.requested_by != ctx.identity.id {
+        let coverage = ctx.coverage(&state).await?;
+        load_run(
+            &mut ctx.transaction,
+            &ctx.organization_id,
+            &run_id,
+            &coverage,
+        )
+        .await?;
         require(
             &mut ctx.transaction,
             &Subject::of(&ctx.identity),
@@ -1529,10 +1543,12 @@ async fn get_candidate(
     )
     .await?;
     let observations: Vec<(i64, String, i64, Value)> = sqlx::query_as(
-        "SELECT seq,run_id,floor(extract(epoch FROM observed_at))::bigint,evidence FROM tarantula.discovery_observations WHERE organization_id=$1 AND candidate_id=$2 ORDER BY seq DESC LIMIT 20",
+        "SELECT seq,run_id,floor(extract(epoch FROM observed_at))::bigint,evidence FROM tarantula.discovery_observations WHERE organization_id=$1 AND candidate_id=$2 AND ($3 OR site_id=ANY($4)) ORDER BY seq DESC LIMIT 20",
     )
     .bind(&ctx.organization_id)
     .bind(&row.id)
+    .bind(coverage.all())
+    .bind(coverage.sites())
     .fetch_all(&mut *ctx.transaction)
     .await
     .map_err(|_| Problem::unavailable())?;
@@ -1902,49 +1918,49 @@ async fn register_candidate(
                     "tags": draft.tags,
                     "custom_fields": draft.custom_fields,
                 });
-                let (asset_id, _) =
+                let (asset_id, revision) =
                     create_for_discovery(&mut ctx.transaction, &ctx.organization_id, fields)
                         .await
                         .map_err(|problem| problem.unwrap_or_else(hostname_taken))?;
+                record_member_audit(
+                    &mut ctx.transaction,
+                    &ctx.identity,
+                    &ctx.organization_id,
+                    "asset.created",
+                    json!({"asset_id": asset_id, "revision": revision, "source": "discovery"}),
+                )
+                .await?;
                 (asset_id, StatusCode::CREATED, Vec::new())
             } else {
                 let asset_id = input
                     .asset_id
                     .clone()
                     .ok_or_else(Problem::invalid_request)?;
-                // `link` fills only what is EMPTY and never overwrites a value the inventory already has.
-                let current: Option<(Option<String>, Option<String>)> = sqlx::query_as(
-                    "SELECT serial_number,management_ip FROM tarantula.assets WHERE organization_id=$1 AND id=$2 AND deleted_at IS NULL FOR UPDATE",
+                // `link` goes through the inventory's own update: it fills only what is EMPTY, never overwrites a
+                // value the inventory already has, and refuses an asset of another site than the candidate's.
+                let (filled, revision) = match fill_for_discovery(
+                    &mut ctx.transaction,
+                    &ctx.organization_id,
+                    &asset_id,
+                    serial.as_deref(),
+                    &ip,
+                    candidate_site.as_deref(),
                 )
-                .bind(&ctx.organization_id)
-                .bind(&asset_id)
-                .fetch_optional(&mut *ctx.transaction)
-                .await
-                .map_err(|_| Problem::unavailable())?;
-                let Some((current_serial, current_ip)) = current else {
-                    return Err(unprocessable("asset_not_matched"));
+                .await?
+                {
+                    Fill::Missing => return Err(unprocessable("asset_not_matched")),
+                    Fill::OtherSite => return Err(unprocessable("asset_site_mismatch")),
+                    Fill::Filled(filled, revision) => (filled, revision),
                 };
-                let empty = |value: &Option<String>| {
-                    value.as_deref().is_none_or(|text| text.trim().is_empty())
-                };
-                let mut filled = Vec::new();
-                let fill_serial = empty(&current_serial).then(|| serial.clone()).flatten();
-                if fill_serial.is_some() {
-                    filled.push("serial_number");
-                }
-                let fill_ip = empty(&current_ip).then(|| ip.clone());
-                if fill_ip.is_some() {
-                    filled.push("management_ip");
-                }
                 if !filled.is_empty() {
-                    sqlx::query("UPDATE tarantula.assets SET serial_number=COALESCE($3,serial_number),management_ip=COALESCE($4,management_ip),revision=revision+1,updated_at=clock_timestamp() WHERE organization_id=$1 AND id=$2")
-                        .bind(&ctx.organization_id)
-                        .bind(&asset_id)
-                        .bind(&fill_serial)
-                        .bind(&fill_ip)
-                        .execute(&mut *ctx.transaction)
-                        .await
-                        .map_err(|_| Problem::unavailable())?;
+                    record_member_audit(
+                        &mut ctx.transaction,
+                        &ctx.identity,
+                        &ctx.organization_id,
+                        "asset.updated",
+                        json!({"asset_id": asset_id, "revision": revision, "source": "discovery"}),
+                    )
+                    .await?;
                 }
                 (asset_id, StatusCode::OK, filled)
             }
@@ -1960,6 +1976,8 @@ async fn register_candidate(
             .await
             .map_err(|error| match db_code(&error).as_deref() {
                 Some("PTA43") => Problem::not_found(),
+                // The database re-checked and refused (state, list matched, deleted asset, other site).
+                Some("PTA47") => unprocessable("registration_refused"),
                 // The unique index of `create`: the asset is already some other candidate's.
                 Some("23505") => conflict(
                     "candidate_registered",

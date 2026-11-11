@@ -246,6 +246,18 @@ impl MigrationState {
     }
 }
 
+/// O erro de `migrate` (que aplica) em código fixo, do mesmo vocabulário de `migration_state`: o texto da
+/// biblioteca pode trazer o endereço do banco e o usuário do dono do esquema.
+pub fn migrate_error_code(error: &sqlx::migrate::MigrateError) -> &'static str {
+    use sqlx::migrate::MigrateError;
+    match error {
+        MigrateError::VersionMismatch(_) => "checksum_mismatch",
+        MigrateError::Dirty(_) => "dirty",
+        MigrateError::VersionMissing(_) => "missing_in_binary",
+        _ => "migration_failed",
+    }
+}
+
 /// Compara `_sqlx_migrations` com o `Migrator` embutido. Só lê; não aplica nem corrige.
 pub async fn migration_state(
     migrator: &Migrator,
@@ -736,7 +748,9 @@ pub async fn run_doctor(offline: bool, migrator: &Migrator) -> Vec<Check> {
         "credentials",
         &rules,
         "credential_key",
-        (Status::Ok, "read_only_no_registration_check"),
+        // Só se confere a forma: a conferência com a chave registrada grava na primeira vez e o doctor é
+        // só leitura. Não provado, então não `ok` (a prontidão de `credentials` fica `unknown`).
+        (Status::Skipped, "read_only_no_registration_check"),
     ));
     checks.push(agents_tls_check());
     checks.push(rule_check(
@@ -822,8 +836,13 @@ fn readiness(checks: &[Check]) -> Vec<(&'static str, &'static str)> {
             "unknown"
         } else if group
             .iter()
-            .all(|c| matches!(c.status, Status::Skipped | Status::Disabled))
+            .any(|c| c.status == Status::Skipped && c.detail_code != "not_configured")
+            || group
+                .iter()
+                .all(|c| matches!(c.status, Status::Skipped | Status::Disabled))
         {
+            // Uma linha que não foi provada (`skipped` por limite do que o doctor lê, não por falta de
+            // configuração) não permite declarar o grupo pronto.
             "unknown"
         } else {
             "ready"
@@ -995,10 +1014,7 @@ pub async fn run(command: &str, args: &[String], migrator: &Migrator) -> i32 {
     let print = |json: bool, value: Value, text: String| -> bool {
         let body = if json {
             match serde_json::to_string_pretty(&value) {
-                Ok(body) => {
-                    body + "
-"
-                }
+                Ok(body) => body + "\n",
                 Err(_) => return false,
             }
         } else {

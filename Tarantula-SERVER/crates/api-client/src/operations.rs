@@ -2714,7 +2714,7 @@ pub static CREATE_DISCOVERY_SCOPE: Operation = Operation {
     idempotent_by_nature: false,
     read_only: false,
     authenticated: true,
-    service_access: "role",
+    service_access: "denied",
 };
 
 pub static GET_DISCOVERY_SCOPE: Operation = Operation {
@@ -2738,7 +2738,7 @@ pub static UPDATE_DISCOVERY_SCOPE: Operation = Operation {
     idempotent_by_nature: false,
     read_only: false,
     authenticated: true,
-    service_access: "role",
+    service_access: "denied",
 };
 
 pub static REMOVE_DISCOVERY_SCOPE: Operation = Operation {
@@ -2750,7 +2750,7 @@ pub static REMOVE_DISCOVERY_SCOPE: Operation = Operation {
     idempotent_by_nature: false,
     read_only: false,
     authenticated: true,
-    service_access: "role",
+    service_access: "denied",
 };
 
 pub static LIST_DISCOVERY_RUNS: Operation = Operation {

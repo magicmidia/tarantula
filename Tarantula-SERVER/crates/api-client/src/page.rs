@@ -99,6 +99,11 @@ where
             return Ok(None);
         }
         let page = (self.fetch)(cursor).await?;
+        // A page with nothing in it that still names a next page does not advance: a malformed answer, not a walk
+        // that goes on for as long as the server likes (the cursors of such a server can all be different).
+        if page.data.is_empty() && page.next_cursor.is_some() {
+            return Err(Error::MalformedResponse(Malformed::EmptyPageWithCursor));
+        }
         let mut data = page.data;
         let room = self.max_items - self.delivered;
         if data.len() > room {
@@ -253,6 +258,45 @@ mod tests {
             result,
             Err(Error::MalformedResponse(Malformed::CursorLoop))
         ));
+    }
+
+    #[tokio::test]
+    async fn an_empty_page_that_names_a_next_page_is_an_error_and_an_empty_last_page_is_fine() {
+        // The server never advances and changes the cursor each time: every cursor is new, every page is empty.
+        let calls = Cell::new(0);
+        let result = collect_pages(
+            async |_cursor| -> Result<Page<u32>, Error> {
+                calls.set(calls.get() + 1);
+                // (Bounded, so that a walk that does not stop fails the assertion below instead of hanging.)
+                Ok(Page {
+                    data: vec![],
+                    next_cursor: (calls.get() < 5).then(|| format!("c{}", calls.get())),
+                })
+            },
+            100,
+        )
+        .await;
+        assert!(
+            matches!(
+                result,
+                Err(Error::MalformedResponse(Malformed::EmptyPageWithCursor))
+            ),
+            "{result:?}"
+        );
+        assert_eq!(calls.get(), 1, "it stops at the first empty page");
+        // The control: an empty list with no cursor is simply an empty list.
+        let empty = collect_pages(
+            async |_cursor| -> Result<Page<u32>, Error> {
+                Ok(Page {
+                    data: vec![],
+                    next_cursor: None,
+                })
+            },
+            100,
+        )
+        .await
+        .unwrap();
+        assert!(empty.items.is_empty() && !empty.truncated);
     }
 
     #[tokio::test]

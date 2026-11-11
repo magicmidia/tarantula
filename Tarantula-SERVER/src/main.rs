@@ -63,12 +63,19 @@ async fn run() -> Result<(), Box<dyn Error>> {
 }
 
 async fn migrate() -> Result<(), Box<dyn Error>> {
-    let url = env::var("TARANTULA_MIGRATION_DATABASE_URL")?;
+    // Fixed codes, the same vocabulary as `migrate status` (06-T6): the text of the library can carry the address and
+    // the user of the database, and this is the command that holds the credential of the owner.
+    let url = env::var("TARANTULA_MIGRATION_DATABASE_URL")
+        .map_err(|_| "migration_database_url_missing")?;
     let database = PgPoolOptions::new()
         .max_connections(1)
         .connect(&url)
-        .await?;
-    MIGRATOR.run(&database).await?;
+        .await
+        .map_err(|_| "connection_failed")?;
+    MIGRATOR
+        .run(&database)
+        .await
+        .map_err(|error| tarantula_server::doctor::migrate_error_code(&error))?;
     println!("Tarantula SERVER migrations are up to date.");
     Ok(())
 }

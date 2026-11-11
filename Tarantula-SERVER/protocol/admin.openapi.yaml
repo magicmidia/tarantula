@@ -7400,9 +7400,11 @@ paths:
         crosses it), `too_many_entries` (64 allowed ranges, 256 exclusions, 16 ports, 3 credentials), `port_invalid`,
         `protocol_invalid`, `window_invalid`, `limit_over_ceiling` (4096 hosts, 50 hosts per second, 64 probes),
         `credential_not_allowed` (only profiles of the purpose `discovery`, SNMP v3, or v2c with `allow_snmp_v2c`),
-        `agent_not_bound`, `site_not_found`. The name is unique among the scopes that are not removed
-        (`409 scope_name_taken`). The same rules are in the database.
-      x-service-access: role
+        `agent_not_bound`, `site_not_found`. An AGENT serves at most 16 scopes that are not removed (the signed package holds
+        16): the 17th is `422 too_many_entries`, never cut. The name is unique among the scopes that are not removed
+        (`409 scope_name_taken`). The same rules are in the database. A service token never writes a scope
+        (`x-service-access: denied`): a scope decides what the network may be probed with, an act of a person.
+      x-service-access: denied
       security: [{ bearerAuth: [] }]
       parameters:
         - { $ref: '#/components/parameters/IdempotencyKey' }
@@ -7460,7 +7462,7 @@ paths:
         one (`If-Match` is the current revision: `412` when stale). `state` is `enabled` (default) or `disabled`. A
         disabled or changed scope is a tombstone or a newer revision in the next package; a run asked on an older
         revision is never handed out and closes `scope_changed`. A removed scope is final (`409 scope_removed`).
-      x-service-access: role
+      x-service-access: denied
       security: [{ bearerAuth: [] }]
       parameters:
         - { $ref: '#/components/parameters/IdempotencyKey' }
@@ -7495,7 +7497,7 @@ paths:
         `discovery_scope.manage`. Writes the next revision with `state: removed` and the content of the last one; the
         id is never reused and the scope stops being served to its AGENT (a tombstone in the package). Runs already
         written keep their history.
-      x-service-access: role
+      x-service-access: denied
       security: [{ bearerAuth: [] }]
       parameters:
         - { $ref: '#/components/parameters/IdempotencyKey' }

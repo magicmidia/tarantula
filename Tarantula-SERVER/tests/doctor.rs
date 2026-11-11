@@ -388,6 +388,79 @@ fn migrate_refuses_everything_but_status_with_exit_2_and_does_not_even_connect()
     let apply = run(&["migrate"], &vars, dir.path());
     assert_eq!(apply.code, 1, "{}", apply.all());
     assert!(apply.stderr.contains("stopped"), "{}", apply.stderr);
+    // REV2: `migrate` (which APPLIES) says a fixed code, as `migrate status` does, never the text of the library
+    // (it can carry the address and the user of the database, and this command holds the owner's credential).
+    let secret = with(
+        &minimal_env(dir.path()),
+        "TARANTULA_MIGRATION_DATABASE_URL",
+        "postgres://owner-CANARY:pw-CANARY-77@127.0.0.1:1/db-CANARY",
+    );
+    let failed = run(&["migrate"], &secret, dir.path());
+    assert_eq!(failed.code, 1, "{}", failed.all());
+    assert!(
+        failed.stderr.contains("stopped: connection_failed"),
+        "{}",
+        failed.stderr
+    );
+    for leak in ["CANARY", "127.0.0.1", "os error", "refused"] {
+        assert!(!failed.all().contains(leak), "{leak}: {}", failed.all());
+    }
+}
+
+#[test]
+fn a_line_the_doctor_cannot_prove_never_makes_its_group_ready() {
+    let dir = tempfile::tempdir().unwrap();
+    let (full, _) = full_env(dir.path());
+    let result = run(&["doctor", "--json", "--offline"], &full, dir.path());
+    // The vault: the doctor only reads, so it checks the shape of the key and cannot prove the registered check.
+    assert_eq!(
+        check(&result, "credentials.vault"),
+        ("skipped".into(), "read_only_no_registration_check".into()),
+        "{}",
+        result.all()
+    );
+    assert_eq!(readiness(&result, "credentials"), "unknown");
+    // The control: without the key the group is `disabled`, not `unknown` (a line that is not configured is not a
+    // line that was not proved).
+    let without_key = run(
+        &["doctor", "--json", "--offline"],
+        &without(&full, "TARANTULA_CREDENTIAL_KEY"),
+        dir.path(),
+    );
+    assert_eq!(
+        check(&without_key, "credentials.vault").0,
+        "disabled",
+        "{}",
+        without_key.all()
+    );
+    assert_eq!(readiness(&without_key, "credentials"), "disabled");
+
+    // A group with a line that WAS proved next to one that was not: `agents` has `package.signing` (configured) and
+    // `agents.tls`, whose certificate the internal parser cannot read (it only knows the P-256 profile of the project's
+    // PKI). The proved line must not carry the group to `ready`.
+    let external = with(
+        &without(&without(&full, "TARANTULA_PKI_DIR"), "TARANTULA_PKI_KEY"),
+        "TARANTULA_AGENT_CLIENT_CA",
+        &dir.path().join("ca.pem").to_string_lossy(),
+    );
+    let certificate = dir.path().join("cert-CANARY.pem");
+    fs::write(
+        &certificate,
+        "-----BEGIN CERTIFICATE-----\nAAAAAAAA\n-----END CERTIFICATE-----\n",
+    )
+    .unwrap();
+    let agents = run(&["doctor", "--json", "--offline"], &external, dir.path());
+    assert_eq!(
+        check(&agents, "agents.tls"),
+        ("skipped".into(), "certificate_not_parsable".into()),
+        "{}",
+        agents.all()
+    );
+    assert_eq!(
+        check(&agents, "package.signing"),
+        ("ok".into(), "configured".into())
+    );
+    assert_eq!(readiness(&agents, "agents"), "unknown");
 }
 
 #[test]

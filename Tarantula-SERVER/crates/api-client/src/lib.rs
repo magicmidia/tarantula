@@ -29,7 +29,7 @@ pub use client::{ApiInfo, Client, Download};
 pub use config::{Config, DEFAULT_MAX_RESPONSE_BYTES, Retry, Timeouts};
 pub use error::{
     ConfigError, Error, Malformed, Phase, Problem, ProblemKind, Result, TlsFailure, TransportError,
-    TransportKind, sanitize_for_terminal,
+    TransportKind, Unreadable, sanitize_for_terminal,
 };
 pub use hyper::body::Bytes;
 pub use idempotency::{IdempotencyKey, Revision};

@@ -22,7 +22,7 @@
 
 use ring::digest::{SHA256, digest};
 use serde_json::{Value, json};
-use sqlx::{PgPool, Postgres, Transaction};
+use sqlx::{Acquire, PgPool, Postgres, Transaction};
 use tarantula_contracts::{
     agent_session::{DiscoveryCredentialRef, DiscoveryScopeEntry, DiscoveryWindow},
     cidr::{self, Cidr, CidrError, PermitError, RangeError},
@@ -438,6 +438,13 @@ impl Coverage {
 
 /// An administrator (or a global one without a link) sees everything; an operator only what a `discovery.run` grant
 /// of its own, valid NOW (`now` is the injected clock), covers. Called after `require(DiscoveryRead)`.
+///
+/// Latent risk (05-T2 review): the role read here is the membership of `user_id`, the identity the handler holds, which
+/// for a service token is the OWNER's (the grants it is limited by are the owner's too, 06-T2). If `discovery.read`
+/// ever became eligible to a token, a token of an `operator` account whose owner is an administrator would be covered
+/// as the administrator (`Coverage::All`) and see every scope. `discovery.read` is NOT eligible today
+/// (`Capability::service_eligible`), and the three writes of a scope are `x-service-access: denied`; widening either
+/// needs this function to take the cover from the SCOPES of the token as well.
 pub async fn coverage(
     transaction: &mut Transaction<'_, Postgres>,
     organization_id: &str,
@@ -498,9 +505,25 @@ pub async fn package_scopes(
     let Some(Value::Array(entries)) = document else {
         return Ok(None);
     };
-    let kept: Vec<Value> = entries.into_iter().take(MAX_DISCOVERY_SCOPES).collect();
+    let kept = fit_scopes(entries).map_err(|()| {
+        sqlx::Error::Protocol("an AGENT has more scopes than its package can hold".into())
+    })?;
     let entries = kept.iter().filter_map(scope_entry).collect();
     Ok(Some((Value::Array(kept), entries)))
+}
+
+/// What the package of an AGENT carries when the routine returned up to `MAX + 1` entries (enabled first, then the
+/// tombstones, the newest first). An enabled scope is never cut: more than the cap of them is an ERROR (the guard of
+/// the database refuses the 17th scope that is not removed, so this is the last line, and the package is not
+/// issued). Only the entries that stop a scope (`disabled`, `removed`) beyond the cap are left out, and for the AGENT
+/// that is the same as carrying them: a scope that is not in the package is not used.
+fn fit_scopes(mut entries: Vec<Value>) -> Result<Vec<Value>, ()> {
+    let enabled = |entry: &Value| entry.get("state").and_then(Value::as_str) == Some("enabled");
+    if entries.iter().filter(|entry| enabled(entry)).count() > MAX_DISCOVERY_SCOPES {
+        return Err(());
+    }
+    entries.truncate(MAX_DISCOVERY_SCOPES);
+    Ok(entries)
 }
 
 fn texts(value: &Value) -> Vec<String> {
@@ -794,13 +817,12 @@ pub(crate) async fn emit_finished(
     organization_id: &str,
     job_id: &str,
 ) -> Result<(), sqlx::Error> {
-    let row: Option<(String, String, String)> = sqlx::query_as(
-        "SELECT id,scope_id,state FROM tarantula.discovery_runs WHERE organization_id=$1 AND job_id=$2 AND state IN ('completed','partial','failed','cancelled','expired')",
-    )
-    .bind(organization_id)
-    .bind(job_id)
-    .fetch_optional(&mut **transaction)
-    .await?;
+    let row: Option<(String, String, String)> =
+        sqlx::query_as("SELECT run_id,scope_id,state FROM tarantula.discovery_run_final($1,$2)")
+            .bind(organization_id)
+            .bind(job_id)
+            .fetch_optional(&mut **transaction)
+            .await?;
     let Some((run_id, scope_id, state)) = row else {
         return Ok(());
     };
@@ -927,12 +949,15 @@ pub(crate) async fn finish_job(
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Swept {
     pub closed: usize,
+    /// Runs the routine closed whose events could not be written (the error is on stderr; the others went on).
+    pub event_errors: usize,
 }
 
 /// One pass over every organization: runs whose authorization ended before they started, that waited 24 hours,
 /// whose scope moved on, whose AGENT disappeared (`agent_lost`, results KEPT) or ran past its deadline. The routine
 /// closes item by item (one bad row never stops the others); the events of what it closed enter the outbox in the
-/// same transaction.
+/// same transaction, each row in a savepoint of its own (LICOES 8): a row whose events fail is rolled back to its
+/// savepoint, reported and left behind, and the rows around it are still written and committed.
 pub async fn sweep(database: &PgPool, limit: i32) -> Result<Swept, sqlx::Error> {
     let mut transaction = database.begin().await?;
     let rows: Vec<(String, String, String, String, i32, i64, String)> = sqlx::query_as(
@@ -941,31 +966,57 @@ pub async fn sweep(database: &PgPool, limit: i32) -> Result<Swept, sqlx::Error> 
     .bind(limit)
     .fetch_all(&mut *transaction)
     .await?;
-    for (organization_id, _, job_id, _, attempt, token, job_state) in &rows {
-        // The outbox is bound to the organization of the context: one row at a time.
-        sqlx::query("SELECT set_config('tarantula.organization_id',$1,true)")
-            .bind(organization_id)
-            .execute(&mut *transaction)
-            .await?;
-        let event = if job_state == "failed" {
-            "job.failed"
-        } else {
-            "job.cancelled"
-        };
-        jobs::emit(
-            &mut transaction,
+    let mut event_errors = 0;
+    for (organization_id, run_id, job_id, _, attempt, token, job_state) in &rows {
+        let mut row = transaction.begin().await?;
+        match emit_closed(
+            &mut row,
             organization_id,
             job_id,
-            event,
+            job_state,
             *attempt,
             *token,
         )
         .await
-        .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
-        emit_finished(&mut transaction, organization_id, job_id).await?;
+        {
+            Ok(()) => row.commit().await?,
+            Err(error) => {
+                eprintln!("discovery supervisor: events of run {run_id} not written ({error})");
+                row.rollback().await?;
+                event_errors += 1;
+            }
+        }
     }
     transaction.commit().await?;
-    Ok(Swept { closed: rows.len() })
+    Ok(Swept {
+        closed: rows.len(),
+        event_errors,
+    })
+}
+
+/// The events of one run the supervisor closed.
+async fn emit_closed(
+    transaction: &mut Transaction<'_, Postgres>,
+    organization_id: &str,
+    job_id: &str,
+    job_state: &str,
+    attempt: i32,
+    token: i64,
+) -> Result<(), sqlx::Error> {
+    // The outbox is bound to the organization of the context: one row at a time.
+    sqlx::query("SELECT set_config('tarantula.organization_id',$1,true)")
+        .bind(organization_id)
+        .execute(&mut **transaction)
+        .await?;
+    let event = if job_state == "failed" {
+        "job.failed"
+    } else {
+        "job.cancelled"
+    };
+    jobs::emit(transaction, organization_id, job_id, event, attempt, token)
+        .await
+        .map_err(|error| sqlx::Error::Protocol(error.to_string()))?;
+    emit_finished(transaction, organization_id, job_id).await
 }
 
 #[cfg(test)]
@@ -1162,6 +1213,25 @@ mod tests {
             validate_run(&other, &scope),
             Err(Refusal::Code("protocol_invalid"))
         );
+    }
+
+    #[test]
+    fn the_package_never_cuts_an_enabled_scope_and_only_leaves_out_tombstones_over_the_cap() {
+        let entry = |index: usize, state: &str| json!({"scope_id": format!("s{index}"), "revision": 1, "state": state});
+        let many = |enabled: usize, tombstones: usize| -> Vec<Value> {
+            (0..enabled)
+                .map(|index| entry(index, "enabled"))
+                .chain((0..tombstones).map(|index| entry(100 + index, "removed")))
+                .collect()
+        };
+        // At the cap with a tombstone over it (the routine returns up to MAX + 1): every enabled scope stays.
+        let fitted = fit_scopes(many(MAX_DISCOVERY_SCOPES, 1)).expect("16 enabled");
+        assert_eq!(fitted.len(), MAX_DISCOVERY_SCOPES);
+        assert!(fitted.iter().all(|entry| entry["state"] == "enabled"));
+        // The control: under the cap nothing is dropped, tombstones included.
+        assert_eq!(fit_scopes(many(3, 2)).expect("under").len(), 5);
+        // One enabled scope more than the package holds is an error, never a silent cut.
+        assert!(fit_scopes(many(MAX_DISCOVERY_SCOPES + 1, 0)).is_err());
     }
 
     #[test]
