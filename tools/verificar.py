@@ -58,6 +58,7 @@ CRATES = {
     "contracts": ("tarantula-contracts", "Tarantula-SERVER/crates/contracts"),
     "device-model": ("tarantula-device-model", "Tarantula-SERVER/crates/device-model"),
     "agent": ("tarantula-agent", "Tarantula-AGENT"),
+    "api-client": ("tarantula-api-client", "Tarantula-SERVER/crates/api-client"),
 }
 
 # Variáveis lidas pelos testes, por classe de provisionamento. As classes são DETECTADAS no código-fonte de
