@@ -4,7 +4,9 @@ pub mod agent_session {
 
 pub mod agent_log;
 pub mod change;
+pub mod cidr;
 pub mod credential_bundle;
+pub mod discovery_batch;
 pub mod discovery_result;
 pub mod evaluation;
 pub mod job_kind;

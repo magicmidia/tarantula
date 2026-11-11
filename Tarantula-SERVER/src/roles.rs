@@ -138,6 +138,15 @@ fn label(capability: Capability) -> &'static str {
         Capability::ServiceAccountManage => {
             "Gerenciar contas de serviço (criar, reduzir escopo, adotar, revogar) e emitir ou revogar seus tokens"
         }
+        Capability::DiscoveryRead => {
+            "Consultar escopos, execuções e candidatos da descoberta de rede (operador: só os sites das suas permissões)"
+        }
+        Capability::DiscoveryScopeManage => {
+            "Gerenciar escopos de descoberta (faixas, exclusões, protocolos, limites, janela e credenciais SNMP)"
+        }
+        Capability::DiscoveryTriage => {
+            "Ignorar, restaurar e registrar candidatos da descoberta no inventário"
+        }
     }
 }
 

@@ -589,7 +589,7 @@ struct ProfileRow {
     organization_id: String,
     name: String,
     kind: String,
-    /// `asset` (linked to assets, delivered to AGENTs) or `git_export` (the credential of a Git
+    /// `asset` (linked to assets, delivered to AGENTs), `discovery` (05-T2: SNMP, for the scopes) or `git_export` (the credential of a Git
     /// destination, 03-T17): fixed at creation.
     purpose: String,
     description: Option<String>,
@@ -946,7 +946,7 @@ struct CredentialInput {
     name: String,
     #[serde(rename = "type")]
     kind: String,
-    /// `asset` (default), `git_export` or `notification`; never changes afterwards.
+    /// `asset` (default), `git_export`, `notification` or `discovery`; never changes afterwards.
     purpose: Option<String>,
     description: Option<String>,
     username: Option<String>,
@@ -980,6 +980,7 @@ async fn create_credential(
         None | Some("asset") => "asset",
         Some("git_export") => "git_export",
         Some("notification") => "notification",
+        Some("discovery") => "discovery",
         Some(_) => {
             errors.add("purpose", "invalid_value");
             "asset"
@@ -990,6 +991,13 @@ async fn create_credential(
     }
     // The secret of a notification channel (04-T9): the HMAC key of a webhook or the path with its token.
     if purpose == "notification" && kind.is_some_and(|kind| kind != Kind::HttpsToken) {
+        errors.add("type", "not_allowed_for_purpose");
+    }
+    // The credential of a discovery scope (05-T2, M7): SNMP only, and a profile of its own, never the one a
+    // collection uses (that one would be shown to every live host of the range).
+    if purpose == "discovery"
+        && kind.is_some_and(|kind| !matches!(kind, Kind::SnmpV2c | Kind::SnmpV3))
+    {
         errors.add("type", "not_allowed_for_purpose");
     }
     let description = errors.check("description", check_description(input.description));

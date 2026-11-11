@@ -32,11 +32,11 @@ use std::sync::{
 };
 use tarantula_contracts::agent_session::{
     AgentEvent, AgentFrame, AgentHello, ArtifactTicketGrant, ArtifactTicketRequest, ChangeParam,
-    ChangeStep, CredentialAck, CredentialRequest, DurableReceipt, HeartbeatResponse, JobAssignment,
-    JobFinish, JobOffer, JobOutcome, JobPoll, JobProgress, JobReply, JobReplyCode, JobStart,
-    PackageAck, PackageWithheld, RenewalRequest, RenewalResponse, ServerFrame, SessionAccepted,
-    SessionErrorCode, SessionRejected, StatusScheduleAssignment, agent_frame, agent_session_server,
-    server_frame,
+    ChangeStep, CredentialAck, CredentialRequest, DiscoveryAssignment, DurableReceipt,
+    HeartbeatResponse, JobAssignment, JobFinish, JobOffer, JobOutcome, JobPoll, JobProgress,
+    JobReply, JobReplyCode, JobStart, PackageAck, PackageWithheld, RenewalRequest, RenewalResponse,
+    ServerFrame, SessionAccepted, SessionErrorCode, SessionRejected, StatusScheduleAssignment,
+    agent_frame, agent_session_server, server_frame,
 };
 use tarantula_contracts::credential_bundle::MIN_PROTOCOL_MINOR as CREDENTIAL_MIN_MINOR;
 use tarantula_contracts::operation_package::{
@@ -518,13 +518,14 @@ impl SessionContext {
                 | agent_frame::Body::JobProgress(_)
                 | agent_frame::Body::JobFinish(_)
                 | agent_frame::Body::ArtifactTicketRequest(_)
-                | agent_frame::Body::ScheduleClaim(_)),
+                | agent_frame::Body::ScheduleClaim(_)
+                // 05-T2: a batch of a discovery run is a job frame (same ceiling, same lease and fencing).
+                | agent_frame::Body::DiscoveryResult(_)),
             ) => self.job_step(body).await,
-            // 05-T0: the frames of OND-05 exist in the protocol, but nothing serves them yet (05-T2 and 05-T7
-            // replace this arm, each with its own frame): a frame of these groups ends the session closed.
+            // 05-T0: the terminal frames of OND-05 exist in the protocol, but nothing serves them yet (05-T7
+            // replaces this arm): a frame of this group ends the session closed.
             Some(
-                agent_frame::Body::DiscoveryResult(_)
-                | agent_frame::Body::TerminalOpenResult(_)
+                agent_frame::Body::TerminalOpenResult(_)
                 | agent_frame::Body::TerminalData(_)
                 | agent_frame::Body::TerminalClose(_)
                 | agent_frame::Body::TerminalWindow(_),
@@ -764,6 +765,9 @@ impl SessionContext {
                 agent_frame::Body::ScheduleClaim(frame) => {
                     (&frame.organization_id, &frame.occurrence_id, 0)
                 }
+                agent_frame::Body::DiscoveryResult(frame) => {
+                    (&frame.organization_id, &frame.job_id, frame.fencing_token)
+                }
                 _ => (&[], "", 0),
             };
             return reply(organization_id, job_id, token, JobReplyKind::Unavailable);
@@ -1001,6 +1005,22 @@ impl SessionContext {
                 };
                 reply(&claim.organization_id, &claim.occurrence_id, 0, kind)
             }
+            // 05-T2: one batch of a discovery run (lease and fencing as in 03-T13; idempotent by (run, seq)). The
+            // frame exists only from protocol 1.5: a session that did not negotiate it is a protocol violation.
+            agent_frame::Body::DiscoveryResult(result) => {
+                if self.negotiated_minor < tarantula_contracts::job_kind::DISCOVERY_MIN_MINOR {
+                    return Step::Reply(Err(Status::invalid_argument(
+                        "discovery results need protocol 1.5",
+                    )));
+                }
+                let kind = crate::discovery::ingest_result(&self.database, &session, &result).await;
+                reply(
+                    &result.organization_id,
+                    &result.job_id,
+                    result.fencing_token,
+                    kind,
+                )
+            }
             _ => Step::Reply(Err(Status::invalid_argument("not a job frame"))),
         }
     }
@@ -1064,7 +1084,32 @@ fn job_reply(organization_id: &[u8], job_id: &str, token: u64, kind: JobReplyKin
     }
 }
 
+/// The run of a discovery job as the AGENT receives it (a proposal: the AGENT checks it against its signed package).
+fn discovery_assignment(run: crate::discovery::Offer) -> Option<DiscoveryAssignment> {
+    Some(DiscoveryAssignment {
+        run_id: run.run_id,
+        scope_id: run.scope_id,
+        scope_revision: u64::try_from(run.scope_revision).ok()?,
+        targets: run.targets,
+        tcp_ports: run
+            .tcp_ports
+            .into_iter()
+            .filter_map(|port| u32::try_from(port).ok())
+            .collect(),
+        protocols: run.protocols,
+        max_hosts: u32::try_from(run.max_hosts).ok()?,
+        rate_hosts_per_second: u32::try_from(run.rate_hosts_per_second).ok()?,
+        concurrency: u32::try_from(run.concurrency).ok()?,
+        deadline_seconds: run.deadline_seconds,
+    })
+}
+
 fn job_assignment(assignment: dispatch::Assignment) -> Option<JobAssignment> {
+    // A discovery job whose assignment cannot be built is not handed out half-made.
+    let discovery = match assignment.discovery {
+        Some(run) => Some(discovery_assignment(run)?),
+        None => None,
+    };
     Some(JobAssignment {
         job_id: assignment.job_id,
         asset_id: assignment.asset_id,
@@ -1093,8 +1138,8 @@ fn job_assignment(assignment: dispatch::Assignment) -> Option<JobAssignment> {
             })
             .collect(),
         write_authorization: assignment.write_authorization,
-        // 05-T2/T4 fill these for their own kinds; none of the kinds served here carries them.
-        discovery: None,
+        // 05-T4 fills `port_check`; `discovery` is the run of a `discovery.run` job (05-T2) and nothing else.
+        discovery,
         port_check: None,
     })
 }

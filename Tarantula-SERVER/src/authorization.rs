@@ -203,6 +203,16 @@ pub enum Capability, name {
     /// Creating, narrowing, adopting and revoking service accounts, issuing and revoking their tokens (06-T2):
     /// administrators only. Issuing and adopting also need a TOTP code of the person (a human session).
     ServiceAccountManage => "service_account.manage",
+    /// Seeing the scopes, the runs and the candidates of network discovery (05-T2): administrators and operators
+    /// (an operator only what its own `discovery.run` grants cover: the sites of the grants, L4). A reader does not:
+    /// a candidate is reconnaissance of hosts that are not in the inventory.
+    DiscoveryRead => "discovery.read",
+    /// Writing the scopes of discovery (CIDRs, exclusions, protocols, limits, window, SNMP credentials) and
+    /// cancelling the run of somebody else (05-T2): administrators only (an operator does not configure policy).
+    DiscoveryScopeManage => "discovery_scope.manage",
+    /// Ignoring, restoring and REGISTERING the candidates (registering also needs `asset.create`, or `asset.update`
+    /// to link): administrators and operators. Not an operation on equipment: the probing already happened.
+    DiscoveryTriage => "discovery.triage",
 }
 }
 
@@ -342,11 +352,15 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
             | WritePolicyManage
             | AutomationManage
             | ServiceAccountRead
-            | ServiceAccountManage,
+            | ServiceAccountManage
+            | DiscoveryRead
+            | DiscoveryScopeManage
+            | DiscoveryTriage,
         )
         | (
             Operator,
-            AssetCreate | AssetUpdate | AlertAcknowledge | AgentLogRead | ProblemReportCreate,
+            AssetCreate | AssetUpdate | AlertAcknowledge | AgentLogRead | ProblemReportCreate
+            | DiscoveryRead | DiscoveryTriage,
         ) => RoleRule::Allowed,
         (Operator, AssetDelete | AssetRestore) => {
             RoleRule::NeedsGrant(GrantCapability::AssetDelete)
@@ -411,7 +425,10 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
             | WritePolicyManage
             | AutomationManage
             | ServiceAccountRead
-            | ServiceAccountManage,
+            | ServiceAccountManage
+            | DiscoveryRead
+            | DiscoveryScopeManage
+            | DiscoveryTriage,
         )
         | (
             Operator,
@@ -443,7 +460,8 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
             | WritePolicyManage
             | AutomationManage
             | ServiceAccountRead
-            | ServiceAccountManage,
+            | ServiceAccountManage
+            | DiscoveryScopeManage,
         )
         | (OrganizationAdministrator, OrganizationManage) => RoleRule::Denied,
     }
@@ -484,6 +502,14 @@ pub enum Target<'a> {
         organization_id: &'a str,
         asset: &'a AssetFacts,
     },
+    /// A scope of network discovery (05-T2): the organization and the site of the scope, if it has one. A grant of
+    /// scope `organization` covers every scope; a grant of scope `site` covers the scopes of that site; a grant by
+    /// `tag` or by `asset` covers NO scope (a scope names no asset). Like `Organization` for an asset, a grant of
+    /// "any scope" never suffices to run discovery: the handler narrows to the scope it was asked about.
+    DiscoveryScope {
+        organization_id: &'a str,
+        site_id: Option<&'a str>,
+    },
 }
 
 impl Target<'_> {
@@ -491,6 +517,10 @@ impl Target<'_> {
         match self {
             Self::Organization(id)
             | Self::Asset {
+                organization_id: id,
+                ..
+            }
+            | Self::DiscoveryScope {
                 organization_id: id,
                 ..
             } => id,
@@ -511,6 +541,12 @@ pub fn grant_covers(grant: &Grant, target: &Target<'_>, now: i64) -> bool {
             Scope::Site(site) => asset.site_id.as_deref() == Some(site.as_str()),
             Scope::Tag(tag) => asset.tags.iter().any(|candidate| candidate == tag),
             Scope::Asset(id) => *id == asset.id,
+        },
+        Target::DiscoveryScope { site_id, .. } => match &grant.scope {
+            Scope::Organization => true,
+            Scope::Site(site) => *site_id == Some(site.as_str()),
+            // A discovery scope has no asset and no tags: these grants never cover one.
+            Scope::Tag(_) | Scope::Asset(_) => false,
         },
     }
 }
@@ -759,6 +795,45 @@ mod tests {
         for grant in GrantCapability::ALL {
             assert_eq!(GrantCapability::parse(grant.as_str()), Some(*grant));
         }
+    }
+
+    fn grant_of(scope: Scope) -> Grant {
+        Grant {
+            id: "g".into(),
+            capability: GrantCapability::DiscoveryRun,
+            scope,
+            valid_from: 0,
+            valid_until: 100,
+        }
+    }
+
+    /// 05-T2: which grants cover a SCOPE of discovery. The organization covers every scope, a site covers the scopes
+    /// of that site only, and a grant by tag or by asset covers none (a scope names no asset): the decision of the
+    /// API layer, alone (the database decides it again).
+    #[test]
+    fn a_grant_covers_a_discovery_scope_only_by_organization_or_by_its_site() {
+        let target = |site| Target::DiscoveryScope {
+            organization_id: "o",
+            site_id: site,
+        };
+        let covers = |grant: Grant, site| grant_covers(&grant, &target(site), 50);
+        for site in [None, Some("a"), Some("b")] {
+            assert!(covers(grant_of(Scope::Organization), site));
+            assert!(!covers(grant_of(Scope::Tag("core".into())), site));
+            assert!(!covers(grant_of(Scope::Asset("x".into())), site));
+        }
+        assert!(covers(grant_of(Scope::Site("a".into())), Some("a")));
+        assert!(!covers(grant_of(Scope::Site("a".into())), Some("b")));
+        assert!(
+            !covers(grant_of(Scope::Site("a".into())), None),
+            "a scope with no site needs the whole organization"
+        );
+        // The window still decides: the first second without the permission is out.
+        assert!(!grant_covers(
+            &grant_of(Scope::Organization),
+            &target(None),
+            100
+        ));
     }
 
     /// `is_operation` and `grant_capability` are hand-written predicates next to `role_rule`; they

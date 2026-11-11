@@ -113,6 +113,11 @@ fn allowed(role: Role, capability: Capability) -> bool {
         // 04-T8: operators and administrators acknowledge and silence alerts (no grant: it operates no
         // equipment); the settings of the types and thresholds are the administrators'.
         AssetCreate | AssetUpdate | AlertAcknowledge => role != Reader,
+        // 05-T2: discovery. Administrators and operators read the scopes, runs and candidates (an operator only the
+        // sites of its own grants: `discovery.rs` proves it) and triage them; the scopes are the administrators'
+        // (the run itself, `DiscoveryRun` below, is a grant for every role).
+        DiscoveryRead | DiscoveryTriage => role != Reader,
+        DiscoveryScopeManage => administrator,
         AlertConfigManage => administrator,
         // 04-T9: the channels, rules and deliveries of the external notifications: administrators only.
         NotificationManage => administrator,
@@ -506,6 +511,12 @@ enum Endpoint {
     GetServiceAccount,
     ListServiceAccountTokens,
     RevokeServiceAccount,
+    /// 05-T2: the scopes, runs and candidates of network discovery. Administrators and operators read; the scopes are
+    /// the administrators'. (Starting a run is a grant, triage and register need a candidate: `discovery.rs`.)
+    ListDiscoveryScopes,
+    CreateDiscoveryScope,
+    ListDiscoveryRuns,
+    ListDiscoveryCandidates,
 }
 
 const ENDPOINTS: &[Endpoint] = &[
@@ -534,6 +545,10 @@ const ENDPOINTS: &[Endpoint] = &[
     Endpoint::GetServiceAccount,
     Endpoint::ListServiceAccountTokens,
     Endpoint::RevokeServiceAccount,
+    Endpoint::ListDiscoveryScopes,
+    Endpoint::CreateDiscoveryScope,
+    Endpoint::ListDiscoveryRuns,
+    Endpoint::ListDiscoveryCandidates,
     Endpoint::ListAssetCompliance,
     Endpoint::ListPolicyResults,
     Endpoint::GetComplianceSummary,
@@ -672,7 +687,11 @@ const COVERED_ELSEWHERE: &[(Capability, &str)] = &[
     ),
     (
         Capability::DiscoveryRun,
-        "no HTTP route yet; decision proved in operations_require_grant.rs and operator_grants.rs",
+        "POST discovery-runs needs a scope, an AGENT and a grant of that scope: discovery.rs, role by role, and operations_require_grant.rs",
+    ),
+    (
+        Capability::DiscoveryTriage,
+        "ignore, restore and register need a candidate seen by an AGENT: discovery.rs, role by role",
     ),
     (
         Capability::TerminalOpen,
@@ -822,6 +841,10 @@ impl Endpoint {
             | Self::GetServiceAccount
             | Self::ListServiceAccountTokens => Capability::ServiceAccountRead,
             Self::RevokeServiceAccount => Capability::ServiceAccountManage,
+            Self::ListDiscoveryScopes | Self::ListDiscoveryRuns | Self::ListDiscoveryCandidates => {
+                Capability::DiscoveryRead
+            }
+            Self::CreateDiscoveryScope => Capability::DiscoveryScopeManage,
             Self::CreatePolicy
             | Self::SavePolicyDraft
             | Self::RestorePolicyDraft
@@ -2018,6 +2041,41 @@ async fn call_for(
             headers: vec![],
             body: Value::Null,
         },
+        Endpoint::ListDiscoveryScopes => Call {
+            method: "GET",
+            uri: format!("{base}/discovery-scopes"),
+            headers: vec![],
+            body: Value::Null,
+        },
+        Endpoint::ListDiscoveryRuns => Call {
+            method: "GET",
+            uri: format!("{base}/discovery-runs"),
+            headers: vec![],
+            body: Value::Null,
+        },
+        Endpoint::ListDiscoveryCandidates => Call {
+            method: "GET",
+            uri: format!("{base}/discovery-candidates"),
+            headers: vec![],
+            body: Value::Null,
+        },
+        Endpoint::CreateDiscoveryScope => {
+            let agent: String = world.agents[org]
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect();
+            Call {
+                method: "POST",
+                uri: format!("{base}/discovery-scopes"),
+                headers: vec![idem("Idempotency-Key")],
+                body: json!({
+                    "name": format!("matrix-{}", common::random_hex()),
+                    "agent_id": agent,
+                    "allow": ["10.0.0.0/24"],
+                    "protocols": ["icmp"],
+                }),
+            }
+        }
         Endpoint::PutAlertSettings => {
             // One document per organization: each accepted change moves its revision, so name the current one.
             let mut tx = env.owner().await;

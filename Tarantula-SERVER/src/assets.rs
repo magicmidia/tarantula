@@ -1978,6 +1978,34 @@ async fn insert_asset(
     })
 }
 
+/// The inventory's own creation path, for the registration of a discovery candidate (05-T2): the SAME
+/// normalization and the SAME insert as `POST /assets`, in the caller's transaction (the candidate and the asset
+/// commit together or not at all). `fields` has the names of `AssetInput`. A hostname already taken by another asset
+/// of the organization answers `Err(None)` (the caller says `409 hostname_taken`); any other failure is the problem.
+pub(crate) async fn create_for_discovery(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    organization_id: &str,
+    fields: Value,
+) -> Result<(String, i64), Option<Problem>> {
+    let input: AssetInput =
+        serde_json::from_value(fields).map_err(|_| Some(Problem::invalid_request()))?;
+    let values = normalize_input(input).map_err(Some)?;
+    let site_id = resolve_site(
+        transaction,
+        organization_id,
+        values.site_id.as_deref(),
+        values.site.as_deref(),
+    )
+    .await
+    .map_err(Some)?;
+    match insert_asset(transaction, organization_id, &values, site_id.as_deref()).await {
+        Ok(asset) => Ok((asset.id, asset.revision)),
+        // The only conflict of this insert is the unique hostname of the organization.
+        Err(problem) if problem.status() == StatusCode::CONFLICT => Err(None),
+        Err(problem) => Err(Some(problem)),
+    }
+}
+
 /// The site named by `site_id` and/or by the legacy `site` name, inside the organization of the
 /// request (a site of another organization is simply unknown). Both given must agree.
 async fn resolve_site(

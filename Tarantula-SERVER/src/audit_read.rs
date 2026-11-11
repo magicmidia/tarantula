@@ -91,6 +91,8 @@ const DETAIL_KEYS: &[&str] = &[
     "blocked",
     // retention.purged, retention.files_removed, retention.run_requested
     "bytes",
+    // discovery.candidate_*
+    "candidate_id",
     // operator_grant.*, operator_grant_limit.updated
     "capability",
     // change.*
@@ -151,6 +153,8 @@ const DETAIL_KEYS: &[&str] = &[
     "grant_id",
     // notification_channel.*, notification_destination.* (the host, never the URL)
     "host",
+    // discovery.run_*
+    "host_count",
     // user.created
     "is_global_administrator",
     // job.*, collection.*
@@ -197,12 +201,16 @@ const DETAIL_KEYS: &[&str] = &[
     "purpose",
     // account.recovery_denied, password_change.denied_*
     "reason",
+    // discovery.* refusals
+    "refusal_code",
     // service_token.rejected (how many presentations the row stands for)
     "rejected_count",
     // problem_report.created, problem_report.downloaded
     "report_id",
     // diff.compared
     "representation",
+    // discovery.candidate_registered, discovery.candidate_linked
+    "resolution",
     // notification_channel.tested
     "result",
     // model.evidence_attached
@@ -227,6 +235,8 @@ const DETAIL_KEYS: &[&str] = &[
     "scope",
     // service_account.created (how many scopes it has)
     "scope_count",
+    // discovery_scope.*, discovery.*
+    "scope_id",
     // operator_grant.created
     "scope_kind",
     // config.version_created
@@ -251,6 +261,8 @@ const DETAIL_KEYS: &[&str] = &[
     "status",
     // change.requested, change.previewed
     "steps",
+    // discovery.run_*
+    "target_count",
     // organization.renamed
     "to",
     // policy.diff_generated
