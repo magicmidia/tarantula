@@ -181,6 +181,9 @@ struct Inner {
     /// The organizations a session is driving right now (a counter per organization): the scheduler's tick
     /// retries only the deferred changes of an organization WITHOUT one (04-T6, review M1).
     sessions: Mutex<HashMap<String, usize>>,
+    /// The protocol minor the current session negotiated (05-T5, H2): `neighbors.collect` is 1.5. Zero until a session
+    /// says otherwise, so the kind is refused (fail closed) when nobody negotiated it.
+    negotiated_minor: AtomicU32,
 }
 
 /// The hand of the session on a running collection.
@@ -456,9 +459,18 @@ const IMPLEMENTED_PROTOCOL_1_5_KINDS: [&str; 1] = [job_kind::NEIGHBORS_COLLECT];
 pub const UNKNOWN_KIND: &str = "unknown_kind";
 pub const KIND_NOT_IMPLEMENTED: &str = "kind_not_implemented";
 
-pub fn kind_refusal(raw: &str) -> Option<&'static str> {
+/// The protocol minor that carries `neighbors.collect` (05-T0): the SERVER hands it only to an AGENT that negotiated it
+/// (H2), and the AGENT refuses it when the session did not, whatever the SERVER sent.
+pub const NEIGHBORS_MIN_MINOR: u32 = 5;
+
+pub fn kind_refusal(raw: &str, negotiated_minor: u32) -> Option<&'static str> {
     match job_kind::classify(raw) {
         KindClass::Established => None,
+        KindClass::Ond05 { .. }
+            if raw == job_kind::NEIGHBORS_COLLECT && negotiated_minor < NEIGHBORS_MIN_MINOR =>
+        {
+            Some(KIND_NOT_IMPLEMENTED)
+        }
         KindClass::Ond05 { .. } if IMPLEMENTED_PROTOCOL_1_5_KINDS.contains(&raw) => None,
         KindClass::Ond05 { .. } => Some(KIND_NOT_IMPLEMENTED),
         KindClass::Unknown => Some(UNKNOWN_KIND),
@@ -1284,8 +1296,14 @@ impl JobSync {
                 deferred: Mutex::new(Vec::new()),
                 reloaded: Mutex::new(std::collections::HashSet::new()),
                 sessions: Mutex::new(HashMap::new()),
+                negotiated_minor: AtomicU32::new(0),
             }),
         }
+    }
+
+    /// What the session negotiated, for `kind_refusal`.
+    fn negotiated_minor(&self) -> u32 {
+        self.inner.negotiated_minor.load(Ordering::Relaxed)
     }
 
     /// Whether this AGENT serves jobs of the organization.
@@ -1305,7 +1323,11 @@ impl JobSync {
         out: Out<'_>,
         input: In<'_>,
         organizations: &[String],
+        negotiated_minor: u32,
     ) -> Result<(), AgentSyncError> {
+        self.inner
+            .negotiated_minor
+            .store(negotiated_minor, Ordering::Relaxed);
         // From here to the end of the pass the scheduler's tick leaves the deferred changes of these
         // organizations to this session (04-T6, review M1).
         let _driving = self.driving(organizations);
@@ -2001,7 +2023,7 @@ impl JobSync {
     ) -> Result<(), AgentSyncError> {
         // 05-T0 (H2): a kind this AGENT does not run is closed FIRST, before anything else is read or opened (no
         // store, no vault, no socket, no JobStart): the job fails with its code and the SERVER sees it.
-        if let Some(code) = kind_refusal(&assignment.kind) {
+        if let Some(code) = kind_refusal(&assignment.kind, self.negotiated_minor()) {
             return self.refuse_kind(jobs, &assignment, code, out, input).await;
         }
         // A change to equipment (04-T6) has its own conversation: gate, intent, start, execution, report.
@@ -2231,7 +2253,7 @@ impl JobSync {
         let time = &self.inner.time;
         // -1. Second layer of `kind_refusal` (the first is `take`): nothing below may read a foreign kind as the
         //     collection of a configuration, whoever the caller is.
-        if let Some(code) = kind_refusal(&assignment.kind) {
+        if let Some(code) = kind_refusal(&assignment.kind, self.negotiated_minor()) {
             return Ok(Err(Refusal::Fail(code.to_owned())));
         }
         // 0. The lease is renewed once per session: one shorter than the interval plus the margin would

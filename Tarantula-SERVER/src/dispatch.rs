@@ -802,7 +802,8 @@ pub async fn finish(
             session,
             organization_id,
             job_id,
-            topology::refusal_code(payload),
+            payload,
+            finish.outcome == Outcome::Completed,
         )
         .await;
     }

@@ -607,27 +607,19 @@ async fn a_unilateral_announcement_is_a_suggestion_and_only_the_reverse_confirme
 }
 
 #[tokio::test]
-async fn the_chassis_fact_is_evidence_too_but_never_without_the_reverse_and_a_forger_does_not_bind()
-{
+async fn the_chassis_fact_is_evidence_too_but_never_without_the_reverse_on_the_same_port() {
     let Some(w) = world().await else { return };
-    let (a, b, c) = (
+    let (a, b) = (
         w.asset("fx-a", "10.7.1.1").await,
         w.asset("fx-b", "10.7.1.2").await,
-        w.asset("fx-c", "10.7.1.3").await,
     );
     // L10: o fato `chassis_id` nao existe na coleta de producao (05-D1); o fixture o grava e esta prova o declara.
     w.chassis_fact(&b, "bb:00:00:00:00:02").await;
+    // A diz ver o chassi de B na porta b1 de B (e a porta b1 de B fica de frente para a a1 de A).
     w.ok(
         &a,
-        vec![with_chassis(nb("a1", "who", "x1"), "bb:00:00:00:00:02")],
+        vec![with_chassis(nb("a1", "who", "b1"), "bb:00:00:00:00:02")],
         40,
-    )
-    .await;
-    // Um terceiro equipamento forja o chassi de B: B nao o lista, nenhum vinculo.
-    w.ok(
-        &c,
-        vec![with_chassis(nb("c1", "forged", "x2"), "bb:00:00:00:00:02")],
-        30,
     )
     .await;
     let nodes = w.nodes(&w.admin.token).await;
@@ -642,14 +634,132 @@ async fn the_chassis_fact_is_evidence_too_but_never_without_the_reverse_and_a_fo
     );
     assert_eq!(node["suggested_asset_id"], json!(b));
     assert!(w.links().await.iter().all(|l| l["confidence"] == "medium"));
-    // B relata A (o reverso do que A anunciou): agora liga.
-    w.ok(&b, vec![nb("b1", "fx-a", "a1")], 10).await;
+    // B relata A na mesma porta, mas so PELO NOME: o nome sozinho e anuncio unilateral forjavel e nao confirma.
+    w.ok(&b, vec![nb("b1", "fx-a", "a1")], 15).await;
+    assert!(
+        w.nodes(&w.admin.token)
+            .await
+            .iter()
+            .all(|n| n["bound_asset_id"] != json!(b)),
+        "a reverse by name alone binds nothing"
+    );
+    // B relata A NA MESMA porta (b1 -> a1, A pelo endereco e pelo nome): o reverso confere e liga (controle positivo).
+    w.ok(
+        &b,
+        vec![with_address(nb("b1", "fx-a", "a1"), "10.7.1.1")],
+        10,
+    )
+    .await;
     let nodes = w.nodes(&w.admin.token).await;
     let bound = nodes
         .iter()
         .find(|n| n["bound_asset_id"] == json!(b))
         .expect("bound to B");
     assert_eq!(bound["bound_by"], "evidence");
+}
+
+/// Dois ativos reais A e B (de frente por a1 <-> b1, os dois se relatam) e um terceiro que forja o chassi de B.
+async fn real_pair_and_a_forger(w: &World) -> (String, String, String) {
+    let (a, b, f) = (
+        w.asset("fg-a", "10.7.2.1").await,
+        w.asset("fg-b", "10.7.2.2").await,
+        w.asset("fg-f", "10.7.2.3").await,
+    );
+    w.chassis_fact(&b, "bb:00:00:00:00:03").await;
+    (a, b, f)
+}
+
+#[tokio::test]
+async fn a_forger_adjacent_to_the_real_asset_on_another_port_binds_nothing_and_its_false_link_is_not_the_asset()
+ {
+    let Some(w) = world().await else { return };
+    let (_a, b, f) = real_pair_and_a_forger(&w).await;
+    // B relata F na porta b5 (F e vizinho real de B, de frente por b5 <-> f1), pelo endereco e pelo nome.
+    w.ok(
+        &b,
+        vec![with_address(nb("b5", "fg-f", "f1"), "10.7.2.3")],
+        30,
+    )
+    .await;
+    // F anuncia o chassi de B dizendo que ele esta na porta b1 (a de B, que nao e a que esta de frente para F).
+    w.ok(
+        &f,
+        vec![with_chassis(nb("f1", "who", "b1"), "bb:00:00:00:00:03")],
+        20,
+    )
+    .await;
+    let nodes = w.nodes(&w.admin.token).await;
+    assert!(
+        nodes.iter().all(|n| n["bound_asset_id"].is_null()),
+        "the observation of B names F on b5, not on b1: nothing is bound: {nodes:?}"
+    );
+    let links = w.links().await;
+    assert!(
+        links
+            .iter()
+            .all(|l| !(l["a"]["kind"] == "asset" && l["b"]["kind"] == "asset")),
+        "no link joins two assets: the false one is NOT B: {links:?}"
+    );
+    assert!(links.iter().all(|l| l["confidence"] != "high"), "{links:?}");
+    // Controle positivo: F diz a MESMA porta que B de fato ve (b5): agora o enlace e verdadeiro e liga.
+    w.ok(
+        &f,
+        vec![with_chassis(nb("f1", "who", "b5"), "bb:00:00:00:00:03")],
+        5,
+    )
+    .await;
+    let nodes = w.nodes(&w.admin.token).await;
+    assert!(
+        nodes.iter().any(|n| n["bound_asset_id"] == json!(b)),
+        "with the port B really reports, the node of F's claim is B: {nodes:?}"
+    );
+}
+
+#[tokio::test]
+async fn with_two_reporters_of_the_same_chassis_the_unconfirmed_one_blocks_the_binding_and_its_link_never_goes_to_the_asset()
+ {
+    let Some(w) = world().await else { return };
+    let (a, b, c) = real_pair_and_a_forger(&w).await;
+    // A cita o chassi de B na porta certa; C (forjador) cita o mesmo chassi dizendo que esta na porta x2.
+    w.ok(
+        &a,
+        vec![with_chassis(nb("a1", "who", "b1"), "bb:00:00:00:00:03")],
+        40,
+    )
+    .await;
+    w.ok(
+        &c,
+        vec![with_chassis(nb("c1", "forged", "x2"), "bb:00:00:00:00:03")],
+        30,
+    )
+    .await;
+    // B confirma A (b1 -> a1, pelo endereco e pelo nome) e nao diz nada de C.
+    w.ok(
+        &b,
+        vec![with_address(nb("b1", "fg-a", "a1"), "10.7.2.1")],
+        10,
+    )
+    .await;
+    let nodes = w.nodes(&w.admin.token).await;
+    assert!(
+        nodes.iter().all(|n| n["bound_asset_id"] != json!(b)),
+        "TODO relator vivo precisa do reverso: o de C nao o tem, entao nada liga a B: {nodes:?}"
+    );
+    let links = w.links().await;
+    assert!(
+        between(&links, "fg-f", "fg-b").is_empty(),
+        "the link of C does not go to B: {links:?}"
+    );
+    assert!(
+        live(&links).iter().all(|l| l["confidence"] != "high"),
+        "{links:?}"
+    );
+    // O no continua sendo so sugestao para B.
+    let node = nodes
+        .iter()
+        .find(|n| n["chassis_id"] == "bb:00:00:00:00:03")
+        .expect("the node of the chassis");
+    assert_eq!(node["suggested_asset_id"], json!(b));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -712,12 +822,13 @@ async fn a_port_that_now_sees_another_neighbor_replaces_the_old_link_only_if_the
     let Some(third) = world().await else { return };
     // Em ordem: N1 em t1, N2 em t2 (completo): o enlace de N1 vira `replaced`.
     let a = first.asset("rep-a", "10.9.0.1").await;
-    first.ok(&a, vec![nb("p", "old-n", "x")], 30).await;
+    first.ok(&a, vec![nb("p", "old-n", "x")], 200).await;
     first.ok(&a, vec![nb("p", "new-n", "y")], 10).await;
-    // Fora de ordem: o relatorio mais novo chega primeiro, o velho chega tarde: o mesmo resultado.
+    // Fora de ordem: o relatorio mais novo chega primeiro, o velho chega tarde: o mesmo resultado. (O relatorio velho
+    // diz 200 s, bem abaixo da tolerancia de 300 s: uma maquina lenta entre os dois nao inverte a ordem dos instantes.)
     let a2 = second.asset("rep-a", "10.9.0.1").await;
     second.ok(&a2, vec![nb("p", "new-n", "y")], 10).await;
-    second.ok(&a2, vec![nb("p", "old-n", "x")], 30).await;
+    second.ok(&a2, vec![nb("p", "old-n", "x")], 200).await;
     for w in [&first, &second] {
         let links = w.links().await;
         assert_eq!(
@@ -757,7 +868,13 @@ async fn a_claim_about_a_port_that_its_own_asset_reports_elsewhere_is_a_conflict
         w.asset("cf-a", "10.9.1.1").await,
         w.asset("cf-x", "10.9.1.2").await,
     );
-    w.ok(&a, vec![nb("p1", "cf-x", "xq")], 60).await;
+    // (Endereco e nome de X: o reverso que X der depois confirma A por dois atributos, nao so pelo nome.)
+    w.ok(
+        &a,
+        vec![with_address(nb("p1", "cf-x", "xq"), "10.9.1.2")],
+        60,
+    )
+    .await;
     // O administrador liga o vizinho que A cita ao ativo X (so ele o faz aqui: nao ha o reverso).
     let node = w
         .nodes(&w.admin.token)
@@ -1176,6 +1293,13 @@ async fn a_report_is_only_the_report_of_its_own_job_asset_and_attempt() {
         .collect();
     assert!(
         refused.len() >= 3 && refused.iter().all(|d| d["asset_id"] == json!(mine)),
+        "{refused:?}"
+    );
+    // O codigo e o da causa (o relatorio nao e do job), nao o de uma regra do banco.
+    assert!(
+        refused
+            .iter()
+            .all(|d| d["refusal_code"] == "report_not_the_jobs"),
         "{refused:?}"
     );
     assert!(
@@ -2597,4 +2721,327 @@ async fn the_routines_refuse_a_caller_outside_the_organization_of_the_context_an
         .execute(&mut *tx)
         .await
         .expect("the bound agent records its minor");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Revisao do Senior (migracao 0421): A2 recusa persistente, A3 teto por citacao, A4 agrupamento, A5 chave do nome,
+// A6 ETag, A7 codigo da recusa
+// ---------------------------------------------------------------------------------------------
+
+async fn node_action(w: &World, node: &str, verb: &str, body: Value) -> axum::http::StatusCode {
+    let (status, _, answer) = w
+        .env
+        .call(
+            "POST",
+            &w.url(&format!("topology/nodes/{node}/{verb}")),
+            Some(&w.admin.token),
+            &[("Idempotency-Key", &key())],
+            body,
+        )
+        .await;
+    assert!(status.is_success(), "{verb}: {status} {answer}");
+    status
+}
+
+/// Algum enlace vivo que sai da porta `port` do ativo `asset` e chega a um no vizinho (nao gerenciado).
+fn faces_a_neighbor(links: &[Value], asset: &str, port: &str) -> bool {
+    live(links).iter().any(|link| {
+        [("a", "b"), ("b", "a")].iter().any(|(mine, other)| {
+            link[mine]["asset_id"] == json!(asset)
+                && link[mine]["port"] == port
+                && link[other]["kind"] == "neighbor"
+        })
+    })
+}
+
+#[tokio::test]
+async fn a_binding_a_person_undid_is_not_made_again_by_evidence_and_its_links_go_back_to_the_neighbor()
+ {
+    let Some(w) = world().await else { return };
+    let (a, b) = (
+        w.asset("ub-a", "10.7.3.1").await,
+        w.asset("ub-b", "10.7.3.2").await,
+    );
+    let from_a = || vec![with_address(nb("a1", "ub-b", "b1"), "10.7.3.2")];
+    let from_b = || vec![with_address(nb("b1", "ub-a", "a1"), "10.7.3.1")];
+    w.ok(&a, from_a(), 30).await;
+    w.ok(&b, from_b(), 20).await;
+    let nodes = w.nodes(&w.admin.token).await;
+    let node = nodes
+        .iter()
+        .find(|n| n["bound_asset_id"] == json!(b))
+        .expect("the evidence bound the neighbor to B")["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    assert!(
+        live(&w.links().await)
+            .iter()
+            .any(|l| l["confidence"] == "high"),
+        "the pair is high before the person undoes the binding"
+    );
+    // A pessoa desfaz: o no volta a ser vizinho, o enlace de A volta a ele e nada continua `high`.
+    node_action(&w, &node, "unbind", Value::Null).await;
+    let nodes = w.nodes(&w.admin.token).await;
+    let freed = nodes.iter().find(|n| n["id"] == json!(node)).unwrap();
+    assert_eq!(freed["bound_asset_id"], Value::Null);
+    assert_eq!(freed["suggested_asset_id"], Value::Null);
+    let links = w.links().await;
+    assert!(
+        faces_a_neighbor(&links, &a, "a1"),
+        "the claim of A about a1 is back on the neighbor node, not on B: {links:?}"
+    );
+    assert!(links.iter().all(|l| l["confidence"] != "high"), "{links:?}");
+    // A coleta seguinte dos dois traz a MESMA evidencia (endereco, nome e o reverso): o vinculo nao volta.
+    w.ok(&a, from_a(), 10).await;
+    w.ok(&b, from_b(), 5).await;
+    let nodes = w.nodes(&w.admin.token).await;
+    let freed = nodes.iter().find(|n| n["id"] == json!(node)).unwrap();
+    assert_eq!(
+        freed["bound_asset_id"],
+        Value::Null,
+        "the refusal of the person is persistent: {nodes:?}"
+    );
+    assert_eq!(
+        freed["suggested_asset_id"],
+        Value::Null,
+        "not even a suggestion"
+    );
+    let links = w.links().await;
+    assert!(faces_a_neighbor(&links, &a, "a1"), "{links:?}");
+    assert!(links.iter().all(|l| l["confidence"] != "high"), "{links:?}");
+    // Controle positivo: a mesma pessoa pode vincular de novo (a recusa vale contra a evidencia, nao contra a pessoa).
+    node_action(&w, &node, "bind", json!({"asset_id": b})).await;
+    let nodes = w.nodes(&w.admin.token).await;
+    let again = nodes.iter().find(|n| n["id"] == json!(node)).unwrap();
+    assert_eq!(again["bound_asset_id"], json!(b));
+    assert_eq!(again["bound_by"], "manual");
+}
+
+#[tokio::test]
+async fn a_neighbor_that_rotates_its_name_on_one_port_hits_the_ceiling_by_what_the_reporter_cited_not_by_live_links()
+ {
+    let Some(w) = world().await else { return };
+    let a = w.asset("rot-a", "10.11.5.1").await;
+    // Cada relatorio completo troca o vizinho da porta p1: so UM enlace fica vivo, mas oito nos ja foram citados.
+    for n in 0..8 {
+        w.ok(
+            &a,
+            vec![nb("p1", &format!("rot-{n}"), "q")],
+            100 - i64::from(n),
+        )
+        .await;
+    }
+    assert_eq!(
+        w.nodes(&w.admin.token)
+            .await
+            .iter()
+            .filter(|n| n["kind"] == "neighbor")
+            .count(),
+        8
+    );
+    w.ok(&a, vec![nb("p1", "rot-8", "q")], 1).await;
+    let nodes = w.nodes(&w.admin.token).await;
+    assert!(
+        nodes.iter().all(|n| n["name"] != "rot-8"),
+        "the ninth name on the same port is refused although only one link is alive: {nodes:?}"
+    );
+    assert!(
+        w.audit_actions()
+            .await
+            .iter()
+            .any(|(action, d)| action == "topology.ingest_failed"
+                && d["refusal_code"] == "neighbor_node_limit")
+    );
+    // Controle: outra porta do mesmo ativo ainda cabe (o teto e por porta).
+    w.ok(&a, vec![nb("p2", "rot-other", "q")], 1).await;
+    assert!(
+        w.nodes(&w.admin.token)
+            .await
+            .iter()
+            .any(|n| n["name"] == "rot-other")
+    );
+}
+
+#[tokio::test]
+async fn the_purge_goes_on_in_batches_until_nothing_due_is_left() {
+    let Some(w) = world().await else { return };
+    let a = w.asset("purge-b", "10.11.6.1").await;
+    w.ok(&a, vec![nb("p1", "live", "q")], 5).await;
+    // 450 nos vizinhos sem enlace, nao vistos ha 100 dias (mais que dois lotes).
+    let mut tx = w.env.owner().await;
+    sqlx::query("INSERT INTO tarantula.topology_nodes(organization_id,kind,chassis_id,chassis_subtype,name,name_key,last_seen_at) SELECT $1,'neighbor','old'||i,'local','old'||i,'old'||i,clock_timestamp()-interval '100 days' FROM generate_series(1,450) AS i")
+        .bind(&w.org).execute(&mut *tx).await.expect("old nodes");
+    tx.commit().await.expect("commit");
+    w.ok(&a, vec![nb("p1", "live", "q")], 1).await;
+    assert_eq!(
+        w.count("SELECT count(*) FROM tarantula.topology_nodes WHERE organization_id=$1 AND kind='neighbor' AND name LIKE 'old%'")
+            .await,
+        0,
+        "one report purges everything that is due, not one batch of it"
+    );
+    assert_eq!(
+        w.count("SELECT count(*) FROM tarantula.topology_nodes WHERE organization_id=$1 AND kind='neighbor' AND name='live'")
+            .await,
+        1,
+        "the live neighbor stays"
+    );
+}
+
+#[tokio::test]
+async fn the_clusters_of_a_graph_of_thousands_of_nodes_count_every_node_by_kind() {
+    let Some(w) = world().await else { return };
+    bulk_nodes(&w, 3000).await;
+    let a = w.asset("big-g", "10.12.2.1").await;
+    w.ok(&a, vec![nb("p1", "big-n", "q")], 5).await;
+    let (status, graph) = w.get(&w.admin.token, "topology/graph").await;
+    assert_eq!(status, 200, "{graph}");
+    assert_eq!(graph["grouped"], true);
+    let clusters = graph["clusters"].as_array().unwrap();
+    let managed: i64 = clusters
+        .iter()
+        .map(|c| c["managed_nodes"].as_i64().unwrap())
+        .sum();
+    let unmanaged: i64 = clusters
+        .iter()
+        .map(|c| c["unmanaged_nodes"].as_i64().unwrap())
+        .sum();
+    assert_eq!(
+        (managed, unmanaged),
+        (1, 3001),
+        "every node is counted once, by kind: {clusters:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_key_of_a_name_is_the_one_lowercase_of_the_database_so_a_final_sigma_is_one_node() {
+    let Some(w) = world().await else { return };
+    let a = w.asset("sig-a", "10.12.3.1").await;
+    // O `to_lowercase` do Rust poe o sigma final (`ς`) e o `lower()` do banco nem sempre: duas chaves para o mesmo nome.
+    for age in [20, 10] {
+        w.ok(&a, vec![nb("p1", "ΟΔΥΣΣΕΥΣ", "q")], age).await;
+    }
+    let neighbors: Vec<Value> = w
+        .nodes(&w.admin.token)
+        .await
+        .into_iter()
+        .filter(|n| n["kind"] == "neighbor")
+        .collect();
+    assert_eq!(
+        neighbors.len(),
+        1,
+        "the same name is the same node: {neighbors:?}"
+    );
+}
+
+#[tokio::test]
+async fn the_graph_etag_changes_when_a_high_link_decays_with_the_clock_and_nothing_else_changed() {
+    let Some(w) = world().await else { return };
+    let (a, b) = (
+        w.asset("dec-a", "10.12.4.1").await,
+        w.asset("dec-b", "10.12.4.2").await,
+    );
+    w.ok(
+        &a,
+        vec![with_address(nb("a1", "dec-b", "b1"), "10.12.4.2")],
+        30,
+    )
+    .await;
+    w.ok(
+        &b,
+        vec![with_address(nb("b1", "dec-a", "a1"), "10.12.4.1")],
+        20,
+    )
+    .await;
+    // A ponta de A e de ha 71 h (a de B e de agora): o enlace nao e obsoleto, mas a confianca vence com o relogio.
+    let mut tx = w.env.owner().await;
+    sqlx::query("SELECT set_config('tarantula.topology_rebind','on',true)")
+        .execute(&mut *tx)
+        .await
+        .expect("mark");
+    let aged = sqlx::query("UPDATE tarantula.topology_links SET observed_by_a=observed_by_a-interval '71 hours' WHERE organization_id=$1 AND confidence='high'")
+        .bind(&w.org)
+        .execute(&mut *tx)
+        .await
+        .expect("age one end")
+        .rows_affected();
+    tx.commit().await.expect("commit");
+    assert_eq!(aged, 1, "one high link");
+    let real = common::now() as i64;
+    let clock = TestClock::at(real);
+    let app = w.env.app_with_clock(&clock);
+    let graph = |headers: Vec<(&'static str, String)>| {
+        let app = app.clone();
+        let url = w.url("topology/graph");
+        let token = w.admin.token.clone();
+        async move {
+            let headers: Vec<(&str, &str)> =
+                headers.iter().map(|(n, v)| (*n, v.as_str())).collect();
+            common::send(
+                &app,
+                common::request("GET", &url, Some(&token), &headers, Value::Null),
+            )
+            .await
+        }
+    };
+    // Agora: a ponta de 71 h ainda esta dentro das 72 h (o enlace e `high`).
+    let (status, headers, body) = graph(vec![]).await;
+    assert_eq!(status, 200);
+    assert_eq!(body["links"][0]["confidence"], "high", "{body}");
+    let etag = headers
+        .get("ETag")
+        .and_then(|v| v.to_str().ok())
+        .unwrap()
+        .to_owned();
+    let (status, _, _) = graph(vec![("If-None-Match", etag.clone())]).await;
+    assert_eq!(status, 304, "nothing changed: the same tag answers 304");
+    // Duas horas depois: a ponta de 73 h venceu, a leitura mostra `medium` e a etiqueta antiga nao vale mais.
+    clock.set(real + 2 * 3600);
+    let (status, _, body) = graph(vec![("If-None-Match", etag)]).await;
+    assert_eq!(status, 200, "the decayed link must not be answered 304");
+    assert_eq!(body["links"][0]["confidence"], "medium", "{body}");
+}
+
+#[tokio::test]
+async fn a_report_the_database_refuses_is_audited_with_its_real_code() {
+    let Some(w) = world().await else { return };
+    let a = w.asset("grd-a", "10.12.5.1").await;
+    // Uma regra do banco que o relatorio nao pode conhecer: um gatilho temporario SO desta organizacao recusa a
+    // observacao (23514), depois do parser e das conferencias do job.
+    let suffix: String = w.org.chars().filter(char::is_ascii_alphanumeric).collect();
+    let trigger = format!("zz_refuse_{suffix}");
+    let mut tx = w.env.owner().await;
+    sqlx::query("CREATE OR REPLACE FUNCTION tarantula.zz_topology_refuse() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'refused by the test' USING ERRCODE = '23514'; END $$")
+        .execute(&mut *tx).await.expect("function");
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "CREATE TRIGGER {trigger} BEFORE INSERT ON tarantula.topology_observations FOR EACH ROW WHEN (NEW.organization_id = '{}') EXECUTE FUNCTION tarantula.zz_topology_refuse()",
+        w.org.replace('\'', "")
+    )))
+    .execute(&mut *tx).await.expect("trigger");
+    tx.commit().await.expect("commit");
+    assert_eq!(
+        w.report(&a, vec![nb("p1", "x", "q")], true, 5).await,
+        Reply::Rejected
+    );
+    let mut tx = w.env.owner().await;
+    sqlx::query(sqlx::AssertSqlSafe(format!(
+        "DROP TRIGGER {trigger} ON tarantula.topology_observations"
+    )))
+    .execute(&mut *tx)
+    .await
+    .expect("drop");
+    tx.commit().await.expect("commit");
+    let audit = w.audit_actions().await;
+    let codes: Vec<&str> = audit
+        .iter()
+        .filter(|(action, _)| action == "topology.ingest_failed")
+        .filter_map(|(_, d)| d["refusal_code"].as_str())
+        .collect();
+    assert_eq!(
+        codes,
+        vec!["topology_guard"],
+        "the real cause, not 'report of another job'"
+    );
+    // Controle: sem o gatilho o mesmo relatorio e aceito.
+    w.ok(&a, vec![nb("p1", "x", "q")], 3).await;
 }

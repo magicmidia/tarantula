@@ -246,13 +246,30 @@ impl Harness {
 #[test]
 fn only_the_vocabulary_runs_and_everything_else_is_refused_with_a_closed_code() {
     for kind in ["", "config.collect", "facts.collect", "change.apply"] {
-        assert_eq!(kind_refusal(kind), None, "{kind:?} is an established kind");
+        assert_eq!(
+            kind_refusal(kind, 0),
+            None,
+            "{kind:?} is an established kind"
+        );
     }
-    // 05-T5: the neighbors collection is executed by this build (control of the two lines below).
-    assert_eq!(kind_refusal("neighbors.collect"), None);
+    // 05-T5: the neighbors collection is executed by this build WHEN the session negotiated 1.5 (control of the lines
+    // below); a session below it (H2) is refused by name, so a SERVER that sends it anyway gets nothing done.
+    assert_eq!(kind_refusal("neighbors.collect", 5), None);
+    assert_eq!(
+        kind_refusal("neighbors.collect", 4),
+        Some(KIND_NOT_IMPLEMENTED)
+    );
+    assert_eq!(
+        kind_refusal("neighbors.collect", 0),
+        Some(KIND_NOT_IMPLEMENTED)
+    );
     // The kinds of protocol 1.5 that this build does not execute yet: refused by name, not as unknown.
     for kind in ["discovery.run", "port.check"] {
-        assert_eq!(kind_refusal(kind), Some(KIND_NOT_IMPLEMENTED), "{kind:?}");
+        assert_eq!(
+            kind_refusal(kind, 5),
+            Some(KIND_NOT_IMPLEMENTED),
+            "{kind:?}"
+        );
     }
     for kind in [
         "x.novo",
@@ -261,8 +278,37 @@ fn only_the_vocabulary_runs_and_everything_else_is_refused_with_a_closed_code() 
         "facts.collect\n",
         "discovery",
     ] {
-        assert_eq!(kind_refusal(kind), Some(UNKNOWN_KIND), "{kind:?}");
+        assert_eq!(kind_refusal(kind, 5), Some(UNKNOWN_KIND), "{kind:?}");
     }
+}
+
+#[tokio::test]
+async fn neighbors_collect_offered_to_a_session_below_1_5_is_closed_by_name_and_with_1_5_it_goes_on_to_the_checks()
+ {
+    // Below 1.5 (the minor this build announces today is 1.4): refused FIRST, nothing is started.
+    let mut below = harness(Vec::new(), vec![assignment("job-nb", "neighbors.collect")]).await;
+    below
+        .agent
+        .inner
+        .negotiated_minor
+        .store(4, Ordering::Relaxed);
+    below.poll().await;
+    assert_eq!(
+        below.finishes(),
+        vec![(
+            "job-nb".to_owned(),
+            JobOutcome::Failed as i32,
+            KIND_NOT_IMPLEMENTED.to_owned(),
+            Vec::new()
+        )]
+    );
+    assert_eq!(below.others(), 0, "no JobStart, nothing else was sent");
+    // Control: the same job, with 1.5 negotiated, is read as the collection it is (it stops at the unproven time).
+    let mut at = harness(Vec::new(), vec![assignment("job-nb", "neighbors.collect")]).await;
+    at.agent.inner.negotiated_minor.store(5, Ordering::Relaxed);
+    at.poll().await;
+    assert!(at.finishes().is_empty(), "{:?}", at.finishes());
+    assert!(at.logged("job_not_started") && at.logged("time_unproven"));
 }
 
 #[tokio::test]

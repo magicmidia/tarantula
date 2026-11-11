@@ -34,7 +34,7 @@ pub const MAX_UNBOUND_PER_PORT: i64 = 8;
 pub const MAX_UNBOUND_PER_REPORTER: i64 = 256;
 /// Retencao de um no vizinho nao vinculado sem enlace vivo (provisorio).
 pub const PURGE_RETENTION_DAYS: i32 = 90;
-const PURGE_BATCH: i64 = 50;
+const PURGE_BATCH: i64 = 200;
 pub const DEFAULT_STALE_SECONDS: i64 = 259_200;
 /// Grafo: ate 500 nos por resposta; acima de 300 (ou `group=site`) so os agrupamentos por site (S5-9).
 pub const MAX_GRAPH_NODES: usize = 500;
@@ -177,6 +177,11 @@ pub async fn ingest_report(
             .await
             .map_err(fail)?;
     }
+    // Antes de avaliar o vinculo, os enlaces que este relatorio substituiu deixam de ser afirmacao viva do no (o vinculo
+    // exige o reverso de TODA afirmacao viva): a porta que mudou de vizinho nao pode barrar o vinculo do novo.
+    let (opened, resolved) = settle_states(transaction, organization_id, &touched, stale)
+        .await
+        .map_err(fail)?;
     summary.nodes_bound = evaluate_bindings(
         transaction,
         organization_id,
@@ -187,11 +192,13 @@ pub async fn ingest_report(
     )
     .await
     .map_err(fail)?;
-    let (opened, resolved) = settle_states(transaction, organization_id, &touched, stale)
-        .await
-        .map_err(fail)?;
-    summary.conflicts_opened = opened;
-    summary.conflicts_resolved = resolved;
+    // De novo, com o que o vinculo religou (as fusoes e os conflitos que ele abre ou fecha).
+    let (opened_after, resolved_after) =
+        settle_states(transaction, organization_id, &touched, stale)
+            .await
+            .map_err(fail)?;
+    summary.conflicts_opened = opened + opened_after;
+    summary.conflicts_resolved = resolved + resolved_after;
     sqlx::query("UPDATE tarantula.topology_settings SET graph_revision=graph_revision+1, latest_observation_at=GREATEST(COALESCE(latest_observation_at,$2::timestamptz),$2::timestamptz) WHERE organization_id=$1")
         .bind(organization_id)
         .bind(&observed)
@@ -219,7 +226,8 @@ pub async fn record_ingest_failed(
     session: &AgentSession<'_>,
     organization_id: &str,
     job_id: &str,
-    refusal_code: &str,
+    payload: &[u8],
+    completed: bool,
 ) {
     let Ok(mut transaction) = crate::dispatch::begin(database, session, organization_id).await
     else {
@@ -227,8 +235,8 @@ pub async fn record_ingest_failed(
     };
     // O ativo e o do JOB (o do relatorio e dado do AGENT) e so de um job deste AGENT: a trilha nao e lugar onde uma
     // sessao escreva com ids inventados.
-    let asset: Option<Option<String>> = sqlx::query_scalar(
-        "SELECT asset_id FROM tarantula.jobs WHERE organization_id=$1 AND id=$2 AND kind='neighbors.collect' AND agent_instance_id=$3",
+    let job: Option<(Option<String>, i32)> = sqlx::query_as(
+        "SELECT asset_id,attempt FROM tarantula.jobs WHERE organization_id=$1 AND id=$2 AND kind='neighbors.collect' AND agent_instance_id=$3",
     )
     .bind(organization_id)
     .bind(job_id)
@@ -236,9 +244,10 @@ pub async fn record_ingest_failed(
     .fetch_optional(&mut *transaction)
     .await
     .unwrap_or(None);
-    let Some(Some(asset_id)) = asset else {
+    let Some((Some(asset_id), attempt)) = job else {
         return;
     };
+    let refusal_code = failure_code(payload, completed, job_id, &asset_id, attempt);
     let written = audit_system(
         &mut transaction,
         organization_id,
@@ -252,11 +261,30 @@ pub async fn record_ingest_failed(
     }
 }
 
-/// O codigo com que um relatorio que o parser recusa e auditado (o resto e `report_rejected`).
-pub fn refusal_code(payload: &[u8]) -> &'static str {
+/// O codigo REAL da recusa, pelos mesmos testes de `ingest_report` e na mesma ordem (a transacao que recusou foi
+/// desfeita, e o codigo nao sobrevive a ela): o que o parser recusa; o que nao e do job (ou de um job que nao fechou como
+/// concluido); e, passado isso, a regra do banco (`topology_guard`).
+fn failure_code(
+    payload: &[u8],
+    completed: bool,
+    job_id: &str,
+    job_asset: &str,
+    attempt: i32,
+) -> &'static str {
     match neighbors::parse(payload) {
         Err(refusal) => refusal.code(),
-        Ok(_) => "report_not_the_jobs",
+        Ok(parsed) => {
+            let report = &parsed.report;
+            if !completed
+                || report.job_id != job_id
+                || report.asset_id != job_asset
+                || report.report_id != format!("{job_id}:{attempt}")
+            {
+                "report_not_the_jobs"
+            } else {
+                "topology_guard"
+            }
+        }
     }
 }
 
@@ -473,17 +501,15 @@ async fn resolve_remote(
                 .await?
         }
     };
-    let (name, name_key) = (
-        neighbor.remote_sysname.as_deref(),
-        neighbor.remote_sysname.as_deref().map(str::to_lowercase),
-    );
+    // A chave do nome e calculada por UM so `lower()`, o do banco, na busca, no INSERT e no UPDATE: o `to_lowercase` do
+    // Rust difere dele (o sigma final), e duas minusculas diferentes davam um no novo a cada relatorio.
+    let name = neighbor.remote_sysname.as_deref();
     if let Some((id, bound)) = &found {
         // Nome e endereco mudam no lugar (a identidade fisica nao muda); a ultima vez visto sobe.
-        sqlx::query("UPDATE tarantula.topology_nodes SET name=COALESCE($3,name), name_key=COALESCE($4,name_key), mgmt_address=COALESCE($5,mgmt_address), last_seen_at=clock_timestamp() WHERE organization_id=$1 AND id=$2")
+        sqlx::query("UPDATE tarantula.topology_nodes SET name=COALESCE($3,name), name_key=COALESCE(lower($3),name_key), mgmt_address=COALESCE($4,mgmt_address), last_seen_at=clock_timestamp() WHERE organization_id=$1 AND id=$2")
             .bind(ctx.organization_id)
             .bind(id)
             .bind(name)
-            .bind(&name_key)
             .bind(&neighbor.remote_mgmt_address)
             .execute(&mut **transaction)
             .await?;
@@ -493,15 +519,19 @@ async fn resolve_remote(
                 .map(Some);
         }
     }
-    // Um no nao vinculado (conhecido ou novo) cita o relator: o teto vale para a ASSOCIACAO nova.
+    // Um no nao vinculado (conhecido ou novo) cita o relator: o teto vale para a ASSOCIACAO nova. Conta os nos que o
+    // relator CITOU na retencao (pelas observacoes dele), nao so os de enlace vivo: um equipamento que gira o nome a cada
+    // coleta deixa enlaces `replaced` e nos sem enlace vivo, e ainda assim ocupa o teto ate a purga.
     let known_id = found.as_ref().map(|(id, _)| id.as_str());
     let (on_port, on_reporter, already): (i64, i64, Option<bool>) = sqlx::query_as(
-        "SELECT count(DISTINCT peer.id) FILTER (WHERE endpoint.port=$3), count(DISTINCT peer.id), bool_or(peer.id=$4) FILTER (WHERE endpoint.port=$3) FROM (SELECT l.node_b AS peer_id,l.port_a AS port FROM tarantula.topology_links l WHERE l.organization_id=$1 AND l.node_a=$2 AND l.state IN ('active','conflict') UNION ALL SELECT l.node_a,l.port_b FROM tarantula.topology_links l WHERE l.organization_id=$1 AND l.node_b=$2 AND l.state IN ('active','conflict')) endpoint JOIN tarantula.topology_nodes peer ON peer.organization_id=$1 AND peer.id=endpoint.peer_id AND peer.kind='neighbor' AND peer.bound_asset_id IS NULL",
+        "SELECT count(DISTINCT peer.id) FILTER (WHERE observation.local_port=$3), count(DISTINCT peer.id), bool_or(peer.id=$4) FILTER (WHERE observation.local_port=$3) FROM tarantula.topology_observations observation JOIN tarantula.topology_links l ON l.organization_id=observation.organization_id AND l.id=observation.link_id JOIN tarantula.topology_nodes peer ON peer.organization_id=l.organization_id AND peer.id=CASE WHEN l.node_a=$2 THEN l.node_b ELSE l.node_a END AND peer.kind='neighbor' AND peer.bound_asset_id IS NULL WHERE observation.organization_id=$1 AND observation.reporter_asset_id=$5 AND $2 IN (l.node_a,l.node_b) AND observation.observed_at > clock_timestamp() - make_interval(days=>$6)",
     )
     .bind(ctx.organization_id)
     .bind(ctx.reporter_node)
     .bind(&neighbor.local_port)
     .bind(known_id)
+    .bind(ctx.reporter_asset)
+    .bind(PURGE_RETENTION_DAYS)
     .fetch_one(&mut **transaction)
     .await?;
     if already != Some(true)
@@ -513,13 +543,12 @@ async fn resolve_remote(
         return Ok(Some(id));
     }
     sqlx::query_scalar(
-        "INSERT INTO tarantula.topology_nodes(organization_id,kind,chassis_id,chassis_subtype,name,name_key,mgmt_address) VALUES ($1,'neighbor',$2,$3,$4,$5,$6) RETURNING id",
+        "INSERT INTO tarantula.topology_nodes(organization_id,kind,chassis_id,chassis_subtype,name,name_key,mgmt_address) VALUES ($1,'neighbor',$2,$3,$4,lower($4),$5) RETURNING id",
     )
     .bind(ctx.organization_id)
     .bind(&neighbor.remote_chassis_id)
     .bind(&neighbor.remote_chassis_subtype)
     .bind(name)
-    .bind(&name_key)
     .bind(&neighbor.remote_mgmt_address)
     .fetch_one(&mut **transaction)
     .await
@@ -603,9 +632,21 @@ async fn evaluate_bindings(
             .await?;
         // Quem relatou o no nao e o ativo que ele e (o proprio anuncio de um ativo nao o confirma).
         let reporters = reporters_of(transaction, organization_id, &node).await?;
+        // Um vinculo que uma pessoa desfez (`unbind`) nao volta por evidencia: nem vinculo nem sugestao (A2).
+        let refused: BTreeSet<String> = sqlx::query_scalar(
+            "SELECT asset_id FROM tarantula.topology_binding_refusals WHERE organization_id=$1 AND node_id=$2",
+        )
+        .bind(organization_id)
+        .bind(&node)
+        .fetch_all(&mut **transaction)
+        .await?
+        .into_iter()
+        .collect();
         let candidates: Vec<&Evidence> = evidence
             .iter()
-            .filter(|found| !reporters.contains(&found.asset_id))
+            .filter(|found| {
+                !reporters.contains(&found.asset_id) && !refused.contains(&found.asset_id)
+            })
             .collect();
         // Mais de um ativo combina: ambiguo, nem sugestao nem vinculo.
         let [only] = candidates.as_slice() else {
@@ -763,7 +804,7 @@ pub(crate) async fn bind_node(
                 touched.insert(survivor);
             }
             None => {
-                sqlx::query("UPDATE tarantula.topology_links SET node_a=$3, port_a=$4, node_b=$5, port_b=$6, observed_by_a=$7::timestamptz, observed_by_b=$8::timestamptz WHERE organization_id=$1 AND id=$2")
+                sqlx::query("UPDATE tarantula.topology_links SET node_a=$3, port_a=$4, node_b=$5, port_b=$6, observed_by_a=$7::timestamptz, observed_by_b=$8::timestamptz, bound_from_node=$9 WHERE organization_id=$1 AND id=$2")
                     .bind(organization_id)
                     .bind(&id)
                     .bind(a.0)
@@ -772,6 +813,7 @@ pub(crate) async fn bind_node(
                     .bind(b.1)
                     .bind(&observed_a)
                     .bind(&observed_b)
+                    .bind(node)
                     .execute(&mut **transaction)
                     .await?;
                 touched.insert(id);
@@ -799,6 +841,141 @@ pub(crate) async fn bind_node(
         json!({"node_id": node, "asset_id": asset, "via": by}),
     )
     .await
+}
+
+/// Desfaz o vinculo (ato de pessoa; a API confere a capacidade). Devolve o ativo a que o no estava vinculado, ou `None`
+/// se nao estava. (A2) Grava a RECUSA PERSISTENTE do par no -> ativo (a avaliacao de vinculo a respeita: nem vinculo nem
+/// sugestao); os enlaces que o vinculo religou voltam ao no vizinho (sem a observacao do proprio ativo, que nao e a do
+/// vizinho: a proxima coleta dele a refaz); os que se fundiram a um enlace do ativo voltam a ser derivados e as pontas
+/// do que ficou no ativo sao recalculadas das observacoes proprias de cada ponta.
+pub(crate) async fn unbind_node(
+    transaction: &mut Tx<'_>,
+    organization_id: &str,
+    node: &str,
+    stale: i64,
+) -> Result<Option<String>, sqlx::Error> {
+    let bound: Option<String> = sqlx::query_scalar(
+        "SELECT bound_asset_id FROM tarantula.topology_nodes WHERE organization_id=$1 AND id=$2 AND kind='neighbor' AND bound_asset_id IS NOT NULL FOR UPDATE",
+    )
+    .bind(organization_id)
+    .bind(node)
+    .fetch_optional(&mut **transaction)
+    .await?;
+    let Some(asset) = bound else {
+        return Ok(None);
+    };
+    sqlx::query("INSERT INTO tarantula.topology_binding_refusals(organization_id,node_id,asset_id,refused_by) VALUES ($1,$2,$3,tarantula.current_user_id()) ON CONFLICT DO NOTHING")
+        .bind(organization_id)
+        .bind(node)
+        .bind(&asset)
+        .execute(&mut **transaction)
+        .await?;
+    let asset_node = ensure_asset_node(transaction, organization_id, &asset).await?;
+    type Moved = (
+        String,
+        String,
+        String,
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        bool,
+    );
+    let moved: Vec<Moved> = sqlx::query_as(
+        "SELECT id,node_a,port_a,node_b,port_b,observed_by_a::text,observed_by_b::text,source='manual' FROM tarantula.topology_links WHERE organization_id=$1 AND bound_from_node=$2 AND state<>'removed' ORDER BY id FOR UPDATE",
+    )
+    .bind(organization_id)
+    .bind(node)
+    .fetch_all(&mut **transaction)
+    .await?;
+    sqlx::query("SELECT set_config('tarantula.topology_rebind','on',true)")
+        .execute(&mut **transaction)
+        .await?;
+    for (id, node_a, port_a, node_b, port_b, by_a, by_b, manual) in moved {
+        // A ponta do ativo volta ao vizinho; a outra fica como esta.
+        let (restored, other, other_observed) = if node_a == asset_node {
+            (
+                (node, port_a.as_str()),
+                (node_b.as_str(), port_b.as_str()),
+                by_b,
+            )
+        } else {
+            (
+                (node, port_b.as_str()),
+                (node_a.as_str(), port_a.as_str()),
+                by_a,
+            )
+        };
+        let (a, b, restored_is_a) = canonical(restored, other);
+        let (observed_a, observed_b) = if restored_is_a {
+            (None, other_observed)
+        } else {
+            (other_observed, None)
+        };
+        let taken: bool = sqlx::query_scalar(
+            "SELECT EXISTS(SELECT 1 FROM tarantula.topology_links WHERE organization_id=$1 AND node_a=$2 AND port_a=$3 AND node_b=$4 AND port_b=$5 AND state<>'removed' AND id<>$6)",
+        )
+        .bind(organization_id)
+        .bind(a.0)
+        .bind(a.1)
+        .bind(b.0)
+        .bind(b.1)
+        .bind(&id)
+        .fetch_one(&mut **transaction)
+        .await?;
+        // Sem observacao que o sustente (um enlace observado precisa de uma) ou com o par ja ocupado: fica como historia.
+        if a == b || taken || (!manual && observed_a.is_none() && observed_b.is_none()) {
+            mark_replaced(transaction, organization_id, &id).await?;
+            sqlx::query("UPDATE tarantula.topology_links SET bound_from_node=NULL WHERE organization_id=$1 AND id=$2")
+                .bind(organization_id)
+                .bind(&id)
+                .execute(&mut **transaction)
+                .await?;
+            continue;
+        }
+        sqlx::query("UPDATE tarantula.topology_links SET node_a=$3, port_a=$4, node_b=$5, port_b=$6, observed_by_a=$7::timestamptz, observed_by_b=$8::timestamptz, bound_from_node=NULL, confidence=CASE WHEN source='manual' THEN confidence ELSE 'medium' END WHERE organization_id=$1 AND id=$2")
+            .bind(organization_id)
+            .bind(&id)
+            .bind(a.0)
+            .bind(a.1)
+            .bind(b.0)
+            .bind(b.1)
+            .bind(&observed_a)
+            .bind(&observed_b)
+            .execute(&mut **transaction)
+            .await?;
+    }
+    // O que ficou no ativo (as fusoes): as pontas voltam ao que as observacoes PROPRIAS de cada ponta dizem.
+    sqlx::query("UPDATE tarantula.topology_links l SET observed_by_a=c.observed_a, observed_by_b=c.observed_b, confidence=CASE WHEN c.observed_a IS NOT NULL AND c.observed_b IS NOT NULL THEN l.confidence ELSE 'medium' END FROM (SELECT x.id, (SELECT max(o.observed_at) FROM tarantula.topology_observations o JOIN tarantula.topology_nodes n ON n.organization_id=x.organization_id AND n.id=x.node_a AND n.kind='asset' WHERE o.organization_id=x.organization_id AND o.link_id=x.id AND o.reporter_asset_id=n.asset_id) AS observed_a, (SELECT max(o.observed_at) FROM tarantula.topology_observations o JOIN tarantula.topology_nodes n ON n.organization_id=x.organization_id AND n.id=x.node_b AND n.kind='asset' WHERE o.organization_id=x.organization_id AND o.link_id=x.id AND o.reporter_asset_id=n.asset_id) AS observed_b FROM tarantula.topology_links x WHERE x.organization_id=$1 AND x.source<>'manual' AND $2 IN (x.node_a,x.node_b) AND x.state IN ('active','conflict')) c WHERE l.organization_id=$1 AND l.id=c.id AND (c.observed_a IS NOT NULL OR c.observed_b IS NOT NULL) AND (l.observed_by_a IS DISTINCT FROM c.observed_a OR l.observed_by_b IS DISTINCT FROM c.observed_b)")
+        .bind(organization_id)
+        .bind(&asset_node)
+        .execute(&mut **transaction)
+        .await?;
+    sqlx::query("SELECT set_config('tarantula.topology_rebind','',true)")
+        .execute(&mut **transaction)
+        .await?;
+    sqlx::query("UPDATE tarantula.topology_nodes SET bound_asset_id=NULL, bound_by=NULL, suggested_asset_id=NULL WHERE organization_id=$1 AND id=$2")
+        .bind(organization_id)
+        .bind(node)
+        .execute(&mut **transaction)
+        .await?;
+    // Os estados voltam a ser derivados (os enlaces `replaced` pela fusao reabrem; um conflito que o vinculo escondia
+    // reaparece).
+    let touched: BTreeSet<String> = sqlx::query_scalar(
+        "SELECT id FROM tarantula.topology_links WHERE organization_id=$1 AND state<>'removed' AND source<>'manual' AND ($2 IN (node_a,node_b) OR $3 IN (node_a,node_b))",
+    )
+    .bind(organization_id)
+    .bind(node)
+    .bind(&asset_node)
+    .fetch_all(&mut **transaction)
+    .await?
+    .into_iter()
+    .collect();
+    for link in &touched {
+        settle_confidence(transaction, organization_id, link).await?;
+    }
+    settle_states(transaction, organization_id, &touched, stale).await?;
+    Ok(Some(asset))
 }
 
 /// A auditoria de um vinculo: o do SERVER (evidencia) nao tem pessoa; o manual e escrito pela API (com o autor).
@@ -984,41 +1161,49 @@ pub(crate) async fn settle_states(
 
 /// No vizinho nao vinculado, sem enlace `active` ou `conflict`, nao visto ha mais que a retencao: sai com os
 /// seus enlaces e observacoes. Cada no em um ponto de salvamento proprio; a falha de um e ignorada (volta no
-/// proximo relatorio).
+/// proximo relatorio). Em lotes, ate esvaziar a fila ou ate um lote em que nada saiu: com um lote so, os nos acima
+/// dele (a rotacao de nomes de um equipamento hostil produz muitos) ficariam para sempre atras dos mais velhos.
 pub async fn purge_expired_neighbors(transaction: &mut Tx<'_>, organization_id: &str) -> usize {
-    let due: Vec<String> = sqlx::query_scalar(
-        "SELECT id FROM tarantula.topology_nodes WHERE organization_id=$1 AND kind='neighbor' AND bound_asset_id IS NULL AND last_seen_at < clock_timestamp() - make_interval(days=>$2) ORDER BY last_seen_at LIMIT $3",
-    )
-    .bind(organization_id)
-    .bind(PURGE_RETENTION_DAYS)
-    .bind(PURGE_BATCH)
-    .fetch_all(&mut **transaction)
-    .await
-    .unwrap_or_default();
     let mut purged = 0;
-    for node in due {
-        let Ok(mut item) = transaction.begin().await else {
-            continue;
-        };
-        let done: Result<bool, sqlx::Error> =
-            sqlx::query_scalar("SELECT tarantula.topology_purge_node($1,$2,$3)")
-                .bind(organization_id)
-                .bind(&node)
-                .bind(PURGE_RETENTION_DAYS)
-                .fetch_one(&mut *item)
-                .await;
-        match done {
-            Ok(true) => {
-                if item.commit().await.is_ok() {
-                    purged += 1;
+    loop {
+        let due: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM tarantula.topology_nodes n WHERE organization_id=$1 AND kind='neighbor' AND bound_asset_id IS NULL AND last_seen_at < clock_timestamp() - make_interval(days=>$2) AND NOT EXISTS (SELECT 1 FROM tarantula.topology_links l WHERE l.organization_id=n.organization_id AND n.id IN (l.node_a,l.node_b) AND l.state IN ('active','conflict')) ORDER BY last_seen_at LIMIT $3",
+        )
+        .bind(organization_id)
+        .bind(PURGE_RETENTION_DAYS)
+        .bind(PURGE_BATCH)
+        .fetch_all(&mut **transaction)
+        .await
+        .unwrap_or_default();
+        let mut round = 0;
+        for node in &due {
+            let Ok(mut item) = transaction.begin().await else {
+                continue;
+            };
+            let done: Result<bool, sqlx::Error> =
+                sqlx::query_scalar("SELECT tarantula.topology_purge_node($1,$2,$3)")
+                    .bind(organization_id)
+                    .bind(node)
+                    .bind(PURGE_RETENTION_DAYS)
+                    .fetch_one(&mut *item)
+                    .await;
+            match done {
+                Ok(true) => {
+                    if item.commit().await.is_ok() {
+                        round += 1;
+                    }
+                }
+                _ => {
+                    let _ = item.rollback().await;
                 }
             }
-            _ => {
-                let _ = item.rollback().await;
-            }
+        }
+        purged += round;
+        // Um lote incompleto esvaziou a fila; um lote em que nada saiu nao sairia de novo (sem laco sem fim).
+        if round == 0 || i64::try_from(due.len()).unwrap_or(i64::MAX) < PURGE_BATCH {
+            return purged;
         }
     }
-    purged
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1216,6 +1401,11 @@ pub async fn graph(
         .iter()
         .map(|node| (node.id.as_str(), node.site_id.as_deref()))
         .collect();
+    // O tipo de cada no, montado UMA vez (o agrupamento nao varre a lista de nos a cada no).
+    let is_neighbor: BTreeMap<&str, bool> = all_nodes
+        .iter()
+        .map(|node| (node.id.as_str(), node.kind == "neighbor"))
+        .collect();
     // Foco e profundidade: busca em largura pelos enlaces vivos.
     let mut keep: BTreeSet<String> = wanted.clone();
     if let Some(focus) = query.focus {
@@ -1268,9 +1458,7 @@ pub async fn graph(
                 .copied()
                 .flatten()
                 .unwrap_or("unassigned");
-            let kind_is_neighbor = all_nodes
-                .iter()
-                .any(|node| node.id == *id && node.kind == "neighbor");
+            let kind_is_neighbor = is_neighbor.get(id.as_str()).copied().unwrap_or(false);
             let entry = clusters.entry(site.to_owned()).or_default();
             if kind_is_neighbor {
                 entry.1 += 1;
