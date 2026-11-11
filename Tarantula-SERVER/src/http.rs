@@ -56,6 +56,9 @@ pub struct AppState {
     /// What a change may WRITE (04-T5): by default nothing (no model declares how a rejected command shows,
     /// Pergunta 6 of the index). The suites of the state machine plug their own rule.
     pub(crate) change_writable: crate::changes::Writable,
+    /// The signer of the `WriteAuthorization` (04-T7). Absent (the default): a confirmation issues nothing and the
+    /// job of the change is never handed out (fail closed); `serve` wires it from the package-signing key.
+    pub(crate) write_signer: Option<Arc<crate::write_authorizations::WriteSigner>>,
 }
 
 /// Simultaneous CSV exports (each keeps a database connection for the whole transfer).
@@ -78,6 +81,7 @@ impl AppState {
             notifier: None,
             policy_quotas: crate::policies::Quotas::default(),
             change_writable: crate::changes::nothing_is_writable,
+            write_signer: None,
         }
     }
 
@@ -97,6 +101,7 @@ impl AppState {
             notifier: None,
             policy_quotas: crate::policies::Quotas::default(),
             change_writable: crate::changes::nothing_is_writable,
+            write_signer: None,
         }
     }
 
@@ -147,6 +152,15 @@ impl AppState {
     /// Replaces the rule of which actions a change may write (04-T5). Production keeps the default: nothing.
     pub fn with_change_writable(mut self, writable: crate::changes::Writable) -> Self {
         self.change_writable = writable;
+        self
+    }
+
+    /// Gives the confirmation of a change the signer of its `WriteAuthorization` (04-T7).
+    pub fn with_write_signer(
+        mut self,
+        signer: Arc<crate::write_authorizations::WriteSigner>,
+    ) -> Self {
+        self.write_signer = Some(signer);
         self
     }
 
@@ -201,6 +215,7 @@ pub fn router(state: AppState) -> Router {
         .nest("/api/v1", crate::audit_read::routes())
         .nest("/api/v1", crate::changelog::routes())
         .nest("/api/v1", crate::changes_api::routes())
+        .nest("/api/v1", crate::write_authorizations_api::routes())
         .nest("/api/v1", crate::collections_api::routes())
         .nest("/api/v1", crate::config_versions::routes())
         .nest("/api/v1", crate::credential_profiles::routes())

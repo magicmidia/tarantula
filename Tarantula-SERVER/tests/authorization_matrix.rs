@@ -493,6 +493,10 @@ enum Endpoint {
     /// changes, grants and TOTP: `changes.rs` and `changes_guard.rs` prove them role by role.)
     ListChanges,
     GetChangeSettings,
+    /// 04-T7: the authorizations issued (every member reads them) and the policy of writing offline (administrators).
+    /// The revocation and the PUT need a real change and a TOTP code: `write_authorizations.rs`, role by role.
+    ListWriteAuthorizations,
+    GetWritePolicy,
 }
 
 const ENDPOINTS: &[Endpoint] = &[
@@ -515,6 +519,8 @@ const ENDPOINTS: &[Endpoint] = &[
     Endpoint::CancelPolicySimulation,
     Endpoint::ListChanges,
     Endpoint::GetChangeSettings,
+    Endpoint::ListWriteAuthorizations,
+    Endpoint::GetWritePolicy,
     Endpoint::ListAssetCompliance,
     Endpoint::ListPolicyResults,
     Endpoint::GetComplianceSummary,
@@ -797,8 +803,8 @@ impl Endpoint {
             Self::ListNotifications
             | Self::UnreadNotificationCount
             | Self::ReadAllNotifications => Capability::NotificationRead,
-            Self::ListChanges => Capability::ChangeRead,
-            Self::GetChangeSettings => Capability::WritePolicyManage,
+            Self::ListChanges | Self::ListWriteAuthorizations => Capability::ChangeRead,
+            Self::GetChangeSettings | Self::GetWritePolicy => Capability::WritePolicyManage,
             Self::CreatePolicy
             | Self::SavePolicyDraft
             | Self::RestorePolicyDraft
@@ -1939,6 +1945,18 @@ async fn call_for(
         Endpoint::GetChangeSettings => Call {
             method: "GET",
             uri: format!("{base}/change-settings"),
+            headers: vec![],
+            body: Value::Null,
+        },
+        Endpoint::ListWriteAuthorizations => Call {
+            method: "GET",
+            uri: format!("{base}/write-authorizations"),
+            headers: vec![],
+            body: Value::Null,
+        },
+        Endpoint::GetWritePolicy => Call {
+            method: "GET",
+            uri: format!("{base}/write-policy"),
             headers: vec![],
             body: Value::Null,
         },

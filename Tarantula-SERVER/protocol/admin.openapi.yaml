@@ -6464,9 +6464,13 @@ paths:
         state (`409 preview_stale`); a fresh TOTP code is required unless the organization turned it off (`403
         reauthentication_failed`; five wrong codes in 15 minutes lock the person for 15 minutes: `429
         reauthentication_locked` with `Retry-After`); `allow_offline` is refused (`403 offline_write_not_enabled`)
-        while the organization has not enabled it (DEC-020). Accepts the snapshot collection of the asset in the same
-        transaction; the change becomes `authorized`. The repetition with the same key returns the same answer and
-        never confirms twice.
+        while the organization has not enabled it, or the ceiling of the type is zero (DEC-020/035, `write-policy`).
+        Accepts the snapshot collection of the asset in the same transaction and, when the SERVER has its signer,
+        issues the signed `WriteAuthorization` for the window just accepted (04-T7: online 15 minutes; offline the
+        ceiling of the type, 7 days at most): `409 asset_not_served` / `asset_agent_ambiguous` when no single AGENT
+        serves the asset, `409 host_keys_over_limit`, `409 not_renderable`, `400 above_ceiling`; nothing is accepted
+        then. The change becomes `authorized`. The repetition with the same key returns the same answer and never
+        confirms twice.
       security: [{ bearerAuth: [] }]
       parameters:
         - { $ref: '#/components/parameters/IdempotencyKey' }
@@ -6684,6 +6688,153 @@ paths:
         '413': { $ref: '#/components/responses/Problem' }
         '428': { $ref: '#/components/responses/Problem' }
         '429': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/write-policy:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getWritePolicy
+      summary: The policy of writing to equipment and its ceilings of validity (04-T7)
+      description: >-
+        `write_policy.manage` (administrators). Writing while the SERVER is out of reach is OFF by default (DEC-020).
+        `ceilings` holds what the organization set per type of action (`manual`, `restore`, `remediation`; `null` =
+        the provisional default of DEC-130 #3, `0` = no offline writing for the type) and `effective_ceilings` what
+        is in force; no ceiling exceeds `max_ceiling_seconds` (7 days, DEC-035). The document has one revision (the
+        `ETag`; 1 while nothing was set). Read audit (DEC-105): `write_policy.read` only for a global administrator
+        without an active membership.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The policy.
+          headers:
+            ETag: { schema: { type: string, example: '"1"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WritePolicy' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    put:
+      operationId: putWritePolicy
+      summary: Set the policy of writing offline and the ceilings (04-T7)
+      description: >-
+        `write_policy.manage`. Replaces the document: an omitted ceiling is the default. A ceiling is `0` (no offline
+        writing for the type) or 900 to 604800 seconds (`400` otherwise). Turning offline writing ON needs a fresh
+        TOTP code (the lock of wrong codes applies) and is audited (`write_policy.updated`, by field name, never the
+        values); turning it off needs none. Lowering a ceiling shortens nothing already issued, only the next
+        authorizations. `If-Match` is the revision of the document.
+      security: [{ bearerAuth: [] }]
+      x-idempotent-by-nature: the document is replaced by the same value; a repetition carries a stale If-Match and answers 412
+      parameters:
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/WritePolicyInput' }
+      responses:
+        '200':
+          description: Changed.
+          headers:
+            ETag: { schema: { type: string, example: '"2"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WritePolicy' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '429': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/write-authorizations:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listWriteAuthorizations
+      summary: The authorizations of write issued by the SERVER (04-T7)
+      description: >-
+        `change.read` (every member). A page by keyset cursor, newest first; filters `change` and `state`. The signed
+        bytes, the hash of the configuration and the digest of the commands are never shown. `expired` is not stored:
+        it is an issued authorization whose `valid_until` passed. Read audit (DEC-105): `write_authorization.listed`
+        only for a global administrator without an active membership.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
+        - { name: change, in: query, required: false, schema: { type: string, maxLength: 64 } }
+        - { name: state, in: query, required: false, schema: { type: string, enum: [issued, used, revoked, expired] } }
+      responses:
+        '200':
+          description: A page of authorizations.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WriteAuthorizationPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/write-authorizations/{authorizationId}:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: authorizationId, in: path, required: true, schema: { type: string, pattern: '^[0-9a-f]{32}$' } }
+    get:
+      operationId: getWriteAuthorization
+      summary: One authorization of write (04-T7)
+      description: >-
+        `change.read`. The id is the one the AGENT reports; one that is not of this organization is `404`.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The authorization.
+          headers:
+            ETag: { schema: { type: string, example: '"1"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WriteAuthorization' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/write-authorizations/{authorizationId}/revoke:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: authorizationId, in: path, required: true, schema: { type: string, pattern: '^[0-9a-f]{32}$' } }
+    post:
+      operationId: revokeWriteAuthorization
+      summary: Revoke an authorization that was not used (04-T7)
+      description: >-
+        `change.manage` (administrators). Revoking is cancelling the change that carries the authorization (the
+        database revokes it with the change): a change not yet handed out is `cancelled` at once; one already handed
+        out is only REQUESTED to cancel (`cancel: requested`: the AGENT is refused its start and the change closes
+        with proof that nothing was written). A change that started is `409 change_in_progress` (what was written is
+        not undone); an authorization already used or revoked is `409 authorization_final`. Audit
+        `write_authorization.revoked`.
+      security: [{ bearerAuth: [] }]
+      x-idempotent-by-nature: a second revocation finds the authorization final (`409 authorization_final`) and changes nothing
+      parameters:
+        - { $ref: '#/components/parameters/IfMatch' }
+      responses:
+        '200':
+          description: Revoked, or the cancellation of the change is requested.
+          headers:
+            ETag: { schema: { type: string, example: '"2"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/WriteAuthorizationRevoked' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
 components:
   parameters:
@@ -9423,6 +9574,69 @@ components:
       properties:
         totp_required: { type: boolean }
         totp_code: { type: string, pattern: '^[0-9]{6}$' }
+    WritePolicy:
+      type: object
+      required: [offline_write_enabled, ceilings, effective_ceilings, max_ceiling_seconds, row_version]
+      properties:
+        offline_write_enabled: { type: boolean }
+        ceilings: { $ref: '#/components/schemas/WriteCeilings' }
+        effective_ceilings:
+          type: object
+          description: The ceiling in force per type of action, in seconds (the default where the organization set none).
+          properties:
+            manual: { type: integer }
+            restore: { type: integer }
+            remediation: { type: integer }
+        max_ceiling_seconds: { type: integer, example: 604800 }
+        row_version: { type: integer, minimum: 1 }
+        updated_by: { type: string, nullable: true }
+    WriteCeilings:
+      type: object
+      description: What the organization set, in seconds; `null` is the provisional default, `0` no offline writing for the type.
+      properties:
+        manual: { type: integer, nullable: true, minimum: 0, maximum: 604800 }
+        restore: { type: integer, nullable: true, minimum: 0, maximum: 604800 }
+        remediation: { type: integer, nullable: true, minimum: 0, maximum: 604800 }
+    WritePolicyInput:
+      type: object
+      required: [offline_write_enabled]
+      additionalProperties: false
+      properties:
+        offline_write_enabled: { type: boolean }
+        ceilings: { $ref: '#/components/schemas/WriteCeilings' }
+        totp_code: { type: string, pattern: '^[0-9]{6}$' }
+    WriteAuthorization:
+      type: object
+      required: [id, change_id, asset_id, agent_id, origin, authorized_by, action_type, offline_ok, state, issued_at_unix_seconds, not_before_unix_seconds, valid_until_unix_seconds, row_version]
+      properties:
+        id: { type: string, pattern: '^[0-9a-f]{32}$' }
+        change_id: { type: string }
+        asset_id: { type: string }
+        agent_id: { type: string }
+        origin: { type: string, enum: [manual, approval, automatic] }
+        authorized_by: { type: string }
+        action_type: { type: string, enum: [manual, remediation, restore] }
+        offline_ok: { type: boolean }
+        state: { type: string, enum: [issued, used, revoked, expired] }
+        issued_at_unix_seconds: { type: integer }
+        not_before_unix_seconds: { type: integer }
+        valid_until_unix_seconds: { type: integer }
+        revoked_at_unix_seconds: { type: integer, nullable: true }
+        revoked_code: { type: string, nullable: true, enum: [cancelled, change_closed, agent_revoked] }
+        row_version: { type: integer, minimum: 1 }
+    WriteAuthorizationPage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/WriteAuthorization' } }
+        next_cursor: { type: string, nullable: true }
+    WriteAuthorizationRevoked:
+      allOf:
+        - { $ref: '#/components/schemas/WriteAuthorization' }
+        - type: object
+          required: [cancel]
+          properties:
+            cancel: { type: string, enum: [done, requested] }
   responses:
     Problem:
       description: >-
