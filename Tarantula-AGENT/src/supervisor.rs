@@ -283,6 +283,11 @@ pub async fn run(
             // A lease is renewed once per synchronization session: the executor refuses a job whose
             // lease is shorter than that interval plus its margin (it would stop by itself first).
             job_config.sync_interval = config.sync_interval;
+            // The signed authorization of a change (04-T6) is verified with the same keys of the SERVER.
+            job_config.write_verifier = crate::write_gate::WriteVerifier::with_keys(
+                &config.server.package_signing_keys,
+                config.instance_id,
+            );
             Some(JobSync::new(job_config))
         }
         _ => None,
@@ -578,6 +583,8 @@ async fn schedule_loop(
             }
             _ = ticks.tick() => {
                 jobs.run_schedules(&organization).await;
+                // Changes that wait for proven time or space, and what died with the previous process (04-T6).
+                jobs.run_deferred_changes(&organization).await;
             }
         }
     }

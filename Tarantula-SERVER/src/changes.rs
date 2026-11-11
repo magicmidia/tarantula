@@ -53,6 +53,18 @@ pub fn nothing_is_writable(_: &Published, _: &str) -> bool {
     false
 }
 
+/// The rule the extension of the model makes possible (04-T6): the action is writable when the SIGNED model says
+/// how a rejection shows (`error_patterns`) and where each command ends (`prompt`). NOT plugged in production
+/// (`nothing_is_writable` stays the default until 04-T7 emits the authorization and the Manager decides); the
+/// test of the machine opens it with `AppState::with_change_writable`.
+pub fn writable_by_model(published: &Published, action: &str) -> bool {
+    published
+        .model
+        .actions
+        .get(action)
+        .is_some_and(tarantula_device_model::model::Action::is_writable)
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum ChangeError {
     NotFound,

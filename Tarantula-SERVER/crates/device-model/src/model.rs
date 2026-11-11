@@ -329,6 +329,23 @@ pub struct Action {
     pub preconditions: Vec<Precondition>,
     /// Comandos com `{{parametro}}`; cada parametro declarado e validado antes de interpolar.
     pub commands: Vec<String>,
+    /// Escrita (04-T6, Pergunta 6): expressoes que, no texto de resposta de UM comando, mostram que
+    /// o equipamento o RECUSOU. Sem elas a acao so e declarada e nao pode ser escrita (falha fechada:
+    /// nao ha como distinguir "aplicado" de "recusado"). Aditivo: ausente nao e serializado.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub error_patterns: Vec<String>,
+    /// Escrita: o prompt (fim de linha) em que cada comando da acao termina, por exemplo o do modo de
+    /// configuracao. Vem junto de `error_patterns`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt: Option<String>,
+}
+
+impl Action {
+    /// A acao pode ser escrita pelo AGENT: sessao de texto, com `error_patterns` e `prompt`. E a unica
+    /// regra de "gravavel" (o SERVER a le para a previa; o AGENT a confere de novo no modelo assinado).
+    pub fn is_writable(&self) -> bool {
+        self.transport.is_session() && !self.error_patterns.is_empty() && self.prompt.is_some()
+    }
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq)]

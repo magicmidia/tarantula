@@ -21,6 +21,7 @@ pub const MAX_ACTIONS: usize = 32;
 pub const MAX_PARAMS_PER_ACTION: usize = 16;
 pub const MAX_COMMANDS_PER_ACTION: usize = 32;
 pub const MAX_PRECONDITIONS: usize = 16;
+pub const MAX_ERROR_PATTERNS: usize = 16;
 pub const MAX_REDACTIONS: usize = 64;
 pub const MAX_VOLATILE_LINES: usize = 64;
 pub const MAX_FIXTURES: usize = 64;

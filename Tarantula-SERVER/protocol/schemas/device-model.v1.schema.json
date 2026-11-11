@@ -18,6 +18,16 @@
           "minLength": 1,
           "type": "string"
         },
+        "error_patterns": {
+          "items": {
+            "description": "Regular expression compiled by the linear-time `regex` engine; lookaround, backreferences and expressions matching the empty string are refused.",
+            "maxLength": 512,
+            "minLength": 1,
+            "type": "string"
+          },
+          "maxItems": 16,
+          "type": "array"
+        },
         "params": {
           "additionalProperties": {
             "$ref": "#/$defs/Param"
@@ -34,6 +44,12 @@
           },
           "maxItems": 16,
           "type": "array"
+        },
+        "prompt": {
+          "description": "Regular expression compiled by the linear-time `regex` engine; lookaround, backreferences and expressions matching the empty string are refused.",
+          "maxLength": 512,
+          "minLength": 1,
+          "type": "string"
         },
         "transport": {
           "enum": [

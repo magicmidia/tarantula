@@ -899,6 +899,25 @@ fn check_action(
         );
     }
     check.count(
+        &format!("{path}.error_patterns"),
+        action.error_patterns.len(),
+        limits::MAX_ERROR_PATTERNS,
+    );
+    for (index, source) in action.error_patterns.iter().enumerate() {
+        check.regex(&format!("{path}.error_patterns[{index}]"), source);
+    }
+    match (action.error_patterns.is_empty(), &action.prompt) {
+        (true, Some(_)) => check.bad(&format!("{path}.prompt"), "prompt_needs_error_patterns"),
+        (false, None) => check.bad(
+            &format!("{path}.error_patterns"),
+            "error_patterns_need_prompt",
+        ),
+        (false, Some(prompt)) => {
+            check.regex(&format!("{path}.prompt"), prompt);
+        }
+        (true, None) => {}
+    }
+    check.count(
         &format!("{path}.preconditions"),
         action.preconditions.len(),
         limits::MAX_PRECONDITIONS,

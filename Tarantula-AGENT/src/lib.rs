@@ -1,5 +1,6 @@
 pub mod artifact_store;
 pub mod artifacts;
+pub mod change_executor;
 pub mod collector;
 pub mod config;
 pub mod credential_bundle;
@@ -7,6 +8,7 @@ pub mod csr;
 pub mod enroll;
 pub mod identity;
 pub mod instance_lock;
+pub mod intent_log;
 pub mod jobs;
 pub mod key_provider;
 pub mod log;
@@ -26,6 +28,7 @@ pub mod time_anchor;
 pub mod trusted_time;
 pub mod vault;
 pub mod vault_external;
+pub mod write_gate;
 
 pub mod protocol {
     pub use tarantula_contracts::agent_session::*;

@@ -241,6 +241,81 @@ impl<'m, T: Transport> Collector<'m, T> {
         }
     }
 
+    /// Writes (04-T6): hands ONE already-rendered command line to the transport and reads up to `prompt`
+    /// (the regular expression, at the end of the line, where THIS command ends: a configuration mode has
+    /// another prompt than the one `session_init` learned, so the learned prompt is not required here). The
+    /// line is sent as it is and never interpolated again: a value that carries `{{password}}` stays text.
+    /// The answer is the capture without the echo and the prompt, credentials scrubbed. Any error makes the
+    /// session unusable (the caller records the doubt; nothing is sent again).
+    pub async fn run_command(
+        &mut self,
+        line: &str,
+        prompt: &str,
+        timeout_ms: Option<u32>,
+    ) -> Result<Capture, CollectError> {
+        if self.aborted {
+            return Err(CollectError::Transport(TransportError::Closed));
+        }
+        let mut run = Run::new(self.published.model.limits.effective());
+        let result = self.command_inner(line, prompt, timeout_ms, &mut run).await;
+        if result.is_err() {
+            self.aborted = true;
+        }
+        result
+    }
+
+    async fn command_inner(
+        &mut self,
+        line: &str,
+        prompt: &str,
+        timeout_ms: Option<u32>,
+        run: &mut Run,
+    ) -> Result<Capture, CollectError> {
+        let published = self.published;
+        if !self.initialized {
+            let steps = &published.model.session_init;
+            let plans = plan_steps(steps)?;
+            self.exec(Phase::SessionInit, steps, &plans, run).await?;
+            self.initialized = true;
+        }
+        let step = Step::Capture {
+            name: "answer".to_owned(),
+            until: prompt.to_owned(),
+            max_bytes: None,
+            max_lines: None,
+            timeout_ms,
+            paginate: None,
+        };
+        let plans = plan_steps(std::slice::from_ref(&step))?;
+        let wait = Duration::from_millis(u64::from(timeout_ms.unwrap_or(run.eff.step_timeout_ms)));
+        let sent = timeout(
+            wait.min(run.deadline.saturating_duration_since(Instant::now())),
+            self.transport.send_line(line),
+        )
+        .await;
+        settle_send(sent, run, 0)?;
+        let mut last_command = Some(line.to_owned());
+        let mut record = StepRecord {
+            phase: Phase::Flow,
+            index: 0,
+            op: "",
+            detail: String::new(),
+            bytes: 0,
+            lines: 0,
+            pages: 0,
+            elapsed_ms: 0,
+            error: None,
+            note: None,
+        };
+        let learned = self.learned_prompt.take();
+        let result = self
+            .exec_step(0, &step, &plans[0], run, &mut record, &mut last_command)
+            .await;
+        self.learned_prompt = learned;
+        result?;
+        run.captures.pop().ok_or(CollectError::PatternRejected)
+    }
+
     async fn run_inner(&mut self, flow: &Flow, run: &mut Run) -> Result<(), CollectError> {
         let published = self.published;
         if !self.initialized {
