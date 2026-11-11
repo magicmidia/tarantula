@@ -1,0 +1,24 @@
+{
+  "$comment": "subconjunto: type/required/properties/enum/const/items/additionalProperties (validador minimo em tests/schemas.rs)",
+  "type": "object",
+  "required": [
+    "schema",
+    "kind",
+    "data"
+  ],
+  "properties": {
+    "schema": {
+      "const": "tarantula.cli.whoami/v1"
+    },
+    "kind": {
+      "enum": [
+        "session",
+        "service_token"
+      ]
+    },
+    "data": {
+      "type": "object"
+    }
+  },
+  "additionalProperties": false
+}

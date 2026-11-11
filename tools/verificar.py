@@ -59,6 +59,7 @@ CRATES = {
     "device-model": ("tarantula-device-model", "Tarantula-SERVER/crates/device-model"),
     "agent": ("tarantula-agent", "Tarantula-AGENT"),
     "api-client": ("tarantula-api-client", "Tarantula-SERVER/crates/api-client"),
+    "cli": ("tarantula-cli", "Tarantula-SERVER/crates/cli"),
 }
 
 # Variáveis lidas pelos testes, por classe de provisionamento. As classes são DETECTADAS no código-fonte de
@@ -1589,7 +1590,7 @@ def selftest_command() -> int:
                 need_group |= owners
     check("nextest: binários com trava em memória estão nos grupos", need_group <= grouped, str(sorted(need_group - grouped)))
     check("migrações: hash dos bytes das migrações", migrations_hash()[1] > 0)
-    check("dependências lidas do Cargo.toml", dependents("contracts") == {"server", "agent", "api-client"} and dependents("server") == {"agent", "api-client"} and dependents("agent") == set(), str(dependents("contracts")))
+    check("dependências lidas do Cargo.toml", dependents("contracts") == {"server", "agent", "api-client", "cli"} and dependents("server") == {"agent", "api-client", "cli"} and dependents("agent") == set(), str(dependents("contracts")))
     width = max(len(n) for n, _, _ in checks)
     for name, ok, detail in checks:
         say(f"  {'ok  ' if ok else 'FALHA'} {name:<{width}} {'' if ok else detail}")

@@ -1,0 +1,61 @@
+{
+  "$comment": "subconjunto: type/required/properties/enum/const/items/additionalProperties (validador minimo em tests/schemas.rs)",
+  "type": "object",
+  "required": [
+    "schema",
+    "exit_code",
+    "status",
+    "code",
+    "title",
+    "detail",
+    "errors",
+    "retry_after_seconds",
+    "outcome_unknown",
+    "idempotency_key"
+  ],
+  "properties": {
+    "schema": {
+      "const": "tarantula.cli.error/v1"
+    },
+    "exit_code": {
+      "type": "integer"
+    },
+    "status": {
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "code": {
+      "type": "string"
+    },
+    "title": {
+      "type": "string"
+    },
+    "detail": {
+      "type": "string"
+    },
+    "errors": {
+      "type": [
+        "object",
+        "null"
+      ]
+    },
+    "retry_after_seconds": {
+      "type": [
+        "integer",
+        "null"
+      ]
+    },
+    "outcome_unknown": {
+      "type": "boolean"
+    },
+    "idempotency_key": {
+      "type": [
+        "string",
+        "null"
+      ]
+    }
+  },
+  "additionalProperties": false
+}
