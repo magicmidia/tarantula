@@ -2162,7 +2162,8 @@ impl JobSync {
             store: Arc::clone(&jobs.store),
             time: Arc::clone(&self.inner.time),
             engine: self.inner.engine,
-            log: self.inner.log.clone(),
+            // The collectors log without knowing whose collection it is: the logger tells it.
+            log: self.inner.log.scoped(jobs.store.organization_id()),
             deadline: deadline_rx,
             cancel: cancel_rx,
             progress: Arc::new(AtomicU32::new(0)),

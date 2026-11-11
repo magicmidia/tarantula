@@ -8,8 +8,9 @@
 //! another one; the ring is bounded (10 000 entries and 8 MiB, the oldest is overwritten) and so is the
 //! rate (600 entries per minute per organization): what does not fit is DROPPED and COUNTED, never
 //! blocks anything (a log may be lost, a result never: DEC-025); (3) the sync session calls `ship`
-//! after the jobs: a batch of at most 200 entries and 48 KiB, at most one per 10 s per organization,
-//! as a best-effort `LogBatch` frame (no receipt, no durable retry: the SERVER is idempotent by batch id
+//! after the jobs: a batch of at most 200 entries and 48 KiB, at most one per 21 s per organization
+//! (200 entries every 21 s stay under the 600 per minute the SERVER accepts: what the ring lets in is
+//! never refused later, after the ring was already emptied), as a best-effort `LogBatch` frame (no receipt, no durable retry: the SERVER is idempotent by batch id
 //! and what is lost does not come back). Without a session the entries just accumulate in the ring.
 //!
 //! The raw line of `Logger` (stderr, for the service manager) is NOT what is shipped: free text, error
@@ -28,7 +29,7 @@ use ring::rand::{SecureRandom, SystemRandom};
 use tarantula_contracts::{
     agent_log::{
         self, Batch, BatchError, Entry, MAX_ENTRIES, MAX_ENTRIES_PER_MINUTE, MAX_ENTRY_BYTES,
-        MIN_BATCH_INTERVAL_SECONDS, RING_MAX_BYTES, RING_MAX_ENTRIES, UNKNOWN,
+        RING_MAX_BYTES, RING_MAX_ENTRIES, SHIP_INTERVAL_SECONDS, Scope, UNKNOWN,
     },
     agent_session::{AgentFrame, LogBatch, agent_frame},
 };
@@ -61,18 +62,22 @@ fn wall_ms() -> i64 {
 /// to get there. The code is the name of the event when it is in the catalog (`UNKNOWN`, with no
 /// fields, otherwise); the `organization` field, if any, becomes the organization of the entry (and
 /// leaves the fields; an unknown event is still routed to the organization it names, so it is never
-/// told to another one); a key "of an organization" survives only in an entry that has one.
+/// told to another one); a key "of an organization" survives only in an entry that has one. The SCOPE
+/// of the code decides who gets it: a code of an organization WITHOUT a valid `organization` is not an
+/// entry at all (`None`: it would be written to the ring of every organization of a shared AGENT), and
+/// a code of the AGENT never carries one (it goes to all, with no identifier of any).
 pub fn sanitize_event(
     now_unix: i64,
     level: Level,
     event: &str,
     fields: &[(&str, String)],
-) -> (Entry, u32) {
+) -> (Option<Entry>, u32) {
     let (code, component) = match agent_log::component_of(event) {
         Some(component) => (event, component),
         None => (UNKNOWN, "session"),
     };
     let known = code != UNKNOWN;
+    let scope = agent_log::scope_of(event);
     let organization_id = fields
         .iter()
         .find(|(key, _)| *key == "organization")
@@ -80,7 +85,11 @@ pub fn sanitize_event(
         .filter(|value| {
             (1..=64).contains(&value.len()) && value.bytes().all(|byte| byte.is_ascii_graphic())
         })
-        .map(str::to_owned);
+        .map(str::to_owned)
+        .filter(|_| scope != Some(Scope::Agent));
+    if scope == Some(Scope::Organization) && organization_id.is_none() {
+        return (None, 0);
+    }
     let candidates = fields
         .iter()
         .filter(|(key, _)| known && *key != "organization")
@@ -105,7 +114,7 @@ pub fn sanitize_event(
     {
         discarded = discarded.saturating_add(1);
     }
-    (entry, discarded)
+    (Some(entry), discarded)
 }
 
 fn field_text(field: &Field<'_>) -> String {
@@ -148,6 +157,11 @@ impl LogHub {
         let (entry, discarded) = sanitize_event(now, level, event, &texts);
         self.values_discarded
             .fetch_add(u64::from(discarded), Ordering::Relaxed);
+        let Some(entry) = entry else {
+            // An event of an organization that does not say which: never told, but counted.
+            self.lost.fetch_add(1, Ordering::Relaxed);
+            return;
+        };
         let Ok(mut staged) = self.staged.lock() else {
             self.lost.fetch_add(1, Ordering::Relaxed);
             return;
@@ -257,6 +271,18 @@ pub async fn flush(hub: &LogHub, stores: &[Arc<OrganizationStore>]) {
         return;
     }
     let now_ms = wall_ms();
+    // An entry that names an organization this AGENT has no store for has nowhere to go: counted.
+    let homeless = entries
+        .iter()
+        .filter(|entry| {
+            entry
+                .organization_id
+                .as_deref()
+                .is_some_and(|owner| !stores.iter().any(|store| store.organization_id() == owner))
+        })
+        .count();
+    hub.lost
+        .fetch_add(u64::try_from(homeless).unwrap_or(0), Ordering::Relaxed);
     for store in stores {
         let mine: Vec<&Entry> = entries
             .iter()
@@ -311,7 +337,7 @@ pub struct Prepared {
 
 type RingRow = (i64, i64, String, String, String, Option<String>, String);
 
-/// The next batch of one store, or `None` when it is too soon (at most one per 10 s) or there is
+/// The next batch of one store, or `None` when it is too soon (at most one per 21 s, `SHIP_INTERVAL_SECONDS`) or there is
 /// nothing to say. At most 200 entries and 48 KiB: the oldest first, fewer when they are large. A
 /// batch with no entry but with `dropped` is still a batch (the loss is told).
 pub async fn prepare(
@@ -322,7 +348,7 @@ pub async fn prepare(
         sqlx::query_as("SELECT dropped, last_ship_unix_ms FROM log_ring_state WHERE singleton = 1")
             .fetch_one(store.pool())
             .await?;
-    let interval_ms = i64::try_from(MIN_BATCH_INTERVAL_SECONDS * 1_000).unwrap_or(10_000);
+    let interval_ms = i64::try_from(SHIP_INTERVAL_SECONDS * 1_000).unwrap_or(21_000);
     if now_ms >= last_ship && now_ms - last_ship < interval_ms {
         return Ok(None);
     }
@@ -437,6 +463,7 @@ mod tests {
                 ("reason", "the device said: password hunter2"),
             ]),
         );
+        let entry = entry.expect("an event of an organization that names it is an entry");
         assert_eq!(entry.organization_id.as_deref(), Some("org-a"));
         assert_eq!(entry.code, "job_not_started");
         assert_eq!(entry.component, "collector");
@@ -449,6 +476,8 @@ mod tests {
             "password_hunter2_leaked",
             &text(&[("organization", "org-a"), ("outcome", "completed")]),
         );
+        let unknown =
+            unknown.expect("an unknown event is still an entry, of the organization it names");
         assert_eq!(unknown.code, UNKNOWN);
         assert!(unknown.fields.is_empty());
         // Still routed to the organization it named (and only to it).
@@ -462,18 +491,56 @@ mod tests {
 
     #[test]
     fn an_agent_level_entry_carries_no_identifier_of_any_organization() {
+        // A code of the AGENT (disk), even when a module hands it an organization and a job.
         let (entry, _) = sanitize_event(
             1,
             Level::Info,
-            "storage_purged",
+            "storage_paused",
             &text(&[
+                ("organization", "org-a"),
                 ("job", "0123abcd-0123-0123-0123-0123456789ab"),
-                ("purged", "3"),
+                ("bytes", "3"),
             ]),
         );
+        let entry = entry.expect("a code of the AGENT needs no organization");
         assert!(entry.organization_id.is_none());
         assert!(!entry.fields.contains_key("job"));
-        assert_eq!(entry.fields.get("purged").map(String::as_str), Some("3"));
+        assert_eq!(entry.fields.get("bytes").map(String::as_str), Some("3"));
+    }
+
+    #[test]
+    fn a_code_of_an_organization_without_one_is_dropped_and_counted_never_told_to_all() {
+        // The same event WITH the organization is an entry (controle positivo).
+        let with = sanitize_event(
+            1,
+            Level::Warn,
+            "telnet_cleartext_session",
+            &text(&[
+                ("organization", "org-a"),
+                ("risk", "credentials_and_data_in_clear"),
+            ]),
+        );
+        assert!(with.0.is_some());
+        // Without it, or with one that is not an identifier: nothing to ship.
+        for fields in [
+            text(&[("risk", "credentials_and_data_in_clear")]),
+            text(&[("organization", ""), ("risk", "x")]),
+            text(&[("organization", "org a")]),
+        ] {
+            assert!(
+                sanitize_event(1, Level::Warn, "telnet_cleartext_session", &fields)
+                    .0
+                    .is_none()
+            );
+        }
+        let hub = LogHub::new();
+        hub.record(
+            Level::Warn,
+            "telnet_cleartext_session",
+            &[("risk", Field::Str("credentials_and_data_in_clear"))],
+        );
+        assert!(hub.take().is_empty());
+        assert_eq!(hub.lost(), 1);
     }
 
     #[test]

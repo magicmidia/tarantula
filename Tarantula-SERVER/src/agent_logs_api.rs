@@ -14,7 +14,8 @@
 //!   instant); the cursor is opaque. A hostile `after` (not a cursor, negative) is `400`; one beyond the
 //!   newest is simply an empty page (an index range, never a scan).
 //! * "Live" is polling every 2 s by the WEB: an answer that caught up is followed by no other poll of the
-//!   same session and AGENT within a second (`429` with `Retry-After`).
+//!   same session and AGENT within a second (`429` with `Retry-After`), with or without `after`: a loop
+//!   that always asks for the first page is a poll too.
 
 use std::{
     collections::HashMap,
@@ -276,7 +277,7 @@ async fn list_logs(
     agent_is_bound(&mut transaction, &organization_id, &agent).await?;
     let query = query_params(query)?;
     let filters = filters_of(&query)?;
-    if query.after.is_some() && poll_blocked(&token_hash, &agent) {
+    if poll_blocked(&token_hash, &agent) {
         return Ok(too_many_polls());
     }
     let limit = i64::from(query.limit.unwrap_or(DEFAULT_PAGE as u16)).clamp(1, MAX_PAGE);

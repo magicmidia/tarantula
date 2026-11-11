@@ -22,7 +22,8 @@ use crate::{
     dispatch::{self, AgentSession},
 };
 
-/// Entries removed per call of the purge routine; the loop repeats while it is the limit.
+/// Entries (and, apart, batches) removed per call of the purge routine; the loop repeats while either
+/// is the limit.
 const PURGE_BATCH: i32 = 1_000;
 
 /// What became of a batch (for tests and for the counters; the AGENT gets no answer).
@@ -94,8 +95,9 @@ pub async fn ingest(
     }
 }
 
-/// Counts a refused batch in its own transaction (a failure here changes nothing else).
-async fn count_rejected(database: &PgPool, session: &AgentSession<'_>, organization_id: &str) {
+/// Counts a refused (or, for the session, lost) batch in its own transaction (a failure here changes
+/// nothing else).
+pub async fn count_rejected(database: &PgPool, session: &AgentSession<'_>, organization_id: &str) {
     let Ok(mut transaction) = dispatch::begin(database, session, organization_id).await else {
         return;
     };
@@ -110,11 +112,13 @@ async fn count_rejected(database: &PgPool, session: &AgentSession<'_>, organizat
     }
 }
 
-/// What one purge did: the pairs it visited, the entries it removed and the pairs that failed.
+/// What one purge did: the pairs it visited, the entries and the batches it removed and the pairs that
+/// failed.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct PurgeReport {
     pub pairs: usize,
     pub removed: u64,
+    pub batches_removed: u64,
     pub failures: usize,
 }
 
@@ -134,17 +138,21 @@ pub async fn purge_expired(database: &PgPool) -> PurgeReport {
     for (organization_id, agent_id) in targets {
         report.pairs += 1;
         loop {
-            let removed =
-                sqlx::query_scalar::<_, i32>("SELECT tarantula.agent_log_purge_one($1,$2,$3)")
-                    .bind(&organization_id)
-                    .bind(&agent_id)
-                    .bind(PURGE_BATCH)
-                    .fetch_one(database)
-                    .await;
+            let removed = sqlx::query_as::<_, (i32, i32)>(
+                "SELECT r_entries, r_batches FROM tarantula.agent_log_purge_one($1,$2,$3)",
+            )
+            .bind(&organization_id)
+            .bind(&agent_id)
+            .bind(PURGE_BATCH)
+            .fetch_one(database)
+            .await;
             match removed {
-                Ok(removed) => {
-                    report.removed += u64::try_from(removed).unwrap_or(0);
-                    if removed < PURGE_BATCH {
+                Ok((entries, batches)) => {
+                    report.removed += u64::try_from(entries).unwrap_or(0);
+                    report.batches_removed += u64::try_from(batches).unwrap_or(0);
+                    // Orphan batches (no entry) have their own limit per call: either one at the limit
+                    // means there may be more.
+                    if entries < PURGE_BATCH && batches < PURGE_BATCH {
                         break;
                     }
                 }

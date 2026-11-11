@@ -297,6 +297,15 @@ async fn the_package_has_the_log_of_the_chosen_agent_and_nothing_it_must_never_c
             .iter()
             .any(|item| item["item"] == "open_alert_codes")
     );
+    // The readiness was never measured here: it is said as missing, not as a constant "ok".
+    assert!(package.get("readiness").is_none());
+    assert!(
+        package["omitted"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["item"] == "readiness")
+    );
     // The AGENT's own text about itself passes only as a plain name: the version does, the platform
     // with a password in it does not.
     assert_eq!(package["versions"]["reported"]["agent_version"], "1.4.0");
