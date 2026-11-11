@@ -2874,6 +2874,174 @@ pub static REGISTER_DISCOVERY_CANDIDATE: Operation = Operation {
 };
 
 /// All of them, in the order of the OpenAPI document.
+pub static GET_TOPOLOGY_GRAPH: Operation = Operation {
+    id: "getTopologyGraph",
+    method: "GET",
+    path: "/organizations/{organizationId}/topology/graph",
+    idempotency_key: false,
+    if_match: false,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "role",
+};
+
+pub static LIST_TOPOLOGY_LINKS: Operation = Operation {
+    id: "listTopologyLinks",
+    method: "GET",
+    path: "/organizations/{organizationId}/topology/links",
+    idempotency_key: false,
+    if_match: false,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "role",
+};
+
+pub static CREATE_TOPOLOGY_LINK: Operation = Operation {
+    id: "createTopologyLink",
+    method: "POST",
+    path: "/organizations/{organizationId}/topology/links",
+    idempotency_key: true,
+    if_match: false,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "role",
+};
+
+pub static GET_TOPOLOGY_LINK: Operation = Operation {
+    id: "getTopologyLink",
+    method: "GET",
+    path: "/organizations/{organizationId}/topology/links/{linkId}",
+    idempotency_key: false,
+    if_match: false,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "role",
+};
+
+pub static UPDATE_TOPOLOGY_LINK: Operation = Operation {
+    id: "updateTopologyLink",
+    method: "PATCH",
+    path: "/organizations/{organizationId}/topology/links/{linkId}",
+    idempotency_key: true,
+    if_match: true,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "role",
+};
+
+pub static DELETE_TOPOLOGY_LINK: Operation = Operation {
+    id: "deleteTopologyLink",
+    method: "DELETE",
+    path: "/organizations/{organizationId}/topology/links/{linkId}",
+    idempotency_key: true,
+    if_match: true,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "role",
+};
+
+pub static RESOLVE_TOPOLOGY_LINK: Operation = Operation {
+    id: "resolveTopologyLink",
+    method: "POST",
+    path: "/organizations/{organizationId}/topology/links/{linkId}/resolve",
+    idempotency_key: true,
+    if_match: true,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "role",
+};
+
+pub static LIST_TOPOLOGY_NODES: Operation = Operation {
+    id: "listTopologyNodes",
+    method: "GET",
+    path: "/organizations/{organizationId}/topology/nodes",
+    idempotency_key: false,
+    if_match: false,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "role",
+};
+
+pub static BIND_TOPOLOGY_NODE: Operation = Operation {
+    id: "bindTopologyNode",
+    method: "POST",
+    path: "/organizations/{organizationId}/topology/nodes/{nodeId}/bind",
+    idempotency_key: true,
+    if_match: false,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "role",
+};
+
+pub static UNBIND_TOPOLOGY_NODE: Operation = Operation {
+    id: "unbindTopologyNode",
+    method: "POST",
+    path: "/organizations/{organizationId}/topology/nodes/{nodeId}/unbind",
+    idempotency_key: true,
+    if_match: false,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "role",
+};
+
+pub static REFRESH_TOPOLOGY: Operation = Operation {
+    id: "refreshTopology",
+    method: "POST",
+    path: "/organizations/{organizationId}/topology/refresh",
+    idempotency_key: true,
+    if_match: false,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "role",
+};
+
+pub static GET_TOPOLOGY_SETTINGS: Operation = Operation {
+    id: "getTopologySettings",
+    method: "GET",
+    path: "/organizations/{organizationId}/topology-settings",
+    idempotency_key: false,
+    if_match: false,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "role",
+};
+
+pub static PUT_TOPOLOGY_SETTINGS: Operation = Operation {
+    id: "putTopologySettings",
+    method: "PUT",
+    path: "/organizations/{organizationId}/topology-settings",
+    idempotency_key: true,
+    if_match: true,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "role",
+};
+
+pub static GET_ASSET_NEIGHBORS: Operation = Operation {
+    id: "getAssetNeighbors",
+    method: "GET",
+    path: "/organizations/{organizationId}/assets/{assetId}/neighbors",
+    idempotency_key: false,
+    if_match: false,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "role",
+};
+
 pub static OPERATIONS: &[&Operation] = &[
     &LOGIN,
     &CHANGE_CURRENT_PASSWORD,
@@ -3114,4 +3282,18 @@ pub static OPERATIONS: &[&Operation] = &[
     &IGNORE_DISCOVERY_CANDIDATE,
     &RESTORE_DISCOVERY_CANDIDATE,
     &REGISTER_DISCOVERY_CANDIDATE,
+    &GET_TOPOLOGY_GRAPH,
+    &LIST_TOPOLOGY_LINKS,
+    &CREATE_TOPOLOGY_LINK,
+    &GET_TOPOLOGY_LINK,
+    &UPDATE_TOPOLOGY_LINK,
+    &DELETE_TOPOLOGY_LINK,
+    &RESOLVE_TOPOLOGY_LINK,
+    &LIST_TOPOLOGY_NODES,
+    &BIND_TOPOLOGY_NODE,
+    &UNBIND_TOPOLOGY_NODE,
+    &REFRESH_TOPOLOGY,
+    &GET_TOPOLOGY_SETTINGS,
+    &PUT_TOPOLOGY_SETTINGS,
+    &GET_ASSET_NEIGHBORS,
 ];

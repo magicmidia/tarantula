@@ -2034,12 +2034,18 @@ async fn refresh_refuses_an_asset_nobody_serves_and_a_model_without_the_neighbor
 
 /// A token de servico do operador (como a rotina da conta o emitiria: so o hash e guardado), com o escopo `collection.run`.
 async fn service_token(w: &World, owner: &Person) -> String {
+    service_token_with(w, owner, "operator", &["collection.run"]).await
+}
+
+async fn service_token_with(w: &World, owner: &Person, role: &str, scopes: &[&str]) -> String {
     let raw = org_fixture::random_bytes(32);
     let value = format!("tsa_{}", hex(&raw));
     let mut tx = w.env.owner_as(&w.admin.id).await;
-    let account: String = sqlx::query_scalar("INSERT INTO tarantula.service_accounts(organization_id,name,role,scopes,owner_user_id,created_by) VALUES ($1,$2,'operator',ARRAY['collection.run']::text[],$3,$4) RETURNING id")
+    let account: String = sqlx::query_scalar("INSERT INTO tarantula.service_accounts(organization_id,name,role,scopes,owner_user_id,created_by) VALUES ($1,$2,$3,$4::text[],$5,$6) RETURNING id")
         .bind(&w.org)
         .bind(format!("acct-{}", common::random_hex()))
+        .bind(role)
+        .bind(scopes)
         .bind(&owner.id)
         .bind(&w.admin.id)
         .fetch_one(&mut *tx)
@@ -2055,6 +2061,65 @@ async fn service_token(w: &World, owner: &Person) -> String {
         .expect("token");
     tx.commit().await.expect("commit token");
     value
+}
+
+#[tokio::test]
+async fn a_token_of_topology_read_reads_the_topology_by_the_role_of_its_account_and_cannot_manage_it()
+ {
+    let Some(w) = world().await else { return };
+    let a = w.asset("tr-a", "10.18.0.1").await;
+    w.ok(
+        &a,
+        vec![with_address(
+            with_chassis(nb("p1", "tr-n", "q"), &chassis_n(5)),
+            "10.18.9.9",
+        )],
+        5,
+    )
+    .await;
+    // As contas tem o dono administrador (o token age como ele, restrito pelo papel da CONTA e pelo escopo).
+    let reader = service_token_with(&w, &w.admin, "reader", &["topology.read"]).await;
+    let operator = service_token_with(&w, &w.admin, "operator", &["topology.read"]).await;
+    for (token, sees) in [(&operator, true), (&reader, false)] {
+        let nodes = w.nodes(token).await;
+        let node = nodes
+            .iter()
+            .find(|n| n["kind"] == "neighbor")
+            .expect("neighbor");
+        assert_eq!(node["name"], "tr-n");
+        assert_eq!(
+            node["mgmt_address"] == json!("10.18.9.9"),
+            sees,
+            "the role of the ACCOUNT decides what is seen"
+        );
+        assert_eq!(w.get(token, "topology/graph").await.0, 200);
+        assert_eq!(w.get(token, &format!("assets/{a}/neighbors")).await.0, 200);
+    }
+    // Sem o escopo o token nao le; com o escopo nao gerencia (o escopo `topology_link.manage` nem existe para token).
+    let without = service_token_with(&w, &w.admin, "reader", &["asset.read"]).await;
+    assert_eq!(w.get(&without, "topology/graph").await.0, 403);
+    let (status, _, _) = w
+        .env
+        .call(
+            "POST",
+            &w.url("topology/links"),
+            Some(&operator),
+            &[("Idempotency-Key", &key())],
+            json!({"a": {"asset_id": a, "port": "x"}, "b": {"asset_id": a, "port": "y"}}),
+        )
+        .await;
+    assert_eq!(status, 403, "managing the topology stays human");
+    let (status, _, _) = w
+        .env
+        .call(
+            "GET",
+            &w.url("topology-settings"),
+            Some(&operator),
+            &[],
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, 403);
 }
 
 #[tokio::test]

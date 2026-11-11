@@ -1333,6 +1333,7 @@ async fn closed_routes_are_403_to_every_token_and_the_open_ones_follow_the_scope
                 "policy.read",
                 "alert.read",
                 "change.read",
+                "topology.read",
             ],
         )
         .await;
@@ -1399,6 +1400,12 @@ async fn closed_routes_are_403_to_every_token_and_the_open_ones_follow_the_scope
         "createCollection",
         // 05-T5: the refresh of the neighbors is `collection.run` (a grant of the owner decides, per asset).
         "refreshTopology",
+        // 05-T5: the reads of the topology are open to a token of `topology.read` (migration 0502).
+        "getTopologyGraph",
+        "listTopologyLinks",
+        "getTopologyLink",
+        "listTopologyNodes",
+        "getAssetNeighbors",
         "listSites",
         "getSite",
     ];
