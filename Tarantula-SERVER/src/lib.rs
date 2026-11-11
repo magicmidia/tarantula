@@ -42,6 +42,8 @@ pub mod jobs;
 pub mod models;
 pub mod notifications;
 pub mod notifications_api;
+pub mod notifications_inapp;
+pub mod notifications_inapp_api;
 pub mod notifications_send;
 pub mod operation_package;
 pub mod operator_grants;

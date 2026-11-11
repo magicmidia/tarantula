@@ -5779,7 +5779,9 @@ paths:
       description: >-
         Administrators only. `state` is `pending`, `sending`, `retry`, `delivered`, `dead` (8 attempts or 24 hours,
         then it stays here and can be resent) or `suppressed` (closed before sending, with `last_error`: `silenced`,
-        `superseded` by a newer revision of the alert, `alert_resolved`, `channel_disabled`, `organization_suspended`
+        `superseded` by a newer revision of the alert, `alert_resolved`, `start_not_delivered` (the end of an alert whose
+        beginning never went out), `nothing_to_report` (the daily summary of a day with nothing to tell, kept as the
+        record of the evaluation), `channel_disabled`, `organization_suspended`
         or `rate_limited`, the visible counter of the anti-spam limit: 60 e-mails an hour per organization, 120
         webhooks an hour per channel). `last_error` is a code, never text of the remote. Newest first with an opaque
         keyset cursor; `state`, `channel` and `alert` filter. Read audit (DEC-105): `notification_delivery.listed`
@@ -5828,6 +5830,118 @@ paths:
         '404': { $ref: '#/components/responses/Problem' }
         '409': { $ref: '#/components/responses/Problem' }
         '413': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/notifications:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listNotifications
+      summary: The bell, the notifications of the caller, newest first (04-T10)
+      description: >-
+        Every member (`notification.read`; readers too) but ALWAYS only the caller's OWN rows: the row level security of
+        the database gives each person its rows, so an organization administrator and the global administrator see their
+        own and nobody else's. A reader is never a recipient, so its list is empty (`200`, not `403`). The recipients are
+        the members with an active membership of the role organization administrator or operator (a dead letter of an
+        external notification goes to the administrators only); the end of an alert (`alert.resolved`) only to who got
+        its beginning. A row says `kind` (`alert.opened`, `alert.escalated`, `alert.silence_expired`, `alert.resolved` or
+        `notification.dead_letter`), `code` (the alert type, or `delivery_dead`), `severity` (`critical`, `medium` or
+        `low`), the `subject` (kind, id and a short label, never text of a device), `codes` (numbers and short codes
+        only) and `alert_id`, which points at the alert (the row does not replace it). Newest first with an opaque keyset
+        cursor; `unread` (true: only the unread ones, false: only the read ones), `severity` and `kind` filter. At most
+        500 rows are kept per person and organization and 90 days; no read of the bell is audited.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
+        - { name: unread, in: query, required: false, schema: { type: boolean } }
+        - { name: severity, in: query, required: false, schema: { type: string, enum: [critical, medium, low] } }
+        - { name: kind, in: query, required: false, schema: { type: string, enum: [alert.opened, alert.escalated, alert.silence_expired, alert.resolved, notification.dead_letter] } }
+      responses:
+        '200':
+          description: The caller's notifications and the optional cursor of the next page.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UserNotificationPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/notifications/unread-count:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getUnreadNotificationCount
+      summary: The unread notifications of the caller by severity (04-T10)
+      description: >-
+        Every member (`notification.read`), the caller's own rows only. `unread` counts the unread rows by severity and
+        in total; `overflow` counts the unread rows that the cap of 500 per person and organization dropped (the oldest
+        unread one is dropped, and counted here, when all 500 are unread; "mark all read" without a limit clears it).
+        Cheap on purpose (a partial index): the bell asks every 30 seconds while the tab is visible.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The counters.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UnreadNotificationCount' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/notifications/read-all:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: readAllNotifications
+      x-idempotent-by-nature: "Marking as read is idempotent: a row that is already read is left as it was (a read one never goes back), so a repeated call marks nothing more."
+      summary: Mark the caller's unread notifications as read (04-T10)
+      description: >-
+        Every member (`notification.read`), the caller's own rows only (the rows of other people are not even visible to
+        the call). The body is optional: none (or `{}`) marks every unread row and clears `overflow`; with
+        `before_unix_seconds` only the rows made up to that instant. Returns how many rows were marked.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/ReadAllNotificationsInput' }
+      responses:
+        '200':
+          description: How many rows were marked.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ReadAllNotificationsResult' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/notifications/{notificationId}/read:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: notificationId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: readNotification
+      x-idempotent-by-nature: "Marking as read is idempotent: a row that is already read is returned as it was (a read one never goes back), so a repeated call changes nothing."
+      summary: Mark one notification of the caller as read (04-T10)
+      description: >-
+        Every member (`notification.read`). The row of another person is `404`, exactly as one that does not exist (the
+        row level security does not let the call see it). A row that is already read is returned as it is (the instant
+        of the first reading stays); the instant is the database's.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The notification, read.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/UserNotification' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
   /notification-destinations:
     get:
@@ -8310,6 +8424,55 @@ components:
       properties:
         data: { type: array, items: { $ref: '#/components/schemas/NotificationDelivery' } }
         next_cursor: { type: [string, 'null'] }
+    UserNotification:
+      type: object
+      required: [id, kind, code, severity, subject, codes, created_at_unix_seconds, read]
+      properties:
+        id: { type: string }
+        kind: { type: string, enum: [alert.opened, alert.escalated, alert.silence_expired, alert.resolved, notification.dead_letter] }
+        code: { type: string, description: 'The alert type, or delivery_dead for a dead letter of an external notification.' }
+        severity: { type: string, enum: [critical, medium, low] }
+        alert_id: { type: [string, 'null'] }
+        subject:
+          type: object
+          required: [kind, id]
+          properties:
+            kind: { type: string }
+            id: { type: string }
+            label: { type: [string, 'null'], maxLength: 80 }
+        codes: { type: object, description: 'Numbers and short codes only, at most 512 bytes; never text of a device.' }
+        created_at_unix_seconds: { type: integer, format: int64 }
+        read: { type: boolean }
+        read_at_unix_seconds: { type: [integer, 'null'], format: int64 }
+    UserNotificationPage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/UserNotification' } }
+        next_cursor: { type: [string, 'null'] }
+    UnreadNotificationCount:
+      type: object
+      required: [unread, overflow]
+      properties:
+        unread:
+          type: object
+          required: [critical, medium, low, total]
+          properties:
+            critical: { type: integer, format: int64 }
+            medium: { type: integer, format: int64 }
+            low: { type: integer, format: int64 }
+            total: { type: integer, format: int64 }
+        overflow: { type: integer, format: int64 }
+    ReadAllNotificationsInput:
+      type: object
+      additionalProperties: false
+      properties:
+        before_unix_seconds: { type: integer, format: int64, minimum: 0 }
+    ReadAllNotificationsResult:
+      type: object
+      required: [marked]
+      properties:
+        marked: { type: integer }
     NotificationDestination:
       type: object
       required: [id, kind, host, port, allow_private, note, revision, created_at_unix_seconds]

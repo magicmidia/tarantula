@@ -1108,7 +1108,7 @@ async fn only_a_profile_made_for_notifications_can_hold_the_secret_of_a_channel_
     assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
     let (status, _, made) = w
         .call("POST", &credentials, Some(&w.admin), &[("Idempotency-Key", &key())],
-            json!({"name": "via-api", "type": "https_token", "purpose": "notification", "secret": {"token": "api-made-token"}}))
+            json!({"name": "via-api", "type": "https_token", "purpose": "notification", "secret": {"token": "api-made-token-of-at-least-32-bytes"}}))
         .await;
     assert_eq!(status, StatusCode::CREATED, "{made}");
     assert_eq!(made["purpose"], "notification");
@@ -1997,32 +1997,78 @@ async fn the_daily_digest_is_one_a_day_after_eight_and_a_day_with_nothing_sends_
         .webhook(&org, &url_for(&server, "/digest"), "generic", SECRET)
         .await;
     w.rule(&org, &[&hook], None, "low", "daily_digest").await;
-    // The clock is injected: yesterday at 09:00 UTC (a time the real clock has passed, never one it has not).
-    let digest = |hour: u32| {
+    // The clock is injected: yesterday at the given minute of the day, UTC (a time the real clock has passed, never
+    // one it has not). The digest is evaluated only from 08:00 to 08:59.
+    let digest = |minute: u32| {
         let pool = w.env.db.runtime.clone();
         async move {
-            sqlx::query_scalar::<_, i32>("SELECT tarantula.notification_digest_due((date_trunc('day', clock_timestamp() AT TIME ZONE 'UTC') - interval '1 day' + make_interval(hours => $1)) AT TIME ZONE 'UTC')")
-                .bind(hour as i32)
+            sqlx::query_scalar::<_, i32>("SELECT tarantula.notification_digest_due((date_trunc('day', clock_timestamp() AT TIME ZONE 'UTC') - interval '1 day' + make_interval(mins => $1)) AT TIME ZONE 'UTC')")
+                .bind(minute as i32)
                 .fetch_one(&pool)
                 .await
                 .unwrap()
         }
     };
+    const SEVEN_FIFTY_NINE: u32 = 7 * 60 + 59;
+    const EIGHT_THIRTY: u32 = 8 * 60 + 30;
     assert_eq!(
-        digest(9).await,
+        digest(EIGHT_THIRTY).await,
         0,
         "no open alert and no new one: nothing is sent"
     );
-    assert!(w.deliveries(&org).await.is_empty());
+    assert!(
+        w.deliveries(&org)
+            .await
+            .iter()
+            .all(|row| row.state == "suppressed"
+                && row.last_error.as_deref() == Some("nothing_to_report")),
+        "the evaluation of the day is recorded, never sent"
+    );
     // An immediate rule does not produce the digest, and an alert does not send it at once either.
     w.alert(&org, "collection_failing", json!({})).await;
-    assert!(
-        w.deliveries(&org).await.is_empty(),
+    assert_eq!(
+        w.deliveries(&org).await.len(),
+        1,
         "a digest rule is not an immediate one"
     );
-    assert_eq!(digest(7).await, 0, "before 08:00 UTC nothing is due");
-    assert_eq!(digest(9).await, 1);
-    assert_eq!(digest(9).await, 0, "one a day");
+    // The evaluation of the day was recorded at 08:30: an alert that opens later does not make a digest at 15:00
+    // (one a day, at 08:00), and the hour before 08:00 evaluates nothing.
+    assert_eq!(digest(15 * 60).await, 0);
+    assert_eq!(
+        digest(EIGHT_THIRTY + 20).await,
+        0,
+        "evaluated already today"
+    );
+    assert_eq!(
+        digest(SEVEN_FIFTY_NINE).await,
+        0,
+        "before 08:00 UTC nothing is due"
+    );
+    assert_eq!(w.run(&org).await.claimed, 0);
+    // The control: a rule that was NOT evaluated at 08:30 and finds the alert inside the hour sends it, once.
+    let late = w
+        .webhook(&org, &url_for(&server, "/digest"), "generic", SECRET)
+        .await;
+    w.rule(&org, &[&late], None, "low", "daily_digest").await;
+    assert_eq!(digest(8 * 60 + 59).await, 1);
+    assert_eq!(digest(8 * 60 + 59).await, 0, "one a day");
+    // The hour is over: a rule that missed it (the SERVER was down) waits for tomorrow, it is not made up for at 09:00.
+    let missed = w
+        .webhook(&org, &url_for(&server, "/digest"), "generic", SECRET)
+        .await;
+    w.rule(&org, &[&missed], None, "low", "daily_digest").await;
+    assert_eq!(digest(9 * 60).await, 0);
+    assert_eq!(digest(15 * 60).await, 0);
+    let pending = w
+        .deliveries(&org)
+        .await
+        .into_iter()
+        .filter(|row| row.state == "pending")
+        .count();
+    assert_eq!(
+        pending, 1,
+        "only the rule that was inside the hour has a digest to send"
+    );
     assert_eq!(w.run(&org).await.delivered, 1);
     let body: Value = serde_json::from_slice(&server.seen()[0].body).unwrap();
     assert_eq!(body["event"], "digest");
@@ -2090,7 +2136,7 @@ async fn a_worker_that_died_does_not_lose_the_delivery_and_a_late_mark_changes_n
     let id = w.deliveries(&org).await.remove(0).id;
     // A worker claims it and dies: the row is `sending` with a lease.
     let claimed: i64 =
-        sqlx::query_scalar("SELECT count(*) FROM tarantula.notification_claim(5,60,$1)")
+        sqlx::query_scalar("SELECT count(*) FROM tarantula.notification_claim(5,60,ARRAY[$1])")
             .bind(&org)
             .fetch_one(&w.env.db.runtime)
             .await
@@ -2113,7 +2159,7 @@ async fn a_worker_that_died_does_not_lose_the_delivery_and_a_late_mark_changes_n
     // The dead worker's late report of failure changes nothing (the delivery is not `sending` any more).
     let mut tx = alerts_support::system_tx(&w.env, &org).await;
     let state: String =
-        sqlx::query_scalar("SELECT tarantula.notification_mark($1,$2,false,'late',NULL)")
+        sqlx::query_scalar("SELECT tarantula.notification_mark($1,$2,1,false,'late',NULL)")
             .bind(&org)
             .bind(&id)
             .fetch_one(&mut *tx)
@@ -2794,4 +2840,348 @@ async fn the_routines_of_the_database_refuse_what_the_api_would_and_the_runtime_
         none.is_empty(),
         "an e-mail channel has no secret to hand out"
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Review of the Analyst (migration 0271)
+// ---------------------------------------------------------------------------------------------
+
+impl World {
+    /// `count` due deliveries of a channel, `age_minutes` old (no alert: nothing to judge but the channel).
+    async fn seed(&self, org: &str, channel: &str, count: i32, age_minutes: i32, tag: &str) {
+        let mut tx = self.env.owner().await;
+        sqlx::query("INSERT INTO tarantula.notification_deliveries(organization_id,channel_id,event,dedupe_key,payload,next_attempt_at) SELECT $1,$2,'opened',$3||n,'{\"event\":\"alert.opened\"}',clock_timestamp()-make_interval(mins=>$4)-make_interval(secs=>n) FROM generate_series(1,$5) n")
+            .bind(org)
+            .bind(channel)
+            .bind(tag)
+            .bind(age_minutes)
+            .bind(count)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+
+    /// `notification_claim` as the worker calls it, narrowed to some organizations; `(organization, attempt)` per row.
+    async fn claim(&self, orgs: &[&str]) -> Vec<(String, i32)> {
+        let orgs: Vec<String> = orgs.iter().map(|org| (*org).to_owned()).collect();
+        sqlx::query_as(
+            "SELECT r_organization_id,r_attempts FROM tarantula.notification_claim(8,60,$1)",
+        )
+        .bind(orgs)
+        .fetch_all(&self.env.db.runtime)
+        .await
+        .unwrap()
+    }
+
+    /// The report of an attempt, as the worker makes it.
+    async fn mark(&self, org: &str, id: &str, attempt: i32, ok: bool) -> String {
+        let mut tx = alerts_support::system_tx(&self.env, org).await;
+        let state =
+            sqlx::query_scalar("SELECT tarantula.notification_mark($1,$2,$3,$4,'late',NULL)")
+                .bind(org)
+                .bind(id)
+                .bind(attempt)
+                .bind(ok)
+                .fetch_one(&mut *tx)
+                .await
+                .unwrap();
+        tx.commit().await.unwrap();
+        state
+    }
+
+    async fn resolved(&self, org: &str, alert: &str, revision: i64) {
+        let crafted = event(
+            org,
+            "alert.resolved",
+            &format!("resolved-{revision}-{alert}"),
+            &json!({"alert_id": alert, "revision": revision}),
+        );
+        outbox::apply(
+            &self.env.db.runtime,
+            CONSUMER,
+            &crafted,
+            &NotificationConsumer,
+        )
+        .await
+        .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn one_organization_never_takes_the_whole_batch_and_a_quiet_one_is_served() {
+    let Some(w) = world().await else { return };
+    let (noisy, noisy_channel) =
+        webhook_case(&w, "https://hooks.example.org/x", "generic", None).await;
+    let (quiet, quiet_channel) =
+        webhook_case(&w, "https://hooks.example.org/x", "generic", None).await;
+    // The noisy one has more due rows than the window of candidates (8 * 4) and they are OLDER than the quiet one's.
+    w.seed(&noisy, &noisy_channel, 40, 60, "noisy").await;
+    w.seed(&quiet, &quiet_channel, 1, 1, "quiet").await;
+    let claimed = w.claim(&[&noisy, &quiet]).await;
+    let of = |org: &str| {
+        claimed
+            .iter()
+            .filter(|(claimed_org, _)| claimed_org == org)
+            .count()
+    };
+    assert_eq!(
+        (of(&noisy), of(&quiet)),
+        (2, 1),
+        "two of the noisy organization, and the quiet one is not starved: {claimed:?}"
+    );
+    // The control: the cap is per call and per organization. Another call hands the noisy one two more, and
+    // the quiet one has nothing left.
+    let again = w.claim(&[&noisy, &quiet]).await;
+    assert_eq!(
+        (
+            again.iter().filter(|(org, _)| org == &noisy).count(),
+            again.iter().filter(|(org, _)| org == &quiet).count()
+        ),
+        (2, 0)
+    );
+    assert!(
+        claimed
+            .iter()
+            .chain(&again)
+            .all(|(_, attempt)| *attempt == 1)
+    );
+}
+
+#[tokio::test]
+async fn the_worker_goes_on_at_once_while_a_pass_takes_a_full_batch_and_waits_when_it_does_not() {
+    use std::sync::Mutex;
+    use tarantula_server::notifications::{CycleReport, run_passes};
+    let times: Arc<Mutex<Vec<std::time::Instant>>> = Arc::default();
+    let (stop, shutdown) = tokio::sync::watch::channel(false);
+    let every = Duration::from_millis(600);
+    let seen = times.clone();
+    let worker = tokio::spawn(run_passes(every, shutdown, move || {
+        let seen = seen.clone();
+        async move {
+            let mut seen = seen.lock().unwrap();
+            seen.push(std::time::Instant::now());
+            // Three full batches, then a short one.
+            CycleReport {
+                claimed: if seen.len() <= 3 { 8 } else { 2 },
+                ..CycleReport::default()
+            }
+        }
+    }));
+    tokio::time::sleep(Duration::from_millis(1_000)).await;
+    stop.send(true).unwrap();
+    worker.await.unwrap();
+    let times = times.lock().unwrap().clone();
+    // Pass 1 after the first wait; passes 2, 3 and 4 straight after a full batch (no wait); the short batch of pass 4
+    // makes the worker wait `every` again, so there is no pass 5 inside the second.
+    assert_eq!(times.len(), 4, "{times:?}");
+    for pair in times.windows(2) {
+        assert!(pair[1] - pair[0] < Duration::from_millis(300), "{pair:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_late_report_of_an_older_attempt_changes_nothing_while_another_worker_has_the_delivery() {
+    let Some(w) = world().await else { return };
+    let (org, _) = webhook_case(&w, "https://hooks.example.org/x", "generic", None).await;
+    w.alert(&org, "collection_failing", json!({})).await;
+    let id = w.deliveries(&org).await.remove(0).id;
+    assert_eq!(w.claim(&[&org]).await, vec![(org.clone(), 1)]);
+    // The first worker stalls; its lease ends and a second worker claims the delivery (attempt 2).
+    let mut tx = w.env.owner().await;
+    sqlx::query("UPDATE tarantula.notification_deliveries SET lease_until=clock_timestamp()-interval '1 second' WHERE id=$1")
+        .bind(&id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    assert_eq!(w.claim(&[&org]).await, vec![(org.clone(), 2)]);
+    // The first worker's report wakes up late, a success or a failure: the delivery is still `sending`, on attempt 2.
+    for ok in [true, false] {
+        assert_eq!(w.mark(&org, &id, 1, ok).await, "sending", "ok={ok}");
+        let row = w.deliveries(&org).await.remove(0);
+        assert_eq!((row.state.as_str(), row.attempts), ("sending", 2));
+        assert_eq!(row.last_error, None);
+    }
+    // The control: the report of the attempt that holds the delivery is the one that counts.
+    assert_eq!(w.mark(&org, &id, 2, true).await, "delivered");
+}
+
+#[tokio::test]
+async fn the_end_of_an_alert_is_told_only_after_a_beginning_that_was_delivered_even_if_that_was_still_in_flight()
+ {
+    let Some(w) = world().await else { return };
+    let server = https(vec![Answer::Status(200)], false).await;
+    let (org, _) = webhook_case(
+        &w,
+        &url_for(&server, "/hook"),
+        "generic",
+        Some((HOOKS, server.port, true)),
+    )
+    .await;
+    let alert = w.alert(&org, "collection_failing", json!({})).await;
+    let opened = w.deliveries(&org).await.remove(0).id;
+    // The beginning is being sent (claimed, no report yet) when the alert resolves: the end IS created.
+    assert_eq!(w.claim(&[&org]).await.len(), 1);
+    w.resolved(&org, &alert, 4).await;
+    let rows = w.deliveries(&org).await;
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    // It waits while the beginning is in flight (nothing is sent, nothing is closed) ...
+    assert_eq!(w.run(&org).await.claimed, 0);
+    assert!(
+        w.deliveries(&org)
+            .await
+            .iter()
+            .any(|row| row.event == "resolved"
+                && row.state == "pending"
+                && row.last_error.is_none())
+    );
+    // ... and goes out once the beginning was delivered (the control: the receiver then hears of the end).
+    assert_eq!(w.mark(&org, &opened, 1, true).await, "delivered");
+    let report = w.run(&org).await;
+    assert_eq!((report.claimed, report.delivered), (1, 1));
+    let heard: Vec<String> = server
+        .seen()
+        .iter()
+        .map(|seen| serde_json::from_slice::<Value>(&seen.body).unwrap()["event"].to_string())
+        .collect();
+    assert_eq!(heard, vec!["\"alert.resolved\""]);
+
+    // A beginning that was never delivered (still pending when the alert resolves): neither is sent, and the end is
+    // closed with its reason (a receiver is never told of the end of something it never heard of).
+    let (quiet, _) = webhook_case(
+        &w,
+        &url_for(&server, "/hook"),
+        "generic",
+        Some((HOOKS, server.port, true)),
+    )
+    .await;
+    let alert = w.alert(&quiet, "collection_failing", json!({})).await;
+    w.resolved(&quiet, &alert, 4).await;
+    let report = w.run(&quiet).await;
+    assert_eq!(report.claimed, 0, "{report:?}");
+    let rows = w.deliveries(&quiet).await;
+    let reason = |event: &str| {
+        rows.iter()
+            .find(|row| row.event == event)
+            .map(|row| (row.state.clone(), row.last_error.clone()))
+    };
+    assert_eq!(
+        reason("resolved"),
+        Some((
+            "suppressed".to_owned(),
+            Some("start_not_delivered".to_owned())
+        ))
+    );
+    assert_eq!(
+        reason("opened").map(|(state, _)| state),
+        Some("suppressed".to_owned())
+    );
+    assert_eq!(server.seen().len(), 1, "nothing more reached the receiver");
+}
+
+#[tokio::test]
+async fn the_secret_of_a_notification_channel_is_at_least_32_bytes_when_created_and_when_replaced()
+{
+    let Some(w) = world().await else { return };
+    let credentials = format!("{}/credentials", w.base());
+    let create = |token: &str, name: &str| json!({"name": name, "type": "https_token", "purpose": "notification", "secret": {"token": token}});
+    let (status, _, problem) = w
+        .call(
+            "POST",
+            &credentials,
+            Some(&w.admin),
+            &[("Idempotency-Key", &key())],
+            create(&"k".repeat(31), "short"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
+    assert_eq!(problem["errors"]["secret.token"], "too_short");
+    let (status, _, made) = w
+        .call(
+            "POST",
+            &credentials,
+            Some(&w.admin),
+            &[("Idempotency-Key", &key())],
+            create(&"k".repeat(32), "long"),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{made}");
+    let uri = format!("{credentials}/{}/secret", made["id"].as_str().unwrap());
+    let (status, _, problem) = w
+        .call(
+            "PUT",
+            &uri,
+            Some(&w.admin),
+            &[("If-Match", "\"1\""), ("Idempotency-Key", &key())],
+            json!({"secret": {"token": "x".repeat(10)}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{problem}");
+    assert_eq!(problem["errors"]["secret.token"], "too_short");
+    let (status, _, replaced) = w
+        .call(
+            "PUT",
+            &uri,
+            Some(&w.admin),
+            &[("If-Match", "\"1\""), ("Idempotency-Key", &key())],
+            json!({"secret": {"token": "y".repeat(40)}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{replaced}");
+    // The control: a profile of another purpose keeps accepting a short token (the rule is about notifications only).
+    let (status, _, git) = w
+        .call(
+            "POST",
+            &credentials,
+            Some(&w.admin),
+            &[("Idempotency-Key", &key())],
+            json!({"name": "git-short", "type": "https_token", "purpose": "git_export", "secret": {"token": "short"}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{git}");
+}
+
+#[tokio::test]
+async fn the_reads_of_the_sender_and_the_digest_refuse_a_session() {
+    let Some(w) = world().await else { return };
+    let profile_channel = w
+        .webhook(&w.org, "https://hooks.example.org/x", "generic", SECRET)
+        .await;
+    let calls: [(&str, Option<&str>); 3] = [
+        (
+            "SELECT * FROM tarantula.notification_destination_list()",
+            None,
+        ),
+        (
+            "SELECT * FROM tarantula.notification_channel_secret($1,$2)",
+            Some(&profile_channel),
+        ),
+        ("SELECT tarantula.notification_digest_due()", None),
+    ];
+    for (sql, channel) in calls {
+        // A person of the organization (administrator and global alike) never reaches them.
+        for (person, global) in [(&w.admin, false), (&w.global, true)] {
+            let mut tx = w.env.runtime_tx(person, global, &w.org).await;
+            let mut query = sqlx::query(sql);
+            if let Some(channel) = channel {
+                query = query.bind(&w.org).bind(channel);
+            }
+            let refused = query.execute(&mut *tx).await;
+            assert!(
+                matches!(refused, Err(sqlx::Error::Database(ref error)) if error.code().as_deref() == Some("42501")),
+                "{sql}: {refused:?}"
+            );
+        }
+        // The control: the same call without a person (the sender) works.
+        let mut tx = alerts_support::system_tx(&w.env, &w.org).await;
+        let mut query = sqlx::query(sql);
+        if let Some(channel) = channel {
+            query = query.bind(&w.org).bind(channel);
+        }
+        query
+            .execute(&mut *tx)
+            .await
+            .unwrap_or_else(|error| panic!("{sql}: {error}"));
+    }
 }
