@@ -8389,6 +8389,341 @@ paths:
         '403': { $ref: '#/components/responses/Problem' }
         '404': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/assets/{assetId}/terminal-sessions:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: assetId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: createTerminalSession
+      x-service-access: denied
+      summary: Request a read-only terminal session on an asset (05-T7)
+      description: >-
+        `terminal.open` with a grant that covers THIS asset, for every role (the administrators included). The SERVER
+        recalculates everything (role, vinculo, organization, grant, asset, the AGENT that serves it and its protocol,
+        the read-only credential, the SSH host key or the three switches of Telnet, the limits) and creates a `pending`
+        session and a ticket of 256 bits that lives 60 seconds and is redeemed once, in the first frame of the WebSocket
+        (never in a URL). `mode` is absent or `read`; `write` is `422 terminal_mode_unsupported` (the terminal of this
+        version is read-only). The reason is mandatory (10 to 500 characters, no control character, no secret). The
+        `Idempotency-Key` is mandatory and a repetition returns the session WITHOUT the ticket (`ticket: null`): the secret
+        is not kept. Limits (provisional): 3 live sessions per person, 2 per asset, 32 per AGENT, 20 per organization,
+        5 `pending` per person and 10 requests a minute: `429 terminal_limit_reached` with `scope`. Refusals: `409`
+        `terminal_agent_offline` (a terminal is never queued), `terminal_agent_outdated`, `terminal_no_read_credential`,
+        `terminal_telnet_not_allowed`, `terminal_host_key_unapproved`, `asset_not_served`, `asset_agent_ambiguous`,
+        `asset_not_terminal_eligible`; `503 recording_unavailable` when the organization records and the installation has
+        no key; `503 terminal_unavailable` while the installation does not sign terminal authorizations. A service token
+        never reaches it.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TerminalSessionInput' }
+      responses:
+        '201':
+          description: The session (`pending`) and, once, its ticket.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TerminalSessionCreated' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '429': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/assets/{assetId}/terminal-availability:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: assetId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getTerminalAvailability
+      x-service-access: denied
+      summary: Whether a read terminal could open on an asset, for whoever asks (05-T7)
+      description: >-
+        `asset.read` (any member). For the screen only: no ticket and no effect. The SERVER computes it FOR THE PERSON WHO
+        ASKS (the grant that covers the asset, the read-only credential, the AGENT with a live flow and the protocol,
+        the eligibility of the asset). `reason` is a closed list: `no_permission`, `not_eligible`, `asset_not_served`,
+        `agent_offline`, `agent_outdated`, `telnet_not_allowed`, `no_read_credential`, `host_key_unapproved`. It is
+        information, never authorization: the opening recalculates everything.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The availability.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TerminalAvailability' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/assets/{assetId}/terminal-credentials:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: assetId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getTerminalCredentials
+      x-service-access: denied
+      summary: The read-only credentials of the terminal of an asset (administrator)
+      description: >-
+        `credential.manage`. Up to 2 profiles, with who declared them and when. The screen says "leitura declarada pelo
+        administrador": the SERVER cannot verify the privilege at the equipment. The revision is the instant of the latest
+        declaration (1 for an empty list).
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The list.
+          headers:
+            ETag: { schema: { type: string, example: '"1"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TerminalCredentials' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    put:
+      operationId: putTerminalCredentials
+      x-service-access: denied
+      summary: Declare the read-only credentials of the terminal of an asset (administrator, TOTP)
+      description: >-
+        `credential.manage`. Replaces the list (at most 2 profiles of purpose `asset` and of type `ssh_password`,
+        `ssh_key` or `telnet_password`). It needs `declaration: true` ("this user of the equipment only has the privilege
+        of reading") and a fresh TOTP code (`403 reauthentication_failed`, `429 reauthentication_locked`); the declaration
+        is recorded with its author and instant and audited. A profile that is already one of the credentials of
+        collection or changes of the SAME asset is `409 credential_not_disjoint` (and the other way round): the two lists
+        never share a profile. Without a credential of reading the terminal is unavailable
+        (`terminal_no_read_credential`); unlinking one ends the open sessions that use it.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TerminalCredentialsInput' }
+      responses:
+        '200':
+          description: The list after the change.
+          headers:
+            ETag: { schema: { type: string, example: '"1"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TerminalCredentials' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '429': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/terminal-sessions:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listTerminalSessions
+      x-service-access: denied
+      summary: List the terminal sessions (05-T7)
+      description: >-
+        `terminal_session.read`. An administrator sees every session of the organization; an operator only its own (asking
+        for another person's is `403`). Newest first, by cursor. Metadata and counts of bytes only: never a key, an output
+        or a credential. The global administrator without a vinculo reads with the global privilege, which is audited.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
+        - { name: state, in: query, required: false, schema: { type: string, enum: [pending, connecting, active, closed, refused, expired] } }
+        - { name: asset, in: query, required: false, schema: { type: string, maxLength: 64 } }
+        - { name: user, in: query, required: false, schema: { type: string, maxLength: 64 } }
+        - { name: mode, in: query, required: false, schema: { type: string, enum: [read] } }
+      responses:
+        '200':
+          description: A page.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TerminalSessionPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/terminal-sessions/{sessionId}:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: sessionId, in: path, required: true, schema: { type: string, pattern: '^[0-9a-f]{32}$' } }
+    get:
+      operationId: getTerminalSession
+      x-service-access: denied
+      summary: One terminal session (05-T7)
+      description: >-
+        `terminal_session.read`; an operator only its own. A session of another organization is `404`.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The session.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TerminalSession' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/terminal-sessions/{sessionId}/close:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: sessionId, in: path, required: true, schema: { type: string, pattern: '^[0-9a-f]{32}$' } }
+    post:
+      operationId: closeTerminalSession
+      x-service-access: denied
+      summary: End a terminal session (05-T7)
+      description: >-
+        The owner of the session (it needs only its vinculo) or `terminal_session.terminate` (administrators, for the
+        session of somebody else; audited with the actor and the target). Idempotent: `202` while the relay closes it,
+        `200` when it was already closed.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      responses:
+        '200':
+          description: The session was already over (or a session that never opened was closed).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TerminalSessionClosing' }
+        '202':
+          description: The relay is closing it.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TerminalSessionClosing' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/terminal-sessions/{sessionId}/recording:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: sessionId, in: path, required: true, schema: { type: string, pattern: '^[0-9a-f]{32}$' } }
+    get:
+      operationId: downloadTerminalRecording
+      x-service-access: denied
+      summary: Download the recording of a session as NDJSON (05-T7, administrator)
+      description: >-
+        `terminal_recording.read`. Only the OUTPUT of the session (never the input), sealed at rest and decrypted chunk by
+        chunk while it streams. The reading is audited BEFORE the first byte. The first line is the header, then one line
+        per chunk (`output_hex`), then a trailer that says whether the recording has its final chunk; a chunk that does
+        not authenticate ends the download with an error. A session that was not recorded is `404`. The recording is
+        not sanitized: the equipment may print a secret, which is why it is restricted.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The chunks, one per line, as an attachment (Content-Disposition, nosniff, no-store).
+          content:
+            application/x-ndjson:
+              schema: { type: string }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/terminal-settings:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getTerminalSettings
+      x-service-access: denied
+      summary: The terminal settings of the organization (administrator)
+      description: >-
+        `terminal_policy.manage`. Telnet of the terminal and recording are OFF by default; the idleness (up to 10 minutes)
+        and the duration (up to 4 hours) may be reduced, never widened. `recording_available` says whether this
+        installation has the recording key.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The settings.
+          headers:
+            ETag: { schema: { type: string, example: '"1"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TerminalSettings' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    put:
+      operationId: putTerminalSettings
+      x-service-access: denied
+      summary: Change the terminal settings of the organization (administrator)
+      description: >-
+        `terminal_policy.manage`. Turning ON Telnet or the recording needs a fresh TOTP code (`403
+        reauthentication_failed`, `429 reauthentication_locked`); turning off does not. The recording also needs the key of
+        the installation (`503 recording_unavailable`). The recording is decided when a session opens: changing it does not
+        change a session in progress.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/TerminalSettingsInput' }
+      responses:
+        '200':
+          description: The settings after the change; the revision is incremented.
+          headers:
+            ETag: { schema: { type: string, example: '"2"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/TerminalSettings' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '429': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /terminal/ws:
+    get:
+      operationId: connectTerminalWebSocket
+      x-service-access: denied
+      summary: The WebSocket of a terminal session (05-T7)
+      description: >-
+        Outside the organizations: there is no cookie and no bearer, the TICKET is the only credential and it travels in
+        the first frame (`{"t":"hello","ticket":"..."}`, text, at most 1 KiB, within 5 seconds), never in the URL. Decided
+        BEFORE the handshake: at most 64 connections that have not authenticated (8 per address of the connection:
+        `429 terminal_limit_reached`, scope `unauthenticated`), the `Origin` equal to the public URL of the installation
+        compared as URLs (`403 origin_not_allowed`; absent, `null`, with a path or credential, or no public URL
+        configured: refused), version 13 and the subprotocol `tarantula.terminal.v1`
+        (`400 invalid_websocket_handshake`). No extension is negotiated (no compression); a frame is at most 8 KiB and a
+        message 16 KiB. Browser to SERVER: binary = the input (at most 8 KiB), text `resize` (20 to 500 columns by 5
+        to 200 rows), `ping` (at most 1 a second), `ack` (the credit: the bytes the terminal of the browser finished
+        writing; 1 to the window, never more than was sent, at most 50 a second) and `close`. SERVER to browser: `opening`
+        (right after the ticket), `ready`, binary = the output (at most 16 KiB), `notice` (`idle_warning`) and `end`
+        (`code` is the `close_reason`) followed by the closing. The browser waits for `ready` at least 20 seconds. Without
+        resumption: closing the socket ends the session. Answers `503 terminal_transport_unavailable` while the build
+        has no WebSocket transport. A service token never reaches it.
+      security: []
+      responses:
+        '101':
+          description: Switching protocols.
+        '400': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '429': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
 components:
   parameters:
     Cursor:
@@ -11721,6 +12056,124 @@ components:
       properties:
         data: { type: array, items: { $ref: '#/components/schemas/TopologyLink' } }
         last_refresh_at_unix_seconds: { type: [integer, 'null'] }
+    TerminalSessionInput:
+      type: object
+      additionalProperties: false
+      required: [reason]
+      properties:
+        mode: { type: string, enum: [read], description: 'Absent or `read`; `write` is `422 terminal_mode_unsupported`.' }
+        reason: { type: string, minLength: 10, maxLength: 500 }
+        transport: { type: string, enum: [ssh, telnet], default: ssh }
+        cols: { type: integer, minimum: 20, maximum: 500, default: 80 }
+        rows: { type: integer, minimum: 5, maximum: 200, default: 24 }
+    TerminalSessionCreated:
+      type: object
+      required: [id, asset_id, state, mode, transport, ticket, ticket_expires_at_unix_seconds, ws_path, subprotocol, idle_seconds, max_seconds, recording]
+      properties:
+        id: { type: string, pattern: '^[0-9a-f]{32}$' }
+        asset_id: { type: string }
+        state: { type: string, enum: [pending] }
+        mode: { type: string, enum: [read] }
+        transport: { type: string, enum: [ssh, telnet] }
+        ticket: { type: [string, 'null'], description: '64 hexadecimal digits, shown once; `null` in a repetition of the same Idempotency-Key.' }
+        ticket_expires_at_unix_seconds: { type: integer }
+        ws_path: { type: string, enum: [/api/v1/terminal/ws] }
+        subprotocol: { type: string, enum: [tarantula.terminal.v1] }
+        idle_seconds: { type: integer, minimum: 60, maximum: 600 }
+        max_seconds: { type: integer, minimum: 1, maximum: 14400, description: 'Never past the validity left in the grant.' }
+        recording: { type: boolean, description: 'Decided when the session was requested; the browser shows the notice.' }
+    TerminalAvailability:
+      type: object
+      required: [agent_online, read, telnet_available]
+      properties:
+        agent_online: { type: boolean }
+        read:
+          type: object
+          required: [available]
+          properties:
+            available: { type: boolean }
+            reason: { type: string, enum: [no_permission, not_eligible, asset_not_served, agent_offline, agent_outdated, telnet_not_allowed, no_read_credential, host_key_unapproved] }
+        telnet_available: { type: boolean }
+    TerminalCredentials:
+      type: object
+      required: [credentials, revision]
+      properties:
+        credentials:
+          type: array
+          maxItems: 2
+          items:
+            type: object
+            required: [credential_id, name, kind, priority, declared_by, declared_at_unix_seconds, label]
+            properties:
+              credential_id: { type: string }
+              name: { type: string }
+              kind: { type: string, enum: [ssh_password, ssh_key, telnet_password] }
+              priority: { type: integer, minimum: 1, maximum: 2 }
+              declared_by: { type: string }
+              declared_at_unix_seconds: { type: integer }
+              label: { type: string }
+        revision: { type: integer, minimum: 1 }
+    TerminalCredentialsInput:
+      type: object
+      additionalProperties: false
+      required: [credential_ids, declaration]
+      properties:
+        credential_ids: { type: array, maxItems: 2, items: { type: string, maxLength: 64 } }
+        declaration: { type: boolean, description: 'Must be true: the administrator declares the privilege of reading.' }
+        totp_code: { type: string, pattern: '^[0-9]{6}$' }
+    TerminalSession:
+      type: object
+      required: [id, asset_id, user_id, mode, transport, reason, state, close_reason, idle_seconds, max_seconds, recording, bytes_in, bytes_out, created_at_unix_seconds, opened_at_unix_seconds, ended_at_unix_seconds]
+      properties:
+        id: { type: string, pattern: '^[0-9a-f]{32}$' }
+        asset_id: { type: string }
+        user_id: { type: string }
+        mode: { type: string, enum: [read] }
+        transport: { type: string, enum: [ssh, telnet] }
+        reason: { type: string }
+        state: { type: string, enum: [pending, connecting, active, closed, refused, expired] }
+        close_reason:
+          type: [string, 'null']
+          enum: [user_closed, idle_timeout, max_duration, grant_revoked, membership_revoked, user_suspended, organization_suspended, session_revoked, asset_unavailable, admin_terminated, agent_lost, server_restart, server_shutdown, device_closed, device_unreachable, authentication_failed, host_key_unapproved, credential_unavailable, login_flow_missing, agent_busy, time_unproven, refused_scope, output_limit, input_limit, slow_consumer, recording_failed, recording_limit, protocol_error, null]
+        idle_seconds: { type: integer }
+        max_seconds: { type: integer }
+        recording: { type: boolean }
+        bytes_in: { type: integer, minimum: 0 }
+        bytes_out: { type: integer, minimum: 0 }
+        created_at_unix_seconds: { type: integer }
+        opened_at_unix_seconds: { type: [integer, 'null'] }
+        ended_at_unix_seconds: { type: [integer, 'null'] }
+    TerminalSessionPage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/TerminalSession' } }
+        next_cursor: { type: [string, 'null'] }
+    TerminalSessionClosing:
+      type: object
+      required: [id, state]
+      properties:
+        id: { type: string, pattern: '^[0-9a-f]{32}$' }
+        state: { type: string, enum: [closing, closed, refused, expired] }
+    TerminalSettings:
+      type: object
+      required: [telnet_enabled, recording_enabled, idle_seconds, max_seconds, revision, recording_available]
+      properties:
+        telnet_enabled: { type: boolean }
+        recording_enabled: { type: boolean }
+        idle_seconds: { type: integer, minimum: 60, maximum: 600 }
+        max_seconds: { type: integer, minimum: 300, maximum: 14400 }
+        revision: { type: integer, minimum: 1 }
+        recording_available: { type: boolean }
+    TerminalSettingsInput:
+      type: object
+      additionalProperties: false
+      properties:
+        telnet_enabled: { type: boolean }
+        recording_enabled: { type: boolean }
+        idle_seconds: { type: integer, minimum: 60, maximum: 600 }
+        max_seconds: { type: integer, minimum: 300, maximum: 14400 }
+        totp_code: { type: string, pattern: '^[0-9]{6}$', description: 'Required when this turns Telnet or the recording ON.' }
   responses:
     Problem:
       description: >-

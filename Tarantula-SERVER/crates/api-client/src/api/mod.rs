@@ -21,5 +21,6 @@ mod retention;
 mod schedules;
 mod service_accounts;
 mod sites;
+mod terminal;
 mod topology;
 mod users;

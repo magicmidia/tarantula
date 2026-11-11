@@ -291,8 +291,12 @@ async fn every_described_operation_is_served_by_the_real_router() {
             uri.replace_range(open..open + 2, "x");
         }
         let reply = call(&app, &method, &uri, Some("application/json"), Vec::new()).await;
-        if (method.as_str(), path.as_str()) == ("POST", "/auth/login") {
-            // The only public operation: any answer but "no such route" proves it is served.
+        if matches!(
+            (method.as_str(), path.as_str()),
+            ("POST", "/auth/login") | ("GET", "/terminal/ws")
+        ) {
+            // The public operations (the login and, 05-T7, the WebSocket of the terminal, whose only credential is the
+            // ticket of its first frame): any answer but "no such route" proves it is served.
             assert!(
                 reply.0 != StatusCode::NOT_FOUND && reply.0 != StatusCode::METHOD_NOT_ALLOWED,
                 "{method} {path}: {}",

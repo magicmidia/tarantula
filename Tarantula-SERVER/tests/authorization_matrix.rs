@@ -111,6 +111,10 @@ fn allowed(role: Role, capability: Capability) -> bool {
         // 05-T5: every member reads the topology; manual links, decisions and the staleness setting are the administrators'.
         TopologyRead => true,
         TopologyLinkManage => administrator,
+        // 05-T7: the terminal. Administrators and operators list sessions (an operator only its own: the handler narrows
+        // it, `terminal.rs` proves it); ending somebody else's, the recordings and the policy are the administrators'.
+        TerminalSessionRead => role != Reader,
+        TerminalSessionTerminate | TerminalRecordingRead | TerminalPolicyManage => administrator,
         // 04-T10: every member may read and mark its OWN notifications (a reader's list is empty, not forbidden).
         NotificationRead => true,
         // 04-T8: operators and administrators acknowledge and silence alerts (no grant: it operates no
@@ -356,6 +360,8 @@ enum Endpoint {
     GetTopologyGraph,
     CreateTopologyLink,
     GetTopologySettings,
+    ListTerminalSessions,
+    GetTerminalSettings,
     GetAsset,
     DeleteAsset,
     RestoreAsset,
@@ -647,6 +653,8 @@ const ENDPOINTS: &[Endpoint] = &[
     Endpoint::GetTopologyGraph,
     Endpoint::CreateTopologyLink,
     Endpoint::GetTopologySettings,
+    Endpoint::ListTerminalSessions,
+    Endpoint::GetTerminalSettings,
     Endpoint::ListSites,
     Endpoint::CreateSite,
     Endpoint::PatchSite,
@@ -704,7 +712,15 @@ const COVERED_ELSEWHERE: &[(Capability, &str)] = &[
     ),
     (
         Capability::TerminalOpen,
-        "no HTTP route yet; decision proved in operations_require_grant.rs and operator_grants.rs",
+        "POST terminal-sessions needs an AGENT with a live flow, a read-only credential, an approved host key and a grant covering the asset: terminal.rs, role by role, and operations_require_grant.rs",
+    ),
+    (
+        Capability::TerminalSessionTerminate,
+        "ending somebody else's session needs two people and a live session: terminal.rs, role by role",
+    ),
+    (
+        Capability::TerminalRecordingRead,
+        "the download needs a recorded session and a recording key: terminal_recording.rs, role by role",
     ),
     (
         Capability::ChangeApply,
@@ -790,6 +806,8 @@ impl Endpoint {
             Self::CreateSite | Self::PatchSite | Self::DeleteSite => Capability::SiteManage,
             Self::GetTopologyGraph => Capability::TopologyRead,
             Self::CreateTopologyLink | Self::GetTopologySettings => Capability::TopologyLinkManage,
+            Self::ListTerminalSessions => Capability::TerminalSessionRead,
+            Self::GetTerminalSettings => Capability::TerminalPolicyManage,
             Self::GetOrgTransportPolicy | Self::GetAssetTransportPolicy => {
                 Capability::TransportPolicyRead
             }
@@ -1277,6 +1295,18 @@ async fn call_for(
         Endpoint::GetTopologySettings => Call {
             method: "GET",
             uri: format!("{base}/topology-settings"),
+            headers: vec![],
+            body: Value::Null,
+        },
+        Endpoint::ListTerminalSessions => Call {
+            method: "GET",
+            uri: format!("{base}/terminal-sessions"),
+            headers: vec![],
+            body: Value::Null,
+        },
+        Endpoint::GetTerminalSettings => Call {
+            method: "GET",
+            uri: format!("{base}/terminal-settings"),
             headers: vec![],
             body: Value::Null,
         },

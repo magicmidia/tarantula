@@ -260,6 +260,26 @@ pub const ROUTES: &[(&str, &str, Access)] = &[
     ),
     (
         "GET",
+        "/organizations/{organizationId}/assets/{assetId}/terminal-availability",
+        Access::Denied,
+    ),
+    (
+        "GET",
+        "/organizations/{organizationId}/assets/{assetId}/terminal-credentials",
+        Access::Denied,
+    ),
+    (
+        "PUT",
+        "/organizations/{organizationId}/assets/{assetId}/terminal-credentials",
+        Access::Denied,
+    ),
+    (
+        "POST",
+        "/organizations/{organizationId}/assets/{assetId}/terminal-sessions",
+        Access::Denied,
+    ),
+    (
+        "GET",
         "/organizations/{organizationId}/assets/{assetId}/transport-policy",
         Access::Role(Some(Capability::TransportPolicyRead)),
     ),
@@ -1065,6 +1085,36 @@ pub const ROUTES: &[(&str, &str, Access)] = &[
     ),
     (
         "GET",
+        "/organizations/{organizationId}/terminal-sessions",
+        Access::Denied,
+    ),
+    (
+        "GET",
+        "/organizations/{organizationId}/terminal-sessions/{sessionId}",
+        Access::Denied,
+    ),
+    (
+        "POST",
+        "/organizations/{organizationId}/terminal-sessions/{sessionId}/close",
+        Access::Denied,
+    ),
+    (
+        "GET",
+        "/organizations/{organizationId}/terminal-sessions/{sessionId}/recording",
+        Access::Denied,
+    ),
+    (
+        "GET",
+        "/organizations/{organizationId}/terminal-settings",
+        Access::Denied,
+    ),
+    (
+        "PUT",
+        "/organizations/{organizationId}/terminal-settings",
+        Access::Denied,
+    ),
+    (
+        "GET",
         "/organizations/{organizationId}/topology-settings",
         Access::Role(Some(Capability::TopologyLinkManage)),
     ),
@@ -1167,6 +1217,7 @@ pub const ROUTES: &[(&str, &str, Access)] = &[
     ("PATCH", "/password-check", Access::Denied),
     ("GET", "/recovery-material", Access::Denied),
     ("GET", "/roles", Access::Denied),
+    ("GET", "/terminal/ws", Access::Denied),
     ("GET", "/users", Access::Denied),
     ("POST", "/users", Access::Denied),
     ("GET", "/users/{userId}", Access::Denied),

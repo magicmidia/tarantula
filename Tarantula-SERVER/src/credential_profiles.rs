@@ -1826,8 +1826,14 @@ async fn link_credential(
             Problem::invalid_field("credential_id", "not_found")
         } else if matches!(&error, sqlx::Error::Database(database_error) if database_error.code().as_deref() == Some("23514") && database_error.constraint().is_none())
         {
-            // The guard of the database: the purpose of the profile is not an asset's.
-            Problem::invalid_field("credential_id", "purpose_not_allowed")
+            // The guards of the database: the profile is the read-only credential of the terminal of this asset (05-T7,
+            // H1: the two lists never share a profile), or its purpose is not an asset's.
+            if matches!(&error, sqlx::Error::Database(database_error) if database_error.message().ends_with("credential_not_disjoint"))
+            {
+                crate::terminal_api::credential_not_disjoint()
+            } else {
+                Problem::invalid_field("credential_id", "purpose_not_allowed")
+            }
         } else {
             Problem::unavailable()
         }

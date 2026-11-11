@@ -93,6 +93,10 @@ const DETAIL_KEYS: &[&str] = &[
     "blocked",
     // retention.purged, retention.files_removed, retention.run_requested
     "bytes",
+    // terminal.session_closed
+    "bytes_in",
+    // terminal.session_closed
+    "bytes_out",
     // discovery.candidate_*
     "candidate_id",
     // operator_grant.*, operator_grant_limit.updated
@@ -103,6 +107,8 @@ const DETAIL_KEYS: &[&str] = &[
     "channel_id",
     // port_check.requested, port_check.cancel_requested
     "check_id",
+    // terminal.session_closed, terminal.session_refused
+    "close_reason",
     // change.failed, change.uncertain, change.cancelled, change.verifying
     "code",
     // config.version_created, config.collection_failed
@@ -123,6 +129,8 @@ const DETAIL_KEYS: &[&str] = &[
     "destination_id",
     // schedule.server_run_*
     "done",
+    // terminal.session_closed
+    "duration_seconds",
     // organization.password_check_*
     "enabled",
     // model.evidence_attached, model.maturity_changed
@@ -159,6 +167,8 @@ const DETAIL_KEYS: &[&str] = &[
     "host",
     // discovery.run_*
     "host_count",
+    // terminal_settings.updated
+    "idle_seconds",
     // user.created
     "is_global_administrator",
     // job.*, collection.*
@@ -169,6 +179,8 @@ const DETAIL_KEYS: &[&str] = &[
     "kind",
     // config.version_created, config.collection_failed
     "late",
+    // terminal.limit_reached
+    "limit_scope",
     // topology.link_*
     "link_id",
     // notification_delivery.retried
@@ -211,6 +223,8 @@ const DETAIL_KEYS: &[&str] = &[
     "purpose",
     // account.recovery_denied, password_change.denied_*
     "reason",
+    // terminal.session_created, terminal.session_opened, terminal_settings.updated
+    "recording",
     // discovery.* refusals, topology.ingest_failed
     "refusal_code",
     // topology.refresh_requested
@@ -277,6 +291,10 @@ const DETAIL_KEYS: &[&str] = &[
     "target_count",
     // port_check.requested, port_check.completed|failed|cancelled|expired
     "target_ip",
+    // terminal_settings.updated
+    "telnet_enabled",
+    // terminal.*
+    "terminal_session_id",
     // organization.renamed
     "to",
     // policy.diff_generated
