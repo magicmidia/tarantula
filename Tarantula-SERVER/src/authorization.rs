@@ -232,7 +232,7 @@ impl Capability {
     /// the acknowledgement of alerts, the AGENT logs, and the two operations that a grant of the OWNER backs.
     /// Everything else stays human: deleting, the raw configuration, the terminal, discovery, the notifications and
     /// problem reports of the PERSON, the automation and every administration. The SQL vocabulary of
-    /// `service_scopes_valid` (migration 0500) repeats this list and a test compares them.
+    /// `service_scopes_valid` (migration 0500, vocabulary of 0502) repeats this list and a test compares them.
     pub fn service_eligible(self) -> bool {
         matches!(
             self,
@@ -253,6 +253,8 @@ impl Capability {
                 | Self::AgentLogRead
                 | Self::CollectionRun
                 | Self::ChangeApply
+                // 05-T5 (decision of the Manager): reading the topology; managing it stays human.
+                | Self::TopologyRead
         )
     }
 

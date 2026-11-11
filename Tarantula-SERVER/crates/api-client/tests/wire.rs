@@ -1103,3 +1103,111 @@ async fn a_discovery_scope_update_sends_the_revision_and_the_whole_scope_and_kee
     assert!(matches!(&error, Error::Problem(p) if p.kind == ProblemKind::RevisionConflict));
     assert_eq!(fake.requests().len(), 2);
 }
+
+const LINK: &str = r#"{"id":"l-1","a":{"node_id":"n-1","port":"p1","name":"sw-a","kind":"asset","asset_id":"a-1"},"b":{"node_id":"n-2","port":"q1","name":"core","kind":"neighbor","asset_id":null},"source":"snmp_lldp_mib","protocol":"lldp","confidence":"quantum","state":"active","stale":false,"first_observed_at_unix_seconds":1,"last_observed_at_unix_seconds":2,"observed_by_a_unix_seconds":2,"observed_by_b_unix_seconds":null,"note":null,"revision":3,"future_member":true}"#;
+
+#[tokio::test]
+async fn a_refresh_is_accepted_with_its_refusals_and_a_repetition_keeps_the_key_and_the_body() {
+    use tarantula_api_client::models::{TopologyRefreshInput, TopologyRefreshRefusedReason};
+    let receipt = r#"{"id":"c-1","accepted_at_unix_seconds":5,"accepted":[{"asset_id":"a-1","job_id":"j-1"}],"refused":[{"asset_id":"a-2","reason":"agent_outdated"},{"asset_id":"a-3","reason":"a_new_reason"}]}"#;
+    let fake = Fake::start(move |n| match n {
+        0 => Plan::DropAfterRequest,
+        _ => Plan::Answer(Answer::json(202, receipt)),
+    })
+    .await;
+    let client = client(&fake.url(), Some(TOKEN));
+    let request = TopologyRefreshInput {
+        model_sha256: "ab".repeat(32),
+        flow: None,
+        asset_ids: Some(vec!["a-1".into(), "a-2".into(), "a-3".into()]),
+        site_id: None,
+    };
+    let accepted = client
+        .refresh_topology("org", &request)
+        .await
+        .expect("settled by the repetition");
+    assert_eq!(accepted.receipt.accepted[0].job_id, "j-1");
+    assert_eq!(
+        accepted.receipt.refused[0].reason,
+        TopologyRefreshRefusedReason::AgentOutdated
+    );
+    assert_eq!(
+        accepted.receipt.refused[1].reason,
+        TopologyRefreshRefusedReason::Other("a_new_reason".into()),
+        "a reason this client does not know is kept, not an error"
+    );
+    let seen = fake.requests();
+    assert_eq!(seen.len(), 2, "one attempt, one repetition");
+    assert_eq!(
+        (seen[0].method.as_str(), seen[0].target.as_str()),
+        ("POST", "/api/v1/organizations/org/topology/refresh")
+    );
+    let key = seen[0].header("idempotency-key").expect("a key");
+    assert_eq!(seen[1].header("idempotency-key"), Some(key));
+    assert_eq!(seen[0].body, seen[1].body);
+    let body: serde_json::Value = serde_json::from_slice(&seen[1].body).unwrap();
+    assert_eq!(
+        body,
+        serde_json::json!({"model_sha256": "ab".repeat(32), "asset_ids": ["a-1", "a-2", "a-3"]}),
+        "optional members left out are not sent"
+    );
+}
+
+#[tokio::test]
+async fn a_topology_link_is_changed_with_if_match_and_the_graph_etag_is_not_a_revision() {
+    use tarantula_api_client::models::{
+        GetTopologyGraphQuery, TopologyLinkConfidence, TopologyLinkPatch,
+    };
+    let graph = r#"{"nodes":[],"links":[],"clusters":[],"grouped":true,"node_count":0,"link_count":0,"truncated":false,"omitted_nodes":0,"omitted_links":0,"generated_at_unix_seconds":1,"latest_observation_at_unix_seconds":null,"stale_after_seconds":259200}"#;
+    let fake = Fake::start(move |n| match n {
+        0 => Plan::Answer(Answer::json(200, LINK).header("etag", "\"4\"")),
+        _ => Plan::Answer(Answer::json(200, graph).header("etag", "\"7.0.ab12cd34ef56\"")),
+    })
+    .await;
+    let client = client(&fake.url(), Some(TOKEN));
+    let revision = Revision::parse("\"3\"").unwrap();
+    let updated = client
+        .update_topology_link(
+            "org",
+            "l-1",
+            &revision,
+            &TopologyLinkPatch {
+                note: "patch panel 3".into(),
+            },
+        )
+        .await
+        .expect("updated");
+    assert_eq!(updated.etag.as_header(), "\"4\"");
+    assert_eq!(
+        updated.value.confidence,
+        TopologyLinkConfidence::Other("quantum".into()),
+        "an unknown confidence is kept, not an error"
+    );
+    let sent = &fake.requests()[0];
+    assert_eq!(
+        (sent.method.as_str(), sent.target.as_str()),
+        ("PATCH", "/api/v1/organizations/org/topology/links/l-1")
+    );
+    assert_eq!(sent.header("if-match"), Some("\"3\""));
+    assert!(sent.header("idempotency-key").is_some());
+    // The ETag of the graph is a cache validator ("7.0.<hash>"), not a revision: reading the graph must not fail on it.
+    let query = GetTopologyGraphQuery {
+        include_stale: Some(true),
+        depth: Some(2),
+        ..Default::default()
+    };
+    let read = client
+        .get_topology_graph("org", &query)
+        .await
+        .expect("graph");
+    assert!(read.grouped && !read.truncated);
+    let target = &fake.requests()[1].target;
+    assert!(
+        target.starts_with("/api/v1/organizations/org/topology/graph?"),
+        "{target}"
+    );
+    assert!(
+        target.contains("include_stale=true") && target.contains("depth=2"),
+        "{target}"
+    );
+}

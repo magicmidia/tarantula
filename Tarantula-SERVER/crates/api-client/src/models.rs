@@ -6622,3 +6622,419 @@ impl ListDiscoveryCandidatesQuery {
         pairs
     }
 }
+
+// ---------------------------------------------------------------------------------------------
+// Topology (05-T5). What a neighbor announces is DATA from the network: show it as text.
+// ---------------------------------------------------------------------------------------------
+
+open_enum! {
+    /// OpenAPI `TopologyEnd.kind`; a value this client does not know is kept as `Other`.
+    TopologyEndKind {
+        Asset = "asset",
+        Neighbor = "neighbor",
+    }
+}
+
+/// OpenAPI `TopologyEnd`: one end of a link.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct TopologyEnd {
+    pub node_id: String,
+    pub port: String,
+    #[serde(default)]
+    pub name: Option<String>,
+    pub kind: TopologyEndKind,
+    #[serde(default)]
+    pub asset_id: Option<String>,
+}
+
+open_enum! {
+    /// OpenAPI `TopologyLink.source`; a value this client does not know is kept as `Other`.
+    TopologyLinkSource {
+        Lldp = "lldp",
+        Cdp = "cdp",
+        SnmpLldpMib = "snmp_lldp_mib",
+        Inferred = "inferred",
+        Manual = "manual",
+    }
+}
+
+open_enum! {
+    /// OpenAPI `TopologyLink.protocol`; a value this client does not know is kept as `Other`.
+    TopologyLinkProtocol {
+        Lldp = "lldp",
+        Cdp = "cdp",
+    }
+}
+
+open_enum! {
+    /// OpenAPI `TopologyLink.confidence`; a value this client does not know is kept as `Other`.
+    TopologyLinkConfidence {
+        High = "high",
+        Medium = "medium",
+        Low = "low",
+        Asserted = "asserted",
+    }
+}
+
+open_enum! {
+    /// OpenAPI `TopologyLink.state`; a value this client does not know is kept as `Other`.
+    TopologyLinkState {
+        Active = "active",
+        Conflict = "conflict",
+        Rejected = "rejected",
+        Removed = "removed",
+        Replaced = "replaced",
+    }
+}
+
+/// OpenAPI `TopologyLink`. `stale` is derived at read time from the last observation.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct TopologyLink {
+    pub id: String,
+    pub a: TopologyEnd,
+    pub b: TopologyEnd,
+    pub source: TopologyLinkSource,
+    #[serde(default)]
+    pub protocol: Option<TopologyLinkProtocol>,
+    pub confidence: TopologyLinkConfidence,
+    pub state: TopologyLinkState,
+    pub stale: bool,
+    #[serde(default)]
+    pub first_observed_at_unix_seconds: Option<i64>,
+    #[serde(default)]
+    pub last_observed_at_unix_seconds: Option<i64>,
+    #[serde(default)]
+    pub observed_by_a_unix_seconds: Option<i64>,
+    #[serde(default)]
+    pub observed_by_b_unix_seconds: Option<i64>,
+    #[serde(default)]
+    pub note: Option<String>,
+    pub revision: i64,
+}
+
+open_enum! {
+    /// OpenAPI `TopologyObservation.source`; a value this client does not know is kept as `Other`.
+    TopologyObservationSource {
+        SnmpLldpMib = "snmp_lldp_mib",
+        SessionLldp = "session_lldp",
+        SessionCdp = "session_cdp",
+    }
+}
+
+/// OpenAPI `TopologyObservation`: what one asset reported about a link (the chassis and the address only for who sees them).
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct TopologyObservation {
+    pub reporter_asset_id: String,
+    pub source: TopologyObservationSource,
+    pub complete: bool,
+    pub local_port: String,
+    pub remote_port: String,
+    #[serde(default)]
+    pub remote_chassis_id: Option<String>,
+    #[serde(default)]
+    pub remote_mgmt_address: Option<String>,
+    pub observed_at_unix_seconds: i64,
+}
+
+/// OpenAPI `TopologyLinkDetail`: a link with up to 20 observations.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct TopologyLinkDetail {
+    pub id: String,
+    pub a: TopologyEnd,
+    pub b: TopologyEnd,
+    pub source: TopologyLinkSource,
+    #[serde(default)]
+    pub protocol: Option<String>,
+    pub confidence: TopologyLinkConfidence,
+    pub state: TopologyLinkState,
+    pub stale: bool,
+    #[serde(default)]
+    pub first_observed_at_unix_seconds: Option<i64>,
+    #[serde(default)]
+    pub last_observed_at_unix_seconds: Option<i64>,
+    #[serde(default)]
+    pub observed_by_a_unix_seconds: Option<i64>,
+    #[serde(default)]
+    pub observed_by_b_unix_seconds: Option<i64>,
+    #[serde(default)]
+    pub note: Option<String>,
+    pub revision: i64,
+    pub observations: Vec<TopologyObservation>,
+}
+
+/// OpenAPI `TopologyLinkPage`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct TopologyLinkPage {
+    pub data: Vec<TopologyLink>,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+}
+
+/// OpenAPI `TopologyEndInput`: exactly one of `node_id` or `asset_id`.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct TopologyEndInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<String>,
+}
+
+/// OpenAPI `TopologyLinkInput`: a manual link.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct TopologyLinkInput {
+    pub a: TopologyEndInput,
+    pub b: TopologyEndInput,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// OpenAPI `TopologyLinkPatch`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct TopologyLinkPatch {
+    pub note: String,
+}
+
+open_enum! {
+    /// OpenAPI `TopologyResolveInput.decision`; a value this client does not know is kept as `Other`.
+    TopologyResolveInputDecision {
+        Accept = "accept",
+        Reject = "reject",
+    }
+}
+
+/// OpenAPI `TopologyResolveInput`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct TopologyResolveInput {
+    pub decision: TopologyResolveInputDecision,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+open_enum! {
+    /// OpenAPI `TopologyNode.bound_by`; a value this client does not know is kept as `Other`.
+    TopologyNodeBoundBy {
+        Evidence = "evidence",
+        Manual = "manual",
+    }
+}
+
+/// OpenAPI `TopologyNode`. `chassis_id` and `mgmt_address` are null for an unmanaged neighbor when the caller is a Reader.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct TopologyNode {
+    pub id: String,
+    pub kind: TopologyEndKind,
+    #[serde(default)]
+    pub asset_id: Option<String>,
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub site_id: Option<String>,
+    #[serde(default)]
+    pub chassis_id: Option<String>,
+    #[serde(default)]
+    pub mgmt_address: Option<String>,
+    #[serde(default)]
+    pub bound_asset_id: Option<String>,
+    #[serde(default)]
+    pub suggested_asset_id: Option<String>,
+    #[serde(default)]
+    pub bound_by: Option<TopologyNodeBoundBy>,
+    pub unbound: bool,
+    pub last_seen_at_unix_seconds: i64,
+}
+
+/// OpenAPI `TopologyNodePage`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct TopologyNodePage {
+    pub data: Vec<TopologyNode>,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+}
+
+/// OpenAPI `TopologyCluster`: the nodes of one site, as counts.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct TopologyCluster {
+    #[serde(default)]
+    pub site_id: Option<String>,
+    pub managed_nodes: i64,
+    pub unmanaged_nodes: i64,
+}
+
+/// OpenAPI `TopologyGraph`: `truncated` says that something was left out (never silent).
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct TopologyGraph {
+    pub nodes: Vec<TopologyNode>,
+    pub links: Vec<TopologyLink>,
+    pub clusters: Vec<TopologyCluster>,
+    pub grouped: bool,
+    pub node_count: i64,
+    pub link_count: i64,
+    pub truncated: bool,
+    pub omitted_nodes: i64,
+    pub omitted_links: i64,
+    pub generated_at_unix_seconds: i64,
+    #[serde(default)]
+    pub latest_observation_at_unix_seconds: Option<i64>,
+    pub stale_after_seconds: i64,
+}
+
+/// OpenAPI `TopologyBindInput`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct TopologyBindInput {
+    pub asset_id: String,
+}
+
+/// OpenAPI `TopologyBindResult`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct TopologyBindResult {
+    pub node_id: String,
+    #[serde(default)]
+    pub asset_id: Option<String>,
+    #[serde(default)]
+    pub bound_by: Option<String>,
+    #[serde(default)]
+    pub unbound: Option<bool>,
+}
+
+/// OpenAPI `TopologyRefreshInput`: exactly one of `asset_ids` (1 to 50) or `site_id`; the model is named (there is no
+/// asset-to-model link yet).
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct TopologyRefreshInput {
+    pub model_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub flow: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_ids: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_id: Option<String>,
+}
+
+/// An asset of `TopologyRefreshResult.accepted`: its `neighbors.collect` job.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct TopologyRefreshAccepted {
+    pub asset_id: String,
+    pub job_id: String,
+}
+
+open_enum! {
+    /// OpenAPI `TopologyRefreshResult.refused[].reason`; a value this client does not know is kept as `Other`.
+    TopologyRefreshRefusedReason {
+        NotAuthorized = "not_authorized",
+        NotServed = "not_served",
+        ModelWithoutNeighbors = "model_without_neighbors",
+        AgentOutdated = "agent_outdated",
+        AlreadyRunning = "already_running",
+    }
+}
+
+/// An asset of `TopologyRefreshResult.refused`, with the reason (nothing disappears in silence).
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct TopologyRefreshRefused {
+    pub asset_id: String,
+    pub reason: TopologyRefreshRefusedReason,
+}
+
+/// OpenAPI `TopologyRefreshResult`: the receipt (the jobs were accepted, not done).
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct TopologyRefreshResult {
+    pub id: String,
+    pub accepted_at_unix_seconds: i64,
+    pub accepted: Vec<TopologyRefreshAccepted>,
+    pub refused: Vec<TopologyRefreshRefused>,
+}
+
+/// OpenAPI `TopologySettings`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct TopologySettings {
+    pub stale_after_seconds: i64,
+    pub revision: i64,
+}
+
+/// OpenAPI `TopologySettingsInput`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct TopologySettingsInput {
+    pub stale_after_seconds: i64,
+}
+
+/// OpenAPI `AssetNeighbors`: the live links of the asset (each one also carries `port` and `peer`, which this model
+/// leaves to the generic fields of `TopologyLink`) and the last neighbors collection that completed.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct AssetNeighbors {
+    pub data: Vec<TopologyLink>,
+    #[serde(default)]
+    pub last_refresh_at_unix_seconds: Option<i64>,
+}
+
+/// Query parameters of `getTopologyGraph`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct GetTopologyGraphQuery {
+    pub site: Option<String>,
+    pub focus: Option<String>,
+    pub depth: Option<i64>,
+    pub include_stale: Option<bool>,
+    pub limit: Option<i64>,
+    pub group: Option<String>,
+    pub expand: Option<String>,
+}
+
+impl GetTopologyGraphQuery {
+    pub(crate) fn pairs(&self) -> Vec<(&'static str, String)> {
+        let mut pairs = Vec::new();
+        push(&mut pairs, "site", &self.site);
+        push(&mut pairs, "focus", &self.focus);
+        push(&mut pairs, "depth", &self.depth);
+        push(&mut pairs, "include_stale", &self.include_stale);
+        push(&mut pairs, "limit", &self.limit);
+        push(&mut pairs, "group", &self.group);
+        push(&mut pairs, "expand", &self.expand);
+        pairs
+    }
+}
+
+/// Query parameters of `listTopologyLinks`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ListTopologyLinksQuery {
+    pub cursor: Option<String>,
+    pub limit: Option<i64>,
+    pub state: Option<String>,
+    pub source: Option<String>,
+    pub confidence: Option<String>,
+    pub asset: Option<String>,
+    pub include_stale: Option<bool>,
+}
+
+impl ListTopologyLinksQuery {
+    pub(crate) fn pairs(&self) -> Vec<(&'static str, String)> {
+        let mut pairs = Vec::new();
+        push(&mut pairs, "cursor", &self.cursor);
+        push(&mut pairs, "limit", &self.limit);
+        push(&mut pairs, "state", &self.state);
+        push(&mut pairs, "source", &self.source);
+        push(&mut pairs, "confidence", &self.confidence);
+        push(&mut pairs, "asset", &self.asset);
+        push(&mut pairs, "include_stale", &self.include_stale);
+        pairs
+    }
+}
+
+/// Query parameters of `listTopologyNodes`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ListTopologyNodesQuery {
+    pub cursor: Option<String>,
+    pub limit: Option<i64>,
+    pub kind: Option<String>,
+    pub unbound: Option<bool>,
+}
+
+impl ListTopologyNodesQuery {
+    pub(crate) fn pairs(&self) -> Vec<(&'static str, String)> {
+        let mut pairs = Vec::new();
+        push(&mut pairs, "cursor", &self.cursor);
+        push(&mut pairs, "limit", &self.limit);
+        push(&mut pairs, "kind", &self.kind);
+        push(&mut pairs, "unbound", &self.unbound);
+        pairs
+    }
+}

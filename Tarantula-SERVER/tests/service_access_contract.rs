@@ -184,7 +184,8 @@ fn vocabulary(sql: &str, after: &str) -> Vec<String> {
 
 #[test]
 fn the_vocabulary_of_the_scopes_in_the_database_is_the_eligible_list_of_the_code() {
-    let sql = read("migrations/0500_service_accounts.sql");
+    // The vocabulary is the one of the LAST migration that writes it (0502 added `topology.read` to the one of 0500).
+    let sql = read("migrations/0502_service_scopes_topology.sql");
     let mut reader = vocabulary(&sql, "WHEN 'reader' THEN");
     let mut operator = vocabulary(&sql, "ELSE");
     reader.sort();
@@ -209,11 +210,11 @@ fn the_vocabulary_of_the_scopes_in_the_database_is_the_eligible_list_of_the_code
     expected_reader.sort();
     assert_eq!(
         operator, expected_operator,
-        "operator vocabulary of migration 0500"
+        "operator vocabulary of migration 0502"
     );
     assert_eq!(
         reader, expected_reader,
-        "reader vocabulary of migration 0500"
+        "reader vocabulary of migration 0502"
     );
     // Controle positivo: the lists are not empty and the reader list is a strict subset.
     assert!(reader.len() >= 11 && operator.len() > reader.len());
