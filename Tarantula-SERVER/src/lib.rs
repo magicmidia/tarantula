@@ -27,6 +27,8 @@ pub mod credentials;
 pub mod diff;
 pub mod diff_api;
 pub mod dispatch;
+pub mod evaluation;
+pub mod evaluation_api;
 pub mod git_export;
 pub mod host_keys;
 pub mod http;

@@ -55,6 +55,8 @@ pub fn routes() -> Router<AppState> {
 /// `target_login` and `claimed_operator` of a refused recovery are NOT on it: they are text typed
 /// into a login field, which may have been a password.
 const DETAIL_KEYS: &[&str] = &[
+    // evaluation.run_*
+    "aborted",
     // schedule.occurrence_claimed
     "absorbed",
     // model.* (the console, no user session)
@@ -91,10 +93,16 @@ const DETAIL_KEYS: &[&str] = &[
     "entry",
     // config.collection_failed
     "error_code",
+    // evaluation.run_* (assets that failed)
+    "errored",
+    // evaluation.run_*
+    "evaluated",
     // model.evidence_attached, model.maturity_changed
     "evidence_id",
     // policy_exception.*
     "exception_id",
+    // evaluation.run_*
+    "expected",
     // agent_enrollment_grant.issued
     "expires_at_unix_seconds",
     // user.profile_updated, auth.profile_updated, *.settings_updated
@@ -157,6 +165,8 @@ const DETAIL_KEYS: &[&str] = &[
     "rule_count",
     // policy_exception.created
     "rule_id",
+    // evaluation.run_*
+    "run_id",
     // status_schedule.*
     "schedule_id",
     // audit.read
@@ -177,6 +187,8 @@ const DETAIL_KEYS: &[&str] = &[
     "total",
     // transport_policy.*
     "transport",
+    // evaluation.run_*
+    "trigger",
     // membership.*, user.*, operator_grant.*, account.recovered_*
     "user_id",
     // operator_grant.created

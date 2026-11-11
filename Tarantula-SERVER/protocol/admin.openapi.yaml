@@ -4706,6 +4706,139 @@ paths:
         '403': { $ref: '#/components/responses/Problem' }
         '404': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/assets/{assetId}/compliance:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: assetId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listAssetCompliance
+      summary: The current compliance results of an asset, by policy and rule (04-T3)
+      description: >-
+        Every member (`policy.read`; operators and readers too). One row per (policy, rule), ordered by policy
+        and rule, with an opaque keyset cursor. `outcome` is `compliant`, `violation`, `not_applicable` (the
+        `when` is false, or an exception is in force: `reason = excepted`, never `compliant`),
+        `insufficient_data` (no version, the collection or the fact is older than the policy allows, a fact that
+        was never collected: never `compliant`) or `error` (an expression that does not compile, a fact of an
+        unexpected type, an altered artifact, an input or a work budget above the ceiling). `reason` is a stable
+        code. `evidence` is the explanation as a code with parameters (`explanation`) and, for a violation or an
+        error, the lines of the SANITIZED representation (`lines`, at most 20, each cut at 256 characters and
+        replaced by `[redacted:suspected_secret]` when it looks like a secret; `omitted` and `redacted` count what
+        did not fit or was replaced); it never carries content of the raw representation and no hash of content.
+        `since_unix_seconds` is the central instant of the last change of the result;
+        `last_evaluated_at_unix_seconds` the last evaluation of the pair. `policy` narrows to one policy. An asset
+        that is not of the organization, or is deleted, is `404`. Read audit (DEC-105): `compliance.read` only for
+        a global administrator without an active membership.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
+        - { name: policy, in: query, required: false, schema: { type: string, maxLength: 64 } }
+      responses:
+        '200':
+          description: Results and the optional cursor of the next page.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AssetCompliancePage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/policies/{policyId}/results:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: policyId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listPolicyResults
+      summary: The results of the current revision of a policy, by asset and rule (04-T3)
+      description: >-
+        Every member (`policy.read`). Only the rows of the CURRENT revision: right after a publication the
+        previous evaluation is history, not state, and the list fills as the assets are evaluated again.
+        Ordered by asset and rule with an opaque keyset cursor; `outcome`, `severity`, `site` (a site id) and
+        `rule` filter. The evidence is the one described in `listAssetCompliance`. A policy that is not of the
+        organization is `404`. Read audit (DEC-105): `compliance.read` only for a global administrator without an
+        active membership.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
+        - { name: outcome, in: query, required: false, schema: { type: string, enum: [compliant, violation, not_applicable, insufficient_data, error] } }
+        - { name: severity, in: query, required: false, schema: { type: string, enum: [critical, medium, low] } }
+        - { name: site, in: query, required: false, schema: { type: string, maxLength: 64 } }
+        - { name: rule, in: query, required: false, schema: { type: string, pattern: '^[a-z][a-z0-9_]{0,31}$' } }
+      responses:
+        '200':
+          description: Results and the optional cursor of the next page.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PolicyResultPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/compliance/summary:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getComplianceSummary
+      summary: Counts of the current results, by outcome, severity, policy and site (04-T3)
+      description: >-
+        Every member (`policy.read`). The counts are those of the ACTIVE policies at the revision each is on.
+        `percent_compliant` is `compliant / (compliant + violation)` ONLY (one decimal; `null` when nothing was
+        decided): `insufficient_data`, `not_applicable` and `error` are counted beside it, never inside it, so a
+        missing datum neither lowers nor raises the percentage and is never hidden. `site` and `policy` narrow
+        the counts. `trend` is the closed-day aggregate (days in UTC, `time_zone` says so; `days` 1 to 365,
+        default 30), by day and ascending; it has no site, so with `site` it is `null`. Read audit (DEC-105):
+        `compliance.summary_read` only for a global administrator without an active membership.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: site, in: query, required: false, schema: { type: string, maxLength: 64 } }
+        - { name: policy, in: query, required: false, schema: { type: string, maxLength: 64 } }
+        - { name: days, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 365 } }
+      responses:
+        '200':
+          description: The summary.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ComplianceSummary' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/compliance/changes:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listComplianceChanges
+      summary: The recent divergences, newest first (04-T3)
+      description: >-
+        Every member (`policy.read`). A divergence is a change of outcome (`from_outcome` is `null` for the
+        first evaluation of a rule on an asset; `to_outcome` is `removed` when the rule left the revision) or the
+        new evidence of a state that is failing (`violation`, `error`). A compliant result that only moved to a
+        newer version of the same configuration is recorded in the trail but is not a divergence and is not
+        listed. Opaque keyset cursor; `policy`, `asset` and `outcome` (the outcome it went to) filter. The trail
+        is immutable. Read audit (DEC-105): `compliance.read` only for a global administrator without an active
+        membership.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
+        - { name: policy, in: query, required: false, schema: { type: string, maxLength: 64 } }
+        - { name: asset, in: query, required: false, schema: { type: string, maxLength: 64 } }
+        - { name: outcome, in: query, required: false, schema: { type: string, enum: [compliant, violation, not_applicable, insufficient_data, error, removed] } }
+      responses:
+        '200':
+          description: Changes and the optional cursor of the next page.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ComplianceChangePage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
 components:
   parameters:
     Cursor:
@@ -6506,6 +6639,155 @@ components:
         data:
           type: array
           items: { $ref: '#/components/schemas/PolicyException' }
+        next_cursor: { type: [string, 'null'] }
+    ComplianceOutcome:
+      type: string
+      enum: [compliant, violation, not_applicable, insufficient_data, error]
+    ComplianceEvidence:
+      type: object
+      description: >-
+        The explanation as a code with parameters (never free text built from the content of an equipment) and
+        the sanitized lines of the evidence.
+      required: [explanation, lines, omitted, redacted]
+      properties:
+        explanation:
+          type: object
+          required: [code, params]
+          properties:
+            code: { type: string }
+            params: { type: object, additionalProperties: true }
+        lines:
+          type: array
+          maxItems: 20
+          items:
+            type: object
+            required: [line_no, text]
+            properties:
+              line_no: { type: integer, minimum: 1 }
+              text: { type: string }
+        omitted: { type: integer, minimum: 0 }
+        redacted: { type: integer, minimum: 0 }
+    AssetComplianceResult:
+      type: object
+      required: [policy_id, policy_name, policy_status, policy_revision, rule_id, outcome, severity, reason, since_unix_seconds, last_evaluated_at_unix_seconds, config_version_id, evidence]
+      properties:
+        policy_id: { type: string }
+        policy_name: { type: string }
+        policy_status: { type: string, enum: [active, retired] }
+        policy_revision: { type: integer, minimum: 1 }
+        rule_id: { type: string }
+        outcome: { $ref: '#/components/schemas/ComplianceOutcome' }
+        severity: { type: string, enum: [critical, medium, low] }
+        reason: { type: [string, 'null'] }
+        since_unix_seconds: { type: integer }
+        last_evaluated_at_unix_seconds: { type: integer }
+        config_version_id: { type: [string, 'null'], description: Id of the version of the configuration the rule read (not a hash of content). }
+        evidence: { $ref: '#/components/schemas/ComplianceEvidence' }
+    AssetCompliancePage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/AssetComplianceResult' }
+        next_cursor: { type: [string, 'null'] }
+    PolicyResult:
+      type: object
+      required: [asset_id, hostname, rule_id, outcome, severity, reason, policy_revision, since_unix_seconds, config_version_id, evidence]
+      properties:
+        asset_id: { type: string }
+        hostname: { type: string }
+        rule_id: { type: string }
+        outcome: { $ref: '#/components/schemas/ComplianceOutcome' }
+        severity: { type: string, enum: [critical, medium, low] }
+        reason: { type: [string, 'null'] }
+        policy_revision: { type: integer, minimum: 1 }
+        since_unix_seconds: { type: integer }
+        config_version_id: { type: [string, 'null'] }
+        evidence: { $ref: '#/components/schemas/ComplianceEvidence' }
+    PolicyResultPage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/PolicyResult' }
+        next_cursor: { type: [string, 'null'] }
+    ComplianceCounts:
+      type: object
+      description: >-
+        Counts by outcome and the percentage over `compliant / (compliant + violation)` only (`null` when
+        nothing was decided).
+      required: [compliant, violation, not_applicable, insufficient_data, error, percent_compliant]
+      properties:
+        compliant: { type: integer, minimum: 0 }
+        violation: { type: integer, minimum: 0 }
+        not_applicable: { type: integer, minimum: 0 }
+        insufficient_data: { type: integer, minimum: 0 }
+        error: { type: integer, minimum: 0 }
+        percent_compliant: { type: [number, 'null'], minimum: 0, maximum: 100 }
+    ComplianceSummary:
+      type: object
+      required: [time_zone, totals, by_severity, by_policy, by_site, trend]
+      properties:
+        time_zone: { type: string, enum: [UTC] }
+        totals: { $ref: '#/components/schemas/ComplianceCounts' }
+        by_severity:
+          type: object
+          additionalProperties: { $ref: '#/components/schemas/ComplianceCounts' }
+        by_policy:
+          type: array
+          items:
+            allOf:
+              - { $ref: '#/components/schemas/ComplianceCounts' }
+              - type: object
+                required: [policy_id, name]
+                properties:
+                  policy_id: { type: string }
+                  name: { type: string }
+        by_site:
+          type: array
+          items:
+            allOf:
+              - { $ref: '#/components/schemas/ComplianceCounts' }
+              - type: object
+                required: [site_id]
+                properties:
+                  site_id: { type: [string, 'null'] }
+        trend:
+          type: [array, 'null']
+          description: The closed UTC days, ascending; `null` when a site filter is given.
+          items:
+            allOf:
+              - { $ref: '#/components/schemas/ComplianceCounts' }
+              - type: object
+                required: [day]
+                properties:
+                  day: { type: string, format: date }
+    ComplianceChange:
+      type: object
+      required: [id, asset_id, hostname, policy_id, policy_name, rule_id, from_outcome, to_outcome, severity, reason, policy_revision, config_version_id, at_unix_seconds]
+      properties:
+        id: { type: integer }
+        asset_id: { type: string }
+        hostname: { type: [string, 'null'] }
+        policy_id: { type: string }
+        policy_name: { type: string }
+        rule_id: { type: string }
+        from_outcome: { type: [string, 'null'], enum: [compliant, violation, not_applicable, insufficient_data, error, null] }
+        to_outcome: { type: string, enum: [compliant, violation, not_applicable, insufficient_data, error, removed] }
+        severity: { type: string, enum: [critical, medium, low] }
+        reason: { type: [string, 'null'] }
+        policy_revision: { type: integer, minimum: 1 }
+        config_version_id: { type: [string, 'null'] }
+        at_unix_seconds: { type: integer }
+    ComplianceChangePage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data:
+          type: array
+          items: { $ref: '#/components/schemas/ComplianceChange' }
         next_cursor: { type: [string, 'null'] }
   responses:
     Problem:

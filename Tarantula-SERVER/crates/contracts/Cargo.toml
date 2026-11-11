@@ -13,6 +13,8 @@ proto-gen = ["dep:protoc-bin-vendored", "dep:tonic-prost-build"]
 prost = "=0.14.4"
 # Politicas (04-T2): `pattern::compile` e o parse estrito do modelo, a mesma fonte de "regex abusiva" do AGENT.
 tarantula-device-model = { path = "../device-model" }
+# Avaliacao (04-T3): o tipo `Regex` que `pattern::compile` devolve; mesma versao exata do device-model (so uma aresta nova no Cargo.lock).
+regex = "=1.13.1"
 # SHA-256 do identificador de ocorrencia (schedule); ja e dependencia do SERVER e do AGENT.
 ring = "=0.17.14"
 serde = { version = "=1.0.229", features = ["derive"] }
