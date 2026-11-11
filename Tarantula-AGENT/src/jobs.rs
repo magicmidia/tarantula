@@ -160,10 +160,14 @@ struct Inner {
     /// The collections running in this process, by job id.
     running: Mutex<HashMap<String, Running>>,
     write_verifier: Option<WriteVerifier>,
-    /// The changes running in this process, by change id (04-T6).
-    changes: Mutex<HashMap<String, change::RunningChange>>,
+    /// The changes running in this process, by (organization, change id): two organizations may use the same
+    /// change id (04-T6, review L6).
+    changes: Mutex<HashMap<(String, String), change::RunningChange>>,
     /// Change jobs whose gate said to wait (time not proven, disk paused): decided again later (04-T6).
     deferred: Mutex<Vec<change::Deferred>>,
+    /// The organizations a session is driving right now (a counter per organization): the scheduler's tick
+    /// retries only the deferred changes of an organization WITHOUT one (04-T6, review M1).
+    sessions: Mutex<HashMap<String, usize>>,
 }
 
 /// The hand of the session on a running collection.
@@ -736,23 +740,33 @@ async fn receive(input: In<'_>) -> Result<server_frame::Body, AgentSyncError> {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Verdict {
-    Ok { lease_seconds: u32 },
+    Ok {
+        lease_seconds: u32,
+    },
     Stale,
+    /// The lease or the authorization ended (kept apart from `Stale` for a change: 04-T6, review H1).
+    Expired,
     CancelRequested,
     Pending,
     Rejected,
     Unavailable,
+    /// The session or the binding is not valid for this organization.
+    Refused,
+    /// A code this AGENT does not know (a newer SERVER, a bug): never read as "try again".
+    Unknown,
 }
 
 fn verdict(code: i32, lease_seconds: u32) -> Verdict {
     match JobReplyCode::try_from(code) {
         Ok(JobReplyCode::JobReplyOk) => Verdict::Ok { lease_seconds },
-        Ok(JobReplyCode::JobReplyStale | JobReplyCode::JobReplyExpired) => Verdict::Stale,
+        Ok(JobReplyCode::JobReplyStale) => Verdict::Stale,
+        Ok(JobReplyCode::JobReplyExpired) => Verdict::Expired,
         Ok(JobReplyCode::JobReplyCancelRequested) => Verdict::CancelRequested,
         Ok(JobReplyCode::JobReplyPending) => Verdict::Pending,
         Ok(JobReplyCode::JobReplyRejected) => Verdict::Rejected,
-        // Refused (session or binding not valid) and unavailable: the lease will tell.
-        _ => Verdict::Unavailable,
+        Ok(JobReplyCode::JobReplyUnavailable) => Verdict::Unavailable,
+        Ok(JobReplyCode::JobReplyRefused) => Verdict::Refused,
+        Ok(JobReplyCode::JobReplyUnspecified) | Err(_) => Verdict::Unknown,
     }
 }
 
@@ -1139,6 +1153,7 @@ impl JobSync {
                 write_verifier: config.write_verifier,
                 changes: Mutex::new(HashMap::new()),
                 deferred: Mutex::new(Vec::new()),
+                sessions: Mutex::new(HashMap::new()),
             }),
         }
     }
@@ -1161,6 +1176,9 @@ impl JobSync {
         input: In<'_>,
         organizations: &[String],
     ) -> Result<(), AgentSyncError> {
+        // From here to the end of the pass the scheduler's tick leaves the deferred changes of these
+        // organizations to this session (04-T6, review M1).
+        let _driving = self.driving(organizations);
         let mut uploader = ArtifactUploader::from_channel(channel.clone());
         for organization in organizations {
             let Some(jobs) = self.inner.organizations.get(organization) else {
@@ -1225,7 +1243,7 @@ impl JobSync {
                         Verdict::Ok { .. } if reply.fencing_token >= 1 => {
                             set_adopted(&jobs.store, &job.job_id, reply.fencing_token).await;
                         }
-                        Verdict::Stale | Verdict::Rejected => {
+                        Verdict::Stale | Verdict::Expired | Verdict::Rejected => {
                             set_refused(&jobs.store, &job.job_id, "occurrence_refused").await;
                             self.inner.log.warn(
                                 "occurrence_refused_result_kept",
@@ -1550,11 +1568,13 @@ impl JobSync {
             .await?;
             match renewed {
                 Verdict::Ok { .. } | Verdict::CancelRequested => {}
-                Verdict::Stale | Verdict::Rejected => {
+                Verdict::Stale | Verdict::Expired | Verdict::Rejected => {
                     self.stop(jobs, &job, "lease_not_current").await;
                     continue;
                 }
-                Verdict::Pending | Verdict::Unavailable => continue,
+                Verdict::Pending | Verdict::Unavailable | Verdict::Refused | Verdict::Unknown => {
+                    continue;
+                }
             }
             let mut outcome = job.outcome.clone().unwrap_or_default();
             let mut code = job.code.clone().unwrap_or_default();
@@ -1617,10 +1637,14 @@ impl JobSync {
                         ],
                     );
                 }
-                Verdict::Stale | Verdict::Rejected => {
+                Verdict::Stale | Verdict::Expired | Verdict::Rejected => {
                     self.stop(jobs, &job, "report_refused").await;
                 }
-                Verdict::Pending | Verdict::Unavailable | Verdict::CancelRequested => {}
+                Verdict::Pending
+                | Verdict::Unavailable
+                | Verdict::Refused
+                | Verdict::Unknown
+                | Verdict::CancelRequested => {}
             }
         }
         Ok(())
@@ -1697,7 +1721,7 @@ impl JobSync {
                 }
                 server_frame::Body::JobReply(reply) => {
                     return Ok(match verdict(reply.code, reply.lease_seconds) {
-                        Verdict::Stale => Step::Stop,
+                        Verdict::Stale | Verdict::Expired => Step::Stop,
                         Verdict::Rejected => Step::Fault("ticket_rejected"),
                         _ => Step::Later,
                     });
@@ -1783,12 +1807,12 @@ impl JobSync {
                         .send(deadline(sent, lease_seconds, self.inner.margin));
                     let _ = entry.cancel.send(true);
                 }
-                Verdict::Stale | Verdict::Rejected => {
+                Verdict::Stale | Verdict::Expired | Verdict::Rejected => {
                     // The lease is gone: stop now, and what the executor ends with is dropped.
                     entry.stopped.store(true, Ordering::SeqCst);
                     let _ = entry.cancel.send(true);
                 }
-                Verdict::Pending | Verdict::Unavailable => {}
+                Verdict::Pending | Verdict::Unavailable | Verdict::Refused | Verdict::Unknown => {}
             }
         }
         Ok(())

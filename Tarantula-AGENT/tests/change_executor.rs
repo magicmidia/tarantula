@@ -13,8 +13,9 @@ use std::{
     time::Duration,
 };
 
-use change_support::{NOW, Shared, SimTransport, device, model, trusted};
+use change_support::{NOW, Shared, SimTransport, device, model, model_with, trusted};
 use collector_support::{PASSWORD, config, credentials};
+use serde_json::json;
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
 use tarantula_agent::{
     change_executor::{Job, Plan, Stop, recover, report_of, run, seal},
@@ -106,11 +107,21 @@ fn job<'a>(change: &'a str, job_id: &'a str, auth: u8, base: [u8; 32]) -> Job<'a
         config_flow: "config",
         offline: false,
         verify_read: true,
+        valid_until: NOW + 900,
     }
 }
 
 impl World {
     async fn execute(&self, steps: &Steps, job: &Job<'_>) -> Result<(), Stop> {
+        self.execute_at(steps, job, &clock()).await
+    }
+
+    async fn execute_at(
+        &self,
+        steps: &Steps,
+        job: &Job<'_>,
+        time: &dyn tarantula_agent::vault::TimeSource,
+    ) -> Result<(), Stop> {
         let plan = Plan::build(&self.published, steps).expect("plan");
         let mut collector = Collector::new(
             &self.published,
@@ -125,7 +136,7 @@ impl World {
             &self.published,
             &plan,
             job,
-            &clock(),
+            time,
         )
         .await
     }
@@ -779,6 +790,203 @@ fn the_plan_is_rendered_from_the_signed_model_and_a_model_without_error_patterns
         ("via_telnet", &[("id", "10")]),
     ]);
     assert_eq!(Plan::build(&writable, &mixed).err(), Some("scope"));
+}
+
+// ---- a validade julgada de novo (revisao M2) ----------------------------------------------------------
+
+/// O tempo comprovado "vira" `late` depois que `ran_out(device)` diz que a hora passou (a leitura previa demorou, ou
+/// o primeiro passo ja foi escrito): o equipamento de laboratorio e o relogio do teste.
+fn clock_that_runs_out(
+    device: &Shared,
+    ran_out: impl Fn(&change_support::Device) -> bool + Sync + 'static,
+) -> impl Fn() -> Option<tarantula_agent::trusted_time::TrustedTime> + Sync {
+    let device = Arc::clone(device);
+    let (before, late) = (trusted(NOW, NOW), trusted(NOW + 1_000, NOW + 1_000));
+    move || {
+        Some(if ran_out(&device.lock().unwrap()) {
+            late
+        } else {
+            before
+        })
+    }
+}
+
+#[tokio::test]
+async fn an_authorization_that_ran_out_during_a_slow_read_before_is_refused_without_a_byte_or_a_use()
+ {
+    let world = world().await;
+    let base = world.base().await;
+    let reads_before = world.device.lock().unwrap().received.len();
+    // The read before takes two lines ("show running-config", "show version"): after them the hour has passed.
+    let slow = clock_that_runs_out(&world.device, move |device| {
+        device.received.len() >= reads_before + 2
+    });
+    let outcome = world
+        .execute_at(&vlan10(), &job("c1", "j1", 1, base), &slow)
+        .await;
+    assert_eq!(outcome, Err(Stop::Refused("expired")));
+    assert!(world.writes().is_empty(), "not a byte of a write");
+    assert!(
+        intent_log::get(&world.store, "c1").await.unwrap().is_none(),
+        "no intent"
+    );
+    assert!(
+        !intent_log::authorization_used(&world.store, &[1; 16]).await,
+        "the authorization is not spent"
+    );
+    // controle positivo: o MESMO pedido com o relogio que nao vira escreve
+    world
+        .execute(&vlan10(), &job("c1", "j1", 1, base))
+        .await
+        .expect("applied");
+    assert_eq!(world.result("c1").await.outcome, Outcome::Applied);
+}
+
+#[tokio::test]
+async fn no_step_starts_after_the_authorization_ran_out_and_what_was_written_stays_in_doubt() {
+    let world = world().await;
+    let base = world.base().await;
+    let two = steps(&[("set_vlan", &[("id", "10")]), ("set_vlan", &[("id", "20")])]);
+    // the hour passes when the 4 commands of the first step are on the equipment
+    let late = clock_that_runs_out(&world.device, |device| device.writes >= 4);
+    world
+        .execute_at(&two, &job("c1", "j1", 1, base), &late)
+        .await
+        .expect("final");
+    assert_eq!(
+        world.writes(),
+        ["configure terminal", "vlan 10", "name v10", "end"],
+        "the second step never left"
+    );
+    let intent = intent_log::get(&world.store, "c1").await.unwrap().unwrap();
+    assert_eq!(intent.state, State::Uncertain);
+    assert_eq!((intent.commands_attempted, intent.commands_acked), (4, 4));
+    let result = world.result("c1").await;
+    assert_eq!(result.outcome, Outcome::Uncertain);
+    assert_eq!((result.steps_applied, result.steps_total), (1, 2));
+}
+
+// ---- o que casa com `error_patterns` (revisao L2/L3) ---------------------------------------------------
+
+/// A resposta de um comando aceito e, as vezes, so o proprio eco (nada mais a mostrar), e o motor nao tira um eco
+/// que e a unica linha; um eco "quebrado" (a linha nao termina no comando) tambem fica. Um valor de parametro que
+/// parece erro entra por ai. Ancorado no inicio da linha (`(?m)^% ...`) o mesmo valor NAO e erro e o erro de
+/// verdade do equipamento continua sendo; sem ancora o AGENT le um comando aceito como recusado (documentado em
+/// 03-T3: o modelo tem de ancorar).
+#[tokio::test]
+async fn a_parameter_value_that_looks_like_an_error_is_an_error_only_for_a_pattern_that_is_not_anchored()
+ {
+    let look_alike = steps(&[("describe", &[("text", "% Invalid input")])]);
+    for (patterns, broken_echo, outcome) in [
+        // anchored: the echo `description % Invalid input` does not begin with `%`, applied, with or without a broken echo
+        (&["(?m)^% Invalid input"][..], "", Outcome::Applied),
+        (&["(?m)^% Invalid input"][..], " <-", Outcome::Applied),
+        // not anchored: an accepted command is read as refused (the hazard the guidance is about)
+        (&["% Invalid input"][..], "", Outcome::Partial),
+        (&["% Invalid input"][..], " <-", Outcome::Partial),
+    ] {
+        let mut world = world().await;
+        world.published = Arc::new(model_with(Some(patterns)));
+        world.knobs(|knobs| knobs.echo_suffix = broken_echo.to_owned());
+        let base = world.base().await;
+        world
+            .execute(&look_alike, &job("c1", "j1", 1, base))
+            .await
+            .expect("final");
+        assert_eq!(
+            world.result("c1").await.outcome,
+            outcome,
+            "{patterns:?} echo {broken_echo:?}"
+        );
+    }
+    // the real error of the equipment (at the start of its line) is still an error with the anchored pattern
+    let mut world = world().await;
+    world.published = Arc::new(model_with(Some(&["(?m)^% Invalid input"])));
+    world.knobs(|knobs| knobs.fail_on = Some("description % Invalid input".into()));
+    let base = world.base().await;
+    world
+        .execute(&look_alike, &job("c1", "j1", 1, base))
+        .await
+        .expect("final");
+    assert_eq!(world.result("c1").await.outcome, Outcome::Partial);
+}
+
+// ---- paridade dos comandos e do digest com o SERVER (revisao M5) -------------------------------------
+
+/// Um modelo com os tres tipos de parametro que mais divergem entre dois renderizadores: inteiro, enum e texto
+/// com chaves (inclusive `{{vlan}}` DENTRO do valor, que nunca pode ser expandido de novo).
+fn golden_model() -> Published {
+    let mut base = collector_support::without_init(collector_support::base_model());
+    base["transports"] =
+        json!([{"kind": "ssh", "port": 22}, {"kind": "snmp", "snmp_versions": ["v3"]}]);
+    let action = json!({
+        "transport": "ssh",
+        "params": {
+            "vlan": {"type": "integer", "min": 1, "max": 4094},
+            "mode": {"type": "enum", "values": ["access", "trunk"]},
+            "label": {"type": "string", "pattern": "^[A-Za-z0-9{} _.-]+$", "max_len": 40}
+        },
+        "commands": [
+            "interface vlan {{vlan}}",
+            "switchport mode {{mode}}",
+            "description {{label}}",
+            "! {{label}} {{vlan}}"
+        ],
+        "error_patterns": ["(?m)^% Invalid input"],
+        "prompt": change_support::WRITE_PROMPT
+    });
+    collector_support::publish(&collector_support::with(
+        base,
+        json!({"actions": {"golden": action}, "capabilities": ["config.collect", "facts.collect"]}),
+    ))
+}
+
+const GOLDEN_COMMANDS: [&str; 4] = [
+    "interface vlan 10",
+    "switchport mode trunk",
+    "description x{{vlan}}y {}",
+    "! x{{vlan}}y {} 10",
+];
+/// Calculado FORA do Rust (SHA-256 de `tarantula/change-commands/v1` e dos quatro comandos acima, cada campo com
+/// prefixo de tamanho de 8 bytes): o literal nao vem de nenhuma das duas implementacoes.
+const GOLDEN_DIGEST: &str = "d684f722d839c465d310977c9ca5702036754822bc0c774763ec78ddabc4917e";
+
+fn golden_values(vlan: &str, mode: &str) -> BTreeMap<String, String> {
+    [("vlan", vlan), ("mode", mode), ("label", "x{{vlan}}y {}")]
+        .into_iter()
+        .map(|(name, value)| (name.to_owned(), value.to_owned()))
+        .collect()
+}
+
+/// O SERVER renderiza com `render_commands` (o que `changes::render_for` chama, passo a passo) e assina o
+/// `action_digest`; o AGENT renderiza com `render_action_command` (via `Plan`) e recalcula. Aqui os dois, com o
+/// mesmo modelo e os mesmos parametros, tem de dar os MESMOS comandos e o MESMO digest, fixados em literais: se um
+/// lado mudar sozinho, toda autorizacao legitima vira `digest_mismatch`.
+#[test]
+fn both_sides_render_the_same_commands_and_the_same_digest_for_integer_enum_and_braces() {
+    let published = golden_model();
+    let action = &published.model.actions["golden"];
+    let values = golden_values("10", "trunk");
+    let server = tarantula_contracts::change::render_commands(action, &values).expect("server");
+    let plan = Plan::build(&published, &[("golden".to_owned(), values)]).expect("agent");
+    assert_eq!(server, GOLDEN_COMMANDS);
+    assert_eq!(plan.steps[0].commands, GOLDEN_COMMANDS);
+    let digest = tarantula_contracts::write_authorization::action_digest(&[server]);
+    assert_eq!(hex(&digest), GOLDEN_DIGEST, "the SERVER's digest");
+    assert_eq!(hex(&plan.digest()), GOLDEN_DIGEST, "the AGENT's digest");
+    // what one side refuses the other refuses too (a value the type does not accept never becomes a command)
+    for (vlan, mode) in [("010", "trunk"), ("10", "TRUNK"), ("4095", "access")] {
+        let values = golden_values(vlan, mode);
+        assert!(
+            tarantula_contracts::change::render_commands(action, &values).is_err(),
+            "{vlan}/{mode} (server)"
+        );
+        assert_eq!(
+            Plan::build(&published, &[("golden".to_owned(), values)]).err(),
+            Some("digest_mismatch"),
+            "{vlan}/{mode} (agent)"
+        );
+    }
 }
 
 // ---- o relatorio e o estado local ---------------------------------------------------------------

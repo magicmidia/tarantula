@@ -196,6 +196,24 @@ fn an_authorization_for_another_agent_or_above_the_installation_ceiling_does_not
     assert_eq!(code(&inverted), "not_authorized");
 }
 
+/// Revisao L1: a janela nao abre antes de a autorizacao ser emitida (um `not_before` anterior a `issued_at` e um
+/// corpo que o SERVER nao produz: nao e confiavel). Com `not_before == issued_at` (o caso normal) e depois dele passa.
+#[test]
+fn the_window_never_opens_before_the_authorization_was_issued() {
+    let mut early = spec();
+    early.not_before = early.issued_at - 1;
+    assert_eq!(code(&early), "not_authorized");
+    let mut same = spec();
+    same.not_before = same.issued_at;
+    assert!(verifier().verify(&same.sign()).is_ok(), "controle positivo");
+    let mut later = spec();
+    later.not_before = later.issued_at + 60;
+    assert!(
+        verifier().verify(&later.sign()).is_ok(),
+        "uma janela que abre depois e valida"
+    );
+}
+
 #[test]
 fn only_a_delivered_change_may_trigger_a_write_and_the_vocabulary_is_closed() {
     let mut reserved = spec();

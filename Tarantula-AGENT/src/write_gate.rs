@@ -124,6 +124,8 @@ impl WriteVerifier {
             && fixed::<32>(&body.expected_base_sha256).is_some()
             && body.issued_at >= 0
             && lifetime.is_some_and(|seconds| (1..=MAX_WRITE_AUTH_SECONDS).contains(&seconds))
+            // The window opens when (or after) the authorization was issued, and is not empty (review L1).
+            && body.not_before >= body.issued_at
             && body.not_before < body.valid_until
             && matches!(body.origin.as_str(), "manual" | "approval" | "automatic")
             && matches!(

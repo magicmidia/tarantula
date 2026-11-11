@@ -6,7 +6,11 @@
 
 use std::{
     collections::BTreeSet,
-    sync::{Arc, Mutex},
+    net::SocketAddr,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicUsize, Ordering},
+    },
     time::Duration,
 };
 
@@ -22,6 +26,10 @@ use tarantula_contracts::write_authorization::{
     WriteAuthorizationBody, WriteAuthorizationEnvelope, signing_input,
 };
 use tarantula_device_model::Published;
+use tokio::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+};
 
 use crate::collector_support::{PASSWORD, base_model, publish, with, without_init};
 
@@ -40,6 +48,9 @@ pub struct Knobs {
     pub silent_on_write: Option<usize>,
     /// O n-esimo comando de escrita e recebido e a sessao e fechada.
     pub close_on_write: Option<usize>,
+    /// O eco de cada comando de ESCRITA volta com este sufixo (um eco "quebrado": a primeira linha da resposta
+    /// deixa de terminar no comando e o motor nao a remove).
+    pub echo_suffix: String,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -128,12 +139,13 @@ impl Device {
             return Reaction::Close;
         }
         let body = self.apply(line);
+        let echo = format!("{line}{}", self.knobs.echo_suffix);
         if self.knobs.silent_on_write == Some(index) {
-            return Reaction::Silent(format!("{line}\r\n{}", body.unwrap_or_default()));
+            return Reaction::Silent(format!("{echo}\r\n{}", body.unwrap_or_default()));
         }
         match body {
-            Ok(text) => Reaction::Reply(format!("{line}\r\n{text}{}", self.prompt())),
-            Err(text) => Reaction::Reply(format!("{line}\r\n{text}\r\n{}", self.prompt())),
+            Ok(text) => Reaction::Reply(format!("{echo}\r\n{text}{}", self.prompt())),
+            Err(text) => Reaction::Reply(format!("{echo}\r\n{text}\r\n{}", self.prompt())),
         }
     }
 
@@ -238,27 +250,98 @@ impl Transport for SimTransport {
 }
 
 // ---------------------------------------------------------------------------------------------
+// O equipamento atras de um soquete TCP
+// ---------------------------------------------------------------------------------------------
+
+pub struct Lab {
+    pub address: SocketAddr,
+    pub device: Shared,
+    /// Conexoes aceitas (um soquete que o AGENT abriu).
+    pub connections: Arc<AtomicUsize>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl Drop for Lab {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
+
+pub async fn lab(device: Shared) -> Lab {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let connections = Arc::new(AtomicUsize::new(0));
+    let (counted, shared) = (Arc::clone(&connections), Arc::clone(&device));
+    let task = tokio::spawn(async move {
+        loop {
+            let Ok((socket, _)) = listener.accept().await else {
+                return;
+            };
+            counted.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(session(socket, Arc::clone(&shared)));
+        }
+    });
+    Lab {
+        address,
+        device,
+        connections,
+        task,
+    }
+}
+
+/// Uma sessao Telnet: linhas (sem IAC) viram comandos do `Device`; as respostas voltam com CRLF.
+async fn session(mut socket: TcpStream, device: Shared) {
+    device.lock().unwrap().new_session();
+    let mut pending: Vec<u8> = Vec::new();
+    loop {
+        let mut buffer = [0_u8; 512];
+        match socket.read(&mut buffer).await {
+            Ok(0) | Err(_) => return,
+            Ok(read) => pending.extend_from_slice(&buffer[..read]),
+        }
+        while let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
+            let raw: Vec<u8> = pending.drain(..=end).collect();
+            let line: String = String::from_utf8_lossy(&raw)
+                .chars()
+                .filter(|c| !matches!(c, '\r' | '\n' | '\0') && (*c as u32) < 255)
+                .collect();
+            let reaction = device.lock().unwrap().handle(&line);
+            match reaction {
+                Reaction::Reply(text) | Reaction::Silent(text) => {
+                    let wire = text.replace("\r\n", "\n").replace('\n', "\r\n");
+                    if socket.write_all(wire.as_bytes()).await.is_err() {
+                        return;
+                    }
+                }
+                Reaction::Hang => std::future::pending::<()>().await,
+                Reaction::Close => return,
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // O modelo
 // ---------------------------------------------------------------------------------------------
 
 pub const WRITE_PROMPT: &str = "[A-Za-z0-9_-]+(\\([^)]*\\))?# ?$";
 
-fn action(transport: &str, writable: bool) -> Value {
+/// Os `error_patterns` do modelo de teste.
+pub const ERROR_PATTERNS: [&str; 2] = ["% Invalid input", "% Incomplete command"];
+
+fn action(transport: &str, errors: Option<&[&str]>) -> Value {
     let mut action = json!({
         "transport": transport,
         "params": {
             "id": {"type": "integer", "min": 1, "max": 4094},
-            "text": {"type": "string", "pattern": "^[A-Za-z0-9{} _.-]+$", "max_len": 40}
+            "text": {"type": "string", "pattern": "^[A-Za-z0-9{}% _.-]+$", "max_len": 40}
         },
         "preconditions": [{"fact": "firmware", "op": "present"}],
         "commands": ["configure terminal", "vlan {{id}}", "name v{{id}}", "end"]
     });
-    if writable {
+    if let Some(errors) = errors {
         let object = action.as_object_mut().expect("action");
-        object.insert(
-            "error_patterns".into(),
-            json!(["% Invalid input", "% Incomplete command"]),
-        );
+        object.insert("error_patterns".into(), json!(errors));
         object.insert("prompt".into(), json!(WRITE_PROMPT));
     }
     action
@@ -267,16 +350,21 @@ fn action(transport: &str, writable: bool) -> Value {
 /// O modelo de teste: SSH, sem `session_init`, fluxos `config` (configuracao) e `version` (fatos) e duas
 /// acoes: `set_vlan` (4 comandos) e `describe` (3, com um texto livre que pode conter `{{password}}`).
 pub fn model(writable: bool) -> Published {
+    model_with(writable.then_some(&ERROR_PATTERNS[..]))
+}
+
+/// O mesmo modelo com os `error_patterns` que o teste escolhe (`None`: nao gravavel).
+pub fn model_with(errors: Option<&[&str]>) -> Published {
     let mut actions = json!({
-        "set_vlan": action("ssh", writable),
-        "describe": action("ssh", writable),
+        "set_vlan": action("ssh", errors),
+        "describe": action("ssh", errors),
     });
     actions["describe"]["commands"] = json!(["configure terminal", "description {{text}}", "end"]);
     actions["describe"]["params"] = json!({
-        "text": {"type": "string", "pattern": "^[A-Za-z0-9{} _.-]+$", "max_len": 40}
+        "text": {"type": "string", "pattern": "^[A-Za-z0-9{}% _.-]+$", "max_len": 40}
     });
     // Uma acao por Telnet no mesmo modelo (os tres transportes declarados): uma mudanca nao mistura transportes.
-    actions["via_telnet"] = action("telnet", writable);
+    actions["via_telnet"] = action("telnet", errors);
     let mut base = without_init(base_model());
     base["transports"] = json!([{"kind": "ssh", "port": 22}, {"kind": "telnet", "port": 23}, {"kind": "snmp", "snmp_versions": ["v3"]}]);
     publish(&with(
@@ -287,8 +375,25 @@ pub fn model(writable: bool) -> Published {
 
 /// O modelo com a acao sobre Telnet (so o Telnet declarado), gravavel ou nao.
 pub fn telnet_model(writable: bool) -> Published {
+    telnet_model_at(23, None, writable, 1_000)
+}
+
+/// O mesmo, na porta `port` (o laboratorio em loopback) e com o `id` que o teste quiser (o SERVER nao aceita dois
+/// modelos de mesmo id e bytes diferentes).
+pub fn telnet_model_at(
+    port: u16,
+    id: Option<&str>,
+    writable: bool,
+    step_timeout_ms: u32,
+) -> Published {
     let mut model = without_init(base_model());
-    model["transports"] = json!([{"kind": "telnet", "port": 23}]);
+    if let Some(id) = id {
+        model["id"] = json!(id);
+    }
+    model["transports"] = json!([{"kind": "telnet", "port": port}]);
+    // How long the AGENT waits for the answer of ONE step (a hung device times the write out after this long).
+    model["limits"]["step_timeout_ms"] = json!(step_timeout_ms);
+    model["limits"]["max_duration_ms"] = json!(step_timeout_ms.max(5_000));
     for flow in ["version", "config", "probe"] {
         model["flows"][flow]["transport"] = json!("telnet");
     }
@@ -296,7 +401,8 @@ pub fn telnet_model(writable: bool) -> Published {
         .as_object_mut()
         .expect("flows")
         .remove("system");
-    model["actions"] = json!({"set_vlan": action("telnet", writable)});
+    model["actions"] =
+        json!({"set_vlan": action("telnet", writable.then_some(&ERROR_PATTERNS[..]))});
     model["capabilities"] = json!(["config.collect", "facts.collect"]);
     publish(&model)
 }

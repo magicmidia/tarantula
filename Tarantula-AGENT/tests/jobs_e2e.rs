@@ -12,16 +12,19 @@
 //! PostgreSQL em loopback (`tarantula_w1jobs_e2e`, dono sem BYPASSRLS, `TARANTULA_TEST_EXPECTED_DATABASE`)
 //! e `openssl` no PATH. Os testes SSH/REST exigem o laboratorio (`TARANTULA_LAB_SIM_RUNTIME`).
 
+mod change_support;
+mod collector_support;
 mod common;
 mod ssh_support;
 mod vault_support;
 
 use std::{
+    collections::BTreeMap,
     env,
     future::Future,
     sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
+        Arc, Mutex, OnceLock,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
@@ -453,8 +456,27 @@ async fn agent_synchronizing_every(
     log: Logger,
     sync_interval: Duration,
 ) -> Agent {
+    agent_over_time(
+        world,
+        organizations,
+        guard,
+        clock_at(offset_seconds),
+        log,
+        sync_interval,
+    )
+    .await
+}
+
+/// The same, with the time source the test chooses.
+async fn agent_over_time(
+    world: &World,
+    organizations: &[&str],
+    guard: Option<Arc<StorageGuard>>,
+    time: Arc<dyn tarantula_agent::vault::TimeSource + Send>,
+    log: Logger,
+    sync_interval: Duration,
+) -> Agent {
     let key = PackageSigner::from_seed(&[SEED; 32]).unwrap().public_key();
-    let time = clock_at(offset_seconds);
     let mut stores = Vec::new();
     let mut orgs = Vec::new();
     for organization in organizations {
@@ -494,6 +516,9 @@ async fn agent_synchronizing_every(
     );
     config.lease_margin = Duration::from_secs(2);
     config.sync_interval = sync_interval;
+    // The keys that sign what the SERVER hands out are the ones of its package (04-T7 says when that changes).
+    config.write_verifier =
+        tarantula_agent::write_gate::WriteVerifier::with_keys(&[key], world.agent_id);
     Agent {
         stores,
         jobs: JobSync::new(config),
@@ -2105,4 +2130,730 @@ async fn an_agent_whose_sessions_are_rarer_than_the_lease_refuses_the_job_instea
     assert_eq!(failure.as_deref(), Some("sync_interval_exceeds_lease"));
     assert_eq!(device.connections.load(Ordering::SeqCst), 0);
     world.shutdown().await;
+}
+
+// =============================================================================================
+// 04-T6, review of the Senior (EXE2): the changes to equipment over the REAL session
+// =============================================================================================
+//
+// The SERVER is the real one (poll, `JobStart`, `JobProgress`, `JobFinish`, the state machine of the change) and the
+// AGENT is the real one (`JobSync` with the write gate); the equipment is the lab device of `change_support` behind a
+// Telnet socket in loopback, never a real asset. The signed `WriteAuthorization` is a FIXTURE signed with the key of the
+// SERVER's package: 04-T7 (the emission) does not exist yet, so the acceptance of T7 repeats `a_change_runs_from_the_poll...`
+// with the real emission. The prepared change is written by SQL of the owner, row by row as `changes::advance` writes it.
+//
+// What the real SERVER cannot be made to answer (`Refused`, `Pending`, an unknown code, `Unavailable`, `Expired` of a
+// start: the guards of the database forbid changing what would produce them) is proved where it can be: the table of
+// `start_answer` in `jobs/change.rs` (unit tests), exhaustive over every answer.
+
+use change_support::{AuthSpec, Lab as DeviceLab};
+use tarantula_agent::{
+    change_executor::Plan,
+    collector::Collector,
+    intent_log::{self, State as IntentState},
+};
+use tarantula_contracts::change::{Outcome, parse_report};
+
+/// The change `set_vlan(id=10)` of the lab model.
+fn vlan_steps() -> Vec<(String, BTreeMap<String, String>)> {
+    vec![(
+        "set_vlan".to_owned(),
+        BTreeMap::from([("id".to_owned(), "10".to_owned())]),
+    )]
+}
+
+fn writes(lab: &DeviceLab) -> usize {
+    lab.device.lock().unwrap().writes
+}
+
+/// An asset on the lab device (Telnet, both switches on, a credential) and the writable model published.
+async fn change_asset(
+    world: &World,
+    organization: &str,
+    lab: &DeviceLab,
+) -> (String, Arc<Published>) {
+    let published = Arc::new(change_support::telnet_model_at(
+        lab.address.port(),
+        Some(&format!("exe2-{}", random_hex())),
+        true,
+        // patient: a hung device must outlast the sessions the tests run in the meantime
+        60_000,
+    ));
+    sqlx::query("SELECT * FROM tarantula.publish_device_model_console($1, NULL)")
+        .bind(&published.canonical)
+        .execute(&world.db.migration)
+        .await
+        .expect("publish the writable model");
+    let asset = served_asset(world, organization, &world.agent_id).await;
+    sqlx::query("INSERT INTO tarantula.organization_transport_policy(organization_id,telnet_enabled) VALUES ($1,true) ON CONFLICT (organization_id) DO NOTHING")
+        .bind(organization)
+        .execute(&world.db.migration)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO tarantula.asset_transport_policy(organization_id,asset_id,telnet_enabled) VALUES ($1,$2,true)")
+        .bind(organization)
+        .bind(&asset)
+        .execute(&world.db.migration)
+        .await
+        .unwrap();
+    credential(
+        world,
+        organization,
+        &asset,
+        "telnet_password",
+        Some("admin"),
+        &format!(r#"{{"password":"{SECRET}"}}"#),
+    )
+    .await;
+    (asset, published)
+}
+
+struct Prepared {
+    change: String,
+    job: String,
+}
+
+/// A change in the state `prepared`, with its apply job `accepted` (what `changes::advance` leaves): the person
+/// confirms (a member with the role of an operator), then the SYSTEM prepares it. No signed authorization yet.
+async fn prepared_change(
+    world: &World,
+    organization: &str,
+    asset: &str,
+    published: &Published,
+    offline_ok: bool,
+) -> Prepared {
+    let model = published.sha256;
+    let mut tx = world.db.migration.begin().await.unwrap();
+    sqlx::query("SELECT set_config('tarantula.user_id',$1,true),set_config('tarantula.organization_id',$2,true)")
+        .bind(&world.user)
+        .bind(organization)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO tarantula.memberships(organization_id,user_id,role) VALUES ($1,$2,'operator') ON CONFLICT DO NOTHING")
+        .bind(organization)
+        .bind(&world.user)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let collection: String = sqlx::query_scalar(
+        "INSERT INTO tarantula.collection_requests(organization_id,requested_by,mode,request,model_sha256,flow,asset_count) VALUES ($1,$2,'asset','{}'::jsonb,$3,'config',1) RETURNING id",
+    )
+    .bind(organization)
+    .bind(&world.user)
+    .bind(model.as_slice())
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    let change: String = sqlx::query_scalar(
+        "INSERT INTO tarantula.changes(organization_id,asset_id,origin,requested_by,reason,action_type,model_sha256) VALUES ($1,$2,'manual',$3,'exe2 fixture','manual',$4) RETURNING id",
+    )
+    .bind(organization)
+    .bind(asset)
+    .bind(&world.user)
+    .bind(model.as_slice())
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("INSERT INTO tarantula.change_steps_def(organization_id,change_id,ord,action,params) VALUES ($1,$2,1,'set_vlan',$3)")
+        .bind(organization)
+        .bind(&change)
+        .bind(json!({"id": "10"}))
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tarantula.changes SET state='authorized',authorization_kind='user',authorized_by=$3,authorized_until=clock_timestamp()+interval '1 hour',confirm_reason='exe2 fixture',totp_used=false,offline_ok=$4,preview_digest=$5,preview_base_version_id=$6,snapshot_collection_id=$7 WHERE organization_id=$1 AND id=$2")
+        .bind(organization)
+        .bind(&change)
+        .bind(&world.user)
+        .bind(offline_ok)
+        .bind([5_u8; 32].as_slice())
+        .bind([6_u8; 16].as_slice())
+        .bind(&collection)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let mut tx = world.db.migration.begin().await.unwrap();
+    sqlx::query("SELECT set_config('tarantula.organization_id',$1,true)")
+        .bind(organization)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let payload = json!({
+        "kind": "change.apply", "change_id": change, "model_sha256": hex(&model), "transport": "telnet",
+        "steps": [{"action": "set_vlan", "params": {"id": "10"}}],
+    });
+    let job: String = sqlx::query_scalar("INSERT INTO tarantula.jobs(organization_id,kind,payload,asset_id,authorized_until) SELECT $1,'change.apply',$2,$3,authorized_until FROM tarantula.changes WHERE organization_id=$1 AND id=$4 RETURNING id")
+        .bind(organization)
+        .bind(&payload)
+        .bind(asset)
+        .bind(&change)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tarantula.changes SET state='prepared',base_config_version_id=preview_base_version_id,apply_job_id=$3 WHERE organization_id=$1 AND id=$2")
+        .bind(organization)
+        .bind(&change)
+        .bind(&job)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    Prepared { change, job }
+}
+
+/// The signed authorization of the change (a fixture signed with the key of the SERVER's package, since 04-T7 does
+/// not issue it yet), set on the row: from now on the change job may be handed out. `adjust` changes it BEFORE it is
+/// signed. Returns what was signed.
+async fn authorize_change(
+    world: &World,
+    asset: &str,
+    prepared: &Prepared,
+    published: &Published,
+    lab: &DeviceLab,
+    offline_ok: bool,
+    adjust: impl FnOnce(&mut AuthSpec),
+) -> AuthSpec {
+    let plan = Plan::build(published, &vlan_steps()).expect("plan");
+    // the base the SERVER would have evaluated: the normalized configuration of the device now
+    let mut collector = Collector::new(
+        published,
+        change_support::SimTransport::new(&lab.device),
+        collector_support::credentials(),
+        collector_support::config(),
+    )
+    .unwrap();
+    let base = collector.run_flow("config").await.unwrap();
+    let attempt: i32 = sqlx::query_scalar("SELECT attempt FROM tarantula.jobs WHERE id=$1")
+        .bind(&prepared.job)
+        .fetch_one(&world.db.migration)
+        .await
+        .unwrap();
+    let mut spec = AuthSpec::new(&world.org, asset, &prepared.change);
+    spec.seed = SEED;
+    spec.agent = world.agent_id;
+    spec.id = digest(&SHA256, random_hex().as_bytes()).as_ref()[..16]
+        .try_into()
+        .unwrap();
+    spec.attempt = u32::try_from(attempt).unwrap();
+    spec.model = published.sha256;
+    spec.digest = plan.digest();
+    spec.base = tarantula_device_model::sha256(base.captures[0].normalized.as_bytes());
+    spec.offline_ok = offline_ok;
+    spec.transport = "telnet".to_owned();
+    spec.telnet_org = true;
+    spec.telnet_asset = true;
+    let at = now();
+    spec.issued_at = at - 10;
+    spec.not_before = at - 10;
+    spec.valid_until = at + 900;
+    adjust(&mut spec);
+    sqlx::query(
+        "UPDATE tarantula.changes SET write_authorization=$3 WHERE organization_id=$1 AND id=$2",
+    )
+    .bind(&world.org)
+    .bind(&prepared.change)
+    .bind(spec.sign())
+    .execute(&world.db.migration)
+    .await
+    .unwrap();
+    spec
+}
+
+/// The clock of the AGENT of these tests: proven time like `clock_at(0)`, plus two hooks. It tells whether a session
+/// was driving the organization when the AGENT asked for the time (the guard of `drive`), and, once, when a change job
+/// has been handed out and the AGENT has not started it yet (the first reading after the poll, before `JobStart`),
+/// it runs SQL on its own connection: the SERVER changing its mind exactly between the poll and the start.
+struct Probe {
+    time: Arc<dyn tarantula_agent::vault::TimeSource + Send>,
+    jobs: OnceLock<JobSync>,
+    organization: String,
+    session_seen: AtomicBool,
+    inject: Mutex<Vec<String>>,
+    url: String,
+}
+
+impl tarantula_agent::vault::TimeSource for Probe {
+    fn now(&self) -> Option<tarantula_agent::trusted_time::TrustedTime> {
+        if let Some(jobs) = self.jobs.get()
+            && jobs.diagnostics_session_active(&self.organization)
+        {
+            self.session_seen.store(true, Ordering::SeqCst);
+        }
+        self.inject_after_the_poll();
+        self.time.now()
+    }
+}
+
+impl Probe {
+    fn inject_after_the_poll(&self) {
+        let statements = {
+            let held = self.inject.lock().unwrap();
+            if held.is_empty() {
+                return;
+            }
+            held.clone()
+        };
+        let (url, organization) = (self.url.clone(), self.organization.clone());
+        let ran = std::thread::spawn(move || {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(async {
+                    use sqlx::Connection;
+                    let mut connection = sqlx::PgConnection::connect(&url).await.unwrap();
+                    sqlx::query("SELECT set_config('tarantula.global_administrator','true',false)")
+                        .execute(&mut connection)
+                        .await
+                        .unwrap();
+                    let handed_out: i64 = sqlx::query_scalar("SELECT count(*) FROM tarantula.jobs WHERE organization_id=$1 AND kind='change.apply' AND state='dispatched'")
+                        .bind(&organization)
+                        .fetch_one(&mut connection)
+                        .await
+                        .unwrap();
+                    if handed_out == 0 {
+                        return false;
+                    }
+                    for statement in statements {
+                        sqlx::query(sqlx::AssertSqlSafe(statement.replace("{org}", &organization)))
+                            .execute(&mut connection)
+                            .await
+                            .expect("the injected statement");
+                    }
+                    true
+                })
+        })
+        .join()
+        .unwrap();
+        if ran {
+            self.inject.lock().unwrap().clear();
+        }
+    }
+}
+
+async fn change_agent(
+    world: &World,
+    sync_interval: Duration,
+) -> (Agent, Arc<Probe>, Arc<Mutex<Vec<u8>>>) {
+    let probe = Arc::new(Probe {
+        time: clock_at(0),
+        jobs: OnceLock::new(),
+        organization: world.org.clone(),
+        session_seen: AtomicBool::new(false),
+        inject: Mutex::new(Vec::new()),
+        url: env::var("TARANTULA_TEST_MIGRATION_DATABASE_URL").unwrap(),
+    });
+    let (logger, log) = Logger::memory();
+    let agent = agent_over_time(
+        world,
+        &[&world.org],
+        None,
+        Arc::clone(&probe) as Arc<dyn tarantula_agent::vault::TimeSource + Send>,
+        logger,
+        sync_interval,
+    )
+    .await;
+    assert!(probe.jobs.set(agent.jobs.clone()).is_ok());
+    (agent, probe, log)
+}
+
+/// The SQL of "the SERVER takes the lease back": a cancellation requested and the job cancelled.
+const CANCEL_REQUEST: &str = "UPDATE tarantula.jobs SET cancel_requested_at=clock_timestamp() WHERE organization_id='{org}' AND kind='change.apply' AND state IN ('dispatched','running')";
+const CANCEL_JOB: &str = "UPDATE tarantula.jobs SET state='cancelled',closed_reason='exe2_race',lease_holder=NULL,lease_expires_at=NULL,finished_at=clock_timestamp() WHERE organization_id='{org}' AND kind='change.apply' AND state IN ('dispatched','running')";
+
+async fn change_state(world: &World, change: &str) -> (String, Option<String>) {
+    sqlx::query_as("SELECT state,state_code FROM tarantula.changes WHERE id=$1")
+        .bind(change)
+        .fetch_one(&world.db.migration)
+        .await
+        .unwrap()
+}
+
+async fn intent(agent: &Agent, change: &str) -> Option<tarantula_agent::intent_log::Intent> {
+    intent_log::get(&agent.stores[0], change).await.unwrap()
+}
+
+/// Waits for the final intent of the change with its report (the executor runs in a task of its own).
+async fn final_intent(agent: &Agent, change: &str) -> tarantula_agent::intent_log::Intent {
+    for _ in 0..400 {
+        if let Some(intent) = intent(agent, change).await
+            && intent.state.is_final()
+            && intent.report.is_some()
+        {
+            return intent;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    panic!("the change {change} did not end");
+}
+
+fn logged(log: &Arc<Mutex<Vec<u8>>>, needle: &str) -> bool {
+    String::from_utf8_lossy(&log.lock().unwrap()).contains(needle)
+}
+
+/// A change with its device, its asset and its signed authorization, ready for a session.
+struct Setup {
+    lab: DeviceLab,
+    prepared: Prepared,
+    spec: AuthSpec,
+}
+
+async fn setup(
+    world: &World,
+    device: change_support::Shared,
+    offline_ok: bool,
+    adjust: impl FnOnce(&mut AuthSpec),
+) -> Setup {
+    let lab = change_support::lab(device).await;
+    let (asset, published) = change_asset(world, &world.org, &lab).await;
+    let prepared = prepared_change(world, &world.org, &asset, &published, offline_ok).await;
+    let spec = authorize_change(
+        world, &asset, &prepared, &published, &lab, offline_ok, adjust,
+    )
+    .await;
+    Setup {
+        lab,
+        prepared,
+        spec,
+    }
+}
+
+#[tokio::test]
+async fn a_change_runs_from_the_poll_to_the_receipt_and_the_server_takes_the_report_as_it_is() {
+    // Also the change whose authorization allows offline writing, started with a session: the SERVER's OK is what runs it.
+    for offline_ok in [false, true] {
+        let Some(world) = world(test_dispatch()).await else {
+            return;
+        };
+        let s = setup(&world, change_support::device(), offline_ok, |_| {}).await;
+        let (agent, probe, log) = change_agent(&world, Duration::from_secs(1)).await;
+        // Session 1: the package and the credential arrive, the change job is handed out, `JobStart` is answered OK
+        // and the write runs in its own task.
+        agent.sync(&world).await;
+        assert_eq!(
+            change_state(&world, &s.prepared.change).await.0,
+            "started",
+            "offline_ok={offline_ok}"
+        );
+        assert_eq!(job_state(&world, &s.prepared.job).await, "running");
+        let done = final_intent(&agent, &s.prepared.change).await;
+        assert_eq!(done.state, IntentState::Done);
+        let result = parse_report(done.report.as_deref().unwrap()).unwrap();
+        assert_eq!(result.outcome, Outcome::Applied);
+        assert!(
+            !result.offline,
+            "started with the SERVER's OK, not offline (offline_ok={offline_ok})"
+        );
+        assert_eq!(writes(&s.lab), 4);
+        assert!(s.lab.device.lock().unwrap().vlans.contains(&10));
+        // Session 2: the report is delivered; the SERVER takes `JobOutcome::Completed` with `applied` as one thing.
+        agent.sync(&world).await;
+        assert_eq!(
+            change_state(&world, &s.prepared.change).await.0,
+            "verifying"
+        );
+        assert_eq!(job_state(&world, &s.prepared.job).await, "completed");
+        assert_eq!(
+            intent(&agent, &s.prepared.change)
+                .await
+                .unwrap()
+                .report_state,
+            "receipted"
+        );
+        assert!(logged(&log, "change_reported"));
+        // The guard of the session is real: the clock was read while `drive` ran.
+        assert!(
+            probe.session_seen.load(Ordering::SeqCst),
+            "the scheduler's tick would see a session driving the organization"
+        );
+        assert!(!agent.jobs.diagnostics_session_active(&world.org));
+        // Nothing is written twice, in this process or in the next session.
+        agent.sync(&world).await;
+        assert_eq!(writes(&s.lab), 4);
+        assert_eq!(s.lab.connections.load(Ordering::SeqCst), 1);
+        world.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn a_refusal_before_the_start_closes_the_change_from_prepared_to_failed_and_nothing_is_written()
+ {
+    // (what is refused, the code of the report, the interval at which this AGENT synchronizes)
+    for (label, code, interval) in [
+        ("digest", "digest_mismatch", Duration::from_secs(1)),
+        // the lease of the SERVER is 60 s: an AGENT that synchronizes every 120 s would stop by itself before the first
+        // renewal (review M3): refused before anything is opened, as a collection fails with `sync_interval_exceeds_lease`
+        ("lease", "precondition_failed", Duration::from_secs(120)),
+    ] {
+        let Some(world) = world(test_dispatch()).await else {
+            return;
+        };
+        let s = setup(&world, change_support::device(), false, |spec| {
+            if label == "digest" {
+                spec.digest = [9; 32];
+            }
+        })
+        .await;
+        let (agent, _probe, log) = change_agent(&world, interval).await;
+        agent.sync(&world).await;
+        let refused = final_intent(&agent, &s.prepared.change).await;
+        assert_eq!(refused.state, IntentState::Refused, "{label}");
+        assert_eq!(refused.refusal_code.as_deref(), Some(code), "{label}");
+        let result = parse_report(refused.report.as_deref().unwrap()).unwrap();
+        assert_eq!(
+            (result.outcome, result.commands_attempted),
+            (Outcome::Refused, 0)
+        );
+        // `JobOutcome::Failed` with a `refused` report: the SERVER closes the prepared change and its job
+        assert_eq!(
+            change_state(&world, &s.prepared.change).await,
+            ("failed".to_owned(), Some(code.to_owned())),
+            "{label}"
+        );
+        assert_eq!(job_state(&world, &s.prepared.job).await, "failed");
+        assert_eq!(refused.report_state, "receipted", "{label}");
+        assert!(logged(&log, "change_refused"));
+        // not a socket, not a byte, and the authorization was not spent
+        assert_eq!(s.lab.connections.load(Ordering::SeqCst), 0, "{label}");
+        assert_eq!(writes(&s.lab), 0);
+        assert!(!intent_log::authorization_used(&agent.stores[0], &s.spec.id).await);
+        world.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn when_the_server_changes_its_mind_between_the_poll_and_the_start_nothing_is_written() {
+    // (what the SERVER does after handing the job out, the code the AGENT refuses with)
+    let cases: [(&str, Vec<&str>, &str); 2] = [
+        // a cancellation was requested: `JobStart` is answered `CancelRequested`
+        ("cancel_requested", vec![CANCEL_REQUEST], "revoked"),
+        // the job was cancelled: `JobStart` is answered `Stale` (the token is not the current one any more)
+        ("stale", vec![CANCEL_REQUEST, CANCEL_JOB], "revoked"),
+    ];
+    for (label, statements, code) in cases {
+        let Some(world) = world(test_dispatch()).await else {
+            return;
+        };
+        let s = setup(&world, change_support::device(), false, |_| {}).await;
+        let (agent, probe, log) = change_agent(&world, Duration::from_secs(1)).await;
+        probe
+            .inject
+            .lock()
+            .unwrap()
+            .extend(statements.iter().map(|sql| (*sql).to_owned()));
+        agent.sync(&world).await;
+        assert!(
+            probe.inject.lock().unwrap().is_empty(),
+            "the SERVER changed its mind between the poll and the start ({label})"
+        );
+        let refused = final_intent(&agent, &s.prepared.change).await;
+        assert_eq!(refused.state, IntentState::Refused, "{label}");
+        assert_eq!(refused.refusal_code.as_deref(), Some(code), "{label}");
+        assert_eq!(s.lab.connections.load(Ordering::SeqCst), 0, "{label}");
+        assert_eq!(writes(&s.lab), 0, "{label}");
+        assert_ne!(change_state(&world, &s.prepared.change).await.0, "started");
+        assert!(logged(&log, "change_refused"));
+        assert!(!logged(&log, "change_executed"), "{label}");
+        assert!(!intent_log::authorization_used(&agent.stores[0], &s.spec.id).await);
+        world.shutdown().await;
+    }
+}
+
+#[tokio::test]
+async fn the_lease_of_a_running_change_is_renewed_and_when_the_server_takes_it_back_the_write_stops_in_doubt()
+ {
+    let Some(world) = world(test_dispatch()).await else {
+        return;
+    };
+    // the device receives the first command and hangs: the write stays in the middle
+    let device = change_support::device();
+    device.lock().unwrap().knobs.hang_on_write = Some(0);
+    let s = setup(&world, device, false, |_| {}).await;
+    let (agent, _probe, _log) = change_agent(&world, Duration::from_secs(1)).await;
+    agent.sync(&world).await;
+    until("the device to receive the first command", 15, || async {
+        writes(&s.lab) >= 1
+    })
+    .await;
+    let lease = |world: &World| {
+        let (world, job) = (world.db.migration.clone(), s.prepared.job.clone());
+        async move {
+            sqlx::query_scalar::<_, f64>("SELECT extract(epoch from lease_expires_at)::float8 FROM tarantula.jobs WHERE id=$1")
+                .bind(job)
+                .fetch_one(&world)
+                .await
+                .unwrap()
+        }
+    };
+    let before = lease(&world).await;
+    tokio::time::sleep(Duration::from_millis(1_500)).await;
+    // Session 2 renews the lease of the running change (`JobProgress`, answered OK): the lease moved forward.
+    agent.sync(&world).await;
+    assert!(lease(&world).await > before, "the lease was renewed");
+    assert_eq!(
+        intent(&agent, &s.prepared.change).await.unwrap().state,
+        IntentState::Sending
+    );
+    // A cancellation is requested: `JobProgress` is answered `CancelRequested`, and NOTHING cancels a write that started.
+    sqlx::query(sqlx::AssertSqlSafe(
+        CANCEL_REQUEST.replace("{org}", &world.org),
+    ))
+    .execute(&world.db.migration)
+    .await
+    .unwrap();
+    agent.sync(&world).await;
+    assert_eq!(
+        intent(&agent, &s.prepared.change).await.unwrap().state,
+        IntentState::Sending,
+        "the write that started is not cancelled"
+    );
+    // The SERVER takes the lease back (the job is cancelled): `JobProgress` is answered `Stale`, the write stops
+    // where it stands and what left the equipment stays in doubt.
+    sqlx::query(sqlx::AssertSqlSafe(CANCEL_JOB.replace("{org}", &world.org)))
+        .execute(&world.db.migration)
+        .await
+        .unwrap();
+    agent.sync(&world).await;
+    let stopped = final_intent(&agent, &s.prepared.change).await;
+    assert_eq!(stopped.state, IntentState::Uncertain);
+    assert_eq!((stopped.commands_attempted, stopped.commands_acked), (1, 0));
+    // The result is not dropped: it is reported (late, of a job the SERVER closed another way) and the SERVER takes it.
+    agent.sync(&world).await;
+    assert_eq!(
+        intent(&agent, &s.prepared.change)
+            .await
+            .unwrap()
+            .report_state,
+        "receipted"
+    );
+    assert_eq!(writes(&s.lab), 1, "nothing was sent again");
+    world.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_late_report_of_an_uncertain_change_is_taken_by_the_server_that_already_made_it_uncertain()
+ {
+    // a short lease: the AGENT stops by itself at lease minus margin, and the SERVER finds the lease over
+    let dispatch = DispatchConfig {
+        lease_seconds: 4,
+        ..DispatchConfig::default()
+    };
+    let Some(world) = world(dispatch).await else {
+        return;
+    };
+    let device = change_support::device();
+    device.lock().unwrap().knobs.hang_on_write = Some(0);
+    let s = setup(&world, device, false, |_| {}).await;
+    let (agent, _probe, _log) = change_agent(&world, Duration::from_secs(1)).await;
+    agent.sync(&world).await;
+    assert_eq!(change_state(&world, &s.prepared.change).await.0, "started");
+    let stopped = final_intent(&agent, &s.prepared.change).await;
+    assert_eq!(stopped.state, IntentState::Uncertain, "the autofence");
+    // the SERVER, with no renewal, finds the lease over: the job and the change become uncertain
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    dispatch::sweep(&world.db.runtime, 100).await.unwrap();
+    tarantula_server::changes::advance(&world.db.runtime, &world.org, &s.prepared.change)
+        .await
+        .unwrap();
+    assert_eq!(job_state(&world, &s.prepared.job).await, "uncertain");
+    assert_eq!(
+        change_state(&world, &s.prepared.change).await.0,
+        "uncertain"
+    );
+    // the report of the AGENT (`JobOutcome::Uncertain` with an `uncertain` report) arrives late and is taken
+    agent.sync(&world).await;
+    assert_eq!(
+        intent(&agent, &s.prepared.change)
+            .await
+            .unwrap()
+            .report_state,
+        "receipted"
+    );
+    assert_eq!(
+        change_state(&world, &s.prepared.change).await.0,
+        "uncertain",
+        "an uncertain change stays so"
+    );
+    assert_eq!(writes(&s.lab), 1);
+    world.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_report_the_server_refuses_for_good_is_kept_declined_and_never_offered_again() {
+    let Some(world) = world(test_dispatch()).await else {
+        return;
+    };
+    let s = setup(&world, change_support::device(), false, |_| {}).await;
+    let (agent, _probe, log) = change_agent(&world, Duration::from_secs(1)).await;
+    agent.sync(&world).await;
+    let done = final_intent(&agent, &s.prepared.change).await;
+    assert_eq!(done.state, IntentState::Done);
+    // the report goes with a token that is not the lease's (as if another AGENT or an old lease were reporting)
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect_with(
+            sqlx::sqlite::SqliteConnectOptions::new()
+                .filename(agent.stores[0].directory().join("state.sqlite")),
+        )
+        .await
+        .unwrap();
+    sqlx::query("UPDATE change_intents SET fencing_token = fencing_token + 7 WHERE change_id=?1")
+        .bind(&s.prepared.change)
+        .execute(&pool)
+        .await
+        .unwrap();
+    agent.sync(&world).await;
+    let kept = intent(&agent, &s.prepared.change).await.unwrap();
+    assert_eq!(kept.report_state, "declined");
+    assert!(kept.report.is_some(), "the result is kept (DEC-025)");
+    assert!(logged(&log, "change_report_declined"));
+    // the SERVER did not take it: the change stays as the start left it
+    assert_eq!(change_state(&world, &s.prepared.change).await.0, "started");
+    // and it is not offered again
+    agent.sync(&world).await;
+    assert_eq!(
+        intent(&agent, &s.prepared.change)
+            .await
+            .unwrap()
+            .report_state,
+        "declined"
+    );
+    world.shutdown().await;
+}
+
+#[tokio::test]
+async fn the_server_takes_every_outcome_with_the_frame_that_goes_with_it() {
+    // (the line the device refuses, the state and code of the change at the SERVER)
+    for (fail_on, state, code) in [
+        ("vlan 10", "failed", "partial"),
+        ("configure terminal", "failed", "rejected"),
+    ] {
+        let Some(world) = world(test_dispatch()).await else {
+            return;
+        };
+        let device = change_support::device();
+        device.lock().unwrap().knobs.fail_on = Some(fail_on.to_owned());
+        let s = setup(&world, device, false, |_| {}).await;
+        let (agent, _probe, _log) = change_agent(&world, Duration::from_secs(1)).await;
+        agent.sync(&world).await;
+        let ended = final_intent(&agent, &s.prepared.change).await;
+        assert_eq!(ended.state, IntentState::Rejected, "{fail_on}");
+        agent.sync(&world).await;
+        assert_eq!(
+            change_state(&world, &s.prepared.change).await,
+            (state.to_owned(), Some(code.to_owned())),
+            "{fail_on}"
+        );
+        assert_eq!(job_state(&world, &s.prepared.job).await, "failed");
+        assert_eq!(
+            intent(&agent, &s.prepared.change)
+                .await
+                .unwrap()
+                .report_state,
+            "receipted"
+        );
+        world.shutdown().await;
+    }
 }
