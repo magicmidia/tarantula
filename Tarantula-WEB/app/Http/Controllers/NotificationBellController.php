@@ -34,17 +34,17 @@ class NotificationBellController extends Controller
             $query['unread'] = 'true';
         }
         $read = OpsRead::get($api, (string) $request->session()->get('server_token'), $this->base($organizationId).'?'.http_build_query($query));
-        $rows = $read['state'] === 'ready' ? OpsRead::rows($read['json']['data'] ?? null, self::ITEM) : null;
+        // `subject` fora da forma conhecida invalida a lista (estado `unavailable`): nunca vira "organização" por omissão.
+        $rows = $read['state'] === 'ready' ? OpsRead::rows($read['json']['data'] ?? null, self::ITEM, function (array $row): ?array {
+            $subject = OpsRead::pick($row['subject'], ['kind' => 's', 'id' => 's', 'label' => '?s']);
+
+            return $subject === null ? null : ['subject' => $subject, 'codes' => (object) array_filter(is_array($row['codes']) ? array_slice($row['codes'], 0, 16, true) : [], fn ($v, $k) => is_string($k) && is_scalar($v), ARRAY_FILTER_USE_BOTH)] + $row;
+        }) : null;
         if ($read['state'] === 'ready' && $rows === null) {
             $read['state'] = 'unavailable';
         }
-        $items = array_map(function (array $row): array {
-            $subject = OpsRead::pick($row['subject'], ['kind' => 's', 'id' => 's', 'label' => '?s']) ?? ['kind' => 'organization', 'id' => '', 'label' => null];
 
-            return ['subject' => $subject, 'codes' => (object) array_filter(is_array($row['codes']) ? array_slice($row['codes'], 0, 16, true) : [], fn ($v, $k) => is_string($k) && is_scalar($v), ARRAY_FILTER_USE_BOTH)] + $row;
-        }, $rows ?? []);
-
-        return $this->json(['state' => $read['state'], 'data' => $items], $read['state']);
+        return $this->json(['state' => $read['state'], 'data' => $rows ?? []], $read['state']);
     }
 
     public function read(Request $request, string $organizationId, string $notificationId, ServerApi $api): JsonResponse

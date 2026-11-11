@@ -119,12 +119,14 @@ const CODES: Record<string, string> = {
   change_closed: 'A mudança já terminou.',
   block_released: 'O bloqueio já foi liberado.',
   password_change_required: 'A sua conta precisa trocar a senha antes de continuar.',
+  artifact_storage_unavailable: 'O SERVER não tem armazenamento de artefatos configurado: nada foi gravado.',
+  artifact_corrupt: 'O conteúdo guardado não passou na verificação de integridade e não é servido: nada foi gravado.',
 };
 const STATUS: Record<number, string> = {
   400: 'O SERVER recusou os dados enviados.', 403: 'O SERVER não permitiu esta operação para a sua conta nesta organização (ou ela está suspensa). Nada foi alterado.',
   404: 'Não encontrado nesta organização (pode ter sido removido).', 409: 'O estado mudou ou a chave de operação foi reutilizada com outros dados. Recarregue e confira.',
   412: 'Outra pessoa alterou isto depois que você abriu. Nada foi sobrescrito: recarregue e revise.', 413: 'O conteúdo passa do limite aceito pelo SERVER.',
-  422: 'O SERVER recusou o pedido.', 428: 'O registro mudou: recarregue e tente de novo.', 429: 'Muitos pedidos em pouco tempo. Aguarde e tente de novo.', 503: 'O SERVER está indisponível para esta operação.',
+  422: 'O SERVER recusou o pedido.', 428: 'O registro mudou: recarregue e tente de novo.', 429: 'Muitos pedidos em pouco tempo. Aguarde e tente de novo.', 503: 'O SERVER recusou antes de gravar (serviço de apoio indisponível). Nada foi alterado.',
 };
 
 export type Failure = { ok: false; state: string; status?: number; code?: string | null; errors?: Record<string, string | number>; retry_after?: number | null; limit?: number | null };

@@ -8770,7 +8770,7 @@ components:
       type: object
       required: [selected, line, rule]
       properties:
-        selected: { type: boolean, description: Always false: the person chooses. }
+        selected: { type: boolean, description: 'Always false: the person chooses.' }
         line: { type: integer, minimum: 0, description: 'The line it comes from in the representation (in the compared text for a difference).' }
         rule:
           type: object

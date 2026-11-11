@@ -2,8 +2,10 @@
 
 namespace Tests\Feature;
 
+use App\Services\ServerApi;
 use Illuminate\Http\Client\ConnectionException;
 use Illuminate\Http\Client\Factory;
+use Illuminate\Http\Client\PendingRequest;
 use Illuminate\Http\Client\Request;
 use Illuminate\Support\Facades\Http;
 use Inertia\Testing\AssertableInertia as Assert;
@@ -244,6 +246,28 @@ class OpsScreensTest extends TestCase
         Http::assertNothingSent();
     }
 
+    public function test_retrying_a_silence_after_an_uncertain_result_sends_the_identical_body_with_the_same_key(): void
+    {
+        $url = '/organizations/org-1/alerts/al-1/silence';
+        $same = ['revision' => 4, 'hours' => 24, 'idempotency_key' => 'key-sil-0010'];
+        $this->fake(['*/alerts/al-1/silence' => Http::response([], 500)]);
+        $this->inertia('POST', $url, $same)->assertRedirect()->assertSessionHasErrors();
+        $first = $this->last('POST', '/alerts/al-1/silence');
+        // O retry sai tempo depois, com a mesma chave: o corpo precisa ser o mesmo (senão o SERVER responde 409 "chave reutilizada").
+        $this->travel(45)->seconds();
+        $this->fake(['*/alerts/al-1/silence' => Http::response($this->alert(['silenced_until_unix_seconds' => 1]))]);
+        $this->inertia('POST', $url, $same)->assertRedirect();
+        $retry = $this->last('POST', '/alerts/al-1/silence');
+        $this->assertSame($first->data(), $retry->data());
+        $this->assertSame($first->header('Idempotency-Key'), $retry->header('Idempotency-Key'));
+        // Controle positivo: outra chave (outro conteúdo) ou outra duração com a mesma chave calcula um fim novo, a partir de agora.
+        $this->travel(45)->seconds();
+        $this->inertia('POST', $url, ['idempotency_key' => 'key-sil-0011'] + $same)->assertRedirect();
+        $this->assertEqualsWithDelta(now()->getTimestamp() + 86400, $this->last('POST', '/alerts/al-1/silence')->data()['until_unix_seconds'], 5);
+        $this->inertia('POST', $url, ['hours' => 72] + $same)->assertRedirect();
+        $this->assertEqualsWithDelta(now()->getTimestamp() + 72 * 3600, $this->last('POST', '/alerts/al-1/silence')->data()['until_unix_seconds'], 5);
+    }
+
     public function test_the_server_ceiling_of_the_silence_comes_back_as_a_field_error_and_is_never_overridden(): void
     {
         $this->fake(['*/alerts/al-1/silence' => Http::response(['code' => 'validation_failed', 'errors' => ['until_unix_seconds' => 'out_of_range']], 400)]);
@@ -414,6 +438,35 @@ class OpsScreensTest extends TestCase
         Http::swap(new Factory);
         Http::fake();
         $this->inertia('POST', '/organizations/org-1/notification-channels', ['name' => 'x', 'enabled' => true, 'kind' => 'webhook', 'idempotency_key' => 'key-chn-0005'])->assertRedirect()->assertSessionHasErrors();
+        Http::assertNothingSent();
+    }
+
+    public function test_editing_a_webhook_without_a_new_url_reuses_the_servers_full_url_without_sending_it_to_the_browser(): void
+    {
+        $full = 'https://hooks.example.net'.self::SLACK_PATH;
+        $edit = ['name' => 'plantão', 'enabled' => false, 'kind' => 'webhook', 'format' => 'slack_text', 'credential_profile_id' => 'cred-n', 'revision' => 2, 'idempotency_key' => 'key-chn-0020'];
+        // URL omitida: a WEB relê o canal no SERVER e reaproveita o endereço inteiro (com o caminho); a resposta ao navegador não o leva.
+        $this->fake(['*/notification-channels/ch-1' => fn (Request $r) => $r->method() === 'GET' ? Http::response($this->channel(), 200, ['ETag' => '"2"']) : Http::response($this->channel(['revision' => 3]))]);
+        $response = $this->inertia('PUT', '/organizations/org-1/notification-channels/ch-1', $edit);
+        $response->assertRedirect();
+        $this->assertSame($full, $this->last('PUT', '/notification-channels/ch-1')->data()['webhook']['url']);
+        $this->assertStringNotContainsString(self::SLACK_PATH, json_encode(session()->all()).$response->getContent());
+        // Controle positivo: com URL nova a WEB a usa e não consulta o canal.
+        $this->fake(['*/notification-channels/ch-1' => Http::response($this->channel(['revision' => 3]))]);
+        $this->inertia('PUT', '/organizations/org-1/notification-channels/ch-1', $edit + ['url' => 'https://novo.example.net'])->assertRedirect();
+        $this->assertSame('https://novo.example.net', $this->last('PUT', '/notification-channels/ch-1')->data()['webhook']['url']);
+        Http::assertNotSent(fn (Request $r) => $r->method() === 'GET');
+        // Se o SERVER não devolve o endereço (falha ou canal de e-mail), a WEB exige o endereço com texto claro e NÃO envia o PUT.
+        foreach ([Http::response([], 503), Http::response($this->channel(['kind' => 'email', 'webhook' => null, 'email' => ['to' => ['a@example.net']]]))] as $answer) {
+            $this->fake(['*/notification-channels/ch-1' => fn (Request $r) => $r->method() === 'GET' ? $answer : Http::response($this->channel())]);
+            $this->inertia('PUT', '/organizations/org-1/notification-channels/ch-1', $edit)->assertRedirect()->assertSessionHasErrors('url');
+            $this->assertStringContainsString('informe o endereço completo', $this->errors()['url']);
+            Http::assertNotSent(fn (Request $r) => $r->method() === 'PUT');
+        }
+        // Criar continua exigindo o endereço.
+        Http::swap(new Factory);
+        Http::fake();
+        $this->inertia('POST', '/organizations/org-1/notification-channels', ['name' => 'x', 'enabled' => true, 'kind' => 'webhook', 'format' => 'generic', 'credential_profile_id' => 'cred-n', 'idempotency_key' => 'key-chn-0021'])->assertRedirect()->assertSessionHasErrors('url');
         Http::assertNothingSent();
     }
 
@@ -641,6 +694,44 @@ class OpsScreensTest extends TestCase
         Http::assertNothingSent();
     }
 
+    // ================================================================ forma inesperada nunca vira confiança (revisão do Sênior, achado 8)
+
+    public function test_an_unexpected_alert_or_bell_subject_makes_the_list_unavailable_never_the_organization(): void
+    {
+        $bad = ['kind' => ['agent'], 'id' => 'x'];
+        $this->fake(['*/organizations/org-1/alerts?*' => Http::response(['data' => [$this->alert(['subject' => $bad])], 'next_cursor' => null, 'counts' => $this->counts()])]);
+        $this->authed()->get('/organizations/org-1/alerts')->assertInertia(fn (Assert $page) => $page->where('page.state', 'unavailable')->where('page.data', []));
+        $this->fake(['*/organizations/org-1/alerts/al-1' => Http::response($this->alert(['subject' => $bad, 'events' => []]))]);
+        $this->authed()->get('/organizations/org-1/alerts/al-1')->assertInertia(fn (Assert $page) => $page->where('state', 'unavailable')->where('alert', null));
+        $item = ['id' => 'n1', 'kind' => 'alert.opened', 'code' => 'agent_offline', 'severity' => 'critical', 'alert_id' => 'al-1', 'subject' => 'texto', 'codes' => [], 'created_at_unix_seconds' => 1, 'read' => false];
+        $this->fake(['*/notifications?*' => Http::response(['data' => [$item], 'next_cursor' => null])]);
+        $this->authed()->getJson('/organizations/org-1/bell/items')->assertOk()->assertJson(['state' => 'unavailable', 'data' => []]);
+        // Controle positivo: o mesmo item com o `subject` na forma conhecida passa.
+        $this->fake(['*/notifications?*' => Http::response(['data' => [['subject' => ['kind' => 'agent', 'id' => 'a', 'label' => null]] + $item], 'next_cursor' => null])]);
+        $this->authed()->getJson('/organizations/org-1/bell/items')->assertOk()->assertJson(['state' => 'ready', 'data' => [['subject' => ['kind' => 'agent', 'id' => 'a']]]]);
+    }
+
+    public function test_nested_lists_of_rules_and_windows_are_reduced_or_the_list_is_unavailable(): void
+    {
+        $rule = ['id' => 'r-1', 'name' => 'críticos', 'channel_ids' => ['ch-1'], 'alert_types' => 'all', 'min_severity' => 'critical', 'mode' => 'immediate', 'enabled' => true, 'revision' => 1];
+        $window = ['id' => 'w-1', 'name' => 'noite', 'state' => 'active', 'enabled' => true, 'revision' => 2, 'scope' => ['kind' => 'sites', 'values' => ['site-1']], 'cron' => '0 2 * * *', 'time_zone' => 'UTC', 'duration_minutes' => 120];
+        // Controle positivo: formas conhecidas passam, e o que sobra no objeto do escopo é descartado.
+        $this->fake(['*/organizations/org-1/notification-rules*' => Http::response(['data' => [['alert_types' => ['agent_offline']] + $rule], 'next_cursor' => null]),
+            '*/organizations/org-1/change-windows*' => Http::response(['data' => [['scope' => ['kind' => 'sites', 'values' => ['site-1'], 'extra' => ['<b>x</b>']]] + $window], 'next_cursor' => null])]);
+        $this->authed()->get('/organizations/org-1/settings/notifications')->assertInertia(fn (Assert $page) => $page->where('rules.state', 'ready')->where('rules.data.0.alert_types', ['agent_offline'])->where('rules.data.0.channel_ids', ['ch-1']));
+        $this->authed()->get('/organizations/org-1/schedules?tab=janelas')->assertInertia(fn (Assert $page) => $page->where('list.state', 'ready')->where('list.data.0.scope', ['kind' => 'sites', 'values' => ['site-1']]));
+        foreach ([
+            ['channel_ids' => [['ch-1']]], ['channel_ids' => 'ch-1'], ['alert_types' => 'qualquer'], ['alert_types' => [['x']]], ['alert_types' => [7]],
+        ] as $bad) {
+            $this->fake(['*/organizations/org-1/notification-rules*' => Http::response(['data' => [$bad + $rule], 'next_cursor' => null])]);
+            $this->authed()->get('/organizations/org-1/settings/notifications')->assertInertia(fn (Assert $page) => $page->where('rules.state', 'unavailable')->where('rules.data', []));
+        }
+        foreach ([['scope' => ['kind' => 'sites', 'values' => [['x']]]], ['scope' => ['kind' => 'sites', 'values' => 'site-1']], ['scope' => ['kind' => ['all']]], ['scope' => ['kind' => 'desconhecido']]] as $bad) {
+            $this->fake(['*/organizations/org-1/change-windows*' => Http::response(['data' => [$bad + $window], 'next_cursor' => null])]);
+            $this->authed()->get('/organizations/org-1/schedules?tab=janelas')->assertInertia(fn (Assert $page) => $page->where('list.state', 'unavailable')->where('list.data', []));
+        }
+    }
+
     // ================================================================ Logs do AGENT e relatório
 
     private const AGENT = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa';
@@ -659,7 +750,7 @@ class OpsScreensTest extends TestCase
     public function test_the_logs_screen_lists_agents_filters_and_shows_what_was_not_kept(): void
     {
         $this->fake($this->agentsAnswer() + ['*/agents/'.self::AGENT.'/logs?*' => Http::response($this->logPage())]);
-        $this->authed()->get('/organizations/org-1/agent-logs?level=error&component=collector&period=24h&code=collect_failed')->assertOk()->assertInertia(fn (Assert $page) => $page
+        $this->authed()->get('/organizations/org-1/agent-logs?agent='.self::AGENT.'&level=error&component=collector&period=24h&code=collect_failed')->assertOk()->assertInertia(fn (Assert $page) => $page
             ->component('Alerts/Logs')->where('selected', self::AGENT)->where('agents.data.0.label', 'worker-01')->where('logs.state', 'ready')->where('logs.cursor', 'cur-1')
             ->where('logs.counters.dropped', 4)->where('logs.counters.evicted', 2)->where('logs.data.0.fields', ['asset' => 'as-1']));
         $url = $this->last('GET', '/logs')->url();
@@ -671,14 +762,28 @@ class OpsScreensTest extends TestCase
     public function test_a_reader_is_denied_the_logs_and_a_failure_is_never_an_empty_log(): void
     {
         $this->fake($this->agentsAnswer() + ['*/agents/'.self::AGENT.'/logs?*' => Http::response([], 403)]);
-        $this->authed()->get('/organizations/org-1/agent-logs')->assertInertia(fn (Assert $page) => $page->where('logs.state', 'forbidden')->where('logs.data', []));
+        $this->authed()->get('/organizations/org-1/agent-logs?agent='.self::AGENT)->assertInertia(fn (Assert $page) => $page->where('logs.state', 'forbidden')->where('logs.data', []));
         $this->fake($this->agentsAnswer() + ['*/agents/'.self::AGENT.'/logs?*' => Http::response([], 503)]);
-        $this->authed()->get('/organizations/org-1/agent-logs')->assertInertia(fn (Assert $page) => $page->where('logs.state', 'unavailable'));
+        $this->authed()->get('/organizations/org-1/agent-logs?agent='.self::AGENT)->assertInertia(fn (Assert $page) => $page->where('logs.state', 'unavailable'));
         $this->fake(['*/organizations/org-1/agents?limit=100' => Http::response([], 403)]);
         $this->authed()->get('/organizations/org-1/agent-logs')->assertInertia(fn (Assert $page) => $page->where('agents.state', 'forbidden')->where('selected', null));
-        // O AGENT escolhido na URL só vale se estiver na lista da organização.
-        $this->fake($this->agentsAnswer() + ['*/agents/'.self::AGENT.'/logs?*' => Http::response($this->logPage())]);
-        $this->authed()->get('/organizations/org-1/agent-logs?agent=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')->assertInertia(fn (Assert $page) => $page->where('selected', self::AGENT));
+    }
+
+    public function test_opening_the_logs_page_reads_no_log_until_an_agent_is_chosen_and_never_swaps_the_chosen_one(): void
+    {
+        $other = 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb';
+        $this->fake($this->agentsAnswer() + ['*/agents/'.self::AGENT.'/logs?*' => Http::response($this->logPage()), '*/agents/'.$other.'/logs?*' => Http::response([], 404)]);
+        // Sem `agent`: a lista de AGENTs aparece, nenhum log é lido (a leitura é auditada pelo SERVER) e nenhum AGENT é escolhido por conta própria.
+        $this->authed()->get('/organizations/org-1/agent-logs')->assertInertia(fn (Assert $page) => $page->where('selected', null)->where('logs.state', 'idle')->where('logs.data', [])->where('agents.data.0.id', self::AGENT));
+        Http::assertNotSent(fn (Request $r) => str_contains($r->url(), '/logs'));
+        // Controle positivo: escolhido explicitamente, o log é lido.
+        $this->authed()->get('/organizations/org-1/agent-logs?agent='.self::AGENT)->assertInertia(fn (Assert $page) => $page->where('selected', self::AGENT)->where('logs.state', 'ready'));
+        $this->assertStringContainsString('/agents/'.self::AGENT.'/logs?', $this->last('GET', '/logs')->url());
+        // Um id hex fora da lista (limite de 100 por página) vale como foi pedido: o SERVER responde (aqui 404), e o log do primeiro AGENT nunca aparece no lugar.
+        $this->authed()->get('/organizations/org-1/agent-logs?agent='.$other)->assertInertia(fn (Assert $page) => $page->where('selected', $other)->where('logs.state', 'not_found')->where('logs.data', []));
+        $this->assertStringContainsString('/agents/'.$other.'/logs?', $this->last('GET', '/logs')->url());
+        // Id que não é hexadecimal de 32 caracteres não chega ao SERVER nem escolhe AGENT.
+        $this->authed()->get('/organizations/org-1/agent-logs?agent=../x')->assertInertia(fn (Assert $page) => $page->where('selected', null));
     }
 
     public function test_the_live_poll_continues_from_the_cursor_and_starts_from_now_only_without_one(): void
@@ -758,6 +863,40 @@ class OpsScreensTest extends TestCase
         $this->fake(['*/problem-reports/pr-1/download' => Http::response([], 404)]);
         $this->authed()->get('/organizations/org-1/problem-reports/pr-1/download')->assertRedirect();
         $this->assertStringContainsString('24 horas', session('logDownloadError'));
+    }
+
+    public function test_the_downloads_use_the_long_timeout_and_a_server_failure_is_not_told_as_an_expired_report(): void
+    {
+        // Espião: registra o `slow` de cada chamada (o log baixa até 10 MiB; o timeout curto de 5 s cortaria o arquivo).
+        $spy = new class extends ServerApi
+        {
+            /** @var list<array{string,bool}> */
+            public array $calls = [];
+
+            public function request(?string $token = null, bool $slow = false): PendingRequest
+            {
+                $this->calls[] = [$token ?? '', $slow];
+
+                return parent::request($token, $slow);
+            }
+        };
+        $this->app->scoped(ServerApi::class, fn () => $spy);
+        $this->fake(['*/agents/'.self::AGENT.'/logs/download*' => Http::response("{\"id\":\"l1\"}\n", 200), '*/problem-reports/pr-1/download' => Http::response('{"schema":"tarantula.problem-report/v1"}', 200)]);
+        $this->authed()->get('/organizations/org-1/agents/'.self::AGENT.'/logs/download')->assertOk();
+        $this->authed()->get('/organizations/org-1/problem-reports/pr-1/download')->assertOk();
+        $downloads = array_values(array_filter($spy->calls, fn (array $call): bool => $call[1]));
+        $this->assertCount(2, $downloads, 'os dois downloads pedem o timeout longo');
+        // O 404 do relatório é "expirou ou não é seu"; 503 e 5xx não (o relatório pode estar válido), nem 403.
+        $this->fake(['*/problem-reports/pr-1/download' => Http::response([], 503)]);
+        $this->authed()->get('/organizations/org-1/problem-reports/pr-1/download')->assertRedirect();
+        $this->assertStringNotContainsString('não está mais disponível', session('logDownloadError'));
+        $this->assertStringContainsString('Tente de novo', session('logDownloadError'));
+        $this->fake(['*/problem-reports/pr-1/download' => Http::response([], 403)]);
+        $this->authed()->get('/organizations/org-1/problem-reports/pr-1/download')->assertRedirect();
+        $this->assertStringContainsString('não pode', session('logDownloadError'));
+        $this->fake(['*/agents/'.self::AGENT.'/logs/download*' => Http::response([], 503)]);
+        $this->authed()->get('/organizations/org-1/agents/'.self::AGENT.'/logs/download')->assertRedirect();
+        $this->assertStringContainsString('Tente de novo', session('logDownloadError'));
     }
 
     #[DataProvider('roles')]

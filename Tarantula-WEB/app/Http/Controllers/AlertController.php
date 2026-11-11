@@ -59,13 +59,13 @@ class AlertController extends Controller
         }
         $page = ['state' => $read['state'], 'data' => [], 'nextCursor' => null, 'counts' => null, 'retryAfter' => $read['retryAfter']];
         if ($read['state'] === 'ready') {
-            $rows = OpsRead::rows($read['json']['data'] ?? null, self::ALERT);
+            $rows = OpsRead::rows($read['json']['data'] ?? null, self::ALERT, $this->alert(...));
             $counts = $this->counts($read['json']['counts'] ?? null);
             if ($rows === null || $counts === null) {
                 $page['state'] = 'unavailable';
             } else {
                 $next = $read['json']['next_cursor'] ?? null;
-                $page = ['state' => 'ready', 'data' => array_map($this->alert(...), $rows), 'nextCursor' => is_string($next) && $next !== '' ? $next : null, 'counts' => $counts, 'retryAfter' => null];
+                $page = ['state' => 'ready', 'data' => $rows, 'nextCursor' => is_string($next) && $next !== '' ? $next : null, 'counts' => $counts, 'retryAfter' => null];
             }
         }
         if ($page['state'] === 'not_found') {
@@ -89,11 +89,12 @@ class AlertController extends Controller
         if ($state === 'ready') {
             $alert = OpsRead::pick($read['json'], self::ALERT + ['events' => 'a']);
             $events = $alert === null ? null : OpsRead::rows($alert['events'], ['id' => 'i', 'event' => 's', 'actor_user_id' => '?s', 'detail' => '?a', 'at_unix_seconds' => 'i']);
-            if ($alert === null || $events === null) {
+            $shown = $alert === null ? null : $this->alert($alert);
+            if ($shown === null || $events === null) {
                 $state = 'unavailable';
                 $alert = null;
             } else {
-                $alert = $this->alert($alert) + ['events' => array_map(fn (array $e): array => ['detail' => $this->scalars($e['detail'] ?? [])] + $e, $events)];
+                $alert = $shown + ['events' => array_map(fn (array $e): array => ['detail' => $this->scalars($e['detail'] ?? [])] + $e, $events)];
             }
         }
 
@@ -114,9 +115,28 @@ class AlertController extends Controller
     {
         $input = $request->validate(['revision' => ['required', 'integer', 'min:1'], 'hours' => ['required', 'integer', 'in:'.implode(',', self::SILENCE_HOURS)],
             'idempotency_key' => self::idempotencyKeyRules()]);
-        $response = $this->transition($request, $api, $organizationId, $alertId, 'silence', ['until_unix_seconds' => time() + (int) $input['hours'] * 3600], $input);
+        $response = $this->transition($request, $api, $organizationId, $alertId, 'silence', ['until_unix_seconds' => $this->silenceUntil($request, $input['idempotency_key'], (int) $input['hours'])], $input);
 
         return $response instanceof RedirectResponse ? $response : back()->with('success', 'Alerta silenciado no SERVER: só as notificações param; o alerta continua na lista e se resolve sozinho se a condição passar.');
+    }
+
+    /**
+     * Fim do silêncio = agora + horas pelo relógio da WEB, FIXADO por chave de idempotência: repetir depois de um resultado incerto manda a
+     * mesma chave com o corpo idêntico (senão o SERVER responde 409 "chave reutilizada com outros dados"). A fixação vale só para a mesma
+     * duração e enquanto ainda restar mais de 1 min; fora disso nasce um fim novo, a partir de agora.
+     */
+    private function silenceUntil(Request $request, string $key, int $hours): int
+    {
+        $pins = (array) $request->session()->get('silence_pins', []);
+        $pin = $pins[$key] ?? null;
+        if (is_array($pin) && ($pin['hours'] ?? null) === $hours && is_int($pin['until'] ?? null) && $pin['until'] > now()->getTimestamp() + 60) {
+            return $pin['until'];
+        }
+        $until = now()->getTimestamp() + $hours * 3600;
+        $pins[$key] = ['hours' => $hours, 'until' => $until];
+        $request->session()->put('silence_pins', array_slice($pins, -8, null, true));
+
+        return $until;
     }
 
     public function resolve(Request $request, string $organizationId, string $alertId, ServerApi $api): RedirectResponse
@@ -209,10 +229,17 @@ class AlertController extends Controller
         ]);
     }
 
-    /** @param array<string,mixed> $alert */
-    private function alert(array $alert): array
+    /**
+     * Alerta reduzido; `subject` fora da forma conhecida invalida o item (null): nunca vira "organização" por omissão.
+     *
+     * @param  array<string,mixed>  $alert
+     */
+    private function alert(array $alert): ?array
     {
-        $subject = OpsRead::pick($alert['subject'], ['kind' => 's', 'id' => 's', 'hostname' => '?s']) ?? ['kind' => 'organization', 'id' => '', 'hostname' => null];
+        $subject = OpsRead::pick($alert['subject'], ['kind' => 's', 'id' => 's', 'hostname' => '?s']);
+        if ($subject === null) {
+            return null;
+        }
 
         return ['subject' => $subject, 'detail' => $this->scalars($alert['detail'] ?? [])] + array_diff_key($alert, ['events' => 1]);
     }

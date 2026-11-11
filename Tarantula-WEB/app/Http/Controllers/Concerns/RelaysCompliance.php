@@ -10,11 +10,15 @@ use Illuminate\Http\Request;
  * Chamada ao SERVER das telas de Conformidade que respondem JSON ao navegador (04-T13): simulação, candidatos de regras, prévia/confirmação
  * de mudanças, rascunho do assistente. O PHP só repassa: a decisão (capacidade, TOTP, estado, expiração) é do SERVER e volta como
  * `{ok:false, state:'refused', status, code, ...}`; a tela traduz o código e um código novo aparece com o próprio código, nunca some.
- * Falha de transporte ou 5xx numa mutação é INCERTA (`uncertain`): o SERVER pode ter aplicado, e a tela nunca diz "não foi feito".
+ * Falha de transporte ou 5xx numa mutação é INCERTA (`uncertain`): o SERVER pode ter aplicado, e a tela nunca diz "não foi feito". Isso inclui
+ * 503 `database_unavailable` (pode ser falha no COMMIT); só os códigos de {@see self::NOTHING_WRITTEN_503} (lista fechada) são recusa definitiva.
  * Nada do corpo (que pode levar o TOTP) é registrado ou devolvido. 401 derruba a sessão como nas demais telas.
  */
 trait RelaysCompliance
 {
+    /** 503 que o contrato documenta como "nada foi gravado" (armazenamento de artefatos ausente ou íntegro-falho, lido antes de qualquer escrita). */
+    private const NOTHING_WRITTEN_503 = ['artifact_storage_unavailable', 'artifact_corrupt'];
+
     /**
      * @param  array<string,mixed>|null  $body
      * @param  array<string,string>  $headers
@@ -35,7 +39,7 @@ trait RelaysCompliance
             return response()->json(['ok' => false, 'state' => 'unauthorized'], 401, $no);
         }
         $code = $this->safeCode($response->json('code'));
-        if ($response->serverError() && ($code === null || $response->status() !== 503)) {
+        if ($response->serverError() && ! ($response->status() === 503 && in_array($code, self::NOTHING_WRITTEN_503, true))) {
             return response()->json(['ok' => false, 'state' => $mutation ? 'uncertain' : 'unavailable'], 200, $no);
         }
         if (! $response->successful()) {

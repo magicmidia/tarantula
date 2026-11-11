@@ -92,10 +92,13 @@ final class OpsRead
     }
 
     /**
+     * `$reduce` reduz o item já filtrado aos campos conhecidos (listas e objetos aninhados); devolver null invalida a lista inteira.
+     *
      * @param  array<string,string>  $spec
+     * @param  (callable(array<string,mixed>):(array<string,mixed>|null))|null  $reduce
      * @return list<array<string,mixed>>|null
      */
-    public static function rows(mixed $data, array $spec): ?array
+    public static function rows(mixed $data, array $spec, ?callable $reduce = null): ?array
     {
         if (! is_array($data)) {
             return null;
@@ -103,6 +106,7 @@ final class OpsRead
         $rows = [];
         foreach ($data as $item) {
             $row = self::pick($item, $spec);
+            $row = $row === null || $reduce === null ? $row : $reduce($row);
             if ($row === null) {
                 return null;
             }
@@ -110,6 +114,26 @@ final class OpsRead
         }
 
         return $rows;
+    }
+
+    /**
+     * Lista (sem chaves) só de textos curtos: ids, tipos, etiquetas. Fora disso (aninhado, número, texto longo, lista grande demais) devolve
+     * null e o chamador trata o item como forma inesperada, nunca como confiável.
+     *
+     * @return list<string>|null
+     */
+    public static function strings(mixed $value, int $max, int $length = 64): ?array
+    {
+        if (! is_array($value) || ! array_is_list($value) || count($value) > $max) {
+            return null;
+        }
+        foreach ($value as $item) {
+            if (! is_string($item) || mb_strlen($item) > $length) {
+                return null;
+            }
+        }
+
+        return $value;
     }
 
     /** Valor de `cursor` aceito da URL: texto curto sem controle (o SERVER decide se é válido). */

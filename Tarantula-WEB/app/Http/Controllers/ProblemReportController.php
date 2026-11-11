@@ -57,7 +57,7 @@ class ProblemReportController extends Controller
     public function download(Request $request, string $organizationId, string $reportId, ServerApi $api): HttpResponse|RedirectResponse
     {
         try {
-            $response = $api->request((string) $request->session()->get('server_token'))->get('/api/v1/organizations/'.rawurlencode($organizationId).'/problem-reports/'.rawurlencode($reportId).'/download');
+            $response = $api->request((string) $request->session()->get('server_token'), slow: true)->get('/api/v1/organizations/'.rawurlencode($organizationId).'/problem-reports/'.rawurlencode($reportId).'/download');
         } catch (\Throwable) {
             return back()->with('logDownloadError', 'Não foi possível baixar o relatório: o SERVER não respondeu.');
         }
@@ -65,7 +65,11 @@ class ProblemReportController extends Controller
             return $this->expired($request);
         }
         if (! $response->successful()) {
-            return back()->with('logDownloadError', 'O relatório não está mais disponível (vale 24 horas) ou não é seu.');
+            return back()->with('logDownloadError', match (true) {
+                $response->status() === 404 => 'O relatório não está mais disponível (vale 24 horas) ou não é seu.',
+                $response->status() === 403 => 'Sua conta não pode baixar este relatório.',
+                default => 'O SERVER não conseguiu entregar o relatório agora. Tente de novo: ele continua valendo por 24 horas.',
+            });
         }
 
         return response($response->body(), 200, [
