@@ -382,6 +382,28 @@ pub fn admit(
     })
 }
 
+/// The scope of a port check (05-T4): the package entry must exist, be `enabled` and have the revision the check
+/// was authorized on. Returns the gate of that scope.
+pub fn scope_of_package(
+    entry: Option<&DiscoveryScopeEntry>,
+    revision: u64,
+    policy: &ScopePolicy,
+) -> Result<Scope, Refusal> {
+    let entry = entry.ok_or(Refusal::ScopeNotInPackage)?;
+    match entry.state.as_str() {
+        "enabled" => {}
+        "disabled" => return Err(Refusal::ScopeDisabled),
+        _ => return Err(Refusal::ScopeNotInPackage),
+    }
+    check_scope_entry(entry).map_err(|_| Refusal::OutOfScope)?;
+    match entry.revision.cmp(&revision) {
+        std::cmp::Ordering::Less => return Err(Refusal::PackageOlder),
+        std::cmp::Ordering::Greater => return Err(Refusal::ScopeChanged),
+        std::cmp::Ordering::Equal => {}
+    }
+    Scope::from_entry(entry, policy)
+}
+
 // ---------------------------------------------------------------------------------------------
 // Window (DEC-036: judged by PROVEN time; unproven does not start and does not renew)
 // ---------------------------------------------------------------------------------------------

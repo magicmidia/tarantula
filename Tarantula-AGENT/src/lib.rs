@@ -18,6 +18,7 @@ pub mod log;
 pub mod log_shipper;
 pub mod nts_time;
 pub mod package;
+pub mod port_check;
 pub mod renewal;
 pub mod runtime;
 pub mod schedule;

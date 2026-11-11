@@ -39,7 +39,7 @@ use crate::{
     package::{PackageVerifier, accept, key_id_of},
     protocol::{
         AssetAssignment, JobAssignment, JobOffer, JobReply, OperationPackage, OperationPackageBody,
-        agent_session_client::AgentSessionClient,
+        PortCheckAssignment, agent_session_client::AgentSessionClient,
     },
     spool::{OrganizationId, OrganizationStore},
     trusted_time::{TimeEvidence, TrustedTime, TrustedTimeGuard},
@@ -993,5 +993,244 @@ async fn a_scope_that_lists_a_credential_the_server_will_not_deliver_refuses_ins
     world.poll("org-a").await;
     assert_eq!(world.starts(), 1);
     world.wait_for("org-a", "tcp-only", "collected").await;
+    assert!(target.connections().await >= 1);
+}
+
+// ---------------------------------------------------------------------------------------------
+// 05-T4: `port.check` (the same harness: signed package, scripted SERVER, listeners of control)
+// ---------------------------------------------------------------------------------------------
+
+fn port_job(id: &str, mode: &str, ip: &str, ports: &[u32]) -> JobAssignment {
+    JobAssignment {
+        job_id: id.to_owned(),
+        attempt: 1,
+        fencing_token: 5,
+        lease_seconds: 120,
+        authorized_until_unix_seconds: NOW + 3_600,
+        kind: "port.check".to_owned(),
+        port_check: Some(PortCheckAssignment {
+            check_id: format!("check-{id}"),
+            mode: mode.to_owned(),
+            scope_id: "scope-1".to_owned(),
+            scope_revision: 3,
+            asset_id: if mode == "asset" {
+                "asset-1".to_owned()
+            } else {
+                String::new()
+            },
+            ip: ip.to_owned(),
+            ports: ports.to_vec(),
+        }),
+        ..Default::default()
+    }
+}
+
+fn asset(address: &str) -> AssetAssignment {
+    AssetAssignment {
+        asset_id: "asset-1".to_owned(),
+        management_address: address.to_owned(),
+        ..Default::default()
+    }
+}
+
+/// The port results of a closing: `(port, state)` in the order asked.
+fn port_results(report: &[u8]) -> Vec<(u64, String)> {
+    let body = report
+        .strip_prefix(tarantula_contracts::port_check::REPORT_PREFIX)
+        .expect("the report carries its prefix");
+    let json: serde_json::Value = serde_json::from_slice(body).unwrap();
+    json["results"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            (
+                item["port"].as_u64().unwrap(),
+                item["state"].as_str().unwrap().to_owned(),
+            )
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn a_port_check_inside_the_scope_reports_each_port_in_the_order_asked() {
+    let open = control().await;
+    let closed = {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let mut world = new_world(vec![("org-a", Some(vec![scope("scope-1", 3, &[], 50)]))]).await;
+    world.offer(
+        "org-a",
+        vec![port_job(
+            "p1",
+            "scope",
+            "127.0.0.1",
+            &[u32::from(open.port), u32::from(closed)],
+        )],
+    );
+    world.poll("org-a").await;
+    assert_eq!(world.starts(), 1);
+    let closing = world
+        .finishes()
+        .into_iter()
+        .find(|(job, ..)| job == "p1")
+        .expect("closed inline");
+    assert_eq!(
+        (closing.1, closing.2.as_str()),
+        (JobOutcome::Completed as i32, "checked")
+    );
+    assert_eq!(
+        port_results(&closing.3),
+        [
+            (u64::from(open.port), "open".to_owned()),
+            (u64::from(closed), "closed".to_owned())
+        ]
+    );
+    assert!(open.connections().await >= 1);
+    assert!(
+        local_runs(&world.org("org-a").store).await.is_empty(),
+        "nothing is kept locally"
+    );
+}
+
+#[tokio::test]
+async fn a_forged_port_check_is_refused_with_zero_connections_in_both_forms() {
+    let target = control().await;
+    let port = u32::from(target.port);
+    let mut world = new_world(vec![("org-a", Some(vec![scope("scope-1", 3, &[], 50)]))]).await;
+    // The package approves 127.0.0.1 for asset-1 (inside the scope) and nothing else.
+    install_with(
+        &world.org("org-a").store,
+        vec![scope("scope-1", 3, &[], 50)],
+        vec![asset("127.0.0.1")],
+        2,
+    )
+    .await;
+    let mut cases: Vec<(&str, JobAssignment, &str)> = vec![
+        (
+            "scope-outside",
+            port_job("scope-outside", "scope", "127.0.1.1", &[port]),
+            "agent_out_of_scope",
+        ),
+        (
+            "scope-metadata",
+            port_job("scope-metadata", "scope", "169.254.169.254", &[port]),
+            "agent_out_of_scope",
+        ),
+        (
+            "scope-cloud",
+            port_job("scope-cloud", "scope", "100.100.100.200", &[port]),
+            "agent_out_of_scope",
+        ),
+        (
+            "scope-multicast",
+            port_job("scope-multicast", "scope", "224.0.0.1", &[port]),
+            "agent_out_of_scope",
+        ),
+        (
+            "asset-other-address",
+            port_job("asset-other-address", "asset", "127.0.0.9", &[port]),
+            "agent_out_of_scope",
+        ),
+        (
+            "asset-outside-scope",
+            port_job("asset-outside-scope", "asset", "127.0.1.1", &[port]),
+            "agent_out_of_scope",
+        ),
+        (
+            "too-many",
+            port_job(
+                "too-many",
+                "scope",
+                "127.0.0.1",
+                &(1..=17).collect::<Vec<u32>>(),
+            ),
+            "agent_out_of_scope",
+        ),
+    ];
+    let mut moved = port_job("scope-moved", "scope", "127.0.0.1", &[port]);
+    moved.port_check.as_mut().unwrap().scope_revision = 2;
+    cases.push(("scope-moved", moved, "scope_changed"));
+    let mut unknown = port_job("scope-unknown", "scope", "127.0.0.1", &[port]);
+    unknown.port_check.as_mut().unwrap().scope_id = "scope-9".into();
+    cases.push(("scope-unknown", unknown, "scope_not_in_package"));
+    let mut stranger = port_job("asset-not-in-package", "asset", "127.0.0.1", &[port]);
+    stranger.port_check.as_mut().unwrap().asset_id = "asset-9".into();
+    cases.push(("asset-not-in-package", stranger, "agent_out_of_scope"));
+    for (name, assignment, code) in &cases {
+        world.offer("org-a", vec![assignment.clone()]);
+        world.poll("org-a").await;
+        let closed = world
+            .finishes()
+            .into_iter()
+            .find(|(job, ..)| job == name)
+            .unwrap_or_else(|| panic!("{name}: not closed"));
+        assert_eq!(
+            (closed.1, closed.2.as_str(), closed.3.is_empty()),
+            (JobOutcome::Failed as i32, *code, true),
+            "{name}"
+        );
+    }
+    assert_eq!(world.starts(), 0);
+    assert_eq!(
+        target.connections().await,
+        0,
+        "no forged check opened a socket"
+    );
+    // Controls in the same world: each form, with the address the package approves, connects.
+    world.offer(
+        "org-a",
+        vec![port_job("ok-scope", "scope", "127.0.0.1", &[port])],
+    );
+    world.poll("org-a").await;
+    world.offer(
+        "org-a",
+        vec![port_job("ok-asset", "asset", "127.0.0.1", &[port])],
+    );
+    world.poll("org-a").await;
+    assert_eq!(world.starts(), 2);
+    for name in ["ok-scope", "ok-asset"] {
+        let closing = world
+            .finishes()
+            .into_iter()
+            .find(|(job, ..)| job == name)
+            .unwrap();
+        assert_eq!(
+            port_results(&closing.3),
+            [(u64::from(port), "open".to_owned())],
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn the_port_check_waits_for_the_permits_it_shares_with_discovery_and_does_not_skip_them() {
+    let target = control().await;
+    let port = u32::from(target.port);
+    let mut world = new_world(vec![("org-a", Some(vec![scope("scope-1", 3, &[], 50)]))]).await;
+    // A full discovery holds every permit of the AGENT.
+    let held = Arc::clone(&world.agent.inner.probes)
+        .acquire_many_owned(crate::discovery::PROBE_PERMITS as u32)
+        .await
+        .unwrap();
+    world.offer("org-a", vec![port_job("p1", "scope", "127.0.0.1", &[port])]);
+    let waiting = tokio::time::timeout(Duration::from_millis(600), world.poll("org-a")).await;
+    assert!(waiting.is_err(), "the check is still waiting for a permit");
+    assert_eq!(
+        target.connections().await,
+        0,
+        "no connection without a permit"
+    );
+    drop(held);
+    // Control: the permits are back and the same check completes (a new offer: the first was cancelled mid-wait).
+    world.offer("org-a", vec![port_job("p2", "scope", "127.0.0.1", &[port])]);
+    world.poll("org-a").await;
+    assert!(
+        world
+            .finishes()
+            .iter()
+            .any(|(job, outcome, ..)| job == "p2" && *outcome == JobOutcome::Completed as i32)
+    );
     assert!(target.connections().await >= 1);
 }

@@ -112,6 +112,7 @@ pub const CODES: &[(&str, &str, Scope)] = &[
     ("job_refused", "collector", Scope::Organization),
     ("job_reported", "collector", Scope::Organization),
     ("job_stopped", "collector", Scope::Organization),
+    ("port_check_refused", "collector", Scope::Organization),
     ("rest_invalid_config", "collector", Scope::Organization),
     ("rest_request", "collector", Scope::Organization),
     ("rest_request_failed", "collector", Scope::Organization),

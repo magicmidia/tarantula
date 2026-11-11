@@ -7516,6 +7516,133 @@ paths:
         '412': { $ref: '#/components/responses/Problem' }
         '428': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/port-checks:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listPortChecks
+      summary: List the port checks of an organization (05-T4)
+      description: >-
+        `discovery.read` (an operator only the checks of the scopes its own grants cover). Newest first with a keyset
+        cursor. `state` is `queued`, `running`, `completed`, `failed` (`failure_code`: `agent_lost`,
+        `agent_out_of_scope`, `scope_changed`, `authorization_expired`, ...), `cancelled` or `expired` (not handed
+        out in 10 minutes). A queued check says why it waits in `wait_reason`: `waiting_agent`, `agent_outdated` or
+        `organization_suspended`. `results` holds `open`, `closed` (reset), `filtered` (no answer) or `unreachable`
+        per port, and nothing the target sent.
+      x-service-access: role
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
+        - { name: state, in: query, required: false, schema: { type: string, enum: [queued, running, completed, failed, cancelled, expired] } }
+      responses:
+        '200':
+          description: Checks and the optional cursor of the next page.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PortCheckPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: createPortCheck
+      summary: Check up to 16 TCP ports of ONE address inside a discovery scope (a grant for every role)
+      description: >-
+        `discovery.run` is an operation on equipment: EVERY role needs an explicit grant with scope and validity,
+        administrators and the global administrator included (DEC-126 #4); the grant is decided again under lock and
+        its end becomes the validity of the check. Two forms, both CONTAINED in a discovery scope (H4): `{scope_id, ip,
+        ports}` (the grant covers the scope: organization or its site; a grant by tag or asset covers none) and
+        `{asset_id, ports}` (the grant covers the asset; the address is the inventory's, private, outside the fixed
+        denial list and inside an enabled scope of the AGENT that serves the asset). `ip` with `asset_id`, or neither,
+        is `400`. `422` with a stable `code`: `target_out_of_scope`, `asset_outside_discovery_scope`,
+        `range_not_private`, `range_denied`, `asset_without_address`, `ipv6_unsupported`, `too_many_ports`.
+        `409 scope_disabled`, `429 port_check_limit_reached` (two open per organization, six per minute per person).
+        TCP only: the SNMP port (UDP) is verified by discovery. The answer is the receipt (`202`); a replay of the
+        same key returns it. Nothing is probed here: the check is a job for the AGENT, which checks it against its
+        signed package.
+      x-service-access: denied
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/PortCheckRequest' }
+      responses:
+        '202':
+          description: Accepted (durable); the check is queued.
+          headers:
+            Location: { schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PortCheckReceipt' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '429': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/port-checks/{checkId}:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: checkId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getPortCheck
+      summary: Read one port check
+      description: >-
+        `discovery.read`; a check the reader is not covered for is `404`. The `ETag` is the revision.
+      x-service-access: role
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The check.
+          headers:
+            ETag: { schema: { type: string, example: '"2"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PortCheck' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/port-checks/{checkId}/cancel:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: checkId, in: path, required: true, schema: { type: string } }
+    post:
+      operationId: cancelPortCheck
+      summary: Cancel a port check
+      description: >-
+        Whoever asked for the check, or a `discovery_scope.manage` administrator. Idempotent: a check that is final
+        answers `200` unchanged. `If-Match` is the revision of the check and is always required (`428` without it, `412` when stale of a check that is not final).
+      x-service-access: denied
+      x-idempotent-by-nature: "cancelling a check that is already cancelled or finished changes nothing"
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IfMatch' }
+      responses:
+        '200':
+          description: The check after the cancellation (or as it already was).
+          headers:
+            ETag: { schema: { type: string, example: '"3"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/PortCheck' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
   /organizations/{organizationId}/discovery-runs:
     parameters:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
@@ -10821,6 +10948,64 @@ components:
       required: [data, next_cursor]
       properties:
         data: { type: array, items: { $ref: '#/components/schemas/DiscoveryScope' } }
+        next_cursor: { type: [string, 'null'] }
+    PortCheckRequest:
+      type: object
+      description: The `scope` form (`scope_id` and `ip`) or the `asset` form (`asset_id`); never both, never neither.
+      properties:
+        scope_id: { type: string, maxLength: 64 }
+        ip: { type: string, description: One IPv4 literal. }
+        asset_id: { type: string, maxLength: 64 }
+        ports: { type: array, minItems: 1, items: { type: integer, minimum: 1, maximum: 65535 } }
+      required: [ports]
+      additionalProperties: false
+    PortCheckReceipt:
+      type: object
+      required: [id, state, wait_reason, mode, scope_id, scope_revision, authorized_until_unix_seconds, created_at_unix_seconds]
+      properties:
+        id: { type: string }
+        state: { type: string, enum: [queued] }
+        wait_reason: { type: string }
+        mode: { type: string, enum: [scope, asset] }
+        scope_id: { type: string }
+        scope_revision: { type: integer }
+        authorized_until_unix_seconds: { type: integer, description: The first second WITHOUT the permission of the grant that authorized the check. }
+        created_at_unix_seconds: { type: integer }
+    PortCheck:
+      type: object
+      required: [id, mode, scope_id, scope_revision, asset_id, ip, ports, state, wait_reason, failure_code, results, requested_by, authorized_until_unix_seconds, created_at_unix_seconds, started_at_unix_seconds, finished_at_unix_seconds, revision]
+      properties:
+        id: { type: string }
+        mode: { type: string, enum: [scope, asset] }
+        scope_id: { type: string }
+        scope_revision: { type: integer }
+        asset_id: { type: [string, 'null'] }
+        ip: { type: string }
+        ports: { type: array, maxItems: 16, items: { type: integer } }
+        state: { type: string, enum: [queued, running, completed, failed, cancelled, expired] }
+        wait_reason: { type: [string, 'null'], enum: [agent_outdated, waiting_agent, organization_suspended, null] }
+        failure_code: { type: [string, 'null'] }
+        results:
+          type: array
+          maxItems: 16
+          items:
+            type: object
+            required: [port, state]
+            properties:
+              port: { type: integer }
+              state: { type: string, enum: [open, closed, filtered, unreachable] }
+              latency_ms: { type: [integer, 'null'] }
+        requested_by: { type: string }
+        authorized_until_unix_seconds: { type: integer }
+        created_at_unix_seconds: { type: integer }
+        started_at_unix_seconds: { type: [integer, 'null'] }
+        finished_at_unix_seconds: { type: [integer, 'null'] }
+        revision: { type: integer }
+    PortCheckPage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/PortCheck' } }
         next_cursor: { type: [string, 'null'] }
     DiscoveryRunRequest:
       type: object

@@ -248,16 +248,19 @@ fn only_the_vocabulary_runs_and_everything_else_is_refused_with_a_closed_code() 
     for kind in ["", "config.collect", "facts.collect", "change.apply"] {
         assert_eq!(kind_refusal(kind), None, "{kind:?} is an established kind");
     }
-    // 05-T3 executes this one (its own conversation, scope of the package first).
-    assert_eq!(
-        kind_refusal("discovery.run"),
-        None,
-        "executed by this build"
-    );
-    // The kinds of protocol 1.5 that this build does not execute yet: refused by name, not as unknown.
-    for kind in ["port.check", "neighbors.collect"] {
-        assert_eq!(kind_refusal(kind), Some(KIND_NOT_IMPLEMENTED), "{kind:?}");
+    // 05-T3 and 05-T4 execute these two (their own conversation, scope of the package first).
+    for kind in ["discovery.run", "port.check"] {
+        assert_eq!(
+            kind_refusal(kind),
+            None,
+            "{kind:?} is executed by this build"
+        );
     }
+    // The kinds of protocol 1.5 that this build does not execute yet: refused by name, not as unknown.
+    assert_eq!(
+        kind_refusal("neighbors.collect"),
+        Some(KIND_NOT_IMPLEMENTED)
+    );
     for kind in [
         "x.novo",
         "Config.Collect",
@@ -316,14 +319,11 @@ async fn an_unknown_kind_closes_the_job_as_unknown_kind_and_never_becomes_a_coll
 
 #[tokio::test]
 async fn a_kind_of_protocol_1_5_that_the_agent_does_not_run_yet_is_refused_by_name() {
-    let offer = vec![
-        assignment("job-ports", "port.check"),
-        assignment("job-neighbors", "neighbors.collect"),
-    ];
+    let offer = vec![assignment("job-neighbors", "neighbors.collect")];
     let mut world = harness(Vec::new(), offer).await;
     world.poll().await;
     let finishes = world.finishes();
-    assert_eq!(finishes.len(), 2, "every one is closed: {finishes:?}");
+    assert_eq!(finishes.len(), 1, "closed: {finishes:?}");
     for (job, outcome, code, report) in finishes {
         assert_eq!(outcome, JobOutcome::Failed as i32, "{job}");
         assert_eq!(code, KIND_NOT_IMPLEMENTED, "{job}");

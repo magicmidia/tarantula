@@ -490,6 +490,26 @@ pub const ROUTES: &[(&str, &str, Access)] = &[
     ),
     (
         "GET",
+        "/organizations/{organizationId}/port-checks",
+        Access::Role(Some(Capability::DiscoveryRead)),
+    ),
+    (
+        "POST",
+        "/organizations/{organizationId}/port-checks",
+        Access::Denied,
+    ),
+    (
+        "GET",
+        "/organizations/{organizationId}/port-checks/{checkId}",
+        Access::Role(Some(Capability::DiscoveryRead)),
+    ),
+    (
+        "POST",
+        "/organizations/{organizationId}/port-checks/{checkId}/cancel",
+        Access::Denied,
+    ),
+    (
+        "GET",
         "/organizations/{organizationId}/discovery-runs",
         Access::Role(Some(Capability::DiscoveryRead)),
     ),

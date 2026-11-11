@@ -34,9 +34,9 @@ use tarantula_contracts::agent_session::{
     AgentEvent, AgentFrame, AgentHello, ArtifactTicketGrant, ArtifactTicketRequest, ChangeParam,
     ChangeStep, CredentialAck, CredentialRequest, DiscoveryAssignment, DurableReceipt,
     HeartbeatResponse, JobAssignment, JobFinish, JobOffer, JobOutcome, JobPoll, JobProgress,
-    JobReply, JobReplyCode, JobStart, PackageAck, PackageWithheld, RenewalRequest, RenewalResponse,
-    ServerFrame, SessionAccepted, SessionErrorCode, SessionRejected, StatusScheduleAssignment,
-    agent_frame, agent_session_server, server_frame,
+    JobReply, JobReplyCode, JobStart, PackageAck, PackageWithheld, PortCheckAssignment,
+    RenewalRequest, RenewalResponse, ServerFrame, SessionAccepted, SessionErrorCode,
+    SessionRejected, StatusScheduleAssignment, agent_frame, agent_session_server, server_frame,
 };
 use tarantula_contracts::credential_bundle::MIN_PROTOCOL_MINOR as CREDENTIAL_MIN_MINOR;
 use tarantula_contracts::operation_package::{
@@ -1104,10 +1104,31 @@ fn discovery_assignment(run: crate::discovery::Offer) -> Option<DiscoveryAssignm
     })
 }
 
+/// The check of a port.check job as the AGENT receives it (a proposal: the AGENT checks it against its signed package).
+fn port_check_assignment(check: crate::port_checks::Offer) -> Option<PortCheckAssignment> {
+    Some(PortCheckAssignment {
+        check_id: check.check_id,
+        mode: check.mode,
+        scope_id: check.scope_id,
+        scope_revision: u64::try_from(check.scope_revision).ok()?,
+        asset_id: check.asset_id.unwrap_or_default(),
+        ip: check.ip,
+        ports: check
+            .ports
+            .into_iter()
+            .filter_map(|port| u32::try_from(port).ok())
+            .collect(),
+    })
+}
+
 fn job_assignment(assignment: dispatch::Assignment) -> Option<JobAssignment> {
     // A discovery job whose assignment cannot be built is not handed out half-made.
     let discovery = match assignment.discovery {
         Some(run) => Some(discovery_assignment(run)?),
+        None => None,
+    };
+    let port_check = match assignment.port_check {
+        Some(check) => Some(port_check_assignment(check)?),
         None => None,
     };
     Some(JobAssignment {
@@ -1138,9 +1159,9 @@ fn job_assignment(assignment: dispatch::Assignment) -> Option<JobAssignment> {
             })
             .collect(),
         write_authorization: assignment.write_authorization,
-        // 05-T4 fills `port_check`; `discovery` is the run of a `discovery.run` job (05-T2) and nothing else.
+        // `discovery` is the run of a `discovery.run` job (05-T2) and `port_check` the check of a `port.check` job (05-T4).
         discovery,
-        port_check: None,
+        port_check,
     })
 }
 

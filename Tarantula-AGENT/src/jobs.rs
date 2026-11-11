@@ -80,6 +80,7 @@ mod discovery;
 mod discovery_tests;
 #[cfg(test)]
 mod kind_tests;
+mod port_check;
 
 pub use discovery::{LocalRun, local_runs};
 
@@ -467,7 +468,7 @@ pub(crate) fn combine(outcome: &CollectionOutcome) -> Option<(Vec<u8>, Vec<u8>, 
 /// The kinds of protocol 1.5 (`contracts::job_kind`) this AGENT already executes. 05-T3 (`discovery.run`),
 /// 05-T4 (`port.check`) and 05-T5 (`neighbors.collect`) each add theirs when the executor exists; until then
 /// the AGENT refuses it with `kind_not_implemented` (never as a collection, never in silence).
-const IMPLEMENTED_PROTOCOL_1_5_KINDS: [&str; 1] = [job_kind::DISCOVERY_RUN];
+const IMPLEMENTED_PROTOCOL_1_5_KINDS: [&str; 2] = [job_kind::DISCOVERY_RUN, job_kind::PORT_CHECK];
 
 /// Why the AGENT refuses a job of this kind BEFORE it touches anything (05-T0, H2), or `None` when it runs it.
 /// `unknown_kind`: a value outside the vocabulary (a newer SERVER, a bug, a forged offer) is NEVER read as the
@@ -1961,6 +1962,9 @@ impl JobSync {
         // 05-T3/T4: a scan and a port check have their own conversation (scope of the signed package first).
         if assignment.kind == job_kind::DISCOVERY_RUN {
             return self.take_discovery(jobs, assignment, out, input).await;
+        }
+        if assignment.kind == job_kind::PORT_CHECK {
+            return self.take_port_check(jobs, assignment, out, input).await;
         }
         // A change to equipment (04-T6) has its own conversation: gate, intent, start, execution, report.
         if assignment.kind == "change.apply" {

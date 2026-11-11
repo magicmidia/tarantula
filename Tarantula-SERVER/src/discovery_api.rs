@@ -133,18 +133,18 @@ fn limit_reached() -> Problem {
     )
 }
 
-fn db_code(error: &sqlx::Error) -> Option<String> {
+pub(crate) fn db_code(error: &sqlx::Error) -> Option<String> {
     error
         .as_database_error()
         .and_then(|database| database.code())
         .map(|code| code.into_owned())
 }
 
-fn etag(revision: i64) -> [(&'static str, String); 1] {
+pub(crate) fn etag(revision: i64) -> [(&'static str, String); 1] {
     [("ETag", format!("\"{revision}\""))]
 }
 
-fn unix(seconds: Option<i64>) -> Value {
+pub(crate) fn unix(seconds: Option<i64>) -> Value {
     seconds.map_or(Value::Null, Value::from)
 }
 
@@ -152,16 +152,16 @@ fn unix(seconds: Option<i64>) -> Value {
 // The request context
 // ---------------------------------------------------------------------------------------------
 
-struct Ctx {
-    identity: Identity,
+pub(crate) struct Ctx {
+    pub(crate) identity: Identity,
     token_hash: Vec<u8>,
-    organization_id: String,
-    transaction: Transaction<'static, Postgres>,
+    pub(crate) organization_id: String,
+    pub(crate) transaction: Transaction<'static, Postgres>,
     access: Access,
 }
 
 /// 401 (session), 404 (organization), 403 (capability): in this order, BEFORE the body or the query is read.
-async fn open(
+pub(crate) async fn open(
     state: &AppState,
     headers: &HeaderMap,
     organization_id: Result<Path<String>, PathRejection>,
@@ -173,7 +173,7 @@ async fn open(
     open_as(state, identity, token_hash, organization_id, capability).await
 }
 
-async fn open_as(
+pub(crate) async fn open_as(
     state: &AppState,
     identity: Identity,
     token_hash: Vec<u8>,
@@ -204,7 +204,7 @@ async fn open_as(
 }
 
 impl Ctx {
-    async fn finish(mut self) -> Result<(), Problem> {
+    pub(crate) async fn finish(mut self) -> Result<(), Problem> {
         refresh_session(&mut self.transaction, &self.identity.id, &self.token_hash).await?;
         self.transaction
             .commit()
@@ -213,7 +213,7 @@ impl Ctx {
     }
 
     /// DEC-105: a global administrator reading without a vinculo leaves a trace.
-    async fn audit_read(&mut self, action: &str, details: Value) -> Result<(), Problem> {
+    pub(crate) async fn audit_read(&mut self, action: &str, details: Value) -> Result<(), Problem> {
         if self.access.member {
             return Ok(());
         }
@@ -227,7 +227,7 @@ impl Ctx {
         .await
     }
 
-    async fn coverage(&mut self, state: &AppState) -> Result<Coverage, Problem> {
+    pub(crate) async fn coverage(&mut self, state: &AppState) -> Result<Coverage, Problem> {
         discovery::coverage(
             &mut self.transaction,
             &self.organization_id,
@@ -239,11 +239,11 @@ impl Ctx {
     }
 }
 
-fn page_limit(limit: Option<u16>) -> i64 {
+pub(crate) fn page_limit(limit: Option<u16>) -> i64 {
     i64::from(limit.unwrap_or(DEFAULT_PAGE as u16)).clamp(1, MAX_PAGE)
 }
 
-fn cursor_of(value: Option<&str>) -> Result<Option<(String, String)>, Problem> {
+pub(crate) fn cursor_of(value: Option<&str>) -> Result<Option<(String, String)>, Problem> {
     value.map(decode_cursor).transpose()
 }
 

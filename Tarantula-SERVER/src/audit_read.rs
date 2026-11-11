@@ -99,6 +99,8 @@ const DETAIL_KEYS: &[&str] = &[
     "change_id",
     // notification_channel.*, notification_delivery.dead
     "channel_id",
+    // port_check.requested, port_check.cancel_requested
+    "check_id",
     // change.failed, change.uncertain, change.cancelled, change.verifying
     "code",
     // config.version_created, config.collection_failed
@@ -197,6 +199,8 @@ const DETAIL_KEYS: &[&str] = &[
     "policy_id",
     // notification_destination.*
     "port",
+    // port_check.requested, port_check.completed|failed|cancelled|expired
+    "port_count",
     // credential.created (asset or git_export; never a secret)
     "purpose",
     // account.recovery_denied, password_change.denied_*
@@ -263,6 +267,8 @@ const DETAIL_KEYS: &[&str] = &[
     "steps",
     // discovery.run_*
     "target_count",
+    // port_check.requested, port_check.completed|failed|cancelled|expired
+    "target_ip",
     // organization.renamed
     "to",
     // policy.diff_generated
