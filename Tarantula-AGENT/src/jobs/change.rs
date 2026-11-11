@@ -36,7 +36,6 @@ type Session<'a> = Option<(Out<'a>, In<'a>)>;
 
 /// A change running in this process.
 pub(super) struct RunningChange {
-    organization: String,
     job_id: String,
     fencing_token: u64,
     running: Running,
@@ -53,14 +52,64 @@ const MAX_DEFERRED: usize = 64;
 /// Takes a change out of the running set when its task ends, however it ends.
 struct Forget {
     inner: Arc<Inner>,
-    change_id: String,
+    key: (String, String),
 }
 
 impl Drop for Forget {
     fn drop(&mut self) {
         if let Ok(mut changes) = self.inner.changes.lock() {
-            changes.remove(&self.change_id);
+            changes.remove(&self.key);
         }
+    }
+}
+
+/// The organizations a session is driving (see `Inner.sessions`); the count goes back when the pass ends.
+pub(super) struct Driving {
+    inner: Arc<Inner>,
+    organizations: Vec<String>,
+}
+
+impl Drop for Driving {
+    fn drop(&mut self) {
+        if let Ok(mut sessions) = self.inner.sessions.lock() {
+            for organization in &self.organizations {
+                if let Some(count) = sessions.get_mut(organization) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        sessions.remove(organization);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// What the SERVER's answer to `JobStart` means for a change (04-T6, review H1). `None` is NO answer (the
+/// transport or the session failed); a code the SERVER answered with is never read as "no answer", and what
+/// is not known is not "try again": the write is a one-way door, so only a clear OK (or, for an authorization
+/// that allows offline writing, the absence of an answer) opens it.
+#[derive(Debug, Eq, PartialEq)]
+enum Start {
+    /// Accepted: run under this lease.
+    Run(u32),
+    /// Run without the SERVER (DEC-020): only for an authorization with `offline_ok`.
+    Offline,
+    /// Not started and not refused: decided again at the next session.
+    Wait,
+    /// Not started: a terminal refusal with this code.
+    Refuse(Code),
+}
+
+fn start_answer(answer: Option<Verdict>, offline_ok: bool) -> Start {
+    match answer {
+        Some(Verdict::Ok { lease_seconds }) if lease_seconds > 0 => Start::Run(lease_seconds),
+        // A transient failure is "no answer", and only an authorization that allows it goes on without one.
+        None | Some(Verdict::Unavailable) if offline_ok => Start::Offline,
+        None | Some(Verdict::Unavailable) => Start::Wait,
+        Some(Verdict::CancelRequested | Verdict::Stale) => Start::Refuse("revoked"),
+        Some(Verdict::Expired) => Start::Refuse("expired"),
+        // Refused, rejected, pending (a start is never pending), an OK without a lease, a code never seen.
+        Some(_) => Start::Refuse("not_authorized"),
     }
 }
 
@@ -332,17 +381,64 @@ impl JobSync {
                 ("reason", Field::Str(why)),
             ],
         );
-        if let Ok(mut deferred) = self.inner.deferred.lock()
-            && deferred.len() < MAX_DEFERRED
-            && !deferred
-                .iter()
-                .any(|held| held.assignment.change_id == assignment.change_id)
-        {
-            deferred.push(Deferred {
-                organization: jobs.store.organization_id().to_owned(),
-                assignment,
-            });
+        let Ok(mut deferred) = self.inner.deferred.lock() else {
+            return;
+        };
+        let organization = jobs.store.organization_id();
+        if deferred.iter().any(|held| {
+            held.organization == organization && held.assignment.change_id == assignment.change_id
+        }) {
+            return;
         }
+        if deferred.len() >= MAX_DEFERRED {
+            // Not kept: nothing was written and the SERVER's window closes the job, but it is said (review M4).
+            self.inner.log.warn(
+                "change_deferral_dropped",
+                &[
+                    ("organization", Field::Str(organization)),
+                    ("job", Field::Str(&assignment.job_id)),
+                    ("reason", Field::Str(why)),
+                ],
+            );
+            return;
+        }
+        deferred.push(Deferred {
+            organization: organization.to_owned(),
+            assignment,
+        });
+    }
+
+    /// Marks the organizations a session is about to drive until the guard is dropped.
+    pub(super) fn driving(&self, organizations: &[String]) -> Driving {
+        if let Ok(mut sessions) = self.inner.sessions.lock() {
+            for organization in organizations {
+                *sessions.entry(organization.clone()).or_insert(0) += 1;
+            }
+        }
+        Driving {
+            inner: Arc::clone(&self.inner),
+            organizations: organizations.to_vec(),
+        }
+    }
+
+    fn session_active(&self, organization: &str) -> bool {
+        // An unreadable flag is "a session is active": the safe side is NOT to retry without one.
+        self.inner
+            .sessions
+            .lock()
+            .map_or(true, |sessions| sessions.contains_key(organization))
+    }
+
+    /// Test hook (feature `diagnostics`): the organization is driven by a session until the guard drops.
+    #[cfg(feature = "diagnostics")]
+    pub fn diagnostics_hold_session(&self, organization: &str) -> impl Drop + use<> {
+        self.driving(&[organization.to_owned()])
+    }
+
+    /// Test hook (feature `diagnostics`): whether a session is driving the organization now.
+    #[cfg(feature = "diagnostics")]
+    pub fn diagnostics_session_active(&self, organization: &str) -> bool {
+        self.session_active(organization)
     }
 
     /// Decides again the changes of this organization that were waiting (time proven, disk free, a session).
@@ -384,13 +480,16 @@ impl JobSync {
 
     /// The scheduler's tick of an organization (no session needed): closes in doubt what died with the
     /// previous process and decides again what was waiting. Only a job whose authorization carries
-    /// `offline_ok` can start here (DEC-020).
+    /// `offline_ok` can start here (DEC-020), and only while NO session drives the organization: with one, the
+    /// session decides again (`retry_deferred(Some(..))`, which can ask the SERVER first), review M1.
     pub async fn run_deferred_changes(&self, organization: &str) {
         let Some(jobs) = self.inner.organizations.get(organization) else {
             return;
         };
         self.recover_changes(jobs).await;
-        let _ = self.retry_deferred(jobs, None).await;
+        if !self.session_active(organization) {
+            let _ = self.retry_deferred(jobs, None).await;
+        }
     }
 
     // ---- refusal ------------------------------------------------------------------------------
@@ -404,7 +503,7 @@ impl JobSync {
         session: Session<'_>,
     ) -> Result<(), AgentSyncError> {
         let offline = session.is_none();
-        record_refusal(
+        if record_refusal(
             &jobs.store,
             &self.inner.time,
             assignment,
@@ -412,7 +511,18 @@ impl JobSync {
             authorization_id,
             offline,
         )
-        .await;
+        .await
+        .is_err()
+        {
+            self.inner.log.error(
+                "change_refusal_not_recorded",
+                &[
+                    ("organization", Field::Str(jobs.store.organization_id())),
+                    ("job", Field::Str(&assignment.job_id)),
+                    ("reason", Field::Str(code)),
+                ],
+            );
+        }
         self.inner.log.warn(
             "change_refused",
             &[
@@ -460,10 +570,38 @@ impl JobSync {
                 return Ok(());
             }
         }
+        // The lease is renewed once per session: one shorter than the interval plus the margin would stop the
+        // write by itself before the first renewal. Refused before anything is opened (review M3), as a
+        // collection fails with `sync_interval_exceeds_lease` (the closed list of codes has no better one).
+        if session.is_some()
+            && Duration::from_secs(u64::from(assignment.lease_seconds))
+                < self.inner.sync_interval + self.inner.margin
+        {
+            log.warn(
+                "change_lease_too_short",
+                &[
+                    ("organization", Field::Str(organization)),
+                    ("job", Field::Str(&assignment.job_id)),
+                ],
+            );
+            return self
+                .refuse_change(
+                    jobs,
+                    &assignment,
+                    "precondition_failed",
+                    Some(authorization_id),
+                    session,
+                )
+                .await;
+        }
+        let offline_ok = ready.authorization.offline_ok();
         let sent = Instant::now();
-        let mut lease_seconds = 0;
+        // What came back: `None` is NO answer (a failed transport or a session the SERVER ended). A session that
+        // failed is not used again; the error is returned at the end so the pass stops.
+        let mut broken = None;
+        let mut answer = None;
         if let Some((out, input)) = session.as_mut() {
-            let verdict = job_call(
+            match job_call(
                 out,
                 input,
                 organization,
@@ -475,40 +613,40 @@ impl JobSync {
                     fencing_token: token,
                 }),
             )
-            .await?;
-            match verdict {
-                Verdict::Ok {
-                    lease_seconds: lease,
-                } if lease > 0 => lease_seconds = lease,
-                // The SERVER asked to cancel (it revoked the authorization): nothing is written.
-                Verdict::CancelRequested => {
-                    return self
-                        .refuse_change(
-                            jobs,
-                            &assignment,
-                            "revoked",
-                            Some(authorization_id),
-                            session,
-                        )
-                        .await;
+            .await
+            {
+                Ok(verdict) => answer = Some(verdict),
+                // The SERVER ended the session saying no: that is an answer.
+                Err(error @ AgentSyncError::Rejected { .. }) => {
+                    answer = Some(Verdict::Refused);
+                    broken = Some(error);
                 }
-                // The SERVER cannot answer: only an authorization that allows offline writing goes on.
-                Verdict::Pending | Verdict::Unavailable if ready.authorization.offline_ok() => {}
-                _ => {
-                    log.warn(
-                        "change_not_started",
-                        &[
-                            ("organization", Field::Str(organization)),
-                            ("job", Field::Str(&assignment.job_id)),
-                            ("reason", Field::Str("start_refused")),
-                        ],
-                    );
-                    return Ok(());
-                }
+                Err(error) => broken = Some(error),
             }
-        } else if !ready.authorization.offline_ok() {
+        } else if !offline_ok {
             // Defensive: the gate already refuses this (`offline_not_allowed`).
             return Ok(());
+        }
+        let session = if broken.is_some() { None } else { session };
+        let mut lease_seconds = 0;
+        let stop = match start_answer(answer, offline_ok) {
+            Start::Run(lease) => {
+                lease_seconds = lease;
+                false
+            }
+            Start::Offline => false,
+            Start::Wait => {
+                self.defer(jobs, assignment.clone(), "start_unanswered");
+                true
+            }
+            Start::Refuse(code) => {
+                self.refuse_change(jobs, &assignment, code, Some(authorization_id), session)
+                    .await?;
+                true
+            }
+        };
+        if stop {
+            return broken.map_or(Ok(()), Err);
         }
         let offline = lease_seconds == 0;
         let (deadline_tx, deadline_rx) = watch::channel(if offline {
@@ -519,11 +657,11 @@ impl JobSync {
         let (cancel_tx, cancel_rx) = watch::channel(false);
         let progress = Arc::new(AtomicU32::new(0));
         let stopped = Arc::new(AtomicBool::new(false));
+        let key = (organization.to_owned(), assignment.change_id.clone());
         if let Ok(mut changes) = self.inner.changes.lock() {
             changes.insert(
-                assignment.change_id.clone(),
+                key.clone(),
                 RunningChange {
-                    organization: organization.to_owned(),
                     job_id: assignment.job_id.clone(),
                     fencing_token: token,
                     running: Running {
@@ -542,7 +680,7 @@ impl JobSync {
         task.progress = progress;
         let forget = Forget {
             inner: Arc::clone(&self.inner),
-            change_id: assignment.change_id.clone(),
+            key,
         };
         let change_id = assignment.change_id.clone();
         tokio::spawn(async move {
@@ -559,7 +697,7 @@ impl JobSync {
             )
             .await;
         });
-        Ok(())
+        broken.map_or(Ok(()), Err)
     }
 
     // ---- results ------------------------------------------------------------------------------
@@ -570,11 +708,19 @@ impl JobSync {
 
     /// Whatever no executor of this process is running is closed in doubt and gets its report.
     pub(super) async fn recover_changes(&self, jobs: &OrgJobs) {
+        // Only the changes of THIS organization are alive for it: another one may use the same change id (L6).
+        let organization = jobs.store.organization_id();
         let alive: HashSet<String> = self
             .inner
             .changes
             .lock()
-            .map(|changes| changes.keys().cloned().collect())
+            .map(|changes| {
+                changes
+                    .keys()
+                    .filter(|(owner, _)| owner == organization)
+                    .map(|(_, change_id)| change_id.clone())
+                    .collect()
+            })
             .unwrap_or_default();
         let closed = change_executor::recover(&jobs.store, &*self.inner.time, &alive).await;
         if closed > 0 {
@@ -645,7 +791,7 @@ impl JobSync {
                     );
                 }
                 // The SERVER said no for good (another AGENT, an old token): the result stays here.
-                Verdict::Stale | Verdict::Rejected => {
+                Verdict::Stale | Verdict::Expired | Verdict::Rejected => {
                     let _ = intent_log::declined(&jobs.store, &intent.change_id, now).await;
                     self.inner.log.warn(
                         "change_report_declined",
@@ -655,7 +801,11 @@ impl JobSync {
                         ],
                     );
                 }
-                Verdict::Pending | Verdict::Unavailable | Verdict::CancelRequested => {}
+                Verdict::Pending
+                | Verdict::Unavailable
+                | Verdict::Refused
+                | Verdict::Unknown
+                | Verdict::CancelRequested => {}
             }
         }
         Ok(())
@@ -672,10 +822,10 @@ impl JobSync {
         let running: Vec<(String, String, u64, u32, u32)> = match self.inner.changes.lock() {
             Ok(changes) => changes
                 .iter()
-                .filter(|(_, held)| {
-                    held.organization == organization && held.running.lease_seconds > 0
+                .filter(|((owner, _), held)| {
+                    owner == organization && held.running.lease_seconds > 0
                 })
-                .map(|(change_id, held)| {
+                .map(|((_, change_id), held)| {
                     (
                         change_id.clone(),
                         held.job_id.clone(),
@@ -706,7 +856,7 @@ impl JobSync {
             let Ok(changes) = self.inner.changes.lock() else {
                 continue;
             };
-            let Some(held) = changes.get(&change_id) else {
+            let Some(held) = changes.get(&(organization.to_owned(), change_id)) else {
                 continue;
             };
             match verdict {
@@ -726,11 +876,11 @@ impl JobSync {
                     ));
                 }
                 // The lease is gone: stop sending (the result stays, it is reported late).
-                Verdict::Stale | Verdict::Rejected => {
+                Verdict::Stale | Verdict::Expired | Verdict::Rejected => {
                     held.running.stopped.store(true, Ordering::SeqCst);
                     let _ = held.running.cancel.send(true);
                 }
-                Verdict::Pending | Verdict::Unavailable => {}
+                Verdict::Pending | Verdict::Unavailable | Verdict::Refused | Verdict::Unknown => {}
             }
         }
         Ok(())
@@ -745,7 +895,7 @@ async fn record_refusal(
     code: Code,
     authorization_id: Option<[u8; 16]>,
     offline: bool,
-) {
+) -> Result<(), intent_log::IntentError> {
     let steps = u32::try_from(assignment.change_steps.len())
         .unwrap_or(u32::MAX)
         .clamp(1, u32::try_from(MAX_STEPS).unwrap_or(20));
@@ -762,9 +912,10 @@ async fn record_refusal(
         config_flow: "",
         offline,
         verify_read: false,
+        valid_until: 0,
     };
     let report = change_executor::refusal_report(&job, steps, code, &**time);
-    let _ = intent_log::record_refusal(
+    intent_log::record_refusal(
         store,
         &NewIntent {
             change_id: &assignment.change_id,
@@ -781,7 +932,7 @@ async fn record_refusal(
         code,
         &report,
     )
-    .await;
+    .await
 }
 
 /// The connection of a change: the same two transports as a collection (a REST change does not exist).
@@ -855,6 +1006,7 @@ async fn execute_change(
         config_flow: &task.flow,
         offline,
         verify_read: authorization.body().verify_read,
+        valid_until: authorization.valid_until(),
     };
     let work = async {
         let link = connect(task, access)
@@ -931,7 +1083,7 @@ async fn refuse_in_task(task: &Task, job: &ChangeJob<'_>, steps: usize, code: Co
         .clamp(1, u32::try_from(MAX_STEPS).unwrap_or(20));
     let report = change_executor::refusal_report(job, steps, code, &*task.time);
     let sizes = vec![0_u32; steps as usize];
-    let _ = intent_log::record_refusal(
+    if intent_log::record_refusal(
         &task.store,
         &NewIntent {
             change_id: job.change_id,
@@ -948,5 +1100,71 @@ async fn refuse_in_task(task: &Task, job: &ChangeJob<'_>, steps: usize, code: Co
         code,
         &report,
     )
-    .await;
+    .await
+    .is_err()
+    {
+        task.log.error(
+            "change_refusal_not_recorded",
+            &[
+                ("organization", Field::Str(&task.organization)),
+                ("job", Field::Str(&task.job_id)),
+                ("reason", Field::Str(code)),
+            ],
+        );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OK: Verdict = Verdict::Ok { lease_seconds: 60 };
+
+    /// Every answer of the SERVER to `JobStart` (review H1): only a clear OK, or the absence of an answer for an
+    /// authorization that allows offline writing, opens the write. Each refusal has its positive control: the
+    /// same authorization starts with an OK.
+    #[test]
+    fn only_a_clear_ok_or_no_answer_with_offline_ok_starts_a_write() {
+        for offline_ok in [false, true] {
+            assert_eq!(start_answer(Some(OK), offline_ok), Start::Run(60));
+            for (answer, code) in [
+                (Verdict::Refused, "not_authorized"),
+                (Verdict::Rejected, "not_authorized"),
+                (Verdict::Pending, "not_authorized"),
+                (Verdict::Unknown, "not_authorized"),
+                (Verdict::Stale, "revoked"),
+                (Verdict::CancelRequested, "revoked"),
+                (Verdict::Expired, "expired"),
+                // an OK that carries no lease is not an OK
+                (Verdict::Ok { lease_seconds: 0 }, "not_authorized"),
+            ] {
+                assert_eq!(
+                    start_answer(Some(answer), offline_ok),
+                    Start::Refuse(code),
+                    "{answer:?} offline_ok={offline_ok}"
+                );
+            }
+        }
+        // no answer (a failed transport) and a transient `Unavailable`: offline only with the permission
+        for answer in [None, Some(Verdict::Unavailable)] {
+            assert_eq!(start_answer(answer, true), Start::Offline);
+            assert_eq!(start_answer(answer, false), Start::Wait);
+        }
+    }
+
+    /// The code a SERVER sends that this AGENT does not know (or the unspecified one) is "unknown", never
+    /// "unavailable, try again": the wire mapping behind the table above.
+    #[test]
+    fn a_reply_code_that_is_not_known_is_not_read_as_try_again() {
+        assert_eq!(verdict(999, 60), Verdict::Unknown);
+        assert_eq!(verdict(0, 60), Verdict::Unknown);
+        assert_eq!(verdict(8, 60), Verdict::Refused);
+        assert_eq!(verdict(7, 60), Verdict::Expired);
+        assert_eq!(verdict(6, 60), Verdict::Unavailable);
+        assert_eq!(verdict(1, 60), OK);
+        assert_eq!(
+            start_answer(Some(verdict(999, 60)), true),
+            Start::Refuse("not_authorized")
+        );
+    }
 }

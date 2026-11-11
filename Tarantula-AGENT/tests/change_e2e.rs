@@ -13,15 +13,12 @@ mod collector_support;
 
 use std::{
     net::SocketAddr,
-    sync::{
-        Arc, Mutex,
-        atomic::{AtomicUsize, Ordering},
-    },
+    sync::{Arc, Mutex, atomic::Ordering},
     time::Duration,
 };
 
 use change_support::{
-    AGENT, AuthSpec, NOW, Shared, SimTransport, device, public, signer, telnet_model, trusted,
+    AGENT, AuthSpec, Lab, NOW, SimTransport, device, lab, public, signer, telnet_model, trusted,
 };
 use collector_support::{PASSWORD, config, credentials};
 use sqlx::sqlite::{SqliteConnectOptions, SqlitePoolOptions};
@@ -29,7 +26,7 @@ use tarantula_agent::{
     change_executor::Plan,
     collector::Collector,
     credential_bundle::BundleVerifier,
-    intent_log::{self, State},
+    intent_log::{self, NewIntent, State},
     jobs::{JobConfig, JobSync, OrgJobs},
     log::Logger,
     package::{PackageVerifier, accept, key_id_of},
@@ -51,82 +48,7 @@ use tarantula_contracts::{
     operation_package::{codec::encode_body, signing_input},
 };
 use tarantula_device_model::Published;
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    net::{TcpListener, TcpStream},
-};
 use zeroize::Zeroizing;
-
-// ---------------------------------------------------------------------------------------------
-// O equipamento atras de um soquete TCP
-// ---------------------------------------------------------------------------------------------
-
-struct Lab {
-    address: SocketAddr,
-    device: Shared,
-    /// Conexoes aceitas (um soquete que o AGENT abriu).
-    connections: Arc<AtomicUsize>,
-    task: tokio::task::JoinHandle<()>,
-}
-
-impl Drop for Lab {
-    fn drop(&mut self) {
-        self.task.abort();
-    }
-}
-
-async fn lab(device: Shared) -> Lab {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    let connections = Arc::new(AtomicUsize::new(0));
-    let (counted, shared) = (Arc::clone(&connections), Arc::clone(&device));
-    let task = tokio::spawn(async move {
-        loop {
-            let Ok((socket, _)) = listener.accept().await else {
-                return;
-            };
-            counted.fetch_add(1, Ordering::SeqCst);
-            tokio::spawn(session(socket, Arc::clone(&shared)));
-        }
-    });
-    Lab {
-        address,
-        device,
-        connections,
-        task,
-    }
-}
-
-/// Uma sessao Telnet: linhas (sem IAC) viram comandos do `Device`; as respostas voltam com CRLF.
-async fn session(mut socket: TcpStream, device: Shared) {
-    device.lock().unwrap().new_session();
-    let mut pending: Vec<u8> = Vec::new();
-    loop {
-        let mut buffer = [0_u8; 512];
-        match socket.read(&mut buffer).await {
-            Ok(0) | Err(_) => return,
-            Ok(read) => pending.extend_from_slice(&buffer[..read]),
-        }
-        while let Some(end) = pending.iter().position(|byte| *byte == b'\n') {
-            let raw: Vec<u8> = pending.drain(..=end).collect();
-            let line: String = String::from_utf8_lossy(&raw)
-                .chars()
-                .filter(|c| !matches!(c, '\r' | '\n' | '\0') && (*c as u32) < 255)
-                .collect();
-            let reaction = device.lock().unwrap().handle(&line);
-            match reaction {
-                change_support::Reaction::Reply(text) | change_support::Reaction::Silent(text) => {
-                    let wire = text.replace("\r\n", "\n").replace('\n', "\r\n");
-                    if socket.write_all(wire.as_bytes()).await.is_err() {
-                        return;
-                    }
-                }
-                change_support::Reaction::Hang => std::future::pending::<()>().await,
-                change_support::Reaction::Close => return,
-            }
-        }
-    }
-}
 
 // ---------------------------------------------------------------------------------------------
 // O AGENT
@@ -868,6 +790,135 @@ async fn two_organizations_in_one_agent_keep_their_writes_and_their_authorizatio
             .unwrap()
             .is_none()
     );
+}
+
+/// Revisao L6: o conjunto dos executores vivos e por (organizacao, mudanca). Antes um `change_id` igual em outra
+/// organizacao escondia dela a duvida de uma intencao aberta (a recuperacao a julgava "viva" e a deixava aberta).
+#[tokio::test]
+async fn two_organizations_that_use_the_same_change_id_do_not_hide_each_others_doubt() {
+    let device = device();
+    device.lock().unwrap().knobs.hang_on_write = Some(0);
+    let lab = lab(device).await;
+    let agent = agent(&["org-a", "org-b"], &Options::open(), false).await;
+    // org-a runs `c1` and its executor stays alive (the equipment received the first command and hangs)
+    let change = change_named("org-a", "c1", &lab, |_| {}).await;
+    agent.offer("org-a", &change).await;
+    for _ in 0..200 {
+        if writes(&lab) >= 1 {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(writes(&lab), 1);
+    // org-b has an intent with the SAME change id that no executor of this process runs (a process that died)
+    intent_log::record(
+        agent.store(1),
+        &NewIntent {
+            change_id: "c1",
+            job_id: "job-other",
+            attempt: 1,
+            fencing_token: 1,
+            authorization_id: &[3; 16],
+            asset_id: "asset-1",
+            step_commands: &[4],
+            base_sha256: None,
+            offline: true,
+            now_unix: NOW,
+        },
+    )
+    .await
+    .unwrap();
+    intent_log::sending(agent.store(1), "c1", 0, NOW)
+        .await
+        .unwrap();
+    agent.jobs.run_deferred_changes("org-b").await;
+    let other = intent_log::get(agent.store(1), "c1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(other.state, State::Uncertain, "closed in doubt, not hidden");
+    // controle positivo: the one that IS alive in org-a is left alone
+    agent.jobs.run_deferred_changes("org-a").await;
+    let own = intent_log::get(agent.store(0), "c1")
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(own.state, State::Sending);
+}
+
+/// Revisao M1: com uma sessao conduzindo a organizacao, o tick do escalonador nao repete as mudancas adiadas
+/// (quem repete e a sessao, que pode perguntar ao SERVER antes); sem sessao ele repete.
+#[tokio::test]
+async fn the_scheduler_tick_leaves_the_deferred_changes_of_an_organization_with_a_session_to_that_session()
+ {
+    let lab = lab(device()).await;
+    let agent = agent(&["org-a"], &Options::open(), false).await;
+    let change = change_named("org-a", "c1", &lab, |_| {}).await;
+    agent.clock.set(None);
+    agent.offer("org-a", &change).await;
+    agent.absent(0, "c1").await;
+    // the proof of time is back, and a session is driving the organization
+    agent.clock.set(Some(trusted(NOW, NOW)));
+    let session = agent.jobs.diagnostics_hold_session("org-a");
+    assert!(agent.jobs.diagnostics_session_active("org-a"));
+    agent.jobs.run_deferred_changes("org-a").await;
+    agent.absent(0, "c1").await;
+    assert_eq!(
+        lab.connections.load(Ordering::SeqCst),
+        0,
+        "the tick did not start it"
+    );
+    // the session ends: the next tick runs it (controle positivo: it was still waiting)
+    drop(session);
+    assert!(!agent.jobs.diagnostics_session_active("org-a"));
+    agent.jobs.run_deferred_changes("org-a").await;
+    assert_eq!(agent.finished(0, "c1").await.state, State::Done);
+}
+
+/// Revisao M4: o adiado que nao cabe (a lista e de 64) nao some em silencio: tem evento proprio.
+#[tokio::test]
+async fn the_deferred_change_that_does_not_fit_is_dropped_with_an_event_of_its_own() {
+    let lab = lab(device()).await;
+    let agent = agent(&["org-a"], &Options::open(), false).await;
+    agent.clock.set(None);
+    for index in 0..65 {
+        let change = change_named("org-a", &format!("c{index}"), &lab, |_| {}).await;
+        agent.offer("org-a", &change).await;
+        if index == 63 {
+            assert!(
+                !contains(&agent.log, "change_deferral_dropped"),
+                "the 64 first fit"
+            );
+        }
+    }
+    let log = String::from_utf8_lossy(&agent.log.lock().unwrap()).into_owned();
+    assert_eq!(log.matches("change_deferral_dropped").count(), 1);
+    assert_eq!(
+        log.matches("change_deferred").count(),
+        65,
+        "every one of the 65 was said to be waiting"
+    );
+}
+
+/// Revisao L5: uma recusa que nao consegue ser gravada (aqui o id da mudanca nao cabe na tabela) e DITA no log com
+/// o codigo, nao se perde em silencio; a recusa comum e gravada e nao gera o aviso.
+#[tokio::test]
+async fn a_refusal_that_cannot_be_recorded_is_said_in_the_log_and_an_ordinary_one_is_recorded() {
+    let lab = lab(device()).await;
+    let agent = agent(&["org-a"], &Options::open(), false).await;
+    let ordinary = change_named("org-a", "c1", &lab, |spec| spec.valid_until = NOW - 5).await;
+    agent.offer("org-a", &ordinary).await;
+    assert_eq!(
+        agent.finished(0, "c1").await.refusal_code.as_deref(),
+        Some("expired")
+    );
+    assert!(!contains(&agent.log, "change_refusal_not_recorded"));
+    let long = "x".repeat(65);
+    let unlucky = change_named("org-a", &long, &lab, |spec| spec.valid_until = NOW - 5).await;
+    agent.offer("org-a", &unlucky).await;
+    agent.absent(0, &long).await;
+    assert!(contains(&agent.log, "change_refusal_not_recorded"));
+    assert_eq!(lab.connections.load(Ordering::SeqCst), 0);
 }
 
 /// The change of `change()` retargeted at another asset (the SERVER signs for the asset it names).

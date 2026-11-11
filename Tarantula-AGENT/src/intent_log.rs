@@ -252,7 +252,9 @@ pub async fn authorization_used(store: &OrganizationStore, authorization_id: &[u
 }
 
 /// A refusal that happened before any byte: final, with its report to be sent. Spends nothing (the
-/// authorization is not marked used) and holds nothing; a second refusal of the same change is ignored.
+/// authorization is not marked used) and holds nothing; a second refusal of the same change is ignored. Only
+/// that conflict is ignored: any other failure (a CHECK, the job id of another change) is an error the caller
+/// reports, never a refusal that silently was not recorded (review L5).
 pub async fn record_refusal(
     store: &OrganizationStore,
     new: &NewIntent<'_>,
@@ -261,7 +263,7 @@ pub async fn record_refusal(
 ) -> Result<(), IntentError> {
     let commands: u32 = new.step_commands.iter().sum();
     sqlx::query(
-        "INSERT OR IGNORE INTO change_intents (change_id,job_id,attempt,fencing_token,authorization_id,asset_id,state,step_commands,steps_total,commands_total,refusal_code,offline,started_at_unix,updated_at_unix,report,report_state) VALUES (?1,?2,?3,?4,?5,?6,'refused',?7,?8,?9,?10,?11,?12,?12,?13,'pending')",
+        "INSERT INTO change_intents (change_id,job_id,attempt,fencing_token,authorization_id,asset_id,state,step_commands,steps_total,commands_total,refusal_code,offline,started_at_unix,updated_at_unix,report,report_state) VALUES (?1,?2,?3,?4,?5,?6,'refused',?7,?8,?9,?10,?11,?12,?12,?13,'pending') ON CONFLICT(change_id) DO NOTHING",
     )
     .bind(new.change_id)
     .bind(new.job_id)

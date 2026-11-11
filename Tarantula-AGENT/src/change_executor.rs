@@ -43,7 +43,7 @@ use crate::{
     intent_log::{self, Intent, IntentError, NewIntent, State},
     jobs::combine,
     spool::OrganizationStore,
-    vault::TimeSource,
+    vault::{TimeSource, Validity, judge},
     write_gate::Code,
 };
 
@@ -147,6 +147,9 @@ pub struct Job<'a> {
     pub offline: bool,
     /// The authorization allows the read after the write.
     pub verify_read: bool,
+    /// First second WITHOUT validity of the authorization (`WriteAuthorization.valid_until`): judged again after
+    /// the read before and before every step after the first (04-T6, review M2).
+    pub valid_until: i64,
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -269,6 +272,11 @@ pub async fn run<T: Transport>(
     let base_hex = read_before(collector, published, plan, job)
         .await
         .map_err(Stop::Refused)?;
+    // The read before may have been slow: the authorization is judged again with the time of NOW, right before
+    // the intent (which spends it). Not provably valid is not valid: nothing is spent and nothing is written.
+    if !matches!(judge(job.valid_until, time.now()), Validity::Valid) {
+        return Err(Stop::Refused("expired"));
+    }
     let sizes = plan.step_commands();
     let (started, _) = clock(time);
     intent_log::record(
@@ -296,7 +304,15 @@ pub async fn run<T: Transport>(
     let id = job.change_id;
     let mut index: u32 = 0;
     let mut finished = true;
-    'steps: for step in &plan.steps {
+    'steps: for (position, step) in plan.steps.iter().enumerate() {
+        // No step starts after `valid_until` (a step is never cut in the middle: its commands leave the
+        // equipment in a configuration mode). The first step is covered by the check before the intent. What
+        // already left stays in doubt: `uncertain` with the counters, for the SERVER (or a person) to resolve.
+        if position > 0 && !matches!(judge(job.valid_until, time.now()), Validity::Valid) {
+            let _ = intent_log::uncertain(store, id, clock(time).0).await;
+            finished = false;
+            break 'steps;
+        }
         for command in &step.commands {
             if intent_log::sending(store, id, index, clock(time).0)
                 .await
