@@ -189,6 +189,28 @@ async fn serve() -> Result<(), Box<dyn Error>> {
             )?,
         );
 
+    // The notifications (04-T9): the relay of the installation comes from the environment (an invalid
+    // setting stops the service); the vault opens the token of a webhook channel and exists only with the
+    // credential key. The worker and the consumers below start with the service.
+    let notification_relay =
+        tarantula_server::notifications::relay_from_environment(|name| env::var(name).ok())?;
+    let notifier_vault = match credential_key {
+        Some(key) => Some(std::sync::Arc::new(
+            tarantula_server::credential_profiles::CredentialVault::new(&key)
+                .map_err(|_| "TARANTULA_CREDENTIAL_KEY could not be used")?,
+        )),
+        None => None,
+    };
+    let notifier = std::sync::Arc::new(tarantula_server::notifications::Notifier::new(
+        database.clone(),
+        notifier_vault,
+        tarantula_server::notifications::NotifierOptions::production(
+            notification_relay,
+            env::var("TARANTULA_PUBLIC_URL").ok(),
+        ),
+    ));
+    http_state = http_state.with_notifier(std::sync::Arc::clone(&notifier));
+
     // Retention (03-T16) needs the artifact storage, which exists only with the AGENT channel.
     let mut retention = None;
     // The Git export (03-T17) reads the same storage; without `git` in the PATH it stays visible as
@@ -361,6 +383,46 @@ async fn serve() -> Result<(), Box<dyn Error>> {
                 .map_err(str::to_owned)
             });
         }
+        for (name, notification_pool, notification_bus, notification_stop) in [
+            (
+                tarantula_server::notifications::CONSUMER,
+                database.clone(),
+                std::sync::Arc::clone(&bus),
+                shutdown_tx.subscribe(),
+            ),
+            (
+                tarantula_server::notifications_inapp::CONSUMER,
+                database.clone(),
+                std::sync::Arc::clone(&bus),
+                shutdown_tx.subscribe(),
+            ),
+        ] {
+            tasks.spawn(async move {
+                let options = tarantula_server::outbox::ConsumerOptions::default();
+                if name == tarantula_server::notifications::CONSUMER {
+                    tarantula_server::outbox::run_consumer(
+                        notification_pool,
+                        notification_bus,
+                        name,
+                        tarantula_server::notifications::NotificationConsumer,
+                        options,
+                        notification_stop,
+                    )
+                    .await
+                } else {
+                    tarantula_server::outbox::run_consumer(
+                        notification_pool,
+                        notification_bus,
+                        name,
+                        tarantula_server::notifications_inapp::UserNotificationConsumer,
+                        options,
+                        notification_stop,
+                    )
+                    .await
+                }
+                .map_err(str::to_owned)
+            });
+        }
         let (alerts_pool, alerts_bus, alerts_stop) = (
             database.clone(),
             std::sync::Arc::clone(&bus),
@@ -422,6 +484,16 @@ async fn serve() -> Result<(), Box<dyn Error>> {
             Ok(())
         });
     }
+    let notification_stop = shutdown_tx.subscribe();
+    tasks.spawn(async move {
+        tarantula_server::notifications::run_worker(
+            notifier,
+            tarantula_server::notifications::CYCLE_EVERY,
+            notification_stop,
+        )
+        .await;
+        Ok(())
+    });
     let (sweeper_pool, sweeper_stop) = (database.clone(), shutdown_tx.subscribe());
     tasks.spawn(async move {
         tarantula_server::alerts::run_sweeper(
