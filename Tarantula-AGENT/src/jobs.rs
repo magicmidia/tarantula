@@ -30,13 +30,14 @@ use std::{
     net::{IpAddr, SocketAddr},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU32, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use serde_json::{Map, Value, json};
 use sqlx::Row;
+use tarantula_contracts::job_kind::{self, KindClass};
 use tarantula_device_model::{
     Published, hex,
     model::{Capability as ModelCapability, TransportKind},
@@ -73,8 +74,13 @@ use crate::{
 };
 
 mod change;
+#[cfg(test)]
+mod kind_tests;
 
-/// Protocol minor that carries jobs.
+/// Protocol minor that carries jobs. The AGENT announces THIS minor (not 1.5) until 05-T3, T4, T5 and T8 are all
+/// integrated and the OND-05 closure raises it (05-T0): the SERVER reads the negotiated minor as "this AGENT
+/// runs every kind and the terminal of 1.5", so announcing it earlier would hand a half-built AGENT work (and
+/// terminal frames, which drop the session) it cannot do.
 pub const JOBS_MIN_MINOR: u32 = 4;
 const WIRE_PREFIX: &[u8] = b"TARANTULA_AGENT_COLLECTION_V1\n";
 /// The report of a `facts.collect` job (03-T14; the SERVER's `schedules::FACTS_PREFIX`).
@@ -433,13 +439,35 @@ pub(crate) fn combine(outcome: &CollectionOutcome) -> Option<(Vec<u8>, Vec<u8>, 
     Some((raw, normalized, sanitized))
 }
 
-/// The kind of a job as the protocol writes it (empty or unknown: the collection of a configuration).
+/// The kinds of protocol 1.5 (`contracts::job_kind`) this AGENT already executes. 05-T3 (`discovery.run`),
+/// 05-T4 (`port.check`) and 05-T5 (`neighbors.collect`) each add theirs when the executor exists; until then
+/// the AGENT refuses it with `kind_not_implemented` (never as a collection, never in silence).
+const IMPLEMENTED_PROTOCOL_1_5_KINDS: [&str; 0] = [];
+
+/// Why the AGENT refuses a job of this kind BEFORE it touches anything (05-T0, H2), or `None` when it runs it.
+/// `unknown_kind`: a value outside the vocabulary (a newer SERVER, a bug, a forged offer) is NEVER read as the
+/// collection of a configuration with the credential of the asset. `kind_not_implemented`: a kind of the
+/// vocabulary that this build does not execute yet. The empty kind (legacy) is the collection of a configuration.
+pub const UNKNOWN_KIND: &str = "unknown_kind";
+pub const KIND_NOT_IMPLEMENTED: &str = "kind_not_implemented";
+
+pub fn kind_refusal(raw: &str) -> Option<&'static str> {
+    match job_kind::classify(raw) {
+        KindClass::Established => None,
+        KindClass::Ond05 { .. } if IMPLEMENTED_PROTOCOL_1_5_KINDS.contains(&raw) => None,
+        KindClass::Ond05 { .. } => Some(KIND_NOT_IMPLEMENTED),
+        KindClass::Unknown => Some(UNKNOWN_KIND),
+    }
+}
+
+/// The kind of a job as the protocol writes it. Only ever called for a kind `kind_refusal` let through: the empty
+/// legacy kind and `config.collect` are the collection of a configuration.
 fn kind_of(raw: &str) -> &'static str {
     schedule_kind_of(raw).job_kind()
 }
 
 fn schedule_kind_of(raw: &str) -> schedule::Kind {
-    if raw == "facts.collect" {
+    if raw == job_kind::FACTS_COLLECT {
         schedule::Kind::Facts
     } else {
         schedule::Kind::Config
@@ -726,8 +754,29 @@ async fn send(out: Out<'_>, body: agent_frame::Body) -> Result<(), AgentSyncErro
         .map_err(|_| AgentSyncError::UnexpectedFrame)
 }
 
+/// Frames of the terminal that reached this AGENT without the terminal having been negotiated (05-T0, H2). Each
+/// one is a protocol error: it is counted and the session is dropped (`UnexpectedFrame`). The count is of the
+/// process; 05-T8, which implements the terminal, accounts per session and replaces this arm.
+static PROTOCOL_ERRORS: AtomicU64 = AtomicU64::new(0);
+
+pub fn protocol_errors() -> u64 {
+    PROTOCOL_ERRORS.load(Ordering::Relaxed)
+}
+
 async fn receive(input: In<'_>) -> Result<server_frame::Body, AgentSyncError> {
     match input.message().await?.and_then(|frame| frame.body) {
+        // This AGENT announces a protocol below the terminal's (`PROTOCOL_MINOR_WITH_JOBS`): a SERVER that sends
+        // one anyway is wrong, and a frame nobody can answer must not be waited on.
+        Some(
+            server_frame::Body::TerminalOpen(_)
+            | server_frame::Body::TerminalData(_)
+            | server_frame::Body::TerminalResize(_)
+            | server_frame::Body::TerminalClose(_)
+            | server_frame::Body::TerminalWindow(_),
+        ) => {
+            PROTOCOL_ERRORS.fetch_add(1, Ordering::Relaxed);
+            Err(AgentSyncError::UnexpectedFrame)
+        }
         // The session ended under us (certificate, identity, package...): nothing else is read.
         Some(server_frame::Body::Rejected(rejection)) => Err(AgentSyncError::Rejected {
             event_id: String::new(),
@@ -1872,6 +1921,11 @@ impl JobSync {
         out: Out<'_>,
         input: In<'_>,
     ) -> Result<(), AgentSyncError> {
+        // 05-T0 (H2): a kind this AGENT does not run is closed FIRST, before anything else is read or opened (no
+        // store, no vault, no socket, no JobStart): the job fails with its code and the SERVER sees it.
+        if let Some(code) = kind_refusal(&assignment.kind) {
+            return self.refuse_kind(jobs, &assignment, code, out, input).await;
+        }
         // A change to equipment (04-T6) has its own conversation: gate, intent, start, execution, report.
         if assignment.kind == "change.apply" {
             return self.take_change(jobs, assignment, Some((out, input))).await;
@@ -2050,6 +2104,45 @@ impl JobSync {
         Ok(())
     }
 
+    /// Closes a job of a kind this AGENT does not execute (`kind_refusal`) as FAILED with the closed code, without
+    /// a `JobStart` (the equipment, the vault and the network were never touched) and without a report body.
+    async fn refuse_kind(
+        &self,
+        jobs: &OrgJobs,
+        assignment: &crate::protocol::JobAssignment,
+        code: &'static str,
+        out: Out<'_>,
+        input: In<'_>,
+    ) -> Result<(), AgentSyncError> {
+        let organization = jobs.store.organization_id();
+        // (Only the closed code is logged: the kind came from the wire.)
+        self.inner.log.warn(
+            "job_refused",
+            &[
+                ("organization", Field::Str(organization)),
+                ("job", Field::Str(&assignment.job_id)),
+                ("reason", Field::Str(code)),
+            ],
+        );
+        job_call(
+            out,
+            input,
+            organization,
+            &assignment.job_id,
+            assignment.fencing_token,
+            agent_frame::Body::JobFinish(JobFinish {
+                organization_id: organization.as_bytes().to_vec(),
+                job_id: assignment.job_id.clone(),
+                fencing_token: assignment.fencing_token,
+                outcome: JobOutcome::Failed as i32,
+                code: code.to_owned(),
+                report: Vec::new(),
+            }),
+        )
+        .await
+        .map(|_| ())
+    }
+
     /// Everything that must hold BEFORE the start. `Err(Fail)`: the job fails with the code.
     async fn prepare(
         &self,
@@ -2058,6 +2151,11 @@ impl JobSync {
         session: Option<(Out<'_>, In<'_>)>,
     ) -> Result<Result<Task, Refusal>, AgentSyncError> {
         let time = &self.inner.time;
+        // -1. Second layer of `kind_refusal` (the first is `take`): nothing below may read a foreign kind as the
+        //     collection of a configuration, whoever the caller is.
+        if let Some(code) = kind_refusal(&assignment.kind) {
+            return Ok(Err(Refusal::Fail(code.to_owned())));
+        }
         // 0. The lease is renewed once per session: one shorter than the interval plus the margin would
         //    stop the collection by itself before the first renewal. The job fails (nothing touched)
         //    and says so, instead of being started only to be abandoned. (An occurrence of a schedule

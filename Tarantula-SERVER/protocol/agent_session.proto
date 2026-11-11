@@ -31,6 +31,14 @@ message AgentFrame {
     // 04-T11 (still protocol 1.4, unreleased): a best-effort batch of the AGENT's own structured log, with no
     // reply (the SERVER is idempotent by batch id; what is lost is not resent). Numbers from 60.
     LogBatch log_batch = 60;
+    // 05-T0 (protocol 1.5): everything OND-05 adds, in ONE place with the numbers frozen (docs/arquitetura/ond05/05-T0-protocolo.md).
+    // Only after the session negotiated protocol_minor >= 5 (contracts::job_kind): the SERVER answers a frame
+    // of these groups from a session below that with a closed error. Numbers from 80.
+    DiscoveryResult discovery_result = 80; // 05-T3: a batch of a discovery run (idempotent by run and seq).
+    TerminalOpenResult terminal_open_result = 90; // 05-T8
+    TerminalData terminal_data = 91;
+    TerminalClose terminal_close = 92;
+    TerminalWindow terminal_window = 93;
   }
 }
 
@@ -86,6 +94,14 @@ message ServerFrame {
     JobOffer job_offer = 20; // v1.4: answers a JobPoll.
     JobReply job_reply = 21; // v1.4: answers a JobStart, JobProgress, JobFinish or a refused ArtifactTicketRequest.
     ArtifactTicketGrant artifact_ticket_grant = 22; // v1.4: answers an ArtifactTicketRequest.
+    // 05-T0 (protocol 1.5): the terminal relay (05-T7/T8). The SERVER sends these ONLY to a session that
+    // negotiated protocol_minor >= TERMINAL_MIN_MINOR; an AGENT that receives one it did not negotiate
+    // counts a protocol error and drops the session. Numbers from 40.
+    TerminalOpen terminal_open = 40;
+    TerminalData terminal_data = 41;
+    TerminalResize terminal_resize = 42;
+    TerminalClose terminal_close = 43;
+    TerminalWindow terminal_window = 44;
   }
 }
 
@@ -255,6 +271,12 @@ message OperationPackageBody {
   repeated CollectionScheduleEntry collection_schedules = 20;
   repeated ScheduleModel schedule_models = 21;
   repeated ScheduleZoneRules schedule_zones = 22;
+  // 05-T0 (protocol 1.5, additive). The discovery scopes this AGENT may probe (only `enabled` ones; a disabled
+  // or removed one is a tombstone) and the read-only credentials of the terminal (the same shape as a
+  // credential reference: never a secret). The AGENT checks a discovery job and a terminal against THESE, never
+  // against the request. Filled by 05-T2 and 05-T7.
+  repeated DiscoveryScopeEntry discovery_scopes = 23;
+  repeated CredentialReference terminal_read_credentials = 24;
 }
 
 // One schedule: the latest revision. `state` removed is a TOMBSTONE (the schedule is gone; its id is
@@ -305,6 +327,10 @@ message AssetAssignment {
   string asset_id = 1;
   string site_id = 2; // Empty: the asset has no site.
   bool telnet_asset_enabled = 3;
+  // 05-T0 (protocol 1.5). The management address the SERVER APPROVED for the asset (IPv4 literal from the
+  // inventory; empty: none). The port check of the `asset` form and the terminal check what they are asked to
+  // reach against it, never against a request. Filled by 05-T4.
+  string management_address = 4;
 }
 
 message HostKeyEntry {
@@ -358,7 +384,7 @@ message JobAssignment {
   string host = 10; // The management address of the asset (inventory); never read from the equipment.
   uint32 port = 11; // 0: the port of the model's transport, or the protocol default.
   string rest_tls_sha256 = 12; // REST only: hex SHA-256 of the device certificate that anchors the trust.
-  string kind = 13; // config.collect (empty means the same), facts.collect (03-T14) or change.apply (04-T5).
+  string kind = 13; // config.collect (empty means the same), facts.collect (03-T14), change.apply (04-T5) or, from 1.5, discovery.run, port.check, neighbors.collect (05-T0). Any other value: the AGENT refuses (unknown_kind).
   // change.apply only (04-T5, additive; the executor is 04-T6). `flow` is empty: the model of the job holds the
   // actions. The AGENT renders each step from the model it verified (only declared `{{param}}`, only a value the
   // type accepts), compares the digest of the commands with the one in the signed authorization and refuses if
@@ -367,6 +393,14 @@ message JobAssignment {
   repeated ChangeStep change_steps = 15; // 1 to 20, in the order they run.
   // The signed WriteAuthorization envelope (04-T7). Empty: not handed out (the SERVER does not dispatch without it).
   bytes write_authorization = 16;
+  // 05-T0 (protocol 1.5, additive). `kind` also says `discovery.run` (05-T2/T3), `port.check` (05-T4) and
+  // `neighbors.collect` (05-T5; the same per-asset pipeline as facts.collect: flow, model and host above, no
+  // extra field). The two messages below are set ONLY for their kind. 19 is free (not reserved).
+  // The SERVER hands these kinds only to a session that negotiated protocol_minor >= the minor of the kind
+  // (contracts::job_kind); the AGENT closes a kind it does not know with `unknown_kind` and never reads it as a
+  // collection of a configuration.
+  DiscoveryAssignment discovery = 17;
+  PortCheckAssignment port_check = 18;
 }
 
 // One step of a change: an action published in the model and the literal value of each of its parameters.
@@ -480,4 +514,168 @@ message ScheduleOccurrenceClaim {
 message LogBatch {
   bytes organization_id = 1;
   bytes payload = 2;
+}
+
+// ---------------------------------------------------------------------------------------------
+// 05-T0 (protocol 1.5, additive): everything OND-05 adds, defined here ONCE; the tasks 05-T2..T8 only fill and
+// consume these messages (the contents of the payloads are in tarantula-contracts: discovery_result,
+// port_check, neighbors). The limits of every message are in tarantula-contracts (discovery_result,
+// port_check, terminal, operation_package) and are applied by BOTH sides.
+// ---------------------------------------------------------------------------------------------
+
+// `JobAssignment.kind = "discovery.run"` (05-T2/T3). A PROPOSAL of the SERVER: the AGENT checks it against the
+// scope of its signed package (same scope_id and REVISION) and refuses the whole job if anything is outside it.
+message DiscoveryAssignment {
+  string run_id = 1;
+  string scope_id = 2;
+  uint64 scope_revision = 3;
+  repeated string targets = 4; // IPv4 CIDRs, at most 64.
+  repeated uint32 tcp_ports = 5; // At most 16.
+  repeated string protocols = 6; // icmp, tcp, ssh_banner, telnet_banner, snmp.
+  uint32 max_hosts = 7;
+  uint32 rate_hosts_per_second = 8;
+  uint32 concurrency = 9;
+  uint32 deadline_seconds = 10;
+}
+
+// `JobAssignment.kind = "port.check"` (05-T4). `scope_id` and `scope_revision` are ALWAYS set: both forms are
+// checked against a discovery scope of the package.
+message PortCheckAssignment {
+  string check_id = 1;
+  string mode = 2; // scope or asset.
+  string scope_id = 3;
+  uint64 scope_revision = 4;
+  string asset_id = 5; // asset form only.
+  string ip = 6; // IPv4 literal.
+  repeated uint32 ports = 7; // At most 16.
+}
+
+// One scope of the signed package (05-T2). `state`: enabled, disabled or removed (a tombstone: no lists).
+message DiscoveryScopeEntry {
+  string scope_id = 1;
+  uint64 revision = 2;
+  string state = 3;
+  repeated string allow = 4; // IPv4 CIDRs, at most 64.
+  repeated string exclude = 5; // At most 256.
+  repeated uint32 tcp_ports = 6; // At most 16.
+  repeated string protocols = 7;
+  repeated DiscoveryCredentialRef credentials = 8; // At most 3, purpose `discovery`; never a secret.
+  bool allow_snmp_v2c = 9; // The community of v2c travels in the clear: off unless the administrator turned it on.
+  DiscoveryWindow window = 10; // Absent: no window.
+  uint32 max_hosts = 11;
+  uint32 rate_hosts_per_second = 12;
+  uint32 concurrency = 13;
+}
+
+message DiscoveryCredentialRef {
+  string credential_id = 1;
+  uint32 priority = 2; // 1 first.
+  uint64 secret_revision = 3;
+  int64 expires_at_unix_seconds = 4; // 0: none.
+}
+
+// Days of the week as a bit mask (bit 0 Monday ... bit 6 Sunday), and the start and end as minutes of the UTC day.
+message DiscoveryWindow {
+  uint32 days_mask = 1;
+  uint32 start_minute_utc = 2;
+  uint32 end_minute_utc = 3;
+}
+
+// 05-T3. A batch of one discovery run: at most 200 hosts and 128 KiB. `payload` is
+// TARANTULA_AGENT_DISCOVERY_V1 + JSON (tarantula-contracts, discovery_result). The SERVER answers a JobReply;
+// a resend with the same (job, seq) is idempotent.
+message DiscoveryResult {
+  bytes organization_id = 1;
+  string job_id = 2;
+  uint64 fencing_token = 3;
+  uint64 seq = 4;
+  bytes payload = 5;
+}
+
+// The terminal relay (05-T7 SERVER, 05-T8 AGENT). Every frame names the session (16 bytes) and the
+// organization; the SERVER delivers a frame of the AGENT only to the session whose (session, flow epoch,
+// organization) match.
+enum TerminalMode {
+  TERMINAL_MODE_UNSPECIFIED = 0; // Malformed: the AGENT refuses.
+  TERMINAL_MODE_READ = 1; // The only mode of v1.
+  TERMINAL_MODE_WRITE = 2; // The format holds it for a later step; the AGENT of v1 refuses it even with a valid signature.
+}
+
+enum TerminalTransport {
+  TERMINAL_TRANSPORT_UNSPECIFIED = 0;
+  TERMINAL_TRANSPORT_SSH = 1;
+  TERMINAL_TRANSPORT_TELNET = 2;
+}
+
+// The signed envelope. `body` is a serialized TerminalAuthorizationBody and the Ed25519 signature covers EXACTLY
+// those bytes with the domain label of tarantula-contracts (terminal): the AGENT verifies BEFORE it decodes.
+message TerminalAuthorization {
+  bytes body = 1;
+  bytes signature = 2; // Ed25519, 64 bytes.
+  bytes key_id = 3; // The first 16 bytes of the SHA-256 of the signing PUBLIC key: it only SELECTS the key.
+}
+
+message TerminalAuthorizationBody {
+  bytes id = 1; // 16 random bytes; single use in the AGENT.
+  bytes session_id = 2;
+  bytes organization_id = 3;
+  bytes agent_instance_id = 4;
+  string asset_id = 5;
+  string user_id = 6; // Informative: the local record of the AGENT.
+  TerminalMode mode = 7;
+  TerminalTransport transport = 8;
+  string host = 9; // Decided by the SERVER; equal to the management address of the package.
+  uint32 port = 10; // The port of the transport; never a user value.
+  string credential_id = 11; // One of terminal_read_credentials.
+  uint32 idle_seconds = 12;
+  uint32 max_seconds = 13;
+  int64 issued_at_unix_seconds = 14;
+  int64 not_before_unix_seconds = 15;
+  int64 valid_until_unix_seconds = 16;
+}
+
+message TerminalOpen {
+  bytes session_id = 1;
+  bytes organization_id = 2;
+  TerminalAuthorization authorization = 3;
+  uint32 cols = 4;
+  uint32 rows = 5;
+}
+
+// The answer to TerminalOpen. `code` is the closed vocabulary of 05-T8 ("ok" when `ok`).
+message TerminalOpenResult {
+  bytes session_id = 1;
+  bytes organization_id = 2;
+  bool ok = 3;
+  string code = 4;
+}
+
+// Bytes of the session: the input of the user (SERVER to AGENT, at most 8 KiB) or the output of the equipment
+// (AGENT to SERVER, at most 16 KiB, only while there is credit).
+message TerminalData {
+  bytes session_id = 1;
+  bytes organization_id = 2;
+  bytes data = 3;
+}
+
+message TerminalResize {
+  bytes session_id = 1;
+  bytes organization_id = 2;
+  uint32 cols = 3; // 20 to 500.
+  uint32 rows = 4; // 5 to 200.
+}
+
+// Either side ends the session; `reason` is the closed vocabulary of 05-T7/T8.
+message TerminalClose {
+  bytes session_id = 1;
+  bytes organization_id = 2;
+  string reason = 3;
+}
+
+// Credit for the OTHER side to send `credit_bytes` more of data (the initial window is 256 KiB). Zero is the
+// keep-alive the SERVER sends at least every 15 s.
+message TerminalWindow {
+  bytes session_id = 1;
+  bytes organization_id = 2;
+  uint32 credit_bytes = 3;
 }

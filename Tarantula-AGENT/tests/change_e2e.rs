@@ -127,6 +127,7 @@ fn signed_package(organization: &str, options: &Options) -> OperationPackage {
                 asset_id: asset.into(),
                 site_id: String::new(),
                 telnet_asset_enabled: options.telnet_asset,
+                ..Default::default()
             })
             .to_vec(),
         credentials: vec![

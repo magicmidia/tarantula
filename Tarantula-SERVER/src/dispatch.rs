@@ -46,6 +46,7 @@ use ring::{
 };
 use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, Transaction};
+use tarantula_contracts::job_kind;
 use tarantula_device_model::{decode_sha256, hex};
 use zeroize::Zeroizing;
 
@@ -386,14 +387,39 @@ fn payload_text<'a>(payload: &'a Value, key: &str) -> Option<&'a str> {
     payload.get(key).and_then(Value::as_str)
 }
 
-/// Gives the AGENT up to `capacity` jobs it serves (a lease and a new fencing token each). Empty
-/// when there is nothing, the organization has nothing for it, or its session/binding is not valid.
+/// Why a job of a kind from protocol 1.5 stays `queued` for an AGENT that did not negotiate it (05-T0, H2): the
+/// reason the API and the screens show (05-T2/T4/T5/T10). The job is neither dispatched nor failed.
+pub const WAIT_REASON_AGENT_OUTDATED: &str = "agent_outdated";
+
+/// The poll of a caller that does not carry the minor of its session (the suites of 03-T13/04): it counts as
+/// the OLDEST session, which receives only the established kinds (fail closed).
 pub async fn poll(
     database: &PgPool,
     config: &DispatchConfig,
     session: &AgentSession<'_>,
     organization_id: &str,
     capacity: u32,
+) -> Result<Vec<Assignment>, Reply> {
+    poll_negotiated(database, config, session, organization_id, capacity, 0).await
+}
+
+/// Gives the AGENT up to `capacity` jobs it serves (a lease and a new fencing token each). Empty
+/// when there is nothing, the organization has nothing for it, or its session/binding is not valid.
+///
+/// **05-T0 (H2):** a job of a kind from protocol 1.5 (`contracts::job_kind`) is handed only to a session whose
+/// NEGOTIATED minor includes it; below that it stays `accepted` (it waits, `agent_outdated`), and a kind this
+/// routine does not serve (`discovery.run` and `port.check` have their own candidate routine; an unknown one has
+/// none) is never handed out, and never as a collection of a configuration. NOTE: this filter runs AFTER the
+/// selection of `dispatch_candidates` (at most 16 rows, oldest first): a long row of jobs of an outdated AGENT
+/// would hide the ones behind it. The candidate routines of 05-T2/T4/T5 therefore take the minor and filter it
+/// IN the query.
+pub async fn poll_negotiated(
+    database: &PgPool,
+    config: &DispatchConfig,
+    session: &AgentSession<'_>,
+    organization_id: &str,
+    capacity: u32,
+    negotiated_minor: u32,
 ) -> Result<Vec<Assignment>, Reply> {
     let limit = capacity.clamp(1, config.max_offers);
     let mut transaction = begin(database, session, organization_id).await?;
@@ -413,11 +439,20 @@ pub async fn poll(
         // A job whose parameters are not what `collections_api` writes is not handed out (it waits
         // until its authorization ends): the AGENT is never asked to interpret what it cannot trust.
         let kind = match payload_text(&payload, "kind") {
+            None | Some("config.collect") => "config.collect",
             Some("facts.collect") => "facts.collect",
             Some("change.apply") => "change.apply",
-            _ => "config.collect",
+            // The per-asset pipeline of 05-T5 (the AGENT checks the capability of the flow it is given).
+            Some(job_kind::NEIGHBORS_COLLECT) => job_kind::NEIGHBORS_COLLECT,
+            // `discovery.run`/`port.check` (05-T2/T4: their own routine) and anything else: not served here. An
+            // unknown kind is NOT a configuration to collect.
+            Some(_) => continue,
         }
         .to_owned();
+        if !job_kind::deliverable(&kind, negotiated_minor) {
+            // The AGENT of this session did not negotiate the kind: the job waits (`agent_outdated`).
+            continue;
+        }
         let Some(flow) = payload_text(&payload, "flow")
             .map(str::to_owned)
             .or_else(|| (kind == "change.apply").then(String::new))

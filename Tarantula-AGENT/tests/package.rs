@@ -82,6 +82,7 @@ fn asset(id: &str) -> AssetAssignment {
         asset_id: id.into(),
         site_id: String::new(),
         telnet_asset_enabled: false,
+        ..Default::default()
     }
 }
 
@@ -276,6 +277,7 @@ async fn a_valid_package_installs_the_schedules_keys_policy_and_references_toget
             asset_id: "asset-1".into(),
             site_id: "site-1".into(),
             telnet_asset_enabled: true,
+            ..Default::default()
         },
         asset("asset-2"),
     ];

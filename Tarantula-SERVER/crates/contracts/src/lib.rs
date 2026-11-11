@@ -5,9 +5,13 @@ pub mod agent_session {
 pub mod agent_log;
 pub mod change;
 pub mod credential_bundle;
+pub mod discovery_result;
 pub mod evaluation;
+pub mod job_kind;
+pub mod neighbors;
 pub mod operation_package;
 pub mod policy;
+pub mod port_check;
 pub mod artifact {
     include!("generated/tarantula.artifact.v1.rs");
 }
@@ -15,5 +19,6 @@ pub mod artifact {
 pub mod renewal;
 pub mod schedule;
 pub mod status_event;
+pub mod terminal;
 pub mod write_authorization;
 pub mod write_authorization_codec;

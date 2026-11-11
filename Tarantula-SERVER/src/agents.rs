@@ -59,9 +59,34 @@ pub(crate) const PROTOCOL_MAJOR: u32 = 1;
 /// 1.3: pacote de operacao assinado, um `ServerFrame` por organizacao logo apos `SessionAccepted`, e
 /// `PackageAck` (02-T13).
 /// 1.4: jobs de coleta (`JobPoll`/`JobStart`/`JobProgress`/`JobFinish`, bilhetes de artefato; 03-T13).
-pub(crate) const PROTOCOL_MINOR: u32 = 4;
+/// 1.5: descoberta, verificador de portas, vizinhos e terminal (OND-05, 05-T0): tipos de job e quadros novos, que
+/// o SERVER so entrega a quem negociou o minor de cada grupo (`tarantula_contracts::job_kind`). Foi a 1.5 e nao
+/// a 1.4 reaproveitada: o AGENT anterior ao T0 ja anuncia 1.4 sem conhecer nada disto.
+pub(crate) const PROTOCOL_MINOR: u32 = tarantula_contracts::job_kind::LATEST_MINOR;
 /// Primeira versao menor com jobs.
 const JOBS_MIN_MINOR: u32 = 4;
+/// 05-T0 (H2). O portao do terminal: uma sessao de terminal so abre com um AGENT cujo minor NEGOCIADO inclui o
+/// terminal; abaixo disso a rota de T7 (`POST .../terminal-sessions`) responde `409 terminal_agent_outdated`, sem
+/// ticket, sem linha de sessao e sem enviar quadro nenhum (nunca a espera de 15 s por um AGENT que ignoraria o
+/// `TerminalOpen`), e `terminal-availability` diz `agent_outdated`. A rota e a tabela vem no T7; o portao e daqui.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TerminalAgentOutdated;
+
+impl TerminalAgentOutdated {
+    pub const STATUS: u16 = 409;
+    pub const PROBLEM_CODE: &'static str = "terminal_agent_outdated";
+    /// O `reason` de `terminal-availability`.
+    pub const AVAILABILITY_REASON: &'static str = "agent_outdated";
+}
+
+pub fn terminal_gate(negotiated_minor: u32) -> Result<(), TerminalAgentOutdated> {
+    if tarantula_contracts::job_kind::terminal_supported(negotiated_minor) {
+        Ok(())
+    } else {
+        Err(TerminalAgentOutdated)
+    }
+}
+
 /// Quadros de job por sessao: cada `JobPoll` custa uma transacao e, no maximo, o despacho de varios
 /// jobs; acima disso o SERVER responde "tente depois" sem consultar nada.
 const MAX_JOB_FRAMES: u32 = 4_096;
@@ -495,6 +520,17 @@ impl SessionContext {
                 | agent_frame::Body::ArtifactTicketRequest(_)
                 | agent_frame::Body::ScheduleClaim(_)),
             ) => self.job_step(body).await,
+            // 05-T0: the frames of OND-05 exist in the protocol, but nothing serves them yet (05-T2 and 05-T7
+            // replace this arm, each with its own frame): a frame of these groups ends the session closed.
+            Some(
+                agent_frame::Body::DiscoveryResult(_)
+                | agent_frame::Body::TerminalOpenResult(_)
+                | agent_frame::Body::TerminalData(_)
+                | agent_frame::Body::TerminalClose(_)
+                | agent_frame::Body::TerminalWindow(_),
+            ) => Step::Reply(Err(Status::invalid_argument(
+                "this frame is not served by this SERVER",
+            ))),
             Some(agent_frame::Body::Hello(_)) | None => Step::Reply(Err(Status::invalid_argument(
                 "hello is valid only as the first frame",
             ))),
@@ -740,7 +776,15 @@ impl SessionContext {
                 let Ok(organization) = validate_organization_id(&organization_id) else {
                     return reply(&organization_id, "", 0, JobReplyKind::Refused);
                 };
-                match dispatch::poll(&self.database, config, &session, organization, capacity).await
+                match dispatch::poll_negotiated(
+                    &self.database,
+                    config,
+                    &session,
+                    organization,
+                    capacity,
+                    self.negotiated_minor,
+                )
+                .await
                 {
                     Ok(assignments) => Step::Reply(Ok(ServerFrame {
                         body: Some(server_frame::Body::JobOffer(JobOffer {
@@ -1049,6 +1093,9 @@ fn job_assignment(assignment: dispatch::Assignment) -> Option<JobAssignment> {
             })
             .collect(),
         write_authorization: assignment.write_authorization,
+        // 05-T2/T4 fill these for their own kinds; none of the kinds served here carries them.
+        discovery: None,
+        port_check: None,
     })
 }
 
@@ -1796,6 +1843,44 @@ mod tests {
         hello.protocol_major = PROTOCOL_MAJOR;
         hello.protocol_minor += 1;
         assert!(validate_hello(&[1; 16], &hello).is_err());
+    }
+
+    #[test]
+    fn a_terminal_opens_only_for_an_agent_that_negotiated_the_terminal_minor() {
+        use tarantula_contracts::job_kind::TERMINAL_MIN_MINOR;
+        // The AGENT before 1.5 (it still polls for jobs with 1.4): refused, with the code the route of 05-T7
+        // answers (`409 terminal_agent_outdated`), no ticket and no frame.
+        for minor in [0, 1, 2, 3, 4, TERMINAL_MIN_MINOR - 1] {
+            assert_eq!(
+                terminal_gate(minor),
+                Err(TerminalAgentOutdated),
+                "minor {minor}"
+            );
+        }
+        // Control: from the terminal minor on, and with the newest one this SERVER speaks, it opens.
+        assert_eq!(terminal_gate(TERMINAL_MIN_MINOR), Ok(()));
+        assert_eq!(terminal_gate(PROTOCOL_MINOR), Ok(()));
+        assert_eq!(TerminalAgentOutdated::STATUS, 409);
+        assert_eq!(
+            TerminalAgentOutdated::PROBLEM_CODE,
+            "terminal_agent_outdated"
+        );
+        assert_eq!(TerminalAgentOutdated::AVAILABILITY_REASON, "agent_outdated");
+    }
+
+    #[test]
+    fn this_server_speaks_1_5_and_still_accepts_the_agent_that_announces_1_4() {
+        // 1.4 was not released: the minor went to 5 so that an AGENT built before 05-T0 (it announces 4) is
+        // told apart from one that knows the kinds and the terminal of OND-05.
+        assert_eq!(PROTOCOL_MINOR, 5);
+        let mut hello = hello();
+        hello.protocol_minor = 4;
+        assert!(validate_hello(&[1; 16], &hello).is_ok());
+        hello.protocol_minor = 5;
+        assert!(validate_hello(&[1; 16], &hello).is_ok());
+        // The session negotiates the lower of the two (`stream_session`): 4 stays 4.
+        assert_eq!(hello.protocol_minor.min(PROTOCOL_MINOR), 5);
+        assert_eq!(4_u32.min(PROTOCOL_MINOR), 4);
     }
 
     #[test]

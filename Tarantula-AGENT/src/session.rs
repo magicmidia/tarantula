@@ -1783,6 +1783,7 @@ mod tests {
                 asset_id: "asset-1".into(),
                 site_id: String::new(),
                 telnet_asset_enabled: false,
+                ..Default::default()
             }],
             ..Default::default()
         });

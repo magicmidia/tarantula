@@ -59,3 +59,74 @@ Depende só do estado atual de 02-T13 (pacote), 03-T13 (jobs) e 04-T1/T2 (padrã
 ### Migrações
 
 Nenhuma (SERVER `0400–0499` e AGENT `0030–0049` seguem como no índice; este passo não consome faixa).
+
+## Tabela final congelada (implementada em 05-T0, 11/11/2026)
+
+Fonte de verdade: `Tarantula-SERVER/protocol/agent_session.proto`. O teste `crates/contracts/tests/agent_session_ond05.rs` (`what_05_t0_added_is_exactly_the_frozen_table`) lê o `.proto` e falha se o que o T0 acrescentou difere desta tabela (a tabela do teste e esta são a mesma). **Nenhum número foi reutilizado**; os números provisórios do índice foram confirmados sem mudança.
+
+| Mensagem | Campo | Nº | *Minor* mínimo | Quem preenche |
+|---|---|---|---|---|
+| `AgentFrame` | `DiscoveryResult discovery_result` | 80 | 5 (`DISCOVERY_MIN_MINOR`) | T3 |
+| `AgentFrame` | `TerminalOpenResult terminal_open_result` | 90 | 5 (`TERMINAL_MIN_MINOR`) | T8 |
+| `AgentFrame` | `TerminalData terminal_data` / `TerminalClose terminal_close` / `TerminalWindow terminal_window` | 91 / 92 / 93 | 5 | T8 |
+| `ServerFrame` | `TerminalOpen terminal_open` | 40 | 5 | T7 |
+| `ServerFrame` | `TerminalData` / `TerminalResize` / `TerminalClose` / `TerminalWindow` | 41 / 42 / 43 / 44 | 5 | T7 |
+| `JobAssignment` | `DiscoveryAssignment discovery` | 17 | 5 | T2 |
+| `JobAssignment` | `PortCheckAssignment port_check` | 18 | 5 (`PORTCHECK_MIN_MINOR`) | T4 |
+| `JobAssignment` | 19 livre (**não reservado**); `neighbors.collect` não tem campo próprio | — | 5 (`NEIGHBORS_MIN_MINOR`) | T5 |
+| `OperationPackageBody` | `repeated DiscoveryScopeEntry discovery_scopes` | 23 | 5 | T2 |
+| `OperationPackageBody` | `repeated CredentialReference terminal_read_credentials` | 24 | 5 | T7 |
+| `AssetAssignment` | `string management_address` | 4 | 5 | T4 |
+| `OperationPackageBody.telnet_organization_enabled` (8), `AssetAssignment.telnet_asset_enabled` (3) | **já existiam** (02-T13); nada a acrescentar | — | — | T8 só lê |
+
+Mensagens novas (conteúdo completo em `NEW_MESSAGES` do teste): `DiscoveryAssignment` (1–10), `PortCheckAssignment` (1–7), `DiscoveryScopeEntry` (1–13), `DiscoveryCredentialRef` (1–4), `DiscoveryWindow` (1–3), `DiscoveryResult` (1–5: `organization_id, job_id, fencing_token, seq, payload`), enums `TerminalMode` (`UNSPECIFIED=0, READ=1, WRITE=2`) e `TerminalTransport` (`UNSPECIFIED=0, SSH=1, TELNET=2`), `TerminalAuthorization` (envelope `body, signature, key_id`), `TerminalAuthorizationBody` (1–16, os campos da tabela do T7), `TerminalOpen` (`session_id, organization_id, authorization, cols, rows`), `TerminalOpenResult`, `TerminalData`, `TerminalResize`, `TerminalClose` (`reason`), `TerminalWindow` (`credit_bytes`; zero é o aviso de vida de 15 s).
+
+**Decisões de tipo (afastamentos do rascunho do índice, mesmo significado):** (1) `terminal_read_credentials` reutiliza `CredentialReference` (o índice dizia `TerminalReadCredential`, mesmo formato): a disjunção de H1 é por lista (campo 24 × campo 12), não por tipo. (2) Todos os quadros de terminal levam `organization_id` além de `session_id`, porque o AGENT é compartilhado entre organizações. (3) `TerminalAuthorizationBody` ficou no `.proto` (o T7 só o preenche; o T8 só o verifica); `mode` e `transport` são enums fechados.
+
+### *Minor*: escolha registrada
+
+**`PROTOCOL_MINOR` foi a 5; a 1.4 não foi reaproveitada.** O AGENT compilado antes do T0 (laboratório, desenvolvimento) já anuncia 1.4 e consegue pedir jobs: com a 1.4 reaproveitada ele negociaria "minor suficiente" e receberia `discovery.run` sem conhecê-lo, e o teste de "AGENT antigo" seria vazio (o único minor abaixo, 3, nem pede job). Constantes em `tarantula_contracts::job_kind` (`LATEST_MINOR = 5`, `DISCOVERY_MIN_MINOR`, `PORTCHECK_MIN_MINOR`, `NEIGHBORS_MIN_MINOR`, `TERMINAL_MIN_MINOR`, todas 5 e separadas para que um grupo futuro suba sem arrastar os outros); `agents.rs` usa `PROTOCOL_MINOR = LATEST_MINOR`. O SERVER aceita o *hello* 4 e o 5 e negocia o menor.
+
+**O AGENT continua anunciando 1.4** (`JOBS_MIN_MINOR`) **até T3, T4, T5 e T8 estarem integrados**: o SERVER lê "minor 5 negociado" como "este AGENT executa todos os tipos e o terminal da 1.5"; anunciar 5 antes entregaria a um AGENT incompleto trabalho que ele recusaria (`kind_not_implemented`) e quadros de terminal que derrubam a sessão. **Quem fecha a OND-05 sobe o anúncio do AGENT para `LATEST_MINOR`** (uma linha, `PROTOCOL_MINOR_WITH_JOBS` em `session.rs`). Até lá `agent_outdated` / `409 terminal_agent_outdated` é o comportamento correto e visível.
+
+### O que foi implementado
+
+- **`.proto` e binding** regenerados por `tools/gen-proto.py generate` (selo `GENERATED.sha256` atualizado). **`crates/contracts`:** `job_kind.rs` (vocabulário de `kind`, *minors*, `deliverable`, `terminal_supported`), `discovery_result.rs`, `port_check.rs`, `neighbors.rs` (prefixos `TARANTULA_AGENT_DISCOVERY_V1`, `…PORTCHECK_V1`, `…NEIGHBORS_V1`, tetos e checagens de forma `check_*` que nomeiam o campo), `terminal.rs` (rótulo de domínio `tarantula/terminal-authorization/signature/v1\0`, `signing_input`, tetos de quadro, `check_*`, `encode_body`/`decode_body`), `operation_package.rs` (`MAX_DISCOVERY_SCOPES`, `MAX_TERMINAL_READ_CREDENTIALS`, `check_ond05_sections`). Nenhuma lógica de descoberta, topologia ou terminal.
+- **SERVER:** `dispatch::poll_negotiated(…, negotiated_minor)`; `dispatch::poll` passou a ser a sessão mais antiga (só tipos estabelecidos: falha fechada); `agents.rs`: `PROTOCOL_MINOR`, `terminal_gate(minor) -> Err(TerminalAgentOutdated)` (`STATUS = 409`, `PROBLEM_CODE = "terminal_agent_outdated"`, `AVAILABILITY_REASON = "agent_outdated"`), quadros novos do AGENT respondidos com erro fechado até T2/T7 os servirem, `job_assignment` com os campos novos vazios, `dispatch::WAIT_REASON_AGENT_OUTDATED`. `poll` também deixou de ler um `kind` desconhecido como coleta de configuração (no SERVER também).
+- **AGENT (`jobs.rs`):** `kind_refusal(kind)`: vazio, `config.collect`, `facts.collect` e `change.apply` seguem como hoje; `discovery.run`/`port.check`/`neighbors.collect` ⇒ `kind_not_implemented` (lista `IMPLEMENTED_PROTOCOL_1_5_KINDS`, vazia: T3/T4/T5 acrescentam o seu); **qualquer outro ⇒ `unknown_kind`**. É o primeiro passo de `take` (antes de repositório, cofre, `JobStart` e rede), com segunda camada em `prepare`; o job fecha `FAILED` com o código e relatório vazio. **Decisão (a mais simples):** `kind_not_implemented` é código próprio, não `unknown_kind`: o tipo existe no vocabulário e a lista de implementados muda a cada tarefa. Quadro de terminal recebido ⇒ `protocol_errors()` +1 e `UnexpectedFrame` (sessão encerrada).
+- Literais de `AssetAssignment` dos testes do AGENT ganharam `..Default::default()` (`tests/package.rs`, `tests/change_e2e.rs`, `session.rs`).
+
+### Provas: mapa
+
+(1) `tests/dispatch.rs`: `a_job_of_protocol_1_5_waits_…` e `a_kind_this_routine_does_not_serve_…` (banco real; controle: tipo estabelecido entregue no mesmo poll; a reconexão com o *minor* recebe o que esperava). (2) `agents.rs`: `a_terminal_opens_only_for_an_agent_that_negotiated_the_terminal_minor` (**só o portão**: a rota e o `409` vêm no T7). (3) `Tarantula-AGENT/src/jobs/kind_tests.rs` (servidor gRPC real em loopback com roteiro; controles: `""` e `facts.collect` seguem para as checagens de coleta). (4) `agent_session_ond05.rs`: peer antigo escrito à mão e o contrato anterior congelado em `tests/fixtures/agent_session_pre_ond05.proto`. (5) mesmo arquivo, `no_field_number_is_repeated…` mais um controle que fabrica número repetido, nome repetido e reutilização de `reserved`. (6) `check_*` e `operation_package::ceiling_tests`. (7) ver "Execução" no relatório da trilha.
+
+### Execução (11/11/2026, `CARGO_TARGET_DIR=C:/tarantula-target-e3`)
+
+`python -X utf8 tools/verificar.py run --afetados`: **VERDE COM RESSALVAS, passou 1386, falhou 0, ignorado 1** (fmt e clippy `-D warnings` ok; `server/lib` 250, `server/compartilhado(23)` 342 contra PostgreSQL descartável, `server/outbox` 25, `contracts/lib` 78, `contracts/compartilhado(2)` 20, `agent/lib` 208, `agent/compartilhado(49)` 463). `python -X utf8 tools/gen-proto.py check`: `OK: bindings == gerados e selos conferem`; `proto_in_sync` (AGENT) passou na suíte acima. Puladas (9) e impedidas (4) são as de laboratório/volume pequeno de sempre (lista no relatório do `verificar`), nenhuma do que este passo alterou. Uma primeira rodada reprovou `log_shipper::every_event_the_agent_logs_is_in_the_catalog` (o evento `job_refused` não estava no catálogo `agent_log::CODES`): corrigido acrescentando `job_refused` (componente `collector`, escopo organização). **Não executado:** `cargo test --workspace` completo (só o `--afetados`, conforme a regra da trilha); nada de laboratório (E3).
+
+### Mutações (8; quebrar, ver falhar, restaurar, conferir por hash; 11/11/2026)
+
+Todas **mortas**, e cada arquivo restaurado conferido por SHA-256 antes e depois (o script de mutação imprime `restored: True`).
+
+| # | Mutação | Onde | Teste que falhou |
+|---|---|---|---|
+| 1 | remover o filtro de *minor* do despacho | `dispatch.rs` (`poll_negotiated`) | `tests/dispatch.rs::a_job_of_protocol_1_5_waits_…` |
+| 2 | portão do terminal sempre aberto | `agents.rs` (`terminal_gate`) | `agents::tests::a_terminal_opens_only_for_…` |
+| 3 | `kind` desconhecido volta a ser coleta (o *fallback* da evidência do achado) | `jobs.rs` (`kind_refusal`) | `kind_tests::an_unknown_kind_closes_the_job_…` e `only_the_vocabulary_runs_…` |
+| 4 | número de campo repetido (91 → 90) | `agent_session.proto` | `no_field_number_is_repeated_…` e `what_05_t0_added_is_exactly_the_frozen_table` |
+| 5 | tipo da 1.5 que o AGENT não executa deixa de ser recusado | `jobs.rs` | `kind_tests::a_kind_of_protocol_1_5_that_the_agent_does_not_run_yet_…` |
+| 6 | `poll` volta a ler `kind` desconhecido como configuração (SERVER) | `dispatch.rs` | `tests/dispatch.rs::a_kind_this_routine_does_not_serve_…` |
+| 7 | quadro de terminal não negociado deixa de ser contado | `jobs.rs` (`receive`) | `kind_tests::a_terminal_frame_that_was_not_negotiated_…` |
+| 8 | rótulo de domínio do terminal igual ao do pacote | `terminal.rs` | `the_signed_body_of_the_terminal_round_trips_and_its_label_is_its_own` |
+
+Sobreviventes: nenhum. (A mutação 4 também derruba `the_reader_does_catch_…`, porque o controle fabrica a mutação por troca de texto sobre o `.proto` já alterado: efeito colateral inofensivo.)
+
+### Não provado, riscos e dívidas
+
+1. **Teto do corpo do pacote.** O corpo tem teto de 5 MiB, fixo também no `CHECK` de `operation_packages` (migração 0181). No teste dos tetos (11/11/2026), com UUIDs e todas as seções antigas cheias, o corpo pesa 4,84 MB; por isso `MAX_DISCOVERY_SCOPES = 16` e `MAX_TERMINAL_READ_CREDENTIALS = 1.500` (e não 64 e 10.000: com esses o corpo chegava a 6,27 MB). Subir o teto exige migração nova (não feita: este passo não tem faixa; **decisão do Gerente** se 16 escopos / 1.500 referências não bastarem). Quem preencher (T2/T7) aplica `check_ond05_sections` e deixa o excedente **fora do pacote** (como as agendas), nunca descarta o pacote inteiro.
+2. **O filtro por *minor* em `poll` roda depois da seleção de `dispatch_candidates`** (até 16 linhas, mais antigas primeiro): uma fila de jobs `neighbors.collect` de um AGENT antigo esconderia os estabelecidos atrás dela. As rotinas de candidatos de T2/T4/T5 devem receber o *minor* e filtrar **na consulta SQL**, que é onde `wait_reason = agent_outdated` é calculado (este passo só exporta a constante; não há migração).
+3. `neighbors.collect` entrou em `poll` (mesmo *pipeline* de `facts.collect`, como o T5 pede) para o ponto de despacho ter controle positivo; a ingestão do relatório é do T5 (até lá o SERVER fecha o job como `report_rejected`).
+4. O AGENT que recusa com `unknown_kind`/`kind_not_implemented` envia `JobFinish FAILED` com **relatório vazio**: T2/T4/T5 precisam aceitar `FAILED` com código fechado e sem relatório no seu fechamento (o caminho de coleta o rejeita).
+5. **Não instrumentado:** "0 sockets e 0 leituras do cofre" na recusa de `kind` não tem espião: prova-se o rastro observável (nenhum `JobStart`, nenhum `CredentialRequest`, nada na tabela local), e que o passo vem antes de tudo (mutação). Aplicar `check_ond05_sections` no AGENT (`package.rs`) e no SERVER ao emitir fica com T2/T4/T7/T8, que preenchem as seções.
+6. `protocol_errors()` é contador do processo; o T8 o troca por contagem por sessão.
+7. Nada foi lançado nem homologado: a 1.5 é protocolo de desenvolvimento (DEC-128 #4).

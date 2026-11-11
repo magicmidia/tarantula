@@ -51,6 +51,16 @@ pub const MAX_SCHEDULE_ZONES: usize = 16;
 pub const MAX_REVOKED_KEYS_PER_ASSET: usize = 8;
 /// Tamanho do identificador de chave (`key_id`): os primeiros bytes do SHA-256 da chave PUBLICA.
 pub const KEY_ID_LEN: usize = 16;
+/// 05-T0 (protocolo 1.5): escopos de descoberta do AGENT na organizacao (so os `enabled` e as lapides
+/// recentes) e credenciais somente-leitura do terminal. **Medido (05-T0, 11/11/2026, teste dos tetos):** com
+/// UUIDs e TODAS as secoes antigas cheias ao mesmo tempo o corpo pesa 4,84 MB de 5 MiB (5 242 880, fixo
+/// tambem no CHECK de `operation_packages`, migracao 0181: subi-lo exige migracao nova); os enderecos de
+/// gestao de 5 000 ativos somam ~85 KB, um escopo cheio (64 permitidos, 256 exclusoes) ~6,8 KB e uma
+/// referencia ~92 B. Os tetos abaixo cabem juntos nessa folga (~400 KB) com margem: 16 escopos e 1 500
+/// referencias de terminal (de ate 2 por ativo; acima disso o T7 deixa o excedente FORA do pacote e o
+/// terminal fica indisponivel para ele, nunca descarta o pacote inteiro).
+pub const MAX_DISCOVERY_SCOPES: usize = 16;
+pub const MAX_TERMINAL_READ_CREDENTIALS: usize = 1_500;
 
 const SIGNING_LABEL: &[u8] = b"tarantula/operation-package/signature/v1\0";
 
@@ -62,6 +72,38 @@ pub fn signing_input(body: &[u8]) -> Vec<u8> {
     out.extend_from_slice(&(body.len() as u32).to_be_bytes());
     out.extend_from_slice(body);
     out
+}
+
+/// As secoes da OND-05 (protocolo 1.5): quantidade e forma, aplicadas pelo SERVER ao emitir e pelo AGENT ao
+/// abrir (nunca se confia no outro lado). Um escopo repetido ou mal formado, um endereco de gestao que nao
+/// e IPv4 literal ou uma secao acima do teto recusa o pacote inteiro: nada e cortado em silencio.
+#[cfg(not(feature = "proto-gen"))]
+pub fn check_ond05_sections(
+    body: &crate::agent_session::OperationPackageBody,
+) -> Result<(), &'static str> {
+    if body.discovery_scopes.len() > MAX_DISCOVERY_SCOPES {
+        return Err("discovery_scopes");
+    }
+    let mut seen = std::collections::HashSet::with_capacity(body.discovery_scopes.len());
+    for scope in &body.discovery_scopes {
+        crate::discovery_result::check_scope_entry(scope)?;
+        if !seen.insert(scope.scope_id.as_str()) {
+            return Err("discovery_scopes");
+        }
+    }
+    if body.terminal_read_credentials.len() > MAX_TERMINAL_READ_CREDENTIALS {
+        return Err("terminal_read_credentials");
+    }
+    if body.assets.iter().any(|asset| {
+        !asset.management_address.is_empty()
+            && asset
+                .management_address
+                .parse::<std::net::Ipv4Addr>()
+                .is_err()
+    }) {
+        return Err("management_address");
+    }
+    Ok(())
 }
 
 /// Serializacao e leitura do corpo (fora da geracao do binding, que compila este crate vazio).
@@ -86,10 +128,11 @@ pub mod codec {
 mod ceiling_tests {
     use super::*;
     use crate::agent_session::{
-        AssetAssignment, CollectionScheduleEntry, CredentialReference, HostKeyEntry,
-        OperationPackageBody, ScheduleAssetRef, ScheduleModel, ScheduleZoneRules,
-        StatusScheduleAssignment, ZoneTransition,
+        AssetAssignment, CollectionScheduleEntry, CredentialReference, DiscoveryCredentialRef,
+        DiscoveryScopeEntry, DiscoveryWindow, HostKeyEntry, OperationPackageBody, ScheduleAssetRef,
+        ScheduleModel, ScheduleZoneRules, StatusScheduleAssignment, ZoneTransition,
     };
+    use crate::discovery_result::{MAX_ALLOW, MAX_CREDENTIALS, MAX_EXCLUDE, MAX_TCP_PORTS};
 
     const UUID: &str = "0b0e7a52-6c1f-4d3e-9a47-2f8c5d1b7e90";
 
@@ -108,6 +151,7 @@ mod ceiling_tests {
                     asset_id: id.to_owned(),
                     site_id: id.to_owned(),
                     telnet_asset_enabled: true,
+                    management_address: "255.255.255.255".to_owned(),
                 })
                 .collect(),
             status_schedules: (0..MAX_STATUS_SCHEDULES)
@@ -135,6 +179,44 @@ mod ceiling_tests {
                 })
                 .collect(),
             credentials: (0..MAX_CREDENTIAL_REFERENCES)
+                .map(|_| CredentialReference {
+                    asset_id: id.to_owned(),
+                    credential_id: id.to_owned(),
+                    priority: 100,
+                    secret_revision: 1_000_000,
+                    expires_at_unix_seconds: 1_803_888_000,
+                })
+                .collect(),
+            // 05-T0: the sections of OND-05 at their caps, with the longest identifiers the SERVER issues.
+            discovery_scopes: (0..MAX_DISCOVERY_SCOPES)
+                .map(|index| DiscoveryScopeEntry {
+                    scope_id: format!("{index:02}{}", &id[..id.len().min(36)]),
+                    revision: 1_000_000,
+                    state: "enabled".to_owned(),
+                    allow: vec!["255.255.255.255/32".to_owned(); MAX_ALLOW],
+                    exclude: vec!["255.255.255.255/32".to_owned(); MAX_EXCLUDE],
+                    tcp_ports: vec![65_535; MAX_TCP_PORTS],
+                    protocols: vec!["telnet_banner".to_owned(); 5],
+                    credentials: (0..MAX_CREDENTIALS)
+                        .map(|_| DiscoveryCredentialRef {
+                            credential_id: id.to_owned(),
+                            priority: 100,
+                            secret_revision: 1_000_000,
+                            expires_at_unix_seconds: 1_803_888_000,
+                        })
+                        .collect(),
+                    allow_snmp_v2c: true,
+                    window: Some(DiscoveryWindow {
+                        days_mask: 0x7f,
+                        start_minute_utc: 1_439,
+                        end_minute_utc: 1_439,
+                    }),
+                    max_hosts: 4_096,
+                    rate_hosts_per_second: 50,
+                    concurrency: 64,
+                })
+                .collect(),
+            terminal_read_credentials: (0..MAX_TERMINAL_READ_CREDENTIALS)
                 .map(|_| CredentialReference {
                     asset_id: id.to_owned(),
                     credential_id: id.to_owned(),
@@ -208,6 +290,61 @@ mod ceiling_tests {
         // the point of having both.
         let long = "a".repeat(64);
         assert!(codec::encode_body(&full_body(&long)).len() > MAX_BODY_BYTES);
+    }
+
+    #[test]
+    fn the_sections_of_ond05_are_accepted_at_their_caps_and_refused_above_without_cutting_anything()
+    {
+        // At the cap of every section (the body of the test above): accepted, and the check does not cut.
+        let at_the_cap = full_body(UUID);
+        assert_eq!(check_ond05_sections(&at_the_cap), Ok(()));
+        assert_eq!(at_the_cap.discovery_scopes.len(), MAX_DISCOVERY_SCOPES);
+        assert_eq!(
+            at_the_cap.terminal_read_credentials.len(),
+            MAX_TERMINAL_READ_CREDENTIALS
+        );
+
+        let mut too_many_scopes = full_body(UUID);
+        let extra = DiscoveryScopeEntry {
+            scope_id: "extra".to_owned(),
+            state: "enabled".to_owned(),
+            ..Default::default()
+        };
+        too_many_scopes.discovery_scopes.push(extra.clone());
+        assert_eq!(
+            check_ond05_sections(&too_many_scopes),
+            Err("discovery_scopes")
+        );
+
+        let mut too_many_credentials = full_body(UUID);
+        too_many_credentials
+            .terminal_read_credentials
+            .push(CredentialReference::default());
+        assert_eq!(
+            check_ond05_sections(&too_many_credentials),
+            Err("terminal_read_credentials")
+        );
+
+        // One scope over its own list ceilings, a repeated scope id and a management address that is not an
+        // IPv4 literal each refuse the whole package.
+        let mut over_allow = full_body(UUID);
+        over_allow.discovery_scopes[0]
+            .allow
+            .push("10.0.0.0/8".to_owned());
+        assert_eq!(check_ond05_sections(&over_allow), Err("allow"));
+        let mut repeated = full_body(UUID);
+        repeated.discovery_scopes[1].scope_id = repeated.discovery_scopes[0].scope_id.clone();
+        assert_eq!(check_ond05_sections(&repeated), Err("discovery_scopes"));
+        let mut hostname = full_body(UUID);
+        hostname.assets[0].management_address = "router.example".to_owned();
+        assert_eq!(check_ond05_sections(&hostname), Err("management_address"));
+        // The empty address is "none", and a tombstone carries no lists.
+        let mut none = full_body(UUID);
+        none.assets[0].management_address.clear();
+        assert_eq!(check_ond05_sections(&none), Ok(()));
+        let mut tombstone = full_body(UUID);
+        tombstone.discovery_scopes[0].state = "removed".to_owned();
+        assert_eq!(check_ond05_sections(&tombstone), Err("tombstone"));
     }
 }
 

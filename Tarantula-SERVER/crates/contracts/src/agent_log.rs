@@ -106,6 +106,7 @@ pub const CODES: &[(&str, &str, Scope)] = &[
     ("job_collected", "collector", Scope::Organization),
     ("job_failed_before_start", "collector", Scope::Organization),
     ("job_not_started", "collector", Scope::Organization),
+    ("job_refused", "collector", Scope::Organization),
     ("job_reported", "collector", Scope::Organization),
     ("job_stopped", "collector", Scope::Organization),
     ("rest_invalid_config", "collector", Scope::Organization),
