@@ -174,6 +174,29 @@ impl OperationPackages {
         let mut snapshot: Snapshot =
             serde_json::from_str(&snapshot).map_err(|_| PackageError::Unavailable)?;
         let counts = snapshot.counts();
+        // 05-T4: the approved management address of each assigned asset (the address of the INVENTORY, an IPv4
+        // literal, only for an asset this AGENT serves): what the `asset` form of the port check is compared with.
+        // It is part of the content, so a changed address is a new package.
+        let asset_ids: Vec<String> = snapshot
+            .assets
+            .iter()
+            .map(|asset| asset.asset_id.clone())
+            .collect();
+        let addresses: Vec<(String, String)> = sqlx::query_as(
+            "SELECT asset_id,address FROM tarantula.port_check_asset_addresses($1,$2,$3,$4)",
+        )
+        .bind(agent.as_slice())
+        .bind(session_epoch)
+        .bind(organization_id)
+        .bind(&asset_ids)
+        .fetch_all(&mut *transaction)
+        .await
+        .map_err(unavailable)?;
+        for asset in &mut snapshot.assets {
+            if let Some((_, address)) = addresses.iter().find(|(id, _)| *id == asset.asset_id) {
+                asset.management_address.clone_from(address);
+            }
+        }
         // 05-T2: the discovery scopes of this AGENT (None when it has none at all: then the content, and so its
         // hash, is exactly what it was before discovery existed).
         let scopes = crate::discovery::package_scopes(
@@ -456,6 +479,9 @@ struct SnapshotAsset {
     asset_id: String,
     site_id: String,
     telnet_asset_enabled: bool,
+    /// 05-T4: filled by `port_check_asset_addresses`, not by the snapshot document.
+    #[serde(default)]
+    management_address: String,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -601,8 +627,7 @@ impl Snapshot {
                     asset_id: asset.asset_id,
                     site_id: asset.site_id,
                     telnet_asset_enabled: asset.telnet_asset_enabled,
-                    // 05-T4 fills the approved management address (`check_ond05_sections` is the check).
-                    management_address: String::new(),
+                    management_address: asset.management_address,
                 })
                 .collect(),
             status_schedules: self
@@ -717,6 +742,7 @@ mod tests {
             telnet_organization_enabled: true,
             assets: vec![SnapshotAsset {
                 asset_id: "asset-1".into(),
+                management_address: String::new(),
                 site_id: String::new(),
                 telnet_asset_enabled: false,
             }],
@@ -757,6 +783,7 @@ mod tests {
         big.assets = (0..=MAX_ASSETS)
             .map(|index| SnapshotAsset {
                 asset_id: format!("a{index}"),
+                management_address: String::new(),
                 site_id: String::new(),
                 telnet_asset_enabled: false,
             })
@@ -776,6 +803,7 @@ mod tests {
             assets: (0..MAX_ASSETS)
                 .map(|_| SnapshotAsset {
                     asset_id: id.to_owned(),
+                    management_address: String::new(),
                     site_id: id.to_owned(),
                     telnet_asset_enabled: true,
                 })

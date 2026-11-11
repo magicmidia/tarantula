@@ -42,7 +42,7 @@ use tarantula_device_model::{
     Published, hex,
     model::{Capability as ModelCapability, SnmpVersion, TransportKind},
 };
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tonic::{Streaming, transport::Channel};
 use zeroize::Zeroizing;
 
@@ -61,6 +61,7 @@ use crate::{
         telnet::{TelnetConfig, TelnetTransport, TransportPolicy},
     },
     credential_bundle::{BundleVerifier, PendingRequest, accept_into_vault, apply_refusal},
+    discovery_scope::ScopePolicy,
     log::{Field, Logger},
     neighbors,
     package::{self, Suspension},
@@ -79,8 +80,14 @@ use crate::{
 };
 
 mod change;
+mod discovery;
+#[cfg(test)]
+mod discovery_tests;
 #[cfg(test)]
 mod kind_tests;
+mod port_check;
+
+pub use discovery::{LocalRun, local_runs};
 
 /// Protocol minor that carries jobs. The AGENT announces THIS minor (not 1.5) until 05-T3, T4, T5 and T8 are all
 /// integrated and the OND-05 closure raises it (05-T0): the SERVER reads the negotiated minor as "this AGENT
@@ -129,6 +136,19 @@ pub struct JobConfig {
     /// Verifies the signed `WriteAuthorization` of a change (04-T6). `None`: every change job is refused
     /// (`not_authorized`, fail closed).
     pub write_verifier: Option<WriteVerifier>,
+    /// What the gate of discovery and of the port check refuses (05-T3/T4). Only `production()` exists in the
+    /// binary; the laboratory policy needs the feature `diagnostics`.
+    pub scope_policy: ScopePolicy,
+}
+
+#[cfg(any(test, feature = "diagnostics"))]
+impl JobConfig {
+    /// Laboratory and tests ONLY: loopback is probeable and a scope need not be a private range, so that listeners
+    /// in 127.0.0.1 play the equipment. The rest of the deny list stays.
+    pub fn with_lab_loopback(mut self) -> Self {
+        self.scope_policy = ScopePolicy::lab_loopback();
+        self
+    }
 }
 
 impl JobConfig {
@@ -150,6 +170,7 @@ impl JobConfig {
             engine: EngineConfig::default(),
             log,
             write_verifier: None,
+            scope_policy: ScopePolicy::production(),
         }
     }
 }
@@ -184,6 +205,11 @@ struct Inner {
     /// The protocol minor the current session negotiated (05-T5, H2): `neighbors.collect` is 1.5. Zero until a session
     /// says otherwise, so the kind is refused (fail closed) when nobody negotiated it.
     negotiated_minor: AtomicU32,
+    /// 05-T3/T4: the permits of the probes of the whole AGENT (discovery and port checks share them), the flag of
+    /// "one run of discovery at a time" and the policy of the gate.
+    probes: Arc<Semaphore>,
+    discovery_busy: Arc<AtomicBool>,
+    scope_policy: ScopePolicy,
 }
 
 /// The hand of the session on a running collection.
@@ -450,7 +476,11 @@ pub(crate) fn combine(outcome: &CollectionOutcome) -> Option<(Vec<u8>, Vec<u8>, 
 /// The kinds of protocol 1.5 (`contracts::job_kind`) this AGENT already executes. 05-T3 (`discovery.run`),
 /// 05-T4 (`port.check`) and 05-T5 (`neighbors.collect`) each add theirs when the executor exists; until then
 /// the AGENT refuses it with `kind_not_implemented` (never as a collection, never in silence).
-const IMPLEMENTED_PROTOCOL_1_5_KINDS: [&str; 1] = [job_kind::NEIGHBORS_COLLECT];
+const IMPLEMENTED_PROTOCOL_1_5_KINDS: [&str; 3] = [
+    job_kind::NEIGHBORS_COLLECT,
+    job_kind::DISCOVERY_RUN,
+    job_kind::PORT_CHECK,
+];
 
 /// Why the AGENT refuses a job of this kind BEFORE it touches anything (05-T0, H2), or `None` when it runs it.
 /// `unknown_kind`: a value outside the vocabulary (a newer SERVER, a bug, a forged offer) is NEVER read as the
@@ -466,8 +496,10 @@ pub const NEIGHBORS_MIN_MINOR: u32 = 5;
 pub fn kind_refusal(raw: &str, negotiated_minor: u32) -> Option<&'static str> {
     match job_kind::classify(raw) {
         KindClass::Established => None,
+        // H2: every kind of protocol 1.5 needs a session that negotiated 1.5, whatever the SERVER sent.
         KindClass::Ond05 { .. }
-            if raw == job_kind::NEIGHBORS_COLLECT && negotiated_minor < NEIGHBORS_MIN_MINOR =>
+            if IMPLEMENTED_PROTOCOL_1_5_KINDS.contains(&raw)
+                && negotiated_minor < NEIGHBORS_MIN_MINOR =>
         {
             Some(KIND_NOT_IMPLEMENTED)
         }
@@ -1297,11 +1329,20 @@ impl JobSync {
                 reloaded: Mutex::new(std::collections::HashSet::new()),
                 sessions: Mutex::new(HashMap::new()),
                 negotiated_minor: AtomicU32::new(0),
+                probes: Arc::new(Semaphore::new(crate::discovery::PROBE_PERMITS)),
+                discovery_busy: Arc::new(AtomicBool::new(false)),
+                scope_policy: config.scope_policy,
             }),
         }
     }
 
     /// What the session negotiated, for `kind_refusal`.
+    /// The tests of the 1.5 kinds stand for a session that negotiated 1.5 (H2 refuses them otherwise).
+    #[cfg(test)]
+    pub(crate) fn negotiate_for_test(&self, minor: u32) {
+        self.inner.negotiated_minor.store(minor, Ordering::Relaxed);
+    }
+
     fn negotiated_minor(&self) -> u32 {
         self.inner.negotiated_minor.load(Ordering::Relaxed)
     }
@@ -1338,12 +1379,15 @@ impl JobSync {
             };
             self.recover(jobs).await;
             self.recover_changes(jobs).await;
+            self.recover_discovery(jobs).await;
             self.release_closed(jobs).await;
             self.adopt(jobs, out, input).await?;
             self.flush(jobs, &mut uploader, out, input).await?;
             self.flush_changes(jobs, out, input).await?;
+            self.flush_discovery(jobs, out, input).await?;
             self.renew(jobs, out, input).await?;
             self.renew_changes(jobs, out, input).await?;
+            self.renew_discovery(jobs, out, input).await?;
             self.warm_credentials(jobs, out, input).await?;
             self.retry_deferred(jobs, Some((out, &mut *input))).await?;
             self.poll(jobs, out, input).await?;
@@ -1983,6 +2027,7 @@ impl JobSync {
             let mut total = self.running_changes();
             for other in self.inner.organizations.values() {
                 total += holding_count(&other.store).await;
+                total += discovery::holding(&other.store).await;
             }
             total
         };
@@ -2025,6 +2070,13 @@ impl JobSync {
         // store, no vault, no socket, no JobStart): the job fails with its code and the SERVER sees it.
         if let Some(code) = kind_refusal(&assignment.kind, self.negotiated_minor()) {
             return self.refuse_kind(jobs, &assignment, code, out, input).await;
+        }
+        // 05-T3/T4: a scan and a port check have their own conversation (scope of the signed package first).
+        if assignment.kind == job_kind::DISCOVERY_RUN {
+            return self.take_discovery(jobs, assignment, out, input).await;
+        }
+        if assignment.kind == job_kind::PORT_CHECK {
+            return self.take_port_check(jobs, assignment, out, input).await;
         }
         // A change to equipment (04-T6) has its own conversation: gate, intent, start, execution, report.
         if assignment.kind == "change.apply" {

@@ -252,23 +252,20 @@ fn only_the_vocabulary_runs_and_everything_else_is_refused_with_a_closed_code() 
             "{kind:?} is an established kind"
         );
     }
-    // 05-T5: the neighbors collection is executed by this build WHEN the session negotiated 1.5 (control of the lines
-    // below); a session below it (H2) is refused by name, so a SERVER that sends it anyway gets nothing done.
-    assert_eq!(kind_refusal("neighbors.collect", 5), None);
-    assert_eq!(
-        kind_refusal("neighbors.collect", 4),
-        Some(KIND_NOT_IMPLEMENTED)
-    );
-    assert_eq!(
-        kind_refusal("neighbors.collect", 0),
-        Some(KIND_NOT_IMPLEMENTED)
-    );
-    // The kinds of protocol 1.5 that this build does not execute yet: refused by name, not as unknown.
-    for kind in ["discovery.run", "port.check"] {
+    // 05-T3/T4/T5: the discovery, the port check and the neighbors collection are executed by this build WHEN the
+    // session negotiated 1.5 (H2); a session below it is refused by name, so a SERVER that sends one anyway gets
+    // nothing done.
+    for kind in ["neighbors.collect", "discovery.run", "port.check"] {
+        assert_eq!(kind_refusal(kind, 5), None, "{kind:?} runs with 1.5");
         assert_eq!(
-            kind_refusal(kind, 5),
+            kind_refusal(kind, 4),
             Some(KIND_NOT_IMPLEMENTED),
-            "{kind:?}"
+            "{kind:?} below 1.5"
+        );
+        assert_eq!(
+            kind_refusal(kind, 0),
+            Some(KIND_NOT_IMPLEMENTED),
+            "{kind:?} nothing negotiated"
         );
     }
     for kind in [

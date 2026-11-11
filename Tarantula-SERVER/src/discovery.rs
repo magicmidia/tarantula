@@ -686,6 +686,7 @@ pub(crate) async fn poll(
             change_id: String::new(),
             steps: Vec::new(),
             write_authorization: Vec::new(),
+            port_check: None,
             discovery: Some(Offer {
                 run_id,
                 scope_id,

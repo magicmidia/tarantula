@@ -80,3 +80,50 @@ Dependências **ainda pendentes** (índice, Pergunta 5/12; DEC-131 **não** as a
 ### Migrações
 
 AGENT `0030` (implementação), `0031` (correção); `0032–0034` livres. SERVER: bloco `0410` reservado e **vazio**.
+
+
+## Implementação, provado, não provado, dívidas (05-T3, 11/11/2026)
+
+Trilha `dag`, slot de build `e3`. Migração do AGENT **0030** (`0031` fica para a correção da revisão); SERVER **0410** (gancho da credencial de escopo; `0411` fica para a correção da revisão da T3). A T4 usa **0412** (`0413` correção).
+
+### O que entrou, por arquivo
+
+- AGENT `src/discovery_scope.rs`: **o** portão. `Scope::permit(IpAddr) -> Result<Permitted, Denied>` (IPv4; lista de negação `contracts::cidr::HARD_DENIED`; `allow` do escopo do pacote; `exclude`; execução parada), único construtor de `Permitted`; `admit` cruza o pedido com a entrada do pacote (alvo fora de um `allow`, protocolo ou porta fora do escopo, mais hosts que `min(pedido, escopo, 4.096)` recusam o **job inteiro**; revisão menor `scope_not_in_package`, maior `scope_changed`; escopo ausente/removido `scope_not_in_package`, desabilitado `scope_disabled`); `window_state` (janela só **aberta** se o intervalo provado inteiro cabe nela). `ScopePolicy::production()` é a única da produção; `lab_loopback()` (feature `diagnostics`) libera 127/8 só para teste.
+- AGENT `src/discovery.rs`: o motor. Trait `Net` (todo método recebe `&Permitted`), `SystemNet` (connect TCP, banner com buffer fixo, SNMP v2c/v3 pelo cliente próprio, MAC do cache do SO), `run` (taxa por intervalo, semáforo de 64 por AGENT mais o da execução, cancelamento, prazo, janela, lotes por contagem e por bytes), `Addresses` (alvos fundidos, exclusões saltadas por intervalo), limpeza de banner e de IAC.
+- AGENT `src/discovery_icmp.rs`: ICMP por *socket* de ping sem privilégio (Linux, `libc` já dependência) e cache de vizinhos (`/proc/net/arp`).
+- AGENT `src/jobs/discovery.rs` + edições em `jobs.rs`: `take_discovery` (ordem: um por AGENT, autorização por tempo comprovado, disco, pacote/escopo, janela, credenciais, `JobStart`, só então sockets), tabelas locais, `recover`/`renew`/`flush` na sessão, reenvio de lote com o mesmo `seq` até o recibo. Migração `0030_discovery.sql`: `discovery_jobs` e `discovery_result_spool` (lote **selado** com a chave da organização; gatilhos: nada não confirmado é apagado, lote nunca muda).
+- Outras edições mínimas: `spool.rs` (`encrypt_with_aad`/`decrypt_with_aad` `pub(crate)`; no teste de capacidade o teto de páginas foi de 64 para 128 porque o esquema cresceu), `trusted_time.rs` (`latest_unix_seconds`), `agent_log.rs` (códigos `discovery_started|finished|refused`, chaves `scope`, `probed`, `alive`), `jobs/kind_tests.rs` (`discovery.run` deixou de ser `kind_not_implemented`).
+- SERVER `migrations/0410_discovery_credential_delivery.sql`: `issue_credential_delivery` ganha a segunda forma de "ligado": perfil listado pela **última** revisão de um escopo **habilitado** deste AGENT (`CREATE OR REPLACE`; ninguém a substituíra desde a 0130, conferido em `migrations/` e `src/`). Manifesto atualizado.
+
+### Decisões e afastamentos do rascunho
+
+1. **Cancelamento e `JobProgress` na cadência da sessão.** O executor roda numa tarefa própria e só a sessão fala com o SERVER; renovação e cancelamento chegam **uma vez por sessão** (`sync_interval`), como em toda coleta. Dado o sinal: nenhum IP novo, nenhuma tentativa pendente (o portão responde de novo depois da espera pela permissão) e fecho em até 3 s. O `JobProgress` a cada 2 s do rascunho **não existe**.
+2. **Tabela própria** (`discovery_jobs`) em vez de estender `agent_jobs` (o `CHECK` de `kind` obrigaria reconstruir a tabela das coletas e colidiria com as outras trilhas).
+3. **Banner cortado leva `…` no próprio texto**; o JSON do lote (`deny_unknown_fields`) não tem campo `truncated`.
+4. **`oui_vendor`/`oui_version` ausentes** (licença/origem da tabela OUI sem decisão: Pergunta 12). Nenhum `oui.rs` nem `gen_oui.py`.
+5. **Windows sem ICMP e sem cache de vizinhos** até decidir a *feature* `Win32_NetworkManagement_IpHelper` do `windows-sys` (P-01, Pergunta 5): o AGENT no Windows sonda só por TCP, o resumo diz `icmp_unavailable` e não há MAC. **Pergunta ao Gerente.** `socket2` **não** foi preciso (Linux usa `libc`).
+6. **Timeout TCP de 3 s no Windows** (2 s no resto): medido em 11/11/2026, um `connect` a porta fechada em loopback só devolve a recusa depois de cerca de 2,04 s; com 2 s o fechado viraria `filtered`.
+7. **SNMP v3:** o perfil não traz protocolo de autenticação; o AGENT usa `authPriv`/SHA-256 (`authNoPriv` e `noAuthNoPriv` só com opt-in, que a descoberta não liga). Equipamento só com SHA-1 não é lido até existir o campo.
+8. **Códigos de fechamento** (lista fechada do SERVER): recusa de escopo/alvo/porta/protocolo/limite = `agent_out_of_scope`; sem pacote, escopo ou com revisão menor = `scope_not_in_package`; credencial listada e indisponível = `credential_unavailable`; fora da janela = `window_closed`; `authorization_expired` não está na lista e o SERVER o lê como `agent_failed`. Tempo não comprovado e disco em pausa **não fecham**: não há `JobStart` e a ficha vence (o SERVER redespacha).
+9. Exclusões grandes não custam: `Addresses` salta o intervalo excluído.
+
+### Provado (só loopback; nenhuma rede real)
+
+Unidade em `discovery_scope.rs`, `discovery.rs`, `discovery_icmp.rs`; `tests/discovery_gate.rs`, `tests/discovery_probes.rs` e `src/jobs/discovery_tests.rs` (servidor gRPC real em loopback, pacote assinado e instalado, listeners de controle). Cobrem: alvo fora do escopo recusa o job inteiro com **zero** conexões e o controle dentro conecta; pacote forjado com 127/8, 169.254/16, 100.100.100.0/24, 8.8.8.0/24 recusado; 100.100.100.200 negado e 100.100.100.201 sondável; exclusão nunca sondada (também com listener de controle em 127.0.0.2); revisão menor/maior/igual; organização suspensa (pacote vazio) e sem pacote; tempo não comprovado não inicia; janela por tempo comprovado; taxa (relógio virtual) e concorrência (escopo, AGENT e semáforo compartilhado); cancelamento, prazo, janela e disco cheio dão resultado **parcial** com o motivo; ICMP indisponível cai para TCP e o resumo diz; SNMP só em host vivo, uma tentativa por credencial, v2c só com a marca (o agente SNMP simulado recebe **zero** datagramas sem ela), v3 SHA-256; MAC só de host vivo e sem memória entre execuções; lotes dentro dos tetos e aceitos pelo `parse_batch` do SERVER; banner de 1 MiB sem fim de linha, inundação de IAC, ruído binário e servidor mudo; reenvio do lote com o mesmo `seq` até o OK; execução morta fechada `uncertain` depois de entregar os lotes; ficha que não é mais nossa para a execução e liquida o *spool*; cancelamento no renovo; duas organizações sem cruzar *spool*; credencial listada e não entregue recusa em vez de pular o SNMP; nem o log nem o arquivo local guardam o endereço em claro. SERVER: `tests/discovery_credential_delivery.rs` (3, banco real).
+
+### Execução (11/11/2026, CARGO_TARGET_DIR=C:/tarantula-target-e3)
+
+`python -X utf8 tools/verificar.py run --afetados`: **VERDE COM RESSALVAS, passou 1148, falhou 0, ignorado 1** (fmt e clippy -D warnings ok; server/lib 274, server/compartilhado(7) 41, agent/lib 232, agent/compartilhado(51) 483, contracts 89+20, runtime_guard 5). Puladas (9) e impedidas (4) são as de laboratório/volume pequeno de sempre (SNMP real, personas SSH/REST/Telnet, jobs_e2e sem simulador, volume pequeno); nenhuma é do que este passo alterou. **Não executado:** laboratório de personas, `cargo test --workspace` fora do `--afetados`, Linux (ping/ARP).
+
+### Mutações (8; quebrar, ver falhar, restaurar, conferir por hash; 11/11/2026)
+
+Todas **mortas**, cada arquivo restaurado (o script compara o SHA-256 antes e depois): M1 contenção do alvo no escopo; M2 exclusão; M3 lista de negação no `permit`; M4 o portão não é perguntado de novo depois da espera pela permissão; M5 limitador de taxa 4x mais frouxo; M6 semáforo do AGENT removido; M7 SNMP/MAC também em host que não respondeu; M8 `scope_changed` deixa de recusar. Sobreviventes: nenhum. O gancho SQL da 0410 não entrou nas 8 (o teste de banco tem o controle e as recusas).
+
+### Não provado / dívidas
+
+- **Linux:** o *socket* de ping e a leitura de `/proc/net/arp` **não foram executados** (só a análise do texto e a soma de verificação do pedido); sem `ping_group_range` o AGENT cai para TCP e diz. **Windows:** ver decisão 5.
+- `discovery_e2e.rs` (SERVER real + AGENT real com mTLS) **não foi escrito**: o AGENT foi provado contra um servidor gRPC de roteiro e o SERVER contra o AGENT simulado (T2); o encontro dos dois fica para o laboratório (T11).
+- Sem laboratório de personas: sondas contra SSH/Telnet/SNMP reais, `ping` real e dois AGENTs compartilhados em rede interna **não** foram feitas.
+- Dimensionamento (4.096 hosts a 50/s, 64 sondas) é o provisório de P-51, **não medido**.
+- O SERVER ainda só entrega o pacote na abertura da sessão (dívida do T2); `warm_credentials` não pré-aquece credenciais de escopo (a busca é na partida da execução).
+- Revisão do Sênior: **pendente** (obrigatória).

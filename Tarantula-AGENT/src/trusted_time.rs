@@ -59,6 +59,12 @@ impl TrustedTime {
         self.earliest_utc_ms.div_euclid(1_000)
     }
 
+    /// Limite superior comprovado do instante atual (segundos Unix, arredondado para cima): com o inferior
+    /// delimita o intervalo em que uma janela de tempo (05-T3) e julgada.
+    pub fn latest_unix_seconds(self) -> i64 {
+        self.latest_utc_ms.saturating_add(999).div_euclid(1_000)
+    }
+
     /// The same instant seen `elapsed` (monotonic) after the sample was taken: the lower bound stays
     /// (time only advances) and the upper bound grows with the elapsed time plus the assumed clock drift,
     /// as `NtsTimeSource::sample` does for a cached sample. Without it a sample up to

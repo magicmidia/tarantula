@@ -114,6 +114,8 @@ pub struct Assignment {
     pub write_authorization: Vec<u8>,
     /// `discovery.run` only (05-T2): the run the AGENT is given (the other fields are empty for it).
     pub discovery: Option<crate::discovery::Offer>,
+    /// `port.check` only (05-T4): the check the AGENT is given.
+    pub port_check: Option<crate::port_checks::Offer>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -561,6 +563,7 @@ pub async fn poll_negotiated(
             steps,
             write_authorization,
             discovery: None,
+            port_check: None,
         });
     }
     // 05-T2: the runs of discovery have their own candidate routine (never `dispatch_candidates`), which takes the
@@ -570,6 +573,23 @@ pub async fn poll_negotiated(
     if room > 0
         && let Ok(mut savepoint) = transaction.begin().await
         && let Ok(found) = crate::discovery::poll(
+            &mut savepoint,
+            config,
+            session,
+            organization_id,
+            room,
+            negotiated_minor,
+        )
+        .await
+        && savepoint.commit().await.is_ok()
+    {
+        offers.extend(found);
+    }
+    // 05-T4: the port checks, their own routine too (same reasons, same savepoint).
+    let room = limit.saturating_sub(u32::try_from(offers.len()).unwrap_or(u32::MAX));
+    if room > 0
+        && let Ok(mut savepoint) = transaction.begin().await
+        && let Ok(found) = crate::port_checks::poll(
             &mut savepoint,
             config,
             session,
@@ -892,6 +912,30 @@ async fn finish_in_one_transaction(
         };
     if discovery_job {
         return match crate::discovery::finish_job(
+            &mut transaction,
+            session,
+            organization_id,
+            job_id,
+            fencing_token,
+            finish,
+        )
+        .await
+        {
+            Ok(()) => match transaction.commit().await {
+                Ok(()) => Reply::Ok { lease_seconds: 0 },
+                Err(_) => Reply::Unavailable,
+            },
+            Err(reply) => reply,
+        };
+    }
+    // A port check closes by its own rules too (05-T4): its report is the result of the ports.
+    let check_job =
+        match crate::port_checks::is_check_job(&mut transaction, organization_id, job_id).await {
+            Ok(is) => is,
+            Err(reply) => return reply,
+        };
+    if check_job {
+        return match crate::port_checks::finish_job(
             &mut transaction,
             session,
             organization_id,
@@ -1342,6 +1386,10 @@ pub async fn sweep(database: &PgPool, limit: i32) -> Result<Swept, Reply> {
     // 05-T2: the runs of discovery (their own routine: item by item, the events in the same transaction).
     if let Err(error) = crate::discovery::sweep(database, limit).await {
         eprintln!("supervisor: the discovery pass failed: {error}");
+    }
+    // 05-T4: the port checks.
+    if let Err(error) = crate::port_checks::sweep(database, limit).await {
+        eprintln!("supervisor: the port check pass failed: {error}");
     }
     Ok(swept)
 }
