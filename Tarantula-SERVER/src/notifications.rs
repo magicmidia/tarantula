@@ -419,6 +419,8 @@ impl Notifier {
             let _ = sqlx::query("SELECT r_purged,r_failed FROM tarantula.notification_purge()")
                 .execute(&self.database)
                 .await;
+            // The bell's retention (04-T10) rides on the same hourly pass: no second task to start.
+            let _ = crate::notifications_inapp::purge(&self.database).await;
         }
         self.deliver_due(None).await
     }

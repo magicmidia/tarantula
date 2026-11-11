@@ -121,6 +121,9 @@ fn label(capability: Capability) -> &'static str {
         Capability::NotificationManage => {
             "Configurar canais, regras e entregas das notificações externas (e-mail e webhook)"
         }
+        Capability::NotificationRead => {
+            "Consultar e marcar como lidas as próprias notificações (sino)"
+        }
     }
 }
 

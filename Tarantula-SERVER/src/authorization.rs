@@ -179,6 +179,10 @@ pub enum Capability, name {
     /// resending a dead one (04-T9, P-44): administrators only. The hosts a webhook may reach are the installation's,
     /// set by the global administrator alone and outside any organization (P-43).
     NotificationManage => "notification.manage",
+    /// Reading, and marking as read, the notifications of the bell that are the person's OWN (04-T10): every member,
+    /// readers included (a reader is never a recipient, so its list is empty, not forbidden). The privacy between
+    /// people is in the row level security of `user_notifications`, not here.
+    NotificationRead => "notification.read",
 }
 }
 
@@ -248,7 +252,7 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
         (
             _,
             AssetRead | SiteRead | AgentRead | TransportPolicyRead | ArtifactRead | RetentionRead
-            | CollectionRead | ScheduleRead | PolicyRead | AlertRead,
+            | CollectionRead | ScheduleRead | PolicyRead | AlertRead | NotificationRead,
         ) => RoleRule::Allowed,
         (
             OrganizationAdministrator,

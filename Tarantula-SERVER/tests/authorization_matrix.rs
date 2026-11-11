@@ -108,6 +108,8 @@ fn allowed(role: Role, capability: Capability) -> bool {
     match capability {
         AssetRead | SiteRead | AgentRead | TransportPolicyRead | ArtifactRead | RetentionRead
         | CollectionRead | ScheduleRead | PolicyRead | AlertRead => true,
+        // 04-T10: every member may read and mark its OWN notifications (a reader's list is empty, not forbidden).
+        NotificationRead => true,
         // 04-T8: operators and administrators acknowledge and silence alerts (no grant: it operates no
         // equipment); the settings of the types and thresholds are the administrators'.
         AssetCreate | AssetUpdate | AlertAcknowledge => role != Reader,
@@ -445,6 +447,12 @@ enum Endpoint {
     ListNotificationChannels,
     CreateNotificationChannel,
     ListNotificationDeliveries,
+    /// 04-T10: the bell. Everybody reads their OWN rows (a reader's list is empty); the privacy between people is
+    /// proved in `notifications_inapp.rs`, role by role and row by row (`POST .../{id}/read` needs a row of the caller and
+    /// is proved there too).
+    ListNotifications,
+    UnreadNotificationCount,
+    ReadAllNotifications,
     /// 04-T11: the log of an AGENT (administrators and operators, never a reader) and the problem
     /// report (generate, list, read and download the OWN ones: the matrix makes each person the author
     /// of the report it asks for; `read_all` and the others' reports are in `problem_reports.rs`).
@@ -474,6 +482,9 @@ const ENDPOINTS: &[Endpoint] = &[
     Endpoint::ListNotificationChannels,
     Endpoint::CreateNotificationChannel,
     Endpoint::ListNotificationDeliveries,
+    Endpoint::ListNotifications,
+    Endpoint::UnreadNotificationCount,
+    Endpoint::ReadAllNotifications,
     Endpoint::SimulatePolicy,
     Endpoint::GetPolicySimulation,
     Endpoint::ListSimulationAffected,
@@ -729,6 +740,9 @@ impl Endpoint {
             Self::ListNotificationChannels
             | Self::CreateNotificationChannel
             | Self::ListNotificationDeliveries => Capability::NotificationManage,
+            Self::ListNotifications
+            | Self::UnreadNotificationCount
+            | Self::ReadAllNotifications => Capability::NotificationRead,
             Self::CreatePolicy
             | Self::SavePolicyDraft
             | Self::RestorePolicyDraft
@@ -1670,6 +1684,24 @@ async fn call_for(
         Endpoint::ListNotificationDeliveries => Call {
             method: "GET",
             uri: format!("{base}/notification-deliveries"),
+            headers: vec![],
+            body: Value::Null,
+        },
+        Endpoint::ListNotifications => Call {
+            method: "GET",
+            uri: format!("{base}/notifications"),
+            headers: vec![],
+            body: Value::Null,
+        },
+        Endpoint::UnreadNotificationCount => Call {
+            method: "GET",
+            uri: format!("{base}/notifications/unread-count"),
+            headers: vec![],
+            body: Value::Null,
+        },
+        Endpoint::ReadAllNotifications => Call {
+            method: "POST",
+            uri: format!("{base}/notifications/read-all"),
             headers: vec![],
             body: Value::Null,
         },
