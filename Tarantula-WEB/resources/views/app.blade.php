@@ -20,6 +20,7 @@
         @inertiaHead
     </head>
     <body>
-        @inertia
+        {{-- No lugar do @inertia: o JSON da página sai com os escapes HEX (App\Support\PageJson); um texto com "<!--<script>" não engole a página. --}}
+        @pageData
     </body>
 </html>
