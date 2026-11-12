@@ -7557,9 +7557,13 @@ paths:
         its end becomes the validity of the check. Two forms, both CONTAINED in a discovery scope (H4): `{scope_id, ip,
         ports}` (the grant covers the scope: organization or its site; a grant by tag or asset covers none) and
         `{asset_id, ports}` (the grant covers the asset; the address is the inventory's, private, outside the fixed
-        denial list and inside an enabled scope of the AGENT that serves the asset). `ip` with `asset_id`, or neither,
-        is `400`. `422` with a stable `code`: `target_out_of_scope`, `asset_outside_discovery_scope`,
-        `range_not_private`, `range_denied`, `asset_without_address`, `ipv6_unsupported`, `too_many_ports`.
+        denial list and inside an enabled scope of the AGENT that serves the asset; that scope has no site, or the
+        site of the asset, or is covered by the grant: editing the address never reaches the scope of another site).
+        The scope must list `tcp` and its window, if it has one, must be open now; the ports asked need not be among
+        the `tcp_ports` of the scope. `ip` with `asset_id`, or neither, is `400`, and so is a port asked twice
+        (`duplicate_port` on `ports`). `422` with a stable `code`: `target_out_of_scope`,
+        `asset_outside_discovery_scope`, `range_not_private`, `range_denied`, `asset_without_address`,
+        `ipv6_unsupported`, `too_many_ports`, `scope_without_tcp`, `scope_window_closed`.
         `409 scope_disabled`, `429 port_check_limit_reached` (two open per organization, six per minute per person).
         TCP only: the SNMP port (UDP) is verified by discovery. The answer is the receipt (`202`); a replay of the
         same key returns it. Nothing is probed here: the check is a job for the AGENT, which checks it against its
@@ -7726,8 +7730,9 @@ paths:
       description: >-
         `discovery.read`; a run the reader is not covered for is `404`. The `ETag` is the revision (it moves when the
         state or the waiting reason does). `summary` has counts only: `received_hosts`, `batches`, `sanitized_fields`
-        (text fields from which a control character was removed) and, from the AGENT, `probed`, `alive` and
-        `icmp_unavailable`.
+        (text fields from which a control character was removed) and, from the AGENT, `probed`, `alive`,
+        `icmp_unavailable` and `rejected_batches` (batches this SERVER refused for good: their evidence is NOT here, and
+        the run is then `partial` with `stopped_reason: agent_limit`, never a clean `completed`).
       x-service-access: role
       security: [{ bearerAuth: [] }]
       responses:
@@ -11788,7 +11793,7 @@ components:
         tcp_ports: { type: array, items: { type: integer } }
         protocols: { type: array, items: { type: string } }
         effective_hosts: { type: integer }
-        summary: { type: object, description: 'Counts only: received_hosts, batches, sanitized_fields and, from the AGENT, probed, alive, icmp_unavailable, refused.' }
+        summary: { type: object, description: 'Counts only: received_hosts, batches, sanitized_fields and, from the AGENT, probed, alive, icmp_unavailable, refused, rejected_batches.' }
         failure_code: { type: [string, 'null'] }
         stopped_reason: { type: [string, 'null'], enum: [window_closed, deadline, agent_limit, null] }
         requested_by: { type: string }

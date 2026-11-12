@@ -8,7 +8,13 @@
 //! `JobStart` and the sockets.
 
 use super::*;
-use crate::{discovery::SystemNet, port_check};
+use crate::{
+    discovery::SystemNet,
+    discovery_scope::{WindowState, window_state},
+    port_check,
+};
+
+use super::discovery::proven;
 
 impl JobSync {
     pub(super) async fn take_port_check(
@@ -137,6 +143,30 @@ impl JobSync {
                 return Ok(());
             }
         };
+        // B4: the window of the scope, by PROVEN time. Not proven does not start (the lease lapses and the check
+        // returns to the queue); outside the window refuses.
+        if let Some(window) = &admitted.window {
+            match window_state(window, proven(&**time)) {
+                WindowState::Open => {}
+                WindowState::Unproven => {
+                    waits("time_unproven");
+                    return Ok(());
+                }
+                WindowState::Closed => {
+                    refuse("window_closed");
+                    job_call(
+                        out,
+                        input,
+                        organization,
+                        &job_id,
+                        token,
+                        finish(JobOutcome::Failed, "window_closed", Vec::new()),
+                    )
+                    .await?;
+                    return Ok(());
+                }
+            }
+        }
         // The start: judged once more right before the SERVER is asked.
         match judge(assignment.authorized_until_unix_seconds, time.now()) {
             Validity::Valid => {}

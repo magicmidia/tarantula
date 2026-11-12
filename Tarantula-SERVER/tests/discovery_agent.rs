@@ -505,6 +505,32 @@ async fn the_run_follows_its_job_to_every_end_and_a_failure_needs_no_report() {
     ));
     assert_eq!(s.run_state(&running.run_id).await.0, "partial");
     assert_eq!(s.candidates().await.len(), 1, "partial results are kept");
+    // 05-T3 (B1): a run whose AGENT lost batches the SERVER refused closes `partial` with the count in its summary.
+    let running = s.running(&scope, &["10.59.0.0/25"]).await;
+    assert!(matches!(
+        s.finish(
+            &running,
+            Outcome::Completed,
+            "",
+            Some(r#"{"probed":7,"alive":2,"rejected_batches":2,"stopped_reason":"agent_limit"}"#)
+        )
+        .await,
+        Reply::Ok { .. }
+    ));
+    assert_eq!(s.run_state(&running.run_id).await.0, "partial");
+    let (_, _, run) = s
+        .get(
+            &s.admin.token,
+            &format!("discovery-runs/{}", running.run_id),
+        )
+        .await;
+    assert_eq!(
+        (
+            run["summary"]["rejected_batches"].as_i64(),
+            run["stopped_reason"].as_str()
+        ),
+        (Some(2), Some("agent_limit"))
+    );
     // A success without evidence is not accepted: no report, no completion (the job is closed as rejected).
     let running = s.running(&scope, &["10.59.0.0/25"]).await;
     assert_eq!(

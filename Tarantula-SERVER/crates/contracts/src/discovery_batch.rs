@@ -90,6 +90,14 @@ pub struct Summary {
     /// `window_closed`, `deadline` ou `agent_limit`: a execucao parou cedo e fica `partial`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_reason: Option<String>,
+    /// Lotes que o SERVER recusou de vez (05-T3, B1): a evidencia deles NAO esta no SERVER. O AGENT conta, loga e
+    /// fecha a execucao com `stopped_reason = agent_limit` (`partial`), nunca `completed` limpo.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub rejected_batches: u32,
+}
+
+fn is_zero(value: &u32) -> bool {
+    *value == 0
 }
 
 pub const STOPPED_REASONS: [&str; 3] = ["window_closed", "deadline", "agent_limit"];
@@ -123,6 +131,29 @@ pub fn unsafe_char(character: char) -> bool {
         )
 }
 
+/// O texto que o AGENT manda, pronto para o SERVER aceitar (05-T3, B1): o que e inseguro sai (`unsafe_char`), as
+/// pontas saem e, acima de `maximum` bytes, o corte cai numa fronteira de caractere e leva a marca `…`. O SERVER usa
+/// o MESMO teto em `text` e recusa o lote inteiro acima dele: quem escreve corta aqui, com marca, nunca la.
+pub fn clean_text(bytes: &[u8], maximum: usize) -> Option<String> {
+    let text: String = String::from_utf8_lossy(bytes)
+        .chars()
+        .filter(|character| !unsafe_char(*character))
+        .collect();
+    let mut text = text.trim().to_owned();
+    if text.is_empty() {
+        return None;
+    }
+    if text.len() > maximum {
+        let mut cut = maximum.saturating_sub('…'.len_utf8());
+        while !text.is_char_boundary(cut) {
+            cut -= 1;
+        }
+        text.truncate(cut);
+        text.push('…');
+    }
+    Some(text)
+}
+
 /// Texto de evidencia: acima do teto (em bytes, ANTES de remover) o lote e recusado; depois, todo caractere de
 /// controle sai e o campo conta em `sanitized`.
 fn text(
@@ -154,8 +185,8 @@ fn token(value: &str, maximum: usize) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'))
 }
 
-/// `1.3.6.1.4.1...`: digitos e pontos, ao menos dois arcos.
-fn oid(value: &str) -> bool {
+/// `1.3.6.1.4.1...`: digitos e pontos, ao menos dois arcos, ate `MAX_OID` bytes (o AGENT descarta o que nao serve).
+pub fn is_oid(value: &str) -> bool {
     value.len() <= MAX_OID
         && value.split('.').count() >= 2
         && value.split('.').all(|arc| {
@@ -229,7 +260,7 @@ fn host(host: &mut Host, sanitized: &mut u32) -> Result<(), &'static str> {
         if snmp
             .sys_object_id
             .as_deref()
-            .is_some_and(|value| !oid(value))
+            .is_some_and(|value| !is_oid(value))
         {
             return Err("snmp.sys_object_id");
         }
@@ -461,6 +492,61 @@ mod tests {
             parse_batch(&hosts(MAX_BATCH_HOSTS + 1)).unwrap_err(),
             "hosts"
         );
+    }
+
+    #[test]
+    fn what_the_agent_writes_with_clean_text_is_always_accepted_by_the_parser() {
+        // The ceilings the SERVER enforces, with hostile input of three kinds: too long, binary and format characters.
+        let long = "n".repeat(400);
+        let hostile: Vec<u8> = (0..400_u32).map(|n| (n * 31 % 256) as u8).collect();
+        let bidi = "ab\u{202e}cd\u{200b}".repeat(100);
+        for (field, ceiling) in [
+            ("ssh_banner", MAX_SSH_BANNER),
+            ("telnet_banner", MAX_TELNET_BANNER),
+        ] {
+            for source in [long.as_bytes(), &hostile, bidi.as_bytes()] {
+                let cut = clean_text(source, ceiling).expect("something is left");
+                assert!(cut.len() <= ceiling, "{field}: {}", cut.len());
+                // JSON-escape the text the way the AGENT's serializer does.
+                let escaped = serde_json::to_string(&cut).unwrap();
+                let json =
+                    format!(r#"{{"hosts":[{{"ip":"10.0.0.5","via":"tcp","{field}":{escaped}}}]}}"#);
+                let parsed = parse_batch(&payload(&json)).unwrap_or_else(|why| {
+                    panic!("{field}: the SERVER refuses what the AGENT wrote ({why})")
+                });
+                assert_eq!(
+                    parsed.sanitized_fields, 0,
+                    "{field}: nothing left to remove"
+                );
+            }
+        }
+        // Control: under the ceiling nothing is cut; over it the cut is MARKED and lands on a character boundary.
+        assert_eq!(clean_text(b"sw-1", 128).as_deref(), Some("sw-1"));
+        let accents = "ç".repeat(100);
+        let marked = clean_text(accents.as_bytes(), 63).unwrap();
+        assert!(marked.ends_with('…') && marked.len() <= 63);
+        assert_eq!(clean_text(b"\x00\x07  ", 8), None);
+        assert!(is_oid("1.3.6.1.4.1.9"));
+        assert!(!is_oid(&["12345"; 40].join(".")), "over MAX_OID");
+        assert!(!is_oid("not an oid") && !is_oid("1"));
+    }
+
+    #[test]
+    fn the_summary_counts_rejected_batches_and_a_clean_one_does_not_carry_the_field() {
+        let counted = Summary {
+            probed: 3,
+            alive: 1,
+            rejected_batches: 2,
+            stopped_reason: Some("agent_limit".to_owned()),
+            ..Summary::default()
+        };
+        let mut sent = PAYLOAD_PREFIX.to_vec();
+        sent.extend_from_slice(&serde_json::to_vec(&counted).unwrap());
+        assert_eq!(parse_summary(&sent).unwrap().rejected_batches, 2);
+        let mut clean = PAYLOAD_PREFIX.to_vec();
+        clean.extend_from_slice(&serde_json::to_vec(&Summary::default()).unwrap());
+        assert!(!String::from_utf8_lossy(&clean).contains("rejected_batches"));
+        assert_eq!(parse_summary(&clean).unwrap().rejected_batches, 0);
     }
 
     #[test]

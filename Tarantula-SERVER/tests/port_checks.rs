@@ -800,3 +800,288 @@ async fn a_check_of_another_organization_is_never_seen_or_reached_and_a_reader_s
         "{status}"
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// Correções da revisão do Sênior (B3, B4, B5)
+// ---------------------------------------------------------------------------------------------
+
+/// A scope of the AGENT of the scene with an extra `field` set in its body; returns its id.
+async fn scope_with_field(s: &Scene, allow: &[&str], field: &str, value: Value) -> String {
+    let mut body = s.scope_body(&format!("scope-{}", common::random_hex()), allow);
+    body[field] = value;
+    s.scope_with(body).await["id"].as_str().unwrap().to_owned()
+}
+
+/// A window of the scope that is open now (`open`) or closed now, in UTC minutes (the rule of the dispatch).
+fn window_around_now(open: bool) -> Value {
+    let minute = (common::now() / 60 % 1_440) as i64;
+    let (start, end) = match (open, minute) {
+        (true, minute) => ((minute - 5).max(0), (minute + 5).min(1_439)),
+        (false, minute) if minute < 700 => (minute + 60, minute + 120),
+        (false, minute) => (minute - 120, minute - 60),
+    };
+    json!({"days_mask": 127, "start_minute_utc": start, "end_minute_utc": end})
+}
+
+/// The INSERT of a check made by the owner of the schema, straight in `port_checks` (the layer under the API).
+/// `Some(code)` is the SQLSTATE that refused it.
+async fn insert_check(
+    s: &Scene,
+    scope_id: &str,
+    mode: &str,
+    asset: Option<&str>,
+    ip: &str,
+    ports: &[i32],
+    grant: &str,
+) -> Option<String> {
+    let mut tx = s.env.owner_as(&s.admin.id).await;
+    let job: String = sqlx::query_scalar("INSERT INTO tarantula.jobs(organization_id,kind,payload,requested_by) VALUES ($1,'port.check','{}'::jsonb,$2) RETURNING id")
+        .bind(&s.org)
+        .bind(&s.admin.id)
+        .fetch_one(&mut *tx)
+        .await
+        .expect("job fixture");
+    match sqlx::query("INSERT INTO tarantula.port_checks(organization_id,mode,scope_id,scope_revision,asset_id,agent_instance_id,job_id,ip,ports,grant_id,authorized_until,requested_by) VALUES ($1,$2,$3,1,$4,$5,$6,$7::text::inet,$10,$8,clock_timestamp()+interval '1 hour',$9)")
+        .bind(&s.org)
+        .bind(mode)
+        .bind(scope_id)
+        .bind(asset)
+        .bind(&s.agent)
+        .bind(&job)
+        .bind(ip)
+        .bind(grant)
+        .bind(&s.admin.id)
+        .bind(ports)
+        .execute(&mut *tx)
+        .await
+    {
+        Ok(_) => {
+            tx.commit().await.expect("commit");
+            None
+        }
+        Err(error) => code_of(&error),
+    }
+}
+
+async fn set_address(s: &Scene, asset: &str, ip: &str) {
+    let mut tx = s.env.owner().await;
+    sqlx::query("UPDATE tarantula.assets SET management_ip=$2 WHERE id=$1")
+        .bind(asset)
+        .bind(ip)
+        .execute(&mut *tx)
+        .await
+        .expect("edit the address of the asset");
+    tx.commit().await.expect("commit");
+}
+
+#[tokio::test]
+async fn a_grant_on_an_asset_never_reaches_the_scope_of_another_site_by_editing_its_address() {
+    let Some(s) = scene().await else { return };
+    let site_a = s.env.site(&s.org).await;
+    let site_b = s.env.site(&s.org).await;
+    scope_with_field(&s, &["10.1.0.0/24"], "site_id", json!(site_a)).await;
+    scope_with_field(&s, &["10.2.0.0/24"], "site_id", json!(site_b)).await;
+    // A scope with no site serves every site.
+    scope(&s, &["10.3.0.0/24"], &[]).await;
+    let asset = s.asset_with(None, Some("10.1.0.5"), Some(&site_a)).await;
+    serve(&s, &s.agent, &asset).await;
+    // The operator holds a grant ONLY over site A.
+    s.grant(&s.operator.id, GrantScope::Site(site_a.clone()), 3600)
+        .await;
+    let t = &s.operator.token;
+    let body = json!({"asset_id": asset, "ports": [22]});
+    // Control: the address is in the scope of the site of the asset: accepted.
+    let (status, answer) = ask(&s, t, body.clone()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    // The same person edits the address into the range of the scope of site B: the asset is still in site A and the
+    // grant is still over site A, so the AGENT must not be pointed at site B.
+    set_address(&s, &asset, "10.2.0.5").await;
+    let (status, answer) = ask(&s, t, body.clone()).await;
+    assert_eq!(
+        (status, code(&answer)),
+        (
+            StatusCode::UNPROCESSABLE_ENTITY,
+            Some("asset_outside_discovery_scope")
+        ),
+        "{answer}"
+    );
+    // Control: an address in the scope with no site is reachable from any site.
+    set_address(&s, &asset, "10.3.0.5").await;
+    let (status, answer) = ask(&s, t, body).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+}
+
+#[tokio::test]
+async fn the_database_refuses_the_scope_of_another_site_for_an_asset_unless_the_grant_covers_it() {
+    let Some(s) = scene().await else { return };
+    let site_a = s.env.site(&s.org).await;
+    let site_b = s.env.site(&s.org).await;
+    let scope_b = scope_with_field(&s, &["10.2.0.0/24"], "site_id", json!(site_b)).await;
+    let asset = s.asset_with(None, Some("10.2.0.5"), Some(&site_a)).await;
+    serve(&s, &s.agent, &asset).await;
+    let of_site_a = s
+        .grant(&s.operator.id, GrantScope::Site(site_a.clone()), 3600)
+        .await;
+    let of_site_b = s
+        .grant(&s.operator.id, GrantScope::Site(site_b.clone()), 3600)
+        .await;
+    let of_asset = s
+        .grant(&s.operator.id, GrantScope::Asset(asset.clone()), 3600)
+        .await;
+    let of_organization = s
+        .grant(&s.operator.id, GrantScope::Organization, 3600)
+        .await;
+    let attempt = |grant: String| {
+        let (s, scope_b, asset) = (&s, scope_b.clone(), asset.clone());
+        async move {
+            insert_check(
+                s,
+                &scope_b,
+                "asset",
+                Some(&asset),
+                "10.2.0.5",
+                &[22],
+                &grant,
+            )
+            .await
+        }
+    };
+    // The asset is in site A and the scope is of site B: only a grant that covers THAT scope lets it through.
+    for (name, grant) in [("site A", &of_site_a), ("the asset", &of_asset)] {
+        assert_eq!(
+            attempt(grant.clone()).await.as_deref(),
+            Some("42501"),
+            "a grant over {name}"
+        );
+    }
+    assert_eq!(
+        attempt("no-such-grant".into()).await.as_deref(),
+        Some("42501")
+    );
+    assert_eq!(
+        attempt(of_site_b).await,
+        None,
+        "control: the grant over the site of the scope covers it"
+    );
+    assert_eq!(
+        attempt(of_organization).await,
+        None,
+        "control: the grant over the organization covers it"
+    );
+}
+
+#[tokio::test]
+async fn the_scope_must_list_tcp_and_have_its_window_open_and_the_ports_need_not_be_its_own() {
+    let Some(s) = scene().await else { return };
+    s.grant(&s.operator.id, GrantScope::Organization, 3600)
+        .await;
+    let t = &s.operator.token;
+    let icmp_only = scope_with_field(&s, &["10.1.0.0/24"], "protocols", json!(["icmp"])).await;
+    let closed = scope_with_field(&s, &["10.2.0.0/24"], "window", window_around_now(false)).await;
+    let open = scope_with_field(&s, &["10.3.0.0/24"], "window", window_around_now(true)).await;
+    let plain = scope(&s, &["10.4.0.0/24"], &[]).await;
+    for (name, scope_id, ip, wanted) in [
+        (
+            "no tcp",
+            &icmp_only,
+            "10.1.0.5",
+            (StatusCode::UNPROCESSABLE_ENTITY, Some("scope_without_tcp")),
+        ),
+        (
+            "window closed",
+            &closed,
+            "10.2.0.5",
+            (
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Some("scope_window_closed"),
+            ),
+        ),
+        // Controls: the window that is open now, and no window; the ports (80, 8443) are not among the scope's
+        // `tcp_ports` ([22, 23]).
+        (
+            "window open",
+            &open,
+            "10.3.0.5",
+            (StatusCode::ACCEPTED, None),
+        ),
+        (
+            "no window",
+            &plain,
+            "10.4.0.5",
+            (StatusCode::ACCEPTED, None),
+        ),
+    ] {
+        let (status, answer) = ask(
+            &s,
+            t,
+            json!({"scope_id": scope_id, "ip": ip, "ports": [80, 8443]}),
+        )
+        .await;
+        assert_eq!((status, code(&answer)), wanted, "{name}: {answer}");
+    }
+    // The database says the same to the owner of the schema.
+    let grant = s
+        .grant(&s.operator.id, GrantScope::Organization, 3600)
+        .await;
+    for (name, scope_id, ip, wanted) in [
+        ("no tcp", &icmp_only, "10.1.0.6", Some("PTA48")),
+        ("window closed", &closed, "10.2.0.6", Some("PTA49")),
+        ("window open", &open, "10.3.0.6", None),
+    ] {
+        assert_eq!(
+            insert_check(&s, scope_id, "scope", None, ip, &[80], &grant)
+                .await
+                .as_deref(),
+            wanted,
+            "{name}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_port_asked_twice_is_a_400_and_the_database_refuses_it_too() {
+    let Some(s) = scene().await else { return };
+    let scope_id = scope(&s, &["10.1.0.0/24"], &[]).await;
+    s.grant(&s.operator.id, GrantScope::Organization, 3600)
+        .await;
+    let t = &s.operator.token;
+    let (status, answer) = ask(
+        &s,
+        t,
+        json!({"scope_id": scope_id, "ip": "10.1.0.5", "ports": [22, 80, 22]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{answer}");
+    assert_eq!(answer["errors"]["ports"], "duplicate_port", "{answer}");
+    // Control: the same request without the repeat is accepted.
+    let (status, answer) = ask(
+        &s,
+        t,
+        json!({"scope_id": scope_id, "ip": "10.1.0.5", "ports": [22, 80]}),
+    )
+    .await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{answer}");
+    // The layer under the API.
+    let grant = s
+        .grant(&s.operator.id, GrantScope::Organization, 3600)
+        .await;
+    assert_eq!(
+        insert_check(
+            &s,
+            &scope_id,
+            "scope",
+            None,
+            "10.1.0.6",
+            &[22, 80, 22],
+            &grant
+        )
+        .await
+        .as_deref(),
+        Some("42501")
+    );
+    assert_eq!(
+        insert_check(&s, &scope_id, "scope", None, "10.1.0.6", &[22, 80], &grant).await,
+        None,
+        "control: distinct ports"
+    );
+}

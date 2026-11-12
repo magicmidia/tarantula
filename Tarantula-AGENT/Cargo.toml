@@ -44,7 +44,8 @@ aes = { version = "=0.8.4", features = ["zeroize"] }
 libc = "=0.2.190"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Console"] }
+# 05-T3 (B-DAG2, aprovada pelo Gerente em 11/11/2026): `IcmpSendEcho`/`GetIpNetTable` da descoberta no Windows, sem privilegio e sem crate nova.
+windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_NetworkManagement_IpHelper", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Console"] }
 
 [dev-dependencies]
 # Os testes de integracao enxergam os itens de diagnostico (feature ligada so aqui).

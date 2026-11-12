@@ -24,7 +24,10 @@ use std::{
 use futures_util::{StreamExt, stream};
 use tarantula_contracts::{
     cidr::Cidr,
-    discovery_batch::{Batch, Host, MAC_SOURCE, MAX_SSH_BANNER, MAX_TELNET_BANNER, Snmp, Summary},
+    discovery_batch::{
+        Batch, Host, MAC_SOURCE, MAX_CHASSIS, MAX_SERIAL, MAX_SSH_BANNER, MAX_SYS_DESCR,
+        MAX_SYS_NAME, MAX_TELNET_BANNER, Snmp, Summary, clean_text, is_oid, parse_summary,
+    },
     discovery_result::{MAX_BATCH_BYTES, MAX_BATCH_HOSTS, PAYLOAD_PREFIX},
 };
 use tokio::{
@@ -40,7 +43,7 @@ use crate::{
     collector::snmp::{
         Limits as SnmpLimits, Policy, Profile, SnmpClient, SnmpError,
         ber::Oid,
-        pdu::Value,
+        pdu::{Value, VarBind},
         usm::{AuthProto, UsmCredentials},
         value_text,
     },
@@ -194,7 +197,7 @@ impl Default for SystemNet {
 
 impl Net for SystemNet {
     async fn icmp(&self, target: &Permitted, wait: Duration) -> IcmpReply {
-        discovery_icmp::echo(target.ip(), wait).await
+        discovery_icmp::echo(target, wait).await
     }
 
     async fn tcp(&self, target: &Permitted, port: u16, wait: Duration, banner: Banner) -> TcpReply {
@@ -212,7 +215,7 @@ impl Net for SystemNet {
     }
 
     fn neighbor_mac(&self, target: &Permitted) -> Option<[u8; 6]> {
-        discovery_icmp::neighbor_mac(target.ip())
+        discovery_icmp::neighbor_mac(target)
     }
 }
 
@@ -275,6 +278,40 @@ fn arcs(arcs: &[u32]) -> Result<Oid, &'static str> {
     Oid::from_arcs(arcs.to_vec()).map_err(|_| "snmp_oid")
 }
 
+const SYS_OBJECT_ID: [u32; 9] = [1, 3, 6, 1, 2, 1, 1, 2, 0];
+const SYS_DESCR: [u32; 9] = [1, 3, 6, 1, 2, 1, 1, 1, 0];
+const SYS_NAME: [u32; 9] = [1, 3, 6, 1, 2, 1, 1, 5, 0];
+const SERIAL: [u32; 13] = [1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 11, 1];
+const CHASSIS: [u32; 10] = [1, 0, 8802, 1, 1, 2, 1, 3, 2, 0];
+
+/// What a device answered, as the SERVER accepts it (B1): each text is cut to the SAME ceiling the SERVER enforces
+/// (`discovery_batch`), WITH the mark, and an OID that is not one is dropped. Without this a single hostile `sysName`
+/// would make the SERVER refuse the whole batch of 200 hosts.
+fn facts_of(answer: &[VarBind]) -> SnmpFacts {
+    let text = |value: &Value, maximum: usize| {
+        value_text(value).and_then(|found| clean_text(found.as_bytes(), maximum))
+    };
+    let mut facts = SnmpFacts::default();
+    for varbind in answer {
+        let found_arcs = varbind.oid.arcs();
+        if found_arcs == SYS_OBJECT_ID {
+            facts.sys_object_id = matches!(varbind.value, Value::Oid(_))
+                .then(|| value_text(&varbind.value))
+                .flatten()
+                .filter(|found| is_oid(found));
+        } else if found_arcs == SYS_DESCR {
+            facts.sys_descr = text(&varbind.value, MAX_SYS_DESCR);
+        } else if found_arcs == SYS_NAME {
+            facts.sys_name = text(&varbind.value, MAX_SYS_NAME);
+        } else if found_arcs == SERIAL {
+            facts.serial = text(&varbind.value, MAX_SERIAL);
+        } else if found_arcs == CHASSIS {
+            facts.chassis_id = text(&varbind.value, MAX_CHASSIS);
+        }
+    }
+    facts
+}
+
 /// One GET with the identity objects; one attempt, no retry (A3-7). v2c is denied by the client's own policy
 /// unless the scope allows it (nothing leaves the host in that case).
 async fn snmp_get(
@@ -318,35 +355,12 @@ async fn snmp_get(
                 SnmpError::Denied(_) => "snmp_denied",
                 _ => "snmp_failed",
             })?;
-        let sys_object_id = [1, 3, 6, 1, 2, 1, 1, 2, 0];
-        let sys_descr = [1, 3, 6, 1, 2, 1, 1, 1, 0];
-        let sys_name = [1, 3, 6, 1, 2, 1, 1, 5, 0];
-        let serial = [1, 3, 6, 1, 2, 1, 47, 1, 1, 1, 1, 11, 1];
-        let chassis = [1, 0, 8802, 1, 1, 2, 1, 3, 2, 0];
-        let asked = [&sys_object_id[..], &sys_descr, &sys_name, &serial, &chassis]
+        let asked = [&SYS_OBJECT_ID[..], &SYS_DESCR, &SYS_NAME, &SERIAL, &CHASSIS]
             .into_iter()
             .map(arcs)
             .collect::<Result<Vec<_>, _>>()?;
         let answer = client.get(&asked).await.map_err(|_| "snmp_failed")?;
-        let mut facts = SnmpFacts::default();
-        for varbind in &answer {
-            let found = value_text(&varbind.value);
-            let found_arcs = varbind.oid.arcs();
-            if found_arcs == sys_object_id {
-                facts.sys_object_id = matches!(varbind.value, Value::Oid(_))
-                    .then_some(found)
-                    .flatten();
-            } else if found_arcs == sys_descr {
-                facts.sys_descr = found;
-            } else if found_arcs == sys_name {
-                facts.sys_name = found;
-            } else if found_arcs == serial {
-                facts.serial = found;
-            } else if found_arcs == chassis {
-                facts.chassis_id = found;
-            }
-        }
-        Ok(facts)
+        Ok(facts_of(&answer))
     };
     // The v3 session may take two exchanges (the discovery of the engine, then the request).
     timeout(wait * 3, work).await.map_err(|_| "snmp_timeout")?
@@ -355,27 +369,6 @@ async fn snmp_get(
 // ---------------------------------------------------------------------------------------------
 // What a remote sends is data (A3-8)
 // ---------------------------------------------------------------------------------------------
-
-/// Text of the remote: controls removed, at most `maximum` bytes (cut at a character boundary and MARKED with `…`).
-fn clean_text(bytes: &[u8], maximum: usize) -> Option<String> {
-    let text: String = String::from_utf8_lossy(bytes)
-        .chars()
-        .filter(|character| !character.is_control())
-        .collect();
-    let mut text = text.trim().to_owned();
-    if text.is_empty() {
-        return None;
-    }
-    if text.len() > maximum {
-        let mut cut = maximum.saturating_sub('…'.len_utf8());
-        while !text.is_char_boundary(cut) {
-            cut -= 1;
-        }
-        text.truncate(cut);
-        text.push('…');
-    }
-    Some(text)
-}
 
 /// The identification line of an SSH server: up to the first `\n`, at most `MAX_SSH_BANNER` bytes.
 pub fn ssh_banner_text(bytes: &[u8]) -> Option<String> {
@@ -711,6 +704,21 @@ pub fn summary_report(summary: &Summary) -> Vec<u8> {
     payload
 }
 
+/// The report of a run closed after batches the SERVER refused for good (B1): the count goes in the summary and the run
+/// is `partial` (`agent_limit`) unless it already stopped for another reason; never a clean `completed`.
+/// `None`: the report does not parse (it is left as it was).
+pub fn report_with_rejections(report: &[u8], rejected_batches: u32) -> Option<Vec<u8>> {
+    let mut summary = parse_summary(report).ok()?;
+    if rejected_batches == 0 {
+        return Some(report.to_vec());
+    }
+    summary.rejected_batches = rejected_batches;
+    summary
+        .stopped_reason
+        .get_or_insert_with(|| "agent_limit".to_owned());
+    Some(summary_report(&summary))
+}
+
 struct Batcher<S> {
     sink: S,
     hosts: Vec<Host>,
@@ -1010,6 +1018,136 @@ mod tests {
                 "10.0.0.0", "10.0.0.1", "10.0.0.4", "10.0.0.5", "10.0.0.6", "10.0.0.7"
             ]
         );
+    }
+
+    fn varbind(arcs: &[u32], value: Value) -> VarBind {
+        VarBind {
+            oid: Oid::from_arcs(arcs.to_vec()).unwrap(),
+            value,
+        }
+    }
+
+    /// A host whose SNMP block holds `facts`, encoded and read back by the parser of the SERVER.
+    fn parsed_snmp(facts: SnmpFacts) -> Result<Snmp, &'static str> {
+        let host = Host {
+            ip: "10.0.0.5".to_owned(),
+            via: "tcp".to_owned(),
+            snmp: Some(Snmp {
+                version: "v3".to_owned(),
+                credential_id: "cred-1".to_owned(),
+                sys_object_id: facts.sys_object_id,
+                sys_descr: facts.sys_descr,
+                sys_name: facts.sys_name,
+                serial: facts.serial,
+                chassis_id: facts.chassis_id,
+            }),
+            ..Host::default()
+        };
+        let payload = encode_batch(vec![host]).expect("it encodes");
+        tarantula_contracts::discovery_batch::parse_batch(&payload)
+            .map(|batch| batch.hosts[0].snmp.clone().expect("the snmp block stays"))
+    }
+
+    #[test]
+    fn hostile_snmp_values_are_cut_to_the_ceilings_of_the_server_so_it_accepts_the_batch() {
+        // Control: an ordinary answer is kept as it is and accepted.
+        let ordinary = facts_of(&[
+            varbind(&SYS_NAME, Value::OctetString(b"sw-core-1".to_vec())),
+            varbind(
+                &SYS_OBJECT_ID,
+                Value::Oid(Oid::from_arcs(vec![1, 3, 6, 1, 4, 1, 9]).unwrap()),
+            ),
+            varbind(
+                &CHASSIS,
+                Value::OctetString(vec![0xaa, 0xbb, 0xcc, 0xdd, 0xee, 0xff]),
+            ),
+        ]);
+        let kept = parsed_snmp(ordinary).expect("an ordinary answer is accepted");
+        assert_eq!(
+            (
+                kept.sys_name.as_deref(),
+                kept.sys_object_id.as_deref(),
+                kept.chassis_id.as_deref()
+            ),
+            (
+                Some("sw-core-1"),
+                Some("1.3.6.1.4.1.9"),
+                Some("aa:bb:cc:dd:ee:ff")
+            )
+        );
+        // Hostile: a sysName of 150 characters, a binary chassis of 30 bytes (its hex is 89 characters), a serial of
+        // 100, a sysDescr of 250 and an OID of 40 arcs (over the 128 bytes of the SERVER).
+        let mut arcs = vec![1, 3, 6, 1, 4, 1];
+        arcs.extend(std::iter::repeat_n(12_345, 34));
+        let hostile = facts_of(&[
+            varbind(&SYS_NAME, Value::OctetString(vec![b'n'; 150])),
+            varbind(&CHASSIS, Value::OctetString((1..=30).collect())),
+            varbind(&SERIAL, Value::OctetString(vec![b'9'; 100])),
+            varbind(&SYS_DESCR, Value::OctetString(vec![b'd'; 250])),
+            varbind(&SYS_OBJECT_ID, Value::Oid(Oid::from_arcs(arcs).unwrap())),
+        ]);
+        assert!(
+            hostile.sys_object_id.is_none(),
+            "an OID the SERVER would refuse is dropped"
+        );
+        let accepted = parsed_snmp(hostile).expect("the SERVER accepts what the AGENT wrote");
+        assert!(
+            accepted
+                .sys_name
+                .as_deref()
+                .is_some_and(|name| name.len() <= 128 && name.ends_with('…'))
+        );
+        assert!(
+            accepted
+                .chassis_id
+                .as_deref()
+                .is_some_and(|id| id.len() <= 64 && id.ends_with('…'))
+        );
+        assert!(
+            accepted
+                .serial
+                .as_deref()
+                .is_some_and(|serial| serial.len() <= 64 && serial.ends_with('…'))
+        );
+        assert_eq!(
+            accepted.sys_descr.as_deref().map(str::len),
+            Some(250),
+            "under its ceiling: not cut"
+        );
+    }
+
+    #[test]
+    fn a_run_with_rejected_batches_never_closes_clean() {
+        let clean = summary_report(&Summary {
+            probed: 4,
+            alive: 2,
+            ..Summary::default()
+        });
+        // Nothing rejected: the report is untouched.
+        assert_eq!(
+            report_with_rejections(&clean, 0).as_deref(),
+            Some(clean.as_slice())
+        );
+        let counted = parse_summary(&report_with_rejections(&clean, 2).unwrap()).unwrap();
+        assert_eq!(
+            (
+                counted.rejected_batches,
+                counted.stopped_reason.as_deref(),
+                counted.probed
+            ),
+            (2, Some("agent_limit"), 4)
+        );
+        // A run that already stopped for another reason keeps that reason.
+        let late = summary_report(&Summary {
+            stopped_reason: Some("deadline".to_owned()),
+            ..Summary::default()
+        });
+        let counted = parse_summary(&report_with_rejections(&late, 1).unwrap()).unwrap();
+        assert_eq!(
+            (counted.rejected_batches, counted.stopped_reason.as_deref()),
+            (1, Some("deadline"))
+        );
+        assert_eq!(report_with_rejections(b"not a report", 1), None);
     }
 
     #[test]

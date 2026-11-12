@@ -103,6 +103,7 @@ pub const CODES: &[(&str, &str, Scope)] = &[
     ("sync_restored", "session", Scope::Organization),
     ("sync_service_stopped", "session", Scope::Agent),
     ("sync_unavailable", "session", Scope::Organization),
+    ("discovery_batch_rejected", "collector", Scope::Organization),
     ("discovery_finished", "collector", Scope::Organization),
     ("discovery_refused", "collector", Scope::Organization),
     ("discovery_started", "collector", Scope::Organization),

@@ -215,3 +215,40 @@ async fn the_organization_policy_and_the_other_checks_of_the_routine_still_apply
         "control: with the policy on"
     );
 }
+
+#[tokio::test]
+async fn a_profile_that_is_no_longer_of_the_purpose_discovery_is_not_delivered_even_if_a_scope_lists_it()
+ {
+    let Some(s) = scene().await else { return };
+    allow_local_copies(&s).await;
+    let profile = discovery_profile(&s).await;
+    scope_with(&s, &s.agent_hex, &profile, "scope-a").await;
+    assert_eq!(
+        ask(&s, &s.agent, &profile).await.ok(),
+        Some(()),
+        "control: listed, of the purpose discovery"
+    );
+    // The delivery does not trust the trigger of the scope alone. The guards of the table forbid changing a purpose, so
+    // the fixture switches them off for ONE transaction (it owns the table) to reach a state no legal path reaches:
+    // listed by the scope, but no longer of the purpose `discovery`. Then it is `not_linked`.
+    let mut tx = s.env.owner().await;
+    sqlx::query("ALTER TABLE tarantula.credential_profiles DISABLE TRIGGER USER")
+        .execute(&mut *tx)
+        .await
+        .expect("the owner pauses the guards");
+    sqlx::query("UPDATE tarantula.credential_profiles SET purpose='notification' WHERE organization_id=$1 AND id=$2")
+        .bind(&s.org)
+        .bind(&profile)
+        .execute(&mut *tx)
+        .await
+        .expect("the fixture re-purposes the profile");
+    sqlx::query("ALTER TABLE tarantula.credential_profiles ENABLE TRIGGER USER")
+        .execute(&mut *tx)
+        .await
+        .expect("the guards are back");
+    tx.commit().await.expect("commit");
+    assert_eq!(
+        refused(ask(&s, &s.agent, &profile).await),
+        Some("not_linked")
+    );
+}

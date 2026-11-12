@@ -12,6 +12,15 @@
 //!   organization) and are deleted only after the SERVER's OK; a re-send repeats `(job, seq)` and the SERVER is
 //!   idempotent. A run that dies with the process is closed UNCERTAIN after its batches are delivered (a read is
 //!   harmless to repeat); nothing is dropped to make room (DEC-025).
+//! * **Sent while it runs (B2).** The SERVER accepts a batch only under a CURRENT lease (`running`): after `stale` or
+//!   `expired` it takes nothing, however late. So the batches go out at every session DURING the run (right after the
+//!   renewal) and not only after it ends; a lease lost late loses at most what was not yet sent, and that loss is
+//!   counted in the log (`job_stopped`, `pending`), never silent. The spool is deleted only after the receipt or a
+//!   definitive refusal.
+//! * **A refused batch is a loss that shows (B1).** A batch the SERVER refuses for good (`Rejected`) will not become
+//!   acceptable, so it is settled, but it is COUNTED (`discovery_jobs.rejected_batches`), logged
+//!   (`discovery_batch_rejected`) and carried in the closing summary, and the run closes `partial` (`agent_limit`):
+//!   never a clean `completed`.
 //! * **One run per AGENT at a time**, and its probes share the 64 permits of the AGENT with the port checks.
 //! * **No secret** leaves in a frame, a log or a report: the SNMP material comes from the local vault into
 //!   `Zeroizing` and is dropped with the run; the log carries ids and counts, never an address, banner or MAC.
@@ -111,7 +120,7 @@ pub(super) async fn insert_run(
 ) -> bool {
     sqlx::query(
         "INSERT INTO discovery_jobs (job_id,scope_id,scope_revision,attempt,fencing_token,state,started_at_unix,updated_at_unix) VALUES (?1,?2,?3,?4,?5,'started',?6,?6) \
-         ON CONFLICT(job_id) DO UPDATE SET scope_id=excluded.scope_id,scope_revision=excluded.scope_revision,attempt=excluded.attempt,fencing_token=excluded.fencing_token,state='started',outcome=NULL,code=NULL,report=NULL,started_at_unix=excluded.started_at_unix,updated_at_unix=excluded.updated_at_unix \
+         ON CONFLICT(job_id) DO UPDATE SET scope_id=excluded.scope_id,scope_revision=excluded.scope_revision,attempt=excluded.attempt,fencing_token=excluded.fencing_token,state='started',outcome=NULL,code=NULL,report=NULL,rejected_batches=0,started_at_unix=excluded.started_at_unix,updated_at_unix=excluded.updated_at_unix \
          WHERE discovery_jobs.state IN ('reported','stopped')",
     )
     .bind(job_id)
@@ -152,13 +161,37 @@ async fn set_run_reported(store: &OrganizationStore, job_id: &str) {
         .await;
 }
 
-async fn set_run_stopped(store: &OrganizationStore, job_id: &str) {
+/// Batches of the run the SERVER refused for good (they are not at the SERVER); goes in the closing summary.
+async fn rejected_total(store: &OrganizationStore, job_id: &str) -> u64 {
+    sqlx::query_scalar::<_, i64>("SELECT rejected_batches FROM discovery_jobs WHERE job_id=?1")
+        .bind(job_id)
+        .fetch_one(store.pool())
+        .await
+        .map_or(0, |total| u64::try_from(total).unwrap_or(0))
+}
+
+/// Counts a batch the SERVER refused for good. Returns the total of the run.
+async fn count_rejected(store: &OrganizationStore, job_id: &str) -> u64 {
+    let _ = sqlx::query(
+        "UPDATE discovery_jobs SET rejected_batches=rejected_batches+1,updated_at_unix=?2 WHERE job_id=?1",
+    )
+    .bind(job_id)
+    .bind(unix_now())
+    .execute(store.pool())
+    .await;
+    rejected_total(store, job_id).await
+}
+
+/// Closes the run locally because the SERVER dropped the lease. Returns how many batches were still unsent and are
+/// now dropped with it (the loss is the caller's to log).
+async fn set_run_stopped(store: &OrganizationStore, job_id: &str) -> u64 {
+    let dropped = settle_run(store, job_id).await;
     let _ = sqlx::query("UPDATE discovery_jobs SET state='stopped',outcome=NULL,report=NULL,updated_at_unix=?2 WHERE job_id=?1 AND state IN ('started','collected')")
         .bind(job_id)
         .bind(unix_now())
         .execute(store.pool())
         .await;
-    settle_run(store, job_id).await;
+    dropped
 }
 
 // ---- the spool of batches ---------------------------------------------------------------------
@@ -238,9 +271,18 @@ pub(crate) async fn spool_ack(store: &OrganizationStore, run: &str, seq: u64) {
         .await;
 }
 
-/// A run the SERVER dropped for good (its lease is not ours): nothing of it can still be received.
-async fn settle_run(store: &OrganizationStore, run: &str) {
+/// A run the SERVER dropped for good (its lease is not ours): nothing of it can still be received. Returns the
+/// batches that were still unsent.
+async fn settle_run(store: &OrganizationStore, run: &str) -> u64 {
     let organization = store.organization_id();
+    let dropped = sqlx::query_scalar::<_, i64>(
+        "SELECT count(*) FROM discovery_result_spool WHERE organization_id=?1 AND run_id=?2 AND acked_at_unix IS NULL",
+    )
+    .bind(organization)
+    .bind(run)
+    .fetch_one(store.pool())
+    .await
+    .map_or(0, |count| u64::try_from(count).unwrap_or(0));
     let _ = sqlx::query("UPDATE discovery_result_spool SET acked_at_unix=?3 WHERE organization_id=?1 AND run_id=?2 AND acked_at_unix IS NULL")
         .bind(organization)
         .bind(run)
@@ -252,6 +294,20 @@ async fn settle_run(store: &OrganizationStore, run: &str) {
         .bind(run)
         .execute(store.pool())
         .await;
+    dropped
+}
+
+/// How far the delivery of a run's batches got in one session.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Sent {
+    /// Nothing is left in the spool.
+    All,
+    /// Some are left (the SERVER was unavailable, the session ended): the next session goes on.
+    Waiting,
+    /// The SERVER asked to cancel: the batch it answered this for stays and is repeated (the SERVER is idempotent).
+    Cancel,
+    /// The lease is not ours (`stale`/`expired`): the SERVER takes nothing more from this run.
+    Lost,
 }
 
 struct SpoolSink {
@@ -275,7 +331,7 @@ struct Prepared {
     credentials: Vec<SnmpCredential>,
 }
 
-fn proven(time: &dyn TimeSource) -> Option<(i64, i64)> {
+pub(super) fn proven(time: &dyn TimeSource) -> Option<(i64, i64)> {
     time.now()
         .map(|moment| (moment.earliest_unix_seconds(), moment.latest_unix_seconds()))
 }
@@ -497,8 +553,17 @@ impl JobSync {
             )
             .await;
             if stopped.load(Ordering::SeqCst) {
-                // The SERVER took the lease back: what this run ends with is dropped.
-                set_run_stopped(&store, &job_id).await;
+                // The SERVER took the lease back: what this run ends with is dropped, and the loss is said.
+                let dropped = set_run_stopped(&store, &job_id).await;
+                inner.log.warn(
+                    "job_stopped",
+                    &[
+                        ("organization", Field::Str(store.organization_id())),
+                        ("job", Field::Str(&job_id)),
+                        ("reason", Field::Str("lease_not_current")),
+                        ("pending", Field::Num(dropped)),
+                    ],
+                );
             } else {
                 match outcome.ended {
                     Ended::Cancelled => {
@@ -589,7 +654,13 @@ impl JobSync {
         // 5. The SNMP credentials of the scope (purpose `discovery`), from the local vault.
         let credentials = if admission.protocols.snmp {
             match self
-                .snmp_credentials(jobs, &admission.credentials, out, input)
+                .snmp_credentials(
+                    jobs,
+                    &admission.credentials,
+                    admission.allow_snmp_v2c,
+                    out,
+                    input,
+                )
                 .await?
             {
                 Ok(found) => found,
@@ -606,10 +677,15 @@ impl JobSync {
 
     /// Every usable credential of the scope (at most 3, in order). When the scope lists some and NONE can be used the
     /// run is refused (`credential_unavailable`): a scan that was meant to read SNMP must not silently skip it.
+    ///
+    /// B6: a v2c credential is not usable unless the scope carries the mark `allow_snmp_v2c`. Its kind lives INSIDE the
+    /// sealed entry of the vault, so it is only known once opened; it is dropped (`Zeroizing`) right there and never
+    /// reaches the plan, and when that leaves none the run is refused instead of scanning without the SNMP it asked for.
     async fn snmp_credentials(
         &self,
         jobs: &OrgJobs,
         references: &[CredentialRef],
+        allow_v2c: bool,
         out: Out<'_>,
         input: In<'_>,
     ) -> Result<Result<Vec<SnmpCredential>, String>, AgentSyncError> {
@@ -620,6 +696,7 @@ impl JobSync {
                 .credential(jobs, &wanted, Some((out, &mut *input)))
                 .await?
                 && let Some(credential) = snmp_of(&material, &reference.credential_id)
+                && (allow_v2c || !matches!(credential.secret, SnmpSecret::V2c(_)))
             {
                 found.push(credential);
             }
@@ -685,32 +762,114 @@ impl JobSync {
                 }),
             )
             .await?;
-            let Ok(running) = self.inner.running.lock() else {
-                continue;
-            };
-            let Some(entry) = running.get(&run.job_id) else {
-                continue;
-            };
-            match verdict {
-                Verdict::Ok { lease_seconds } => {
-                    let _ = entry
-                        .deadline
-                        .send(deadline(sent, lease_seconds, self.inner.margin));
+            // The guard of the map must not live across an await: the lease answer is applied in this block.
+            let still_ours = {
+                let Ok(running) = self.inner.running.lock() else {
+                    continue;
+                };
+                let Some(entry) = running.get(&run.job_id) else {
+                    continue;
+                };
+                match verdict {
+                    Verdict::Ok { lease_seconds } => {
+                        let _ =
+                            entry
+                                .deadline
+                                .send(deadline(sent, lease_seconds, self.inner.margin));
+                        true
+                    }
+                    Verdict::CancelRequested => {
+                        let _ =
+                            entry
+                                .deadline
+                                .send(deadline(sent, lease_seconds, self.inner.margin));
+                        let _ = entry.cancel.send(true);
+                        true
+                    }
+                    Verdict::Stale | Verdict::Expired | Verdict::Rejected => {
+                        entry.stopped.store(true, Ordering::SeqCst);
+                        let _ = entry.cancel.send(true);
+                        false
+                    }
+                    Verdict::Pending
+                    | Verdict::Unavailable
+                    | Verdict::Refused
+                    | Verdict::Unknown => false,
                 }
-                Verdict::CancelRequested => {
-                    let _ = entry
-                        .deadline
-                        .send(deadline(sent, lease_seconds, self.inner.margin));
+            };
+            // B2: what the run has produced so far goes NOW, under the lease just renewed, not after the run ends
+            // (a lease lost later would drop it: the SERVER takes nothing under a lapsed lease).
+            if still_ours {
+                let sent = self.send_batches(jobs, &run, out, input).await?;
+                if matches!(sent, Sent::Lost | Sent::Cancel)
+                    && let Ok(running) = self.inner.running.lock()
+                    && let Some(entry) = running.get(&run.job_id)
+                {
+                    entry.stopped.store(sent == Sent::Lost, Ordering::SeqCst);
                     let _ = entry.cancel.send(true);
                 }
-                Verdict::Stale | Verdict::Expired | Verdict::Rejected => {
-                    entry.stopped.store(true, Ordering::SeqCst);
-                    let _ = entry.cancel.send(true);
-                }
-                Verdict::Pending | Verdict::Unavailable | Verdict::Refused | Verdict::Unknown => {}
             }
         }
         Ok(())
+    }
+
+    /// Sends the pending batches of a run, in order, each kept until the SERVER's OK. A batch refused for good is
+    /// settled AND counted (B1). Used while the run runs (after the renewal) and after it ended.
+    async fn send_batches(
+        &self,
+        jobs: &OrgJobs,
+        run: &LocalRun,
+        out: Out<'_>,
+        input: In<'_>,
+    ) -> Result<Sent, AgentSyncError> {
+        let organization = jobs.store.organization_id();
+        for (seq, payload) in spool_pending(&jobs.store, &run.job_id).await {
+            let verdict = job_call(
+                out,
+                input,
+                organization,
+                &run.job_id,
+                run.fencing_token,
+                agent_frame::Body::DiscoveryResult(DiscoveryResult {
+                    organization_id: organization.as_bytes().to_vec(),
+                    job_id: run.job_id.clone(),
+                    fencing_token: run.fencing_token,
+                    seq,
+                    payload,
+                }),
+            )
+            .await?;
+            match verdict {
+                Verdict::Ok { .. } => spool_ack(&jobs.store, &run.job_id, seq).await,
+                // The SERVER will not take this batch, now or ever (a field over its ceiling, a vocabulary it does
+                // not know): it is settled so the run can close, but the evidence in it is NOT at the SERVER, so it
+                // is counted and said, and the closing carries the count.
+                Verdict::Rejected => {
+                    spool_ack(&jobs.store, &run.job_id, seq).await;
+                    let total = count_rejected(&jobs.store, &run.job_id).await;
+                    self.inner.log.warn(
+                        "discovery_batch_rejected",
+                        &[
+                            ("organization", Field::Str(organization)),
+                            ("job", Field::Str(&run.job_id)),
+                            ("rejected", Field::Num(total)),
+                        ],
+                    );
+                }
+                Verdict::Stale | Verdict::Expired => return Ok(Sent::Lost),
+                Verdict::CancelRequested => return Ok(Sent::Cancel),
+                Verdict::Pending | Verdict::Unavailable | Verdict::Refused | Verdict::Unknown => {
+                    return Ok(Sent::Waiting);
+                }
+            }
+        }
+        Ok(
+            if spool_pending(&jobs.store, &run.job_id).await.is_empty() {
+                Sent::All
+            } else {
+                Sent::Waiting
+            },
+        )
     }
 
     /// Delivers what a run produced and closes it: the lease is renewed first, then each pending batch is sent and
@@ -747,53 +906,27 @@ impl JobSync {
                     continue;
                 }
             }
-            let mut delivered = true;
-            for (seq, payload) in spool_pending(&jobs.store, &run.job_id).await {
-                let verdict = job_call(
-                    out,
-                    input,
-                    organization,
-                    &run.job_id,
-                    run.fencing_token,
-                    agent_frame::Body::DiscoveryResult(DiscoveryResult {
-                        organization_id: organization.as_bytes().to_vec(),
-                        job_id: run.job_id.clone(),
-                        fencing_token: run.fencing_token,
-                        seq,
-                        payload,
-                    }),
-                )
-                .await?;
-                match verdict {
-                    // Settled and deleted, item by item. A batch the SERVER refuses for good is settled too (it
-                    // will not become acceptable; the closing still tells what it was).
-                    Verdict::Ok { .. } | Verdict::Rejected => {
-                        spool_ack(&jobs.store, &run.job_id, seq).await
-                    }
-                    Verdict::Stale | Verdict::Expired => {
-                        self.stop_discovery(jobs, &run, "lease_not_current").await;
-                        delivered = false;
-                        break;
-                    }
-                    Verdict::Pending
-                    | Verdict::Unavailable
-                    | Verdict::Refused
-                    | Verdict::Unknown
-                    | Verdict::CancelRequested => {
-                        delivered = false;
-                        break;
-                    }
+            match self.send_batches(jobs, &run, out, input).await? {
+                Sent::All => {}
+                Sent::Lost => {
+                    self.stop_discovery(jobs, &run, "lease_not_current").await;
+                    continue;
                 }
+                Sent::Waiting | Sent::Cancel => continue,
             }
-            if !delivered || !spool_pending(&jobs.store, &run.job_id).await.is_empty() {
-                continue;
-            }
+            // Read NOW: the batches were sent just above, and a refusal counts when it happens.
+            let rejected =
+                u32::try_from(rejected_total(&jobs.store, &run.job_id).await).unwrap_or(u32::MAX);
             let outcome = run.outcome.clone().unwrap_or_default();
             let (kind, code, report) = match outcome.as_str() {
+                // B1: the count of batches the SERVER refused goes in the summary and makes the run `partial`.
                 "completed" => (
                     JobOutcome::Completed,
                     "collected".to_owned(),
-                    run.report.clone(),
+                    run.report
+                        .as_deref()
+                        .and_then(|report| discovery::report_with_rejections(report, rejected))
+                        .or_else(|| run.report.clone()),
                 ),
                 "cancelled" => (JobOutcome::Cancelled, "cancelled".to_owned(), None),
                 _ => (
@@ -834,13 +967,15 @@ impl JobSync {
     }
 
     async fn stop_discovery(&self, jobs: &OrgJobs, run: &LocalRun, reason: &'static str) {
-        set_run_stopped(&jobs.store, &run.job_id).await;
+        let dropped = set_run_stopped(&jobs.store, &run.job_id).await;
         self.inner.log.warn(
             "job_stopped",
             &[
                 ("organization", Field::Str(jobs.store.organization_id())),
                 ("job", Field::Str(&run.job_id)),
                 ("reason", Field::Str(reason)),
+                // The batches that were still unsent go with the run: the loss is counted, not silent (B2).
+                ("pending", Field::Num(dropped)),
             ],
         );
     }

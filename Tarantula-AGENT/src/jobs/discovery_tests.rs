@@ -1235,3 +1235,282 @@ async fn the_port_check_waits_for_the_permits_it_shares_with_discovery_and_does_
     );
     assert!(target.connections().await >= 1);
 }
+
+// ---------------------------------------------------------------------------------------------
+// Correções da revisão do Sênior (B1, B2, B4, B6)
+// ---------------------------------------------------------------------------------------------
+
+/// A batch the way a run writes it (one alive host), for a run the test keeps `started`.
+fn spooled_batch(ip: &str) -> Vec<u8> {
+    let mut payload = b"TARANTULA_AGENT_DISCOVERY_V1\n".to_vec();
+    payload.extend_from_slice(format!(r#"{{"hosts":[{{"ip":"{ip}","via":"tcp"}}]}}"#).as_bytes());
+    payload
+}
+
+#[tokio::test]
+async fn a_batch_the_server_refuses_is_counted_logged_and_the_run_closes_partial_never_clean() {
+    let target = control().await;
+    let port = u32::from(target.port);
+    let mut world = new_world(vec![(
+        "org-a",
+        Some(vec![scope("scope-1", 3, &[port], 50)]),
+    )])
+    .await;
+    world.offer(
+        "org-a",
+        vec![job("job-1", "scope-1", 3, &["127.0.0.1/32"], &[port])],
+    );
+    world.poll("org-a").await;
+    world.wait_for("org-a", "job-1", "collected").await;
+    // The SERVER refuses the batch for good (a field over its ceiling, say): it is settled, not kept forever...
+    world.behaviour.lock().unwrap().result = JobReplyCode::JobReplyRejected;
+    world.flush("org-a").await;
+    assert!(
+        spool_pending(&world.org("org-a").store, "job-1")
+            .await
+            .is_empty(),
+        "a definitive refusal is settled"
+    );
+    // ...but the loss is SAID: logged, counted in the summary, and the run is partial, not a clean completion.
+    assert!(world.logged("discovery_batch_rejected"));
+    let closing = world
+        .finishes()
+        .into_iter()
+        .find(|(job, ..)| job == "job-1")
+        .expect("closed");
+    assert_eq!(closing.1, JobOutcome::Completed as i32);
+    let summary = parse_summary(&closing.3).expect("the closing carries the summary");
+    assert_eq!(
+        (summary.rejected_batches, summary.stopped_reason.as_deref()),
+        (1, Some("agent_limit")),
+        "a run that lost a batch never closes clean"
+    );
+    // Control (the same scene, an accepted batch): nothing counted and no reason.
+    let mut world = new_world(vec![(
+        "org-a",
+        Some(vec![scope("scope-1", 3, &[port], 50)]),
+    )])
+    .await;
+    world.offer(
+        "org-a",
+        vec![job("job-2", "scope-1", 3, &["127.0.0.1/32"], &[port])],
+    );
+    world.poll("org-a").await;
+    world.wait_for("org-a", "job-2", "collected").await;
+    world.flush("org-a").await;
+    let closing = world
+        .finishes()
+        .into_iter()
+        .find(|(job, ..)| job == "job-2")
+        .expect("closed");
+    let summary = parse_summary(&closing.3).unwrap();
+    assert_eq!(
+        (summary.rejected_batches, summary.stopped_reason),
+        (0, None)
+    );
+    assert!(!world.logged("discovery_batch_rejected"));
+}
+
+#[tokio::test]
+async fn the_batches_go_while_the_run_is_still_running_and_a_lease_lost_then_counts_what_was_unsent()
+ {
+    let target = control().await;
+    let port = u32::from(target.port);
+    // 256 addresses at 5 hosts per second: the run is still `started` for the whole test.
+    let mut world = new_world(vec![("org-a", Some(vec![scope("scope-1", 3, &[port], 5)]))]).await;
+    world.offer(
+        "org-a",
+        vec![job("job-1", "scope-1", 3, &["127.0.0.0/24"], &[port])],
+    );
+    world.poll("org-a").await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    let store = Arc::clone(&world.org("org-a").store);
+    assert!(
+        local_runs(&store)
+            .await
+            .iter()
+            .any(|run| run.job_id == "job-1" && run.state == "started")
+    );
+    // A batch the run produced is in the spool. Nothing is sent before a session passes (control)...
+    assert!(spool_put(&store, "job-1", 1, &spooled_batch("127.0.0.1")).await);
+    assert!(world.results().is_empty());
+    // ...and the session that renews the lease carries it NOW, without waiting for the end of the run.
+    world.renew("org-a").await;
+    let sent: Vec<(String, u64)> = world
+        .results()
+        .into_iter()
+        .map(|(job, seq, _)| (job, seq))
+        .collect();
+    assert_eq!(
+        sent,
+        [("job-1".to_owned(), 1)],
+        "the batch was sent during `started`"
+    );
+    assert!(
+        spool_pending(&store, "job-1").await.is_empty(),
+        "settled after the receipt"
+    );
+    assert!(
+        local_runs(&store)
+            .await
+            .iter()
+            .any(|run| run.job_id == "job-1" && run.state == "started"),
+        "and the run goes on"
+    );
+
+    // A later batch finds the lease gone: the SERVER takes nothing under `stale`, the run stops and the unsent
+    // batch is COUNTED in the log, not dropped in silence.
+    assert!(spool_put(&store, "job-1", 2, &spooled_batch("127.0.0.2")).await);
+    world.behaviour.lock().unwrap().result = JobReplyCode::JobReplyStale;
+    world.renew("org-a").await;
+    world.wait_for("org-a", "job-1", "stopped").await;
+    assert!(spool_pending(&store, "job-1").await.is_empty());
+    // The executor writes the loss when it notices the stop: at least the batch the test left unsent (the run's own
+    // last batch, flushed after the stop, is counted too).
+    let lost = || -> Option<u64> {
+        String::from_utf8_lossy(&world.log.lock().unwrap())
+            .lines()
+            .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+            .find(|entry| entry["event"] == "job_stopped")
+            .and_then(|entry| entry["pending"].as_u64())
+    };
+    for _ in 0..100 {
+        if lost().is_some() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        lost().is_some_and(|pending| pending >= 1),
+        "the loss is counted, not silent: {}",
+        String::from_utf8_lossy(&world.log.lock().unwrap())
+    );
+}
+
+fn vault_v2c() -> &'static [u8] {
+    br#"{"v":1,"type":"snmp_v2c","username":null,"expires_at":null,"secret":{"community":"public"}}"#
+}
+
+#[tokio::test]
+async fn a_scope_whose_only_credential_is_v2c_without_the_mark_refuses_the_run_and_with_the_mark_it_runs()
+ {
+    let target = control().await;
+    let port = u32::from(target.port);
+    let listing = |id: &str, v2c: bool| {
+        let mut package = scope(id, 3, &[port], 50);
+        package.protocols = vec!["tcp".into(), "snmp".into()];
+        package.allow_snmp_v2c = v2c;
+        package.credentials = vec![tarantula_contracts::agent_session::DiscoveryCredentialRef {
+            credential_id: "cred-1".into(),
+            priority: 1,
+            secret_revision: 1,
+            expires_at_unix_seconds: 0,
+        }];
+        package
+    };
+    let mut world = new_world(vec![(
+        "org-a",
+        Some(vec![
+            listing("without-mark", false),
+            listing("with-mark", true),
+        ]),
+    )])
+    .await;
+    world
+        .org("org-a")
+        .credentials
+        .local()
+        .expect("a local vault")
+        .store("cred-1", 1, NOW - 10, NOW + 86_400, vault_v2c())
+        .await
+        .expect("the credential is in the vault");
+    let asking = |id: &str, scope_id: &str| {
+        let mut assignment = job(id, scope_id, 3, &["127.0.0.1/32"], &[port]);
+        assignment.discovery.as_mut().unwrap().protocols = vec!["tcp".into(), "snmp".into()];
+        assignment
+    };
+    // The only credential is v2c and the scope has no mark: the SNMP the run asked for cannot be done, so the run is
+    // REFUSED (not started, no socket) instead of scanning without it.
+    world.offer("org-a", vec![asking("refused", "without-mark")]);
+    world.poll("org-a").await;
+    let closed = world
+        .finishes()
+        .into_iter()
+        .find(|(job, ..)| job == "refused")
+        .expect("closed");
+    assert_eq!(
+        (closed.1, closed.2.as_str(), closed.3.is_empty()),
+        (JobOutcome::Failed as i32, "credential_unavailable", true)
+    );
+    assert_eq!((world.starts(), target.connections().await), (0, 0));
+    // Control, the same vault and credential: the scope that carries the mark starts and connects.
+    world.offer("org-a", vec![asking("runs", "with-mark")]);
+    world.poll("org-a").await;
+    assert_eq!(world.starts(), 1);
+    world.wait_for("org-a", "runs", "collected").await;
+    assert!(target.connections().await >= 1);
+}
+
+#[tokio::test]
+async fn a_port_check_respects_the_window_of_the_scope_and_needs_tcp_in_its_protocols() {
+    let target = control().await;
+    let port = u32::from(target.port);
+    // NOW is 08:00 UTC. Closed: a window of one minute at midnight. Open: the whole day.
+    let windowed = |start, end| {
+        let mut package = scope("scope-1", 3, &[], 50);
+        package.window = Some(DiscoveryWindow {
+            days_mask: 0x7f,
+            start_minute_utc: start,
+            end_minute_utc: end,
+        });
+        package
+    };
+    let mut icmp_only = scope("scope-1", 3, &[], 50);
+    icmp_only.protocols = vec!["icmp".into()];
+    let cases: Vec<(&str, DiscoveryScopeEntry, Option<&str>)> = vec![
+        ("closed", windowed(0, 1), Some("window_closed")),
+        ("no-tcp", icmp_only, Some("agent_out_of_scope")),
+        // Controls: the window that covers 08:00, and no window at all (a port the scope does not list).
+        ("open", windowed(0, 1_439), None),
+        ("no-window", scope("scope-1", 3, &[], 50), None),
+    ];
+    for (name, package, refused) in cases {
+        let mut world = new_world(vec![("org-a", Some(vec![package]))]).await;
+        let before = target.connections().await;
+        world.offer("org-a", vec![port_job(name, "scope", "127.0.0.1", &[port])]);
+        world.poll("org-a").await;
+        let closing = world
+            .finishes()
+            .into_iter()
+            .find(|(job, ..)| job == name)
+            .unwrap_or_else(|| panic!("{name}: not closed"));
+        match refused {
+            Some(code) => {
+                assert_eq!(
+                    (closing.1, closing.2.as_str(), closing.3.is_empty()),
+                    (JobOutcome::Failed as i32, code, true),
+                    "{name}"
+                );
+                assert_eq!(world.starts(), 0, "{name}: no start");
+                assert_eq!(target.connections().await, before, "{name}: no socket");
+            }
+            None => {
+                assert_eq!(world.starts(), 1, "{name}");
+                assert_eq!(
+                    port_results(&closing.3),
+                    [(u64::from(port), "open".to_owned())],
+                    "{name}"
+                );
+            }
+        }
+    }
+    // Time that is not proven does not start the check inside a window (and nothing is closed): it returns to the queue.
+    let mut world = new_world(vec![("org-a", Some(vec![windowed(0, 1_439)]))]).await;
+    *world.clock.lock().unwrap() = None;
+    world.offer(
+        "org-a",
+        vec![port_job("unproven", "scope", "127.0.0.1", &[port])],
+    );
+    world.poll("org-a").await;
+    assert!(world.finishes().is_empty() && world.starts() == 0 && world.logged("time_unproven"));
+}
