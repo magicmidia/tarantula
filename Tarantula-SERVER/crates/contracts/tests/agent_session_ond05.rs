@@ -1053,12 +1053,14 @@ fn the_signed_body_of_the_terminal_round_trips_and_its_label_is_its_own() {
     assert_eq!(terminal::decode_body(&bytes).unwrap(), body);
     assert!(terminal::decode_body(&[0xff, 0xff, 0xff]).is_err());
 
-    // The three domains are different and none is the prefix of another: a signature of the package or
-    // of a WriteAuthorization over the very same bytes is not a signature of a terminal.
+    // The four domains of the key that signs for the AGENTs (the terminal, the WriteAuthorization, the operation package and
+    // the credential bundle) are different and none is the prefix of another: a signature over the very same bytes under
+    // one label is not a signature under another. The label of the bundle is private to its module: written out here.
     let labels = [
         terminal::SIGNING_LABEL,
         write_authorization::SIGNING_LABEL,
         b"tarantula/operation-package/signature/v1\0".as_slice(),
+        b"tarantula/credential-bundle/signature/v1\0".as_slice(),
     ];
     for (i, a) in labels.iter().enumerate() {
         for (j, b) in labels.iter().enumerate() {

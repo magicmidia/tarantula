@@ -1388,3 +1388,117 @@ fn the_terminal_arm_of_the_grpc_loop_never_waits() {
     // Control: the arms next to it do wait (so the check can tell the difference).
     assert!(source[..start].contains(".await"));
 }
+
+// ---------------------------------------------------------------------------------------------
+// Revisao do Senior: M-5 (o canal do navegador) e M-6 (a fila para o AGENT)
+// ---------------------------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_browser_that_is_only_slower_than_the_agent_is_not_a_slow_consumer_but_one_that_stops_is()
+{
+    // A channel toward the browser of only 8 frames and a browser that does not read for a while: 40 small frames from the
+    // AGENT, far inside the credit, used to end the session at once (`slow_consumer` at the ninth). Now the frame that does
+    // not fit is held and delivered when the browser reads; only the window that stays full without an `ack` ends it.
+    let limits = Limits {
+        client_buffer: 8,
+        ..quick()
+    };
+    let mut rig = Rig::start(40, limits.clone(), |_| {});
+    rig.open().await;
+    for n in 0..40_u8 {
+        assert_eq!(
+            rig.agent.output(&rig.fake.session(), ORG, &[n; 100]),
+            Verdict::Handled
+        );
+    }
+    // Less than the 300 ms of this suite: the window (256 KiB) is nowhere near full.
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    let mut got = Vec::new();
+    rig.conn
+        .until("never", Duration::from_millis(300), &mut got)
+        .await;
+    assert_eq!(got.len(), 4000, "every byte arrives");
+    assert!(
+        got.chunks(100)
+            .enumerate()
+            .all(|(n, frame)| frame.iter().all(|byte| *byte == n as u8)),
+        "in order, none dropped"
+    );
+    rig.conn.ack(4000).await;
+    rig.conn.text(r#"{"t":"close"}"#).await;
+    assert_eq!(
+        rig.code().await.as_deref(),
+        Some("user_closed"),
+        "the session was alive all along"
+    );
+
+    // Control: the same small channel, a browser that never reads and never acknowledges while the AGENT fills the whole
+    // window: that one IS a consumer that stopped, and the code reaches the browser even though its channel is full.
+    let mut rig = Rig::start(41, limits, |_| {});
+    rig.open().await;
+    for _ in 0..16 {
+        rig.feed(16 * 1024);
+    }
+    assert_eq!(rig.code().await.as_deref(), Some("slow_consumer"));
+    assert!(matches!(
+        rig.fake.last_transition(),
+        Some(Transition::Closed(CloseReason::SlowConsumer))
+    ));
+}
+
+#[tokio::test]
+async fn the_queue_toward_an_agent_is_shared_in_equal_parts_and_each_session_keeps_a_slot_for_its_close()
+ {
+    let links = AgentLinks::new();
+    let agent_id = org_fixture::random_bytes(16);
+    // Nobody reads the channel of the flow yet (the AGENT is stuck) and, in this runtime, the pump does not run while
+    // the test does not wait: the queue only fills.
+    let (outbound, mut wire) = mpsc::channel::<Result<ServerFrame, Status>>(32);
+    let _guard = links.register(&agent_id, 1, 5, outbound);
+    let link = links.current(&agent_id).expect("the live flow");
+    let handles: Vec<_> = (0..32_u8)
+        .map(|n| link.attach([n; 16], ORG).expect("a place"))
+        .collect();
+    assert!(
+        link.attach([99; 16], ORG).is_none(),
+        "the 33rd session of one AGENT is not held (the database limit is 32)"
+    );
+    let mut taken = Vec::new();
+    for handle in &handles {
+        let mut accepted = 0;
+        while handle.send_input(vec![b'i']).is_ok() {
+            accepted += 1;
+        }
+        taken.push(accepted);
+    }
+    assert!(
+        taken.iter().all(|n| *n == 8),
+        "256 frames among 32 sessions, 8 each: {taken:?}"
+    );
+    // The shared part is full: not even a credit (which has no share of its own) can take what is reserved for the closes.
+    assert!(handles.iter().all(|handle| handle.send_credit(1).is_err()));
+    // Every share is used and the queue is at its 256: the close of each session still finds its own slot.
+    for handle in &handles {
+        handle.send_close(CloseReason::InputLimit);
+    }
+    let mut closes = std::collections::HashSet::new();
+    let mut inputs = 0;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while (closes.len() < 32 || inputs < 256) && Instant::now() < deadline {
+        if let Ok(Some(Ok(frame))) =
+            tokio::time::timeout(Duration::from_millis(200), wire.recv()).await
+        {
+            match frame.body {
+                Some(server_frame::Body::TerminalClose(close)) => {
+                    closes.insert(close.session_id);
+                }
+                Some(server_frame::Body::TerminalData(_)) => inputs += 1,
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(closes.len(), 32, "every session told its AGENT it ended");
+    assert_eq!(inputs, 256, "and nothing that was queued was lost");
+    // Control: a session that finished its queue (the pump handed the frames over) can send again.
+    assert!(handles[0].send_input(vec![b'i']).is_ok());
+}

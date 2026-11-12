@@ -468,6 +468,22 @@ async fn changing_the_management_address_turns_telnet_off_for_the_asset() {
         0,
         "the credential would go to a new address: an administrator turns it on again"
     );
+    // The switch is not turned off in silence: the trail says which asset and why (and the control above left none).
+    let telnet_audits = |org: &str| {
+        let (s, org) = (&s, org.to_owned());
+        async move {
+            s.env
+                .audit(&org)
+                .await
+                .into_iter()
+                .filter(|(action, _)| action == "transport_policy.asset_telnet_disabled")
+                .collect::<Vec<_>>()
+        }
+    };
+    let audits = telnet_audits(&s.org).await;
+    assert_eq!(audits.len(), 1, "{audits:?}");
+    assert_eq!(audits[0].1["asset_id"], s.asset.as_str());
+    assert_eq!(audits[0].1["reason"], "management_address_changed");
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2161,5 +2177,757 @@ async fn keystrokes_and_output_are_nowhere_in_the_schema_and_the_sweep_finds_wha
     assert!(
         reason_hits >= 2,
         "the sweep must find a value planted where it is allowed ({reason_hits})"
+    );
+}
+
+// ---------------------------------------------------------------------------------------------
+// Revisao do Senior (migracao 0451)
+// ---------------------------------------------------------------------------------------------
+
+async fn owner_exec(s: &Scene, sql: &'static str, binds: &[&str]) {
+    let mut tx = s.env.owner_as(&s.admin.id).await;
+    let mut query = sqlx::query(sql);
+    for bind in binds {
+        query = query.bind(*bind);
+    }
+    query.execute(&mut *tx).await.expect(sql);
+    tx.commit().await.expect("commit");
+}
+
+/// The administrator declares `credentials` for `asset` through the API, with the TOTP code (the way back after a change).
+async fn declare_with_totp(s: &Scene, asset: &str, credentials: &[&str]) -> (StatusCode, Value) {
+    let path = format!("/assets/{asset}/terminal-credentials");
+    let (_, current) = s.get(&s.admin, &path).await;
+    let revision = format!("\"{}\"", current["revision"]);
+    let code = totp_for(s, &s.admin).await;
+    let (status, _, body) = s
+        .call(
+            &s.admin,
+            "PUT",
+            &path,
+            &[("Idempotency-Key", &key()), ("If-Match", &revision)],
+            json!({"credential_ids": credentials, "declaration": true, "totp_code": code}),
+        )
+        .await;
+    (status, body)
+}
+
+#[tokio::test]
+async fn the_declaration_is_pinned_to_the_profile_so_a_changed_user_or_secret_needs_a_new_declaration_with_a_code()
+ {
+    let Some(s) = Scene::new().await else { return };
+    let _agent = FakeAgent::connect(&s.agent, 1, 5);
+    let session = s
+        .fixture_session(&s.operator, &s.asset, &s.operator_grant, "active")
+        .await;
+    for what in ["the user of the profile", "the secret of the profile"] {
+        // Control: as declared, the request opens and the live session goes on.
+        let (status, body) = s
+            .create(&s.operator, &s.asset, json!({"reason": REASON}))
+            .await;
+        assert_eq!(status, StatusCode::CREATED, "{what}: control {body}");
+        assert_eq!(s.check(&session).await, None, "{what}: control");
+        // Somebody with `credential.manage` changes the profile: no TOTP code is asked for that ...
+        if what.contains("user") {
+            owner_exec(&s, "UPDATE tarantula.credential_profiles SET username='root',revision=revision+1,updated_at=clock_timestamp() WHERE organization_id=$1 AND id=$2", &[&s.org, &s.credential]).await;
+        } else {
+            owner_exec(&s, "UPDATE tarantula.credential_profiles SET revision=revision+1,secret_revision=secret_revision+1,updated_at=clock_timestamp() WHERE organization_id=$1 AND id=$2", &[&s.org, &s.credential]).await;
+        }
+        // ... but the administrator declared ANOTHER state of the profile: no request opens (the selection) and the live
+        // session ends (the revalidation).
+        let (status, body) = s
+            .create(&s.operator, &s.asset, json!({"reason": REASON}))
+            .await;
+        assert_eq!(
+            (status, code_of(&body)),
+            (StatusCode::CONFLICT, "terminal_no_read_credential"),
+            "{what}: {body}"
+        );
+        assert_eq!(
+            s.check(&session).await.as_deref(),
+            Some("credential_unavailable"),
+            "{what}"
+        );
+        // The way back is a new declaration, with the code of the administrator.
+        let (status, body) = declare_with_totp(&s, &s.asset, &[&s.credential]).await;
+        assert_eq!(status, StatusCode::OK, "{what}: {body}");
+        assert_eq!(s.check(&session).await, None, "{what}: declared again");
+    }
+    // The pin is what the database wrote from the profile, whatever the caller says: a row inserted as the owner with
+    // absurd values is pinned to the real ones.
+    let mut tx = s.env.owner_as(&s.admin.id).await;
+    let other = terminal_support::ssh_credential(&s.env, &s.org).await;
+    let (declared, actual): (i64, i64) = sqlx::query_as("INSERT INTO tarantula.terminal_read_credentials(organization_id,asset_id,credential_id,priority,declared_by,declared_revision,declared_secret_revision) VALUES ($1,$2,$3,2,$4,999,999) RETURNING declared_revision,(SELECT revision FROM tarantula.credential_profiles WHERE id=$3)")
+        .bind(&s.org).bind(&s.asset).bind(&other).bind(&s.admin.id).fetch_one(&mut *tx).await.expect("insert");
+    assert_eq!(declared, actual, "the trigger pins the real revision");
+}
+
+#[tokio::test]
+async fn the_disjunction_is_by_organization_in_both_directions_and_in_every_layer() {
+    let Some(s) = Scene::new().await else { return };
+    let other_asset = s.env.asset_with_ip(&s.org).await;
+    let link = |asset: &str, credential: &str| {
+        let (s, asset, credential) = (&s, asset.to_owned(), credential.to_owned());
+        async move {
+            s.call(
+                &s.admin,
+                "POST",
+                &format!("/assets/{asset}/credentials"),
+                &[("Idempotency-Key", &key())],
+                json!({"credential_id": credential, "priority": 1}),
+            )
+            .await
+        }
+    };
+    // The profile declared for `s.asset` is used for collection on ANOTHER asset of the organization: refused (a shared
+    // account, e.g. a TACACS one, would reach the terminal through it). The control: a fresh profile links there.
+    let (status, _, body) = link(&other_asset, &s.credential).await;
+    assert_eq!(
+        (status, code_of(&body)),
+        (StatusCode::CONFLICT, "credential_not_disjoint"),
+        "{body}"
+    );
+    let fresh = terminal_support::ssh_credential(&s.env, &s.org).await;
+    assert_eq!(link(&other_asset, &fresh).await.0, StatusCode::CREATED);
+    // The reverse: a profile of collection on another asset cannot be declared for the terminal here; a fresh one can.
+    let (status, body) = declare_with_totp(&s, &s.asset, &[&fresh]).await;
+    assert_eq!(
+        (status, code_of(&body)),
+        (StatusCode::CONFLICT, "credential_not_disjoint"),
+        "{body}"
+    );
+    let clean = terminal_support::ssh_credential(&s.env, &s.org).await;
+    assert_eq!(
+        declare_with_totp(&s, &s.asset, &[&clean]).await.0,
+        StatusCode::OK
+    );
+    // SQL, both tables, as the runtime and as the owner, on ANOTHER asset.
+    for as_owner in [false, true] {
+        let tx_for = || async {
+            if as_owner {
+                s.env.owner_as(&s.admin.id).await
+            } else {
+                s.env.runtime_tx(&s.admin, false, &s.org).await
+            }
+        };
+        let mut tx = tx_for().await;
+        let error = sqlx::query("INSERT INTO tarantula.terminal_read_credentials(organization_id,asset_id,credential_id,priority,declared_by) VALUES ($1,$2,$3,2,$4)")
+            .bind(&s.org).bind(&s.asset).bind(&fresh).bind(&s.admin.id).execute(&mut *tx).await.expect_err("a collection profile of another asset");
+        assert!(
+            error.to_string().contains("credential_not_disjoint"),
+            "owner={as_owner}: {error}"
+        );
+        drop(tx);
+        let mut tx = tx_for().await;
+        let error = sqlx::query("INSERT INTO tarantula.asset_credentials(organization_id,asset_id,credential_id,priority) VALUES ($1,$2,$3,5)")
+            .bind(&s.org).bind(&other_asset).bind(&clean).execute(&mut *tx).await.expect_err("a terminal profile on another asset");
+        assert!(
+            error.to_string().contains("credential_not_disjoint"),
+            "owner={as_owner}: {error}"
+        );
+        drop(tx);
+    }
+    // Another organization is another world: the same kind of profile there is nobody's business (control).
+    let org_b = s.env.org("term-disjoint-b").await;
+    let asset_b = s.env.asset_with_ip(&org_b).await;
+    let profile_b = terminal_support::ssh_credential(&s.env, &org_b).await;
+    let mut tx = s.env.owner_as(&s.admin.id).await;
+    sqlx::query("INSERT INTO tarantula.asset_credentials(organization_id,asset_id,credential_id,priority) VALUES ($1,$2,$3,1)")
+        .bind(&org_b).bind(&asset_b).bind(&profile_b).execute(&mut *tx).await.expect("control: another organization");
+    tx.commit().await.unwrap();
+}
+
+#[tokio::test]
+async fn a_profile_that_ended_up_in_both_lists_serves_no_terminal_and_ends_the_live_session() {
+    let Some(s) = Scene::new().await else { return };
+    let _agent = FakeAgent::connect(&s.agent, 1, 5);
+    let session = s
+        .fixture_session(&s.operator, &s.asset, &s.operator_grant, "active")
+        .await;
+    let other_asset = s.env.asset_with_ip(&s.org).await;
+    assert_eq!(s.check(&session).await, None, "control");
+    // Rows that the triggers would refuse (old data, or a trigger switched off for a moment as the owner could):
+    // the selection and the revalidation do not trust that the triggers always ran.
+    let mut tx = s.env.owner_as(&s.admin.id).await;
+    sqlx::query("ALTER TABLE tarantula.asset_credentials DISABLE TRIGGER asset_credentials_terminal_disjoint")
+        .execute(&mut *tx).await.unwrap();
+    sqlx::query("INSERT INTO tarantula.asset_credentials(organization_id,asset_id,credential_id,priority) VALUES ($1,$2,$3,1)")
+        .bind(&s.org).bind(&other_asset).bind(&s.credential).execute(&mut *tx).await.unwrap();
+    sqlx::query("ALTER TABLE tarantula.asset_credentials ENABLE TRIGGER asset_credentials_terminal_disjoint")
+        .execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let (status, body) = s
+        .create(&s.operator, &s.asset, json!({"reason": REASON}))
+        .await;
+    assert_eq!(
+        (status, code_of(&body)),
+        (StatusCode::CONFLICT, "terminal_no_read_credential"),
+        "{body}"
+    );
+    assert_eq!(
+        s.check(&session).await.as_deref(),
+        Some("credential_unavailable")
+    );
+    // Control: with the stray link gone the same request opens and the session goes on.
+    owner_exec(
+        &s,
+        "DELETE FROM tarantula.asset_credentials WHERE organization_id=$1 AND credential_id=$2",
+        &[&s.org, &s.credential],
+    )
+    .await;
+    assert_eq!(
+        s.create(&s.operator, &s.asset, json!({"reason": REASON}))
+            .await
+            .0,
+        StatusCode::CREATED
+    );
+    assert_eq!(s.check(&session).await, None);
+}
+
+#[tokio::test]
+async fn the_two_disjunction_triggers_serialize_on_the_profile_so_a_race_cannot_put_it_in_both_lists()
+ {
+    let Some(s) = Scene::new().await else { return };
+    let other_asset = s.env.asset_with_ip(&s.org).await;
+    let terminal_insert = "INSERT INTO tarantula.terminal_read_credentials(organization_id,asset_id,credential_id,priority,declared_by) VALUES ($1,$2,$3,2,$4)";
+    let collection_insert = "INSERT INTO tarantula.asset_credentials(organization_id,asset_id,credential_id,priority) VALUES ($1,$2,$3,7)";
+    for terminal_first in [true, false] {
+        let profile = terminal_support::ssh_credential(&s.env, &s.org).await;
+        // The first transaction inserts into ONE list and stays open (its lock on the profile is held until it ends) ...
+        let mut first = s.env.owner_as(&s.admin.id).await;
+        let mut second = s.env.owner_as(&s.admin.id).await;
+        let (org, admin, asset) = (s.org.clone(), s.admin.id.clone(), s.asset.clone());
+        if terminal_first {
+            sqlx::query(terminal_insert)
+                .bind(&org)
+                .bind(&asset)
+                .bind(&profile)
+                .bind(&admin)
+                .execute(&mut *first)
+                .await
+                .unwrap();
+        } else {
+            sqlx::query(collection_insert)
+                .bind(&org)
+                .bind(&other_asset)
+                .bind(&profile)
+                .execute(&mut *first)
+                .await
+                .unwrap();
+        }
+        // ... and the second inserts the SAME profile into the OTHER list: it must WAIT (it cannot see an uncommitted row,
+        // so without the lock it would pass the check and both would commit).
+        let racer = {
+            let (org, admin, asset, other_asset, profile) = (
+                org.clone(),
+                admin.clone(),
+                asset.clone(),
+                other_asset.clone(),
+                profile.clone(),
+            );
+            tokio::spawn(async move {
+                let result = if terminal_first {
+                    sqlx::query(collection_insert)
+                        .bind(&org)
+                        .bind(&other_asset)
+                        .bind(&profile)
+                        .execute(&mut *second)
+                        .await
+                } else {
+                    sqlx::query(terminal_insert)
+                        .bind(&org)
+                        .bind(&asset)
+                        .bind(&profile)
+                        .bind(&admin)
+                        .execute(&mut *second)
+                        .await
+                };
+                (result.map(|_| ()), second)
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(500)).await;
+        assert!(
+            !racer.is_finished(),
+            "terminal_first={terminal_first}: the second list waits for the first transaction"
+        );
+        first.commit().await.unwrap();
+        let (result, second) = racer.await.unwrap();
+        let error = result.expect_err("the profile is in the first list now");
+        assert!(
+            error.to_string().contains("credential_not_disjoint"),
+            "terminal_first={terminal_first}: {error}"
+        );
+        drop(second);
+        // Control: a profile that nobody holds goes into the other list at once.
+        let free = terminal_support::ssh_credential(&s.env, &s.org).await;
+        let mut tx = s.env.owner_as(&s.admin.id).await;
+        sqlx::query(collection_insert)
+            .bind(&s.org)
+            .bind(&other_asset)
+            .bind(&free)
+            .execute(&mut *tx)
+            .await
+            .expect("control");
+        tx.commit().await.unwrap();
+        // The next round reuses the assets: free the slot of the terminal list.
+        owner_exec(&s, "DELETE FROM tarantula.terminal_read_credentials WHERE organization_id=$1 AND asset_id=$2 AND credential_id=$3", &[&s.org, &s.asset, &profile]).await;
+    }
+}
+
+#[tokio::test]
+async fn the_declaration_is_audited_with_the_profiles_and_the_instant() {
+    let Some(s) = Scene::new().await else { return };
+    let asset = s.env.asset_with_ip(&s.org).await;
+    let credential = terminal_support::ssh_credential(&s.env, &s.org).await;
+    let before = common::now() as i64;
+    let (status, body) = declare_with_totp(&s, &asset, &[&credential]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let audited = s.env.audit(&s.org).await;
+    let (_, details) = audited
+        .iter()
+        .rev()
+        .find(|(action, details)| {
+            action == "terminal_read_credentials.updated" && details["asset_id"] == asset.as_str()
+        })
+        .expect("audited");
+    assert_eq!(details["credential_ids"], json!([credential]));
+    let declared_at = details["declared_at"].as_i64().expect("the instant");
+    assert!(
+        (before - 5..=before + 60).contains(&declared_at),
+        "{declared_at} vs {before}"
+    );
+    // The keys are on the list that may leave the SERVER: an administrator reads them from the trail.
+    let (status, trail) = s
+        .get(
+            &s.admin,
+            "/audit-events?action=terminal_read_credentials.&limit=50",
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{trail}");
+    let shown = trail["data"]
+        .as_array()
+        .expect("events")
+        .iter()
+        .find(|event| event["details"]["asset_id"] == asset.as_str())
+        .expect("the event of this asset");
+    assert_eq!(shown["details"]["credential_ids"], json!([credential]));
+    assert!(shown["details"]["declared_at"].is_number(), "{shown}");
+    // Clearing the list is a declaration too (an empty one, with the instant).
+    let (status, body) = declare_with_totp(&s, &asset, &[]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    let audited = s.env.audit(&s.org).await;
+    let (_, cleared) = audited
+        .iter()
+        .rev()
+        .find(|(action, details)| {
+            action == "terminal_read_credentials.updated" && details["asset_id"] == asset.as_str()
+        })
+        .unwrap();
+    assert_eq!(cleared["credential_ids"], json!([]));
+    assert!(cleared["declared_at"].is_number());
+}
+
+#[tokio::test]
+async fn the_limit_per_agent_is_counted_under_a_lock_of_the_agent_at_the_request_and_at_the_redemption()
+ {
+    let Some(s) = Scene::new().await else { return };
+    let _agent = FakeAgent::connect(&s.agent, 1, 5);
+    let lock =
+        "SELECT pg_advisory_xact_lock(hashtextextended('tarantula:terminal-agent:' || $1, 0))";
+    let hold = |agent_hex: String| {
+        let s = &s;
+        async move {
+            let mut tx = s.env.owner().await;
+            sqlx::query(lock)
+                .bind(agent_hex)
+                .execute(&mut *tx)
+                .await
+                .unwrap();
+            tx
+        }
+    };
+    let request = || {
+        let (app, token) = (s.app.clone(), s.operator.token.clone());
+        let uri = s.uri(&format!("/assets/{}/terminal-sessions", s.asset));
+        tokio::spawn(async move {
+            org_fixture::call_on(
+                &app,
+                "POST",
+                &uri,
+                Some(&token),
+                &[("Idempotency-Key", &key())],
+                json!({"reason": REASON}),
+            )
+            .await
+        })
+    };
+    // Control: the lock of ANOTHER agent held does not delay the request.
+    let other_holder = hold(hex(&org_fixture::random_bytes(16))).await;
+    let free = request();
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(5), free)
+            .await
+            .expect("not delayed")
+            .unwrap()
+            .0,
+        StatusCode::CREATED
+    );
+    drop(other_holder);
+    // The lock of THIS agent held (a count that crosses organizations is being made): the request waits for it ...
+    let holder = hold(hex(&s.agent)).await;
+    let waiting = request();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !waiting.is_finished(),
+        "the count of the agent is made under the lock of the agent"
+    );
+    holder.commit().await.unwrap();
+    let (status, _, body) = waiting.await.unwrap();
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    // ... and so does the redemption of a ticket (it counts again).
+    let created = s.create_ok(&s.operator, &s.asset).await;
+    let holder = hold(hex(&s.agent)).await;
+    let store = s.store();
+    let hash = ticket_hash(created["ticket"].as_str().unwrap());
+    let redeeming = tokio::spawn(async move { store.consume_ticket(hash).await });
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(
+        !redeeming.is_finished(),
+        "the redemption counts under the lock of the agent too"
+    );
+    holder.commit().await.unwrap();
+    assert!(matches!(
+        redeeming.await.unwrap(),
+        Ok(TicketOutcome::Redeemed(_))
+    ));
+}
+
+#[tokio::test]
+async fn a_global_administrator_opens_nothing_in_an_organization_it_has_no_link_to_even_with_a_grant()
+ {
+    let Some(s) = Scene::new().await else { return };
+    let _agent = FakeAgent::connect(&s.agent, 1, 5);
+    let global = s.env.global_person("term-global").await;
+    // No grant: refused like every other role (DEC-126 #4) ...
+    let (status, body) = s.create(&global, &s.asset, json!({"reason": REASON})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    // ... and a grant cannot even exist for somebody without a link to the organization (DEC-074: every role needs the
+    // vinculo); the database refuses the grant, so there is nothing for the request to find.
+    let mut tx = s.env.owner_as(&s.grantor.id).await;
+    let refused = sqlx::query("INSERT INTO tarantula.operator_grants(organization_id,user_id,capability,scope_kind,valid_from,valid_until,reason,granted_by) VALUES ($1,$2,'terminal.open','organization',clock_timestamp()-interval '1 minute',clock_timestamp()+interval '1 hour','terminal suite',$3)")
+        .bind(&s.org).bind(&global.id).bind(&s.grantor.id).execute(&mut *tx).await.expect_err("a grant without a vinculo");
+    assert!(refused.to_string().contains("vinculo"), "{refused}");
+    drop(tx);
+    let (status, body) = s.create(&global, &s.asset, json!({"reason": REASON})).await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(
+        s.count(
+            "SELECT count(*) FROM tarantula.terminal_sessions WHERE organization_id=$1 AND user_id IN (SELECT id FROM tarantula.users WHERE is_global_administrator)",
+            &[&s.org]
+        )
+        .await,
+        0,
+        "nothing was created"
+    );
+    // Control: the same grant for a person that IS linked (an operator) opens.
+    let linked = s
+        .env
+        .person("term-linked", Some((&s.org, "operator")))
+        .await;
+    s.grant(&linked.id, Scope::Organization, 3600).await;
+    assert_eq!(
+        s.create(&linked, &s.asset, json!({"reason": REASON}))
+            .await
+            .0,
+        StatusCode::CREATED
+    );
+}
+
+/// The purges are global (every organization): the tests that run them take turns, or one would purge what another is
+/// about to look at.
+static PURGE: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+/// Closes a fixture session (the allowed transition) and ages it: `ended_at` is moved with the guard of the state machine
+/// off inside one transaction, what the owner could do and the purge is about.
+async fn close_and_age(s: &Scene, session: &[u8; 16], days: i32) {
+    let mut tx = s.env.owner().await;
+    sqlx::query("UPDATE tarantula.terminal_sessions SET state='closed',close_reason='user_closed',ended_at=clock_timestamp() WHERE id=$1 AND state IN ('connecting','active')")
+        .bind(session.as_slice()).execute(&mut *tx).await.unwrap();
+    sqlx::query("ALTER TABLE tarantula.terminal_sessions DISABLE TRIGGER terminal_sessions_guard")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tarantula.terminal_sessions SET ended_at=clock_timestamp()-make_interval(days=>$2) WHERE id=$1")
+        .bind(session.as_slice()).bind(days).execute(&mut *tx).await.unwrap();
+    sqlx::query("ALTER TABLE tarantula.terminal_sessions ENABLE TRIGGER terminal_sessions_guard")
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+}
+
+async fn plant_chunk(s: &Scene, session: &[u8; 16]) {
+    let mut tx = s.env.owner().await;
+    sqlx::query("INSERT INTO tarantula.terminal_recording_chunks(organization_id,session_id,idx,final,ciphertext) VALUES ($1,$2,0,true,$3)")
+        .bind(&s.org).bind(session.as_slice()).bind(org_fixture::random_bytes(32)).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+}
+
+async fn count_by_session(s: &Scene, sql: &'static str, id: &[u8; 16]) -> i64 {
+    let mut tx = s.env.owner().await;
+    let n: i64 = sqlx::query_scalar(sql)
+        .bind(id.as_slice())
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    n
+}
+
+#[tokio::test]
+async fn the_purge_removes_the_old_sessions_item_by_item_and_keeps_the_rest() {
+    let Some(s) = Scene::new().await else { return };
+    let _serial = PURGE.lock().await;
+    let user = s.env.person("term-purge", Some((&s.org, "operator"))).await;
+    s.grant(&user.id, Scope::Organization, 3600).await;
+    let _agent = FakeAgent::connect(&s.agent, 1, 5);
+    let rows = |id: [u8; 16]| {
+        let s = &s;
+        async move {
+            (
+                count_by_session(
+                    s,
+                    "SELECT count(*) FROM tarantula.terminal_sessions WHERE id=$1",
+                    &id,
+                )
+                .await,
+                count_by_session(
+                    s,
+                    "SELECT count(*) FROM tarantula.terminal_tickets WHERE session_id=$1",
+                    &id,
+                )
+                .await,
+                count_by_session(
+                    s,
+                    "SELECT count(*) FROM tarantula.terminal_session_events WHERE session_id=$1",
+                    &id,
+                )
+                .await,
+            )
+        }
+    };
+    // Sessions made by the API (so they have their ticket and events).
+    let mut made = Vec::new();
+    for _ in 0..4 {
+        let asset = s.ready_asset().await;
+        let created = s.create_ok(&user, &asset).await;
+        made.push(Scene::session_bytes(&created));
+    }
+    let (old_bad, old_good, recent, live) = (made[0], made[1], made[2], made[3]);
+    // Three of them end (`pending -> expired` is allowed); the fourth stays `pending`.
+    for session in [old_bad, old_good, recent] {
+        let mut tx = s.env.owner().await;
+        sqlx::query("UPDATE tarantula.terminal_sessions SET state='expired',ended_at=clock_timestamp() WHERE id=$1")
+            .bind(session.as_slice())
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+    }
+    // Age them as the owner could (guards off for one transaction): the end of the sessions and the creation of the tickets.
+    for (session, days) in [(old_bad, 401), (old_good, 400), (recent, 1), (live, 0)] {
+        let mut tx = s.env.owner().await;
+        for guard in [
+            "ALTER TABLE tarantula.terminal_sessions DISABLE TRIGGER terminal_sessions_guard",
+            "ALTER TABLE tarantula.terminal_tickets DISABLE TRIGGER terminal_tickets_guard",
+        ] {
+            sqlx::query(guard).execute(&mut *tx).await.unwrap();
+        }
+        sqlx::query("UPDATE tarantula.terminal_sessions SET ended_at=clock_timestamp()-make_interval(days=>$2) WHERE id=$1 AND ended_at IS NOT NULL")
+            .bind(session.as_slice()).bind(days).execute(&mut *tx).await.unwrap();
+        sqlx::query("UPDATE tarantula.terminal_tickets SET created_at=clock_timestamp()-interval '2 days',expires_at=clock_timestamp()-interval '2 days'+interval '30 seconds' WHERE session_id=$1")
+            .bind(session.as_slice()).execute(&mut *tx).await.unwrap();
+        for guard in [
+            "ALTER TABLE tarantula.terminal_sessions ENABLE TRIGGER terminal_sessions_guard",
+            "ALTER TABLE tarantula.terminal_tickets ENABLE TRIGGER terminal_tickets_guard",
+        ] {
+            sqlx::query(guard).execute(&mut *tx).await.unwrap();
+        }
+        tx.commit().await.unwrap();
+    }
+    // The oldest cannot be removed yet: a recording chunk of it still stands (FK). That one bad item must not stop the batch.
+    plant_chunk(&s, &old_bad).await;
+    assert_eq!(rows(old_bad).await.0, 1);
+
+    let (sessions, recordings) = tarantula_server::terminal_api::purge(&s.env.db.runtime)
+        .await
+        .expect("purge");
+    assert!(sessions >= 1, "the good one was purged: {sessions}");
+    assert!(
+        recordings >= 1,
+        "the recording of the old session went by its own 30 days: {recordings}"
+    );
+    assert_eq!(
+        rows(old_good).await,
+        (0, 0, 0),
+        "session, ticket and events of the old one are gone"
+    );
+    assert_eq!(
+        rows(old_bad).await.0,
+        1,
+        "the item that could not go stays, and did not stop the one after it"
+    );
+    assert_eq!(rows(recent).await.0, 1, "control: a recent session stays");
+    assert_eq!(
+        rows(recent).await.1,
+        0,
+        "the ticket of a final session is kept only 24 h"
+    );
+    assert_eq!(
+        rows(live).await,
+        (1, 1, 1),
+        "control: a session that is still `pending` keeps its ticket, aged or not"
+    );
+    // The next run takes the one that was held (its chunks went with the recording purge).
+    tarantula_server::terminal_api::purge(&s.env.db.runtime)
+        .await
+        .expect("purge again");
+    assert_eq!(rows(old_bad).await, (0, 0, 0));
+    assert_eq!(rows(recent).await.0, 1);
+}
+
+#[tokio::test]
+async fn the_recordings_are_purged_after_thirty_days_and_only_those() {
+    let Some(s) = Scene::new().await else { return };
+    let _serial = PURGE.lock().await;
+    let user = s
+        .env
+        .person("term-recpurge", Some((&s.org, "operator")))
+        .await;
+    let grant = s.grant(&user.id, Scope::Organization, 3600).await;
+    let mut sessions = Vec::new();
+    for _ in 0..3 {
+        let asset = s.ready_asset().await;
+        sessions.push(s.fixture_session(&user, &asset, &grant, "active").await);
+    }
+    let (old, recent, live) = (sessions[0], sessions[1], sessions[2]);
+    close_and_age(&s, &old, 40).await;
+    close_and_age(&s, &recent, 10).await;
+    for session in [old, recent, live] {
+        plant_chunk(&s, &session).await;
+    }
+    let chunks = |id: [u8; 16]| {
+        let s = &s;
+        async move {
+            count_by_session(
+                s,
+                "SELECT count(*) FROM tarantula.terminal_recording_chunks WHERE session_id=$1",
+                &id,
+            )
+            .await
+        }
+    };
+    let (_, purged) = tarantula_server::terminal_api::purge(&s.env.db.runtime)
+        .await
+        .expect("purge");
+    assert!(purged >= 1, "{purged}");
+    assert_eq!(chunks(old).await, 0, "past 30 days");
+    assert_eq!(chunks(recent).await, 1, "control: inside the 30 days");
+    assert_eq!(
+        chunks(live).await,
+        1,
+        "control: a session that has not ended is never purged"
+    );
+    // The chunks are immutable for everybody else (the purge is the only way out): the runtime cannot delete them.
+    let mut tx = s.env.runtime_tx(&s.admin, false, &s.org).await;
+    let outcome =
+        sqlx::query("DELETE FROM tarantula.terminal_recording_chunks WHERE session_id=$1")
+            .bind(recent.as_slice())
+            .execute(&mut *tx)
+            .await;
+    assert!(outcome.is_err(), "the runtime role has no DELETE");
+}
+
+#[tokio::test]
+async fn a_deleted_asset_with_terminal_history_does_not_stop_the_purge_of_the_others_and_every_blocker_is_named()
+ {
+    let Some(s) = Scene::new().await else { return };
+    let _serial = PURGE.lock().await;
+    let user = s
+        .env
+        .person("term-assetpurge", Some((&s.org, "operator")))
+        .await;
+    let grant = s.grant(&user.id, Scope::Organization, 3600).await;
+    // Two assets deleted long ago: one with a session of the terminal (ended), one with nothing.
+    let with_session = s.ready_asset().await;
+    let session = s
+        .fixture_session(&user, &with_session, &grant, "active")
+        .await;
+    close_and_age(&s, &session, 0).await;
+    let bare = s.env.asset_with_ip(&s.org).await;
+    for asset in [&with_session, &bare] {
+        owner_exec(&s, "UPDATE tarantula.assets SET status='decommissioned',deleted_at=clock_timestamp()-interval '200 days',deleted_by=$3 WHERE organization_id=$1 AND id=$2", &[&s.org, asset, &s.admin.id]).await;
+    }
+    // The purge runs inside a transaction that is rolled back: it is global (every organization), and the suites that share
+    // this database must not see an asset of theirs go (or be locked) because of this test. What the routine would delete
+    // is read in the same transaction.
+    let purge_then_exists = |assets: Vec<String>| {
+        let s = &s;
+        async move {
+            let mut tx = s.env.owner().await;
+            sqlx::query("SELECT tarantula.purge_deleted_assets()")
+                .execute(&mut *tx)
+                .await
+                .expect("the purge does not abort the batch");
+            let mut found = Vec::new();
+            for asset in assets {
+                let n: i64 =
+                    sqlx::query_scalar("SELECT count(*) FROM tarantula.assets WHERE id=$1")
+                        .bind(asset)
+                        .fetch_one(&mut *tx)
+                        .await
+                        .unwrap();
+                found.push(n);
+            }
+            found
+        }
+    };
+    // Before: the purge of the whole batch failed on the foreign key of the session. Now it goes through: the bare asset
+    // is purged, the one with history stays.
+    assert_eq!(
+        purge_then_exists(vec![bare.clone(), with_session.clone()]).await,
+        vec![0, 1],
+        "the asset without history was purged, the one with a session stays"
+    );
+    // Control: once its session is gone (retention of the terminal) the asset goes too.
+    close_and_age(&s, &session, 400).await;
+    tarantula_server::terminal_api::purge(&s.env.db.runtime)
+        .await
+        .expect("terminal purge");
+    assert_eq!(
+        purge_then_exists(vec![with_session]).await,
+        vec![0],
+        "the session was the only thing that held it"
+    );
+
+    // Every table that references `assets` without a cascade must be named by the purge routine, so a table of a later
+    // wave that is forgotten fails HERE instead of aborting the batch in production.
+    let mut tx = s.env.owner().await;
+    let referencing: Vec<String> = sqlx::query_scalar("SELECT DISTINCT cls.relname::text FROM pg_constraint con JOIN pg_class cls ON cls.oid=con.conrelid WHERE con.contype='f' AND con.confrelid='tarantula.assets'::regclass AND con.confdeltype<>'c' ORDER BY 1")
+        .fetch_all(&mut *tx).await.unwrap();
+    let definition: String = sqlx::query_scalar(
+        "SELECT pg_get_functiondef('tarantula.purge_deleted_assets(integer)'::regprocedure)",
+    )
+    .fetch_one(&mut *tx)
+    .await
+    .unwrap();
+    assert!(referencing.len() >= 10, "{referencing:?}");
+    let unnamed: Vec<&String> = referencing
+        .iter()
+        .filter(|table| !definition.contains(&format!("tarantula.{table} ")))
+        .collect();
+    assert!(
+        unnamed.is_empty(),
+        "tables with a foreign key to assets that the purge does not look at: {unnamed:?}"
     );
 }

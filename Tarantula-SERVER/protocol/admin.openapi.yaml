@@ -8620,8 +8620,9 @@ paths:
       summary: Download the recording of a session as NDJSON (05-T7, administrator)
       description: >-
         `terminal_recording.read`. Only the OUTPUT of the session (never the input), sealed at rest and decrypted chunk by
-        chunk while it streams. The reading is audited BEFORE the first byte. The first line is the header, then one line
-        per chunk (`output_hex`), then a trailer that says whether the recording has its final chunk; a chunk that does
+        chunk while it streams. The reading is audited BEFORE the first byte. The first line is the header (format, organization,
+        session, and `key_id`/`key_rotated`: the id of the master key the session was recorded with, and whether this
+        installation holds another key now), then one line per chunk (`output_hex`), then a trailer that says whether the recording has its final chunk; a chunk that does
         not authenticate ends the download with an error. A session that was not recorded is `404`. The recording is
         not sanitized: the equipment may print a secret, which is why it is restricted.
       security: [{ bearerAuth: [] }]

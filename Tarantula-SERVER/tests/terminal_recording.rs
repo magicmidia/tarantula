@@ -569,3 +569,92 @@ async fn a_recording_stops_at_64_mib_in_the_database_too() {
     drop(tx);
     drop(conn);
 }
+
+/// The first line of a download (the header), read from the stream without waiting for the rest.
+async fn header_line(app: &axum::Router, org: &str, who: &Person, session_id: &str) -> Value {
+    use http_body_util::BodyExt;
+    let request = common::request(
+        "GET",
+        &format!("/api/v1/organizations/{org}/terminal-sessions/{session_id}/recording"),
+        Some(&who.token),
+        &[],
+        Value::Null,
+    );
+    let response = app.clone().oneshot(request).await.expect("response");
+    assert_eq!(response.status(), StatusCode::OK);
+    let mut body = response.into_body();
+    let frame = body.frame().await.expect("a frame").expect("no error yet");
+    let data = frame.into_data().expect("data");
+    serde_json::from_slice(&data).expect("the header is one JSON line")
+}
+
+#[tokio::test]
+async fn a_recorded_session_keeps_the_id_of_its_key_and_a_download_after_a_rotation_says_so() {
+    let Some(s) = Scene::recording().await else {
+        return;
+    };
+    recording_on(&s).await;
+    let mut agent = FakeAgent::connect(&s.agent, 1, 5);
+    let (session, id) = recorded(&s, &mut agent, b"some output").await;
+    let expected = terminal_support::recording_key().key_id();
+    // Stored with the session: the id, never the key.
+    let stored = |session: [u8; 16]| {
+        let s = &s;
+        async move {
+            let mut tx = s.env.owner().await;
+            let id: Option<String> = sqlx::query_scalar(
+                "SELECT recording_key_id FROM tarantula.terminal_sessions WHERE id=$1",
+            )
+            .bind(session.as_slice())
+            .fetch_one(&mut *tx)
+            .await
+            .unwrap();
+            id
+        }
+    };
+    assert_eq!(stored(session).await.as_deref(), Some(expected.as_str()));
+    // Control: a session that was not recorded has none.
+    let plain = s
+        .fixture_session(&s.operator, &s.asset, &s.operator_grant, "active")
+        .await;
+    assert_eq!(stored(plain).await, None);
+    // The id is part of the scope of the session: it never changes (the second layer of the state machine; the first is
+    // that nothing writes it after the birth).
+    let mut tx = s.env.owner().await;
+    let moved = sqlx::query(
+        "UPDATE tarantula.terminal_sessions SET recording_key_id='0000000000000000' WHERE id=$1",
+    )
+    .bind(plain.as_slice())
+    .execute(&mut *tx)
+    .await;
+    assert!(moved.is_err(), "the id of the key never changes");
+    drop(tx);
+    // The download names it, and says nothing is rotated while the key is the same one.
+    let header = header_line(&s.app, &s.org, &s.admin, &id).await;
+    assert_eq!(header["key_id"], expected.as_str());
+    assert_eq!(header["key_rotated"], false);
+    // The installation changes its key: the same recording now says it was made with another one (and, as every chunk
+    // authenticates, the rest of the stream ends with an error instead of a false "complete").
+    let rotated = terminal_support::app_with(
+        &s.env,
+        Some(Arc::clone(&s.signer)),
+        tarantula_server::terminal_api::TerminalState {
+            recording_key: Some(Arc::new(RecordingKey::from_bytes([9; 32]))),
+            ..terminal_state(terminal_support::fast(), true)
+        },
+    );
+    let header = header_line(&rotated, &s.org, &s.admin, &id).await;
+    assert_eq!(
+        header["key_id"],
+        expected.as_str(),
+        "the key of the session"
+    );
+    assert_eq!(header["key_rotated"], true);
+    assert!(
+        download_on(&rotated, &s.org, &s.admin, &id)
+            .await
+            .body
+            .is_err(),
+        "no chunk opens with the other key"
+    );
+}

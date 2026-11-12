@@ -2,10 +2,12 @@
 //! the connection has no cookie and no bearer, the TICKET (first frame, never the URL) is the only credential.
 //!
 //! Everything that can be decided BEFORE the handshake is decided here, before the upgrade, so that what fails does not
-//! allocate a buffer or a session ([`gate`]): the cap of connections that have not authenticated (64 in all, 8 per
-//! address: `429`), the `Origin` as a URL against the public URL of the instance (`403`), the version 13 and the
-//! subprotocol `tarantula.terminal.v1` (`400`). No extension is negotiated (no compression: no bomb of decompression);
-//! the frame is 8 KiB and the message 16 KiB, in the transport, before the scheme of frames.
+//! allocate a buffer or a session ([`gate`]), in this order: the version 13 and the subprotocol `tarantula.terminal.v1`
+//! (`400`, no I/O), the `Origin` as a URL against the public URL of the instance (`403`; the URL is read from the
+//! database at most once every 30 s, [`PublicUrlCache`], so a flood of hostile handshakes does not take a connection of
+//! the pool), and only then the cap of connections that have not authenticated (64 in all, 8 per address: `429`). A
+//! request that fails an earlier check never takes a place in the cap. No extension is negotiated (no compression: no bomb
+//! of decompression); the frame is 8 KiB and the message 16 KiB, in the transport, before the scheme of frames.
 //!
 //! **The transport is a thin adapter.** The relay, the ticket, the limits, the revocation and the recording live in
 //! `terminal.rs` over two channels of application frames and are tested with an in-memory transport. The adapter that
@@ -15,7 +17,10 @@
 //! route exists and answers `503 terminal_transport_unavailable` after the gate. Turning it on is: approve the report,
 //! add `features = ["ws"]` to `axum` in `Cargo.toml`, enable `terminal-ws`, and compile.
 
-use std::net::{IpAddr, SocketAddr};
+use std::{
+    net::{IpAddr, SocketAddr},
+    time::{Duration, Instant},
+};
 
 use axum::{
     Router,
@@ -35,6 +40,43 @@ pub fn routes() -> Router<AppState> {
     Router::new().route("/terminal/ws", get(upgrade))
 }
 
+/// The public URL of the installation (what the `Origin` of a WebSocket must be), kept in memory for `ttl` (M-4). One read
+/// at a time (the others wait for it): a flood of connections reads the database once per `ttl`, not once per request.
+/// A read that fails is not kept (the next request tries again; the gate fails closed meanwhile), and an absent URL is a
+/// value like another one: it refuses every `Origin` until it is configured and the time passes.
+pub struct PublicUrlCache {
+    ttl: Duration,
+    cached: tokio::sync::Mutex<Option<(Instant, Option<String>)>>,
+}
+
+impl PublicUrlCache {
+    pub fn new(ttl: Duration) -> Self {
+        Self {
+            ttl,
+            cached: tokio::sync::Mutex::new(None),
+        }
+    }
+
+    /// 30 s: a change of the public URL is in force within that (the old one is accepted meanwhile, never a wider set).
+    pub fn production() -> Self {
+        Self::new(Duration::from_secs(30))
+    }
+
+    async fn get(&self, pool: &sqlx::PgPool) -> Result<Option<String>, sqlx::Error> {
+        let mut cached = self.cached.lock().await;
+        if let Some((read_at, value)) = cached.as_ref()
+            && read_at.elapsed() < self.ttl
+        {
+            return Ok(value.clone());
+        }
+        let value: Option<String> = sqlx::query_scalar("SELECT tarantula.terminal_public_url()")
+            .fetch_one(pool)
+            .await?;
+        *cached = Some((Instant::now(), value.clone()));
+        Ok(value)
+    }
+}
+
 /// What happens before the handshake. `Ok` carries the place in the cap of unauthenticated connections (released when
 /// the `hello` is valid or the connection dies); `Err` is the refusal, already an HTTP response.
 pub async fn gate(
@@ -42,27 +84,7 @@ pub async fn gate(
     headers: &HeaderMap,
     peer: Option<IpAddr>,
 ) -> Result<UnauthPermit, Response> {
-    let permit = state
-        .terminal
-        .gate
-        .acquire(peer)
-        .map_err(|_| limit_response("unauthenticated"))?;
-    // S7-2: the Origin is the public URL AS URLs (L2). A missing or unusable public URL refuses (fail closed). The read
-    // is the one routine that may see the public URL without a session.
-    let origin = headers.get("origin").and_then(|value| value.to_str().ok());
-    let public_url: Option<String> = sqlx::query_scalar("SELECT tarantula.terminal_public_url()")
-        .fetch_one(&state.database)
-        .await
-        .map_err(|_| Problem::unavailable().into_response())?;
-    if !origin_allowed(origin, public_url.as_deref()) {
-        return Err(Problem::new(
-            StatusCode::FORBIDDEN,
-            "Origin not allowed",
-            "The Origin of the connection is not the public URL of this installation.",
-            "origin_not_allowed",
-        )
-        .into_response());
-    }
+    // 1. Version 13 and the subprotocol: no I/O, no state.
     let version_13 = headers
         .get("sec-websocket-version")
         .and_then(|value| value.to_str().ok())
@@ -82,12 +104,37 @@ pub async fn gate(
         )
         .into_response());
     }
-    Ok(permit)
+    // 2. S7-2: the Origin is the public URL AS URLs (L2). A missing or unusable public URL refuses (fail closed). The URL
+    // comes from the memory of the process (M-4); the database is read only when it is older than its life.
+    let origin = headers.get("origin").and_then(|value| value.to_str().ok());
+    let public_url = state
+        .terminal
+        .public_url
+        .get(&state.database)
+        .await
+        .map_err(|_| Problem::unavailable().into_response())?;
+    if !origin_allowed(origin, public_url.as_deref()) {
+        return Err(Problem::new(
+            StatusCode::FORBIDDEN,
+            "Origin not allowed",
+            "The Origin of the connection is not the public URL of this installation.",
+            "origin_not_allowed",
+        )
+        .into_response());
+    }
+    // 3. Only a request that passed both takes a place in the cap of connections that have not authenticated.
+    state
+        .terminal
+        .gate
+        .acquire(peer)
+        .map_err(|_| limit_response("unauthenticated"))
 }
 
 async fn upgrade(State(state): State<AppState>, request: Request) -> Response {
-    // The address of the connection exists only when the server is built with `into_make_service_with_connect_info`
-    // (`main.rs`, the integrator): without it the cap per address is not applied and the global cap is what protects.
+    // The address of the connection exists only when the server is built with `into_make_service_with_connect_info`.
+    // It is NOT wired on purpose (review of 05-T7, M-3): behind the reverse proxy of the customer every browser has the
+    // address of the proxy, so the cap of 8 per address would become a cap of the whole installation (8 people). Only the
+    // global cap of 64 applies; the residue (about 13 connections a second can keep the opening closed) is for E4/OND-07.
     let peer = request
         .extensions()
         .get::<ConnectInfo<SocketAddr>>()
