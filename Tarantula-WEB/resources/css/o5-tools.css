@@ -1,0 +1,92 @@
+/* 05-T10: Ferramentas. Medidas do mockup "Tarantula App.dc.html" (tela Ferramentas): grade 340 px + resto (>= 1000 px), cartões de raio 14, rótulos de 12 px, campos mono de 13 px, barra
+   de progresso de 6 px e contadores de 18 px. Estado nunca só por cor (texto + ícone). Os afastamentos do mockup estão no 05-T10 (sem "TCP SYN", sem "Exportar CSV"). */
+.tool-grid { display: grid; grid-template-columns: 1fr; gap: var(--gap); align-items: start; }
+@media (min-width: 1000px) { .tool-grid { grid-template-columns: 340px minmax(0, 1fr); } }
+.tool-col { display: flex; min-width: 0; flex-direction: column; gap: var(--gap); }
+.tool-card { display: flex; min-width: 0; flex-direction: column; gap: 14px; border: 1px solid var(--bd); border-radius: var(--r2); padding: var(--cp); background: var(--card); box-shadow: var(--sh); }
+.tool-flush { gap: 0; padding: 0; overflow: hidden; }
+.tool-center { align-items: center; text-align: center; }
+.tool-center .tool-form, .tool-center .tool-run { width: 100%; text-align: left; }
+.tool-results { min-height: 320px; }
+.tool-card-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; border-bottom: 1px solid var(--bd); padding: 12px var(--cp); }
+.tool-card-title { margin: 0; font-size: 13px; font-weight: 700; }
+.tool-title { margin: 0; font-size: 15px; font-weight: 700; }
+.tool-sub { display: block; color: var(--mfg); font-size: 11px; font-weight: 500; }
+p.tool-sub { margin: 4px 0 0; font-size: 12px; }
+.tool-muted { color: var(--mfg); font-weight: 600; }
+.tool-pri { color: var(--pri); }
+.tool-ok { color: var(--ok-text); }
+.tool-warnt { color: var(--warn-text); }
+.tool-errt { color: var(--err-text); }
+.tool-label { font-size: 12px; font-weight: 600; }
+.tool-pad { margin: 0; padding: 10px var(--cp); }
+.tool-sm { padding: 5px 10px; font-size: 11px; }
+.tool-grow { flex: 1; }
+.tool-block { width: 100%; }
+.tool-form { display: flex; flex-direction: column; gap: 12px; }
+.tool-left { text-align: left; }
+.tool-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.tool-actions-col { flex-direction: column; }
+.tool-radar { flex: none; }
+@keyframes tool-sweep { to { transform: rotate(360deg); } }
+.tool-sweep { transform-origin: 32px 32px; animation: tool-sweep 2s linear infinite; }
+@media (prefers-reduced-motion: reduce) { .tool-sweep { animation: none; } }
+.tool-chip { display: inline-flex; align-items: center; border: 1px solid var(--bd); border-radius: 999px; padding: 4px 9px; background: transparent; color: var(--mfg); font-size: 11px; font-weight: 600; cursor: pointer; }
+.tool-chip:hover { background: var(--sec); }
+.tool-chip[aria-pressed="true"] { border-color: var(--pri); background: var(--acc); color: var(--accfg); }
+.tool-chip-static { border: 1px solid var(--pri); border-radius: 999px; padding: 4px 9px; background: var(--acc); color: var(--accfg); font-size: 11px; font-weight: 600; }
+.tool-port-add { display: flex; gap: 6px; }
+.tool-port-add .ui-input { width: 110px; padding: 5px 9px; font-size: 11px; }
+.tool-ports { display: flex; flex-direction: column; gap: 6px; }
+.tool-row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+
+.tool-run { display: flex; flex-direction: column; gap: 8px; }
+.tool-run-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.tool-bar { width: 100%; height: 6px; overflow: hidden; border-radius: 999px; background: var(--sec); }
+.tool-bar-fill { height: 100%; border-radius: 999px; background: var(--pri); transition: width .1s linear; }
+.tool-counters { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; width: 100%; }
+.tool-num { font-size: 18px; font-weight: 800; line-height: 1; letter-spacing: -.01em; }
+.tool-counts { display: flex; flex-wrap: wrap; gap: 10px; font-size: 11px; font-weight: 600; }
+.tool-checkhead { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; border-bottom: 1px solid var(--bd); }
+.tool-filters { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; }
+.tool-filter-select { padding: 5px 28px 5px 10px; font-size: 12px; }
+.tool-more { display: flex; justify-content: center; border-top: 1px solid var(--bd); padding: 12px; }
+
+.tool-scopelist { margin: 0; padding: 0; list-style: none; }
+.tool-scope { display: flex; flex-wrap: wrap; align-items: center; gap: 10px; border-top: 1px solid var(--bd); padding: 10px var(--cp); }
+.tool-scope-main { display: flex; min-width: 0; flex: 1 1 180px; flex-direction: column; gap: 2px; font-size: 12px; }
+
+.tool-cand-grid { --cols: auto minmax(0, 1fr) auto; }
+.tool-cand-grid .tool-desktop { display: none; }
+@media (min-width: 1000px) {
+  .tool-cand-grid { --cols: minmax(0, 1.1fr) minmax(0, 1.2fr) minmax(0, 1.6fr) minmax(0, 1.3fr) minmax(0, 1fr) auto; }
+  .tool-cand-grid .tool-desktop { display: block; }
+}
+.tool-mobile { display: block; }
+@media (min-width: 1000px) { .tool-mobile { display: none; } }
+.tool-cand-grid.row-head > span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.tool-cand-grid > span { display: flex; min-width: 0; flex-direction: column; gap: 2px; }
+.tool-cand-grid .tool-actions { flex-direction: row; justify-content: flex-end; }
+.tool-cand { border-top: 1px solid var(--bd); }
+.tool-cand .row { border-top: 0; }
+.tool-evidence { border-top: 1px dashed var(--bd); padding: 4px var(--cp); font-size: 12px; }
+.tool-evidence summary { cursor: pointer; padding: 4px 0; color: var(--mfg); font-weight: 600; }
+.tool-ev { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 8px 16px; margin: 8px 0; }
+.tool-ev dt { color: var(--mfg); font-size: 11px; }
+.tool-ev dt em { color: var(--warn-text); font-style: normal; }
+.tool-ev dd { margin: 0; overflow: hidden; font-size: 12px; text-overflow: ellipsis; white-space: pre-wrap; overflow-wrap: anywhere; }
+
+.tool-port-row { grid-template-columns: 70px 1fr auto auto; border-top: 1px solid var(--bd); }
+.tool-portnum { font-size: 13px; font-weight: 700; }
+.tool-kv-card { padding: var(--cp); }
+.tool-kv { display: grid; grid-template-columns: 1fr 1fr; gap: 10px 14px; margin: 0; font-size: 12px; }
+.tool-kv dt { color: var(--mfg); font-size: 10px; font-weight: 600; letter-spacing: .04em; text-transform: uppercase; }
+.tool-kv dd { margin: 2px 0 0; font-size: 13px; font-weight: 600; overflow-wrap: anywhere; }
+.tool-table-scroll { overflow-x: auto; }
+.tool-subnets { font-family: var(--font-technical), monospace; }
+.tool-subnets td, .tool-subnets th { font-size: 12px; }
+.tool-subnets tbody th { font-weight: 600; }
+.tool-subnets .tool-desktop { display: none; }
+@media (min-width: 768px) { .tool-subnets .tool-desktop { display: table-cell; } }
+.tool-warn legend, fieldset.field legend { padding: 0; font-size: 12px; font-weight: 600; }
+.topo-sm-link { font-size: 12px; font-weight: 600; }

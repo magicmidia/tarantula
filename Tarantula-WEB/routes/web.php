@@ -5,6 +5,7 @@ use App\Http\Controllers\AgentLogController;
 use App\Http\Controllers\AlertController;
 use App\Http\Controllers\AssetController;
 use App\Http\Controllers\AssetCredentialController;
+use App\Http\Controllers\AssetNeighborsController;
 use App\Http\Controllers\AssetOperationsController;
 use App\Http\Controllers\AuditController;
 use App\Http\Controllers\ChangelogController;
@@ -30,6 +31,11 @@ use App\Http\Controllers\ScheduleController;
 use App\Http\Controllers\SessionController;
 use App\Http\Controllers\SiteController;
 use App\Http\Controllers\StatusScheduleController;
+use App\Http\Controllers\ToolsController;
+use App\Http\Controllers\ToolsDiscoveryController;
+use App\Http\Controllers\ToolsPortCheckController;
+use App\Http\Controllers\TopologyApiController;
+use App\Http\Controllers\TopologyController;
 use App\Http\Controllers\UserController;
 use App\Http\Middleware\EnforcePasswordChange;
 use App\Http\Middleware\RequireServerSession;
@@ -263,4 +269,50 @@ Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->
     Route::post('/settings/notification-destinations', [NotificationDestinationController::class, 'store'])->name('notification-destinations.store');
     Route::put('/settings/notification-destinations/{destinationId}', [NotificationDestinationController::class, 'update'])->name('notification-destinations.update');
     Route::delete('/settings/notification-destinations/{destinationId}', [NotificationDestinationController::class, 'destroy'])->name('notification-destinations.destroy');
+});
+
+// --- 05-T6/T10 (trilha WEB-T6: Topologia, Ferramentas e painel Vizinhos). Bloco próprio, no fim, para a integração. ---
+// As rotas `/topology/api` e `/tools/api` respondem JSON e só repassam ao SERVER (a decisão é dele); o layout do grafo é calculado no navegador.
+foreach (['linkId', 'nodeId', 'scopeId', 'runId', 'candidateId', 'checkId'] as $parameter) {
+    Route::pattern($parameter, '[A-Za-z0-9][A-Za-z0-9._-]{0,63}');
+}
+Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->prefix('/organizations/{organizationId}')->group(function (): void {
+    Route::get('/topology', [TopologyController::class, 'index'])->name('topology.index');
+    Route::prefix('/topology/api')->group(function (): void {
+        Route::get('/graph', [TopologyApiController::class, 'graph'])->name('topology.api.graph');
+        Route::get('/links', [TopologyApiController::class, 'links'])->name('topology.api.links');
+        Route::post('/links', [TopologyApiController::class, 'createLink'])->name('topology.api.links.create');
+        Route::get('/links/{linkId}', [TopologyApiController::class, 'link'])->name('topology.api.links.show');
+        Route::put('/links/{linkId}', [TopologyApiController::class, 'updateLink'])->name('topology.api.links.update');
+        Route::delete('/links/{linkId}', [TopologyApiController::class, 'deleteLink'])->name('topology.api.links.delete');
+        Route::post('/links/{linkId}/resolve', [TopologyApiController::class, 'resolveLink'])->name('topology.api.links.resolve');
+        Route::get('/nodes', [TopologyApiController::class, 'nodes'])->name('topology.api.nodes');
+        Route::post('/nodes/{nodeId}/bind', [TopologyApiController::class, 'bind'])->name('topology.api.nodes.bind');
+        Route::post('/nodes/{nodeId}/unbind', [TopologyApiController::class, 'unbind'])->name('topology.api.nodes.unbind');
+        Route::post('/refresh', [TopologyApiController::class, 'refresh'])->name('topology.api.refresh');
+        Route::get('/settings', [TopologyApiController::class, 'settings'])->name('topology.api.settings.show');
+        Route::put('/settings', [TopologyApiController::class, 'updateSettings'])->name('topology.api.settings.update');
+        Route::get('/pickers', [TopologyApiController::class, 'pickers'])->name('topology.api.pickers');
+    });
+    Route::get('/assets/{assetId}/neighbors', [AssetNeighborsController::class, 'show'])->name('assets.neighbors');
+
+    Route::get('/tools', [ToolsController::class, 'index'])->name('tools.index');
+    Route::prefix('/tools/api')->group(function (): void {
+        Route::get('/scopes', [ToolsDiscoveryController::class, 'scopes'])->name('tools.api.scopes');
+        Route::post('/scopes', [ToolsDiscoveryController::class, 'createScope'])->name('tools.api.scopes.create');
+        Route::put('/scopes/{scopeId}', [ToolsDiscoveryController::class, 'updateScope'])->name('tools.api.scopes.update');
+        Route::delete('/scopes/{scopeId}', [ToolsDiscoveryController::class, 'removeScope'])->name('tools.api.scopes.remove');
+        Route::get('/runs', [ToolsDiscoveryController::class, 'runs'])->name('tools.api.runs');
+        Route::post('/runs', [ToolsDiscoveryController::class, 'createRun'])->name('tools.api.runs.create');
+        Route::get('/runs/{runId}', [ToolsDiscoveryController::class, 'run'])->name('tools.api.runs.show');
+        Route::post('/runs/{runId}/cancel', [ToolsDiscoveryController::class, 'cancelRun'])->name('tools.api.runs.cancel');
+        Route::get('/candidates', [ToolsDiscoveryController::class, 'candidates'])->name('tools.api.candidates');
+        Route::post('/candidates/{candidateId}/ignore', [ToolsDiscoveryController::class, 'ignore'])->name('tools.api.candidates.ignore');
+        Route::post('/candidates/{candidateId}/restore', [ToolsDiscoveryController::class, 'restore'])->name('tools.api.candidates.restore');
+        Route::post('/candidates/{candidateId}/register', [ToolsDiscoveryController::class, 'register'])->name('tools.api.candidates.register');
+        Route::get('/pickers', [ToolsDiscoveryController::class, 'pickers'])->name('tools.api.pickers');
+        Route::post('/port-checks', [ToolsPortCheckController::class, 'create'])->name('tools.api.port-checks.create');
+        Route::get('/port-checks/{checkId}', [ToolsPortCheckController::class, 'show'])->name('tools.api.port-checks.show');
+        Route::post('/port-checks/{checkId}/cancel', [ToolsPortCheckController::class, 'cancel'])->name('tools.api.port-checks.cancel');
+    });
 });
