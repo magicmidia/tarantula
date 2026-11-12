@@ -197,6 +197,32 @@ impl OperationPackages {
                 asset.management_address.clone_from(address);
             }
         }
+        // 05-T8: the READ-ONLY credentials of the terminal of the assets this AGENT serves (`LIMIT 1501` in the routine:
+        // one over the ceiling of `check_ond05_sections`, which then refuses the whole package, visible and audited).
+        let terminal: Vec<(String, String, i32, i64, i64)> = sqlx::query_as(
+            "SELECT asset_id,credential_id,priority,secret_revision,expires_at_unix FROM tarantula.terminal_package_credentials($1,$2,$3,$4)",
+        )
+        .bind(agent.as_slice())
+        .bind(session_epoch)
+        .bind(organization_id)
+        .bind(&asset_ids)
+        .fetch_all(&mut *transaction)
+        .await
+        .map_err(unavailable)?;
+        snapshot.terminal_read_credentials = terminal
+            .into_iter()
+            .map(
+                |(asset_id, credential_id, priority, secret_revision, expires_at)| {
+                    SnapshotCredential {
+                        asset_id,
+                        credential_id,
+                        priority,
+                        secret_revision,
+                        expires_at_unix_seconds: expires_at,
+                    }
+                },
+            )
+            .collect();
         // 05-T2: the discovery scopes of this AGENT (None when it has none at all: then the content, and so its
         // hash, is exactly what it was before discovery existed).
         let scopes = crate::discovery::package_scopes(
@@ -231,6 +257,14 @@ impl OperationPackages {
             hashed.extend_from_slice(b" discovery-scopes ");
             hashed.extend(serde_json::to_vec(&document).map_err(|_| PackageError::Unavailable)?);
             snapshot.discovery_scopes = entries;
+        }
+        // 05-T8: only when there is any, so the hash of every package that existed before the terminal is unchanged.
+        if !snapshot.terminal_read_credentials.is_empty() {
+            hashed.extend_from_slice(b" terminal-read-credentials ");
+            hashed.extend(
+                serde_json::to_vec(&snapshot.terminal_read_credentials)
+                    .map_err(|_| PackageError::Unavailable)?,
+            );
         }
         hashed.extend_from_slice(&self.key_id);
         let content_sha256 = digest(&SHA256, &hashed);
@@ -471,6 +505,9 @@ struct Snapshot {
     /// read by `discovery::package_scopes` and hashed on its own, like the schedule sections).
     #[serde(skip)]
     discovery_scopes: Vec<DiscoveryScopeEntry>,
+    /// 05-T8: filled by `terminal_package_credentials`, not by the snapshot document.
+    #[serde(skip)]
+    terminal_read_credentials: Vec<SnapshotCredential>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -686,9 +723,22 @@ impl Snapshot {
                 .map(|sections| sections.models.clone())
                 .unwrap_or_default(),
             schedule_zones: sections.map(|sections| sections.zones).unwrap_or_default(),
-            // 05-T2 fills the discovery scopes; 05-T7 the read-only credentials of the terminal.
+            // 05-T2 fills the discovery scopes; 05-T8 the read-only credentials of the terminal (05-T7).
             discovery_scopes: self.discovery_scopes,
-            terminal_read_credentials: Vec::new(),
+            terminal_read_credentials: self
+                .terminal_read_credentials
+                .into_iter()
+                .map(|credential| {
+                    Ok(CredentialReference {
+                        asset_id: credential.asset_id,
+                        credential_id: credential.credential_id,
+                        priority: u32::try_from(credential.priority).map_err(invalid)?,
+                        secret_revision: u64::try_from(credential.secret_revision)
+                            .map_err(invalid)?,
+                        expires_at_unix_seconds: credential.expires_at_unix_seconds,
+                    })
+                })
+                .collect::<Result<Vec<_>, SizeError>>()?,
         };
         // `check_ond05_sections` is the AGENT's own check too, and the contract is "a section that fails it refuses
         // the whole package: nothing is cut in silence". A scope that fails it cannot exist (the database holds the
@@ -754,6 +804,7 @@ mod tests {
             host_keys: Vec::new(),
             credentials: Vec::new(),
             discovery_scopes: Vec::new(),
+            terminal_read_credentials: Vec::new(),
         }
     }
 
@@ -845,6 +896,7 @@ mod tests {
                 })
                 .collect(),
             discovery_scopes: Vec::new(),
+            terminal_read_credentials: Vec::new(),
         }
     }
 

@@ -13,8 +13,10 @@
 //!   bloquear a conta do equipamento. Sem fallback entre metodos.
 //! * **Sem segredo em erro ou log**: `SshError` so tem codigos estaticos; `Debug` de
 //!   `SshAuth`/`SshConfig` nao mostra valores; nada do que o servidor envia entra em erro.
-//! * **Sem PTY**: abre canal `shell` (as personas tem `PermitTTY no`); terminal interativo e da
-//!   05-T8. stdout e stderr do equipamento sao a mesma sessao de texto.
+//! * **Sem PTY por padrao**: abre canal `shell` (as personas tem `PermitTTY no`). O terminal interativo
+//!   (05-T8) liga `SshConfig::pty`: o canal pede `pty-req` e `shell`, cada um com a sua resposta esperada, e
+//!   nada mais (nem `exec`, nem `subsystem`, nem `env`, nem encaminhamento). stdout e stderr do equipamento
+//!   sao a mesma sessao de texto.
 //! * `read_chunk` e cancel-safe: os bytes recebidos ficam em `pending` ANTES de qualquer outro
 //!   ponto de espera, e o unico `await` cancelavel e `Channel::wait` (fila `mpsc`).
 
@@ -199,7 +201,19 @@ pub struct SshConfig {
     /// com chave privada RSA usa a crate `rsa` (RUSTSEC-2023-0071, sem correcao); prefira
     /// Ed25519 ou ECDSA. Habilitar e uma decisao explicita por credencial/ativo.
     pub allow_rsa_client_key: bool,
+    /// Terminal interativo (05-T8): pede um PTY antes do `shell`. `None` (padrao): so `shell`, como a coleta.
+    pub pty: Option<PtyRequest>,
 }
+
+/// O pseudo-terminal que o terminal remoto pede ao equipamento. O `TERM` e fixo (nunca vem do usuario).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct PtyRequest {
+    pub cols: u32,
+    pub rows: u32,
+}
+
+/// O unico `TERM` que o AGENT declara.
+pub const PTY_TERM: &str = "xterm-256color";
 
 impl SshConfig {
     pub fn new(address: SocketAddr) -> Self {
@@ -212,6 +226,7 @@ impl SshConfig {
             profile: AlgorithmProfile::Modern,
             known_host_key_algorithms: Vec::new(),
             allow_rsa_client_key: false,
+            pty: None,
         }
     }
 }
@@ -656,15 +671,10 @@ impl SshTransport {
         attempts.record_success().await?;
 
         let opened = tokio::time::timeout(config.auth_timeout, async {
-            let channel = handle
+            handle
                 .channel_open_session()
                 .await
-                .map_err(|_| SshError::Channel("channel_open_failed"))?;
-            channel
-                .request_shell(true)
-                .await
-                .map_err(|_| SshError::Channel("shell_request_failed"))?;
-            Ok::<_, SshError>(channel)
+                .map_err(|_| SshError::Channel("channel_open_failed"))
         })
         .await
         .map_err(|_| SshError::Channel("channel_timeout"))??;
@@ -676,18 +686,34 @@ impl SshTransport {
             send_interrupted: false,
             negotiated: negotiated.lock().ok().and_then(|slot| slot.clone()),
         };
-        // O servidor responde ao pedido de shell; a saida pode chegar antes da resposta.
-        tokio::time::timeout(config.auth_timeout, transport.await_shell_reply())
-            .await
-            .map_err(|_| SshError::Channel("shell_timeout"))??;
+        // O servidor responde a cada pedido; a saida pode chegar antes da resposta. O PTY (se pedido) e
+        // respondido ANTES de o `shell` ser pedido: o canal so tem esses dois pedidos, nessa ordem.
+        tokio::time::timeout(config.auth_timeout, async {
+            if let Some(pty) = config.pty {
+                transport
+                    .channel
+                    .request_pty(true, PTY_TERM, pty.cols, pty.rows, 0, 0, &[])
+                    .await
+                    .map_err(|_| SshError::Channel("pty_request_failed"))?;
+                transport.await_reply("pty_denied").await?;
+            }
+            transport
+                .channel
+                .request_shell(true)
+                .await
+                .map_err(|_| SshError::Channel("shell_request_failed"))?;
+            transport.await_reply("shell_denied").await
+        })
+        .await
+        .map_err(|_| SshError::Channel("shell_timeout"))??;
         Ok(transport)
     }
 
-    async fn await_shell_reply(&mut self) -> Result<(), SshError> {
+    async fn await_reply(&mut self, denied: &'static str) -> Result<(), SshError> {
         loop {
             match self.channel.wait().await {
                 Some(ChannelMsg::Success) => return Ok(()),
-                Some(ChannelMsg::Failure) => return Err(SshError::Channel("shell_denied")),
+                Some(ChannelMsg::Failure) => return Err(SshError::Channel(denied)),
                 Some(ChannelMsg::Data { data } | ChannelMsg::ExtendedData { data, .. }) => {
                     self.pending.extend_from_slice(&data);
                     if self.pending.len() > MAX_LINE_BYTES * 64 {
@@ -700,6 +726,23 @@ impl SshTransport {
                 Some(_) => {}
             }
         }
+    }
+
+    /// Bytes crus ao equipamento (terminal interativo, 05-T8): sem as checagens de linha da coleta, porque o
+    /// que o usuario digita e dele. O chamador limita o tamanho. Nenhum byte e gravado ou registrado aqui.
+    pub async fn send_bytes(&mut self, bytes: Vec<u8>) -> Result<(), TransportError> {
+        self.send(bytes).await
+    }
+
+    /// Novo tamanho da janela do terminal (`window-change`); o chamador ja validou os limites.
+    pub async fn window_change(&mut self, cols: u32, rows: u32) -> Result<(), TransportError> {
+        if self.ended || self.handle.is_closed() {
+            return Err(TransportError::Closed);
+        }
+        self.channel
+            .window_change(cols, rows, 0, 0)
+            .await
+            .map_err(|_| TransportError::Closed)
     }
 
     /// Algoritmos escolhidos na negociacao desta sessao.

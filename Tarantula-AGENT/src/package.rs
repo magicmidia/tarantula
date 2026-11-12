@@ -925,6 +925,13 @@ impl PackageView {
         self.body.issued_at_unix_seconds
     }
 
+    /// O pacote inteiro ainda vale agora? So a decisao de DEC-026/036 sobre ele (vencimento, politica
+    /// `organization`), sem olhar um ativo: o terminal julga o pacote ANTES de ler qualquer campo da
+    /// autorizacao (05-T8, passo 1).
+    pub fn operational(&self, time: Option<TrustedTime>) -> Result<(), Suspension> {
+        evaluate(&self.summary, time)
+    }
+
     pub fn is_assigned(&self, asset_id: &str) -> bool {
         self.body
             .assets
