@@ -497,6 +497,15 @@ pub fn public(seed: u8) -> [u8; 32] {
     signer(seed).public_key().as_ref().try_into().unwrap()
 }
 
+/// The id of the `index`-th asset of a package (the first is `ASSET`).
+pub fn asset_name(index: usize) -> String {
+    if index == 1 {
+        ASSET.to_owned()
+    } else {
+        format!("asset-{index}")
+    }
+}
+
 /// What the test SERVER puts in the package; everything can be changed to build the adverse case.
 #[derive(Clone)]
 pub struct PackageSpec {
@@ -509,6 +518,8 @@ pub struct PackageSpec {
     pub reading: Vec<&'static str>,
     pub read_expires: i64,
     pub empty: bool,
+    /// More assets like the first one (`asset-2`, `asset-3`...), each with the same credentials and host key.
+    pub extra_assets: usize,
 }
 
 impl PackageSpec {
@@ -522,12 +533,13 @@ impl PackageSpec {
             reading: vec![READ_CREDENTIAL],
             read_expires: 0,
             empty: false,
+            extra_assets: 0,
         }
     }
 
     fn body(&self, revision: u64) -> Vec<u8> {
-        let reference = |id: &str, expires: i64| CredentialReference {
-            asset_id: ASSET.to_owned(),
+        let reference = |asset: &str, id: &str, expires: i64| CredentialReference {
+            asset_id: asset.to_owned(),
             credential_id: id.to_owned(),
             priority: 1,
             secret_revision: 1,
@@ -544,29 +556,30 @@ impl PackageSpec {
             ..Default::default()
         };
         if !self.empty {
-            body.assets = vec![AssetAssignment {
-                asset_id: ASSET.to_owned(),
-                site_id: String::new(),
-                telnet_asset_enabled: self.telnet_asset,
-                management_address: self.management_address.clone(),
-            }];
-            body.credentials = self.writing.iter().map(|id| reference(id, 0)).collect();
-            body.terminal_read_credentials = self
-                .reading
-                .iter()
-                .map(|id| reference(id, self.read_expires))
-                .collect();
-            body.host_keys = self
-                .host_key
-                .iter()
-                .map(|fingerprint| HostKeyEntry {
-                    asset_id: ASSET.to_owned(),
-                    algorithm: "ssh-ed25519".to_owned(),
-                    fingerprint: fingerprint.clone(),
-                    state: "approved".to_owned(),
-                    revision: 1,
-                })
-                .collect();
+            for index in 1..=(1 + self.extra_assets) {
+                let asset = asset_name(index);
+                body.assets.push(AssetAssignment {
+                    asset_id: asset.clone(),
+                    site_id: String::new(),
+                    telnet_asset_enabled: self.telnet_asset,
+                    management_address: self.management_address.clone(),
+                });
+                body.credentials
+                    .extend(self.writing.iter().map(|id| reference(&asset, id, 0)));
+                body.terminal_read_credentials.extend(
+                    self.reading
+                        .iter()
+                        .map(|id| reference(&asset, id, self.read_expires)),
+                );
+                body.host_keys
+                    .extend(self.host_key.iter().map(|fingerprint| HostKeyEntry {
+                        asset_id: asset.clone(),
+                        algorithm: "ssh-ed25519".to_owned(),
+                        fingerprint: fingerprint.clone(),
+                        state: "approved".to_owned(),
+                        revision: 1,
+                    }));
+            }
         }
         encode_body(&body)
     }
@@ -796,15 +809,18 @@ pub fn terminal(world: &World, limits: Limits, log: Logger) -> Terminal {
 /// What the AGENT sent back through the flow.
 pub struct Flow {
     pub rx: mpsc::Receiver<tarantula_agent::protocol::AgentFrame>,
+    /// Every byte of every frame the AGENT sent, as it goes on the wire (the sweep of secrets reads it).
+    pub wire: Vec<u8>,
 }
 
 impl Flow {
     pub async fn next(&mut self, wait: Duration) -> Option<agent_frame::Body> {
-        tokio::time::timeout(wait, self.rx.recv())
+        let frame = tokio::time::timeout(wait, self.rx.recv())
             .await
             .ok()
-            .flatten()
-            .and_then(|frame| frame.body)
+            .flatten()?;
+        prost::Message::encode(&frame, &mut self.wire).ok()?;
+        frame.body
     }
 
     /// The next `TerminalOpenResult` (the output of sessions already open, say the greeting, is skipped).
@@ -844,5 +860,11 @@ pub struct Drained {
 /// A flow: the sender the hub uses and the receiver the test reads.
 pub fn flow() -> (mpsc::Sender<tarantula_agent::protocol::AgentFrame>, Flow) {
     let (tx, rx) = mpsc::channel(64);
-    (tx, Flow { rx })
+    (
+        tx,
+        Flow {
+            rx,
+            wire: Vec::new(),
+        },
+    )
 }
