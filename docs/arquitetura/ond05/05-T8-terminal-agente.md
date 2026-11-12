@@ -121,9 +121,29 @@ Estado: **v1 SOMENTE LEITURA, SOMENTE SSH, implementada no AGENT e, no SERVER, o
 5. **O passo 1 distingue "tempo não comprovado" (`time_unproven`) de "pacote vencido/vazio" (`package_unavailable`)**; o contrato dizia só o segundo. Com relógio não comprovado o pacote já não pode ser julgado, e a recusa é imediata (nunca fila).
 6. **Pacote com mais de 1.500 referências de leitura** (`MAX_TERMINAL_READ_CREDENTIALS`) que, mesmo assim, chegasse ao AGENT: o gate o trata como indisponível. O SERVER já não o emite (recusa o pacote inteiro).
 
-### Execução
+### Execução (12/11/2026, `CARGO_TARGET_DIR=C:/tarantula-target-p2b`, banco descartável do `verificar.py`)
 
-(preenchida abaixo, depois das rodadas)
+- `python -X utf8 tools/verificar.py run --afetados` (o conjunto afetado inclui o AGENT inteiro por `session.rs`/`jobs.rs`, o SERVER por `operation_package.rs` e a migração 0453, e `contracts`): **VERDE COM RESSALVAS, passou 1310, falhou 0, ignorado 1** (`fmt` e `clippy -D warnings` do workspace ok; `server/lib` 289, `server/compartilhado(12)` 128 contra PostgreSQL descartável com `TARANTULA_TEST_REQUIRE_DB=1` injetado pelo script, `contracts/lib` 98, `contracts/compartilhado(2)` 20, `agent/lib` 250, `agent/compartilhado(54)` 516; 374 s). Puladas (8) e impedidas (4) são as de laboratório/volume pequeno de sempre (fuso do `schedule_e2e`, personas Telnet/REST/SSH do laboratório paradas, `snmpd` pela rede do Podman): nenhuma do que este passo alterou. Uma primeira rodada reprovou só o `clippy` (`bool_assert_comparison` nos meus testes e `type_complexity` em `terminal_tests.rs`): corrigido, rodada acima.
+- Suítes novas: `agent/terminal_gate` 14, `agent/terminal_e2e` 12, `agent/lib` (`terminal_gate::tests` 4, `jobs::terminal_tests` 4, `runtime::tests::the_deadline_cuts_the_work_unless_a_terminal_holds_the_flow` 1), `server/terminal_package` 4 (banco real, 0 ignorados). Uma rodada intermediária do `terminal_package` reprovou 2 testes **meus** (faltava `Idempotency-Key` no `POST /credentials` e o `declare` repetia a prioridade 1 de um ativo que já tinha leitura): corrigidos.
+- **Medição H3** (saída do teste `the_loop_that_reads_the_server_never_waits…`, uma execução, máquina de desenvolvimento Windows 11, build de depuração, 4 *workers*): 32 sessões com o consumidor parado, 800 quadros de entrada roteados em **≈ 3,3–6,7 ms no total**, a chamada mais lenta de `route` **≈ 62–418 µs**, pior batimento do runtime (ticker de 5 ms) **≈ 7–10 ms**; os limites do teste são 50 ms por chamada, 1 s no total e 250 ms de batimento. **Não é capacidade medida** (DEC-015).
+- Não executado: `--completo` (é da onda), laboratório de personas (E3), `cargo test --workspace` completo.
+
+### Mutações (8; quebrar, ver falhar, restaurar, conferir por hash; 12/11/2026)
+
+Script em `scratchpad/tag_mutate.py` (fora do Git): troca o texto, roda `terminal_gate` e `terminal_e2e`, restaura o arquivo e confere o SHA-256 antes e depois (`restored=True` nas 8; `git status` limpo ao fim). **Todas mortas.**
+
+| # | Mutação | Onde | Teste que falhou (amostra) |
+|---|---|---|---|
+| 1 | rótulo de domínio do terminal = o do pacote | `contracts/src/terminal.rs` | 24 testes (a verificação independente dos testes tem o rótulo escrito à mão: o controle deixa de passar) |
+| 2 | uso único não imposto (violação de unicidade ignorada) | `terminal_gate.rs` | `a_used_authorization_is_never_used_again…`, `every_refusal_before_step_10…` |
+| 3 | tempo ambíguo no fim da janela aceito | `terminal_gate.rs` (passo 4) | `a_clock_that_cannot_tell_which_side…` (teste escrito para esta mutação: com o relógio *ausente* o passo 1 já recusa, então o caso "relógio não comprovado" sozinho provavelmente não a mataria — hipótese, não medida; o teste novo usa um intervalo que atravessa `valid_until`) |
+| 4 | endereço do pacote não conferido | `terminal_gate.rs` (passo 6) | `every_step_of_the_gate…`, `a_used_authorization…`, `every_refusal_before_step_10…` |
+| 5 | lista de negação removida | `terminal_gate.rs` (passo 6) | `the_deny_list_is_exact…` |
+| 6 | credencial de leitura que também escreve aceita (H1, 3ª camada) | `terminal_gate.rs` (passo 8) | `a_read_session_never_uses_a_credential_that_can_write…`, `a_write_credential_used_as_a_read_one…` |
+| 7 | chave de host aceita (sem pinagem) | `terminal.rs` (`connect`) | `the_host_key_is_checked_before_any_credential…` (a persona recebe a senha) |
+| 8 | saída lida sem crédito | `terminal.rs` (relé) | `without_credit_the_agent_stops_reading…` |
+
+**Não mutados (limite de 8):** o modo `WRITE` aceito (provado por teste, 0 sockets), a janela de **entrada** (`input_outstanding`, o equivalente do `send().await` do contrato: numa função não `async` a mutação literal não é possível; o teste H3 cobre o efeito), o `try_send` por sessão, os prazos de inatividade, duração e silêncio, a pinagem do `TERM`, a ausência de `exec`/`subsystem`. O Sênior pode pedir mais.
 
 ### Provas, por invariante
 
@@ -133,6 +153,7 @@ Estado: **v1 SOMENTE LEITURA, SOMENTE SSH, implementada no AGENT e, no SERVER, o
 | A8-2 escopo e uso único persistente | mesmo teste (organização, AGENT, sessão do corpo × quadro, organização do quadro, ativo fora do pacote) e `a_used_authorization_is_never_used_again…` (repetição; **depois de reiniciar** — o arquivo é reaberto; uma recusa no passo 6 também queima o uso; outra organização não o conhece) |
 | A8-3 janela por tempo comprovado | `…every_step…` (`valid_until` = agora, `not_before` no futuro, janela de 121 s recusada e **120 s aceita**, relógio não comprovado ⇒ `time_unproven`, relógio adiantado e atrasado) e `a_clock_that_cannot_tell_which_side…` (intervalo que atravessa `valid_until` não prova nada); `the_wall_clock_does_not_move_the_deadlines…` (sessão aberta: relógio 10 dias adiante e relógio não comprovado não a fecham) |
 | A8-4/A8-5 endereço, lista de negação, porta | `the_deny_list_is_exact…` (127.0.0.1, 169.254.169.254, **100.100.100.200**, multicast, 0.0.0.0, 255.255.255.255, 240/4 recusados; **100.100.100.199/201, 100.64.0.1, 10/8, 192.168/16 aceitos**; portas 2222, 23, 8022, 1 recusadas, 22 aceita), `this_very_host_is_not_a_target` (política de laboratório com e sem a recusa do próprio hospedeiro) |
+| Teto de 1.500 referências de leitura | `a_package_above_the_ceiling_of_read_credentials_is_unavailable_and_at_the_ceiling_it_is_not` (no valor: abre; um acima: `package_unavailable`); no SERVER o estouro recusa o pacote inteiro (`check_ond05_sections`, T0) e a rotina SQL devolve `LIMIT 1501` para que ele seja visto (não há teste com 751 ativos: **não provado** ponta a ponta) |
 | A8-6/A8-16 modo e credencial (H1) | `…every_step…` (`WRITE` e `UNSPECIFIED` com assinatura íntegra ⇒ `mode_unsupported`; credencial fora da lista de leitura e a de escrita ⇒ `refused_credential`), `a_read_session_never_uses_a_credential_that_can_write…` (mesmo `credential_id` nas duas listas ⇒ recusa; controle: listas disjuntas passa; credencial vencida no pacote ⇒ `credential_unavailable`), `a_write_credential_used_as_a_read_one_never_reaches_the_equipment` (**0 sockets, 0 senhas**) |
 | **"0 sockets" antes do passo 10** | `every_refusal_before_step_10_opens_zero_sockets_and_the_control_opens_one`: o espião é o servidor SSH de teste (conta as conexões TCP aceitas): 8 recusas (assinatura ×2 rótulos, escopo, janela, endereço, modo, credencial, transporte) ⇒ `accepted() == 0`; o controle abre exatamente um; o replay do mesmo quadro depois do fim ⇒ `refused_replay` sem novo socket |
 | A8-6b chave de host antes da credencial | `the_host_key_is_checked_before_any_credential…`: pacote aprova a chave B e o equipamento apresenta a A, pacote sem chave, equipamento que **trocou** de chave ⇒ `host_key_unapproved` e `passwords() == 0` (**a persona nunca recebe a senha**); controle: chave aprovada ⇒ uma senha |

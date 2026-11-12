@@ -177,7 +177,7 @@ async fn a_session_relays_both_ways_and_the_channel_has_only_pty_req_and_shell()
 #[tokio::test]
 async fn without_credit_the_agent_stops_reading_the_equipment_and_with_it_the_output_flows() {
     let mut rig = rig().await;
-    assert_eq!(rig.open(1).await.0, true);
+    assert!(rig.open(1).await.0);
     rig.flow.drain(QUIET).await; // the greeting
     let flood = rig.persona.flood(64 * 1024 * 1024);
     // Everything that fits the initial window (256 KiB, the greeting counted) and not a byte more.
@@ -203,7 +203,7 @@ async fn without_credit_the_agent_stops_reading_the_equipment_and_with_it_the_ou
 async fn idleness_total_duration_and_a_silent_server_end_the_session_by_the_monotonic_clock() {
     // Idleness: only INPUT counts. One second without any ends it; input keeps it alive.
     let mut rig = rig().await;
-    assert_eq!(rig.open_with(1, 1, 3600).await.0, true);
+    assert!(rig.open_with(1, 1, 3600).await.0);
     for _ in 0..6 {
         tokio::time::sleep(Duration::from_millis(300)).await;
         rig.type_in(1, b"x");
@@ -226,7 +226,7 @@ async fn idleness_total_duration_and_a_silent_server_end_the_session_by_the_mono
 
     // Total duration: with constant input, 1 second is the end.
     let mut rig = self::rig().await;
-    assert_eq!(rig.open_with(1, 600, 1).await.0, true);
+    assert!(rig.open_with(1, 600, 1).await.0);
     let started = Instant::now();
     while started.elapsed() < Duration::from_millis(700) {
         rig.type_in(1, b"y");
@@ -248,7 +248,7 @@ async fn idleness_total_duration_and_a_silent_server_end_the_session_by_the_mono
         },
     )
     .await;
-    assert_eq!(rig.open(1).await.0, true);
+    assert!(rig.open(1).await.0);
     for _ in 0..8 {
         tokio::time::sleep(Duration::from_millis(150)).await;
         rig.credit(1, 0);
@@ -267,7 +267,7 @@ async fn idleness_total_duration_and_a_silent_server_end_the_session_by_the_mono
 #[tokio::test]
 async fn the_wall_clock_does_not_move_the_deadlines_of_a_session_already_open() {
     let mut rig = rig().await;
-    assert_eq!(rig.open_with(1, 600, 3600).await.0, true);
+    assert!(rig.open_with(1, 600, 3600).await.0);
     // Ten days later by the clock of the AGENT: the authorization (valid 60 s) is long expired by it, the session lives.
     rig.world.clock.set(NOW + 10 * 86_400);
     rig.type_in(1, b"still here\r");
@@ -285,8 +285,8 @@ async fn the_wall_clock_does_not_move_the_deadlines_of_a_session_already_open() 
 async fn a_session_that_breaks_the_rules_ends_alone_with_protocol_error_and_the_counts_are_per_session()
  {
     let mut rig = rig().await;
-    assert_eq!(rig.open(1).await.0, true);
-    assert_eq!(rig.open(2).await.0, true);
+    assert!(rig.open(1).await.0);
+    assert!(rig.open(2).await.0);
     rig.flow.drain(QUIET).await;
 
     // Session 1: a frame of input above the 8 KiB limit. Session 2 is untouched (the control).
@@ -327,7 +327,7 @@ async fn a_session_that_breaks_the_rules_ends_alone_with_protocol_error_and_the_
     );
     rig.wait_for("session 2 is gone", || rig.hub.live() == 0)
         .await;
-    assert_eq!(rig.open(3).await.0, true);
+    assert!(rig.open(3).await.0);
     rig.credit(3, 200 * 1024);
     assert_eq!(
         rig.closing(WAIT).await.as_deref(),
@@ -338,8 +338,8 @@ async fn a_session_that_breaks_the_rules_ends_alone_with_protocol_error_and_the_
 #[tokio::test]
 async fn the_end_of_the_flow_closes_every_session_within_a_second_and_leaves_none() {
     let mut rig = rig().await;
-    assert_eq!(rig.open(1).await.0, true);
-    assert_eq!(rig.open(2).await.0, true);
+    assert!(rig.open(1).await.0);
+    assert!(rig.open(2).await.0);
     assert_eq!(rig.hub.live(), 2, "the control: both are open");
     let started = Instant::now();
     drop(HubGuard(rig.hub.clone()));
@@ -364,7 +364,7 @@ async fn the_end_of_the_flow_closes_every_session_within_a_second_and_leaves_non
 #[tokio::test]
 async fn frames_of_another_organization_or_of_an_unknown_session_are_ignored_and_counted() {
     let mut rig = rig().await;
-    assert_eq!(rig.open(1).await.0, true);
+    assert!(rig.open(1).await.0);
     rig.flow.drain(QUIET).await;
     // Right session, wrong organization: it reaches nothing.
     rig.hub
@@ -387,7 +387,7 @@ async fn frames_of_another_organization_or_of_an_unknown_session_are_ignored_and
 #[tokio::test]
 async fn hostile_escape_sequences_travel_as_plain_bytes_in_both_directions() {
     let mut rig = rig().await;
-    assert_eq!(rig.open(1).await.0, true);
+    assert!(rig.open(1).await.0);
     rig.flow.drain(QUIET).await;
     // OSC 52 (clipboard), clear screen, IAC bytes, a NUL, a DCS: the AGENT neither interprets nor filters them
     // (sanitizing the output is the browser's job, T9).
@@ -409,7 +409,7 @@ async fn hostile_escape_sequences_travel_as_plain_bytes_in_both_directions() {
 async fn the_equipment_hanging_up_a_failed_login_and_a_refused_pty_end_with_closed_codes() {
     // The equipment closes the channel.
     let mut rig = rig().await;
-    assert_eq!(rig.open(1).await.0, true);
+    assert!(rig.open(1).await.0);
     rig.persona.close_channel().await;
     assert_eq!(
         rig.closing(WAIT).await.as_deref(),
@@ -419,7 +419,7 @@ async fn the_equipment_hanging_up_a_failed_login_and_a_refused_pty_end_with_clos
 
     // The SERVER ends it: the equipment is closed and the SERVER is NOT echoed a close of its own.
     let mut rig = self::rig().await;
-    assert_eq!(rig.open(1).await.0, true);
+    assert!(rig.open(1).await.0);
     rig.close(1);
     rig.wait_for("closed by the SERVER", || rig.hub.live() == 0)
         .await;
@@ -606,7 +606,7 @@ async fn the_loop_that_reads_the_server_never_waits_for_a_slow_session_and_only_
 #[tokio::test]
 async fn no_secret_reaches_a_frame_the_log_or_the_disk_and_the_sweep_finds_what_is_planted() {
     let mut rig = rig().await;
-    assert_eq!(rig.open(1).await.0, true);
+    assert!(rig.open(1).await.0);
     rig.type_in(1, format!("{KEYSTROKES}\r").as_bytes());
     rig.flow.drain(QUIET).await;
     rig.close(1);

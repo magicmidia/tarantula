@@ -33,11 +33,14 @@ use crate::{
 
 const ORGANIZATION: &str = "org-wiring";
 
+/// Where the test keeps a sender into the flow (to push frames, and to let go of it when the flow ends).
+type Pusher = Arc<Mutex<Option<mpsc::Sender<Result<ServerFrame, Status>>>>>;
+
 /// The "SERVER": answers every `JobPoll` with an empty offer and every `JobProgress` with OK and a lease, records what the
 /// AGENT sends, and pushes what the test hands it. `hangup` ends the flow from its side.
 struct Fake {
     received: Arc<Mutex<Vec<AgentFrame>>>,
-    push: Arc<Mutex<Option<mpsc::Sender<Result<ServerFrame, Status>>>>>,
+    push: Pusher,
     hangup: Arc<Notify>,
 }
 
@@ -102,7 +105,7 @@ struct Harness {
     channel: tonic::transport::Channel,
     out: mpsc::Sender<AgentFrame>,
     input: Streaming<ServerFrame>,
-    push: Arc<Mutex<Option<mpsc::Sender<Result<ServerFrame, Status>>>>>,
+    push: Pusher,
     _volume: tempfile::TempDir,
 }
 

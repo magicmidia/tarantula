@@ -784,7 +784,7 @@ async fn the_limits_of_sessions_are_enforced_per_agent_and_per_asset() {
     let hub = terminal_support::terminal(&world, limits, Logger::memory().0).hub(tx);
     for n in 1..=2 {
         hub.route(server_frame::Body::TerminalOpen(open(session_id(n), port)));
-        assert_eq!(result_of(&mut flow).await.0, true);
+        assert!(result_of(&mut flow).await.0);
     }
     hub.route(server_frame::Body::TerminalOpen(open(session_id(3), port)));
     assert_eq!(result_of(&mut flow).await, (false, "agent_busy".to_owned()));
@@ -845,7 +845,7 @@ async fn a_shared_agent_never_opens_for_the_organization_that_has_no_package() {
     let mut forged = open(session_id(1), persona.addr.port());
     forged.organization_id = b"org-b".to_vec();
     hub.route(server_frame::Body::TerminalOpen(forged));
-    assert_eq!(result_of(&mut flow).await.0, false);
+    assert!(!result_of(&mut flow).await.0);
     // An organization this AGENT does not serve at all.
     let mut stranger = open(session_id(2), persona.addr.port());
     stranger.organization_id = b"org-zzz".to_vec();
@@ -901,5 +901,30 @@ async fn a_clock_that_cannot_tell_which_side_of_the_end_of_the_window_it_is_on_p
         .await
         .map(|_| ()),
         Err(code::REFUSED_EXPIRED)
+    );
+}
+
+#[tokio::test]
+async fn a_package_above_the_ceiling_of_read_credentials_is_unavailable_and_at_the_ceiling_it_is_not()
+ {
+    // 1.500 references is the ceiling of `check_ond05_sections` (the SERVER refuses the whole package above it; the AGENT
+    // does not trust the other side and treats one that got here as unavailable). At the value and one above.
+    let lab = TargetPolicy::lab_loopback;
+    let mut at_ceiling = PackageSpec::new(None);
+    at_ceiling.reading = vec![READ_CREDENTIAL; 1_500];
+    let world = World::new(&at_ceiling).await;
+    assert!(
+        admit(&world, lab(), &open(session_id(1), PORT))
+            .await
+            .is_ok()
+    );
+    let mut above = PackageSpec::new(None);
+    above.reading = vec![READ_CREDENTIAL; 1_501];
+    let world = World::new(&above).await;
+    assert_eq!(
+        admit(&world, lab(), &open(session_id(1), PORT))
+            .await
+            .map(|_| ()),
+        Err(code::PACKAGE_UNAVAILABLE)
     );
 }
