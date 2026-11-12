@@ -29,6 +29,8 @@ pub mod status_probe;
 pub mod status_scheduler;
 pub mod storage_guard;
 pub mod supervisor;
+pub mod terminal;
+pub mod terminal_gate;
 pub mod time_anchor;
 pub mod trusted_time;
 pub mod vault;

@@ -113,6 +113,9 @@ pub const CODES: &[(&str, &str, Scope)] = &[
     ("job_reported", "collector", Scope::Organization),
     ("job_stopped", "collector", Scope::Organization),
     ("port_check_refused", "collector", Scope::Organization),
+    ("terminal_closed", "collector", Scope::Organization),
+    ("terminal_opened", "collector", Scope::Organization),
+    ("terminal_refused", "collector", Scope::Organization),
     ("rest_invalid_config", "collector", Scope::Organization),
     ("rest_request", "collector", Scope::Organization),
     ("rest_request_failed", "collector", Scope::Organization),
@@ -235,6 +238,15 @@ pub const KEYS: &[(&str, Kind, bool)] = &[
     ("pause_below_bytes", Kind::Token, false),
     ("old_generation", Kind::Token, false),
     ("bytes", Kind::Token, false),
+    // 05-T8 (terminal): the session (16 random bytes in hexadecimal), the mode and transport (`read`, `ssh`), the
+    // duration and the counts of bytes. Never keys, output, credential, banner or command.
+    ("session", Kind::Id, true),
+    ("mode", Kind::Token, false),
+    ("transport", Kind::Token, false),
+    ("seconds", Kind::Token, false),
+    ("bytes_in", Kind::Token, false),
+    ("bytes_out", Kind::Token, false),
+    ("errors", Kind::Token, false),
 ];
 
 /// Palavras que nenhum valor de log pode conter (ultima camada, melhor esforco).

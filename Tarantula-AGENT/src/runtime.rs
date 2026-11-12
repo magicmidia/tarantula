@@ -462,32 +462,60 @@ async fn attempt(
     } else {
         SYNC_TIMEOUT
     };
-    let result = tokio::time::timeout(timeout, async move {
-        let mut client = AgentSyncClient::connect_mtls_with_identity(
-            server_uri,
-            root_certificate_pem,
-            server_name,
-            identity,
-            agent_instance_id,
-            boot_id,
-        )
-        .await?;
-        client.share_accepted_flag(flag);
-        if let Some(token) = enrollment_token.as_ref() {
-            client = client.with_enrollment_token(Zeroizing::new(token.to_vec()))?;
-        }
-        if let Some(packages) = packages {
-            client = client.with_package_sync(packages.clone());
-            if let Some(jobs) = jobs {
-                client = client.with_jobs(jobs.clone());
+    let result = within(
+        timeout,
+        || jobs.as_ref().is_some_and(JobSync::holds_a_flow),
+        async move {
+            let mut client = AgentSyncClient::connect_mtls_with_identity(
+                server_uri,
+                root_certificate_pem,
+                server_name,
+                identity,
+                agent_instance_id,
+                boot_id,
+            )
+            .await?;
+            client.share_accepted_flag(flag);
+            if let Some(token) = enrollment_token.as_ref() {
+                client = client.with_enrollment_token(Zeroizing::new(token.to_vec()))?;
             }
-        }
-        let references: Vec<&OrganizationStore> = stores.iter().map(AsRef::as_ref).collect();
-        client.sync_stores(&references).await
-    })
+            if let Some(packages) = packages {
+                client = client.with_package_sync(packages.clone());
+                if let Some(jobs) = jobs {
+                    client = client.with_jobs(jobs.clone());
+                }
+            }
+            let references: Vec<&OrganizationStore> = stores.iter().map(AsRef::as_ref).collect();
+            client.sync_stores(&references).await
+        },
+    )
     .await
     .unwrap_or(Err(AgentSyncError::UnexpectedFrame));
     (result, accepted.load(std::sync::atomic::Ordering::SeqCst))
+}
+
+/// `work` with a deadline that a flow HELD OPEN for a terminal (05-T8) moves: when the deadline comes and a terminal
+/// session holds the flow, the wait is renewed instead of cutting it (the sessions have limits of their own and the
+/// end of the flow closes them). `None`: the deadline came and nothing holds the flow, as `tokio::time::timeout`.
+async fn within<T>(
+    deadline: Duration,
+    holding: impl Fn() -> bool,
+    work: impl std::future::Future<Output = T>,
+) -> Option<T> {
+    tokio::pin!(work);
+    let sleep = tokio::time::sleep(deadline);
+    tokio::pin!(sleep);
+    loop {
+        tokio::select! {
+            result = &mut work => return Some(result),
+            () = &mut sleep => {
+                if !holding() {
+                    return None;
+                }
+                sleep.as_mut().reset(tokio::time::Instant::now() + deadline);
+            }
+        }
+    }
 }
 
 /// Pede a folha nova (chave nova) numa sessao propria; a recebida fica em `identity.renewing`

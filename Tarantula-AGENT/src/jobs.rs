@@ -139,6 +139,8 @@ pub struct JobConfig {
     /// What the gate of discovery and of the port check refuses (05-T3/T4). Only `production()` exists in the
     /// binary; the laboratory policy needs the feature `diagnostics`.
     pub scope_policy: ScopePolicy,
+    /// The remote terminal (05-T8, v1 read-only, SSH only). `None`: this AGENT serves no terminal (the default).
+    pub terminal: Option<crate::terminal::TerminalConfig>,
 }
 
 #[cfg(any(test, feature = "diagnostics"))]
@@ -171,6 +173,7 @@ impl JobConfig {
             log,
             write_verifier: None,
             scope_policy: ScopePolicy::production(),
+            terminal: None,
         }
     }
 }
@@ -210,6 +213,32 @@ struct Inner {
     probes: Arc<Semaphore>,
     discovery_busy: Arc<AtomicBool>,
     scope_policy: ScopePolicy,
+    /// 05-T8: the runtime of the terminal, when this AGENT serves one.
+    terminal: Option<crate::terminal::Terminal>,
+    /// Flows being HELD open for a terminal right now (the deadline of a synchronization does not cut them).
+    held_flows: AtomicU32,
+}
+
+/// A flow held open for the terminal (counted in `Inner::held_flows` while it lives).
+struct HeldFlow(Arc<Inner>);
+
+impl HeldFlow {
+    fn new(inner: &Arc<Inner>) -> Self {
+        inner.held_flows.fetch_add(1, Ordering::SeqCst);
+        Self(Arc::clone(inner))
+    }
+}
+
+impl Drop for HeldFlow {
+    fn drop(&mut self) {
+        self.0.held_flows.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+tokio::task_local! {
+    /// The terminal sessions of the flow this task is driving (05-T8): `receive` hands the frames of the terminal to
+    /// it, whoever is waiting for a reply. Set by `drive` for the whole of its work, held flow included.
+    static TERMINAL_HUB: crate::terminal::Hub;
 }
 
 /// The hand of the session on a running collection.
@@ -805,29 +834,46 @@ async fn send(out: Out<'_>, body: agent_frame::Body) -> Result<(), AgentSyncErro
         .map_err(|_| AgentSyncError::UnexpectedFrame)
 }
 
-/// Frames of the terminal that reached this AGENT without the terminal having been negotiated (05-T0, H2). Each
-/// one is a protocol error: it is counted and the session is dropped (`UnexpectedFrame`). The count is of the
-/// process; 05-T8, which implements the terminal, accounts per session and replaces this arm.
+/// Frames of the terminal that reached this AGENT without the terminal having been negotiated (05-T0, H2): the
+/// AGENT announces a protocol below the terminal's (or serves none), so a SERVER that sends one anyway is wrong. Each
+/// one is a protocol error: it is counted and the session is dropped (`UnexpectedFrame`). This count is of the
+/// process; the errors of a terminal that WAS negotiated are counted per session (`terminal::Hub::errors_of`).
 static PROTOCOL_ERRORS: AtomicU64 = AtomicU64::new(0);
 
 pub fn protocol_errors() -> u64 {
     PROTOCOL_ERRORS.load(Ordering::Relaxed)
 }
 
-async fn receive(input: In<'_>) -> Result<server_frame::Body, AgentSyncError> {
-    match input.message().await?.and_then(|frame| frame.body) {
-        // This AGENT announces a protocol below the terminal's (`PROTOCOL_MINOR_WITH_JOBS`): a SERVER that sends
-        // one anyway is wrong, and a frame nobody can answer must not be waited on.
-        Some(
-            server_frame::Body::TerminalOpen(_)
+fn is_terminal_frame(body: &server_frame::Body) -> bool {
+    matches!(
+        body,
+        server_frame::Body::TerminalOpen(_)
             | server_frame::Body::TerminalData(_)
             | server_frame::Body::TerminalResize(_)
             | server_frame::Body::TerminalClose(_)
-            | server_frame::Body::TerminalWindow(_),
-        ) => {
-            PROTOCOL_ERRORS.fetch_add(1, Ordering::Relaxed);
-            Err(AgentSyncError::UnexpectedFrame)
+            | server_frame::Body::TerminalWindow(_)
+    )
+}
+
+/// The next frame that is NOT of the terminal (`None`: the flow ended). A frame of the terminal goes to the hub of
+/// the flow, whoever is waiting for a reply (the hub only `try_send`s: nothing here waits for a session, A8-15); with
+/// no hub (the terminal was not negotiated) it is a counted protocol error.
+async fn next_body(input: In<'_>) -> Result<Option<server_frame::Body>, AgentSyncError> {
+    loop {
+        match input.message().await?.and_then(|frame| frame.body) {
+            Some(body) if is_terminal_frame(&body) => {
+                if TERMINAL_HUB.try_with(|hub| hub.route(body)).is_err() {
+                    PROTOCOL_ERRORS.fetch_add(1, Ordering::Relaxed);
+                    return Err(AgentSyncError::UnexpectedFrame);
+                }
+            }
+            other => return Ok(other),
         }
+    }
+}
+
+async fn receive(input: In<'_>) -> Result<server_frame::Body, AgentSyncError> {
+    match next_body(input).await? {
         // The session ended under us (certificate, identity, package...): nothing else is read.
         Some(server_frame::Body::Rejected(rejection)) => Err(AgentSyncError::Rejected {
             event_id: String::new(),
@@ -1308,6 +1354,21 @@ enum Refusal {
 
 impl JobSync {
     pub fn new(config: JobConfig) -> Self {
+        let terminal = config.terminal.map(|terminal| {
+            crate::terminal::Terminal::new(
+                terminal,
+                config
+                    .organizations
+                    .iter()
+                    .map(|jobs| crate::terminal::Org {
+                        store: Arc::clone(&jobs.store),
+                        credentials: Arc::clone(&jobs.credentials),
+                    })
+                    .collect(),
+                Arc::clone(&config.time),
+                config.log.clone(),
+            )
+        });
         Self {
             inner: Arc::new(Inner {
                 time: config.time,
@@ -1332,6 +1393,8 @@ impl JobSync {
                 probes: Arc::new(Semaphore::new(crate::discovery::PROBE_PERMITS)),
                 discovery_busy: Arc::new(AtomicBool::new(false)),
                 scope_policy: config.scope_policy,
+                terminal,
+                held_flows: AtomicU32::new(0),
             }),
         }
     }
@@ -1352,12 +1415,23 @@ impl JobSync {
         self.inner.organizations.contains_key(organization)
     }
 
+    /// A flow is being held open for a terminal session (05-T8): the deadline of the synchronization must not cut it.
+    pub fn holds_a_flow(&self) -> bool {
+        self.inner.held_flows.load(Ordering::SeqCst) > 0
+    }
+
     /// The collections running in this process.
     pub fn running_jobs(&self) -> usize {
         self.inner.running.lock().map_or(0, |running| running.len())
     }
 
     /// One pass for the organizations of a session: close what ended, renew what runs, ask for more.
+    ///
+    /// With the terminal negotiated (05-T8, decision A) the flow is HELD while a terminal session lives: the same
+    /// pass runs again every `sync_interval` inside the wait (the lease of a collection in progress keeps being
+    /// renewed, reports and credentials keep going), and the frames of the terminal are handed to the hub by
+    /// `receive` the whole time. With no session (and no standby) the pass closes as it always did; the end of the
+    /// flow closes every session (no resumption).
     pub(crate) async fn drive(
         &self,
         channel: &Channel,
@@ -1369,9 +1443,107 @@ impl JobSync {
         self.inner
             .negotiated_minor
             .store(negotiated_minor, Ordering::Relaxed);
-        // From here to the end of the pass the scheduler's tick leaves the deferred changes of these
-        // organizations to this session (04-T6, review M1).
+        // From here to the end the scheduler's tick leaves the deferred changes of these organizations to this
+        // session (04-T6, review M1).
         let _driving = self.driving(organizations);
+        let Some(terminal) = self
+            .inner
+            .terminal
+            .as_ref()
+            .filter(|_| negotiated_minor >= job_kind::TERMINAL_MIN_MINOR)
+        else {
+            return self.pass(channel, out, input, organizations).await;
+        };
+        // Whatever ends this function (the end of the flow, an error, the cancellation by the deadline) closes the
+        // sessions: nothing is left orphan.
+        let guard = crate::terminal::HubGuard(terminal.hub(out.clone()));
+        let hub = guard.0.clone();
+        TERMINAL_HUB
+            .scope(hub.clone(), async {
+                self.pass(channel, out, input, organizations).await?;
+                self.hold(&hub, terminal.standby(), channel, out, input, organizations)
+                    .await
+            })
+            .await
+    }
+
+    /// The flow stays open while a terminal session lives (or the standby has not run out), running the pass every
+    /// `sync_interval` and handing the frames of the terminal to the hub. Ends when no session is left (and the
+    /// standby is over), or when the flow ends: then every session is closed, with no wait for the SERVER.
+    async fn hold(
+        &self,
+        hub: &crate::terminal::Hub,
+        standby: Duration,
+        channel: &Channel,
+        out: Out<'_>,
+        input: In<'_>,
+        organizations: &[String],
+    ) -> Result<(), AgentSyncError> {
+        let _held = HeldFlow::new(&self.inner);
+        let standby_until = tokio::time::Instant::now() + standby;
+        let interval = self.inner.sync_interval.max(Duration::from_millis(1));
+        let mut pass_at = tokio::time::Instant::now() + interval;
+        loop {
+            let now = tokio::time::Instant::now();
+            if hub.live() == 0 && now >= standby_until {
+                return Ok(());
+            }
+            let wake_at = if hub.live() == 0 {
+                standby_until.min(pass_at)
+            } else {
+                pass_at
+            };
+            tokio::select! {
+                biased;
+                frame = input.message() => match frame.map(|frame| frame.and_then(|frame| frame.body)) {
+                    Ok(Some(body)) if is_terminal_frame(&body) => hub.route(body),
+                    // The SERVER says the session is over (certificate, identity, package...).
+                    Ok(Some(server_frame::Body::Rejected(rejection))) => {
+                        hub.close_all();
+                        hub.drained(Duration::from_secs(5)).await;
+                        return Err(AgentSyncError::Rejected {
+                            event_id: String::new(),
+                            code: rejection.code,
+                            retryable: rejection.retryable
+                                || rejection.code == SessionErrorCode::SessionErrorTemporary as i32,
+                        });
+                    }
+                    // Nobody asked: a frame that is not of the terminal outside a reply is a protocol error.
+                    Ok(Some(_)) => {
+                        hub.close_all();
+                        hub.drained(Duration::from_secs(5)).await;
+                        return Err(AgentSyncError::UnexpectedFrame);
+                    }
+                    // The flow ended: every session closes now (`shutdown`) and none survives it.
+                    Ok(None) => {
+                        hub.close_all();
+                        hub.drained(Duration::from_secs(5)).await;
+                        return Ok(());
+                    }
+                    Err(error) => {
+                        hub.close_all();
+                        hub.drained(Duration::from_secs(5)).await;
+                        return Err(error.into());
+                    }
+                },
+                () = hub.changed() => {}
+                () = tokio::time::sleep_until(wake_at) => {
+                    if tokio::time::Instant::now() >= pass_at {
+                        self.pass(channel, out, input, organizations).await?;
+                        pass_at = tokio::time::Instant::now() + interval;
+                    }
+                }
+            }
+        }
+    }
+
+    async fn pass(
+        &self,
+        channel: &Channel,
+        out: Out<'_>,
+        input: In<'_>,
+        organizations: &[String],
+    ) -> Result<(), AgentSyncError> {
         let mut uploader = ArtifactUploader::from_channel(channel.clone());
         for organization in organizations {
             let Some(jobs) = self.inner.organizations.get(organization) else {
@@ -1476,13 +1648,25 @@ impl JobSync {
         let Ok(Some(view)) = package::load_view(&jobs.store).await else {
             return Ok(());
         };
-        if view.body().collection_schedules.is_empty() {
+        // The read-only credentials of the terminal (05-T8) are warmed too, when this AGENT serves one and the
+        // session negotiated it: a terminal is opened with a copy that is ALREADY in the vault (the session of a
+        // terminal cannot ask the SERVER for one in the middle of the opening).
+        let terminal_wanted = self.inner.terminal.is_some()
+            && self.negotiated_minor() >= job_kind::TERMINAL_MIN_MINOR
+            && !view.body().terminal_read_credentials.is_empty();
+        if view.body().collection_schedules.is_empty() && !terminal_wanted {
             return Ok(());
         }
         let parsed = schedule::parse(view.body());
         // In order of id, the ones whose copy is missing or older than the reference come FIRST and only
         // then the limit applies: a copy that is current never takes the place of one that is not.
-        let wanted = schedule::wanted_credentials(view.body(), &parsed.defs);
+        let mut wanted = schedule::wanted_credentials(view.body(), &parsed.defs);
+        if terminal_wanted {
+            for reference in &view.body().terminal_read_credentials {
+                let revision = wanted.entry(reference.credential_id.clone()).or_default();
+                *revision = (*revision).max(reference.secret_revision);
+            }
+        }
         let missing = schedule::first_missing(wanted, MAX_WARMED, |id, revision| {
             let vault = &vault;
             async move {
@@ -2583,7 +2767,7 @@ impl JobSync {
             return Ok(Some("credential_request_invalid".to_owned()));
         };
         send(out, agent_frame::Body::CredentialRequest(pending.message())).await?;
-        match input.message().await?.and_then(|frame| frame.body) {
+        match next_body(input).await? {
             Some(server_frame::Body::CredentialBundle(bundle)) => {
                 let ack: CredentialAck = accept_into_vault(
                     &self.inner.verifier,

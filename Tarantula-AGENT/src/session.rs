@@ -708,8 +708,24 @@ impl AgentSyncClient {
             }
         }
         drop(sender);
-        if response.message().await?.is_some() {
-            return Err(AgentSyncError::UnexpectedFrame);
+        while let Some(frame) = response.message().await? {
+            // A frame of the terminal that was still in flight when its session closed (05-T8: the SERVER learns of
+            // the end a moment later): there is nobody left to deliver it to, and it is not an error when the
+            // terminal was negotiated. Anything else after the end is.
+            let late_terminal = self.negotiated_minor
+                >= tarantula_contracts::job_kind::TERMINAL_MIN_MINOR
+                && matches!(
+                    frame.body,
+                    Some(
+                        server_frame::Body::TerminalData(_)
+                            | server_frame::Body::TerminalResize(_)
+                            | server_frame::Body::TerminalClose(_)
+                            | server_frame::Body::TerminalWindow(_)
+                    )
+                );
+            if !late_terminal {
+                return Err(AgentSyncError::UnexpectedFrame);
+            }
         }
         let mut results = Vec::with_capacity(plans.len());
         for plan in plans {
