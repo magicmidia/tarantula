@@ -83,6 +83,10 @@ pub struct Limits {
     /// SSH timeouts of the connection (step 10).
     pub connect_timeout: Duration,
     pub auth_timeout: Duration,
+    /// The longest ONE repetition of the pass (events, log, leases, credentials) may take while the flow is held for
+    /// a session (05-T8, TAG2). A SERVER that stops answering it does not hold the flow (and the sessions) for ever: the
+    /// flow ends, every session closes. The same room the whole synchronization has (`SYNC_TIMEOUT_WITH_JOBS`).
+    pub held_pass: Duration,
 }
 
 impl Default for Limits {
@@ -99,6 +103,7 @@ impl Default for Limits {
             credit_delay: Duration::from_millis(100),
             connect_timeout: Duration::from_secs(10),
             auth_timeout: Duration::from_secs(15),
+            held_pass: Duration::from_secs(120),
         }
     }
 }
@@ -114,6 +119,12 @@ pub struct TerminalConfig {
     pub limits: Limits,
     /// After a pass with no session, how long the AGENT keeps the flow open to receive a `TerminalOpen` (default
     /// zero: the pass closes as it always did, 05-T8 decision A). The SERVER only opens a terminal on a LIVE flow.
+    ///
+    /// Recommended when the terminal is switched on (05-T8, TAG2): about the `sync_interval` (30 s). While the flow is
+    /// held the package is not refreshed and the certificate is not renewed (they need a new session), so the hold must
+    /// end by itself: with no live session it ends when the standby ends, and the next synchronization starts at once
+    /// (the tick of the interval is already overdue and `MissedTickBehavior::Skip` delivers a late tick immediately).
+    /// While it holds, the events, the log and the leases keep going every `sync_interval`.
     pub standby: Duration,
 }
 
@@ -121,6 +132,9 @@ struct TerminalInner {
     gate: Gate,
     limits: Limits,
     standby: Duration,
+    /// Sessions that passed the limits (step 9) and are not gone: what keeps the deadline of the synchronization from
+    /// cutting the flow (`runtime::within`). Counted in `reserve` and `remove`, not by "the flow is in a hold".
+    live: AtomicUsize,
     orgs: HashMap<String, Org>,
     time: Arc<dyn TimeSource + Send>,
     log: Logger,
@@ -144,6 +158,7 @@ impl Terminal {
                 gate: config.gate,
                 limits: config.limits,
                 standby: config.standby,
+                live: AtomicUsize::new(0),
                 orgs: orgs
                     .into_iter()
                     .map(|org| (org.store.organization_id().to_owned(), org))
@@ -156,6 +171,15 @@ impl Terminal {
 
     pub fn standby(&self) -> Duration {
         self.inner.standby
+    }
+
+    pub fn held_pass(&self) -> Duration {
+        self.inner.limits.held_pass
+    }
+
+    /// Sessions that are open or opening past the limits, in every flow of this AGENT.
+    pub fn live_sessions(&self) -> usize {
+        self.inner.live.load(Ordering::SeqCst)
     }
 
     /// The hub of ONE flow: `out` is the sender of the flow (the sessions send through clones of it).
@@ -515,6 +539,7 @@ impl Hub {
                     asset: Some("fake".to_owned()),
                 },
             );
+            self.shared.terminal.live.fetch_add(1, Ordering::SeqCst);
         }
         let release = Arc::new(Notify::new());
         let shut_down = Arc::new(AtomicBool::new(false));
@@ -532,8 +557,10 @@ impl Hub {
                     }
                 }
             }
-            if let Ok(mut state) = hub.shared.state.lock() {
-                state.remove(&key);
+            if let Ok(mut state) = hub.shared.state.lock()
+                && state.remove(&key).is_some()
+            {
+                hub.shared.terminal.live.fetch_sub(1, Ordering::SeqCst);
             }
             hub.shared.changed.notify_one();
         });
@@ -620,8 +647,12 @@ impl Session {
     }
 
     fn remove(&self) {
-        if let Ok(mut state) = self.hub.shared.state.lock() {
-            state.remove(&self.key);
+        if let Ok(mut state) = self.hub.shared.state.lock()
+            && state
+                .remove(&self.key)
+                .is_some_and(|entry| entry.asset.is_some())
+        {
+            self.terminal().live.fetch_sub(1, Ordering::SeqCst);
         }
         self.hub.shared.changed.notify_one();
     }
@@ -791,7 +822,10 @@ impl Session {
         }
         match state.get_mut(&self.key) {
             Some(entry) => {
-                entry.asset = Some(admitted.asset_id.clone());
+                // (`reserve` runs once per session: the entry had no asset before.)
+                if entry.asset.replace(admitted.asset_id.clone()).is_none() {
+                    self.terminal().live.fetch_add(1, Ordering::SeqCst);
+                }
                 true
             }
             None => false,
