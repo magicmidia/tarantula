@@ -380,9 +380,10 @@ fn tree(value: &Value, depth: usize, key: &str, out: &mut String) {
 const MAX_COLUMNS: usize = 6;
 const MAX_CELL: usize = 40;
 
-/// Colunas: os campos escalares do primeiro item que algum item preenche (ate 6; id, nome e estado primeiro). Os campos que nao cabem aparecem no
-/// `--output json`.
-fn table(items: &[Value]) -> String {
+/// As colunas e as linhas da tabela: os campos escalares do primeiro item que algum item preenche (ate 6; id,
+/// nome e estado primeiro), com o texto ja sanitizado e o estado com rotulo. `None` quando o primeiro item nao e
+/// um objeto ou nenhum campo serve. A TUI (06-T5) usa as mesmas colunas da CLI.
+pub(crate) fn table_parts(items: &[Value]) -> Option<(Vec<String>, Vec<Vec<String>>)> {
     const FIRST: [&str; 7] = [
         "id", "name", "title", "state", "status", "severity", "outcome",
     ];
@@ -403,11 +404,7 @@ fn table(items: &[Value]) -> String {
         _ => Vec::new(),
     };
     if columns.is_empty() {
-        let mut out = String::new();
-        for item in items {
-            tree(item, 0, "", &mut out);
-        }
-        return out;
+        return None;
     }
     let cell = |item: &Value, column: &str| {
         let text =
@@ -418,10 +415,24 @@ fn table(items: &[Value]) -> String {
             text
         }
     };
-    let rows: Vec<Vec<String>> = items
+    let rows = items
         .iter()
         .map(|item| columns.iter().map(|c| cell(item, c)).collect())
         .collect();
+    Some((
+        columns.iter().map(|c| clean(&c.to_uppercase())).collect(),
+        rows,
+    ))
+}
+
+fn table(items: &[Value]) -> String {
+    let Some((columns, rows)) = table_parts(items) else {
+        let mut out = String::new();
+        for item in items {
+            tree(item, 0, "", &mut out);
+        }
+        return out;
+    };
     let widths: Vec<usize> = columns
         .iter()
         .enumerate()
@@ -433,7 +444,7 @@ fn table(items: &[Value]) -> String {
                 .unwrap_or(0)
         })
         .collect();
-    let line = |cells: Vec<String>| {
+    let line = |cells: &[String]| {
         let mut text = String::new();
         for (i, cell) in cells.iter().enumerate() {
             let pad = widths[i].saturating_sub(cell.chars().count());
@@ -444,8 +455,8 @@ fn table(items: &[Value]) -> String {
         }
         text + "\n"
     };
-    let mut out = line(columns.iter().map(|c| clean(&c.to_uppercase())).collect());
-    for row in rows {
+    let mut out = line(&columns);
+    for row in &rows {
         out.push_str(&line(row));
     }
     out

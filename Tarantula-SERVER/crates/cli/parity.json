@@ -14,7 +14,8 @@
       "tui": "settings.service-accounts:secret"
     },
     "bindTopologyNode": {
-      "cli": "topology nodes bind"
+      "cli": "topology nodes bind",
+      "tui": "topology.nodes:form"
     },
     "cancelChange": {
       "cli": "changes cancel",
@@ -25,14 +26,16 @@
       "tui": "devices.collections:confirm"
     },
     "cancelDiscoveryRun": {
-      "cli": "discovery runs cancel"
+      "cli": "discovery runs cancel",
+      "tui": "tools.runs:confirm"
     },
     "cancelPolicySimulation": {
       "cli": "policies simulations cancel",
       "tui": "compliance.policy:confirm"
     },
     "cancelPortCheck": {
-      "cli": "port-checks cancel"
+      "cli": "port-checks cancel",
+      "tui": "tools.port-checks:confirm"
     },
     "cancelScheduleExecution": {
       "cli": "schedules executions cancel",
@@ -83,10 +86,12 @@
       "tui": "credentials.list:secret"
     },
     "createDiscoveryRun": {
-      "cli": "discovery runs create"
+      "cli": "discovery runs create",
+      "tui": "tools.runs:form"
     },
     "createDiscoveryScope": {
-      "cli": "discovery scopes create"
+      "cli": "discovery scopes create",
+      "tui": "tools.scopes:form"
     },
     "createGitDestination": {
       "cli": "git-destinations create",
@@ -129,7 +134,8 @@
       "tui": "compliance.policy:form"
     },
     "createPortCheck": {
-      "cli": "port-checks create"
+      "cli": "port-checks create",
+      "tui": "tools.port-checks:form"
     },
     "createProblemReport": {
       "cli": "problem-reports create",
@@ -152,7 +158,8 @@
       "tui": "schedules.status:form"
     },
     "createTopologyLink": {
-      "cli": "topology links create"
+      "cli": "topology links create",
+      "tui": "topology.links:form"
     },
     "createUser": {
       "cli": "users create",
@@ -191,7 +198,8 @@
       "tui": "settings.sites:confirm"
     },
     "deleteTopologyLink": {
-      "cli": "topology links delete"
+      "cli": "topology links delete",
+      "tui": "topology.links:confirm"
     },
     "discardPolicyDraft": {
       "cli": "policies draft discard",
@@ -256,7 +264,8 @@
       "tui": "devices.credentials:list"
     },
     "getAssetNeighbors": {
-      "cli": "assets neighbors"
+      "cli": "assets neighbors",
+      "tui": "devices.neighbors:list"
     },
     "getAssetRestTrust": {
       "cli": "assets rest-trust get",
@@ -315,13 +324,16 @@
       "tui": "settings.general:view"
     },
     "getDiscoveryCandidate": {
-      "cli": "discovery candidates get"
+      "cli": "discovery candidates get",
+      "tui": "tools.candidates:view"
     },
     "getDiscoveryRun": {
-      "cli": "discovery runs get"
+      "cli": "discovery runs get",
+      "tui": "tools.runs:view"
     },
     "getDiscoveryScope": {
-      "cli": "discovery scopes get"
+      "cli": "discovery scopes get",
+      "tui": "tools.scopes:view"
     },
     "getGitDestination": {
       "cli": "git-destinations get",
@@ -376,7 +388,8 @@
       "tui": "compliance.policy:view"
     },
     "getPortCheck": {
-      "cli": "port-checks get"
+      "cli": "port-checks get",
+      "tui": "tools.port-checks:view"
     },
     "getProblemReport": {
       "cli": "problem-reports get",
@@ -415,13 +428,16 @@
       "tui": "settings.sites:view"
     },
     "getTopologyGraph": {
-      "cli": "topology graph"
+      "cli": "topology graph",
+      "tui": "topology.graph:view"
     },
     "getTopologyLink": {
-      "cli": "topology links get"
+      "cli": "topology links get",
+      "tui": "topology.links:view"
     },
     "getTopologySettings": {
-      "cli": "topology settings get"
+      "cli": "topology settings get",
+      "tui": "topology.settings:view"
     },
     "getUnreadNotificationCount": {
       "cli": "notifications unread-count",
@@ -440,7 +456,8 @@
       "tui": "compliance.settings:view"
     },
     "ignoreDiscoveryCandidate": {
-      "cli": "discovery candidates ignore"
+      "cli": "discovery candidates ignore",
+      "tui": "tools.candidates:confirm"
     },
     "importOrganizationAssets": {
       "cli": "assets import",
@@ -523,16 +540,20 @@
       "tui": "settings.general:list"
     },
     "listDiscoveryCandidates": {
-      "cli": "discovery candidates list"
+      "cli": "discovery candidates list",
+      "tui": "tools.candidates:list"
     },
     "listDiscoveryRunCandidates": {
-      "cli": "discovery runs candidates"
+      "cli": "discovery runs candidates",
+      "tui": "tools.runs:list"
     },
     "listDiscoveryRuns": {
-      "cli": "discovery runs list"
+      "cli": "discovery runs list",
+      "tui": "tools.runs:list"
     },
     "listDiscoveryScopes": {
-      "cli": "discovery scopes list"
+      "cli": "discovery scopes list",
+      "tui": "tools.scopes:list"
     },
     "listGitDestinationExports": {
       "cli": "git-destinations exports",
@@ -615,7 +636,8 @@
       "tui": "compliance.policy:list"
     },
     "listPortChecks": {
-      "cli": "port-checks list"
+      "cli": "port-checks list",
+      "tui": "tools.port-checks:list"
     },
     "listProblemReports": {
       "cli": "problem-reports list",
@@ -654,10 +676,12 @@
       "tui": "schedules.status:list"
     },
     "listTopologyLinks": {
-      "cli": "topology links list"
+      "cli": "topology links list",
+      "tui": "topology.links:list"
     },
     "listTopologyNodes": {
-      "cli": "topology nodes list"
+      "cli": "topology nodes list",
+      "tui": "topology.nodes:list"
     },
     "listUserMemberships": {
       "cli": "users memberships",
@@ -728,7 +752,8 @@
       "tui": "settings.retention:form"
     },
     "putTopologySettings": {
-      "cli": "topology settings set"
+      "cli": "topology settings set",
+      "tui": "topology.settings:form"
     },
     "putWritePolicy": {
       "cli": "write-policy set",
@@ -743,14 +768,16 @@
       "tui": "bell:confirm"
     },
     "refreshTopology": {
-      "cli": "topology refresh"
+      "cli": "topology refresh",
+      "tui": "topology.graph:confirm"
     },
     "registerAssetHostKey": {
       "cli": "assets host-keys register",
       "tui": "devices.hostkeys:form"
     },
     "registerDiscoveryCandidate": {
-      "cli": "discovery candidates register"
+      "cli": "discovery candidates register",
+      "tui": "tools.candidates:form"
     },
     "releaseChangeCycleBlock": {
       "cli": "change-cycle-blocks release",
@@ -761,7 +788,8 @@
       "tui": "schedules.windows:confirm"
     },
     "removeDiscoveryScope": {
-      "cli": "discovery scopes remove"
+      "cli": "discovery scopes remove",
+      "tui": "tools.scopes:confirm"
     },
     "removeSchedule": {
       "cli": "schedules remove",
@@ -800,14 +828,16 @@
       "tui": "compliance.changes:secret"
     },
     "resolveTopologyLink": {
-      "cli": "topology links resolve"
+      "cli": "topology links resolve",
+      "tui": "topology.links:form"
     },
     "resolveUncertainJob": {
       "cli": "collections resolve",
       "tui": "devices.collections:confirm"
     },
     "restoreDiscoveryCandidate": {
-      "cli": "discovery candidates restore"
+      "cli": "discovery candidates restore",
+      "tui": "tools.candidates:confirm"
     },
     "restoreOrganizationAsset": {
       "cli": "assets restore",
@@ -922,7 +952,8 @@
       "tui": "settings.notifications:confirm"
     },
     "unbindTopologyNode": {
-      "cli": "topology nodes unbind"
+      "cli": "topology nodes unbind",
+      "tui": "topology.nodes:confirm"
     },
     "unlinkAssetCredential": {
       "cli": "assets credentials unlink",
@@ -945,7 +976,8 @@
       "tui": "credentials.list:form"
     },
     "updateDiscoveryScope": {
-      "cli": "discovery scopes replace"
+      "cli": "discovery scopes replace",
+      "tui": "tools.scopes:form"
     },
     "updateGitDestination": {
       "cli": "git-destinations update",
@@ -992,7 +1024,8 @@
       "tui": "schedules.status:form"
     },
     "updateTopologyLink": {
-      "cli": "topology links update"
+      "cli": "topology links update",
+      "tui": "topology.links:form"
     },
     "updateUser": {
       "cli": "users update",

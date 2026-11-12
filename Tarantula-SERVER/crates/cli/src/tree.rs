@@ -35,6 +35,10 @@ pub const LOCAL: &[(&str, &str)] = &[
         "sync",
         "atalho de `collections create` (coleta em lote por filtro)",
     ),
+    (
+        "tui",
+        "interface de terminal (TUI): o menu da WEB, tabelas, formulários e confirmações (06-T5)",
+    ),
 ];
 
 pub enum Leaf {
