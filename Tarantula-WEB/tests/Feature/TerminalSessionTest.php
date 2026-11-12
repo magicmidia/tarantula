@@ -433,6 +433,28 @@ class TerminalSessionTest extends TestCase
         $this->assertNotNull($this->sent('GET', '/terminal-sessions/'.self::SESSION.'/recording'));
     }
 
+    public function test_the_recording_has_no_total_deadline_only_an_idle_timeout_per_read_and_the_proxy_does_not_buffer_it(): void
+    {
+        // B1/M3 (revisão do Sênior): o `timeout` do Guzzle é prazo de relógio da resposta inteira e cortaria em silêncio um download longo; o que
+        // vale é o silêncio do SERVER (`read_timeout`). E o nginx não pode guardar a gravação (X-Accel-Buffering).
+        $options = null;
+        $this->fake(['*/recording' => function ($request, array $given) use (&$options) {
+            $options = $given;
+
+            return Create::promiseFor(new Psr7Response(200, ['Content-Type' => 'application/x-ndjson'], Utils::streamFor("{\"format\":\"v1\"}\n")));
+        }]);
+
+        $response = $this->withSession(['server_token' => self::TOKEN])->get('/organizations/org-1/terminal-sessions/'.self::SESSION.'/recording');
+
+        $this->assertNotNull($options, 'o pedido ao SERVER foi feito');
+        $this->assertTrue($options['stream']);
+        $this->assertEquals(0, $options['timeout'], 'sem prazo total: uma gravação de 64 MiB pode levar minutos');
+        $this->assertEquals(30, $options['read_timeout'], 'só o silêncio do SERVER derruba o repasse');
+        $this->assertSame('no', $response->headers->get('X-Accel-Buffering'));
+        // Controle: as respostas comuns da WEB (ServerApi) seguem com o prazo curto; só a rota da gravação o desliga.
+        $this->assertNotSame('no', $this->withSession(['server_token' => self::TOKEN])->get('/organizations/org-1/assets/asset-1?tab=terminal')->headers->get('X-Accel-Buffering'));
+    }
+
     public function test_a_recording_of_64_mib_flows_through_without_piling_up_in_memory_files_logs_or_sessions(): void
     {
         $needle = 'SENTINELA-DECIFRADA-7f3a';
