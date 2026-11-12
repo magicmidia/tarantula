@@ -5,7 +5,7 @@
         <meta name="viewport" content="width=device-width, initial-scale=1">
         <meta name="color-scheme" content="light dark">
         <title>@yield('title') — Tarantula</title>
-        <script>
+        <script nonce="{{ Vite::cspNonce() }}">
             try {
                 var root = document.documentElement;
                 if (localStorage.getItem('tarantula-theme') === 'dark') root.dataset.theme = 'dark';

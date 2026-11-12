@@ -10,6 +10,7 @@
 @import "./t14-alerts.css";
 @import "./o5-topology.css";
 @import "./o5-tools.css";
+@import "./t9-terminal.css";
 
 @font-face {
   font-family: Manrope;
@@ -89,6 +90,7 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 
 .app-shell { display: flex; min-height: 100dvh; flex-direction: row; }
 .sidebar { position: sticky; top: 0; display: flex; width: 236px; height: 100dvh; flex: none; flex-direction: column; border-right: 1px solid var(--bd); background: var(--card); }
+.brand-svg { flex: none; } /* sem style="" inline: a CSP não o admite (05-T9, M-7) */
 .brand { display: flex; align-items: center; gap: 10px; padding: 16px 16px 12px; color: var(--fg); text-decoration: none; }
 .brand-copy { display: flex; flex-direction: column; }
 .brand-name { font-size: 15px; font-weight: 800; letter-spacing: -.02em; line-height: 1; }

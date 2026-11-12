@@ -17,7 +17,9 @@ use Illuminate\Http\Request;
 trait RelaysCompliance
 {
     /** 503 que o contrato documenta como "nada foi gravado" (armazenamento de artefatos ausente ou íntegro-falho, lido antes de qualquer escrita). */
-    private const NOTHING_WRITTEN_503 = ['artifact_storage_unavailable', 'artifact_corrupt'];
+    private const NOTHING_WRITTEN_503 = ['artifact_storage_unavailable', 'artifact_corrupt',
+        // 05-T7: a instalação não assina autorizações de terminal / sem chave de gravação: recusa antes de criar sessão ou ticket.
+        'terminal_unavailable', 'terminal_transport_unavailable', 'recording_unavailable'];
 
     /**
      * @param  array<string,mixed>|null  $body

@@ -11,6 +11,7 @@ import AssetCollectTab from '../../Components/Assets/AssetCollectTab.vue';
 import AssetNeighborsPanel from '../../Components/AssetNeighborsPanel.vue';
 import AssetComplianceTab from '../../Components/Assets/AssetComplianceTab.vue';
 import AssetSecurityTab from '../../Components/Assets/AssetSecurityTab.vue';
+import AssetTerminalTab from '../../Components/Assets/AssetTerminalTab.vue';
 import DiffTab from '../../Components/DiffTab.vue';
 import { computed, nextTick, onBeforeUnmount, ref } from 'vue';
 import { Link, router } from '@inertiajs/vue3';
@@ -19,6 +20,7 @@ import type { Asset, Site } from '../../lib/assetForm';
 import type { DiffProp } from '../../lib/diffView';
 import type { ComplianceProp } from '../../lib/compliance';
 import type { Operations } from '../../lib/operations';
+import type { TerminalProp } from '../../lib/terminal/view';
 import { TABS, tabQuery, type AssetFact, type ConfigState, type ConfigVersion, type Content, type Panel, type TabKey, type View } from '../../lib/configView';
 
 type User = { id: string; username: string; display_name: string; is_global_administrator: boolean };
@@ -32,6 +34,8 @@ const props = defineProps<{
   operations: Operations | null;
   // 04-T13: aba Conformidade (só a aba aberta traz dados).
   compliance: ComplianceProp | null;
+  // 05-T9: aba Terminal (só a aba aberta traz dados).
+  terminal: TerminalProp | null;
 }>();
 
 const base = computed(() => `/organizations/${encodeURIComponent(props.organizationId)}/assets`);
@@ -175,6 +179,7 @@ function editFromDelete() { deleting.value = false; staleNotice.value = null; fo
           </template>
           <AssetInterfacesTab v-else-if="tab === 'interfaces' && configuration && facts" :configuration="configuration" :facts="facts" />
           <AssetCollectTab v-else-if="tab === 'coleta' && operations?.collect" :organization-id="organizationId" :asset-id="asset.id" :hostname="asset.hostname" :user-id="user?.id ?? null" :collect="operations.collect" />
+          <AssetTerminalTab v-else-if="tab === 'terminal' && terminal" :organization-id="organizationId" :asset-id="asset.id" :hostname="asset.hostname" :management-ip="asset.management_ip" :terminal="terminal" :is-administrator="isAdministrator" :user-id="user?.id ?? null" />
           <AssetSecurityTab v-else-if="tab === 'seguranca' && operations?.security" :organization-id="organizationId" :asset-id="asset.id" :hostname="asset.hostname" :management-ip="asset.management_ip" :security="operations.security" />
         </div>
       </template>

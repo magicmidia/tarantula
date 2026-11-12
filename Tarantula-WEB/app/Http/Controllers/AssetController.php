@@ -7,6 +7,8 @@ use App\Services\ServerApi;
 use App\Support\AssetConfigPanels;
 use App\Support\AssetOperationsPanels;
 use App\Support\CompliancePanels;
+use App\Support\ServerPage;
+use App\Support\TerminalPanels;
 use Illuminate\Http\Client\Response as ServerResponse;
 use Illuminate\Http\RedirectResponse;
 use Illuminate\Http\Request;
@@ -101,7 +103,7 @@ class AssetController extends Controller
         $props = ['user' => $request->session()->get('server_user'), 'organizationId' => $organizationId, 'asset' => null,
             'sites' => [], 'sitesTruncated' => false, 'serverState' => 'unavailable', 'success' => $request->session()->get('success'),
             'tab' => 'cadastro', 'isAdministrator' => false, 'view' => null, 'configuration' => null, 'versions' => null, 'content' => null, 'facts' => null, 'diff' => null,
-            'operations' => null, 'compliance' => null];
+            'operations' => null, 'compliance' => null, 'terminal' => null];
         try {
             $identity = $api->request($token)->get('/api/v1/auth/me');
             $asset = $api->request($token)->get($base.'/assets/'.rawurlencode($assetId));
@@ -140,7 +142,10 @@ class AssetController extends Controller
         $compliance = new CompliancePanels($api, $token, $organizationId);
         $config['compliance'] = $tab === 'conformidade'
             ? $compliance->assetTab($assetId, $request->query('cursor'), $request->query('policy'), $compliance->access((bool) ($user['is_global_administrator'] ?? false))) : null;
-        if ($panels->unauthorized() || $operations->unauthorized() || $compliance->unauthorized()) {
+        // 05-T9: aba Terminal (disponibilidade e sessões deste dispositivo; o ticket e o WebSocket nunca passam pelo PHP).
+        $terminal = new TerminalPanels($api, $token, $base, $assetId);
+        $config['terminal'] = $tab === 'terminal' ? $terminal->props(ServerPage::cursor($request->query('cursor'))) : null;
+        if ($panels->unauthorized() || $operations->unauthorized() || $compliance->unauthorized() || $terminal->unauthorized()) {
             return $this->expired($request);
         }
 
