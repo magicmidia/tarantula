@@ -409,6 +409,35 @@ async fn a_read_session_never_uses_a_credential_that_can_write_nor_one_that_expi
         Err(code::REFUSED_CREDENTIAL),
         "valid signature, credential also in the writing list"
     );
+    // The disjunction is per ORGANIZATION (05-T8, TAG2): the read profile that another asset of the organization uses
+    // to collect is refused too (the SERVER keeps it so since 0451). The control is the same scene with another profile.
+    let mut elsewhere = PackageSpec::new(None);
+    elsewhere.writing_elsewhere = vec![READ_CREDENTIAL];
+    let world = World::new(&elsewhere).await;
+    assert_eq!(
+        admit(
+            &world,
+            TargetPolicy::lab_loopback(),
+            &open(session_id(1), PORT)
+        )
+        .await
+        .map(|_| ()),
+        Err(code::REFUSED_CREDENTIAL),
+        "the profile collects on another asset of the organization"
+    );
+    let mut unrelated = PackageSpec::new(None);
+    unrelated.writing_elsewhere = vec!["cred-other"];
+    let world = World::new(&unrelated).await;
+    assert!(
+        admit(
+            &world,
+            TargetPolicy::lab_loopback(),
+            &open(session_id(1), PORT)
+        )
+        .await
+        .is_ok(),
+        "another profile, listed for another asset, does not matter"
+    );
     // The control: the same scene with disjoint lists.
     let disjoint = World::new(&PackageSpec::new(None)).await;
     assert!(
@@ -907,11 +936,13 @@ async fn a_clock_that_cannot_tell_which_side_of_the_end_of_the_window_it_is_on_p
 #[tokio::test]
 async fn a_package_above_the_ceiling_of_read_credentials_is_unavailable_and_at_the_ceiling_it_is_not()
  {
-    // 1.500 references is the ceiling of `check_ond05_sections` (the SERVER refuses the whole package above it; the AGENT
-    // does not trust the other side and treats one that got here as unavailable). At the value and one above.
+    // The ceiling of `check_ond05_sections` (the references of collection: 2 per asset of 5 000). The SERVER keeps what
+    // does not fit out of the package (never above it); the AGENT does not trust the other side and treats a package that
+    // got here with more as unavailable. At the value and one above.
     let lab = TargetPolicy::lab_loopback;
+    let ceiling = tarantula_contracts::operation_package::MAX_TERMINAL_READ_CREDENTIALS;
     let mut at_ceiling = PackageSpec::new(None);
-    at_ceiling.reading = vec![READ_CREDENTIAL; 1_500];
+    at_ceiling.reading = vec![READ_CREDENTIAL; ceiling];
     let world = World::new(&at_ceiling).await;
     assert!(
         admit(&world, lab(), &open(session_id(1), PORT))
@@ -919,7 +950,7 @@ async fn a_package_above_the_ceiling_of_read_credentials_is_unavailable_and_at_t
             .is_ok()
     );
     let mut above = PackageSpec::new(None);
-    above.reading = vec![READ_CREDENTIAL; 1_501];
+    above.reading = vec![READ_CREDENTIAL; ceiling + 1];
     let world = World::new(&above).await;
     assert_eq!(
         admit(&world, lab(), &open(session_id(1), PORT))
@@ -927,4 +958,104 @@ async fn a_package_above_the_ceiling_of_read_credentials_is_unavailable_and_at_t
             .map(|_| ()),
         Err(code::PACKAGE_UNAVAILABLE)
     );
+}
+
+#[tokio::test]
+async fn a_session_that_the_limits_refuse_never_asks_the_vault_for_the_credential() {
+    // 05-T8 (TAG2): the limits (step 9) come BEFORE the vault. The second credential of the package has no copy in the
+    // vault, so asking the vault for it would answer `credential_unavailable`: the answer `agent_busy` proves the vault
+    // was not asked. The control (the place freed) is the same open and DOES ask it.
+    let persona = Persona::start(PersonaSpec::default()).await;
+    let mut spec = PackageSpec::new(Some(&persona));
+    spec.reading = vec![READ_CREDENTIAL, "cred-read-2"];
+    let world = World::new(&spec).await;
+    let limits = Limits {
+        per_asset: 1,
+        ..fast_limits()
+    };
+    let terminal = terminal(&world, limits, Logger::memory().0);
+    let (tx, mut flow) = flow();
+    let hub = terminal.hub(tx);
+    let port = persona.addr.port();
+    let without_a_copy = |n: u8| {
+        let mut b = body(session_id(n), port);
+        b.credential_id = "cred-read-2".into();
+        open_of(session_id(n), sign(&b), 80, 24)
+    };
+    hub.route(server_frame::Body::TerminalOpen(open(session_id(1), port)));
+    assert_eq!(result_of(&mut flow).await, (true, "ok".to_owned()));
+    hub.route(server_frame::Body::TerminalOpen(without_a_copy(2)));
+    assert_eq!(
+        result_of(&mut flow).await,
+        (false, "agent_busy".to_owned()),
+        "the limit answered before the vault was asked"
+    );
+    hub.route(server_frame::Body::TerminalClose(close_of(
+        1,
+        "user_closed",
+    )));
+    settle(&hub, 0).await;
+    hub.route(server_frame::Body::TerminalOpen(without_a_copy(3)));
+    assert_eq!(
+        result_of(&mut flow).await,
+        (false, "credential_unavailable".to_owned()),
+        "control: with a free place the vault IS asked, and it has no copy"
+    );
+}
+
+#[tokio::test]
+async fn the_end_of_the_flow_stops_an_opening_session_before_it_dials_and_before_it_says_ok() {
+    // (a) The flow ends right after the open arrived: the session never dials (no socket, no credential).
+    let persona = Persona::start(PersonaSpec::default()).await;
+    let world = World::new(&PackageSpec::new(Some(&persona))).await;
+    let terminal = terminal(&world, fast_limits(), Logger::memory().0);
+    let (tx, mut flow) = flow();
+    let hub = terminal.hub(tx);
+    let port = persona.addr.port();
+    hub.route(server_frame::Body::TerminalOpen(open(session_id(1), port)));
+    hub.close_all();
+    assert_eq!(
+        result_of(&mut flow).await,
+        (false, "shutdown".to_owned()),
+        "the flow ended: nothing is opened"
+    );
+    assert_eq!((persona.accepted(), persona.passwords()), (0, 0));
+    assert_eq!(hub.live(), 0);
+    // The control: the same open on a flow that did not end connects and sends the credential once.
+    let (tx, mut live_flow) = self::flow();
+    let alive = terminal_support::terminal(&world, fast_limits(), Logger::memory().0).hub(tx);
+    alive.route(server_frame::Body::TerminalOpen(open(session_id(2), port)));
+    assert_eq!(result_of(&mut live_flow).await, (true, "ok".to_owned()));
+    assert_eq!((persona.accepted(), persona.passwords()), (1, 1));
+
+    // (b) The flow ends while the equipment is still answering the credential: the connection is dropped and the SERVER
+    // is never told `ok` (a refusal `shutdown` is the only answer of that session).
+    let slow = Persona::start(PersonaSpec {
+        auth_delay: Duration::from_secs(3),
+        ..PersonaSpec::default()
+    })
+    .await;
+    let world = World::new(&PackageSpec::new(Some(&slow))).await;
+    let (tx, mut flow) = self::flow();
+    let hub = terminal_support::terminal(&world, fast_limits(), Logger::memory().0).hub(tx);
+    hub.route(server_frame::Body::TerminalOpen(open(
+        session_id(3),
+        slow.addr.port(),
+    )));
+    let deadline = tokio::time::Instant::now() + WAIT;
+    while slow.passwords() == 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the credential never went out"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    hub.close_all();
+    assert_eq!(
+        result_of(&mut flow).await,
+        (false, "shutdown".to_owned()),
+        "never `ok` after the end of the flow"
+    );
+    assert!(flow.next(Duration::from_millis(300)).await.is_none());
+    settle(&hub, 0).await;
 }

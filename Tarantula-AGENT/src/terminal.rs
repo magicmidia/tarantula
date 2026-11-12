@@ -634,41 +634,22 @@ impl Session {
             self.remove();
             return;
         };
-        // Steps 1 to 8 (the gate), then the credential (8b).
-        let admitted = match self
-            .terminal()
-            .gate
-            .admit(&org_runtime.store, &*self.terminal().time, &self.open)
-            .await
-        {
-            Ok(admitted) => admitted,
-            Err(code) => return self.refuse(code, &session_hex).await,
-        };
-        let auth = match org_runtime
-            .credentials
-            .resolve(&admitted.credential_id, &*self.terminal().time)
-            .await
-        {
-            Ok(resolved) => match ssh_auth(resolved.material) {
-                Ok(auth) => auth,
+        // Steps 1 to 10, raced against the end of the flow (05-T8, TAG2): the gate, the limits, the vault and the
+        // connection each wait on something (SQLite, an external vault, the equipment), and the flow can end during any of
+        // them. Then the one in progress is dropped (no socket, no credential goes out afterwards) and nothing is confirmed.
+        let (admitted, mut transport) = tokio::select! {
+            biased;
+            () = self.flow_ended() => return self.refuse(SHUTDOWN, &session_hex).await,
+            opened = self.open_stage(org_runtime) => match opened {
+                Ok(opened) => opened,
                 Err(code) => return self.refuse(code, &session_hex).await,
             },
-            Err(CredentialUnavailable::TimeUnproven) => {
-                return self.refuse(TIME_UNPROVEN, &session_hex).await;
-            }
-            Err(_) => return self.refuse(CREDENTIAL_UNAVAILABLE, &session_hex).await,
         };
-        // Step 9: the limits, counted under the lock (two opens at once cannot both take the last place).
-        if !self.reserve(&admitted) {
-            return self.refuse(AGENT_BUSY, &session_hex).await;
+        // The flow ended while the last step was finishing: the connection is closed and no `ok` is said.
+        if self.shared.shutdown.load(Ordering::SeqCst) {
+            transport.close().await;
+            return self.refuse(SHUTDOWN, &session_hex).await;
         }
-        // Step 10: the first socket of the flow. The host key is checked inside the negotiation, BEFORE the
-        // credential goes out (a key that is not approved for the asset ends the connection there).
-        let mut transport = match self.connect(&admitted, org_runtime, &auth).await {
-            Ok(transport) => transport,
-            Err(code) => return self.refuse(code, &session_hex).await,
-        };
-        drop(auth);
         // Step 11: confirm, and only then data flows.
         if !self
             .emit(agent_frame::Body::TerminalOpenResult(TerminalOpenResult {
@@ -732,6 +713,45 @@ impl Session {
                 ),
             ],
         );
+    }
+
+    /// Resolves when the flow ended (or the hub is going away): the session must close with `shutdown`. The flag is
+    /// checked before every wait, so a wake-up that was consumed by someone else is never lost.
+    async fn flow_ended(&self) {
+        loop {
+            if self.shared.shutdown.load(Ordering::SeqCst) {
+                return;
+            }
+            self.shared.wake.notified().await;
+        }
+    }
+
+    /// Steps 1 to 10: the gate (1 to 8), the limits (9: BEFORE the vault, so a session that will be refused for
+    /// the limits never asks an external vault for a credential), the credential of the vault (8b) and the connection
+    /// (10, the first socket of the flow). The host key is checked inside the negotiation, BEFORE the credential goes
+    /// out (a key that is not approved for the asset ends the connection there).
+    async fn open_stage(&self, org_runtime: &Org) -> Result<(Admitted, SshTransport), Code> {
+        let admitted = self
+            .terminal()
+            .gate
+            .admit(&org_runtime.store, &*self.terminal().time, &self.open)
+            .await?;
+        // Step 9, counted under the lock (two opens at once cannot both take the last place).
+        if !self.reserve(&admitted) {
+            return Err(AGENT_BUSY);
+        }
+        let auth = match org_runtime
+            .credentials
+            .resolve(&admitted.credential_id, &*self.terminal().time)
+            .await
+        {
+            Ok(resolved) => ssh_auth(resolved.material)?,
+            Err(CredentialUnavailable::TimeUnproven) => return Err(TIME_UNPROVEN),
+            Err(_) => return Err(CREDENTIAL_UNAVAILABLE),
+        };
+        let transport = self.connect(&admitted, org_runtime, &auth).await?;
+        drop(auth);
+        Ok((admitted, transport))
     }
 
     /// A refusal: the answer with the code, nothing opened, nothing kept (but the single use of step 5).
