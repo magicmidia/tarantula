@@ -17,9 +17,12 @@ export const ACK_BYTES = 16 * 1024;
 export const ACK_EVERY_MS = 100;
 /** O SERVER aceita no máximo 50 `ack` por segundo: o cliente fica em 40 (25 ms entre dois). */
 export const ACK_MIN_GAP_MS = 25;
-/** Janela de crédito do SERVER (cada sentido). */
-export const WINDOW_BYTES = 256 * 1024;
 export const MAX_OUTPUT_FRAME = 16 * 1024;
+/** Janela de crédito do SERVER (cada sentido): valor de referência; o que vale é o `window_bytes` do quadro `ready` (revisão do Sênior B8). */
+export const WINDOW_BYTES = 256 * 1024;
+/** Faixa aceita para o `window_bytes` do SERVER: fora dela o quadro é erro de protocolo (nunca um crédito sem limite). */
+export const WINDOW_BYTES_MIN = 2 * MAX_OUTPUT_FRAME;
+export const WINDOW_BYTES_MAX = 16 * 1024 * 1024;
 export const INPUT_FRAME_MAX = 8 * 1024;
 /** Limites de entrada do SERVER: 64 KiB/s sustentado e 256 KiB de rajada; o cliente fica abaixo deles para nunca ser derrubado. */
 export const INPUT_RATE_PER_SECOND = 60 * 1024;
@@ -44,7 +47,7 @@ export interface Clock {
 }
 
 export type Phase = 'connecting' | 'opening' | 'ready' | 'ended';
-export type Ready = { mode: 'read'; transport: 'ssh' | 'telnet'; idleSeconds: number; maxSeconds: number; recording: boolean };
+export type Ready = { mode: 'read'; transport: 'ssh' | 'telnet'; idleSeconds: number; maxSeconds: number; recording: boolean; windowBytes: number };
 export type Ending = { code: string; text: string; opened: boolean };
 
 export interface SessionHooks {
@@ -146,6 +149,8 @@ export class TerminalSession {
   private tokens = INPUT_BURST;
   private tokensAt: number;
   private opened = false;
+  /** Crédito do SERVER; antes do `ready` vale a referência, depois o `window_bytes` que ele anunciou. */
+  private windowBytes = WINDOW_BYTES;
   private lastSize: string | null = null;
 
   private readonly hooks: SessionHooks;
@@ -250,6 +255,7 @@ export class TerminalSession {
       if (ready === null) return this.end('protocol_error');
       this.phase = 'ready';
       this.opened = true;
+      this.windowBytes = ready.windowBytes;
       this.clock.clearTimeout(this.watchdog);
       this.watchdog = null;
       this.schedulePing();
@@ -269,7 +275,7 @@ export class TerminalSession {
     if (bytes.length === 0) return;
     this.received += bytes.length;
     // O SERVER nunca envia além da janela sem `ack`: o que passar do dobro é violação, não fila (W9-8).
-    if (this.received - this.acked > 2 * WINDOW_BYTES) return this.end('protocol_error');
+    if (this.received - this.acked > 2 * this.windowBytes) return this.end('protocol_error');
     this.hooks.onOutput(bytes, () => this.consumed(bytes.length));
   }
 
@@ -306,7 +312,7 @@ export class TerminalSession {
 
   private sendAck(): void {
     // Nunca mais do que foi recebido nem do que cabe numa janela.
-    const bytes = Math.min(this.pendingAck, WINDOW_BYTES, this.received - this.acked);
+    const bytes = Math.min(this.pendingAck, this.windowBytes, this.received - this.acked);
     if (bytes <= 0) return;
     this.pendingAck -= bytes;
     this.acked += bytes;
@@ -365,9 +371,10 @@ export class TerminalSession {
 }
 
 function parseReady(frame: Record<string, unknown>): Ready | null {
-  const { mode, transport, idle_seconds: idle, max_seconds: max, recording } = frame;
+  const { mode, transport, idle_seconds: idle, max_seconds: max, recording, window_bytes: credit } = frame;
   if (mode !== 'read' || (transport !== 'ssh' && transport !== 'telnet') || typeof idle !== 'number' || typeof max !== 'number' || typeof recording !== 'boolean') return null;
-  return { mode, transport, idleSeconds: idle, maxSeconds: max, recording };
+  if (typeof credit !== 'number' || !Number.isInteger(credit) || credit < WINDOW_BYTES_MIN || credit > WINDOW_BYTES_MAX) return null;
+  return { mode, transport, idleSeconds: idle, maxSeconds: max, recording, windowBytes: credit };
 }
 
 /** `wss://` (ou `ws://` em HTTP de desenvolvimento) da MESMA origem da página; o caminho é o do protocolo, nunca um endereço vindo do SERVER. */
