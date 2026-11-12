@@ -58,14 +58,20 @@ pub const MAX_TEXT_FRAME: usize = 1024;
 pub const WINDOW: u64 = wire::WINDOW_BYTES as u64;
 /// Slots of the shared outbound channel of an AGENT that the terminal never takes: they are for the control frames.
 const CONTROL_RESERVE: usize = 16;
-/// Frames toward an AGENT that wait for the pump (all the sessions of the link).
+/// Sessions of one link held in memory: the database limit per AGENT (32), which the queue below is shared among.
+const MAX_SLOTS_PER_LINK: usize = 32;
+/// Frames toward an AGENT that wait for the pump (all the sessions of the link), divided equally among the sessions.
 const TERMINAL_QUEUE: usize = 256;
-/// Frames of one session that may wait in that queue.
-const PER_SESSION_QUEUED: usize = 32;
+/// Frames of ONE session that may wait in that queue (input, resize, credit, the open itself): its equal share, so one
+/// session never takes the queue from the others (review M-6).
+const PER_SESSION_QUEUED: usize = TERMINAL_QUEUE / MAX_SLOTS_PER_LINK;
+/// The queue holds the shares of all the sessions AND one slot per session reserved for its `TerminalClose`: a session that
+/// is ending always finds room to tell the AGENT, whatever the others have queued (a close is never counted in a share).
+const QUEUE_CAPACITY: usize = TERMINAL_QUEUE + MAX_SLOTS_PER_LINK;
+/// How long the `end` frame waits for room in the channel toward the browser when it is full.
+const END_WAIT: Duration = Duration::from_secs(2);
 /// Events of the AGENT buffered for one session (a flood of tiny frames ends the session before this memory grows).
 const SLOT_EVENTS: usize = 1024;
-/// Sessions of one link held in memory (the database limit is 32 per AGENT; this one only protects the map).
-const MAX_SLOTS_PER_LINK: usize = 64;
 
 macro_rules! reasons {
     ($($variant:ident => $name:literal,)*) => {
@@ -228,7 +234,9 @@ pub struct Limits {
     pub output_burst: u64,
     pub output_total: u64,
     pub acks_per_second: u32,
-    /// Frames toward the browser that may wait for the transport.
+    /// Frames toward the browser that may wait for the transport. Sized by the credit (review M-5): at least what the AGENT
+    /// may have in flight toward one session (`SLOT_EVENTS`), so a browser that is merely slower than the AGENT is not
+    /// mistaken for a consumer that stopped; that one is told by the full window (`slow_consumer`), never by this buffer.
     pub client_buffer: usize,
     /// The ceiling of one recording (the contract's is 64 MiB; a lower one only for a test).
     pub recording_cap: u64,
@@ -250,7 +258,7 @@ impl Default for Limits {
             output_burst: 4 * 1024 * 1024,
             output_total: 256 * 1024 * 1024,
             acks_per_second: 50,
-            client_buffer: 64,
+            client_buffer: SLOT_EVENTS + 16,
             recording_cap: crate::terminal_recording::MAX_STORED_BYTES,
         }
     }
@@ -566,6 +574,8 @@ struct Queued {
     frame: ServerFrame,
     /// Counted against the session until the pump has handed the frame over.
     counted: Option<Arc<Slot>>,
+    /// Holds a place of the shared part of the queue (everything but the close) until the pump has handed it over.
+    shared: bool,
 }
 
 /// The flow of one AGENT (one per epoch of its session).
@@ -574,6 +584,9 @@ pub struct AgentLink {
     epoch: u64,
     minor: u32,
     queue: mpsc::Sender<Queued>,
+    /// Frames in the queue that are not a close: never above `TERMINAL_QUEUE`, so the slots the queue has beyond it are
+    /// only ever taken by a `TerminalClose` (exact, not a look at the free capacity: no race between sessions).
+    shared_queued: Arc<AtomicUsize>,
     slots: Mutex<HashMap<[u8; 16], Arc<Slot>>>,
     stop: watch::Sender<bool>,
     ignored: AtomicU64,
@@ -693,19 +706,39 @@ pub struct SessionHandle {
 pub struct QueueFull;
 
 impl SessionHandle {
-    fn enqueue(&self, body: server_frame::Body, counted: bool) -> Result<(), QueueFull> {
+    /// `counted`: also against the share of THIS session. `close`: the one frame that does not take a place of the shared
+    /// part (it uses the reserve: one slot per session).
+    fn enqueue(
+        &self,
+        body: server_frame::Body,
+        counted: bool,
+        close: bool,
+    ) -> Result<(), QueueFull> {
         if counted && self.slot.queued.fetch_add(1, Ordering::SeqCst) >= PER_SESSION_QUEUED {
             self.slot.queued.fetch_sub(1, Ordering::SeqCst);
+            return Err(QueueFull);
+        }
+        let release = |handle: &Self| {
+            if counted {
+                handle.slot.queued.fetch_sub(1, Ordering::SeqCst);
+            }
+        };
+        let shared = !close;
+        if shared && self.link.shared_queued.fetch_add(1, Ordering::SeqCst) >= TERMINAL_QUEUE {
+            self.link.shared_queued.fetch_sub(1, Ordering::SeqCst);
+            release(self);
             return Err(QueueFull);
         }
         let queued = Queued {
             frame: ServerFrame { body: Some(body) },
             counted: counted.then(|| Arc::clone(&self.slot)),
+            shared,
         };
         // `try_send`: never a wait (the callers are the relay task, but a stuck queue must end the session, not park it).
         self.link.queue.try_send(queued).map_err(|_| {
-            if counted {
-                self.slot.queued.fetch_sub(1, Ordering::SeqCst);
+            release(self);
+            if shared {
+                self.link.shared_queued.fetch_sub(1, Ordering::SeqCst);
             }
             QueueFull
         })
@@ -734,6 +767,7 @@ impl SessionHandle {
                 rows,
             }),
             true,
+            false,
         )
     }
 
@@ -746,6 +780,7 @@ impl SessionHandle {
                 data,
             }),
             true,
+            false,
         )
     }
 
@@ -759,11 +794,14 @@ impl SessionHandle {
                 rows,
             }),
             true,
+            false,
         )
     }
 
-    /// Credit (the `ack` of the browser gives it back, at most 50 a second) and the sign of life: small frames the
-    /// session earns, so they are not counted against its share of the queue; a stuck queue still ends the session.
+    /// Credit (the `ack` of the browser gives it back, at most 50 a second) and the sign of life: small frames the session
+    /// earns, so they are not counted against its own share (a burst of legitimate `ack`s must not end it), but they take a
+    /// place of the shared part like the rest: with a stuck pump they can never use the reserve of the closes. A stuck queue
+    /// ends the session.
     pub fn send_credit(&self, credit_bytes: u32) -> Result<(), QueueFull> {
         let (session_id, organization_id) = self.ids();
         self.enqueue(
@@ -773,10 +811,12 @@ impl SessionHandle {
                 credit_bytes,
             }),
             false,
+            false,
         )
     }
 
-    /// Best effort and never counted: a session that is ending must be able to tell the AGENT.
+    /// Best effort, in no share: it uses the slot the queue reserves for it (the shared part never takes it), so a session
+    /// that is ending can always tell the AGENT (one close per session).
     pub fn send_close(&self, reason: CloseReason) {
         let (session_id, organization_id) = self.ids();
         let _ = self.enqueue(
@@ -786,6 +826,7 @@ impl SessionHandle {
                 reason: reason.as_str().to_owned(),
             }),
             false,
+            true,
         );
     }
 }
@@ -847,19 +888,21 @@ impl AgentLinks {
         negotiated_minor: u32,
         outbound: Outbound,
     ) -> LinkGuard {
-        let (queue, receiver) = mpsc::channel(TERMINAL_QUEUE);
+        let (queue, receiver) = mpsc::channel(QUEUE_CAPACITY);
         let (stop, stopped) = watch::channel(false);
+        let shared_queued = Arc::new(AtomicUsize::new(0));
         let link = Arc::new(AgentLink {
             agent: agent.to_vec(),
             epoch,
             minor: negotiated_minor,
             queue,
+            shared_queued: Arc::clone(&shared_queued),
             slots: Mutex::new(HashMap::new()),
             stop,
             ignored: AtomicU64::new(0),
             violations: AtomicU64::new(0),
         });
-        tokio::spawn(pump(receiver, outbound, stopped));
+        tokio::spawn(pump(receiver, outbound, stopped, shared_queued));
         let replaced = self
             .links
             .lock()
@@ -1042,6 +1085,7 @@ async fn pump(
     mut queue: mpsc::Receiver<Queued>,
     outbound: Outbound,
     mut stopped: watch::Receiver<bool>,
+    shared_queued: Arc<AtomicUsize>,
 ) {
     loop {
         let item = tokio::select! {
@@ -1061,6 +1105,9 @@ async fn pump(
         }
         if let Some(slot) = item.counted {
             slot.queued.fetch_sub(1, Ordering::SeqCst);
+        }
+        if item.shared {
+            shared_queued.fetch_sub(1, Ordering::SeqCst);
         }
     }
 }
@@ -1238,8 +1285,10 @@ pub async fn serve_browser<S: SessionStore>(
     let _ = tx.try_send(opening_frame());
 
     let outcome = open_and_relay(&store, &limits, links, recording_key, &grant, &mut rx, &tx).await;
-    // The browser is told, then the connection closes (dropping the sender), then the database is told.
-    let _ = tx.try_send(end_frame(outcome.reason));
+    // The browser is told, then the connection closes (dropping the sender), then the database is told. The channel may be
+    // full (a browser that stopped reading: the held output is still in it): the code waits a moment for room instead of
+    // being lost, but never for long (the browser may be gone).
+    let _ = timeout(END_WAIT, tx.send(end_frame(outcome.reason))).await;
     drop(tx);
     // A session that never opened and was ended by a person or by the SERVER stopping is `closed` (the state machine
     // allows `connecting -> closed`); the AGENT, the authorization or the limits refusing it is `refused`.
@@ -1448,6 +1497,10 @@ struct Relay<'a, S> {
     bytes_in: u64,
     bytes_out: u64,
     full_since: Option<Instant>,
+    /// The output frame that did not fit in the channel toward the browser: held (the AGENT is not read meanwhile) until
+    /// the transport takes it. The credit window bounds what the AGENT can pile up behind it; `slow_consumer` ends the
+    /// session when that window stays full without an `ack` (never this channel).
+    stalled: Option<ToClient>,
     idle_warned: bool,
     input_credit: u64,
     input_bucket: Bucket,
@@ -1479,6 +1532,7 @@ impl<'a, S: SessionStore> Relay<'a, S> {
             bytes_in: 0,
             bytes_out: 0,
             full_since: None,
+            stalled: None,
             idle_warned: false,
             input_credit: WINDOW,
             input_bucket: Bucket::new(limits.input_rate, limits.input_burst),
@@ -1502,9 +1556,19 @@ impl<'a, S: SessionStore> Relay<'a, S> {
             let step = tokio::select! {
                 biased;
                 _ = handle.slot.wake.notified() => slot_stop(&handle.slot).map(|reason| (reason, false)),
-                event = handle.events.recv() => match event {
+                event = handle.events.recv(), if self.stalled.is_none() => match event {
                     Some(event) => self.on_agent(handle, event, tx).await,
                     None => Some((CloseReason::AgentLost, false)),
+                },
+                // The channel toward the browser had no room: this arm waits for it and hands the held frame over.
+                room = tx.reserve(), if self.stalled.is_some() => match room {
+                    Ok(room) => {
+                        if let Some(frame) = self.stalled.take() {
+                            room.send(frame);
+                        }
+                        None
+                    }
+                    Err(_) => Some((CloseReason::UserClosed, false)),
                 },
                 frame = rx.recv() => match frame {
                     Some(frame) => self.on_client(handle, frame).await.map(|reason| (reason, false)),
@@ -1591,8 +1655,13 @@ impl<'a, S: SessionStore> Relay<'a, S> {
                     }
                 }
                 self.forwarded = self.forwarded.saturating_add(size);
-                if tx.try_send(ToClient::Binary(data)).is_err() {
-                    return Some((CloseReason::SlowConsumer, false));
+                match tx.try_send(ToClient::Binary(data)) {
+                    Ok(()) => {}
+                    // No room toward the browser right now: hold the frame (review M-5), never end the session for it.
+                    Err(mpsc::error::TrySendError::Full(frame)) => self.stalled = Some(frame),
+                    Err(mpsc::error::TrySendError::Closed(_)) => {
+                        return Some((CloseReason::UserClosed, false));
+                    }
                 }
                 if handle.slot.outstanding.load(Ordering::SeqCst) >= WINDOW
                     && self.full_since.is_none()
@@ -1730,6 +1799,10 @@ impl<'a, S: SessionStore> Relay<'a, S> {
         if !self.idle_warned && idle.saturating_sub(idle_for) <= self.limits.idle_warning {
             self.idle_warned = true;
             let _ = tx.try_send(idle_notice(idle.saturating_sub(idle_for).as_secs()));
+        }
+        // A window the AGENT filled while a frame is held (not forwarded yet) is full all the same.
+        if self.full_since.is_none() && handle.slot.outstanding.load(Ordering::SeqCst) >= WINDOW {
+            self.full_since = Some(now);
         }
         // A full window with no `ack` for this long: the browser does not consume.
         if let Some(since) = self.full_since

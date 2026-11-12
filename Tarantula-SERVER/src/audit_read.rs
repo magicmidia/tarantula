@@ -117,10 +117,14 @@ const DETAIL_KEYS: &[&str] = &[
     "collections",
     // *.listed
     "count",
+    // terminal_read_credentials.updated (the profile ids, never a secret)
+    "credential_ids",
     // auth.session_revoked
     "current",
     // change.resolved
     "decision",
+    // terminal_read_credentials.updated (unix seconds of the declaration)
+    "declared_at",
     // asset.purged
     "deleted_at_unix_seconds",
     // notification_delivery.*

@@ -31,8 +31,10 @@ use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::json;
 use sqlx::{Postgres, Transaction};
 use tarantula_contracts::{
+    agent_session::{TerminalAuthorization, TerminalAuthorizationBody},
     change::{ChangeResult, Outcome, TimeProof},
     operation_package::KEY_ID_LEN,
+    terminal,
     write_authorization::{
         MAX_APPROVED_HOST_KEYS, TRIGGER_DELIVERED_CHANGE, WriteAuthorizationBody, action_digest,
         signing_input,
@@ -57,14 +59,19 @@ pub struct WriteSigner {
 }
 
 impl WriteSigner {
-    /// 05-T7: the terminal authorization is signed by the SAME key under ITS OWN domain label (the caller builds the
-    /// signing input with `tarantula_contracts::terminal::signing_input`); no key is created or kept by the terminal.
-    pub(crate) fn sign(&self, message: &[u8]) -> Vec<u8> {
-        self.signer.sign(message)
-    }
-
-    pub(crate) fn key_id(&self) -> [u8; KEY_ID_LEN] {
-        self.key_id
+    /// 05-T7: the envelope of a terminal authorization: the body, and its signature by the SAME key under the domain
+    /// label of the terminal (`tarantula/terminal-authorization/signature/v1\0`, applied HERE by
+    /// `terminal::signing_input`). The label is internal on purpose: the signer exposes no way to sign arbitrary bytes, so
+    /// no other caller can produce an envelope under another label (a package, a bundle) or sign a body it assembled
+    /// itself; the terminal passes the body it built from the immutable row of the database. No key is created or kept.
+    pub(crate) fn sign_terminal(&self, body: &TerminalAuthorizationBody) -> TerminalAuthorization {
+        let bytes = terminal::encode_body(body);
+        let signature = self.signer.sign(&terminal::signing_input(&bytes));
+        TerminalAuthorization {
+            body: bytes,
+            signature,
+            key_id: self.key_id.to_vec(),
+        }
     }
 }
 

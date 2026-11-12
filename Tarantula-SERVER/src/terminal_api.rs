@@ -37,9 +37,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::{PgPool, Postgres, Transaction};
 use tarantula_contracts::{
-    agent_session::{
-        TerminalAuthorization, TerminalAuthorizationBody, TerminalMode, TerminalTransport,
-    },
+    agent_session::{TerminalAuthorizationBody, TerminalMode, TerminalTransport},
     terminal as wire,
 };
 use tarantula_device_model::hex;
@@ -75,18 +73,40 @@ pub struct TerminalState {
     pub gate: Arc<UnauthGate>,
     pub recording_key: Option<Arc<RecordingKey>>,
     pub links: AgentLinks,
+    /// The public URL of the installation for the `Origin` of the WebSocket, in memory with a short life (M-4).
+    pub public_url: Arc<crate::terminal_ws::PublicUrlCache>,
+}
+
+impl TerminalState {
+    /// What `main.rs` builds at start: `TARANTULA_RECORDING_KEY` absent leaves the recording off, but SET AND INVALID is an
+    /// error (a typo in the key must not look like "recording not configured"). `Default` below is for `AppState::new`
+    /// (tests and the code that does not wire the terminal): there an invalid value is reported on the error log and the
+    /// recording stays off.
+    pub fn from_env() -> Result<Self, crate::terminal_recording::RecordingError> {
+        Ok(Self::with_recording_key(
+            RecordingKey::from_env()?.map(Arc::new),
+        ))
+    }
+
+    fn with_recording_key(recording_key: Option<Arc<RecordingKey>>) -> Self {
+        Self {
+            limits: Limits::default(),
+            gate: UnauthGate::production(),
+            recording_key,
+            links: crate::terminal::links().clone(),
+            public_url: Arc::new(crate::terminal_ws::PublicUrlCache::production()),
+        }
+    }
 }
 
 impl Default for TerminalState {
     fn default() -> Self {
-        Self {
-            limits: Limits::default(),
-            gate: UnauthGate::production(),
-            // `TARANTULA_RECORDING_KEY` (64 hex): absent, a recording cannot be turned on; invalid is read as absent
-            // (the doctor of the installation is where a bad value is reported).
-            recording_key: RecordingKey::from_env().ok().flatten().map(Arc::new),
-            links: crate::terminal::links().clone(),
-        }
+        Self::from_env().unwrap_or_else(|_| {
+            eprintln!(
+                "ERROR TARANTULA_RECORDING_KEY is set but is not 64 hexadecimal characters (or is all zeros): terminal recording stays OFF; fix the value (main.rs refuses to start with it)"
+            );
+            Self::with_recording_key(None)
+        })
     }
 }
 
@@ -673,7 +693,7 @@ async fn create_session(
     .bind(&grant)
     .bind(i32::try_from(cols).unwrap_or(80))
     .bind(i32::try_from(rows).unwrap_or(24))
-    .bind(state.terminal.recording_key.is_some())
+    .bind(state.terminal.recording_key.as_ref().map(|key| key.key_id()))
     .fetch_one(&mut *opened.transaction)
     .await;
     let (_credential, idle, max, recording, expires) = match created {
@@ -1152,6 +1172,17 @@ async fn download_recording(
         .recording_key
         .clone()
         .ok_or_else(recording_unavailable)?;
+    // The key the session was recorded with (rotation: a recording that no longer opens says which key it needs).
+    let recorded_with: Option<String> = sqlx::query_scalar(
+        "SELECT recording_key_id FROM tarantula.terminal_sessions WHERE organization_id=$1 AND id=$2",
+    )
+    .bind(&organization_id)
+    .bind(session.as_slice())
+    .fetch_optional(&mut *opened.transaction)
+    .await
+    .map_err(unavailable)?
+    .flatten();
+    let current_key = key.key_id();
     // The reading is audited BEFORE the first byte leaves (the commit below), as the reading of a sensitive thing.
     opened
         .audit(
@@ -1174,6 +1205,8 @@ async fn download_recording(
             .send(Ok(Bytes::from(crate::terminal_recording::export_header(
                 &organization,
                 &session,
+                recorded_with.as_deref(),
+                &current_key,
             ))))
             .await
             .is_err()
@@ -1632,6 +1665,12 @@ async fn put_credentials(
     }
     let (rows, revision) =
         credentials_of(&mut opened.transaction, &organization_id, &asset_id).await?;
+    // The instant of this declaration (an empty list is a declaration too: "no read credential"), in seconds.
+    let declared_at = rows
+        .iter()
+        .map(|row| row.5 / 1_000_000)
+        .max()
+        .unwrap_or_else(|| state.now());
     let body = credentials_json(&rows, revision);
     save(
         &mut opened,
@@ -1647,7 +1686,10 @@ async fn put_credentials(
         .audit(
             &organization_id,
             "terminal_read_credentials.updated",
-            json!({"asset_id": asset_id, "count": rows.len(), "totp_used": true, "revision": revision}),
+            json!({
+                "asset_id": asset_id, "count": rows.len(), "credential_ids": input.credential_ids,
+                "declared_at": declared_at, "totp_used": true, "revision": revision,
+            }),
         )
         .await?;
     opened.commit().await?;
@@ -1818,7 +1860,7 @@ impl SessionStore for PgStore {
             })
         })()
         .ok_or(StoreError)?;
-        Ok(Prepared::Ready(seal_terminal(signer, &body)))
+        Ok(Prepared::Ready(signer.sign_terminal(&body)))
     }
 
     async fn check(
@@ -1895,22 +1937,6 @@ impl SessionStore for PgStore {
             .await
             .map_err(|_| StoreError)?;
         tx.commit().await.map_err(|_| StoreError)
-    }
-}
-
-/// The envelope: the body, and the signature of the SAME key that signs the packages under the domain label of the
-/// terminal (`tarantula/terminal-authorization/signature/v1\0`): a package or a `WriteAuthorization` signature never
-/// holds as this one.
-pub(crate) fn seal_terminal(
-    signer: &crate::write_authorizations::WriteSigner,
-    body: &TerminalAuthorizationBody,
-) -> TerminalAuthorization {
-    let bytes = wire::encode_body(body);
-    let signature = signer.sign(&wire::signing_input(&bytes));
-    TerminalAuthorization {
-        body: bytes,
-        signature,
-        key_id: signer.key_id().to_vec(),
     }
 }
 

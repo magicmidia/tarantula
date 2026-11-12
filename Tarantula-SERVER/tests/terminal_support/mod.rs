@@ -22,6 +22,7 @@ use tarantula_server::{
     },
     terminal_api::{PgStore, TerminalState},
     terminal_recording::RecordingKey,
+    terminal_ws::PublicUrlCache,
     write_authorizations::WriteSigner,
 };
 use tokio::{sync::mpsc, task::JoinHandle};
@@ -316,6 +317,8 @@ pub fn terminal_state(limits: Limits, recording: bool) -> TerminalState {
         gate: UnauthGate::new(64, 8),
         recording_key: recording.then(recording_key),
         links: links().clone(),
+        // Life of zero: every handshake reads the public URL again (the suites change it between requests).
+        public_url: Arc::new(PublicUrlCache::new(Duration::ZERO)),
     }
 }
 

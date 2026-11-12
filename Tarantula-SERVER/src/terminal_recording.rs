@@ -16,6 +16,7 @@
 use ring::{
     aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey},
     hkdf::{HKDF_SHA256, Salt},
+    hmac,
 };
 use tarantula_device_model::hex;
 use zeroize::Zeroizing;
@@ -25,6 +26,7 @@ pub const CHUNK_BYTES: usize = 32 * 1024;
 pub const MAX_STORED_BYTES: u64 = 64 * 1024 * 1024;
 const INFO_LABEL: &[u8] = b"tarantula/terminal-recording/v1";
 const SALT_LABEL: &[u8] = b"tarantula/terminal-recording/hkdf-salt/v1";
+const KEY_ID_LABEL: &[u8] = b"tarantula/terminal-recording/key-id/v1";
 /// The format of the download (one JSON object per line).
 pub const EXPORT_FORMAT: &str = "tarantula.terminal-recording/v1";
 
@@ -75,11 +77,29 @@ impl RecordingKey {
 
     /// `TARANTULA_RECORDING_KEY`: `Ok(None)` when absent (recording stays off); set and invalid is an error.
     pub fn from_env() -> Result<Option<Self>, RecordingError> {
-        match std::env::var("TARANTULA_RECORDING_KEY") {
+        Self::from_setting(std::env::var("TARANTULA_RECORDING_KEY"))
+    }
+
+    /// The decision of [`from_env`](Self::from_env) over the value read: ABSENT is the only way to "no recording"; a value
+    /// that is there and is not a usable key (typo, wrong length, zeros, not UTF-8) is an error, never read as absent.
+    pub fn from_setting(
+        setting: Result<String, std::env::VarError>,
+    ) -> Result<Option<Self>, RecordingError> {
+        match setting {
             Ok(value) => Self::from_hex(&Zeroizing::new(value)).map(Some),
             Err(std::env::VarError::NotPresent) => Ok(None),
             Err(_) => Err(RecordingError::BadKey),
         }
+    }
+
+    /// The identifier of this master key (16 hexadecimal characters): the HMAC of a fixed label under the key, cut to 8
+    /// bytes. It says WHICH key recorded a session (rotation) and reveals nothing of the key; it is stored with the session.
+    pub fn key_id(&self) -> String {
+        let mac = hmac::sign(
+            &hmac::Key::new(hmac::HMAC_SHA256, self.0.as_ref()),
+            KEY_ID_LABEL,
+        );
+        hex(&mac.as_ref()[..8])
     }
 
     /// The subkey of ONE session of ONE organization (HKDF-SHA256; `info` is the label, the organization and the
@@ -261,12 +281,23 @@ impl RecordingWriter {
     }
 }
 
-/// The first line of the download.
-pub fn export_header(organization_id: &str, session: &[u8; 16]) -> String {
+/// The first line of the download. `recorded_with` is the key id stored with the session (`None`: the session predates
+/// it) and `current` the id of the key this installation holds now: when they differ the recording was made with another
+/// key (rotation) and will not open with this one; the header says so instead of leaving a bare error.
+pub fn export_header(
+    organization_id: &str,
+    session: &[u8; 16],
+    recorded_with: Option<&str>,
+    current: &str,
+) -> String {
+    let rotated = recorded_with.is_some_and(|recorded| recorded != current);
     format!(
-        "{{\"format\":\"{EXPORT_FORMAT}\",\"organization_id\":{},\"session_id\":\"{}\"}}\n",
+        "{{\"format\":\"{EXPORT_FORMAT}\",\"organization_id\":{},\"session_id\":\"{}\",\"key_id\":{},\"key_rotated\":{rotated}}}\n",
         serde_json::Value::String(organization_id.to_owned()),
-        hex(session)
+        hex(session),
+        recorded_with.map_or(serde_json::Value::Null, |id| serde_json::Value::String(
+            id.to_owned()
+        )),
     )
 }
 
@@ -382,6 +413,51 @@ mod tests {
         // A writer that resumes starts where the database says, never at an index already stored.
         let mut resumed = RecordingWriter::new(&master(), "org", &[9; 16], 3, 100).unwrap();
         assert_eq!(resumed.finish().unwrap().index, 3);
+    }
+
+    #[test]
+    fn a_key_that_is_set_and_unusable_is_an_error_only_absent_means_no_recording() {
+        use std::{env::VarError, ffi::OsString};
+        assert!(matches!(
+            RecordingKey::from_setting(Err(VarError::NotPresent)),
+            Ok(None)
+        ));
+        assert!(matches!(
+            RecordingKey::from_setting(Ok("ab".repeat(32))),
+            Ok(Some(_))
+        ));
+        for bad in [
+            Ok(String::new()),
+            Ok("ab".repeat(31)),
+            Ok("zz".repeat(32)),
+            Ok("00".repeat(32)),
+            Err(VarError::NotUnicode(OsString::from("x"))),
+        ] {
+            assert_eq!(
+                RecordingKey::from_setting(bad).err(),
+                Some(RecordingError::BadKey)
+            );
+        }
+    }
+
+    #[test]
+    fn the_key_id_names_the_key_without_revealing_it() {
+        let id = master().key_id();
+        assert_eq!(id.len(), 16);
+        assert!(id.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert_eq!(id, master().key_id(), "stable for the same key");
+        assert_ne!(
+            id,
+            RecordingKey::from_bytes([8; 32]).key_id(),
+            "another key, another id"
+        );
+        assert!(!id.contains("0707"), "not the bytes of the key");
+        // The header names the key and flags a rotation (and only a rotation).
+        let header = |recorded: Option<&str>| export_header("org", &[1; 16], recorded, &id);
+        assert!(header(Some(&id)).contains("\"key_rotated\":false"));
+        assert!(header(Some("0000000000000000")).contains("\"key_rotated\":true"));
+        assert!(header(None).contains("\"key_id\":null"));
+        assert!(header(Some(&id)).contains(&format!("\"key_id\":\"{id}\"")));
     }
 
     #[test]
