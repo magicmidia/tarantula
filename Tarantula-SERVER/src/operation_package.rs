@@ -37,9 +37,11 @@ use tarantula_contracts::{
         AssetAssignment, CredentialReference, DiscoveryScopeEntry, ExpirationPolicy, HostKeyEntry,
         OperationPackage, OperationPackageBody, PackageAck, StatusScheduleAssignment,
     },
+    job_kind::terminal_supported,
     operation_package::{
         AGENT_ID_LEN, KEY_ID_LEN, MAX_ASSETS, MAX_BODY_BYTES, MAX_CREDENTIAL_REFERENCES,
-        MAX_HOST_KEYS, MAX_STATUS_SCHEDULES, codec::encode_body, signing_input,
+        MAX_HOST_KEYS, MAX_STATUS_SCHEDULES, MAX_TERMINAL_READ_CREDENTIALS, codec::encode_body,
+        signing_input,
     },
 };
 
@@ -138,7 +140,8 @@ impl OperationPackages {
 
     /// The package of one organization for the AGENT of the current session, or `None` when the
     /// database refuses (inactive identity, old session, inactive binding or organization).
-    /// `held_revision` is what the AGENT says it holds (0: nothing).
+    /// `held_revision` is what the AGENT says it holds (0: nothing). For an AGENT that speaks the newest minor
+    /// (what the suites of the packages assume); the sessions use [`Self::package_for_minor`].
     pub async fn package_for(
         &self,
         database: &PgPool,
@@ -146,6 +149,29 @@ impl OperationPackages {
         session_epoch: i64,
         organization_id: &str,
         held_revision: u64,
+    ) -> Result<Option<IssuedPackage>, PackageError> {
+        self.package_for_minor(
+            database,
+            agent_instance_id,
+            session_epoch,
+            organization_id,
+            held_revision,
+            tarantula_contracts::job_kind::LATEST_MINOR,
+        )
+        .await
+    }
+
+    /// `negotiated_minor` is what the session negotiated: the read-only credentials of the terminal (field 24) go only
+    /// to an AGENT that speaks the terminal (05-T8, TAG2): one that does not use them is not made to carry them, nor to
+    /// refuse a package because of them.
+    pub async fn package_for_minor(
+        &self,
+        database: &PgPool,
+        agent_instance_id: &[u8],
+        session_epoch: i64,
+        organization_id: &str,
+        held_revision: u64,
+        negotiated_minor: u32,
     ) -> Result<Option<IssuedPackage>, PackageError> {
         let agent: &[u8; AGENT_ID_LEN] = agent_instance_id
             .try_into()
@@ -197,18 +223,24 @@ impl OperationPackages {
                 asset.management_address.clone_from(address);
             }
         }
-        // 05-T8: the READ-ONLY credentials of the terminal of the assets this AGENT serves (`LIMIT 1501` in the routine:
-        // one over the ceiling of `check_ond05_sections`, which then refuses the whole package, visible and audited).
-        let terminal: Vec<(String, String, i32, i64, i64)> = sqlx::query_as(
-            "SELECT asset_id,credential_id,priority,secret_revision,expires_at_unix FROM tarantula.terminal_package_credentials($1,$2,$3,$4)",
-        )
-        .bind(agent.as_slice())
-        .bind(session_epoch)
-        .bind(organization_id)
-        .bind(&asset_ids)
-        .fetch_all(&mut *transaction)
-        .await
-        .map_err(unavailable)?;
+        // 05-T8: the READ-ONLY credentials of the terminal of the assets this AGENT serves, only for an AGENT that
+        // negotiated the terminal (`LIMIT 10001` in the routine: one over the item ceiling, so the excess is SEEN; what
+        // does not fit is left out of the package by `into_body`, visible and audited, never the package itself).
+        let terminal: Vec<(String, String, i32, i64, i64)> = if terminal_supported(negotiated_minor)
+        {
+            sqlx::query_as(
+                "SELECT asset_id,credential_id,priority,secret_revision,expires_at_unix FROM tarantula.terminal_package_credentials($1,$2,$3,$4)",
+            )
+            .bind(agent.as_slice())
+            .bind(session_epoch)
+            .bind(organization_id)
+            .bind(&asset_ids)
+            .fetch_all(&mut *transaction)
+            .await
+            .map_err(unavailable)?
+        } else {
+            Vec::new()
+        };
         snapshot.terminal_read_credentials = terminal
             .into_iter()
             .map(
@@ -322,7 +354,39 @@ impl OperationPackages {
                     )
                 });
                 let body = match sized {
-                    Ok(Built { bytes, withheld }) => {
+                    Ok(Built {
+                        bytes,
+                        withheld,
+                        terminal_withheld,
+                    }) => {
+                        // 05-T8 (TAG2): part of the terminal references did not fit (the item ceiling or the bytes the
+                        // other sections leave) and went out of the package; the rest, the collection included, is
+                        // issued. Seen once per revision (audit and log): the terminal is unavailable for those assets.
+                        if let Some(cut) = terminal_withheld {
+                            let first: bool = sqlx::query_scalar(
+                                "SELECT tarantula.record_operation_package_terminal_withheld($1,$2,$3,$4,$5,$6,$7,$8)",
+                            )
+                            .bind(agent.as_slice())
+                            .bind(session_epoch)
+                            .bind(organization_id)
+                            .bind(i64::try_from(revision).map_err(|_| PackageError::Unavailable)?)
+                            .bind(cut.reason)
+                            .bind(i32::try_from(cut.listed).unwrap_or(i32::MAX))
+                            .bind(i32::try_from(cut.kept).unwrap_or(i32::MAX))
+                            .bind(i64::try_from(cut.body_bytes).unwrap_or(i64::MAX))
+                            .fetch_one(&mut *transaction)
+                            .await
+                            .map_err(unavailable)?;
+                            if first {
+                                eprintln!(
+                                    "operation package: terminal read credentials withheld (ceiling: {}, {} of {} kept) agent={} organization={organization_id} revision={revision}",
+                                    cut.reason,
+                                    cut.kept,
+                                    cut.listed,
+                                    hex(agent)
+                                );
+                            }
+                        }
                         // 03-T14: the schedule sections did not fit and were left out (fail closed, only
                         // them): the rest of the package is issued, and the condition is seen once per
                         // revision (audit and log), so the administrator learns why no schedule reaches
@@ -617,6 +681,19 @@ impl Snapshot {
         )>,
     ) -> Result<Built, SizeError> {
         let invalid = |_| SizeError::Other(PackageError::Unavailable);
+        let terminal = self
+            .terminal_read_credentials
+            .into_iter()
+            .map(|credential| {
+                Ok(CredentialReference {
+                    asset_id: credential.asset_id,
+                    credential_id: credential.credential_id,
+                    priority: u32::try_from(credential.priority).map_err(invalid)?,
+                    secret_revision: u64::try_from(credential.secret_revision).map_err(invalid)?,
+                    expires_at_unix_seconds: credential.expires_at_unix_seconds,
+                })
+            })
+            .collect::<Result<Vec<_>, SizeError>>()?;
         let mut withheld = None;
         let sections = match schedule_sections {
             Some((documents, models)) => match documents.into_sections(&models) {
@@ -723,22 +800,10 @@ impl Snapshot {
                 .map(|sections| sections.models.clone())
                 .unwrap_or_default(),
             schedule_zones: sections.map(|sections| sections.zones).unwrap_or_default(),
-            // 05-T2 fills the discovery scopes; 05-T8 the read-only credentials of the terminal (05-T7).
+            // 05-T2 fills the discovery scopes. The read-only credentials of the terminal (05-T8) come LAST, with
+            // what is left of the bytes: they never take the room of the collection.
             discovery_scopes: self.discovery_scopes,
-            terminal_read_credentials: self
-                .terminal_read_credentials
-                .into_iter()
-                .map(|credential| {
-                    Ok(CredentialReference {
-                        asset_id: credential.asset_id,
-                        credential_id: credential.credential_id,
-                        priority: u32::try_from(credential.priority).map_err(invalid)?,
-                        secret_revision: u64::try_from(credential.secret_revision)
-                            .map_err(invalid)?,
-                        expires_at_unix_seconds: credential.expires_at_unix_seconds,
-                    })
-                })
-                .collect::<Result<Vec<_>, SizeError>>()?,
+            terminal_read_credentials: Vec::new(),
         };
         // `check_ond05_sections` is the AGENT's own check too, and the contract is "a section that fails it refuses
         // the whole package: nothing is cut in silence". A scope that fails it cannot exist (the database holds the
@@ -768,8 +833,63 @@ impl Snapshot {
                 body_bytes: bytes.len(),
             });
         }
-        Ok(Built { bytes, withheld })
+        let terminal_withheld = fit_terminal(&mut body, terminal);
+        if terminal_withheld.is_some() || !body.terminal_read_credentials.is_empty() {
+            bytes = encode_body(&body);
+        }
+        if bytes.len() > MAX_BODY_BYTES {
+            return Err(SizeError::TooLarge {
+                kind: "bytes",
+                body_bytes: bytes.len(),
+            });
+        }
+        Ok(Built {
+            bytes,
+            withheld,
+            terminal_withheld,
+        })
     }
+}
+
+/// What was left out of the terminal references of a package (05-T8, TAG2).
+#[derive(Debug, PartialEq, Eq)]
+struct TerminalCut {
+    /// `items`: over the item ceiling. `bytes`: over what the other sections leave of `MAX_BODY_BYTES`.
+    reason: &'static str,
+    /// Rows the database listed (the routine returns one over the item ceiling).
+    listed: usize,
+    kept: usize,
+    /// The size of the body the rest of the package has WITHOUT the terminal references.
+    body_bytes: usize,
+}
+
+/// Puts into `body` as many of `references` (in the order the database sorted them: by asset) as the item ceiling and the
+/// bytes left allow; the excess is LEFT OUT, never the package. `None`: all of them fit.
+fn fit_terminal(
+    body: &mut OperationPackageBody,
+    references: Vec<CredentialReference>,
+) -> Option<TerminalCut> {
+    let listed = references.len();
+    let without = encode_body(body).len();
+    let allowed = listed.min(MAX_TERMINAL_READ_CREDENTIALS);
+    // The largest prefix that fits (the size grows with every reference: a binary search over exact sizes).
+    let (mut low, mut high) = (0_usize, allowed);
+    while low < high {
+        let middle = (low + high).div_ceil(2);
+        body.terminal_read_credentials = references[..middle].to_vec();
+        if encode_body(body).len() <= MAX_BODY_BYTES {
+            low = middle;
+        } else {
+            high = middle - 1;
+        }
+    }
+    body.terminal_read_credentials = references[..low].to_vec();
+    (low < listed).then_some(TerminalCut {
+        reason: if low < allowed { "bytes" } else { "items" },
+        listed,
+        kept: low,
+        body_bytes: without,
+    })
 }
 
 /// A serialized body and, when the schedule sections had to be left out, which ceiling broke.
@@ -777,6 +897,7 @@ impl Snapshot {
 struct Built {
     bytes: Vec<u8>,
     withheld: Option<schedules::Overflow>,
+    terminal_withheld: Option<TerminalCut>,
 }
 
 #[cfg(test)]
@@ -1009,5 +1130,109 @@ mod tests {
             .expect("decode");
         assert!(body.collection_schedules.is_empty());
         assert_eq!(body.assets.len(), 1, "the rest of the package is there");
+    }
+
+    // ---- 05-T8 (TAG2): the terminal references never take the room of the package or of the collection ----
+
+    fn terminal_references(count: usize, id: &str) -> Vec<SnapshotCredential> {
+        (0..count)
+            .map(|index| SnapshotCredential {
+                asset_id: id.to_owned(),
+                credential_id: format!("{index:04}{id}")[..id.len()].to_owned(),
+                priority: 1 + i32::from(index % 2 == 1),
+                secret_revision: 1,
+                expires_at_unix_seconds: 1_900_000_000,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_normal_configuration_of_read_credentials_goes_in_whole_above_the_old_ceiling_of_1500() {
+        // 751 assets x 2 credentials = 1 502 references: the configuration that used to refuse the WHOLE package.
+        let id = "0b0e7a52-6c1f-4d3e-9a47-2f8c5d1b7e90";
+        let mut snapshot = snapshot("organization");
+        snapshot.terminal_read_credentials = terminal_references(1_502, id);
+        let agent = [7_u8; AGENT_ID_LEN];
+        let built = snapshot
+            .into_body(&agent, "org-a", 1, 100, 200, None)
+            .expect("the package is issued");
+        assert!(built.terminal_withheld.is_none());
+        let body = tarantula_contracts::operation_package::codec::decode_body(&built.bytes)
+            .expect("decode");
+        assert_eq!(body.terminal_read_credentials.len(), 1_502);
+    }
+
+    #[test]
+    fn the_read_credentials_over_the_item_ceiling_stay_out_and_the_package_is_issued() {
+        // The routine returns ONE over the ceiling so that the excess is seen.
+        let id = "0b0e7a52-6c1f-4d3e-9a47-2f8c5d1b7e90";
+        let mut snapshot = snapshot("organization");
+        snapshot.terminal_read_credentials =
+            terminal_references(MAX_TERMINAL_READ_CREDENTIALS + 1, id);
+        let agent = [7_u8; AGENT_ID_LEN];
+        let built = snapshot
+            .into_body(&agent, "org-a", 1, 100, 200, None)
+            .expect("the package is issued");
+        let cut = built.terminal_withheld.expect("the excess is reported");
+        assert_eq!(
+            cut,
+            TerminalCut {
+                reason: "items",
+                listed: MAX_TERMINAL_READ_CREDENTIALS + 1,
+                kept: MAX_TERMINAL_READ_CREDENTIALS,
+                body_bytes: cut.body_bytes,
+            }
+        );
+        let body = tarantula_contracts::operation_package::codec::decode_body(&built.bytes)
+            .expect("decode");
+        assert_eq!(
+            body.terminal_read_credentials.len(),
+            MAX_TERMINAL_READ_CREDENTIALS
+        );
+        assert_eq!(body.assets.len(), 1, "the rest of the package is there");
+    }
+
+    #[test]
+    fn the_read_credentials_that_do_not_fit_in_bytes_stay_out_and_never_cost_the_collection_or_the_package()
+     {
+        // Every OTHER section at its cap with identifiers of the maximum length: the bytes left hold only part of the
+        // 10 000 references of the terminal. The package is issued, with all of the collection and as many references
+        // as fit; the control is the same snapshot with none.
+        let id = "a".repeat(64);
+        let agent = [7_u8; AGENT_ID_LEN];
+        let alone = full_snapshot(&id, MAX_HOST_KEYS)
+            .into_body(&agent, &id, 1, 100, 200, None)
+            .expect("the package without the terminal fits");
+        assert!(alone.terminal_withheld.is_none());
+        let mut full = full_snapshot(&id, MAX_HOST_KEYS);
+        full.terminal_read_credentials = terminal_references(MAX_TERMINAL_READ_CREDENTIALS, &id);
+        let built = full
+            .into_body(&agent, &id, 1, 100, 200, None)
+            .expect("the package is issued with the terminal references that fit");
+        let cut = built.terminal_withheld.expect("some references went out");
+        assert_eq!(cut.reason, "bytes");
+        assert_eq!(cut.listed, MAX_TERMINAL_READ_CREDENTIALS);
+        assert!(cut.kept < cut.listed, "{cut:?}");
+        assert_eq!(cut.body_bytes, alone.bytes.len());
+        assert!(built.bytes.len() <= MAX_BODY_BYTES);
+        let body = tarantula_contracts::operation_package::codec::decode_body(&built.bytes)
+            .expect("decode");
+        assert_eq!(body.terminal_read_credentials.len(), cut.kept);
+        // The collection is untouched.
+        assert_eq!(body.assets.len(), MAX_ASSETS);
+        assert_eq!(body.credentials.len(), MAX_CREDENTIAL_REFERENCES);
+        assert_eq!(body.host_keys.len(), MAX_HOST_KEYS);
+        // And as many as fit: one more would not.
+        let mut one_more = body;
+        one_more
+            .terminal_read_credentials
+            .push(CredentialReference {
+                asset_id: id.clone(),
+                credential_id: id.clone(),
+                priority: 1,
+                secret_revision: 1,
+                expires_at_unix_seconds: 1_900_000_000,
+            });
+        assert!(encode_body(&one_more).len() > MAX_BODY_BYTES);
     }
 }
