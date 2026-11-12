@@ -26,7 +26,7 @@ use serde_json::{Value, json};
 use sqlx::FromRow;
 use tarantula_contracts::{
     cidr::{self, Cidr, CidrError, RangeError},
-    port_check::MAX_PORTS,
+    port_check::{MAX_PORTS, has_duplicate},
 };
 
 use crate::{
@@ -425,6 +425,10 @@ async fn create_check(
     if input.ports.len() > MAX_PORTS {
         return Err(unprocessable("too_many_ports"));
     }
+    // B5: a port asked twice is a malformed request, not a longer list.
+    if has_duplicate(&input.ports) {
+        return Err(Problem::invalid_field("ports", "duplicate_port"));
+    }
     let ports: Vec<i32> = input.ports.iter().map(|port| *port as i32).collect();
 
     // The target and its grant.
@@ -454,7 +458,7 @@ async fn create_check(
                     .unwrap_or_default(),
             };
             // The grant of the ASSET is asked before anything else is said about it (a 403 never confirms an address).
-            require(
+            let held = require(
                 &mut ctx.transaction,
                 &Subject::of(&ctx.identity),
                 Capability::DiscoveryRun,
@@ -480,7 +484,30 @@ async fn create_check(
         .fetch_all(&mut *ctx.transaction)
         .await
         .map_err(|_| Problem::unavailable())?;
-            let Some(scope) = scopes.into_iter().find(|scope| inside(scope, number)) else {
+            // B3: the address is editable, so the scope must not be one of ANOTHER site that this person's grant does
+            // not cover: it has no site, or the site of the asset, or the grant of the person covers it.
+            let grant: Option<(String, Option<String>)> = match &held.grant_id {
+                Some(grant_id) => sqlx::query_as(
+                    "SELECT scope_kind,scope_site_id FROM tarantula.operator_grants WHERE id=$1 AND organization_id=$2",
+                )
+                .bind(grant_id)
+                .bind(&ctx.organization_id)
+                .fetch_optional(&mut *ctx.transaction)
+                .await
+                .map_err(|_| Problem::unavailable())?,
+                None => None,
+            };
+            let reachable = |scope: &ScopeFacts| {
+                scope.site_id.is_none()
+                    || scope.site_id == facts.site_id
+                    || grant.as_ref().is_some_and(|(kind, site)| {
+                        kind == "organization" || (kind == "site" && *site == scope.site_id)
+                    })
+            };
+            let Some(scope) = scopes
+                .into_iter()
+                .find(|scope| inside(scope, number) && reachable(scope))
+            else {
                 return Err(unprocessable("asset_outside_discovery_scope"));
             };
             (scope, ip, Some(facts))
@@ -617,6 +644,8 @@ async fn create_check(
         Some("PTA41") => Problem::not_found(),
         Some("PTA42") | Some("23505") => limit_reached(),
         Some("42501") => unprocessable("target_out_of_scope"),
+        Some("PTA48") => unprocessable("scope_without_tcp"),
+        Some("PTA49") => unprocessable("scope_window_closed"),
         _ => Problem::unavailable(),
     })?;
     let response = json!({

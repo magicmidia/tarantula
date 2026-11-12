@@ -26,13 +26,14 @@ use crate::{
 pub const QUEUE_MINUTES: i64 = 10;
 
 /// Failure codes an AGENT may close a check with (a closed list: anything else is read as `agent_failed`).
-pub const FAILURE_CODES: [&str; 10] = [
+pub const FAILURE_CODES: [&str; 11] = [
     "unknown_kind",
     "kind_not_implemented",
     "agent_out_of_scope",
     "scope_changed",
     "scope_not_in_package",
     "scope_disabled",
+    "window_closed",
     "time_unproven",
     "internal_error",
     "agent_stopped",

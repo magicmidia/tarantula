@@ -51,6 +51,44 @@ mod checks {
         {
             return Err("ports");
         }
+        // B5: a port asked twice is a malformed request (the report names each port once).
+        if has_duplicate(&assignment.ports) {
+            return Err("duplicate_port");
+        }
         Ok(())
+    }
+}
+
+/// Se algum item aparece duas vezes.
+pub fn has_duplicate<T: Ord + Copy>(items: &[T]) -> bool {
+    let mut sorted = items.to_vec();
+    sorted.sort_unstable();
+    sorted.windows(2).any(|pair| pair[0] == pair[1])
+}
+
+#[cfg(all(test, not(feature = "proto-gen")))]
+mod tests {
+    use super::*;
+    use crate::agent_session::PortCheckAssignment;
+
+    fn request(ports: &[u32]) -> PortCheckAssignment {
+        PortCheckAssignment {
+            check_id: "check-1".into(),
+            mode: "scope".into(),
+            scope_id: "scope-1".into(),
+            ip: "10.0.0.5".into(),
+            ports: ports.to_vec(),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn a_port_asked_twice_is_refused_and_distinct_ports_are_not() {
+        assert_eq!(check_assignment(&request(&[22, 80, 443])), Ok(()));
+        assert_eq!(
+            check_assignment(&request(&[22, 80, 22])),
+            Err("duplicate_port")
+        );
+        assert!(has_duplicate(&[3_i64, 1, 3]) && !has_duplicate(&[3_i64, 1, 2]));
     }
 }

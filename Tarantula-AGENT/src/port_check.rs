@@ -6,6 +6,10 @@
 //!
 //! * **`scope`:** the address is inside an `allow` of the scope `scope_id` and outside its `exclude` and the deny
 //!   list.
+//!
+//! The scope also bounds WHEN and HOW (B4): its window is respected (the caller judges `Admitted::window` by proven
+//! time) and `tcp` must be one of its protocols. The ports asked need NOT be in the scope's `tcp_ports` (those are
+//! the ports a discovery probes, not the ones a person may look at).
 //! * **`asset` (H4):** the asset is in the package, its approved `management_address` IS the address of the request
 //!   (never an address the request chose: S4-2) **and** that address is inside the scope the request names (which
 //!   is private by construction: an `allow` outside RFC 1918 and 100.64.0.0/10 refuses the scope) and clear of the
@@ -21,7 +25,7 @@ use std::{
 use futures_util::{StreamExt, stream};
 use serde::Serialize;
 use tarantula_contracts::{
-    agent_session::{DiscoveryScopeEntry, PortCheckAssignment},
+    agent_session::{DiscoveryScopeEntry, DiscoveryWindow, PortCheckAssignment},
     port_check::{MAX_REPORT_BYTES, REPORT_PREFIX, check_assignment},
 };
 use tokio::sync::Semaphore;
@@ -58,6 +62,8 @@ pub struct Admitted {
     pub scope: Scope,
     pub ip: Ipv4Addr,
     pub ports: Vec<u16>,
+    /// The window of the scope, if it has one: the check runs only while it is open (proven time).
+    pub window: Option<DiscoveryWindow>,
 }
 
 /// `entry`: the package's scope with the request's `scope_id` (or none). `approved_address`: for the `asset` form,
@@ -72,6 +78,11 @@ pub fn admit(
     check_assignment(request).map_err(|_| PortRefusal::OutOfScope)?;
     let scope =
         scope_of_package(entry, request.scope_revision, policy).map_err(PortRefusal::Scope)?;
+    // `scope_of_package` returned, so the entry exists; a scope that does not list `tcp` is not a scope for this tool.
+    let entry = entry.ok_or(PortRefusal::OutOfScope)?;
+    if !entry.protocols.iter().any(|name| name == "tcp") {
+        return Err(PortRefusal::OutOfScope);
+    }
     let ip: Ipv4Addr = request.ip.parse().map_err(|_| PortRefusal::OutOfScope)?;
     if request.mode == "asset" {
         // S4-2: the address of this form comes from the package, never from what the request says.
@@ -94,6 +105,7 @@ pub fn admit(
             .iter()
             .filter_map(|port| u16::try_from(*port).ok())
             .collect(),
+        window: entry.window,
     })
 }
 
@@ -329,6 +341,59 @@ mod tests {
         assert_eq!(
             admit(&scope_form("10.0.0.5"), Some(&off), None, &policy).err(),
             Some(PortRefusal::Scope(Refusal::ScopeDisabled))
+        );
+    }
+
+    #[test]
+    fn the_scope_must_list_tcp_but_the_ports_asked_need_not_be_in_its_ports() {
+        let policy = ScopePolicy::production();
+        // Control: the scope lists `tcp` and only port 22; ports 80 and 8443 are not its ports and are accepted.
+        let mut request = scope_form("10.0.0.5");
+        request.ports = vec![22, 80, 8_443];
+        let admitted = admit(&request, Some(&entry()), None, &policy).expect("ports are free");
+        assert_eq!(admitted.ports, [22, 80, 8_443]);
+        assert!(admitted.window.is_none());
+        // A scope for ICMP and SNMP only is not a scope for a TCP check (B4), in both forms.
+        let mut icmp_only = entry();
+        icmp_only.protocols = vec!["icmp".into(), "snmp".into()];
+        assert_eq!(
+            admit(&scope_form("10.0.0.5"), Some(&icmp_only), None, &policy).err(),
+            Some(PortRefusal::OutOfScope)
+        );
+        assert_eq!(
+            admit(
+                &asset_form("10.0.0.5"),
+                Some(&icmp_only),
+                Some("10.0.0.5"),
+                &policy
+            )
+            .err(),
+            Some(PortRefusal::OutOfScope)
+        );
+        // The window of the scope travels with the admission for the caller to judge.
+        let mut windowed = entry();
+        windowed.window = Some(DiscoveryWindow {
+            days_mask: 0x7f,
+            start_minute_utc: 60,
+            end_minute_utc: 120,
+        });
+        assert_eq!(
+            admit(&scope_form("10.0.0.5"), Some(&windowed), None, &policy)
+                .unwrap()
+                .window
+                .map(|window| window.end_minute_utc),
+            Some(120)
+        );
+    }
+
+    #[test]
+    fn a_port_asked_twice_is_refused() {
+        let policy = ScopePolicy::production();
+        let mut request = scope_form("10.0.0.5");
+        request.ports = vec![22, 80, 22];
+        assert_eq!(
+            admit(&request, Some(&entry()), None, &policy).err(),
+            Some(PortRefusal::OutOfScope)
         );
     }
 

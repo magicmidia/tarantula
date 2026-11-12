@@ -489,21 +489,24 @@ const IMPLEMENTED_PROTOCOL_1_5_KINDS: [&str; 3] = [
 pub const UNKNOWN_KIND: &str = "unknown_kind";
 pub const KIND_NOT_IMPLEMENTED: &str = "kind_not_implemented";
 
-/// The protocol minor that carries `neighbors.collect` (05-T0): the SERVER hands it only to an AGENT that negotiated it
-/// (H2), and the AGENT refuses it when the session did not, whatever the SERVER sent.
-pub const NEIGHBORS_MIN_MINOR: u32 = 5;
-
 pub fn kind_refusal(raw: &str, negotiated_minor: u32) -> Option<&'static str> {
-    match job_kind::classify(raw) {
+    refusal_of(
+        job_kind::classify(raw),
+        IMPLEMENTED_PROTOCOL_1_5_KINDS.contains(&raw),
+        negotiated_minor,
+    )
+}
+
+/// The decision of `kind_refusal` over a CLASS: each kind of protocol 1.5 needs the minor of ITS OWN group
+/// (`min_minor` of `job_kind::classify`), not the one of another group (B8).
+fn refusal_of(class: KindClass, implemented: bool, negotiated_minor: u32) -> Option<&'static str> {
+    match class {
         KindClass::Established => None,
-        // H2: every kind of protocol 1.5 needs a session that negotiated 1.5, whatever the SERVER sent.
-        KindClass::Ond05 { .. }
-            if IMPLEMENTED_PROTOCOL_1_5_KINDS.contains(&raw)
-                && negotiated_minor < NEIGHBORS_MIN_MINOR =>
-        {
+        // H2: a kind of protocol 1.5 needs a session that negotiated the minor of its group, whatever the SERVER sent.
+        KindClass::Ond05 { min_minor } if implemented && negotiated_minor < min_minor => {
             Some(KIND_NOT_IMPLEMENTED)
         }
-        KindClass::Ond05 { .. } if IMPLEMENTED_PROTOCOL_1_5_KINDS.contains(&raw) => None,
+        KindClass::Ond05 { .. } if implemented => None,
         KindClass::Ond05 { .. } => Some(KIND_NOT_IMPLEMENTED),
         KindClass::Unknown => Some(UNKNOWN_KIND),
     }

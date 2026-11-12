@@ -890,7 +890,7 @@ pub(crate) async fn finish_job(
     };
     if let Some(summary) = &summary {
         let recorded: bool = sqlx::query_scalar(
-            "SELECT tarantula.discovery_record_summary($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+            "SELECT tarantula.discovery_record_summary($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)",
         )
         .bind(session.agent_id)
         .bind(organization_id)
@@ -901,6 +901,7 @@ pub(crate) async fn finish_job(
         .bind(summary.icmp_unavailable)
         .bind(i32::try_from(summary.refused).unwrap_or(i32::MAX))
         .bind(summary.stopped_reason.as_deref())
+        .bind(i32::try_from(summary.rejected_batches).unwrap_or(i32::MAX))
         .fetch_one(&mut **transaction)
         .await
         .map_err(|_| Reply::Unavailable)?;

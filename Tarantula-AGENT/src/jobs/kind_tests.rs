@@ -279,6 +279,20 @@ fn only_the_vocabulary_runs_and_everything_else_is_refused_with_a_closed_code() 
     }
 }
 
+#[test]
+fn each_kind_of_protocol_1_5_needs_the_minor_of_its_own_group() {
+    // The groups share minor 5 today, so the constants cannot tell them apart; the decision is over a class and a
+    // hypothetical group that rose to 7 while another stayed at 5 shows which number is read.
+    let newer = KindClass::Ond05 { min_minor: 7 };
+    let older = KindClass::Ond05 { min_minor: 5 };
+    assert_eq!(refusal_of(newer, true, 6), Some(KIND_NOT_IMPLEMENTED));
+    assert_eq!(refusal_of(newer, true, 7), None);
+    assert_eq!(refusal_of(older, true, 5), None);
+    assert_eq!(refusal_of(older, true, 4), Some(KIND_NOT_IMPLEMENTED));
+    // A kind of the group this build does not execute is refused at any minor.
+    assert_eq!(refusal_of(older, false, 9), Some(KIND_NOT_IMPLEMENTED));
+}
+
 #[tokio::test]
 async fn neighbors_collect_offered_to_a_session_below_1_5_is_closed_by_name_and_with_1_5_it_goes_on_to_the_checks()
  {

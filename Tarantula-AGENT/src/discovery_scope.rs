@@ -417,12 +417,23 @@ pub enum WindowState {
 }
 
 /// `proven`: the interval `[earliest, latest]` (Unix seconds) the trusted time proves the instant is in, or `None`.
-/// Open only when the WHOLE interval is inside the window. Days: bit 0 Monday ... bit 6 Sunday; minutes of the UTC
-/// day, `start <= minute < end` (the same rule as the SERVER's `discovery_dispatch_candidates`).
+/// The verdict is about the WHOLE interval (B9): it must lie in ONE UTC day and be narrower than the window, or the
+/// instant could be anywhere between two windows (a day apart, or on both sides of one) and nothing is proven.
+/// Open only when the whole interval is inside the window, closed only when it is outside. Days: bit 0 Monday ...
+/// bit 6 Sunday; minutes of the UTC day, `start <= minute < end` (the same rule as the SERVER's
+/// `discovery_dispatch_candidates`).
 pub fn window_state(window: &DiscoveryWindow, proven: Option<(i64, i64)>) -> WindowState {
     let Some((earliest, latest)) = proven.filter(|(low, high)| low <= high) else {
         return WindowState::Unproven;
     };
+    let width = i64::from(
+        window
+            .end_minute_utc
+            .saturating_sub(window.start_minute_utc),
+    ) * 60;
+    if earliest.div_euclid(86_400) != latest.div_euclid(86_400) || latest - earliest >= width {
+        return WindowState::Unproven;
+    }
     let inside = |instant: i64| -> bool {
         let day = instant.div_euclid(86_400);
         // 1970-01-01 was a Thursday (index 3 with Monday as 0).
@@ -675,5 +686,42 @@ mod tests {
             WindowState::Unproven
         );
         assert_eq!(window_state(&window, None), WindowState::Unproven);
+    }
+
+    #[test]
+    fn an_interval_wider_than_the_window_or_across_midnight_proves_nothing() {
+        let monday_ten = 1_794_218_400_i64;
+        // Monday and Tuesday both open, 09:00-11:00 (width 2 h).
+        let window = DiscoveryWindow {
+            days_mask: 0b000_0011,
+            start_minute_utc: 9 * 60,
+            end_minute_utc: 11 * 60,
+        };
+        // Control: a narrow interval inside the window is open.
+        assert_eq!(
+            window_state(&window, Some((monday_ten, monday_ten + 60))),
+            WindowState::Open
+        );
+        // Both ends are INSIDE a window, but a day apart: the interval is not "inside" anything.
+        assert_eq!(
+            window_state(&window, Some((monday_ten, monday_ten + 86_400))),
+            WindowState::Unproven
+        );
+        // Both ends are OUTSIDE (08:00 and 12:00) with the whole window between them: not "closed".
+        assert_eq!(
+            window_state(&window, Some((monday_ten - 7_200, monday_ten + 7_200))),
+            WindowState::Unproven
+        );
+        // Across midnight (Sunday 23:59 to Monday 00:01): two days, nothing is proven.
+        let monday_midnight = monday_ten - 10 * 3_600;
+        assert_eq!(
+            window_state(&window, Some((monday_midnight - 60, monday_midnight + 60))),
+            WindowState::Unproven
+        );
+        // Control: a narrow interval fully outside the window is closed.
+        assert_eq!(
+            window_state(&window, Some((monday_ten - 7_200, monday_ten - 7_100))),
+            WindowState::Closed
+        );
     }
 }
