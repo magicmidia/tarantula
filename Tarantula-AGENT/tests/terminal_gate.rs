@@ -862,3 +862,44 @@ async fn a_shared_agent_never_opens_for_the_organization_that_has_no_package() {
     )));
     assert_eq!(result_of(&mut flow).await, (true, "ok".to_owned()));
 }
+
+#[tokio::test]
+async fn a_clock_that_cannot_tell_which_side_of_the_end_of_the_window_it_is_on_proves_nothing() {
+    // The proven interval [NOW+55, NOW+65] straddles `valid_until` (NOW+60): neither valid nor expired is PROVEN, so the
+    // answer is `time_unproven`, never a guess (DEC-036). The package (30 days) and the credential are not affected.
+    let world = World::new(&PackageSpec::new(None)).await;
+    world.clock.set(NOW + 55);
+    world.clock.spread(10);
+    assert_eq!(
+        admit(
+            &world,
+            TargetPolicy::lab_loopback(),
+            &open(session_id(1), PORT)
+        )
+        .await
+        .map(|_| ()),
+        Err(code::TIME_UNPROVEN)
+    );
+    // The control: the same instant with an exact clock is simply valid, and one that is exactly past is expired.
+    world.clock.spread(0);
+    assert!(
+        admit(
+            &world,
+            TargetPolicy::lab_loopback(),
+            &open(session_id(2), PORT)
+        )
+        .await
+        .is_ok()
+    );
+    world.clock.set(NOW + 60);
+    assert_eq!(
+        admit(
+            &world,
+            TargetPolicy::lab_loopback(),
+            &open(session_id(3), PORT)
+        )
+        .await
+        .map(|_| ()),
+        Err(code::REFUSED_EXPIRED)
+    );
+}

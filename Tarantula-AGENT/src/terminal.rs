@@ -471,6 +471,76 @@ impl Hub {
     }
 }
 
+/// A session that is only a place in the registry (tests and the laboratory): it counts as live, and ends when
+/// released or when the hub tells it to shut down, as a real session does.
+#[cfg(any(test, feature = "diagnostics"))]
+pub struct FakeSession {
+    release: Arc<Notify>,
+    shut_down: Arc<AtomicBool>,
+}
+
+#[cfg(any(test, feature = "diagnostics"))]
+impl FakeSession {
+    pub fn release(&self) {
+        self.release.notify_one();
+    }
+
+    /// The hub told it to shut down (the flow ended).
+    pub fn was_shut_down(&self) -> bool {
+        self.shut_down.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(any(test, feature = "diagnostics"))]
+impl Hub {
+    pub fn fake_session(&self) -> FakeSession {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let mut session = [0_u8; SESSION_ID_LEN];
+        session[..8].copy_from_slice(&NEXT.fetch_add(1, Ordering::SeqCst).to_be_bytes());
+        let key: Key = ("fake".to_owned(), session);
+        let (tx, _rx) = mpsc::channel(1);
+        let shared = Arc::new(SessionShared {
+            wake: Notify::new(),
+            violation: AtomicBool::new(false),
+            shutdown: AtomicBool::new(false),
+            errors: AtomicU32::new(0),
+            input_outstanding: AtomicUsize::new(0),
+        });
+        if let Ok(mut state) = self.shared.state.lock() {
+            state.insert(
+                key.clone(),
+                Entry {
+                    tx,
+                    shared: Arc::clone(&shared),
+                    asset: Some("fake".to_owned()),
+                },
+            );
+        }
+        let release = Arc::new(Notify::new());
+        let shut_down = Arc::new(AtomicBool::new(false));
+        let hub = self.clone();
+        let (waiting, flag) = (Arc::clone(&release), Arc::clone(&shut_down));
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    () = waiting.notified() => break,
+                    () = shared.wake.notified() => {
+                        if shared.shutdown.load(Ordering::SeqCst) {
+                            flag.store(true, Ordering::SeqCst);
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Ok(mut state) = hub.shared.state.lock() {
+                state.remove(&key);
+            }
+            hub.shared.changed.notify_one();
+        });
+        FakeSession { release, shut_down }
+    }
+}
+
 fn refused_frame(organization: &[u8], session: &[u8], code: Code) -> agent_frame::Body {
     agent_frame::Body::TerminalOpenResult(TerminalOpenResult {
         session_id: session.to_vec(),

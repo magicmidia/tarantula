@@ -447,6 +447,8 @@ impl Persona {
 /// A clock the tests move. `proven = false` is "no proven time" (DEC-036).
 pub struct Clock {
     seconds: AtomicI64,
+    /// The width of the interval the clock can prove: `[seconds, seconds + spread]` (0: an exact instant).
+    spread: AtomicI64,
     proven: AtomicBool,
 }
 
@@ -454,12 +456,17 @@ impl Clock {
     pub fn new(seconds: i64) -> Arc<Self> {
         Arc::new(Self {
             seconds: AtomicI64::new(seconds),
+            spread: AtomicI64::new(0),
             proven: AtomicBool::new(true),
         })
     }
 
     pub fn set(&self, seconds: i64) {
         self.seconds.store(seconds, Ordering::SeqCst);
+    }
+
+    pub fn spread(&self, seconds: i64) {
+        self.spread.store(seconds, Ordering::SeqCst);
     }
 
     pub fn prove(&self, proven: bool) {
@@ -482,7 +489,7 @@ impl TimeSource for Clock {
     fn now(&self) -> Option<TrustedTime> {
         self.proven.load(Ordering::SeqCst).then(|| {
             let seconds = self.seconds.load(Ordering::SeqCst);
-            trusted(seconds, seconds)
+            trusted(seconds, seconds + self.spread.load(Ordering::SeqCst))
         })
     }
 }

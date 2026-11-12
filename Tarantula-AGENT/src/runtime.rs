@@ -700,6 +700,45 @@ mod tests {
             .unwrap();
     }
 
+    /// 05-T8: the deadline of a synchronization cuts the work, unless a terminal session holds the flow; once nothing
+    /// holds it any more the very next deadline cuts.
+    #[tokio::test]
+    async fn the_deadline_cuts_the_work_unless_a_terminal_holds_the_flow() {
+        let slow = |millis| async move {
+            tokio::time::sleep(Duration::from_millis(millis)).await;
+            7
+        };
+        assert_eq!(
+            within(Duration::from_millis(100), || false, slow(500)).await,
+            None,
+            "nothing holds it"
+        );
+        assert_eq!(
+            within(Duration::from_millis(100), || true, slow(350)).await,
+            Some(7),
+            "held: the work ends by itself"
+        );
+        let holding = Arc::new(std::sync::atomic::AtomicBool::new(true));
+        let release = Arc::clone(&holding);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            release.store(false, std::sync::atomic::Ordering::SeqCst);
+        });
+        let began = std::time::Instant::now();
+        let cut = within(
+            Duration::from_millis(100),
+            || holding.load(std::sync::atomic::Ordering::SeqCst),
+            slow(10_000),
+        )
+        .await;
+        assert_eq!(cut, None, "released: cut at the next deadline");
+        assert!(
+            began.elapsed() < Duration::from_secs(1),
+            "{:?}",
+            began.elapsed()
+        );
+    }
+
     #[test]
     fn boot_id_encoding_is_stable_and_fixed_width() {
         assert_eq!(

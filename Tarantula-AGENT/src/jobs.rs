@@ -86,6 +86,8 @@ mod discovery_tests;
 #[cfg(test)]
 mod kind_tests;
 mod port_check;
+#[cfg(test)]
+mod terminal_tests;
 
 pub use discovery::{LocalRun, local_runs};
 
@@ -1457,11 +1459,31 @@ impl JobSync {
         // Whatever ends this function (the end of the flow, an error, the cancellation by the deadline) closes the
         // sessions: nothing is left orphan.
         let guard = crate::terminal::HubGuard(terminal.hub(out.clone()));
-        let hub = guard.0.clone();
+        self.drive_hub(
+            guard.0.clone(),
+            terminal.standby(),
+            channel,
+            out,
+            input,
+            organizations,
+        )
+        .await
+    }
+
+    /// `drive` with the hub of the flow already made (the tests make their own).
+    async fn drive_hub(
+        &self,
+        hub: crate::terminal::Hub,
+        standby: Duration,
+        channel: &Channel,
+        out: Out<'_>,
+        input: In<'_>,
+        organizations: &[String],
+    ) -> Result<(), AgentSyncError> {
         TERMINAL_HUB
             .scope(hub.clone(), async {
                 self.pass(channel, out, input, organizations).await?;
-                self.hold(&hub, terminal.standby(), channel, out, input, organizations)
+                self.hold(&hub, standby, channel, out, input, organizations)
                     .await
             })
             .await
