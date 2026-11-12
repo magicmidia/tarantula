@@ -63,7 +63,7 @@
 .w4-diff { background: var(--code); color: #D6F0EA; font: 500 12px/1.7 var(--font-technical), monospace; }
 .w4-diff:focus-visible { outline-offset: -3px; }
 .w4-diff-body { max-height: 70vh; overflow: auto; }
-.w4-hunk { margin: 0; padding: 6px 12px; border-top: 1px solid #21332D; border-bottom: 1px solid #21332D; background: rgba(255, 255, 255, .03); color: #8FA39C; font: inherit; font-size: 11px; font-weight: 500; }
+.w4-hunk { grid-column: 1 / -1; margin: 0; padding: 6px 12px; border-top: 1px solid #21332D; border-bottom: 1px solid #21332D; background: rgba(255, 255, 255, .03); color: #8FA39C; font: inherit; font-size: 11px; font-weight: 500; }
 .w4-hunk:first-child { border-top: 0; }
 .w4-hunk:focus-visible { outline: 2px solid var(--pri); outline-offset: -2px; }
 .w4-dl { display: flex; gap: 10px; padding: 0 12px; min-width: 0; }

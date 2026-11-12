@@ -30,6 +30,8 @@ use App\Http\Controllers\ScheduleController;
 use App\Http\Controllers\SessionController;
 use App\Http\Controllers\SiteController;
 use App\Http\Controllers\StatusScheduleController;
+use App\Http\Controllers\TerminalRecordingController;
+use App\Http\Controllers\TerminalSessionController;
 use App\Http\Controllers\UserController;
 use App\Http\Middleware\EnforcePasswordChange;
 use App\Http\Middleware\RequireServerSession;
@@ -263,4 +265,12 @@ Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->
     Route::post('/settings/notification-destinations', [NotificationDestinationController::class, 'store'])->name('notification-destinations.store');
     Route::put('/settings/notification-destinations/{destinationId}', [NotificationDestinationController::class, 'update'])->name('notification-destinations.update');
     Route::delete('/settings/notification-destinations/{destinationId}', [NotificationDestinationController::class, 'destroy'])->name('notification-destinations.destroy');
+});
+
+// --- WEB-T9 (05-T9: terminal remoto, v1 somente leitura). O PHP só emite o ticket e repassa o fluxo da gravação; o WebSocket é do navegador ao SERVER. Bloco próprio, no fim, para a integração. ---
+Route::pattern('terminalSessionId', '[0-9a-f]{32}');
+Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->prefix('/organizations/{organizationId}')->group(function (): void {
+    Route::post('/assets/{assetId}/terminal-sessions', [TerminalSessionController::class, 'store'])->name('terminal-sessions.store');
+    Route::post('/terminal-sessions/{terminalSessionId}/close', [TerminalSessionController::class, 'close'])->name('terminal-sessions.close');
+    Route::get('/terminal-sessions/{terminalSessionId}/recording', [TerminalRecordingController::class, 'download'])->name('terminal-sessions.recording');
 });
