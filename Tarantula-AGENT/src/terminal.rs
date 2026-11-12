@@ -676,11 +676,6 @@ impl Session {
                 Err(code) => return self.refuse(code, &session_hex).await,
             },
         };
-        // The flow ended while the last step was finishing: the connection is closed and no `ok` is said.
-        if self.shared.shutdown.load(Ordering::SeqCst) {
-            transport.close().await;
-            return self.refuse(SHUTDOWN, &session_hex).await;
-        }
         // Step 11: confirm, and only then data flows.
         if !self
             .emit(agent_frame::Body::TerminalOpenResult(TerminalOpenResult {
