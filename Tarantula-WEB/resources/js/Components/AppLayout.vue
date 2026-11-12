@@ -58,6 +58,8 @@ const hrefs = computed<Partial<Record<NavKey, string>>>(() => ({
   compliance: orgBase.value ? `${orgBase.value}/compliance` : '/', // 04-T13
   alerts: orgBase.value ? `${orgBase.value}/alerts` : '/', // 04-T14
   credentials: orgBase.value ? `${orgBase.value}/credentials` : '/', // V4
+  topology: orgBase.value ? `${orgBase.value}/topology` : '/', // 05-T6
+  tools: orgBase.value ? `${orgBase.value}/tools` : '/', // 05-T10
   users: '/users',
   settings: '/settings/general',
 }));
@@ -74,6 +76,8 @@ const activeKey = computed<NavKey | null>(() => {
   if (/^\/organizations\/[^/]+\/assets(\/|$)/.test(p)) return 'devices';
   if (/^\/organizations\/[^/]+\/(status-schedules|schedules)(\/|$)/.test(p)) return 'schedules';
   if (/^\/organizations\/[^/]+\/compliance(\/|$)/.test(p)) return 'compliance'; // 04-T13
+  if (/^\/organizations\/[^/]+\/topology(\/|$)/.test(p)) return 'topology'; // 05-T6
+  if (/^\/organizations\/[^/]+\/tools(\/|$)/.test(p)) return 'tools'; // 05-T10
   if (/^\/organizations\/[^/]+\/(alerts|agent-logs)(\/|$)/.test(p)) return 'alerts'; // 04-T14
   if (/^\/organizations\/[^/]+\/settings\/notifications(\/|$)/.test(p)) return 'settings'; // 04-T14
   if (p.startsWith('/users') || /^\/organizations\/[^/]+\/members(\/|$)/.test(p)) return 'users';
@@ -85,7 +89,7 @@ const activeKey = computed<NavKey | null>(() => {
 
 function switchOrganization(event: Event) {
   const value = (event.target as HTMLSelectElement).value;
-  const section = path.value.match(/^\/organizations\/[^/]+\/(assets|status-schedules|compliance|members|agent-enrollment-grants|sites|activity|credentials|retention|credential-policy|alerts|agent-logs|schedules|settings\/notifications)(\/|$)/)?.[1]; // W2: sites; W3: activity; V4: credentials, retention, credential-policy
+  const section = path.value.match(/^\/organizations\/[^/]+\/(assets|status-schedules|compliance|topology|tools|members|agent-enrollment-grants|sites|activity|credentials|retention|credential-policy|alerts|agent-logs|schedules|settings\/notifications)(\/|$)/)?.[1]; // W2: sites; W3: activity; V4: credentials, retention, credential-policy
   const query = `active_organization=${encodeURIComponent(value)}`;
   if (section && value !== 'all') router.visit(`/organizations/${encodeURIComponent(value)}/${section}`);
   else router.visit(section ? `/?${query}` : `${path.value}?${query}`);

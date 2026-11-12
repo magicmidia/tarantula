@@ -8,6 +8,7 @@ import AssetHistoryTab from '../../Components/Assets/AssetHistoryTab.vue';
 import AssetInfoTab from '../../Components/Assets/AssetInfoTab.vue';
 import AssetInterfacesTab from '../../Components/Assets/AssetInterfacesTab.vue';
 import AssetCollectTab from '../../Components/Assets/AssetCollectTab.vue';
+import AssetNeighborsPanel from '../../Components/AssetNeighborsPanel.vue';
 import AssetComplianceTab from '../../Components/Assets/AssetComplianceTab.vue';
 import AssetSecurityTab from '../../Components/Assets/AssetSecurityTab.vue';
 import DiffTab from '../../Components/DiffTab.vue';
@@ -168,7 +169,10 @@ function editFromDelete() { deleting.value = false; staleNotice.value = null; fo
           <AssetHistoryTab v-else-if="tab === 'historico' && versions && configuration && view" :organization-id="organizationId" :asset-id="asset.id" :versions="versions"
             :configuration="configuration" :view="view" :is-administrator="isAdministrator" />
           <DiffTab v-else-if="tab === 'diff' && versions && view" :organization-id="organizationId" :asset-id="asset.id" :hostname="asset.hostname" :versions="versions" :diff="diff" :view="view" />
-          <AssetInfoTab v-else-if="tab === 'informacoes' && configuration && facts" :observed-status="asset.observed_status" :configuration="configuration" :facts="facts" />
+          <template v-else-if="tab === 'informacoes' && configuration && facts">
+            <AssetInfoTab :observed-status="asset.observed_status" :configuration="configuration" :facts="facts" />
+            <AssetNeighborsPanel :organization-id="organizationId" :asset-id="asset.id" :hostname="asset.hostname" :can-refresh="isAdministrator" />
+          </template>
           <AssetInterfacesTab v-else-if="tab === 'interfaces' && configuration && facts" :configuration="configuration" :facts="facts" />
           <AssetCollectTab v-else-if="tab === 'coleta' && operations?.collect" :organization-id="organizationId" :asset-id="asset.id" :hostname="asset.hostname" :user-id="user?.id ?? null" :collect="operations.collect" />
           <AssetSecurityTab v-else-if="tab === 'seguranca' && operations?.security" :organization-id="organizationId" :asset-id="asset.id" :hostname="asset.hostname" :management-ip="asset.management_ip" :security="operations.security" />
