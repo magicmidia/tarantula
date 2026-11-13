@@ -1,0 +1,23 @@
+# Gerador de carga do Tarântula (07-T8, DEC-015). Ferramenta de laboratório: fora do workspace do produto, não é entregue
+# nem instalada. Sem dependência nova (P-01): só crates e versões JÁ fixadas no Cargo.lock do workspace raiz, que o
+# `tools/loadgen/run.py build` copia para cá (não versionar `Cargo.lock` nem `target/`).
+[package]
+name = "tarantula-loadgen"
+version = "0.0.0"
+edition = "2024"
+license = "UNLICENSED"
+publish = false
+
+[workspace]
+
+[dependencies]
+tarantula-contracts = { path = "../../Tarantula-SERVER/crates/contracts" }
+prost = "=0.14.4"
+ring = "=0.17.14"
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+serde = { version = "=1.0.229", features = ["derive"] }
+serde_json = "=1.0.154"
+tokio = { version = "=1.53.3", features = ["rt-multi-thread", "macros", "net", "time", "sync", "io-util"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
+tokio-stream = "=0.1.19"
+tonic = { version = "=0.14.6", default-features = false, features = ["transport", "tls-ring", "codegen"] }
