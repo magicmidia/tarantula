@@ -1178,7 +1178,13 @@ async fn hostile_text_from_the_server_is_inert_in_the_list_the_detail_and_the_ra
     let mut raw = Vec::new();
     {
         let backend = ratatui_crossterm::CrosstermBackend::new(&mut raw);
-        let mut terminal = Terminal::new(backend).unwrap();
+        // Viewport fixo: `Terminal::new` consultaria o tamanho do terminal (ioctl), que falha sem TTY (CI Linux).
+        let options = ratatui_core::terminal::TerminalOptions {
+            viewport: ratatui_core::terminal::Viewport::Fixed(ratatui_core::layout::Rect::new(
+                0, 0, 80, 24,
+            )),
+        };
+        let mut terminal = Terminal::with_options(backend, options).unwrap();
         terminal.draw(|f| view::draw(f, &t.app)).unwrap();
     }
     let raw = String::from_utf8_lossy(&raw).into_owned();

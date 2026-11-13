@@ -120,6 +120,22 @@ pub async fn cli(io: &mut TestIo, dir: &Path, args: &[&str]) -> i32 {
     app::run(&line, &env(dir), io).await
 }
 
+/// O diretorio de configuracao de um teste. A CLI recusa um armazenamento de credencial com modo largo
+/// (`credential_store_insecure`) e `tempfile::tempdir()` nasce 0755 sob `umask 022` (o padrao em Linux): aqui ele
+/// nasce 0700, como o produto exige. Fora de Unix e o `tempdir()` comum.
+pub fn private_dir() -> tempfile::TempDir {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        tempfile::Builder::new()
+            .permissions(std::fs::Permissions::from_mode(0o700))
+            .tempdir()
+            .unwrap()
+    }
+    #[cfg(not(unix))]
+    tempfile::tempdir().unwrap()
+}
+
 /// Um arquivo de token que a CLI aceita (0600 em Unix).
 pub fn token_file(dir: &Path, token: &str) -> String {
     let path = dir.join("token.txt");
