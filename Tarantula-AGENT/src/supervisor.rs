@@ -30,6 +30,8 @@ use crate::{
     session::{PackageOutcome, PackageSync},
     spool::{EventOrigin, OrganizationStore, SpoolError},
     storage_guard::{MonitoredStore, OsSpaceMeter, StorageGuard, run_storage_monitor},
+    terminal::{Limits, TerminalConfig},
+    terminal_gate::{Gate, TargetPolicy, TerminalVerifier},
     time_anchor::{SystemWallClock, TimeAnchor},
     trusted_time::TrustedTimeGuard,
     vault::{
@@ -273,21 +275,7 @@ pub async fn run(
                 });
             }
             let time: Arc<dyn TimeSource + Send> = clock.clone();
-            let mut job_config = JobConfig::new(
-                config.instance_id,
-                time,
-                verifier,
-                organizations,
-                log.clone(),
-            );
-            // A lease is renewed once per synchronization session: the executor refuses a job whose
-            // lease is shorter than that interval plus its margin (it would stop by itself first).
-            job_config.sync_interval = config.sync_interval;
-            // The signed authorization of a change (04-T6) is verified with the same keys of the SERVER.
-            job_config.write_verifier = crate::write_gate::WriteVerifier::with_keys(
-                &config.server.package_signing_keys,
-                config.instance_id,
-            );
+            let job_config = job_config_for(&config, verifier, organizations, time, log.clone())?;
             Some(JobSync::new(job_config))
         }
         _ => None,
@@ -410,6 +398,59 @@ pub async fn run(
     }
     log.info("shutdown_complete", &[]);
     outcome
+}
+
+/// A configuracao do executor de jobs deste AGENT: o que o torna capaz de tudo que a 1.5 anuncia. Quem anuncia a 1.5
+/// recebe `Terminal*` do SERVER (05-T0, H2), entao o terminal vai LIGADO junto (05-FIA); sem a chave do SERVER nao ha
+/// jobs, nem terminal, nem anuncio de 1.4/1.5. Nao ha chave propria nem opcao no arquivo: o terminal verifica a
+/// autorizacao com as MESMAS chaves do pacote assinado (DEC-021, 04-T7) e a recusa fechada e do portao (`terminal_gate`).
+fn job_config_for(
+    config: &Config,
+    bundle_verifier: BundleVerifier,
+    organizations: Vec<OrgJobs>,
+    time: Arc<dyn TimeSource + Send>,
+    log: Logger,
+) -> Result<JobConfig, SupervisorError> {
+    let mut job_config = JobConfig::new(
+        config.instance_id,
+        time,
+        bundle_verifier,
+        organizations,
+        log,
+    );
+    // A lease is renewed once per synchronization session: the executor refuses a job whose
+    // lease is shorter than that interval plus its margin (it would stop by itself first).
+    job_config.sync_interval = config.sync_interval;
+    // The signed authorization of a change (04-T6) is verified with the same keys of the SERVER.
+    job_config.write_verifier = crate::write_gate::WriteVerifier::with_keys(
+        &config.server.package_signing_keys,
+        config.instance_id,
+    );
+    // The remote terminal (05-T8, v1 read-only, SSH only). The SERVER only opens a terminal on a LIVE flow, so after a pass
+    // with no session the AGENT keeps the flow open for about one `sync_interval` waiting for the open (the recommendation
+    // of 05-T8/TAG2; the hold ends by itself, and the next synchronization renews package and certificate).
+    job_config.terminal = Some(terminal_config(
+        &config.server.package_signing_keys,
+        config.instance_id,
+        config.sync_interval,
+    )?);
+    Ok(job_config)
+}
+
+/// The gate verifies with the keys of the package (one, or two in a rotation): none, or more, is a configuration the
+/// terminal does not run with (it never falls back to "no verification").
+fn terminal_config(
+    keys: &[[u8; 32]],
+    instance_id: [u8; 16],
+    standby: Duration,
+) -> Result<TerminalConfig, SupervisorError> {
+    let verifier =
+        TerminalVerifier::with_keys(keys, instance_id).ok_or(SupervisorError::PackageKeys)?;
+    Ok(TerminalConfig {
+        gate: Gate::new(verifier, TargetPolicy::production()),
+        limits: Limits::default(),
+        standby,
+    })
 }
 
 /// Espera o pedido externo de parada ou o fim de alguma tarefa. Panico de uma
@@ -919,5 +960,104 @@ mod tests {
             delay_after_failure(high, HEALTHY_RUN),
             INITIAL_RESTART_BACKOFF
         );
+    }
+
+    fn config_with_keys(directory: &std::path::Path, keys: &[&str]) -> Config {
+        let state = directory.join("state");
+        fs::create_dir_all(&state).unwrap();
+        #[cfg(unix)]
+        fs::set_permissions(&state, std::os::unix::fs::PermissionsExt::from_mode(0o700)).unwrap();
+        let ca = directory.join("ca.pem");
+        fs::write(&ca, "x").unwrap();
+        let keys = keys
+            .iter()
+            .map(|key| format!("\"{key}\""))
+            .collect::<Vec<_>>()
+            .join(", ");
+        Config::parse(&format!(
+            r#"
+[agent]
+instance_id = "00112233445566778899aabbccddeeff"
+state_dir = '{}'
+
+[server]
+uri = "https://server.example:7443"
+name = "server.example"
+root_certificate = '{}'
+package_signing_keys = [{keys}]
+
+[sync]
+interval_seconds = 17
+
+[time]
+nts_ke_server = "time.example"
+source_uncertainty_ms = 50
+
+[[organizations]]
+id = "org-a"
+binding_revision = 1
+"#,
+            state.display(),
+            ca.display()
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn the_jobs_of_an_agent_come_with_its_terminal_standing_by_for_one_synchronization() {
+        // 05-FIA: quem anuncia a 1.5 serve o terminal. O padrao do executor (`JobConfig::new`) e SEM terminal: so o
+        // supervisor o liga, com a espera de uma sincronizacao (a do arquivo, 17 s aqui) e o portao de producao.
+        let directory = tempfile::tempdir().unwrap();
+        let (one, other) = ("11".repeat(32), "22".repeat(32));
+        let config = config_with_keys(directory.path(), &[&one]);
+        let (log, _) = Logger::memory();
+        let time: Arc<dyn TimeSource + Send> =
+            Arc::new(|| -> Option<crate::trusted_time::TrustedTime> { None });
+        let verifier =
+            BundleVerifier::with_keys(&config.server.package_signing_keys, config.instance_id)
+                .unwrap();
+        let jobs = job_config_for(
+            &config,
+            verifier,
+            Vec::new(),
+            Arc::clone(&time),
+            log.clone(),
+        )
+        .expect("one key of the SERVER is a valid configuration");
+        let terminal = jobs.terminal.expect("the terminal is wired with the jobs");
+        assert_eq!(terminal.standby, Duration::from_secs(17));
+        assert!(
+            jobs.write_verifier.is_some(),
+            "the change is still verified"
+        );
+        // Two keys (a rotation) are valid; the same keys that verify the package verify the terminal.
+        let rotation = config_with_keys(directory.path(), &[&one, &other]);
+        let verifier =
+            BundleVerifier::with_keys(&rotation.server.package_signing_keys, rotation.instance_id)
+                .unwrap();
+        assert!(
+            job_config_for(&rotation, verifier, Vec::new(), time, log)
+                .unwrap()
+                .terminal
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn the_terminal_never_runs_without_the_keys_that_verify_its_authorization() {
+        // None or more than two: the configuration is refused (the exit code of the package keys), never "no verification".
+        let instance = [7_u8; 16];
+        for keys in [vec![], vec![[1_u8; 32], [2; 32], [3; 32]]] {
+            let error = terminal_config(&keys, instance, Duration::from_secs(30))
+                .err()
+                .expect("a count of keys outside 1..=2");
+            assert!(matches!(error, SupervisorError::PackageKeys), "{error}");
+            assert_eq!(error.exit_code(), 3);
+        }
+        // The control: one and two keys build it, with the standby it was given.
+        for keys in [vec![[1_u8; 32]], vec![[1_u8; 32], [2; 32]]] {
+            let config = terminal_config(&keys, instance, Duration::from_secs(30)).unwrap();
+            assert_eq!(config.standby, Duration::from_secs(30));
+        }
     }
 }

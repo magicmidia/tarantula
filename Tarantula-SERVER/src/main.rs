@@ -94,6 +94,18 @@ async fn serve() -> Result<(), Box<dyn Error>> {
         );
     }
 
+    // Remote terminal, read-only v1 (05-FIA; docs/arquitetura/ond05/05-FIA-fiacao-terminal.md). First the settings, which
+    // can stop the start (a recording key that is set and unusable is an error, never "recording off"), then the
+    // sessions that lost their relay with the previous process: they close (`server_restart`, audited) BEFORE the
+    // listener opens, so no browser or AGENT meets a session the SERVER no longer relays. One process owns the relay
+    // (05-T7, Pergunta 13): a second SERVER on the same database would have its sessions closed here.
+    let terminal = tarantula_server::terminal_api::TerminalState::from_env().map_err(|_| {
+        "TARANTULA_RECORDING_KEY must be 64 hexadecimal characters (and not all zeros), or be absent to keep the recording off"
+    })?;
+    tarantula_server::terminal_api::close_orphans(&database)
+        .await
+        .map_err(|_| "the terminal sessions of the previous run could not be closed (is the database migrated?)")?;
+
     let listener = TcpListener::bind(bind).await?;
     let pki_mode = agent_tls
         .as_ref()
@@ -101,7 +113,12 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     // Credential secrets (03-T9): a key that is set and invalid, or equal to another key of the
     // installation, stops the service; an absent key only disables storing secrets.
     let credential_key = tarantula_server::bootstrap::load_credential_key()?;
-    let mut http_state = AppState::with_totp_key(database.clone(), totp_key);
+    // NOT wired on purpose (user decision pending, DEC-131; 05-T7 "Ligações que ficam para o Gerente" items 1 and 6; 04-T5/04-T7):
+    // `with_write_signer` (without it `POST .../terminal-sessions` answers 503 `terminal_unavailable`, no row and no ticket),
+    // `changes::Writable` (nothing is writable) and `connect_info` (M-3: only the global cap of 64 unauthenticated
+    // WebSockets). The WebSocket routes stay behind the feature `terminal-ws` (axum `ws`: P-01 pending approval).
+    let mut http_state =
+        AppState::with_totp_key(database.clone(), totp_key).with_terminal(terminal);
     if let Some(key) = credential_key {
         let others = [
             Some(totp_key),
@@ -611,6 +628,19 @@ async fn serve() -> Result<(), Box<dyn Error>> {
             Ok(())
         });
     }
+    // The retention of the remote terminal (05-FIA): tickets of 24 h, sessions of 365 days and recordings of 30 days, item by
+    // item in the database, apart from the retention of the artifacts (which needs the channel of the AGENTs).
+    let (terminal_pool, terminal_stop) = (database.clone(), shutdown_tx.subscribe());
+    tasks.spawn(async move {
+        tarantula_server::terminal_api::run_purge(
+            terminal_pool,
+            tarantula_server::terminal_api::PURGE_FIRST,
+            tarantula_server::terminal_api::PURGE_EVERY,
+            terminal_stop,
+        )
+        .await;
+        Ok(())
+    });
     // The supervisor of collection jobs (03-T13): a running job whose lease ended becomes uncertain
     // (never repeated by itself) and a job whose authorization ended is closed.
     let supervisor_shutdown = shutdown_tx.subscribe();
@@ -678,6 +708,11 @@ async fn serve() -> Result<(), Box<dyn Error>> {
         _ = shutdown_signal() => None,
     };
     let _ = shutdown_tx.send(true);
+    // Orderly stop: every terminal session is told to end (`server_shutdown`) at once, before the servers wait for their
+    // connections (a session in the relay would otherwise hold the graceful shutdown). What is not closed in time
+    // is closed as `server_restart` by the next start.
+    tarantula_server::terminal::links()
+        .close_all(tarantula_server::terminal::CloseReason::ServerShutdown);
     let mut failure = first_result.and_then(|result| {
         result
             .map_err(std::io::Error::other)

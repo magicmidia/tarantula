@@ -655,6 +655,10 @@ async fn a_flood_of_terminal_frames_does_not_starve_the_pass() {
 /// the answers of the pass and, after the AGENT let go of its side, one last open.
 struct Scripted {
     received: Arc<Mutex<Vec<AgentFrame>>>,
+    /// The minor the SERVER accepts (a SERVER of 1.4 or 1.5); it sends frames of the terminal only from 1.5.
+    accept_minor: u32,
+    /// The minor the AGENT announced in its `Hello`.
+    hello_minor: Arc<Mutex<Option<u32>>>,
 }
 
 fn terminal_open(session: u8) -> ServerFrame {
@@ -678,27 +682,33 @@ impl AgentSession for Scripted {
         request: Request<Streaming<AgentFrame>>,
     ) -> Result<Response<Self::StreamSessionStream>, Status> {
         let mut inbound = request.into_inner();
-        let Some(agent_frame::Body::Hello(_)) =
+        let Some(agent_frame::Body::Hello(hello)) =
             inbound.message().await?.and_then(|frame| frame.body)
         else {
             return Err(Status::invalid_argument("hello must be first"));
         };
+        *self.hello_minor.lock().unwrap() = Some(hello.protocol_minor);
         let (tx, rx) = mpsc::channel(64);
         let received = Arc::clone(&self.received);
+        let accept_minor = self.accept_minor;
+        // A SERVER that did not negotiate the terminal never sends one (05-T0, H2).
+        let terminal = accept_minor >= job_kind::TERMINAL_MIN_MINOR;
         tokio::spawn(async move {
             let say = |body: server_frame::Body| ServerFrame { body: Some(body) };
             // `Accepted` announces ONE package frame; a terminal open comes BEFORE it.
             let _ = tx
                 .send(Ok(say(server_frame::Body::Accepted(SessionAccepted {
                     protocol_major: 1,
-                    protocol_minor: 5,
+                    protocol_minor: accept_minor,
                     session_epoch: vec![1; 8],
                     server_time_unix_seconds: 1_800_000_000,
                     status_schedules: Vec::new(),
                     package_frames: 1,
                 }))))
                 .await;
-            let _ = tx.send(Ok(terminal_open(1))).await;
+            if terminal {
+                let _ = tx.send(Ok(terminal_open(1))).await;
+            }
             let _ = tx
                 .send(Ok(say(server_frame::Body::PackageWithheld(
                     PackageWithheld {
@@ -711,12 +721,16 @@ impl AgentSession for Scripted {
                 received.lock().unwrap().push(frame.clone());
                 if let Some(body) = answer(frame.body) {
                     // A terminal frame between the request and its reply, for the receipts and for the poll.
-                    let _ = tx.send(Ok(terminal_open(2))).await;
+                    if terminal {
+                        let _ = tx.send(Ok(terminal_open(2))).await;
+                    }
                     let _ = tx.send(Ok(say(body))).await;
                 }
             }
             // The AGENT let go of its side: one last open reaches it in the final drain.
-            let _ = tx.send(Ok(terminal_open(3))).await;
+            if terminal {
+                let _ = tx.send(Ok(terminal_open(3))).await;
+            }
         });
         Ok(Response::new(Box::pin(ReceiverStream::new(rx))))
     }
@@ -740,11 +754,31 @@ fn refusals(received: &Mutex<Vec<AgentFrame>>) -> Vec<(u8, String)> {
 async fn scripted_sync(
     with_terminal: bool,
 ) -> (Result<(), AgentSyncError>, Vec<(u8, String)>, usize) {
+    // The test hook makes the AGENT speak 1.5 in the tests that predate the announcement of production.
+    let run = negotiation(with_terminal, 5, Some(5)).await;
+    (run.result, run.refused, run.pending)
+}
+
+/// What a synchronization against the scripted SERVER left behind.
+struct Negotiation {
+    result: Result<(), AgentSyncError>,
+    refused: Vec<(u8, String)>,
+    pending: usize,
+    /// The minor in the `Hello` of the AGENT.
+    announced: Option<u32>,
+    negotiated: u32,
+}
+
+/// `announce`: `Some(minor)` uses the test hook (an AGENT of that minor); `None` is the AGENT as production builds it.
+async fn negotiation(with_terminal: bool, accept_minor: u32, announce: Option<u32>) -> Negotiation {
     let received = Arc::new(Mutex::new(Vec::new()));
+    let hello_minor = Arc::new(Mutex::new(None));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let service = AgentSessionServer::new(Scripted {
         received: Arc::clone(&received),
+        accept_minor,
+        hello_minor: Arc::clone(&hello_minor),
     });
     tokio::spawn(async move {
         let _ = Server::builder()
@@ -811,8 +845,11 @@ async fn scripted_sync(
         standby: Duration::ZERO,
     });
     let jobs = JobSync::new(config);
-    let mut client = AgentSyncClient::from_channel_for_test(channel, [7; 16], [2; 16])
-        .announcing_minor_for_test(5)
+    let mut client = AgentSyncClient::from_channel_for_test(channel, [7; 16], [2; 16]);
+    if let Some(minor) = announce {
+        client = client.announcing_minor_for_test(minor);
+    }
+    let mut client = client
         .with_package_sync(PackageSync {
             verifier: crate::package::PackageVerifier::new([1; 32], [7; 16]),
             time,
@@ -825,7 +862,14 @@ async fn scripted_sync(
         );
     });
     let pending = store.pending().await.unwrap().len();
-    (result, refusals(&received), pending)
+    let announced = *hello_minor.lock().unwrap();
+    Negotiation {
+        result,
+        refused: refusals(&received),
+        pending,
+        announced,
+        negotiated: client.negotiated_minor(),
+    }
 }
 
 #[tokio::test]
@@ -851,4 +895,34 @@ async fn a_terminal_open_among_the_packages_the_receipts_and_after_the_last_pass
         matches!(result, Err(AgentSyncError::UnexpectedFrame)),
         "{result:?}"
     );
+}
+
+// ---- the minor the AGENT announces (05-FIA) --------------------------------------------------------------------
+
+#[tokio::test]
+async fn the_agent_announces_the_latest_minor_and_still_works_with_a_server_that_negotiates_less() {
+    // The AGENT as production builds it (no hook) speaks the latest minor of the protocol: the one that carries the
+    // discovery, the port check, the neighbors and the terminal, all of which this binary executes.
+    let current = negotiation(true, job_kind::LATEST_MINOR, None).await;
+    current.result.expect("a SERVER of the same minor");
+    assert_eq!(current.announced, Some(job_kind::LATEST_MINOR));
+    assert_eq!(current.negotiated, job_kind::LATEST_MINOR);
+    assert!(
+        current.refused.contains(&(1, "refused_scope".to_owned())),
+        "the terminal is negotiated and answered: {:?}",
+        current.refused
+    );
+    // An older SERVER (1.4) answers with ITS minor: the AGENT works at that minor and negotiates no terminal (no hub), and
+    // a SERVER of 1.4 never sends a frame of the terminal. The kinds of 1.5 are then refused by `kind_refusal`.
+    let old_server = negotiation(true, crate::jobs::JOBS_MIN_MINOR, None).await;
+    old_server.result.expect("a SERVER of 1.4");
+    assert_eq!(old_server.announced, Some(job_kind::LATEST_MINOR));
+    assert_eq!(old_server.negotiated, 4);
+    assert!(old_server.refused.is_empty(), "{:?}", old_server.refused);
+    assert_eq!(old_server.pending, 0);
+    // An AGENT of 1.4 (compiled before 05-T0): it announces 4 and the SERVER of 1.5 answers 4 (the minimum).
+    let old_agent = negotiation(true, 4, Some(4)).await;
+    old_agent.result.expect("an AGENT of 1.4");
+    assert_eq!(old_agent.announced, Some(4));
+    assert_eq!(old_agent.negotiated, 4);
 }

@@ -532,6 +532,59 @@ async fn supervisor_serves_each_organization_separately_and_stops_on_shutdown() 
     let _ = stop.send(());
 }
 
+/// A versao menor que o AGENT montado pelo supervisor anuncia no `Hello` (05-FIA): `package_key` e a chave publica
+/// de assinatura configurada, ou `None` (sem pacote o AGENT nao executa jobs nem terminal).
+async fn announced_minor(package_key: Option<&str>) -> u32 {
+    let harness = Harness::new(&[("org-a", 1)], true);
+    let server = ServerState::new(MODE_ACK);
+    let (port, stop) = start_server(&harness.ca, Arc::clone(&server)).await;
+    harness.serve_on(port);
+    if let Some(key) = package_key {
+        let text = fs::read_to_string(&harness.config).unwrap();
+        let text = text.replace(
+            "name = \"localhost\"
+",
+            &format!(
+                "name = \"localhost\"
+package_signing_key = \"{key}\"
+"
+            ),
+        );
+        fs::write(&harness.config, text).unwrap();
+    }
+    let (log, _buffer) = Logger::memory();
+    let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+    let config = Config::load(&harness.config).unwrap();
+    let running = tokio::spawn(supervisor::run(config, harness.master(), stop_rx, log));
+    wait_until(Duration::from_secs(30), "the first session", || {
+        !server.hello_minors.lock().unwrap().is_empty()
+    })
+    .await;
+    stop_tx.send(true).unwrap();
+    tokio::time::timeout(Duration::from_secs(30), running)
+        .await
+        .expect("supervisor must stop on shutdown")
+        .unwrap()
+        .unwrap();
+    let _ = stop.send(());
+    server.hello_minors.lock().unwrap()[0]
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_supervisor_announces_the_latest_minor_only_with_the_jobs_executor_that_carries_the_terminal()
+ {
+    // With the signed package configured the supervisor builds the executor of jobs (with the terminal: the unit test of
+    // `supervisor`) and the
+    // AGENT announces the latest minor: discovery, port check, neighbors and the terminal of protocol 1.5.
+    let key = "11".repeat(32);
+    assert_eq!(
+        announced_minor(Some(&key)).await,
+        tarantula_contracts::job_kind::LATEST_MINOR
+    );
+    // The control: no key of the SERVER, no executor and no terminal: nothing of 1.4 or 1.5 is announced.
+    assert_eq!(announced_minor(None).await, 2);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn shutdown_requested_before_start_is_honoured() {
     let harness = Harness::new(&[("org-a", 1)], true);

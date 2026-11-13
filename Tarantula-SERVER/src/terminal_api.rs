@@ -1958,3 +1958,29 @@ pub async fn purge(pool: &PgPool) -> Result<(i32, i32), sqlx::Error> {
         .await?;
     Ok((sessions, recordings))
 }
+
+/// When the first purge runs after the start, and the time between two (05-FIA). The shortest life it purges is the 24 h of
+/// a ticket, so an hour is far finer than needed; a pass that fails is read again by the next one.
+pub const PURGE_FIRST: std::time::Duration = std::time::Duration::from_secs(60);
+pub const PURGE_EVERY: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// The retention of the terminal scheduled by `serve`, apart from the retention of the artifacts (it needs neither the
+/// artifact storage nor the channel of the AGENTs). Runs until `shutdown` turns true. Only static facts are logged.
+pub async fn run_purge(
+    pool: PgPool,
+    first: std::time::Duration,
+    every: std::time::Duration,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    let mut pause = first;
+    loop {
+        tokio::select! {
+            () = tokio::time::sleep(pause) => {}
+            _ = shutdown.wait_for(|stop| *stop) => return,
+        }
+        if purge(&pool).await.is_err() {
+            eprintln!("Terminal purge failed; the next pass reads the database again.");
+        }
+        pause = every;
+    }
+}

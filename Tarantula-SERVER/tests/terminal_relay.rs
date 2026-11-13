@@ -958,6 +958,32 @@ async fn the_flow_that_ends_ends_its_sessions_and_the_browser_that_leaves_ends_t
     );
 }
 
+#[tokio::test]
+async fn the_orderly_stop_of_the_server_ends_every_live_session_with_server_shutdown_and_tells_the_agent()
+ {
+    // What `serve` does when it is told to stop (05-FIA): one call and each live session ends at once, the AGENT is told
+    // and the session is `closed` (not `refused`: it had opened).
+    let mut rig = Rig::start(74, quick(), |_| {});
+    rig.open().await;
+    assert_eq!(
+        rig.fake.last_transition(),
+        Some(Transition::Active),
+        "control: the session is live before the stop"
+    );
+    rig.links.close_all(CloseReason::ServerShutdown);
+    assert_eq!(rig.code().await.as_deref(), Some("server_shutdown"));
+    assert!(
+        rig.agent.drain().iter().any(
+            |b| matches!(b, server_frame::Body::TerminalClose(c) if c.reason == "server_shutdown")
+        ),
+        "the AGENT is told to close the equipment"
+    );
+    assert_eq!(
+        rig.fake.last_transition(),
+        Some(Transition::Closed(CloseReason::ServerShutdown))
+    );
+}
+
 // ---------------------------------------------------------------------------------------------
 // Gravacao (so a saida, cifrada, e nunca perdida em silencio)
 // ---------------------------------------------------------------------------------------------

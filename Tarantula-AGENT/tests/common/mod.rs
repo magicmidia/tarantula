@@ -178,6 +178,8 @@ pub struct ServerState {
     /// `(organizacao, event_id)` de cada evento recebido.
     pub events: Mutex<Vec<(Vec<u8>, Vec<u8>)>>,
     pub receipts: AtomicUsize,
+    /// A versao menor que cada `Hello` recebido anunciou.
+    pub hello_minors: Mutex<Vec<u32>>,
 }
 
 impl ServerState {
@@ -187,6 +189,7 @@ impl ServerState {
             sessions: AtomicUsize::new(0),
             events: Mutex::new(Vec::new()),
             receipts: AtomicUsize::new(0),
+            hello_minors: Mutex::new(Vec::new()),
         })
     }
 }
@@ -208,10 +211,15 @@ impl AgentSession for SyntheticServer {
             .message()
             .await?
             .ok_or_else(|| Status::invalid_argument("hello"))?;
-        if !matches!(hello.body, Some(agent_frame::Body::Hello(_))) {
+        let Some(agent_frame::Body::Hello(hello)) = hello.body else {
             return Err(Status::invalid_argument("hello first"));
-        }
+        };
         let state = Arc::clone(&self.0);
+        state
+            .hello_minors
+            .lock()
+            .unwrap()
+            .push(hello.protocol_minor);
         state.sessions.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = tokio::sync::mpsc::channel(8);
         tx.send(Ok(ServerFrame {

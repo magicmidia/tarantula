@@ -157,6 +157,15 @@ pub fn check() -> Vec<Rule> {
             Err(_) => Err("bad_format"),
         },
     ));
+    // 05-FIA: the master key of the terminal recordings. Absent only keeps the recording off; set and unusable stops `serve`.
+    rules.push(verdict(
+        "recording_key",
+        match crate::terminal_recording::RecordingKey::from_env() {
+            Ok(None) => Ok("not_configured"),
+            Ok(Some(_)) => Ok("ok"),
+            Err(_) => Err("bad_format"),
+        },
+    ));
     rules.push(verdict(
         "password_blocklist",
         match crate::blocked_passwords::SignedPasswordBlocklist::from_env() {
