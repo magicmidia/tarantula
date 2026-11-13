@@ -120,7 +120,7 @@ Gerado de `protocol/admin.openapi.yaml` em 11/11/2026 (script ad hoc do autor do
 | `updateUser` | PATCH `/users/{userId}` | `tarantula users update` | `users.detail:form` | D |  |
 | `listUserMemberships` | GET `/users/{userId}/memberships` | `tarantula users memberships` | `users.detail:list` | D |  |
 | `listUserSessions` | GET `/users/{userId}/sessions` | `tarantula users sessions list` | `users.detail:list` | D |  |
-| `revokeUserSessions` | DELETE `/users/{userId}/sessions` | `tarantula users sessions revoke --all` | `users.detail:confirm` | D |  |
+| `revokeUserSessions` | DELETE `/users/{userId}/sessions` | `tarantula users sessions revoke-all` | `users.detail:confirm` | D |  |
 | `revokeUserSession` | DELETE `/users/{userId}/sessions/{sessionId}` | `tarantula users sessions revoke` | `users.detail:confirm` | D |  |
 | `getRoleCatalog` | GET `/roles` | `tarantula roles list` | `settings.organizations:list` | D |  |
 | `getInstanceSettings` | GET `/instance` | `tarantula instance get` | `settings.general:view` | D |  |
@@ -194,7 +194,7 @@ Gerado de `protocol/admin.openapi.yaml` em 11/11/2026 (script ad hoc do autor do
 | `getProblemReport` | GET `/o/{o}/problem-reports/{reportId}` | `tarantula problem-reports get` | `reports.problem:view` | D |  |
 | `downloadProblemReport` | GET `/o/{o}/problem-reports/{reportId}/download` | `tarantula problem-reports download` | — | D | E-TUI-1 |
 | `listOrganizationAuditEvents` | GET `/o/{o}/audit-events` | `tarantula audit list` | `settings.activity:list` | R |  |
-| `listAuditEvents` | GET `/audit-events` | `tarantula audit list --installation` | `settings.activity:list` | D |  |
+| `listAuditEvents` | GET `/audit-events` | `tarantula audit installation` | `settings.activity:list` | D |  |
 | `getChangelog` | GET `/changelog` | `tarantula changelog` | `about.changelog:view` | D |  |
 | `listDeviceModels` | GET `/models` | `tarantula models list` | `settings.general:list` | D |  |
 | `getDeviceModel` | GET `/models/{modelSha256}` | `tarantula models get` | `settings.general:view` | D |  |
@@ -239,7 +239,7 @@ Gerado de `protocol/admin.openapi.yaml` em 11/11/2026 (script ad hoc do autor do
 | `pauseSchedule` | POST `/o/{o}/schedules/{scheduleId}/pause` | `tarantula schedules pause` | `schedules.detail:confirm` | R |  |
 | `resumeSchedule` | POST `/o/{o}/schedules/{scheduleId}/resume` | `tarantula schedules resume` | `schedules.detail:confirm` | R |  |
 | `runSchedule` | POST `/o/{o}/schedules/{scheduleId}/run` | `tarantula schedules run` | `schedules.detail:confirm` | R |  |
-| `listScheduleExecutions` | GET `/o/{o}/schedules/{scheduleId}/executions` | `tarantula schedules executions` | `schedules.detail:list` | R |  |
+| `listScheduleExecutions` | GET `/o/{o}/schedules/{scheduleId}/executions` | `tarantula schedules executions list` | `schedules.detail:list` | R |  |
 | `cancelScheduleExecution` | POST `/o/{o}/schedules/{scheduleId}/executions/{executionId}/cancel` | `tarantula schedules executions cancel` | `schedules.detail:confirm` | R |  |
 | `listServerRuns` | GET `/o/{o}/server-runs` | `tarantula server-runs list` | `schedules.runs:list` | R |  |
 | `listChangeWindows` | GET `/o/{o}/change-windows` | `tarantula change-windows list` | `schedules.windows:list` | R |  |
@@ -306,7 +306,7 @@ Gerado de `protocol/admin.openapi.yaml` em 11/11/2026 (script ad hoc do autor do
 | `listChanges` | GET `/o/{o}/changes` | `tarantula changes list` | `compliance.changes:list` | R |  |
 | `createChange` | POST `/o/{o}/changes` | `tarantula changes create` | `compliance.changes:form` | R |  |
 | `getChange` | GET `/o/{o}/changes/{changeId}` | `tarantula changes get` | `compliance.changes:view` | R |  |
-| `previewExistingChange` | POST `/o/{o}/changes/{changeId}/preview` | `tarantula changes preview ID` | `compliance.changes:view` | R |  |
+| `previewExistingChange` | POST `/o/{o}/changes/{changeId}/preview` | `tarantula changes preview-existing` | `compliance.changes:view` | R |  |
 | `confirmChange` | POST `/o/{o}/changes/{changeId}/confirm` | `tarantula changes confirm` | `compliance.changes:secret` | D |  |
 | `cancelChange` | POST `/o/{o}/changes/{changeId}/cancel` | `tarantula changes cancel` | `compliance.changes:confirm` | R |  |
 | `resolveChange` | POST `/o/{o}/changes/{changeId}/resolve` | `tarantula changes resolve` | `compliance.changes:secret` | D |  |
@@ -319,16 +319,62 @@ Gerado de `protocol/admin.openapi.yaml` em 11/11/2026 (script ad hoc do autor do
 | `listWriteAuthorizations` | GET `/o/{o}/write-authorizations` | `tarantula write-authorizations list` | `compliance.settings:list` | R |  |
 | `getWriteAuthorization` | GET `/o/{o}/write-authorizations/{authorizationId}` | `tarantula write-authorizations get` | `compliance.settings:view` | R |  |
 | `revokeWriteAuthorization` | POST `/o/{o}/write-authorizations/{authorizationId}/revoke` | `tarantula write-authorizations revoke` | `compliance.settings:confirm` | R |  |
-| `listServiceAccounts` | GET `/o/{o}/service-accounts` | `tarantula service-accounts list` | `settings.service-accounts:list` | D | (nova, T2) |
-| `createServiceAccount` | POST `/o/{o}/service-accounts` | `tarantula service-accounts create` | `settings.service-accounts:form` | D | (nova, T2) |
-| `getServiceAccount` | GET `/o/{o}/service-accounts/{serviceAccountId}` | `tarantula service-accounts get` | `settings.service-accounts:view` | D | (nova, T2) |
-| `updateServiceAccount` | PATCH `/o/{o}/service-accounts/{serviceAccountId}` | `tarantula service-accounts update` | `settings.service-accounts:form` | D | (nova, T2) |
-| `revokeServiceAccount` | DELETE `/o/{o}/service-accounts/{serviceAccountId}` | `tarantula service-accounts revoke` | `settings.service-accounts:confirm` | D | (nova, T2) |
-| `adoptServiceAccount` | POST `/o/{o}/service-accounts/{serviceAccountId}/adopt` | `tarantula service-accounts adopt` | `settings.service-accounts:secret` | D | (nova, T2) |
-| `listServiceAccountTokens` | GET `/o/{o}/service-accounts/{serviceAccountId}/tokens` | `tarantula service-accounts tokens list` | `settings.service-accounts:list` | D | (nova, T2) |
-| `issueServiceAccountToken` | POST `/o/{o}/service-accounts/{serviceAccountId}/tokens` | `tarantula service-accounts tokens issue` | `settings.service-accounts:secret` | D | (nova, T2) |
-| `getOwnServiceToken` | GET `/auth/service-token` | `tarantula whoami` | `settings.security:view` | T | (nova, T2) |
-| `revokeServiceAccountToken` | DELETE `/o/{o}/service-accounts/{serviceAccountId}/tokens/{tokenId}` | `tarantula service-accounts tokens revoke` | `settings.service-accounts:confirm` | D | (nova, T2) |
+| `listServiceAccounts` | GET `/o/{o}/service-accounts` | `tarantula service-accounts list` | `settings.service-accounts:list` | D |  |
+| `createServiceAccount` | POST `/o/{o}/service-accounts` | `tarantula service-accounts create` | `settings.service-accounts:form` | D |  |
+| `getServiceAccount` | GET `/o/{o}/service-accounts/{serviceAccountId}` | `tarantula service-accounts get` | `settings.service-accounts:view` | D |  |
+| `updateServiceAccount` | PATCH `/o/{o}/service-accounts/{serviceAccountId}` | `tarantula service-accounts update` | `settings.service-accounts:form` | D |  |
+| `revokeServiceAccount` | DELETE `/o/{o}/service-accounts/{serviceAccountId}` | `tarantula service-accounts revoke` | `settings.service-accounts:confirm` | D |  |
+| `adoptServiceAccount` | POST `/o/{o}/service-accounts/{serviceAccountId}/adopt` | `tarantula service-accounts adopt` | `settings.service-accounts:secret` | D |  |
+| `listServiceAccountTokens` | GET `/o/{o}/service-accounts/{serviceAccountId}/tokens` | `tarantula service-accounts tokens list` | `settings.service-accounts:list` | D |  |
+| `issueServiceAccountToken` | POST `/o/{o}/service-accounts/{serviceAccountId}/tokens` | `tarantula service-accounts tokens issue` | `settings.service-accounts:secret` | D |  |
+| `revokeServiceAccountToken` | DELETE `/o/{o}/service-accounts/{serviceAccountId}/tokens/{tokenId}` | `tarantula service-accounts tokens revoke` | `settings.service-accounts:confirm` | D |  |
+| `getOwnServiceToken` | GET `/auth/service-token` | `tarantula whoami` | `settings.security:view` | T |  |
+| `listDiscoveryScopes` | GET `/o/{o}/discovery-scopes` | `tarantula discovery scopes list` | `tools.scopes:list` | R |  |
+| `createDiscoveryScope` | POST `/o/{o}/discovery-scopes` | `tarantula discovery scopes create` | `tools.scopes:form` | D |  |
+| `getDiscoveryScope` | GET `/o/{o}/discovery-scopes/{scopeId}` | `tarantula discovery scopes get` | `tools.scopes:view` | R |  |
+| `updateDiscoveryScope` | PUT `/o/{o}/discovery-scopes/{scopeId}` | `tarantula discovery scopes replace` | `tools.scopes:form` | D |  |
+| `removeDiscoveryScope` | DELETE `/o/{o}/discovery-scopes/{scopeId}` | `tarantula discovery scopes remove` | `tools.scopes:confirm` | D |  |
+| `listPortChecks` | GET `/o/{o}/port-checks` | `tarantula port-checks list` | `tools.port-checks:list` | R |  |
+| `createPortCheck` | POST `/o/{o}/port-checks` | `tarantula port-checks create` | `tools.port-checks:form` | D |  |
+| `getPortCheck` | GET `/o/{o}/port-checks/{checkId}` | `tarantula port-checks get` | `tools.port-checks:view` | R |  |
+| `cancelPortCheck` | POST `/o/{o}/port-checks/{checkId}/cancel` | `tarantula port-checks cancel` | `tools.port-checks:confirm` | D |  |
+| `listDiscoveryRuns` | GET `/o/{o}/discovery-runs` | `tarantula discovery runs list` | `tools.runs:list` | R |  |
+| `createDiscoveryRun` | POST `/o/{o}/discovery-runs` | `tarantula discovery runs create` | `tools.runs:form` | D |  |
+| `getDiscoveryRun` | GET `/o/{o}/discovery-runs/{runId}` | `tarantula discovery runs get` | `tools.runs:view` | R |  |
+| `cancelDiscoveryRun` | POST `/o/{o}/discovery-runs/{runId}/cancel` | `tarantula discovery runs cancel` | `tools.runs:confirm` | D |  |
+| `listDiscoveryRunCandidates` | GET `/o/{o}/discovery-runs/{runId}/candidates` | `tarantula discovery runs candidates` | `tools.runs:list` | R |  |
+| `listDiscoveryCandidates` | GET `/o/{o}/discovery-candidates` | `tarantula discovery candidates list` | `tools.candidates:list` | R |  |
+| `getDiscoveryCandidate` | GET `/o/{o}/discovery-candidates/{candidateId}` | `tarantula discovery candidates get` | `tools.candidates:view` | R |  |
+| `ignoreDiscoveryCandidate` | POST `/o/{o}/discovery-candidates/{candidateId}/ignore` | `tarantula discovery candidates ignore` | `tools.candidates:confirm` | D |  |
+| `restoreDiscoveryCandidate` | POST `/o/{o}/discovery-candidates/{candidateId}/restore` | `tarantula discovery candidates restore` | `tools.candidates:confirm` | D |  |
+| `registerDiscoveryCandidate` | POST `/o/{o}/discovery-candidates/{candidateId}/register` | `tarantula discovery candidates register` | `tools.candidates:form` | D |  |
+| `getTopologyGraph` | GET `/o/{o}/topology/graph` | `tarantula topology graph` | `topology.graph:view` | R |  |
+| `listTopologyLinks` | GET `/o/{o}/topology/links` | `tarantula topology links list` | `topology.links:list` | R |  |
+| `createTopologyLink` | POST `/o/{o}/topology/links` | `tarantula topology links create` | `topology.links:form` | R |  |
+| `getTopologyLink` | GET `/o/{o}/topology/links/{linkId}` | `tarantula topology links get` | `topology.links:view` | R |  |
+| `updateTopologyLink` | PATCH `/o/{o}/topology/links/{linkId}` | `tarantula topology links update` | `topology.links:form` | R |  |
+| `deleteTopologyLink` | DELETE `/o/{o}/topology/links/{linkId}` | `tarantula topology links delete` | `topology.links:confirm` | R |  |
+| `resolveTopologyLink` | POST `/o/{o}/topology/links/{linkId}/resolve` | `tarantula topology links resolve` | `topology.links:form` | R |  |
+| `listTopologyNodes` | GET `/o/{o}/topology/nodes` | `tarantula topology nodes list` | `topology.nodes:list` | R |  |
+| `bindTopologyNode` | POST `/o/{o}/topology/nodes/{nodeId}/bind` | `tarantula topology nodes bind` | `topology.nodes:form` | R |  |
+| `unbindTopologyNode` | POST `/o/{o}/topology/nodes/{nodeId}/unbind` | `tarantula topology nodes unbind` | `topology.nodes:confirm` | R |  |
+| `refreshTopology` | POST `/o/{o}/topology/refresh` | `tarantula topology refresh` | `topology.graph:confirm` | R |  |
+| `getTopologySettings` | GET `/o/{o}/topology-settings` | `tarantula topology settings get` | `topology.settings:view` | R |  |
+| `putTopologySettings` | PUT `/o/{o}/topology-settings` | `tarantula topology settings set` | `topology.settings:form` | R |  |
+| `getAssetNeighbors` | GET `/o/{o}/assets/{assetId}/neighbors` | `tarantula assets neighbors` | `devices.neighbors:list` | R |  |
+| `createTerminalSession` | POST `/o/{o}/assets/{assetId}/terminal-sessions` | `tarantula terminal sessions create` | — | D | E-TUI-2 |
+| `getTerminalAvailability` | GET `/o/{o}/assets/{assetId}/terminal-availability` | `tarantula terminal availability` | `devices.terminal:view` | D |  |
+| `getTerminalCredentials` | GET `/o/{o}/assets/{assetId}/terminal-credentials` | `tarantula terminal credentials get` | `devices.terminal:view` | D |  |
+| `putTerminalCredentials` | PUT `/o/{o}/assets/{assetId}/terminal-credentials` | `tarantula terminal credentials set` | `devices.terminal:secret` | D |  |
+| `listTerminalSessions` | GET `/o/{o}/terminal-sessions` | `tarantula terminal sessions list` | `tools.terminal-sessions:list` | D |  |
+| `getTerminalSession` | GET `/o/{o}/terminal-sessions/{sessionId}` | `tarantula terminal sessions get` | `tools.terminal-sessions:view` | D |  |
+| `closeTerminalSession` | POST `/o/{o}/terminal-sessions/{sessionId}/close` | `tarantula terminal sessions close` | `tools.terminal-sessions:confirm` | D |  |
+| `downloadTerminalRecording` | GET `/o/{o}/terminal-sessions/{sessionId}/recording` | `tarantula terminal sessions recording` | — | D | E-TUI-1 |
+| `getTerminalSettings` | GET `/o/{o}/terminal-settings` | `tarantula terminal settings get` | `settings.terminal:view` | D |  |
+| `putTerminalSettings` | PUT `/o/{o}/terminal-settings` | `tarantula terminal settings set` | `settings.terminal:secret` | D |  |
+| `connectTerminalWebSocket` | GET `/terminal/ws` | — | — | D | E-CLI-1, E-TUI-2 |
+
+Gerado por `tools/check_parity.py --tabela`: **268** operações, **267** com comando da CLI, **262** com tela da TUI, **7** isenções, **0** pendentes.
 <!-- parity:end -->
 
 Contagem (do mesmo script, 11/11/2026): **214** operações atuais com comando CLI (**214/214**); **211** com tela TUI e **3** isenções (`E-TUI-1`); 168 `R`, 46 `D`. Com a T2: **224** operações, **10** novas com comando e tela. O Gerente confere o total contra o lint do OpenAPI e a saída de `check_parity.py`, nunca contra este número.
