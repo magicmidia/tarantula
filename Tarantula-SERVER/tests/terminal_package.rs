@@ -580,3 +580,78 @@ async fn the_withheld_terminal_references_are_audited_once_per_revision_by_the_r
     assert_eq!(rows[0].1["kept"], 9_000);
     assert_eq!(rows[1].1["reason"], "bytes");
 }
+
+/// 05-FIA4 B: the user is part of what the AGENT receives, so changing it THROUGH THE API moves the secret revision: the
+/// package then references the new revision (the AGENT, holding the old one, fetches again) and the delivery brings the
+/// new user sealed for the new revision. Before, only `revision` moved: the AGENT kept logging in with the old user.
+#[tokio::test]
+async fn fi4_a_username_change_through_the_api_reaches_the_agent_as_a_new_revision_to_fetch() {
+    let Some(s) = Scene::new().await else { return };
+    allow_local_copies(&s).await;
+    let credential = real_credential(&s).await;
+    let asset = served_asset_reading(&s, &credential).await;
+    let bundle_revision = |s: &Scene, credential: String| {
+        let request_id: [u8; 16] = random_bytes(16).try_into().unwrap();
+        let (agent, org) = (s.agent.clone(), s.org.clone());
+        let pool = s.env.db.runtime.clone();
+        async move {
+            delivery()
+                .bundle_for(
+                    &pool,
+                    &DeliveryRequest {
+                        agent_instance_id: &agent,
+                        session_epoch: 1,
+                        organization_id: &org,
+                        credential_id: &credential,
+                        request_id: &request_id,
+                        agent_public_key: &[7_u8; 32],
+                    },
+                )
+                .await
+                .map(|bundle| bundle.secret_revision)
+        }
+    };
+    let referenced = |listed: Value| {
+        listed["terminal"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["credential"] == credential)
+            .map(|entry| entry["revision"].as_u64().unwrap())
+    };
+    let packages = OperationPackages::new(PackageSigner::from_seed(&[0x57; 32]).expect("signer"));
+    // Control: revision 1 in the package and in the delivery.
+    assert_eq!(referenced(package_of(&s, &packages, 0).await.0), Some(1));
+    assert_eq!(bundle_revision(&s, credential.clone()).await.ok(), Some(1));
+
+    // A different user, through the API (with the revision of the profile).
+    let (status, _, changed) = s
+        .call(
+            &s.admin,
+            "PATCH",
+            &format!("/credentials/{credential}"),
+            &[
+                ("Idempotency-Key", &org_fixture::key()),
+                ("If-Match", "\"1\""),
+            ],
+            json!({"username": "root"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{changed}");
+    assert_eq!(changed["secret_revision"], 2, "{changed}");
+    // The declaration of the terminal is pinned to the old revisions (0456): until it is made again the profile is
+    // neither listed nor delivered. Declared again, it is listed with revision 2 and the delivery opens at revision 2.
+    assert_eq!(referenced(package_of(&s, &packages, 0).await.0), None);
+    let mut tx = s.env.owner_as(&s.admin.id).await;
+    sqlx::query("DELETE FROM tarantula.terminal_read_credentials WHERE organization_id=$1 AND asset_id=$2 AND credential_id=$3")
+        .bind(&s.org)
+        .bind(&asset)
+        .bind(&credential)
+        .execute(&mut *tx)
+        .await
+        .expect("the old declaration");
+    tx.commit().await.expect("commit");
+    s.declare(&asset, &credential).await;
+    assert_eq!(referenced(package_of(&s, &packages, 0).await.0), Some(2));
+    assert_eq!(bundle_revision(&s, credential.clone()).await.ok(), Some(2));
+}

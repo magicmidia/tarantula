@@ -1175,6 +1175,37 @@ async fn store_secret(
     Ok(())
 }
 
+/// The ciphertext is bound to the secret revision it was sealed for: when the revision moves without the secret
+/// changing (the username changed), the same secret is opened for the old revision and sealed for the new one, in the
+/// transaction of the change (any failure undoes both). The pair comes from `credential_secret_sealed` (0457): the
+/// runtime reads no ciphertext by column.
+async fn seal_again(
+    transaction: &mut Transaction<'static, Postgres>,
+    vault: &CredentialVault,
+    row: &ProfileRow,
+    sealed_for: i64,
+) -> Result<(), Problem> {
+    let (nonce, ciphertext): (Vec<u8>, Vec<u8>) = sqlx::query_as(
+        "SELECT r_nonce,r_ciphertext FROM tarantula.credential_secret_sealed($1,$2)",
+    )
+    .bind(&row.organization_id)
+    .bind(&row.id)
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(|_| Problem::unavailable())?
+    .ok_or_else(Problem::unavailable)?;
+    let plaintext = vault
+        .open(
+            &row.organization_id,
+            &row.id,
+            sealed_for,
+            &nonce,
+            &ciphertext,
+        )
+        .map_err(|_| Problem::unavailable())?;
+    store_secret(transaction, vault, row, &plaintext, SecretWrite::Replace).await
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct CredentialPatch {
@@ -1322,8 +1353,18 @@ async fn update_credential(
         errors.check("username", check_username(kind, resulting_username));
     }
     errors.finish()?;
+    // The row is locked: the revision of the secret before the change, to know afterwards whether it moved.
+    let secret_revision_before: i64 = sqlx::query_scalar(
+        "SELECT secret_revision FROM tarantula.credential_profiles WHERE organization_id=$1 AND id=$2 AND deleted_at IS NULL",
+    )
+    .bind(&organization_id)
+    .bind(&credential_id)
+    .fetch_one(&mut *transaction)
+    .await
+    .map_err(|_| Problem::unavailable())?;
+    // A different username moves the revision of the SECRET too (05-FIA4 B): the AGENT delivers/refetches by it.
     let updated = sqlx::query_as::<_, ProfileRow>(profile_select!(
-        "WITH p AS (UPDATE tarantula.credential_profiles SET name=COALESCE($3,name),description=CASE WHEN $4 THEN NULL ELSE COALESCE($5,description) END,username=CASE WHEN $6 THEN NULL ELSE COALESCE($7,username) END,expires_at=CASE WHEN $8 THEN NULL ELSE COALESCE(to_timestamp($9::double precision),expires_at) END,revision=revision+1,updated_at=clock_timestamp() WHERE organization_id=$1 AND id=$2 AND revision=$10 AND deleted_at IS NULL RETURNING *) ",
+        "WITH p AS (UPDATE tarantula.credential_profiles SET name=COALESCE($3,name),description=CASE WHEN $4 THEN NULL ELSE COALESCE($5,description) END,username=CASE WHEN $6 THEN NULL ELSE COALESCE($7,username) END,expires_at=CASE WHEN $8 THEN NULL ELSE COALESCE(to_timestamp($9::double precision),expires_at) END,revision=revision+1,secret_revision=secret_revision+(CASE WHEN username IS DISTINCT FROM (CASE WHEN $6 THEN NULL ELSE COALESCE($7,username) END) THEN 1 ELSE 0 END),updated_at=clock_timestamp() WHERE organization_id=$1 AND id=$2 AND revision=$10 AND deleted_at IS NULL RETURNING *) ",
         "FROM p",
         ""
     ))
@@ -1348,6 +1389,15 @@ async fn update_credential(
     })?;
     // The row is locked and exists: no row updated means the revision moved.
     let row = updated.ok_or_else(Problem::precondition_failed)?;
+    if row.secret_revision != secret_revision_before {
+        seal_again(
+            &mut transaction,
+            vault(&state)?,
+            &row,
+            secret_revision_before,
+        )
+        .await?;
+    }
     let body = row.json(state.now());
     save_idempotency(
         &mut transaction,
@@ -1367,7 +1417,7 @@ async fn update_credential(
         &identity,
         &organization_id,
         "credential.updated",
-        json!({"credential_id": row.id, "revision": row.revision}),
+        json!({"credential_id": row.id, "revision": row.revision, "secret_revision": row.secret_revision}),
     )
     .await?;
     finish(transaction, &identity, &token_hash).await?;

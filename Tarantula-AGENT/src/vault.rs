@@ -750,6 +750,9 @@ pub enum CredentialUnavailable {
     ExternalDenied,
     ExternalInvalid,
     LocalVaultFailure,
+    /// A copia local e de outra revisao que a referenciada pelo pacote (a rotacionada ainda nao chegou, ou o pacote
+    /// esta atrasado): nao se autentica com o segredo errado (05-FIA4 A).
+    RevisionMismatch,
 }
 
 impl CredentialUnavailable {
@@ -763,6 +766,7 @@ impl CredentialUnavailable {
             Self::ExternalDenied => "external_vault_denied",
             Self::ExternalInvalid => "external_vault_invalid",
             Self::LocalVaultFailure => "local_vault_failure",
+            Self::RevisionMismatch => "credential_revision_mismatch",
         }
     }
 }
@@ -827,18 +831,42 @@ impl CredentialSource {
         self.local.as_ref()
     }
 
-    /// A credencial pronta para uso, ou o motivo de nao poder ser usada agora. Vencida nunca sai.
+    /// A credencial pronta para uso, ou o motivo de nao poder ser usada agora. Vencida nunca sai. Aceita a copia local
+    /// de QUALQUER revisao: quem tem a referencia do pacote (coleta, terminal) usa `resolve_revision`.
     pub async fn resolve(
         &self,
         credential_id: &str,
         time: &dyn TimeSource,
     ) -> Result<Resolved, CredentialUnavailable> {
+        self.resolve_inner(credential_id, None, time).await
+    }
+
+    /// Como `resolve`, mas a copia LOCAL tem de ser da revisao que o pacote referencia (05-FIA4 A): a mais velha (a
+    /// rotacionada nao chegou) autenticaria com o segredo errado, a mais nova (pacote atrasado) deixaria o rotulo da
+    /// tentativa mentir; as duas sao `RevisionMismatch`, falha fechada. O cofre externo nao tem revisao: entrega o
+    /// segredo vigente do proprio cofre.
+    pub async fn resolve_revision(
+        &self,
+        credential_id: &str,
+        revision: u64,
+        time: &dyn TimeSource,
+    ) -> Result<Resolved, CredentialUnavailable> {
+        self.resolve_inner(credential_id, Some(revision), time)
+            .await
+    }
+
+    async fn resolve_inner(
+        &self,
+        credential_id: &str,
+        revision: Option<u64>,
+        time: &dyn TimeSource,
+    ) -> Result<Resolved, CredentialUnavailable> {
         match self.policy.mode {
-            VaultMode::LocalOnly => self.resolve_local(credential_id, time).await,
+            VaultMode::LocalOnly => self.resolve_local(credential_id, revision, time).await,
             VaultMode::ExternalOnly => self.resolve_external(credential_id, time).await,
             VaultMode::Combined => match self.resolve_external(credential_id, time).await {
                 Err(CredentialUnavailable::ExternalUnreachable) => {
-                    self.resolve_local(credential_id, time).await
+                    self.resolve_local(credential_id, revision, time).await
                 }
                 other => other,
             },
@@ -877,6 +905,7 @@ impl CredentialSource {
     async fn resolve_local(
         &self,
         credential_id: &str,
+        revision: Option<u64>,
         time: &dyn TimeSource,
     ) -> Result<Resolved, CredentialUnavailable> {
         let local = self
@@ -896,6 +925,9 @@ impl CredentialSource {
             .await
             .map_err(|_| CredentialUnavailable::LocalVaultFailure)?
             .ok_or(CredentialUnavailable::NotFound)?;
+        if revision.is_some_and(|referenced| entry.revision != referenced) {
+            return Err(CredentialUnavailable::RevisionMismatch);
+        }
         check_validity(entry.valid_until, time)?;
         Ok(Resolved {
             material: entry.material,

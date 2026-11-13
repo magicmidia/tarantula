@@ -441,7 +441,7 @@ async fn the_equipment_hanging_up_a_failed_login_and_a_refused_pty_end_with_clos
     )
     .unwrap();
     vault
-        .store(READ_CREDENTIAL, 2, NOW - 5, NOW + 86_400, &wrong)
+        .store(READ_CREDENTIAL, 1, NOW - 5, NOW + 86_400, &wrong)
         .await
         .unwrap();
     assert_eq!(
@@ -480,6 +480,72 @@ async fn the_equipment_hanging_up_a_failed_login_and_a_refused_pty_end_with_clos
     .await;
     assert_eq!(rig.open(1).await, (false, "device_unreachable".to_owned()));
     assert_eq!(rig.hub.live(), 0);
+}
+
+/// 05-FIA4 A: the copy in the vault must be of the revision the package references. A secret that was rotated (and
+/// declared again) whose new copy did not arrive yet is NOT used: the AGENT would authenticate with the old password and
+/// label the attempt with the new revision.
+#[tokio::test]
+async fn fi4_a_copy_of_another_revision_than_the_reference_is_never_used_to_authenticate() {
+    let another_copy = tarantula_server::credential_delivery::bundle_plaintext(
+        "ssh_password",
+        Some(USER),
+        None,
+        br#"{"password":"not-the-password"}"#,
+    )
+    .unwrap();
+    // The package references revision 2; the vault still holds revision 1 (the right password of revision 1 here, the
+    // rotated one of revision 2 never arrived): nothing is dialled and no password is sent.
+    let mut rig = rig_for(PersonaSpec::default(), fast_limits(), |package| {
+        package.read_revision = 2;
+    })
+    .await;
+    assert_eq!(
+        rig.open(1).await,
+        (false, "credential_unavailable".to_owned())
+    );
+    assert_eq!((rig.persona.accepted(), rig.persona.passwords()), (0, 0));
+
+    // The package references revision 1 and the vault holds revision 2 (a package that is behind): also refused, the
+    // label of the attempt would not be the truth.
+    let mut rig = self::rig().await;
+    rig.world
+        .credentials
+        .local()
+        .unwrap()
+        .store(READ_CREDENTIAL, 2, NOW - 5, NOW + 86_400, &another_copy)
+        .await
+        .unwrap();
+    assert_eq!(
+        rig.open(1).await,
+        (false, "credential_unavailable".to_owned())
+    );
+    assert_eq!((rig.persona.accepted(), rig.persona.passwords()), (0, 0));
+
+    // Control: the copy of the referenced revision (2) opens the session.
+    let mut rig = rig_for(PersonaSpec::default(), fast_limits(), |package| {
+        package.read_revision = 2;
+    })
+    .await;
+    let right = tarantula_server::credential_delivery::bundle_plaintext(
+        "ssh_password",
+        Some(USER),
+        None,
+        format!(r#"{{"password":"{PASSWORD}"}}"#).as_bytes(),
+    )
+    .unwrap();
+    rig.world
+        .credentials
+        .local()
+        .unwrap()
+        .store(READ_CREDENTIAL, 2, NOW - 5, NOW + 86_400, &right)
+        .await
+        .unwrap();
+    assert!(
+        rig.open(1).await.0,
+        "the copy of the referenced revision opens"
+    );
+    assert_eq!(rig.persona.passwords(), 1);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

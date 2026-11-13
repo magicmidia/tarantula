@@ -768,7 +768,11 @@ impl Session {
         }
         let auth = match org_runtime
             .credentials
-            .resolve(&admitted.credential_id, &*self.terminal().time)
+            .resolve_revision(
+                &admitted.credential_id,
+                admitted.credential_revision,
+                &*self.terminal().time,
+            )
             .await
         {
             Ok(resolved) => ssh_auth(resolved.material)?,
