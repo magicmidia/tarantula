@@ -5,6 +5,7 @@ set -e
 case "$1" in
     remove | upgrade | deconfigure)
         if [ -d /run/systemd/system ] && systemctl is-active --quiet tarantula-agent.service; then
+            # Marcador para o postinst religar o AGENT depois da atualização (só `upgrade`; remove não religa).
             if [ "$1" = upgrade ]; then
                 : > /run/tarantula-agent.was-active
             fi

@@ -14,7 +14,10 @@ case "$1" in
         fi
         # Diretórios separados: estado, artefatos (cópia canônica, DEC-044) e dados (PKI, exportação Git). Criados AQUI e não
         # empacotados: o dpkg nunca os apaga (nem vazios) em remove/purge; só o postrm com TARANTULA_PURGE_DATA=yes.
-        install -d -o "$user" -g "$user" -m 0750 /var/lib/tarantula-server /var/lib/tarantula-server/artifacts /var/lib/tarantula-server/data
+        # O ROOT cria só o topo (em /var/lib, que só o root escreve). Os subdiretórios nascem PELO usuário do serviço: um `install -o`
+        # do root em caminho que esse usuário controla seguiria um symlink plantado por ele e mudaria dono/modo do alvo (A1 da revisão).
+        install -d -o "$user" -g "$user" -m 0750 /var/lib/tarantula-server
+        runuser -u "$user" -- mkdir -p -m 0750 /var/lib/tarantula-server/artifacts /var/lib/tarantula-server/data
         # Segredos: arquivos do operador, só leitura para o grupo do serviço.
         install -d -o root -g "$user" -m 0750 /etc/tarantula-server/secrets
         # Configuração 0750 root:tarantula-server; statoverride sobrevive às atualizações do pacote.
@@ -30,7 +33,7 @@ case "$1" in
                 echo "tarantula-server: o serviço foi PARADO para a atualização e não foi reiniciado." >&2
             fi
             echo "tarantula-server: atualizado de $2. Se a versão traz migrações novas: systemctl stop tarantula-server;" >&2
-            echo "  tarantula-server migrate (com TARANTULA_MIGRATION_DATABASE_URL do dono do schema); systemctl start tarantula-server." >&2
+            echo "  migre com a credencial do dono em ARQUIVO (README.Debian: TARANTULA_MIGRATION_DATABASE_URL_FILE), nunca a URL na linha de comando; systemctl start tarantula-server." >&2
         else
             echo "tarantula-server: instalado. O serviço NÃO foi habilitado nem iniciado: edite /etc/tarantula-server/server.env," >&2
             echo "  crie os segredos em /etc/tarantula-server/secrets e siga /usr/share/doc/tarantula-server/README.Debian." >&2

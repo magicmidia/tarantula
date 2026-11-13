@@ -57,6 +57,9 @@ find "$t/usr/share/tarantula-web" -type f -exec chmod u=rw,go=r {} +
 rm -f "$t/usr/share/tarantula-web/.env"
 ln -s /etc/tarantula-web/web.env "$t/usr/share/tarantula-web/.env"
 install -D -m 0640 "$src/web/web.env" "$t/etc/tarantula-web/web.env"
+install -D -m 0644 "$src/web/php-fpm.conf" "$t/etc/tarantula-web/php-fpm.conf"
+install -D -m 0755 "$src/web/php-fpm-run" "$t/usr/lib/tarantula-web/php-fpm-run"
+install -D -m 0644 "$src/web/tarantula-web.service" "$t/usr/lib/systemd/system/tarantula-web.service"
 install -D -m 0644 "$src/web/tarantula-web.nginx" "$t/etc/nginx/sites-available/tarantula-web"
 finish tarantula-web "$t" web
 

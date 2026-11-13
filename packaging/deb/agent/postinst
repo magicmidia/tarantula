@@ -16,9 +16,13 @@ case "$1" in
             systemctl daemon-reload || true
         fi
         if [ -n "$2" ]; then
+            # Atualização: o AGENT é religado se estava ativo (DEC-014: continua coletando offline e guardando no spool; parado até alguém
+            # lembrar de iniciá-lo seria perda de coleta). Parado antes, continua parado. Falha ao religar não derruba a atualização.
             if [ -e /run/tarantula-agent.was-active ]; then
                 rm -f /run/tarantula-agent.was-active
-                echo "tarantula-agent: o serviço estava ativo e foi parado para a atualização: systemctl start tarantula-agent" >&2
+                if [ -d /run/systemd/system ] && ! systemctl start tarantula-agent.service; then
+                    echo "tarantula-agent: NÃO consegui religar o serviço após a atualização; veja journalctl -u tarantula-agent e rode systemctl start tarantula-agent" >&2
+                fi
             fi
         else
             echo "tarantula-agent: instalado. NÃO foi habilitado nem iniciado: siga /usr/share/doc/tarantula-agent/README.Debian" >&2

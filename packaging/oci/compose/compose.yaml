@@ -4,8 +4,15 @@
 #
 # POR QUE O SERVER E A WEB DIVIDEM UM ESPAÇO DE REDE: hoje o SERVER recusa escutar fora do loopback ("SERVER currently accepts loopback
 # only") e só aceita `nats://` sem TLS para o loopback. Então a WEB e o NATS entram no espaço de rede do SERVER (`network_mode:
-# service:server`), onde `127.0.0.1:8080` (REST) e `127.0.0.1:4222` (NATS) são alcançáveis. O PostgreSQL fica numa rede interna
-# (sem saída), só do SERVER. Separar em redes distintas exige bind não-loopback no SERVER ou TLS no NATS (mudança de produto: DÍVIDA).
+# service:server`), onde `127.0.0.1:8080` (REST) e `127.0.0.1:4222` (NATS) são alcançáveis.
+#
+# O QUE ISSO CUSTA (DÍVIDA DE DESENHO, não esconda): um contêiner em `network_mode: service:X` usa as redes de X. Logo a WEB e o NATS
+# alcançam TUDO que o SERVER alcança: o PostgreSQL (5432, rede interna `backend`) e a saída da rede `edge`. A rede `backend` é interna
+# (sem saída para a internet), mas o PostgreSQL NÃO é "só do SERVER": a WEB (PHP, exposta ao proxy) o enxerga na rede. O que o protege
+# é a credencial: só o SERVER recebe `database_url`; a WEB e o NATS não recebem nenhuma credencial do banco (o dono, o runtime e o
+# admin ficam em segredos que só postgres/server/migrate montam). Isso NÃO é isolamento de rede. Sem mudança de produto o SERVER precisa
+# das duas redes (backend para o banco, edge para publicar a porta), então não dá para tirar uma delas daqui. Separar de verdade exige
+# bind não-loopback no SERVER (atrás de proxy) ou TLS no NATS: mudança de produto, registrada como dívida em 07-T4-oci.md.
 #
 # Só o TLS (proxy reverso do operador) fica fora: a WEB fala HTTP em 127.0.0.1:8081 e a WEB exige APP_URL https (DEC-104).
 

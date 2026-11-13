@@ -1,32 +1,41 @@
 #!/bin/sh
-# tarantula-web: estado gravável e migração do SQLite LOCAL da WEB (sessões/cache; `php artisan migrate`, o caminho da própria WEB).
-# O banco do SERVER nunca é tocado aqui. Não habilita o site do nginx nem inicia nada (07-T2).
+# tarantula-web: usuário e estado gravável próprios e migração do SQLite LOCAL da WEB (sessões/cache; `php artisan migrate`, o caminho da
+# própria WEB). O banco do SERVER nunca é tocado aqui. Não habilita o site do nginx nem inicia nada (07-T2).
 set -e
 
+user=tarantula-web
 state=/var/lib/tarantula-web
 
 case "$1" in
     configure)
-        install -d -o www-data -g www-data -m 0750 "$state" "$state/storage" "$state/storage/app" "$state/storage/logs" \
-            "$state/storage/framework" "$state/storage/framework/cache" "$state/storage/framework/cache/data" \
-            "$state/storage/framework/sessions" "$state/storage/framework/views"
-        if [ ! -e "$state/database.sqlite" ]; then
-            install -o www-data -g www-data -m 0640 /dev/null "$state/database.sqlite"
+        if ! getent passwd "$user" >/dev/null; then
+            useradd --system --user-group --no-create-home --home-dir "$state" --shell /usr/sbin/nologin --comment "Tarantula WEB" "$user"
         fi
-        # APP_KEY está neste arquivo: root:www-data 0640 (statoverride sobrevive às atualizações do pacote).
-        install -d -o root -g www-data -m 0750 /etc/tarantula-web
+        # O ROOT cria só o topo (em /var/lib, que só o root escreve). Tudo abaixo nasce PELO usuário do serviço: um `install -o` do root em
+        # caminho que esse usuário controla seguiria um symlink plantado por ele e mudaria dono/modo do alvo (A1 da revisão).
+        install -d -o "$user" -g "$user" -m 0750 "$state"
+        runuser -u "$user" -- sh -c 'umask 027; cd /var/lib/tarantula-web
+            mkdir -p storage/app storage/logs storage/framework/cache/data storage/framework/sessions storage/framework/views
+            [ -e database.sqlite ] || : > database.sqlite'
+        # APP_KEY está neste arquivo: root:tarantula-web 0640 (statoverride sobrevive às atualizações do pacote).
+        install -d -o root -g "$user" -m 0750 /etc/tarantula-web
         if ! dpkg-statoverride --list /etc/tarantula-web/web.env >/dev/null 2>&1; then
-            dpkg-statoverride --update --add root www-data 0640 /etc/tarantula-web/web.env
+            dpkg-statoverride --update --add root "$user" 0640 /etc/tarantula-web/web.env
         fi
-        if ! runuser -u www-data -- php /usr/share/tarantula-web/artisan migrate --force --no-interaction >/dev/null 2>&1; then
-            echo "tarantula-web: AVISO: 'php artisan migrate' falhou (veja /etc/tarantula-web/web.env); rode-o como www-data depois." >&2
+        if ! runuser -u "$user" -- php /usr/share/tarantula-web/artisan migrate --force --no-interaction >/dev/null 2>&1; then
+            echo "tarantula-web: AVISO: 'php artisan migrate' falhou (veja /etc/tarantula-web/web.env); rode-o como $user depois." >&2
         fi
-        if [ -n "$2" ] && [ -d /run/systemd/system ]; then
-            # Atualização: o OPcache do PHP-FPM guarda o código antigo.
-            systemctl try-restart 'php*-fpm.service' >/dev/null 2>&1 || true
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload || true
+            if [ -n "$2" ]; then
+                # Atualização: o OPcache do pool guarda o código antigo. Reinicia SÓ o pool deste pacote (unidade própria); o php-fpm
+                # do Ubuntu e os outros sites do operador não são tocados.
+                systemctl try-restart tarantula-web.service || echo "tarantula-web: não consegui reiniciar o pool; systemctl restart tarantula-web" >&2
+            fi
         fi
         if [ -z "$2" ]; then
-            echo "tarantula-web: instalado. Preencha APP_KEY e APP_URL em /etc/tarantula-web/web.env e habilite o site:" >&2
+            echo "tarantula-web: instalado. Preencha APP_KEY e APP_URL em /etc/tarantula-web/web.env, suba o pool PHP-FPM próprio e habilite o site:" >&2
+            echo "  systemctl enable --now tarantula-web" >&2
             echo "  ln -s /etc/nginx/sites-available/tarantula-web /etc/nginx/sites-enabled/tarantula-web && nginx -t && systemctl reload nginx" >&2
         fi
         ;;

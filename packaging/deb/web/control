@@ -8,8 +8,9 @@ Depends: nginx, php-fpm (>= 2:8.4), php-cli (>= 2:8.4), php-sqlite3, php-mbstrin
 Suggests: tarantula-server
 Description: Tarantula WEB: aplicacao Laravel para nginx e PHP-FPM (sem assinatura; nao distribuir)
  Meta-pacote da WEB do Tarantula: traz nginx, PHP-FPM e extensoes, a
- aplicacao (somente leitura em /usr/share/tarantula-web) e um modelo de site
- nginx. A entrega primaria da WEB e a imagem OCI; este pacote e a
+ aplicacao (somente leitura em /usr/share/tarantula-web), um pool PHP-FPM
+ proprio (unidade tarantula-web.service, usuario tarantula-web) e um modelo
+ de site nginx. A entrega primaria da WEB e a imagem OCI; este pacote e a
  alternativa em Ubuntu.
  .
  As dependencias travadas da aplicacao exigem PHP 8.4.1 ou mais novo:
