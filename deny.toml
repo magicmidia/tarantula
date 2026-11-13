@@ -4,11 +4,12 @@
 [advisories]
 # RUSTSEC-2023-0071 (rsa, Marvin): a versão corrigida é a 0.10.0 estável, mas o `russh` do AGENT (cliente SSH, nunca
 # servidor RSA exposto) fixa `rsa = "=0.10.0-rc.18"`: reavaliar quando o `russh` publicar contra a 0.10.0. Aceitação
-# registrada no relatório da OND-06 (docs/desenvolvimento/ond06-verificacao.md); confirmação formal pendente (07-T11).
-# RUSTSEC-2026-0459 (libsqlite3-sys < 0.39) NÃO está aqui de propósito: o `sqlx` 0.9.0 publicado exige < 0.38; a
-# aceitação é decisão do Gerente (opções em docs/arquitetura/ond07/07-T11-seguranca.md).
+# registrada no relatório da OND-06 (docs/desenvolvimento/ond06-verificacao.md); aceitação formal do responsável em DEC-136 (13/11/2026).
+# RUSTSEC-2026-0459 (libsqlite3-sys < 0.39): o `sqlx` 0.9.0 publicado exige < 0.38; vetor local (SQLite do próprio
+# AGENT). Aceita com prazo em DEC-136: reavaliar quando o `sqlx` publicar versão compatível e antes do release 1.0.0.
 ignore = [
-    { id = "RUSTSEC-2023-0071", reason = "aceito na OND-06: sem correção no upstream; so russh (cliente SSH do AGENT)" },
+    { id = "RUSTSEC-2023-0071", reason = "aceito (DEC-136): sem correção compatível no upstream; só russh (cliente SSH do AGENT)" },
+    { id = "RUSTSEC-2026-0459", reason = "aceito com prazo (DEC-136): sqlx 0.9.0 exige libsqlite3-sys < 0.38; SQLite local do AGENT; revisar antes do 1.0.0" },
 ]
 
 [licenses]
