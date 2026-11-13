@@ -51,6 +51,34 @@ class SobreOsArquivosReais(unittest.TestCase):
         linhas = [l for l in cp.tabela(self.ops, self.manifesto).splitlines() if l.startswith("| `")]
         self.assertEqual(len(linhas), len(self.ops))
 
+    def test_shared_exige_motivo_e_so_vale_para_o_comando_que_o_contrato_nomeia(self):
+        m = copy.deepcopy(self.manifesto)
+        m["operations"]["getCurrentIdentity"]["shared_reason"] = " "
+        self.assertEqual(cp.avaliar(self.ops, m), {"shared": ["getCurrentIdentity"]})
+        m = copy.deepcopy(self.manifesto)
+        for i in ("getCurrentIdentity", "getOwnServiceToken"):
+            m["operations"][i]["cli"] = "outro comando"
+        self.assertEqual(sorted(cp.avaliar(self.ops, m)["shared"]), ["getCurrentIdentity", "getOwnServiceToken"])
+
+    def test_pending_mal_formado_e_comando_vazio_sao_violacao(self):
+        m = copy.deepcopy(self.manifesto)
+        m["pending"] = [{"capability": "x", "wave": "OND-07", "date": "2026-11-12", "operations": "listSites"}]
+        self.assertEqual(list(cp.avaliar(self.ops, m)), ["pending"])
+        m = copy.deepcopy(self.manifesto)
+        m["operations"]["listSites"]["cli"] = ""
+        m["operations"]["listSites"]["tui"] = []
+        self.assertEqual(cp.avaliar(self.ops, m), {"vazio": ["listSites: cli", "listSites: tui"]})
+
+    def test_exigir_decisao_recusa_aprovador_pendente_e_decisao_sem_dec_ou_pergunta(self):
+        m = copy.deepcopy(self.manifesto)
+        m["exemptions"]["E-TUI-1"] = {"text": "x", "decision": "DEC-1", "approved_by": "Pendente"}
+        self.assertEqual(cp.avaliar(self.ops, m), {})  # sem a flag nada muda
+        self.assertIn("E-TUI-1", cp.avaliar(self.ops, m, exigir_decisao=True)["decisao"])
+        m["exemptions"]["E-TUI-1"] = {"text": "x", "decision": "o Gerente disse", "approved_by": "Gerente"}
+        self.assertIn("E-TUI-1", cp.avaliar(self.ops, m, exigir_decisao=True)["decisao"])
+        m["exemptions"]["E-TUI-1"] = {"text": "x", "decision": "Pergunta 4", "approved_by": "Bruno"}
+        self.assertNotIn("E-TUI-1", cp.avaliar(self.ops, m, exigir_decisao=True).get("decisao", []))
+
     def test_manifesto_fora_do_formato_nao_avalia_nada(self):
         with self.assertRaises(cp.ErroFormato):
             cp.avaliar(self.ops, {"version": 2, "operations": {}, "exemptions": {}})

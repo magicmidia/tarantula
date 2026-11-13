@@ -1487,3 +1487,60 @@ async fn a_port_check_is_accepted_not_done_and_its_cancel_carries_the_revision()
         serde_json::json!({"scope_id": "d-1", "ip": "10.0.0.5", "ports": [22]})
     );
 }
+
+#[tokio::test]
+async fn the_raw_capture_is_the_body_the_server_sent_and_the_typed_value_still_validates_it() {
+    // `description` is `null` (the model skips it when serializing) and `added_later` is unknown to the model.
+    let site = r#"{"id":"s-1","organization_id":"org","name":"Matriz","description":null,"cidrs":[],"revision":3,"added_later":{"a":[1,2]}}"#;
+    let page = format!(r#"{{"data":[{site}],"next_cursor":null,"future":true}}"#);
+    let broken =
+        r#"{"id":"s-1","organization_id":"org","description":null,"cidrs":[],"revision":3}"#;
+    let (site_body, page_body) = (site.to_owned(), page.clone());
+    let fake = Fake::start(move |n| match n {
+        0 => Plan::Answer(Answer::json(200, &site_body).header("etag", "\"3\"")),
+        1 => Plan::Answer(Answer::json(200, &page_body)),
+        _ => Plan::Answer(Answer::json(200, broken).header("etag", "\"3\"")),
+    })
+    .await;
+    let plain = client(&fake.url(), Some(TOKEN));
+    let (client, raw) = plain.with_raw_capture();
+    let exact = |text: &str| serde_json::from_str::<serde_json::Value>(text).unwrap();
+
+    let one = client.get_site("org", "s-1").await.unwrap();
+    assert_eq!(one.value.name, "Matriz");
+    assert_eq!(raw.take(), Some(exact(site)), "versioned: the body as sent");
+    assert_eq!(raw.take(), None, "taking it empties the slot");
+    // Control: what the typed model would have shown differs (it omits the `null` and the unknown member).
+    let reserialized = serde_json::to_value(&one.value).unwrap();
+    assert_ne!(reserialized, exact(site));
+    assert!(reserialized.get("added_later").is_none());
+
+    client
+        .list_sites("org", &ListSitesQuery::default())
+        .await
+        .unwrap();
+    assert_eq!(
+        raw.take(),
+        Some(exact(&page)),
+        "a plain list: the body as sent"
+    );
+
+    // An answer the model rejects stays an error and leaves nothing to show.
+    let error = client.get_site("org", "s-1").await.expect_err("no name");
+    assert!(
+        matches!(error, Error::MalformedResponse(Malformed::InvalidJson)),
+        "{error:?}"
+    );
+    assert_eq!(raw.take(), None);
+}
+
+#[tokio::test]
+async fn a_client_that_did_not_ask_for_the_raw_body_captures_nothing() {
+    let fake = Fake::start(|_| Plan::Answer(current())).await;
+    let plain = client(&fake.url(), Some(TOKEN));
+    let (copy, raw) = plain.with_raw_capture();
+    plain.get_site("org", "s-1").await.unwrap();
+    assert_eq!(raw.take(), None, "the capture belongs to the copy only");
+    copy.get_site("org", "s-1").await.unwrap();
+    assert!(raw.take().is_some());
+}

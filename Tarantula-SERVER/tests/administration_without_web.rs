@@ -8,6 +8,7 @@
 
 // 06-T8 (the tests below the first one) reuse the fixtures of the change suites: a lab with two organizations,
 // people with real sessions, an AGENT, a published model and collected assets.
+mod alerts_support;
 mod changes_support;
 mod collection_support;
 mod common;
@@ -625,45 +626,21 @@ const COVERED_ABOVE: &[&str] = &[
     "assets",
 ];
 
-/// The groups that no HTTP sample below touches, each with the reason (a group without a reason fails).
+/// The groups that no HTTP sample below touches, each with the reason (a group without a reason fails). Each reason
+/// was checked against the route and against the suite it cites.
 const NOT_SAMPLED: &[(&str, &str)] = &[
     (
-        "agents",
-        "need an AGENT enrolled over mTLS (OND-03/04, E3 with a lab)",
-    ),
-    ("status-agents", "need an AGENT enrolled over mTLS to list"),
-    (
-        "status-schedules",
-        "need an AGENT enrolled over mTLS to serve it",
-    ),
-    ("port-checks", "need an AGENT enrolled to run the check"),
-    (
-        "git-destinations",
-        "need a reachable repository and the egress allowlist; no real Git here",
-    ),
-    (
-        "write-policy",
-        "TOTP of a person plus offline-write authorization (04-T7); `changes` below proves the blocked mode",
+        "port-checks",
+        "needs a `discovery.run` grant for the caller and a scope that lists `tcp` (the one sampled lists icmp only); proven in tests/port_checks.rs",
     ),
     (
         "write-authorizations",
-        "born of the write policy above, which needs a TOTP",
+        "born of a change confirmed offline and signed (04-T7); none exists here to list or revoke; proven in tests/write_authorizations.rs",
     ),
-    ("change-settings", "TOTP of a person (04-T5 suites)"),
     (
         "change-cycle-blocks",
-        "born of failed changes (04-T5 suites)",
+        "born of a change cycle that failed on an AGENT (04-T5); proven in tests/changes_review.rs and tests/changes.rs",
     ),
-    (
-        "alerts",
-        "alerts are born of real sources (AGENT, evaluation): none to acknowledge here",
-    ),
-    ("notifications", "born of alerts, which need a real source"),
-    (
-        "notification-deliveries",
-        "born of alerts, which need a real source",
-    ),
-    ("problem-reports", "build a file from the logs of an AGENT"),
     (
         "password-check",
         "global singleton, proven by tests/password_check.rs",
@@ -671,10 +648,6 @@ const NOT_SAMPLED: &[(&str, &str)] = &[
     (
         "instance",
         "global singleton, proven by tests/instance_settings.rs",
-    ),
-    (
-        "schedule-policy",
-        "singleton with If-Match like the retention policy sampled below",
     ),
     ("compliance", "reads derived from evaluation"),
     ("diff", "read-only operations: no mutation to prove here"),
@@ -852,6 +825,9 @@ async fn every_domain_is_administered_over_http_alone_and_a_resumed_web_reads_th
             .with_artifact_backend(lab.backend.clone())
     });
     let planted = format!("S3cr3t-{}", random_hex());
+    // A marker planted where the API DOES give it back (the name of the credential): the sweeps below must FIND it
+    // in an answer, in the trail and in the tables, or a sweep that finds nothing proves nothing.
+    let marker = format!("Marc-{}", random_hex());
     let mut covered: Vec<&str> = Vec::new();
 
     // ---- Sites and credentials (the secret goes in once and never comes back). -----------------
@@ -875,7 +851,7 @@ async fn every_domain_is_administered_over_http_alone_and_a_resumed_web_reads_th
             "POST",
             "/credentials",
             &[],
-            json!({"name": "enable-sw", "type": "ssh_password", "username": "admin", "secret": {"password": planted}}),
+            json!({"name": marker, "type": "ssh_password", "username": "admin", "secret": {"password": planted}}),
         )
         .await,
         "credential",
@@ -883,7 +859,7 @@ async fn every_domain_is_administered_over_http_alone_and_a_resumed_web_reads_th
     let read = duo
         .same_on_both(&format!("/credentials/{credential}"))
         .await;
-    assert_eq!(read["name"], "enable-sw");
+    assert_eq!(read["name"], marker);
     covered.push("credentials");
 
     // ---- Membership and a grant of an operator (an administrator never grants to himself). ------
@@ -1154,7 +1130,12 @@ async fn every_domain_is_administered_over_http_alone_and_a_resumed_web_reads_th
             json!({"preview_id": "nao-existe", "digest": "0".repeat(64), "reason": "tentativa sem previa"}),
         )
         .await;
-    assert!(!fake.0.is_success(), "{}", fake.2);
+    assert_eq!(
+        (fake.0, fake.2["code"].as_str()),
+        (StatusCode::NOT_FOUND, Some("not_found")),
+        "a preview that never existed is not found: {}",
+        fake.2
+    );
     assert_eq!(
         duo.same_on_both("/changes").await["data"],
         json!([]),
@@ -1175,13 +1156,278 @@ async fn every_domain_is_administered_over_http_alone_and_a_resumed_web_reads_th
             json!({"reason": "diagnostico da trilha CLI3"}),
         )
         .await;
-    assert!(!opened.0.is_success(), "{}", opened.2);
+    assert_eq!(
+        (opened.0, opened.2["code"].as_str()),
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Some("terminal_unavailable")
+        ),
+        "{}",
+        opened.2
+    );
     duo.put_singleton("/terminal-settings", json!({"idle_seconds": 300}))
         .await;
     covered.push("terminal");
 
-    // ---- A service account, its token (once), what the token may and may not do, and its revocation.
-    let (token, account, token_id) = service_token(&duo, &lab.admin, &["site.read"], 0).await;
+    // ---- The groups that looked impossible to sample, each by HTTP and read back by the second session. -----
+    // The policy of schedules: a singleton like the retention policy.
+    let policy = duo
+        .put_singleton(
+            "/schedule-policy",
+            json!({"max_authorization_seconds": 7200}),
+        )
+        .await;
+    assert_eq!(policy["max_authorization_seconds"], 7200);
+    covered.push("schedule-policy");
+    // Offline writing: lowering a ceiling needs no code; turning it ON needs a fresh TOTP code of the person, and
+    // without it the SERVER refuses and leaves the policy as it was (control: with the code it is accepted).
+    let put = duo
+        .cli(
+            "PUT",
+            "/write-policy",
+            &[("If-Match", "\"1\"")],
+            json!({"offline_write_enabled": false, "ceilings": {"manual": 1800}}),
+        )
+        .await;
+    assert_eq!(put.0, StatusCode::OK, "{}", put.2);
+    let lowered = duo.same_on_both("/write-policy").await;
+    assert_eq!(lowered["effective_ceilings"]["manual"], 1800);
+    // The first write of the document keeps revision 1 (the default is 1 too); the next one makes it 2.
+    assert_eq!(lowered["row_version"], 1, "{lowered}");
+    let on = json!({"offline_write_enabled": true, "ceilings": {"manual": 1800}});
+    let without_code = duo
+        .cli("PUT", "/write-policy", &[("If-Match", "\"1\"")], on.clone())
+        .await;
+    assert_eq!(without_code.0, StatusCode::FORBIDDEN, "{}", without_code.2);
+    assert_eq!(
+        duo.same_on_both("/write-policy").await["offline_write_enabled"],
+        false,
+        "a refused change left the policy alone"
+    );
+    let with_code = duo
+        .cli(
+            "PUT",
+            "/write-policy",
+            &[("If-Match", "\"1\"")],
+            json!({"offline_write_enabled": true, "ceilings": {"manual": 1800},
+                   "totp_code": common::totp_code(&lab.admin.username, now() - 30)}),
+        )
+        .await;
+    assert_eq!(with_code.0, StatusCode::OK, "{}", with_code.2);
+    let policy = duo.same_on_both("/write-policy").await;
+    assert_eq!(policy["offline_write_enabled"], true, "{policy}");
+    assert_eq!(policy["row_version"], 2, "{policy}");
+    covered.push("write-policy");
+    // The confirmation by TOTP: turning it off needs a code too.
+    let settings = duo
+        .cli(
+            "PUT",
+            "/change-settings",
+            &[("If-Match", "\"1\"")],
+            json!({"totp_required": false, "totp_code": common::totp_code(&lab.admin.username, now())}),
+        )
+        .await;
+    assert_eq!(settings.0, StatusCode::OK, "{}", settings.2);
+    assert_eq!(
+        duo.same_on_both("/change-settings").await["totp_required"],
+        false
+    );
+    covered.push("change-settings");
+    // An alert: acknowledged once, with the revision read; the second try is a conflict and changes nothing.
+    let alert = alerts_support::insert_alert(env, &org, "collection_failing").await;
+    let open = duo.same_on_both(&format!("/alerts/{alert}")).await;
+    assert_eq!(open["state"], "open", "{open}");
+    let ack = duo
+        .cli(
+            "POST",
+            &format!("/alerts/{alert}/acknowledge"),
+            &[("If-Match", "\"1\"")],
+            Value::Null,
+        )
+        .await;
+    assert_eq!(ack.0, StatusCode::OK, "{}", ack.2);
+    assert_eq!(
+        duo.same_on_both(&format!("/alerts/{alert}")).await["state"],
+        "acknowledged"
+    );
+    let twice = duo
+        .web(
+            "POST",
+            &format!("/alerts/{alert}/acknowledge"),
+            &[("If-Match", "\"2\""), ("Idempotency-Key", &key("again"))],
+            Value::Null,
+        )
+        .await;
+    assert_eq!(twice.0, StatusCode::CONFLICT, "{}", twice.2);
+    assert_eq!(twice.2["code"], "alert_invalid_transition");
+    covered.push("alerts");
+    // The notifications of the person: none are born without a source, and "read all" marks none.
+    assert_eq!(
+        duo.same_on_both("/notifications/unread-count").await["unread"]["total"],
+        0
+    );
+    let read_all = duo
+        .cli("POST", "/notifications/read-all", &[], Value::Null)
+        .await;
+    assert_eq!(read_all.0, StatusCode::OK, "{}", read_all.2);
+    assert_eq!(read_all.2["marked"], 0);
+    covered.push("notifications");
+    assert_eq!(
+        duo.same_on_both("/notification-deliveries").await["data"],
+        json!([])
+    );
+    covered.push("notification-deliveries");
+    // The AGENT of the laboratory: its label (revision in If-Match) and the one-time grant of enrollment.
+    let agent = hex(&lab.agent);
+    let before = duo.same_on_both(&format!("/agents/{agent}")).await;
+    let labelled = duo
+        .cli(
+            "PATCH",
+            &format!("/agents/{agent}"),
+            &[("If-Match", &format!("\"{}\"", before["revision"]))],
+            json!({"label": "Matriz 1"}),
+        )
+        .await;
+    assert_eq!(labelled.0, StatusCode::OK, "{}", labelled.2);
+    assert_eq!(
+        duo.same_on_both(&format!("/agents/{agent}")).await["label"],
+        "Matriz 1"
+    );
+    let grant_key = key("grant");
+    let issued = duo
+        .cli(
+            "POST",
+            "/agent-enrollment-grants",
+            &[("Idempotency-Key", &grant_key)],
+            json!({"expires_in_seconds": 600}),
+        )
+        .await;
+    assert_eq!(issued.0, StatusCode::CREATED, "{}", issued.2);
+    let enrollment = issued.2["enrollment_token"]
+        .as_str()
+        .expect("the secret, once")
+        .to_owned();
+    let grant_id = issued.2["grant_id"].as_str().expect("grant id").to_owned();
+    // The same key and body again, from the other session: the same grant and NO second secret.
+    let replay = duo
+        .web(
+            "POST",
+            "/agent-enrollment-grants",
+            &[("Idempotency-Key", &grant_key)],
+            json!({"expires_in_seconds": 600}),
+        )
+        .await;
+    assert_eq!(replay.2["grant_id"], grant_id, "{}", replay.2);
+    assert!(replay.2["enrollment_token"].is_null(), "{}", replay.2);
+    let listed = duo.same_on_both("/agent-enrollment-grants").await;
+    assert!(listed.to_string().contains(&grant_id));
+    assert!(
+        !listed.to_string().contains(&enrollment),
+        "a list never shows the secret"
+    );
+    let revoked_grant = duo
+        .cli(
+            "DELETE",
+            &format!("/agent-enrollment-grants/{grant_id}"),
+            &[],
+            Value::Null,
+        )
+        .await;
+    assert_eq!(
+        revoked_grant.0,
+        StatusCode::NO_CONTENT,
+        "{}",
+        revoked_grant.2
+    );
+    covered.push("agents");
+    // A status schedule for that AGENT (an organization administrator only) and its revocation.
+    let eligible = duo.same_on_both("/status-agents").await;
+    assert_eq!(
+        eligible["data"][0]["agent_instance_id"], agent,
+        "{eligible}"
+    );
+    covered.push("status-agents");
+    let scheduled = duo
+        .cli(
+            "POST",
+            "/status-schedules",
+            &[],
+            json!({"agent_instance_id": agent, "asset_id": target, "port": 22, "interval_seconds": 300,
+                   "next_due_at_unix_seconds": now() + 60, "expires_at_unix_seconds": now() + 3600, "timeout_millis": 1500}),
+        )
+        .await;
+    assert_eq!(scheduled.0, StatusCode::CREATED, "{}", scheduled.2);
+    let status_schedule = scheduled.2["schedule_id"]
+        .as_str()
+        .expect("schedule id")
+        .to_owned();
+    assert!(
+        duo.same_on_both("/status-schedules")
+            .await
+            .to_string()
+            .contains(&status_schedule)
+    );
+    let revoked_schedule = duo
+        .cli(
+            "DELETE",
+            &format!("/status-schedules/{status_schedule}"),
+            &[("If-Match", "\"1\"")],
+            Value::Null,
+        )
+        .await;
+    assert_eq!(revoked_schedule.0, StatusCode::OK, "{}", revoked_schedule.2);
+    assert_eq!(revoked_schedule.2["status"], "revoked");
+    covered.push("status-schedules");
+    // A Git destination (born OFF) with a credential made for it: creating it contacts nobody, and the token of the
+    // credential goes in once and is swept for with the other secrets.
+    let git_token = format!("tok-{}", random_hex());
+    let git_credential = created(
+        &duo.cli(
+            "POST",
+            "/credentials",
+            &[],
+            json!({"name": "git-backup", "type": "https_token", "purpose": "git_export", "secret": {"token": git_token}}),
+        )
+        .await,
+        "git credential",
+    );
+    let git = duo
+        .cli(
+            "POST",
+            "/git-destinations",
+            &[],
+            json!({"name": "backup", "url": "https://git.example.net/team/x.git", "branch": "main",
+                   "author_name": "Backup", "author_email": "backup@example.net", "credential_id": git_credential}),
+        )
+        .await;
+    let git_id = created(&git, "git destination");
+    let destination = duo
+        .same_on_both(&format!("/git-destinations/{git_id}"))
+        .await;
+    assert_eq!(destination["enabled"], false, "{destination}");
+    covered.push("git-destinations");
+    // The diagnostic package: accepted with its id and listed by the second session.
+    let report = duo
+        .cli(
+            "POST",
+            "/problem-reports",
+            &[],
+            json!({"screen": "agents/logs", "description": "a lista de agentes nao carrega"}),
+        )
+        .await;
+    assert_eq!(report.0, StatusCode::ACCEPTED, "{}", report.2);
+    assert!(
+        duo.same_on_both("/problem-reports")
+            .await
+            .to_string()
+            .contains(report.2["id"].as_str().expect("id"))
+    );
+    covered.push("problem-reports");
+
+    // ---- A service account, its token (once), what the token may and may not do, and its revocation. A code is
+    // used once and the steps only go forward (the window is one step each way: -1 and 0 went to the policies
+    // above), so this one is step +1.
+    let (token, account, token_id) = service_token(&duo, &lab.admin, &["site.read"], 1).await;
     duo.same_on_both(&format!("/service-accounts/{account}"))
         .await;
     let bearer = |method: &'static str, path: String, body: Value| {
@@ -1242,17 +1488,42 @@ async fn every_domain_is_administered_over_http_alone_and_a_resumed_web_reads_th
         .map(|(action, details)| format!("{action} {details}"))
         .collect::<Vec<_>>()
         .join("\n");
+    // Two things are swept for: what must NEVER come back (the secret of the credential, the enrollment token and the
+    // service token, which only the answer that issued them carries) and a marker that the API DOES give back (the
+    // name of the credential). A sweep that cannot find the marker where it is proves nothing about the secrets.
+    let everyone = [&duo, &global, &operator];
     assert!(
-        !duo.leaked(&planted) && !global.leaked(&planted) && !operator.leaked(&planted),
+        everyone.iter().all(|who| !who.leaked(&planted)),
         "the planted secret came back in an answer"
     );
     assert!(
         !trail_text.contains(&planted) && !database_trail.contains(&planted),
         "the planted secret reached the audit trail"
     );
-    // Positive control: the sweep FINDS a secret that is there.
-    duo.seen.lock().unwrap().push(format!("leak {planted}"));
-    assert!(duo.leaked(&planted), "the sweep must find a planted secret");
+    for (what, secret) in [
+        ("secret of the credential", &planted),
+        ("enrollment token", &enrollment),
+        ("service token", &token),
+        ("token of the Git credential", &git_token),
+    ] {
+        let tables = tables_holding(env, secret).await;
+        assert!(tables.is_empty(), "the {what} is in {tables:?}");
+    }
+    assert!(
+        duo.leaked(&marker),
+        "positive control: the sweep of the answers must find the name it was given"
+    );
+    // The trail records ids, never names: the control of the table is the id of the credential, which it DOES hold, and
+    // the control of the API trail is the action of that very creation, so a sweep that finds nothing is one that works.
+    assert!(
+        trail_text.contains("credential.created") && database_trail.contains(&credential),
+        "positive control: the sweeps of the trail must find what it records"
+    );
+    let holding = tables_holding(env, &marker).await;
+    assert!(
+        holding.iter().any(|table| table == "credential_profiles"),
+        "positive control: the sweep of the tables must find the name where it is: {holding:?}"
+    );
     assert!(!database_trail.is_empty());
 
     // ---- Every group of the manifest is sampled above, covered by the first test, or justified. --
@@ -1281,6 +1552,36 @@ async fn every_domain_is_administered_over_http_alone_and_a_resumed_web_reads_th
     for name in covered.iter().chain(COVERED_ABOVE).chain(&justified) {
         assert!(groups.contains(name), "`{name}` is not a CLI group");
     }
+}
+
+/// The tables of the schema whose rows, as text, hold `needle`. The catalog decides which tables exist (a list of
+/// names would age), and `credential_secrets` is included: a plain secret there is exactly what this looks for. A
+/// text, `jsonb` or `bytea` column all show in the text of the row (bytea as its hex, so a plain secret in a bytea
+/// column is NOT matched: the encrypted storage of the secrets is proven in `credentials.rs`).
+async fn tables_holding(env: &org_fixture::Env, needle: &str) -> Vec<String> {
+    let mut tx = env.owner().await;
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT table_name::text FROM information_schema.tables WHERE table_schema='tarantula' AND table_type='BASE TABLE' ORDER BY 1",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .expect("the tables of the schema");
+    assert!(tables.len() > 50, "the catalog was not read: {tables:?}");
+    let mut found = Vec::new();
+    for table in tables {
+        let hit: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT coalesce(bool_or(position($1 in t::text) > 0), false) FROM tarantula.\"{table}\" t"
+        )))
+        .bind(needle)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap_or_else(|error| panic!("sweep of {table}: {error}"));
+        if hit {
+            found.push(table);
+        }
+    }
+    tx.commit().await.expect("commit the sweep");
+    found
 }
 
 /// The status of `GET /sites` of an organization with the token of a person: the probe of "can he still get in".

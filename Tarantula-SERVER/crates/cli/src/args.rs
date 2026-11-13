@@ -154,6 +154,20 @@ pub enum Out {
     Download(Download),
 }
 
+impl Out {
+    /// Troca o JSON re-serializado do modelo tipado pelo corpo que o SERVER mandou (regra 8: `data` e o corpo do
+    /// SERVER, com os `null` e os membros que o modelo nao conhece). Sem corpo capturado, nada muda.
+    pub fn with_raw(self, raw: Option<Value>) -> Self {
+        let Some(raw) = raw else { return self };
+        match self {
+            Out::Value(_) => Out::Value(raw),
+            Out::Versioned(_, etag) => Out::Versioned(raw, etag),
+            Out::Accepted(_, location) => Out::Accepted(raw, location),
+            other => other,
+        }
+    }
+}
+
 fn to_value<T: Serialize>(value: T) -> Result<Value, CliError> {
     serde_json::to_value(value)
         .map_err(|_| CliError::Internal("a resposta não pôde ser convertida em JSON".into()))

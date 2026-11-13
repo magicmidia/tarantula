@@ -25,7 +25,7 @@ mod page;
 mod secret;
 mod transport;
 
-pub use client::{ApiInfo, Client, Download};
+pub use client::{ApiInfo, Client, Download, RawCapture};
 pub use config::{Config, DEFAULT_MAX_RESPONSE_BYTES, Retry, Timeouts};
 pub use error::{
     ConfigError, Error, Malformed, Phase, Problem, ProblemKind, Result, TlsFailure, TransportError,

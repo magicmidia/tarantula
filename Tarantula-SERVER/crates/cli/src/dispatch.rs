@@ -23,7 +23,11 @@ pub fn operations() -> impl Iterator<Item = &'static str> {
 
 pub async fn call(c: &Client, op: &str, a: &Args) -> Result<Out, CliError> {
     match OPS.iter().find(|(id, _)| *id == op) {
-        Some((_, run)) => run(c, a).await,
+        Some((_, run)) => {
+            // A uma operacao, uma chamada: o corpo cru dessa resposta e o que se mostra (`Out::with_raw`).
+            let (client, raw) = c.with_raw_capture();
+            Ok(run(&client, a).await?.with_raw(raw.take()))
+        }
         None => Err(CliError::Internal(format!("operacao sem despacho: {op}"))),
     }
 }

@@ -14,7 +14,10 @@
 //! `4xx` (except `429`), `409`, `412` and `428` are never repeated, and the client never "retries with the
 //! revision it just read": that decision is the person's.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 
 use hyper::{
     Method,
@@ -135,10 +138,31 @@ impl Download {
     }
 }
 
+/// Where a `Client` made by `with_raw_capture` leaves the JSON body, exactly as the SERVER sent it, of the last `2xx`
+/// answer it read. The typed value still validates the answer (a body that does not fit the model is an error), but
+/// the typed model omits what the client does not know and the `null` members it skips, so a caller that must show
+/// "the body of the SERVER" (the CLI, CONTRATO-CLI rule 8) shows this instead of re-serializing the model.
+#[derive(Clone, Default)]
+pub struct RawCapture(Arc<Mutex<Option<serde_json::Value>>>);
+
+impl RawCapture {
+    /// The body of the last answer read through the client that owns this capture; `None` when it read none.
+    pub fn take(&self) -> Option<serde_json::Value> {
+        self.0.lock().ok().and_then(|mut slot| slot.take())
+    }
+
+    fn put(&self, value: serde_json::Value) {
+        if let Ok(mut slot) = self.0.lock() {
+            *slot = Some(value);
+        }
+    }
+}
+
 #[derive(Clone)]
 pub struct Client {
     inner: Arc<Inner>,
     key: Option<IdempotencyKey>,
+    capture: Option<RawCapture>,
 }
 
 struct Inner {
@@ -209,6 +233,7 @@ impl Client {
                 max_response_bytes: config.max_response_bytes,
             }),
             key: None,
+            capture: None,
         })
     }
 
@@ -223,7 +248,20 @@ impl Client {
         Self {
             inner: self.inner.clone(),
             key: Some(key),
+            capture: self.capture.clone(),
         }
+    }
+
+    /// A copy (same key) that also leaves the raw body of its last `2xx` answer in the returned `RawCapture`. Use it
+    /// for ONE operation: a second call overwrites the first.
+    pub fn with_raw_capture(&self) -> (Self, RawCapture) {
+        let capture = RawCapture::default();
+        let client = Self {
+            inner: self.inner.clone(),
+            key: self.key.clone(),
+            capture: Some(capture.clone()),
+        };
+        (client, capture)
     }
 
     /// `GET /api/v1`, without a credential: the handshake of `doctor`/`status`. Another major version of the
@@ -244,9 +282,20 @@ impl Client {
 
     // ---- typed answers -----------------------------------------------------------------------------
 
+    fn parse<T: DeserializeOwned>(&self, head: &Head, body: &[u8]) -> Result<T, Error> {
+        let Some(capture) = &self.capture else {
+            return parse_json(head, body);
+        };
+        let raw: serde_json::Value = parse_json(head, body)?;
+        let typed =
+            T::deserialize(&raw).map_err(|_| Error::MalformedResponse(Malformed::InvalidJson))?;
+        capture.put(raw);
+        Ok(typed)
+    }
+
     pub(crate) async fn json<T: DeserializeOwned>(&self, call: Call<'_>) -> Result<T, Error> {
         let (head, body, applied) = self.buffered(call).await?;
-        unreadable(parse_json(&head, &body), &applied, head.status)
+        unreadable(self.parse(&head, &body), &applied, head.status)
     }
 
     pub(crate) async fn versioned<T: DeserializeOwned>(
@@ -255,7 +304,7 @@ impl Client {
     ) -> Result<Versioned<T>, Error> {
         let (head, body, applied) = self.buffered(call).await?;
         let read = || -> Result<Versioned<T>, Error> {
-            let value = parse_json(&head, &body)?;
+            let value = self.parse(&head, &body)?;
             let etag = head
                 .etag
                 .as_deref()
@@ -275,7 +324,7 @@ impl Client {
     ) -> Result<Accepted<T>, Error> {
         let (head, body, applied) = self.buffered(call).await?;
         let read = || -> Result<Accepted<T>, Error> {
-            let receipt = parse_json(&head, &body)?;
+            let receipt = self.parse(&head, &body)?;
             let location = match head.location.clone() {
                 Some(text)
                     if text.starts_with('/')
