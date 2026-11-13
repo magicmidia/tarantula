@@ -9,7 +9,7 @@ import StatusPill from '../../Components/StatusPill.vue';
 import { formatUnix, outcomeLabel, type AuditEvent } from '../../lib/activity';
 import { ASSET_ADMIN_STATUS, ASSET_OBSERVED_STATUS } from '../../lib/labels';
 import { useNavigating } from '../../lib/navigating';
-import { jobsWindow, type CollectionCounts, type Operational } from '../../lib/overview';
+import { alertsKpi, changesWindow, complianceKpi, jobsWindow, kpiProblem, type CollectionCounts, type Operational } from '../../lib/overview';
 import AgentsCard from './AgentsCard.vue';
 import AttentionCard from './AttentionCard.vue';
 import OverviewCompliance from '../../Components/Compliance/OverviewCompliance.vue';
@@ -101,13 +101,23 @@ const vendorRows = computed(() => {
 });
 const vendorMax = computed(() => Math.max(1, ...vendorRows.value.map((row) => row.count)));
 
-const pendingKpis = [
-  { title: 'Em conformidade', note: 'sem dados de conformidade ainda' },
-  { title: 'Alertas críticos', note: 'sem dados de alertas ainda' },
-];
-const pendingKpisAfter = [
-  { title: 'Mudanças de config', note: 'sem dados de coleta ainda' },
-];
+// KPIs "Em conformidade", "Alertas críticos" e "Mudanças de config": o SERVER entrega cada um (conformidade, alertas, mudanças);
+// sem fonte pronta o cartão diz por quê (`problem`), nunca um zero.
+const orgBase = computed(() => (organizationScope.value ? `/organizations/${encodeURIComponent(organizationScope.value.id)}` : null));
+const problemOf = (source: { state: string } | null | undefined, what: string) => kpiProblem(scopeKind.value === 'organization', props.operational, source, what);
+const complianceProblem = computed(() => problemOf(props.operational?.compliance, 'a conformidade'));
+const alertsProblem = computed(() => problemOf(props.operational?.alerts, 'os alertas'));
+const changesProblem = computed(() => problemOf(props.operational?.changes, 'as mudanças'));
+const complianceView = computed(() => { const source = props.operational?.compliance; return source?.state === 'ready' ? complianceKpi(source.totals) : null; });
+const alertsView = computed(() => { const source = props.operational?.alerts; return source?.state === 'ready' ? alertsKpi(source) : null; });
+const changesView = computed(() => {
+  const source = props.operational?.changes;
+  if (source?.state !== 'ready') return null;
+  const win = changesWindow(source.items, nowSeconds.value);
+  const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
+  const parts = [`em ${plural(win.devices, 'dispositivo', 'dispositivos')}`, ...(win.authors > 0 ? [plural(win.authors, 'solicitante', 'solicitantes')] : []), ...(source.truncated ? ['ou mais'] : [])];
+  return { ...win, note: win.count === 0 ? 'nenhuma mudança pedida' : parts.join(' · ') };
+});
 const errorText = computed(() => ({
   unavailable: { title: 'Não foi possível consultar o SERVER', body: 'Os números da Visão geral não estão disponíveis agora. Nenhum valor é exibido sem confirmação do SERVER.', retry: true },
   forbidden: { title: 'Sem permissão para ver esta organização', body: 'Sua conta não pode consultar os dispositivos desta organização. Escolha outra na barra superior ou peça acesso a um administrador.', retry: false },
@@ -149,11 +159,22 @@ const errorText = computed(() => ({
             <div class="ov-kpi-value">{{ summary.total }}</div>
             <div class="ov-kpi-note"><span v-for="part in statusNote" :key="part" class="ov-kpi-part">{{ part }}</span></div>
           </component>
-          <div v-for="kpi in pendingKpis" :key="kpi.title" class="ov-kpi">
-            <div class="ov-kpi-label">{{ kpi.title }}</div>
-            <div class="ov-kpi-value ov-kpi-pending"><span aria-hidden="true">—</span><span class="sr-only">Sem dados</span></div>
-            <div class="ov-kpi-note">Em breve · {{ kpi.note }}</div>
-          </div>
+          <component :is="orgBase ? Link : 'div'" v-bind="orgBase ? { href: `${orgBase}/compliance` } : {}" class="ov-kpi" data-kpi="compliance" :data-link="orgBase ? '' : undefined">
+            <div class="ov-kpi-label">Em conformidade</div>
+            <div v-if="complianceView?.value == null" class="ov-kpi-value ov-kpi-pending"><span aria-hidden="true">—</span><span class="sr-only">Sem dados</span></div>
+            <div v-else class="ov-kpi-value">{{ complianceView.value }}<span class="v4-kpi-of">%</span></div>
+            <div v-if="complianceView?.bar" class="v4-kpi-bar" role="img" :aria-label="`Resultados das regras: ${complianceView.note}`">
+              <i :style="{ width: `${complianceView.bar.ok}%`, background: 'var(--ok)' }"></i><i :style="{ width: `${complianceView.bar.warn}%`, background: 'var(--warn)' }"></i><i :style="{ width: `${complianceView.bar.err}%`, background: 'var(--err)' }"></i>
+            </div>
+            <div class="ov-kpi-note">{{ complianceView?.note ?? complianceProblem }}</div>
+          </component>
+          <component :is="orgBase ? Link : 'div'" v-bind="orgBase ? { href: `${orgBase}/alerts` } : {}" class="ov-kpi" data-kpi="alerts" :data-link="orgBase ? '' : undefined">
+            <div class="ov-kpi-label">Alertas críticos</div>
+            <div v-if="!alertsView" class="ov-kpi-value ov-kpi-pending"><span aria-hidden="true">—</span><span class="sr-only">Sem dados</span></div>
+            <div v-else class="ov-kpi-value" :style="alertsView.value > 0 ? { color: 'var(--err-text)' } : undefined">{{ alertsView.value }} <span class="v4-kpi-unit">de {{ alertsView.of }} {{ alertsView.of === 1 ? 'aberto' : 'abertos' }}</span></div>
+            <div class="ov-kpi-note">{{ alertsView?.note ?? alertsProblem }}</div>
+            <div v-if="alertsView?.subjects.length" style="display: flex; flex-wrap: wrap; gap: 4px"><span v-for="(subject, index) in alertsView.subjects" :key="`${index}-${subject}`" class="pill mono" data-tone="err">{{ subject }}</span></div>
+          </component>
           <div class="ov-kpi" data-kpi="jobs">
             <div class="ov-kpi-label">Jobs nas últimas 24 h</div>
             <div v-if="jobsKpi.value === null" class="ov-kpi-value ov-kpi-pending"><span aria-hidden="true">—</span><span class="sr-only">Sem dados</span></div>
@@ -163,11 +184,12 @@ const errorText = computed(() => ({
             </div>
             <div class="ov-kpi-note">{{ jobsKpi.note }}<template v-if="jobsKpi.counts && jobsKpi.total"> · {{ jobsKpi.counts.failed }} {{ jobsKpi.counts.failed === 1 ? 'falha' : 'falhas' }}</template></div>
           </div>
-          <div v-for="kpi in pendingKpisAfter" :key="kpi.title" class="ov-kpi">
-            <div class="ov-kpi-label">{{ kpi.title }}</div>
-            <div class="ov-kpi-value ov-kpi-pending"><span aria-hidden="true">—</span><span class="sr-only">Sem dados</span></div>
-            <div class="ov-kpi-note">Em breve · {{ kpi.note }}</div>
-          </div>
+          <component :is="orgBase ? Link : 'div'" v-bind="orgBase ? { href: `${orgBase}/compliance/changes` } : {}" class="ov-kpi" data-kpi="changes" :data-link="orgBase ? '' : undefined">
+            <div class="ov-kpi-label">Mudanças de config</div>
+            <div v-if="!changesView" class="ov-kpi-value ov-kpi-pending"><span aria-hidden="true">—</span><span class="sr-only">Sem dados</span></div>
+            <div v-else class="ov-kpi-value">{{ changesView.count }}<span v-if="changesView.problems > 0" class="v4-kpi-unit" style="color: var(--warn-text)"> {{ changesView.problems }} com falha ou incerteza</span></div>
+            <div class="ov-kpi-note">{{ changesView?.note ?? changesProblem }}</div>
+          </component>
         </div>
 
         <div class="ov-grid" data-min="300">
