@@ -4,10 +4,12 @@ import { Link, router } from '@inertiajs/vue3';
 import DiffView from '../DiffView.vue';
 import ModalDialog from '../ModalDialog.vue';
 import StatusPill from '../StatusPill.vue';
+import AutomationPanel from './AutomationPanel.vue';
 import EvidenceView from './EvidenceView.vue';
 import PolicyWizard from './PolicyWizard.vue';
 import SimulationPanel from './SimulationPanel.vue';
 import { formatUnix } from '../../lib/activity';
+import { eligibleRules } from '../../lib/automation';
 import { MODES, OUTCOMES, OUTCOME_ORDER, RULE_KINDS, SEVERITIES, ago, label, percentText, percentTone, problemText, sideCounts, tone, type Counts, type Evidence, type Failure } from '../../lib/compliance';
 import { callJson, mutate, query } from '../../lib/json';
 import { useNavigating } from '../../lib/navigating';
@@ -43,6 +45,8 @@ const TABS = [['regras', 'Regras'], ['resultados', 'Dispositivos'], ['versoes', 
 const retired = computed(() => props.policy?.status === 'retired');
 const doc = computed<PolicyDoc | null>(() => props.policy?.draft?.document ?? props.policy?.current?.document ?? null);
 const nextRevision = computed(() => (props.policy?.current_revision ?? 0) + 1);
+// O modo vale pelo DOCUMENTO da revisão vigente (a coluna `mode` é só cache); rascunho não conta: só o publicado é avaliado.
+const automatic = computed(() => props.policy?.current?.document?.mode === 'fix_automatically');
 const summary = computed(() => props.summary.data);
 
 function openTab(key: string) { if (key !== props.tab && !loading.value) go({ tab: key === 'regras' ? null : key }); }
@@ -177,7 +181,8 @@ const trendBars = computed(() => (summary.value?.trend ?? []).slice(-30));
         <div :id="`${id}-panel`" class="w4-panel" role="tabpanel" :aria-labelledby="`${id}-tab-${tab}`" :aria-busy="loading" tabindex="0">
 
           <!-- Regras -->
-          <section v-if="tab === 'regras'" class="list-card" aria-label="Regras">
+          <template v-if="tab === 'regras'">
+          <section class="list-card" aria-label="Regras">
             <div class="cmp-list-head"><span class="strong">Regras <span class="cmp-muted">· {{ doc?.rules.length ?? 0 }}</span></span>
               <span v-if="access.manage && !retired" class="cmp-inline"><button class="ui-btn ui-btn-outline" type="button" @click="editDraft(3, true)">Importar de referência</button><button class="ui-btn ui-btn-dashed" type="button" @click="editDraft(3)">+ Regra</button></span>
               <span v-else-if="policy.draft && policy.current" class="v4-sub">Mostrando o rascunho (a revisão vigente é a v{{ policy.current_revision }}).</span></div>
@@ -190,6 +195,9 @@ const trendBars = computed(() => (summary.value?.trend ?? []).slice(-30));
               </li>
             </ol>
           </section>
+          <!-- 07-T18: só uma política cuja revisão vigente é automática; quem não é administrador vê só a dica (o SERVER nega o resto). -->
+          <AutomationPanel v-if="automatic" :key="policy.id" :organization-id="organizationId" :policy-id="policy.id" :policy-name="policy.name" :can-manage="access.manage" :eligible="eligibleRules(policy.current?.document, policy.status)" :titles="titles" :active="!retired" />
+          </template>
 
           <!-- Resultados -->
           <template v-else-if="tab === 'resultados'">

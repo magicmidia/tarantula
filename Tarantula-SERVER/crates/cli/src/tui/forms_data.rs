@@ -44,6 +44,13 @@ pub static FORMS: &[(&str, &[F])] = &[
         F { name: "reason", kind: K::Str, required: true, nullable: false },
         F { name: "allow_offline", kind: K::Bool, required: false, nullable: false },
     ]),
+    ("createAutomationAuthorization", &[
+        F { name: "policy_id", kind: K::Str, required: true, nullable: false },
+        F { name: "rule_id", kind: K::Str, required: true, nullable: false },
+        F { name: "scope", kind: K::Json, required: true, nullable: false },
+        F { name: "allow_offline", kind: K::Bool, required: true, nullable: false },
+        F { name: "valid_for_seconds", kind: K::Int, required: true, nullable: false },
+    ]),
     ("createChange", &[
         F { name: "preview_id", kind: K::Str, required: true, nullable: false },
         F { name: "digest", kind: K::Str, required: true, nullable: false },
@@ -273,6 +280,9 @@ pub static FORMS: &[(&str, &[F])] = &[
     ("putAlertSettings", &[
         F { name: "settings", kind: K::Json, required: true, nullable: false },
     ]),
+    ("putAutomationSettings", &[
+        F { name: "enabled", kind: K::Bool, required: true, nullable: false },
+    ]),
     ("putChangeSettings", &[
         F { name: "totp_required", kind: K::Bool, required: true, nullable: false },
     ]),
@@ -325,6 +335,13 @@ pub static FORMS: &[(&str, &[F])] = &[
     ]),
     ("releaseChangeCycleBlock", &[
         F { name: "reason", kind: K::Str, required: true, nullable: false },
+    ]),
+    ("renewAutomationAuthorization", &[
+        F { name: "policy_id", kind: K::Str, required: true, nullable: false },
+        F { name: "rule_id", kind: K::Str, required: true, nullable: false },
+        F { name: "scope", kind: K::Json, required: true, nullable: false },
+        F { name: "allow_offline", kind: K::Bool, required: true, nullable: false },
+        F { name: "valid_for_seconds", kind: K::Int, required: true, nullable: false },
     ]),
     ("replaceChangeWindow", &[
         F { name: "name", kind: K::Str, required: true, nullable: false },

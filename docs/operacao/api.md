@@ -28,7 +28,7 @@ Regra da v1 declarada no próprio OpenAPI: o documento cobre o que o código já
 Colunas: **Autorização de acesso** vem de `security` e `x-service-access`; **Capacidade** é a que o portão de conta de serviço exige, não a decisão final por papel (o papel e o grant são decididos no handler; a matriz de papéis está em `docs/arquitetura/CONTRATO-OND-01.md` e é testada em `Tarantula-SERVER/tests/authorization_matrix.rs`). O WebSocket do terminal (`GET /terminal/ws`) aparece como operação do contrato, **mas a camada real de WebSocket está desligada**: veja [operacao.md](operacao.md#terminal-remoto).
 
 <!-- gerado:api:inicio -->
-**271 operações** em 58 grupos, lidas de `Tarantula-SERVER/protocol/admin.openapi.yaml` (caminhos relativos a `/api/v1`). Capacidade = a que o portão de conta de serviço exige (`Tarantula-SERVER/src/service_routes.rs`); `—` = fechada a token ou sem escopo de capacidade; `n/d` = a rota não está na tabela do portão.
+**278 operações** em 60 grupos, lidas de `Tarantula-SERVER/protocol/admin.openapi.yaml` (caminhos relativos a `/api/v1`). Capacidade = a que o portão de conta de serviço exige (`Tarantula-SERVER/src/service_routes.rs`); `—` = fechada a token ou sem escopo de capacidade; `n/d` = a rota não está na tabela do portão.
 
 #### Grupo `agent-enrollment-grants` (3)
 
@@ -127,6 +127,23 @@ Colunas: **Autorização de acesso** vem de `security` e `x-service-access`; **C
 | POST | `/auth/sessions/revoke-others` | `revokeOtherSessions` | só sessão (token de serviço recusado) | — | `tarantula account sessions revoke-others` |
 | DELETE | `/auth/sessions/{sessionId}` | `revokeOwnSession` | só sessão (token de serviço recusado) | — | `tarantula account sessions revoke` |
 | POST | `/auth/totp` | `rotateCurrentTotp` | só sessão (token de serviço recusado) | — | `tarantula account totp rotate` |
+
+#### Grupo `automation-authorizations` (5)
+
+| Método | Caminho | operationId | Autorização de acesso | Capacidade | CLI |
+|---|---|---|---|---|---|
+| GET | `/organizations/{organizationId}/automation-authorizations` | `listAutomationAuthorizations` | só sessão (token de serviço recusado) | — | `tarantula automation-authorizations list` |
+| POST | `/organizations/{organizationId}/automation-authorizations` | `createAutomationAuthorization` | só sessão (token de serviço recusado) | — | `tarantula automation-authorizations create` |
+| DELETE | `/organizations/{organizationId}/automation-authorizations/{authorizationId}` | `revokeAutomationAuthorization` | só sessão (token de serviço recusado) | — | `tarantula automation-authorizations revoke` |
+| GET | `/organizations/{organizationId}/automation-authorizations/{authorizationId}` | `getAutomationAuthorization` | só sessão (token de serviço recusado) | — | `tarantula automation-authorizations get` |
+| PUT | `/organizations/{organizationId}/automation-authorizations/{authorizationId}` | `renewAutomationAuthorization` | só sessão (token de serviço recusado) | — | `tarantula automation-authorizations renew` |
+
+#### Grupo `automation-settings` (2)
+
+| Método | Caminho | operationId | Autorização de acesso | Capacidade | CLI |
+|---|---|---|---|---|---|
+| GET | `/organizations/{organizationId}/automation-settings` | `getAutomationSettings` | só sessão (token de serviço recusado) | — | `tarantula automation-settings get` |
+| PUT | `/organizations/{organizationId}/automation-settings` | `putAutomationSettings` | só sessão (token de serviço recusado) | — | `tarantula automation-settings set` |
 
 #### Grupo `change-cycle-blocks` (2)
 

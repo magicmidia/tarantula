@@ -638,6 +638,14 @@ const NOT_SAMPLED: &[(&str, &str)] = &[
         "born of a change confirmed offline and signed (04-T7); none exists here to list or revoke; proven in tests/write_authorizations.rs",
     ),
     (
+        "automation-authorizations",
+        "an authorization names a rule of a published policy that corrects automatically and is the act of the organization administrator (07-T18); proven role by role, with the engine, in tests/automation.rs",
+    ),
+    (
+        "automation-settings",
+        "turning automatic correction ON needs a fresh TOTP code and, off, cancels what no AGENT holds (07-T18); proven in tests/automation.rs",
+    ),
+    (
         "change-cycle-blocks",
         "born of a change cycle that failed on an AGENT (04-T5); proven in tests/changes_review.rs and tests/changes.rs",
     ),

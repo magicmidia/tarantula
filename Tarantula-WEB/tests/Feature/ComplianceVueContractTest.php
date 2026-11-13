@@ -18,7 +18,7 @@ class ComplianceVueContractTest extends TestCase
         $files = [
             ...glob(resource_path('js/Components/Compliance/*.vue')), ...glob(resource_path('js/Pages/Compliance/*.vue')),
             resource_path('js/Components/Assets/AssetComplianceTab.vue'), resource_path('js/lib/compliance.ts'), resource_path('js/lib/changePreview.ts'),
-            resource_path('js/lib/policyDocument.ts'), resource_path('js/lib/json.ts'),
+            resource_path('js/lib/policyDocument.ts'), resource_path('js/lib/json.ts'), resource_path('js/lib/automation.ts'),
         ];
         $this->assertGreaterThan(10, count($files));
         $out = [];

@@ -8841,6 +8841,234 @@ paths:
         '403': { $ref: '#/components/responses/Problem' }
         '429': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/automation-settings:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getAutomationSettings
+      x-service-access: denied
+      summary: Whether the organization allows automatic correction (07-T18, P-47)
+      description: >-
+        `write_policy.manage` (administrators). Automatic correction is OFF by default, per organization and per rule
+        (P-47): this is the organization's switch, the master one. The document also says the longest validity an
+        authorization of automation may have today (`max_valid_for_seconds`: the ceiling of the type `remediation`,
+        24 h by default, 7 days at most; a ceiling of `0` leaves the default and online only) and whether writing
+        while the SERVER is out of reach is on (`offline_write_enabled`), so a screen knows what it may offer. One
+        revision (the `ETag`; 1 while nothing was set). Read audit (DEC-105): `automation_settings.read` only for a
+        global administrator without an active membership.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The settings.
+          headers:
+            ETag: { schema: { type: string, example: '"1"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AutomationSettings' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    put:
+      operationId: putAutomationSettings
+      x-service-access: denied
+      summary: Turn automatic correction on or off for the organization (07-T18)
+      description: >-
+        `write_policy.manage`. Turning it ON needs a fresh TOTP code (the lock of wrong codes applies); the change is
+        audited (`automation_settings.updated`). It switches nothing on by itself: a correction still needs a rule with
+        `auto`, a policy `fix_automatically` and an authorization of automation in force. Turning it OFF cancels,
+        through the same cancellation of a change (04-T5), the automatic changes that were not handed to an AGENT
+        yet (`requested`, `authorized`, `prepared`); what an AGENT already holds is limited by its validity only.
+        `If-Match` is the revision of the document.
+      security: [{ bearerAuth: [] }]
+      x-idempotent-by-nature: the document is replaced by the same value; a repetition carries a stale If-Match and answers 412
+      parameters:
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AutomationSettingsInput' }
+      responses:
+        '200':
+          description: Changed.
+          headers:
+            ETag: { schema: { type: string, example: '"2"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AutomationSettings' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '429': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/automation-authorizations:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: listAutomationAuthorizations
+      x-service-access: denied
+      summary: The authorizations of automatic correction (07-T18)
+      description: >-
+        `automation.manage` (the organization administrator; operators, readers and the global administrator get
+        `403`, DEC-130 #2 and Pergunta 19). A page by keyset cursor, newest first; filters `state` and `policy`.
+        `state` is `active` (in force), `expired` (`valid_until` passed: it fires nothing) or `removed` (revoked).
+        `inactive_owner` is true when whoever authorized it is no longer an administrator of the organization (it
+        fires nothing until another administrator renews it). `last_run` is the last decision of the engine about
+        it: `applied` (a change was created) or `skipped` with the code.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/Cursor' }
+        - { $ref: '#/components/parameters/PageLimit' }
+        - { name: state, in: query, required: false, schema: { type: string, enum: [active, expired, removed] } }
+        - { name: policy, in: query, required: false, schema: { type: string, maxLength: 64 } }
+      responses:
+        '200':
+          description: A page of authorizations.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AutomationAuthorizationPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    post:
+      operationId: createAutomationAuthorization
+      x-service-access: denied
+      summary: Authorize the automatic correction of a rule (07-T18, P-47, DEC-130 #2)
+      description: >-
+        `automation.manage`: the act of the organization administrator IS the authorization (no grant of another
+        administrator; the act is audited as `automation.created`). The policy must be of the organization, active and
+        `fix_automatically`, and the rule must have `auto: true` and a `remediation` in its current revision (`422
+        policy_not_automatic`, `rule_not_automatic`, `policy_not_active`); the action is the one the rule names now.
+        The scope (`organization`, `site`, `tag` or `asset`) and the policy of another organization are `404`.
+        `valid_for_seconds` is mandatory, from 60 to the ceiling of the type `remediation` in force (`400
+        out_of_range`); the authorization stops at that instant and is renewed by an act, never by a restart.
+        `allow_offline` needs writing offline turned on and a ceiling above zero (`422 offline_write_not_enabled`). An
+        organization keeps at most 500 authorizations in force for now (provisional): over it, `409
+        automation_quota_exceeded`. The authorization fires nothing until the organization turns automation on
+        (`automation-settings`).
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AutomationAuthorizationInput' }
+      responses:
+        '201':
+          description: Authorized; a replay of the same key and content returns the same authorization.
+          headers:
+            ETag: { schema: { type: string, example: '"1"' } }
+            Location: { schema: { type: string } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AutomationAuthorization' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/automation-authorizations/{authorizationId}:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: authorizationId, in: path, required: true, schema: { type: string, maxLength: 64 } }
+    get:
+      operationId: getAutomationAuthorization
+      x-service-access: denied
+      summary: One authorization of automatic correction (07-T18)
+      description: >-
+        `automation.manage`. One that is not of this organization is `404`. The `ETag` is the revision.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The authorization.
+          headers:
+            ETag: { schema: { type: string, example: '"1"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AutomationAuthorization' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    put:
+      operationId: renewAutomationAuthorization
+      x-service-access: denied
+      summary: Renew or change an authorization of automatic correction (07-T18)
+      description: >-
+        `automation.manage`. Replaces the definition with a NEW revision (history is immutable): a new act of the
+        administrator who calls, a new validity counted from now (`valid_for_seconds`), the same checks as the
+        creation. It is how an authorization is renewed (every 24 h or less by default: nothing renews it by itself,
+        DEC-035) or its scope changed. One that was revoked is final (`409 automation_removed`). `If-Match` is the
+        revision.
+      security: [{ bearerAuth: [] }]
+      x-idempotent-by-nature: the revision advances once; a repetition carries a stale If-Match and answers 412
+      parameters:
+        - { $ref: '#/components/parameters/IfMatch' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/AutomationAuthorizationInput' }
+      responses:
+        '200':
+          description: Renewed.
+          headers:
+            ETag: { schema: { type: string, example: '"2"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AutomationAuthorization' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    delete:
+      operationId: revokeAutomationAuthorization
+      x-service-access: denied
+      summary: Revoke an authorization of automatic correction (07-T18)
+      description: >-
+        `automation.manage`. A final revision (`removed`); the authorization fires nothing from now on. The same act
+        cancels, through the cancellation of a change (04-T5), the automatic changes born from it that were not handed
+        to an AGENT yet (`requested`, `authorized`, `prepared`): what an AGENT already holds is limited by its validity
+        only (DEC-020). `If-Match` is the revision; a second revocation is `412` or `409 automation_removed`.
+      security: [{ bearerAuth: [] }]
+      x-idempotent-by-nature: the tombstone is final; a repetition carries a stale If-Match and answers 412, or finds it removed and answers 409
+      parameters:
+        - { $ref: '#/components/parameters/IfMatch' }
+      responses:
+        '200':
+          description: Revoked.
+          headers:
+            ETag: { schema: { type: string, example: '"3"' } }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/AutomationAuthorization' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
 components:
   parameters:
     Cursor:
@@ -12327,6 +12555,75 @@ components:
         idle_seconds: { type: integer, minimum: 60, maximum: 600 }
         max_seconds: { type: integer, minimum: 300, maximum: 14400 }
         totp_code: { type: string, pattern: '^[0-9]{6}$', description: 'Required when this turns Telnet or the recording ON.' }
+    AutomationSettings:
+      type: object
+      required: [enabled, offline_write_enabled, max_valid_for_seconds, row_version]
+      properties:
+        enabled: { type: boolean }
+        offline_write_enabled: { type: boolean }
+        max_valid_for_seconds: { type: integer, example: 86400, description: 'The longest validity an authorization of automation may be given now, in seconds.' }
+        row_version: { type: integer, minimum: 1 }
+        updated_by: { type: string, nullable: true }
+    AutomationSettingsInput:
+      type: object
+      required: [enabled]
+      additionalProperties: false
+      properties:
+        enabled: { type: boolean }
+        totp_code: { type: string, pattern: '^[0-9]{6}$', description: 'Required when this turns automation ON.' }
+    AutomationScope:
+      type: object
+      required: [kind]
+      additionalProperties: false
+      properties:
+        kind: { type: string, enum: [organization, site, tag, asset] }
+        site_id: { type: string, maxLength: 64, description: 'Required for kind site.' }
+        tag: { type: string, maxLength: 64, description: 'Required for kind tag.' }
+        asset_id: { type: string, maxLength: 64, description: 'Required for kind asset.' }
+    AutomationRun:
+      type: object
+      required: [outcome, code, at_unix_seconds]
+      properties:
+        outcome: { type: string, enum: [applied, skipped] }
+        code: { type: string, description: 'applied, or why nothing was applied (blocked, cycle_blocked, asset_not_served, rule_changed, ...).' }
+        change_id: { type: string, nullable: true }
+        outside_window: { type: boolean, nullable: true, description: 'Signal only (P-41): null when no change window covers the asset.' }
+        at_unix_seconds: { type: integer }
+    AutomationAuthorization:
+      type: object
+      required: [id, revision, state, policy_id, rule_id, action, scope, allow_offline, authorized_by, authorized_at_unix_seconds, valid_until_unix_seconds, inactive_owner]
+      properties:
+        id: { type: string }
+        revision: { type: integer, minimum: 1 }
+        state: { type: string, enum: [active, expired, removed] }
+        policy_id: { type: string }
+        policy_name: { type: string, nullable: true }
+        rule_id: { type: string }
+        action: { type: string }
+        scope: { $ref: '#/components/schemas/AutomationScope' }
+        allow_offline: { type: boolean }
+        authorized_by: { type: string }
+        authorized_at_unix_seconds: { type: integer }
+        valid_until_unix_seconds: { type: integer }
+        inactive_owner: { type: boolean }
+        last_run: { allOf: [{ $ref: '#/components/schemas/AutomationRun' }], nullable: true }
+        cancelled_changes: { type: integer, minimum: 0, description: 'Only on the answer of a revocation: the automatic changes cancelled with it.' }
+    AutomationAuthorizationInput:
+      type: object
+      required: [policy_id, rule_id, scope, allow_offline, valid_for_seconds]
+      additionalProperties: false
+      properties:
+        policy_id: { type: string, maxLength: 64 }
+        rule_id: { type: string, pattern: '^[a-z][a-z0-9_]{0,31}$' }
+        scope: { $ref: '#/components/schemas/AutomationScope' }
+        allow_offline: { type: boolean }
+        valid_for_seconds: { type: integer, minimum: 60, maximum: 604800 }
+    AutomationAuthorizationPage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/AutomationAuthorization' } }
+        next_cursor: { type: string, nullable: true }
   responses:
     Problem:
       description: >-

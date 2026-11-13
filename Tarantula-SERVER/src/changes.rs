@@ -644,7 +644,7 @@ pub enum Requested {
 /// What a system context (no person: a worker, a consumer) reads of the inventory and of the results it needs:
 /// the global flag is raised around that READ only and put back (the rows are read under the same policies a
 /// person's read would meet, and nothing is written while it is up).
-async fn elevate(tx: &mut Transaction<'_, Postgres>) -> Result<String> {
+pub(crate) async fn elevate(tx: &mut Transaction<'_, Postgres>) -> Result<String> {
     let prior: Option<String> =
         sqlx::query_scalar("SELECT current_setting('tarantula.global_administrator', true)")
             .fetch_one(&mut **tx)
@@ -657,7 +657,7 @@ async fn elevate(tx: &mut Transaction<'_, Postgres>) -> Result<String> {
     Ok(prior.unwrap_or_default())
 }
 
-async fn restore(tx: &mut Transaction<'_, Postgres>, prior: &str) -> Result<()> {
+pub(crate) async fn restore(tx: &mut Transaction<'_, Postgres>, prior: &str) -> Result<()> {
     sqlx::query("SELECT set_config('tarantula.global_administrator',$1,true)")
         .bind(prior)
         .execute(&mut **tx)
@@ -829,7 +829,7 @@ async fn audit_user(
     .map_err(job_error)
 }
 
-async fn audit_system(
+pub(crate) async fn audit_system(
     tx: &mut Transaction<'_, Postgres>,
     organization_id: &str,
     action: &str,
@@ -843,7 +843,7 @@ async fn audit_system(
 
 /// An outbox event (ids and codes only; the consumers of 04-T8/T9/T10 read it). The key carries the revision of
 /// the change, so a repetition is the same event and the order is the revision, never the arrival.
-async fn announce(
+pub(crate) async fn announce(
     tx: &mut Transaction<'_, Postgres>,
     organization_id: &str,
     aggregate_id: &str,
@@ -1059,6 +1059,202 @@ pub struct Confirmed {
     pub authorized_until_unix: i64,
 }
 
+/// The snapshot collection a confirmation asks for: a plain collection of the asset in the name of `actor` (the model
+/// that collected the base picks the flow), accepted with the window the confirmation fixed. A person's confirmation
+/// passes the grant that authorized it; the system's (07-T18) passes none: no person, no grant, the authorization of
+/// automation is what stands behind it, as it does for the verification collection.
+#[allow(clippy::too_many_arguments)]
+async fn request_snapshot(
+    tx: &mut Transaction<'_, Postgres>,
+    organization_id: &str,
+    granted: &Granted,
+    actor: &str,
+    change_id: &str,
+    asset_id: &str,
+    model: &[u8; 32],
+    until: i64,
+    grant_id: Option<&str>,
+) -> Result<String> {
+    let Some(published) = load_model(tx, model).await? else {
+        return Err(ChangeError::PreviewStale);
+    };
+    let (flow, transport) = choose_flow(
+        &published.model,
+        None,
+        tarantula_device_model::model::Capability::ConfigCollect,
+    )
+    .map_err(|_| ChangeError::Blocked(vec!["no_collect_flow".to_owned()]))?;
+    let model_text = hex(model);
+    let collection_id: String = sqlx::query_scalar(
+        "INSERT INTO tarantula.collection_requests(organization_id,requested_by,mode,request,model_sha256,flow,asset_count) VALUES ($1,$2,'asset',$3,$4,$5,1) RETURNING id",
+    )
+    .bind(organization_id)
+    .bind(actor)
+    .bind(json!({"model_sha256": model_text, "flow": flow, "asset_id": asset_id, "filter": null, "change_id": change_id}))
+    .bind(model.as_slice())
+    .bind(&flow)
+    .fetch_one(&mut **tx)
+    .await
+    .map_err(|e| db(&e))?;
+    crate::dispatch::accept_collection_job(
+        tx,
+        granted,
+        organization_id,
+        actor,
+        &crate::dispatch::NewCollectionJob {
+            asset_id,
+            collection_id: &collection_id,
+            authorized_until_unix: until,
+            grant_id,
+            payload: &json!({"model_sha256": model_text, "flow": flow, "transport": transport.as_str(), "asset_id": asset_id}),
+        },
+    )
+    .await
+    .map_err(job_error)?;
+    Ok(collection_id)
+}
+
+/// What the accept of the SYSTEM (07-T18) is given: the change, the authorization of automation that stands behind it
+/// (id, revision, the administrator who gave it and until when it holds) and the instant of the decision.
+pub struct AutomaticConfirmation<'a> {
+    pub change_id: &'a str,
+    pub authorization_id: &'a str,
+    pub authorization_revision: i64,
+    pub authorized_by: &'a str,
+    pub allow_offline: bool,
+    pub valid_until_unix: i64,
+    pub now_unix: i64,
+}
+
+/// The accept of an AUTOMATIC change, by the system, under an authorization of automation (DEC-019, DEC-130 #2).
+/// There is no person and no grant: the database lets `requested -> authorized` through for the system only with that
+/// authorization in force at this instant (`changes_guard`, migration 0560). Everything else is the person's accept:
+/// the lock of the asset, the preview recomputed with today's state (blocked means NOT confirmed: nobody is there to
+/// fix the cause), the window (`min` of the online/offline window and the validity of the authorization: nothing
+/// outlives the permission), the snapshot collection (in the name of the administrator who authorized, as the
+/// verification runs) and the same events. `offline_ok` degrades to online, never grows (needs `allow_offline`, the
+/// organization's switch and a ceiling above zero now).
+pub async fn confirm_automatic(
+    tx: &mut Transaction<'_, Postgres>,
+    organization_id: &str,
+    c: &AutomaticConfirmation<'_>,
+    writable: Writable,
+) -> Result<Confirmed> {
+    let row: Option<(String, String, String, String)> = sqlx::query_as(
+        "SELECT asset_id,state,action_type,origin FROM tarantula.changes WHERE organization_id=$1 AND id=$2 FOR UPDATE",
+    )
+    .bind(organization_id)
+    .bind(c.change_id)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|e| db(&e))?;
+    let Some((asset_id, state, action_type, origin)) = row else {
+        return Err(ChangeError::NotFound);
+    };
+    if state != State::Requested.as_str() {
+        return Err(ChangeError::NotInState(
+            State::parse(&state).unwrap_or(State::Failed),
+        ));
+    }
+    if origin != Origin::Automatic.as_str() {
+        return Err(ChangeError::Refused);
+    }
+    lock_asset_changes(tx, organization_id, &asset_id).await?;
+    let steps = steps_of(tx, organization_id, c.change_id).await?;
+    let prior = elevate(tx).await?;
+    let computed = compute(tx, organization_id, &asset_id, &steps, writable).await;
+    restore(tx, &prior).await?;
+    let computed = computed?;
+    if !computed.blocked.is_empty() {
+        return Err(ChangeError::Blocked(computed.blocked));
+    }
+    let (Some(digest), Some(model), Some(base)) = (
+        computed.digest,
+        computed.model_sha256,
+        computed.base_version_id,
+    ) else {
+        return Err(ChangeError::PreviewStale);
+    };
+    let offline_ok: bool = c.allow_offline
+        && sqlx::query_scalar(
+            "SELECT COALESCE((SELECT offline_write_enabled FROM tarantula.write_policy WHERE organization_id=$1),false) AND COALESCE(tarantula.write_ceiling_seconds($1,$2),0)>0",
+        )
+        .bind(organization_id)
+        .bind(&action_type)
+        .fetch_one(&mut **tx)
+        .await
+        .map_err(|e| db(&e))?;
+    let window = window_seconds(tx, organization_id, offline_ok, &action_type).await?;
+    let until = c.valid_until_unix.min(c.now_unix.saturating_add(window));
+    // The snapshot runs in the name of the administrator who authorized, the way the verification does; the person of
+    // the context is back to none before the transition (which is the system's).
+    sqlx::query("SELECT set_config('tarantula.user_id',$1,true)")
+        .bind(c.authorized_by)
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| db(&e))?;
+    let snapshot = request_snapshot(
+        tx,
+        organization_id,
+        &Granted::by(&Access {
+            member: true,
+            grant_id: None,
+        }),
+        c.authorized_by,
+        c.change_id,
+        &asset_id,
+        &model,
+        until,
+        None,
+    )
+    .await;
+    sqlx::query("SELECT set_config('tarantula.user_id','',true)")
+        .execute(&mut **tx)
+        .await
+        .map_err(|e| db(&e))?;
+    let collection_id = snapshot?;
+    let moved: Option<i64> = sqlx::query_scalar(
+        "UPDATE tarantula.changes SET state='authorized',state_code=NULL,preview_digest=$3,preview_base_version_id=$4,authorization_kind='automation',authorized_by=$5,authorized_until=to_timestamp($6::double precision),confirm_reason='automatic correction',totp_used=false,offline_ok=$7,snapshot_collection_id=$8,automation_authorization_id=$9,automation_authorization_revision=$10 WHERE organization_id=$1 AND id=$2 AND state='requested' RETURNING row_version",
+    )
+    .bind(organization_id)
+    .bind(c.change_id)
+    .bind(digest.as_slice())
+    .bind(&base)
+    .bind(c.authorized_by)
+    .bind(until as f64)
+    .bind(offline_ok)
+    .bind(&collection_id)
+    .bind(c.authorization_id)
+    .bind(c.authorization_revision)
+    .fetch_optional(&mut **tx)
+    .await
+    .map_err(|e| db(&e))?;
+    let Some(revision) = moved else {
+        return Err(ChangeError::NotInState(State::Requested));
+    };
+    audit_system(
+        tx,
+        organization_id,
+        "change.confirmed",
+        "completed",
+        json!({"change_id": c.change_id, "asset_id": asset_id, "authorization_kind": "automation", "authorization_id": c.authorization_id, "totp_used": "no", "offline_ok": offline_ok}),
+    )
+    .await?;
+    announce(
+        tx,
+        organization_id,
+        c.change_id,
+        "change.authorized",
+        revision,
+        json!({"asset_id": asset_id, "authorization_kind": "automation"}),
+    )
+    .await?;
+    Ok(Confirmed {
+        snapshot_collection_id: collection_id,
+        authorized_until_unix: until,
+    })
+}
+
 /// The accept of DEC-071. Under the lock of the asset: the grant is decided again on the locked facts and held
 /// until commit (a revocation waits for us); the preview is recomputed with today's state and must be the one
 /// confirmed; the snapshot collection is accepted in the same transaction (a collection like any other, in the
@@ -1125,42 +1321,18 @@ pub async fn confirm(
     let window = window_seconds(tx, organization_id, c.offline_ok, &action_type).await?;
     let until = grant_until.min(c.now_unix.saturating_add(window));
     // The snapshot: a plain collection of the asset (the model that collected the base picks the flow).
-    let Some(published) = load_model(tx, &model).await? else {
-        return Err(ChangeError::PreviewStale);
-    };
-    let (flow, transport) = choose_flow(
-        &published.model,
-        None,
-        tarantula_device_model::model::Capability::ConfigCollect,
-    )
-    .map_err(|_| ChangeError::Blocked(vec!["no_collect_flow".to_owned()]))?;
-    let model_text = hex(&model);
-    let collection_id: String = sqlx::query_scalar(
-        "INSERT INTO tarantula.collection_requests(organization_id,requested_by,mode,request,model_sha256,flow,asset_count) VALUES ($1,$2,'asset',$3,$4,$5,1) RETURNING id",
-    )
-    .bind(organization_id)
-    .bind(c.actor)
-    .bind(json!({"model_sha256": model_text, "flow": flow, "asset_id": asset_id, "filter": null, "change_id": c.change_id}))
-    .bind(model.as_slice())
-    .bind(&flow)
-    .fetch_one(&mut **tx)
-    .await
-    .map_err(|e| db(&e))?;
-    crate::dispatch::accept_collection_job(
+    let collection_id = request_snapshot(
         tx,
-        &Granted::by(access),
         organization_id,
+        &Granted::by(access),
         c.actor,
-        &crate::dispatch::NewCollectionJob {
-            asset_id: &asset_id,
-            collection_id: &collection_id,
-            authorized_until_unix: until,
-            grant_id: Some(c.grant_id),
-            payload: &json!({"model_sha256": model_text, "flow": flow, "transport": transport.as_str(), "asset_id": asset_id}),
-        },
+        c.change_id,
+        &asset_id,
+        &model,
+        until,
+        Some(c.grant_id),
     )
-    .await
-    .map_err(job_error)?;
+    .await?;
     let moved: Option<i64> = sqlx::query_scalar(
         "UPDATE tarantula.changes SET state='authorized',state_code=NULL,preview_digest=$3,preview_base_version_id=$4,authorization_kind='user',authorized_by=$5,authorized_until=to_timestamp($6::double precision),confirm_reason=$7,totp_used=$8,offline_ok=$9,snapshot_collection_id=$10 WHERE organization_id=$1 AND id=$2 AND state='requested' RETURNING row_version",
     )
@@ -2435,7 +2607,7 @@ async fn start_verification_inner(
         .map_err(|e| db(&e))
 }
 
-async fn unix_now(tx: &mut Transaction<'_, Postgres>) -> Result<i64> {
+pub(crate) async fn unix_now(tx: &mut Transaction<'_, Postgres>) -> Result<i64> {
     sqlx::query_scalar("SELECT floor(extract(epoch from clock_timestamp()))::bigint")
         .fetch_one(&mut **tx)
         .await

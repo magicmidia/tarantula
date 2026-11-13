@@ -98,6 +98,12 @@ impl FromQuery for SearchGlobalQuery {
         })
     }
 }
+query!(ListAutomationAuthorizationsQuery {
+    cursor: s,
+    limit: i,
+    state: s,
+    policy: s
+});
 query!(ListChangeCycleBlocksQuery { released: b });
 query!(ListChangeWindowsQuery {
     cursor: s,

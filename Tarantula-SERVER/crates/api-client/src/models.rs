@@ -7416,3 +7416,107 @@ pub struct TerminalWebSocket {
     pub url: String,
     pub subprotocol: &'static str,
 }
+
+/// OpenAPI `AutomationSettings` (07-T18).
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct AutomationSettings {
+    pub enabled: bool,
+    pub offline_write_enabled: bool,
+    pub max_valid_for_seconds: i64,
+    pub row_version: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_by: Option<String>,
+}
+
+/// OpenAPI `AutomationSettingsInput`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct AutomationSettingsInput {
+    pub enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp_code: Option<Secret>,
+}
+
+/// OpenAPI `AutomationScope`.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct AutomationScope {
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub site_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub asset_id: Option<String>,
+}
+
+/// OpenAPI `AutomationRun`: the last decision of the engine about an authorization.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct AutomationRun {
+    pub outcome: String,
+    pub code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outside_window: Option<bool>,
+    pub at_unix_seconds: i64,
+}
+
+/// OpenAPI `AutomationAuthorization`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct AutomationAuthorization {
+    pub id: String,
+    pub revision: i64,
+    pub state: String,
+    pub policy_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_name: Option<String>,
+    pub rule_id: String,
+    pub action: String,
+    pub scope: AutomationScope,
+    pub allow_offline: bool,
+    pub authorized_by: String,
+    pub authorized_at_unix_seconds: i64,
+    pub valid_until_unix_seconds: i64,
+    pub inactive_owner: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_run: Option<AutomationRun>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cancelled_changes: Option<i64>,
+}
+
+/// OpenAPI `AutomationAuthorizationInput`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct AutomationAuthorizationInput {
+    pub policy_id: String,
+    pub rule_id: String,
+    pub scope: AutomationScope,
+    pub allow_offline: bool,
+    pub valid_for_seconds: i64,
+}
+
+/// OpenAPI `AutomationAuthorizationPage`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct AutomationAuthorizationPage {
+    pub data: Vec<AutomationAuthorization>,
+    #[serde(default)]
+    pub next_cursor: Option<String>,
+}
+
+/// Query parameters of `listAutomationAuthorizations`.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ListAutomationAuthorizationsQuery {
+    pub cursor: Option<String>,
+    pub limit: Option<i64>,
+    pub state: Option<String>,
+    pub policy: Option<String>,
+}
+
+impl ListAutomationAuthorizationsQuery {
+    pub(crate) fn pairs(&self) -> Vec<(&'static str, String)> {
+        let mut pairs = Vec::new();
+        push(&mut pairs, "cursor", &self.cursor);
+        push(&mut pairs, "limit", &self.limit);
+        push(&mut pairs, "state", &self.state);
+        push(&mut pairs, "policy", &self.policy);
+        pairs
+    }
+}

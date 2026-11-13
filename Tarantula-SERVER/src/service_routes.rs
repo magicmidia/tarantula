@@ -322,6 +322,41 @@ pub const ROUTES: &[(&str, &str, Access)] = &[
     ),
     (
         "GET",
+        "/organizations/{organizationId}/automation-authorizations",
+        Access::Denied,
+    ),
+    (
+        "POST",
+        "/organizations/{organizationId}/automation-authorizations",
+        Access::Denied,
+    ),
+    (
+        "DELETE",
+        "/organizations/{organizationId}/automation-authorizations/{authorizationId}",
+        Access::Denied,
+    ),
+    (
+        "GET",
+        "/organizations/{organizationId}/automation-authorizations/{authorizationId}",
+        Access::Denied,
+    ),
+    (
+        "PUT",
+        "/organizations/{organizationId}/automation-authorizations/{authorizationId}",
+        Access::Denied,
+    ),
+    (
+        "GET",
+        "/organizations/{organizationId}/automation-settings",
+        Access::Denied,
+    ),
+    (
+        "PUT",
+        "/organizations/{organizationId}/automation-settings",
+        Access::Denied,
+    ),
+    (
+        "GET",
         "/organizations/{organizationId}/change-cycle-blocks",
         Access::Role(Some(Capability::ChangeRead)),
     ),

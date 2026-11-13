@@ -23,6 +23,33 @@ const SUMMARY = {
 };
 const EMPTY = { data: [], next_cursor: null };
 
+// Correção automática (07-T18): uma política `fix_automatically` com uma regra `auto`, a chave da organização e autorizações em estados distintos. Só dado de
+// ensaio para a tela renderizar os estados; NÃO simula a regra do SERVER (papel, TOTP, teto): o leitor recebe 403 só para a tela mostrar o estado sem permissão.
+const O = `/api/v1/organizations/${ORG.id}`;
+const POLICY_DOC = {
+  schema: 'tarantula.policy/v1', name: 'Política de ensaio', description: 'Política sintética do SERVER falso.', scope: { all: true }, mode: 'fix_automatically', frequency_seconds: 1800, default_severity: 'medium',
+  rules: [
+    { id: 'r1', title: 'Sem acesso legado', kind: 'lines_absent', lines: [{ text: 'legacy access on', match: 'exact' }], remediation: { action: 'disable_legacy' }, auto: true },
+    { id: 'r2', title: 'Relógio sincronizado', kind: 'lines_present', lines: [{ text: 'clock sync on', match: 'exact' }] },
+  ],
+};
+const POLICY = {
+  id: 'pol-e2e', name: 'Política de ensaio', status: 'active', mode: 'fix_automatically', rule_count: 2, current_revision: 1, draft: null, created_by: 'u-admin', created_at_unix_seconds: 1_777_000_000, retired_at_unix_seconds: null, retired_by: null,
+  current: { revision: 1, status: 'published', row_version: null, mode: 'fix_automatically', rule_count: 2, author_id: 'u-admin', updated_at_unix_seconds: 1_777_000_000, published_by: 'u-admin', published_at_unix_seconds: 1_777_000_100, document: POLICY_DOC },
+};
+const POLICY_ITEM = { id: POLICY.id, name: POLICY.name, status: 'active', mode: 'fix_automatically', rule_count: 2, current_revision: 1, has_draft: false, created_at_unix_seconds: 1_777_000_000, updated_at_unix_seconds: 1_777_000_100 };
+const AUTOMATION_SETTINGS = { enabled: false, offline_write_enabled: true, max_valid_for_seconds: 86_400, row_version: 1, updated_by: null };
+function automationAuthorizations() {
+  const now = Math.floor(Date.now() / 1000);
+  const base = { policy_id: POLICY.id, policy_name: POLICY.name, rule_id: 'r1', action: 'disable_legacy', authorized_by: 'u-admin', authorized_at_unix_seconds: now - 3_600, inactive_owner: false, allow_offline: false };
+  return [
+    { ...base, id: 'aut-e2e-1', revision: 2, state: 'active', scope: { kind: 'organization' }, valid_until_unix_seconds: now + 6 * 3_600, last_run: { outcome: 'skipped', code: 'cycle_blocked', change_id: null, outside_window: null, at_unix_seconds: now - 600 } },
+    { ...base, id: 'aut-e2e-2', revision: 1, state: 'active', scope: { kind: 'site', site_id: 'site-e2e' }, allow_offline: true, inactive_owner: true, valid_until_unix_seconds: now + 3_600, last_run: null },
+    { ...base, id: 'aut-e2e-3', revision: 3, state: 'expired', scope: { kind: 'tag', tag: 'borda' }, valid_until_unix_seconds: now - 7_200, last_run: { outcome: 'applied', code: 'applied', change_id: 'chg-e2e', outside_window: true, at_unix_seconds: now - 9_000 } },
+    { ...base, id: 'aut-e2e-4', revision: 2, state: 'removed', scope: { kind: 'asset', asset_id: 'asset-e2e' }, valid_until_unix_seconds: now + 3_600, last_run: null },
+  ];
+}
+
 const userFor = (token) => (token.startsWith('adm')
   ? { id: 'u-admin', username: 'admin', display_name: 'Administrador de ensaio', is_global_administrator: true }
   : { id: 'u-leitor', username: 'leitor', display_name: 'Leitor de ensaio', is_global_administrator: false });
@@ -32,7 +59,15 @@ function route(method, path, token, body, query = new URLSearchParams()) {
     const username = String(JSON.parse(body || '{}').username ?? '');
     return { token: (username === 'admin' ? 'adm' : 'lei') + 'x'.repeat(61), must_change_password: false };
   }
+  if (method === 'PUT' && path === `${O}/automation-settings`) return { ...AUTOMATION_SETTINGS, enabled: JSON.parse(body || '{}').enabled === true, row_version: 2 };
   if (method !== 'GET') return {};
+  if (path === `${O}/policies`) return { data: [POLICY_ITEM], next_cursor: null };
+  if (path === `${O}/policies/${POLICY.id}`) return POLICY;
+  if (path === `${O}/automation-settings`) return AUTOMATION_SETTINGS;
+  if (path === `${O}/automation-authorizations`) {
+    const only = query.get('state');
+    return { data: automationAuthorizations().filter((row) => !only || row.state === only), next_cursor: null };
+  }
   if (path === '/api/v1/auth/me') return userFor(token);
   if (path === '/api/v1/instance') return { instance_name: 'Instância de ensaio', revision: 1 };
   if (path === '/api/v1/organizations') return { data: [ORG], next_cursor: null };
@@ -69,6 +104,8 @@ const server = http.createServer((req, res) => {
     if (url.pathname === '/__terminal-log') { if (req.method === 'DELETE') resetLog(); res.end(JSON.stringify(terminalLog)); return; }
     const terminal = terminalRest(req.method ?? 'GET', url.pathname, Buffer.concat(chunks).toString('utf8'));
     if (terminal) { res.statusCode = terminal[0]; res.end(JSON.stringify(terminal[1])); return; }
+    // Só o administrador de ensaio alcança a automação; o leitor recebe 403 para a tela mostrar o estado "sem permissão" (o SERVER real decide pelo papel).
+    if (/\/automation-(settings|authorizations)/.test(url.pathname) && !token.startsWith('adm')) { res.statusCode = 403; res.end('{"code":"forbidden"}'); return; }
     if (url.pathname === '/api/v1/search' && (url.searchParams.get('q') ?? '').includes('falha')) { res.statusCode = 503; res.end('{"code":"unavailable"}'); return; }
     // Varredura que estourou o tempo no SERVER real (`search_timeout`): 503 com Retry-After.
     if (url.pathname === '/api/v1/search' && (url.searchParams.get('q') ?? '').includes('ocupada')) { res.statusCode = 503; res.setHeader('retry-after', '5'); res.end('{"code":"search_timeout"}'); return; }
