@@ -89,7 +89,7 @@ function updatedAt(seconds: number): string {
         <div v-if="canEdit" class="field">
           <label for="instance-url">URL pública</label>
           <input id="instance-url" v-model="form.public_url" class="ui-input mono" type="url" inputmode="url" maxlength="2048" placeholder="https://tarantula.empresa.local" aria-describedby="instance-url-hint" :aria-invalid="Boolean(errors.public_url)">
-          <p id="instance-url-hint" class="field-hint">Informativa. Deixe em branco para remover. Apenas http ou https, sem usuário nem fragmento.</p>
+          <p id="instance-url-hint" class="field-hint">Endereço que o navegador usa para abrir esta interface (esquema, host e porta). O terminal remoto só aceita conexões vindas exatamente desse endereço: em branco ou diferente dele, o terminal responde 403 origin_not_allowed. Apenas http ou https, sem usuário nem fragmento.</p>
           <p v-if="errors.public_url" class="field-error" role="alert">{{ errors.public_url }}</p>
         </div>
         <div class="field">

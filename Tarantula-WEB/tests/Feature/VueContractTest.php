@@ -303,6 +303,20 @@ class VueContractTest extends TestCase
             && $request['instance_name'] === 'NOC' && $request['clear_fields'] === ['public_url'] && ! isset($request['public_url']));
     }
 
+    public function test_public_url_hint_says_it_is_the_origin_the_terminal_websocket_accepts(): void
+    {
+        // A URL pública NÃO é informativa: o SERVER compara o `Origin` do WebSocket do terminal com ela (07-T17). Em branco ou diferente
+        // do endereço que o navegador usa, o terminal responde 403 origin_not_allowed; o texto de ajuda tem de dizer isso.
+        $source = (string) file_get_contents(resource_path('js/Pages/Settings/General.vue'));
+        preg_match('/<p id="instance-url-hint"[^>]*>(.*?)<\/p>/s', $source, $hint);
+        $this->assertNotEmpty($hint, 'General.vue perdeu a dica da URL pública (instance-url-hint)');
+
+        $this->assertStringNotContainsString('Informativa', $hint[1]);
+        foreach (['endereço que o navegador usa', 'terminal remoto', 'origin_not_allowed'] as $needle) {
+            $this->assertStringContainsStringIgnoringCase($needle, $hint[1], "a dica da URL pública não menciona `$needle`");
+        }
+    }
+
     public function test_password_check_installation_and_organization_payloads(): void
     {
         Http::fake(['*' => Http::response(['organization_id' => 'org-1', 'enabled' => true, 'revision' => 2, 'updated_at_unix_seconds' => 1])]);
