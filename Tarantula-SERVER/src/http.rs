@@ -63,6 +63,8 @@ pub struct AppState {
     pub(crate) service_limiter: Arc<crate::service_accounts::ServiceLimiter>,
     /// The remote terminal (05-T7): limits, the cap of unauthenticated WebSockets, the recording key, the AGENT links.
     pub(crate) terminal: crate::terminal_api::TerminalState,
+    /// Contadores e log de requisicao (07-T7); `serve` compartilha o mesmo com o listener do `/metrics`.
+    pub(crate) observability: Arc<crate::metrics::Observability>,
 }
 
 /// Simultaneous CSV exports (each keeps a database connection for the whole transfer).
@@ -90,6 +92,7 @@ impl AppState {
                 crate::service_accounts::ServiceLimits::default(),
             )),
             terminal: crate::terminal_api::TerminalState::default(),
+            observability: Arc::new(crate::metrics::Observability::quiet()),
         }
     }
 
@@ -114,6 +117,7 @@ impl AppState {
                 crate::service_accounts::ServiceLimits::default(),
             )),
             terminal: crate::terminal_api::TerminalState::default(),
+            observability: Arc::new(crate::metrics::Observability::quiet()),
         }
     }
 
@@ -121,6 +125,13 @@ impl AppState {
     /// unauthenticated WebSockets and a recording key.
     pub fn with_terminal(mut self, terminal: crate::terminal_api::TerminalState) -> Self {
         self.terminal = terminal;
+        self
+    }
+
+    /// Replaces the counters and the request log (07-T7): `serve` gives it the stderr log and shares it with the
+    /// `/metrics` listener.
+    pub fn with_observability(mut self, observability: Arc<crate::metrics::Observability>) -> Self {
+        self.observability = observability;
         self
     }
 
@@ -287,6 +298,12 @@ pub fn router(state: AppState) -> Router {
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             crate::service_accounts::service_gate,
+        ))
+        // 07-T7: the OUTERMOST layer, so the counters and the log see every answer (a refusal of the layers below
+        // included) and every answer carries the correlation ID.
+        .layer(axum::middleware::from_fn_with_state(
+            state.clone(),
+            crate::metrics::observe,
         ))
         .with_state(state)
 }

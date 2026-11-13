@@ -5,6 +5,7 @@
 //!   tarantula-agent init  --config <arquivo.toml>   # cria o diretorio de estado (e o segredo mestre no Windows)
 //!   tarantula-agent time reset-anchor --config <arquivo.toml>   # repoe a ancora de tempo (servico parado)
 //!   tarantula-agent enroll --config <arquivo.toml> (--token-stdin | --token-file <arquivo>)   # inscricao (02-T10)
+//!   tarantula-agent diag --config <arquivo.toml> --out <arquivo.json>   # pacote de diagnostico sem segredo (07-T7)
 //!
 //! Nenhum segredo trafega por argumentos ou ambiente: a configuracao nao os
 //! contem e o segredo mestre vem do DPAPI (Windows) ou da credencial systemd.
@@ -12,6 +13,7 @@
 //! 3 configuracao invalida, 4 identidade/segredo ausente ou ilegivel,
 //! 5 store de organizacao, 6 certificado raiz do SERVER, 7 fonte de tempo,
 //! 8 outra instancia ja usa o diretorio de estado (trava `agent.lock`).
+//! Somente `diag`: 0 gravado, 3 gravado com configuracao invalida, 1 nao gravou.
 //! Somente `enroll`: 9 ja inscrito, 10 token recusado, 11 rede/servidor indisponivel,
 //! 12 resposta ou pedido invalido, 13 servidor nao confiavel (ancora TLS).
 
@@ -29,7 +31,7 @@ use tarantula_agent::{
     supervisor::{self, SupervisorError},
 };
 
-const USAGE: &str = "usage: tarantula-agent <run|check|init|time reset-anchor> --config <file.toml> | tarantula-agent enroll --config <file.toml> (--token-stdin | --token-file <file>)";
+const USAGE: &str = "usage: tarantula-agent <run|check|init|time reset-anchor> --config <file.toml> | tarantula-agent diag --config <file.toml> --out <file.json> | tarantula-agent enroll --config <file.toml> (--token-stdin | --token-file <file>)";
 
 #[derive(Eq, PartialEq)]
 enum Command {
@@ -80,6 +82,17 @@ fn parse_enroll(arguments: &[OsString]) -> Option<(Command, PathBuf)> {
 fn main() -> ExitCode {
     let log = Logger::stderr();
     let arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
+    // 07-T7: the diagnostic package copes with an invalid configuration itself (it reports it), so it runs before
+    // the configuration is loaded below.
+    if arguments.first().is_some_and(|word| word == "diag") {
+        return match tarantula_agent::diag::parse_arguments(&arguments[1..]) {
+            Some((config, out)) => ExitCode::from(tarantula_agent::diag::run(&config, &out)),
+            None => {
+                eprintln!("{USAGE}");
+                ExitCode::from(2)
+            }
+        };
+    }
     let Some((command, config_path)) = parse_arguments(&arguments) else {
         eprintln!("{USAGE}");
         return ExitCode::from(2);

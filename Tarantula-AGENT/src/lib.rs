@@ -5,6 +5,7 @@ pub mod collector;
 pub mod config;
 pub mod credential_bundle;
 pub mod csr;
+pub mod diag;
 pub mod discovery;
 pub mod discovery_icmp;
 pub mod discovery_scope;
