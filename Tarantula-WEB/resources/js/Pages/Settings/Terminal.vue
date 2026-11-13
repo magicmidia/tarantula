@@ -62,6 +62,7 @@ async function save() {
     return;
   }
   localError.value = null;
+  failure.value = null;
   busy.value = true;
   // O TOTP sai do campo ANTES do envio: o que fica na tela e no estado nunca o guarda (o corpo só vive durante a chamada).
   const code = totp.value;
@@ -113,16 +114,20 @@ function close() { confirming.value = false; totp.value = ''; failure.value = nu
         <ul class="v3-list" aria-label="Interruptores do terminal">
           <li class="v3-item v3-switch">
             <div class="v3-item-title"><strong>Telnet no terminal</strong><span class="w4-note">Transporte legado <strong>sem cifra</strong>: usuário, senha e tudo o que aparece no terminal trafegam em texto claro. Desligado por padrão.</span></div>
-            <StatusPill :tone="current.telnet_enabled ? 'warn' : 'neutral'" :label="current.telnet_enabled ? 'Ligado' : 'Desligado'" />
-            <label class="switch-row"><span class="sr-only">Telnet no terminal</span><input v-model="form.telnet" class="switch-input" type="checkbox" role="switch"><span class="switch-track" aria-hidden="true"></span></label>
+            <span class="t9-switch-end">
+              <StatusPill :tone="current.telnet_enabled ? 'warn' : 'neutral'" :label="current.telnet_enabled ? 'Ligado' : 'Desligado'" />
+              <label class="switch-row"><span class="sr-only">Telnet no terminal</span><input v-model="form.telnet" class="switch-input" type="checkbox" role="switch"><span class="switch-track" aria-hidden="true"></span></label>
+            </span>
           </li>
           <li class="v3-item v3-switch">
             <div class="v3-item-title"><strong>Gravar as sessões</strong>
               <span class="w4-note">Guarda a <strong>saída</strong> das sessões, cifrada (as teclas digitadas não). Desligado por padrão; vale para as sessões abertas depois de ligar.</span>
               <span v-if="recordingBlocked" class="w4-note" role="status">Esta instalação não tem a chave de gravação: a gravação não pode ser ligada.</span>
             </div>
-            <StatusPill :tone="current.recording_enabled ? 'warn' : 'neutral'" :label="current.recording_enabled ? 'Ligada' : 'Desligada'" />
-            <label class="switch-row" :data-disabled="recordingBlocked || undefined"><span class="sr-only">Gravar as sessões</span><input v-model="form.recording" class="switch-input" type="checkbox" role="switch" :disabled="recordingBlocked"><span class="switch-track" aria-hidden="true"></span></label>
+            <span class="t9-switch-end">
+              <StatusPill :tone="current.recording_enabled ? 'warn' : 'neutral'" :label="current.recording_enabled ? 'Ligada' : 'Desligada'" />
+              <label class="switch-row" :data-disabled="recordingBlocked || undefined"><span class="sr-only">Gravar as sessões</span><input v-model="form.recording" class="switch-input" type="checkbox" role="switch" :disabled="recordingBlocked"><span class="switch-track" aria-hidden="true"></span></label>
+            </span>
           </li>
         </ul>
 

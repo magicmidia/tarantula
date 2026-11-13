@@ -38,7 +38,8 @@ const problem = computed(() => localError.value ?? (failure.value ? adminProblem
 const totpError = computed(() => (failure.value ? adminFieldError('totp_code', failure.value) : null));
 const listError = computed(() => (failure.value ? adminFieldError('credential_ids', failure.value) : null));
 const selectedNames = computed(() => (candidates.value?.profiles ?? []).filter((p) => selected.value.includes(p.id)).map((p) => p.name));
-const removing = computed(() => selected.value.length === 0);
+// Nenhum perfil marcado SÓ é "remover" quando já há declaração; sem declaração é apenas "escolha um perfil".
+const removing = computed(() => selected.value.length === 0 && props.readCredentials.data.length > 0);
 
 async function openDialog() {
   failure.value = null;
@@ -62,6 +63,7 @@ function toggle(id: string, on: boolean) {
 
 async function submit() {
   if (busy.value) return;
+  if (selected.value.length === 0 && !removing.value) { localError.value = 'Marque ao menos um perfil (no máximo 2).'; return; }
   if (!declare.value) { localError.value = 'Marque a declaração para continuar.'; return; }
   if (!totpValid(totp.value)) { localError.value = 'Informe o código de 6 dígitos do autenticador.'; return; }
   const revision = props.readCredentials.revision;
@@ -138,7 +140,8 @@ const sorted = computed(() => [...props.readCredentials.data].sort((a: ReadCrede
         </fieldset>
         <FieldError id="t9-cred-list-error" :message="listError ?? undefined" />
         <p v-if="removing" class="notice wide" data-tone="warn" role="status">Nenhum perfil marcado: a declaração será <strong>removida</strong>, o terminal deste dispositivo fica indisponível e as sessões abertas que a usam são encerradas.</p>
-        <p v-else class="w4-note wide">Declarar: {{ selectedNames.join(', ') }}. Substitui a lista atual.</p>
+        <p v-else-if="selected.length > 0" class="w4-note wide">Declarar: {{ selectedNames.join(', ') }}. Substitui a lista atual.</p>
+        <p v-else class="w4-note wide">Marque o perfil cujo usuário, no equipamento, só tem privilégio de leitura.</p>
         <label class="check wide"><input v-model="declare" type="checkbox"> {{ removing ? 'Confirmo a remoção da credencial de leitura deste dispositivo.' : 'Declaro que o usuário do equipamento de cada perfil marcado só tem o privilégio de leitura.' }}</label>
         <div class="field wide">
           <label for="t9-cred-totp">Código do autenticador (6 dígitos)</label>
