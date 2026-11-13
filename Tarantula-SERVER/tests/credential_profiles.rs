@@ -404,6 +404,124 @@ async fn replacing_the_secret_makes_a_new_revision_and_only_it_opens() {
     assert_code(&other, StatusCode::CONFLICT, "idempotency_conflict");
 }
 
+/// 05-FIA4 B: the username is part of what the AGENT receives, so changing it moves the SECRET revision too (the copy the
+/// AGENT holds is then older than the reference and it is fetched again). The ciphertext is bound to the secret revision
+/// (AAD), so the SERVER seals the same secret again for the new one in the same transaction.
+#[tokio::test]
+async fn fi4_changing_the_username_moves_the_secret_revision_and_seals_the_same_secret_again() {
+    let Some(s) = scene().await else { return };
+    let id = s
+        .make(password_credential(&unique("user"), "pw-user-1"))
+        .await;
+    let uri = format!("{}/{id}", base(&s.org));
+    let (old_nonce, old_cipher) = s.stored(&id).await;
+    let v = vault();
+    // Control: a change of the name alone and a "change" to the same username do not touch the secret.
+    let (status, _, same) = s
+        .mutate(
+            "PATCH",
+            &uri,
+            1,
+            json!({"name": unique("renamed"), "username": "svc-tarantula"}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{same}");
+    assert_eq!(
+        (same["revision"].as_i64(), same["secret_revision"].as_i64()),
+        (Some(2), Some(1))
+    );
+    assert_eq!(s.stored(&id).await, (old_nonce, old_cipher.clone()));
+    // A different username: the secret revision moves with the revision, once.
+    let (status, headers, body) = s
+        .mutate("PATCH", &uri, 2, json!({"username": "other-user"}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(headers["etag"], "\"3\"");
+    assert_eq!(
+        (
+            body["username"].as_str(),
+            body["revision"].as_i64(),
+            body["secret_revision"].as_i64()
+        ),
+        (Some("other-user"), Some(3), Some(2))
+    );
+    // The same secret, sealed for revision 2: it opens there and no longer for revision 1 (so a delivery reads the
+    // right pair `username` + `secret_revision` and the AGENT can open nothing stale).
+    let (nonce, cipher) = s.stored(&id).await;
+    assert_ne!(cipher, old_cipher);
+    assert!(v.open(&s.org, &id, 1, &nonce, &cipher).is_err());
+    assert_eq!(
+        serde_json::from_slice::<Value>(&v.open(&s.org, &id, 2, &nonce, &cipher).unwrap()).unwrap(),
+        json!({"password": "pw-user-1"})
+    );
+    // A refused change (stale `If-Match`) moves nothing.
+    let stale = s
+        .mutate("PATCH", &uri, 2, json!({"username": "third-user"}))
+        .await;
+    assert_code(&stale, StatusCode::PRECONDITION_FAILED, "revision_conflict");
+    let (_, after) = s.stored(&id).await;
+    assert_eq!(after, cipher);
+}
+
+/// 05-FIA4 B: the only way the runtime reads the sealed pair (to seal it again) is for an administrator of the
+/// organization of the context, about a live profile of that same organization.
+#[tokio::test]
+async fn fi4_the_routine_that_hands_over_the_sealed_secret_is_for_the_administrator_of_the_context_organization()
+ {
+    let Some(s) = scene().await else { return };
+    let id = s
+        .make(password_credential(&unique("sealed"), "pw-sealed-1"))
+        .await;
+    let stored = s.stored(&id).await;
+    // (who, organization of the context, organization asked) -> the rows or the SQLSTATE
+    let ask = |who: &Person, context: &str, asked: &str| {
+        let (who, context, asked, id) = (
+            who.clone(),
+            context.to_owned(),
+            asked.to_owned(),
+            id.clone(),
+        );
+        let env = &s.env;
+        async move {
+            let mut tx = env.runtime_tx(&who, false, &context).await;
+            sqlx::query_as::<_, (Vec<u8>, Vec<u8>)>(
+                "SELECT r_nonce,r_ciphertext FROM tarantula.credential_secret_sealed($1,$2)",
+            )
+            .bind(&asked)
+            .bind(&id)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|error| {
+                error
+                    .as_database_error()
+                    .and_then(|e| e.code())
+                    .map(|code| code.to_string())
+            })
+        }
+    };
+    // Control: the administrator of the organization gets the stored pair.
+    assert_eq!(ask(&s.admin, &s.org, &s.org).await, Ok(vec![stored]));
+    // An operator or a reader of the organization, the administrator of ANOTHER organization, and a context that
+    // is not the organization asked: all refused before any read.
+    for (who, context, asked, code) in [
+        (&s.operator, &s.org, &s.org, "42501"),
+        (&s.reader, &s.org, &s.org, "42501"),
+        (&s.other_admin, &s.other_org, &s.org, "PTA20"),
+        (&s.admin, &s.org, &s.other_org, "PTA20"),
+    ] {
+        assert_eq!(
+            ask(who, context, asked).await,
+            Err(Some(code.to_owned())),
+            "{context} asks about {asked}"
+        );
+    }
+    // The administrator of the other organization, in its own context, about a profile that is not its own.
+    assert_eq!(
+        ask(&s.other_admin, &s.other_org, &s.other_org).await,
+        Ok(vec![])
+    );
+}
+
 #[tokio::test]
 async fn editing_the_metadata_does_not_touch_the_secret() {
     let Some(s) = scene().await else { return };
@@ -418,7 +536,7 @@ async fn editing_the_metadata_does_not_touch_the_secret() {
             "PATCH",
             &uri,
             1,
-            json!({"name": name, "description": "switch de borda", "username": "other", "expires_at_unix_seconds": common::now() + 3600}),
+            json!({"name": name, "description": "switch de borda", "expires_at_unix_seconds": common::now() + 3600}),
         )
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
@@ -429,7 +547,11 @@ async fn editing_the_metadata_does_not_touch_the_secret() {
             body["description"].as_str(),
             body["username"].as_str()
         ),
-        (Some(name.as_str()), Some("switch de borda"), Some("other"))
+        (
+            Some(name.as_str()),
+            Some("switch de borda"),
+            Some("svc-tarantula")
+        )
     );
     assert_eq!(
         (body["revision"].as_i64(), body["secret_revision"].as_i64()),

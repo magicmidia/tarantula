@@ -649,6 +649,61 @@ async fn an_expired_credential_is_never_used_and_unproven_time_suspends_the_read
     }
 }
 
+/// 05-FIA4 A: com a revisao da referencia do pacote em maos, so a copia DESSA revisao sai do cofre local: a mais velha
+/// (a nova ainda nao chegou) e a mais nova (pacote atrasado) sao recusadas, para nao autenticar com o segredo errado e
+/// rotular a tentativa com a revisao certa. A resolucao sem revisao (`resolve`) segue aceitando a que houver.
+#[tokio::test]
+async fn fi4_only_the_copy_of_the_referenced_revision_comes_out_of_the_local_vault() {
+    let server = TestServer::new(1);
+    let root = tempfile::tempdir().unwrap();
+    let vault = open(root.path(), "org-a", 7).await.unwrap();
+    let spec = Spec::password("org-a", "cred-1", 3);
+    assert!(
+        deliver(
+            &server,
+            &verifier(&server),
+            &vault,
+            &spec,
+            &at(trusted_now())
+        )
+        .await
+        .stored
+    );
+    let source = CredentialSource::new(
+        policy(VaultMode::LocalOnly, ExpirationScope::AffectedOperations),
+        Some(vault),
+        None,
+    )
+    .unwrap();
+    let time = at(trusted_now());
+    // Controle positivo: a mesma revisao resolve, com o segredo.
+    let resolved = source.resolve_revision("cred-1", 3, &time).await.unwrap();
+    assert_eq!(resolved.material.field("password"), Some(SENTINEL));
+    // O cofre tem 3; o pacote referencia 4 (segredo rotado, copia nova nao chegou) ou 2 (pacote atrasado).
+    for referenced in [4, 2] {
+        assert_eq!(
+            source
+                .resolve_revision("cred-1", referenced, &time)
+                .await
+                .err(),
+            Some(CredentialUnavailable::RevisionMismatch),
+            "referenced {referenced}"
+        );
+    }
+    // A recusa nao e "nao ha copia": o codigo e proprio e nao leva segredo.
+    assert_ne!(
+        CredentialUnavailable::RevisionMismatch.code(),
+        CredentialUnavailable::NotFound.code()
+    );
+    assert!(
+        !CredentialUnavailable::RevisionMismatch
+            .to_string()
+            .contains(SENTINEL)
+    );
+    // A resolucao sem referencia (nao ha pacote) continua aceitando a copia que ha.
+    assert!(source.resolve("cred-1", &time).await.is_ok());
+}
+
 /// Uma organizacao com duas credenciais: `short` vence em NOW+100 e `long` so em 30 dias.
 async fn two_credentials(
     server: &TestServer,

@@ -2155,7 +2155,10 @@ paths:
         Omitted fields stay. `description`, `username` and `expires_at_unix_seconds` are cleared with
         `clear_fields` (setting and clearing the same field is `conflicts_with_clear`; a username the
         type requires cannot be cleared, one it does not take cannot be set). The type is fixed: to change
-        it, create another profile. The secret is replaced only by `PUT .../secret`.
+        it, create another profile. The secret is replaced only by `PUT .../secret`. A DIFFERENT
+        `username` also advances `secret_revision` (the username is part of what an AGENT receives, so
+        the copy it holds is stale): the SERVER seals the same secret again for the new revision in the
+        same transaction.
       security: [{ bearerAuth: [] }]
       parameters:
         - { $ref: '#/components/parameters/IdempotencyKey' }
@@ -9458,7 +9461,7 @@ components:
         expires_at_unix_seconds: { type: [integer, 'null'], description: 'First second without validity; null never expires.' }
         state: { type: string, enum: [active, expired], description: 'Computed against the clock of the SERVER when the answer is made.' }
         revision: { type: integer, minimum: 1, description: 'Moves with every change of the profile, the secret included (ETag / If-Match).' }
-        secret_revision: { type: integer, minimum: 1, description: 'Moves only when the secret is replaced.' }
+        secret_revision: { type: integer, minimum: 1, description: 'Moves when the secret is replaced and when the username changes (both are what an AGENT receives).' }
         created_at_unix_seconds: { type: integer }
         updated_at_unix_seconds: { type: integer }
     CredentialPage:

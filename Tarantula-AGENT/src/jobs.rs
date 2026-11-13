@@ -2817,7 +2817,12 @@ impl JobSync {
                     not_delivered = self.fetch_credential(jobs, id, out, input).await?;
                 }
             }
-            match jobs.credentials.resolve(id, &*self.inner.time).await {
+            // Only the copy of the revision the package references (05-FIA4 A): the label below says which one.
+            match jobs
+                .credentials
+                .resolve_revision(id, *revision, &*self.inner.time)
+                .await
+            {
                 Ok(resolved) => return Ok(Ok((resolved.material, format!("{id}:{revision}")))),
                 Err(CredentialUnavailable::NotFound) if not_delivered.is_some() => {
                     last = not_delivered.unwrap_or_default();
@@ -2992,6 +2997,90 @@ mod tests {
         );
         // A margin longer than the lease leaves no time at all, never a time in the future.
         assert_eq!(deadline(sent, 10, Duration::from_secs(20)), sent);
+    }
+
+    /// 05-FIA4 A: a collection uses only the copy of the vault that has the revision the package references. Offline
+    /// (an occurrence of a schedule: nobody to ask) a copy that is older (the rotated one did not arrive) or newer (a
+    /// package that is behind) is a refusal with its own code, never a login with the wrong secret under the right label.
+    #[tokio::test]
+    async fn fi4_a_collection_uses_only_the_copy_of_the_referenced_revision() {
+        use crate::{
+            spool::{OrganizationId, OrganizationStore},
+            trusted_time::{TimeEvidence, TrustedTimeGuard},
+            vault::{ExpirationScope, LocalVault, OrganizationVaultPolicy, VaultMode},
+        };
+        const NOW: i64 = 1_800_000_000;
+        let volume = tempfile::tempdir().unwrap();
+        let organization = OrganizationId::new("org-revision".to_owned()).unwrap();
+        let key = Zeroizing::new([0x2b; 32]);
+        let store = Arc::new(
+            OrganizationStore::open(volume.path(), organization.clone(), key.clone())
+                .await
+                .unwrap(),
+        );
+        let vault = LocalVault::open(volume.path(), organization, &key)
+            .await
+            .unwrap();
+        let plaintext = tarantula_server::credential_delivery::bundle_plaintext(
+            "ssh_password",
+            Some("admin"),
+            None,
+            br#"{"password":"p4ss"}"#,
+        )
+        .unwrap();
+        vault
+            .store("cred-1", 3, NOW - 10, NOW + 86_400, &plaintext)
+            .await
+            .unwrap();
+        let credentials = Arc::new(
+            CredentialSource::new(
+                OrganizationVaultPolicy {
+                    mode: VaultMode::LocalOnly,
+                    expiration: ExpirationScope::AffectedOperations,
+                },
+                Some(vault),
+                None,
+            )
+            .unwrap(),
+        );
+        let jobs = OrgJobs {
+            store: Arc::clone(&store),
+            credentials: Arc::clone(&credentials),
+        };
+        let time: Arc<dyn TimeSource + Send> = Arc::new(|| {
+            let now = Instant::now();
+            let evidence =
+                TimeEvidence::authenticated_sample(NOW * 1_000, NOW * 1_000, "boot", now)?;
+            TrustedTimeGuard::new("boot")?.accept(Some(&evidence), now)
+        });
+        let config = JobConfig::new(
+            [7; 16],
+            time,
+            BundleVerifier::with_keys(&[[9; 32]], [7; 16]).unwrap(),
+            vec![OrgJobs { store, credentials }],
+            Logger::memory().0,
+        );
+        let agent = JobSync::new(config);
+        // Control: the copy of the referenced revision is used, labelled with that revision.
+        let found = agent
+            .credential(&jobs, &[("cred-1".to_owned(), 3)], None)
+            .await
+            .unwrap();
+        let (material, label) = found.expect("the referenced revision resolves");
+        assert_eq!(material.field("password"), Some("p4ss"));
+        assert_eq!(label, "cred-1:3");
+        // The package references 4 (rotated, the copy did not arrive) or 2 (a package that is behind).
+        for referenced in [4, 2] {
+            let refused = agent
+                .credential(&jobs, &[("cred-1".to_owned(), referenced)], None)
+                .await
+                .unwrap();
+            assert_eq!(
+                refused.err().as_deref(),
+                Some("credential_revision_mismatch"),
+                "referenced {referenced}"
+            );
+        }
     }
 
     #[tokio::test(start_paused = true)]

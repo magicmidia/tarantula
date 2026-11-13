@@ -527,6 +527,8 @@ pub struct PackageSpec {
     /// the disjunction of H1 is per organization.
     pub writing_elsewhere: Vec<&'static str>,
     pub read_expires: i64,
+    /// The secret revision the package references for the READ-ONLY credentials (the vault's copy must be this one).
+    pub read_revision: u64,
     pub empty: bool,
     /// More assets like the first one (`asset-2`, `asset-3`...), each with the same credentials and host key.
     pub extra_assets: usize,
@@ -543,6 +545,7 @@ impl PackageSpec {
             reading: vec![READ_CREDENTIAL],
             writing_elsewhere: Vec::new(),
             read_expires: 0,
+            read_revision: 1,
             empty: false,
             extra_assets: 0,
         }
@@ -555,6 +558,10 @@ impl PackageSpec {
             priority: 1,
             secret_revision: 1,
             expires_at_unix_seconds: expires,
+        };
+        let reading = |asset: &str, id: &str| CredentialReference {
+            secret_revision: self.read_revision,
+            ..reference(asset, id, self.read_expires)
         };
         let mut body = OperationPackageBody {
             agent_instance_id: AGENT.to_vec(),
@@ -587,11 +594,8 @@ impl PackageSpec {
                 });
                 body.credentials
                     .extend(self.writing.iter().map(|id| reference(&asset, id, 0)));
-                body.terminal_read_credentials.extend(
-                    self.reading
-                        .iter()
-                        .map(|id| reference(&asset, id, self.read_expires)),
-                );
+                body.terminal_read_credentials
+                    .extend(self.reading.iter().map(|id| reading(&asset, id)));
                 body.host_keys
                     .extend(self.host_key.iter().map(|fingerprint| HostKeyEntry {
                         asset_id: asset.clone(),
