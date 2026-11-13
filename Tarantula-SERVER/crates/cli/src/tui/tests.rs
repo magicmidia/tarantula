@@ -14,7 +14,7 @@ use tarantula_api_client::{
 use super::{
     app::{App, Overlay, Task},
     drain,
-    source::Source,
+    source::{LoginDone, Source},
     term::{Control, Events, Guard},
     text::Theme,
     view,
@@ -36,7 +36,7 @@ type Handler = Box<dyn FnMut(&str, &Args) -> Option<Result<Out, CliError>>>;
 struct Fake {
     log: Rc<RefCell<Vec<Call>>>,
     handler: Handler,
-    login_result: Option<Result<(), CliError>>,
+    login_result: Option<Result<LoginDone, CliError>>,
 }
 
 impl Source for Fake {
@@ -56,8 +56,10 @@ impl Source for Fake {
         base(op, args)
     }
 
-    async fn login(&mut self, _: String, _: Secret, _: Secret) -> Result<(), CliError> {
-        self.login_result.take().unwrap_or(Ok(()))
+    async fn login(&mut self, _: String, _: Secret, _: Secret) -> Result<LoginDone, CliError> {
+        self.login_result
+            .take()
+            .unwrap_or_else(|| Ok(LoginDone::default()))
     }
 
     async fn logout(&mut self) -> Result<(), CliError> {
@@ -131,13 +133,18 @@ impl T {
     }
 
     async fn open_with(theme: Theme, global: bool, handler: Handler) -> Self {
+        Self::open_full(theme, None, global, handler).await
+    }
+
+    /// `hint` e a organizacao do perfil (`--organization`).
+    async fn open_full(theme: Theme, hint: Option<&str>, global: bool, handler: Handler) -> Self {
         let log = Rc::new(RefCell::new(Vec::new()));
         let mut src = Fake {
             log: log.clone(),
             handler,
             login_result: None,
         };
-        let mut app = App::new(theme, None, src.origin());
+        let mut app = App::new(theme, hint.map(str::to_owned), src.origin());
         let first = app.start(false);
         // A identidade do falso diz se e administrador global.
         if !global {
@@ -1021,6 +1028,10 @@ async fn an_unknown_outcome_offers_only_a_retry_with_the_same_key_never_a_fresh_
         "{text}"
     );
     assert!(text.contains("t: repetir com a MESMA chave"), "{text}");
+    assert!(
+        text.contains("vencido"),
+        "o aviso de TOTP vencido falta: {text}"
+    );
     assert_eq!(
         t.calls("deleteOrganizationAsset").len(),
         1,
@@ -1058,7 +1069,7 @@ async fn an_applied_but_unreadable_answer_says_it_was_applied_and_offers_no_retr
     t.press(KeyCode::Char('s')).await;
     let text = t.screen();
     assert!(
-        text.contains("APLICADA") && text.contains("Não repita"),
+        text.contains("APLICADA") && text.contains("repita"),
         "{text}"
     );
     assert!(!text.contains("t: repetir"), "{text}");
@@ -1404,7 +1415,6 @@ fn a_task_is_never_produced_by_a_key_while_a_form_is_only_being_typed() {
         app.handle(&ctrl('s')).is_none(),
         "campos obrigatórios vazios: nada enviado"
     );
-    let _ = Task::Logout;
 }
 
 /// O golden e um arquivo de texto (`golden/`): `TARANTULA_UPDATE_GOLDEN=1 cargo test` o regrava para revisao no diff.
@@ -1615,4 +1625,691 @@ async fn the_terminal_credentials_of_an_asset_need_the_totp_and_the_settings_are
             .0;
         assert!(cmd.flags & crate::table::TOTP != 0, "{words}");
     }
+}
+
+// ---- colar, texto adiantado e segredo por arquivo (TUI2, A1) ---------------------------------------------------------
+
+fn paste(text: &str) -> Event {
+    Event::Paste(text.to_owned())
+}
+
+async fn credential_form(handler: Handler) -> T {
+    let mut t = T::open(false, handler).await;
+    let group = super::registry::GROUPS
+        .iter()
+        .position(|(id, _)| *id == "credentials")
+        .unwrap();
+    t.group(group).await;
+    pick_action(&mut t, "credentials create").await;
+    t
+}
+
+fn field_text(t: &T, label: &str) -> String {
+    match &t.app.overlay {
+        Overlay::Form(form) => form
+            .fields
+            .iter()
+            .find(|f| f.label == label)
+            .unwrap_or_else(|| panic!("campo {label}"))
+            .input
+            .text()
+            .to_owned(),
+        _ => panic!("sem formulário"),
+    }
+}
+
+#[tokio::test]
+async fn a_pasted_private_key_is_text_never_keys_and_sends_nothing_or_triggers_a_shortcut() {
+    let mut t = credential_form(Box::new(|_, _| None)).await;
+    focus_field(&mut t, "name").await;
+    // Controle positivo: uma linha colada entra no campo (o fim de linha final não).
+    t.send(paste("cofre-1\n")).await;
+    assert_eq!(field_text(&t, "name"), "cofre-1");
+    // Uma chave privada colada, com `q`, `s`, `b`, `l` e quebras de linha: nada é enviado, nada vira atalho, o texto
+    // de várias linhas não entra e a TUI avisa.
+    let key = "-----BEGIN OPENSSH PRIVATE KEY-----\nqbls\nsss\n-----END OPENSSH PRIVATE KEY-----\n";
+    t.send(paste(key)).await;
+    assert!(
+        matches!(t.app.overlay, Overlay::Form(_)),
+        "o formulário segue aberto"
+    );
+    assert!(t.app.quit.is_none(), "o `q` colado não sai");
+    assert_eq!(field_text(&t, "name"), "cofre-1", "nada da chave entrou");
+    assert!(t.mutations().is_empty());
+    assert!(
+        t.screen().contains("colar várias linhas não é aceito"),
+        "{}",
+        t.screen()
+    );
+    // Fora de um formulário a colagem é ignorada (nem `q` nem `s` saem ou confirmam).
+    t.press(KeyCode::Esc).await;
+    t.send(paste("q\ns\nl\n")).await;
+    assert!(t.app.quit.is_none() && t.mutations().is_empty());
+    assert!(matches!(t.app.overlay, Overlay::None));
+}
+
+#[tokio::test]
+async fn a_paste_that_arrives_as_keys_cannot_send_a_form_with_a_secret_only_ctrl_s_does() {
+    // No console que entrega a colagem como teclas, cada quebra de linha é um Enter.
+    let mut t = T::open(true, Box::new(|_, _| None)).await;
+    t.app.open_login("teste");
+    for event in [
+        key(KeyCode::Char('a')),
+        key(KeyCode::Enter),
+        key(KeyCode::Char('x')),
+        key(KeyCode::Enter),
+        key(KeyCode::Char('1')),
+        key(KeyCode::Enter),
+        key(KeyCode::Enter),
+        key(KeyCode::Enter),
+    ] {
+        assert!(
+            t.app.handle(&event).is_none(),
+            "Enter em formulário com campo mascarado só avança"
+        );
+    }
+    // Controle positivo: Ctrl+S envia o mesmo formulário.
+    assert!(matches!(t.app.handle(&ctrl('s')), Some(Task::Login { .. })));
+    // A chave privada colada como teclas no formulário de credencial: nenhum envio.
+    let mut t = credential_form(Box::new(|_, _| None)).await;
+    focus_field(&mut t, "arquivo do segredo (JSON)").await;
+    for line in ["-----BEGIN KEY-----", "MIIEvQIBADAN", "-----END KEY-----"] {
+        t.chars(line).await;
+        t.press(KeyCode::Enter).await;
+    }
+    assert!(t.mutations().is_empty(), "{:?}", t.mutations());
+    assert!(matches!(t.app.overlay, Overlay::Form(_)));
+    // Controle positivo do outro lado: um formulário sem segredo (o filtro) envia com Enter no último campo.
+    let mut t = devices(Box::new(|_, _| None)).await;
+    t.press(KeyCode::Char('/')).await;
+    let before = t.calls("listOrganizationAssets").len();
+    for _ in 0..12 {
+        t.press(KeyCode::Enter).await;
+    }
+    assert!(t.calls("listOrganizationAssets").len() > before);
+}
+
+#[tokio::test]
+async fn a_credential_secret_is_read_from_a_private_file_and_is_never_typed_or_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("segredo.json");
+    std::fs::write(&file, r#"{"password":"hunter2-planted"}"#).unwrap();
+    let array = dir.path().join("lista.json");
+    std::fs::write(&array, "[1]").unwrap();
+    #[cfg(unix)]
+    for path in [&file, &array] {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let mut t = credential_form(Box::new(|op, _| {
+        (op == "createCredential").then(|| Ok(doc(json!({"id": "c-1", "name": "cofre"}), "\"1\"")))
+    }))
+    .await;
+    assert!(
+        matches!(&t.app.overlay, Overlay::Form(f) if !f.fields.iter().any(|x| x.input.masked)),
+        "a credencial não tem campo de segredo para digitar"
+    );
+    focus_field(&mut t, "name").await;
+    t.chars("cofre").await;
+    focus_field(&mut t, "type").await;
+    t.press(KeyCode::Char(' ')).await;
+    focus_field(&mut t, "arquivo do segredo (JSON)").await;
+    // Um arquivo que não existe e um JSON que não é objeto: nada é enviado e o motivo aparece.
+    t.chars(&dir.path().join("nao-existe.json").to_string_lossy())
+        .await;
+    t.ctrl('s').await;
+    assert!(t.calls("createCredential").is_empty());
+    assert!(
+        t.screen().contains("arquivo não encontrado"),
+        "{}",
+        t.screen()
+    );
+    t.send(ctrl('u')).await;
+    t.chars(&array.to_string_lossy()).await;
+    t.ctrl('s').await;
+    assert!(t.calls("createCredential").is_empty());
+    assert!(t.screen().contains("objeto JSON"), "{}", t.screen());
+    // Controle positivo: o arquivo certo envia o segredo dentro de `secret`, sem mostrá-lo.
+    t.send(ctrl('u')).await;
+    t.chars(&file.to_string_lossy()).await;
+    t.ctrl('s').await;
+    let body = t
+        .calls("createCredential")
+        .pop()
+        .unwrap()
+        .args
+        .body
+        .unwrap();
+    assert_eq!(body["secret"], json!({"password": "hunter2-planted"}));
+    assert_eq!(body["name"], "cofre");
+    assert!(!t.screen().contains("hunter2"), "{}", t.screen());
+}
+
+/// Eventos com horário de chegada: `Arrive` põe teclas na fila de pendentes (digitadas enquanto o SERVER respondia, ou
+/// coladas), que só saem depois do roteiro; `discard_pending` as apaga como o terminal real.
+enum Step {
+    Ev(Event),
+    Arrive(Vec<Event>),
+}
+
+struct Typing {
+    steps: VecDeque<Step>,
+    pending: VecDeque<Event>,
+    discards: bool,
+    discarded: usize,
+}
+
+impl Events for Typing {
+    fn next(&mut self, _: std::time::Duration) -> io::Result<Option<Event>> {
+        while let Some(Step::Arrive(_)) = self.steps.front() {
+            if let Some(Step::Arrive(events)) = self.steps.pop_front() {
+                self.pending.extend(events);
+            }
+        }
+        match self.steps.pop_front() {
+            Some(Step::Ev(event)) => Ok(Some(event)),
+            _ => self
+                .pending
+                .pop_front()
+                .map(Some)
+                .ok_or_else(|| io::Error::other("o roteiro acabou sem Ctrl+C")),
+        }
+    }
+
+    fn discard_pending(&mut self) -> io::Result<bool> {
+        if !self.discards {
+            return Ok(false);
+        }
+        let quit = self.pending.iter().any(super::app::is_ctrl_c);
+        self.discarded += self.pending.len();
+        self.pending.clear();
+        Ok(quit)
+    }
+}
+
+/// Abre o detalhe de um ativo e escolhe "assets delete" (abre a confirmação) com `s` e Ctrl+C já na fila.
+async fn run_typed_ahead(discards: bool) -> (i32, Vec<String>, usize) {
+    let index = {
+        let mut t = devices(asset_handler()).await;
+        t.press(KeyCode::Enter).await;
+        t.app
+            .actions()
+            .iter()
+            .position(|(c, _)| c.words == "assets delete")
+            .unwrap()
+    };
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut src = Fake {
+        log: log.clone(),
+        handler: asset_handler(),
+        login_result: None,
+    };
+    let mut app = App::new(Theme::PLAIN, Some("org-1".into()), src.origin());
+    let first = app.start(false);
+    let mut steps: VecDeque<Step> = VecDeque::new();
+    steps.extend([
+        Step::Ev(key(KeyCode::Esc)),
+        Step::Ev(key(KeyCode::Down)),
+        Step::Ev(key(KeyCode::Enter)), // Dispositivos
+        Step::Ev(key(KeyCode::Enter)), // o item
+        Step::Ev(key(KeyCode::Char('a'))),
+    ]);
+    steps.extend((0..index).map(|_| Step::Ev(key(KeyCode::Down))));
+    steps.extend([
+        Step::Arrive(vec![key(KeyCode::Char('s')), ctrl('c')]),
+        Step::Ev(key(KeyCode::Enter)), // abre a confirmação
+    ]);
+    let mut events = Typing {
+        steps,
+        pending: VecDeque::new(),
+        discards,
+        discarded: 0,
+    };
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    let code = super::event_loop(&mut terminal, &mut app, &mut src, &mut events, first)
+        .await
+        .unwrap();
+    let mutations = log
+        .borrow()
+        .iter()
+        .filter(|c| crate::tui::registry::cmd(&c.op).is_some_and(|c| c.method != "GET"))
+        .map(|c| c.op.clone())
+        .collect();
+    (code, mutations, events.discarded)
+}
+
+#[tokio::test]
+async fn keys_typed_ahead_before_a_confirmation_opens_are_discarded_and_ctrl_c_is_kept() {
+    // Controle positivo: sem descartar, o `s` que já estava na fila confirma a exclusão que a pessoa nunca viu.
+    let (code, mutations, _) = run_typed_ahead(false).await;
+    assert_eq!(code, 0);
+    assert_eq!(mutations, ["deleteOrganizationAsset"]);
+    // Com o descarte: nada é enviado, e o Ctrl+C que estava entre as descartadas ainda encerra (código 0).
+    let (code, mutations, discarded) = run_typed_ahead(true).await;
+    assert_eq!(code, 0, "o Ctrl+C adiantado não se perde");
+    assert!(mutations.is_empty(), "{mutations:?}");
+    assert_eq!(discarded, 2);
+}
+
+// ---- login: origem trocada e senha a trocar (TUI2, B2) ---------------------------------------------------------------
+
+#[tokio::test]
+async fn the_login_shows_that_the_profile_moved_to_another_origin_before_the_password() {
+    let mut t = T::open(true, Box::new(|_, _| None)).await;
+    t.app.open_login("teste");
+    assert!(
+        !t.screen().contains("apontava para"),
+        "controle: sem troca de origem não há aviso"
+    );
+    t.app.moved_from = Some("http://old.example:8443".into());
+    t.app.open_login("teste");
+    let text = t.screen();
+    assert!(
+        text.contains("http://old.example:8443") && text.contains("mantidos"),
+        "{text}"
+    );
+    assert!(text.contains("Entrando em http://127.0.0.1:9"), "{text}");
+}
+
+#[tokio::test]
+async fn a_login_that_asks_for_a_new_password_says_so_and_a_normal_one_does_not() {
+    let mut t = T::open(true, Box::new(|_, _| None)).await;
+    t.src.login_result = Some(Ok(LoginDone {
+        must_change_password: true,
+    }));
+    t.app.open_login("teste");
+    t.chars("ana").await;
+    t.press(KeyCode::Tab).await;
+    t.chars("senha-planted").await;
+    t.press(KeyCode::Tab).await;
+    t.chars("123456").await;
+    t.ctrl('s').await;
+    let text = t.screen();
+    assert!(
+        text.contains("a senha precisa ser trocada") && text.contains("account password change"),
+        "{text}"
+    );
+    assert!(!text.contains("senha-planted"));
+    // Controle: o login normal nao mostra o aviso.
+    t.press(KeyCode::Enter).await;
+    t.app.open_login("teste");
+    t.chars("ana").await;
+    t.press(KeyCode::Tab).await;
+    t.chars("senha-planted").await;
+    t.press(KeyCode::Tab).await;
+    t.chars("123456").await;
+    t.ctrl('s').await;
+    assert!(
+        !t.screen().contains("precisa ser trocada"),
+        "{}",
+        t.screen()
+    );
+}
+
+// ---- changes confirm: a previa do SERVER antes do TOTP (TUI2, M2) ----------------------------------------------------
+
+#[tokio::test]
+async fn confirming_a_change_shows_the_servers_preview_before_asking_for_the_totp_at_80x24() {
+    let mut t = changes(Box::new(|op, _| match op {
+        "listChanges" => Some(Ok(page(vec![json!({"id": "c-1"})], None))),
+        "getChange" => Some(Ok(doc(
+            json!({"id": "c-1", "digest": "d-1", "reason": "janela", "asset_id": "a-77",
+                   "action_type": "remediation", "origin": "approval", "state": "authorized",
+                   "row_version": 5, "steps_count": 3,
+                   "steps": [{"command": "PASSO-LONGO-DEMAIS"}], "events": [{"kind": "EVENTO"}]}),
+            "\"5\"",
+        ))),
+        _ => None,
+    }))
+    .await;
+    t.press(KeyCode::Enter).await;
+    pick_action(&mut t, "changes confirm").await;
+    let lines = t.lines();
+    assert_eq!(lines.len(), 24);
+    let text = lines.join("\n");
+    for shown in [
+        "Matriz",
+        "a-77",
+        "remediation",
+        "approval",
+        "authorized",
+        "steps_count: 3",
+        "row_version: 5",
+    ] {
+        assert!(text.contains(shown), "falta {shown:?} na prévia:\n{text}");
+    }
+    // A prévia vem antes do campo do TOTP e dos passos/eventos longos (que não cabem).
+    assert!(text.find("a-77") < text.find("Código TOTP"), "{text}");
+    assert!(
+        !text.contains("PASSO-LONGO") && !text.contains("EVENTO"),
+        "{text}"
+    );
+    assert!(t.mutations().is_empty());
+}
+
+// ---- segredo emitido nunca cortado em 80 colunas (TUI2, M3, B6) -------------------------------------------------------
+
+async fn issue_secret(op: &'static str, field: &'static str, token: String, screen: &str) -> T {
+    let mut t = T::open(
+        false,
+        Box::new(move |called, _| match called {
+            "listServiceAccounts" => {
+                Some(Ok(page(vec![json!({"id": "sa-1", "name": "ci"})], None)))
+            }
+            _ if called == op => Some(Ok(Out::Value(json!({"id": "x-1", field: token.clone()})))),
+            _ => None,
+        }),
+    )
+    .await;
+    let settings = super::registry::GROUPS
+        .iter()
+        .position(|(id, _)| *id == "settings")
+        .unwrap();
+    let position = super::registry::sections("settings")
+        .iter()
+        .position(|s| s.id == screen)
+        .unwrap();
+    let task = t.app.enter_group(settings, position);
+    drain(&mut t.app, &mut t.src, task, |_| {}).await;
+    let words = crate::tui::registry::cmd(op).unwrap().words;
+    pick_action(&mut t, words).await;
+    if crate::tui::registry::cmd(op).unwrap().flags & crate::table::TOTP != 0 {
+        focus_field(&mut t, "Código TOTP").await;
+        t.chars("123456").await;
+    }
+    t.ctrl('s').await;
+    t
+}
+
+#[tokio::test]
+async fn an_issued_secret_is_never_cut_at_80_columns_and_warns_about_terminal_recording() {
+    let enrollment = format!("TARENR_{}", "ab01".repeat(16)); // 7 + 64 = 71
+    let service = format!("tsa_{}", "cd".repeat(36) + "e"); // 4 + 73 = 77
+    assert_eq!((enrollment.len(), service.len()), (71, 77));
+    for (op, field, token, screen) in [
+        (
+            "issueAgentEnrollmentGrant",
+            "enrollment_token",
+            enrollment,
+            "settings.agents",
+        ),
+        (
+            "issueServiceAccountToken",
+            "token",
+            service,
+            "settings.service-accounts",
+        ),
+    ] {
+        let t = issue_secret(op, field, token.clone(), screen).await;
+        assert_eq!((t.width, t.height), (80, 24));
+        let lines = t.lines();
+        assert!(
+            lines.iter().any(|l| l.contains(&token)),
+            "{op}: o valor inteiro cabe em uma linha de 80 colunas:\n{}",
+            lines.join("\n")
+        );
+        let text = lines.join("\n");
+        assert_eq!(text.matches("VALOR").count(), 1, "{text}");
+        assert!(text.contains("UMA vez"), "{text}");
+        assert!(
+            text.contains("tmux capture-pane") && text.contains("PuTTY"),
+            "o aviso de gravação do terminal falta:\n{text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_secret_longer_than_the_frame_is_broken_into_lines_never_cut() {
+    let token = format!("tsa_{}", "x1".repeat(60)); // 124 > 78
+    let t = issue_secret(
+        "issueServiceAccountToken",
+        "token",
+        token.clone(),
+        "settings.service-accounts",
+    )
+    .await;
+    let lines = t.lines();
+    for part in [&token[..78], &token[78..]] {
+        assert!(
+            lines.iter().any(|l| l.contains(part)),
+            "falta o pedaço {part:?}:
+{}",
+            lines.join(
+                "
+"
+            )
+        );
+    }
+}
+
+// ---- organizacao do perfil e seletor para alem das 100 primeiras (TUI2, M4) --------------------------------------------
+
+fn org_handler() -> Handler {
+    Box::new(|op, args| match op {
+        "getOrganization" => Some(match args.org.as_deref() {
+            Some("org-99") => Ok(doc(
+                json!({"id": "org-99", "name": "Distante", "status": "active"}),
+                "\"1\"",
+            )),
+            _ => Err(problem(404, "not_found", "Not Found", &[])),
+        }),
+        "listOrganizationAssets" => Some(Ok(page(assets(1), None))),
+        _ => None,
+    })
+}
+
+#[tokio::test]
+async fn the_profile_organization_outside_the_first_page_is_resolved_by_id_never_replaced_by_the_first()
+ {
+    // A dica nao esta nas 100 primeiras (o falso lista so Matriz e Filial): o SERVER a resolve pelo id.
+    let mut t = T::open_full(Theme::PLAIN, Some("org-99"), false, org_handler()).await;
+    assert_eq!(
+        t.calls("getOrganization")
+            .pop()
+            .unwrap()
+            .args
+            .org
+            .as_deref(),
+        Some("org-99")
+    );
+    assert!(t.lines()[0].contains("org: Distante"), "{}", t.lines()[0]);
+    t.group(1).await;
+    assert_eq!(
+        t.calls("listOrganizationAssets")
+            .last()
+            .unwrap()
+            .args
+            .org
+            .as_deref(),
+        Some("org-99")
+    );
+    // Dica que o SERVER tambem nao conhece: sem organizacao, com mensagem; nada vai a "org-1" (a primeira da lista).
+    let mut t = T::open_full(Theme::PLAIN, Some("org-404"), false, org_handler()).await;
+    assert!(t.lines()[0].contains("org: (todas)"), "{}", t.lines()[0]);
+    assert!(
+        t.screen().contains("não foi encontrada") && t.screen().contains("org-404"),
+        "{}",
+        t.screen()
+    );
+    t.group(1).await;
+    assert!(t.screen().contains("Selecione uma organização"));
+    assert!(t.calls("listOrganizationAssets").is_empty());
+    // Controle: a dica que esta na lista (por nome, sem diferenciar maiusculas) nao precisa do SERVER.
+    let t = T::open_full(Theme::PLAIN, Some("filial"), false, org_handler()).await;
+    assert!(t.lines()[0].contains("org: Filial"));
+    assert!(t.calls("getOrganization").is_empty());
+}
+
+#[tokio::test]
+async fn the_organization_picker_pages_with_n_and_p_and_goes_by_id_with_a_slash() {
+    let mut t = T::open(
+        true,
+        Box::new(|op, args| match op {
+            "listOrganizations" => Some(Ok(match args.query.get("cursor") {
+                None => page(vec![json!({"id": "org-1", "name": "Matriz"})], Some("N1")),
+                Some(_) => page(vec![json!({"id": "org-z", "name": "Zeta"})], None),
+            })),
+            "getOrganization" => Some(Ok(doc(json!({"id": "org-77", "name": "Setenta"}), "\"1\""))),
+            "listOrganizationAssets" => Some(Ok(page(assets(1), None))),
+            _ => None,
+        }),
+    )
+    .await;
+    t.press(KeyCode::Char('o')).await;
+    assert!(t.screen().contains("Matriz") && !t.screen().contains("Zeta"));
+    assert!(t.screen().contains("n próxima"), "{}", t.screen());
+    t.press(KeyCode::Char('n')).await;
+    assert!(
+        t.screen().contains("Zeta") && !t.screen().contains("Matriz"),
+        "{}",
+        t.screen()
+    );
+    // Ultima pagina: `n` nao pede nada; `p` volta a primeira.
+    let before = t.calls("listOrganizations").len();
+    t.press(KeyCode::Char('n')).await;
+    assert_eq!(t.calls("listOrganizations").len(), before);
+    t.press(KeyCode::Char('p')).await;
+    assert!(t.screen().contains("Matriz") && !t.screen().contains("Zeta"));
+    let cursors: Vec<Option<String>> = t
+        .calls("listOrganizations")
+        .iter()
+        .map(|c| c.args.query.get("cursor").map(str::to_owned))
+        .collect();
+    assert_eq!(cursors, [None, Some("N1".to_owned()), None]);
+    // Escolher uma organizacao da segunda pagina.
+    t.press(KeyCode::Char('n')).await;
+    t.press(KeyCode::Down).await; // "(todas as organizações)" -> Zeta
+    t.press(KeyCode::Enter).await;
+    assert!(t.lines()[0].contains("org: Zeta"), "{}", t.lines()[0]);
+    // `/`: vai direto por identificador (o SERVER resolve; nada e filtrado no cliente).
+    t.press(KeyCode::Char('o')).await;
+    t.press(KeyCode::Char('/')).await;
+    t.chars("org-77").await;
+    t.ctrl('s').await;
+    assert_eq!(
+        t.calls("getOrganization")
+            .pop()
+            .unwrap()
+            .args
+            .org
+            .as_deref(),
+        Some("org-77")
+    );
+    assert!(t.lines()[0].contains("org: Setenta"), "{}", t.lines()[0]);
+}
+
+// ---- TOTP gerado e reenvio, Debug sem segredo, repeticao (TUI2, M5, B1, B3) -----------------------------------------
+
+#[tokio::test]
+async fn a_rejected_user_creation_keeps_the_generated_totp_secret_for_the_resend() {
+    let attempts = Rc::new(RefCell::new(0_u32));
+    let a = attempts.clone();
+    let mut t = T::open(
+        true,
+        Box::new(move |op, _| {
+            (op == "createUser").then(|| {
+                *a.borrow_mut() += 1;
+                if *a.borrow() == 1 {
+                    Err(problem(
+                        422,
+                        "invalid_request",
+                        "Invalid",
+                        &[("username", "user_exists")],
+                    ))
+                } else {
+                    Ok(Out::Value(json!({"id": "u-1"})))
+                }
+            })
+        }),
+    )
+    .await;
+    let users = super::registry::GROUPS
+        .iter()
+        .position(|(id, _)| *id == "users")
+        .unwrap();
+    t.group(users).await;
+    pick_action(&mut t, "users create").await;
+    let base32 = t
+        .screen()
+        .lines()
+        .find_map(|l| l.split("base32: ").nth(1))
+        .and_then(|s| s.split_whitespace().next())
+        .map(str::to_owned)
+        .unwrap();
+    for (label, value) in [("username", "bia"), ("display_name", "Bia")] {
+        focus_field(&mut t, label).await;
+        t.chars(value).await;
+    }
+    for label in ["senha", "repita a senha"] {
+        focus_field(&mut t, label).await;
+        t.chars("senha-planted-9").await;
+    }
+    focus_field(&mut t, "Código TOTP").await;
+    t.chars("111111").await;
+    t.ctrl('s').await;
+    // O SERVER recusou o username (422): o formulário volta aberto, com o erro ao lado do campo e o MESMO segredo.
+    assert!(matches!(t.app.overlay, Overlay::Form(_)), "{}", t.screen());
+    assert!(t.screen().contains("user_exists"), "{}", t.screen());
+    assert!(
+        t.screen().contains(&base32),
+        "o segredo que a pessoa já cadastrou continua à vista"
+    );
+    focus_field(&mut t, "username").await;
+    t.send(ctrl('u')).await;
+    t.chars("bia2").await;
+    t.ctrl('s').await;
+    let calls = t.calls("createUser");
+    assert_eq!(calls.len(), 2);
+    for call in &calls {
+        assert_eq!(
+            call.args.body.as_ref().unwrap()["totp_secret_base32"],
+            base32.as_str(),
+            "o reenvio leva o mesmo segredo mostrado (não nulo, não outro)"
+        );
+    }
+    assert_eq!(calls[1].args.body.as_ref().unwrap()["username"], "bia2");
+}
+
+#[tokio::test]
+async fn debug_output_never_carries_a_password_a_totp_or_an_issued_token() {
+    let args = Args {
+        body: Some(json!({"password": "hunter2-planted", "totp_code": "654321"})),
+        ..Args::default()
+    };
+    // Controle positivo: o corpo realmente tem o segredo.
+    assert!(format!("{:?}", args.body).contains("hunter2-planted"));
+    let request = super::app::Request {
+        id: 1,
+        op: "createUser",
+        args,
+        key: None,
+        purpose: super::app::Purpose::Whoami,
+    };
+    let shown = format!("{request:?}{:?}", Task::Call(request.clone()));
+    assert!(
+        !shown.contains("hunter2") && !shown.contains("654321"),
+        "{shown}"
+    );
+    let mut t = T::open(true, Box::new(|_, _| None)).await;
+    t.app.overlay = Overlay::Notice(Box::new(super::app::Notice {
+        title: "t".into(),
+        lines: vec!["ATENÇÃO".into()],
+        kind: super::app::NoticeKind::Ok,
+        secret: Some(zeroize::Zeroizing::new("tsa_PLANTED-TOKEN".into())),
+        reload: false,
+        retry: Some(request),
+        scroll: 0,
+    }));
+    assert!(
+        t.screen().contains("tsa_PLANTED-TOKEN"),
+        "controle: a tela o mostra"
+    );
+    let Overlay::Notice(notice) = &t.app.overlay else {
+        panic!()
+    };
+    let shown = format!("{notice:?}");
+    assert!(
+        !shown.contains("PLANTED") && !shown.contains("hunter2"),
+        "{shown}"
+    );
 }

@@ -4,7 +4,6 @@
 
 use ratatui_core::{
     layout::{Constraint, Layout, Position, Rect},
-    style::Style,
     symbols::border,
     terminal::Frame,
     text::{Line, Span},
@@ -63,6 +62,43 @@ fn fit(text: &str, width: usize, theme: Theme) -> String {
     let mut out: String = text.chars().take(width - 1).collect();
     out.push_str(ellipsis(theme));
     out
+}
+
+/// Quebra `text` em linhas de ate `width` caracteres (por palavra; palavra maior que a linha e partida): um aviso
+/// importante nunca sai cortado na borda do quadro.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(8);
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        let mut word = word;
+        loop {
+            let used = current.chars().count();
+            let len = word.chars().count();
+            let gap = usize::from(used > 0);
+            if used + gap + len <= width {
+                if gap == 1 {
+                    current.push(' ');
+                }
+                current.push_str(word);
+                break;
+            }
+            if used > 0 {
+                lines.push(std::mem::take(&mut current));
+                continue;
+            }
+            let cut = word
+                .char_indices()
+                .nth(width)
+                .map_or(word.len(), |(i, _)| i);
+            lines.push(word[..cut].to_owned());
+            word = &word[cut..];
+        }
+    }
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(current);
+    }
+    lines
 }
 
 fn pad(text: &str, width: usize) -> String {
@@ -461,6 +497,7 @@ fn draw_help(frame: &mut Frame<'_>, theme: Theme, area: Rect) {
         "TELA        a ações · s seções · [ ] troca de seção · Esc volta",
         "GLOBAL      o organização · b sino · l sair da sessão · ? ajuda · q sai",
         "FORMULÁRIO  Tab/↓ próximo · Shift+Tab/↑ anterior · Ctrl+S envia · Esc cancela",
+        "            com segredo, TOTP ou confirmação só Ctrl+S envia (Enter apenas avança)",
         "            Espaço/←/→ muda bool e enum · Ctrl+U apaga o campo",
         "CONFIRMAR   [s/N]: só 's' confirma; Enter ou qualquer outra tecla recusa",
         "SEGREDO     campos mascarados (*): nada vai a arquivo, log ou área de transferência",
@@ -507,10 +544,12 @@ fn draw_picker(frame: &mut Frame<'_>, theme: Theme, area: Rect, picker: &Picker)
         };
         lines.push(Line::from(Span::styled(text, style)));
     }
-    lines.push(Line::from(Span::styled(
-        "↑/↓ · Enter escolhe · Esc fecha",
-        theme.dim(),
-    )));
+    let footer = if picker.orgs {
+        "↑/↓ · Enter escolhe · n/p página · / por id · Esc fecha"
+    } else {
+        "↑/↓ · Enter escolhe · Esc fecha"
+    };
+    lines.push(Line::from(Span::styled(footer, theme.dim())));
     popup(frame, theme, area, &picker.title, lines);
 }
 
@@ -555,7 +594,9 @@ fn field_line(
 fn draw_form(frame: &mut Frame<'_>, theme: Theme, area: Rect, form: &Form) {
     let mut lines: Vec<Line<'static>> = Vec::new();
     for note in &form.notes {
-        lines.push(Line::from(safe(note)));
+        for line in wrap(&safe(note), area.width.saturating_sub(8) as usize) {
+            lines.push(Line::from(line));
+        }
     }
     if let Some(secret) = &form.generated_totp {
         lines.push(Line::from(Span::styled(
@@ -604,7 +645,9 @@ fn draw_form(frame: &mut Frame<'_>, theme: Theme, area: Rect, form: &Form) {
     let focus_line = focus_line - scrolled;
     lines.push(Line::from(""));
     let hint = if form.kind == super::forms::FormKind::Login {
-        "Tab próximo · Enter/Ctrl+S entra · Esc fecha · Ctrl+C sai"
+        "Tab próximo · Ctrl+S entra · Esc fecha · Ctrl+C sai"
+    } else if form.only_ctrl_s_submits() {
+        "Tab/Enter próximo · só Ctrl+S envia · Esc cancela (nada é enviado)"
     } else {
         "Tab próximo · Ctrl+S envia · Esc cancela (nada é enviado)"
     };
@@ -635,17 +678,30 @@ fn draw_confirm(frame: &mut Frame<'_>, theme: Theme, area: Rect, confirm: &Confi
 fn draw_notice(frame: &mut Frame<'_>, theme: Theme, area: Rect, notice: &Notice) {
     let visible = area.height.saturating_sub(10).max(4) as usize;
     let mut lines: Vec<Line<'static>> = Vec::new();
-    for line in notice.lines.iter().skip(notice.scroll).take(visible) {
+    let after_warnings = 1.min(notice.lines.len().saturating_sub(1));
+    for (i, line) in notice
+        .lines
+        .iter()
+        .enumerate()
+        .skip(notice.scroll)
+        .take(visible)
+    {
         let line = safe(line);
-        lines.push(Line::from(Span::styled(
-            line.clone(),
-            theme.for_text(&line),
-        )));
-        if lines.len() == 1 && notice.secret.is_some() {
-            // O segredo emitido: aparece aqui UMA vez (a copia some quando o aviso fecha).
-            if let Some(secret) = &notice.secret {
+        let style = theme.for_text(&line);
+        for part in wrap(&line, area.width.saturating_sub(6) as usize) {
+            lines.push(Line::from(Span::styled(part, style)));
+        }
+        if i == after_warnings
+            && let Some(secret) = &notice.secret
+        {
+            // O segredo emitido: aparece aqui UMA vez (a copia some quando o aviso fecha). Em linha propria, sem prefixo,
+            // e partido na largura do quadro se for maior: nunca cortado na borda (um token cortado e um token perdido).
+            lines.push(Line::from(Span::styled("VALOR (UMA vez):", theme.bold())));
+            let width = area.width.saturating_sub(2).max(1) as usize;
+            let secret: Vec<char> = safe(secret).chars().collect();
+            for chunk in secret.chunks(width) {
                 lines.push(Line::from(Span::styled(
-                    format!("  VALOR: {}", safe(secret)),
+                    chunk.iter().collect::<String>(),
                     theme.bold(),
                 )));
             }
@@ -682,6 +738,3 @@ pub fn rows_of(buffer: &ratatui_core::buffer::Buffer) -> Vec<String> {
         })
         .collect()
 }
-
-#[allow(dead_code)]
-const fn _style_check(_: Style) {}

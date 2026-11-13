@@ -387,7 +387,10 @@ pub fn sanitize_for_terminal(text: &str) -> String {
             | '\u{061c}'
             | '\u{feff}'
             | '\u{00ad}'
-            | '\u{180e}' => {}
+            | '\u{180e}'
+            // Interlinear annotation marks and the Unicode "tag" characters: invisible, and a way to smuggle text.
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{e0000}'..='\u{e007f}' => {}
             c => out.push(c),
         }
     }
@@ -448,6 +451,11 @@ mod tests {
             ("word joiner", '\u{2060}'),
             ("byte order mark", '\u{feff}'),
             ("bidi isolate", '\u{2068}'),
+            ("interlinear annotation anchor", '\u{fff9}'),
+            ("interlinear annotation terminator", '\u{fffb}'),
+            ("tag space", '\u{e0020}'),
+            ("tag latin small letter a", '\u{e0061}'),
+            ("cancel tag", '\u{e007f}'),
         ] {
             assert_eq!(
                 sanitize_for_terminal(&format!("a{character}b")),

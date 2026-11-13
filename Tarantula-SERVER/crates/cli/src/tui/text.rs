@@ -115,19 +115,20 @@ impl Theme {
         Style::new().add_modifier(Modifier::BOLD)
     }
 
-    /// A linha selecionada: preto sobre branco (par fixo, indices 0 e 7), ou inverso sem cor.
+    /// A linha selecionada: preto sobre branco comum (par fixo, indices 0 e 7: `Color::Gray`, nao o branco brilhante
+    /// `Color::White` = 15), ou inverso sem cor.
     pub fn selected(self) -> Style {
         if self.color {
-            Style::new().fg(Color::Black).bg(Color::White)
+            Style::new().fg(Color::Black).bg(Color::Gray)
         } else {
             Style::new().add_modifier(Modifier::REVERSED)
         }
     }
 
-    /// A barra de cima: branco sobre azul (indices 7 e 4), ou inverso sem cor.
+    /// A barra de cima: branco comum sobre azul (indices 7 e 4), ou inverso sem cor.
     pub fn bar(self) -> Style {
         if self.color {
-            Style::new().fg(Color::White).bg(Color::Blue)
+            Style::new().fg(Color::Gray).bg(Color::Blue)
         } else {
             Style::new().add_modifier(Modifier::REVERSED)
         }
@@ -205,6 +206,22 @@ mod tests {
         );
         assert!(theme.high_contrast);
         assert_eq!(theme.dim(), Style::new(), "alto contraste não esmaece");
+    }
+
+    #[test]
+    fn the_documented_color_pairs_are_the_indexed_ones() {
+        let colored = Theme {
+            color: true,
+            ..Theme::PLAIN
+        };
+        // Indices ANSI 0/7 e 7/4 (o `Color::White` do ratatui e o 15, branco brilhante: nao e o do documento).
+        let selected = colored.selected();
+        assert_eq!(
+            (selected.fg, selected.bg),
+            (Some(Color::Black), Some(Color::Gray))
+        );
+        let bar = colored.bar();
+        assert_eq!((bar.fg, bar.bg), (Some(Color::Gray), Some(Color::Blue)));
     }
 
     #[test]

@@ -2,7 +2,7 @@
 //! (`forms_data.rs`), campos mascarados para segredo e TOTP, e a leitura do valor de volta em JSON. A TUI so valida a
 //! forma (inteiro, valor do enum, JSON); quem valida de verdade e o SERVER, e o erro dele volta ao lado do campo.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt};
 
 use serde_json::{Map, Number, Value};
 
@@ -51,6 +51,9 @@ pub enum Role {
     ConfirmWord,
     /// Caminho de um arquivo (documento JSON ou CSV).
     File,
+    /// Caminho do arquivo do segredo de uma credencial (JSON, so do proprio usuario: `store::read_private`, como o
+    /// `--secret-file` da CLI). O segredo nunca e digitado nem colado na TUI.
+    SecretFile,
     /// `If-Match`.
     Rev,
     /// Campo que so a tela propria le (login, repeticao de senha...).
@@ -66,8 +69,11 @@ pub struct Field {
     pub nullable: bool,
     pub input: Input,
     pub error: Option<String>,
-    /// O texto de partida (o valor lido do recurso): num PATCH so vai o que mudou.
+    /// O texto de partida (o valor lido do recurso, sem controle): num PATCH so vai o que mudou.
     pub original: Option<String>,
+    /// O valor lido do recurso, BRUTO e nunca desenhado: num PUT, o campo que ninguem editou volta como veio (o texto
+    /// limpo que a tela mostra nao pode trocar os bytes que o SERVER guarda).
+    pub raw: Option<Value>,
 }
 
 impl Field {
@@ -82,6 +88,7 @@ impl Field {
             input: Input::new(masked),
             error: None,
             original: None,
+            raw: None,
         }
     }
 
@@ -126,13 +133,14 @@ pub enum FormKind {
     Action,
     /// Os filtros de uma lista (so consulta, nada muda).
     Filter,
+    /// "Ir para a organizacao" pelo identificador (o SERVER nao filtra a lista de organizacoes).
+    OrgById,
     Login,
     ChangePassword,
     RotateTotp,
     CreateUser,
 }
 
-#[derive(Debug)]
 pub struct Form {
     pub title: String,
     pub kind: FormKind,
@@ -151,8 +159,29 @@ pub struct Form {
     pub class: Option<Class>,
 }
 
+impl fmt::Debug for Form {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // O segredo TOTP gerado nunca sai em `Debug`.
+        f.debug_struct("Form")
+            .field("title", &self.title)
+            .field("kind", &self.kind)
+            .field("cmd", &self.cmd.map(|c| c.op))
+            .field("fields", &self.fields)
+            .field("focus", &self.focus)
+            .field("notes", &self.notes)
+            .field("error", &self.error)
+            .field(
+                "generated_totp",
+                &self.generated_totp.as_ref().map(|_| "<oculto>"),
+            )
+            .field("patch", &self.patch)
+            .field("class", &self.class)
+            .finish_non_exhaustive()
+    }
+}
+
 /// O que a leitura do formulario produz quando tudo e valido.
-#[derive(Debug, Default)]
+#[derive(Clone, Default)]
 pub struct Collected {
     pub path: BTreeMap<String, String>,
     pub query: Vec<(String, String)>,
@@ -160,10 +189,29 @@ pub struct Collected {
     pub secrets: Map<String, Value>,
     pub totp: Option<String>,
     pub file: Option<String>,
+    pub secret_file: Option<String>,
     pub rev: Option<String>,
     pub confirmed: bool,
     /// Os campos que so a tela propria le (login, repeticao da senha).
     pub own: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for Collected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Segredo, TOTP e os campos proprios (senha repetida) nunca saem em `Debug`: so os nomes.
+        f.debug_struct("Collected")
+            .field("path", &self.path)
+            .field("query", &self.query)
+            .field("body", &self.body.keys().collect::<Vec<_>>())
+            .field("secrets", &self.secrets.keys().collect::<Vec<_>>())
+            .field("totp", &self.totp.as_ref().map(|_| "<oculto>"))
+            .field("file", &self.file)
+            .field("secret_file", &self.secret_file)
+            .field("rev", &self.rev)
+            .field("confirmed", &self.confirmed)
+            .field("own", &self.own.keys().collect::<Vec<_>>())
+            .finish()
+    }
 }
 
 pub fn text_of(value: &Value) -> String {
@@ -266,6 +314,19 @@ impl Form {
                     let text = text_of(value);
                     field.input.set(&text);
                     field.original = Some(text);
+                    field.raw = Some(value.clone());
+                    if hides_controls(value) {
+                        form.notes.push(format!(
+                            "{}: o texto tem caracteres de controle que não são exibidos; salvar sem editar preserva o original.",
+                            f.name
+                        ));
+                    }
+                    if matches!(f.kind, K::List) && has_comma_item(value) {
+                        form.notes.push(format!(
+                            "{}: um item tem vírgula; editar este campo o dividiria em dois (salvar sem editar preserva o original).",
+                            f.name
+                        ));
+                    }
                 }
                 form.fields.push(field);
             }
@@ -280,14 +341,29 @@ impl Form {
         form
     }
 
-    pub fn add_secret_fields(&mut self, names: &[&str]) {
-        for name in names {
-            self.fields.push(Field::masked(
-                &format!("{name} (opcional, mascarado)"),
-                Role::Secret((*name).to_owned()),
-                false,
-            ));
-        }
+    /// Segredo de credencial: um caminho de arquivo, nunca texto digitado ou colado (uma chave privada tem varias
+    /// linhas e, colada como teclas, cada quebra seria um Enter).
+    pub fn add_secret_file(&mut self, required: bool) {
+        self.notes.push(
+            "O segredo vai por ARQUIVO JSON (como --secret-file da CLI), ex.: {\"password\":\"...\"}; em Unix só do seu usuário (modo 0600). A TUI não aceita segredo digitado ou colado.".into(),
+        );
+        self.fields.push(Field::new(
+            "arquivo do segredo (JSON)",
+            Role::SecretFile,
+            K::Str,
+            required,
+        ));
+    }
+
+    /// Formulario em que so `Ctrl+S` envia (Enter apenas avanca): o que tem campo mascarado, caminho de segredo ou e
+    /// da classe `secret`/`confirm`. Uma colagem que chegue como teclas traz quebras de linha (Enter) e nao pode
+    /// virar envio.
+    pub fn only_ctrl_s_submits(&self) -> bool {
+        matches!(self.class, Some(Class::Secret | Class::Confirm))
+            || self
+                .fields
+                .iter()
+                .any(|f| f.input.masked || f.role == Role::SecretFile)
     }
 
     pub fn add_totp(&mut self) {
@@ -336,6 +412,7 @@ impl Form {
                 }
                 Role::Rev => out.rev = Some(text),
                 Role::File => out.file = Some(text),
+                Role::SecretFile => out.secret_file = Some(text),
                 Role::Totp => out.totp = Some(text),
                 Role::ConfirmWord => out.confirmed = text == "CONFIRMAR",
                 Role::Secret(name) => {
@@ -345,8 +422,14 @@ impl Form {
                     out.own.insert((*name).to_owned(), text);
                 }
                 Role::Body(name) => {
-                    if self.patch && field.original.as_deref() == Some(text.as_str()) {
-                        continue; // PATCH: so o que mudou
+                    if field.original.as_deref().map(str::trim) == Some(text.as_str()) {
+                        // Ninguem editou o campo: PATCH nao o envia; PUT o devolve como o SERVER o deu (bruto).
+                        if !self.patch
+                            && let Some(raw) = &field.raw
+                        {
+                            out.body.insert(name.clone(), raw.clone());
+                        }
+                        continue;
                     }
                     match parse(field.kind, &text, field.nullable) {
                         Ok(value) => {
@@ -377,6 +460,7 @@ impl Form {
             for field in &mut self.fields {
                 let name = match &field.role {
                     Role::Body(n) | Role::Secret(n) | Role::Path(n) | Role::Query(n) => n.as_str(),
+                    Role::SecretFile => "secret",
                     Role::Totp => "totp_code",
                     Role::Rev => "if_match",
                     _ => "",
@@ -389,6 +473,19 @@ impl Form {
         }
         any
     }
+}
+
+/// O texto lido tem controle que `text_of` remove (e a tela por isso nao mostra)?
+fn hides_controls(value: &Value) -> bool {
+    match value {
+        Value::String(text) => safe(text) != *text,
+        Value::Array(items) => items.iter().any(hides_controls),
+        _ => false,
+    }
+}
+
+fn has_comma_item(value: &Value) -> bool {
+    matches!(value, Value::Array(items) if items.iter().any(|i| i.as_str().is_some_and(|t| t.contains(','))))
 }
 
 fn kinds_required(cmd: &Cmd, name: &str) -> Option<bool> {
@@ -591,14 +688,106 @@ mod tests {
     }
 
     #[test]
-    fn a_secret_goes_exactly_as_typed_while_plain_text_loses_the_edge_spaces() {
-        let mut f = form("createCredential", None);
-        f.add_secret_fields(&["password"]);
-        set(&mut f, "name", "  cofre  ");
-        set(&mut f, "type", "ssh_password");
-        set(&mut f, "password (opcional, mascarado)", "  com espaços  ");
+    fn a_masked_secret_goes_exactly_as_typed_while_plain_text_loses_the_edge_spaces() {
+        let mut f = form("createSite", None);
+        f.fields.push(Field::masked(
+            "senha",
+            Role::Secret("password".into()),
+            false,
+        ));
+        set(&mut f, "name", "  Matriz  ");
+        set(&mut f, "senha", "  com espaços  ");
         let collected = f.collect().unwrap();
-        assert_eq!(collected.body["name"], "cofre");
+        assert_eq!(collected.body["name"], "Matriz");
         assert_eq!(collected.secrets["password"], "  com espaços  ");
+    }
+
+    #[test]
+    fn a_credential_secret_is_a_file_path_and_the_form_is_sent_only_by_ctrl_s() {
+        let mut f = form("createCredential", None);
+        assert!(
+            !f.only_ctrl_s_submits(),
+            "controle: sem segredo, Enter envia"
+        );
+        f.add_secret_file(false);
+        assert!(f.only_ctrl_s_submits());
+        assert!(
+            !f.fields.iter().any(|x| x.input.masked),
+            "nenhum campo de segredo para digitar: só o caminho"
+        );
+        set(&mut f, "name", "cofre");
+        set(&mut f, "type", "ssh_password");
+        set(&mut f, "arquivo do segredo (JSON)", "  /tmp/segredo.json ");
+        let collected = f.collect().unwrap();
+        assert_eq!(collected.secret_file.as_deref(), Some("/tmp/segredo.json"));
+        assert!(collected.secrets.is_empty());
+    }
+
+    #[test]
+    fn a_put_returns_an_unedited_field_exactly_as_the_server_gave_it() {
+        let current = json!({"name": "a\u{1b}[2Jb", "cidrs": ["a,b", "c"]});
+        let mut f = form("updateSite", Some(&current));
+        f.patch = false; // como um PUT: todos os campos vao
+        assert_eq!(
+            f.fields[0].input.text(),
+            "ab",
+            "a tela mostra o texto limpo"
+        );
+        let warnings = f.notes.join("\n");
+        assert!(
+            warnings.contains("name: o texto tem caracteres de controle"),
+            "{warnings}"
+        );
+        assert!(
+            warnings.contains("cidrs: um item tem vírgula"),
+            "{warnings}"
+        );
+        let sent = f.collect().unwrap().body;
+        assert_eq!(sent["name"], "a\u{1b}[2Jb", "o original bruto, não o limpo");
+        assert_eq!(
+            sent["cidrs"],
+            json!(["a,b", "c"]),
+            "item com vírgula não vira dois"
+        );
+        // Controle positivo: editado, vai o texto digitado (e a lista se divide pela vírgula).
+        set(&mut f, "name", "novo");
+        set(&mut f, "cidrs", "x,y");
+        let sent = f.collect().unwrap().body;
+        assert_eq!(sent["name"], "novo");
+        assert_eq!(sent["cidrs"], json!(["x", "y"]));
+        // E um PATCH nao envia o campo que ninguem editou.
+        let mut f = form("updateSite", Some(&current));
+        assert!(f.collect().unwrap().body.is_empty());
+    }
+
+    #[test]
+    fn a_form_never_debugs_the_generated_totp() {
+        let mut f = form("createSite", None);
+        f.generated_totp = Some(zeroize::Zeroizing::new("BASE32-PLANTED".to_owned()));
+        assert_eq!(
+            f.generated_totp.as_deref().map(String::as_str),
+            Some("BASE32-PLANTED")
+        );
+        let shown = format!("{f:?}");
+        assert!(!shown.contains("PLANTED"), "{shown}");
+    }
+
+    #[test]
+    fn collected_never_debugs_its_secrets() {
+        let mut collected = Collected::default();
+        collected
+            .secrets
+            .insert("password".into(), Value::String("hunter2-planted".into()));
+        collected.totp = Some("123456".into());
+        collected
+            .own
+            .insert("repeat".into(), "hunter2-planted".into());
+        // Controle positivo: o valor esta mesmo la.
+        assert_eq!(collected.secrets["password"], "hunter2-planted");
+        let shown = format!("{collected:?}");
+        assert!(
+            !shown.contains("hunter2") && !shown.contains("123456"),
+            "{shown}"
+        );
     }
 }

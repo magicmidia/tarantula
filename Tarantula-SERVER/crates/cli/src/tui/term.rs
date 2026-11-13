@@ -11,7 +11,7 @@ use std::{
 
 use crossterm::{
     cursor::Show,
-    event::{self, Event},
+    event::{self, DisableBracketedPaste, EnableBracketedPaste, Event},
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
@@ -52,6 +52,8 @@ static ACTIVE: AtomicBool = AtomicBool::new(false);
 pub struct CrosstermControl;
 
 fn restore() {
+    // Separado: onde o pedido nao e suportado (console legado) ele falha e nao pode impedir a saida da tela alternativa.
+    let _ = execute!(io::stdout(), DisableBracketedPaste);
     let _ = execute!(io::stdout(), LeaveAlternateScreen, Show);
     let _ = disable_raw_mode();
 }
@@ -64,6 +66,10 @@ impl Control for CrosstermControl {
             self.leave();
             return Err(error);
         }
+        // Colagem delimitada: o terminal que a suporta entrega o texto colado como UM evento (nunca como teclas). Onde
+        // nao ha suporte (console legado do Windows) o pedido falha e a colagem chega como teclas: as defesas de
+        // `forms` (so Ctrl+S envia) e do laco (entrada pendente descartada) cobrem esse caso.
+        let _ = execute!(io::stdout(), EnableBracketedPaste);
         Ok(())
     }
 
@@ -88,6 +94,13 @@ pub fn install_panic_hook() {
 /// De onde vem as teclas (os testes trocam por um roteiro).
 pub trait Events {
     fn next(&mut self, wait: Duration) -> io::Result<Option<Event>>;
+
+    /// Descarta o que ja chegou e ainda nao foi lido (teclas digitadas ou coladas durante uma chamada ao SERVER, ou
+    /// antes de uma confirmacao aparecer: nunca valem como resposta a ela). Devolve `true` se entre elas havia um
+    /// Ctrl+C (a pessoa quis sair; esse pedido nao se perde).
+    fn discard_pending(&mut self) -> io::Result<bool> {
+        Ok(false)
+    }
 }
 
 pub struct CrosstermEvents;
@@ -99,6 +112,14 @@ impl Events for CrosstermEvents {
         } else {
             Ok(None)
         }
+    }
+
+    fn discard_pending(&mut self) -> io::Result<bool> {
+        let mut quit = false;
+        while event::poll(Duration::ZERO)? {
+            quit |= super::app::is_ctrl_c(&event::read()?);
+        }
+        Ok(quit)
     }
 }
 

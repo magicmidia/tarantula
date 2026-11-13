@@ -20,14 +20,18 @@ MANIFEST = CRATE / "parity.json"
 
 # Operacoes cujo corpo a TUI monta em tela propria (segredo, TOTP gerado, credencial): nunca no formulario generico.
 SPECIAL = {"login", "changeCurrentPassword", "rotateCurrentTotp", "createUser"}
-# Campos que nunca entram num formulario generico: vao por campo mascarado.
+# Campos que nunca entram num formulario generico: vao por campo mascarado (ou, o segredo da credencial, por arquivo).
 SECRET_FIELDS = {"totp_code", "secret"}
 
 
-def main() -> int:
-    spec = yaml.safe_load(OPENAPI.read_text(encoding="utf-8"))
+def is_secret(name: str, prop: dict) -> bool:
+    """Segredo pelo nome OU pelo que o schema declara (`writeOnly`, `format: password`): nunca vira campo de texto
+    comum no formulario generico (seria desenhado, e colavel, como qualquer outro)."""
+    return name in SECRET_FIELDS or bool(prop.get("writeOnly")) or prop.get("format") == "password"
+
+
+def build_rows(spec: dict, known: set) -> list:
     comp = spec["components"]["schemas"]
-    known = set(json.loads(MANIFEST.read_text(encoding="utf-8"))["operations"])
 
     def res(schema):
         while isinstance(schema, dict) and "$ref" in schema:
@@ -75,7 +79,7 @@ def main() -> int:
             required = set(schema.get("required", []))
             fields = []
             for name, prop in schema.get("properties", {}).items():
-                if name in SECRET_FIELDS:
+                if is_secret(name, res(prop)):
                     continue
                 nullable = isinstance(res(prop).get("type"), list) and "null" in res(prop)["type"]
                 fields.append(
@@ -83,6 +87,13 @@ def main() -> int:
                 )
             rows.append((op_id, fields))
     rows.sort()
+    return rows
+
+
+def main() -> int:
+    spec = yaml.safe_load(OPENAPI.read_text(encoding="utf-8"))
+    known = set(json.loads(MANIFEST.read_text(encoding="utf-8"))["operations"])
+    rows = build_rows(spec, known)
     out = [
         "//! GERADO por `crates/cli/tools/gen_tui_forms.py` a partir de `protocol/admin.openapi.yaml` (06-T5): NAO editar.",
         "//! Os campos do corpo JSON de cada operacao, so para a TUI montar o formulario; o SERVER valida de verdade.",

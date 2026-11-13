@@ -26,11 +26,11 @@ tokio = { version = "=1.53.3", features = ["rt", "time", "io-util", "fs"] }
 totp-rs = { version = "=6.0.0", features = ["otpauth", "gen_secret", "zeroize"] }
 zeroize = { version = "=1.9.1", features = ["alloc"] }
 # 06-T5 (DEC-131, relatorio P-01 em 06-T5-tui.md): TUI. Versoes fixas, sem as features padrao do ratatui (macros,
-# calendario, cache de layout); backend crossterm 0.29 e so os eventos de teclado/redimensionamento.
+# calendario, cache de layout); backend crossterm 0.29, eventos de teclado/redimensionamento e colagem delimitada (bracketed-paste: TUI2, A1d).
 ratatui-core = { version = "=0.1.2", default-features = false, features = ["std"] }
 ratatui-widgets = { version = "=0.3.2", default-features = false, features = ["std"] }
 ratatui-crossterm = { version = "=0.1.2", default-features = false, features = ["crossterm_0_29", "underline-color"] }
-crossterm = { version = "=0.29.0", default-features = false, features = ["events", "windows"] }
+crossterm = { version = "=0.29.0", default-features = false, features = ["events", "windows", "bracketed-paste"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "=0.61.2", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
