@@ -1111,4 +1111,46 @@ static OPS: &[(&str, Op)] = &[
     ("getAssetNeighbors", |c, a| {
         Box::pin(async move { val(c.get_asset_neighbors(a.org()?, a.p(0)).await?) })
     }),
+    ("createTerminalSession", |c, a| {
+        Box::pin(async move {
+            val(c
+                .create_terminal_session(a.org()?, a.p(0), &a.body()?)
+                .await?)
+        })
+    }),
+    ("getTerminalAvailability", |c, a| {
+        Box::pin(async move { val(c.get_terminal_availability(a.org()?, a.p(0)).await?) })
+    }),
+    ("getTerminalCredentials", |c, a| {
+        Box::pin(async move { ver(c.get_terminal_credentials(a.org()?, a.p(0)).await?) })
+    }),
+    ("putTerminalCredentials", |c, a| {
+        Box::pin(async move {
+            ver(c
+                .put_terminal_credentials(a.org()?, a.p(0), a.rev()?, &a.body()?)
+                .await?)
+        })
+    }),
+    ("listTerminalSessions", |c, a| {
+        Box::pin(async move { val(c.list_terminal_sessions(a.org()?, &a.query()?).await?) })
+    }),
+    ("getTerminalSession", |c, a| {
+        Box::pin(async move { val(c.get_terminal_session(a.org()?, a.p(0)).await?) })
+    }),
+    ("closeTerminalSession", |c, a| {
+        Box::pin(async move { val(c.close_terminal_session(a.org()?, a.p(0)).await?) })
+    }),
+    ("downloadTerminalRecording", |c, a| {
+        Box::pin(async move { dl(c.download_terminal_recording(a.org()?, a.p(0)).await?) })
+    }),
+    ("getTerminalSettings", |c, a| {
+        Box::pin(async move { ver(c.get_terminal_settings(a.org()?).await?) })
+    }),
+    ("putTerminalSettings", |c, a| {
+        Box::pin(async move {
+            ver(c
+                .put_terminal_settings(a.org()?, a.rev()?, &a.body()?)
+                .await?)
+        })
+    }),
 ];

@@ -1527,3 +1527,92 @@ async fn an_unreachable_server_marks_the_connection_offline_with_text() {
     t.press(KeyCode::Char('r')).await;
     assert!(t.screen().contains("conexão: OFFLINE"));
 }
+
+// ---- terminal: administracao sim, terminal interativo nao (E-TUI-2) ---------------------------------------------
+
+#[tokio::test]
+async fn terminal_administration_is_on_screen_but_the_interactive_terminal_and_the_recording_are_not()
+ {
+    let mut t = T::open(
+        false,
+        Box::new(|op, _| match op {
+            "listTerminalSessions" => Some(Ok(page(
+                vec![json!({"id": "ts-1", "asset_id": "a-1", "state": "open", "mode": "read"})],
+                None,
+            ))),
+            "getTerminalSession" => Some(Ok(Out::Value(
+                json!({"id": "ts-1", "state": "open", "mode": "read"}),
+            ))),
+            "closeTerminalSession" => {
+                Some(Ok(Out::Value(json!({"id": "ts-1", "state": "closing"}))))
+            }
+            _ => None,
+        }),
+    )
+    .await;
+    let group = super::registry::GROUPS
+        .iter()
+        .position(|(id, _)| *id == "tools")
+        .unwrap();
+    let position = super::registry::sections("tools")
+        .iter()
+        .position(|s| s.id == "tools.terminal-sessions")
+        .unwrap();
+    let task = t.app.enter_group(group, position);
+    drain(&mut t.app, &mut t.src, task, |_| {}).await;
+    assert!(
+        t.screen().contains("ts-1") && t.screen().contains("open"),
+        "{}",
+        t.screen()
+    );
+    t.press(KeyCode::Enter).await; // a sessao (getTerminalSession)
+    let words: Vec<&str> = t.app.actions().iter().map(|(c, _)| c.words).collect();
+    assert!(words.contains(&"terminal sessions close"), "{words:?}");
+    assert!(
+        !words
+            .iter()
+            .any(|w| w.contains("recording") || w.contains("create")),
+        "a gravação (arquivo, E-TUI-1) e o terminal interativo (E-TUI-2) não aparecem: {words:?}"
+    );
+    // Encerrar e destrutivo: so depois do `s`.
+    pick_action(&mut t, "terminal sessions close").await;
+    assert!(t.screen().contains("Confirma? [s/N]"));
+    assert!(t.mutations().is_empty());
+    t.press(KeyCode::Char('s')).await;
+    let close = t.calls("closeTerminalSession").pop().unwrap();
+    assert_eq!(close.args.path, ["ts-1"]);
+    assert!(t.screen().contains("closing"));
+}
+
+#[tokio::test]
+async fn the_terminal_credentials_of_an_asset_need_the_totp_and_the_settings_are_a_screen_of_settings()
+ {
+    let mut t = devices(asset_handler()).await;
+    t.press(KeyCode::Enter).await;
+    t.press(KeyCode::Char('s')).await;
+    assert!(t.screen().contains("Terminal do ativo"), "{}", t.screen());
+    let index = super::registry::children("devices.detail")
+        .iter()
+        .position(|s| s.id == "devices.terminal")
+        .unwrap();
+    for _ in 0..index {
+        t.press(KeyCode::Down).await;
+    }
+    t.press(KeyCode::Enter).await;
+    let call = t.calls("getTerminalAvailability").pop().unwrap();
+    assert_eq!(call.args.path, ["a-1"]);
+    let words: Vec<&str> = t.app.actions().iter().map(|(c, _)| c.words).collect();
+    assert!(words.contains(&"terminal credentials set"), "{words:?}");
+    // Os dois ajustes que mexem no terminal pedem o TOTP mascarado.
+    for (screen, words) in [
+        ("settings.terminal", "terminal settings set"),
+        ("devices.terminal", "terminal credentials set"),
+    ] {
+        let cmd = super::registry::actions_of(screen)
+            .into_iter()
+            .find(|(c, _)| c.words == words)
+            .unwrap()
+            .0;
+        assert!(cmd.flags & crate::table::TOTP != 0, "{words}");
+    }
+}

@@ -57,6 +57,10 @@
       "cli": "password-check set",
       "tui": "settings.general:form"
     },
+    "closeTerminalSession": {
+      "cli": "terminal sessions close",
+      "tui": "tools.terminal-sessions:confirm"
+    },
     "comparePolicyRevisions": {
       "cli": "policies revisions diff",
       "tui": "compliance.policy:view"
@@ -68,6 +72,12 @@
     "confirmChange": {
       "cli": "changes confirm",
       "tui": "compliance.changes:secret"
+    },
+    "connectTerminalWebSocket": {
+      "exempt": {
+        "cli": "E-CLI-1",
+        "tui": "E-TUI-2"
+      }
     },
     "createChange": {
       "cli": "changes create",
@@ -157,6 +167,12 @@
       "cli": "status-schedules create",
       "tui": "schedules.status:form"
     },
+    "createTerminalSession": {
+      "cli": "terminal sessions create",
+      "exempt": {
+        "tui": "E-TUI-2"
+      }
+    },
     "createTopologyLink": {
       "cli": "topology links create",
       "tui": "topology.links:form"
@@ -213,6 +229,12 @@
     },
     "downloadProblemReport": {
       "cli": "problem-reports download",
+      "exempt": {
+        "tui": "E-TUI-1"
+      }
+    },
+    "downloadTerminalRecording": {
+      "cli": "terminal sessions recording",
       "exempt": {
         "tui": "E-TUI-1"
       }
@@ -426,6 +448,22 @@
     "getSite": {
       "cli": "sites get",
       "tui": "settings.sites:view"
+    },
+    "getTerminalAvailability": {
+      "cli": "terminal availability",
+      "tui": "devices.terminal:view"
+    },
+    "getTerminalCredentials": {
+      "cli": "terminal credentials get",
+      "tui": "devices.terminal:view"
+    },
+    "getTerminalSession": {
+      "cli": "terminal sessions get",
+      "tui": "tools.terminal-sessions:view"
+    },
+    "getTerminalSettings": {
+      "cli": "terminal settings get",
+      "tui": "settings.terminal:view"
     },
     "getTopologyGraph": {
       "cli": "topology graph",
@@ -675,6 +713,10 @@
       "cli": "status-schedules list",
       "tui": "schedules.status:list"
     },
+    "listTerminalSessions": {
+      "cli": "terminal sessions list",
+      "tui": "tools.terminal-sessions:list"
+    },
     "listTopologyLinks": {
       "cli": "topology links list",
       "tui": "topology.links:list"
@@ -750,6 +792,14 @@
     "putRetentionPolicy": {
       "cli": "retention policy set",
       "tui": "settings.retention:form"
+    },
+    "putTerminalCredentials": {
+      "cli": "terminal credentials set",
+      "tui": "devices.terminal:secret"
+    },
+    "putTerminalSettings": {
+      "cli": "terminal settings set",
+      "tui": "settings.terminal:secret"
     },
     "putTopologySettings": {
       "cli": "topology settings set",
@@ -1041,6 +1091,16 @@
       "text": "Operacao que entrega arquivo: a TUI mostra a mesma informacao pela leitura paginada e a CLI grava o arquivo (PROVISORIO, Pergunta 4).",
       "decision": "CONTRATO-CLI Pergunta 4",
       "approved_by": "pendente (recomendacao adotada como provisoria)"
+    },
+    "E-CLI-1": {
+      "text": "connectTerminalWebSocket e o upgrade WebSocket do terminal interativo: nao e uma chamada REST de pedido e resposta e a CLI nao abre terminal. A CLI cria, lista, le e fecha sessoes (terminal sessions ...) e baixa a gravacao; o terminal remoto e so pela WEB na v1.",
+      "decision": "Gerente, 12/11/2026 (OND-06 T5, mensagem de coordenacao)",
+      "approved_by": "Gerente; confirmacao do responsavel pendente"
+    },
+    "E-TUI-2": {
+      "text": "Terminal INTERATIVO (createTerminalSession, que so serve para abri-lo, e connectTerminalWebSocket): o terminal remoto e so pela WEB na v1. A TUI cobre a administracao do terminal: configuracoes, credenciais de leitura por ativo, lista, leitura e encerramento de sessoes; a gravacao (arquivo) segue E-TUI-1.",
+      "decision": "Gerente, 12/11/2026 (OND-06 T5, mensagem de coordenacao)",
+      "approved_by": "Gerente; confirmacao do responsavel pendente"
     }
   },
   "pending": []

@@ -70,6 +70,26 @@ fn manifest() -> BTreeMap<String, Value> {
         .collect()
 }
 
+/// A operacao e isenta de comando da CLI (`exempt.cli` no manifesto, descrita em `exemptions`).
+fn cli_exempt(entry: &Value) -> bool {
+    entry["exempt"]["cli"].is_string()
+}
+
+#[test]
+fn every_exemption_named_in_the_manifest_is_described_with_reason_and_decision() {
+    let all: Value = serde_json::from_str(MANIFEST).unwrap();
+    for (id, entry) in all["operations"].as_object().unwrap() {
+        for (surface, code) in entry["exempt"].as_object().into_iter().flatten() {
+            let described = &all["exemptions"][code.as_str().unwrap()];
+            assert!(
+                described["text"].as_str().is_some_and(|t| t.len() > 20)
+                    && described["decision"].is_string(),
+                "{id}: a isenção {code} ({surface}) não está descrita em `exemptions`"
+            );
+        }
+    }
+}
+
 #[test]
 fn every_openapi_operation_has_a_command_a_dispatch_and_a_manifest_entry() {
     let ops = openapi();
@@ -82,11 +102,16 @@ fn every_openapi_operation_has_a_command_a_dispatch_and_a_manifest_entry() {
     let dispatched: BTreeSet<&str> = dispatch::operations().collect();
     let manifest = manifest();
     for id in ops.keys() {
+        assert!(manifest.contains_key(id), "{id}: sem linha em parity.json");
+        if cli_exempt(&manifest[id]) {
+            // Isencao documentada (`exemptions` do manifesto): sem comando, sem despacho.
+            assert!(!table.contains(id.as_str()), "{id}: isenta e com comando");
+            continue;
+        }
         assert!(
             table.contains(id.as_str()),
             "{id}: sem comando na tabela (nem isencao)"
         );
-        assert!(manifest.contains_key(id), "{id}: sem linha em parity.json");
         assert!(
             dispatched.contains(id.as_str()) || local::handles(id),
             "{id}: sem despacho"
@@ -155,7 +180,10 @@ fn the_manifest_and_the_command_tree_name_the_same_commands_no_ghosts() {
     let local: BTreeSet<&str> = LOCAL.iter().map(|(w, _)| *w).collect();
     // Todo comando do manifesto existe na arvore (a operacao `getOwnServiceToken` divide `whoami`: de proposito).
     for (id, entry) in &manifest {
-        let words = entry["cli"].as_str().unwrap();
+        let Some(words) = entry["cli"].as_str() else {
+            assert!(cli_exempt(entry), "{id}: sem comando e sem isencao `cli`");
+            continue;
+        };
         assert!(
             leaves.contains_key(words),
             "{id}: o comando `{words}` do manifesto nao existe na arvore"
@@ -164,7 +192,7 @@ fn the_manifest_and_the_command_tree_name_the_same_commands_no_ghosts() {
     // Toda folha da arvore e de uma operacao do manifesto ou um comando local declarado (nenhum comando fantasma).
     let in_manifest: BTreeSet<&str> = manifest
         .values()
-        .map(|e| e["cli"].as_str().unwrap())
+        .filter_map(|e| e["cli"].as_str())
         .collect();
     for (words, cmd) in &leaves {
         match cmd {
@@ -181,6 +209,11 @@ fn the_manifest_and_the_command_tree_name_the_same_commands_no_ghosts() {
     // O manifesto concorda com a tabela, operacao por operacao (a unica excecao e o `whoami` compartilhado).
     for cmd in COMMANDS {
         let want = manifest[cmd.op]["cli"].as_str().unwrap();
+        assert!(
+            !cli_exempt(&manifest[cmd.op]),
+            "{}: isenta e com comando",
+            cmd.op
+        );
         assert_eq!(
             want,
             if cmd.op == "getOwnServiceToken" {

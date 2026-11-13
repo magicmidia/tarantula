@@ -219,6 +219,13 @@ pub static FORMS: &[(&str, &[F])] = &[
         F { name: "expires_at_unix_seconds", kind: K::Int, required: true, nullable: false },
         F { name: "timeout_millis", kind: K::Int, required: true, nullable: false },
     ]),
+    ("createTerminalSession", &[
+        F { name: "mode", kind: K::Enum(&["read"]), required: false, nullable: false },
+        F { name: "reason", kind: K::Str, required: true, nullable: false },
+        F { name: "transport", kind: K::Enum(&["ssh", "telnet"]), required: false, nullable: false },
+        F { name: "cols", kind: K::Int, required: false, nullable: false },
+        F { name: "rows", kind: K::Int, required: false, nullable: false },
+    ]),
     ("createTopologyLink", &[
         F { name: "a", kind: K::Json, required: true, nullable: false },
         F { name: "b", kind: K::Json, required: true, nullable: false },
@@ -274,6 +281,16 @@ pub static FORMS: &[(&str, &[F])] = &[
         F { name: "enabled", kind: K::Bool, required: true, nullable: false },
         F { name: "max_age_days", kind: K::Int, required: false, nullable: true },
         F { name: "keep_versions", kind: K::Int, required: false, nullable: true },
+    ]),
+    ("putTerminalCredentials", &[
+        F { name: "credential_ids", kind: K::List, required: true, nullable: false },
+        F { name: "declaration", kind: K::Bool, required: true, nullable: false },
+    ]),
+    ("putTerminalSettings", &[
+        F { name: "telnet_enabled", kind: K::Bool, required: false, nullable: false },
+        F { name: "recording_enabled", kind: K::Bool, required: false, nullable: false },
+        F { name: "idle_seconds", kind: K::Int, required: false, nullable: false },
+        F { name: "max_seconds", kind: K::Int, required: false, nullable: false },
     ]),
     ("putTopologySettings", &[
         F { name: "stale_after_seconds", kind: K::Int, required: true, nullable: false },

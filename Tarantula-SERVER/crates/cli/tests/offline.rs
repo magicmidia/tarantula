@@ -1204,3 +1204,60 @@ async fn a_change_that_moved_since_if_match_is_not_confirmed_and_nothing_is_sent
     );
     assert!(!io.asked, "nem a palavra nem o TOTP sao pedidos");
 }
+
+#[tokio::test]
+async fn a_terminal_ticket_is_a_secret_delivered_only_to_a_new_file_and_never_to_the_screen() {
+    let dir = tempfile::tempdir().unwrap();
+    let token = token_file(dir.path(), TOKEN);
+    let ticket = "ticket-planted-secret-4242";
+    let body = format!(
+        r#"{{"id":"s1","asset_id":"a1","state":"opening","mode":"read","transport":"ssh","ticket":"{ticket}","ticket_expires_at_unix_seconds":1700000060,"ws_path":"/terminal/ws","subprotocol":"tarantula.terminal.v1","idle_seconds":300,"max_seconds":3600,"recording":false}}"#
+    );
+    let fake = Fake::start(move |_| Plan::Answer(Answer::json(201, &body))).await;
+    let args = |extra: &[&str]| {
+        let mut v: Vec<String> = [
+            "terminal",
+            "sessions",
+            "create",
+            "a1",
+            "--set",
+            "reason=conferir",
+            "--server",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        v.extend([
+            fake.url(),
+            "--token-file".into(),
+            token.clone(),
+            "-o".into(),
+            ORG.into(),
+        ]);
+        v.extend(extra.iter().map(|s| (*s).to_owned()));
+        v
+    };
+    let run = |a: Vec<String>| {
+        let dir = dir.path().to_path_buf();
+        async move {
+            let mut io = TestIo::plain();
+            let refs: Vec<&str> = a.iter().map(String::as_str).collect();
+            let code = cli(&mut io, &dir, &refs).await;
+            (code, io)
+        }
+    };
+    // Sem destino para o ticket (sem TTY, sem --secret-out, sem --output json): 11 e nada enviado.
+    let (code, io) = run(args(&[])).await;
+    assert_eq!((code, fake.requests().len()), (11, 0), "{}", io.err);
+    // Com --secret-out: o ticket vai para o arquivo e nao para a saida.
+    let out = dir.path().join("ticket.secret");
+    let out_text = out.to_string_lossy().into_owned();
+    let (code, io) = run(args(&["--secret-out", &out_text])).await;
+    assert_eq!(code, 0, "{}", io.err);
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), ticket);
+    assert!(!io.out.contains(ticket) && !io.err.contains(ticket));
+    assert!(
+        io.out.contains("opening"),
+        "o resto da sessão aparece: {}",
+        io.out
+    );
+}
