@@ -199,6 +199,8 @@ struct Scene {
     _artifacts: tempfile::TempDir,
     /// Tudo que cada processo imprimiu e a linha de comando que ele tinha: a varredura de segredo le isto.
     log: Mutex<Vec<String>>,
+    /// So o que cada processo IMPRIMIU (stdout e stderr), sem a linha de comando: a varredura de resposta.
+    outputs: Mutex<Vec<String>>,
     /// Quantas linhas de comando o observador leu no total (em Unix cada invocacao do cenario e observada).
     sampled: std::sync::atomic::AtomicUsize,
 }
@@ -243,6 +245,7 @@ async fn scene() -> Option<Scene> {
         dir: tempfile::tempdir().unwrap(),
         _artifacts: artifacts,
         log: Mutex::default(),
+        outputs: Mutex::default(),
         sampled: Default::default(),
     })
 }
@@ -286,6 +289,10 @@ impl Scene {
             .await
             .unwrap();
         self.sampled.fetch_add(out.samples.len(), Ordering::SeqCst);
+        self.outputs
+            .lock()
+            .unwrap()
+            .push(format!("{}\n{}", out.out, out.err));
         self.log.lock().unwrap().push(format!(
             "{argv}\n{}\n{}\n{}",
             out.out,
@@ -348,6 +355,15 @@ impl Scene {
         (status.as_u16(), body)
     }
 
+    /// Algum processo IMPRIMIU (stdout/stderr) `needle`?
+    fn sweep_outputs(&self, needle: &str) -> bool {
+        self.outputs
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|text| text.contains(needle))
+    }
+
     fn sweep(&self, needle: &str) -> bool {
         self.log
             .lock()
@@ -376,6 +392,35 @@ fn etag_of(headers: &HeaderMap) -> Option<String> {
         .map(str::to_owned)
 }
 
+/// As tabelas do schema cujas linhas, como texto, tem `needle` (o catalogo decide quais existem; `credential_secrets`
+/// entra). `bytea` aparece como hex: segredo em claro numa coluna `bytea` NAO casa (a cifra em repouso e de
+/// `credentials.rs`). Igual a do teste do SERVER: os dois pacotes de teste nao compartilham modulo.
+async fn tables_holding(env: &Env, needle: &str) -> Vec<String> {
+    let mut tx = env.owner().await;
+    let tables: Vec<String> = sqlx::query_scalar(
+        "SELECT table_name::text FROM information_schema.tables WHERE table_schema='tarantula' AND table_type='BASE TABLE' ORDER BY 1",
+    )
+    .fetch_all(&mut *tx)
+    .await
+    .expect("as tabelas do schema");
+    assert!(tables.len() > 50, "o catalogo nao foi lido: {tables:?}");
+    let mut found = Vec::new();
+    for table in tables {
+        let hit: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+            "SELECT coalesce(bool_or(position($1 in t::text) > 0), false) FROM tarantula.\"{table}\" t"
+        )))
+        .bind(needle)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap_or_else(|error| panic!("varredura de {table}: {error}"));
+        if hit {
+            found.push(table);
+        }
+    }
+    tx.commit().await.expect("commit da varredura");
+    found
+}
+
 fn unique(label: &str) -> String {
     format!("{label}-{}", common::random_hex())
 }
@@ -385,19 +430,6 @@ fn id_of(out: &Out) -> String {
         .as_str()
         .unwrap_or_else(|| panic!("sem id: {}", out.out))
         .to_owned()
-}
-
-fn without_nulls(value: &Value) -> Value {
-    match value {
-        Value::Object(map) => Value::Object(
-            map.iter()
-                .filter(|(_, v)| !v.is_null())
-                .map(|(k, v)| (k.clone(), without_nulls(v)))
-                .collect(),
-        ),
-        Value::Array(items) => Value::Array(items.iter().map(without_nulls).collect()),
-        other => other.clone(),
-    }
 }
 
 /// A CLI mostra o recurso (`get`) e a WEB retomada o le: o mesmo `data` e a mesma `ETag`.
@@ -416,13 +448,8 @@ async fn same_as_web(scene: &Scene, token: &str, cli_get: &[&str], web_path: &st
     } else {
         shown["data"].clone()
     };
-    // Os mesmos campos e valores. O `data` da CLI omite os membros `null` de alguns modelos tipados (a janela de
-    // mudanca nao mostra `valid_from_unix_seconds: null`): achado registrado em 06-T8, comparado sem eles.
-    assert_eq!(
-        without_nulls(&seen),
-        without_nulls(&body),
-        "{web_path}: a WEB leu outro registro"
-    );
+    // Igualdade exata, com os `null` e os membros que o modelo tipado nao conhece: `data` e o corpo do SERVER (regra 8).
+    assert_eq!(seen, body, "{web_path}: a WEB leu outro registro");
     assert_eq!(by_cli.etag(), etag_of(&headers), "{web_path}: outra ETag");
     body
 }
@@ -432,6 +459,9 @@ async fn the_binary_administers_each_domain_and_a_resumed_web_reads_the_same_rec
     let Some(s) = scene().await else { return };
     let web = s.env.session(&s.admin.id).await;
     let planted = format!("S3cr3t-{}", common::random_hex());
+    // Um marcador num campo que a API DEVOLVE (o nome da credencial): as varreduras abaixo tem de ACHA-LO na resposta
+    // impressa pelo binario e na tabela, ou uma varredura que nao acha nada nao prova nada sobre o segredo.
+    let marker = format!("Marc-{}", common::random_hex());
     let mut domains: Vec<&str> = Vec::new();
 
     // Sites e credenciais (o segredo entra por stdin, uma vez, e nunca volta).
@@ -473,7 +503,7 @@ async fn the_binary_administers_each_domain_and_a_resumed_web_reads_the_same_rec
                 "credentials",
                 "create",
                 "--set",
-                "name=enable-sw",
+                &format!("name={marker}"),
                 "--set",
                 "type=ssh_password",
                 "--set",
@@ -484,13 +514,19 @@ async fn the_binary_administers_each_domain_and_a_resumed_web_reads_the_same_rec
         .await
         .ok("tarantula.cli.result/v1"),
     );
-    same_as_web(
+    let read = same_as_web(
         &s,
         &web,
         &["credentials", "get", &credential],
         &format!("/credentials/{credential}"),
     )
     .await;
+    assert_eq!(read["name"], marker);
+    // Controle positivo REAL: o marcador volta na resposta que o binario imprimiu (nao so na linha de comando).
+    assert!(
+        s.sweep_outputs(&marker),
+        "a varredura das saidas tem de achar o nome que o SERVER devolveu"
+    );
     domains.push("credentials");
 
     // Vinculo e concessao a um operador (administrador nao concede a si).
@@ -751,10 +787,7 @@ async fn the_binary_administers_each_domain_and_a_resumed_web_reads_the_same_rec
         (status, &body["instance_name"]),
         (200, &json!("Tarantula T8"))
     );
-    assert_eq!(
-        (without_nulls(&by_cli.data()), by_cli.etag()),
-        (without_nulls(&body), etag_of(&headers))
-    );
+    assert_eq!((by_cli.data(), by_cli.etag()), (body, etag_of(&headers)));
     domains.push("instance");
 
     // Aceito nao e concluido: `policies simulate` sai 0 dizendo "aceito" (202, recibo); com `--wait` e sem ninguem
@@ -872,11 +905,11 @@ async fn the_binary_administers_each_domain_and_a_resumed_web_reads_the_same_rec
     line.extend(body_args);
     s.run(&s.admin, &line).await.fail(5);
     let by_operator = s.run(&operator, &line).await;
-    assert_ne!(by_operator.code, 5, "{}", by_operator.err);
-    assert_ne!(
-        by_operator.code, 0,
-        "o modelo nao existe: {}",
-        by_operator.out
+    let refused = by_operator.fail(3);
+    assert_eq!(
+        (refused["status"].as_u64(), refused["code"].as_str()),
+        (Some(422), Some("model_not_found")),
+        "passou da autorizacao e o corpo e que foi recusado: {refused}"
     );
 
     // A trilha de auditoria pela CLI mostra o que foi feito, com o ator certo e sem segredo.
@@ -904,15 +937,54 @@ async fn the_binary_administers_each_domain_and_a_resumed_web_reads_the_same_rec
         .map(|(a, d)| format!("{a} {d}"))
         .collect::<Vec<_>>()
         .join("\n");
+    // O que NUNCA pode voltar: o segredo da credencial e as sessoes (um token na linha de comando ou numa saida).
+    let sessions = [
+        &s.admin.token,
+        &s.other_admin.token,
+        &s.global.token,
+        &operator.token,
+        &web,
+    ];
     assert!(
         !s.sweep(&planted),
         "o segredo plantado apareceu numa saida ou linha de comando"
     );
+    for token in sessions {
+        assert!(
+            !s.sweep(token),
+            "uma sessao apareceu numa saida ou linha de comando"
+        );
+    }
     assert!(!trail.contains(&planted) && !text.contains(&planted));
-    s.log.lock().unwrap().push(format!("vazamento {planted}"));
+    let tables = tables_holding(&s.env, &planted).await;
     assert!(
-        s.sweep(&planted),
-        "controle positivo: a varredura tem de achar o segredo plantado"
+        tables.is_empty(),
+        "o segredo plantado esta em {tables:?} (varredura de todas as tabelas do banco de teste)"
+    );
+    // Controles positivos REAIS (o que a API devolve ou grava e achado onde esta, pelas mesmas varreduras):
+    // o nome da credencial esta na resposta impressa e na tabela; a trilha grava o id e a acao do que foi feito.
+    assert!(
+        s.sweep_outputs(&marker),
+        "a varredura das saidas nao acha o nome"
+    );
+    let holding = tables_holding(&s.env, &marker).await;
+    assert!(
+        holding.iter().any(|t| t == "credential_profiles"),
+        "a varredura das tabelas nao acha o nome onde ele esta: {holding:?}"
+    );
+    assert!(
+        trail.contains(&credential) && text.contains("credential.created"),
+        "a varredura da trilha nao acha o que ela registra"
+    );
+    // Controle positivo do observador de linha de comando, para um TOKEN de sessao (o do segredo esta no teste 7).
+    let mut aux = spawn_with_secret_in_argv(&s.admin.token);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    let seen = command_line(aux.id());
+    let _ = aux.kill();
+    let _ = aux.wait();
+    assert!(
+        seen.contains(&s.admin.token),
+        "o observador tem de achar um token em argv: {seen:?}"
     );
     // Em Unix o observador leu a linha de comando de cada invocacao do cenario (a cada 10 ms): nenhuma tem segredo.
     assert!(

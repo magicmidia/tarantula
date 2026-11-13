@@ -1383,6 +1383,9 @@ def run_command(options) -> int:
         if mode == "completo" or (selection and selection.parity):
             tool = [sys.executable, "-X", "utf8", str(ROOT / PARITY_TOOL)]
             runner.stages.append(runner.stage_command("parity", [*tool, "--estrito", "--verificar-doc"], ROOT))
+            # os testes da ferramenta (arquivos reais, mutacoes) tambem sao gate: sem isto test_check_parity.py nunca rodava
+            tests = [sys.executable, "-X", "utf8", "-m", "unittest", "discover", "-s", str(ROOT / "Tarantula-SERVER" / "tools"), "-p", "test_check_parity.py"]
+            runner.stages.append(runner.stage_command("parity-testes", tests, ROOT))
         if selection and selection.selftest:
             runner.stages.append(runner.stage_command("selftest", [sys.executable, "-X", "utf8", str(Path(__file__).resolve()), "selftest"], ROOT))
     finally:

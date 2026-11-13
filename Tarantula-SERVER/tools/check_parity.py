@@ -6,7 +6,7 @@ TUI, ou uma isencao documentada (texto, decisao, quem aprovou); isencao sem oper
 falham. A outra ponta (manifesto <-> codigo) e dos testes Rust (`crates/cli/tests/coverage.rs`, `src/tui/registry.rs`).
 
 Uso (de qualquer pasta, Windows incluido):
-    python -X utf8 tools/check_parity.py [--estrito | --informativo] [--json]
+    python -X utf8 tools/check_parity.py [--estrito | --informativo] [--json] [--exigir-decisao]
     python -X utf8 tools/check_parity.py --tabela             # tabela oficial operacao -> comando -> tela -> isencao
     python -X utf8 tools/check_parity.py --verificar-doc      # o inventario de 06-T4-cli.md nao envelheceu
     python -X utf8 tools/check_parity.py --atualizar-doc      # reescreve o trecho entre os marcadores
@@ -21,6 +21,7 @@ nunca traz trecho do corpo da OpenAPI nem segredo: so nomes de operacao, comando
 import contextlib
 import io
 import json
+import re
 import sys
 from collections import defaultdict
 from pathlib import Path
@@ -34,6 +35,8 @@ MANIFESTO = RAIZ / "crates" / "cli" / "parity.json"
 DOC = RAIZ.parent / "docs" / "arquitetura" / "ond06" / "06-T4-cli.md"
 INICIO, FIM = "<!-- parity:begin -->", "<!-- parity:end -->"
 ACESSO = {"role": "R", "denied": "D", "self": "T"}  # coluna `token` do inventario
+COMPARTILHADOS = {"whoami"}  # unico comando que o contrato (06-T4) manda unir duas operacoes de proposito
+DECISAO = re.compile(r"(DEC-\d+|Pergunta \d+)")  # `--exigir-decisao`: a decisao citada e uma DEC ou uma Pergunta
 SUPERFICIES = ("cli", "tui")
 
 CATEGORIAS = {
@@ -46,6 +49,9 @@ CATEGORIAS = {
     "obsoleta": "entrada do manifesto sem operacao na OpenAPI",
     "acesso": "`x-service-access` ausente ou fora de role/denied/self",
     "colisao": "mesmo comando para operacoes diferentes sem `shared: true`",
+    "shared": "`shared: true` sem `shared_reason`, ou em comando que o contrato nao nomeia (so `whoami`)",
+    "vazio": "`cli`/`tui` presente mas vazio (texto em branco, lista ou objeto vazio)",
+    "decisao": "(`--exigir-decisao`) isencao com `approved_by` pendente ou `decision` que nao cita DEC-n/Pergunta n",
     "pending": "item de `pending` sem onda/data, ou que ja tem operacao na OpenAPI",
 }
 
@@ -76,12 +82,9 @@ def validar_manifesto(m):
     for ident, e in m["operations"].items():
         if not isinstance(e, dict) or not isinstance(e.get("exempt", {}), dict):
             raise ErroFormato(f"manifesto: entrada `{ident}` malformada")
-        for chave in ("cli", "tui"):
-            if not isinstance(e.get(chave, ""), str):
-                raise ErroFormato(f"manifesto: `{ident}.{chave}` precisa ser texto")
 
 
-def avaliar(ops, m):
+def avaliar(ops, m, exigir_decisao=False):
     """`categoria -> [textos]` (so as categorias com achado)."""
     validar_manifesto(m)
     ach = defaultdict(list)
@@ -96,6 +99,8 @@ def avaliar(ops, m):
             continue
         isentas = e.get("exempt", {})
         for sup in SUPERFICIES:
+            if sup in e and not (isinstance(e[sup], str) and e[sup].strip()):
+                ach["vazio"].append(f"{ident}: {sup}")
             codigo = isentas.get(sup)
             if codigo is not None:
                 usadas.add(codigo)
@@ -112,10 +117,18 @@ def avaliar(ops, m):
     for codigo in isencoes:
         if codigo not in usadas:
             ach["isencao_orfa"].append(codigo)
+    if exigir_decisao:
+        for codigo, d in isencoes.items():
+            if not isinstance(d, dict):
+                continue
+            if "pendente" in str(d.get("approved_by", "")).lower() or not DECISAO.search(str(d.get("decision", ""))):
+                ach["decisao"].append(codigo)
     comandos = defaultdict(list)
     for ident, e in entradas.items():
-        if "cli" in e and ident in ops:
+        if isinstance(e.get("cli"), str) and ident in ops:
             comandos[e["cli"]].append(ident)
+        if e.get("shared") is True and (not str(e.get("shared_reason", "")).strip() or e.get("cli") not in COMPARTILHADOS):
+            ach["shared"].append(ident)
     for cmd, ids in comandos.items():
         if len(ids) > 1 and not all(entradas[i].get("shared") is True for i in ids):
             ach["colisao"].append(f"`{cmd}`: {', '.join(sorted(ids))}")
@@ -123,6 +136,9 @@ def avaliar(ops, m):
         nome = item.get("capability", "?") if isinstance(item, dict) else "?"
         if not isinstance(item, dict) or not all(isinstance(item.get(k), str) and item[k].strip() for k in ("capability", "wave", "date")):
             ach["pending"].append(f"{nome}: falta capability/wave/date")
+            continue
+        if not isinstance(item.get("operations", []), list):
+            ach["pending"].append(f"{nome}: `operations` precisa ser lista")
             continue
         for ident in item.get("operations", []):
             if ident in ops:
@@ -212,7 +228,7 @@ def principal(argv):
             DOC.write_text(doc[:i] + tabela(ops, m) + doc[f:], encoding="utf-8", newline="")
             print(f"check_parity: trecho atualizado em {DOC}")
             return 0
-        achados = avaliar(ops, m)
+        achados = avaliar(ops, m, "--exigir-decisao" in argv)
         if "--verificar-doc" in argv:
             dif = comparar_doc(doc, ops, m)
             if dif:
@@ -274,13 +290,30 @@ def autoteste():
     caso("4 x-service-access invalido", ler_operacoes(_yaml("opA", acesso="maybe")), _manifesto({"opA": _op()}), "acesso")
     dois = ler_operacoes(_yaml("opA", "opB"))
     caso("5 colisao de comando", dois, _manifesto({"opA": _op(), "opB": _op()}), "colisao")
-    caso("5 comando compartilhado de proposito", dois, _manifesto({"opA": {**_op(), "shared": True}, "opB": {**_op(), "shared": True}}), None)
-    caso("5 shared so de um lado ainda colide", dois, _manifesto({"opA": {**_op(), "shared": True}, "opB": _op()}), "colisao")
+    comp = {"shared": True, "shared_reason": "une duas operacoes de proposito"}
+    caso("5 comando compartilhado de proposito", dois, _manifesto({"opA": {**_op("whoami"), **comp}, "opB": {**_op("whoami"), **comp}}), None)
+    caso("5 shared so de um lado ainda colide", dois, _manifesto({"opA": {**_op("whoami"), **comp}, "opB": _op("whoami")}), "colisao")
+    caso("5 shared com motivo e comando nomeado", ler_operacoes(_yaml("opA")), _manifesto({"opA": {**_op("whoami"), **comp}}), None)
+    caso("5 shared sem motivo", ler_operacoes(_yaml("opA")), _manifesto({"opA": {**_op("whoami"), "shared": True}}), "shared")
+    caso("5 shared em comando que o contrato nao nomeia", ler_operacoes(_yaml("opA")), _manifesto({"opA": {**_op(), **comp}}), "shared")
+    caso("7 cli vazio", um, _manifesto({"opA": {"cli": " ", "tui": "t:v"}}), "vazio")
+    caso("7 tui lista vazia", um, _manifesto({"opA": {"cli": "a b", "tui": []}}), "vazio")
     pend = {"capability": "backup", "wave": "OND-07", "date": "2026-11-12"}
     caso("6 pending bem formado", um, _manifesto({"opA": _op()}, pending=[pend]), None)
     caso("6 pending sem onda", um, _manifesto({"opA": _op()}, pending=[{"capability": "x", "date": "2026-11-12"}]), "pending")
+    caso("6 pending.operations nao e lista", um, _manifesto({"opA": _op()}, pending=[{**pend, "operations": "opA"}]), "pending")
     caso("6 pending que ja existe", um, _manifesto({"opA": _op()}, pending=[{**pend, "operations": ["opA"]}]), "pending")
 
+    # `--exigir-decisao`: so aparece com a flag; a isencao com DEC e aprovador definido passa
+    pendente = {"E-1": {"text": "x", "decision": "DEC-7", "approved_by": "pendente (provisorio)"}}
+    solta = {"E-1": {"text": "x", "decision": "Gerente, 12/11", "approved_by": "Gerente"}}
+    isenta = _manifesto({"opA": {"cli": "a b", "exempt": {"tui": "E-1"}}}, pendente)
+    if avaliar(um, isenta) or avaliar(um, isenta, True) != {"decisao": ["E-1"]}:
+        erros.append("--exigir-decisao: aprovador pendente")
+    if avaliar(um, _manifesto(isenta["operations"], solta), True) != {"decisao": ["E-1"]}:
+        erros.append("--exigir-decisao: decisao fora de DEC-n/Pergunta n")
+    if avaliar(um, _manifesto(isenta["operations"], _ISENCAO), True):
+        erros.append("--exigir-decisao: isencao em ordem acusada")
     # tabela e documento: bom passa, uma celula alterada falha, restaurar passa
     m = _manifesto({"opA": _op()})
     bloco = tabela(um, m)

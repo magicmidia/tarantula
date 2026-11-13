@@ -340,6 +340,7 @@
     "getCurrentIdentity": {
       "cli": "whoami",
       "shared": true,
+      "shared_reason": "whoami une getCurrentIdentity e getOwnServiceToken: a mesma pergunta quem sou eu, respondida conforme a credencial (06-T4)",
       "tui": "settings.security:view"
     },
     "getDeviceModel": {
@@ -393,6 +394,7 @@
     "getOwnServiceToken": {
       "cli": "whoami",
       "shared": true,
+      "shared_reason": "whoami une getCurrentIdentity e getOwnServiceToken: a mesma pergunta quem sou eu, respondida conforme a credencial (06-T4)",
       "tui": "settings.security:view"
     },
     "getPasswordCheckSettings": {

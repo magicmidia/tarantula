@@ -64,3 +64,13 @@ Entrega de 12/11/2026 (trilha CLI3). Os números abaixo vêm da saída de `pytho
 **Provado (executado).** `--autoteste` OK; 8/8 do unittest; `--estrito` e `--estrito --verificar-doc` saem 0 nos arquivos reais; `verificar.py run --afetados` sobre `parity.json` + `06-T4-cli.md` (verde, 142 testes, estágio `parity` 0,2 s); `verificar.py selftest` 31/31. **Mutações (8, todas mortas pelo autoteste e pelo unittest):** aceitar operação sem entrada; isenção sem decisão; ignorar entrada obsoleta; `--estrito` saindo 0; ignorar isenção órfã; aceitar colisão; ignorar `x-service-access`; aceitar `pending` que já existe; arquivo restaurado e conferido por hash.
 
 **Não provado / dívidas.** A ferramenta liga OpenAPI ↔ manifesto; que o comando ou a tela citados **existem** é dos testes Rust (T4/T5). O nome da tela em `tui` não é conferido aqui. Paridade de nomes, não de comportamento (T8/T11). Capacidades sem operação ainda não estão em `pending` (a lista está vazia: quem as cria na OpenAPI entrega a linha do manifesto na mesma mudança).
+
+### Revisão do Sênior (CLI4)
+
+Correções de 12/11/2026 (trilha CLI4). Os achados de T8 estão na seção própria de [06-T8](06-T8-continuidade-sem-web.md); aqui, os de T7.
+
+- **`test_check_parity.py` estava fora do gate** (achado 6): `tools/verificar.py` ganhou o estágio `parity-testes` (`unittest discover`, 11 testes) junto de `parity`, no `--completo` e quando a ferramenta, o manifesto, a OpenAPI ou o inventário mudam. Antes só o `--autoteste` rodava, no `selftest`.
+- **`shared: true`** (achado 7) exige `shared_reason` não vazio e só vale para o comando que o contrato nomeia (`COMPARTILHADOS = {"whoami"}`); nova categoria `shared`. As duas entradas do `whoami` em `parity.json` ganharam `shared_reason` (a única edição do manifesto).
+- **`pending.operations`** que não é lista é violação `pending`; **`cli`/`tui` vazios** (texto em branco, lista ou objeto vazio) são violação `vazio` (antes, uma lista vazia dava código 2, "fora do formato").
+- **`--exigir-decisao`** (achado 4; a decisão do usuário continua pendente): recusa isenção cujo `approved_by` contém "pendente" ou cuja `decision` não cita `DEC-n`/`Pergunta n` (categoria `decisao`). **Desligada** no padrão e no `verificar.py`. Hoje, com a flag, E-TUI-1, E-CLI-1 e E-TUI-2 são acusadas.
+- **Provas:** autoteste (pares novos: `shared` com e sem motivo e fora do comando nomeado, `cli` vazio, `tui` lista vazia, `pending.operations` texto, três casos de `--exigir-decisao`) e três testes novos do unittest sobre os arquivos reais. Mutações: `shared` sem motivo aceito, `--exigir-decisao` ignorando aprovador pendente e `pending.operations` não-lista aceita; as três mortas (autoteste e unittest), arquivo restaurado e conferido por hash.
