@@ -5,7 +5,7 @@ import AppLayout from './AppLayout.vue';
 
 // Navegação de seções do mockup (Geral, Retenção, Notificações, Integrações, Segurança) + Organizações e Agentes.
 // Seções sem backend ficam visíveis e desabilitadas ("Em breve"), sem formulário nem valores.
-type Section = 'general' | 'security' | 'organizations' | 'agents' | 'sites' | 'activity' | 'retention' | 'credential-policy' | 'git-export' | 'notifications' | 'notification-destinations'; // W2: 'sites'; W3: 'activity', 'git-export'; V4: 'retention', 'credential-policy'
+type Section = 'general' | 'security' | 'organizations' | 'agents' | 'sites' | 'activity' | 'retention' | 'credential-policy' | 'git-export' | 'notifications' | 'notification-destinations' | 'terminal'; // W2: 'sites'; W3: 'activity', 'git-export'; V4: 'retention', 'credential-policy'
 const props = defineProps<{
   active: Section;
   subtitle?: string;
@@ -28,6 +28,8 @@ const items = computed<{ key: string; label: string; href: string | null; hint?:
   // --- 04-T14: canais, regras e entregas (por organização) e, só para o administrador global, os destinos de webhook da instalação ---
   { key: 'notifications', label: 'Notificações', href: shell.value?.activeOrganizationId ? `/organizations/${encodeURIComponent(shell.value.activeOrganizationId)}/settings/notifications` : null, hint: 'Selecione uma organização para ver as notificações' },
   ...(props.user?.is_global_administrator ? [{ key: 'notification-destinations', label: 'Destinos de webhook', href: '/settings/notification-destinations' }] : []),
+  // --- WEB-T9b: terminal remoto (Telnet, gravação e prazos; por organização) ---
+  { key: 'terminal', label: 'Terminal', href: shell.value?.activeOrganizationId ? `/organizations/${encodeURIComponent(shell.value.activeOrganizationId)}/settings/terminal` : null, hint: 'Selecione uma organização para ver o terminal' },
   { key: 'integrations', label: 'Integrações', href: null },
   { key: 'security', label: 'Segurança', href: '/settings/security' },
   // --- V4: entrega de credenciais aos AGENTs (por organização, como Sites e Retenção) ---

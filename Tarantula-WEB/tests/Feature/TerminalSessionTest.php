@@ -71,6 +71,7 @@ class TerminalSessionTest extends TestCase
             '*/organizations/org-1/memberships*' => $admin ? Http::response(['data' => [], 'next_cursor' => null]) : Http::response(['code' => 'forbidden'], 403),
             '*/organizations/org-1/sites*' => Http::response(['data' => [], 'next_cursor' => null]),
             '*/organizations/org-1/assets/asset-1/terminal-availability' => Http::response($this->availability()),
+            '*/organizations/org-1/assets/asset-1/terminal-credentials' => $admin ? Http::response(['credentials' => [], 'revision' => 1]) : Http::response(['code' => 'forbidden'], 403),
             '*/organizations/org-1/terminal-sessions?*' => Http::response(['data' => [$this->row()], 'next_cursor' => null]),
             '*/organizations/org-1/assets/asset-1' => Http::response($this->asset()),
             '*/api/v1/organizations?limit=50' => Http::response(['data' => [['id' => 'org-1', 'name' => 'org-um', 'status' => 'active']], 'next_cursor' => null]),

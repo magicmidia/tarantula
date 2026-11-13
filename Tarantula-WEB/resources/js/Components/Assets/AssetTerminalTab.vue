@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import OperationConfirm from './OperationConfirm.vue';
 import PanelState from './PanelState.vue';
+import TerminalReadCredentials from './TerminalReadCredentials.vue';
 import TerminalSessionList from './TerminalSessionList.vue';
 import FieldError from '../FieldError.vue';
 import StatusPill from '../StatusPill.vue';
@@ -230,7 +231,7 @@ const idleMinutes = computed(() => (ready.value ? Math.round(ready.value.idleSec
       <div v-if="view === 'form' && blocked" class="state" role="status" :data-reason="blocked.key">
         <strong>{{ blocked.title }}</strong>
         <span>{{ blocked.text }}</span>
-        <span v-if="blocked.key === 'no_read_credential' && isAdministrator">A credencial de leitura é declarada por um administrador (com confirmação TOTP) pela API ou pela CLI; a tela dessa declaração ainda não existe na WEB.</span>
+        <span v-if="blocked.key === 'no_read_credential' && isAdministrator">A credencial de leitura é declarada por um administrador, com o código do autenticador: use o painel "Credencial de leitura do terminal", logo abaixo.</span>
         <button class="ui-btn ui-btn-outline" type="button" @click="router.reload({ only: ['terminal'] })">Consultar de novo</button>
       </div>
 
@@ -298,6 +299,9 @@ const idleMinutes = computed(() => (ready.value ? Math.round(ready.value.idleSec
       </div>
       <span class="sr-only" role="status" aria-live="polite">{{ live }}</span>
     </section>
+
+    <!-- Só administradores (o SERVER responde 403 aos demais e o painel some). Declarar a leitura é ato do administrador, auditado, com TOTP. -->
+    <TerminalReadCredentials :organization-id="organizationId" :asset-id="assetId" :hostname="hostname" :read-credentials="terminal.readCredentials" :read-reason="terminal.availability.data?.readReason" @changed="router.reload({ only: ['terminal'] })" />
 
     <section class="panel" aria-labelledby="t9-sessions-title">
       <div class="panel-head">
