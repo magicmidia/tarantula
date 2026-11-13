@@ -521,6 +521,8 @@ Respostas diretas do responsável, dadas por escolha entre alternativas apresent
 
 **DEC-136 — aceitação de advisories de dependência (13/11/2026).** Respostas do responsável à revisão de segurança 07-T11: (1) aceito `RUSTSEC-2023-0071` (`rsa`, pinada por `russh` em `=0.10.0-rc.18`; o AGENT só usa SSH como cliente), com revisão ao atualizar o `russh`; (2) aceito com prazo `RUSTSEC-2026-0459` (`libsqlite3-sys` 0.37.0, SQLite do próprio AGENT, vetor local), porque nenhum `sqlx` publicado aceita a versão corrigida; reavaliar quando o `sqlx` publicar versão compatível e obrigatoriamente antes do release 1.0.0. Ambas ficam em `deny.toml` com motivo. Atualizações de versão de dependência já presente para corrigir advisory são decisão do Gerente (DEC-134); dependência nova segue exigindo P-01.
 
+**DEC-137 — terminal remoto somente leitura na v1 (13/11/2026).** Resposta do responsável (P-50): o terminal remoto da v1 é SOMENTE LEITURA (o modo `write` segue `422 terminal_mode_unsupported` em toda camada); o terminal de escrita (T7-W, alternativa A: `change.apply` + autorização assinada própria, TOTP, motivo, interruptor da organização e credencial de escrita) fica para versão posterior, com decisão e revisão do Sênior próprias. Registra-se como diferença conhecida frente ao texto de DEC-022 ("terminal remoto") na lista de lacunas do dossiê de aceite.
+
 ## Processo de decisão
 
 Registrar para cada aprovação: ID, pergunta exata, resposta, data, documentos afetados e critério de validação. Uma proposta não vira aprovada pelo silêncio. Correções recomendadas na análise permanecem propostas até validação do responsável.
