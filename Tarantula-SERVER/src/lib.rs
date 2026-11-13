@@ -16,6 +16,7 @@ pub mod assets_csv;
 pub mod audit_read;
 pub mod auth;
 pub mod authorization;
+pub mod backup;
 pub mod blocked_passwords;
 pub mod bootstrap;
 pub mod bus;
@@ -76,6 +77,7 @@ pub mod protocol {
 pub mod recovery;
 pub mod recovery_material;
 pub mod remote_password_check;
+pub mod restore_hold;
 pub mod retention;
 pub mod roles;
 pub mod runtime_guard;

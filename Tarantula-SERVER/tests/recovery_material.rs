@@ -1651,11 +1651,15 @@ async fn no_security_definer_routine_is_executable_by_public_and_the_console_rol
             "list_revoked_agent_certificates",
             "publish_device_model_console",
             "record_recovery_material_denial",
+            // 0510 (07-T5): `tarantula-server backup reconcile` (liberar um banco restaurado) roda no console.
+            "record_restore_denial",
             "record_rotation_denial",
             "recovery_actor_identity",
             "recovery_material_console_status",
             "recovery_material_is_active",
             "recovery_material_lock_status",
+            "release_restore_hold",
+            "restore_reconcile_preview",
             "revoke_agent_certificate_console",
             "set_device_model_maturity_console"
         ]

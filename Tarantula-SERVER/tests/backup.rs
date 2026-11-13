@@ -1,0 +1,1606 @@
+//! 07-T5: backup e restauração coordenados, pelo BINÁRIO real e contra o PostgreSQL descartável.
+//!
+//! O que se prova: o pacote (`backup create`) é verificável e recusa adulteração, parte ausente, arquivo a mais, manifesto
+//! reescrito (com o pin) e esquema do futuro; a restauração só entra em banco VAZIO e em diretório vazio, deixa o banco
+//! retido (o SERVER sobre ele não liga canal de AGENT, broker nem trabalhos), revoga as sessões e preserva o dono do
+//! schema; a reconciliação é um ato do administrador global (senha + TOTP), recusa o que bloqueia, audita e só então
+//! libera; o que o backup conhecia como "em execução" não é repetido; chaves, sementes TOTP e senhas não entram no pacote
+//! (varredura com canários, com controle positivo); o verificador banco x arquivos lista ausentes e órfãos.
+//!
+//! Banco: um banco de ORIGEM próprio (criado vazio e migrado aqui, nome `tarantula_bkp_test_*`) e um de DESTINO por
+//! cenário, ambos apagados ao fim; nunca o banco compartilhado das outras suítes (um dump dele traria as linhas de
+//! artefato de todas, sem os arquivos). `pg_dump`/`pg_restore` vêm do PATH (versão do cliente >= a do servidor); sem eles
+//! a suíte falha com TARANTULA_TEST_REQUIRE_DB=1 e é ignorada sem ele.
+
+mod common;
+
+use std::{
+    collections::VecDeque,
+    env, fs,
+    io::{BufRead, BufReader, Read},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::mpsc,
+    time::{Duration, Instant},
+};
+
+use ring::digest::{SHA256, digest};
+use serde_json::Value;
+use sqlx::{PgPool, migrate::Migrator, postgres::PgPoolOptions};
+use tarantula_server::{
+    backup::{self, MANIFEST_FILE, Manifest},
+    console::Terminal,
+    restore_hold,
+};
+use zeroize::Zeroizing;
+
+static MIGRATOR: Migrator = sqlx::migrate!("./migrations");
+const BIN: &str = env!("CARGO_BIN_EXE_tarantula-server");
+
+// ---------------------------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------------------------
+
+struct Run {
+    code: i32,
+    stdout: String,
+    stderr: String,
+}
+
+impl Run {
+    fn json(&self) -> Value {
+        serde_json::from_str(&self.stdout).unwrap_or_else(|error| {
+            panic!(
+                "stdout is not JSON ({error}): {}\n{}",
+                self.stdout, self.stderr
+            )
+        })
+    }
+    fn all(&self) -> String {
+        format!("{}\n{}", self.stdout, self.stderr)
+    }
+}
+
+/// The real binary; nothing `TARANTULA_*` of the caller leaks, only `vars`.
+fn run(args: &[&str], vars: &[(&str, &str)], cwd: &Path) -> Run {
+    let mut command = Command::new(BIN);
+    command.args(args).current_dir(cwd).stdin(Stdio::null());
+    for (name, _) in env::vars() {
+        if name.starts_with("TARANTULA_") {
+            command.env_remove(name);
+        }
+    }
+    command.envs(vars.iter().copied());
+    let output = command.output().expect("run the binary");
+    Run {
+        code: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+fn with_database(url: &str, database: &str) -> String {
+    let cut = url.rfind('/').expect("a database URL");
+    format!("{}/{database}", &url[..cut])
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn sha_hex(content: &[u8]) -> String {
+    hex(digest(&SHA256, content).as_ref())
+}
+
+fn env_url(name: &str) -> Option<String> {
+    env::var(name).ok().filter(|v| !v.is_empty())
+}
+
+fn path_of(root: &Path, relative: &str) -> PathBuf {
+    relative
+        .split('/')
+        .fold(root.to_path_buf(), |p, part| p.join(part))
+}
+
+/// A scripted console, as the recovery suites use: lines, secrets, and everything printed.
+struct Script {
+    interactive: bool,
+    lines: VecDeque<String>,
+    secrets: VecDeque<String>,
+    printed: String,
+}
+
+impl Script {
+    fn new(lines: &[&str], secrets: &[&str]) -> Self {
+        Self {
+            interactive: true,
+            lines: lines.iter().map(|s| (*s).to_owned()).collect(),
+            secrets: secrets.iter().map(|s| (*s).to_owned()).collect(),
+            printed: String::new(),
+        }
+    }
+}
+
+impl Terminal for Script {
+    fn is_interactive(&self) -> bool {
+        self.interactive
+    }
+    fn print(&mut self, text: &str) -> std::io::Result<()> {
+        self.printed.push_str(text);
+        Ok(())
+    }
+    fn print_secret(&mut self, _: &str) -> std::io::Result<()> {
+        Ok(())
+    }
+    fn read_line(&mut self, prompt: &str) -> std::io::Result<String> {
+        self.printed.push_str(prompt);
+        self.lines
+            .pop_front()
+            .ok_or_else(|| std::io::Error::other("script ran out of lines"))
+    }
+    fn read_secret(&mut self, prompt: &str) -> std::io::Result<Zeroizing<String>> {
+        self.printed.push_str(prompt);
+        self.secrets
+            .pop_front()
+            .map(Zeroizing::new)
+            .ok_or_else(|| std::io::Error::other("script ran out of secrets"))
+    }
+    fn clear_screen(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+/// The server process of a test: killed when it is dropped.
+struct Serving(Child);
+
+impl Drop for Serving {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Starts `serve` on `database_url` and waits for "listening on" (it printed it after every check and the bind).
+fn start_server(directory: &Path, database_url: &str) -> Serving {
+    let mut command = Command::new(BIN);
+    command
+        .arg("serve")
+        .current_dir(directory)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    for (name, _) in env::vars() {
+        if name.starts_with("TARANTULA_") {
+            command.env_remove(name);
+        }
+    }
+    command
+        .env("TARANTULA_DATABASE_URL", database_url)
+        .env("TARANTULA_TOTP_KEY", hex(&common::TOTP_KEY))
+        .env(
+            "TARANTULA_PASSWORD_BLOCKLIST_PATH",
+            directory.join("blocklist.txt"),
+        )
+        .env("TARANTULA_PASSWORD_BLOCKLIST_PUBLIC_KEY", "66".repeat(32))
+        .env("TARANTULA_SERVER_BIND", "127.0.0.1:0");
+    let mut child = command.spawn().expect("spawn tarantula-server");
+    let stdout = child.stdout.take().expect("stdout");
+    let (lines, heard) = mpsc::channel();
+    std::thread::spawn(move || {
+        for line in BufReader::new(stdout).lines() {
+            if lines.send(line.unwrap_or_default()).is_err() {
+                return;
+            }
+        }
+    });
+    let serving = Serving(child);
+    let mut seen = String::new();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        match heard.recv_timeout(Duration::from_millis(100)) {
+            Ok(line) if line.contains("listening on") => return serving,
+            Ok(line) => seen.push_str(&format!("{line}\n")),
+            Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() > deadline => {
+                panic!("serve did not listen in 60 s; stdout so far: {seen}")
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                let mut err = String::new();
+                let mut serving = serving;
+                let _ = serving.0.wait();
+                if let Some(mut pipe) = serving.0.stderr.take() {
+                    let _ = pipe.read_to_string(&mut err);
+                }
+                panic!("serve stopped: {seen}\n{err}");
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Tests that need no database: the command line of `verify`
+// ---------------------------------------------------------------------------------------------
+
+fn write_file(root: &Path, relative: &str, content: &[u8]) {
+    let path = path_of(root, relative);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, content).unwrap();
+}
+
+/// A package written by hand: the "dump" is four bytes (verify does not open it).
+fn hand_package(dir: &Path) -> (Manifest, String) {
+    let event = format!("{}.tae", "ab".repeat(80));
+    write_file(dir, "database.dump", b"DUMP");
+    write_file(dir, &format!("artifacts/{event}"), b"event-bytes");
+    let manifest = Manifest {
+        schema: backup::MANIFEST_SCHEMA.to_owned(),
+        backup_id: "cd".repeat(16),
+        created_at_unix: 1,
+        server_version: "0.0.0".to_owned(),
+        database: backup::DatabasePart {
+            file: "database.dump".to_owned(),
+            bytes: 4,
+            sha256: sha_hex(b"DUMP"),
+            latest_migration: 510,
+            migrations: vec![backup::MigrationEntry {
+                version: 510,
+                checksum: "11".repeat(48),
+            }],
+        },
+        artifacts: vec![backup::ArtifactPart {
+            path: format!("artifacts/{event}"),
+            kind: "event".to_owned(),
+            bytes: 11,
+            sha256: sha_hex(b"event-bytes"),
+        }],
+        excluded: backup::EXCLUDED.iter().map(|e| (*e).to_owned()).collect(),
+    };
+    let body = serde_json::to_vec_pretty(&manifest).unwrap();
+    fs::write(dir.join(MANIFEST_FILE), &body).unwrap();
+    (manifest, sha_hex(&body))
+}
+
+#[test]
+fn verify_by_the_binary_accepts_the_package_and_refuses_each_tamper_with_a_code() {
+    let dir = tempfile::tempdir().unwrap();
+    let package = dir.path().join("pkg");
+    let (manifest, pin) = hand_package(&package);
+    let package_arg = package.to_str().unwrap();
+    let ok = run(
+        &[
+            "backup",
+            "verify",
+            package_arg,
+            "--expect-manifest-sha256",
+            &pin,
+        ],
+        &[],
+        dir.path(),
+    );
+    assert_eq!(ok.code, 0, "{}", ok.all());
+    assert_eq!(ok.json()["status"], "ok");
+
+    // The artifact bytes change (same size): refused, and the output names the part, not a path of the machine.
+    let artifact = path_of(&package, &manifest.artifacts[0].path);
+    fs::write(&artifact, b"EVENT-BYTES").unwrap();
+    let bad = run(&["backup", "verify", package_arg], &[], dir.path());
+    assert_eq!(bad.code, 4, "{}", bad.all());
+    assert_eq!(bad.json()["issues"][0]["code"], "part_hash_mismatch");
+    assert!(
+        !bad.all().contains(dir.path().to_str().unwrap()),
+        "no path of this machine in the output"
+    );
+    fs::write(&artifact, b"event-bytes").unwrap();
+    assert_eq!(
+        run(&["backup", "verify", package_arg], &[], dir.path()).code,
+        0,
+        "control: restored"
+    );
+
+    // A wrong pin (the manifest is not the one that was written), an unknown option, a missing argument.
+    let wrong_pin = run(
+        &[
+            "backup",
+            "verify",
+            package_arg,
+            "--expect-manifest-sha256",
+            &"0".repeat(64),
+        ],
+        &[],
+        dir.path(),
+    );
+    assert_eq!(wrong_pin.code, 4);
+    assert_eq!(
+        wrong_pin.json()["issues"][0]["code"],
+        "manifest_pin_mismatch"
+    );
+    assert_eq!(run(&["backup", "verify"], &[], dir.path()).code, 2);
+    assert_eq!(
+        run(
+            &["backup", "verify", package_arg, "--nope"],
+            &[],
+            dir.path()
+        )
+        .code,
+        2
+    );
+    assert_eq!(run(&["backup", "nothing"], &[], dir.path()).code, 2);
+    assert_eq!(run(&["backup"], &[], dir.path()).code, 2);
+}
+
+/// `tools/restore_drill.py --self-test` runs the whole thing again from outside (its own databases, the real binary): a
+/// script that is not exercised rots, and this is the cheapest place to exercise it.
+#[test]
+fn the_restore_drill_script_passes_its_self_test_against_the_real_binary() {
+    let (Some(superuser), Some(owner)) = (
+        env_url("TARANTULA_TEST_SUPERUSER_DATABASE_URL"),
+        env_url("TARANTULA_TEST_MIGRATION_DATABASE_URL"),
+    ) else {
+        common::skip(
+            "the disposable PostgreSQL credentials (with the superuser) are not configured",
+        );
+        return;
+    };
+    if backup::resolve_program(None, "pg_dump").is_err()
+        || backup::resolve_program(None, "psql").is_err()
+    {
+        common::skip("pg_dump / psql are not in the PATH");
+        return;
+    }
+    let script = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("tools")
+        .join("restore_drill.py");
+    let mut last_error = String::new();
+    for python in ["python", "python3"] {
+        let output = Command::new(python)
+            .args(["-X", "utf8"])
+            .arg(&script)
+            .args(["--self-test", "--bin", BIN])
+            .env("TARANTULA_DRILL_SUPERUSER_URL", &superuser)
+            .env("TARANTULA_DRILL_OWNER_URL", &owner)
+            .output();
+        match output {
+            Ok(output) => {
+                let text = String::from_utf8_lossy(&output.stdout).into_owned();
+                assert!(
+                    output.status.success(),
+                    "{text}
+{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+                assert!(text.contains(" 0 falharam"), "{text}");
+                assert!(
+                    text.contains("[PASSA] banco restaurado fica RETIDO"),
+                    "{text}"
+                );
+                assert!(!text.contains("[FALHA]"), "{text}");
+                return;
+            }
+            Err(error) => last_error = error.to_string(),
+        }
+    }
+    common::skip(&format!(
+        "no Python interpreter to run the drill ({last_error})"
+    ));
+}
+
+// ---------------------------------------------------------------------------------------------
+// The scenario with a database
+// ---------------------------------------------------------------------------------------------
+
+struct Databases {
+    admin: PgPool,
+    super_url: String,
+    runtime_url: String,
+    recovery_url: String,
+    owner_url: String,
+    created: Vec<String>,
+}
+
+impl Databases {
+    async fn open() -> Option<Self> {
+        let (Some(super_url), Some(runtime_url), Some(recovery_url), Some(owner_url)) = (
+            env_url("TARANTULA_TEST_SUPERUSER_DATABASE_URL"),
+            env_url("TARANTULA_TEST_DATABASE_URL"),
+            env_url("TARANTULA_TEST_RECOVERY_DATABASE_URL"),
+            env_url("TARANTULA_TEST_MIGRATION_DATABASE_URL"),
+        ) else {
+            common::skip(
+                "the disposable PostgreSQL credentials (with the superuser) are not configured",
+            );
+            return None;
+        };
+        if backup::resolve_program(None, "pg_dump").is_err()
+            || backup::resolve_program(None, "pg_restore").is_err()
+        {
+            common::skip("pg_dump / pg_restore are not in the PATH");
+            return None;
+        }
+        let admin = PgPool::connect(&super_url).await.expect("superuser pool");
+        Some(Self {
+            admin,
+            super_url,
+            runtime_url,
+            recovery_url,
+            owner_url,
+            created: Vec::new(),
+        })
+    }
+
+    /// An empty database owned by the schema owner role. The name satisfies the guard of the other suites.
+    async fn create(&mut self, label: &str) -> String {
+        let name = format!("tarantula_bkp_test_{}_{label}", common::random_hex());
+        assert!(name.len() < 63);
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "CREATE DATABASE \"{name}\" OWNER tarantula_owner TEMPLATE template0"
+        )))
+        .execute(&self.admin)
+        .await
+        .expect("create database");
+        self.created.push(name.clone());
+        name
+    }
+
+    fn url_as(&self, kind: &str, database: &str) -> String {
+        let base = match kind {
+            "super" => &self.super_url,
+            "runtime" => &self.runtime_url,
+            "recovery" => &self.recovery_url,
+            _ => &self.owner_url,
+        };
+        with_database(base, database)
+    }
+}
+
+/// Whatever happens to the test (a failed assertion included), the databases it created go away.
+impl Drop for Databases {
+    fn drop(&mut self) {
+        let (url, names) = (self.super_url.clone(), std::mem::take(&mut self.created));
+        let _ = std::thread::spawn(move || {
+            let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            else {
+                return;
+            };
+            runtime.block_on(async move {
+                let Ok(pool) = PgPool::connect(&url).await else {
+                    return;
+                };
+                for name in names.iter().rev() {
+                    let _ = sqlx::query(sqlx::AssertSqlSafe(format!(
+                        "DROP DATABASE IF EXISTS \"{name}\" WITH (FORCE)"
+                    )))
+                    .execute(&pool)
+                    .await;
+                }
+            });
+        })
+        .join();
+    }
+}
+
+async fn owner_tx(pool: &PgPool) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut tx = pool.begin().await.expect("transaction");
+    sqlx::query("SELECT set_config('tarantula.global_administrator','true',true)")
+        .execute(&mut *tx)
+        .await
+        .expect("context");
+    tx
+}
+
+fn random_bytes(length: usize) -> Vec<u8> {
+    use ring::rand::{SecureRandom, SystemRandom};
+    let mut bytes = vec![0_u8; length];
+    SystemRandom::new().fill(&mut bytes).expect("random");
+    bytes
+}
+
+struct Source {
+    owner: PgPool,
+    organization: String,
+    admin_login: String,
+    admin_id: String,
+    plain_login: String,
+    plain_id: String,
+    running_job: String,
+    accepted_job: String,
+    artifact_root: PathBuf,
+    /// id (hex) of the committed configuration artifact whose file is NOT on disk.
+    missing_artifact: String,
+}
+
+const DB_CANARY: &str = "DB-CANARY-7f3a91c2";
+const FILE_CANARY: &str = "PRIVATE-KEY-CANARY-5d41e0b8";
+
+/// A migrated database with: an organization, a global administrator and a plain user (both with the known password and
+/// TOTP), a live session, two collection jobs (one RUNNING with a lease that ends within seconds, one ACCEPTED), and the
+/// artifacts of the consistency scenarios.
+async fn build_source(databases: &mut Databases, root: &Path) -> (String, Source) {
+    let name = databases.create("src").await;
+    let owner = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&databases.url_as("owner", &name))
+        .await
+        .expect("owner pool");
+    MIGRATOR.run(&owner).await.expect("migrate the source");
+
+    let mut tx = owner_tx(&owner).await;
+    let organization: String =
+        sqlx::query_scalar("INSERT INTO tarantula.organizations(name) VALUES ($1) RETURNING id")
+            .bind(format!("bkp-{}", common::random_hex()))
+            .fetch_one(&mut *tx)
+            .await
+            .expect("organization");
+    tx.commit().await.unwrap();
+    let admin_login = format!("bkp-admin-{}", common::random_hex());
+    let plain_login = format!("bkp-plain-{}", common::random_hex());
+    let admin_id = common::insert_user(&owner, &admin_login, true).await;
+    let plain_id = common::insert_user(&owner, &plain_login, false).await;
+
+    // A live session (it must be revoked by the restore) and a DB canary in the audit trail (the control that proves the
+    // scan of the dump can see database content).
+    sqlx::query("INSERT INTO tarantula.sessions(token_hash,user_id,expires_at) VALUES ($1,$2,clock_timestamp()+interval '8 hours')")
+        .bind(random_bytes(32))
+        .bind(&plain_id)
+        .execute(&owner)
+        .await
+        .expect("session");
+    let mut tx = owner_tx(&owner).await;
+    sqlx::query("SELECT set_config('tarantula.user_id',$1,true)")
+        .bind(&admin_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO tarantula.audit_events(actor_user_id,organization_id,action,outcome,correlation_id,details) VALUES ($1,$2,'test.canary','completed','c1',jsonb_build_object('canary',$3::text))")
+        .bind(&admin_id)
+        .bind(&organization)
+        .bind(DB_CANARY)
+        .execute(&mut *tx)
+        .await
+        .expect("canary audit");
+    tx.commit().await.unwrap();
+
+    // Jobs: collection fixtures inserted as the owner (the supervisor sweeps the jobs that name an asset).
+    let agent = random_bytes(16);
+    let mut tx = owner_tx(&owner).await;
+    sqlx::query("INSERT INTO tarantula.agent_identities(agent_instance_id,certificate_sha256) VALUES ($1,$2)")
+        .bind(&agent)
+        .bind(random_bytes(32))
+        .execute(&mut *tx)
+        .await
+        .expect("agent");
+    sqlx::query("INSERT INTO tarantula.agent_organization_bindings(agent_instance_id,organization_id) VALUES ($1,$2)")
+        .bind(&agent)
+        .bind(&organization)
+        .execute(&mut *tx)
+        .await
+        .expect("binding");
+    let mut assets = Vec::new();
+    for label in ["a", "b"] {
+        let id: String = sqlx::query_scalar("INSERT INTO tarantula.assets(organization_id,hostname,display_name,status) VALUES ($1,$2,$2,'active') RETURNING id")
+            .bind(&organization)
+            .bind(format!("{label}{}.example.net", common::random_hex()))
+            .fetch_one(&mut *tx)
+            .await
+            .expect("asset");
+        assets.push(id);
+    }
+    tx.commit().await.unwrap();
+    let mut tx = owner_tx(&owner).await;
+    sqlx::query("SELECT set_config('tarantula.user_id',$1,true)")
+        .bind(&admin_id)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let mut jobs = Vec::new();
+    for (index, asset) in assets.iter().enumerate() {
+        let collection: String = sqlx::query_scalar("INSERT INTO tarantula.collection_requests(organization_id,requested_by,mode,request,model_sha256,flow,asset_count) VALUES ($1,$2,'asset','{}'::jsonb,$3,'dump',1) RETURNING id")
+            .bind(&organization)
+            .bind(&admin_id)
+            .bind(random_bytes(32))
+            .fetch_one(&mut *tx)
+            .await
+            .expect("collection request");
+        let running = index == 0;
+        let job: String = if running {
+            sqlx::query_scalar("INSERT INTO tarantula.jobs(organization_id,kind,asset_id,collection_id,authorized_until,state,fencing_token,lease_holder,lease_expires_at,agent_instance_id,dispatched_at,started_at) VALUES ($1,'config.collect',$2,$3,clock_timestamp()+interval '1 day','running',1,$4,clock_timestamp()+interval '2 seconds',$5,clock_timestamp(),clock_timestamp()) RETURNING id")
+                .bind(&organization)
+                .bind(asset)
+                .bind(&collection)
+                .bind(hex(&agent))
+                .bind(&agent)
+                .fetch_one(&mut *tx)
+                .await
+                .expect("running job")
+        } else {
+            sqlx::query_scalar("INSERT INTO tarantula.jobs(organization_id,kind,asset_id,collection_id,authorized_until) VALUES ($1,'config.collect',$2,$3,clock_timestamp()+interval '1 day') RETURNING id")
+                .bind(&organization)
+                .bind(asset)
+                .bind(&collection)
+                .fetch_one(&mut *tx)
+                .await
+                .expect("accepted job")
+        };
+        jobs.push(job);
+    }
+    tx.commit().await.unwrap();
+
+    // Artifacts: the database names some files; the disk has some of them and some it does not name.
+    let artifact_root = root.join("artifacts-src");
+    let org_hash = sha_hex(organization.as_bytes());
+    let present = random_bytes(16);
+    let missing = random_bytes(16);
+    let purged = random_bytes(16);
+    let mut tx = owner_tx(&owner).await;
+    for (id, state) in [
+        (&present, "committed"),
+        (&missing, "committed"),
+        (&purged, "purged"),
+    ] {
+        sqlx::query("INSERT INTO tarantula.config_artifacts(id,organization_id,representation,sha256,size_bytes,state,purged_at) VALUES ($1,$2,'raw',$3,10,$4,CASE WHEN $4 = 'purged' THEN clock_timestamp() END)")
+            .bind(id)
+            .bind(&organization)
+            .bind(random_bytes(32))
+            .bind(state)
+            .execute(&mut *tx)
+            .await
+            .expect("config artifact row");
+    }
+    let event_id = random_bytes(16);
+    let payload_sha = random_bytes(32);
+    let event_key = format!("{org_hash}{}{}", hex(&event_id), hex(&payload_sha));
+    sqlx::query("INSERT INTO tarantula.agent_event_receipts(organization_id,agent_instance_id,event_id,payload_sha256,origin_boot_id,observed_at_unix_seconds,binding_revision,artifact_key,central_commit_id) VALUES ($1,$2,$3,$4,$5,1,1,$6,$7)")
+        .bind(&organization)
+        .bind(&agent)
+        .bind(&event_id)
+        .bind(&payload_sha)
+        .bind(random_bytes(16))
+        .bind(&event_key)
+        .bind(random_bytes(16))
+        .execute(&mut *tx)
+        .await
+        .expect("event receipt");
+    tx.commit().await.unwrap();
+    let blob = |id: &[u8]| format!("config/blobs/{org_hash}/{}.tab", hex(id));
+    write_file(&artifact_root, &blob(&present), b"TARCFG01-present");
+    write_file(
+        &artifact_root,
+        &blob(&purged),
+        b"TARCFG01-purged-but-still-on-disk",
+    );
+    write_file(&artifact_root, &blob(&random_bytes(16)), b"TARCFG01-stray");
+    write_file(
+        &artifact_root,
+        &format!("{event_key}.tae"),
+        b"TARTEVT1-event",
+    );
+    write_file(
+        &artifact_root,
+        &format!("{}.tae", hex(&random_bytes(80))),
+        b"TARTEVT1-stray-event",
+    );
+    // What a package must never take: a key, a PKI directory, the staging of an upload, a pending S3 queue.
+    write_file(&artifact_root, "master.key", FILE_CANARY.as_bytes());
+    write_file(
+        &artifact_root,
+        "pki/intermediate.key",
+        FILE_CANARY.as_bytes(),
+    );
+    write_file(
+        &artifact_root,
+        "config/staging/ticket.part",
+        FILE_CANARY.as_bytes(),
+    );
+    write_file(
+        &artifact_root,
+        "config-s3-pending/queue",
+        FILE_CANARY.as_bytes(),
+    );
+
+    (
+        name,
+        Source {
+            owner,
+            organization,
+            admin_login,
+            admin_id,
+            plain_login,
+            plain_id,
+            running_job: jobs[0].clone(),
+            accepted_job: jobs[1].clone(),
+            artifact_root,
+            missing_artifact: hex(&missing),
+        },
+    )
+}
+
+/// Every file under `root` with its bytes.
+fn all_files(root: &Path) -> Vec<(String, Vec<u8>)> {
+    let mut out = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                out.push((
+                    path.strip_prefix(root).unwrap().display().to_string(),
+                    fs::read(&path).unwrap(),
+                ));
+            }
+        }
+    }
+    out
+}
+
+fn contains(haystack: &[u8], needle: &str) -> bool {
+    !needle.is_empty()
+        && haystack
+            .windows(needle.len())
+            .any(|w| w == needle.as_bytes())
+}
+
+fn copy_dir(from: &Path, to: &Path) {
+    for (relative, bytes) in all_files(from) {
+        write_file(to, &relative.replace('\\', "/"), &bytes);
+    }
+}
+
+async fn job_state(database: &str, id: &str, databases: &Databases) -> (String, i64) {
+    let pool = PgPool::connect(&databases.url_as("super", database))
+        .await
+        .unwrap();
+    let row: (String, i64) =
+        sqlx::query_as("SELECT state, fencing_token FROM tarantula.jobs WHERE id = $1")
+            .bind(id)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+    pool.close().await;
+    row
+}
+
+async fn jobs_in(url: &str, organization: &str) -> i64 {
+    scalar(
+        url,
+        &format!("SELECT count(*) FROM tarantula.jobs WHERE organization_id = '{organization}'"),
+    )
+    .await
+}
+
+async fn scalar(url: &str, sql: &str) -> i64 {
+    let pool = PgPool::connect(url).await.unwrap();
+    let value: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(sql.to_owned()))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    value
+}
+
+async fn text(url: &str, sql: &str) -> String {
+    let pool = PgPool::connect(url).await.unwrap();
+    let value: String = sqlx::query_scalar(sqlx::AssertSqlSafe(sql.to_owned()))
+        .fetch_one(&pool)
+        .await
+        .unwrap();
+    pool.close().await;
+    value
+}
+
+async fn exec(url: &str, sql: &str) -> Result<(), sqlx::Error> {
+    let pool = PgPool::connect(url).await.unwrap();
+    let result = sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
+        .execute(&pool)
+        .await
+        .map(|_| ());
+    pool.close().await;
+    result
+}
+
+fn sqlstate(error: &sqlx::Error) -> String {
+    match error {
+        sqlx::Error::Database(database) => {
+            database.code().map(|c| c.to_string()).unwrap_or_default()
+        }
+        other => format!("not-a-database-error: {other}"),
+    }
+}
+
+#[tokio::test]
+async fn a_package_restores_into_another_database_held_and_nothing_secret_travels() {
+    let Some(mut databases) = Databases::open().await else {
+        return;
+    };
+    let scratch = tempfile::tempdir().unwrap();
+    let (source_name, source) = build_source(&mut databases, scratch.path()).await;
+    let super_source = databases.url_as("super", &source_name);
+
+    // The environment of the tool: the keys of the installation are PRESENT (as they are where the tool runs) and must
+    // not travel; the credential of the privileged role is the only database access.
+    let key_canaries = [
+        ("TARANTULA_TOTP_KEY", hex(&common::TOTP_KEY)),
+        ("TARANTULA_CREDENTIAL_KEY", "43".repeat(32)),
+        ("TARANTULA_ARTIFACT_KEY", "22".repeat(32)),
+        ("TARANTULA_PKI_KEY", "55".repeat(32)),
+        ("TARANTULA_PACKAGE_SIGNING_KEY", "44".repeat(32)),
+        ("TARANTULA_RECORDING_KEY", "5a".repeat(32)),
+    ];
+    let mut vars: Vec<(&str, &str)> = key_canaries.iter().map(|(n, v)| (*n, v.as_str())).collect();
+    vars.push(("TARANTULA_BACKUP_DATABASE_URL", &super_source));
+
+    // --- A role that RLS filters cannot back up: the tool fails closed and leaves no package behind.
+    let runtime_source = databases.url_as("runtime", &source_name);
+    let refused_dir = scratch.path().join("refused");
+    let refused = run(
+        &[
+            "backup",
+            "create",
+            "--out",
+            refused_dir.to_str().unwrap(),
+            "--artifacts",
+            source.artifact_root.to_str().unwrap(),
+        ],
+        &[("TARANTULA_BACKUP_DATABASE_URL", &runtime_source)],
+        scratch.path(),
+    );
+    assert_ne!(refused.code, 0, "{}", refused.all());
+    assert!(
+        !refused_dir.exists(),
+        "a failed backup leaves no half package"
+    );
+
+    // --- The package.
+    let package = scratch.path().join("package");
+    let created = run(
+        &[
+            "backup",
+            "create",
+            "--out",
+            package.to_str().unwrap(),
+            "--artifacts",
+            source.artifact_root.to_str().unwrap(),
+        ],
+        &vars,
+        scratch.path(),
+    );
+    assert_eq!(created.code, 0, "{}", created.all());
+    let report = created.json();
+    let pin = report["manifest_sha256"].as_str().unwrap().to_owned();
+    assert_eq!(
+        pin,
+        sha_hex(&fs::read(package.join(MANIFEST_FILE)).unwrap()),
+        "the printed pin is the hash of the manifest"
+    );
+    // The second `create` into the same directory is refused (never over another package).
+    let again = run(
+        &["backup", "create", "--out", package.to_str().unwrap()],
+        &vars,
+        scratch.path(),
+    );
+    assert_eq!(again.code, 4);
+    assert!(again.stderr.contains("output_exists"), "{}", again.all());
+
+    let manifest: Manifest =
+        serde_json::from_slice(&fs::read(package.join(MANIFEST_FILE)).unwrap()).unwrap();
+    assert_eq!(
+        manifest.database.latest_migration,
+        MIGRATOR.iter().map(|m| m.version).max().unwrap()
+    );
+    // Whitelist: 3 config blobs (present, purged, stray) + 2 events; the key, the PKI, the staging and the queue stay out.
+    assert_eq!(
+        manifest.artifacts.len(),
+        5,
+        "{:?}",
+        manifest
+            .artifacts
+            .iter()
+            .map(|a| &a.path)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        report["skipped_entries"], 3,
+        "master.key, pki/ and config-s3-pending/ are the entries not taken: {report}"
+    );
+
+    // --- Nothing secret in the package. The scan reads the bytes of every part AND the SQL text of the dump (the
+    // custom format is compressed, so the raw bytes would not show a plain secret).
+    let pg_restore = backup::resolve_program(None, "pg_restore").unwrap();
+    let sql = Command::new(&pg_restore)
+        .args(["--file", "-"])
+        .arg(package.join("database.dump"))
+        .output()
+        .expect("pg_restore to text");
+    assert!(sql.status.success());
+    let sql_text = sql.stdout;
+    let seed_base32 = totp_rs::Secret::new(common::SECRET.to_vec().into_boxed_slice()).to_base32();
+    let secrets: Vec<(&str, String)> = key_canaries
+        .iter()
+        .map(|(name, value)| (*name, value.clone()))
+        .chain([
+            ("the plain password", common::PASSWORD.to_owned()),
+            ("the TOTP seed (base32)", seed_base32),
+            (
+                "the file canary (a key next to the artifacts)",
+                FILE_CANARY.to_owned(),
+            ),
+        ])
+        .collect();
+    let package_files = all_files(&package);
+    for (label, secret) in &secrets {
+        for (name, bytes) in &package_files {
+            assert!(
+                !contains(bytes, secret),
+                "{label} found in package part {name}"
+            );
+        }
+        assert!(
+            !contains(&sql_text, secret),
+            "{label} found in the SQL of the dump"
+        );
+    }
+    // Positive controls: the same scan DOES find a canary planted in a file of the package and one that is real database
+    // content (the audit row of the source), so a pass above is not a scan that cannot see.
+    let planted = scratch.path().join("planted");
+    copy_dir(&package, &planted);
+    write_file(&planted, "artifacts/leak.txt", FILE_CANARY.as_bytes());
+    assert!(
+        all_files(&planted)
+            .iter()
+            .any(|(_, bytes)| contains(bytes, FILE_CANARY)),
+        "control: the byte scan finds a planted secret"
+    );
+    assert!(
+        contains(&sql_text, DB_CANARY),
+        "control: the SQL scan sees real database content"
+    );
+    assert!(
+        contains(&sql_text, "tarantula_owner"),
+        "control: and the ownership of the schema"
+    );
+    // ... and a package with that extra file is refused by `verify` (nothing unlisted travels in a package we accept).
+    let refused_extra = run(
+        &["backup", "verify", planted.to_str().unwrap()],
+        &[],
+        scratch.path(),
+    );
+    assert_eq!(refused_extra.code, 4);
+    assert_eq!(refused_extra.json()["issues"][0]["code"], "unexpected_file");
+
+    // --- Tampering is refused BEFORE a target is touched (the target below is empty and stays empty).
+    let target_name = databases.create("dst").await;
+    let target_super = databases.url_as("super", &target_name);
+    let target_runtime = databases.url_as("runtime", &target_name);
+    let restore_vars_ref = [("TARANTULA_RESTORE_DATABASE_URL", target_super.as_str())];
+    let assert_target_untouched = || async {
+        assert_eq!(
+            scalar(
+                &target_super,
+                "SELECT count(*) FROM pg_namespace WHERE nspname = 'tarantula'"
+            )
+            .await,
+            0,
+            "the target is still empty"
+        );
+    };
+    let dst_artifacts = scratch.path().join("artifacts-dst");
+
+    // 1. A dump with one byte changed.
+    let tampered = scratch.path().join("tampered");
+    copy_dir(&package, &tampered);
+    let mut dump = fs::read(tampered.join("database.dump")).unwrap();
+    let middle = dump.len() / 2;
+    dump[middle] ^= 0xff;
+    fs::write(tampered.join("database.dump"), dump).unwrap();
+    let r = run(
+        &[
+            "backup",
+            "restore",
+            tampered.to_str().unwrap(),
+            "--artifacts-to",
+            dst_artifacts.to_str().unwrap(),
+        ],
+        &restore_vars_ref,
+        scratch.path(),
+    );
+    assert_eq!(r.code, 4, "{}", r.all());
+    assert!(r.stderr.contains("part_hash_mismatch"), "{}", r.all());
+    assert_target_untouched().await;
+    assert!(!dst_artifacts.exists(), "nothing was copied either");
+
+    // 2. A part that is missing.
+    let lost = scratch.path().join("lost");
+    copy_dir(&package, &lost);
+    fs::remove_file(path_of(&lost, &manifest.artifacts[0].path)).unwrap();
+    let r = run(
+        &[
+            "backup",
+            "restore",
+            lost.to_str().unwrap(),
+            "--artifacts-to",
+            dst_artifacts.to_str().unwrap(),
+        ],
+        &restore_vars_ref,
+        scratch.path(),
+    );
+    assert!(r.stderr.contains("part_missing"), "{}", r.all());
+    assert_target_untouched().await;
+
+    // 3. A manifest rewritten together with its parts: consistent in itself, refused by the pin.
+    let rewritten = scratch.path().join("rewritten");
+    copy_dir(&package, &rewritten);
+    let mut forged = manifest.clone();
+    fs::write(rewritten.join("database.dump"), b"NOT A DUMP").unwrap();
+    forged.database.bytes = 10;
+    forged.database.sha256 = sha_hex(b"NOT A DUMP");
+    fs::write(
+        rewritten.join(MANIFEST_FILE),
+        serde_json::to_vec_pretty(&forged).unwrap(),
+    )
+    .unwrap();
+    let r = run(
+        &[
+            "backup",
+            "restore",
+            rewritten.to_str().unwrap(),
+            "--artifacts-to",
+            dst_artifacts.to_str().unwrap(),
+            "--expect-manifest-sha256",
+            &pin,
+        ],
+        &restore_vars_ref,
+        scratch.path(),
+    );
+    assert!(r.stderr.contains("manifest_pin_mismatch"), "{}", r.all());
+    assert_target_untouched().await;
+
+    // 4. A schema from the future: this binary does not know the migration the package carries.
+    let future = scratch.path().join("future");
+    copy_dir(&package, &future);
+    let mut newer = manifest.clone();
+    let next = manifest.database.latest_migration + 1000;
+    newer.database.migrations.push(backup::MigrationEntry {
+        version: next,
+        checksum: "ab".repeat(48),
+    });
+    newer.database.latest_migration = next;
+    fs::write(
+        future.join(MANIFEST_FILE),
+        serde_json::to_vec_pretty(&newer).unwrap(),
+    )
+    .unwrap();
+    let r = run(
+        &[
+            "backup",
+            "restore",
+            future.to_str().unwrap(),
+            "--artifacts-to",
+            dst_artifacts.to_str().unwrap(),
+        ],
+        &restore_vars_ref,
+        scratch.path(),
+    );
+    assert!(r.stderr.contains("schema_newer"), "{}", r.all());
+    assert_target_untouched().await;
+
+    // 5. A database that is not empty: never over a live one (the SOURCE is the live one here).
+    let r = run(
+        &[
+            "backup",
+            "restore",
+            package.to_str().unwrap(),
+            "--artifacts-to",
+            dst_artifacts.to_str().unwrap(),
+        ],
+        &[("TARANTULA_RESTORE_DATABASE_URL", &super_source)],
+        scratch.path(),
+    );
+    assert!(r.stderr.contains("target_not_empty"), "{}", r.all());
+    assert_eq!(
+        jobs_in(&super_source, &source.organization).await,
+        2,
+        "the live database was not touched"
+    );
+    assert!(!dst_artifacts.exists());
+
+    // 6. A directory that already holds something: never merged into.
+    write_file(&dst_artifacts, "keep.txt", b"mine");
+    let r = run(
+        &[
+            "backup",
+            "restore",
+            package.to_str().unwrap(),
+            "--artifacts-to",
+            dst_artifacts.to_str().unwrap(),
+        ],
+        &restore_vars_ref,
+        scratch.path(),
+    );
+    assert!(r.stderr.contains("artifact_dir_not_empty"), "{}", r.all());
+    assert_target_untouched().await;
+    assert_eq!(fs::read(dst_artifacts.join("keep.txt")).unwrap(), b"mine");
+    fs::remove_dir_all(&dst_artifacts).unwrap();
+
+    // --- The restore.
+    let restored = run(
+        &[
+            "backup",
+            "restore",
+            package.to_str().unwrap(),
+            "--artifacts-to",
+            dst_artifacts.to_str().unwrap(),
+            "--expect-manifest-sha256",
+            &pin,
+        ],
+        &restore_vars_ref,
+        scratch.path(),
+    );
+    let restored_report = restored.json();
+    // Exit 4: restored, but one row names a file the disk does not have (the verifier's finding, below).
+    assert_eq!(restored.code, 4, "{}", restored.all());
+    assert_eq!(restored_report["state"], "held");
+    assert_eq!(restored_report["backup_id"], report["backup_id"]);
+    assert_eq!(restored_report["sessions_revoked"], 1, "{restored_report}");
+    assert_eq!(restored_report["artifacts_copied"], 5);
+    assert_eq!(restored_report["pending_migrations"], 0);
+
+    // The data is the source's (the rows of the scenario), the owner is the unprivileged one (the runtime guard of
+    // `serve` accepts it), the sessions are revoked and the source still has its own live session.
+    assert_eq!(jobs_in(&target_super, &source.organization).await, 2);
+    assert_eq!(
+        scalar(
+            &target_super,
+            "SELECT count(*) FROM tarantula.sessions WHERE revoked_at IS NULL"
+        )
+        .await,
+        0
+    );
+    assert_eq!(
+        scalar(
+            &super_source,
+            "SELECT count(*) FROM tarantula.sessions WHERE revoked_at IS NULL"
+        )
+        .await,
+        1
+    );
+    assert_eq!(
+        text(&target_super, "SELECT pg_get_userbyid(relowner)::text FROM pg_class WHERE oid = 'tarantula.users'::regclass").await,
+        "tarantula_owner"
+    );
+    let target_pool = PgPoolOptions::new()
+        .max_connections(1)
+        .after_connect(|c, _| {
+            Box::pin(async move {
+                sqlx::query("SET ROLE tarantula_runtime")
+                    .execute(c)
+                    .await
+                    .map(|_| ())
+            })
+        })
+        .connect(&target_runtime)
+        .await
+        .expect("runtime pool on the restored database");
+    common::assert_runtime_login_accepted(&target_pool).await;
+    // The fence: the table came EMPTY with the package (not even a row says "held"), then the tool recorded the package.
+    assert_eq!(
+        restore_hold::read(&target_pool).await.unwrap(),
+        restore_hold::Fence::Held
+    );
+    assert_eq!(
+        text(&target_super, "SELECT state FROM tarantula.restore_hold").await,
+        "held"
+    );
+    assert_eq!(
+        text(
+            &target_super,
+            "SELECT backup_id FROM tarantula.restore_hold"
+        )
+        .await,
+        manifest.backup_id
+    );
+    assert_eq!(
+        text(&super_source, "SELECT state FROM tarantula.restore_hold").await,
+        "live",
+        "the source is untouched"
+    );
+    assert_eq!(
+        scalar(
+            &target_super,
+            "SELECT count(*) FROM tarantula.audit_events WHERE action = 'restore.held'"
+        )
+        .await,
+        1
+    );
+    // The runtime reaches the fence only through the function; the writers are closed to it and to the recovery role.
+    assert_eq!(
+        sqlstate(
+            &sqlx::query("SELECT * FROM tarantula.restore_hold")
+                .execute(&target_pool)
+                .await
+                .unwrap_err()
+        ),
+        "42501"
+    );
+    for call in [
+        "SELECT tarantula.hold_restored_database('00000000000000000000000000000000')",
+        "SELECT tarantula.release_restore_hold('x', 1, 'note')",
+    ] {
+        assert_eq!(
+            sqlstate(
+                &sqlx::query(sqlx::AssertSqlSafe(call.to_owned()))
+                    .execute(&target_pool)
+                    .await
+                    .unwrap_err()
+            ),
+            "42501",
+            "{call}"
+        );
+    }
+    // The files arrived, byte for byte, and without a key (nothing the manifest does not list).
+    for part in &manifest.artifacts {
+        let relative = part.path.strip_prefix("artifacts/").unwrap();
+        assert_eq!(
+            sha_hex(&fs::read(path_of(&dst_artifacts, relative)).unwrap()),
+            part.sha256,
+            "{relative}"
+        );
+    }
+    assert!(!dst_artifacts.join("master.key").exists());
+
+    // --- The verifier (database x files): the row without a file is MISSING; the purged blob, the stray blob and the
+    // stray event are ORPHANS; the present ones are neither.
+    let check = run(
+        &[
+            "backup",
+            "check",
+            "--restored",
+            "--artifacts",
+            dst_artifacts.to_str().unwrap(),
+        ],
+        &restore_vars_ref,
+        scratch.path(),
+    );
+    assert_eq!(check.code, 4, "{}", check.all());
+    let found = check.json();
+    assert_eq!(found["missing_total"], 1, "{found}");
+    assert_eq!(found["missing"][0]["reference"], source.missing_artifact);
+    assert_eq!(found["orphans_total"], 3, "{found}");
+    assert_eq!(
+        (
+            found["config_rows"].as_u64(),
+            found["config_files"].as_u64()
+        ),
+        (Some(2), Some(1)),
+        "{found}"
+    );
+    assert_eq!(
+        (found["event_rows"].as_u64(), found["event_files"].as_u64()),
+        (Some(1), Some(1)),
+        "{found}"
+    );
+    // The row is gone (an administrator decided): only orphans are left (exit 3), then the orphans go: clean (exit 0).
+    exec(
+        &target_super,
+        &format!(
+            "DELETE FROM tarantula.config_artifacts WHERE encode(id, 'hex') = '{}'",
+            source.missing_artifact
+        ),
+    )
+    .await
+    .unwrap();
+    let only_orphans = run(
+        &[
+            "backup",
+            "check",
+            "--restored",
+            "--artifacts",
+            dst_artifacts.to_str().unwrap(),
+        ],
+        &restore_vars_ref,
+        scratch.path(),
+    );
+    assert_eq!(only_orphans.code, 3, "{}", only_orphans.all());
+    for orphan in only_orphans.json()["orphans"].as_array().unwrap() {
+        fs::remove_file(path_of(
+            &dst_artifacts,
+            orphan["reference"].as_str().unwrap(),
+        ))
+        .unwrap();
+    }
+    let clean = run(
+        &[
+            "backup",
+            "check",
+            "--restored",
+            "--artifacts",
+            dst_artifacts.to_str().unwrap(),
+        ],
+        &restore_vars_ref,
+        scratch.path(),
+    );
+    assert_eq!(clean.code, 0, "{}", clean.all());
+
+    // --- Work is not repeated. The SERVER on the held database serves but the supervisor does not run: the job the
+    // backup knew as RUNNING (its lease is over) stays running. The control comes after the release.
+    let server_dir = tempfile::tempdir().unwrap();
+    std::thread::sleep(Duration::from_secs(3)); // the lease of the running job (2 s) is over
+    let held_server = start_server(server_dir.path(), &target_runtime);
+    std::thread::sleep(Duration::from_secs(5));
+    assert_eq!(
+        job_state(&target_name, &source.running_job, &databases).await,
+        ("running".to_owned(), 1),
+        "held: no supervisor pass"
+    );
+    let status = run(
+        &["backup", "status"],
+        &[("TARANTULA_DATABASE_URL", &target_runtime)],
+        scratch.path(),
+    );
+    assert_eq!(status.code, 0, "{}", status.all());
+    assert_eq!(status.json()["state"], "held");
+    drop(held_server);
+
+    // --- The reconciliation: the console of a global administrator.
+    let recovery = tarantula_server::runtime_guard::connect_recovery(
+        &databases.url_as("recovery", &target_name),
+        2,
+    )
+    .await
+    .expect("recovery pool");
+    let code_now = || common::totp_code(&source.admin_login, common::now());
+    let reconcile = |lines: Vec<&'static str>, login: String, password: String, code: String| {
+        let recovery = recovery.clone();
+        async move {
+            let mut terminal = Script::new(&lines, &[password.as_str(), code.as_str()]);
+            terminal.lines.push_front(login);
+            let outcome =
+                restore_hold::reconcile(&mut terminal, &recovery, &common::TOTP_KEY).await;
+            (outcome.map_err(|e| e.to_string()), terminal.printed)
+        }
+    };
+    let held = || async { text(&target_super, "SELECT state FROM tarantula.restore_hold").await };
+
+    // a. Not an interactive terminal: refused before anything is read.
+    let mut piped = Script::new(&[], &[]);
+    piped.interactive = false;
+    assert!(
+        restore_hold::reconcile(&mut piped, &recovery, &common::TOTP_KEY)
+            .await
+            .is_err()
+    );
+    // b. A wrong password, and the typed login is recorded in the denial (never the password).
+    let (outcome, _) = reconcile(
+        vec![],
+        source.admin_login.clone(),
+        "wrong password".into(),
+        code_now(),
+    )
+    .await;
+    assert!(outcome.unwrap_err().contains("inválidas"), "wrong password");
+    assert_eq!(held().await, "held");
+    // c. A plain user is not a global administrator, even with the right password and code.
+    let (outcome, _) = reconcile(
+        vec![],
+        source.plain_login.clone(),
+        common::PASSWORD.into(),
+        common::totp_code(&source.plain_login, common::now()),
+    )
+    .await;
+    assert!(outcome.is_err());
+    // d. A wrong code.
+    let (outcome, _) = reconcile(
+        vec![],
+        source.admin_login.clone(),
+        common::PASSWORD.into(),
+        "000000".into(),
+    )
+    .await;
+    assert!(outcome.unwrap_err().contains("TOTP"), "wrong code");
+    assert_eq!(held().await, "held");
+    assert_eq!(
+        scalar(&target_super, "SELECT count(*) FROM tarantula.audit_events WHERE action = 'restore.reconcile_denied' AND outcome = 'denied'").await,
+        3,
+        "three refused attempts, audited"
+    );
+    let denial_details = text(&target_super, "SELECT string_agg(details::text, ' ') FROM tarantula.audit_events WHERE action = 'restore.reconcile_denied'").await;
+    assert!(
+        !denial_details.contains(common::PASSWORD) && !denial_details.contains("wrong password"),
+        "no password in the audit"
+    );
+    // e. A job that could WRITE to equipment is still in flight: the release is refused (and nothing changes).
+    exec(
+        &target_super,
+        &format!(
+            "INSERT INTO tarantula.jobs(organization_id,kind,asset_id,authorized_until) SELECT organization_id, 'change.apply', id, clock_timestamp() + interval '1 day' FROM tarantula.assets WHERE organization_id = '{}' LIMIT 1",
+            source.organization
+        ),
+    )
+    .await
+    .unwrap();
+    let (outcome, printed) = reconcile(
+        vec![],
+        source.admin_login.clone(),
+        common::PASSWORD.into(),
+        code_now(),
+    )
+    .await;
+    assert!(
+        outcome.unwrap_err().contains("mudança"),
+        "a change job blocks"
+    );
+    assert!(
+        printed.contains("running=1"),
+        "the summary says what the backup knew: {printed}"
+    );
+    assert_eq!(held().await, "held");
+    // The database refuses it too: the preview of the console is not the only guard (a job can appear after it), and
+    // whoever holds the recovery login can call the routine directly. The step is not consumed by a refusal.
+    let direct = |actor: String, step: i64| {
+        let recovery = recovery.clone();
+        async move {
+            sqlx::query("SELECT tarantula.release_restore_hold($1, $2, 'direct call')")
+                .bind(actor)
+                .bind(step)
+                .execute(&recovery)
+                .await
+        }
+    };
+    assert_eq!(
+        sqlstate(
+            &direct(source.admin_id.clone(), 4_000_000_000)
+                .await
+                .unwrap_err()
+        ),
+        "55006",
+        "the database refuses a release over a change job"
+    );
+    assert_eq!(
+        sqlstate(
+            &direct(source.plain_id.clone(), 4_000_000_000)
+                .await
+                .unwrap_err()
+        ),
+        "42501",
+        "a user that is not a global administrator cannot release"
+    );
+    assert_eq!(held().await, "held");
+    let step_of = || async {
+        scalar(
+            &target_super,
+            &format!(
+                "SELECT last_totp_step FROM tarantula.users WHERE id = '{}'",
+                source.admin_id
+            ),
+        )
+        .await
+    };
+    assert_eq!(
+        step_of().await,
+        -1,
+        "a refused release consumes no TOTP step (a new account starts at -1)"
+    );
+    exec(
+        &target_super,
+        "UPDATE tarantula.jobs SET state = 'cancelled' WHERE kind = 'change.apply'",
+    )
+    .await
+    .unwrap();
+    // f. Everything right, but the confirmation is not typed.
+    let (outcome, _) = reconcile(
+        vec!["nao", "x"],
+        source.admin_login.clone(),
+        common::PASSWORD.into(),
+        code_now(),
+    )
+    .await;
+    assert!(outcome.unwrap_err().contains("Confirmação"));
+    assert_eq!(held().await, "held");
+    // g. The release: audited with the actor and the note, the row says who and why.
+    let (outcome, printed) = reconcile(
+        vec!["LIBERAR", "restauração do ensaio de 07-T5"],
+        source.admin_login.clone(),
+        common::PASSWORD.into(),
+        code_now(),
+    )
+    .await;
+    outcome.expect("the release");
+    assert!(printed.contains("REINICIE"), "{printed}");
+    assert_eq!(held().await, "live");
+    assert_eq!(
+        text(
+            &target_super,
+            "SELECT released_by FROM tarantula.restore_hold"
+        )
+        .await,
+        source.admin_id
+    );
+    assert_eq!(
+        text(&target_super, "SELECT details ->> 'note' FROM tarantula.audit_events WHERE action = 'restore.reconciled'").await,
+        "restauração do ensaio de 07-T5"
+    );
+    assert_eq!(
+        text(
+            &target_super,
+            "SELECT actor_user_id FROM tarantula.audit_events WHERE action = 'restore.reconciled'"
+        )
+        .await,
+        source.admin_id
+    );
+    // h. The same code again (replay) and a second release: both refused; the row is final.
+    let used = step_of().await;
+    assert!(used > 0, "the release consumed the step");
+    assert_eq!(
+        sqlstate(&direct(source.admin_id.clone(), used).await.unwrap_err()),
+        "42501",
+        "the database refuses a replayed step"
+    );
+    assert_eq!(
+        sqlstate(&direct(source.admin_id.clone(), used + 1).await.unwrap_err()),
+        "55000",
+        "and a release of a fence that is already live"
+    );
+    let (outcome, _) = reconcile(
+        vec![],
+        source.admin_login.clone(),
+        common::PASSWORD.into(),
+        code_now(),
+    )
+    .await;
+    assert!(outcome.is_err(), "the TOTP step was consumed");
+    assert_eq!(
+        sqlstate(
+            &exec(
+                &target_super,
+                "UPDATE tarantula.restore_hold SET state = 'held'"
+            )
+            .await
+            .unwrap_err()
+        ),
+        "42501",
+        "a live fence is final"
+    );
+    assert_eq!(
+        sqlstate(
+            &exec(&target_super, "DELETE FROM tarantula.restore_hold")
+                .await
+                .unwrap_err()
+        ),
+        "42501"
+    );
+    assert_eq!(
+        restore_hold::read(&target_pool).await.unwrap(),
+        restore_hold::Fence::Live
+    );
+
+    // --- After the release and a restart the supervisor runs: the job the backup knew as RUNNING becomes UNCERTAIN
+    // (a person decides), it is not handed out again, and the one that was only ACCEPTED is untouched.
+    let live_server = start_server(server_dir.path(), &target_runtime);
+    let deadline = Instant::now() + Duration::from_secs(40);
+    let mut running = job_state(&target_name, &source.running_job, &databases).await;
+    while running.0 != "uncertain" && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(500));
+        running = job_state(&target_name, &source.running_job, &databases).await;
+    }
+    assert_eq!(
+        running,
+        ("uncertain".to_owned(), 1),
+        "control: once live, the supervisor acts, and the job is not redispatched"
+    );
+    assert_eq!(
+        job_state(&target_name, &source.accepted_job, &databases).await,
+        ("accepted".to_owned(), 0)
+    );
+    drop(live_server);
+
+    // The source did not change in any of this.
+    assert_eq!(
+        job_state(&source_name, &source.running_job, &databases).await,
+        ("running".to_owned(), 1)
+    );
+    target_pool.close().await;
+    recovery.close().await;
+    source.owner.close().await;
+}
