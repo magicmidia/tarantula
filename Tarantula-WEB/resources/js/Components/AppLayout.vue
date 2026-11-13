@@ -169,11 +169,6 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
             <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path :d="item.icon" /></svg>
             <span class="nav-label">{{ item.label }}</span>
           </Link>
-          <a v-else class="nav-item" role="link" aria-disabled="true">
-            <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path :d="item.icon" /></svg>
-            <span class="nav-label">{{ item.label }}</span>
-            <span class="nav-badge">Em breve</span>
-          </a>
         </template>
       </nav>
 
@@ -248,10 +243,6 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path :d="item.icon" /></svg>
             {{ item.label }}
           </Link>
-          <a v-else class="nav-item" role="link" aria-disabled="true">
-            <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path :d="item.icon" /></svg>
-            {{ item.label }}<span class="sr-only"> (em breve)</span>
-          </a>
         </template>
       </nav>
     </div>

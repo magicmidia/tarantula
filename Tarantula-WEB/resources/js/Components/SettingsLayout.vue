@@ -3,8 +3,8 @@ import { Link, usePage } from '@inertiajs/vue3';
 import { computed, onMounted, ref } from 'vue';
 import AppLayout from './AppLayout.vue';
 
-// Navegação de seções do mockup (Geral, Retenção, Notificações, Integrações, Segurança) + Organizações e Agentes.
-// Seções sem backend ficam visíveis e desabilitadas ("Em breve"), sem formulário nem valores.
+// Navegação de seções do mockup (Geral, Retenção, Notificações, Segurança; "Integrações" virou "Exportação Git") + Organizações e Agentes.
+// Seção por organização sem organização ativa fica desabilitada com o selo "Selecione" e a dica do que fazer; seção sem tela não existe.
 type Section = 'general' | 'security' | 'organizations' | 'agents' | 'sites' | 'activity' | 'retention' | 'credential-policy' | 'git-export' | 'notifications' | 'notification-destinations' | 'terminal' | 'service-accounts'; // 06-T10: 'service-accounts'; W2: 'sites'; W3: 'activity', 'git-export'; V4: 'retention', 'credential-policy'
 const props = defineProps<{
   active: Section;
@@ -30,7 +30,6 @@ const items = computed<{ key: string; label: string; href: string | null; hint?:
   ...(props.user?.is_global_administrator ? [{ key: 'notification-destinations', label: 'Destinos de webhook', href: '/settings/notification-destinations' }] : []),
   // --- WEB-T9b: terminal remoto (Telnet, gravação e prazos; por organização) ---
   { key: 'terminal', label: 'Terminal', href: shell.value?.activeOrganizationId ? `/organizations/${encodeURIComponent(shell.value.activeOrganizationId)}/settings/terminal` : null, hint: 'Selecione uma organização para ver o terminal' },
-  { key: 'integrations', label: 'Integrações', href: null },
   { key: 'security', label: 'Segurança', href: '/settings/security' },
   // --- V4: entrega de credenciais aos AGENTs (por organização, como Sites e Retenção) ---
   { key: 'credential-policy', label: 'Entrega de credenciais', href: shell.value?.activeOrganizationId ? `/organizations/${encodeURIComponent(shell.value.activeOrganizationId)}/credential-policy` : null, hint: 'Selecione uma organização para ver a entrega de credenciais' },
@@ -52,7 +51,7 @@ const items = computed<{ key: string; label: string; href: string | null; hint?:
         <template v-for="item in items" :key="item.key">
           <Link v-if="item.href" class="settings-link" :href="item.href" :aria-current="item.key === active ? 'page' : undefined">{{ item.label }}</Link>
           <span v-else class="settings-link" aria-disabled="true" role="link" :title="item.hint">
-            {{ item.label }}<span class="nav-badge">{{ item.hint ? 'Selecione' : 'Em breve' }}</span>
+            {{ item.label }}<span class="nav-badge">Selecione</span>
           </span>
         </template>
       </nav>

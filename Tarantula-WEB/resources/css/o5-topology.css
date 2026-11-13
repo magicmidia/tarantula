@@ -20,6 +20,8 @@
 .topo-legend summary:hover { color: var(--fg); }
 .topo-legend ul { position: absolute; z-index: 12; top: calc(100% + 6px); left: 0; display: flex; width: max-content; max-width: 280px; flex-direction: column; gap: 8px; margin: 0; border: 1px solid var(--bd); border-radius: var(--r); padding: 10px 12px; background: var(--card); box-shadow: var(--sh); list-style: none; }
 .topo-legend-note { color: var(--mfg); font-size: 11px; line-height: 1.4; }
+/* 07-T13: com zoom de 200% (janela de 720 px) a legenda aberta, ancorada à esquerda, passava da janela e a página rolava na horizontal: abre para a esquerda. */
+@media (max-width: 1100px) { .topo-legend ul { right: 0; left: auto; } }
 
 .topo-kind { display: inline-flex; align-items: center; gap: 6px; border-radius: 999px; padding: 2px 8px 2px 6px; background: var(--sec); color: var(--fg); font-size: 11px; font-weight: 600; white-space: nowrap; }
 .topo-kind svg { flex: none; stroke: var(--mfg); stroke-linecap: round; }
