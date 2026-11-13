@@ -22,6 +22,7 @@ Primeira instalacao (detalhes e codigos de saida: docs/desenvolvimento/agent-ser
   4. `systemctl enable --now tarantula-agent`.
   Descoberta ICMP sem privilegio exige o grupo do usuario dentro de net.ipv4.ping_group_range (sysctl do host; o pacote nao o altera).
 
-Atualizacao: o servico e parado e NAO reiniciado pelo pacote; `systemctl start tarantula-agent`. Configuracao preservada.
+Atualizacao: o servico e parado durante a atualizacao e RELIGADO pelo pacote se estava ativo (DEC-014: o AGENT continua coletando
+e guardando no spool); se estava parado, continua parado. Configuracao preservada. Se o religamento falhar, o aviso diz como ver o motivo.
 Remocao: `remove` mantem tudo; `purge` remove so a configuracao do pacote; estado, CA, credencial e usuario so com
 TARANTULA_PURGE_DATA=yes (perde o spool pendente e a identidade). IRREVERSIVEL.

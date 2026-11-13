@@ -1,8 +1,9 @@
 #!/bin/sh
-# tarantula-server: remove NUNCA apaga dados. Purge apaga os arquivos de configuração do pacote (o dpkg faz isso) e, SÓ com
-# TARANTULA_PURGE_DATA=yes no ambiente do comando, também o estado, os segredos e o usuário:
+# tarantula-server: remove NUNCA apaga dados. Purge apaga os arquivos de configuração do pacote (o dpkg faz isso) e os links de
+# `systemctl enable` e, SÓ com TARANTULA_PURGE_DATA=yes no ambiente do comando, também o estado, os segredos e o usuário:
 #   TARANTULA_PURGE_DATA=yes apt-get purge tarantula-server        (ou: TARANTULA_PURGE_DATA=yes dpkg --purge tarantula-server)
 # Sem a variável, o purge mantém /var/lib/tarantula-server, /etc/tarantula-server/secrets e o usuário (as chaves não se recuperam).
+# Falhas do apagamento (usuário em uso, diretório com arquivos alheios) NÃO derrubam o purge: o que ficou é dito no stderr.
 set -e
 
 case "$1" in
@@ -12,18 +13,23 @@ case "$1" in
         fi
         ;;
     purge)
+        # Links criados por `systemctl enable` (o dpkg não os conhece): sem isto ficam pendurados e reativariam uma reinstalação.
+        rm -f /etc/systemd/system/*.wants/tarantula-server.service
         if [ -d /run/systemd/system ]; then
             systemctl daemon-reload || true
         fi
         dpkg-statoverride --remove /etc/tarantula-server 2>/dev/null || true
         if [ "${TARANTULA_PURGE_DATA:-}" = yes ]; then
             rm -rf /var/lib/tarantula-server /etc/tarantula-server/secrets
-            rmdir /etc/tarantula-server 2>/dev/null || true
-            if getent passwd tarantula-server >/dev/null; then
-                userdel tarantula-server 2>/dev/null || true
+            if ! rmdir /etc/tarantula-server 2>/dev/null && [ -d /etc/tarantula-server ]; then
+                echo "tarantula-server: /etc/tarantula-server MANTIDO (tem arquivos que não são do pacote)." >&2
             fi
-            if getent group tarantula-server >/dev/null; then
-                groupdel tarantula-server 2>/dev/null || true
+            if getent passwd tarantula-server >/dev/null && ! userdel tarantula-server 2>/dev/null; then
+                echo "tarantula-server: o usuário não foi removido (processo ativo?); ele e o grupo ficam. Remova-os à mão." >&2
+            fi
+            # Grupo órfão (o usuário já se foi, o grupo não): sai; se ainda for o grupo primário de alguém, fica.
+            if ! getent passwd tarantula-server >/dev/null && getent group tarantula-server >/dev/null; then
+                groupdel tarantula-server 2>/dev/null || echo "tarantula-server: o grupo não foi removido; remova-o à mão." >&2
             fi
         else
             echo "tarantula-server: purge sem TARANTULA_PURGE_DATA=yes: MANTIDOS /var/lib/tarantula-server," >&2

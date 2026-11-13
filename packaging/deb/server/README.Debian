@@ -19,16 +19,20 @@ Primeira instalacao
   2. Segredos em /etc/tarantula-server/secrets (root:tarantula-server, 0640): database_url, totp_key e os opcionais.
        head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > /etc/tarantula-server/secrets/totp_key   # 64 hex
   3. Lista de senhas bloqueadas assinada (do release) e a chave publica dela, em server.env.
-  4. `tarantula-server config check` (com o ambiente do servico) deve sair 0; depois, UMA vez:
-       TARANTULA_MIGRATION_DATABASE_URL=postgres://dono:SENHA@host/banco tarantula-server migrate
-     (credencial do DONO do schema: o servico nunca a recebe; o pacote nao roda a migracao).
+  4. `tarantula-server config check` (com o ambiente do servico) deve sair 0; depois, UMA vez, com a credencial do DONO do schema
+     num ARQUIVO (a URL com senha NUNCA vai na linha de comando: apareceria em `ps` e no historico do shell):
+       install -m 0600 -o root -g root /dev/null /etc/tarantula-server/secrets/migration_database_url
+       (edite o arquivo: postgres://dono:SENHA@host/banco; 0600 root:root, o grupo do servico nao o le)
+       TARANTULA_SECRET_ENV=TARANTULA_MIGRATION_DATABASE_URL TARANTULA_MIGRATION_DATABASE_URL_FILE=/etc/tarantula-server/secrets/migration_database_url /usr/lib/tarantula-server/entrypoint.sh /usr/bin/tarantula-server migrate
+     (o servico nunca recebe essa credencial; o pacote nao roda a migracao).
   5. `tarantula-server bootstrap` (terminal interativo; precisa do mesmo ambiente do servico: nao exercitado neste pacote) e
      `systemctl enable --now tarantula-server`.
 
 Atualizacao (apt/dpkg)
   O servico e PARADO durante a atualizacao e NAO e reiniciado pelo pacote (um binario novo contra banco antigo falha).
-  Depois: `systemctl stop tarantula-server` (ja parado), `tarantula-server migrate` se houver migracoes novas,
+  Depois: `tarantula-server migrate` se houver migracoes novas (o comando do passo 4, com o arquivo da credencial do dono),
   `systemctl start tarantula-server`. Alteracoes suas em server.env sao preservadas.
+  (O AGENT, ao contrario, e religado pelo pacote se estava ativo antes da atualizacao: ele continua coletando offline, DEC-014.)
 
 Remocao
   `apt remove` / `dpkg -r`: remove binarios e unidade; mantem configuracao, segredos, dados e usuario.

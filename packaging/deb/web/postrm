@@ -1,18 +1,37 @@
 #!/bin/sh
-# tarantula-web: remove NUNCA apaga o estado local. Purge apaga a configuração do pacote; o estado (SQLite, storage, logs) só com
-# TARANTULA_PURGE_DATA=yes. (A autoridade de sessão é o SERVER: apagar este estado só desloga os usuários.)
+# tarantula-web: remove NUNCA apaga o estado local. Purge apaga a configuração do pacote e os links de `systemctl enable`; o estado
+# (SQLite, storage, logs) e o usuário só com TARANTULA_PURGE_DATA=yes. (A autoridade de sessão é o SERVER: apagar este estado só desloga
+# os usuários.) Falhas do apagamento (usuário em uso, diretório com arquivos alheios) NÃO derrubam o purge.
 set -e
 
 case "$1" in
-    remove) ;;
+    remove)
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload || true
+        fi
+        ;;
     purge)
+        # Links criados por `systemctl enable` (o dpkg não os conhece): sem isto ficam pendurados e reativariam uma reinstalação.
+        rm -f /etc/systemd/system/*.wants/tarantula-web.service
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload || true
+        fi
         dpkg-statoverride --remove /etc/tarantula-web/web.env 2>/dev/null || true
         if [ "${TARANTULA_PURGE_DATA:-}" = yes ]; then
             rm -rf /var/lib/tarantula-web
-            rmdir /etc/tarantula-web 2>/dev/null || true
+            if ! rmdir /etc/tarantula-web 2>/dev/null && [ -d /etc/tarantula-web ]; then
+                echo "tarantula-web: /etc/tarantula-web MANTIDO (tem arquivos que não são do pacote)." >&2
+            fi
+            if getent passwd tarantula-web >/dev/null && ! userdel tarantula-web 2>/dev/null; then
+                echo "tarantula-web: o usuário não foi removido (processo ativo?); ele e o grupo ficam. Remova-os à mão." >&2
+            fi
+            # Grupo órfão (o usuário já se foi, o grupo não): sai; se ainda for o grupo primário de alguém, fica.
+            if ! getent passwd tarantula-web >/dev/null && getent group tarantula-web >/dev/null; then
+                groupdel tarantula-web 2>/dev/null || echo "tarantula-web: o grupo não foi removido; remova-o à mão." >&2
+            fi
         else
-            echo "tarantula-web: purge sem TARANTULA_PURGE_DATA=yes: MANTIDO /var/lib/tarantula-web." >&2
-            echo "  Para apagá-lo: TARANTULA_PURGE_DATA=yes dpkg --purge tarantula-web" >&2
+            echo "tarantula-web: purge sem TARANTULA_PURGE_DATA=yes: MANTIDOS /var/lib/tarantula-web e o usuário tarantula-web." >&2
+            echo "  Para apagá-los: TARANTULA_PURGE_DATA=yes dpkg --purge tarantula-web" >&2
         fi
         ;;
     upgrade | failed-upgrade | abort-install | abort-upgrade | disappear) ;;

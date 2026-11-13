@@ -1,0 +1,43 @@
+[Unit]
+Description=Tarantula WEB: pool PHP-FPM proprio (sem assinatura; nao distribuir)
+Documentation=file:///usr/share/doc/tarantula-web/copyright
+After=network.target
+# Sem o arquivo de configuração (APP_KEY, APP_URL) o pool nem tenta subir.
+ConditionPathExists=/etc/tarantula-web/web.env
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+# O mestre roda como root só para trocar para o usuário do pool e dar o soquete ao nginx (www-data); os workers rodam como tarantula-web.
+RuntimeDirectory=tarantula-web
+RuntimeDirectoryMode=0755
+ExecStart=/usr/lib/tarantula-web/php-fpm-run
+ExecReload=/bin/kill -USR2 $MAINPID
+KillMode=mixed
+KillSignal=SIGQUIT
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=5
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/tarantula-web
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+RemoveIPC=yes
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

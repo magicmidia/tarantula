@@ -1,2 +1,3 @@
 /etc/tarantula-web/web.env
+/etc/tarantula-web/php-fpm.conf
 /etc/nginx/sites-available/tarantula-web

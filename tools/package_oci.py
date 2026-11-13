@@ -111,13 +111,14 @@ def static_checks(report: Report, image: str, label: str, volumes: set[str]) -> 
     try:
         (planted / "Containerfile").write_text(
             f"FROM {image}\nUSER 0\nRUN echo '{CANARY}' > /srv-canary.txt && printf 'APP_KEY=x\\n' > /.env && "
-            "printf -- '-----BEGIN PRIVATE KEY-----\\nQUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg5\\n-----END PRIVATE KEY-----\\n' > /srv-key.txt\n",
+            "printf -- '-----BEGIN PRIVATE KEY-----\\nQUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg5\\n-----END PRIVATE KEY-----\\n' > /srv-key.txt && "
+            "printf 'APP_KEY=base64:QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg5\\n' > /srv-appkey.txt\n",
             encoding="utf-8")
         podman("build", "--pull=never", "-t", canary_image, str(planted))
         hits = C.scan_tar(export_fs(canary_image, PREFIX + "scan2"), [CANARY])
-        report.check(f"{label}: controle positivo (a varredura acha o segredo, o .env e a chave PEM plantados)",
+        report.check(f"{label}: controle positivo (a varredura acha o segredo, o .env, a chave PEM e a APP_KEY base64: plantados)",
                      any("srv-canary" in x for x in hits) and any(x.endswith(":.env") for x in hits)
-                     and any("srv-key" in x for x in hits), "; ".join(hits))
+                     and any("srv-key" in x for x in hits) and any("srv-appkey" in x for x in hits), "; ".join(hits))
     finally:
         podman("rmi", "-f", canary_image, check=False)
         shutil.rmtree(planted, ignore_errors=True)
@@ -227,6 +228,18 @@ def verify_server(report: Report) -> None:
                       SERVER_IMAGE, "true", check=False)
         report.check("entrypoint falha fechado (NOME e NOME_FILE juntos = 64; arquivo ausente = 64)",
                      both.returncode == 64 and gone.returncode == 64, f"{both.returncode}/{gone.returncode}")
+        # D2: o nome de TARANTULA_SECRET_ENV entra num `eval`. Sem validação, este nome faria o entrypoint sair com 7 (injeção); com ela, 64.
+        def entry(*envs: str, mounts: tuple = (), command: tuple = ("true",)) -> int:
+            args = [x for e in envs for x in ("-e", e)]
+            return podman("run", "--rm", "--pod", pod, "--pull=never", *mounts, *args, SERVER_IMAGE, *command, check=False).returncode
+        injected = entry("TARANTULA_SECRET_ENV=X};exit${IFS}7;:${Y")
+        globbed = entry("TARANTULA_SECRET_ENV=*")
+        empty = entry("TARANTULA_SECRET_ENV=TARANTULA_TOTP_KEY", "TARANTULA_TOTP_KEY_FILE=")
+        good = entry("TARANTULA_SECRET_ENV=TARANTULA_TOTP_KEY", "TARANTULA_TOTP_KEY_FILE=/run/secrets/totp_key", mounts=tuple(sd_mount),
+                     command=("sh", "-c", 'test -n "$TARANTULA_TOTP_KEY" && test -z "${TARANTULA_TOTP_KEY_FILE:-}"'))
+        report.check("entrypoint: nome inválido em TARANTULA_SECRET_ENV (injeção por eval, curinga) e NOME_FILE definido mas vazio saem 64; "
+                     "controle positivo: NOME_FILE válido entrega o valor", (injected, globbed, empty, good) == (64, 64, 64, 0),
+                     f"injeção={injected} curinga={globbed} vazio={empty} válido={good}")
         podman("run", "-d", "--pod", pod, "--name", srv, "--pull=never", *HARDENING, *sd_mount, *blocklist, *server_env,
                "-v", f"{volumes['art']}:/var/lib/tarantula/artifacts", "-v", f"{volumes['data']}:/var/lib/tarantula/data", SERVER_IMAGE)
         healthy = False
@@ -270,8 +283,62 @@ def verify_server(report: Report) -> None:
         shutil.rmtree(work, ignore_errors=True)
 
 
+def verify_web_context(report: Report) -> None:
+    """D1: o contexto de build da WEB parte do que o Git rastreia (allowlist), e a varredura de APP_KEY (`base64:`) e de URL com senha
+    tem controle positivo. Hermético: um repositório Git temporário, nada do repositório real é alterado."""
+    import subprocess
+    real = C.web_context(WORK / "ctx-web-verify")  # sai com erro se a varredura achar segredo
+    tracked = {p.relative_to(ROOT / "Tarantula-WEB").as_posix() for p in C.tracked_files(ROOT, "Tarantula-WEB")}
+    built = {p.relative_to(real / "web").as_posix() for p in (real / "web").rglob("*") if p.is_file()}
+    report.check(f"WEB: o contexto real ({len(built)} arquivos) só tem arquivos rastreados pelo Git, sem .env nem testes, e a varredura está limpa",
+                 bool(built) and built <= tracked and not any(n.startswith(".env") or n.startswith("tests/") for n in built), str(sorted(built - tracked)[:5]))
+    tmp = Path(tempfile.mkdtemp(prefix="pkg-ctx-"))
+    try:
+        web = tmp / "Tarantula-WEB"
+        web.mkdir()
+        subprocess.run(["git", "-C", str(tmp), "init", "-q"], check=True)
+        (web / "app.php").write_text("<?php // rastreado, limpo\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(tmp), "add", "Tarantula-WEB/app.php"], check=True)
+        # Soltos (não rastreados): não podem entrar. O primeiro é inocente para a varredura (só a lista do Git o barra); os outros dois ela
+        # acharia (nota com senha, banco local), então se a lista falhar a varredura ainda os pega: camadas separadas.
+        (web / "rascunho.txt").write_text("nota solta, sem segredo\n", encoding="utf-8")
+        loose = ("rascunho.txt", "notas-soltas.txt", "local.sqlite")
+
+        def built() -> set[str] | str:
+            try:
+                return {p.name for p in (C.web_context(tmp / "ctx", repo=tmp) / "web").rglob("*") if p.is_file()}
+            except SystemExit as stop:  # o solto entrou no contexto e a varredura o achou: falha da verificação, não queda do script
+                return str(stop)[:300]
+        first = built()
+        (web / "notas-soltas.txt").write_text("DB_URL=postgres://admin:hunter2@db.example.test/app\n", encoding="utf-8")
+        (web / "local.sqlite").write_bytes(b"SQLite format 3\0")
+        second = built()
+        report.check("WEB: arquivo solto que o Git não rastreia (rascunho; depois nota com senha e banco local) NÃO entra no contexto; o rastreado entra (controle positivo)",
+                     isinstance(first, set) and isinstance(second, set) and "app.php" in first and "app.php" in second
+                     and not (set(loose) & first) and not (set(loose) & second), f"{first} | {second}")
+
+        def leaks(name: str, content: str) -> bool:
+            (web / name).write_text(content, encoding="utf-8")
+            subprocess.run(["git", "-C", str(tmp), "add", f"Tarantula-WEB/{name}"], check=True)
+            try:
+                C.web_context(tmp / "ctx2", repo=tmp)
+                return False
+            except SystemExit as stop:
+                return name in str(stop)
+            finally:  # um arquivo por vez: o seguinte não pode ser acusado por causa do anterior
+                subprocess.run(["git", "-C", str(tmp), "rm", "-q", "--cached", f"Tarantula-WEB/{name}"], check=True)
+                (web / name).unlink()
+        report.check("WEB: a varredura do contexto acha APP_KEY base64: e URL com senha em arquivo rastreado (controle positivo), e não acusa o que é só nome",
+                     leaks("a.txt", "APP_KEY=base64:QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVowMTIzNDU2Nzg5\n")
+                     and leaks("b.txt", "BANCO=postgres://tarantula_app:s3nha-forte@127.0.0.1:5432/t\n")
+                     and not leaks("c.txt", "APP_KEY=\nBANCO=postgres://usuario:${SENHA}@host/db\nSERVER=http://127.0.0.1:8080\n"))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def verify_web(report: Report) -> None:
     static_checks(report, WEB_IMAGE, "WEB", {"/var/lib/tarantula-web"})
+    verify_web_context(report)
     with tarfile.open(fileobj=io.BytesIO(export_fs(WEB_IMAGE, PREFIX + "webfs"))) as archive:
         names = [m.name for m in archive if m.isfile() or m.isdir()]
     report.check("WEB: sem pacotes de desenvolvimento nem testes na imagem (phpunit, pint, tests/)",
@@ -351,8 +418,51 @@ def static_compose(report: Report) -> None:
               and not re.match(r"\s+[A-Z_]+_(FILE|PATH):", line) and "${" not in line and "/run/secrets/" not in line]
     report.check("compose: nenhum segredo embutido (só NOME_FILE, secrets por arquivo e ${VAR})", not inline, "; ".join(inline))
     report.check("compose: WEB e NATS dividem o espaço de rede do SERVER (loopback)", compose.count('network_mode: "service:server"') >= 2)
-    report.check("compose: o PostgreSQL só está na rede interna", re.search(r"postgres:.*?networks: \[backend\]", compose, re.S) is not None
-                 and "internal: true" in compose)
+    # O que de fato alcança o PostgreSQL: quem está na rede dele, e quem usa o espaço de rede de um serviço que está (WEB e NATS herdam as
+    # redes do SERVER). Não é "só do SERVER": é dívida de desenho documentada; o conjunto esperado muda se alguém mexer na topologia.
+    reach = compose_reach(compose)
+    can_reach_pg = sorted(name for name, nets in reach.items() if nets & reach.get("postgres", set()))
+    report.check("compose: o PostgreSQL só está na rede interna `backend` (internal: true), sem `edge`",
+                 reach.get("postgres") == {"backend"} and "internal: true" in compose, str(reach.get("postgres")))
+    report.check("compose: alcançam o PostgreSQL migrate, nats, postgres, server e web (WEB e NATS herdam as redes do SERVER: dívida de desenho)",
+                 can_reach_pg == ["migrate", "nats", "postgres", "server", "web"], str(can_reach_pg))
+    secrets_of = compose_secrets(compose)
+    db_secret = re.compile(r"database_url|migration_database_url|db_|pg_admin")
+    report.check("compose: o que protege o banco é a credencial: WEB e NATS não montam nenhum segredo do banco (e o SERVER monta database_url: controle positivo)",
+                 not any(db_secret.search(x) for svc in ("web", "nats") for x in secrets_of.get(svc, [])) and "database_url" in secrets_of.get("server", []),
+                 str({k: v for k, v in secrets_of.items() if k in ("web", "nats", "server")}))
+
+
+def compose_services(compose: str) -> dict[str, str]:
+    """Texto de cada serviço do compose.yaml (bloco entre `services:` e o `networks:` de topo)."""
+    body = compose.split("\nservices:\n", 1)[1].split("\nnetworks:\n", 1)[0]
+    return {m.group(1): m.group(2) for m in re.finditer(r"^  ([a-z]+):\n((?:(?:    .*)?\n)*)", body, re.M)}
+
+
+def compose_reach(compose: str) -> dict[str, set[str]]:
+    """Serviço -> redes a que ele de fato pertence: as próprias, ou as do serviço cujo espaço de rede usa (`network_mode: service:X`)."""
+    services = compose_services(compose)
+
+    def own(block: str) -> set[str]:
+        found = re.search(r"^    networks: \[([^\]]*)\]", block, re.M)
+        return set(re.findall(r"\w+", found.group(1))) if found else set()
+
+    reach = {}
+    for name, block in services.items():
+        shared = re.search(r'^    network_mode: "service:(\w+)"', block, re.M)
+        reach[name] = own(services[shared.group(1)]) if shared else own(block)
+    return reach
+
+
+def compose_secrets(compose: str) -> dict[str, list[str]]:
+    """Serviço -> nomes dos segredos que ele monta (`secrets: [a, b]` ou lista com `- a` / `- source: a`)."""
+    result = {}
+    for name, block in compose_services(compose).items():
+        inline = re.search(r"^    secrets: \[([^\]]*)\]", block, re.M)
+        listed = re.search(r"^    secrets:\n((?:      .*\n)+)", block, re.M)
+        text_ = inline.group(1) if inline else (listed.group(1) if listed else "")
+        result[name] = [x for x in re.findall(r"[a-z_]+", re.sub(r"source:|target:\s*\S+", " ", text_)) if x not in ("source", "target")]
+    return result
 
 
 def clean() -> None:
@@ -363,7 +473,10 @@ def clean() -> None:
                 podman(*remove, name, check=False)
     for image in (SERVER_IMAGE, WEB_IMAGE, WEB_APP_IMAGE, BUILDER_IMAGE, f"localhost/{PREFIX}canary:1"):
         podman("rmi", "-f", image, check=False)
-    podman("volume", "rm", "-f", "tarantula-release-target", check=False)
+    # O cache de compilação do estágio `builder` (`--mount=type=cache,id=tarantula-release-target`) NÃO é um volume do Podman (o `volume rm`
+    # que havia aqui era um no-op): fica em `/var/tmp/buildah-cache-<uid>/<hash>` (dentro da máquina Podman no Windows/macOS), e nenhum
+    # comando do `podman` o apaga. É de propósito: guarda a compilação incremental e é compartilhado entre trilhas. Para liberar o disco:
+    # `podman machine ssh 'rm -rf /var/tmp/buildah-cache-$(id -u)'` (ou o mesmo `rm` no Linux), com nenhum build em curso.
     shutil.rmtree(WORK, ignore_errors=True)
 
 

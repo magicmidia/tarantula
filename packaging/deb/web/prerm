@@ -1,0 +1,18 @@
+#!/bin/sh
+# tarantula-web: para o pool PHP-FPM próprio ao remover (na atualização o postinst o reinicia). Nada é apagado aqui.
+set -e
+
+case "$1" in
+    remove | deconfigure)
+        if [ -d /run/systemd/system ] && systemctl is-active --quiet tarantula-web.service; then
+            systemctl stop tarantula-web.service
+        fi
+        ;;
+    upgrade | failed-upgrade) ;;
+    *)
+        echo "prerm chamado com argumento desconhecido: $1" >&2
+        exit 1
+        ;;
+esac
+
+exit 0

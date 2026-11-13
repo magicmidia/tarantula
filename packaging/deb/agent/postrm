@@ -1,6 +1,7 @@
 #!/bin/sh
 # tarantula-agent: remove NUNCA apaga o estado (identidade selada e spool com resultados ainda NÃO sincronizados: DEC-025). Purge apaga a
-# configuração do pacote; o estado e o usuário só com TARANTULA_PURGE_DATA=yes (perde o spool pendente e a identidade: nova inscrição).
+# configuração do pacote e os links de `systemctl enable`; o estado e o usuário só com TARANTULA_PURGE_DATA=yes (perde o spool pendente
+# e a identidade: nova inscrição). Falhas do apagamento (usuário em uso, diretório com arquivos alheios) NÃO derrubam o purge.
 set -e
 
 case "$1" in
@@ -10,16 +11,19 @@ case "$1" in
         fi
         ;;
     purge)
+        # Links criados por `systemctl enable` (o dpkg não os conhece): sem isto ficam pendurados e reativariam uma reinstalação.
+        rm -f /etc/systemd/system/*.wants/tarantula-agent.service
         if [ -d /run/systemd/system ]; then
             systemctl daemon-reload || true
         fi
         if [ "${TARANTULA_PURGE_DATA:-}" = yes ]; then
             rm -rf /var/lib/tarantula-agent /etc/tarantula-agent
-            if getent passwd tarantula-agent >/dev/null; then
-                userdel tarantula-agent 2>/dev/null || true
+            if getent passwd tarantula-agent >/dev/null && ! userdel tarantula-agent 2>/dev/null; then
+                echo "tarantula-agent: o usuário não foi removido (processo ativo?); ele e o grupo ficam. Remova-os à mão." >&2
             fi
-            if getent group tarantula-agent >/dev/null; then
-                groupdel tarantula-agent 2>/dev/null || true
+            # Grupo órfão (o usuário já se foi, o grupo não): sai; se ainda for o grupo primário de alguém, fica.
+            if ! getent passwd tarantula-agent >/dev/null && getent group tarantula-agent >/dev/null; then
+                groupdel tarantula-agent 2>/dev/null || echo "tarantula-agent: o grupo não foi removido; remova-o à mão." >&2
             fi
         else
             echo "tarantula-agent: purge sem TARANTULA_PURGE_DATA=yes: MANTIDOS /var/lib/tarantula-agent (spool pendente!)," >&2
