@@ -141,9 +141,10 @@ test('B5: sequência partida entre dois pedaços ou de forma estranha não passa
   term.dispose();
 });
 
-test('B5: o componente do emulador passa TODA saída por stripMouseModes antes de term.write (inclusive a que espera o emulador abrir)', () => {
+test('B5: o componente do emulador passa TODA saída pelo filtro de bytes (stripMouseModes e a conversão de cor) antes de term.write (inclusive a que espera o emulador abrir)', () => {
   const source = readFileSync(new URL('../../resources/js/Components/Terminal.vue', import.meta.url), 'utf8');
-  assert.match(source, /const data = stripMouseModes\(bytes\)/);
+  assert.match(source, /const data = filter\(bytes\)/);
+  assert.match(source, /createOutputFilter\(\)/);
   assert.match(source, /term\.write\(data, consumed\)/);
   assert.match(source, /waiting\.push\(\[data, consumed\]\)/);
   assert.doesNotMatch(source, /term\.write\(bytes, consumed\)/);
