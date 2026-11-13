@@ -166,3 +166,17 @@ tarantula organizations update --organization MINHA-ORG --if-match 2 --set statu
 | Banco restaurado e **retido** | SERVER sem canal de AGENT | reconcilie e reinicie ([backup-restauracao.md](backup-restauracao.md)) |
 
 **Risco:** forçar o reenvio apagando o spool perde resultados ainda não aceitos (DEC-025). **NÃO faça:** apagar o spool ou o `state_dir`; copiar o `state_dir` entre máquinas; rodar `init` de novo (ele **recusa** substituir o segredo mestre e `enroll` com identidade instalada sai com 9).
+
+## Terminal remoto recusado ou sem abrir
+
+**Sintoma:** a aba Terminal do dispositivo fica em erro ao conectar. O terminal é só leitura e só pela WEB (DEC-132, DEC-137); aqui só cabe a camada de rede, o resto (grant, AGENT offline, credencial) a tela mostra como estado "indisponível" com o motivo.
+
+| Resposta no aperto | Causa | Ação |
+|---|---|---|
+| `403 origin_not_allowed` | a URL pública da **instância** (banco) não existe ou não é a origem que o navegador usa (esquema, host, porta), ou o proxy TLS reescreveu o `Origin` | `tarantula instance get`; acerte com `tarantula instance set --if-match <revisão> --set public_url=...` (ou Configurações > Geral); confirme no proxy que o `Origin` passa intacto. A mudança vale em até 30 s. `TARANTULA_PUBLIC_URL` **não** resolve isto |
+| `404`/`405` da WEB, ou o navegador não completa o aperto | o proxy não encaminha `/api/v1/terminal/ws` ao SERVER com `Upgrade`/`Connection` (o nginx do pacote já o faz; o proxy TLS da frente pode não fazer) | confira o bloco do nginx da WEB e o proxy da frente ([instalacao.md](instalacao.md#proxy-tls-da-web)) |
+| `400 invalid_websocket_handshake` | versão diferente de 13 ou sem o subprotocolo `tarantula.terminal.v1`: um proxy que remove `Sec-WebSocket-Protocol` | passe os cabeçalhos do aperto sem alteração |
+| `429 terminal_limit_reached` | 64 conexões que ainda não disseram `hello` | aguarde; quem não se autentica é fechado no prazo |
+| conexão cai após cerca de 60 s sem tráfego | o tempo de leitura do proxy da frente (o padrão de muitos é 60 s) é menor que o tempo ocioso da organização | use 660 s ou mais |
+
+**Risco:** abrir o `Origin` (aceitar qualquer origem) para "fazer funcionar" desfaz a proteção contra página de terceiros usando a sessão do operador. **NÃO faça:** reescrever o `Origin` no proxy; colocar o ticket na URL; encaminhar ao SERVER outro caminho além de `/api/v1/terminal/ws`. **Não provado:** esta tabela contra um proxy TLS real (só o nginx do pacote, em `nginx -t`).

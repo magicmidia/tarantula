@@ -46,5 +46,5 @@ O verificador **não** executa os comandos: ele prova que o executável, o subco
 - **SERVER e AGENT**: funcionais nas fatias descritas em `docs/STATUS-IMPLEMENTACAO.md`; empacotados em `.deb` e imagem, provados em contêiner.
 - **WEB**: Laravel/Inertia/Vue, adaptador do SERVER (autoridade única); `.deb` só no Ubuntu 26.04, imagem OCI nos demais.
 - **Windows**: AGENT em primeiro plano, **sem serviço nem `.msi`** (EULA do WiX pendente, DEC-133).
-- **Terminal remoto pela WEB**: contrato e relé prontos; **camada de WebSocket real desligada** até o relatório P-01 ser aprovado ([operacao.md](operacao.md#terminal-remoto)).
+- **Terminal remoto pela WEB**: **somente leitura** na v1 (DEC-137); WebSocket compilado e provado no arame (SERVER real + AGENT falso) e no navegador (SERVER falso), **nunca ligados juntos** com SERVER, AGENT e navegador reais; exige a URL pública da instância configurada e o proxy do WebSocket ([operacao.md](operacao.md#terminal-remoto)).
 - **Escala**: milhares de ativos são requisito (DEC-015), mas **não há capacidade medida válida**; a medição disponível achou um gargalo que o produto ainda não corrigiu ([seguranca-e-limites.md](seguranca-e-limites.md)).

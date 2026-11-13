@@ -14,7 +14,7 @@ A chave que assina a escrita **é** a `TARANTULA_PACKAGE_SIGNING_KEY` (64 hexade
 
 ### O que `Writable` decide
 
-`changes::writable_by_model`: a ação é gravável quando o **modelo assinado** diz como uma recusa aparece (`error_patterns`) e onde cada comando termina (`prompt`), em transporte de sessão de texto (`Action::is_writable`, a mesma regra que o AGENT reconfere no modelo assinado). Modelo que não declara isso segue somente leitura (`action_not_writable`), e transporte sem escrita, `transport_not_writable`. Estado em 13/11/2026: nenhum modelo do catálogo (`Tarantula-SERVER/models/catalog`) declara `error_patterns`, então **em produção nada passa a ser gravável só por esta ligação**; abrir a escrita de um fabricante exige o modelo com a declaração e a prova em simulador da persona dele (`docs/operacao/autoria-de-modelos.md`), uma tarefa de modelo, não de código. Isso é o "provada em simulador" do critério: a ligação não relaxa nenhum predicado de segurança, só deixa de fechar por omissão o que um modelo declarado e provado pede.
+`changes::writable_by_model`: a ação é gravável quando o **modelo assinado** (assinado **no pacote de operação pelo SERVER**, com a `TARANTULA_PACKAGE_SIGNING_KEY`, sob rótulo de domínio próprio; **não** pelo fabricante do equipamento: a assinatura prova que o pacote veio deste SERVER, não que o modelo é do fabricante) diz como uma recusa aparece (`error_patterns`) e onde cada comando termina (`prompt`), em transporte de sessão de texto (`Action::is_writable`, a mesma regra que o AGENT reconfere no modelo assinado). Os modelos pertencem à **instalação inteira** (registro único, publicado pelo console `tarantula-server models publish`; não há modelo por organização): abrir a escrita de um modelo vale para todas as organizações que o usam, e cada ação continua exigindo o grant, o escopo e a validade da organização. Modelo que não declara isso segue somente leitura (`action_not_writable`), e transporte sem escrita, `transport_not_writable`. Estado em 13/11/2026: nenhum modelo do catálogo (`Tarantula-SERVER/models/catalog`) declara `error_patterns`, então **em produção nada passa a ser gravável só por esta ligação**; abrir a escrita de um fabricante exige o modelo com a declaração e a prova em simulador da persona dele (`docs/operacao/autoria-de-modelos.md`), uma tarefa de modelo, não de código. Isso é o "provada em simulador" do critério: a ligação não relaxa nenhum predicado de segurança, só deixa de fechar por omissão o que um modelo declarado e provado pede.
 
 ### Terminal: leitura apenas (limite desta tarefa)
 
@@ -32,8 +32,8 @@ Não prova: execução contra a persona SSH/Telnet do laboratório (esta trilha 
 
 ### Dívidas
 
-- O comentário de módulo de `write_authorizations.rs` ("Production does not issue until ... is wired") ficou desatualizado; fora da propriedade desta trilha.
-- `docs/operacao/variaveis.json` descreve a chave só como "pacotes e agendas"; acrescentar "e autorizações de escrita/terminal" (a ausência recusa a escrita) quando a trilha de documentação passar.
+- ~~O comentário de módulo de `write_authorizations.rs` ("Production does not issue until ... is wired") ficou desatualizado.~~ **Corrigido pela trilha TERMDOC (13/11/2026):** o comentário agora diz que a produção emite com a chave configurada.
+- ~~`docs/operacao/variaveis.json` descrevia a chave só como "pacotes e agendas".~~ **Corrigido pela trilha TERMDOC (13/11/2026):** a descrição inclui as autorizações de escrita e de terminal e o efeito da ausência (`503 terminal_unavailable`, nada gravável).
 
 ### Implementação (13/11/2026)
 

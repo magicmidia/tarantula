@@ -125,6 +125,7 @@ access_log /var/log/nginx/access.log sem_query;
 ```
 
   Apache: `LogFormat` com `%U` (nunca `%r` nem `%q`); HAProxy: `%HP` em vez de `%r`/`%HU`; balanceadores de nuvem: desligar o registro da URL completa.
+- **Terminal remoto (WebSocket, 07-T17).** O nginx da WEB (o do `.deb` e o da imagem) já encaminha **somente** `/api/v1/terminal/ws` ao SERVER (`127.0.0.1:8080`, loopback: no OCI a WEB divide o espaço de rede do SERVER). O **seu proxy TLS da frente** tem de repassar `Upgrade` e `Connection: upgrade` desse caminho, manter o tempo de leitura acima de 660 s e **não reescrever o `Origin`** (o que o navegador envia tem de chegar ao SERVER como está): o SERVER recusa um `Origin` que não seja a URL pública da instância (`403 origin_not_allowed`). Se mudou `TARANTULA_SERVER_BIND`, ajuste a porta do `proxy_pass` no nginx. Provado só em sintaxe (`nginx -t`), não com tráfego. Passo obrigatório depois do `bootstrap`: [URL pública da instância](#url-pública-da-instância-terminal-remoto).
 
 ## Imagem OCI (compose)
 
@@ -140,7 +141,7 @@ cp env.example .env
 ```
 
 - `gen-secrets.sh [diretório]` cria `./secrets` (diretório 0700, arquivos 0444) com valores **aleatórios**, fora do Git, e **recusa sobrescrever**: perder as chaves inutiliza os segredos já gravados; guarde uma cópia **fora do host**, junto do backup.
-- No `.env` preencha `TARANTULA_PASSWORD_BLOCKLIST_PUBLIC_KEY` (obrigatória), `TARANTULA_PUBLIC_URL` (https) e `TARANTULA_TRUSTED_PROXIES`. Coloque a lista assinada (`passwords.txt` e `passwords.txt.sig`) em `./blocklist`.
+- No `.env` preencha `TARANTULA_PASSWORD_BLOCKLIST_PUBLIC_KEY` (obrigatória), `TARANTULA_PUBLIC_URL` (https; **só** os links das notificações: não é o `Origin` do terminal, veja [URL pública da instância](#url-pública-da-instância-terminal-remoto)) e `TARANTULA_TRUSTED_PROXIES`. Coloque a lista assinada (`passwords.txt` e `passwords.txt.sig`) em `./blocklist`.
 - **Migração** por contêiner de uso único (perfil `migrate`, com a credencial do **dono** do schema, que o serviço nunca recebe). A invocação exata do compose **não foi exercitada**; o `env.example` cita `podman compose run --rm migrate tarantula-server config check` para conferir a configuração.
 - **`bootstrap`** (primeiro administrador) precisa de terminal interativo e do mesmo ambiente do serviço; a forma exata do comando compose **não está confirmada** (o `exec` num contêiner ativo não passa pelo entrypoint que converte `NOME_FILE` em `NOME`).
 - Para ligar o canal de AGENTs, siga os comentários do `env.example` (`TARANTULA_AGENT_BIND`, certificado e chave, CA do operador **ou** PKI gerenciada, `TARANTULA_ENROLL_BIND`) e publique as portas.
@@ -180,6 +181,20 @@ Custódia do material de recuperação: quem o possui, com acesso ao console, vi
 ### Entrar na WEB e na CLI
 
 Login com senha e TOTP. A CLI pede os dois por prompt mascarado (`tarantula login`; terminal obrigatório). O primeiro administrador global cria as organizações, os usuários e os vínculos; papéis fixos da v1: Administrador global, Administrador da organização, Operador e Leitor.
+
+### URL pública da instância (terminal remoto)
+
+Passo da primeira subida, **depois do `bootstrap` e do login**, feito por um Administrador global. O terminal remoto só abre se o `Origin` que o navegador envia for **exatamente** a URL pública da **instância** (esquema, host e porta que aparecem na barra de endereço; `https://x` e `https://x:443` são o mesmo; o caminho da URL é ignorado). Ela fica **no banco** (`instance_settings.public_url`), **não** em `TARANTULA_PUBLIC_URL` (esta só monta links de notificações). Sem ela, ou diferente do que o navegador mostra, o terminal responde `403 origin_not_allowed`.
+
+- WEB: Configurações > Geral > URL pública (o texto de ajuda da tela ainda diz "Informativa"; para o terminal ela **vale**).
+- CLI (revisão de `instance get` em `--if-match`):
+
+```bash
+tarantula instance get
+tarantula instance set --if-match <revisão> --set public_url=https://tarantula.empresa.local
+```
+
+A mudança vale em até 30 s (o SERVER guarda a URL em memória por esse tempo). Isso **não** substitui o proxy do WebSocket acima.
 
 ## Inscrição de AGENT
 

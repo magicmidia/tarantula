@@ -84,4 +84,4 @@ Fonte: `docs/desenvolvimento/lab-sim/evidence/20261027T003553Z-catalogo.json` (e
 - **Telnet** é opcional, vem desligado e só é habilitado por organização e por ativo (DEC-038); a linha Telnet acima é evidência do **modelo** contra uma persona, não autorização.
 - **Escrita em equipamento** (restauração, correção) não tem modelo no catálogo inicial: os modelos do catálogo só leem. Uma ação só é gravável se o modelo declara `error_patterns` e `prompt`; sem eles o SERVER bloqueia a prévia e o AGENT recusa.
 - **Nenhum equipamento físico** foi usado: E5 está fora do escopo autorizado e nunca é declarado.
-- O terminal remoto do produto existe como contrato e tela, e a camada de WebSocket real continua desligada: veja [operacao.md](operacao.md#terminal-remoto).
+- O terminal remoto do produto (somente leitura na v1, DEC-137) tem o WebSocket compilado e provado no arame e no navegador, mas **nunca de ponta a ponta com SERVER, AGENT e navegador reais**, e nenhum equipamento ou persona de laboratório foi aberto por ele: veja [operacao.md](operacao.md#terminal-remoto).
