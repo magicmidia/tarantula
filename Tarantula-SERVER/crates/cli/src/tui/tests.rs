@@ -875,6 +875,11 @@ async fn an_issued_token_is_shown_once_and_never_again() {
         "controle positivo: o valor aparece uma vez\n{shown}"
     );
     assert!(shown.contains("UMA vez"));
+    assert_eq!(
+        shown.matches("tsa_PLANTED-TOKEN-123").count(),
+        1,
+        "o valor aparece uma única vez na tela, não repetido no resultado\n{shown}"
+    );
     // Fechar: o valor some e nao volta em nenhuma tela seguinte.
     t.press(KeyCode::Enter).await;
     assert!(!t.screen().contains("tsa_PLANTED"), "{}", t.screen());
@@ -1443,4 +1448,82 @@ async fn golden_of_an_error_a_confirmation_and_a_form() {
     t.press(KeyCode::Esc).await;
     pick_action(&mut t, "assets delete").await;
     golden("device_delete_confirm_80x24.txt", &t.screen());
+}
+
+#[tokio::test]
+async fn the_keyboard_alone_walks_menu_list_detail_and_back() {
+    let mut t = T::open(false, asset_handler()).await;
+    // Comeca na Visao geral com o foco no conteudo; Esc volta ao menu, Baixo escolhe, Enter abre.
+    t.press(KeyCode::Esc).await;
+    t.press(KeyCode::Down).await;
+    t.press(KeyCode::Enter).await;
+    assert!(
+        t.screen().contains("Dispositivos · página 1"),
+        "{}",
+        t.screen()
+    );
+    // `]` e `[` percorrem as secoes do item (Dispositivos, Coletas, Importar ativos).
+    t.press(KeyCode::Char(']')).await;
+    assert!(t.screen().contains("[Coletas]"), "{}", t.screen());
+    t.press(KeyCode::Char('[')).await;
+    assert!(t.screen().contains("[Dispositivos]"));
+    t.press(KeyCode::Enter).await; // detalhe
+    assert!(t.screen().contains("revisão (ETag)"));
+    t.press(KeyCode::Esc).await; // volta para a lista
+    assert!(t.screen().contains("Dispositivos · página 1"));
+    t.press(KeyCode::Esc).await; // volta para o menu
+    assert!(t.screen().contains("> Dispositivos"), "{}", t.screen());
+}
+
+#[tokio::test]
+async fn help_lists_the_keys_and_any_key_closes_it() {
+    let mut t = devices(Box::new(|_, _| None)).await;
+    t.press(KeyCode::Char('?')).await;
+    let text = t.screen();
+    assert!(
+        text.contains("Ctrl+S envia") && text.contains("[s/N]"),
+        "{text}"
+    );
+    t.press(KeyCode::Char('x')).await;
+    assert!(!t.screen().contains("Ctrl+S envia"));
+    assert!(t.mutations().is_empty());
+}
+
+#[tokio::test]
+async fn a_resource_that_failed_to_load_retries_with_enter_and_shows_the_problem() {
+    let failing = Rc::new(RefCell::new(true));
+    let f = failing.clone();
+    let mut t = devices(Box::new(move |op, _| {
+        (op == "listOrganizationAssets").then(|| {
+            if *f.borrow() {
+                Err(problem(503, "unavailable", "Service Unavailable", &[]))
+            } else {
+                Ok(page(assets(1), None))
+            }
+        })
+    }))
+    .await;
+    let text = t.screen();
+    assert!(text.contains("[FALHA]") && text.contains("503"), "{text}");
+    assert!(text.contains("Enter ou r tenta de novo"));
+    *failing.borrow_mut() = false;
+    t.press(KeyCode::Enter).await;
+    assert!(t.screen().contains("sw-1"), "{}", t.screen());
+}
+
+#[tokio::test]
+async fn an_unreachable_server_marks_the_connection_offline_with_text() {
+    let mut t = devices(Box::new(|op, _| {
+        (op == "listOrganizationAssets").then(|| {
+            Err(CliError::Api(Error::Transport(TransportError {
+                kind: TransportKind::Protocol,
+                request_may_have_been_sent: false,
+            })))
+        })
+    }))
+    .await;
+    let text = t.screen();
+    assert!(text.contains("conexão: OFFLINE [FALHA]"), "{text}");
+    t.press(KeyCode::Char('r')).await;
+    assert!(t.screen().contains("conexão: OFFLINE"));
 }
