@@ -513,6 +513,8 @@ Respostas diretas do responsável, dadas por escolha entre alternativas apresent
 
 **DEC-132 — exceções de paridade CLI/TUI (12/11/2026).** Respostas do responsável: (1) o terminal remoto interativo (abrir shell em ativo) fica só na WEB na v1, sem equivalente na CLI/TUI; a CLI/TUI administram o terminal (configuração, credenciais de leitura, listar/ler/encerrar sessões, baixar gravação), exceção à paridade da DEC-029 (isenções E-CLI-1 e E-TUI-2); (2) nas operações que entregam arquivo (gravação), a TUI mostra a leitura paginada e a CLI grava o arquivo (E-TUI-1, antes provisória, confirmada).
 
+**DEC-133 — decisões de release da OND-07 (13/11/2026).** Respostas do responsável: (P-08) a WEB é entregue por imagem OCI (PHP-FPM + nginx) como entrega primária e meta-pacote `.deb` com nginx/php-fpm; a WEB em Windows fica fora da matriz; (P-09) sem assinatura por ora: os artefatos saem rotulados "sem assinatura/não distribuição"; licença, certificados e repositório remoto continuam com o responsável, e o `.msi` (WiX) só avança se ele aceitar o EULA do WiX; (P-72) SemVer, versões 0.x até o aceite G5, 1.0.0 só depois; (P-70) as máquinas da matriz ainda não estão disponíveis: empacotamento e testes seguem em Podman e no Windows 11 local, e a homologação por combinação fica BLOCKED/NOT_RUN, nunca presumida.
+
 ## Processo de decisão
 
 Registrar para cada aprovação: ID, pergunta exata, resposta, data, documentos afetados e critério de validação. Uma proposta não vira aprovada pelo silêncio. Correções recomendadas na análise permanecem propostas até validação do responsável.
