@@ -2,7 +2,7 @@
 //! (`forms_data.rs`), campos mascarados para segredo e TOTP, e a leitura do valor de volta em JSON. A TUI so valida a
 //! forma (inteiro, valor do enum, JSON); quem valida de verdade e o SERVER, e o erro dele volta ao lado do campo.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt};
 
 use serde_json::{Map, Number, Value};
 
@@ -51,6 +51,9 @@ pub enum Role {
     ConfirmWord,
     /// Caminho de um arquivo (documento JSON ou CSV).
     File,
+    /// Caminho do arquivo do segredo de uma credencial (JSON, so do proprio usuario: `store::read_private`, como o
+    /// `--secret-file` da CLI). O segredo nunca e digitado nem colado na TUI.
+    SecretFile,
     /// `If-Match`.
     Rev,
     /// Campo que so a tela propria le (login, repeticao de senha...).
@@ -152,7 +155,7 @@ pub struct Form {
 }
 
 /// O que a leitura do formulario produz quando tudo e valido.
-#[derive(Debug, Default)]
+#[derive(Clone, Default)]
 pub struct Collected {
     pub path: BTreeMap<String, String>,
     pub query: Vec<(String, String)>,
@@ -160,10 +163,29 @@ pub struct Collected {
     pub secrets: Map<String, Value>,
     pub totp: Option<String>,
     pub file: Option<String>,
+    pub secret_file: Option<String>,
     pub rev: Option<String>,
     pub confirmed: bool,
     /// Os campos que so a tela propria le (login, repeticao da senha).
     pub own: BTreeMap<String, String>,
+}
+
+impl fmt::Debug for Collected {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Segredo, TOTP e os campos proprios (senha repetida) nunca saem em `Debug`: so os nomes.
+        f.debug_struct("Collected")
+            .field("path", &self.path)
+            .field("query", &self.query)
+            .field("body", &self.body.keys().collect::<Vec<_>>())
+            .field("secrets", &self.secrets.keys().collect::<Vec<_>>())
+            .field("totp", &self.totp.as_ref().map(|_| "<oculto>"))
+            .field("file", &self.file)
+            .field("secret_file", &self.secret_file)
+            .field("rev", &self.rev)
+            .field("confirmed", &self.confirmed)
+            .field("own", &self.own.keys().collect::<Vec<_>>())
+            .finish()
+    }
 }
 
 pub fn text_of(value: &Value) -> String {
@@ -280,14 +302,29 @@ impl Form {
         form
     }
 
-    pub fn add_secret_fields(&mut self, names: &[&str]) {
-        for name in names {
-            self.fields.push(Field::masked(
-                &format!("{name} (opcional, mascarado)"),
-                Role::Secret((*name).to_owned()),
-                false,
-            ));
-        }
+    /// Segredo de credencial: um caminho de arquivo, nunca texto digitado ou colado (uma chave privada tem varias
+    /// linhas e, colada como teclas, cada quebra seria um Enter).
+    pub fn add_secret_file(&mut self, required: bool) {
+        self.notes.push(
+            "O segredo vai por ARQUIVO JSON (como --secret-file da CLI), ex.: {\"password\":\"...\"}; em Unix só do seu usuário (modo 0600). A TUI não aceita segredo digitado ou colado.".into(),
+        );
+        self.fields.push(Field::new(
+            "arquivo do segredo (JSON)",
+            Role::SecretFile,
+            K::Str,
+            required,
+        ));
+    }
+
+    /// Formulario em que so `Ctrl+S` envia (Enter apenas avanca): o que tem campo mascarado, caminho de segredo ou e
+    /// da classe `secret`/`confirm`. Uma colagem que chegue como teclas traz quebras de linha (Enter) e nao pode
+    /// virar envio.
+    pub fn only_ctrl_s_submits(&self) -> bool {
+        matches!(self.class, Some(Class::Secret | Class::Confirm))
+            || self
+                .fields
+                .iter()
+                .any(|f| f.input.masked || f.role == Role::SecretFile)
     }
 
     pub fn add_totp(&mut self) {
@@ -336,6 +373,7 @@ impl Form {
                 }
                 Role::Rev => out.rev = Some(text),
                 Role::File => out.file = Some(text),
+                Role::SecretFile => out.secret_file = Some(text),
                 Role::Totp => out.totp = Some(text),
                 Role::ConfirmWord => out.confirmed = text == "CONFIRMAR",
                 Role::Secret(name) => {
@@ -377,6 +415,7 @@ impl Form {
             for field in &mut self.fields {
                 let name = match &field.role {
                     Role::Body(n) | Role::Secret(n) | Role::Path(n) | Role::Query(n) => n.as_str(),
+                    Role::SecretFile => "secret",
                     Role::Totp => "totp_code",
                     Role::Rev => "if_match",
                     _ => "",
@@ -591,14 +630,57 @@ mod tests {
     }
 
     #[test]
-    fn a_secret_goes_exactly_as_typed_while_plain_text_loses_the_edge_spaces() {
-        let mut f = form("createCredential", None);
-        f.add_secret_fields(&["password"]);
-        set(&mut f, "name", "  cofre  ");
-        set(&mut f, "type", "ssh_password");
-        set(&mut f, "password (opcional, mascarado)", "  com espaços  ");
+    fn a_masked_secret_goes_exactly_as_typed_while_plain_text_loses_the_edge_spaces() {
+        let mut f = form("createSite", None);
+        f.fields.push(Field::masked(
+            "senha",
+            Role::Secret("password".into()),
+            false,
+        ));
+        set(&mut f, "name", "  Matriz  ");
+        set(&mut f, "senha", "  com espaços  ");
         let collected = f.collect().unwrap();
-        assert_eq!(collected.body["name"], "cofre");
+        assert_eq!(collected.body["name"], "Matriz");
         assert_eq!(collected.secrets["password"], "  com espaços  ");
+    }
+
+    #[test]
+    fn a_credential_secret_is_a_file_path_and_the_form_is_sent_only_by_ctrl_s() {
+        let mut f = form("createCredential", None);
+        assert!(
+            !f.only_ctrl_s_submits(),
+            "controle: sem segredo, Enter envia"
+        );
+        f.add_secret_file(false);
+        assert!(f.only_ctrl_s_submits());
+        assert!(
+            !f.fields.iter().any(|x| x.input.masked),
+            "nenhum campo de segredo para digitar: só o caminho"
+        );
+        set(&mut f, "name", "cofre");
+        set(&mut f, "type", "ssh_password");
+        set(&mut f, "arquivo do segredo (JSON)", "  /tmp/segredo.json ");
+        let collected = f.collect().unwrap();
+        assert_eq!(collected.secret_file.as_deref(), Some("/tmp/segredo.json"));
+        assert!(collected.secrets.is_empty());
+    }
+
+    #[test]
+    fn collected_never_debugs_its_secrets() {
+        let mut collected = Collected::default();
+        collected
+            .secrets
+            .insert("password".into(), Value::String("hunter2-planted".into()));
+        collected.totp = Some("123456".into());
+        collected
+            .own
+            .insert("repeat".into(), "hunter2-planted".into());
+        // Controle positivo: o valor esta mesmo la.
+        assert_eq!(collected.secrets["password"], "hunter2-planted");
+        let shown = format!("{collected:?}");
+        assert!(
+            !shown.contains("hunter2") && !shown.contains("123456"),
+            "{shown}"
+        );
     }
 }

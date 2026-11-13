@@ -26,16 +26,6 @@ use crate::{
 
 pub const PAGE: i64 = 50;
 const FILE_LIMIT: u64 = 32 * 1024 * 1024;
-/// Os campos de segredo de uma credencial (`credentials create`/`set-secret`), como na CLI.
-const SECRET_FIELDS: [&str; 7] = [
-    "password",
-    "private_key",
-    "passphrase",
-    "community",
-    "token",
-    "auth_password",
-    "priv_password",
-];
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Org {
@@ -255,6 +245,14 @@ pub struct App {
     want_unread: bool,
     /// O formulario enquanto a chamada dele esta em andamento (volta aberto se o SERVER recusar um campo).
     held_form: Option<Box<Form>>,
+}
+
+/// Ctrl+C (sair): vale em qualquer tela e tambem entre as teclas descartadas pelo laco.
+pub fn is_ctrl_c(event: &Event) -> bool {
+    matches!(event, Event::Key(key)
+        if key.kind != KeyEventKind::Release
+            && key.modifiers.contains(KeyModifiers::CONTROL)
+            && key.code == KeyCode::Char('c'))
 }
 
 fn problem(report: &Report) -> String {
@@ -897,13 +895,36 @@ impl App {
 
     // ---- teclado -------------------------------------------------------------------------------------------------
 
+    /// Colagem delimitada: o texto entra no campo em foco como TEXTO (nunca como teclas: nenhuma quebra de linha vira
+    /// Enter, nenhuma letra vira atalho). So um formulario a recebe; em qualquer outro lugar e ignorada.
+    fn paste(&mut self, text: &str) {
+        let Overlay::Form(form) = &mut self.overlay else {
+            return;
+        };
+        if let Some(field) = form.fields.get_mut(form.focus)
+            && !field.is_cycle()
+        {
+            field.error = field.input.paste(text).err().map(|_| {
+                "colar várias linhas não é aceito aqui (segredo ou documento: use o caminho de arquivo)"
+                    .to_owned()
+            });
+        }
+    }
+
     pub fn handle(&mut self, event: &Event) -> Option<Task> {
-        let Event::Key(key) = event else { return None };
+        let key = match event {
+            Event::Key(key) => key,
+            Event::Paste(text) => {
+                self.paste(text);
+                return None;
+            }
+            _ => return None,
+        };
         if key.kind == KeyEventKind::Release {
             return None;
         }
         // Ctrl+C sai de qualquer lugar (a tela e restaurada pelo laco): em forma nenhuma nada e enviado.
-        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+        if is_ctrl_c(event) {
             self.quit = Some(0);
             return None;
         }
@@ -1399,6 +1420,7 @@ impl App {
             .iter()
             .any(|(n, _)| !matches!(*n, "cursor" | "limit" | "after"));
         let secret_form = matches!(cmd.op, "createCredential" | "replaceCredentialSecret");
+        let secret_required = cmd.op == "replaceCredentialSecret";
         let needs_form = cmd.params.iter().any(|p| !resolved.contains_key(*p))
             || has_query
             || !fields.is_empty()
@@ -1427,7 +1449,7 @@ impl App {
         form.resolved = resolved;
         form.class = Some(class);
         if secret_form {
-            form.add_secret_fields(&SECRET_FIELDS);
+            form.add_secret_file(secret_required);
         }
         if cmd.flags & SPECIAL != 0 {
             form.notes.push(
@@ -1587,8 +1609,8 @@ impl App {
                     },
                     None => collected.body,
                 };
-                if !collected.secrets.is_empty() {
-                    map.insert("secret".into(), Value::Object(collected.secrets));
+                if let Some(path) = &collected.secret_file {
+                    map.insert("secret".into(), read_secret_file(path)?);
                 }
                 if let Some(totp) = &collected.totp {
                     map.insert("totp_code".into(), Value::String(totp.clone()));
@@ -1733,11 +1755,13 @@ impl App {
                 None
             }
             KeyCode::Enter => {
-                if form.focus + 1 == form.fields.len() {
-                    self.submit_form()
-                } else {
+                if form.focus + 1 < form.fields.len() {
                     form.next();
                     None
+                } else if form.only_ctrl_s_submits() {
+                    None // segredo, TOTP ou confirmacao: so Ctrl+S envia (uma colagem em teclas traz Enter)
+                } else {
+                    self.submit_form()
                 }
             }
             code => {
@@ -1899,7 +1923,7 @@ impl App {
             return self.open_read(cmd, &ctx, collected.query);
         }
         let shown_rev = collected.rev.clone();
-        let request = match self.mutation(cmd, &resolved, collected_clone(&collected)) {
+        let request = match self.mutation(cmd, &resolved, collected.clone()) {
             Ok(request) => request,
             Err(message) => {
                 form.error = Some(message);
@@ -1940,17 +1964,14 @@ impl App {
     }
 }
 
-fn collected_clone(c: &Collected) -> Collected {
-    Collected {
-        path: c.path.clone(),
-        query: c.query.clone(),
-        body: c.body.clone(),
-        secrets: c.secrets.clone(),
-        totp: c.totp.clone(),
-        file: c.file.clone(),
-        rev: c.rev.clone(),
-        confirmed: c.confirmed,
-        own: c.own.clone(),
+/// O segredo de uma credencial, lido do arquivo como `--secret-file` da CLI (`store::read_private`: regular e, em
+/// Unix, sem acesso de grupo/outros e do proprio usuario). O JSON e um objeto; o valor nunca aparece em mensagem.
+fn read_secret_file(path: &str) -> Result<Value, String> {
+    let bytes = crate::store::read_private(std::path::Path::new(path))
+        .map_err(|error| error.report().title)?;
+    match serde_json::from_slice::<Value>(&bytes) {
+        Ok(value @ Value::Object(_)) => Ok(value),
+        _ => Err("o segredo deve ser um objeto JSON (ex.: {\"password\":\"...\"})".into()),
     }
 }
 

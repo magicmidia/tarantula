@@ -1616,3 +1616,267 @@ async fn the_terminal_credentials_of_an_asset_need_the_totp_and_the_settings_are
         assert!(cmd.flags & crate::table::TOTP != 0, "{words}");
     }
 }
+
+// ---- colar, texto adiantado e segredo por arquivo (TUI2, A1) ---------------------------------------------------------
+
+fn paste(text: &str) -> Event {
+    Event::Paste(text.to_owned())
+}
+
+async fn credential_form(handler: Handler) -> T {
+    let mut t = T::open(false, handler).await;
+    let group = super::registry::GROUPS
+        .iter()
+        .position(|(id, _)| *id == "credentials")
+        .unwrap();
+    t.group(group).await;
+    pick_action(&mut t, "credentials create").await;
+    t
+}
+
+fn field_text(t: &T, label: &str) -> String {
+    match &t.app.overlay {
+        Overlay::Form(form) => form
+            .fields
+            .iter()
+            .find(|f| f.label == label)
+            .unwrap_or_else(|| panic!("campo {label}"))
+            .input
+            .text()
+            .to_owned(),
+        _ => panic!("sem formulário"),
+    }
+}
+
+#[tokio::test]
+async fn a_pasted_private_key_is_text_never_keys_and_sends_nothing_or_triggers_a_shortcut() {
+    let mut t = credential_form(Box::new(|_, _| None)).await;
+    focus_field(&mut t, "name").await;
+    // Controle positivo: uma linha colada entra no campo (o fim de linha final não).
+    t.send(paste("cofre-1\n")).await;
+    assert_eq!(field_text(&t, "name"), "cofre-1");
+    // Uma chave privada colada, com `q`, `s`, `b`, `l` e quebras de linha: nada é enviado, nada vira atalho, o texto
+    // de várias linhas não entra e a TUI avisa.
+    let key = "-----BEGIN OPENSSH PRIVATE KEY-----\nqbls\nsss\n-----END OPENSSH PRIVATE KEY-----\n";
+    t.send(paste(key)).await;
+    assert!(
+        matches!(t.app.overlay, Overlay::Form(_)),
+        "o formulário segue aberto"
+    );
+    assert!(t.app.quit.is_none(), "o `q` colado não sai");
+    assert_eq!(field_text(&t, "name"), "cofre-1", "nada da chave entrou");
+    assert!(t.mutations().is_empty());
+    assert!(
+        t.screen().contains("colar várias linhas não é aceito"),
+        "{}",
+        t.screen()
+    );
+    // Fora de um formulário a colagem é ignorada (nem `q` nem `s` saem ou confirmam).
+    t.press(KeyCode::Esc).await;
+    t.send(paste("q\ns\nl\n")).await;
+    assert!(t.app.quit.is_none() && t.mutations().is_empty());
+    assert!(matches!(t.app.overlay, Overlay::None));
+}
+
+#[tokio::test]
+async fn a_paste_that_arrives_as_keys_cannot_send_a_form_with_a_secret_only_ctrl_s_does() {
+    // No console que entrega a colagem como teclas, cada quebra de linha é um Enter.
+    let mut t = T::open(true, Box::new(|_, _| None)).await;
+    t.app.open_login("teste");
+    for event in [
+        key(KeyCode::Char('a')),
+        key(KeyCode::Enter),
+        key(KeyCode::Char('x')),
+        key(KeyCode::Enter),
+        key(KeyCode::Char('1')),
+        key(KeyCode::Enter),
+        key(KeyCode::Enter),
+        key(KeyCode::Enter),
+    ] {
+        assert!(
+            t.app.handle(&event).is_none(),
+            "Enter em formulário com campo mascarado só avança"
+        );
+    }
+    // Controle positivo: Ctrl+S envia o mesmo formulário.
+    assert!(matches!(t.app.handle(&ctrl('s')), Some(Task::Login { .. })));
+    // A chave privada colada como teclas no formulário de credencial: nenhum envio.
+    let mut t = credential_form(Box::new(|_, _| None)).await;
+    focus_field(&mut t, "arquivo do segredo (JSON)").await;
+    for line in ["-----BEGIN KEY-----", "MIIEvQIBADAN", "-----END KEY-----"] {
+        t.chars(line).await;
+        t.press(KeyCode::Enter).await;
+    }
+    assert!(t.mutations().is_empty(), "{:?}", t.mutations());
+    assert!(matches!(t.app.overlay, Overlay::Form(_)));
+    // Controle positivo do outro lado: um formulário sem segredo (o filtro) envia com Enter no último campo.
+    let mut t = devices(Box::new(|_, _| None)).await;
+    t.press(KeyCode::Char('/')).await;
+    let before = t.calls("listOrganizationAssets").len();
+    for _ in 0..12 {
+        t.press(KeyCode::Enter).await;
+    }
+    assert!(t.calls("listOrganizationAssets").len() > before);
+}
+
+#[tokio::test]
+async fn a_credential_secret_is_read_from_a_private_file_and_is_never_typed_or_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("segredo.json");
+    std::fs::write(&file, r#"{"password":"hunter2-planted"}"#).unwrap();
+    let array = dir.path().join("lista.json");
+    std::fs::write(&array, "[1]").unwrap();
+    #[cfg(unix)]
+    for path in [&file, &array] {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let mut t = credential_form(Box::new(|op, _| {
+        (op == "createCredential").then(|| Ok(doc(json!({"id": "c-1", "name": "cofre"}), "\"1\"")))
+    }))
+    .await;
+    assert!(
+        matches!(&t.app.overlay, Overlay::Form(f) if !f.fields.iter().any(|x| x.input.masked)),
+        "a credencial não tem campo de segredo para digitar"
+    );
+    focus_field(&mut t, "name").await;
+    t.chars("cofre").await;
+    focus_field(&mut t, "type").await;
+    t.press(KeyCode::Char(' ')).await;
+    focus_field(&mut t, "arquivo do segredo (JSON)").await;
+    // Um arquivo que não existe e um JSON que não é objeto: nada é enviado e o motivo aparece.
+    t.chars(&dir.path().join("nao-existe.json").to_string_lossy())
+        .await;
+    t.ctrl('s').await;
+    assert!(t.calls("createCredential").is_empty());
+    assert!(
+        t.screen().contains("arquivo não encontrado"),
+        "{}",
+        t.screen()
+    );
+    t.send(ctrl('u')).await;
+    t.chars(&array.to_string_lossy()).await;
+    t.ctrl('s').await;
+    assert!(t.calls("createCredential").is_empty());
+    assert!(t.screen().contains("objeto JSON"), "{}", t.screen());
+    // Controle positivo: o arquivo certo envia o segredo dentro de `secret`, sem mostrá-lo.
+    t.send(ctrl('u')).await;
+    t.chars(&file.to_string_lossy()).await;
+    t.ctrl('s').await;
+    let body = t
+        .calls("createCredential")
+        .pop()
+        .unwrap()
+        .args
+        .body
+        .unwrap();
+    assert_eq!(body["secret"], json!({"password": "hunter2-planted"}));
+    assert_eq!(body["name"], "cofre");
+    assert!(!t.screen().contains("hunter2"), "{}", t.screen());
+}
+
+/// Eventos com horário de chegada: `Arrive` põe teclas na fila de pendentes (digitadas enquanto o SERVER respondia, ou
+/// coladas), que só saem depois do roteiro; `discard_pending` as apaga como o terminal real.
+enum Step {
+    Ev(Event),
+    Arrive(Vec<Event>),
+}
+
+struct Typing {
+    steps: VecDeque<Step>,
+    pending: VecDeque<Event>,
+    discards: bool,
+    discarded: usize,
+}
+
+impl Events for Typing {
+    fn next(&mut self, _: std::time::Duration) -> io::Result<Option<Event>> {
+        while let Some(Step::Arrive(_)) = self.steps.front() {
+            if let Some(Step::Arrive(events)) = self.steps.pop_front() {
+                self.pending.extend(events);
+            }
+        }
+        match self.steps.pop_front() {
+            Some(Step::Ev(event)) => Ok(Some(event)),
+            _ => self
+                .pending
+                .pop_front()
+                .map(Some)
+                .ok_or_else(|| io::Error::other("o roteiro acabou sem Ctrl+C")),
+        }
+    }
+
+    fn discard_pending(&mut self) -> io::Result<bool> {
+        if !self.discards {
+            return Ok(false);
+        }
+        let quit = self.pending.iter().any(super::app::is_ctrl_c);
+        self.discarded += self.pending.len();
+        self.pending.clear();
+        Ok(quit)
+    }
+}
+
+/// Abre o detalhe de um ativo e escolhe "assets delete" (abre a confirmação) com `s` e Ctrl+C já na fila.
+async fn run_typed_ahead(discards: bool) -> (i32, Vec<String>, usize) {
+    let index = {
+        let mut t = devices(asset_handler()).await;
+        t.press(KeyCode::Enter).await;
+        t.app
+            .actions()
+            .iter()
+            .position(|(c, _)| c.words == "assets delete")
+            .unwrap()
+    };
+    let log = Rc::new(RefCell::new(Vec::new()));
+    let mut src = Fake {
+        log: log.clone(),
+        handler: asset_handler(),
+        login_result: None,
+    };
+    let mut app = App::new(Theme::PLAIN, Some("org-1".into()), src.origin());
+    let first = app.start(false);
+    let mut steps: VecDeque<Step> = VecDeque::new();
+    steps.extend([
+        Step::Ev(key(KeyCode::Esc)),
+        Step::Ev(key(KeyCode::Down)),
+        Step::Ev(key(KeyCode::Enter)), // Dispositivos
+        Step::Ev(key(KeyCode::Enter)), // o item
+        Step::Ev(key(KeyCode::Char('a'))),
+    ]);
+    steps.extend((0..index).map(|_| Step::Ev(key(KeyCode::Down))));
+    steps.extend([
+        Step::Arrive(vec![key(KeyCode::Char('s')), ctrl('c')]),
+        Step::Ev(key(KeyCode::Enter)), // abre a confirmação
+    ]);
+    let mut events = Typing {
+        steps,
+        pending: VecDeque::new(),
+        discards,
+        discarded: 0,
+    };
+    let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+    let code = super::event_loop(&mut terminal, &mut app, &mut src, &mut events, first)
+        .await
+        .unwrap();
+    let mutations = log
+        .borrow()
+        .iter()
+        .filter(|c| crate::tui::registry::cmd(&c.op).is_some_and(|c| c.method != "GET"))
+        .map(|c| c.op.clone())
+        .collect();
+    (code, mutations, events.discarded)
+}
+
+#[tokio::test]
+async fn keys_typed_ahead_before_a_confirmation_opens_are_discarded_and_ctrl_c_is_kept() {
+    // Controle positivo: sem descartar, o `s` que já estava na fila confirma a exclusão que a pessoa nunca viu.
+    let (code, mutations, _) = run_typed_ahead(false).await;
+    assert_eq!(code, 0);
+    assert_eq!(mutations, ["deleteOrganizationAsset"]);
+    // Com o descarte: nada é enviado, e o Ctrl+C que estava entre as descartadas ainda encerra (código 0).
+    let (code, mutations, discarded) = run_typed_ahead(true).await;
+    assert_eq!(code, 0, "o Ctrl+C adiantado não se perde");
+    assert!(mutations.is_empty(), "{mutations:?}");
+    assert_eq!(discarded, 2);
+}

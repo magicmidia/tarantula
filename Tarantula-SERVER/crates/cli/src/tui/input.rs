@@ -11,6 +11,10 @@ use zeroize::Zeroizing;
 pub const MAX_CHARS: usize = 4096;
 const RESERVE: usize = 512;
 
+/// A colagem tinha mais de uma linha (um campo de uma linha nao a recebe).
+#[derive(Debug, Eq, PartialEq)]
+pub struct MultiLine;
+
 pub struct Input {
     value: Zeroizing<String>,
     /// Posicao do cursor em caracteres (nao em bytes).
@@ -89,6 +93,31 @@ impl Input {
         }
     }
 
+    fn insert(&mut self, c: char) {
+        if self.len() < MAX_CHARS {
+            let at = self.byte_at(self.cursor);
+            self.value.insert(at, c);
+            self.cursor += 1;
+        }
+    }
+
+    /// Texto colado (colagem delimitada do terminal): entra como TEXTO, nunca como teclas. Campo de uma linha: so um
+    /// fim de linha no fim e aceito (e removido); com quebra no meio nada entra (o chamador avisa). Controle e ignorado.
+    pub fn paste(&mut self, text: &str) -> Result<(), MultiLine> {
+        let text = text
+            .strip_suffix("\r\n")
+            .or_else(|| text.strip_suffix('\n'))
+            .or_else(|| text.strip_suffix('\r'))
+            .unwrap_or(text);
+        if text.contains(['\n', '\r']) {
+            return Err(MultiLine);
+        }
+        for c in text.chars().filter(|c| !c.is_control()) {
+            self.insert(c);
+        }
+        Ok(())
+    }
+
     /// Trata uma tecla de edicao; `true` se a consumiu.
     pub fn handle(&mut self, key: &KeyEvent) -> bool {
         // Ctrl+Alt juntos e o AltGr de varios teclados (digita `@`, `\`, `{`...): a tecla e texto. Ctrl ou Alt
@@ -102,11 +131,7 @@ impl Input {
                 .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         match key.code {
             KeyCode::Char(c) if plain && !c.is_control() => {
-                if self.len() < MAX_CHARS {
-                    let at = self.byte_at(self.cursor);
-                    self.value.insert(at, c);
-                    self.cursor += 1;
-                }
+                self.insert(c);
                 true
             }
             KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
@@ -187,6 +212,26 @@ mod tests {
         assert!(input.handle(&KeyEvent::new(KeyCode::Char('@'), altgr)));
         assert!(!input.handle(&KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT)));
         assert_eq!(input.text(), "@");
+    }
+
+    #[test]
+    fn a_paste_is_text_never_keys_and_a_second_line_is_refused() {
+        let mut input = Input::new(true);
+        input.paste("senha-planted\n").unwrap();
+        assert_eq!(
+            input.text(),
+            "senha-planted",
+            "o fim de linha final não entra"
+        );
+        let before = input.text().to_owned();
+        assert_eq!(
+            input.paste("-----BEGIN KEY-----\nabc\n-----END-----\n"),
+            Err(MultiLine)
+        );
+        assert_eq!(input.text(), before, "com quebra no meio nada entra");
+        input.paste("a\u{1b}[2Jb\u{7}").unwrap();
+        assert!(input.text().ends_with("a[2Jb"), "{}", input.text());
+        assert!(!input.text().chars().any(char::is_control));
     }
 
     #[test]

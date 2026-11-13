@@ -461,6 +461,7 @@ fn draw_help(frame: &mut Frame<'_>, theme: Theme, area: Rect) {
         "TELA        a ações · s seções · [ ] troca de seção · Esc volta",
         "GLOBAL      o organização · b sino · l sair da sessão · ? ajuda · q sai",
         "FORMULÁRIO  Tab/↓ próximo · Shift+Tab/↑ anterior · Ctrl+S envia · Esc cancela",
+        "            com segredo, TOTP ou confirmação só Ctrl+S envia (Enter apenas avança)",
         "            Espaço/←/→ muda bool e enum · Ctrl+U apaga o campo",
         "CONFIRMAR   [s/N]: só 's' confirma; Enter ou qualquer outra tecla recusa",
         "SEGREDO     campos mascarados (*): nada vai a arquivo, log ou área de transferência",
@@ -604,7 +605,9 @@ fn draw_form(frame: &mut Frame<'_>, theme: Theme, area: Rect, form: &Form) {
     let focus_line = focus_line - scrolled;
     lines.push(Line::from(""));
     let hint = if form.kind == super::forms::FormKind::Login {
-        "Tab próximo · Enter/Ctrl+S entra · Esc fecha · Ctrl+C sai"
+        "Tab próximo · Ctrl+S entra · Esc fecha · Ctrl+C sai"
+    } else if form.only_ctrl_s_submits() {
+        "Tab/Enter próximo · só Ctrl+S envia · Esc cancela (nada é enviado)"
     } else {
         "Tab próximo · Ctrl+S envia · Esc cancela (nada é enviado)"
     };
