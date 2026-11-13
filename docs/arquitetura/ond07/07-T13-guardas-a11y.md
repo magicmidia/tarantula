@@ -84,3 +84,39 @@ Os três chegam no bloco `operational` do `OverviewController` (mesma regra dos 
 **Visual.** Mesmos cartões, classes e posição do mockup (`.ov-kpi`, `v4-kpi-of/unit/bar`, `.pill` para os dispositivos do alerta); o número de alertas e o aviso de falha usam `--err-text`/`--warn-text` (contraste) no lugar de `--err`/`--warn`; o cartão leva o link da tela de origem, e o hover é o dos demais KPIs com link. Nenhum CSS novo. **Comparação visual `tests/visual`: não executada** (exige o laboratório).
 
 **Verificação (13/11/2026, worktree).** `vendor/bin/phpunit` completo: `OK (1215 tests, 12532 assertions)`; `vendor/bin/pint --test`: passed; `npm run typecheck`: 0 erros; `npm run build`: ok; `npm run test:unit`: 297/297; E2E `tests/e2e`: `30 passed (5.2m)` (o guarda passa sem as 2 exceções). Testes novos: `tests/Feature/OverviewKpisTest.php` (11) e `tests/js/overviewKpis.test.mjs` (7). Mutações (8, todas mortas, arquivos restaurados): barra inclui "não se aplica"; automática conta como pessoa; 403 tratado como erro; motivo livre repassado; paginação sem checar a janela; falha de conformidade vira zero; alertas sem `severity=critical`; 401 de alertas ignorado. Os cartões com dado real só foram exercitados com SERVER falso: o E2E não tem alerta, mudança nem resultado de conformidade.
+
+## Varredura axe
+
+**Decidido.** DEC-134 aprovou a devDependência `@axe-core/playwright` 4.14.0 (commit `c1b3dbe`); esta varredura a usa. O pedido P-01 da seção "Impedido" acima fica atendido por essa aprovação; o texto anterior não foi reescrito.
+
+**Implementado.** `Tarantula-WEB/tests/e2e/a11y-axe.spec.ts` (novo). Não alterou `support/a11y.ts` nem código de produto.
+- `AxeBuilder` com `wcag2a`, `wcag2aa` e `wcag21aa`; boas práticas desligadas.
+- Falha em impacto `serious` e `critical`, nó a nó. `moderate` e `minor` são contados e impressos, sem falhar.
+- Percorre as mesmas telas do `crawl` (páginas e abas) como administrador global e como leitor, em claro e escuro; a tela de entrada, nos dois temas.
+- Exceções em `AXE_DEBT`: regra, rota e seletor exatos, com justificativa. Exceção sem ocorrência falha pedindo para apagá-la.
+- Controle positivo: `<img>` sem `alt` e `<button>` sem nome, plantados numa página de teste e numa página real (administrador), são acusados como `image-alt` e `button-name` (critical). Página limpa passa. A exceção vale só para regra, rota e seletor declarados.
+
+**Testado (executado em 13/11/2026, Microsoft Edge, SERVER falso).**
+
+| Grupo | Páginas (telas com abas) | Serious/critical | Moderate/minor (nós) |
+|---|---|---|---|
+| administrador global, claro | 30 (43) | 0 | 0 / 0 |
+| administrador global, escuro | 30 (43) | 0 | 0 / 0 |
+| leitor, claro | 27 (40) | 0 | 0 / 0 |
+| leitor, escuro | 27 (40) | 0 | 0 / 0 |
+| tela de entrada, claro e escuro | 1 cada | 0 | 0 / 0 |
+
+- Exceções declaradas: nenhuma (`AXE_DEBT` vazia).
+- O contraste de 3,49:1 da dica da teia no login não foi acusado pelo axe, e não há exceção duplicada. Na tela de entrada, o axe deixou 10 nós de `color-contrast` como indecididos em cada tema; não investiguei quais são. A exceção já declarada em `a11y-contraste.spec.ts` continua valendo.
+- `npx playwright test -c tests/e2e/playwright.config.ts a11y-axe`: 10 passed (3.7m), com a versão final do spec.
+- Suíte e2e inteira (`npx playwright test -c tests/e2e/playwright.config.ts`), com assets do próprio worktree: 40 passed (7.7m).
+- `npm run typecheck` (`vue-tsc --noEmit`, que inclui `tests/e2e`): saída 0.
+- Achados reais de serious/critical nas telas medidas: nenhum. Nada foi corrigido.
+
+**Lição de ambiente.** A primeira suíte inteira rodou com `public/build` em junção para o checkout principal e deu 5 falhas (contraste e zoom das Configurações e da topologia, "Em breve" nas Configurações). A causa foi o build do checkout principal, anterior à 07-T13 (ainda contém "Integrações"). Com `npm run build` feito no próprio worktree, as 5 falhas sumiram. Os guardas E2E só valem com assets gerados do mesmo código.
+
+**Não executado e limites.**
+- O axe varre estados de página e abas, não diálogos nem painéis abertos. O teclado percorre esses diálogos, mas sem axe.
+- Dados reais do SERVER não foram usados; o SERVER era o falso.
+- Só Microsoft Edge (Chromium). Regras WCAG 2.2 e boas práticas ficam fora por desenho.
+- Os nós `color-contrast` indecididos do login não foram examinados um a um.
