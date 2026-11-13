@@ -1035,3 +1035,78 @@ async fn the_reader_and_the_administrator_without_a_grant_never_get_a_ticket_to_
             .is_some()
     );
 }
+
+/// Um pedido de aperto completo e valido (o portao o deixa passar e ele toma lugar no teto), seguido do que o cliente quiser
+/// fazer de errado: corpo anunciado e nunca enviado, janela de recepcao minima (nunca le o 101), meio quadro. Nunca diz `hello`.
+async fn stalled_upgrade(
+    addr: SocketAddr,
+    extra_header: &str,
+    tiny_window: bool,
+    tail: &[u8],
+) -> TcpStream {
+    let socket = tokio::net::TcpSocket::new_v4().expect("socket");
+    if tiny_window {
+        socket.set_recv_buffer_size(1).expect("recv buffer");
+    }
+    let mut stream = socket.connect(addr).await.expect("connect");
+    let request = format!(
+        "GET /api/v1/terminal/ws HTTP/1.1\r\nHost: {addr}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Key: {SAMPLE_KEY}\r\nOrigin: {PUBLIC}\r\nSec-WebSocket-Protocol: {PROTOCOL}\r\nSec-WebSocket-Version: 13\r\n{extra_header}\r\n"
+    );
+    stream.write_all(request.as_bytes()).await.expect("write");
+    stream.write_all(tail).await.expect("write the tail");
+    stream
+}
+
+#[tokio::test]
+async fn a_client_that_stalls_the_upgrade_gives_the_place_back_at_the_hello_deadline() {
+    // Hipotese da revisao de 07-T17 (WSFIX): quem trava o aperto seguraria a vaga ate a conexao morrer, porque o prazo do
+    // `hello` so comeca em `serve_browser`. Medido: o 101 nunca depende do cliente (a resposta e curta e o `on_upgrade` roda
+    // logo), entao o prazo comeca de imediato e a vaga volta junto com ele, qualquer que seja a maneira de travar.
+    let hello = Duration::from_millis(1000);
+    let limits = Limits {
+        hello_timeout: hello,
+        ..fast()
+    };
+    let Some(s) = Scene::with(terminal_state(limits, false)).await else {
+        return;
+    };
+    let (addr, _turn) = stage(&s).await;
+    let half_frame = [0x81, 0x80 | 100, 1, 2, 3, 4, 9, 9];
+    let mut held = Vec::new();
+    let mut expected = 0;
+    for (extra_header, tiny_window, tail) in [
+        ("", false, &[][..]),
+        ("Content-Length: 1000000\r\n", false, &[][..]),
+        ("Transfer-Encoding: chunked\r\n", true, &[][..]),
+        ("", true, &half_frame[..]),
+    ] {
+        for _ in 0..16 {
+            held.push(stalled_upgrade(addr, extra_header, tiny_window, tail).await);
+            expected += 1;
+        }
+    }
+    // Controle: todos tomaram lugar (o teste nao e vazio) e o teto esta cheio para quem chegar agora.
+    let started = std::time::Instant::now();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(
+        s.state.gate.open(),
+        expected,
+        "every stalled upgrade took a place"
+    );
+    let (reply, _) = handshake(addr, &browser(PUBLIC)).await;
+    assert_eq!(reply.status, 429, "the cap is full while they stall");
+    // Todas as vagas voltam logo apos o prazo do `hello` (folga de 1,5 s), sem esperar a conexao morrer: os soquetes seguem abertos.
+    while s.state.gate.open() > 0 && started.elapsed() < hello + Duration::from_millis(1500) {
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert_eq!(
+        s.state.gate.open(),
+        0,
+        "the places of {expected} stalled upgrades came back within {:?}",
+        started.elapsed()
+    );
+    // Controle positivo: um cliente legitimo abre de novo.
+    let (reply, _ws) = handshake(addr, &browser(PUBLIC)).await;
+    assert_eq!(reply.status, 101, "and the cap accepts a legitimate client");
+    drop(held);
+}
