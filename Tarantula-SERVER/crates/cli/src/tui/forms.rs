@@ -311,7 +311,15 @@ impl Form {
         let mut ok = true;
         for field in &mut self.fields {
             field.error = None;
-            let text = field.input.text().trim().to_owned();
+            // Segredo e senha vao EXATAMENTE como digitados (um espaco no fim faz parte dela); so o TOTP e o texto
+            // comum perdem os espacos das pontas.
+            let exact = matches!(field.role, Role::Secret(_))
+                || field.input.masked && field.role != Role::Totp;
+            let text = if exact {
+                field.input.text().to_owned()
+            } else {
+                field.input.text().trim().to_owned()
+            };
             if text.is_empty() {
                 if field.required {
                     field.error = Some("obrigatório".into());
@@ -580,5 +588,17 @@ mod tests {
         for (op, _) in super::super::forms_data::FORMS {
             assert!(crate::table::COMMANDS.iter().any(|c| c.op == *op), "{op}");
         }
+    }
+
+    #[test]
+    fn a_secret_goes_exactly_as_typed_while_plain_text_loses_the_edge_spaces() {
+        let mut f = form("createCredential", None);
+        f.add_secret_fields(&["password"]);
+        set(&mut f, "name", "  cofre  ");
+        set(&mut f, "type", "ssh_password");
+        set(&mut f, "password (opcional, mascarado)", "  com espaços  ");
+        let collected = f.collect().unwrap();
+        assert_eq!(collected.body["name"], "cofre");
+        assert_eq!(collected.secrets["password"], "  com espaços  ");
     }
 }
