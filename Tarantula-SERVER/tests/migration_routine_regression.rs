@@ -6,6 +6,9 @@
 //! definição anterior tinha. Só `purpose`: é a cláusula que separa o que cada credencial pode servir; a regra não tenta
 //! provar equivalência geral entre definições (reescritas legítimas mudam muito mais que isso). Perder de propósito um
 //! predicado de finalidade exige que a migração nova ainda o nomeie ou que este contrato seja ampliado com o motivo.
+//! 05-FIA3: o mesmo vale para a prisão à revisão (`declared_revision`, `declared_secret_revision`).
+//! Limite conhecido: a varredura só enxerga `purpose = '...'` literal (não `purpose IN (...)`, `<>` nem comparação com
+//! variável) e só o nome das colunas de revisão, não a igualdade em si.
 
 use std::{collections::BTreeMap, fs, path::Path};
 
@@ -41,6 +44,9 @@ fn definitions(files: &[(String, String)]) -> BTreeMap<String, Vec<(String, Stri
     by_name
 }
 
+/// Colunas que prendem a declaração de leitura do terminal à revisão do perfil (0451).
+const REVISION_PINS: [&str; 2] = ["declared_revision", "declared_secret_revision"];
+
 /// Literais de `purpose = '...'` num corpo.
 fn purposes(body: &str) -> Vec<String> {
     let mut found = Vec::new();
@@ -74,6 +80,13 @@ fn lost_purposes(files: &[(String, String)]) -> Vec<String> {
                     lost.push(format!(
                         "{name}: `purpose = '{purpose}'` de {file} sumiu em {last_file}"
                     ));
+                }
+            }
+            // 05-FIA3: a prisão da declaração à revisão do perfil (0451) também some em silêncio quando se parte de uma
+            // definição velha. É a mesma classe de erro; o nome da coluna basta (a rotina que a nomeou antes a nomeia ainda).
+            for pin in REVISION_PINS {
+                if body.contains(pin) && !last_body.contains(pin) {
+                    lost.push(format!("{name}: `{pin}` de {file} sumiu em {last_file}"));
                 }
             }
         }
@@ -122,6 +135,20 @@ fn the_check_flags_a_later_definition_that_drops_the_purpose() {
         ]
     };
     assert_eq!(lost_purposes(&files(dropped)).len(), 1);
+    let pinned = "CREATE FUNCTION t.g(a int) RETURNS int AS $$ SELECT 1 WHERE l.declared_revision = p.revision AND l.declared_secret_revision = p.secret_revision $$;";
+    let unpinned = "CREATE OR REPLACE FUNCTION t.g(a int) RETURNS int AS $$ SELECT 1 WHERE l.declared_revision = p.revision $$;";
+    let both = |last: &str| {
+        vec![
+            ("0001.sql".to_string(), pinned.to_string()),
+            ("0002.sql".to_string(), last.to_string()),
+        ]
+    };
+    assert_eq!(
+        lost_purposes(&both(unpinned)).len(),
+        1,
+        "perder a prisão do segredo é acusado"
+    );
+    assert!(lost_purposes(&both(pinned)).is_empty(), "controle");
     assert!(
         lost_purposes(&files(kept)).is_empty(),
         "controle: a cláusula mantida passa"
