@@ -1,0 +1,168 @@
+# Runbooks
+
+Parte de [docs/operacao](README.md). Cada runbook tem **sintoma, verificação, ação, risco e o que NÃO fazer**. Eles descrevem o comportamento **provado em teste e em contêiner**; onde um cenário nunca foi exercitado (perda de energia real, ensaio de 30 dias, máquina nativa) está dito. Em dúvida: pare, preserve o estado (spool do AGENT, banco, chaves) e não improvise sobre dado. Comandos citados: [api.md](api.md), [operacao.md](operacao.md), [backup-restauracao.md](backup-restauracao.md).
+
+Regra geral: **nunca apague o spool do AGENT (`state_dir`), o diretório de artefatos nem as chaves da instalação para "limpar" um problema**. O spool guarda resultados ainda não sincronizados (DEC-025) e as chaves não se recuperam.
+
+## Recuperação de conta
+
+**Sintoma:** um administrador perdeu o TOTP (ou o celular), ou ninguém consegue entrar como Administrador global. A recuperação é **assistida por administrador autorizado e feita no console do SERVER**; ela revoga as sessões existentes e exige **novo provisionamento de TOTP** antes de liberar a conta (DEC-062).
+
+**Caminho A: existe outro Administrador global ativo.**
+
+1. O outro administrador **suspende** a conta-alvo (`tarantula users update --set status=suspended --if-match <revisão>`, ou pela WEB).
+2. No host do SERVER, com terminal interativo: `tarantula-server recover-account`. Siga os prompts (a senha e os códigos são digitados; o novo segredo TOTP aparece **uma vez**). A conta é reativada e **todas as sessões anteriores são revogadas** só depois de validar o novo TOTP e confirmar a operação no banco. Ela **não altera a senha**.
+3. Tentativas negadas (credenciais, TOTP, conta-alvo inexistente ou **não suspensa**) geram o evento `account.recovery_denied` em transação própria, só com código de motivo.
+
+**Caminho B: não existe outro Administrador global ativo.** `recover-account` falha fechado; use o **material de recuperação** (`TARREC-...`), gerado no `bootstrap` ou por `rotate-recovery-material`:
+
+```bash
+tarantula-server recover-with-material
+```
+
+Pede o material (prompt mascarado; formato e dígito verificador validados localmente), o login-alvo, mostra um novo segredo TOTP **uma vez** e exige o código, aceita uma nova senha (opcional; política e lista assinada) e **gera um novo material** (mostrado uma vez, tela limpa, redigitação inteira). Sucesso: conta reativada, TOTP (e senha) trocados, **todas as sessões revogadas**, o material novo vale e o antigo está consumido. Se o material é recusado: "o material digitado não foi aceito (n/5 tentativas)"; **5 tentativas erradas bloqueiam** (cerca de 15 minutos; `material_locked` informa o tempo restante). Se existe outro administrador ativo, o console nega e indica `recover-account`.
+
+**Verificação:** entre com a conta (WEB ou `tarantula login`); `GET /api/v1/recovery-material` (estado, sem o segredo) diz se há material ativo. **Risco:** quem tem o material e acesso ao console vira Administrador global: custódia **fora do SERVER**. **Resultado incerto** (a conexão caiu depois do envio): o console faz uma única pergunta ao banco; se não confirmar, **não afirma** qual material vale e manda entrar como administrador e **girar o material** (`tarantula-server rotate-recovery-material`, que exige login, senha e TOTP de um administrador global ativo).
+
+**NÃO faça:** apagar a conta e recriar (perde vínculos e histórico); editar o banco à mão para "destravar" um bloqueio de tentativas sem o procedimento (se o relógio recuou e o bloqueio dura mais, só o **dono do schema** o libera com uma instrução registrada no procedimento de mudança: `Tarantula-SERVER/README.md`); deixar o PostgreSQL registrar parâmetros de SQL do login do console (vaza o candidato negado); rodar o console com `TARANTULA_TOTP_KEY` diferente da do SERVER (o TOTP gravado fica indecifrável e a conta não entra). Limites declarados: os fluxos de console foram provados com terminal roteirizado, **sem PTY real**; a limpeza de tela não foi verificada em conhost/Windows Terminal/ConPTY.
+
+## Perda de energia
+
+**Estado: perda de energia real NUNCA foi exercitada** (`docs/desenvolvimento/homologacao/03-persistencia.md`: "Sem prova de perda de energia"). O que se sabe: `kill -9` do SERVER sob systemd é seguido de reinício automático (provado em contêiner), e o SERVER abatido a meio de 1 000 AGENTs voltou pronto em segundos com **0 evento perdido e 0 duplicado** [fonte: docs/desenvolvimento/homologacao/carga-2026-11-13.md "0 evento perdido, 0 duplicado"]; o spool do AGENT é SQLite `synchronous=FULL`.
+
+**SERVER / PostgreSQL**
+- *Sintoma:* host reiniciou. *Verificação:* `systemctl status tarantula-server`; `tarantula-server doctor`; `tarantula-server migrate status`; `/healthz/ready`. O SERVER **volta no estado do banco**, inclusive em manutenção se estava.
+- *Ação:* deixe o serviço subir (`Restart=on-failure`); confirme `ready`. Jobs que estavam `running` com lease vencida viram `uncertain` no primeiro ciclo e **nunca** são redespachados sozinhos (DEC-128 #5); mudanças `started` com lease vencida viram `uncertain` e entram no fluxo de resolução (`tarantula changes resolve`, com confirmação). *Risco:* um job de leitura `uncertain` precisa de decisão do operador (`retry` ou `discard`): `tarantula-server collections resolve --organization ID --collection ID --job ID --decision retry|discard`.
+- **NÃO faça:** restaurar backup "por garantia"; apagar `restore_hold` ou linhas de jobs; reiniciar o SERVER em laço se `StartLimitBurst` esgotou sem ler o motivo (`journalctl -u tarantula-server`).
+
+**AGENT**
+- *Sintoma:* host do AGENT reiniciou. O estado de tempo volta a **`Untrusted`** (nada lido do disco vira hora): as operações que dependem de tempo (escalonador de coleta e status, validade de autorizações) ficam **suspensas até a primeira amostra NTS autenticada**; resultados e pendências não são tocados e **nenhum prazo é renovado** (DEC-036). *Verificação:* logs (`journalctl -u tarantula-agent`) e `tarantula-agent diag`. *Ação:* garanta o relógio do host e o alcance do servidor NTS; o AGENT retoma sozinho. Veja [relógio não confiável](#relógio-não-confiável).
+- **NÃO faça:** apagar `identity/` ou `orgs/` do `state_dir`; restaurar o `state_dir` de uma cópia antiga (o retrocesso consistente de âncora e spools **não é detectado localmente**).
+
+## Disco cheio no AGENT
+
+**Sintoma:** log `storage_paused` (causa `low_space`, `measure_failed` ou `reserve_consumed`). **Comportamento (DEC-025):** abaixo do limiar de pausa (padrão: o maior entre 1 GiB e 10 % do volume [fonte: docs/desenvolvimento/agent-disco.md "maior entre 1 GiB e 10 %"]) o AGENT **não reserva novas ocorrências**; o que já foi reservado termina e seu resultado, recibos e diagnósticos continuam sendo gravados. **Nunca descarta pendência para abrir espaço.** Num ENOSPC físico ele libera uma **reserva de 64 MiB** [fonte: docs/desenvolvimento/agent-disco.md "arquivo de reserva (64 MiB"] (`storage-reserve.bin`), repete a escrita uma vez e passa a `reserve_consumed`; sem reserva a escrita falha com `StorageFull`, sem falso sucesso. Ao recuperar espaço a reserva é recriada **antes** de voltar a `Normal` (limiar de retomada padrão 15 %, histerese) e o episódio vira um evento de diagnóstico enviado ao SERVER.
+
+**Verificação:** `tarantula-agent diag --config /etc/tarantula-agent/agent.toml --out /tmp/diag.json` (bytes totais e livres do volume, reserva presente, tamanho do spool); `df` no volume do `state_dir`.
+
+**Ação:** libere espaço **fora** do spool (logs do host, pacotes, outros dados) ou aumente o volume. O AGENT retoma sozinho (o estado pode demorar até 10 s a acompanhar). Se o ENOSPC foi físico, confira a retomada nos logs `storage_resumed` e o evento do episódio. A retenção local só apaga eventos **já confirmados pelo SERVER**, depois do período local (padrão 7 dias) e **somente com tempo UTC comprovado**.
+
+**Risco:** a coleta nova **para** enquanto o disco está cheio (agendas atrasadas coalescem em uma execução ao retomar). Um episódio em curso não é persistido entre reinícios: se o processo morre pausado, o diagnóstico daquele episódio se perde. Não há cota por organização (a política atua por volume). **Não provado:** volume pequeno real no Windows (só injeção do medidor), Windows Server, desempenho da purga com milhões de linhas.
+
+**NÃO faça:** apagar arquivos do `state_dir` ou o spool SQLite; baixar os limiares `[storage]` para "caber"; achar que o AGENT descartará o antigo (não descarta).
+
+## AGENT offline por até 30 dias
+
+**Requisito (DEC-014):** o AGENT continua coletando status e novas coletas, **armazena** os resultados e sincroniza quando o SERVER volta; isso não é um buffer só de trabalhos já recebidos. **O que NÃO foi provado:** o **ensaio real de 30 dias** (07-T10) não foi executado; os testes de carga cobriram reenvio acumulado de 200 eventos por AGENT, e o resto é por testes de falha do AGENT.
+
+**Sintoma:** o AGENT aparece parado em `tarantula status-agents list`; log `sync_unavailable` (uma vez por transição). **Verificação:** `tarantula agents get <ID>`, `tarantula-agent diag`, logs do AGENT e do SERVER.
+
+**O que continua e o que para durante o isolamento:**
+
+| Item | Comportamento |
+|---|---|
+| Coleta e status | continuam, **se houver tempo confiável** (NTS acessível); sem hora autenticada as operações dependentes de tempo ficam suspensas e os resultados preservados |
+| Sincronização | o AGENT tenta sozinho; ao voltar, reenvia os mesmos bytes (idempotente) |
+| **Escrita offline** | **bloqueada por padrão**; só com habilitação explícita por organização e **somente** ações já autorizadas pelo SERVER, com prazo explícito dentro do teto por tipo de ação (DEC-020, DEC-035; tetos provisórios: máximo da instalação 7 dias, padrões da organização restauração 4 h, manual 4 h, correção automática 24 h: DEC-130). **Os 30 dias de coleta não definem a validade da escrita.** Reinício e retransmissão **não** renovam a autorização |
+| Credenciais | cofre local cifrado abastecido pelo SERVER, ou cofre externo acessível durante o isolamento, conforme a configuração da organização (DEC-021). **Não presuma cópia local sem autorização** |
+| Autorização ou credencial vencida sem renovação possível | política por organização (DEC-026): padrão **suspende só as operações afetadas**; alternativa suspende **todas** as da organização. Resultados preservados e expiração sinalizada. **Nenhuma modalidade usa credencial ou autorização vencida** |
+| Certificado do AGENT | folha de 180 dias renovada pela sessão (janela de 60 dias): um AGENT isolado até o vencimento precisa de **nova inscrição por novo grant**, que preserva o `instance_id` e o spool |
+
+**Ação:** restaure a conectividade (rede, DNS, certificado do servidor, NTS); confira `sync_restored` nos logs. Se o certificado venceu, emita novo grant (`tarantula agents enrollment-grants issue`) e rode `enroll` com o serviço parado. Se o piso de versão (`min_agent_protocol_minor`) recusa o AGENT, **atualize o pacote do AGENT** (ele continua coletando enquanto isso).
+
+**NÃO faça:** reinstalar o AGENT apagando o `state_dir`; mudar o `instance_id`; subir uma segunda cópia do AGENT com a mesma identidade (a nova sessão substitui a anterior, DEC-124); "adiantar" o relógio para forçar a retomada.
+
+## Relógio não confiável
+
+**Princípio (DEC-036):** hora confiável só nasce de uma amostra **autenticada** (NTS); não há queda para NTP simples nem para o relógio local. Após reinício, problema de relógio ou regressão, o AGENT suspende **somente** as operações cuja validade temporal não pode ser comprovada, preserva resultados, sinaliza o motivo e **não renova prazos**. Leitura em contingência de validade desconhecida **não** é permitida; expiração comprovada segue DEC-026.
+
+| Estado | Significa | Quando acontece |
+|---|---|---|
+| `Untrusted` | nenhuma amostra aceita neste processo, ou a última tem mais de 30 s | partida, perda do servidor NTS |
+| `Regressed(SampleBehindAnchor)` | amostra autenticada atrás da âncora | âncora adiantada demais (envenenada) ou relógio da fonte atrasado |
+| `Regressed(SampleAheadOfAnchor)` | amostra que salta além do tempo decorrido mais a tolerância (padrão 300 s) | fonte NTS errada; **rejeitada sem gravar** |
+| `Regressed(AnchorRollback)` | arquivo da âncora apagado ou mais antigo que a testemunha do spool | restauração parcial do `state_dir` |
+| `Regressed(AnchorUnreadable)` | âncora adulterada, truncada ou de outra instância | arquivo ruim vai para `time-anchor.bin.corrupt` |
+| `Regressed(WallClockBehind)` | o relógio local recuou mais de 60 s | ajuste de relógio, VM restaurada |
+
+**Verificação:** logs `time_sample_rejected` e falhas de NTS; `tarantula-server doctor` mostra no SERVER a verificação `database.clock_skew` (relógio do SERVER contra o do banco). **Ação normal:** corrija o relógio do host e o alcance do servidor NTS; **a próxima amostra autenticada aceita volta a `Trusted` sozinha**. Requisito de partida: o relógio do host deve estar dentro da validade do certificado do servidor NTS, senão o NTS-KE não valida o certificado.
+
+**Ação excepcional (âncora envenenada, o tempo real é recusado como `SampleBehindAnchor`):** é **local e auditável**:
+
+```bash
+systemctl stop tarantula-agent
+tarantula-agent time reset-anchor --config /etc/tarantula-agent/agent.toml
+systemctl start tarantula-agent
+```
+
+Exige o serviço **parado** (a trava de instância; com o serviço rodando o comando sai com 8), apaga `time-anchor.bin`, a quarentena e a testemunha de **todos** os spools, grava um evento de diagnóstico `time_anchor_reset` em cada organização e **nunca toca em pendências ou recibos**. Efeito colateral aceito: agendas que apenas rodaram recentemente executam uma vez a mais (coalescidas, DEC-085).
+
+**NÃO faça:** `reset-anchor` por qualquer instabilidade (só quando o tempo real é recusado de forma persistente); apagar `time-anchor.bin` à mão; ajustar o relógio do host para a frente "para passar" a validade de uma credencial; restaurar o `state_dir` de uma cópia antiga. **Limites:** libfaketime, relógio do SO realmente regredido e reboot de VM/host **não** foram exercitados; o NTS foi provado contra um servidor sintético, sem servidor NTS real.
+
+## Rotação de chaves e certificados (PKI)
+
+| O que | Como | Estado |
+|---|---|---|
+| **Folha do AGENT** (180 dias por padrão) | **automática**: o AGENT envia `RenewalRequest` com chave nova pela sessão da folha mais recente quando restam no máximo 60 dias; a folha antiga vira `superseded` no primeiro uso da nova | provado em teste; nada a fazer. Apresentar uma folha `superseded` é recusado e audita `agent.clone_suspected` (suspeita de clonagem) |
+| **Intermediária** (3 anos) | **começa com pelo menos 180 dias mais margem antes do vencimento**; `tarantula-server pki status --dir ...` alerta. `init-intermediate` (SERVER), `sign-intermediate` (máquina da raiz **offline**), `import-intermediate` (SERVER). As duas intermediárias são aceitas durante a transição | provado em teste (comandos em [instalacao.md](instalacao.md#pki-dos-agents)); **não** provado em máquina da matriz |
+| **Raiz** (10 anos, offline) | trocar a raiz obriga **reinscrever todos os AGENTs**; rotação automática da raiz está **fora de escopo** | não há procedimento além de refazer o `init-root` |
+| **Certificado TLS do servidor** (CA do operador) | rotina do operador; o AGENT ancora em `server.root_certificate` (e o `enroll` **só** nela) | se a **CA** mudar, entregue o novo `ca.pem` ao AGENT; **não confirmado** se o AGENT relê o arquivo sem reinício: reinicie o serviço |
+| **Revogar um certificado** | `tarantula-server pki revoke <impressão digital>` (auditado, ator "console"); a sessão cai no próximo quadro. AGENT que perdeu a chave: novo grant (`enroll` de novo preserva `instance_id` e spool) | provado em teste |
+| **Chaves de aplicação** (`TARANTULA_TOTP_KEY`, `_CREDENTIAL_KEY`, `_ARTIFACT_KEY`, `_PKI_KEY`, `_PACKAGE_SIGNING_KEY`, `_RECORDING_KEY`) | **não confirmado**: nenhuma fonte descreve um procedimento de rotação destas chaves. **Trocar o valor inutiliza o que ela selou** (TOTP dos usuários, credenciais, artefatos, intermediária, gravações). Não o faça sem um plano aprovado | **sem procedimento** |
+| **Senhas dos papéis do PostgreSQL** | troque no banco e no arquivo `database_url` (ou `migration_database_url`) e reinicie o serviço | rotina do operador; sem prova específica |
+
+**NÃO faça:** gerar chave nova por cima do arquivo da chave existente; copiar a chave da raiz para o SERVER; misturar os dois modos de PKI; esquecer que **comprometer o SERVER é comprometer a autoridade de AGENT** (a defesa é a raiz offline e a revogação por impressão digital). Depois de **restaurar um backup**, as revogações feitas depois dele voltam ao estado antigo: reaplique-as (`pki status --dir ... --export-revoked` feito antes, fora do banco).
+
+## Suspensão de organização
+
+**Sintoma/necessidade:** bloquear um cliente (ou uma organização comprometida) sem afetar as outras. **Só o Administrador global** suspende ou reativa uma organização:
+
+```bash
+tarantula organizations update --organization MINHA-ORG --if-match 2 --set status=suspended
+```
+
+(A revisão vem de `organizations get`; para reativar use `--set status=active`.) **Efeito (DEC-059, DEC-071):** bloqueia sessões e operações **só nessa organização**, preserva o acesso válido a outras organizações e **não cancela trabalho já aceito** no commit durável do SERVER com recibo e ID, mesmo que a entrega ao broker ou ao AGENT esteja pendente: valem a autorização e a validade originais. **Suspender um usuário** (`tarantula users update --set status=suspended`) revoga **todas** as sessões dele; **revogar um vínculo** remove o acesso só àquela organização. Leituras de um Administrador global em organização suspensa são auditadas. **Verificação:** a organização aparece como `suspended` em `tarantula organizations get`; a organização suspensa recebe `403` para quem não é global; as demais seguem normais.
+
+**Risco:** ao **restaurar um backup**, uma suspensão feita depois dele volta ativa: reaplique (checklist de [backup-restauracao.md](backup-restauracao.md#checklist-do-operador-antes-de-liberar)). **NÃO faça:** apagar a organização para "bloquear" (perde histórico e auditoria); contar que a suspensão para uma coleta **já aceita**.
+
+## SERVER indisponível
+
+**Sintoma:** WEB e CLI não conectam; `tarantula doctor` falha em URL ou TLS; `/healthz/ready` não responde. **Efeito:** os AGENTs seguem coletando e guardando offline (DEC-014); a administração pela CLI/TUI também depende do SERVER (com a **WEB** indisponível e o SERVER no ar, a CLI mantém a administração completa, DEC-033).
+
+**Verificação, nesta ordem:**
+1. `systemctl status tarantula-server` e `journalctl -u tarantula-server`: o `ExecStartPre` (`config check`) falha fechado com configuração inválida; rode `tarantula-server config check` com o ambiente do serviço (nunca imprime valores).
+2. `tarantula-server doctor --offline` e, com o banco acessível, `tarantula-server doctor`.
+3. `tarantula-server migrate status`: banco migrado? (um binário novo contra o banco antigo, e o inverso, **falha**).
+4. Se a unidade parou em `failed` por `StartLimitBurst`: corrija a causa e `systemctl reset-failed tarantula-server` antes de `systemctl start tarantula-server`.
+
+**Ação:** corrija a causa raiz (segredo ausente ou ilegível, banco fora, esquema defasado, porta ocupada, lista de senhas ou chave pública inválida). **Risco:** o SERVER **recusa subir** em vez de funcionar degradado quando não consegue ler a manutenção, a cerca de restauração ou a configuração (falha fechada: é proposital). **NÃO faça:** rodar `migrate` às cegas (confira `migrate plan` e faça backup); usar a credencial do dono do schema como login do runtime (o SERVER recusa); desligar a RLS; apontar `TARANTULA_SERVER_BIND` para fora do loopback (o SERVER recusa; use proxy TLS).
+
+## PostgreSQL indisponível
+
+**Sintoma:** erros `database_unavailable`; **o SERVER sai sozinho** (código 1, em cerca de 12 s depois da perda da conexão: falha fechada) e depende de `Restart=on-failure` para voltar [fonte: docs/desenvolvimento/homologacao/carga-2026-11-13.md "~12,5 s depois"]; depois de 5 reinícios em 5 minutos a unidade fica `failed`. **Medido** (1 000 AGENTs virtuais, não é capacidade): com o PostgreSQL reiniciado, **nenhum evento foi perdido nem duplicado** [fonte: docs/desenvolvimento/homologacao/carga-2026-11-13.md "0 evento perdido, 0 duplicado"] e as sessões se recuperaram; o AGENT real segue guardando offline.
+
+**Ação:** devolva o PostgreSQL (volume íntegro, espaço, `pg_hba`, senha dos papéis); confirme `migrate status`; `systemctl reset-failed tarantula-server` se preciso e `systemctl start tarantula-server`. **NÃO faça:** restaurar backup por reflexo (primeiro confirme se os dados estão íntegros: o dado mais novo vive ali); apagar o volume do PostgreSQL; editar o banco com um papel de bypass sem registro. Corrupção real: restauração em ambiente isolado e reconciliação ([backup-restauracao.md](backup-restauracao.md)).
+
+## NATS indisponível
+
+**Sintoma:** `ready` mostra `messaging` como `degraded` ou `unavailable`; `tarantula_messaging_status` nas métricas. **Efeito medido:** reiniciar o NATS durante a carga **não teve efeito visível** em sessões nem em eventos (1 000 AGENTs virtuais) [fonte: docs/desenvolvimento/homologacao/carga-2026-11-13.md "nenhum efeito visível em sessões ou eventos"]; o SERVER continua servindo. O desenho de saída é um outbox transacional (os eventos aguardam a publicação); a retomada depois de uma indisponibilidade **longa** do NATS **não** foi exercitada. Sem `TARANTULA_NATS_URL` a mensageria é **indisponível por configuração** (o SERVER sobe assim).
+
+**Ação:** restaure o NATS (com o armazenamento do JetStream persistente) e confira `ready`. **NÃO faça:** configurar `nats://` para um host que não seja loopback (o SERVER exige `tls://`) nem combinar `TARANTULA_NATS_USER` com `TARANTULA_NATS_TOKEN_FILE` (são exclusivos). **Não provado:** perda do volume do JetStream.
+
+## Falha de sincronização do AGENT
+
+**Sintoma:** `sync_unavailable` no log do AGENT; AGENT parado em `status-agents`; resultados acumulando no spool (o que é seguro). **Verificação:** `tarantula agents get <ID>`, `tarantula agents bindings`, `tarantula-agent diag`, `journalctl -u tarantula-agent` e `tarantula-server doctor` (`agents.tls`, `package.signing`).
+
+| Causa | Como se mostra | Ação |
+|---|---|---|
+| SERVER fora, rede, DNS ou TLS | `sync_unavailable`; reconexão sozinha | [SERVER indisponível](#server-indisponível); nada a fazer no AGENT |
+| Piso de versão (`min_agent_protocol_minor`) | rejeição **final** `PROTOCOL_VERSION` (não retentável); o AGENT continua coletando | atualize o pacote do AGENT, ou baixe o piso (`maintenance set`) |
+| Modo manutenção | inscrição `503`; sessões abertas permanecem | aguarde o fim da manutenção |
+| Identidade ou vínculo revogado | `AGENT_DISABLED`, `CERTIFICATE_REVOKED`, `BINDING_REVOKED` | emita novo grant e `enroll` (preserva `instance_id` e spool); confirme que a revogação foi intencional |
+| Folha antiga (`superseded`) | `SUPERSEDED`, auditoria de suspeita de clonagem | verifique se há **dois AGENTs com a mesma identidade**; reinscreva um deles |
+| Certificado vencido | falha de TLS/mTLS | novo grant e `enroll` |
+| Relógio ou NTS | `time_sample_rejected` | [relógio não confiável](#relógio-não-confiável) |
+| Evento recusado de forma definitiva | `EVENT_CONFLICT` (mesmo id, conteúdo diferente) | **não force**: investigue a origem (duas cópias do `state_dir`?) |
+| Banco restaurado e **retido** | SERVER sem canal de AGENT | reconcilie e reinicie ([backup-restauracao.md](backup-restauracao.md)) |
+
+**Risco:** forçar o reenvio apagando o spool perde resultados ainda não aceitos (DEC-025). **NÃO faça:** apagar o spool ou o `state_dir`; copiar o `state_dir` entre máquinas; rodar `init` de novo (ele **recusa** substituir o segredo mestre e `enroll` com identidade instalada sai com 9).
