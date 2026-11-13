@@ -3,7 +3,9 @@
 namespace App\Http\Controllers;
 
 use App\Services\ServerApi;
+use App\Support\ComplianceShapes;
 use App\Support\CredentialList;
+use App\Support\OpsRead;
 use App\Support\ServerPage;
 use Illuminate\Http\Client\Response as HttpResponse;
 use Illuminate\Http\RedirectResponse;
@@ -103,7 +105,8 @@ class OverviewController extends Controller
     private const SOON_SECONDS = 604800; // credenciais que vencem em até 7 dias (o mesmo limiar de lib/credentials.ts)
 
     /**
-     * Coletas, AGENTs, validade das credenciais e retenção da organização escolhida (03-T21), como o SERVER os entrega: cada
+     * Coletas, AGENTs, validade das credenciais, retenção, conformidade, alertas críticos e mudanças de configuração da organização
+     * escolhida (03-T21, OVR), como o SERVER os entrega: cada
      * cartão tem o seu estado (`ready`, `forbidden`, `unavailable`) e nunca vira zero por falha. Só uma organização: as
      * leituras são por organização e a do administrador global sem vínculo fica na auditoria (DEC-105), então para ele só
      * acontecem a pedido (`?activity=1`, o mesmo botão da atividade recente).
@@ -112,25 +115,29 @@ class OverviewController extends Controller
      */
     private function operational(Request $request, ServerApi $api, string $token, array $user, string $organizationId): array
     {
-        $empty = ['state' => 'ready', 'jobs' => null, 'agents' => null, 'credentials' => null, 'retention' => null];
+        $empty = ['state' => 'ready', 'jobs' => null, 'agents' => null, 'credentials' => null, 'retention' => null, 'compliance' => null, 'alerts' => null, 'changes' => null];
         if (($user['is_global_administrator'] ?? false) === true && $request->query('activity') !== '1') {
             return ['state' => 'not_loaded'] + $empty;
         }
         $base = '/api/v1/organizations/'.rawurlencode($organizationId);
         $down = ['state' => 'unavailable'];
         try {
-            $first = $api->getMany($token, ['jobs' => $base.'/collections?limit=100', 'agents' => $base.'/agents?limit=100', 'retention' => $base.'/retention-policy']);
+            $first = $api->getMany($token, [
+                'jobs' => $base.'/collections?limit=100', 'agents' => $base.'/agents?limit=100', 'retention' => $base.'/retention-policy',
+                'compliance' => $base.'/compliance/summary?days=1', 'alerts' => $base.'/alerts?state=open&severity=critical&limit=3', 'changes' => $base.'/changes?limit=100',
+            ]);
             $credentials = CredentialList::load($api, $token, $organizationId, maxPages: 2);
-            $jobs = $this->jobs($api, $token, $base, $first['jobs'] ?? null);
+            $jobs = $this->windowedPages($api, $token, $base.'/collections', $first['jobs'] ?? null, $this->collectionItems(...));
+            $changes = $this->windowedPages($api, $token, $base.'/changes', $first['changes'] ?? null, $this->changeItems(...));
         } catch (\Throwable) {
-            return ['state' => 'ready', 'jobs' => $down, 'agents' => $down, 'credentials' => $down, 'retention' => $down];
+            return ['state' => 'ready', 'jobs' => $down, 'agents' => $down, 'credentials' => $down, 'retention' => $down, 'compliance' => $down, 'alerts' => $down, 'changes' => $down];
         }
-        foreach ([$first['jobs'] ?? null, $first['agents'] ?? null, $first['retention'] ?? null] as $response) {
+        foreach ([$first['jobs'] ?? null, $first['agents'] ?? null, $first['retention'] ?? null, $first['compliance'] ?? null, $first['alerts'] ?? null, $first['changes'] ?? null] as $response) {
             if ($response instanceof HttpResponse && $response->unauthorized()) {
                 return ['expired' => true] + $empty;
             }
         }
-        if ($jobs === 'expired' || $credentials['status'] === 'expired') {
+        if ($jobs === 'expired' || $changes === 'expired' || $credentials['status'] === 'expired') {
             return ['expired' => true] + $empty;
         }
 
@@ -140,22 +147,30 @@ class OverviewController extends Controller
             'agents' => $this->agents($first['agents'] ?? null),
             'credentials' => $this->credentialSummary($credentials),
             'retention' => $this->retention($first['retention'] ?? null),
+            'compliance' => $this->compliance($first['compliance'] ?? null),
+            'alerts' => $this->alerts($first['alerts'] ?? null),
+            'changes' => $changes,
         ];
     }
 
-    /** @return array<string,mixed>|string 'expired' quando a sessão acabou */
-    private function jobs(ServerApi $api, string $token, string $base, mixed $first): array|string
+    /**
+     * Lista do mais novo ao mais velho com `created_at_unix_seconds`: segue as páginas só enquanto o último item lido ainda está dentro
+     * da janela; o teto é declarado em `truncated`.
+     *
+     * @param  callable(list<mixed>):list<array<string,mixed>>  $shape
+     * @return array<string,mixed>|string 'expired' quando a sessão acabou
+     */
+    private function windowedPages(ServerApi $api, string $token, string $path, mixed $first, callable $shape): array|string
     {
         $page = ServerPage::from($first);
         if ($page['state'] !== 'ready') {
             return ['state' => $page['state']];
         }
-        $items = $this->collectionItems($page['data']);
+        $items = $shape($page['data']);
         $next = $page['nextCursor'];
         $limit = now()->timestamp - self::WINDOW_SECONDS;
-        // Segue só enquanto o último pedido lido ainda está dentro da janela; o teto é declarado em `truncated`.
         for ($pages = 1; $next !== null && $items !== [] && end($items)['created_at_unix_seconds'] >= $limit && $pages < self::JOB_PAGES; $pages++) {
-            $more = $api->request($token)->get($base.'/collections?'.http_build_query(['limit' => 100, 'cursor' => $next]));
+            $more = $api->request($token)->get($path.'?'.http_build_query(['limit' => 100, 'cursor' => $next]));
             if ($more->unauthorized()) {
                 return 'expired';
             }
@@ -163,11 +178,75 @@ class OverviewController extends Controller
             if ($parsed['state'] !== 'ready') {
                 return ['state' => 'unavailable'];
             }
-            $items = [...$items, ...$this->collectionItems($parsed['data'])];
+            $items = [...$items, ...$shape($parsed['data'])];
             $next = $parsed['nextCursor'];
         }
 
         return ['state' => 'ready', 'items' => $items, 'truncated' => $next !== null && $items !== [] && end($items)['created_at_unix_seconds'] >= $limit];
+    }
+
+    /**
+     * Mudanças de configuração (`GET changes`, `change.read`) só com os campos que a tela usa: o motivo (texto livre do operador), os
+     * passos e as evidências nunca saem do PHP. Item fora da forma do contrato é descartado, nunca contado.
+     *
+     * @return list<array<string,mixed>>
+     */
+    private function changeItems(array $data): array
+    {
+        $states = ['requested', 'authorized', 'prepared', 'started', 'verifying', 'completed', 'failed', 'uncertain', 'cancelled'];
+        $items = [];
+        foreach ($data as $item) {
+            if (! is_array($item) || ! is_string($item['id'] ?? null) || ! is_string($item['asset_id'] ?? null) || ! is_int($item['created_at_unix_seconds'] ?? null)
+                || ! in_array($item['state'] ?? null, $states, true) || ! in_array($item['origin'] ?? null, ['manual', 'approval', 'automatic'], true)) {
+                continue;
+            }
+            $items[] = ['id' => $item['id'], 'asset_id' => $item['asset_id'], 'origin' => $item['origin'], 'state' => $item['state'],
+                'requested_by' => is_string($item['requested_by'] ?? null) ? $item['requested_by'] : null, 'created_at_unix_seconds' => $item['created_at_unix_seconds']];
+        }
+
+        return $items;
+    }
+
+    /**
+     * Totais da conformidade como o SERVER os calculou (o percentual é dele); fora da forma do contrato, indisponível: nunca 0%.
+     *
+     * @return array<string,mixed>
+     */
+    private function compliance(mixed $response): array
+    {
+        if ($response instanceof HttpResponse && $response->status() === 403) {
+            return ['state' => 'forbidden'];
+        }
+        $summary = $response instanceof HttpResponse && $response->successful() ? ComplianceShapes::summary($response->json()) : null;
+        $totals = is_array($summary) ? ($summary['totals'] ?? null) : null;
+
+        return is_array($totals) ? ['state' => 'ready', 'totals' => $totals] : ['state' => 'unavailable'];
+    }
+
+    /**
+     * Alertas críticos abertos e total de abertos (`counts` é da organização inteira, não da página) e os 3 primeiros críticos
+     * (tipo e assunto, sem `detail`).
+     *
+     * @return array<string,mixed>
+     */
+    private function alerts(mixed $response): array
+    {
+        if ($response instanceof HttpResponse && $response->status() === 403) {
+            return ['state' => 'forbidden'];
+        }
+        $json = $response instanceof HttpResponse && $response->successful() ? $response->json() : null;
+        $open = is_array($json) ? OpsRead::pick($json['counts']['open'] ?? null, ['critical' => 'i', 'total' => 'i']) : null;
+        $first = [];
+        foreach (is_array($json) && is_array($json['data'] ?? null) ? $json['data'] : [] as $alert) {
+            $picked = is_array($alert) ? OpsRead::pick($alert, ['id' => 's', 'type' => 's', 'subject' => 'a']) : null;
+            $subject = $picked === null ? null : OpsRead::pick($picked['subject'], ['kind' => 's', 'id' => 's', 'hostname' => '?s']);
+            if ($picked === null || $subject === null) {
+                return ['state' => 'unavailable'];
+            }
+            $first[] = ['id' => $picked['id'], 'type' => $picked['type'], 'subject' => $subject];
+        }
+
+        return $open === null ? ['state' => 'unavailable'] : ['state' => 'ready', 'open_critical' => $open['critical'], 'open_total' => $open['total'], 'first' => $first];
     }
 
     /**

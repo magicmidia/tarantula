@@ -40,8 +40,7 @@ test.describe('controle do guarda (o guarda acusa o plantado e aceita o limpo)',
     const kpi: Hit = { kind: 'em breve', text: 'Em breve · sem dados de alertas ainda', url: 'http://x.invalid/' };
 
     expect(isDebt(search)).toBe(true);
-    expect(isDebt(kpi)).toBe(true);
-    expect(isDebt({ ...kpi, url: 'http://x.invalid/settings/general' }), 'a exceção do KPI vale só na Visão geral').toBe(false);
+    expect(isDebt(kpi), 'o "Em breve" dos KPIs da Visão geral não tem mais exceção (OVR)').toBe(false);
     expect(isDebt({ ...search, text: 'Em breve' })).toBe(false);
     expect(isDebt({ ...search, kind: 'core-sw-01' })).toBe(false);
   });

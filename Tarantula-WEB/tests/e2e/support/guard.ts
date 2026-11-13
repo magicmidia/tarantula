@@ -22,7 +22,6 @@ export type Hit = { kind: string; text: string; url: string };
  */
 export const KNOWN_DEBT: { kind: string; text: RegExp; onlyPath?: RegExp; reason: string }[] = [
   { kind: 'em breve', text: /^Buscar \(em breve\)$/, reason: 'busca global desabilitada (P-07: decisão de produto pendente)' },
-  { kind: 'em breve', text: /^Em breve · sem dados de [a-zç ]+ ainda$/, onlyPath: /^\/$/, reason: 'KPIs da Visão geral sem fonte (ligar às APIs de conformidade/alertas ou retirar: decisão do Gerente)' },
 ];
 
 /** Textos e atributos visíveis ao usuário ou a tecnologia assistiva, um por item. */

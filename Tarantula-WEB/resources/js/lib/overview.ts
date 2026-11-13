@@ -1,5 +1,6 @@
 // Visão geral operacional (03-T21): coletas e AGENTs como o SERVER os entrega. Só soma e agrupa o que veio; nenhum número é
 // inventado e nada aqui decide autorização. Funções puras (o teste Node as executa; só sintaxe apagável).
+import { subjectText, typeLabel } from './alerts.ts';
 import type { Tone } from './labels';
 
 export type CollectionCounts = { accepted: number; dispatched: number; running: number; completed: number; failed: number; uncertain: number; cancelled: number };
@@ -97,7 +98,51 @@ export type Operational = {
   agents: ({ state: 'ready'; items: AgentRow[]; truncated: boolean } | Failed) | null;
   credentials: ({ state: 'ready'; expired: number; soon: number; first: { id: string; name: string; state: 'active' | 'expired'; expires_at_unix_seconds: number | null }[]; truncated: boolean } | Failed) | null;
   retention: ({ state: 'ready'; enabled: boolean; max_age_days: number | null; keep_versions: number | null } | Failed) | null;
+  compliance: ({ state: 'ready'; totals: ComplianceTotals } | Failed) | null;
+  alerts: ({ state: 'ready'; open_critical: number; open_total: number; first: AlertBrief[] } | Failed) | null;
+  changes: ({ state: 'ready'; items: ChangeItem[]; truncated: boolean } | Failed) | null;
 };
+
+// --- KPIs "Em conformidade", "Alertas críticos" e "Mudanças de config": só leem o que o SERVER devolveu. ---
+export type ComplianceTotals = { compliant: number; violation: number; not_applicable: number; insufficient_data: number; error: number; percent_compliant: number | null };
+export type AlertBrief = { id: string; type: string; subject: { kind: string; id: string; hostname: string | null } };
+export type ChangeItem = { id: string; asset_id: string; origin: string; state: string; requested_by: string | null; created_at_unix_seconds: number };
+
+/** Texto do KPI quando a fonte não está pronta; `null` quando está. Nenhum caso vira zero. */
+export function kpiProblem(organizationChosen: boolean, op: { state: string } | null | undefined, source: { state: string } | null | undefined, what: string): string | null {
+  if (!organizationChosen) return 'escolha uma organização';
+  if (!op || op.state === 'not_loaded') return 'carregue os dados detalhados';
+  if (source?.state === 'forbidden') return `sem permissão para ver ${what}`;
+  return source?.state === 'ready' ? null : 'SERVER não respondeu';
+}
+
+/**
+ * Percentual como o SERVER calculou (`compliant / (compliant + violation)`); a barra divide os resultados que contam (sem "não se
+ * aplica"): conforme, sem dados suficientes e violação/erro. Nada decidido = sem percentual, e o texto diz.
+ */
+export function complianceKpi(totals: ComplianceTotals): { value: string | null; bar: { ok: number; warn: number; err: number } | null; note: string } {
+  const base = totals.compliant + totals.violation + totals.insufficient_data + totals.error;
+  const bar = base === 0 ? null : { ok: (totals.compliant / base) * 100, warn: (totals.insufficient_data / base) * 100, err: ((totals.violation + totals.error) / base) * 100 };
+  const note = base === 0 ? 'nenhuma regra avaliada ainda' : `${totals.violation} divergentes · ${totals.error} falhas · ${totals.insufficient_data} sem dados`;
+  return { value: totals.percent_compliant === null ? null : totals.percent_compliant.toFixed(1).replace('.', ','), bar, note };
+}
+
+/** Críticos abertos "de N abertos", os tipos distintos e os dispositivos (ou o que o SERVER apontou) dos primeiros críticos. */
+export function alertsKpi(alerts: { open_critical: number; open_total: number; first: AlertBrief[] }): { value: number; of: number; note: string; subjects: string[] } {
+  const types = [...new Set(alerts.first.map((alert) => typeLabel(alert.type)))];
+  return { value: alerts.open_critical, of: alerts.open_total, note: alerts.open_critical === 0 ? 'nenhum alerta crítico aberto' : types.join(' · '), subjects: alerts.first.map((alert) => subjectText(alert.subject)) };
+}
+
+/** Mudanças aceitas nas últimas 24 h: falhas e incertas à parte; dispositivos e solicitantes distintos (a automática não tem pessoa). */
+export function changesWindow(items: ChangeItem[], nowSeconds: number): { count: number; problems: number; devices: number; authors: number } {
+  const inside = withinWindow(items, nowSeconds);
+  return {
+    count: inside.length,
+    problems: inside.filter((item) => item.state === 'failed' || item.state === 'uncertain').length,
+    devices: new Set(inside.map((item) => item.asset_id)).size,
+    authors: new Set(inside.flatMap((item) => (item.requested_by ? [item.requested_by] : []))).size,
+  };
+}
 
 /** Pedidos da janela de 24 h e a soma dos estados dos seus trabalhos. */
 export function jobsWindow(items: CollectionItem[], nowSeconds: number): { requests: number; counts: CollectionCounts; jobs: number } {

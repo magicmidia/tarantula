@@ -51,7 +51,6 @@ class NoMockDataTest extends TestCase
      */
     private const KNOWN_DEBT = [
         ['resources/js/Components/AppLayout.vue', 'em breve', 'busca global desabilitada (P-07: decisão de produto pendente: remover, adiar ou implementar)'],
-        ['resources/js/Pages/Overview/Index.vue', 'em breve', 'KPIs "Em conformidade", "Alertas críticos" e "Mudanças de config" sem fonte na Visão geral (ligar às APIs de conformidade/alertas ou retirar: decisão do Gerente)'],
     ];
 
     /** aria-disabled que não é "Em breve": item de Configurações que depende de organização escolhida (selo "Selecione" e dica). */
