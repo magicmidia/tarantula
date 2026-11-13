@@ -111,3 +111,25 @@ Por cenário: executado / não executado / impedido (motivo), saída literal do 
 ### Migrações
 
 Nenhuma (SERVER `0490` reservado e vazio).
+
+## Aceite de laboratório 13/11/2026
+
+Trilha `LAB`. O laboratório de personas (DEC-042/113/126; hoje em `docs/desenvolvimento/lab-sim/`, não em `tools/lab-sim/`) subiu em Podman, somente loopback e `tarantula-sim-net` (`--internal`), e as suítes que ficavam PULADAS/IMPEDIDAS em todas as ondas rodaram. Relatório completo, comandos, versões e lacunas: [laboratorio-13-11-2026](../../desenvolvimento/homologacao/laboratorio-13-11-2026.md). Tudo é **E3** (persona identificada: imagem `localhost/tarantula-sim-debian:1`, ID `7ba121d89f41`; fixtures sintéticas): "validado em simulador", nunca equipamento, nunca E4/E5.
+
+**Suítes de laboratório (`verificar.py run --suites ...`, `CARGO_TARGET_DIR=C:/tarantula-target-e3`):** `RESUMO: VERDE COM RESSALVAS | passou 87, falhou 0, ignorado 1 | puladas 2 em 2 suíte(s) | impedidas 1`. `catalog_lab` 1, `collector_rest_lab` 4, `collector_ssh_lab` 9, `collector_telnet` 14, `jobs_e2e` 27 (0 ignorados), `schedule_e2e` 9 (1 PULADO, não é de laboratório: calendário), `storage_guard` 15 (1 PULADO no Windows, o ENOSPC físico) e `lab_accept_t11` 8; `collector_snmp_real` continua IMPEDIDA no `verificar` (UDP não alcança o host). Rodados fora do `verificar`: o ENOSPC físico em Linux (tmpfs de 16 MiB: `artifacts` 7, `storage_guard` 15) e `collector_snmp_real` contra as personas SNMP pela rede interna (v2c e v3 SHA/AES `executado`; SHA-256 não executado: a persona só tem SHA-1).
+
+**Cenários do contrato contra personas (`Tarantula-AGENT/tests/lab_accept_t11.rs`, `lab_lldp_t11.rs`):**
+
+| Cenário | Resultado em laboratório | Nível |
+|---|---|---|
+| D (terminal somente leitura contra SSH com PTY) | `Hub`/`Terminal` do AGENT abre PTY num `sshd` real (persona ad hoc `tarantula_lablab_ssh_pty` com `PermitTTY yes`: as personas padrão têm `PermitTTY no`), prompt e `show version` iguais à fixture, 1 senha no `sshd`, senha fora de quadros e log | E3 |
+| D (persona sem PTY) | `pty-req` recusado pelo `sshd` real => abertura fecha com `device_unreachable`, 0 sessões | E3 |
+| host key divergente | recusada com `host_key_unapproved` antes de qualquer senha (0 tentativas no `sshd`); controle abre; após reinício da persona (chaves regeneradas) a chave antes aprovada é recusada e a nova, aprovada, abre | E3 |
+| falha/queda da persona | `podman stop` no meio da sessão => `device_closed`; persona parada => `device_unreachable` | E3 |
+| D (`mode: write`, Telnet, credencial fora da lista) | `mode_unsupported`, `transport_not_allowed`, recusa de credencial; nenhuma senha chega à persona | E3 |
+| Telnet desligado por padrão e por organização/ativo (coleta) | 3 combinações incompletas => `telnet_not_allowed`; as duas chaves => a persona Telnet atende | E3 |
+| A (descoberta) | `discovery::run` com a rede real do AGENT acha as portas das 3 personas e não a fechada; banner SSH real `OpenSSH_9.2`; escopo exclui 127.0.0.2 | E3 (só TCP) |
+| B (port-check) | `open`/`open`/`open`/`closed`; endereço excluído recusado em `admit` | E3 (sem `filtered`/`unreachable`) |
+| C (topologia, leitura) | `neighbors::read` contra a persona SNMP: a persona não publica os subtipos da `lldpRemTable`, o AGENT não inventa: 0 vizinhos, `skipped = 2`, `complete = false` | E3 (só o fail-closed) |
+
+**Não provado (detalhe no relatório):** terminal ponta a ponta com SERVER real + AGENT real + persona (o AGENT de produção recusa loopback e as personas não são alcançáveis pelo host; falta um AGENT Linux na rede interna com SERVER, mTLS, entrega de pacote/credencial e cliente WebSocket); terminal por Telnet (o AGENT só carrega SSH; o D11 não existe nesta entrega); topologia positiva e LLDP bilateral por persona (a persona não publica subtipos); SNMP de descoberta e SNMP pelo host; ICMP, `filtered`/`unreachable`, L6 (centenas de personas), frota de AGENTs e relógio injetável (extensões da T11 ainda não existem); escrita contra persona (a persona não muta configuração: o "E3 com persona de escrita (T15)" da OND-04 segue sem prova). Os demais cenários do contrato (A1–A11, B1–B3, C1–C9, D1–D15, E1–E5) mantêm a evidência E2 já registrada e **não foram reexecutados** nesta trilha.
