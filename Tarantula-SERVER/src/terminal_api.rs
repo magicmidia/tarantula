@@ -1940,8 +1940,10 @@ impl SessionStore for PgStore {
     }
 }
 
-/// Key of the advisory lock of the relay: FNV-1a (64 bits) of a fixed name, computed at compile time. It is global to the
-/// PostgreSQL cluster, so the name carries the product; another application that picks the same number is not expected.
+/// Key of the advisory lock of the relay: FNV-1a (64 bits) of a fixed name, computed at compile time. An advisory lock is
+/// per DATABASE (its identifier carries the OID of the database), not per cluster: two SERVERs on different databases of
+/// the same cluster do not exclude each other, as they should not. The name carries the product; another application on
+/// the same database that picks the same number is not expected.
 const RELAY_LOCK_KEY: i64 = {
     let name = b"tarantula.terminal.relay";
     let (mut hash, mut i) = (0xcbf2_9ce4_8422_2325_u64, 0);
@@ -1959,15 +1961,22 @@ pub enum RelayLockError {
     Database(sqlx::Error),
 }
 
-/// One process per relay (05-T7, Pergunta 13; 05-FIA2 M1): the sessions live in the memory of the process that opened them,
-/// so a second SERVER on the same database would close, as orphans, the live sessions of the first. The lock is a
-/// PostgreSQL SESSION advisory lock on a connection of its own, DETACHED from the pool (the pool recycles connections, and
+/// One process per relay (05-T7, Pergunta 13; 05-FIA2 M1; 05-FIA3 B-a): the sessions live in the memory of the process that
+/// opened them, so a second SERVER on the same database would close, as orphans, the live sessions of the first. The lock is
+/// a PostgreSQL SESSION advisory lock on a connection of its own, DETACHED from the pool (the pool recycles connections, and
 /// a transaction-mode pooler would hand the lock to anyone), held until the process ends: the connection drops with it and
-/// the lock goes with the connection. Limit: if that connection is lost while the process lives, the lock is lost too and a
-/// second process could start; the database going away takes the sessions with it anyway. Behind a transaction-mode
+/// the lock goes with the connection. That connection is otherwise idle for ever, so a NAT, a load balancer or
+/// `idle_session_timeout` could drop it (and the lock) without the process noticing, while a partition could leave an
+/// orphan backend holding the lock: `keep_alive` runs `SELECT 1` on it every `RELAY_LOCK_BEAT` and, when that fails or
+/// does not answer, ends with an error, which makes the SERVER stop in order (fail closed). Behind a transaction-mode
 /// pooler (PgBouncer) the session lock is not reliable: `TARANTULA_DATABASE_URL` must reach PostgreSQL directly or in
 /// session mode (docs/arquitetura/ond05/05-FIA-fiacao-terminal.md).
-pub struct RelayLock(#[allow(dead_code)] sqlx::PgConnection);
+#[derive(Clone)]
+pub struct RelayLock(std::sync::Arc<tokio::sync::Mutex<sqlx::PgConnection>>);
+
+/// Time between two beats of the connection that holds the lock of the relay, and how long one may take to answer.
+pub const RELAY_LOCK_BEAT: std::time::Duration = std::time::Duration::from_secs(30);
+const RELAY_LOCK_ANSWER: std::time::Duration = std::time::Duration::from_secs(10);
 
 impl RelayLock {
     pub async fn acquire(pool: &PgPool) -> Result<Self, RelayLockError> {
@@ -1982,9 +1991,41 @@ impl RelayLock {
             .await
             .map_err(RelayLockError::Database)?;
         if free {
-            Ok(Self(connection))
+            Ok(Self(std::sync::Arc::new(tokio::sync::Mutex::new(
+                connection,
+            ))))
         } else {
             Err(RelayLockError::Held)
+        }
+    }
+
+    /// Beats on the connection of the lock until `shutdown` turns true (`Ok`) or the connection fails or stays silent for
+    /// `RELAY_LOCK_ANSWER` (`Err`: the lock cannot be trusted, so the SERVER stops). The beat never waits for the stop.
+    pub async fn keep_alive(
+        &self,
+        every: std::time::Duration,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<(), String> {
+        let mut ticks = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+        ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = ticks.tick() => {}
+                _ = shutdown.wait_for(|stop| *stop) => return Ok(()),
+            }
+            let mut connection = self.0.lock().await;
+            let beat = tokio::time::timeout(
+                RELAY_LOCK_ANSWER,
+                sqlx::query("SELECT 1").execute(&mut *connection),
+            );
+            tokio::select! {
+                answer = beat => {
+                    if !matches!(answer, Ok(Ok(_))) {
+                        return Err("the connection that holds the terminal relay lock was lost; stopping".to_owned());
+                    }
+                }
+                _ = shutdown.wait_for(|stop| *stop) => return Ok(()),
+            }
         }
     }
 }

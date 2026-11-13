@@ -491,6 +491,115 @@ async fn the_scheduled_purge_stops_with_the_server_even_in_the_middle_of_a_pass(
         .unwrap();
 }
 
+/// Ends the backend that holds the advisory lock of the relay, the way a NAT, a load balancer or `idle_session_timeout`
+/// would: from outside, without the process knowing. It acts as the LOGIN role of the backend (`RESET ROLE`), the only
+/// one allowed to end it. True when there was one.
+async fn kill_the_relay_lock_backend(s: &Scene) -> bool {
+    let mut connection = s.env.db.runtime.acquire().await.expect("connection");
+    sqlx::query("RESET ROLE")
+        .execute(&mut *connection)
+        .await
+        .expect("login role");
+    let ended: Option<bool> = sqlx::query_scalar("SELECT pg_terminate_backend(pid) FROM pg_locks WHERE locktype='advisory' AND granted AND database=(SELECT oid FROM pg_database WHERE datname=current_database()) AND pid<>pg_backend_pid() LIMIT 1")
+        .fetch_optional(&mut *connection)
+        .await
+        .expect("pg_locks");
+    // The connection goes back to the pool as the runtime role, as every connection of it is.
+    sqlx::query("SET ROLE tarantula_runtime")
+        .execute(&mut *connection)
+        .await
+        .expect("runtime role");
+    ended == Some(true)
+}
+
+/// 05-FIA3 B-a: the lock of the relay lives on an idle connection. Lost without the process noticing, a second SERVER could
+/// start; the beat notices and ends with an error (the SERVER then stops). A stop announced is not an error.
+#[tokio::test]
+async fn fi3_the_relay_lock_beats_and_a_lost_connection_ends_the_beat_with_an_error() {
+    let _alone = exclusive().await;
+    let Some(s) = Scene::locked(terminal_state(fast(), false), false).await else {
+        return;
+    };
+    let lock = tarantula_server::terminal_api::RelayLock::acquire(&s.env.db.runtime)
+        .await
+        .expect("the lock is free");
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let beating = tokio::spawn({
+        let lock = lock.clone();
+        async move { lock.keep_alive(Duration::from_millis(200), stopped).await }
+    });
+    tokio::time::sleep(Duration::from_millis(900)).await;
+    assert!(
+        !beating.is_finished(),
+        "control: it beats and the connection answers"
+    );
+    assert!(
+        kill_the_relay_lock_backend(&s).await,
+        "the backend of the lock exists and was ended"
+    );
+    let ended = tokio::time::timeout(Duration::from_secs(5), beating)
+        .await
+        .expect("the beat notices the lost connection")
+        .unwrap();
+    assert!(ended.is_err(), "a lost lock is an error, not a quiet end");
+    drop(stop);
+
+    // Control: a stop announced ends the beat quietly (the lock was released with the dead connection: free again).
+    let lock = tarantula_server::terminal_api::RelayLock::acquire(&s.env.db.runtime)
+        .await
+        .expect("the lock went away with its connection");
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let beating =
+        tokio::spawn(async move { lock.keep_alive(Duration::from_millis(200), stopped).await });
+    stop.send(true).unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(5), beating)
+        .await
+        .expect("the stop ends the beat")
+        .unwrap();
+    assert_eq!(ended, Ok(()));
+}
+
+/// 05-FIA3 B-a, against the real binary: the SERVER whose lock connection is lost stops in order (exit 1, says why) instead
+/// of going on without the lock. The beat of production is 30 s, so this waits for the first one.
+#[tokio::test]
+async fn fi3_the_server_stops_when_the_connection_that_holds_the_relay_lock_is_lost() {
+    let _alone = exclusive().await;
+    let Some(url) = database_url() else { return };
+    let Some(s) = Scene::locked(terminal_state(fast(), false), false).await else {
+        return;
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let Started::Listening(mut server) = start(directory.path(), &url, &[]) else {
+        panic!("serve did not start");
+    };
+    assert!(
+        kill_the_relay_lock_backend(&s).await,
+        "the SERVER holds a lock backend: it was ended"
+    );
+    let deadline = std::time::Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(status) = server.0.try_wait().expect("try_wait") {
+            break status;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the SERVER went on without its relay lock"
+        );
+        tokio::time::sleep(Duration::from_millis(250)).await;
+    };
+    let mut stderr = String::new();
+    let _ = server
+        .0
+        .stderr
+        .take()
+        .map(|mut pipe| pipe.read_to_string(&mut stderr));
+    assert_eq!(status.code(), Some(1), "{stderr}");
+    assert!(
+        stderr.contains("relay lock was lost"),
+        "it says why: {stderr}"
+    );
+}
+
 #[test]
 fn main_wires_the_terminal_in_the_order_that_matters_and_leaves_the_pending_decisions_unwired() {
     // A guard over the SOURCE of the binary for what no process test can reach on Windows (the orderly stop needs a
@@ -532,6 +641,12 @@ fn main_wires_the_terminal_in_the_order_that_matters_and_leaves_the_pending_deci
             && at("close_orphans(") < at("listening on")
             && at("close_orphans(") < at("axum::serve("),
         "the lock comes first, then the orphans close, and all of it before the listener serves"
+    );
+    // 05-FIA3 B-a: the lock of the relay is beaten by a task of the set (a lost connection stops the SERVER).
+    assert!(
+        at("RelayLock::acquire(") < at(".keep_alive(")
+            && at(".keep_alive(") < at("while let Some(result) = tasks.join_next().await"),
+        "the connection that holds the lock of the relay is kept alive by a task of the SERVER"
     );
     let _ = at(".with_terminal(");
     let _ = at("terminal_api::run_purge(");

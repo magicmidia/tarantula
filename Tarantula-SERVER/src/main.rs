@@ -429,6 +429,15 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     println!("Tarantula SERVER listening on {bind}");
     let (shutdown_tx, _) = tokio::sync::watch::channel(false);
     let mut tasks = tokio::task::JoinSet::new();
+    // The lock of the relay lives on an idle connection that a NAT or a timeout can drop without the process noticing
+    // (05-FIA3 B-a): a beat checks it, and a lost connection stops the SERVER in order (fail closed). `_relay_lock` above
+    // keeps the connection until the end of the process, even while the servers drain.
+    let (relay_lock, relay_stop) = (_relay_lock.clone(), shutdown_tx.subscribe());
+    tasks.spawn(async move {
+        relay_lock
+            .keep_alive(tarantula_server::terminal_api::RELAY_LOCK_BEAT, relay_stop)
+            .await
+    });
     let http_shutdown = shutdown_tx.subscribe();
     tasks.spawn(async move {
         axum::serve(listener, router(http_state))

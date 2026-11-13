@@ -282,6 +282,143 @@ async fn a_read_credential_whose_profile_left_the_asset_purpose_or_a_terminal_ki
     );
 }
 
+/// What `issue_credential_delivery` itself answers (the routine, without opening the ciphertext: a profile whose revision
+/// the fixture moved has no ciphertext sealed for the new revision, and only the verdict is in question).
+async fn delivery_verdict(s: &Scene, credential: &str) -> String {
+    let request_id: [u8; 16] = random_bytes(16).try_into().unwrap();
+    sqlx::query_scalar(
+        "SELECT outcome FROM tarantula.issue_credential_delivery($1,1,$2,$3,$4,3600)",
+    )
+    .bind(&s.agent)
+    .bind(&s.org)
+    .bind(credential)
+    .bind(request_id.as_slice())
+    .fetch_one(&s.env.db.runtime)
+    .await
+    .expect("the routine answers")
+}
+
+async fn in_package(s: &Scene, credential: &str) -> bool {
+    let packages = OperationPackages::new(PackageSigner::from_seed(&[0x57; 32]).expect("signer"));
+    let (listed, _) = package_of(s, &packages, 0).await;
+    listed["terminal"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|entry| entry["credential"] == credential)
+}
+
+/// 05-FIA3 M-a: the declaration is pinned to the revision of the profile (0451), and the opening refuses a profile whose user
+/// or secret changed without a new declaration. The DELIVERY (the secret would be copied to the vault of the AGENT) and the
+/// PACKAGE (the reference travels) must say the same: the rotation reaches the AGENT only after the new declaration.
+#[tokio::test]
+async fn fi3_a_profile_changed_after_the_declaration_is_neither_delivered_nor_listed_until_declared_again()
+ {
+    let Some(s) = Scene::new().await else { return };
+    allow_local_copies(&s).await;
+    let credential = real_credential(&s).await;
+    let asset = served_asset_reading(&s, &credential).await;
+    for (what, change) in [
+        (
+            "the user of the profile",
+            "UPDATE tarantula.credential_profiles SET username='root',revision=revision+1,updated_at=clock_timestamp() WHERE organization_id=$1 AND id=$2",
+        ),
+        // Only the secret revision moves: each pin of 0451 has to hold on its own.
+        (
+            "the secret of the profile",
+            "UPDATE tarantula.credential_profiles SET secret_revision=secret_revision+1,updated_at=clock_timestamp() WHERE organization_id=$1 AND id=$2",
+        ),
+    ] {
+        assert_eq!(
+            delivery_verdict(&s, &credential).await,
+            "issued",
+            "{what}: control"
+        );
+        assert!(in_package(&s, &credential).await, "{what}: control, listed");
+
+        let mut tx = s.env.owner().await;
+        sqlx::query(change)
+            .bind(&s.org)
+            .bind(&credential)
+            .execute(&mut *tx)
+            .await
+            .expect("somebody with credential.manage changes the profile (no TOTP code is asked for it)");
+        tx.commit().await.expect("commit");
+        assert_eq!(
+            delivery_verdict(&s, &credential).await,
+            "not_linked",
+            "{what}: delivery"
+        );
+        assert!(!in_package(&s, &credential).await, "{what}: package");
+
+        // The way back is the declaration again (the administrator, with the code): the pin follows the profile.
+        let mut tx = s.env.owner_as(&s.admin.id).await;
+        sqlx::query("DELETE FROM tarantula.terminal_read_credentials WHERE organization_id=$1 AND asset_id=$2 AND credential_id=$3")
+            .bind(&s.org)
+            .bind(&asset)
+            .bind(&credential)
+            .execute(&mut *tx)
+            .await
+            .expect("the old declaration");
+        tx.commit().await.expect("commit");
+        s.declare(&asset, &credential).await;
+        assert_eq!(
+            delivery_verdict(&s, &credential).await,
+            "issued",
+            "{what}: declared again"
+        );
+        assert!(
+            in_package(&s, &credential).await,
+            "{what}: declared again, listed"
+        );
+    }
+}
+
+/// 05-FIA3 M-a: the package judges the profile NOW, like the guard of 0450 and the delivery of 0455: purpose `asset` and a
+/// terminal kind. (The guards of the table forbid changing them, so the fixture pauses them for one transaction.)
+#[tokio::test]
+async fn fi3_the_package_does_not_list_a_profile_that_left_the_asset_purpose_or_a_terminal_kind() {
+    let Some(s) = Scene::new().await else { return };
+    let credential = real_credential(&s).await;
+    let _asset = served_asset_reading(&s, &credential).await;
+    assert!(in_package(&s, &credential).await, "control");
+    for (what, update, listed) in [
+        (
+            "left the purpose `asset`",
+            "UPDATE tarantula.credential_profiles SET purpose='notification' WHERE organization_id=$1 AND id=$2",
+            false,
+        ),
+        (
+            "no longer of a terminal kind",
+            "UPDATE tarantula.credential_profiles SET purpose='asset', kind='https_basic' WHERE organization_id=$1 AND id=$2",
+            false,
+        ),
+        (
+            "restored",
+            "UPDATE tarantula.credential_profiles SET kind='ssh_password' WHERE organization_id=$1 AND id=$2",
+            true,
+        ),
+    ] {
+        let mut tx = s.env.owner().await;
+        sqlx::query("ALTER TABLE tarantula.credential_profiles DISABLE TRIGGER USER")
+            .execute(&mut *tx)
+            .await
+            .expect("the owner pauses the guards");
+        sqlx::query(update)
+            .bind(&s.org)
+            .bind(&credential)
+            .execute(&mut *tx)
+            .await
+            .expect("the fixture changes the profile");
+        sqlx::query("ALTER TABLE tarantula.credential_profiles ENABLE TRIGGER USER")
+            .execute(&mut *tx)
+            .await
+            .expect("the guards are back");
+        tx.commit().await.expect("commit");
+        assert_eq!(in_package(&s, &credential).await, listed, "{what}");
+    }
+}
+
 /// `count` more assets this AGENT serves (one status schedule each, created in bulk), each with TWO read credentials
 /// (priorities 1 and 2): the shape of a normal configuration, written by the fixture the way the API would.
 async fn bulk_served_assets_reading_twice(s: &Scene, count: i32) {
