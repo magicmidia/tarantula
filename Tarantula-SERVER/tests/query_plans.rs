@@ -112,12 +112,7 @@ async fn volume(env: &Env, tx: &mut Tx, user: &str) -> Volume {
         .execute(&mut **tx)
         .await
         .expect("schedules");
-    for table in [
-        "agent_identities",
-        "agent_organization_bindings",
-        "assets",
-        "agent_status_schedules",
-    ] {
+    for table in VOLUME_TABLES {
         sqlx::query(sqlx::AssertSqlSafe(format!("ANALYZE tarantula.{table}")))
             .execute(&mut **tx)
             .await
@@ -133,6 +128,35 @@ async fn volume(env: &Env, tx: &mut Tx, user: &str) -> Volume {
         user: user.to_owned(),
         agent_hex: agent.iter().map(|byte| format!("{byte:02x}")).collect(),
     }
+}
+
+const VOLUME_TABLES: [&str; 4] = [
+    "agent_identities",
+    "agent_organization_bindings",
+    "assets",
+    "agent_status_schedules",
+];
+
+/// `ANALYZE` grava `pg_class.reltuples/relpages` no lugar, fora da transação: o `ROLLBACK` do teste desfaz as linhas mas deixa
+/// a estatística do volume (15 000 agendas) no banco compartilhado e distorce os planos das suítes seguintes. Refaz o `ANALYZE`
+/// com as tabelas já sem o volume e prova que a estatística voltou ao tamanho real.
+async fn restore_statistics(env: &Env) {
+    let mut tx = env.owner().await;
+    for table in VOLUME_TABLES {
+        sqlx::query(sqlx::AssertSqlSafe(format!("ANALYZE tarantula.{table}")))
+            .execute(&mut *tx)
+            .await
+            .expect("analyze after rollback");
+        let (estimated, actual): (i64, i64) = sqlx::query_as(sqlx::AssertSqlSafe(format!("SELECT (SELECT reltuples::bigint FROM pg_class WHERE oid = 'tarantula.{table}'::regclass), (SELECT count(*) FROM tarantula.{table})")))
+            .fetch_one(&mut *tx)
+            .await
+            .expect("statistics");
+        assert!(
+            estimated <= actual + actual / 10 + 100,
+            "{table}: the statistics still describe the rolled-back volume ({estimated} estimated, {actual} real)"
+        );
+    }
+    tx.commit().await.expect("commit the statistics");
 }
 
 /// A leitura de `assigned_agent_status_schedules` (0021/0027): todas as agendas do AGENT na organização, ativas ou não.
@@ -180,6 +204,7 @@ async fn the_status_schedules_of_an_agent_are_read_through_the_index_not_by_scan
     tx.rollback()
         .await
         .expect("rollback leaves no volume and keeps the index");
+    restore_statistics(&env).await;
 }
 
 /// Uma agenda de coleta (`config`, pausada: não pede a autorização de quem a criou) da organização que mira os ativos com a etiqueta `qp`.
@@ -269,6 +294,7 @@ async fn the_collection_schedule_package_reads_the_rows_of_its_agent_not_of_the_
         "the instrument must see the organization-wide read ({whole} rows)"
     );
     tx.rollback().await.expect("rollback leaves no volume");
+    restore_statistics(&env).await;
 }
 
 #[tokio::test]
