@@ -148,6 +148,12 @@ pub async fn run(ctx: &mut Ctx<'_>) -> Result<i32, CliError> {
         Err(error) => return Err(error),
     };
     let mut app = App::new(theme, org, client.origin().to_owned());
+    if needs_login {
+        // Como `tarantula login`: se o perfil apontava para outra origem, o aviso sai ANTES da senha.
+        app.moved_from = crate::local::session_target(ctx)
+            .ok()
+            .and_then(|target| target.moved_from);
+    }
     let first = app.start(needs_login);
     let mut source = CtxSource { ctx, client };
     term::install_panic_hook();

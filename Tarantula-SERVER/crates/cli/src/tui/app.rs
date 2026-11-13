@@ -15,6 +15,7 @@ use zeroize::Zeroizing;
 use super::{
     forms::{Collected, Field, Form, FormKind, K, Role, fields_of},
     registry::{self, Class, GROUPS, Open, Screen},
+    source::LoginDone,
     text::{Theme, safe},
 };
 use crate::{
@@ -97,7 +98,7 @@ pub enum Purpose {
 #[allow(clippy::large_enum_variant)] // valor de vida curta: um por chamada
 pub enum Outcome {
     Call(Request, Result<Out, CliError>),
-    Login(Result<(), CliError>),
+    Login(Result<LoginDone, CliError>),
     Logout(Result<(), CliError>),
 }
 
@@ -241,6 +242,8 @@ pub struct App {
     pub busy: Option<String>,
     pub quit: Option<i32>,
     pub origin: String,
+    /// O perfil apontava para outra origem: o login a mostra (o CA e a organizacao antigos nao foram mantidos).
+    pub moved_from: Option<String>,
     next_id: u64,
     want_unread: bool,
     /// O formulario enquanto a chamada dele esta em andamento (volta aberto se o SERVER recusar um campo).
@@ -350,6 +353,7 @@ impl App {
             busy: None,
             quit: None,
             origin,
+            moved_from: None,
             next_id: 1,
             want_unread: false,
             held_form: None,
@@ -445,12 +449,24 @@ impl App {
         }
     }
 
-    fn finish_login(&mut self, result: Result<(), CliError>) -> Option<Task> {
+    fn finish_login(&mut self, result: Result<LoginDone, CliError>) -> Option<Task> {
         match result {
-            Ok(()) => {
+            Ok(done) => {
                 self.overlay = Overlay::None;
                 self.conn = Conn::Ok;
+                self.moved_from = None;
                 self.status = "[OK] sessão iniciada".into();
+                if done.must_change_password {
+                    self.overlay = Overlay::Notice(Notice::new(
+                        "Troque a senha",
+                        NoticeKind::Info,
+                        vec![
+                            "[ALERTA] a senha precisa ser trocada.".into(),
+                            "Abra Configurações > Segurança e escolha \"account password change\" (na CLI: `tarantula account password change`).".into(),
+                        ],
+                        false,
+                    ));
+                }
                 // Depois do login a TUI recomeca: identidade, organizacoes, tela.
                 Some(self.call("getCurrentIdentity", Args::default(), Purpose::Whoami))
             }
@@ -1242,6 +1258,12 @@ impl App {
         let mut form = Form::blank("Entrar", FormKind::Login);
         form.notes
             .push(format!("Entrando em {}", safe(&self.origin)));
+        if let Some(from) = &self.moved_from {
+            form.notes.push(format!(
+                "ATENÇÃO: o perfil apontava para {}; passa a apontar para a origem acima. O CA e a organização do perfil anterior NÃO foram mantidos (informe --ca-file e --organization se precisar).",
+                safe(from)
+            ));
+        }
         form.notes.push(safe(reason));
         let mut user = Field::new("login", Role::Own("username"), K::Str, true);
         if let Some(identity) = &self.identity {

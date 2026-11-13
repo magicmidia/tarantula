@@ -16,6 +16,12 @@ use crate::{
     local, store,
 };
 
+/// O que o login devolve alem do sucesso (a CLI o avisa em `tarantula login`).
+#[derive(Clone, Copy, Debug, Default)]
+pub struct LoginDone {
+    pub must_change_password: bool,
+}
+
 #[allow(async_fn_in_trait)]
 pub trait Source {
     /// A origem para a qual as credenciais valem (mostrada antes de pedir a senha).
@@ -28,7 +34,7 @@ pub trait Source {
         username: String,
         password: Secret,
         totp: Secret,
-    ) -> Result<(), CliError>;
+    ) -> Result<LoginDone, CliError>;
     /// Encerra a sessao no SERVER e apaga a credencial local mesmo se o SERVER nao responder.
     async fn logout(&mut self) -> Result<(), CliError>;
 }
@@ -90,7 +96,7 @@ impl Source for ClientSource {
         run(&self.client, op, args, key).await
     }
 
-    async fn login(&mut self, _: String, _: Secret, _: Secret) -> Result<(), CliError> {
+    async fn login(&mut self, _: String, _: Secret, _: Secret) -> Result<LoginDone, CliError> {
         Err(CliError::Interaction(
             "esta TUI não tem perfil para guardar a sessão: use `tarantula login`".into(),
         ))
@@ -121,7 +127,7 @@ impl Source for CtxSource<'_, '_> {
         username: String,
         password: Secret,
         totp: Secret,
-    ) -> Result<(), CliError> {
+    ) -> Result<LoginDone, CliError> {
         // Como `tarantula login`: o perfil e a origem ficam definidos antes; so o token da sessao e guardado.
         let (anonymous, _) = self.ctx.client(false)?;
         let target = local::session_target(self.ctx)?;
@@ -142,7 +148,9 @@ impl Source for CtxSource<'_, '_> {
             .await?;
         local::save_session(target, anonymous.origin(), &response)?;
         self.client = self.ctx.client(true)?.0;
-        Ok(())
+        Ok(LoginDone {
+            must_change_password: response.must_change_password,
+        })
     }
 
     async fn logout(&mut self) -> Result<(), CliError> {
@@ -152,6 +160,9 @@ impl Source for CtxSource<'_, '_> {
         if let Some(name) = self.ctx.profile_name(&profiles) {
             store::forget_credential(&dir, &name)?;
         }
+        // A sessao acabou aqui, o SERVER tendo confirmado ou nao: o cliente em memoria deixa de levar o token (a
+        // proxima chamada vai sem credencial e o proximo login poe o novo).
+        self.client = self.ctx.client(false)?.0;
         notified.map_err(CliError::from)
     }
 }

@@ -65,6 +65,43 @@ fn fit(text: &str, width: usize, theme: Theme) -> String {
     out
 }
 
+/// Quebra `text` em linhas de ate `width` caracteres (por palavra; palavra maior que a linha e partida): um aviso
+/// importante nunca sai cortado na borda do quadro.
+fn wrap(text: &str, width: usize) -> Vec<String> {
+    let width = width.max(8);
+    let mut lines = Vec::new();
+    let mut current = String::new();
+    for word in text.split_whitespace() {
+        let mut word = word;
+        loop {
+            let used = current.chars().count();
+            let len = word.chars().count();
+            let gap = usize::from(used > 0);
+            if used + gap + len <= width {
+                if gap == 1 {
+                    current.push(' ');
+                }
+                current.push_str(word);
+                break;
+            }
+            if used > 0 {
+                lines.push(std::mem::take(&mut current));
+                continue;
+            }
+            let cut = word
+                .char_indices()
+                .nth(width)
+                .map_or(word.len(), |(i, _)| i);
+            lines.push(word[..cut].to_owned());
+            word = &word[cut..];
+        }
+    }
+    if !current.is_empty() || lines.is_empty() {
+        lines.push(current);
+    }
+    lines
+}
+
 fn pad(text: &str, width: usize) -> String {
     let count = text.chars().count();
     format!("{text}{}", " ".repeat(width.saturating_sub(count)))
@@ -556,7 +593,9 @@ fn field_line(
 fn draw_form(frame: &mut Frame<'_>, theme: Theme, area: Rect, form: &Form) {
     let mut lines: Vec<Line<'static>> = Vec::new();
     for note in &form.notes {
-        lines.push(Line::from(safe(note)));
+        for line in wrap(&safe(note), area.width.saturating_sub(8) as usize) {
+            lines.push(Line::from(line));
+        }
     }
     if let Some(secret) = &form.generated_totp {
         lines.push(Line::from(Span::styled(

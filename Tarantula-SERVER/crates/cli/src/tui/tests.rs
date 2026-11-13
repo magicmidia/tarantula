@@ -14,7 +14,7 @@ use tarantula_api_client::{
 use super::{
     app::{App, Overlay, Task},
     drain,
-    source::Source,
+    source::{LoginDone, Source},
     term::{Control, Events, Guard},
     text::Theme,
     view,
@@ -36,7 +36,7 @@ type Handler = Box<dyn FnMut(&str, &Args) -> Option<Result<Out, CliError>>>;
 struct Fake {
     log: Rc<RefCell<Vec<Call>>>,
     handler: Handler,
-    login_result: Option<Result<(), CliError>>,
+    login_result: Option<Result<LoginDone, CliError>>,
 }
 
 impl Source for Fake {
@@ -56,8 +56,10 @@ impl Source for Fake {
         base(op, args)
     }
 
-    async fn login(&mut self, _: String, _: Secret, _: Secret) -> Result<(), CliError> {
-        self.login_result.take().unwrap_or(Ok(()))
+    async fn login(&mut self, _: String, _: Secret, _: Secret) -> Result<LoginDone, CliError> {
+        self.login_result
+            .take()
+            .unwrap_or_else(|| Ok(LoginDone::default()))
     }
 
     async fn logout(&mut self) -> Result<(), CliError> {
@@ -1404,7 +1406,6 @@ fn a_task_is_never_produced_by_a_key_while_a_form_is_only_being_typed() {
         app.handle(&ctrl('s')).is_none(),
         "campos obrigatórios vazios: nada enviado"
     );
-    let _ = Task::Logout;
 }
 
 /// O golden e um arquivo de texto (`golden/`): `TARANTULA_UPDATE_GOLDEN=1 cargo test` o regrava para revisao no diff.
@@ -1879,4 +1880,59 @@ async fn keys_typed_ahead_before_a_confirmation_opens_are_discarded_and_ctrl_c_i
     assert_eq!(code, 0, "o Ctrl+C adiantado não se perde");
     assert!(mutations.is_empty(), "{mutations:?}");
     assert_eq!(discarded, 2);
+}
+
+// ---- login: origem trocada e senha a trocar (TUI2, B2) ---------------------------------------------------------------
+
+#[tokio::test]
+async fn the_login_shows_that_the_profile_moved_to_another_origin_before_the_password() {
+    let mut t = T::open(true, Box::new(|_, _| None)).await;
+    t.app.open_login("teste");
+    assert!(
+        !t.screen().contains("apontava para"),
+        "controle: sem troca de origem não há aviso"
+    );
+    t.app.moved_from = Some("http://old.example:8443".into());
+    t.app.open_login("teste");
+    let text = t.screen();
+    assert!(
+        text.contains("http://old.example:8443") && text.contains("mantidos"),
+        "{text}"
+    );
+    assert!(text.contains("Entrando em http://127.0.0.1:9"), "{text}");
+}
+
+#[tokio::test]
+async fn a_login_that_asks_for_a_new_password_says_so_and_a_normal_one_does_not() {
+    let mut t = T::open(true, Box::new(|_, _| None)).await;
+    t.src.login_result = Some(Ok(LoginDone {
+        must_change_password: true,
+    }));
+    t.app.open_login("teste");
+    t.chars("ana").await;
+    t.press(KeyCode::Tab).await;
+    t.chars("senha-planted").await;
+    t.press(KeyCode::Tab).await;
+    t.chars("123456").await;
+    t.ctrl('s').await;
+    let text = t.screen();
+    assert!(
+        text.contains("a senha precisa ser trocada") && text.contains("account password change"),
+        "{text}"
+    );
+    assert!(!text.contains("senha-planted"));
+    // Controle: o login normal nao mostra o aviso.
+    t.press(KeyCode::Enter).await;
+    t.app.open_login("teste");
+    t.chars("ana").await;
+    t.press(KeyCode::Tab).await;
+    t.chars("senha-planted").await;
+    t.press(KeyCode::Tab).await;
+    t.chars("123456").await;
+    t.ctrl('s').await;
+    assert!(
+        !t.screen().contains("precisa ser trocada"),
+        "{}",
+        t.screen()
+    );
 }
