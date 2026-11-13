@@ -1125,6 +1125,7 @@ open_enum! {
     OperatorGrantRevokedCause {
         Administrator = "administrator",
         MembershipChanged = "membership_changed",
+        Restored = "restored",
     }
 }
 
@@ -4953,6 +4954,7 @@ open_enum! {
         Cancelled = "cancelled",
         ChangeClosed = "change_closed",
         AgentRevoked = "agent_revoked",
+        Restored = "restored",
     }
 }
 
@@ -5020,6 +5022,7 @@ open_enum! {
         Cancelled = "cancelled",
         ChangeClosed = "change_closed",
         AgentRevoked = "agent_revoked",
+        Restored = "restored",
     }
 }
 

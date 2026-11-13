@@ -7,7 +7,7 @@
 //! libera; o que o backup conhecia como "em execução" não é repetido; chaves, sementes TOTP e senhas não entram no pacote
 //! (varredura com canários, com controle positivo); o verificador banco x arquivos lista ausentes e órfãos.
 //!
-//! Banco: um banco de ORIGEM próprio (criado vazio e migrado aqui, nome `tarantula_bkp2_test_*`) e um de DESTINO por
+//! Banco: um banco de ORIGEM próprio (criado vazio e migrado aqui, nome `tarantula_bkp3_test_*`) e um de DESTINO por
 //! cenário, ambos apagados ao fim; nunca o banco compartilhado das outras suítes (um dump dele traria as linhas de
 //! artefato de todas, sem os arquivos). `pg_dump`/`pg_restore` vêm do PATH (versão do cliente >= a do servidor); sem eles
 //! a suíte falha com TARANTULA_TEST_REQUIRE_DB=1 e é ignorada sem ele.
@@ -430,7 +430,7 @@ impl Databases {
 
     /// An empty database owned by the schema owner role. The name satisfies the guard of the other suites.
     async fn create(&mut self, label: &str) -> String {
-        let name = format!("tarantula_bkp2_test_{}_{label}", common::random_hex());
+        let name = format!("tarantula_bkp3_test_{}_{label}", common::random_hex());
         assert!(name.len() < 63);
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "CREATE DATABASE \"{name}\" OWNER tarantula_owner TEMPLATE template0"
@@ -1874,10 +1874,10 @@ async fn token_status(url: &str, hash: &[u8]) -> String {
 
 /// B1. The release waits for what the worker could still hand to an AGENT (a change that is asked for, authorized or
 /// prepared with a job that was never handed out: each one is cancelled by the API, which is up while held) and does NOT
-/// wait for a job that was already handed out or running: the supervisor is off, nothing in `held` could close it, and
-/// the release turns it `uncertain` itself (never handed out again, DEC-128 #5).
+/// wait for a job that was already handed out or running (0512: the release settles nothing; once it is live, the changes
+/// worker takes them the normal way, with audit and outbox, and never hands them out again, DEC-128 #5).
 #[tokio::test]
-async fn the_release_waits_for_a_change_that_could_still_write_and_settles_the_one_that_may_have() {
+async fn the_release_waits_for_a_change_that_could_still_write_and_leaves_the_rest_to_the_worker() {
     let Some(mut databases) = Databases::open().await else {
         return;
     };
@@ -1916,7 +1916,7 @@ async fn the_release_waits_for_a_change_that_could_still_write_and_settles_the_o
     let summary = preview(&recovery).await;
     assert_eq!(summary["state"], "held");
     assert_eq!(summary["changes_to_cancel"], 0, "{summary}");
-    assert_eq!(summary["change_jobs_to_settle"], 3, "{summary}");
+    assert!(summary.get("change_jobs_to_settle").is_none(), "{summary}");
     assert_eq!(
         summary["last_audit_at"].as_i64(),
         Some(canary_at),
@@ -1970,55 +1970,131 @@ async fn the_release_waits_for_a_change_that_could_still_write_and_settles_the_o
         "the refusals consumed no TOTP step"
     );
 
-    // Nothing blocks any more: the release goes through and settles the three.
+    // Nothing blocks any more: the release goes through and touches NOTHING of what was handed out or is running (the
+    // settle of 0511 is gone): the jobs keep their state and lease, the changes their state, and no audit or outbox event
+    // of the three exists yet.
     release(&recovery, &admin, 1000).await.expect("the release");
     assert_eq!(
         text(&super_url, "SELECT state FROM tarantula.restore_hold").await,
         "live"
     );
     let reader = PgPool::connect(&super_url).await.unwrap();
-    for planted in [&running, &offline, &online] {
-        let job = planted.job.as_ref().unwrap();
-        let (state, lease, retry): (String, bool, bool) = sqlx::query_as(
-            "SELECT state, lease_holder IS NULL AND lease_expires_at IS NULL, retry_not_before IS NOT NULL FROM tarantula.jobs WHERE id = $1",
-        )
-        .bind(job)
-        .fetch_one(&reader)
-        .await
-        .unwrap();
+    let ids = [&running, &offline, &online].map(|planted| planted.change.clone());
+    let jobs = [&running, &offline, &online].map(|planted| planted.job.clone().unwrap());
+    let in_flight = |planted: &Planted| {
+        let reader = reader.clone();
+        let (change, job) = (planted.change.clone(), planted.job.clone().unwrap());
+        async move {
+            let change: String =
+                sqlx::query_scalar("SELECT state FROM tarantula.changes WHERE id = $1")
+                    .bind(change)
+                    .fetch_one(&reader)
+                    .await
+                    .unwrap();
+            let job: (String, bool) = sqlx::query_as(
+                "SELECT state, lease_holder IS NOT NULL FROM tarantula.jobs WHERE id = $1",
+            )
+            .bind(job)
+            .fetch_one(&reader)
+            .await
+            .unwrap();
+            (change, job.0, job.1)
+        }
+    };
+    for (planted, expected) in [
+        (&running, ("started", "running")),
+        (&offline, ("prepared", "dispatched")),
+        (&online, ("prepared", "dispatched")),
+    ] {
         assert_eq!(
-            (state.as_str(), lease, retry),
-            ("uncertain", true, true),
-            "the job of {} is uncertain and holds no lease",
-            planted.change
+            in_flight(planted).await,
+            (expected.0.to_owned(), expected.1.to_owned(), true),
+            "the release leaves the change and its job as the backup knew them"
         );
     }
-    let change_state = |planted: &Planted| {
+    let trail = |ids: [String; 3]| {
         let reader = reader.clone();
-        let id = planted.change.clone();
         async move {
-            sqlx::query_as::<_, (String, String)>(
+            let audits: i64 = sqlx::query_scalar("SELECT count(*) FROM tarantula.audit_events WHERE action LIKE 'change.%' AND details ->> 'change_id' = ANY($1)")
+                .bind(&ids[..])
+                .fetch_one(&reader)
+                .await
+                .unwrap();
+            let events: i64 = sqlx::query_scalar("SELECT count(*) FROM tarantula.outbox WHERE aggregate_type = 'change' AND aggregate_id = ANY($1) AND event_type IN ('change.uncertain', 'change.failed')")
+                .bind(&ids[..])
+                .fetch_one(&reader)
+                .await
+                .unwrap();
+            (audits, events)
+        }
+    };
+    assert_eq!(
+        trail(ids.clone()).await,
+        (0, 0),
+        "the release writes no change audit or outbox event for them"
+    );
+
+    // What the changes worker (on again after the release and a restart) does with them, the normal way: the leases of the
+    // backup are over by now (the fixture makes them so), and the offline one has lost its window too.
+    // (Fixture, with the triggers off like the rest of the planting: the database refuses to move a lease backwards.)
+    sqlx::query("UPDATE tarantula.jobs SET lease_expires_at = clock_timestamp() - interval '1 minute' WHERE id = ANY($1)")
+        .bind(&jobs[..])
+        .execute(&plant.pool)
+        .await
+        .unwrap();
+    sqlx::query("UPDATE tarantula.jobs SET authorized_until = clock_timestamp() - interval '30 seconds' WHERE id = $1")
+        .bind(&jobs[1])
+        .execute(&plant.pool)
+        .await
+        .unwrap();
+    let worker = PgPool::connect(&databases.url_as("runtime", &name))
+        .await
+        .unwrap();
+    assert_eq!(
+        tarantula_server::changes::tick_in(&worker, 100, Some(&organization))
+            .await
+            .unwrap(),
+        3
+    );
+    let settled = |planted: &Planted| {
+        let reader = reader.clone();
+        let change = planted.change.clone();
+        async move {
+            sqlx::query_as::<_, (String, Option<String>)>(
                 "SELECT state, state_code FROM tarantula.changes WHERE id = $1",
             )
-            .bind(id)
+            .bind(change)
             .fetch_one(&reader)
             .await
             .unwrap()
         }
     };
     assert_eq!(
-        change_state(&running).await,
-        ("uncertain".into(), "restore_reconciled".into())
+        settled(&running).await,
+        ("uncertain".into(), Some("lease_expired".into())),
+        "started, and the lease is over: uncertain, never repeated"
     );
     assert_eq!(
-        change_state(&offline).await,
-        ("uncertain".into(), "restore_reconciled".into()),
-        "prepared and allowed to run offline: nobody knows"
+        in_flight(&running).await.1,
+        "uncertain",
+        "its job is closed as uncertain by the worker"
     );
     assert_eq!(
-        change_state(&online).await,
-        ("failed".into(), "delivery_expired".into()),
-        "prepared without offline writing: the SERVER never saw a start and no longer accepts one"
+        settled(&offline).await,
+        ("uncertain".into(), Some("offline_no_report".into())),
+        "prepared and allowed to run offline, window over, no report: nobody knows"
+    );
+    assert_eq!(
+        settled(&online).await,
+        ("failed".into(), Some("delivery_expired".into())),
+        "prepared without offline writing and the lease over: the worker's own rule"
+    );
+    // Control: unlike the settle of 0511, the normal path audits and publishes to the outbox.
+    let (audits, events) = trail(ids).await;
+    assert_eq!(
+        (audits, events),
+        (3, 3),
+        "one audit and one event per change"
     );
     let recorded = text(
         &super_url,
@@ -2026,13 +2102,17 @@ async fn the_release_waits_for_a_change_that_could_still_write_and_settles_the_o
     )
     .await;
     let recorded: Value = serde_json::from_str(&recorded).unwrap();
-    assert_eq!(recorded["change_jobs_made_uncertain"], 3, "{recorded}");
-    assert_eq!(recorded["changes_settled"], 3, "{recorded}");
+    assert!(
+        recorded.get("change_jobs_made_uncertain").is_none()
+            && recorded.get("changes_settled").is_none(),
+        "the release records no settling: {recorded}"
+    );
     assert_eq!(
         active_sessions(&super_url).await,
         1,
         "the release does not revoke the session of the administrator who looked (the hold did that, once)"
     );
+    worker.close().await;
     reader.close().await;
     recovery.close().await;
     owner.close().await;
@@ -2040,7 +2120,7 @@ async fn the_release_waits_for_a_change_that_could_still_write_and_settles_the_o
 
 /// D3 and D1, end to end with the real tools. A package whose dump carries a `live` row of the fence (a hand-made dump,
 /// or one of a database that had never been fenced) and whose database holds what a restored database must not honor: a
-/// service token, a signed write authorization and a `change.apply` grant that were active at the backup (and revoked
+/// service token, a signed write authorization and `change.apply` and `terminal.open` grants that were active at the backup (and revoked
 /// after it, on the source). The restore leaves the database `held`, the credentials revoked and the grant of another
 /// capability alone.
 #[tokio::test]
@@ -2065,6 +2145,7 @@ async fn a_dump_that_carries_a_live_fence_still_restores_held_and_without_the_cr
     let planted = plant.change("started", false, Some("running")).await;
     let authorization = plant.write_authorization(&planted).await;
     let change_grant = plant.grant(&admin, "change.apply").await;
+    let terminal_grant = plant.grant(&admin, "terminal.open").await;
     let other_grant = plant.grant(&admin, "collection.run").await;
     plain_session(&source_url, &admin).await;
     assert_eq!(
@@ -2205,21 +2286,34 @@ async fn a_dump_that_carries_a_live_fence_still_restores_held_and_without_the_cr
     };
     assert_eq!(
         authorization_state(target_url.clone()).await,
-        "revoked/cancelled"
+        "revoked/restored",
+        "the cause says the restore did it, not a cancellation"
     );
     assert_eq!(
         authorization_state(source_url.clone()).await,
         "issued/-",
         "control: the authorization is alive on the source"
     );
-    assert_eq!(
-        text(
-            &target_url,
-            &format!("SELECT status FROM tarantula.operator_grants WHERE id = '{change_grant}'")
-        )
-        .await,
-        "revoked"
-    );
+    for grant in [&change_grant, &terminal_grant] {
+        assert_eq!(
+            text(
+                &target_url,
+                &format!("SELECT status || '/' || revoked_cause FROM tarantula.operator_grants WHERE id = '{grant}'")
+            )
+            .await,
+            "revoked/restored",
+            "the cause says the restore did it, not an administrator"
+        );
+        assert_eq!(
+            text(
+                &source_url,
+                &format!("SELECT status FROM tarantula.operator_grants WHERE id = '{grant}'")
+            )
+            .await,
+            "active",
+            "control: the grant is alive on the source"
+        );
+    }
     assert_eq!(
         text(
             &target_url,
@@ -2243,6 +2337,7 @@ async fn a_dump_that_carries_a_live_fence_still_restores_held_and_without_the_cr
         "{held_audit}"
     );
     assert_eq!(held_audit["change_grants_revoked"], 1, "{held_audit}");
+    assert_eq!(held_audit["terminal_grants_revoked"], 1, "{held_audit}");
     owner.close().await;
 }
 
@@ -2300,6 +2395,70 @@ async fn releasing_a_fence_whose_table_is_empty_revokes_what_the_hold_never_did(
     assert_eq!(recorded["sessions_revoked"], 1, "{recorded}");
     assert_eq!(recorded["service_tokens_revoked"], 1, "{recorded}");
     recovery.close().await;
+    owner.close().await;
+}
+
+/// 0512. The person who cancels a change that carries an authorization the restore already revoked is not credited with
+/// that revocation (the audit trail says `write_authorization.revoked` only for what the cancellation revoked); the
+/// control is a change whose authorization the cancellation really revokes.
+#[tokio::test]
+async fn a_cancellation_is_not_credited_with_the_authorization_the_restore_revoked() {
+    let Some(mut databases) = Databases::open().await else {
+        return;
+    };
+    let (name, owner) = migrated(&mut databases, "cred").await;
+    let super_url = databases.url_as("super", &name);
+    let organization = new_organization(&owner).await;
+    let admin = common::insert_user(
+        &owner,
+        &format!("bkp3-admin-{}", common::random_hex()),
+        true,
+    )
+    .await;
+    let plant = Plant::new(&super_url, &organization, &admin).await;
+    plant.membership(&admin, "organization_administrator").await;
+    let before = plant.change("authorized", false, None).await;
+    plant.write_authorization(&before).await;
+    hold(&super_url).await;
+    assert_eq!(
+        text(
+            &super_url,
+            &format!(
+                "SELECT revoked_code FROM tarantula.write_authorizations WHERE change_id = '{}'",
+                before.change
+            )
+        )
+        .await,
+        "restored"
+    );
+    let after = plant.change("authorized", false, None).await;
+    plant.write_authorization(&after).await;
+    for planted in [&before, &after] {
+        assert_eq!(
+            cancel_through_the_api(&super_url, &organization, &admin, &planted.change).await,
+            tarantula_server::changes::Cancelled::Done
+        );
+    }
+    let audited = |change: String| {
+        let url = super_url.clone();
+        async move {
+            text(
+                &url,
+                &format!("SELECT coalesce(string_agg(actor_user_id || '/' || (details ->> 'code'), ','), '-') FROM tarantula.audit_events WHERE action = 'write_authorization.revoked' AND details ->> 'change_id' = '{change}'"),
+            )
+            .await
+        }
+    };
+    assert_eq!(
+        audited(after.change.clone()).await,
+        format!("{admin}/cancelled"),
+        "control: what the cancellation revoked is audited with the person"
+    );
+    assert_eq!(
+        audited(before.change.clone()).await,
+        "-",
+        "what the restore revoked is not the person's doing"
+    );
     owner.close().await;
 }
 

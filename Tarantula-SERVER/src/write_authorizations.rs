@@ -293,7 +293,8 @@ pub async fn issue(
 }
 
 /// The person who revoked (cancelled the change that carried it) is on the audit trail. Called where a person's
-/// cancellation just happened; when no authorization was issued (or one was used) it audits nothing.
+/// cancellation just happened; when no authorization was issued (or one was used) it audits nothing. One that a database
+/// restore revoked (`restored`) is not the person's doing: the audit of the restore (`restore.held`) already counts it.
 pub(crate) async fn audit_revoked(
     tx: &mut Transaction<'_, Postgres>,
     organization_id: &str,
@@ -301,7 +302,7 @@ pub(crate) async fn audit_revoked(
     change_id: &str,
 ) -> Result<(), JobError> {
     let revoked: Option<(Vec<u8>, String, String)> = sqlx::query_as(
-        "SELECT id,asset_id,revoked_code FROM tarantula.write_authorizations WHERE organization_id=$1 AND change_id=$2 AND state='revoked'",
+        "SELECT id,asset_id,revoked_code FROM tarantula.write_authorizations WHERE organization_id=$1 AND change_id=$2 AND state='revoked' AND revoked_code<>'restored'",
     )
     .bind(organization_id)
     .bind(change_id)
