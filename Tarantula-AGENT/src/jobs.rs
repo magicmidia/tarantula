@@ -217,24 +217,6 @@ struct Inner {
     scope_policy: ScopePolicy,
     /// 05-T8: the runtime of the terminal, when this AGENT serves one.
     terminal: Option<crate::terminal::Terminal>,
-    /// Flows being HELD open for a terminal right now (the deadline of a synchronization does not cut them).
-    held_flows: AtomicU32,
-}
-
-/// A flow held open for the terminal (counted in `Inner::held_flows` while it lives).
-struct HeldFlow(Arc<Inner>);
-
-impl HeldFlow {
-    fn new(inner: &Arc<Inner>) -> Self {
-        inner.held_flows.fetch_add(1, Ordering::SeqCst);
-        Self(Arc::clone(inner))
-    }
-}
-
-impl Drop for HeldFlow {
-    fn drop(&mut self) {
-        self.0.held_flows.fetch_sub(1, Ordering::SeqCst);
-    }
 }
 
 tokio::task_local! {
@@ -860,21 +842,32 @@ fn is_terminal_frame(body: &server_frame::Body) -> bool {
     )
 }
 
-/// The next frame that is NOT of the terminal (`None`: the flow ended). A frame of the terminal goes to the hub of
-/// the flow, whoever is waiting for a reply (the hub only `try_send`s: nothing here waits for a session, A8-15); with
-/// no hub (the terminal was not negotiated) it is a counted protocol error.
-async fn next_body(input: In<'_>) -> Result<Option<server_frame::Body>, AgentSyncError> {
+/// The next frame that is NOT of the terminal (`None`: the flow ended). A frame of the terminal goes to `hub` (the hub of
+/// the flow), whoever is waiting for a reply (the hub only `try_send`s: nothing here waits for a session, A8-15); with no
+/// hub (the terminal was not negotiated) it is a counted protocol error. The session reads its first frames (packages,
+/// receipts) through this too (05-T8, TAG2): the SERVER may open a terminal from the first moment of the flow.
+pub(crate) async fn next_frame(
+    hub: Option<&crate::terminal::Hub>,
+    input: In<'_>,
+) -> Result<Option<server_frame::Body>, AgentSyncError> {
     loop {
         match input.message().await?.and_then(|frame| frame.body) {
-            Some(body) if is_terminal_frame(&body) => {
-                if TERMINAL_HUB.try_with(|hub| hub.route(body)).is_err() {
+            Some(body) if is_terminal_frame(&body) => match hub {
+                Some(hub) => hub.route(body),
+                None => {
                     PROTOCOL_ERRORS.fetch_add(1, Ordering::Relaxed);
                     return Err(AgentSyncError::UnexpectedFrame);
                 }
-            }
+            },
             other => return Ok(other),
         }
     }
+}
+
+/// `next_frame` with the hub of the flow this task is driving (`TERMINAL_HUB`).
+async fn next_body(input: In<'_>) -> Result<Option<server_frame::Body>, AgentSyncError> {
+    let hub = TERMINAL_HUB.try_with(Clone::clone).ok();
+    next_frame(hub.as_ref(), input).await
 }
 
 async fn receive(input: In<'_>) -> Result<server_frame::Body, AgentSyncError> {
@@ -1399,7 +1392,6 @@ impl JobSync {
                 discovery_busy: Arc::new(AtomicBool::new(false)),
                 scope_policy: config.scope_policy,
                 terminal,
-                held_flows: AtomicU32::new(0),
             }),
         }
     }
@@ -1420,9 +1412,14 @@ impl JobSync {
         self.inner.organizations.contains_key(organization)
     }
 
-    /// A flow is being held open for a terminal session (05-T8): the deadline of the synchronization must not cut it.
+    /// A terminal SESSION is alive (05-T8): the deadline of the synchronization must not cut its flow. It is the session
+    /// that holds the deadline, not "the flow is in a hold": a flow waiting in standby, or whose sessions are gone, is cut
+    /// at the deadline like any other, and the pass of the hold has a deadline of its own (`Limits::held_pass`).
     pub fn holds_a_flow(&self) -> bool {
-        self.inner.held_flows.load(Ordering::SeqCst) > 0
+        self.inner
+            .terminal
+            .as_ref()
+            .is_some_and(|terminal| terminal.live_sessions() > 0)
     }
 
     /// The collections running in this process.
@@ -1430,13 +1427,31 @@ impl JobSync {
         self.inner.running.lock().map_or(0, |running| running.len())
     }
 
+    /// The hub of the flow, made right after `Accepted` by whoever owns the flow (05-T8, TAG2), so the frames of the terminal
+    /// are routed from the first one and not only once the pass starts. `None`: the terminal was not negotiated or this
+    /// AGENT serves none. The guard closes every session when it is dropped (the end of the flow, an error, the
+    /// cancellation by the deadline): nothing is left orphan.
+    pub(crate) fn terminal_hub(
+        &self,
+        out: Out<'_>,
+        negotiated_minor: u32,
+    ) -> Option<crate::terminal::HubGuard> {
+        self.inner
+            .terminal
+            .as_ref()
+            .filter(|_| negotiated_minor >= job_kind::TERMINAL_MIN_MINOR)
+            .map(|terminal| crate::terminal::HubGuard(terminal.hub(out.clone())))
+    }
+
     /// One pass for the organizations of a session: close what ended, renew what runs, ask for more.
     ///
-    /// With the terminal negotiated (05-T8, decision A) the flow is HELD while a terminal session lives: the same
-    /// pass runs again every `sync_interval` inside the wait (the lease of a collection in progress keeps being
-    /// renewed, reports and credentials keep going), and the frames of the terminal are handed to the hub by
-    /// `receive` the whole time. With no session (and no standby) the pass closes as it always did; the end of the
-    /// flow closes every session (no resumption).
+    /// With the terminal negotiated (05-T8, decision A) the flow is HELD while a terminal session lives: `repeat` (what
+    /// the owner of the flow does again: the events of the spool and the log) and the pass run again every
+    /// `sync_interval` inside the wait (the lease of a collection in progress keeps being renewed, reports, events and
+    /// credentials keep going), and the frames of the terminal are handed to the hub by `receive` the whole time. With
+    /// no session (and no standby) the pass closes as it always did; the end of the flow closes every session (no
+    /// resumption). The package and the certificate are renewed by the NEXT session, which starts as soon as the hold ends.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn drive(
         &self,
         channel: &Channel,
@@ -1444,6 +1459,8 @@ impl JobSync {
         input: In<'_>,
         organizations: &[String],
         negotiated_minor: u32,
+        hub: Option<&crate::terminal::Hub>,
+        repeat: &mut crate::session::HeldRound<'_, '_>,
     ) -> Result<(), AgentSyncError> {
         self.inner
             .negotiated_minor
@@ -1451,60 +1468,69 @@ impl JobSync {
         // From here to the end the scheduler's tick leaves the deferred changes of these organizations to this
         // session (04-T6, review M1).
         let _driving = self.driving(organizations);
-        let Some(terminal) = self
-            .inner
-            .terminal
-            .as_ref()
-            .filter(|_| negotiated_minor >= job_kind::TERMINAL_MIN_MINOR)
-        else {
+        let (Some(hub), Some(terminal)) = (hub, self.inner.terminal.as_ref()) else {
             return self.pass(channel, out, input, organizations).await;
         };
-        // Whatever ends this function (the end of the flow, an error, the cancellation by the deadline) closes the
-        // sessions: nothing is left orphan.
-        let guard = crate::terminal::HubGuard(terminal.hub(out.clone()));
         self.drive_hub(
-            guard.0.clone(),
+            hub.clone(),
             terminal.standby(),
+            terminal.held_pass(),
             channel,
             out,
             input,
             organizations,
+            repeat,
         )
         .await
     }
 
-    /// `drive` with the hub of the flow already made (the tests make their own).
+    /// `drive` with the hub of the flow and the times of the hold already chosen (the tests choose their own).
+    #[allow(clippy::too_many_arguments)]
     async fn drive_hub(
         &self,
         hub: crate::terminal::Hub,
         standby: Duration,
+        held_pass: Duration,
         channel: &Channel,
         out: Out<'_>,
         input: In<'_>,
         organizations: &[String],
+        repeat: &mut crate::session::HeldRound<'_, '_>,
     ) -> Result<(), AgentSyncError> {
         TERMINAL_HUB
             .scope(hub.clone(), async {
                 self.pass(channel, out, input, organizations).await?;
-                self.hold(&hub, standby, channel, out, input, organizations)
-                    .await
+                self.hold(
+                    &hub,
+                    standby,
+                    held_pass,
+                    channel,
+                    out,
+                    input,
+                    organizations,
+                    repeat,
+                )
+                .await
             })
             .await
     }
 
-    /// The flow stays open while a terminal session lives (or the standby has not run out), running the pass every
-    /// `sync_interval` and handing the frames of the terminal to the hub. Ends when no session is left (and the
-    /// standby is over), or when the flow ends: then every session is closed, with no wait for the SERVER.
+    /// The flow stays open while a terminal session lives (or the standby has not run out), running `repeat` and the pass
+    /// every `sync_interval` and handing the frames of the terminal to the hub. Ends when no session is left (and the
+    /// standby is over), or when the flow ends: then every session is closed, with no wait for the SERVER. Each repetition
+    /// has a deadline (`held_pass`): a SERVER that stops answering it ends the flow and with it every session.
+    #[allow(clippy::too_many_arguments)]
     async fn hold(
         &self,
         hub: &crate::terminal::Hub,
         standby: Duration,
+        held_pass: Duration,
         channel: &Channel,
         out: Out<'_>,
         input: In<'_>,
         organizations: &[String],
+        repeat: &mut crate::session::HeldRound<'_, '_>,
     ) -> Result<(), AgentSyncError> {
-        let _held = HeldFlow::new(&self.inner);
         let standby_until = tokio::time::Instant::now() + standby;
         let interval = self.inner.sync_interval.max(Duration::from_millis(1));
         let mut pass_at = tokio::time::Instant::now() + interval;
@@ -1518,8 +1544,9 @@ impl JobSync {
             } else {
                 pass_at
             };
+            // Not `biased`: a stream of frames of the terminal that is always ready (a long paste) must not starve the
+            // timer, which renews the leases and sends the events (05-T8, TAG2).
             tokio::select! {
-                biased;
                 frame = input.message() => match frame.map(|frame| frame.and_then(|frame| frame.body)) {
                     Ok(Some(body)) if is_terminal_frame(&body) => hub.route(body),
                     // The SERVER says the session is over (certificate, identity, package...).
@@ -1554,7 +1581,27 @@ impl JobSync {
                 () = hub.changed() => {}
                 () = tokio::time::sleep_until(wake_at) => {
                     if tokio::time::Instant::now() >= pass_at {
-                        self.pass(channel, out, input, organizations).await?;
+                        let again = tokio::time::timeout(held_pass, async {
+                            repeat.run(out, &mut *input).await?;
+                            self.pass(channel, out, &mut *input, organizations).await
+                        })
+                        .await;
+                        match again {
+                            Ok(Ok(())) => {}
+                            Ok(Err(error)) => {
+                                hub.close_all();
+                                hub.drained(Duration::from_secs(5)).await;
+                                return Err(error);
+                            }
+                            // The SERVER stopped answering the repetition: the flow ends and every session with it.
+                            Err(_) => {
+                                hub.close_all();
+                                hub.drained(Duration::from_secs(5)).await;
+                                return Err(AgentSyncError::Rpc(tonic::Status::deadline_exceeded(
+                                    "the SERVER stopped answering while the flow was held",
+                                )));
+                            }
+                        }
                         pass_at = tokio::time::Instant::now() + interval;
                     }
                 }

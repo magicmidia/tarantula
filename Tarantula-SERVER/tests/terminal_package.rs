@@ -225,3 +225,165 @@ async fn a_read_credential_of_an_asset_that_stopped_being_served_or_was_unlinked
         Some("not_linked")
     );
 }
+
+/// `count` more assets this AGENT serves (one status schedule each, created in bulk), each with TWO read credentials
+/// (priorities 1 and 2): the shape of a normal configuration, written by the fixture the way the API would.
+async fn bulk_served_assets_reading_twice(s: &Scene, count: i32) {
+    let first = terminal_support::ssh_credential(&s.env, &s.org).await;
+    let second = terminal_support::ssh_credential(&s.env, &s.org).await;
+    let mut tx = s.env.owner().await;
+    sqlx::query("INSERT INTO tarantula.assets(organization_id,hostname,display_name,status,management_ip) SELECT $1, 'bulk'||g||'-'||$2||'.example.net', 'bulk'||g, 'active', '192.0.2.7' FROM generate_series(1,$3) g")
+        .bind(&s.org)
+        .bind(common::random_hex())
+        .bind(count)
+        .execute(&mut *tx)
+        .await
+        .expect("bulk assets");
+    sqlx::query("INSERT INTO tarantula.agent_status_schedules(schedule_id,organization_id,agent_instance_id,asset_id,port,interval_seconds,next_due_at,expires_at,timeout_millis,created_by) SELECT 'sch-'||asset.id, $1, $2, asset.id, 22, 60, clock_timestamp(), clock_timestamp()+interval '30 days', 1000, $3 FROM tarantula.assets asset WHERE asset.organization_id=$1 AND asset.hostname LIKE 'bulk%'")
+        .bind(&s.org)
+        .bind(&s.agent)
+        .bind(&s.grantor.id)
+        .execute(&mut *tx)
+        .await
+        .expect("bulk schedules");
+    tx.commit().await.expect("commit assets");
+    let mut tx = s.env.owner_as(&s.admin.id).await;
+    sqlx::query("INSERT INTO tarantula.terminal_read_credentials(organization_id,asset_id,credential_id,priority,declared_by) SELECT $1, asset.id, pick.credential, pick.priority, $2 FROM tarantula.assets asset CROSS JOIN (VALUES ($3::text, 1), ($4::text, 2)) AS pick(credential, priority) WHERE asset.organization_id=$1 AND asset.hostname LIKE 'bulk%'")
+        .bind(&s.org)
+        .bind(&s.admin.id)
+        .bind(&first)
+        .bind(&second)
+        .execute(&mut *tx)
+        .await
+        .expect("bulk read credentials");
+    tx.commit().await.expect("commit credentials");
+}
+
+#[tokio::test]
+async fn a_normal_configuration_above_1500_references_still_issues_the_whole_package_with_the_collection()
+ {
+    let Some(s) = Scene::new().await else { return };
+    let packages = OperationPackages::new(PackageSigner::from_seed(&[0x57; 32]).expect("signer"));
+    // 751 assets x 2 read credentials + the one of the scene: 1 503 references, over the old ceiling of 1 500, which
+    // refused the package INTEIRO (`TooLarge`), the collection included.
+    bulk_served_assets_reading_twice(&s, 751).await;
+    let issued = packages
+        .package_for(&s.env.db.runtime, &s.agent, 1, &s.org, 0)
+        .await
+        .expect("the package is issued (it used to be `TooLarge`)")
+        .expect("issued");
+    let body = decode_body(&issued.package.body).expect("decode");
+    assert_eq!(body.terminal_read_credentials.len(), 1_503);
+    assert_eq!(body.assets.len(), 752, "the served assets are all there");
+    // Nothing was left out: no audit of a withheld section or of a package too large, and the package is stable.
+    let audit = s.env.audit(&s.org).await;
+    assert!(
+        !audit.iter().any(
+            |(action, _)| action == "operation_package.terminal_withheld"
+                || action == "operation_package.too_large"
+        ),
+        "{audit:?}"
+    );
+    let again = packages
+        .package_for(&s.env.db.runtime, &s.agent, 1, &s.org, issued.revision)
+        .await
+        .expect("again")
+        .expect("issued");
+    assert_eq!(again.revision, issued.revision);
+}
+
+#[tokio::test]
+async fn the_read_credentials_go_only_to_an_agent_that_negotiated_the_terminal_minor() {
+    let Some(s) = Scene::new().await else { return };
+    let packages = OperationPackages::new(PackageSigner::from_seed(&[0x57; 32]).expect("signer"));
+    let carried = |issued: &tarantula_server::operation_package::IssuedPackage| {
+        decode_body(&issued.package.body)
+            .expect("decode")
+            .terminal_read_credentials
+            .len()
+    };
+    // The control: an AGENT that speaks the terminal minor gets the reference of the scene.
+    let terminal_minor = tarantula_contracts::job_kind::TERMINAL_MIN_MINOR;
+    let with = packages
+        .package_for_minor(&s.env.db.runtime, &s.agent, 1, &s.org, 0, terminal_minor)
+        .await
+        .expect("package")
+        .expect("issued");
+    assert_eq!(carried(&with), 1);
+    // The AGENT 1.4 (it does not use the terminal) is not made to carry the section; the rest of the package is the same.
+    let without = packages
+        .package_for_minor(
+            &s.env.db.runtime,
+            &s.agent,
+            1,
+            &s.org,
+            0,
+            terminal_minor - 1,
+        )
+        .await
+        .expect("package")
+        .expect("issued");
+    assert_eq!(carried(&without), 0);
+    assert_eq!(
+        decode_body(&without.package.body).unwrap().assets,
+        decode_body(&with.package.body).unwrap().assets
+    );
+}
+
+#[tokio::test]
+async fn the_withheld_terminal_references_are_audited_once_per_revision_by_the_runtime_routine() {
+    let Some(s) = Scene::new().await else { return };
+    let record = |epoch: i64, revision: i64, reason: &'static str| {
+        let (pool, agent, org) = (s.env.db.runtime.clone(), s.agent.clone(), s.org.clone());
+        async move {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT tarantula.record_operation_package_terminal_withheld($1,$2,$3,$4,$5,10001,9000,123)",
+            )
+            .bind(agent)
+            .bind(epoch)
+            .bind(org)
+            .bind(revision)
+            .bind(reason)
+            .fetch_one(&pool)
+            .await
+        }
+    };
+    assert!(
+        record(1, 7, "items").await.expect("first"),
+        "the first time for a revision"
+    );
+    assert!(
+        !record(1, 7, "items").await.expect("again"),
+        "a repetition records nothing"
+    );
+    assert!(
+        record(1, 8, "bytes").await.expect("a new revision"),
+        "a new revision is a new record"
+    );
+    // The session that is not the current one records nothing; a reason outside the closed list is refused (22023).
+    assert!(
+        !record(2, 9, "items").await.expect("old session"),
+        "a session that is not current"
+    );
+    let invalid = record(1, 9, "password=hunter2")
+        .await
+        .expect_err("outside the list");
+    assert!(
+        invalid
+            .to_string()
+            .contains("invalid operation package record"),
+        "{invalid}"
+    );
+    let rows = s
+        .env
+        .audit(&s.org)
+        .await
+        .into_iter()
+        .filter(|(action, _)| action == "operation_package.terminal_withheld")
+        .collect::<Vec<_>>();
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!(rows[0].1["reason"], "items");
+    assert_eq!(rows[0].1["listed"], 10_001);
+    assert_eq!(rows[0].1["kept"], 9_000);
+    assert_eq!(rows[1].1["reason"], "bytes");
+}

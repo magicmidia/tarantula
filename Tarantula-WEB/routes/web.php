@@ -31,6 +31,10 @@ use App\Http\Controllers\ScheduleController;
 use App\Http\Controllers\SessionController;
 use App\Http\Controllers\SiteController;
 use App\Http\Controllers\StatusScheduleController;
+use App\Http\Controllers\TerminalCredentialsController;
+use App\Http\Controllers\TerminalRecordingController;
+use App\Http\Controllers\TerminalSessionController;
+use App\Http\Controllers\TerminalSettingsController;
 use App\Http\Controllers\ToolsController;
 use App\Http\Controllers\ToolsDiscoveryController;
 use App\Http\Controllers\ToolsPortCheckController;
@@ -315,4 +319,17 @@ Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->
         Route::get('/port-checks/{checkId}', [ToolsPortCheckController::class, 'show'])->name('tools.api.port-checks.show');
         Route::post('/port-checks/{checkId}/cancel', [ToolsPortCheckController::class, 'cancel'])->name('tools.api.port-checks.cancel');
     });
+});
+
+// --- WEB-T9 (05-T9: terminal remoto, v1 somente leitura). O PHP só emite o ticket e repassa o fluxo da gravação; o WebSocket é do navegador ao SERVER. Bloco próprio, no fim, para a integração. ---
+Route::pattern('terminalSessionId', '[0-9a-f]{32}');
+Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->prefix('/organizations/{organizationId}')->group(function (): void {
+    Route::post('/assets/{assetId}/terminal-sessions', [TerminalSessionController::class, 'store'])->name('terminal-sessions.store');
+    Route::post('/terminal-sessions/{terminalSessionId}/close', [TerminalSessionController::class, 'close'])->name('terminal-sessions.close');
+    Route::get('/terminal-sessions/{terminalSessionId}/recording', [TerminalRecordingController::class, 'download'])->name('terminal-sessions.recording');
+    // WEB-T9b: administração do terminal (Configurações e a declaração da credencial somente-leitura). Quem pode e o TOTP são do SERVER.
+    Route::get('/settings/terminal', [TerminalSettingsController::class, 'show'])->name('terminal-settings.show');
+    Route::put('/settings/terminal', [TerminalSettingsController::class, 'update'])->name('terminal-settings.update');
+    Route::get('/assets/{assetId}/terminal-credentials/candidates', [TerminalCredentialsController::class, 'candidates'])->name('terminal-credentials.candidates');
+    Route::put('/assets/{assetId}/terminal-credentials', [TerminalCredentialsController::class, 'update'])->name('terminal-credentials.update');
 });

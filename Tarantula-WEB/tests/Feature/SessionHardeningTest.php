@@ -28,7 +28,9 @@ class SessionHardeningTest extends TestCase
         $response = $this->call($method, $uri);
 
         $response->assertStatus($status);
-        $response->assertHeader('Content-Security-Policy', "frame-ancestors 'none'");
+        // CSP completa (05-T9, M-7): o detalhe de cada diretiva está em ContentSecurityPolicyTest; aqui basta que ela esteja em toda resposta.
+        $this->assertStringContainsString("frame-ancestors 'none'", (string) $response->headers->get('Content-Security-Policy'));
+        $this->assertStringContainsString("default-src 'self'", (string) $response->headers->get('Content-Security-Policy'));
         $response->assertHeader('X-Frame-Options', 'DENY');
         $response->assertHeader('X-Content-Type-Options', 'nosniff');
         $response->assertHeader('Referrer-Policy', 'same-origin');
@@ -189,7 +191,9 @@ class SessionHardeningTest extends TestCase
         $unknown = $this->attempt('nao-existe');
 
         $this->assertSame($known->getStatusCode(), $unknown->getStatusCode());
-        $this->assertSame($known->getContent(), $unknown->getContent());
+        // O nonce da CSP muda a cada resposta (por desenho): não é diferença entre usuário conhecido e desconhecido.
+        $withoutNonce = fn (string $html): string => (string) preg_replace('/nonce="[^"]*"/', 'nonce=""', $html);
+        $this->assertSame($withoutNonce((string) $known->getContent()), $withoutNonce((string) $unknown->getContent()));
     }
 
     public function test_login_is_limited_per_ip_across_users(): void

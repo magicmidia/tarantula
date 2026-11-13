@@ -21,7 +21,7 @@ use tonic::{
 use zeroize::Zeroizing;
 
 use crate::{
-    jobs::{JOBS_MIN_MINOR, JobSync},
+    jobs::{JOBS_MIN_MINOR, JobSync, next_frame},
     key_provider::{ClientTlsIdentity, KeyProviderError},
     package::{self, PackageError, PackageVerifier},
     protocol::{
@@ -64,6 +64,8 @@ pub struct AgentSyncClient {
     packages: Option<PackageSync>,
     /// Executor de jobs de coleta (03-T13): ausente, o AGENT nao pede nem recebe jobs.
     jobs: Option<JobSync>,
+    /// A versao menor que a sessao anuncia (e aceita no maximo) com pacotes e executor: a 1.4 ate a OND-05 fechar.
+    jobs_minor: u32,
 }
 
 /// O que o AGENT precisa para aceitar o pacote de operacao: a chave publica do SERVER (com a propria
@@ -125,11 +127,165 @@ pub struct StoreSync {
     pub result: Result<SyncReport, AgentSyncError>,
 }
 
-struct StorePlan<'a> {
+pub(crate) struct StorePlan<'a> {
     store: &'a OrganizationStore,
     events: Vec<(PendingEvent, AgentEvent)>,
     report: SyncReport,
     failure: Option<AgentSyncError>,
+}
+
+impl<'a> StorePlan<'a> {
+    pub(crate) fn new(store: &'a OrganizationStore) -> Self {
+        Self {
+            store,
+            events: Vec::new(),
+            report: SyncReport {
+                attempted: 0,
+                confirmed: 0,
+                unsendable: 0,
+                remaining: 0,
+                schedules_received: 0,
+                package: None,
+            },
+            failure: None,
+        }
+    }
+}
+
+/// What a flow HELD for a terminal does again every `sync_interval` (05-T8, TAG2): the events that the spool gained
+/// meanwhile and the log. The package and the certificate wait for the next session (which starts as soon as the hold
+/// ends). A concrete type, not a closure: `jobs::JobSync::drive` is awaited inside a spawned task.
+pub(crate) struct HeldRound<'a, 'p> {
+    plans: &'a mut Vec<StorePlan<'p>>,
+    budget: usize,
+    hub: Option<&'a crate::terminal::Hub>,
+}
+
+impl<'a, 'p> HeldRound<'a, 'p> {
+    pub(crate) fn new(
+        plans: &'a mut Vec<StorePlan<'p>>,
+        budget: usize,
+        hub: Option<&'a crate::terminal::Hub>,
+    ) -> Self {
+        Self { plans, budget, hub }
+    }
+
+    pub(crate) async fn run(
+        &mut self,
+        out: &mpsc::Sender<AgentFrame>,
+        input: &mut tonic::Streaming<crate::protocol::ServerFrame>,
+    ) -> Result<(), AgentSyncError> {
+        for plan in self.plans.iter_mut().filter(|plan| plan.failure.is_none()) {
+            plan.events.clear();
+            load_events(plan, false).await;
+        }
+        share_events(self.plans, self.budget);
+        send_events(self.plans, out, input, self.hub).await?;
+        for plan in self.plans.iter().filter(|plan| plan.failure.is_none()) {
+            crate::log_shipper::ship(out, plan.store).await;
+        }
+        Ok(())
+    }
+}
+
+/// Reads the pending events of the store into the plan (those that have an origin and fit in a frame). An error of
+/// the spool of one organization is hers: the others go on in the session. `count_unsendable`: only the first load
+/// counts the ones without origin (the repetitions of a held flow do not count them again).
+async fn load_events(plan: &mut StorePlan<'_>, count_unsendable: bool) {
+    match plan.store.pending().await {
+        Err(error) => plan.failure = Some(AgentSyncError::Store(error)),
+        Ok(pending) => {
+            for event in pending {
+                if event.origin.is_none() {
+                    if count_unsendable {
+                        plan.report.unsendable += 1;
+                    }
+                    continue;
+                }
+                match event.to_protocol_event() {
+                    Ok(wire) if wire.payload.len() <= MAX_EVENT_PAYLOAD_BYTES => {
+                        plan.events.push((event, wire));
+                    }
+                    _ => {
+                        plan.failure = Some(AgentSyncError::InvalidEvent(event.event_id));
+                        plan.events.clear();
+                        break;
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// O teto do hello e dividido entre as organizacoes: uma com dezenas de milhares de pendencias (vinculo revogado ou
+/// suspenso durante dias offline) nao deixa as outras sem referencias.
+fn share_events(plans: &mut [StorePlan<'_>], budget: usize) {
+    let needs: Vec<usize> = plans.iter().map(|plan| plan.events.len()).collect();
+    for (plan, share) in plans.iter_mut().zip(fair_shares(&needs, budget)) {
+        plan.events.truncate(share);
+    }
+}
+
+/// Sends the events of each organization, one at a time, and applies the receipt of each (the frames of the terminal that
+/// come among the receipts go to the hub). A refusal that is about the event stops only that organization; one that ends
+/// the session is the error of the whole.
+async fn send_events(
+    plans: &mut [StorePlan<'_>],
+    sender: &mpsc::Sender<AgentFrame>,
+    response: &mut tonic::Streaming<crate::protocol::ServerFrame>,
+    hub: Option<&crate::terminal::Hub>,
+) -> Result<(), AgentSyncError> {
+    for plan in plans {
+        if plan.failure.is_some() {
+            continue;
+        }
+        for (pending, event) in &plan.events {
+            sender
+                .send(AgentFrame {
+                    body: Some(agent_frame::Body::Event(event.clone())),
+                })
+                .await
+                .map_err(|_| AgentSyncError::UnexpectedFrame)?;
+            plan.report.attempted += 1;
+            let body = next_frame(hub, response)
+                .await?
+                .ok_or(AgentSyncError::UnexpectedFrame)?;
+            match body {
+                server_frame::Body::Receipt(receipt) => {
+                    if receipt.organization_id != event.organization_id
+                        || receipt.event_id != event.event_id
+                        || receipt.payload_sha256 != event.payload_sha256
+                    {
+                        return Err(AgentSyncError::InvalidEvent(pending.event_id.clone()));
+                    }
+                    if let Err(error) = plan.store.apply_receipt(receipt).await {
+                        // O SERVER ja confirmou (idempotente): o evento segue pendente aqui e o
+                        // proximo ciclo reaplica o recibo; as outras organizacoes nao sao afetadas.
+                        plan.failure = Some(AgentSyncError::Store(error));
+                        break;
+                    }
+                    plan.report.confirmed += 1;
+                }
+                server_frame::Body::Rejected(rejection) => {
+                    let retryable = rejection.retryable
+                        || rejection.code == SessionErrorCode::SessionErrorTemporary as i32;
+                    let error = AgentSyncError::Rejected {
+                        event_id: pending.event_id.clone(),
+                        code: rejection.code,
+                        retryable,
+                    };
+                    if ends_the_session(rejection.code) {
+                        return Err(error);
+                    }
+                    // So esta organizacao para; as demais seguem no mesmo fluxo.
+                    plan.failure = Some(error);
+                    break;
+                }
+                _ => return Err(AgentSyncError::UnexpectedFrame),
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Divide `budget` entre as organizacoes que tem `needs[i]` eventos: quem precisa de menos que a parte
@@ -280,6 +436,7 @@ impl AgentSyncClient {
             accepted: Arc::new(AtomicBool::new(false)),
             packages: None,
             jobs: None,
+            jobs_minor: PROTOCOL_MINOR_WITH_JOBS,
         })
     }
 
@@ -360,52 +517,11 @@ impl AgentSyncClient {
     ) -> Result<Vec<StoreSync>, AgentSyncError> {
         let mut plans: Vec<StorePlan<'_>> = Vec::with_capacity(stores.len());
         for store in stores {
-            let mut plan = StorePlan {
-                store,
-                events: Vec::new(),
-                report: SyncReport {
-                    attempted: 0,
-                    confirmed: 0,
-                    unsendable: 0,
-                    remaining: 0,
-                    schedules_received: 0,
-                    package: None,
-                },
-                failure: None,
-            };
-            // Erro de spool de uma organizacao e dela: as outras seguem na sessao.
-            match store.pending().await {
-                Err(error) => plan.failure = Some(AgentSyncError::Store(error)),
-                Ok(pending) => {
-                    for event in pending {
-                        if event.origin.is_none() {
-                            plan.report.unsendable += 1;
-                            continue;
-                        }
-                        match event.to_protocol_event() {
-                            Ok(wire) if wire.payload.len() <= MAX_EVENT_PAYLOAD_BYTES => {
-                                plan.events.push((event, wire));
-                            }
-                            _ => {
-                                plan.failure = Some(AgentSyncError::InvalidEvent(event.event_id));
-                                plan.events.clear();
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
+            let mut plan = StorePlan::new(store);
+            load_events(&mut plan, true).await;
             plans.push(plan);
         }
-        // O teto do hello e dividido entre as organizacoes: uma com dezenas de milhares de pendencias
-        // (vinculo revogado ou suspenso durante dias offline) nao deixa as outras sem referencias.
-        let needs: Vec<usize> = plans.iter().map(|plan| plan.events.len()).collect();
-        for (plan, share) in plans
-            .iter_mut()
-            .zip(fair_shares(&needs, self.pending_budget))
-        {
-            plan.events.truncate(share);
-        }
+        share_events(&mut plans, self.pending_budget);
 
         let references = plans
             .iter()
@@ -436,7 +552,7 @@ impl AgentSyncClient {
                 body: Some(agent_frame::Body::Hello(AgentHello {
                     protocol_major: PROTOCOL_MAJOR,
                     protocol_minor: if self.packages.is_some() && self.jobs.is_some() {
-                        PROTOCOL_MINOR_WITH_JOBS
+                        self.jobs_minor
                     } else if self.packages.is_some() {
                         PROTOCOL_MINOR
                     } else {
@@ -464,16 +580,24 @@ impl AgentSyncClient {
             .stream_session(Request::new(ReceiverStream::new(receiver)))
             .await?
             .into_inner();
+        // The hub of the terminal of this flow (05-T8, TAG2): made right after `Accepted` and kept to the end, so the frames
+        // of the terminal that the SERVER sends from the first moment (among the packages, among the receipts) reach it.
+        let hub_guard: Option<crate::terminal::HubGuard>;
         match response.message().await? {
             Some(frame) => match frame.body {
                 Some(server_frame::Body::Accepted(accepted))
                     if accepted.protocol_major == PROTOCOL_MAJOR
-                        && accepted.protocol_minor <= PROTOCOL_MINOR_WITH_JOBS
+                        && accepted.protocol_minor <= self.jobs_minor
                         && accepted.session_epoch.len() == 8 =>
                 {
                     self.enrollment_token = None;
                     self.negotiated_minor = accepted.protocol_minor;
                     self.accepted.store(true, Ordering::SeqCst);
+                    hub_guard = self
+                        .jobs
+                        .as_ref()
+                        .filter(|_| accepted.protocol_minor >= JOBS_MIN_MINOR)
+                        .and_then(|jobs| jobs.terminal_hub(&sender, accepted.protocol_minor));
                     let mut by_organization: HashMap<Vec<u8>, Vec<_>> = HashMap::new();
                     let announced_frames =
                         usize::try_from(accepted.package_frames).unwrap_or(usize::MAX);
@@ -501,7 +625,9 @@ impl AgentSyncClient {
                     let mut withheld: HashMap<Vec<u8>, String> = HashMap::new();
                     let mut package_acks = Vec::new();
                     for _ in 0..announced_frames {
-                        match response.message().await?.and_then(|frame| frame.body) {
+                        match next_frame(hub_guard.as_ref().map(|guard| &guard.0), &mut response)
+                            .await?
+                        {
                             Some(server_frame::Body::OperationPackage(package)) => {
                                 // O corpo so e lido depois da assinatura: a organizacao do pacote e a
                                 // que o `verify` do store de destino confere; aqui so se roteia por
@@ -628,57 +754,8 @@ impl AgentSyncClient {
             None => return Err(AgentSyncError::InvalidAcceptance),
         }
 
-        for plan in &mut plans {
-            if plan.failure.is_some() {
-                continue;
-            }
-            for (pending, event) in &plan.events {
-                sender
-                    .send(AgentFrame {
-                        body: Some(agent_frame::Body::Event(event.clone())),
-                    })
-                    .await
-                    .map_err(|_| AgentSyncError::UnexpectedFrame)?;
-                plan.report.attempted += 1;
-                let frame = response
-                    .message()
-                    .await?
-                    .ok_or(AgentSyncError::UnexpectedFrame)?;
-                match frame.body {
-                    Some(server_frame::Body::Receipt(receipt)) => {
-                        if receipt.organization_id != event.organization_id
-                            || receipt.event_id != event.event_id
-                            || receipt.payload_sha256 != event.payload_sha256
-                        {
-                            return Err(AgentSyncError::InvalidEvent(pending.event_id.clone()));
-                        }
-                        if let Err(error) = plan.store.apply_receipt(receipt).await {
-                            // O SERVER ja confirmou (idempotente): o evento segue pendente aqui e o
-                            // proximo ciclo reaplica o recibo; as outras organizacoes nao sao afetadas.
-                            plan.failure = Some(AgentSyncError::Store(error));
-                            break;
-                        }
-                        plan.report.confirmed += 1;
-                    }
-                    Some(server_frame::Body::Rejected(rejection)) => {
-                        let retryable = rejection.retryable
-                            || rejection.code == SessionErrorCode::SessionErrorTemporary as i32;
-                        let error = AgentSyncError::Rejected {
-                            event_id: pending.event_id.clone(),
-                            code: rejection.code,
-                            retryable,
-                        };
-                        if ends_the_session(rejection.code) {
-                            return Err(error);
-                        }
-                        // So esta organizacao para; as demais seguem no mesmo fluxo.
-                        plan.failure = Some(error);
-                        break;
-                    }
-                    _ => return Err(AgentSyncError::UnexpectedFrame),
-                }
-            }
-        }
+        let hub = hub_guard.as_ref().map(|guard| &guard.0);
+        send_events(&mut plans, &sender, &mut response, hub).await?;
         // Jobs de coleta (03-T13): na mesma sessao, depois dos eventos (um recibo de evento nunca espera
         // por um job) e so com a 1.4 negociada.
         if let Some(jobs) = self
@@ -691,14 +768,19 @@ impl AgentSyncClient {
                 .filter(|plan| plan.failure.is_none())
                 .map(|plan| plan.store.organization_id().to_owned())
                 .collect();
-            jobs.drive(
-                &self.channel,
-                &sender,
-                &mut response,
-                &organizations,
-                self.negotiated_minor,
-            )
-            .await?;
+            {
+                let mut repeat = HeldRound::new(&mut plans, self.pending_budget, hub);
+                jobs.drive(
+                    &self.channel,
+                    &sender,
+                    &mut response,
+                    &organizations,
+                    self.negotiated_minor,
+                    hub,
+                    &mut repeat,
+                )
+                .await?;
+            }
         }
         // The log of the AGENT (04-T11): one best-effort batch per organization that has something to say
         // and is due (at most one per 10 s), only with 1.4 negotiated; no reply is expected.
@@ -707,17 +789,21 @@ impl AgentSyncClient {
                 crate::log_shipper::ship(&sender, plan.store).await;
             }
         }
+        // The sessions of the terminal end with the flow (05-T8): the guard closes them before the flow is let go.
+        drop(hub_guard);
         drop(sender);
         while let Some(frame) = response.message().await? {
             // A frame of the terminal that was still in flight when its session closed (05-T8: the SERVER learns of
-            // the end a moment later): there is nobody left to deliver it to, and it is not an error when the
-            // terminal was negotiated. Anything else after the end is.
+            // the end a moment later), or an OPEN that came after the last pass: there is nobody left to deliver it to
+            // (the SERVER sees the flow end, `agent_lost`), and it is not an error when the terminal was negotiated.
+            // Anything else after the end is.
             let late_terminal = self.negotiated_minor
                 >= tarantula_contracts::job_kind::TERMINAL_MIN_MINOR
                 && matches!(
                     frame.body,
                     Some(
-                        server_frame::Body::TerminalData(_)
+                        server_frame::Body::TerminalOpen(_)
+                            | server_frame::Body::TerminalData(_)
                             | server_frame::Body::TerminalResize(_)
                             | server_frame::Body::TerminalClose(_)
                             | server_frame::Body::TerminalWindow(_)
@@ -917,8 +1003,15 @@ impl AgentSyncClient {
         self.negotiated_minor
     }
 
+    /// Test only: speaks (and accepts) the minor of the terminal before the AGENT announces it in production.
     #[cfg(test)]
-    fn from_channel_for_test(
+    pub(crate) fn announcing_minor_for_test(mut self, minor: u32) -> Self {
+        self.jobs_minor = minor;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_channel_for_test(
         channel: Channel,
         agent_instance_id: [u8; 16],
         current_boot_id: [u8; 16],
@@ -934,6 +1027,7 @@ impl AgentSyncClient {
             accepted: Arc::new(AtomicBool::new(false)),
             packages: None,
             jobs: None,
+            jobs_minor: PROTOCOL_MINOR_WITH_JOBS,
         }
     }
 }

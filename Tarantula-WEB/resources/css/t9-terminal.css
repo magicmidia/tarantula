@@ -1,0 +1,55 @@
+/* --- T9 (05-T9): aba Terminal do detalhe do dispositivo. Faixa e bloco escuro do mockup "Tarantula App.dc.html" (aba Terminal: faixa com ponto de estado, rótulos em
+   pílula, bloco --code com JetBrains Mono 12/1.7 e texto #D6F0EA); só tokens do :root, nenhuma cor nova de interface. A área escura é a mesma nos dois temas. --- */
+.t9-form { display: flex; flex-direction: column; gap: 14px; }
+.t9-reason { min-height: 76px; resize: vertical; font-family: inherit; line-height: 1.5; }
+.t9-count[data-over] { color: var(--err-text); font-weight: 700; }
+.t9-transport { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 16px; margin: 0; border: 0; padding: 0; }
+.t9-transport > legend { float: left; margin-right: 12px; padding: 0; font-size: 12px; font-weight: 600; }
+.t9-radio { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; font-weight: 600; cursor: pointer; }
+.t9-radio[data-off] { color: var(--mfg); cursor: not-allowed; }
+
+.t9-card { overflow: hidden; border: 1px solid var(--bd); border-radius: var(--r2); background: var(--card); box-shadow: var(--sh); }
+.t9-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; border-bottom: 1px solid var(--bd); padding: 10px var(--cp); }
+.t9-bar-group { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; min-width: 0; font-size: 12px; }
+.t9-conn { overflow-wrap: anywhere; }
+.t9-meta { color: var(--mfg); }
+.t9-dot { width: 8px; height: 8px; flex: none; border-radius: 50%; background: var(--ok); }
+.t9-dot[data-state="wait"] { background: var(--warn); }
+.t9-dot[data-state="off"] { background: var(--web); }
+.t9-tags { gap: 6px; font-size: 11px; font-weight: 600; }
+.t9-tag { border: 0; border-radius: 999px; padding: 3px 8px; background: var(--sec); color: var(--mfg); font: inherit; line-height: normal; }
+.t9-tag[data-tone="warn"] { background: var(--warnbg); color: var(--warn-text); }
+.t9-tag[data-tone="err"] { background: transparent; color: var(--err-text); }
+.t9-tag-btn { cursor: pointer; }
+.t9-tag-btn:hover { background: var(--sec); color: var(--fg); }
+.t9-tag-btn[data-tone="err"]:hover { background: var(--errbg); color: var(--err-text); }
+.t9-inline { margin: 12px var(--cp); }
+
+.t9-body { position: relative; background: var(--code); color: #D6F0EA; }
+.t9-screen { box-sizing: border-box; height: clamp(300px, 56vh, 520px); overflow: hidden; padding: 14px var(--cp); background: var(--code); }
+.t9-screen .xterm { height: 100%; }
+.t9-screen .xterm-viewport { background-color: transparent !important; }
+.t9-overlay { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 6px; padding: 24px; background: color-mix(in srgb, var(--code) 94%, transparent); text-align: center; font-family: var(--font-technical), monospace; font-size: 12px; }
+.t9-overlay strong { color: #7ACBBD; font-weight: 600; }
+.t9-overlay span { color: #8FA39C; }
+.t9-end { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 10px; border-top: 1px solid var(--bd); padding: 10px var(--cp); background: var(--sec); font-size: 12px; }
+.t9-foot { margin: 0; border-top: 1px solid var(--bd); padding: 8px var(--cp); color: var(--mfg); font-size: 11px; }
+.t9-paste { max-height: 40vh; margin: 0; overflow: auto; border-radius: var(--r); padding: 10px 12px; background: var(--code); color: #D6F0EA; font-size: 12px; font-weight: 500; line-height: 1.6; white-space: pre-wrap; overflow-wrap: anywhere; }
+.t9-reason-text { max-width: 72ch; overflow-wrap: anywhere; }
+.t9-list { display: flex; flex-direction: column; gap: 12px; }
+.t9-list > .ui-btn { align-self: flex-start; }
+
+/* --- WEB-T9b: administração do terminal (Configurações > Terminal e declaração da credencial de leitura). Mesmo sistema de componentes das demais telas de configuração. --- */
+.t9-switch-end { display: flex; align-items: center; gap: 10px; margin-left: auto; }
+.t9-limits { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 14px var(--cp); }
+.t9-profiles { display: flex; flex-direction: column; gap: 8px; margin: 0; border: 1px solid var(--bd); border-radius: var(--r); padding: 12px var(--cp); }
+.t9-profiles > legend { padding: 0 6px; font-size: 12px; font-weight: 600; }
+.t9-profile { display: flex; align-items: flex-start; gap: 10px; font-size: 13px; cursor: pointer; }
+.t9-profile > input { margin-top: 3px; }
+.t9-profile > span { display: flex; min-width: 0; flex-direction: column; gap: 2px; overflow-wrap: anywhere; }
+.t9-profile[data-blocked] { color: var(--mfg); cursor: not-allowed; }
+.t9-profile-why { color: var(--warn-text); }
+
+@media (max-width: 767.98px) {
+  .t9-tags { width: 100%; }
+}

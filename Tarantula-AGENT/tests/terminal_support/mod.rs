@@ -523,6 +523,9 @@ pub struct PackageSpec {
     pub writing: Vec<&'static str>,
     /// The READ-ONLY credentials of the terminal (field 24).
     pub reading: Vec<&'static str>,
+    /// Credentials the package lists for COLLECTION of ANOTHER asset of the organization (`asset-2`, which is added):
+    /// the disjunction of H1 is per organization.
+    pub writing_elsewhere: Vec<&'static str>,
     pub read_expires: i64,
     pub empty: bool,
     /// More assets like the first one (`asset-2`, `asset-3`...), each with the same credentials and host key.
@@ -538,6 +541,7 @@ impl PackageSpec {
             telnet_asset: false,
             writing: vec![WRITE_CREDENTIAL],
             reading: vec![READ_CREDENTIAL],
+            writing_elsewhere: Vec::new(),
             read_expires: 0,
             empty: false,
             extra_assets: 0,
@@ -563,8 +567,18 @@ impl PackageSpec {
             ..Default::default()
         };
         if !self.empty {
-            for index in 1..=(1 + self.extra_assets) {
+            let assets = 1 + self
+                .extra_assets
+                .max(usize::from(!self.writing_elsewhere.is_empty()));
+            for index in 1..=assets {
                 let asset = asset_name(index);
+                if index == 2 {
+                    body.credentials
+                        .extend(self.writing_elsewhere.iter().map(|id| CredentialReference {
+                            priority: 2,
+                            ..reference(&asset, id, 0)
+                        }));
+                }
                 body.assets.push(AssetAssignment {
                     asset_id: asset.clone(),
                     site_id: String::new(),

@@ -44,3 +44,19 @@ export const panBy = (view: ViewBox, dx: number, dy: number): ViewBox => ({ ...v
 
 /** Largura estimada do rótulo de um nó (fonte mono de 11 px ~ 6,6 px por caractere), com teto igual ao do mockup (160 px). */
 export const pillWidth = (label: string, withLabel: boolean): number => (withLabel ? Math.min(160, 40 + Math.min(label.length, 16) * 6.6) : 30);
+
+/**
+ * Quando reenquadrar a vista (revisão do Sênior B7): só no primeiro layout com nós e depois de uma ação EXPLÍCITA (`keyChanged`: outro modo,
+ * site, foco, profundidade) quando o layout novo chega; NUNCA porque a atualização periódica (30 s) trouxe posições novas, o que arrancaria
+ * a vista de quem está olhando um ponto do grafo. O botão "Ajustar" e a tecla 0 chamam `fit` direto e não passam por aqui.
+ */
+export function nextFit(wantFit: boolean, keyChanged: boolean, positionsChanged: boolean, nodeCount: number): { fit: boolean; wantFit: boolean } {
+  const want = wantFit || keyChanged;
+  return want && positionsChanged && nodeCount > 0 ? { fit: true, wantFit: false } : { fit: false, wantFit: want };
+}
+
+/** O primeiro de cada `id` (o grafo pode repetir um nó; duas chaves iguais no `v-for` fariam o Vue reaproveitar o elemento errado). */
+export function uniqueById<T extends { id: string }>(items: readonly T[]): T[] {
+  const seen = new Set<string>();
+  return items.filter((item) => !seen.has(item.id) && !!seen.add(item.id));
+}

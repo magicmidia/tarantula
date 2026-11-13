@@ -20,7 +20,7 @@
 //!    and the PORT (the one of the transport: 22, never a free value);
 //! 7. the TRANSPORT (SSH only in this delivery);
 //! 8. the MODE and the CREDENTIAL (READ only; a credential of `terminal_read_credentials` that is NOT also in the
-//!    list of collection/writing of the asset: the third layer of the disjunction of H1).
+//!    list of collection/writing of ANY asset of the organization: the third layer of the disjunction of H1).
 //!
 //! The limits of sessions (step 9) need the registry of live sessions and live in `terminal.rs`.
 //!
@@ -382,9 +382,13 @@ impl Gate {
         }) else {
             return Err(REFUSED_CREDENTIAL);
         };
-        if package.credentials.iter().any(|writing| {
-            writing.asset_id == body.asset_id && writing.credential_id == body.credential_id
-        }) {
+        // The disjunction is per ORGANIZATION (05-T8, TAG2; as the SERVER keeps it since 0451): a profile that collects or
+        // writes on ANY asset of the organization is never used to read in a terminal, even on another asset.
+        if package
+            .credentials
+            .iter()
+            .any(|writing| writing.credential_id == body.credential_id)
+        {
             return Err(REFUSED_CREDENTIAL);
         }
         if reference.expires_at_unix_seconds != 0 {
