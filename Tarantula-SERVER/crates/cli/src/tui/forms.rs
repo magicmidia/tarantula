@@ -443,7 +443,11 @@ mod tests {
 
     fn form(op: &str, prefill: Option<&Value>) -> Form {
         let cmd = cmd(op).unwrap();
-        let resolved = cmd.params.iter().map(|p| ((*p).to_owned(), "id-1".to_owned())).collect();
+        let resolved = cmd
+            .params
+            .iter()
+            .map(|p| ((*p).to_owned(), "id-1".to_owned()))
+            .collect();
         Form::for_action(cmd, op, &resolved, prefill, Some("\"3\""), false)
     }
 

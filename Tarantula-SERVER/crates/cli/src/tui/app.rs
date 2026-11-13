@@ -258,9 +258,16 @@ pub struct App {
 }
 
 fn problem(report: &Report) -> String {
-    let mut text = format!("[FALHA] {}", report.title);
+    let mut text = String::from("[FALHA]");
+    if let Some(status) = report.status {
+        text.push_str(&format!(" {status}"));
+    }
+    text.push_str(&format!(" {}", report.title));
     if !report.detail.is_empty() {
         text.push_str(&format!(" — {}", report.detail));
+    }
+    if !report.code.is_empty() && report.status.is_some() {
+        text.push_str(&format!(" ({})", report.code));
     }
     text
 }

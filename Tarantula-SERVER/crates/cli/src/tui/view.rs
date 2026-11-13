@@ -17,7 +17,7 @@ use super::{
         View,
     },
     forms::{Field, Form},
-    text::{Theme, safe, scrub},
+    text::{Theme, ascii_fold, safe, scrub},
 };
 
 pub const MIN_WIDTH: u16 = 80;
@@ -90,7 +90,7 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
             area.width, area.height
         );
         frame.render_widget(Paragraph::new(text), area);
-        scrub(frame.buffer_mut());
+        finish(frame, theme);
         return;
     }
     let rows = Layout::vertical([
@@ -111,6 +111,14 @@ pub fn draw(frame: &mut Frame<'_>, app: &App) {
         Overlay::Form(form) => draw_form(frame, theme, area, form),
         Overlay::Confirm(confirm) => draw_confirm(frame, theme, area, confirm),
         Overlay::Notice(notice) => draw_notice(frame, theme, area, notice),
+    }
+    finish(frame, theme);
+}
+
+/// Ultimas passadas sobre o buffer: o tema ASCII e a barreira contra controle.
+fn finish(frame: &mut Frame<'_>, theme: Theme) {
+    if !theme.unicode {
+        ascii_fold(frame.buffer_mut());
     }
     scrub(frame.buffer_mut());
 }
@@ -387,10 +395,10 @@ fn draw_status(frame: &mut Frame<'_>, app: &App, area: Rect) {
     let width = area.width as usize;
     let hints = match (&app.overlay, app.focus) {
         (Overlay::None, Focus::Menu) => {
-            "↑↓ item · Enter abrir · o org · b sino · l sair da sessão · ? ajuda · q sair"
+            "↑↓ item · Enter abrir · o org · b sino · l sair · ? ajuda · q"
         }
         (Overlay::None, Focus::Content) => {
-            "Enter abrir · a ações · n/p página · / filtro · r recarregar · s seções · Esc volta · ? · q"
+            "Enter abrir · a ações · n/p página · / filtro · r recarrega · ? ajuda"
         }
         _ => "",
     };
@@ -404,10 +412,15 @@ fn draw_status(frame: &mut Frame<'_>, app: &App, area: Rect) {
         None => app.status.clone(),
     };
     let left = safe(&left);
-    let room = width.saturating_sub(hints.chars().count() + 1);
-    let left = fit(&left, room.max(10), app.theme);
-    let gap = width.saturating_sub(left.chars().count() + hints.chars().count());
-    let text = format!("{left}{}{hints}", " ".repeat(gap));
+    // A mensagem tem prioridade: se nao cabe com as dicas, as dicas saem (ficam em `?`).
+    let text = if left.is_empty() {
+        hints
+    } else if left.chars().count() + hints.chars().count() + 2 <= width {
+        let gap = width - left.chars().count() - hints.chars().count();
+        format!("{left}{}{hints}", " ".repeat(gap))
+    } else {
+        left.clone()
+    };
     let style = if left.contains("[FALHA]") {
         app.theme.error()
     } else {

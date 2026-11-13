@@ -80,14 +80,15 @@ pub async fn event_loop<B, S, E>(
     first: Option<Task>,
 ) -> io::Result<i32>
 where
-    B: Backend<Error = io::Error>,
+    B: Backend,
+    B::Error: std::fmt::Display,
     S: Source,
     E: Events,
 {
     let failure: std::cell::RefCell<Option<io::Error>> = std::cell::RefCell::new(None);
     let mut draw = |app: &App| {
         if let Err(error) = terminal.draw(|frame| view::draw(frame, app)) {
-            *failure.borrow_mut() = Some(error);
+            *failure.borrow_mut() = Some(io::Error::other(error.to_string()));
         }
     };
     drain(app, source, first, &mut draw).await;

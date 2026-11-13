@@ -25,6 +25,24 @@ pub fn scrub(buffer: &mut Buffer) {
     }
 }
 
+/// Tema ASCII: troca os poucos caracteres de desenho que a TUI usa fora do ASCII (separador, reticencias, setas)
+/// por equivalentes ASCII; as letras acentuadas do portugues ficam (so a caixa depende da fonte do console).
+pub fn ascii_fold(buffer: &mut Buffer) {
+    for cell in &mut buffer.content {
+        let folded = match cell.symbol() {
+            "·" | "│" | "─" => "|",
+            "…" => "~",
+            "↑" => "^",
+            "↓" => "v",
+            "←" => "<",
+            "→" => ">",
+            "—" => "-",
+            _ => continue,
+        };
+        cell.set_symbol(folded);
+    }
+}
+
 /// Os rotulos de estado que a CLI e a TUI usam (regra 10: o estado nunca e so cor).
 pub const LABELS: [&str; 7] = [
     "[OK]",
