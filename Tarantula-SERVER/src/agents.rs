@@ -1487,7 +1487,7 @@ fn retryable_event_ingestion_rejection() -> ServerFrame {
 
 async fn ingest_event(
     database: &PgPool,
-    artifacts: &ArtifactStore,
+    artifacts: &Arc<ArtifactStore>,
     agent_id: &[u8],
     session_epoch: u64,
     session_boot_id: &[u8],
@@ -1554,14 +1554,7 @@ async fn ingest_event(
         });
     }
 
-    let artifact_key = match artifacts.persist_locked(
-        organization_id.as_bytes(),
-        &event.event_id,
-        &event.payload_sha256,
-        &event.boot_id,
-        event.observed_at_unix_seconds,
-        &event.payload,
-    ) {
+    let artifact_key = match persist_event(artifacts, organization_id, &event).await {
         Ok(key) => key,
         Err(ArtifactError::Conflict) => {
             return Ok(rejected_event(
@@ -1651,6 +1644,44 @@ async fn ingest_event(
             _ => Ok(retryable_event_ingestion_rejection()),
         },
     }
+}
+
+/// Grava o artefato do evento (criação, escrita, `fsync`) no pool de bloqueio do tokio e só devolve depois que o arquivo
+/// está durável: o recibo ao AGENT continua saindo depois do `fsync` e do commit. A E/S síncrona não prende mais um
+/// executor assíncrono (07-T8, A/B: menos sessões recusadas e menor latência sob carga; ver `carga-2026-11-13-perf.md`).
+/// Cancelada a requisição com a tarefa em curso, a transação (e a trava consultiva) é liberada antes de a tarefa acabar o
+/// arquivo: no pior caso resta um arquivo órfão ou parcial, como numa queda no meio da gravação, e a tentativa seguinte o
+/// verifica e, se incompleto, o substitui (`persist_locked`); colidindo com a tarefa ainda aberta ela falha como retentável.
+async fn persist_event(
+    artifacts: &Arc<ArtifactStore>,
+    organization_id: &str,
+    event: &AgentEvent,
+) -> Result<String, ArtifactError> {
+    let artifacts = Arc::clone(artifacts);
+    let organization_id = organization_id.to_owned();
+    let (event_id, hash, boot_id) = (
+        event.event_id.clone(),
+        event.payload_sha256.clone(),
+        event.boot_id.clone(),
+    );
+    let observed_at = event.observed_at_unix_seconds;
+    let payload = event.payload.clone();
+    tokio::task::spawn_blocking(move || {
+        artifacts.persist_locked(
+            organization_id.as_bytes(),
+            &event_id,
+            &hash,
+            &boot_id,
+            observed_at,
+            &payload,
+        )
+    })
+    .await
+    .unwrap_or_else(|_| {
+        Err(ArtifactError::Io(std::io::Error::other(
+            "blocking task failed",
+        )))
+    })
 }
 
 fn rejected_event(code: SessionErrorCode, retryable: bool, safe_message: &str) -> ServerFrame {
@@ -2022,5 +2053,51 @@ mod tests {
     fn replayed_event_boot_id_survives_a_new_session_boot() {
         assert!(validate_event_boot_id(&[3; 16], &[2; 16]).is_ok());
         assert!(validate_event_boot_id(&[3; 15], &[2; 16]).is_err());
+    }
+
+    /// 07-T8: a gravação do evento roda no pool de bloqueio, mas só devolve com o artefato durável e legível (o recibo
+    /// sai depois) e o erro continua tipado (um evento reenviado com origem diferente é conflito, não falha de E/S).
+    #[tokio::test]
+    async fn the_event_artifact_is_durable_when_the_blocking_write_returns_and_keeps_its_error_kind()
+     {
+        let directory = tempfile::tempdir().unwrap();
+        let store =
+            Arc::new(ArtifactStore::new(directory.path().join("artifacts"), &[7; 32]).unwrap());
+        let payload = b"synthetic status event".to_vec();
+        let payload_sha256 = digest(&SHA256, &payload).as_ref().to_vec();
+        let event = AgentEvent {
+            organization_id: b"org-a".to_vec(),
+            event_id: vec![4; 16],
+            payload_sha256: payload_sha256.clone(),
+            boot_id: vec![2; 16],
+            observed_at_unix_seconds: 1_700_000_000,
+            binding_revision: 1,
+            payload: payload.clone(),
+        };
+        let key = persist_event(&store, "org-a", &event)
+            .await
+            .expect("persist");
+        assert_eq!(
+            store
+                .read(&key, &payload_sha256)
+                .expect("durable and readable"),
+            payload
+        );
+        // Controle positivo: o mesmo evento de novo é idempotente (a mesma chave).
+        assert_eq!(
+            persist_event(&store, "org-a", &event)
+                .await
+                .expect("idempotent"),
+            key
+        );
+        // O mesmo evento com outra origem (boot) é conflito: o tipo do erro atravessa o pool de bloqueio.
+        let other_boot = AgentEvent {
+            boot_id: vec![9; 16],
+            ..event
+        };
+        assert!(matches!(
+            persist_event(&store, "org-a", &other_boot).await,
+            Err(ArtifactError::Conflict)
+        ));
     }
 }
