@@ -217,6 +217,10 @@ IGNORED_PREFIXES = (
 )
 IGNORED_NAMES = {".gitignore", ".gitattributes", ".graphifyignore", ".mcp.json", "AGENTS.md", "CLAUDE.md", "DESIGN.md", "PRODUCT.md", "README.md"}
 SELFTEST_PATHS = ("tools/verificar.py", ".config/nextest.toml")
+# Paridade OpenAPI <-> CLI <-> TUI (06-T7): mexer nestes arquivos roda `check_parity.py --estrito --verificar-doc` (em qualquer modo).
+PARITY_TOOL = "Tarantula-SERVER/tools/check_parity.py"
+PARITY_PATHS = (PARITY_TOOL, "Tarantula-SERVER/tools/test_check_parity.py", "Tarantula-SERVER/protocol/admin.openapi.yaml",
+                "Tarantula-SERVER/crates/cli/parity.json", "docs/arquitetura/ond06/06-T4-cli.md")
 SNMP_REAL_SUITE = "collector_snmp_real"  # exige a rede interna do Podman (agent-snmp.md): impedida neste host
 
 
@@ -830,6 +834,7 @@ class Selection:
     clippy: set[str] = field(default_factory=set)  # chaves de crate
     web: bool = False
     selftest: bool = False
+    parity: bool = False
     notes: list[tuple[str, str]] = field(default_factory=list)  # (arquivo, motivo)
 
     def add(self, crate: str, names, why: str, file: str) -> None:
@@ -866,6 +871,10 @@ def cross_effects(sel: Selection, crate: str, file: str, server_module: str | No
 def select(files: list[str]) -> Selection:
     sel = Selection()
     for file in sorted(set(files)):
+        if file in PARITY_PATHS:
+            sel.parity = True
+            sel.selftest = sel.selftest or file == PARITY_TOOL  # a própria ferramenta: o autoteste dela roda no selftest
+            sel.notes.append((file, "paridade OpenAPI/CLI/TUI -> check_parity"))
         if file.startswith("Tarantula-WEB/"):
             sel.web = True
             sel.notes.append((file, "WEB -> pint, phpunit, test:unit, typecheck, build"))
@@ -1357,7 +1366,7 @@ def run_command(options) -> int:
         say(f"verificar: {len(files)} arquivo(s) alterado(s) contra {options.base}")
         for file, why in selection.notes:
             say(f"  {file}: {why}")
-        if not suites and not run_web and not selection.selftest:
+        if not suites and not run_web and not selection.selftest and not selection.parity:
             say("nada a verificar (todas as mudanças ignoradas por regra); ver notas acima")
     else:
         suites = [s for crate in CRATES for s in all_suites(crate)]
@@ -1371,6 +1380,9 @@ def run_command(options) -> int:
         blocked = runner.test_stages(suites, with_doc=(mode == "completo"))
         if run_web:
             runner.web_stages()
+        if mode == "completo" or (selection and selection.parity):
+            tool = [sys.executable, "-X", "utf8", str(ROOT / PARITY_TOOL)]
+            runner.stages.append(runner.stage_command("parity", [*tool, "--estrito", "--verificar-doc"], ROOT))
         if selection and selection.selftest:
             runner.stages.append(runner.stage_command("selftest", [sys.executable, "-X", "utf8", str(Path(__file__).resolve()), "selftest"], ROOT))
     finally:
@@ -1562,6 +1574,10 @@ def selftest_command() -> int:
     sel = select(["Tarantula-AGENT/src/jobs.rs"])
     got = {s.name for s in sel.suites.values()}
     check("afetados: agent jobs", {"jobs_e2e", "schedule_e2e", "package_e2e", "lib"} <= {s.name for s in sel.suites.values() if s.crate == "agent"} and not any(s.crate == "server" for s in sel.suites.values()), str(sorted(got)))
+    # paridade (06-T7): os arquivos da paridade disparam a verificação; o resto não
+    check("afetados: paridade", select(["Tarantula-SERVER/crates/cli/parity.json"]).parity and select(["Tarantula-SERVER/tools/check_parity.py"]).selftest and not select(["docs/x.md"]).parity)
+    parity = subprocess.run([sys.executable, "-X", "utf8", str(ROOT / PARITY_TOOL), "--autoteste"], capture_output=True, text=True, encoding="utf-8")
+    check("paridade: autoteste da ferramenta", parity.returncode == 0, parity.stdout[-300:])
     # 3) WEB
     sel = select(["Tarantula-WEB/app/Http/Controllers/Foo.php"])
     check("afetados: WEB só WEB", sel.web and not sel.suites and not sel.clippy)
