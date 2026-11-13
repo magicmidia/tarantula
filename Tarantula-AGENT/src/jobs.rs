@@ -1421,6 +1421,12 @@ impl JobSync {
             .is_some_and(|terminal| terminal.live_sessions() > 0)
     }
 
+    /// This AGENT serves a terminal (05-FIA2 B1): the session announces 1.5 only then, because 1.5 is "runs every kind AND the
+    /// terminal" (`Terminal*` frames reach whoever announces it).
+    pub(crate) fn serves_terminal(&self) -> bool {
+        self.inner.terminal.is_some()
+    }
+
     /// The collections running in this process.
     pub fn running_jobs(&self) -> usize {
         self.inner.running.lock().map_or(0, |running| running.len())

@@ -94,17 +94,13 @@ async fn serve() -> Result<(), Box<dyn Error>> {
         );
     }
 
-    // Remote terminal, read-only v1 (05-FIA; docs/arquitetura/ond05/05-FIA-fiacao-terminal.md). First the settings, which
-    // can stop the start (a recording key that is set and unusable is an error, never "recording off"), then the
-    // sessions that lost their relay with the previous process: they close (`server_restart`, audited) BEFORE the
-    // listener opens, so no browser or AGENT meets a session the SERVER no longer relays. One process owns the relay
-    // (05-T7, Pergunta 13): a second SERVER on the same database would have its sessions closed here.
+    // Remote terminal, read-only v1 (05-FIA; docs/arquitetura/ond05/05-FIA-fiacao-terminal.md). Only the settings here,
+    // which can stop the start (a recording key that is set and unusable is an error, never "recording off"). The
+    // sessions that lost their relay with the previous process are closed LATER, once every check and the bind passed
+    // (see `close_orphans` below): a start that is still refused must not close the sessions of another process.
     let terminal = tarantula_server::terminal_api::TerminalState::from_env().map_err(|_| {
         "TARANTULA_RECORDING_KEY must be 64 hexadecimal characters (and not all zeros), or be absent to keep the recording off"
     })?;
-    tarantula_server::terminal_api::close_orphans(&database)
-        .await
-        .map_err(|_| "the terminal sessions of the previous run could not be closed (is the database migrated?)")?;
 
     let listener = TcpListener::bind(bind).await?;
     let pki_mode = agent_tls
@@ -413,6 +409,23 @@ async fn serve() -> Result<(), Box<dyn Error>> {
             tarantula_server::agent_lifecycle::DEFAULT_RENEWAL_WINDOW_SECONDS,
             |managed| managed.renewal_window_seconds,
         );
+    // One process owns the relay of the terminal (05-T7, Pergunta 13; 05-FIA2 M1). Only now, after every check and the
+    // bind: take the lock of the relay (a second SERVER on the same database is refused, never allowed to close the
+    // live sessions of the first), then close the sessions that lost their relay with the previous process
+    // (`server_restart`, audited), before anything accepts a connection. The lock lives with the process.
+    let _relay_lock = tarantula_server::terminal_api::RelayLock::acquire(&database)
+        .await
+        .map_err(|error| match error {
+            tarantula_server::terminal_api::RelayLockError::Held => {
+                "another SERVER process already owns the terminal relay on this database; stop it first"
+            }
+            tarantula_server::terminal_api::RelayLockError::Database(_) => {
+                "the lock of the terminal relay could not be taken (is the database reachable?)"
+            }
+        })?;
+    tarantula_server::terminal_api::close_orphans(&database)
+        .await
+        .map_err(|_| "the terminal sessions of the previous run could not be closed (is the database migrated?)")?;
     println!("Tarantula SERVER listening on {bind}");
     let (shutdown_tx, _) = tokio::sync::watch::channel(false);
     let mut tasks = tokio::task::JoinSet::new();

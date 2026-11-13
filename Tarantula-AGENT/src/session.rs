@@ -446,6 +446,12 @@ impl AgentSyncClient {
     /// terminou, renova o que corre e pede trabalho. Exige o pacote assinado (ver `with_package_sync`):
     /// o SERVER so da ao AGENT ativos do pacote que ele verificou.
     pub fn with_jobs(mut self, jobs: JobSync) -> Self {
+        // The minor follows what the executor really serves (05-FIA2 B1): 1.5 only with the terminal, else the 1.4 of the jobs.
+        self.jobs_minor = if jobs.serves_terminal() {
+            PROTOCOL_MINOR_WITH_JOBS
+        } else {
+            crate::jobs::JOBS_MIN_MINOR
+        };
         self.jobs = Some(jobs);
         self
     }
