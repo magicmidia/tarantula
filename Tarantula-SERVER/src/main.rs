@@ -290,7 +290,11 @@ async fn serve() -> Result<(), Box<dyn Error>> {
             env::var("TARANTULA_PUBLIC_URL").ok(),
         ),
     ));
-    http_state = http_state.with_notifier(std::sync::Arc::clone(&notifier));
+    // Held: the API is up so that an administrator can look, but nothing leaves the installation. Without the sender the
+    // test of a channel answers `notifications_unavailable` instead of reaching a webhook or a relay (07-T5, D4).
+    if components.workers {
+        http_state = http_state.with_notifier(std::sync::Arc::clone(&notifier));
+    }
 
     // Retention (03-T16) needs the artifact storage, which exists only with the AGENT channel.
     let mut retention = None;
@@ -725,17 +729,20 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     }
     // The retention of the remote terminal (05-FIA): tickets of 24 h, sessions of 365 days and recordings of 30 days, item by
     // item in the database, apart from the retention of the artifacts (which needs the channel of the AGENTs).
+    // Held: a restored database is looked at before anything in it is purged (07-T5, D4).
     let (terminal_pool, terminal_stop) = (database.clone(), shutdown_tx.subscribe());
-    tasks.spawn(async move {
-        tarantula_server::terminal_api::run_purge(
-            terminal_pool,
-            tarantula_server::terminal_api::PURGE_FIRST,
-            tarantula_server::terminal_api::PURGE_EVERY,
-            terminal_stop,
-        )
-        .await;
-        Ok(())
-    });
+    if components.workers {
+        tasks.spawn(async move {
+            tarantula_server::terminal_api::run_purge(
+                terminal_pool,
+                tarantula_server::terminal_api::PURGE_FIRST,
+                tarantula_server::terminal_api::PURGE_EVERY,
+                terminal_stop,
+            )
+            .await;
+            Ok(())
+        });
+    }
     // The supervisor of collection jobs (03-T13): a running job whose lease ended becomes uncertain
     // (never repeated by itself) and a job whose authorization ended is closed.
     let supervisor_shutdown = shutdown_tx.subscribe();

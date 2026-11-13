@@ -219,17 +219,20 @@ pub async fn reconcile(
         moment("last_receipt_at"),
         moment("last_audit_at"),
     ))?;
-    if count(&summary, "change_jobs_in_flight") > 0 {
+    if count(&summary, "changes_to_cancel") > 0 {
         return Err(format!(
-            "{} trabalho(s) de mudança em equipamento ainda poderiam ser entregues ou estão em curso; cancele-os (a API segue no ar) e repita. Nada foi alterado.",
-            count(&summary, "change_jobs_in_flight")
+            "{} mudança(s) em equipamento ainda poderiam ser entregues ao AGENT (pedida, autorizada ou preparada sem entrega); cancele-as (a API segue no ar) e repita. Nada foi alterado.",
+            count(&summary, "changes_to_cancel")
         )
         .into());
     }
-    terminal.print(
-        "Ao liberar: o trabalho que o backup conhece como em execução vira incerto no primeiro ciclo do supervisor e nunca é repetido sozinho;\n\
-         o que o AGENT fez depois do backup não está aqui. Confira também as credenciais revogadas depois do backup (tokens de serviço, certificados de AGENT, convites).\n",
-    )?;
+    terminal.print(&format!(
+        "Ao liberar: {} trabalho(s) de mudança que o backup conhece como entregues ou em execução viram INCERTOS (uma pessoa decide; nunca são repetidos sozinhos). \
+         O que o AGENT fez depois do backup não está aqui (RPO = idade do backup).\n\
+         Já revogados pela restauração: sessões, tokens de conta de serviço, autorizações de escrita offline e concessões de mudança (change.apply).\n\
+         CONFIRA ANTES, porque voltam ao estado do backup: usuários ou organizações suspensos depois dele, vínculos e papéis revogados, senha e TOTP trocados, certificados e vínculos de AGENT revogados e convites de enrolamento.\n",
+        count(&summary, "change_jobs_to_settle"),
+    ))?;
     let typed = terminal.read_line(&format!("Digite {CONFIRMATION} para liberar: "))?;
     if typed.trim() != CONFIRMATION {
         return Err("Confirmação não digitada; nada foi alterado.".into());
@@ -256,7 +259,7 @@ pub async fn reconcile(
         Err(sqlx::Error::Database(error)) => Err(match error.code().as_deref() {
             Some("42501") => "Liberação negada (código TOTP já usado ou conta sem poder); nada foi alterado.",
             Some("55000") => "O banco não está mais retido; nada foi alterado.",
-            Some("55006") => "Um trabalho de mudança em equipamento surgiu antes da liberação; nada foi alterado.",
+            Some("55006") => "Uma mudança em equipamento surgiu antes da liberação e ainda poderia ser entregue; nada foi alterado.",
             _ => "A liberação falhou; nada foi alterado.",
         }
         .into()),

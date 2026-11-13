@@ -7,7 +7,7 @@
 //! libera; o que o backup conhecia como "em execução" não é repetido; chaves, sementes TOTP e senhas não entram no pacote
 //! (varredura com canários, com controle positivo); o verificador banco x arquivos lista ausentes e órfãos.
 //!
-//! Banco: um banco de ORIGEM próprio (criado vazio e migrado aqui, nome `tarantula_bkp_test_*`) e um de DESTINO por
+//! Banco: um banco de ORIGEM próprio (criado vazio e migrado aqui, nome `tarantula_bkp2_test_*`) e um de DESTINO por
 //! cenário, ambos apagados ao fim; nunca o banco compartilhado das outras suítes (um dump dele traria as linhas de
 //! artefato de todas, sem os arquivos). `pg_dump`/`pg_restore` vêm do PATH (versão do cliente >= a do servidor); sem eles
 //! a suíte falha com TARANTULA_TEST_REQUIRE_DB=1 e é ignorada sem ele.
@@ -161,7 +161,7 @@ impl Drop for Serving {
 }
 
 /// Starts `serve` on `database_url` and waits for "listening on" (it printed it after every check and the bind).
-fn start_server(directory: &Path, database_url: &str) -> Serving {
+fn start_server(directory: &Path, database_url: &str, bind: &str) -> Serving {
     let mut command = Command::new(BIN);
     command
         .arg("serve")
@@ -182,7 +182,7 @@ fn start_server(directory: &Path, database_url: &str) -> Serving {
             directory.join("blocklist.txt"),
         )
         .env("TARANTULA_PASSWORD_BLOCKLIST_PUBLIC_KEY", "66".repeat(32))
-        .env("TARANTULA_SERVER_BIND", "127.0.0.1:0");
+        .env("TARANTULA_SERVER_BIND", bind);
     let mut child = command.spawn().expect("spawn tarantula-server");
     let stdout = child.stdout.take().expect("stdout");
     let (lines, heard) = mpsc::channel();
@@ -430,7 +430,7 @@ impl Databases {
 
     /// An empty database owned by the schema owner role. The name satisfies the guard of the other suites.
     async fn create(&mut self, label: &str) -> String {
-        let name = format!("tarantula_bkp_test_{}_{label}", common::random_hex());
+        let name = format!("tarantula_bkp2_test_{}_{label}", common::random_hex());
         assert!(name.len() < 63);
         sqlx::query(sqlx::AssertSqlSafe(format!(
             "CREATE DATABASE \"{name}\" OWNER tarantula_owner TEMPLATE template0"
@@ -808,6 +808,241 @@ fn sqlstate(error: &sqlx::Error) -> String {
         }
         other => format!("not-a-database-error: {other}"),
     }
+}
+
+/// An empty database owned by the schema owner, migrated here (nothing restored, nothing shared with another suite).
+async fn migrated(databases: &mut Databases, label: &str) -> (String, PgPool) {
+    let name = databases.create(label).await;
+    let owner = PgPoolOptions::new()
+        .max_connections(2)
+        .connect(&databases.url_as("owner", &name))
+        .await
+        .expect("owner pool");
+    MIGRATOR.run(&owner).await.expect("migrate");
+    (name, owner)
+}
+
+async fn new_organization(owner: &PgPool) -> String {
+    let mut tx = owner_tx(owner).await;
+    let id: String =
+        sqlx::query_scalar("INSERT INTO tarantula.organizations(name) VALUES ($1) RETURNING id")
+            .bind(format!("bkp2-{}", common::random_hex()))
+            .fetch_one(&mut *tx)
+            .await
+            .expect("organization");
+    tx.commit().await.unwrap();
+    id
+}
+
+async fn preview(recovery: &PgPool) -> Value {
+    let text: String = sqlx::query_scalar("SELECT tarantula.restore_reconcile_preview()::text")
+        .fetch_one(recovery)
+        .await
+        .expect("the preview of the console");
+    serde_json::from_str(&text).unwrap()
+}
+
+/// The routine of the console, called directly with the recovery login (the TOTP step is any number above the last).
+async fn release(recovery: &PgPool, actor: &str, step: i64) -> Result<(), sqlx::Error> {
+    sqlx::query("SELECT tarantula.release_restore_hold($1, $2, 'direct call')")
+        .bind(actor)
+        .bind(step)
+        .execute(recovery)
+        .await
+        .map(|_| ())
+}
+
+const BACKUP_ID: &str = "0123456789abcdef0123456789abcdef";
+
+/// What the restore tool does after `pg_restore`, for the tests that do not restore.
+async fn hold(url: &str) {
+    exec(
+        url,
+        &format!("SELECT tarantula.hold_restored_database('{BACKUP_ID}')"),
+    )
+    .await
+    .expect("hold");
+}
+
+/// A planted change: the change, its asset and its job.
+struct Planted {
+    change: String,
+    asset: String,
+    job: Option<String>,
+}
+
+/// Rows a test needs in states that the machinery reaches only through the AGENT (a change `started`, a job `dispatched`),
+/// written by the superuser with the triggers off (`session_replication_role = replica`). FIXTURE only: what is under
+/// test (the hold, the release, the API's cancel) runs with every trigger on.
+struct Plant {
+    pool: PgPool,
+    organization: String,
+    user: String,
+    agent: Vec<u8>,
+}
+
+impl Plant {
+    async fn new(url: &str, organization: &str, user: &str) -> Self {
+        let pool = PgPoolOptions::new()
+            .max_connections(1)
+            .after_connect(|connection, _| {
+                Box::pin(async move {
+                    sqlx::query("SET session_replication_role = replica")
+                        .execute(connection)
+                        .await
+                        .map(|_| ())
+                })
+            })
+            .connect(url)
+            .await
+            .expect("fixture pool");
+        let agent = random_bytes(16);
+        sqlx::query("INSERT INTO tarantula.agent_identities(agent_instance_id,certificate_sha256) VALUES ($1,$2)")
+            .bind(&agent)
+            .bind(random_bytes(32))
+            .execute(&pool)
+            .await
+            .expect("agent");
+        sqlx::query("INSERT INTO tarantula.agent_organization_bindings(agent_instance_id,organization_id) VALUES ($1,$2)")
+            .bind(&agent)
+            .bind(organization)
+            .execute(&pool)
+            .await
+            .expect("binding");
+        Self {
+            pool,
+            organization: organization.to_owned(),
+            user: user.to_owned(),
+            agent,
+        }
+    }
+
+    async fn membership(&self, user: &str, role: &str) {
+        sqlx::query("INSERT INTO tarantula.memberships(organization_id,user_id,role) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING")
+            .bind(&self.organization)
+            .bind(user)
+            .bind(role)
+            .execute(&self.pool)
+            .await
+            .expect("membership");
+    }
+
+    async fn asset(&self) -> String {
+        sqlx::query_scalar("INSERT INTO tarantula.assets(organization_id,hostname,display_name,status) VALUES ($1,$2,$2,'active') RETURNING id")
+            .bind(&self.organization)
+            .bind(format!("p{}.example.net", common::random_hex()))
+            .fetch_one(&self.pool)
+            .await
+            .expect("asset")
+    }
+
+    /// A change in `state` on a new asset and, when `job` says so, the job of that state it points at.
+    async fn change(&self, state: &str, offline_ok: bool, job: Option<&str>) -> Planted {
+        let asset = self.asset().await;
+        let job_id: Option<String> = match job {
+            None => None,
+            Some(job_state) => Some(
+                sqlx::query_scalar("INSERT INTO tarantula.jobs(organization_id,kind,asset_id,authorized_until,state,fencing_token,lease_holder,lease_expires_at,agent_instance_id,dispatched_at,started_at) VALUES ($1,'change.apply',$2,clock_timestamp()+interval '1 day',$3,CASE WHEN $3 = 'accepted' THEN 0 ELSE 1 END,CASE WHEN $3 IN ('dispatched','running') THEN $4 END,CASE WHEN $3 IN ('dispatched','running') THEN clock_timestamp()+interval '1 hour' END,CASE WHEN $3 = 'accepted' THEN NULL ELSE $5 END,CASE WHEN $3 IN ('dispatched','running') THEN clock_timestamp() END,CASE WHEN $3 = 'running' THEN clock_timestamp() END) RETURNING id")
+                    .bind(&self.organization)
+                    .bind(&asset)
+                    .bind(job_state)
+                    .bind(hex(&self.agent))
+                    .bind(&self.agent)
+                    .fetch_one(&self.pool)
+                    .await
+                    .expect("job of the change"),
+            ),
+        };
+        let change: String = sqlx::query_scalar("INSERT INTO tarantula.changes(organization_id,asset_id,origin,state,requested_by,action_type,model_sha256,authorization_kind,authorized_by,authorized_at,authorized_until,confirm_reason,totp_used,offline_ok,apply_job_id) VALUES ($1,$2,'manual',$3,$4,'manual',$5,CASE WHEN $3 = 'requested' THEN NULL ELSE 'user' END,CASE WHEN $3 = 'requested' THEN NULL ELSE $4 END,CASE WHEN $3 = 'requested' THEN NULL ELSE clock_timestamp() END,CASE WHEN $3 = 'requested' THEN NULL ELSE clock_timestamp()+interval '1 day' END,CASE WHEN $3 = 'requested' THEN NULL ELSE 'fixture' END,false,$6,$7) RETURNING id")
+            .bind(&self.organization)
+            .bind(&asset)
+            .bind(state)
+            .bind(&self.user)
+            .bind(random_bytes(32))
+            .bind(offline_ok)
+            .bind(job_id.as_deref())
+            .fetch_one(&self.pool)
+            .await
+            .expect("change");
+        Planted {
+            change,
+            asset,
+            job: job_id,
+        }
+    }
+
+    /// A service account (owned by `owner`, an administrator of the organization) with one active token; its hash.
+    async fn service_token(&self, owner: &str) -> Vec<u8> {
+        let account: String = sqlx::query_scalar("INSERT INTO tarantula.service_accounts(organization_id,name,role,scopes,owner_user_id,created_by) VALUES ($1,$2,'operator',ARRAY['asset.read'],$3,$3) RETURNING id")
+            .bind(&self.organization)
+            .bind(format!("svc-{}", common::random_hex()))
+            .bind(owner)
+            .fetch_one(&self.pool)
+            .await
+            .expect("service account");
+        let hash = random_bytes(32);
+        sqlx::query("INSERT INTO tarantula.service_account_tokens(organization_id,service_account_id,token_hash,hint,created_by,expires_at) VALUES ($1,$2,$3,'abcd',$4,clock_timestamp()+interval '2 hours')")
+            .bind(&self.organization)
+            .bind(&account)
+            .bind(&hash)
+            .bind(owner)
+            .execute(&self.pool)
+            .await
+            .expect("service token");
+        hash
+    }
+
+    /// A signed write authorization (issued, valid for 15 minutes) of a planted change.
+    async fn write_authorization(&self, planted: &Planted) -> Vec<u8> {
+        let id = random_bytes(16);
+        sqlx::query("INSERT INTO tarantula.write_authorizations(id,organization_id,change_id,asset_id,agent_instance_id,origin,authorized_by,action_type,offline_ok,issued_at,not_before,valid_until) VALUES ($1,$2,$3,$4,$5,'manual',$6,'manual',false,clock_timestamp(),clock_timestamp(),clock_timestamp()+interval '15 minutes')")
+            .bind(&id)
+            .bind(&self.organization)
+            .bind(&planted.change)
+            .bind(&planted.asset)
+            .bind(&self.agent)
+            .bind(&self.user)
+            .execute(&self.pool)
+            .await
+            .expect("write authorization");
+        id
+    }
+
+    async fn grant(&self, holder: &str, capability: &str) -> String {
+        sqlx::query_scalar("INSERT INTO tarantula.operator_grants(organization_id,user_id,capability,scope_kind,valid_from,valid_until,reason,granted_by) VALUES ($1,$2,$3,'organization',clock_timestamp(),clock_timestamp()+interval '1 day','fixture',$4) RETURNING id")
+            .bind(&self.organization)
+            .bind(holder)
+            .bind(capability)
+            .bind(&self.user)
+            .fetch_one(&self.pool)
+            .await
+            .expect("grant")
+    }
+}
+
+/// What `PUT/POST .../cancel` does: the function of the route, in the transaction of the person who cancels.
+async fn cancel_through_the_api(
+    url: &str,
+    organization: &str,
+    actor: &str,
+    change: &str,
+) -> tarantula_server::changes::Cancelled {
+    let pool = PgPool::connect(url).await.unwrap();
+    let mut tx = pool.begin().await.unwrap();
+    // The context the route sets: the person and the organization (the trail of the changes is written by a routine that
+    // runs as the schema owner, under row-level security).
+    sqlx::query("SELECT set_config('tarantula.user_id', $1, true), set_config('tarantula.organization_id', $2, true)")
+        .bind(actor)
+        .bind(organization)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    let done = tarantula_server::changes::cancel(&mut tx, organization, actor, change)
+        .await
+        .expect("the API cancels it");
+    tx.commit().await.unwrap();
+    pool.close().await;
+    done
 }
 
 #[tokio::test]
@@ -1327,7 +1562,7 @@ async fn a_package_restores_into_another_database_held_and_nothing_secret_travel
     // backup knew as RUNNING (its lease is over) stays running. The control comes after the release.
     let server_dir = tempfile::tempdir().unwrap();
     std::thread::sleep(Duration::from_secs(3)); // the lease of the running job (2 s) is over
-    let held_server = start_server(server_dir.path(), &target_runtime);
+    let held_server = start_server(server_dir.path(), &target_runtime, "127.0.0.1:0");
     std::thread::sleep(Duration::from_secs(5));
     assert_eq!(
         job_state(&target_name, &source.running_job, &databases).await,
@@ -1410,16 +1645,9 @@ async fn a_package_restores_into_another_database_held_and_nothing_secret_travel
         !denial_details.contains(common::PASSWORD) && !denial_details.contains("wrong password"),
         "no password in the audit"
     );
-    // e. A job that could WRITE to equipment is still in flight: the release is refused (and nothing changes).
-    exec(
-        &target_super,
-        &format!(
-            "INSERT INTO tarantula.jobs(organization_id,kind,asset_id,authorized_until) SELECT organization_id, 'change.apply', id, clock_timestamp() + interval '1 day' FROM tarantula.assets WHERE organization_id = '{}' LIMIT 1",
-            source.organization
-        ),
-    )
-    .await
-    .unwrap();
+    // e. A change that the worker could still hand out (authorized, no job yet) blocks the release; nothing changes.
+    let plant = Plant::new(&target_super, &source.organization, &source.admin_id).await;
+    let blocking_change = plant.change("authorized", false, None).await.change;
     let (outcome, printed) = reconcile(
         vec![],
         source.admin_login.clone(),
@@ -1429,7 +1657,7 @@ async fn a_package_restores_into_another_database_held_and_nothing_secret_travel
     .await;
     assert!(
         outcome.unwrap_err().contains("mudança"),
-        "a change job blocks"
+        "a change that could still be delivered blocks"
     );
     assert!(
         printed.contains("running=1"),
@@ -1455,7 +1683,7 @@ async fn a_package_restores_into_another_database_held_and_nothing_secret_travel
                 .unwrap_err()
         ),
         "55006",
-        "the database refuses a release over a change job"
+        "the database refuses a release over a change that could still be delivered"
     );
     assert_eq!(
         sqlstate(
@@ -1482,12 +1710,17 @@ async fn a_package_restores_into_another_database_held_and_nothing_secret_travel
         -1,
         "a refused release consumes no TOTP step (a new account starts at -1)"
     );
-    exec(
-        &target_super,
-        "UPDATE tarantula.jobs SET state = 'cancelled' WHERE kind = 'change.apply'",
-    )
-    .await
-    .unwrap();
+    // The API is up while held: a person cancels the change (the same function the route calls), and the release is free.
+    assert_eq!(
+        cancel_through_the_api(
+            &target_super,
+            &source.organization,
+            &source.admin_id,
+            &blocking_change
+        )
+        .await,
+        tarantula_server::changes::Cancelled::Done
+    );
     // f. Everything right, but the confirmation is not typed.
     let (outcome, _) = reconcile(
         vec!["nao", "x"],
@@ -1577,7 +1810,7 @@ async fn a_package_restores_into_another_database_held_and_nothing_secret_travel
 
     // --- After the release and a restart the supervisor runs: the job the backup knew as RUNNING becomes UNCERTAIN
     // (a person decides), it is not handed out again, and the one that was only ACCEPTED is untouched.
-    let live_server = start_server(server_dir.path(), &target_runtime);
+    let live_server = start_server(server_dir.path(), &target_runtime, "127.0.0.1:0");
     let deadline = Instant::now() + Duration::from_secs(40);
     let mut running = job_state(&target_name, &source.running_job, &databases).await;
     while running.0 != "uncertain" && Instant::now() < deadline {
@@ -1603,4 +1836,618 @@ async fn a_package_restores_into_another_database_held_and_nothing_secret_travel
     target_pool.close().await;
     recovery.close().await;
     source.owner.close().await;
+}
+
+// ---------------------------------------------------------------------------------------------
+// Review of the Senior (migration 0511)
+// ---------------------------------------------------------------------------------------------
+
+async fn plain_session(url: &str, user: &str) -> String {
+    let raw = random_bytes(32);
+    exec(
+        url,
+        &format!("INSERT INTO tarantula.sessions(token_hash,user_id,expires_at) VALUES (decode('{}','hex'),'{user}',clock_timestamp()+interval '8 hours')", sha_hex(&raw)),
+    )
+    .await
+    .unwrap();
+    hex(&raw)
+}
+
+async fn active_sessions(url: &str) -> i64 {
+    scalar(
+        url,
+        "SELECT count(*) FROM tarantula.sessions WHERE revoked_at IS NULL",
+    )
+    .await
+}
+
+async fn token_status(url: &str, hash: &[u8]) -> String {
+    text(
+        url,
+        &format!(
+            "SELECT token_status FROM tarantula.resolve_service_token(decode('{}','hex'))",
+            hex(hash)
+        ),
+    )
+    .await
+}
+
+/// B1. The release waits for what the worker could still hand to an AGENT (a change that is asked for, authorized or
+/// prepared with a job that was never handed out: each one is cancelled by the API, which is up while held) and does NOT
+/// wait for a job that was already handed out or running: the supervisor is off, nothing in `held` could close it, and
+/// the release turns it `uncertain` itself (never handed out again, DEC-128 #5).
+#[tokio::test]
+async fn the_release_waits_for_a_change_that_could_still_write_and_settles_the_one_that_may_have() {
+    let Some(mut databases) = Databases::open().await else {
+        return;
+    };
+    let (name, owner) = migrated(&mut databases, "rel").await;
+    let super_url = databases.url_as("super", &name);
+    let organization = new_organization(&owner).await;
+    let admin = common::insert_user(
+        &owner,
+        &format!("bkp2-admin-{}", common::random_hex()),
+        true,
+    )
+    .await;
+    let recovery =
+        tarantula_server::runtime_guard::connect_recovery(&databases.url_as("recovery", &name), 2)
+            .await
+            .expect("recovery pool");
+    // A canary in the audit trail from a day ago: the summary's "last audit" is THIS, not the events the restore writes.
+    exec(
+        &super_url,
+        &format!("INSERT INTO tarantula.audit_events(actor_user_id,organization_id,action,outcome,correlation_id,details,occurred_at) VALUES ('{admin}','{organization}','test.canary','completed','c2','{{}}'::jsonb, clock_timestamp() - interval '1 day')"),
+    )
+    .await
+    .unwrap();
+    let canary_at = scalar(
+        &super_url,
+        "SELECT floor(extract(epoch FROM max(occurred_at)))::bigint FROM tarantula.audit_events WHERE action = 'test.canary'",
+    )
+    .await;
+    hold(&super_url).await;
+    let plant = Plant::new(&super_url, &organization, &admin).await;
+
+    // The control: work that was handed out or is running. The old predicate blocked the release on these for ever.
+    let running = plant.change("started", false, Some("running")).await;
+    let offline = plant.change("prepared", true, Some("dispatched")).await;
+    let online = plant.change("prepared", false, Some("dispatched")).await;
+    let summary = preview(&recovery).await;
+    assert_eq!(summary["state"], "held");
+    assert_eq!(summary["changes_to_cancel"], 0, "{summary}");
+    assert_eq!(summary["change_jobs_to_settle"], 3, "{summary}");
+    assert_eq!(
+        summary["last_audit_at"].as_i64(),
+        Some(canary_at),
+        "the audit of the restore itself is not the last audit of the backup: {summary}"
+    );
+
+    // A session opened while held (an administrator looking at the restored database) is not revoked by the release.
+    plain_session(&super_url, &admin).await;
+
+    // What the old predicate let through: each one blocks the release by itself, the API cancels it, and the next
+    // one is planted only after (so the one that blocks is always the only one).
+    for (state, job) in [
+        ("authorized", None),
+        ("requested", None),
+        ("prepared", Some("accepted")),
+    ] {
+        let planted = plant.change(state, false, job).await;
+        assert_eq!(
+            sqlstate(&release(&recovery, &admin, 1000).await.unwrap_err()),
+            "55006",
+            "a change `{state}` with job {job:?} blocks the release"
+        );
+        assert_eq!(preview(&recovery).await["changes_to_cancel"], 1);
+        assert_eq!(
+            text(&super_url, "SELECT state FROM tarantula.restore_hold").await,
+            "held"
+        );
+        assert_eq!(
+            cancel_through_the_api(&super_url, &organization, &admin, &planted.change).await,
+            tarantula_server::changes::Cancelled::Done
+        );
+        assert_eq!(
+            text(
+                &super_url,
+                &format!(
+                    "SELECT state FROM tarantula.changes WHERE id = '{}'",
+                    planted.change
+                )
+            )
+            .await,
+            "cancelled"
+        );
+    }
+    assert_eq!(
+        scalar(
+            &super_url,
+            &format!("SELECT last_totp_step FROM tarantula.users WHERE id = '{admin}'")
+        )
+        .await,
+        -1,
+        "the refusals consumed no TOTP step"
+    );
+
+    // Nothing blocks any more: the release goes through and settles the three.
+    release(&recovery, &admin, 1000).await.expect("the release");
+    assert_eq!(
+        text(&super_url, "SELECT state FROM tarantula.restore_hold").await,
+        "live"
+    );
+    let reader = PgPool::connect(&super_url).await.unwrap();
+    for planted in [&running, &offline, &online] {
+        let job = planted.job.as_ref().unwrap();
+        let (state, lease, retry): (String, bool, bool) = sqlx::query_as(
+            "SELECT state, lease_holder IS NULL AND lease_expires_at IS NULL, retry_not_before IS NOT NULL FROM tarantula.jobs WHERE id = $1",
+        )
+        .bind(job)
+        .fetch_one(&reader)
+        .await
+        .unwrap();
+        assert_eq!(
+            (state.as_str(), lease, retry),
+            ("uncertain", true, true),
+            "the job of {} is uncertain and holds no lease",
+            planted.change
+        );
+    }
+    let change_state = |planted: &Planted| {
+        let reader = reader.clone();
+        let id = planted.change.clone();
+        async move {
+            sqlx::query_as::<_, (String, String)>(
+                "SELECT state, state_code FROM tarantula.changes WHERE id = $1",
+            )
+            .bind(id)
+            .fetch_one(&reader)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(
+        change_state(&running).await,
+        ("uncertain".into(), "restore_reconciled".into())
+    );
+    assert_eq!(
+        change_state(&offline).await,
+        ("uncertain".into(), "restore_reconciled".into()),
+        "prepared and allowed to run offline: nobody knows"
+    );
+    assert_eq!(
+        change_state(&online).await,
+        ("failed".into(), "delivery_expired".into()),
+        "prepared without offline writing: the SERVER never saw a start and no longer accepts one"
+    );
+    let recorded = text(
+        &super_url,
+        "SELECT summary::text FROM tarantula.restore_hold",
+    )
+    .await;
+    let recorded: Value = serde_json::from_str(&recorded).unwrap();
+    assert_eq!(recorded["change_jobs_made_uncertain"], 3, "{recorded}");
+    assert_eq!(recorded["changes_settled"], 3, "{recorded}");
+    assert_eq!(
+        active_sessions(&super_url).await,
+        1,
+        "the release does not revoke the session of the administrator who looked (the hold did that, once)"
+    );
+    reader.close().await;
+    recovery.close().await;
+    owner.close().await;
+}
+
+/// D3 and D1, end to end with the real tools. A package whose dump carries a `live` row of the fence (a hand-made dump,
+/// or one of a database that had never been fenced) and whose database holds what a restored database must not honor: a
+/// service token, a signed write authorization and a `change.apply` grant that were active at the backup (and revoked
+/// after it, on the source). The restore leaves the database `held`, the credentials revoked and the grant of another
+/// capability alone.
+#[tokio::test]
+async fn a_dump_that_carries_a_live_fence_still_restores_held_and_without_the_credentials_of_the_backup()
+ {
+    let Some(mut databases) = Databases::open().await else {
+        return;
+    };
+    let scratch = tempfile::tempdir().unwrap();
+    let (source_name, owner) = migrated(&mut databases, "src2").await;
+    let source_url = databases.url_as("super", &source_name);
+    let organization = new_organization(&owner).await;
+    let admin = common::insert_user(
+        &owner,
+        &format!("bkp2-admin-{}", common::random_hex()),
+        false,
+    )
+    .await;
+    let plant = Plant::new(&source_url, &organization, &admin).await;
+    plant.membership(&admin, "organization_administrator").await;
+    let token = plant.service_token(&admin).await;
+    let planted = plant.change("started", false, Some("running")).await;
+    let authorization = plant.write_authorization(&planted).await;
+    let change_grant = plant.grant(&admin, "change.apply").await;
+    let other_grant = plant.grant(&admin, "collection.run").await;
+    plain_session(&source_url, &admin).await;
+    assert_eq!(
+        text(&source_url, "SELECT state FROM tarantula.restore_hold").await,
+        "live",
+        "control: the source is live"
+    );
+
+    // The package, by hand: a dump of the whole database WITH the data of the fence (the tool excludes it; this is the
+    // adulterated one), and a manifest that is right about it.
+    let package = scratch.path().join("package");
+    fs::create_dir_all(&package).unwrap();
+    let pg_dump = backup::resolve_program(None, "pg_dump").unwrap();
+    let dumped = Command::new(&pg_dump)
+        .args(["--format=custom", "--file"])
+        .arg(package.join("database.dump"))
+        .args(["--dbname", &source_url])
+        .output()
+        .expect("pg_dump");
+    assert!(
+        dumped.status.success(),
+        "{}",
+        String::from_utf8_lossy(&dumped.stderr)
+    );
+    let pg_restore = backup::resolve_program(None, "pg_restore").unwrap();
+    let rows = Command::new(&pg_restore)
+        .args(["--data-only", "--table=restore_hold", "--file", "-"])
+        .arg(package.join("database.dump"))
+        .output()
+        .expect("pg_restore to text");
+    assert!(
+        contains(&rows.stdout, "live"),
+        "control: the dump carries the live row of the fence"
+    );
+    let dump_bytes = fs::read(package.join("database.dump")).unwrap();
+    let manifest = Manifest {
+        schema: backup::MANIFEST_SCHEMA.to_owned(),
+        backup_id: BACKUP_ID.to_owned(),
+        created_at_unix: 1,
+        server_version: "0.0.0".to_owned(),
+        database: backup::DatabasePart {
+            file: "database.dump".to_owned(),
+            bytes: dump_bytes.len() as u64,
+            sha256: sha_hex(&dump_bytes),
+            latest_migration: MIGRATOR.iter().map(|m| m.version).max().unwrap(),
+            migrations: MIGRATOR
+                .iter()
+                .map(|m| backup::MigrationEntry {
+                    version: m.version,
+                    checksum: hex(&m.checksum),
+                })
+                .collect(),
+        },
+        artifacts: Vec::new(),
+        excluded: backup::EXCLUDED.iter().map(|e| (*e).to_owned()).collect(),
+    };
+    let body = serde_json::to_vec_pretty(&manifest).unwrap();
+    fs::write(package.join(MANIFEST_FILE), &body).unwrap();
+
+    // After the backup, on the source: the token is revoked (the backup does not know).
+    exec(&source_url, "UPDATE tarantula.service_account_tokens SET status = 'revoked', revoked_at = clock_timestamp(), revoked_cause = 'administrator'").await.unwrap();
+
+    let target_name = databases.create("dst2").await;
+    let target_url = databases.url_as("super", &target_name);
+    let restored = run(
+        &[
+            "backup",
+            "restore",
+            package.to_str().unwrap(),
+            "--artifacts-to",
+            scratch.path().join("artifacts-dst").to_str().unwrap(),
+            "--expect-manifest-sha256",
+            &sha_hex(&body),
+        ],
+        &[("TARANTULA_RESTORE_DATABASE_URL", &target_url)],
+        scratch.path(),
+    );
+    assert_eq!(restored.code, 0, "{}", restored.all());
+    assert_eq!(restored.json()["state"], "held");
+
+    // D1: the live row of the dump is gone; the fence is held, with the package that was restored.
+    assert_eq!(
+        scalar(&target_url, "SELECT count(*) FROM tarantula.restore_hold").await,
+        1
+    );
+    assert_eq!(
+        text(&target_url, "SELECT state FROM tarantula.restore_hold").await,
+        "held"
+    );
+    assert_eq!(
+        text(&target_url, "SELECT backup_id FROM tarantula.restore_hold").await,
+        BACKUP_ID
+    );
+    assert_eq!(
+        text(&target_url, "SELECT tarantula.restore_hold_state()").await,
+        "held"
+    );
+    // D3: what the backup knew as active is not valid in the restored database. The cause says the restore did it (on
+    // the source the same token was revoked by an administrator).
+    let token_row = |url: String| {
+        let hash = token.clone();
+        async move {
+            let pool = PgPool::connect(&url).await.unwrap();
+            let row: (String, Option<String>) = sqlx::query_as(
+                "SELECT status, revoked_cause FROM tarantula.service_account_tokens WHERE token_hash = $1",
+            )
+            .bind(hash)
+            .fetch_one(&pool)
+            .await
+            .unwrap();
+            pool.close().await;
+            row
+        }
+    };
+    assert_eq!(
+        token_row(target_url.clone()).await,
+        ("revoked".into(), Some("restored".into()))
+    );
+    assert_eq!(
+        token_status(&target_url, &token).await,
+        "revoked",
+        "the token does not resolve as a live one"
+    );
+    assert_eq!(
+        token_row(source_url.clone()).await,
+        ("revoked".into(), Some("administrator".into())),
+        "control: on the source it was an administrator"
+    );
+    let authorization_state = |url: String| {
+        let id = hex(&authorization);
+        async move {
+            text(
+                &url,
+                &format!("SELECT state || '/' || coalesce(revoked_code, '-') FROM tarantula.write_authorizations WHERE id = decode('{id}','hex')"),
+            )
+            .await
+        }
+    };
+    assert_eq!(
+        authorization_state(target_url.clone()).await,
+        "revoked/cancelled"
+    );
+    assert_eq!(
+        authorization_state(source_url.clone()).await,
+        "issued/-",
+        "control: the authorization is alive on the source"
+    );
+    assert_eq!(
+        text(
+            &target_url,
+            &format!("SELECT status FROM tarantula.operator_grants WHERE id = '{change_grant}'")
+        )
+        .await,
+        "revoked"
+    );
+    assert_eq!(
+        text(
+            &target_url,
+            &format!("SELECT status FROM tarantula.operator_grants WHERE id = '{other_grant}'")
+        )
+        .await,
+        "active",
+        "control: the grant of another capability is left alone"
+    );
+    assert_eq!(active_sessions(&target_url).await, 0);
+    let held_audit = text(
+        &target_url,
+        "SELECT details::text FROM tarantula.audit_events WHERE action = 'restore.held'",
+    )
+    .await;
+    let held_audit: Value = serde_json::from_str(&held_audit).unwrap();
+    assert_eq!(held_audit["sessions_revoked"], 1, "{held_audit}");
+    assert_eq!(held_audit["service_tokens_revoked"], 1, "{held_audit}");
+    assert_eq!(
+        held_audit["write_authorizations_revoked"], 1,
+        "{held_audit}"
+    );
+    assert_eq!(held_audit["change_grants_revoked"], 1, "{held_audit}");
+    owner.close().await;
+}
+
+/// D5. A table that somebody emptied (or a restore that did not finish its last step) is `held`, and the release over it
+/// does what the hold would have done: revokes the sessions and the credentials that it never revoked. A table with its
+/// row (the first test) keeps the sessions opened while held.
+#[tokio::test]
+async fn releasing_a_fence_whose_table_is_empty_revokes_what_the_hold_never_did() {
+    let Some(mut databases) = Databases::open().await else {
+        return;
+    };
+    let (name, owner) = migrated(&mut databases, "empty").await;
+    let super_url = databases.url_as("super", &name);
+    let organization = new_organization(&owner).await;
+    let admin = common::insert_user(
+        &owner,
+        &format!("bkp2-admin-{}", common::random_hex()),
+        true,
+    )
+    .await;
+    let plant = Plant::new(&super_url, &organization, &admin).await;
+    plant.membership(&admin, "organization_administrator").await;
+    let token = plant.service_token(&admin).await;
+    plain_session(&super_url, &admin).await;
+    exec(&super_url, "TRUNCATE tarantula.restore_hold")
+        .await
+        .unwrap();
+    let recovery =
+        tarantula_server::runtime_guard::connect_recovery(&databases.url_as("recovery", &name), 2)
+            .await
+            .expect("recovery pool");
+    assert_eq!(
+        preview(&recovery).await["state"],
+        "held",
+        "an empty table reads held"
+    );
+
+    release(&recovery, &admin, 1000).await.expect("the release");
+    assert_eq!(
+        text(&super_url, "SELECT state FROM tarantula.restore_hold").await,
+        "live"
+    );
+    assert_eq!(
+        active_sessions(&super_url).await,
+        0,
+        "the sessions of a database that never went through the hold are revoked by the release"
+    );
+    assert_eq!(token_status(&super_url, &token).await, "revoked");
+    let recorded = text(
+        &super_url,
+        "SELECT summary::text FROM tarantula.restore_hold",
+    )
+    .await;
+    let recorded: Value = serde_json::from_str(&recorded).unwrap();
+    assert_eq!(recorded["sessions_revoked"], 1, "{recorded}");
+    assert_eq!(recorded["service_tokens_revoked"], 1, "{recorded}");
+    recovery.close().await;
+    owner.close().await;
+}
+
+fn free_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+/// One request to the SERVER of a test (no body); the whole answer as text.
+fn http(port: u16, method: &str, path: &str, token: &str) -> (u16, String) {
+    use std::io::Write;
+    let mut stream = std::net::TcpStream::connect(("127.0.0.1", port)).expect("connect");
+    stream
+        .set_read_timeout(Some(Duration::from_secs(30)))
+        .unwrap();
+    write!(
+        stream,
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {token}\r\nContent-Type: application/json\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    )
+    .unwrap();
+    let mut raw = Vec::new();
+    stream.read_to_end(&mut raw).expect("the answer");
+    let answer = String::from_utf8_lossy(&raw).into_owned();
+    let status = answer
+        .split_whitespace()
+        .nth(1)
+        .and_then(|status| status.parse().ok())
+        .expect("a status line");
+    (status, answer)
+}
+
+/// D4. The SERVER on a held database serves the API and nothing that leaves the installation or purges data: the test
+/// of a notification channel does not reach a destination (no sender is wired), and the retention of the terminal does
+/// not run. Control: the same server on the same database once it is `live` has the sender (the test gets as far as
+/// asking for a relay), and the probe of the purge does see a pass when one happens.
+#[tokio::test]
+async fn a_held_server_has_no_notification_sender_and_runs_no_purge() {
+    let Some(mut databases) = Databases::open().await else {
+        return;
+    };
+    let (name, owner) = migrated(&mut databases, "srv").await;
+    let super_url = databases.url_as("super", &name);
+    let runtime_url = databases.url_as("runtime", &name);
+    let organization = new_organization(&owner).await;
+    let person = common::insert_user(
+        &owner,
+        &format!("bkp2-admin-{}", common::random_hex()),
+        false,
+    )
+    .await;
+    let plant = Plant::new(&super_url, &organization, &person).await;
+    plant
+        .membership(&person, "organization_administrator")
+        .await;
+    let channel: String = sqlx::query_scalar("INSERT INTO tarantula.notification_channels(organization_id,name,kind,config) VALUES ($1,'bkp2','email','{\"to\":[\"ops@example.test\"]}'::jsonb) RETURNING id")
+        .bind(&organization)
+        .fetch_one(&plant.pool)
+        .await
+        .expect("channel");
+    // The probe of the purge: the calls to a function are counted per database.
+    exec(
+        &super_url,
+        &format!("ALTER DATABASE \"{name}\" SET track_functions = 'all'"),
+    )
+    .await
+    .unwrap();
+    hold(&super_url).await;
+    // A session opened after the hold (the hold revokes the earlier ones): the bearer is the hex of the raw token.
+    let bearer = plain_session(&super_url, &person).await;
+    let path = format!("/api/v1/organizations/{organization}/notification-channels/{channel}/test");
+    let directory = tempfile::tempdir().unwrap();
+    let port = free_port();
+    let bind = format!("127.0.0.1:{port}");
+
+    let held_server = start_server(directory.path(), &runtime_url, &bind);
+    let (status, answer) = http(port, "POST", &path, &bearer);
+    assert_eq!(status, 503, "{answer}");
+    assert!(
+        answer.contains("notifications_unavailable"),
+        "held: no sender is wired, so the test of a channel reaches nothing: {answer}"
+    );
+    assert_eq!(
+        scalar(
+            &super_url,
+            "SELECT count(*) FROM tarantula.audit_events WHERE action = 'notification_channel.tested'"
+        )
+        .await,
+        0,
+        "and nothing was attempted"
+    );
+    // The terminal retention first runs 60 s after the start (`PURGE_FIRST`): the server stays up past it.
+    std::thread::sleep(Duration::from_secs(66));
+    assert_eq!(
+        http(port, "POST", &path, &bearer).0,
+        503,
+        "control: still serving"
+    );
+    let purges = || async {
+        scalar(
+            &super_url,
+            "SELECT coalesce((SELECT sum(calls) FROM pg_stat_user_functions WHERE funcname = 'terminal_purge'), 0)::bigint",
+        )
+        .await
+    };
+    assert_eq!(
+        purges().await,
+        0,
+        "held: the retention of the terminal did not run"
+    );
+    // Control of the probe: a pass of the purge IS counted when one happens.
+    let probe = PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&super_url)
+        .await
+        .unwrap();
+    sqlx::query("SELECT tarantula.terminal_purge()")
+        .execute(&probe)
+        .await
+        .unwrap();
+    sqlx::query("SELECT pg_stat_force_next_flush()")
+        .execute(&probe)
+        .await
+        .unwrap();
+    assert_eq!(purges().await, 1, "control: the probe counts a pass");
+    probe.close().await;
+    drop(held_server);
+
+    // Released (what `backup reconcile` leaves) and restarted: the sender exists. There is no relay in this
+    // installation, so the answer is the one of an installation that cannot send e-mail, never `unavailable`.
+    exec(&super_url, "TRUNCATE tarantula.restore_hold")
+        .await
+        .unwrap();
+    exec(
+        &super_url,
+        "INSERT INTO tarantula.restore_hold(singleton, state) VALUES (true, 'live')",
+    )
+    .await
+    .unwrap();
+    let live_server = start_server(directory.path(), &runtime_url, &bind);
+    let (status, answer) = http(port, "POST", &path, &bearer);
+    assert_eq!(status, 503, "{answer}");
+    assert!(
+        answer.contains("smtp_not_configured") && !answer.contains("notifications_unavailable"),
+        "live: the sender is wired: {answer}"
+    );
+    drop(live_server);
+    owner.close().await;
 }
