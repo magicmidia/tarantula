@@ -1,0 +1,10 @@
+[
+  "core-sw-01", "core-sw-02", "edge-fw-01", "edge-fw-02", "acc-sw-17", "acc-sw-04", "acc-sw-21", "dist-sw-03", "wlc-01", "bgp-rtr-01",
+  "Catalyst 9300-48P", "Catalyst 9200L-48P", "FortiGate 100F", "Aruba 7210", "ASR 1001-X", "EX2300-48P", "Nexus 9300",
+  "10.20.0.254", "10.20.3.17", "10.30.0.3",
+  "Ana Souza", "Rafael Melo", "worker-01", "svc-netops", "svc-fortinet", "HashiCorp Vault", "ncm.empresa.local",
+  "v0.0.8", "Versão atual 0.0.8",
+  "Core L3 v2", "Perímetro v5", "Distribuição v4", "Borda BGP v2",
+  "DC1 · São Paulo", "DC2 · Rio de Janeiro", "Filial · Belo Horizonte",
+  "248 dispositivos", "86% de aderência", "14 usuários", "Backup falhou 7 dias seguidos", "Terça, 25 de setembro", "11 nós · 12 enlaces"
+]
