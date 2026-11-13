@@ -45,9 +45,11 @@ use zeroize::Zeroizing;
 pub const MANIFEST_SCHEMA: &str = "tarantula.server.backup/v1";
 pub const MANIFEST_FILE: &str = "manifest.json";
 pub const DATABASE_FILE: &str = "database.dump";
-/// The first migration that carries the restore fence (`restore_hold`, 0510): a package older than this would restore
-/// into a database that the next `migrate` turns `live` with nobody having reconciled it, so it is refused.
-pub const FENCE_MIGRATION: i64 = 510;
+/// The first migration that carries the COMPLETE restore fence (`restore_hold`, 0510; its review, 0511): the hold and the
+/// release that run on a restored database are the routines of the PACKAGE's schema, so a package older than this would
+/// restore with the first version of them (a predicate of the release that is wrong both ways, no revocation of service
+/// tokens and write authorizations) and the next `migrate` would turn it `live` with nobody having reconciled it.
+pub const FENCE_MIGRATION: i64 = 511;
 /// What a package never holds (the `excluded` list of the manifest is this, so a reader of a package sees it).
 pub const EXCLUDED: [&str; 7] = [
     "encryption_keys",
@@ -266,8 +268,9 @@ fn list_artifact_files(root: &Path) -> io::Result<(Vec<String>, u64)> {
         if kind.is_file() {
             take(name, &mut skipped, &mut found);
         } else if kind.is_dir() && name == "config" {
+            // A link is never followed (`is_dir` would): a `blobs` that points elsewhere is not the SERVER's store.
             let blobs = entry.path().join("blobs");
-            if !blobs.is_dir() {
+            if !fs::symlink_metadata(&blobs).is_ok_and(|metadata| metadata.file_type().is_dir()) {
                 skipped += 1;
                 continue;
             }
@@ -628,8 +631,9 @@ pub fn resolve_program(configured: Option<&str>, name: &str) -> Result<PathBuf, 
 }
 
 /// The variables a child may inherit: what the operating system needs to run a program and nothing of ours (no
-/// `TARANTULA_*`, no key, no `PG*` of the operator's shell).
-const INHERITED: [&str; 9] = [
+/// `TARANTULA_*`, no key, no `PG*` of the operator's shell). The language is fixed (`LC_ALL=C`, below) so that the
+/// diagnostics are the same ones everywhere and `classify_tool_failure` can read them.
+const INHERITED: [&str; 7] = [
     "PATH",
     "SystemRoot",
     "SYSTEMROOT",
@@ -637,12 +641,36 @@ const INHERITED: [&str; 9] = [
     "TEMP",
     "TMP",
     "TMPDIR",
-    "LANG",
-    "LC_ALL",
 ];
 
-/// Runs `pg_dump`/`pg_restore`: no shell, an allow-listed environment, the password only in `PGPASSWORD`, no input,
-/// no captured output (its diagnostics go to the operator's stderr; they carry no secret because none is an argument).
+/// How much of the diagnostics of a tool is read to classify its failure.
+const MAX_TOOL_STDERR: usize = 64 * 1024;
+
+/// The fixed code of a failed `pg_dump`/`pg_restore`. The text of the tool is READ and never shown: it can carry a host,
+/// a user, a database or a row of data (a library message is not a contract), so the operator gets a code of ours.
+fn classify_tool_failure(stderr: &[u8]) -> &'static str {
+    let text =
+        String::from_utf8_lossy(&stderr[..stderr.len().min(MAX_TOOL_STDERR)]).to_ascii_lowercase();
+    let has = |needle: &str| text.contains(needle);
+    if has("password authentication failed") || has("no password supplied") {
+        "database_auth_failed"
+    } else if has("permission denied") {
+        "database_permission_denied"
+    } else if has("server version mismatch") || has("unsupported version") {
+        "process_version_mismatch"
+    } else if has("could not connect")
+        || has("connection refused")
+        || has("timeout expired")
+        || has("could not translate host name")
+    {
+        "database_unreachable"
+    } else {
+        "process_failed"
+    }
+}
+
+/// Runs `pg_dump`/`pg_restore`: no shell, an allow-listed environment, the password only in `PGPASSWORD`, no input and
+/// no output of its own to the operator: stderr is captured and reduced to a fixed code (`classify_tool_failure`).
 fn run_tool(program: &Path, target: &PgTarget, extra: &[OsString]) -> Result<(), BackupError> {
     let mut command = Command::new(program);
     command.env_clear();
@@ -652,6 +680,7 @@ fn run_tool(program: &Path, target: &PgTarget, extra: &[OsString]) -> Result<(),
         }
     }
     command
+        .env("LC_ALL", "C")
         .env("PGSSLMODE", target.ssl_mode)
         .env("PGCONNECT_TIMEOUT", CONNECT_TIMEOUT.as_secs().to_string());
     if !target.password.is_empty() {
@@ -670,10 +699,10 @@ fn run_tool(program: &Path, target: &PgTarget, extra: &[OsString]) -> Result<(),
         .args(extra)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
-        .stderr(Stdio::inherit());
-    match command.status() {
-        Ok(status) if status.success() => Ok(()),
-        Ok(_) => Err(BackupError::new("process_failed")),
+        .stderr(Stdio::piped());
+    match command.output() {
+        Ok(output) if output.status.success() => Ok(()),
+        Ok(output) => Err(BackupError::new(classify_tool_failure(&output.stderr))),
         Err(_) => Err(BackupError::new("process_missing")),
     }
 }
@@ -1067,6 +1096,33 @@ fn directory_is_unused(path: &Path) -> bool {
     }
 }
 
+/// A private working directory that goes away with the value (the restore stages the dump in it).
+struct Staging(PathBuf);
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Copies the dump into `staging` hashing what was WRITTEN, and refuses it unless that is what the manifest says. The
+/// restore reads the copy, never the package: `verify_package` hashed the file in place and `pg_restore` would read it
+/// again later, and whoever can write to the package directory could swap the file in between (a check of time and use,
+/// the same one the artifacts avoid with `copy_hashed`).
+fn stage_dump(
+    package: &Path,
+    database: &DatabasePart,
+    staging: &Path,
+) -> Result<PathBuf, BackupError> {
+    let to = staging.join(DATABASE_FILE);
+    let (bytes, sha256) = copy_hashed(&path_in(package, &database.file), &to)
+        .map_err(|_| BackupError::at("part_missing", DATABASE_FILE))?;
+    if bytes != database.bytes || sha256 != database.sha256 {
+        return Err(BackupError::at("part_hash_mismatch", DATABASE_FILE));
+    }
+    Ok(to)
+}
+
 /// Verifies the package, refuses a schema this binary cannot take, then restores into the EMPTY database and the empty
 /// directory and closes the fence. Order: everything that can be refused is checked before the first write; the
 /// `pg_restore` is one transaction (a failure leaves the database empty, so it is never half restored).
@@ -1093,15 +1149,25 @@ pub async fn restore(
     if !target_is_empty(&pool).await? {
         return Err(BackupError::new("target_not_empty"));
     }
+    // Next to the destination (the volume that has to hold the data anyway; a temporary directory may be RAM).
+    let parent = options
+        .artifacts_to
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let staging = Staging(parent.join(format!(".tarantula-restore-{}", random_id()?)));
+    create_private_dirs(&staging.0).map_err(io_failed)?;
+    let dump = stage_dump(&options.package, &manifest.database, &staging.0)?;
     run_tool(
         &options.pg_restore,
         &target,
         &[
             OsString::from("--exit-on-error"),
             OsString::from("--single-transaction"),
-            options.package.join(DATABASE_FILE).into_os_string(),
+            dump.into_os_string(),
         ],
     )?;
+    drop(staging);
     // Held already (the empty table reads `held`); this records which package it came from and revokes the sessions.
     let sessions_revoked: i32 = sqlx::query_scalar("SELECT tarantula.hold_restored_database($1)")
         .bind(&manifest.backup_id)
@@ -1492,14 +1558,14 @@ mod tests {
                 file: DATABASE_FILE.to_owned(),
                 bytes: 4,
                 sha256: sha(b"DUMP"),
-                latest_migration: 510,
+                latest_migration: 511,
                 migrations: vec![
                     MigrationEntry {
                         version: 1,
                         checksum: checksum(1),
                     },
                     MigrationEntry {
-                        version: 510,
+                        version: 511,
                         checksum: checksum(2),
                     },
                 ],
@@ -1654,7 +1720,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let manifest = package(dir.path());
         let embedded = |extra: Option<(i64, Vec<u8>)>| {
-            let mut list = vec![(1, vec![1; 48]), (510, vec![2; 48])];
+            let mut list = vec![(1, vec![1; 48]), (511, vec![2; 48])];
             list.extend(extra);
             list
         };
@@ -1682,9 +1748,9 @@ mod tests {
             check_schema(&diverged, &embedded(None)).unwrap_err().code,
             "schema_diverged"
         );
-        // Before the fence: the next `migrate` would turn it live with nobody reconciling.
+        // Before the complete fence (0511): its hold and its release are the ones of the package's schema.
         let mut old = manifest.clone();
-        old.database.latest_migration = 509;
+        old.database.latest_migration = 510;
         assert_eq!(
             check_schema(&old, &embedded(None)).unwrap_err().code,
             "schema_too_old"
@@ -1723,6 +1789,136 @@ mod tests {
             parse_pg_url("postgres://u@h").err().unwrap().code,
             "database_url_invalid"
         );
+    }
+
+    #[test]
+    fn the_diagnostics_of_a_tool_become_a_fixed_code_and_never_reach_the_operator() {
+        for (stderr, code) in [
+            (
+                "pg_dump: error: connection to server at \"10.9.8.7\", port 5432 failed: FATAL:  password authentication failed for user \"alice\"",
+                "database_auth_failed",
+            ),
+            (
+                "pg_dump: error: query failed: ERROR:  permission denied for table users",
+                "database_permission_denied",
+            ),
+            (
+                "pg_dump: error: aborting because of server version mismatch",
+                "process_version_mismatch",
+            ),
+            (
+                "pg_restore: error: connection to server at \"db\" failed: Connection refused",
+                "database_unreachable",
+            ),
+            // The control: what the table does not know is the generic code, not a guess.
+            (
+                "pg_restore: error: something nobody foresaw",
+                "process_failed",
+            ),
+            ("", "process_failed"),
+        ] {
+            assert_eq!(classify_tool_failure(stderr.as_bytes()), code, "{stderr}");
+        }
+        // The tool really runs, its stderr is read and reduced; the text it printed (a user, a password) is in no error.
+        let dir = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let program = {
+            use std::os::unix::fs::PermissionsExt;
+            let path = dir.path().join("fake-pg-tool");
+            fs::write(
+                &path,
+                "#!/bin/sh\necho 'FATAL: password authentication failed for user \"hunter2-user\"' >&2\nexit 1\n",
+            )
+            .unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+            path
+        };
+        #[cfg(windows)]
+        let program = {
+            let path = dir.path().join("fake-pg-tool.cmd");
+            fs::write(
+                &path,
+                "@echo FATAL: password authentication failed for user \"hunter2-user\" 1>&2\r\n@exit /b 1\r\n",
+            )
+            .unwrap();
+            path
+        };
+        let target =
+            parse_pg_url("postgres://backup:hunter2-secret@127.0.0.1:5433/tarantula_x").unwrap();
+        let error = run_tool(&program, &target, &[]).unwrap_err();
+        assert_eq!(error.code, "database_auth_failed");
+        let shown = format!("{error} {error:?}");
+        assert!(
+            !shown.contains("hunter2") && !shown.contains("FATAL"),
+            "{shown}"
+        );
+    }
+
+    #[test]
+    fn the_dump_is_restored_from_a_copy_that_is_checked_against_the_manifest() {
+        let package_dir = tempfile::tempdir().unwrap();
+        let manifest = package(package_dir.path());
+        let staging = tempfile::tempdir().unwrap();
+        // Control: the intact dump is copied and what is restored is the copy (its bytes are the manifest's).
+        let staged = stage_dump(package_dir.path(), &manifest.database, staging.path()).unwrap();
+        assert_eq!(fs::read(&staged).unwrap(), b"DUMP");
+        assert_ne!(staged, package_dir.path().join(DATABASE_FILE));
+        // The package was verified; then someone swapped the file (same size: only the hash tells). The copy is refused.
+        verify_package(package_dir.path(), None).unwrap();
+        fs::write(package_dir.path().join(DATABASE_FILE), b"EVIL").unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let refused = stage_dump(package_dir.path(), &manifest.database, other.path()).unwrap_err();
+        assert_eq!(refused.code, "part_hash_mismatch");
+        // And a dump of another size.
+        fs::write(package_dir.path().join(DATABASE_FILE), b"DUMP-GROWN").unwrap();
+        let third = tempfile::tempdir().unwrap();
+        assert_eq!(
+            stage_dump(package_dir.path(), &manifest.database, third.path())
+                .unwrap_err()
+                .code,
+            "part_hash_mismatch"
+        );
+    }
+
+    /// A link to a directory: a symbolic link on Unix, a junction on Windows (it needs no privilege).
+    fn link_directory(target: &Path, link: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(target, link).is_ok()
+        }
+        #[cfg(windows)]
+        {
+            Command::new("cmd")
+                .args(["/C", "mklink", "/J"])
+                .arg(link)
+                .arg(target)
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|status| status.success())
+        }
+    }
+
+    #[test]
+    fn a_blobs_directory_that_is_a_link_is_not_followed() {
+        let elsewhere = tempfile::tempdir().unwrap();
+        let inside = &config_name(3)["config/blobs/".len()..];
+        write(elsewhere.path(), inside, b"outside the store");
+        // Control: the same tree as a real directory IS listed.
+        let real = tempfile::tempdir().unwrap();
+        write(real.path(), &config_name(3), b"inside the store");
+        assert_eq!(
+            list_artifact_files(real.path()).unwrap(),
+            (vec![config_name(3)], 0)
+        );
+        let root = tempfile::tempdir().unwrap();
+        fs::create_dir(root.path().join("config")).unwrap();
+        assert!(
+            link_directory(elsewhere.path(), &root.path().join("config").join("blobs")),
+            "this machine cannot make a directory link; the test cannot prove the refusal"
+        );
+        // The link points at a tree that would pass the whitelist, and is still not the SERVER's store.
+        assert_eq!(list_artifact_files(root.path()).unwrap(), (Vec::new(), 1));
     }
 
     #[test]
