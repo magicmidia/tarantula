@@ -35,6 +35,10 @@ pub const LOCAL: &[(&str, &str)] = &[
         "sync",
         "atalho de `collections create` (coleta em lote por filtro)",
     ),
+    (
+        "tui",
+        "interface de terminal (TUI): o menu da WEB, tabelas, formulários e confirmações (06-T5)",
+    ),
 ];
 
 pub enum Leaf {
@@ -285,7 +289,7 @@ fn api_leaf(name: &str, cmd: &'static Cmd) -> Command {
                         .help("arquivo com o segredo (JSON; modo 0600 em Unix)"),
                 );
         }
-        "issueAgentEnrollmentGrant" | "issueServiceAccountToken" => {
+        "issueAgentEnrollmentGrant" | "issueServiceAccountToken" | "createTerminalSession" => {
             c = c.arg(
                 arg("secret-out")
                     .long("secret-out")

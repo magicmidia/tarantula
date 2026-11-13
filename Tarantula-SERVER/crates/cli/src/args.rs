@@ -8,7 +8,7 @@ use tarantula_api_client::{Accepted, Download, Revision, Versioned};
 pub use crate::error::CliError;
 
 /// Os parametros de consulta, por nome de campo (`asset_id`), ja como texto.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Query(Vec<(String, String)>);
 
 impl Query {
@@ -68,7 +68,7 @@ pub trait FromQuery: Sized {
 }
 
 /// Tudo o que o despacho precisa para chamar uma operacao.
-#[derive(Debug, Default)]
+#[derive(Clone, Debug, Default)]
 pub struct Args {
     pub org: Option<String>,
     /// Os identificadores de caminho depois da organizacao, na ordem da rota.

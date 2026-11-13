@@ -272,6 +272,14 @@ query!(ListWriteAuthorizationsQuery {
     change: s,
     state: s
 });
+query!(ListTerminalSessionsQuery {
+    cursor: s,
+    limit: i,
+    state: s,
+    asset: s,
+    user: s,
+    mode: s
+});
 query!(PageQuery {
     cursor: s,
     limit: i

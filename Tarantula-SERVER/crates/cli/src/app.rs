@@ -445,6 +445,7 @@ fn secret_output_field(op: &str) -> Option<&'static str> {
     match op {
         "issueAgentEnrollmentGrant" => Some("enrollment_token"),
         "issueServiceAccountToken" => Some("token"),
+        "createTerminalSession" => Some("ticket"),
         _ => None,
     }
 }
@@ -847,6 +848,9 @@ fn revoke_hint(op: &str, map: &Map<String, Value>) -> String {
     if op == "issueAgentEnrollmentGrant" {
         let id = get("grant_id");
         format!("revogue o pedido {id} com `tarantula agents enrollment-grants revoke {id}`")
+    } else if op == "createTerminalSession" {
+        let id = get("id");
+        format!("encerre a sessão {id} com `tarantula terminal sessions close {id}`")
     } else {
         let (id, account) = (get("id"), get("service_account_id"));
         format!(

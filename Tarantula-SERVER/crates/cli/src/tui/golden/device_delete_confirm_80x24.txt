@@ -1,0 +1,24 @@
+ Tarantula · org: Matriz (o) · ana · sino [3] · conexão: ok
+┌ Menu ────────────┐┌ Dispositivo ─────────────────────────────────────────────┐
+│  Visão geral     ││display_name: Core                                        │
+│* Dispositivos    ││hostname: sw-1                                            │
+│  Topologia       ││id: a-1                                                   │
+│  Conformidade    ││status: active [OK]                                       │
+│  Credenciais     ││revisão (ETag): "3"                                       │
+│  Agendamentos    ││                                                          │
+│  Ferr┌ Confirmar: assets delete ─────────────────────────────────────┐       │
+│  Aler│Operação: assets delete                                        │       │
+│  Conf│Logically delete a decommissioned asset (DEC-075, P-11)        │       │
+│      │organização: Matriz                                            │       │
+│      │asset-id: a-1                                                  │       │
+│      │                                                               │       │
+│      │Confirma? [s/N]  só 's' confirma; qualquer outra tecla recusa  │       │
+│      └───────────────────────────────────────────────────────────────┘       │
+│                  ││                                                          │
+│                  ││                                                          │
+│                  ││                                                          │
+│                  ││                                                          │
+│                  ││                                                          │
+│                  ││                                                          │
+└──────────────────┘└──────────────────────────────────────────────────────────┘
+

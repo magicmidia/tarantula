@@ -1,0 +1,40 @@
+ Tarantula · org: Matriz (o) · ana · sino [3] · conexão: ok
+┌ Menu ────────────┐┌ Dispositivos · página 1 ─────────────────────────────────────────────────────────────────────────┐
+│  Visão geral     ││[Dispositivos]  Coletas  Importar ativos   ([ ] seções)                                           │
+│* Dispositivos    ││  ID   STATUS       HOSTNAME  OBSERVED_STATUS                                                     │
+│  Topologia       ││> a-1  active [OK]  sw-1      online [OK]                                                         │
+│  Conformidade    ││  a-2  active [OK]  sw-2      offline [FALHA]                                                     │
+│  Credenciais     ││                                                                                                  │
+│  Agendamentos    ││                                                                                                  │
+│  Ferramentas     ││                                                                                                  │
+│  Alertas         ││                                                                                                  │
+│  Configurações   ││                                                                                                  │
+│                  ││                                                                                                  │
+│                  ││                                                                                                  │
+│                  ││                                                                                                  │
+│                  ││                                                                                                  │
+│                  ││                                                                                                  │
+│                  ││                                                                                                  │
+│                  ││                                                                                                  │
+│                  ││                                                                                                  │
+│                  ││                                                                                                  │
+│                  ││                                                                                                  │
+│                  ││                                                                                                  │
+│                  ││                                                                                                  │
+│                  ││                                                                                                  │
+│                  ││                                                                                                  │
+│                  ││                                                                                                  │
+│                  ││                                                                                                  │
+│                  ││                                                                                                  │
+│                  ││                                                                                                  │
+│                  ││                                                                                                  │
+│                  ││                                                                                                  │
+│                  ││                                                                                                  │
+│                  ││                                                                                                  │
+│                  ││                                                                                                  │
+│                  ││                                                                                                  │
+│                  ││                                                                                                  │
+│                  ││                                                                                                  │
+│                  ││2 itens nesta página · há mais itens: n próxima página                                            │
+└──────────────────┘└──────────────────────────────────────────────────────────────────────────────────────────────────┘
+Enter abrir · a ações · n/p página · / filtro · r recarrega · ? ajuda

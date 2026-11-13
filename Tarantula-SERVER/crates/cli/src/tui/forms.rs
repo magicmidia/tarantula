@@ -1,0 +1,604 @@
+//! Formularios da TUI (classes `form`, `doc`, `secret`): campos tipados a partir da tabela gerada da OpenAPI
+//! (`forms_data.rs`), campos mascarados para segredo e TOTP, e a leitura do valor de volta em JSON. A TUI so valida a
+//! forma (inteiro, valor do enum, JSON); quem valida de verdade e o SERVER, e o erro dele volta ao lado do campo.
+
+use std::collections::BTreeMap;
+
+use serde_json::{Map, Number, Value};
+
+use super::{input::Input, registry::Class, text::safe};
+use crate::table::{Cmd, Q};
+
+#[derive(Clone, Copy, Debug)]
+pub enum K {
+    Str,
+    Int,
+    Bool,
+    Enum(&'static [&'static str]),
+    /// Lista de textos separados por virgula.
+    List,
+    IntList,
+    /// JSON cru (objeto ou lista de objetos).
+    Json,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct F {
+    pub name: &'static str,
+    pub kind: K,
+    pub required: bool,
+    pub nullable: bool,
+}
+
+pub fn fields_of(op: &str) -> &'static [F] {
+    super::forms_data::FORMS
+        .iter()
+        .find(|(id, _)| *id == op)
+        .map_or(&[], |(_, fields)| *fields)
+}
+
+/// O papel de um campo: de onde vem o valor e para onde ele vai.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Role {
+    /// Identificador de caminho que a tela nao soube preencher.
+    Path(String),
+    Query(String),
+    Body(String),
+    /// Campo mascarado que vai ao corpo (senha, segredo de credencial).
+    Secret(String),
+    Totp,
+    /// A palavra `CONFIRMAR` de `changes confirm` (DEC-019): nao vai ao corpo, so libera o envio.
+    ConfirmWord,
+    /// Caminho de um arquivo (documento JSON ou CSV).
+    File,
+    /// `If-Match`.
+    Rev,
+    /// Campo que so a tela propria le (login, repeticao de senha...).
+    Own(&'static str),
+}
+
+#[derive(Debug)]
+pub struct Field {
+    pub label: String,
+    pub role: Role,
+    pub kind: K,
+    pub required: bool,
+    pub nullable: bool,
+    pub input: Input,
+    pub error: Option<String>,
+    /// O texto de partida (o valor lido do recurso): num PATCH so vai o que mudou.
+    pub original: Option<String>,
+}
+
+impl Field {
+    pub fn new(label: &str, role: Role, kind: K, required: bool) -> Self {
+        let masked = matches!(role, Role::Secret(_) | Role::Totp);
+        Self {
+            label: label.to_owned(),
+            role,
+            kind,
+            required,
+            nullable: false,
+            input: Input::new(masked),
+            error: None,
+            original: None,
+        }
+    }
+
+    pub fn masked(label: &str, role: Role, required: bool) -> Self {
+        let mut field = Self::new(label, role, K::Str, required);
+        field.input.masked = true;
+        field
+    }
+
+    pub fn is_cycle(&self) -> bool {
+        matches!(self.kind, K::Bool | K::Enum(_))
+    }
+
+    /// Bool e enum nao se digitam: Espaco/setas percorrem os valores (e o vazio, se nao e obrigatorio).
+    pub fn cycle(&mut self, forward: bool) {
+        let options: Vec<&str> = match self.kind {
+            K::Bool => vec!["true", "false"],
+            K::Enum(values) => values.to_vec(),
+            _ => return,
+        };
+        let mut all: Vec<&str> = Vec::new();
+        if !self.required {
+            all.push("");
+        }
+        all.extend(options);
+        let now = all
+            .iter()
+            .position(|v| *v == self.input.text())
+            .unwrap_or(0);
+        let next = if forward {
+            (now + 1) % all.len()
+        } else {
+            (now + all.len() - 1) % all.len()
+        };
+        self.input.set(all[next]);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum FormKind {
+    /// Uma operacao da API (o corpo vem dos campos ou do arquivo).
+    Action,
+    /// Os filtros de uma lista (so consulta, nada muda).
+    Filter,
+    Login,
+    ChangePassword,
+    RotateTotp,
+    CreateUser,
+}
+
+#[derive(Debug)]
+pub struct Form {
+    pub title: String,
+    pub kind: FormKind,
+    pub cmd: Option<&'static Cmd>,
+    pub fields: Vec<Field>,
+    pub focus: usize,
+    /// Linhas fixas acima dos campos (aviso, segredo TOTP novo mostrado uma vez, resumo).
+    pub notes: Vec<String>,
+    /// Erro geral (nao de campo) da ultima tentativa.
+    pub error: Option<String>,
+    /// O segredo TOTP gerado no cliente (base32): mostrado uma vez e enviado no corpo; zerado ao fechar.
+    pub generated_totp: Option<zeroize::Zeroizing<String>>,
+    pub patch: bool,
+    /// Os identificadores de caminho que a navegacao ja conhecia quando o formulario abriu.
+    pub resolved: BTreeMap<String, String>,
+    pub class: Option<Class>,
+}
+
+/// O que a leitura do formulario produz quando tudo e valido.
+#[derive(Debug, Default)]
+pub struct Collected {
+    pub path: BTreeMap<String, String>,
+    pub query: Vec<(String, String)>,
+    pub body: Map<String, Value>,
+    pub secrets: Map<String, Value>,
+    pub totp: Option<String>,
+    pub file: Option<String>,
+    pub rev: Option<String>,
+    pub confirmed: bool,
+    /// Os campos que so a tela propria le (login, repeticao da senha).
+    pub own: BTreeMap<String, String>,
+}
+
+pub fn text_of(value: &Value) -> String {
+    match value {
+        Value::Null => String::new(),
+        Value::String(text) => safe(text),
+        Value::Bool(b) => b.to_string(),
+        Value::Number(n) => n.to_string(),
+        Value::Array(items) if items.iter().all(|i| !i.is_object() && !i.is_array()) => {
+            items.iter().map(text_of).collect::<Vec<_>>().join(", ")
+        }
+        other => safe(&other.to_string()),
+    }
+}
+
+impl Form {
+    pub fn blank(title: &str, kind: FormKind) -> Self {
+        Self {
+            title: title.to_owned(),
+            kind,
+            cmd: None,
+            fields: Vec::new(),
+            focus: 0,
+            notes: Vec::new(),
+            error: None,
+            generated_totp: None,
+            patch: false,
+            resolved: BTreeMap::new(),
+            class: None,
+        }
+    }
+
+    pub fn next(&mut self) {
+        if !self.fields.is_empty() {
+            self.focus = (self.focus + 1) % self.fields.len();
+        }
+    }
+
+    pub fn prev(&mut self) {
+        if !self.fields.is_empty() {
+            self.focus = (self.focus + self.fields.len() - 1) % self.fields.len();
+        }
+    }
+
+    pub fn field_mut(&mut self, role: &Role) -> Option<&mut Field> {
+        self.fields.iter_mut().find(|f| &f.role == role)
+    }
+
+    /// O formulario de uma operacao da API.
+    ///
+    /// - `resolved`: os identificadores de caminho que a navegacao ja conhece;
+    /// - `prefill`: o recurso lido (o formulario de edicao parte dele; num PATCH so o que mudou e enviado);
+    /// - `etag`: a revisao lida, em `If-Match`.
+    pub fn for_action(
+        cmd: &'static Cmd,
+        title: &str,
+        resolved: &BTreeMap<String, String>,
+        prefill: Option<&Value>,
+        etag: Option<&str>,
+        file_only: bool,
+    ) -> Self {
+        let mut form = Self::blank(title, FormKind::Action);
+        form.cmd = Some(cmd);
+        form.patch = cmd.method == "PATCH";
+        for param in cmd.params {
+            if !resolved.contains_key(*param) {
+                form.fields.push(Field::new(
+                    param,
+                    Role::Path((*param).to_owned()),
+                    K::Str,
+                    true,
+                ));
+            }
+        }
+        for (name, kind) in cmd.query {
+            if matches!(*name, "cursor" | "limit" | "after") {
+                continue;
+            }
+            let kind = match kind {
+                Q::Int => K::Int,
+                Q::Bool => K::Bool,
+                _ => K::Str,
+            };
+            form.fields.push(Field::new(
+                name,
+                Role::Query((*name).to_owned()),
+                kind,
+                matches!(kinds_required(cmd, name), Some(true)),
+            ));
+        }
+        if file_only {
+            form.fields
+                .push(Field::new("caminho do arquivo", Role::File, K::Str, true));
+        } else {
+            for f in fields_of(cmd.op) {
+                let mut field =
+                    Field::new(f.name, Role::Body(f.name.to_owned()), f.kind, f.required);
+                field.nullable = f.nullable;
+                if let Some(value) = prefill.and_then(|p| p.get(f.name)) {
+                    let text = text_of(value);
+                    field.input.set(&text);
+                    field.original = Some(text);
+                }
+                form.fields.push(field);
+            }
+        }
+        if cmd.rev {
+            let mut field = Field::new("If-Match (revisão lida)", Role::Rev, K::Str, true);
+            if let Some(etag) = etag {
+                field.input.set(&safe(etag));
+            }
+            form.fields.push(field);
+        }
+        form
+    }
+
+    pub fn add_secret_fields(&mut self, names: &[&str]) {
+        for name in names {
+            self.fields.push(Field::masked(
+                &format!("{name} (opcional, mascarado)"),
+                Role::Secret((*name).to_owned()),
+                false,
+            ));
+        }
+    }
+
+    pub fn add_totp(&mut self) {
+        self.fields
+            .push(Field::masked("Código TOTP", Role::Totp, true));
+    }
+
+    pub fn add_confirm_word(&mut self) {
+        self.fields.push(Field::new(
+            "digite CONFIRMAR para aplicar",
+            Role::ConfirmWord,
+            K::Str,
+            true,
+        ));
+    }
+
+    /// Valida e le os campos. Em caso de erro, marca o campo e devolve `Err(())` (nada e enviado).
+    #[allow(clippy::result_unit_err)]
+    pub fn collect(&mut self) -> Result<Collected, ()> {
+        let mut out = Collected::default();
+        let mut ok = true;
+        for field in &mut self.fields {
+            field.error = None;
+            // Segredo e senha vao EXATAMENTE como digitados (um espaco no fim faz parte dela); so o TOTP e o texto
+            // comum perdem os espacos das pontas.
+            let exact = matches!(field.role, Role::Secret(_))
+                || field.input.masked && field.role != Role::Totp;
+            let text = if exact {
+                field.input.text().to_owned()
+            } else {
+                field.input.text().trim().to_owned()
+            };
+            if text.is_empty() {
+                if field.required {
+                    field.error = Some("obrigatório".into());
+                    ok = false;
+                }
+                continue;
+            }
+            match &field.role {
+                Role::Path(name) => {
+                    out.path.insert(name.clone(), text);
+                }
+                Role::Query(name) => {
+                    out.query.push((name.clone(), text));
+                }
+                Role::Rev => out.rev = Some(text),
+                Role::File => out.file = Some(text),
+                Role::Totp => out.totp = Some(text),
+                Role::ConfirmWord => out.confirmed = text == "CONFIRMAR",
+                Role::Secret(name) => {
+                    out.secrets.insert(name.clone(), Value::String(text));
+                }
+                Role::Own(name) => {
+                    out.own.insert((*name).to_owned(), text);
+                }
+                Role::Body(name) => {
+                    if self.patch && field.original.as_deref() == Some(text.as_str()) {
+                        continue; // PATCH: so o que mudou
+                    }
+                    match parse(field.kind, &text, field.nullable) {
+                        Ok(value) => {
+                            out.body.insert(name.clone(), value);
+                        }
+                        Err(message) => {
+                            field.error = Some(message);
+                            ok = false;
+                        }
+                    }
+                }
+            }
+        }
+        if self.fields.iter().any(|f| f.role == Role::ConfirmWord) && !out.confirmed {
+            if let Some(field) = self.fields.iter_mut().find(|f| f.role == Role::ConfirmWord) {
+                field.error = Some("digite exatamente CONFIRMAR".into());
+            }
+            ok = false;
+        }
+        if ok { Ok(out) } else { Err(()) }
+    }
+
+    /// Mostra o erro de campo que o SERVER devolveu (`errors`) ao lado do campo que tem esse nome.
+    pub fn apply_server_errors(&mut self, errors: &BTreeMap<String, String>) -> bool {
+        let mut any = false;
+        for (key, message) in errors {
+            let key = key.trim_start_matches('/').trim_start_matches("body.");
+            for field in &mut self.fields {
+                let name = match &field.role {
+                    Role::Body(n) | Role::Secret(n) | Role::Path(n) | Role::Query(n) => n.as_str(),
+                    Role::Totp => "totp_code",
+                    Role::Rev => "if_match",
+                    _ => "",
+                };
+                if !name.is_empty() && (name == key || key.ends_with(&format!(".{name}"))) {
+                    field.error = Some(safe(message));
+                    any = true;
+                }
+            }
+        }
+        any
+    }
+}
+
+fn kinds_required(cmd: &Cmd, name: &str) -> Option<bool> {
+    cmd.query
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|(_, q)| matches!(q, Q::Req))
+}
+
+fn parse(kind: K, text: &str, nullable: bool) -> Result<Value, String> {
+    if nullable && text == "null" {
+        return Ok(Value::Null);
+    }
+    match kind {
+        K::Str => Ok(Value::String(text.to_owned())),
+        K::Int => text
+            .parse::<i64>()
+            .map(|n| Value::Number(Number::from(n)))
+            .map_err(|_| "deve ser um número inteiro".to_owned()),
+        K::Bool => match text {
+            "true" | "sim" => Ok(Value::Bool(true)),
+            "false" | "não" | "nao" => Ok(Value::Bool(false)),
+            _ => Err("deve ser true ou false".to_owned()),
+        },
+        K::Enum(values) => {
+            if values.contains(&text) {
+                Ok(Value::String(text.to_owned()))
+            } else {
+                Err(format!("um de: {}", values.join(", ")))
+            }
+        }
+        K::List => Ok(Value::Array(
+            text.split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .map(|item| Value::String(item.to_owned()))
+                .collect(),
+        )),
+        K::IntList => text
+            .split(',')
+            .map(str::trim)
+            .filter(|item| !item.is_empty())
+            .map(|item| {
+                item.parse::<i64>()
+                    .map(|n| Value::Number(Number::from(n)))
+                    .map_err(|_| "lista de números inteiros separados por vírgula".to_owned())
+            })
+            .collect::<Result<Vec<_>, _>>()
+            .map(Value::Array),
+        K::Json => serde_json::from_str::<Value>(text).map_err(|_| "JSON inválido".to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+    use crate::tui::registry::cmd;
+
+    fn form(op: &str, prefill: Option<&Value>) -> Form {
+        let cmd = cmd(op).unwrap();
+        let resolved = cmd
+            .params
+            .iter()
+            .map(|p| ((*p).to_owned(), "id-1".to_owned()))
+            .collect();
+        Form::for_action(cmd, op, &resolved, prefill, Some("\"3\""), false)
+    }
+
+    fn set(form: &mut Form, name: &str, text: &str) {
+        let field = form
+            .fields
+            .iter_mut()
+            .find(|f| f.label == name)
+            .unwrap_or_else(|| panic!("campo {name}"));
+        field.input.set(text);
+    }
+
+    #[test]
+    fn a_create_form_has_the_fields_of_the_openapi_and_types_the_values() {
+        let mut f = form("createSite", None);
+        let labels: Vec<&str> = f.fields.iter().map(|f| f.label.as_str()).collect();
+        assert_eq!(labels, ["name", "description", "cidrs"]);
+        assert!(f.collect().is_err(), "name é obrigatório");
+        assert_eq!(f.fields[0].error.as_deref(), Some("obrigatório"));
+        set(&mut f, "name", "Matriz");
+        set(&mut f, "cidrs", "10.0.0.0/8, 192.168.0.0/16");
+        let collected = f.collect().unwrap();
+        assert_eq!(
+            Value::Object(collected.body),
+            json!({"name": "Matriz", "cidrs": ["10.0.0.0/8", "192.168.0.0/16"]})
+        );
+    }
+
+    #[test]
+    fn a_patch_form_sends_only_what_changed_and_carries_the_revision_read() {
+        let current = json!({"name": "Matriz", "description": "antiga", "cidrs": ["10.0.0.0/8"]});
+        let mut f = form("updateSite", Some(&current));
+        assert_eq!(
+            f.fields.last().unwrap().input.text(),
+            "\"3\"",
+            "If-Match vem do ETag lido"
+        );
+        set(&mut f, "description", "nova");
+        let collected = f.collect().unwrap();
+        assert_eq!(
+            Value::Object(collected.body),
+            json!({"description": "nova"})
+        );
+        assert_eq!(collected.rev.as_deref(), Some("\"3\""));
+        // Sem a revisão, nada é enviado (controle: com ela passa, acima).
+        let mut f = Form::for_action(
+            cmd("updateSite").unwrap(),
+            "x",
+            &BTreeMap::from([("site-id".to_owned(), "id-1".to_owned())]),
+            Some(&current),
+            None,
+            false,
+        );
+        assert!(f.collect().is_err());
+    }
+
+    #[test]
+    fn values_that_do_not_fit_their_type_are_refused_before_sending() {
+        let mut f = form("setOperatorGrantLimit", None);
+        set(&mut f, "max_seconds", "muito");
+        assert!(f.collect().is_err());
+        assert!(
+            f.fields
+                .iter()
+                .any(|f| f.error.as_deref() == Some("deve ser um número inteiro"))
+        );
+        let mut f = form("registerAssetHostKey", None);
+        set(&mut f, "algorithm", "rsa-1");
+        set(&mut f, "fingerprint", "SHA256:abc");
+        assert!(f.collect().is_err(), "o enum recusa valor fora da lista");
+    }
+
+    #[test]
+    fn the_confirm_word_gates_the_form_and_never_reaches_the_body() {
+        let mut f = form("confirmChange", None);
+        f.add_confirm_word();
+        f.add_totp();
+        set(&mut f, "digest", "abc");
+        set(&mut f, "reason", "janela");
+        set(&mut f, "Código TOTP", "123456");
+        set(&mut f, "digite CONFIRMAR para aplicar", "confirmar");
+        assert!(f.collect().is_err(), "minúsculas não valem");
+        set(&mut f, "digite CONFIRMAR para aplicar", "CONFIRMAR");
+        let collected = f.collect().unwrap();
+        assert!(collected.confirmed);
+        assert_eq!(collected.totp.as_deref(), Some("123456"));
+        assert!(
+            !collected.body.contains_key("totp_code"),
+            "o TOTP vai por campo próprio, não pelo corpo do formulário"
+        );
+    }
+
+    #[test]
+    fn the_error_of_a_field_comes_back_next_to_that_field() {
+        let mut f = form("createSite", None);
+        let errors = BTreeMap::from([("name".to_owned(), "já existe".to_owned())]);
+        assert!(f.apply_server_errors(&errors));
+        assert_eq!(f.fields[0].error.as_deref(), Some("já existe"));
+    }
+
+    #[test]
+    fn prefilled_text_from_the_server_is_sanitized() {
+        let hostile = json!({"name": "a\u{1b}[2Jb\u{1b}]52;c;ZXZpbA==\u{7}c"});
+        let f = form("updateSite", Some(&hostile));
+        assert_eq!(f.fields[0].input.text(), "abc");
+    }
+
+    #[test]
+    fn every_json_operation_has_form_fields_or_is_one_of_the_few_with_only_secret_fields() {
+        use crate::table::Body;
+        // Telas dedicadas (segredo e TOTP gerado) e operacoes cujo unico campo de corpo e secreto (TOTP, segredo).
+        let without_generic_fields = [
+            "login",
+            "changeCurrentPassword",
+            "rotateCurrentTotp",
+            "createUser",
+            "adoptServiceAccount",
+            "replaceCredentialSecret",
+        ];
+        for cmd in crate::table::COMMANDS {
+            if cmd.body == Body::Json && !without_generic_fields.contains(&cmd.op) {
+                assert!(
+                    !fields_of(cmd.op).is_empty(),
+                    "{} tem corpo JSON e nenhum campo de formulário: rode tools/gen_tui_forms.py",
+                    cmd.op
+                );
+            }
+        }
+        // E o inverso: a tabela gerada so fala de operacoes que existem (nada de campo para operacao removida).
+        for (op, _) in super::super::forms_data::FORMS {
+            assert!(crate::table::COMMANDS.iter().any(|c| c.op == *op), "{op}");
+        }
+    }
+
+    #[test]
+    fn a_secret_goes_exactly_as_typed_while_plain_text_loses_the_edge_spaces() {
+        let mut f = form("createCredential", None);
+        f.add_secret_fields(&["password"]);
+        set(&mut f, "name", "  cofre  ");
+        set(&mut f, "type", "ssh_password");
+        set(&mut f, "password (opcional, mascarado)", "  com espaços  ");
+        let collected = f.collect().unwrap();
+        assert_eq!(collected.body["name"], "cofre");
+        assert_eq!(collected.secrets["password"], "  com espaços  ");
+    }
+}

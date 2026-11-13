@@ -75,6 +75,7 @@ pub async fn run_local(ctx: &mut Ctx<'_>, words: &str) -> Result<i32, CliError> 
         "token forget" => token_forget(ctx),
         "doctor" => doctor(ctx).await,
         "status" => status(ctx).await,
+        "tui" => crate::tui::run(ctx).await,
         "sync" => {
             let cmd = COMMANDS
                 .iter()
@@ -112,11 +113,18 @@ fn new_password(ctx: &mut Ctx<'_>) -> Result<Secret, CliError> {
     Ok(first)
 }
 
-async fn login(ctx: &mut Ctx<'_>) -> Result<i32, CliError> {
-    ctx.require_tty("o login")?;
-    let (client, _) = ctx.client(false)?;
-    // O perfil e a ORIGEM ficam definidos e mostrados ANTES de qualquer prompt: a senha so e digitada sabendo
-    // para onde ela vai.
+/// Onde a sessao nova sera guardada: o perfil (criado se o `--server` o pede), o que ele tinha antes e o aviso de
+/// que passou a apontar para outra origem. Definido ANTES de qualquer prompt: a senha so e digitada sabendo para
+/// onde ela vai. A TUI (06-T5) usa o mesmo caminho para reautenticar.
+pub(crate) struct SessionTarget {
+    dir: std::path::PathBuf,
+    pub name: String,
+    profile: Profile,
+    profiles: Profiles,
+    pub moved_from: Option<String>,
+}
+
+pub(crate) fn session_target(ctx: &Ctx<'_>) -> Result<SessionTarget, CliError> {
     let dir = ctx.dir()?;
     let mut profiles = store::load_profiles(&dir)?;
     let name = ctx
@@ -131,7 +139,7 @@ async fn login(ctx: &mut Ctx<'_>) -> Result<i32, CliError> {
         .text("server")
         .map(str::to_owned)
         .or_else(|| ctx.env.server.clone());
-    let new_profile = |ctx: &Ctx<'_>, server: String, credential_store: String| Profile {
+    let new_profile = |server: String, credential_store: String| Profile {
         server,
         ca_file: ctx.text("ca-file").map(str::to_owned),
         organization: ctx.text("organization").map(str::to_owned),
@@ -141,10 +149,7 @@ async fn login(ctx: &mut Ctx<'_>) -> Result<i32, CliError> {
         // Outro SERVER: o CA e a organizacao do perfil antigo valem para o antigo e NAO sao herdados.
         (Some(existing), Some(server)) if !same_origin(&existing.server, &server) => {
             let from = existing.server.clone();
-            (
-                new_profile(ctx, server, existing.credential_store),
-                Some(from),
-            )
+            (new_profile(server, existing.credential_store), Some(from))
         }
         (Some(mut existing), Some(server)) => {
             existing.server = server;
@@ -152,7 +157,7 @@ async fn login(ctx: &mut Ctx<'_>) -> Result<i32, CliError> {
         }
         (Some(existing), None) => (existing, None),
         (None, Some(server)) => (
-            new_profile(ctx, server, StoreKind::platform_default().name().to_owned()),
+            new_profile(server, StoreKind::platform_default().name().to_owned()),
             None,
         ),
         (None, None) => {
@@ -161,14 +166,54 @@ async fn login(ctx: &mut Ctx<'_>) -> Result<i32, CliError> {
             ));
         }
     };
+    Ok(SessionTarget {
+        dir,
+        name,
+        profile,
+        profiles,
+        moved_from,
+    })
+}
+
+/// So o token da sessao fica guardado (nunca a senha nem o TOTP), com a origem para a qual foi emitido.
+pub(crate) fn save_session(
+    mut target: SessionTarget,
+    origin: &str,
+    response: &tarantula_api_client::models::LoginResponse,
+) -> Result<(), CliError> {
+    let kind = StoreKind::parse(&target.profile.credential_store)?;
+    let stored = Stored {
+        origin: origin.to_owned(),
+        kind: "session".into(),
+        credential: response.token.clone(),
+        expires_at_unix_seconds: Some(now() + response.expires_in),
+    };
+    store::save_credential(&target.dir, &target.name, kind, &stored)?;
+    target
+        .profiles
+        .profiles
+        .insert(target.name.clone(), target.profile);
+    target
+        .profiles
+        .default
+        .get_or_insert_with(|| target.name.clone());
+    store::save_profiles(&target.dir, &target.profiles)
+}
+
+async fn login(ctx: &mut Ctx<'_>) -> Result<i32, CliError> {
+    ctx.require_tty("o login")?;
+    let (client, _) = ctx.client(false)?;
+    // O perfil e a ORIGEM ficam definidos e mostrados ANTES de qualquer prompt.
+    let target = session_target(ctx)?;
+    let name = target.name.clone();
     ctx.io.err(&format!(
         "Entrando em {} (perfil '{name}').\n",
         render::clean(client.origin())
     ));
-    if let Some(from) = moved_from {
+    if let Some(from) = &target.moved_from {
         ctx.io.err(&format!(
             "ATENÇÃO: o perfil '{name}' apontava para {}; passa a apontar para a origem acima. O CA e a organização do perfil anterior NÃO foram mantidos (informe --ca-file e --organization se precisar).\n",
-            render::clean(&from)
+            render::clean(from)
         ));
     }
     let username = match ctx.text("username") {
@@ -192,18 +237,7 @@ async fn login(ctx: &mut Ctx<'_>) -> Result<i32, CliError> {
             },
         )
         .await?;
-    // So o token da sessao fica guardado (nunca a senha nem o TOTP), com a origem para a qual foi emitido.
-    let kind = StoreKind::parse(&profile.credential_store)?;
-    let stored = Stored {
-        origin: client.origin().to_owned(),
-        kind: "session".into(),
-        credential: response.token,
-        expires_at_unix_seconds: Some(now() + response.expires_in),
-    };
-    store::save_credential(&dir, &name, kind, &stored)?;
-    profiles.profiles.insert(name.clone(), profile);
-    profiles.default.get_or_insert_with(|| name.clone());
-    store::save_profiles(&dir, &profiles)?;
+    save_session(target, client.origin(), &response)?;
     if response.must_change_password {
         ctx.io
             .err("A senha precisa ser trocada: execute `tarantula account password change`.\n");

@@ -14,3 +14,4 @@ pub mod render;
 pub mod store;
 pub mod table;
 pub mod tree;
+pub mod tui;
