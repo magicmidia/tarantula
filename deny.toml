@@ -1,0 +1,75 @@
+# 07-T11: `cargo deny check` na raiz do workspace (as 5 trilhas do Cargo.lock). Sem dependência nova de produto;
+# o arquivo só descreve a política. Aceitação deliberada = entrada em `ignore` com o motivo e a origem da aceitação.
+
+[advisories]
+# RUSTSEC-2023-0071 (rsa, Marvin): sem versão corrigida no upstream; só chega pelo `russh` do AGENT (cliente SSH,
+# nunca servidor RSA exposto). Aceitação registrada no relatório da OND-06 (docs/desenvolvimento/ond06-verificacao.md).
+ignore = [
+    { id = "RUSTSEC-2023-0071", reason = "aceito na OND-06: sem correção no upstream; so russh (cliente SSH do AGENT)" },
+]
+
+[licenses]
+# Permissivas observadas no Cargo.lock em 13/11/2026 (`cargo deny list`). Copyleft forte fora; `r-efi` é
+# "MIT OR Apache-2.0 OR LGPL-2.1-or-later" e o cargo-deny escolhe a permissiva.
+allow = [
+    "0BSD",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-1-Clause",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "CC0-1.0",
+    "CDLA-Permissive-2.0",
+    "ISC",
+    "MIT",
+    "MIT-0",
+    "Unicode-3.0",
+    "Unlicense",
+    "Zlib",
+    "LicenseRef-Tarantula-Proprietary",
+]
+confidence-threshold = 0.9
+
+# Os 6 pacotes do projeto declaram `license = "UNLICENSED"` (licença do produto ainda a definir, AGENTS.md), que não é
+# SPDX: o cargo-deny os trataria como "sem licença". Esclarecimento explícito, só para eles.
+
+[[licenses.clarify]]
+crate = "tarantula-agent"
+expression = "LicenseRef-Tarantula-Proprietary"
+license-files = []
+
+[[licenses.clarify]]
+crate = "tarantula-api-client"
+expression = "LicenseRef-Tarantula-Proprietary"
+license-files = []
+
+[[licenses.clarify]]
+crate = "tarantula-cli"
+expression = "LicenseRef-Tarantula-Proprietary"
+license-files = []
+
+[[licenses.clarify]]
+crate = "tarantula-contracts"
+expression = "LicenseRef-Tarantula-Proprietary"
+license-files = []
+
+[[licenses.clarify]]
+crate = "tarantula-device-model"
+expression = "LicenseRef-Tarantula-Proprietary"
+license-files = []
+
+[[licenses.clarify]]
+crate = "tarantula-server"
+expression = "LicenseRef-Tarantula-Proprietary"
+license-files = []
+
+[bans]
+multiple-versions = "warn"
+# Dependências por caminho dentro do workspace aparecem como curinga ("*") nos crates considerados públicos.
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
