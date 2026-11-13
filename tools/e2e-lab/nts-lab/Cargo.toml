@@ -1,0 +1,18 @@
+# Ferramenta do laboratório E2E (trilha E2ELAB): servidor NTS-KE + NTP autenticado (RFC 8915) MÍNIMO, só para o AGENT
+# real ter hora confiável dentro da rede interna do laboratório (o produto só aceita NTS; ver docs/desenvolvimento/agent-tempo.md).
+# NÃO é produto: fora do workspace, não é entregue, nunca fala com rede externa. Cargo.lock é copiado do workspace raiz.
+[package]
+name = "tarantula-lab-nts"
+version = "0.0.0"
+edition = "2024"
+license = "UNLICENSED"
+publish = false
+
+[workspace]
+
+[dependencies]
+aes-siv = "=0.7.0"
+rand = "=0.8.8"
+rustls = { version = "=0.23.46", default-features = false, features = ["ring", "std", "tls12"] }
+tokio = { version = "=1.53.3", features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
+tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
