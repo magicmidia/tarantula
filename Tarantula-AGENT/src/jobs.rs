@@ -91,10 +91,9 @@ mod terminal_tests;
 
 pub use discovery::{LocalRun, local_runs};
 
-/// Protocol minor that carries jobs. The AGENT announces THIS minor (not 1.5) until 05-T3, T4, T5 and T8 are all
-/// integrated and the OND-05 closure raises it (05-T0): the SERVER reads the negotiated minor as "this AGENT
-/// runs every kind and the terminal of 1.5", so announcing it earlier would hand a half-built AGENT work (and
-/// terminal frames, which drop the session) it cannot do.
+/// Protocol minor that introduced jobs: the floor from which a session runs them (an older SERVER negotiates it).
+/// The AGENT announces `LATEST_MINOR` (05-FIA: 05-T3, T4, T5 and T8 are integrated and wired): the SERVER reads
+/// the negotiated 1.5 as "this AGENT runs every kind and the terminal", which the supervisor makes true.
 pub const JOBS_MIN_MINOR: u32 = 4;
 const WIRE_PREFIX: &[u8] = b"TARANTULA_AGENT_COLLECTION_V1\n";
 /// The report of a `facts.collect` job (03-T14; the SERVER's `schedules::FACTS_PREFIX`).

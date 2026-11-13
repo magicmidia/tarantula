@@ -532,6 +532,13 @@ fn fixtures() -> Vec<(
             "independent",
         ),
         (
+            "TARANTULA_RECORDING_KEY",
+            Some("zz".into()),
+            "recording_key",
+            "bad_format",
+            "TARANTULA_RECORDING_KEY",
+        ),
+        (
             "TARANTULA_NATS_TOKEN_FILE",
             Some("whatever".into()),
             "messaging_nats",
@@ -695,6 +702,7 @@ fn the_json_of_config_check_is_stable() {
             "totp_key",
             "credential_key",
             "package_signing_key",
+            "recording_key",
             "password_blocklist",
             "server_bind",
             "messaging_nats",

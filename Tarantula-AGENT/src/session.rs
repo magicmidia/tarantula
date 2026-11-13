@@ -40,8 +40,10 @@ const PROTOCOL_MAJOR: u32 = 1;
 /// 1.3: recebe o pacote de operacao assinado, um quadro por organizacao logo apos `SessionAccepted`, e
 /// o confirma (02-T13).
 const PROTOCOL_MINOR: u32 = 3;
-/// 1.4: executa jobs de coleta (03-T13); so anunciada por quem tem o executor ligado.
-const PROTOCOL_MINOR_WITH_JOBS: u32 = JOBS_MIN_MINOR;
+/// 1.4: executa jobs de coleta (03-T13); 1.5 (05-T0): descoberta, verificador de portas, vizinhos e terminal. So
+/// anunciada por quem tem o executor ligado (jobs + pacote assinado), e entao com o terminal ligado junto
+/// (`supervisor`): quem anuncia a 1.5 recebe `Terminal*` do SERVER e tem de atende-los (05-FIA).
+const PROTOCOL_MINOR_WITH_JOBS: u32 = tarantula_contracts::job_kind::LATEST_MINOR;
 /// O que a sincronizacao anuncia quando o AGENT NAO esta configurado para verificar pacotes: o
 /// SERVER segue entregando as agendas sem selo (1.2).
 const PROTOCOL_MINOR_WITHOUT_PACKAGES: u32 = 2;

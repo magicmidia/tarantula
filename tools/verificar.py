@@ -75,8 +75,9 @@ NATS_VARS = {"TARANTULA_TEST_NATS_URL", "TARANTULA_TEST_NATS_CONTAINER"}
 LAB_VARS = {"TARANTULA_LAB_SIM_RUNTIME", "TARANTULA_LAB_SIM_DIR", "TARANTULA_TEST_REQUIRE_LAB", "TARANTULA_TEST_LAB_TELNET"}
 SNMP_VARS = {"TARANTULA_TEST_REQUIRE_SNMP", "TARANTULA_TEST_SNMP_", "TARANTULA_TEST_SNMP_TARGET"}
 # Suítes que, por desenho, precisam de um banco SEM administrador/material de recuperação (um por execução),
-# além das detectadas por BOOT/UPGRADE/ABORT (QUALIDADE.md, "Verificação determinística").
-ISOLATED_EXTRA = {"recovery_material"}
+# além das detectadas por BOOT/UPGRADE/ABORT (QUALIDADE.md, "Verificação determinística"). `terminal_boot` sobe o `serve` real e roda o ciclo de
+# retenção, que fecham/expurgam em TODO o banco (05-FIA): num banco compartilhado derrubariam a fixture de outra suíte.
+ISOLATED_EXTRA = {"recovery_material", "terminal_boot"}
 # Suítes que criam/removem papéis do cluster (`probe_*`) ou param o NATS compartilhado: nunca rodam ao mesmo
 # tempo em duas execuções (trava `exclusive`).
 EXCLUSIVE_VARS = {"TARANTULA_TEST_SUPERUSER_DATABASE_URL", "TARANTULA_TEST_NATS_CONTAINER"}
