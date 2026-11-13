@@ -708,6 +708,9 @@ impl App {
                             lines.push(
                                 "ATENÇÃO: o valor abaixo é exibido UMA vez e não poderá ser lido de novo.".into(),
                             );
+                            lines.push(
+                                "Não grave este terminal agora: tmux capture-pane, log do PuTTY ou `script` guardam o valor.".into(),
+                            );
                         }
                         _ => lines.push(
                             "O valor não pode ser exibido de novo (resposta repetida de uma emissão anterior)."
@@ -1477,6 +1480,10 @@ impl App {
             form.notes.push(
                 "A correção será APLICADA ao equipamento: confira ativo, ação, origem e versão (DEC-019).".into(),
             );
+            // A prévia vem do SERVER (a correção lida agora), ANTES do TOTP e da palavra: a pessoa autoriza o que viu.
+            if let Some(change) = &prefill {
+                form.notes.extend(self.change_preview(change));
+            }
         }
         if cmd.flags & TOTP != 0 {
             form.add_totp();
@@ -1489,6 +1496,34 @@ impl App {
         }
         self.overlay = Overlay::Form(Box::new(form));
         None
+    }
+
+    /// O resumo da correcao que sera aplicada (ativo, organizacao, acao, origem, estado, versao, impacto): so o que o
+    /// SERVER devolveu, sem os passos e eventos (cabem em 80x24 ao lado dos campos).
+    fn change_preview(&self, change: &Value) -> Vec<String> {
+        let mut shown = Map::new();
+        for key in [
+            "asset_id",
+            "action_type",
+            "origin",
+            "state",
+            "row_version",
+            "steps_count",
+        ] {
+            if let Some(value) = change.get(key) {
+                shown.insert(key.to_owned(), value.clone());
+            }
+        }
+        let mut lines = vec!["Prévia do SERVER (releia antes de confirmar):".to_owned()];
+        if let Some(org) = &self.org {
+            lines.push(format!("organização: {}", org.name));
+        }
+        lines.extend(lines_of(&Shown::Result {
+            status: 200,
+            data: Value::Object(shown),
+            etag: None,
+        }));
+        lines
     }
 
     /// Abre uma leitura (`view`/`list`) como nova vista: os identificadores e filtros vieram do formulario.

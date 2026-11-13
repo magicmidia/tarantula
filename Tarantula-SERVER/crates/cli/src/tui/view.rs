@@ -677,17 +677,30 @@ fn draw_confirm(frame: &mut Frame<'_>, theme: Theme, area: Rect, confirm: &Confi
 fn draw_notice(frame: &mut Frame<'_>, theme: Theme, area: Rect, notice: &Notice) {
     let visible = area.height.saturating_sub(10).max(4) as usize;
     let mut lines: Vec<Line<'static>> = Vec::new();
-    for line in notice.lines.iter().skip(notice.scroll).take(visible) {
+    let after_warnings = 1.min(notice.lines.len().saturating_sub(1));
+    for (i, line) in notice
+        .lines
+        .iter()
+        .enumerate()
+        .skip(notice.scroll)
+        .take(visible)
+    {
         let line = safe(line);
-        lines.push(Line::from(Span::styled(
-            line.clone(),
-            theme.for_text(&line),
-        )));
-        if lines.len() == 1 && notice.secret.is_some() {
-            // O segredo emitido: aparece aqui UMA vez (a copia some quando o aviso fecha).
-            if let Some(secret) = &notice.secret {
+        let style = theme.for_text(&line);
+        for part in wrap(&line, area.width.saturating_sub(6) as usize) {
+            lines.push(Line::from(Span::styled(part, style)));
+        }
+        if i == after_warnings
+            && let Some(secret) = &notice.secret
+        {
+            // O segredo emitido: aparece aqui UMA vez (a copia some quando o aviso fecha). Em linha propria, sem prefixo,
+            // e partido na largura do quadro se for maior: nunca cortado na borda (um token cortado e um token perdido).
+            lines.push(Line::from(Span::styled("VALOR (UMA vez):", theme.bold())));
+            let width = area.width.saturating_sub(2).max(1) as usize;
+            let secret: Vec<char> = safe(secret).chars().collect();
+            for chunk in secret.chunks(width) {
                 lines.push(Line::from(Span::styled(
-                    format!("  VALOR: {}", safe(secret)),
+                    chunk.iter().collect::<String>(),
                     theme.bold(),
                 )));
             }

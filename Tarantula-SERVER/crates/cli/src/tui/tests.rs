@@ -1936,3 +1936,139 @@ async fn a_login_that_asks_for_a_new_password_says_so_and_a_normal_one_does_not(
         t.screen()
     );
 }
+
+// ---- changes confirm: a previa do SERVER antes do TOTP (TUI2, M2) ----------------------------------------------------
+
+#[tokio::test]
+async fn confirming_a_change_shows_the_servers_preview_before_asking_for_the_totp_at_80x24() {
+    let mut t = changes(Box::new(|op, _| match op {
+        "listChanges" => Some(Ok(page(vec![json!({"id": "c-1"})], None))),
+        "getChange" => Some(Ok(doc(
+            json!({"id": "c-1", "digest": "d-1", "reason": "janela", "asset_id": "a-77",
+                   "action_type": "remediation", "origin": "approval", "state": "authorized",
+                   "row_version": 5, "steps_count": 3,
+                   "steps": [{"command": "PASSO-LONGO-DEMAIS"}], "events": [{"kind": "EVENTO"}]}),
+            "\"5\"",
+        ))),
+        _ => None,
+    }))
+    .await;
+    t.press(KeyCode::Enter).await;
+    pick_action(&mut t, "changes confirm").await;
+    let lines = t.lines();
+    assert_eq!(lines.len(), 24);
+    let text = lines.join("\n");
+    for shown in [
+        "Matriz",
+        "a-77",
+        "remediation",
+        "approval",
+        "authorized",
+        "steps_count: 3",
+        "row_version: 5",
+    ] {
+        assert!(text.contains(shown), "falta {shown:?} na prévia:\n{text}");
+    }
+    // A prévia vem antes do campo do TOTP e dos passos/eventos longos (que não cabem).
+    assert!(text.find("a-77") < text.find("Código TOTP"), "{text}");
+    assert!(
+        !text.contains("PASSO-LONGO") && !text.contains("EVENTO"),
+        "{text}"
+    );
+    assert!(t.mutations().is_empty());
+}
+
+// ---- segredo emitido nunca cortado em 80 colunas (TUI2, M3, B6) -------------------------------------------------------
+
+async fn issue_secret(op: &'static str, field: &'static str, token: String, screen: &str) -> T {
+    let mut t = T::open(
+        false,
+        Box::new(move |called, _| match called {
+            "listServiceAccounts" => {
+                Some(Ok(page(vec![json!({"id": "sa-1", "name": "ci"})], None)))
+            }
+            _ if called == op => Some(Ok(Out::Value(json!({"id": "x-1", field: token.clone()})))),
+            _ => None,
+        }),
+    )
+    .await;
+    let settings = super::registry::GROUPS
+        .iter()
+        .position(|(id, _)| *id == "settings")
+        .unwrap();
+    let position = super::registry::sections("settings")
+        .iter()
+        .position(|s| s.id == screen)
+        .unwrap();
+    let task = t.app.enter_group(settings, position);
+    drain(&mut t.app, &mut t.src, task, |_| {}).await;
+    let words = crate::tui::registry::cmd(op).unwrap().words;
+    pick_action(&mut t, words).await;
+    if crate::tui::registry::cmd(op).unwrap().flags & crate::table::TOTP != 0 {
+        focus_field(&mut t, "Código TOTP").await;
+        t.chars("123456").await;
+    }
+    t.ctrl('s').await;
+    t
+}
+
+#[tokio::test]
+async fn an_issued_secret_is_never_cut_at_80_columns_and_warns_about_terminal_recording() {
+    let enrollment = format!("TARENR_{}", "ab01".repeat(16)); // 7 + 64 = 71
+    let service = format!("tsa_{}", "cd".repeat(36) + "e"); // 4 + 73 = 77
+    assert_eq!((enrollment.len(), service.len()), (71, 77));
+    for (op, field, token, screen) in [
+        (
+            "issueAgentEnrollmentGrant",
+            "enrollment_token",
+            enrollment,
+            "settings.agents",
+        ),
+        (
+            "issueServiceAccountToken",
+            "token",
+            service,
+            "settings.service-accounts",
+        ),
+    ] {
+        let t = issue_secret(op, field, token.clone(), screen).await;
+        assert_eq!((t.width, t.height), (80, 24));
+        let lines = t.lines();
+        assert!(
+            lines.iter().any(|l| l.contains(&token)),
+            "{op}: o valor inteiro cabe em uma linha de 80 colunas:\n{}",
+            lines.join("\n")
+        );
+        let text = lines.join("\n");
+        assert_eq!(text.matches("VALOR").count(), 1, "{text}");
+        assert!(text.contains("UMA vez"), "{text}");
+        assert!(
+            text.contains("tmux capture-pane") && text.contains("PuTTY"),
+            "o aviso de gravação do terminal falta:\n{text}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_secret_longer_than_the_frame_is_broken_into_lines_never_cut() {
+    let token = format!("tsa_{}", "x1".repeat(60)); // 124 > 78
+    let t = issue_secret(
+        "issueServiceAccountToken",
+        "token",
+        token.clone(),
+        "settings.service-accounts",
+    )
+    .await;
+    let lines = t.lines();
+    for part in [&token[..78], &token[78..]] {
+        assert!(
+            lines.iter().any(|l| l.contains(part)),
+            "falta o pedaço {part:?}:
+{}",
+            lines.join(
+                "
+"
+            )
+        );
+    }
+}
