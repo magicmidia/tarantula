@@ -214,6 +214,10 @@ fn the_configuration_fails_closed() {
     let write = |name: &str, content: &[u8]| {
         let path = dir.path().join(name);
         std::fs::write(&path, content).unwrap();
+        // Como o operador cria o arquivo do token: so do dono (o SERVER recusa leitura de grupo/outros em Unix).
+        #[cfg(unix)]
+        std::fs::set_permissions(&path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .unwrap();
         path.to_str().unwrap().to_owned()
     };
     let good = write("good", format!("{TOKEN}\r\n").as_bytes());

@@ -43,6 +43,10 @@ async fn run() -> Result<(), Box<dyn Error>> {
             let args: Vec<String> = env::args().skip(2).collect();
             process::exit(tarantula_server::backup::run(&args, &MIGRATOR).await)
         }
+        Some("maintenance") => {
+            let args: Vec<String> = env::args().skip(2).collect();
+            process::exit(tarantula_server::maintenance::run_command(&args).await)
+        }
         Some("bootstrap") => bootstrap().await,
         Some("recover-account") => recover_account().await,
         Some("recover-with-material") => recover_with_material().await,
@@ -62,7 +66,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         Some("serve") => serve().await,
         _ => {
             eprintln!(
-                "Usage: tarantula-server <migrate|doctor|config|backup|bootstrap|recover-account|recover-with-material|rotate-recovery-material|pki|models|collections|serve>"
+                "Usage: tarantula-server <migrate|doctor|config|backup|maintenance|bootstrap|recover-account|recover-with-material|rotate-recovery-material|pki|models|collections|serve>"
             );
             process::exit(2);
         }
@@ -499,6 +503,17 @@ async fn serve() -> Result<(), Box<dyn Error>> {
                 .map_err(|error| error.to_string())
         });
     }
+    // 07-T6: the emergency exit (`maintenance off`) is another process; the state in memory follows the database.
+    let (reload_pool, reload_stop) = (database.clone(), shutdown_tx.subscribe());
+    tasks.spawn(async move {
+        tarantula_server::maintenance::run_reload(
+            reload_pool,
+            tarantula_server::maintenance::RELOAD_EVERY,
+            reload_stop,
+        )
+        .await;
+        Ok(())
+    });
     // Backend of the configuration artifacts, shared by the retention scheduler and the policy
     // evaluation (04-T3); both exist only when the AGENT channel (and so the artifact key) is set up.
     let evaluation_backend = retention

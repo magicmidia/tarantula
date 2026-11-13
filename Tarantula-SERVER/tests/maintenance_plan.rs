@@ -87,7 +87,8 @@ fn the_plan_of_an_up_to_date_database_is_green_and_never_prints_the_credential()
     let (code, text, _) = plan(&["plan"], Some(&url));
     assert_eq!(code, 0);
     assert!(
-        text.contains("em dia") && text.contains("compatível com o esquema: sim"),
+        text.contains("em dia")
+            && text.contains("compatível com o esquema do banco (serve sem aplicar nada): sim"),
         "{text}"
     );
     // Banco inalcancavel: 4, `unknown` e nenhum texto da biblioteca (endereco do banco).

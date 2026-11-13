@@ -67,21 +67,24 @@ fn config_code(result: &Result<Config, ConfigError>) -> &'static str {
 
 #[derive(Default)]
 struct Tree {
+    /// Entradas visitadas (diretorios inclusive): o teto vale para elas, nao so para arquivos.
+    entries: u64,
     files: u64,
     bytes: u64,
     truncated: bool,
 }
 
-/// Conta arquivos e bytes sob `dir` sem seguir ligacao simbolica e sem guardar nome algum.
-fn walk(dir: &Path, depth: u32, tree: &mut Tree) {
+/// Conta arquivos e bytes sob `dir` sem seguir ligacao simbolica e sem guardar nome algum; para em `limit` entradas.
+fn walk(dir: &Path, depth: u32, tree: &mut Tree, limit: u64) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
-        if tree.files >= MAX_ENTRIES {
+        if tree.entries >= limit {
             tree.truncated = true;
             return;
         }
+        tree.entries += 1;
         let Ok(meta) = fs::symlink_metadata(entry.path()) else {
             continue;
         };
@@ -89,7 +92,7 @@ fn walk(dir: &Path, depth: u32, tree: &mut Tree) {
             if depth >= MAX_DEPTH {
                 tree.truncated = true;
             } else {
-                walk(&entry.path(), depth + 1, tree);
+                walk(&entry.path(), depth + 1, tree, limit);
             }
         } else if meta.is_file() {
             tree.files += 1;
@@ -104,7 +107,7 @@ fn state_section(state_dir: &Path, meter: &dyn SpaceMeter) -> Value {
     let space = meter.measure(state_dir).ok();
     let mut tree = Tree::default();
     if is_dir {
-        walk(state_dir, 0, &mut tree);
+        walk(state_dir, 0, &mut tree, MAX_ENTRIES);
     }
     let stores = fs::read_dir(state_dir.join("orgs"))
         .map(|entries| entries.flatten().count() as u64)
@@ -158,7 +161,9 @@ pub fn collect(
         "build": {
             "version": env!("CARGO_PKG_VERSION"),
             "protocol_major": 1,
-            "protocol_minor": tarantula_contracts::job_kind::LATEST_MINOR,
+            // O MAXIMO deste binario. O que a sessao anuncia depende da configuracao (sem chave de pacote 2, sem executor de
+            // jobs 3 ou 4) e o que ela negocia e o menor entre isso e o que o SERVER fala.
+            "protocol_minor_max": tarantula_contracts::job_kind::LATEST_MINOR,
             "os": std::env::consts::OS,
             "arch": std::env::consts::ARCH,
         },
@@ -171,18 +176,36 @@ pub fn collect(
     })
 }
 
-/// Grava o arquivo SEM sobrescrever (`create_new`: um relatorio antigo nunca e trocado em silencio) e, em Unix,
-/// com modo 0600.
+/// O temporario ao lado do destino: o relatorio so aparece em `path` inteiro (nunca arquivo parcial).
+pub fn partial_path(path: &Path) -> PathBuf {
+    let mut name = path.as_os_str().to_owned();
+    name.push(format!(".{}.partial", std::process::id()));
+    PathBuf::from(name)
+}
+
+/// Grava o arquivo SEM sobrescrever e SEM deixar arquivo parcial: escreve num temporario (`create_new`, 0600 em Unix),
+/// sincroniza e so entao o renomeia para o destino. shortcut: a checagem "o destino ja existe" e o rename nao sao atomicos
+/// (Unix e Windows substituem no rename); um criador concorrente do mesmo destino no intervalo vence, e para um comando de
+/// suporte que roda uma vez isso basta.
 pub fn write_report(path: &Path, report: &Value) -> io::Result<()> {
+    let mut text = serde_json::to_vec_pretty(report).map_err(io::Error::other)?;
+    text.push(b'\n');
+    if path.exists() {
+        return Err(io::ErrorKind::AlreadyExists.into());
+    }
+    let partial = partial_path(path);
     let mut options = fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(path)?;
-    let mut text = serde_json::to_vec_pretty(report).map_err(io::Error::other)?;
-    text.push(b'\n');
-    file.write_all(&text)?;
-    file.sync_all()
+    let result = options
+        .open(&partial)
+        .and_then(|mut file| file.write_all(&text).and_then(|()| file.sync_all()))
+        .and_then(|()| fs::rename(&partial, path));
+    if result.is_err() {
+        let _ = fs::remove_file(&partial);
+    }
+    result
 }
 
 /// O comando. Codigos de saida: 0 relatorio gravado com configuracao valida; 3 gravado, mas a configuracao e
@@ -225,6 +248,39 @@ mod tests {
         ] {
             assert!(parse_arguments(&args(bad)).is_none(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn the_report_appears_whole_and_leaves_nothing_behind() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("diag.json");
+        write_report(&path, &json!({"a": 1})).unwrap();
+        let names: Vec<_> = fs::read_dir(dir.path()).unwrap().flatten().collect();
+        assert_eq!(names.len(), 1, "so o relatorio, sem temporario: {names:?}");
+        // Um temporario do mesmo nome ja no lugar bloqueia a escrita e NADA aparece no destino (nunca arquivo parcial).
+        let other = dir.path().join("outro.json");
+        fs::write(partial_path(&other), b"resto de uma execucao anterior").unwrap();
+        assert!(write_report(&other, &json!({"b": 2})).is_err());
+        assert!(!other.exists(), "o destino so nasce completo");
+        // A recusa por destino existente nao deixa temporario.
+        assert!(write_report(&path, &json!({"a": 2})).is_err());
+        assert!(!partial_path(&path).exists());
+    }
+
+    #[test]
+    fn the_cap_counts_directories_too() {
+        let dir = tempfile::tempdir().unwrap();
+        for index in 0..200 {
+            fs::create_dir(dir.path().join(format!("d{index}"))).unwrap();
+        }
+        // So diretorios vazios: nenhum arquivo, mas o teto de entradas vale e o relatorio diz `truncated`.
+        let mut tree = Tree::default();
+        walk(dir.path(), 0, &mut tree, 50);
+        assert_eq!((tree.files, tree.truncated), (0, true));
+        // Controle positivo: abaixo do teto a travessia termina inteira.
+        let mut tree = Tree::default();
+        walk(dir.path(), 0, &mut tree, 1_000);
+        assert_eq!((tree.entries, tree.truncated), (200, false));
     }
 
     #[test]

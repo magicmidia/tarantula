@@ -9,7 +9,10 @@
 //! * **Plano de migração** (`tarantula-server migrate plan`, só leitura): o que um upgrade aplicaria e se o binário em uso
 //!   (por exemplo o antigo, num rollback) cabe no esquema do banco.
 
-use std::sync::RwLock;
+use std::sync::{
+    RwLock,
+    atomic::{AtomicU32, Ordering},
+};
 
 use axum::{
     Json, Router,
@@ -20,7 +23,7 @@ use axum::{
     routing::get,
 };
 use ring::digest::{SHA256, digest};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 use sqlx::PgPool;
 
 use crate::{
@@ -57,13 +60,31 @@ impl Snapshot {
 
 /// O estado de manutenção da instalação. Uma instalação, um estado: o processo único dono do relé do terminal (e do
 /// banco) o guarda aqui, e o HTTP e o canal de AGENTs o consultam sem tocar o banco.
-pub struct Maintenance(RwLock<Snapshot>);
+pub struct Maintenance {
+    state: RwLock<Snapshot>,
+    /// A versão menor EFETIVA que este SERVER negocia com um AGENT (a que a configuração permite: sem chave de pacote 2, sem
+    /// despacho 3), declarada pelo canal de AGENTs ao subir. É o teto do piso. Antes de o canal subir vale o máximo do binário.
+    server_minor: AtomicU32,
+}
 
 static INSTALLATION: Maintenance = Maintenance::new();
 
 impl Maintenance {
     pub const fn new() -> Self {
-        Self(RwLock::new(Snapshot::INITIAL))
+        Self {
+            state: RwLock::new(Snapshot::INITIAL),
+            server_minor: AtomicU32::new(crate::agents::PROTOCOL_MINOR),
+        }
+    }
+
+    /// A versão menor efetiva deste SERVER (o teto do piso de AGENT).
+    pub fn server_minor(&self) -> u32 {
+        self.server_minor.load(Ordering::Relaxed)
+    }
+
+    /// O canal de AGENTs declara, ao subir, o que a configuração dele realmente negocia.
+    pub fn set_server_minor(&self, minor: u32) {
+        self.server_minor.store(minor, Ordering::Relaxed);
     }
 
     /// O estado do processo (desligado, sem piso, até `load` ou uma mudança pela API).
@@ -73,7 +94,7 @@ impl Maintenance {
 
     pub fn snapshot(&self) -> Snapshot {
         *self
-            .0
+            .state
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
@@ -82,7 +103,7 @@ impl Maintenance {
     /// ordena, mas a confirmação em memória de uma pode chegar depois da da outra) nunca desfazem a mais nova.
     pub fn apply(&self, new: Snapshot) {
         let mut state = self
-            .0
+            .state
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         if new.revision >= state.revision {
@@ -186,7 +207,7 @@ struct StateRow {
     updated_by: Option<String>,
 }
 
-/// A resposta: a linha do banco mais o teto do piso (a versão menor mais nova que ESTE SERVER fala).
+/// A resposta: a linha do banco mais o teto do piso (a versão menor mais nova que ESTE SERVER, como configurado, negocia).
 #[derive(Serialize, Deserialize)]
 struct StateBody {
     #[serde(flatten)]
@@ -201,11 +222,21 @@ struct UpdateOutcome {
     state: StateRow,
 }
 
+/// Campo ausente = não muda; presente com `null` = `400` (um `null` explícito não é "deixe como está").
+fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(deserializer).map(Some)
+}
+
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Patch {
+    #[serde(default, deserialize_with = "present")]
     enabled: Option<bool>,
+    #[serde(default, deserialize_with = "present")]
     retry_after_seconds: Option<u32>,
+    #[serde(default, deserialize_with = "present")]
     min_agent_protocol_minor: Option<u32>,
 }
 
@@ -218,7 +249,8 @@ struct Change {
 }
 
 impl Change {
-    fn from_patch(patch: Patch) -> Result<Self, Problem> {
+    /// `ceiling`: a versão menor efetiva deste SERVER (o que ele realmente negocia), não a constante do binário.
+    fn from_patch(patch: Patch, ceiling: u32) -> Result<Self, Problem> {
         let mut errors = FieldErrors::default();
         let retry_after = errors.check(
             "retry_after_seconds",
@@ -237,7 +269,7 @@ impl Change {
             patch
                 .min_agent_protocol_minor
                 .map(|minor| {
-                    (minor <= crate::agents::PROTOCOL_MINOR)
+                    (minor <= ceiling)
                         .then_some(minor as i32)
                         .ok_or("above_server_protocol")
                 })
@@ -281,7 +313,7 @@ impl Change {
 fn body_of(state: StateRow) -> StateBody {
     StateBody {
         state,
-        server_protocol_minor: crate::agents::PROTOCOL_MINOR,
+        server_protocol_minor: Maintenance::installation().server_minor(),
     }
 }
 
@@ -346,10 +378,11 @@ async fn update_state(
     if !identity.global {
         return Err(Problem::forbidden());
     }
-    let patch = json_body(patch)?;
+    // 428 (sem `If-Match`) antes de 400 (corpo ou chave ruins), como os outros recursos.
     let expected_revision = if_match_revision(&headers)?;
+    let patch = json_body(patch)?;
     let key = idempotency_key(&headers)?;
-    let change = Change::from_patch(patch)?;
+    let change = Change::from_patch(patch, Maintenance::installation().server_minor())?;
     let token_hash = bearer_hash(&headers)?;
     let request_hash = digest(
         &SHA256,
@@ -533,7 +566,7 @@ fn plan_text(value: &serde_json::Value) -> String {
         }
     }
     text.push_str(&format!(
-        "Rollback para este binário compatível com o esquema: {}\n",
+        "Este binário é compatível com o esquema do banco (serve sem aplicar nada): {}\n",
         if value["rollback_compatible"].as_bool().unwrap_or(false) {
             "sim"
         } else {
@@ -580,6 +613,77 @@ pub async fn run_plan(migrator: &sqlx::migrate::Migrator, args: &[String]) -> i3
         return 1;
     }
     code
+}
+
+// ---------------------------------------------------------------------------------------------------------
+// A saída de emergência e a releitura
+// ---------------------------------------------------------------------------------------------------------
+
+/// `tarantula-server maintenance off`: o comando LOCAL que só DESLIGA a manutenção, para o Administrador global que não passa
+/// pelo portão (senha a trocar, recuperação de conta: o `POST /auth/password` continua bloqueado). Usa a credencial de
+/// manutenção do banco (a do `migrate`); a rotina (migração 0521) incrementa a revisão e audita `maintenance.disabled` com
+/// ator `console`. Saída: `0` desligada ou já desligada, `2` uso, `1` não foi possível (código fixo em stderr; a URL nunca).
+pub async fn run_command(args: &[String]) -> i32 {
+    if args != ["off"] {
+        eprintln!("Uso: tarantula-server maintenance off");
+        return 2;
+    }
+    let Some(url) = std::env::var("TARANTULA_MIGRATION_DATABASE_URL")
+        .ok()
+        .filter(|url| !url.is_empty())
+    else {
+        eprintln!("Falhou: migration_database_url_missing");
+        return 1;
+    };
+    let Ok(database) = sqlx::postgres::PgPoolOptions::new()
+        .max_connections(1)
+        .connect(&url)
+        .await
+    else {
+        eprintln!("Falhou: connection_failed");
+        return 1;
+    };
+    match sqlx::query_as::<_, (bool, i64)>(
+        "SELECT was_enabled, current_revision FROM tarantula.console_disable_maintenance()",
+    )
+    .fetch_one(&database)
+    .await
+    {
+        Ok((true, revision)) => println!(
+            "Manutenção desligada (revisão {revision}). Um SERVER em execução a relê em até {} s.",
+            RELOAD_EVERY.as_secs()
+        ),
+        Ok((false, revision)) => println!("A manutenção já estava desligada (revisão {revision})."),
+        Err(_) => {
+            eprintln!("Falhou: routine_failed (o banco está migrado até a 0521?)");
+            return 1;
+        }
+    }
+    0
+}
+
+/// De quanto em quanto tempo o SERVER relê o estado do banco (a saída de emergência é outro processo).
+pub const RELOAD_EVERY: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// Relê o estado até o desligamento. Falha de leitura mantém o estado em memória (nunca "sem manutenção" por não ter lido);
+/// `apply` só aceita revisão igual ou mais nova.
+pub async fn run_reload(
+    database: PgPool,
+    every: std::time::Duration,
+    mut shutdown: tokio::sync::watch::Receiver<bool>,
+) {
+    loop {
+        tokio::select! {
+            () = tokio::time::sleep(every) => {
+                let _ = load_into(Maintenance::installation(), &database).await;
+            }
+            changed = shutdown.changed() => {
+                if changed.is_err() || *shutdown.borrow() {
+                    return;
+                }
+            }
+        }
+    }
 }
 
 #[cfg(test)]

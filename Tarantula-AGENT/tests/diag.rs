@@ -110,6 +110,9 @@ fn the_report_has_the_numbers_and_none_of_the_identifiers() {
     // O que o suporte precisa esta la.
     assert_eq!(report["schema"], "tarantula.agent.diag/v1");
     assert_eq!(report["build"]["protocol_major"], 1);
+    // O minor do pacote e o MAXIMO do binario (o anunciado depende da configuracao): o rotulo nao finge ser o negociado.
+    assert!(report["build"]["protocol_minor_max"].as_u64().unwrap() >= 2);
+    assert!(report["build"].get("protocol_minor").is_none());
     assert!(report["build"]["version"].is_string() && report["build"]["os"].is_string());
     assert_eq!(report["config"]["valid"], true);
     assert_eq!(report["settings"]["organizations"], 2);

@@ -1,4 +1,4 @@
-> Parte do roteiro da OND-07 ([roadmap 3.7](../../superpowers/plans/2026-10-22-roadmap-produto-completo.md)). Um arquivo por tarefa. **Implementado (07-T7, 13/11/2026; ver "Implementação" ao fim). Revisão do Sênior (autenticação do `/metrics`, ausência de segredo no pacote): ainda não feita.**
+> Parte do roteiro da OND-07 ([roadmap 3.7](../../superpowers/plans/2026-10-22-roadmap-produto-completo.md)). Um arquivo por tarefa. **Implementado (07-T7, 13/11/2026; ver "Implementação" ao fim). Revisão do Sênior feita; correção OBS2 aplicada (D8, D9 e o rótulo do minor; ver "Revisão do Sênior" ao fim).**
 
 ## Observabilidade (07-T7)
 
@@ -14,6 +14,8 @@ Fontes: roadmap 3.7 (07-T7: "`/metrics`, logs correlacionados, pacote de diagnó
 | `TARANTULA_METRICS_BIND` (`IP:porta`, **só loopback**) e `TARANTULA_METRICS_TOKEN_FILE` | listener só com `GET /metrics`; o resto responde `404`/`405` vazio |
 | uma sem a outra, bind fora do loopback, bind ilegível, arquivo ausente/ilegível, token fora de 32–256 caracteres ASCII imprimíveis | **o SERVER não sobe** (falha fechada; mensagem fixa, nunca o endereço, o caminho nem o token) |
 
+**Arquivo do token (D8).** Lido com no máximo 1 KiB (`MAX_TOKEN_FILE_BYTES`: mais que isso é recusado sem ler o resto) e tem de ser um arquivo comum; em **Unix** com qualquer permissão de grupo ou de outros (`mode & 0o077`) o SERVER **não sobe** (`TARANTULA_METRICS_TOKEN_FILE must not be accessible by group or others (mode 0600)`). No **Windows** a ACL do arquivo é do operador e **não é conferida** (dívida declarada).
+
 Credencial: `Authorization: Bearer <token>`, **um** cabeçalho, comparado em tempo constante pelo SHA-256 (só o resumo fica em memória; o conteúdo lido do arquivo é `Zeroizing`). Sem token ou token errado: `401` + `WWW-Authenticate: Bearer`, **sem corpo**; cada recusa conta em `tarantula_metrics_scrape_denied_total`. Justificativa do desenho: porta e credencial próprias separam a leitura de métricas do poder administrativo (o token do `/metrics` não abre `/api/v1` e nenhum token da API abre o `/metrics`); loopback porque o SERVER inteiro só escuta em loopback e exige proxy TLS (o token trafegaria em claro fora disso); um coletor remoto passa pelo proxy TLS do operador ou por um agente local do coletor.
 
 **2. Baixa cardinalidade por construção.** Todo rótulo vem de lista fechada no código: `method` (GET, HEAD, POST, PUT, PATCH, DELETE, OPTIONS, `other`), `class` (`2xx`, `3xx`, `4xx`, `5xx`, `other`), `le` do histograma, `status` do barramento (`ok`, `degraded`, `unavailable`) e `version` do pacote. **Nunca** ativo, usuário, organização, AGENT, caminho, consulta, cabeçalho ou token. Teto explícito: `metrics::MAX_SERIES` (100); o conjunto atual é fixo (a contagem vem do teste, não deste texto). Famílias: `tarantula_build_info`, `tarantula_process_uptime_seconds`, `tarantula_http_requests_total`, `tarantula_http_requests_in_flight`, `tarantula_http_request_duration_seconds` (histograma por classe), `tarantula_messaging_status`, `tarantula_maintenance_mode` (acrescentada pela [07-T6](07-T6-manutencao-upgrade.md): 1 enquanto a escrita está bloqueada), `tarantula_metrics_scrape_denied_total`. Métricas por organização/ativo **não** entram (dívida 1).
@@ -26,12 +28,12 @@ Credencial: `Authorization: Bearer <token>`, **um** cabeçalho, comparado em tem
 
 | Seção | Conteúdo | Por que |
 |---|---|---|
-| `build` | versão, `protocol_major`/`protocol_minor` (o do binário), SO, arquitetura | suporte sabe a versão e o que ela negocia |
+| `build` | versão, `protocol_major`, `protocol_minor_max` (**o máximo do binário**, não o negociado: o que a sessão anuncia depende da configuração, ver [07-T6](07-T6-manutencao-upgrade.md) 2), SO, arquitetura | suporte sabe a versão e o teto do que ela fala |
 | `config` | `valid` e `detail_code` (`ok`, `file_rejected`, `syntax_error`, `invalid_value`) | por que não sobe, sem repetir o texto do erro |
 | `settings` | nº de organizações, intervalos, esquema do SERVER (`https`/`other`), `enroll_configured`, nº de chaves de pacote, porta NTS, limiares de disco | comportamento esperado |
-| `state_dir` | existe/é diretório, bytes totais e livres do volume, identidade e reserva presentes, nº de armazenamentos de organização, nº de arquivos e bytes (teto de 100 000 entradas e profundidade 8: acima disso `truncated: true`) | espaço (DEC-025) e crescimento do spool |
+| `state_dir` | existe/é diretório, bytes totais e livres do volume, identidade e reserva presentes, nº de armazenamentos de organização, nº de arquivos e bytes (teto de 100 000 **entradas, diretórios incluídos**, e profundidade 8: acima disso `truncated: true`) | espaço (DEC-025) e crescimento do spool |
 
-**Fora do pacote, por definição:** identificador do AGENT, identificador de organização, nome de máquina, endereço do SERVER, qualquer caminho ou nome de arquivo, chave (inclusive pública), token, certificado, conteúdo de evento, texto de erro de biblioteca. O arquivo nasce com `create_new` (**nunca** sobrescreve) e `0600` em Unix. Saída: `0` gravado; `3` gravado com configuração inválida; `1` não gravou; `2` uso (token como argumento não existe).
+**Fora do pacote, por definição:** identificador do AGENT, identificador de organização, nome de máquina, endereço do SERVER, qualquer caminho ou nome de arquivo, chave (inclusive pública), token, certificado, conteúdo de evento, texto de erro de biblioteca. O arquivo é escrito num **temporário** ao lado (`<destino>.<pid>.partial`, `create_new`, `0600` em Unix), sincronizado e só então renomeado: o destino nunca aparece parcial, e um destino que já existe **nunca** é sobrescrito (a checagem e o rename não são atômicos entre dois criadores concorrentes: declarado, `shortcut` no código). Saída: `0` gravado; `3` gravado com configuração inválida; `1` não gravou; `2` uso (token como argumento não existe).
 
 ### Implementação
 
@@ -68,3 +70,12 @@ Credencial: `Authorization: Bearer <token>`, **um** cabeçalho, comparado em tem
 5. **Limite do conteúdo do pacote do AGENT**: não traz contadores do spool (exigiria abrir o SQLite com a chave mestre) nem as últimas linhas de log (o AGENT só escreve em stderr; o anel do `LogHub` é em memória do processo). Se o suporte precisar disso, é uma segunda versão do esquema (`diag/v2`) e decisão sobre o que sai.
 6. Outras saídas do SERVER continuam texto livre em `eprintln!` (mensagens de subida); só a requisição HTTP tem linha JSON correlacionada.
 7. `tests/contract.rs`: uma exceção de uma linha para `metrics.rs` (como a de `agent_enroll_http.rs`), porque o leitor de rotas varre todo `src/`.
+
+### Revisão do Sênior (correção OBS2, 13/11/2026)
+
+A revisão cobriu 07-T6 e 07-T7 juntas; a tabela completa (A1 a A4, D1 a D9, mutações e o que não foi provado) está em [07-T6](07-T6-manutencao-upgrade.md), "Revisão do Sênior". O que tocou **esta** tarefa:
+
+- **D8 (`/metrics`)**: o arquivo do token é lido com no máximo 1 KiB (`MAX_TOKEN_FILE_BYTES`) e tem de ser arquivo comum; em Unix, qualquer bit de grupo ou outros (`mode_too_open`: `mode & 0o077`) impede a subida (`TokenFileMode`, mensagem fixa). Teste: `metrics::tests::a_token_file_open_to_group_or_others_is_refused_and_the_read_is_bounded` (o predicado em todas as plataformas, com controle positivo do token certo do dono; arquivo de 4 KiB e diretório recusados; o caso Unix sob `cfg(unix)`, **não executado aqui**: só Windows). Os testes que escrevem o token (`tests/metrics.rs`, unidades) o criam `0600` em Unix. Mutação O5 (predicado sempre falso): morta. Windows: ACL não conferida (dívida).
+- **D9 (diag do AGENT)**: o relatório é escrito num temporário `<destino>.<pid>.partial` (`create_new`, `0600` em Unix), sincronizado e renomeado (nunca parcial no destino; destino existente continua recusado, sem deixar temporário). O teto de 100 000 entradas conta **diretórios também** (`Tree::entries`). Testes: `diag::tests::the_report_appears_whole_and_leaves_nothing_behind` (um temporário do mesmo nome já no lugar bloqueia a escrita e nada nasce no destino) e `the_cap_counts_directories_too` (200 diretórios vazios, teto 50: `truncated`; controle positivo com teto 1 000). Mutação O6: morta.
+- **Rótulo do minor**: o diag trazia `build.protocol_minor` (o máximo do binário) como se fosse o negociado; agora é `build.protocol_minor_max` e o contrato diz que o anunciado depende da configuração (07-T6, 2). `tests/diag.rs` confere o campo novo e a ausência do antigo.
+- **Dívidas mantidas**: log síncrono sob carga; ACL do diag e do arquivo do token no Windows; métricas por domínio.

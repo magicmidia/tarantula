@@ -156,6 +156,8 @@ pub struct EnrollState {
     authority: Arc<PkiAuthority>,
     limiter: Arc<RateLimiter>,
     clock: Clock,
+    /// 07-T6: o estado de manutenção da instalação (um teste usa o seu).
+    maintenance: &'static crate::maintenance::Maintenance,
 }
 
 impl EnrollState {
@@ -165,7 +167,16 @@ impl EnrollState {
             authority,
             limiter: Arc::new(RateLimiter::new(EnrollLimits::default(), Instant::now())),
             clock: Arc::new(crate::pki::cli::unix_now),
+            maintenance: crate::maintenance::Maintenance::installation(),
         }
+    }
+
+    pub fn with_maintenance(
+        mut self,
+        maintenance: &'static crate::maintenance::Maintenance,
+    ) -> Self {
+        self.maintenance = maintenance;
+        self
     }
 
     pub fn with_limits(mut self, limits: EnrollLimits) -> Self {
@@ -196,6 +207,12 @@ pub fn router(state: EnrollState) -> Router {
             post(enroll).layer(DefaultBodyLimit::max(MAX_BODY_BYTES)),
         )
         .layer(middleware::from_fn_with_state(state.clone(), rate_limit))
+        // 07-T6: in maintenance the enrollment (a write: it consumes the grant and issues a certificate) answers 503 before
+        // anything below runs, the grant included. The AGENT floor does not apply here: no protocol minor is negotiated yet.
+        .layer(middleware::from_fn_with_state(
+            state.clone(),
+            maintenance_gate,
+        ))
         .layer(middleware::map_response(no_store))
         .with_state(state)
 }
@@ -205,6 +222,14 @@ async fn no_store(mut response: Response) -> Response {
     headers.insert(CACHE_CONTROL, HeaderValue::from_static("no-store"));
     headers.insert(CONNECTION, HeaderValue::from_static("close"));
     response
+}
+
+async fn maintenance_gate(
+    State(state): State<EnrollState>,
+    request: Request,
+    next: Next,
+) -> Response {
+    crate::maintenance::gate_with(state.maintenance, request, next).await
 }
 
 async fn rate_limit(State(state): State<EnrollState>, request: Request, next: Next) -> Response {

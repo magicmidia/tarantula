@@ -50,6 +50,8 @@ const BUCKET_LABELS: [&str; 7] = ["0.005", "0.025", "0.1", "0.5", "2.5", "10", "
 
 const MIN_TOKEN_BYTES: usize = 32;
 const MAX_TOKEN_BYTES: usize = 256;
+/// O arquivo do token: o token mais uma quebra de linha, com folga; nada além disso é lido.
+const MAX_TOKEN_FILE_BYTES: u64 = 1024;
 
 fn method_index(method: &Method) -> usize {
     METHODS
@@ -411,6 +413,8 @@ pub enum MetricsConfigError {
     BindInvalid,
     BindNotLoopback,
     TokenFile,
+    /// Unix: o arquivo é legível por grupo ou outros (o token precisa ser só do dono).
+    TokenFileMode,
     TokenWeak,
 }
 
@@ -426,6 +430,9 @@ impl std::fmt::Display for MetricsConfigError {
                 "TARANTULA_METRICS_BIND must be a loopback address; expose the metrics through a TLS reverse proxy"
             }
             Self::TokenFile => "TARANTULA_METRICS_TOKEN_FILE must name a readable file",
+            Self::TokenFileMode => {
+                "TARANTULA_METRICS_TOKEN_FILE must not be accessible by group or others (mode 0600)"
+            }
             Self::TokenWeak => {
                 "TARANTULA_METRICS_TOKEN_FILE must hold a token of 32 to 256 printable ASCII characters"
             }
@@ -495,8 +502,7 @@ impl MetricsConfig {
         if !bind.ip().is_loopback() {
             return Err(MetricsConfigError::BindNotLoopback);
         }
-        let bytes =
-            Zeroizing::new(std::fs::read(&file).map_err(|_| MetricsConfigError::TokenFile)?);
+        let bytes = read_token_file(&file)?;
         let text = std::str::from_utf8(&bytes).map_err(|_| MetricsConfigError::TokenWeak)?;
         let token = text.trim_end_matches(['\r', '\n']);
         Ok(Some(Self {
@@ -504,6 +510,37 @@ impl MetricsConfig {
             auth: ScrapeAuth::from_token(token)?,
         }))
     }
+}
+
+/// Qualquer permissão de grupo ou de outros torna o token legível por quem não é o dono (Unix; no Windows a ACL do arquivo
+/// é do operador e não é conferida aqui: dívida declarada).
+#[cfg_attr(not(unix), allow(dead_code))]
+fn mode_too_open(mode: u32) -> bool {
+    mode & 0o077 != 0
+}
+
+/// Abre o arquivo do token, recusa o que outros usuários leem (Unix) e lê no máximo `MAX_TOKEN_FILE_BYTES`.
+fn read_token_file(path: &str) -> Result<Zeroizing<Vec<u8>>, MetricsConfigError> {
+    use std::io::Read as _;
+    let file = std::fs::File::open(path).map_err(|_| MetricsConfigError::TokenFile)?;
+    let metadata = file.metadata().map_err(|_| MetricsConfigError::TokenFile)?;
+    if !metadata.is_file() {
+        return Err(MetricsConfigError::TokenFile);
+    }
+    #[cfg(unix)]
+    if mode_too_open(std::os::unix::fs::PermissionsExt::mode(
+        &metadata.permissions(),
+    )) {
+        return Err(MetricsConfigError::TokenFileMode);
+    }
+    let mut bytes = Zeroizing::new(Vec::new());
+    file.take(MAX_TOKEN_FILE_BYTES + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| MetricsConfigError::TokenFile)?;
+    if u64::try_from(bytes.len()).map_or(true, |read| read > MAX_TOKEN_FILE_BYTES) {
+        return Err(MetricsConfigError::TokenWeak);
+    }
+    Ok(bytes)
 }
 
 #[derive(Clone)]
@@ -576,6 +613,54 @@ async fn scrape(State(state): State<ScrapeState>, headers: HeaderMap) -> Respons
 mod tests {
     use super::*;
 
+    /// O arquivo do token como o operador o cria: só do dono (0600 em Unix).
+    fn write_token(path: &std::path::Path, content: &str) {
+        std::fs::write(path, content).expect("token");
+        #[cfg(unix)]
+        std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(0o600))
+            .expect("mode");
+    }
+
+    #[test]
+    fn a_token_file_open_to_group_or_others_is_refused_and_the_read_is_bounded() {
+        // O predicado (todas as plataformas): qualquer bit de grupo ou de outros recusa; só o dono passa.
+        for open in [0o644, 0o640, 0o604, 0o660, 0o666, 0o770, 0o601] {
+            assert!(mode_too_open(open), "{open:o}");
+        }
+        for private in [0o600, 0o400, 0o700] {
+            assert!(!mode_too_open(private), "{private:o}");
+        }
+        let dir = tempfile::tempdir().expect("dir");
+        let file = dir.path().join("token");
+        let path = file.to_str().expect("path").to_owned();
+        let config = |path: &str| {
+            let path = path.to_owned();
+            MetricsConfig::from_lookup(move |name| match name {
+                "TARANTULA_METRICS_BIND" => Some("127.0.0.1:9100".to_owned()),
+                "TARANTULA_METRICS_TOKEN_FILE" => Some(path.clone()),
+                _ => None,
+            })
+        };
+        // Controle positivo: o token certo, do dono, passa.
+        write_token(&file, &"t".repeat(40));
+        assert!(config(&path).is_ok());
+        // Um arquivo grande demais é recusado sem ser lido inteiro; um diretório não é um token.
+        write_token(&file, &"t".repeat(4096));
+        assert_eq!(config(&path).err(), Some(MetricsConfigError::TokenWeak));
+        assert_eq!(
+            config(dir.path().to_str().expect("dir")).err(),
+            Some(MetricsConfigError::TokenFile)
+        );
+        // Unix: o mesmo token com leitura para o grupo é recusado.
+        #[cfg(unix)]
+        {
+            write_token(&file, &"t".repeat(40));
+            std::fs::set_permissions(&file, std::os::unix::fs::PermissionsExt::from_mode(0o640))
+                .expect("mode");
+            assert_eq!(config(&path).err(), Some(MetricsConfigError::TokenFileMode));
+        }
+    }
+
     #[test]
     fn request_id_accepts_only_a_single_well_formed_value() {
         let ok = |text: &str| valid_request_id(text);
@@ -592,7 +677,7 @@ mod tests {
     fn config_is_absent_incomplete_or_valid() {
         let dir = tempfile::tempdir().expect("dir");
         let file = dir.path().join("token");
-        std::fs::write(&file, format!("{}\n", "t".repeat(40))).expect("token");
+        write_token(&file, &format!("{}\n", "t".repeat(40)));
         let path = file.to_str().expect("path").to_owned();
         let lookup = |bind: Option<&'static str>, token: Option<String>| {
             move |name: &str| match name {
@@ -625,7 +710,7 @@ mod tests {
     fn a_bind_that_is_not_loopback_is_refused() {
         let dir = tempfile::tempdir().expect("dir");
         let file = dir.path().join("token");
-        std::fs::write(&file, "t".repeat(40)).expect("token");
+        write_token(&file, &"t".repeat(40));
         let path = file.to_str().expect("path").to_owned();
         for bind in [
             "0.0.0.0:9100",
