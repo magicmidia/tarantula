@@ -1,0 +1,24 @@
+ Tarantula · org: Matriz (o) · ana · sino [3] · conexão: ok
+┌ Menu ────────────┐┌ Dispositivo ─────────────────────────────────────────────┐
+│  Visão geral     ││display_name: Core                                        │
+│* Dispositivos    ││hostname: sw-1                                            │
+│  Topologia       ││id: a-1                                                   │
+│  Conformidade    ││status: active [OK]                                       │
+│  Credenciais     ││revisão (ETag): "3"                                       │
+│  Agendamentos    ││                                                          │
+│  Ferramentas     ││                                                          │
+│  Alertas         ││                                                          │
+│  Configurações   ││                                                          │
+│                  ││                                                          │
+│                  ││                                                          │
+│                  ││                                                          │
+│                  ││                                                          │
+│                  ││                                                          │
+│                  ││                                                          │
+│                  ││                                                          │
+│                  ││                                                          │
+│                  ││                                                          │
+│                  ││                                                          │
+│                  ││                                                          │
+└──────────────────┘└──────────────────────────────────────────────────────────┘
+Enter abrir · a ações · n/p página · / filtro · r recarrega · ? ajuda

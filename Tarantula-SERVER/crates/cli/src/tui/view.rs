@@ -191,11 +191,7 @@ fn section_bar(app: &App, width: usize) -> Option<String> {
         })
         .collect::<Vec<_>>()
         .join("  ");
-    Some(fit(
-        &format!("{text}   ([ ] troca de seção)"),
-        width,
-        app.theme,
-    ))
+    Some(fit(&format!("{text}   ([ ] seções)"), width, app.theme))
 }
 
 fn draw_content(frame: &mut Frame<'_>, app: &App, area: Rect) {
@@ -567,10 +563,6 @@ fn draw_form(frame: &mut Frame<'_>, theme: Theme, area: Rect, form: &Form) {
             theme.bold(),
         )));
         lines.push(Line::from(format!("  base32: {}", secret.as_str())));
-        lines.push(Line::from(format!(
-            "  uri:    otpauth://totp/Tarantula?secret={}&issuer=Tarantula",
-            secret.as_str()
-        )));
     }
     if !lines.is_empty() {
         lines.push(Line::from(""));
@@ -582,8 +574,7 @@ fn draw_form(frame: &mut Frame<'_>, theme: Theme, area: Rect, form: &Form) {
         .max()
         .unwrap_or(8)
         .min(34);
-    let focus_line_base = lines.len();
-    let mut focus_line = focus_line_base;
+    let mut focus_line = lines.len();
     for (i, field) in form.fields.iter().enumerate() {
         if i == form.focus {
             focus_line = lines.len();
@@ -594,6 +585,23 @@ fn draw_form(frame: &mut Frame<'_>, theme: Theme, area: Rect, form: &Form) {
         lines.push(Line::from(""));
         lines.push(Line::from(Span::styled(safe(error), theme.error())));
     }
+    // Formulario maior que a tela: a janela acompanha o campo em foco (as ultimas linhas, com a revisao e o TOTP,
+    // continuam alcancaveis com Tab). O rodape (dicas) fica sempre.
+    let room = area.height.saturating_sub(6) as usize;
+    let mut scrolled = 0;
+    if lines.len() > room.max(6) {
+        let window = room.max(6) - 1;
+        scrolled = focus_line
+            .saturating_sub(window - 2)
+            .min(lines.len() - window);
+        lines = lines.split_off(scrolled);
+        lines.truncate(window);
+        lines.push(Line::from(Span::styled(
+            "(mais campos: Tab/Shift+Tab percorre)",
+            theme.dim(),
+        )));
+    }
+    let focus_line = focus_line - scrolled;
     lines.push(Line::from(""));
     let hint = if form.kind == super::forms::FormKind::Login {
         "Tab próximo · Enter/Ctrl+S entra · Esc fecha · Ctrl+C sai"
@@ -601,7 +609,6 @@ fn draw_form(frame: &mut Frame<'_>, theme: Theme, area: Rect, form: &Form) {
         "Tab próximo · Ctrl+S envia · Esc cancela (nada é enviado)"
     };
     lines.push(Line::from(Span::styled(hint, theme.dim())));
-    let height = lines.len();
     let inner = popup(frame, theme, area, &safe(&form.title), lines);
     // O cursor fica no campo em foco (texto digitado; nos mascarados, ao fim dos asteriscos).
     if let Some(field) = form.fields.get(form.focus)
@@ -609,7 +616,7 @@ fn draw_form(frame: &mut Frame<'_>, theme: Theme, area: Rect, form: &Form) {
     {
         let x = inner.x + 4 + label_width as u16 + 4 + field.input.cursor() as u16;
         let y = inner.y + focus_line as u16;
-        if y < inner.y + inner.height && x < inner.x + inner.width && height > 0 {
+        if y < inner.y + inner.height && x < inner.x + inner.width {
             frame.set_cursor_position(Position::new(x, y));
         }
     }
@@ -619,7 +626,7 @@ fn draw_confirm(frame: &mut Frame<'_>, theme: Theme, area: Rect, confirm: &Confi
     let mut lines: Vec<Line<'static>> = confirm.lines.iter().map(|l| Line::from(safe(l))).collect();
     lines.push(Line::from(""));
     lines.push(Line::from(Span::styled(
-        "Confirma? [s/N]  (só 's' confirma; qualquer outra tecla recusa e nada é enviado)",
+        "Confirma? [s/N]  só 's' confirma; qualquer outra tecla recusa",
         theme.bold(),
     )));
     popup(frame, theme, area, &safe(&confirm.title), lines);

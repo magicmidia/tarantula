@@ -1401,3 +1401,46 @@ fn a_task_is_never_produced_by_a_key_while_a_form_is_only_being_typed() {
     );
     let _ = Task::Logout;
 }
+
+/// O golden e um arquivo de texto (`golden/`): `TARANTULA_UPDATE_GOLDEN=1 cargo test` o regrava para revisao no diff.
+fn golden(name: &str, actual: &str) {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("src/tui/golden")
+        .join(name);
+    if std::env::var_os("TARANTULA_UPDATE_GOLDEN").is_some() {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, format!("{actual}\n")).unwrap();
+    }
+    let expected = std::fs::read_to_string(&path)
+        .unwrap_or_else(|_| panic!("falta {name}: rode com TARANTULA_UPDATE_GOLDEN=1"));
+    // O Git pode trocar o fim de linha do arquivo no Windows: comparamos so o texto.
+    assert_eq!(
+        actual.trim_end_matches('\n'),
+        expected.replace("\r\n", "\n").trim_end_matches('\n'),
+        "golden {name}"
+    );
+}
+
+#[tokio::test]
+async fn golden_of_the_devices_list_at_80x24_and_120x40() {
+    let mut t = devices(Box::new(|op, _| {
+        (op == "listOrganizationAssets").then(|| Ok(page(assets(2), Some("C1"))))
+    }))
+    .await;
+    golden("devices_list_80x24.txt", &t.screen());
+    t.width = 120;
+    t.height = 40;
+    golden("devices_list_120x40.txt", &t.screen());
+}
+
+#[tokio::test]
+async fn golden_of_an_error_a_confirmation_and_a_form() {
+    let mut t = devices(asset_handler()).await;
+    t.press(KeyCode::Enter).await;
+    golden("device_detail_80x24.txt", &t.screen());
+    pick_action(&mut t, "assets update").await;
+    golden("device_edit_form_80x24.txt", &t.screen());
+    t.press(KeyCode::Esc).await;
+    pick_action(&mut t, "assets delete").await;
+    golden("device_delete_confirm_80x24.txt", &t.screen());
+}
