@@ -4,10 +4,11 @@
 // iria ao equipamento) e nada toca a área de transferência. Controles positivos: sem os manipuladores o MESMO emulador responde (o teste sabe
 // ver uma resposta), e digitar uma tecla dispara o envio. A segunda camada (filtro de `input.ts`) é provada à parte, com respostas sintéticas.
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import test from 'node:test';
 import { createInputGate } from '../../resources/js/lib/terminal/input.ts';
-import { consumeHostileSequences, CONSUMED_CSI, CONSUMED_DCS, CONSUMED_OSC } from '../../resources/js/lib/terminal/sequences.ts';
+import { consumeHostileSequences, CONSUMED_CSI, CONSUMED_DCS, CONSUMED_OSC, stripMouseModes } from '../../resources/js/lib/terminal/sequences.ts';
 
 const { Terminal } = createRequire(import.meta.url)('@xterm/headless');
 
@@ -103,6 +104,55 @@ test('mouse e foco: ligar os modos não muda o emulador (controle: sem manipulad
 test('DECSET que não é de mouse passa (colagem entre aspas, cursor): só os modos de mouse/foco são consumidos', async () => {
   const { term } = harness();
   await feed(term, `${ESC}[?2004h`);
+  assert.equal(term.modes.bracketedPasteMode, true);
+  term.dispose();
+});
+
+// B5 (revisão do Sênior): `CSI ? 2004 ; 1000 h` não pode perder o modo de colagem por levar o mouse junto. O fluxo passa por `stripMouseModes`
+// antes de `term.write`; o manipulador continua como rede de proteção (consome o que o filtro não viu).
+const bytes = (text) => new TextEncoder().encode(text);
+const text = (data) => new TextDecoder().decode(data);
+
+test('B5: modos que não são de mouse, na mesma sequência de um modo de mouse, continuam valendo; os de mouse saem', async () => {
+  const { term, sent } = harness();
+  await feed(term, stripMouseModes(bytes(`${ESC}[?2004;1000;1006h`)));
+  assert.equal(term.modes.bracketedPasteMode, true, 'o modo de colagem foi ligado');
+  assert.equal(term.modes.mouseTrackingMode, 'none', 'o mouse não');
+  await feed(term, stripMouseModes(bytes(`${ESC}[?1004;2004l`)));
+  assert.equal(term.modes.bracketedPasteMode, false, 'desligar também separa: 2004 sai, 1004 (foco) é consumido');
+  assert.equal(term.modes.sendFocusMode, false);
+  assert.deepEqual(sent, []);
+  term.dispose();
+});
+
+test('B5: a sequência só de mouse some inteira, o texto ao redor e as outras sequências ficam como estão', () => {
+  assert.equal(text(stripMouseModes(bytes(`a${ESC}[?1000hb${ESC}[?1006;1015lc`))), 'abc');
+  assert.equal(text(stripMouseModes(bytes(`x${ESC}[?25;1000hy${ESC}[?1049hz`))), `x${ESC}[?25hy${ESC}[?1049hz`);
+  assert.equal(text(stripMouseModes(bytes(`${ESC}[?01000;9;2004h`))), `${ESC}[?2004h`, 'zeros à esquerda e o 9 contam como mouse');
+  const plain = bytes(`sem sequências ${ESC}[31mcor${ESC}[0m ${ESC}[?25h ${ESC}]0;t${BEL}`);
+  assert.equal(stripMouseModes(plain), plain, 'sem mouse devolve o MESMO pedaço (nada copiado)');
+});
+
+test('B5: sequência partida entre dois pedaços ou de forma estranha não passa: cai no manipulador, que consome inteira (lado seguro)', async () => {
+  const { term, sent } = harness();
+  for (const chunk of [`${ESC}[?10`, `00;25h`, `${ESC}[?1000`, `${ESC}[?1000:1h`, `${ESC}[?1000x`]) await feed(term, stripMouseModes(bytes(chunk)));
+  assert.equal(term.modes.mouseTrackingMode, 'none');
+  assert.deepEqual(sent, []);
+  term.dispose();
+});
+
+test('B5: o componente do emulador passa TODA saída por stripMouseModes antes de term.write (inclusive a que espera o emulador abrir)', () => {
+  const source = readFileSync(new URL('../../resources/js/Components/Terminal.vue', import.meta.url), 'utf8');
+  assert.match(source, /const data = stripMouseModes\(bytes\)/);
+  assert.match(source, /term\.write\(data, consumed\)/);
+  assert.match(source, /waiting\.push\(\[data, consumed\]\)/);
+  assert.doesNotMatch(source, /term\.write\(bytes, consumed\)/);
+});
+
+test('B5 controle: sem o filtro e sem o manipulador o mouse liga (o teste sabe ver o efeito)', async () => {
+  const { term } = harness({ guarded: false });
+  await feed(term, bytes(`${ESC}[?2004;1000h`));
+  assert.notEqual(term.modes.mouseTrackingMode, 'none');
   assert.equal(term.modes.bracketedPasteMode, true);
   term.dispose();
 });

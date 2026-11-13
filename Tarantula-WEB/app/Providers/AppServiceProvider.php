@@ -3,10 +3,12 @@
 namespace App\Providers;
 
 use App\Services\ServerApi;
+use App\Support\PageJson;
 use Illuminate\Cache\RateLimiting\Limit;
 use Illuminate\Foundation\Events\DiagnosingHealth;
 use Illuminate\Http\Middleware\TrustProxies;
 use Illuminate\Http\Request;
+use Illuminate\Support\Facades\Blade;
 use Illuminate\Support\Facades\Event;
 use Illuminate\Support\Facades\Log;
 use Illuminate\Support\Facades\RateLimiter;
@@ -32,6 +34,7 @@ class AppServiceProvider extends ServiceProvider
         TrustProxies::withHeaders(self::trustedProxyHeaders(config('services.tarantula.trusted_proxy_headers')));
         $this->requireHttpsInProduction();
         $this->loginRateLimiter();
+        Blade::directive('pageData', fn (): string => PageJson::markup());
     }
 
     /**

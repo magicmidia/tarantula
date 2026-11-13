@@ -5,7 +5,7 @@ import { FitAddon } from '@xterm/addon-fit';
 import '@xterm/xterm/css/xterm.css';
 import { createInputGate } from '../lib/terminal/input';
 import { withStyleNonce } from '../lib/terminal/nonce';
-import { consumeHostileSequences } from '../lib/terminal/sequences';
+import { consumeHostileSequences, stripMouseModes } from '../lib/terminal/sequences';
 
 // Emulador do terminal (05-T9): a SAÍDA do equipamento é dado hostil. Aqui só se desenha texto em um emulador (nunca HTML), com as
 // sequências que respondem ou agem fora do terminal consumidas (lib/terminal/sequences.ts), o que o emulador emite filtrado
@@ -93,8 +93,9 @@ onBeforeUnmount(() => {
 defineExpose({
   /** Escreve a saída; `consumed` é chamado quando o emulador TERMINOU de processar (só então o `ack` pode sair). */
   write(bytes: Uint8Array, consumed: () => void) {
-    if (term) term.write(bytes, consumed);
-    else waiting.push([bytes, consumed]);
+    const data = stripMouseModes(bytes); // modos de mouse/foco saem da sequência sem levar os outros modos junto (B5)
+    if (term) term.write(data, consumed);
+    else waiting.push([data, consumed]);
   },
   size(): { cols: number; rows: number } | null { return term ? { cols: term.cols, rows: term.rows } : null; },
   refit,

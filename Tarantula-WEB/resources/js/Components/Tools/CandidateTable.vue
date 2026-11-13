@@ -37,8 +37,8 @@ const ports = (c: Candidate) => (c.evidence?.ports?.length ? c.evidence.ports.jo
         <span role="cell" class="tool-desktop"><StatusPill :tone="candidateState(c.state).tone" :label="`${candidateState(c.state).icon} ${candidateState(c.state).label}`" />
           <span v-if="c.match_kind" class="tool-sub">por {{ matchText(c.match_kind) }}</span>
           <span v-if="c.identity_changed_at_unix_seconds" class="tool-sub tool-warnt">identidade mudou {{ ago(c.identity_changed_at_unix_seconds, now) }}</span></span>
-        <span role="cell"><strong class="ellipsis" :title="ident(c).name ?? undefined">{{ ident(c).name ?? 'sem nome SNMP' }}</strong><span class="tool-sub ellipsis" :title="ident(c).descr ?? undefined">{{ ident(c).descr ?? c.evidence?.via ?? '—' }}</span></span>
-        <span role="cell" class="tool-desktop"><span class="mono tool-sub">{{ c.evidence?.mac ?? '—' }}</span><span v-if="c.evidence?.mac || c.evidence?.oui_vendor" class="tool-sub">{{ c.evidence?.oui_vendor ?? '' }} <em>(não verificado)</em></span></span>
+        <span role="cell"><strong class="ellipsis o5-data" :title="ident(c).name ?? undefined">{{ ident(c).name ?? 'sem nome SNMP' }}</strong><span class="tool-sub ellipsis o5-data" :title="ident(c).descr ?? undefined">{{ ident(c).descr ?? c.evidence?.via ?? '—' }}</span></span>
+        <span role="cell" class="tool-desktop"><span class="mono tool-sub o5-data">{{ c.evidence?.mac ?? '—' }}</span><span v-if="c.evidence?.mac || c.evidence?.oui_vendor" class="tool-sub o5-data">{{ c.evidence?.oui_vendor ?? '' }} <em>(não verificado)</em></span></span>
         <span role="cell" class="tool-desktop mono tool-sub">{{ ports(c) }}<template v-if="c.evidence?.latency_ms != null"> · {{ c.evidence.latency_ms }} ms</template></span>
         <span role="cell" class="tool-actions">
           <button v-if="candidateActions(c, canTriage).create || candidateActions(c, canTriage).link" class="ui-btn ui-btn-primary tool-sm" type="button" @click="emit('register', c)">Registrar<span class="sr-only"> {{ c.ip }}</span></button>
@@ -51,7 +51,7 @@ const ports = (c: Candidate) => (c.evidence?.ports?.length ? c.evidence.ports.jo
         <summary>Evidência de {{ c.ip }} · visto {{ ago(c.last_seen_at_unix_seconds, now) }} · {{ c.seen_count }}×{{ c.site_id ? ` · ${siteNames[c.site_id] ?? c.site_id}` : '' }}</summary>
         <p v-if="c.state === 'ambiguous'" class="notice" data-tone="warn">Mais de um ativo pode corresponder ({{ c.matched_asset_ids.length }}): nada é vinculado automaticamente. Escolha o ativo e confirme ao registrar.</p>
         <dl class="tool-ev">
-          <div v-for="(row, i) in evidenceRows(c.evidence)" :key="i"><dt>{{ row.label }}<em v-if="row.unverified"> (não verificado)</em></dt><dd class="mono" :title="row.value">{{ row.value }}</dd></div>
+          <div v-for="(row, i) in evidenceRows(c.evidence)" :key="i"><dt>{{ row.label }}<em v-if="row.unverified"> (não verificado)</em></dt><dd class="mono o5-data" :title="row.value">{{ row.value }}</dd></div>
         </dl>
         <p v-if="!evidenceRows(c.evidence).length" class="tool-sub">Sem evidência além do endereço.</p>
       </details>

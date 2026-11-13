@@ -35,26 +35,44 @@ final class TerminalPanels
     }
 
     /**
-     * @return array{availability: array{state:string,data:?array<string,mixed>}, sessions: array{state:string,data:list<array<string,mixed>>,nextCursor:?string}}
+     * `readCredentials`: as credenciais de leitura declaradas (só quem tem `credential.manage` as lê; para os demais o SERVER responde 403 e a tela
+     * esconde o painel: é UX, a decisão continua do SERVER).
+     *
+     * @return array{availability: array{state:string,data:?array<string,mixed>}, sessions: array{state:string,data:list<array<string,mixed>>,nextCursor:?string}, readCredentials: array{state:string,data:list<array<string,mixed>>,revision:?int}}
      */
     public function props(?string $cursor): array
     {
         $asset = $this->orgBase.'/assets/'.rawurlencode($this->assetId);
         $query = ['asset' => $this->assetId, 'limit' => self::PAGE] + ($cursor === null ? [] : ['cursor' => $cursor]);
         try {
-            $done = $this->api->getMany($this->token, ['a' => $asset.'/terminal-availability', 's' => $this->orgBase.'/terminal-sessions?'.http_build_query($query)]);
+            $done = $this->api->getMany($this->token, ['a' => $asset.'/terminal-availability', 's' => $this->orgBase.'/terminal-sessions?'.http_build_query($query), 'c' => $asset.'/terminal-credentials']);
         } catch (\Throwable) {
             $done = [];
         }
         $availability = $done['a'] ?? null;
         $sessions = $done['s'] ?? null;
-        foreach ([$availability, $sessions] as $response) {
+        $credentials = $done['c'] ?? null;
+        foreach ([$availability, $sessions, $credentials] as $response) {
             if ($response instanceof Response && $response->unauthorized()) {
                 $this->unauthorized = true;
             }
         }
 
-        return ['availability' => $this->availability($availability), 'sessions' => $this->sessions($sessions)];
+        return ['availability' => $this->availability($availability), 'sessions' => $this->sessions($sessions), 'readCredentials' => $this->readCredentials($credentials)];
+    }
+
+    /** @return array{state:string,data:list<array<string,mixed>>,revision:?int} */
+    private function readCredentials(mixed $response): array
+    {
+        if (! $response instanceof Response) {
+            return ['state' => 'unavailable', 'data' => [], 'revision' => null];
+        }
+        if ($response->status() === 403 || $response->status() === 404) {
+            return ['state' => $response->status() === 403 ? 'forbidden' : 'not_found', 'data' => [], 'revision' => null];
+        }
+        $shaped = $response->successful() ? TerminalAdmin::credentials($response->json()) : null;
+
+        return $shaped === null ? ['state' => 'unavailable', 'data' => [], 'revision' => null] : ['state' => 'ready', 'data' => $shaped['credentials'], 'revision' => $shaped['revision']];
     }
 
     /** @return array{state:string,data:?array<string,mixed>} */

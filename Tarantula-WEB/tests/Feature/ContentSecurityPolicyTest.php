@@ -94,15 +94,39 @@ class ContentSecurityPolicyTest extends TestCase
         $this->assertStringContainsString('<script nonce="'.$header[1].'">', (string) $response->getContent());
     }
 
-    public function test_the_websocket_of_the_same_origin_is_listed_explicitly_with_the_scheme_of_the_page(): void
+    public function test_the_websocket_origin_comes_from_the_app_url_never_from_the_host_header_in_production(): void
     {
-        [, $http] = $this->csp('http://tarantula.example/login');
-        [, $https] = $this->csp('https://tarantula.example/login');
-        [, $port] = $this->csp('https://tarantula.example:8443/login');
+        $this->app['env'] = 'production';
+        config(['app.url' => 'https://tarantula.example:8443']);
 
-        $this->assertSame("'self' ws://tarantula.example", $http['connect-src']);
-        $this->assertSame("'self' wss://tarantula.example", $https['connect-src']);
-        $this->assertSame("'self' wss://tarantula.example:8443", $port['connect-src']);
+        foreach (['https://tarantula.example:8443/login', 'https://evil.example/login', 'http://other.example:9999/login'] as $uri) {
+            [, $d] = $this->csp($uri);
+            $this->assertSame("'self' wss://tarantula.example:8443", $d['connect-src'], "Host/origem da requisição não escolhe o WebSocket: $uri");
+        }
+        config(['app.url' => 'http://tarantula.example']);
+        [, $http] = $this->csp('https://evil.example/login');
+        $this->assertSame("'self' ws://tarantula.example", $http['connect-src'], 'o esquema também é o do APP_URL');
+    }
+
+    public function test_an_invalid_app_url_leaves_only_self_in_production_and_the_forged_host_is_ignored(): void
+    {
+        $this->app['env'] = 'production';
+        foreach (['', 'tarantula.example', 'javascript:alert(1)', 'https://user:pw@tarantula.example', 'https://tarantula.example; script-src *', 'ftp://tarantula.example'] as $bad) {
+            config(['app.url' => $bad]);
+            [, $d, $header] = $this->csp('https://evil.example/login');
+            $this->assertSame("'self'", $d['connect-src'], "APP_URL inválida: [$bad]");
+            $this->assertStringNotContainsString('evil.example', $header);
+        }
+    }
+
+    public function test_outside_production_the_request_host_is_also_listed_for_development(): void
+    {
+        config(['app.url' => 'http://localhost']);
+        [, $dev] = $this->csp('http://localhost:8000/login');
+
+        $this->assertSame("'self' ws://localhost ws://localhost:8000", $dev['connect-src']);
+        [, $same] = $this->csp('http://localhost/login');
+        $this->assertSame("'self' ws://localhost", $same['connect-src'], 'sem duplicar');
     }
 
     public function test_the_vite_dev_server_enters_only_when_the_hot_file_exists(): void
@@ -119,10 +143,16 @@ class ContentSecurityPolicyTest extends TestCase
             file_put_contents($hot, 'javascript:alert(1)');
             $this->assertStringNotContainsString('javascript', SecurityHeaders::policy($request, 'N'), 'URL que não é http(s) é ignorada');
 
+            // Em produção o arquivo nem é lido (B3): um `public/hot` esquecido no servidor não abre a política.
+            file_put_contents($hot, 'http://[::1]:5173');
+            $this->app['env'] = 'production';
+            $this->assertStringNotContainsString('5173', SecurityHeaders::policy($request, 'N'), 'produção ignora public/hot');
+            $this->app['env'] = 'testing';
+
             unlink($hot);
             $prod = SecurityHeaders::policy($request, 'N');
             $this->assertStringNotContainsString('5173', $prod);
-            $this->assertStringContainsString("connect-src 'self' ws://localhost:8000; object-src", $prod);
+            $this->assertStringContainsString("connect-src 'self' ws://localhost ws://localhost:8000; object-src", $prod);
         } finally {
             @unlink($hot);
         }

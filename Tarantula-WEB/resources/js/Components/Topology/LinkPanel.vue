@@ -64,8 +64,8 @@ const remove = () => act('topo-delete', 'DELETE', base.value, {}, 'Enlace manual
       <p v-if="link.stale" class="topo-hint">Obsoleto: a última observação é mais antiga que o limite de obsolescência da organização. É o SERVER quem decide isso; o enlace some do grafo com "ocultar obsoletos".</p>
       <p v-if="link.state === 'conflict'" class="notice" data-tone="warn" role="status">Há observações divergentes na mesma porta. Para encerrar o conflito, rejeite um dos enlaces; aceitar só confirma este até a próxima observação.</p>
       <dl class="topo-kv topo-kv-1">
-        <div><dt>Ponta A</dt><dd><button class="topo-textbtn mono" type="button" @click="emit('select-node', link.a.node_id)">{{ link.a.name ?? link.a.node_id }}</button> · <span class="mono">{{ link.a.port }}</span></dd></div>
-        <div><dt>Ponta B</dt><dd><button class="topo-textbtn mono" type="button" @click="emit('select-node', link.b.node_id)">{{ link.b.name ?? link.b.node_id }}</button> · <span class="mono">{{ link.b.port }}</span></dd></div>
+        <div><dt>Ponta A</dt><dd><button class="topo-textbtn mono o5-data" type="button" @click="emit('select-node', link.a.node_id)">{{ link.a.name ?? link.a.node_id }}</button> · <span class="mono o5-data">{{ link.a.port }}</span></dd></div>
+        <div><dt>Ponta B</dt><dd><button class="topo-textbtn mono o5-data" type="button" @click="emit('select-node', link.b.node_id)">{{ link.b.name ?? link.b.node_id }}</button> · <span class="mono o5-data">{{ link.b.port }}</span></dd></div>
         <div><dt>Origem</dt><dd>{{ sourceLabel(link.source) }}{{ link.protocol ? ` (${link.protocol.toUpperCase()})` : '' }}</dd></div>
         <div><dt>Confiança</dt><dd>{{ confidenceLabel(link.confidence) }}<span class="topo-sub"> {{ link.confidence === 'high' ? 'as duas pontas observadas pelas próprias coletas' : link.confidence === 'medium' ? 'uma ponta ou anúncio unilateral' : '' }}</span></dd></div>
         <div><dt>Observado por A</dt><dd class="mono">{{ ago(link.observed_by_a_unix_seconds, now) }}</dd></div>
@@ -82,7 +82,7 @@ const remove = () => act('topo-delete', 'DELETE', base.value, {}, 'Enlace manual
           <tbody>
             <tr v-for="(o, i) in link.observations" :key="i">
               <td class="mono">{{ ago(o.observed_at_unix_seconds, now) }}</td><td>{{ sourceLabel(o.source) }}<span v-if="!o.complete" class="topo-sub"> (parcial)</span></td>
-              <td class="mono ellipsis" :title="`${o.local_port} → ${o.remote_port}`">{{ o.local_port }} → {{ o.remote_port }}</td>
+              <td class="mono ellipsis o5-data" :title="`${o.local_port} → ${o.remote_port}`">{{ o.local_port }} → {{ o.remote_port }}</td>
             </tr>
           </tbody>
         </table>

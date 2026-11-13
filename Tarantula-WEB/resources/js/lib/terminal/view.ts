@@ -1,6 +1,8 @@
 // Texto e decisão de apresentação da aba Terminal (05-T9): o que a tela diz em cada estado. Quem decide é o SERVER; aqui só se traduz o
 // que ele respondeu (disponibilidade, recusa do pedido) em português, com vocabulário fechado: código desconhecido vira texto genérico.
 
+import type { ReadCredential } from './admin';
+
 export type AvailabilityData = { agentOnline: boolean; telnetAvailable: boolean; readAvailable: boolean; readReason: string | null };
 export type PanelRead = 'ready' | 'forbidden' | 'not_found' | 'unavailable';
 export type TerminalSessionRow = {
@@ -11,6 +13,8 @@ export type TerminalSessionRow = {
 export type TerminalProp = {
   availability: { state: PanelRead; data: AvailabilityData | null };
   sessions: { state: PanelRead; data: TerminalSessionRow[]; nextCursor: string | null };
+  /** As credenciais de leitura declaradas (só quem tem `credential.manage` as lê: para os demais o estado é `forbidden` e a tela esconde o painel). */
+  readCredentials: { state: PanelRead; data: ReadCredential[]; revision: number | null };
 };
 export type Ticket = {
   id: string; asset_id: string; mode: 'read'; transport: 'ssh' | 'telnet'; ticket: string | null; ws_path: string; subprotocol: string;

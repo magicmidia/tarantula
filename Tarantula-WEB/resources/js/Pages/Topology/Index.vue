@@ -209,7 +209,8 @@ const listRef = ref<HTMLElement | null>(null);
       <div v-else-if="state === 'ready' && graph" class="topo-grid">
         <div class="topo-main">
           <div v-if="layoutBusy" class="topo-canvas topo-skeleton" role="status"><span>Calculando o layout de {{ gnodes.length }} nós…</span></div>
-          <Graph v-else-if="mode !== 'list'" :nodes="gnodes" :links="graph.grouped ? [] : view.links" :positions="positions" :selected-node="selectedCluster ? `cluster:${selectedCluster}` : selectedNode" :selected-link="selectedLink"
+          <!-- O grafo fica montado (só escondido) enquanto o layout novo é calculado: desmontá-lo perderia a vista (zoom e posição) a cada atualização de 30 s (B7). -->
+          <Graph v-if="mode !== 'list'" v-show="!layoutBusy" :nodes="gnodes" :links="graph.grouped ? [] : view.links" :positions="positions" :fit-key="`${mode}|${paramsKey}`" :selected-node="selectedCluster ? `cluster:${selectedCluster}` : selectedNode" :selected-link="selectedLink"
             :matches="matches" :busy="layoutBusy" :count-text="countText" @select-node="pickNode" @select-link="pickLink" @clear="clear" />
           <div v-else ref="listRef"><GraphList :nodes="view.nodes" :links="graph.grouped ? [] : view.links" :clusters="clusters" :site-names="siteNames" :matches="matches" :search="search.trim() !== ''" :selected-node="selectedNode" :selected-link="selectedLink"
             @select-node="pickNode" @select-link="pickLink" @expand="doExpand" /></div>

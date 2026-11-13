@@ -44,10 +44,10 @@ const end = (e: { node_id: string; name: string | null; port: string }) => `${e.
           <thead><tr><th scope="col">Nome</th><th scope="col">Tipo</th><th scope="col">Site</th><th scope="col">Endereço de gestão</th><th scope="col">Enlaces</th><th scope="col"><span class="sr-only">Ação</span></th></tr></thead>
           <tbody>
             <tr v-for="n in shownNodes.slice(0, nodeLimit)" :key="n.id" :data-selected="n.id === selectedNode || undefined">
-              <th scope="row" class="mono ellipsis" :title="nodeLabel(n)">{{ nodeLabel(n) }}</th>
+              <th scope="row" class="mono ellipsis o5-data" :title="nodeLabel(n)">{{ nodeLabel(n) }}</th>
               <td>{{ n.kind === 'asset' ? 'Gerenciado' : 'Vizinho não gerenciado' }}</td>
               <td>{{ siteName(n.site_id) }}</td>
-              <td class="mono">{{ n.mgmt_address ?? '—' }}</td>
+              <td class="mono o5-data">{{ n.mgmt_address ?? '—' }}</td>
               <td class="mono">{{ degree.get(n.id) ?? 0 }}</td>
               <td><button class="ui-btn ui-btn-outline" type="button" :aria-pressed="n.id === selectedNode" @click="emit('select-node', n.id)">Detalhes<span class="sr-only"> de {{ nodeLabel(n) }}</span></button></td>
             </tr>
@@ -64,7 +64,7 @@ const end = (e: { node_id: string; name: string | null; port: string }) => `${e.
           <thead><tr><th scope="col">Pontas</th><th scope="col">Proveniência</th><th scope="col">Origem</th><th scope="col">Confiança</th><th scope="col">Visto</th><th scope="col"><span class="sr-only">Ação</span></th></tr></thead>
           <tbody>
             <tr v-for="l in links.slice(0, linkLimit)" :key="l.id" :data-selected="l.id === selectedLink || undefined">
-              <th scope="row"><span class="mono ellipsis topo-end" :title="end(l.a)">{{ end(l.a) }}</span> <span aria-hidden="true">↔</span><span class="sr-only"> ligado a </span> <span class="mono ellipsis topo-end" :title="end(l.b)">{{ end(l.b) }}</span></th>
+              <th scope="row"><span class="mono ellipsis topo-end o5-data" :title="end(l.a)">{{ end(l.a) }}</span> <span aria-hidden="true">↔</span><span class="sr-only"> ligado a </span> <span class="mono ellipsis topo-end o5-data" :title="end(l.b)">{{ end(l.b) }}</span></th>
               <td><LinkKind :link="l" /></td>
               <td>{{ sourceLabel(l.source) }}</td>
               <td>{{ confidenceLabel(l.confidence) }}</td>

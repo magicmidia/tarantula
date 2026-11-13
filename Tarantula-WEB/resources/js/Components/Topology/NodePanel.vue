@@ -75,8 +75,8 @@ async function unbind() {
         <div class="topo-card-head">
           <span class="topo-badge" aria-hidden="true"><svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" stroke-linejoin="round"><path :d="unmanaged ? 'M12 3a9 9 0 100 18 9 9 0 000-18zM9.5 9.5a2.5 2.5 0 114 2c-.9.6-1.5 1-1.5 2M12 17h.01' : 'M3 4h18v7H3zM3 13h18v7H3z'" /></svg></span>
           <div class="topo-card-id">
-            <h2 id="topo-node-title" class="topo-name" :title="nodeLabel(node)">{{ nodeLabel(node) }}</h2>
-            <div v-if="node.mgmt_address" class="topo-sub mono">{{ node.mgmt_address }}</div>
+            <h2 id="topo-node-title" class="topo-name o5-data" :title="nodeLabel(node)">{{ nodeLabel(node) }}</h2>
+            <div v-if="node.mgmt_address" class="topo-sub mono o5-data">{{ node.mgmt_address }}</div>
           </div>
         </div>
         <div class="topo-pills">
@@ -86,7 +86,7 @@ async function unbind() {
         <dl class="topo-kv">
           <div><dt>Último visto</dt><dd class="mono">{{ ago(node.last_seen_at_unix_seconds, now) }}</dd></div>
           <div><dt>Enlaces</dt><dd class="mono">{{ mine.length }}</dd></div>
-          <div v-if="node.chassis_id"><dt>Chassi</dt><dd class="mono">{{ node.chassis_id }}</dd></div>
+          <div v-if="node.chassis_id"><dt>Chassi</dt><dd class="mono o5-data">{{ node.chassis_id }}</dd></div>
           <div v-if="bound"><dt>Vinculado por</dt><dd>{{ node.bound_by === 'manual' ? 'decisão manual' : node.bound_by === 'evidence' ? 'evidência' : (node.bound_by ?? '—') }}</dd></div>
         </dl>
         <div class="topo-actions">
@@ -130,8 +130,8 @@ async function unbind() {
           <li v-for="l in mine" :key="l.id">
             <button class="topo-linkrow" type="button" :aria-pressed="l.id === selectedLink" @click="emit('select-link', l.id)">
               <span class="topo-linkrow-main">
-                <span class="mono ellipsis" :title="other(l).end.name ?? names.get(other(l).end.node_id) ?? other(l).end.node_id">{{ other(l).end.name ?? names.get(other(l).end.node_id) ?? other(l).end.node_id }}</span>
-                <span class="topo-sub"><span class="mono">{{ other(l).own.port }}</span> ↔ <span class="mono">{{ other(l).end.port }}</span> · {{ sourceLabel(l.source) }} · confiança {{ confidenceLabel(l.confidence).toLowerCase() }}</span>
+                <span class="mono ellipsis o5-data" :title="other(l).end.name ?? names.get(other(l).end.node_id) ?? other(l).end.node_id">{{ other(l).end.name ?? names.get(other(l).end.node_id) ?? other(l).end.node_id }}</span>
+                <span class="topo-sub"><span class="mono o5-data">{{ other(l).own.port }}</span> ↔ <span class="mono o5-data">{{ other(l).end.port }}</span> · {{ sourceLabel(l.source) }} · confiança {{ confidenceLabel(l.confidence).toLowerCase() }}</span>
               </span>
               <span class="topo-linkrow-side"><LinkKind :link="l" /><span class="topo-sub">visto {{ ago(l.last_observed_at_unix_seconds, now) }}</span></span>
             </button>

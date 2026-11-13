@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import OperationConfirm from './OperationConfirm.vue';
 import PanelState from './PanelState.vue';
+import TerminalReadCredentials from './TerminalReadCredentials.vue';
 import TerminalSessionList from './TerminalSessionList.vue';
 import FieldError from '../FieldError.vue';
 import StatusPill from '../StatusPill.vue';
@@ -8,6 +9,7 @@ import { computed, defineAsyncComponent, onBeforeUnmount, ref, watch } from 'vue
 import { router } from '@inertiajs/vue3';
 import { callJson } from '../../lib/json';
 import { preparePaste, sendPaste, type PreparedPaste } from '../../lib/terminal/paste';
+import { OpenGuard, settleTicket, shouldCloseOnServer } from '../../lib/terminal/lifecycle';
 import { isRefusal, socketUrl, TerminalSession, type Ending, type Ready } from '../../lib/terminal/session';
 import { clock, openFailureText, remainingAnnouncement, TRANSPORT_LABEL, unavailableView, type TerminalProp, type Ticket } from '../../lib/terminal/view';
 
@@ -42,8 +44,7 @@ watch(termRef, (emulator) => { if (emulator) for (const [bytes, consumed] of bac
 const now = ref(Date.now());
 
 let session: TerminalSession | null = null;
-let seq = 0; // pedido em curso (cancelar ou pedir de novo invalida o anterior)
-let unmounting = false;
+const guard = new OpenGuard(); // pedido em curso (cancelar, pedir de novo ou desmontar invalida o anterior)
 let openedAt = 0;
 let tick: number | undefined;
 let pasting: { cancel(): void } | null = null;
@@ -68,26 +69,26 @@ async function openTerminal() {
   ready.value = null;
   notice.value = null;
   pasteNote.value = null;
-  const mine = ++seq;
+  const mine = guard.begin();
   view.value = 'requesting';
   // A Idempotency-Key é NOVA a cada pedido: o SERVER não devolve o ticket numa repetição (`ticket: null`).
   const reply = await callJson<Ticket>('POST', `${base.value}/assets/${encodeURIComponent(props.assetId)}/terminal-sessions`, {
     reason: reason.value.trim(), transport: transport.value, idempotency_key: globalThis.crypto.randomUUID(),
   });
   if (!reply.ok) {
-    if (mine !== seq) return;
+    if (!guard.current(mine)) return;
     const text = openFailureText(reply);
     failure.value = { text: text.text, unavailable: text.unavailable };
     reasonError.value = text.field === 'reason' ? text.text : null;
     view.value = text.field === 'reason' ? 'form' : 'error';
     return;
   }
-  const data = reply.data;
-  if (mine !== seq) {
-    // Cancelou durante o pedido: a sessão criada (sem ticket usado) é encerrada, não deixada para expirar.
-    void closeOnServer(data.id);
-    return;
-  }
+  // Cancelou, pediu de novo ou SAIU DA ABA durante o pedido: nenhum WebSocket é criado e a sessão que o SERVER criou é encerrada, não deixada
+  // "pending" até expirar (M1/B2).
+  settleTicket(guard, mine, reply.data, connect, (id) => void closeOnServer(id));
+}
+
+function connect(data: Ticket) {
   const url = socketUrl(window.location, data.ws_path);
   if (data.ticket === null || url === null) {
     failure.value = { text: 'O SERVER não entregou um ticket utilizável. Nada foi aberto; peça de novo.', unavailable: false };
@@ -132,7 +133,7 @@ function onEnd(e: Ending) {
   pasting?.cancel();
   pasting = null;
   session = null;
-  if (unmounting) return; // saiu da aba: nada a mostrar nem a recarregar (um reload aqui atropelaria a navegação)
+  if (guard.gone) return; // saiu da aba: nada a mostrar nem a recarregar (um reload aqui atropelaria a navegação)
   ending.value = e;
   pasteDraft.value = null;
   view.value = e.opened ? 'ended' : isRefusal(e.code) ? 'refused' : 'error';
@@ -150,17 +151,17 @@ function warnLeaving(event: BeforeUnloadEvent) { event.preventDefault(); }
 
 async function closeOnServer(id: string) {
   await callJson('POST', `${base.value}/terminal-sessions/${encodeURIComponent(id)}/close`, { idempotency_key: globalThis.crypto.randomUUID() });
-  router.reload({ only: ['terminal'] });
+  if (!guard.gone) router.reload({ only: ['terminal'] });
 }
 
 /** "Encerrar" e "Cancelar": avisa o SERVER pelo canal e termina; antes de o pedido voltar, só marca o cancelamento. */
 function stop() {
   if (view.value === 'requesting') {
-    seq += 1;
+    guard.invalidate();
     view.value = 'form';
     return;
   }
-  session?.close();
+  closeSession();
 }
 
 function reset() {
@@ -196,11 +197,18 @@ function confirmPaste() {
   if (paste && view.value === 'active') send(paste);
 }
 
+/** Encerra o canal; antes de "opening" o SERVER ainda não ouviu nenhum quadro desta sessão: ela é encerrada pelo pedido HTTP (B2). */
+function closeSession() {
+  const id = sessionId.value;
+  if (id !== null && shouldCloseOnServer(session?.phase)) void closeOnServer(id);
+  session?.close();
+}
+
 onBeforeUnmount(() => {
-  unmounting = true;
+  guard.dispose();
   stopClock();
   pasting?.cancel();
-  session?.close(); // sair da aba encerra a sessão: não há retomada (05-T7)
+  closeSession(); // sair da aba encerra a sessão: não há retomada (05-T7)
 });
 
 const pill = computed(() => (view.value === 'active' ? { tone: 'ok' as const, label: 'Ativa' } : view.value === 'ended' ? { tone: 'neutral' as const, label: 'Encerrada' }
@@ -223,7 +231,7 @@ const idleMinutes = computed(() => (ready.value ? Math.round(ready.value.idleSec
       <div v-if="view === 'form' && blocked" class="state" role="status" :data-reason="blocked.key">
         <strong>{{ blocked.title }}</strong>
         <span>{{ blocked.text }}</span>
-        <span v-if="blocked.key === 'no_read_credential' && isAdministrator">A credencial de leitura é declarada por um administrador (com confirmação TOTP) pela API ou pela CLI; a tela dessa declaração ainda não existe na WEB.</span>
+        <span v-if="blocked.key === 'no_read_credential' && isAdministrator">A credencial de leitura é declarada por um administrador, com o código do autenticador: use o painel "Credencial de leitura do terminal", logo abaixo.</span>
         <button class="ui-btn ui-btn-outline" type="button" @click="router.reload({ only: ['terminal'] })">Consultar de novo</button>
       </div>
 
@@ -291,6 +299,9 @@ const idleMinutes = computed(() => (ready.value ? Math.round(ready.value.idleSec
       </div>
       <span class="sr-only" role="status" aria-live="polite">{{ live }}</span>
     </section>
+
+    <!-- Só administradores (o SERVER responde 403 aos demais e o painel some). Declarar a leitura é ato do administrador, auditado, com TOTP. -->
+    <TerminalReadCredentials :organization-id="organizationId" :asset-id="assetId" :hostname="hostname" :read-credentials="terminal.readCredentials" :read-reason="terminal.availability.data?.readReason" @changed="router.reload({ only: ['terminal'] })" />
 
     <section class="panel" aria-labelledby="t9-sessions-title">
       <div class="panel-head">

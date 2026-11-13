@@ -430,7 +430,7 @@ test('fluxo completo: hello, opening, ready, saída com ack, entrada, ping, fim 
   clock.advance(300);
   socket.text(READY);
   assert.deepEqual(events.phases, ['opening', 'ready']);
-  assert.deepEqual(events.readies, [{ mode: 'read', transport: 'ssh', idleSeconds: 600, maxSeconds: 14400, recording: false }]);
+  assert.deepEqual(events.readies, [{ mode: 'read', transport: 'ssh', idleSeconds: 600, maxSeconds: 14400, recording: false, windowBytes: WINDOW_BYTES }]);
   socket.binary(ACK_BYTES);
   events.outputs[0].consumed();
   assert.equal(session.sendInput('show clock\r'), true);
@@ -448,4 +448,53 @@ test('socketUrl: mesma origem da página, wss em https, e só o caminho do proto
   assert.equal(socketUrl({ protocol: 'http:', host: 'localhost:8000' }, '/api/v1/terminal/ws'), 'ws://localhost:8000/api/v1/terminal/ws');
   assert.equal(socketUrl({ protocol: 'https:', host: 'tarantula.example' }, '//evil.example/x'), null);
   assert.equal(socketUrl({ protocol: 'https:', host: 'tarantula.example' }, 'wss://evil.example/api/v1/terminal/ws'), null);
+});
+
+// ---------------------------------------------------------------- janela do `ready` (revisão do Sênior B8)
+
+function readyWith(windowBytes) {
+  const s = start();
+  s.socket.open();
+  s.socket.text({ t: 'opening' });
+  s.socket.text({ ...READY, window_bytes: windowBytes });
+  return s;
+}
+
+test('a janela é a do `ready`, não a constante: 64 KiB anunciados ⇒ o dobro (128 KiB) cabe e 1 byte a mais é violação', () => {
+  const small = 64 * 1024;
+  const { socket, events, session } = readyWith(small);
+  assert.equal(events.readies[0].windowBytes, small);
+  for (let i = 0; i < (2 * small) / MAX_OUTPUT_FRAME; i += 1) socket.binary(MAX_OUTPUT_FRAME);
+  assert.equal(events.ends.length, 0, 'exatamente o dobro da janela anunciada ainda cabe');
+  socket.binary(1);
+  assert.deepEqual(events.ends.map((e) => e.code), ['protocol_error']);
+  assert.equal(session.phase, 'ended');
+});
+
+test('controle: com uma janela maior (1 MiB) o mesmo volume de 512 KiB sem consumo NÃO é violação', () => {
+  const { socket, events } = readyWith(1024 * 1024);
+  for (let i = 0; i < (512 * 1024) / MAX_OUTPUT_FRAME; i += 1) socket.binary(MAX_OUTPUT_FRAME);
+  assert.equal(events.ends.length, 0);
+});
+
+test('um ack nunca passa da janela anunciada', () => {
+  const small = 32 * 1024;
+  const { socket, events, clock } = readyWith(small);
+  for (let i = 0; i < 4; i += 1) {
+    socket.binary(MAX_OUTPUT_FRAME);
+    events.outputs.at(-1).consumed();
+  }
+  clock.advance(1000);
+  assert.ok(socket.acks().length > 0);
+  assert.ok(socket.acks().every((n) => n <= small));
+});
+
+test('`ready` sem janela válida (ausente, texto, zero, fracionária, acima de 16 MiB) é erro de protocolo', () => {
+  for (const bad of [undefined, '262144', 0, 1000.5, 17 * 1024 * 1024, -1]) {
+    const s = start();
+    s.socket.open();
+    s.socket.text({ ...READY, window_bytes: bad });
+    assert.deepEqual(s.events.ends.map((e) => e.code), ['protocol_error'], String(bad));
+    assert.equal(s.events.readies.length, 0);
+  }
 });
