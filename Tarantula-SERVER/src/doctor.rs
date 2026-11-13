@@ -141,6 +141,9 @@ fn explain(code: &str) -> &'static str {
         "space_critical" => "espaço livre crítico",
         "space_unreadable" => "não foi possível medir o espaço",
         "configured" => "configurado",
+        "write_unavailable" => {
+            "sem chave de assinatura: terminal e escrita de mudanças indisponíveis (503/recusa)"
+        }
         "configured_not_probed" => "configurado; sem teste de rede por desenho",
         "managed" => "PKI gerenciada em ordem",
         "external" => "CA externa em ordem",
@@ -760,6 +763,24 @@ pub async fn run_doctor(offline: bool, migrator: &Migrator) -> Vec<Check> {
         "package_signing_key",
         (Status::Ok, "configured"),
     ));
+    // 07-T16 (DEC-135): the same key signs the terminal and write authorizations. Without it the SERVER serves, but `POST
+    // .../terminal-sessions` answers 503 `terminal_unavailable` and no change is writable: said here, not found in production.
+    checks.push(match rules.iter().find(|r| r.id == "package_signing_key") {
+        Some(r) if !r.ok => check("write.signer", "agents", Status::Fail, r.detail_code),
+        Some(r) if r.detail_code == "not_configured" => check(
+            "write.signer",
+            "agents",
+            Status::Disabled,
+            "write_unavailable",
+        ),
+        Some(_) => check("write.signer", "agents", Status::Ok, "configured"),
+        None => check(
+            "write.signer",
+            "agents",
+            Status::Disabled,
+            "agent_channel_off",
+        ),
+    });
     checks.push(if offline {
         offline_other("messaging.nats", "messaging")
     } else {

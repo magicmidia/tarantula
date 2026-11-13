@@ -177,6 +177,23 @@ impl AppState {
         Ok(self)
     }
 
+    /// The production wiring of writing to equipment (DEC-135; 07-T16): the signer of the write authorizations and of
+    /// the terminal authorizations (the package-signing key, each under its own domain label) AND the rule
+    /// `changes::writable_by_model` come together or not at all. A rule without a signer would accept a change that
+    /// the SERVER can never authorize (it would sit `authorized` and never be handed out); a signer without a rule
+    /// would sign what no model says how to write. `main.rs` calls it only with a key that passed its checks.
+    pub fn with_write_authority(
+        self,
+        seed: &[u8; 32],
+    ) -> Result<Self, crate::credential_delivery::DeliveryError> {
+        let signer = crate::credential_delivery::PackageSigner::from_seed(seed)?;
+        Ok(self
+            .with_write_signer(Arc::new(crate::write_authorizations::WriteSigner::new(
+                signer,
+            )))
+            .with_change_writable(crate::changes::writable_by_model))
+    }
+
     /// Replaces how many CSV exports may stream at the same time.
     pub fn with_export_limit(mut self, slots: usize) -> Self {
         self.export_slots = Arc::new(tokio::sync::Semaphore::new(slots));

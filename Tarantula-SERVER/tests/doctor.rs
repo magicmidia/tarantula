@@ -463,6 +463,43 @@ fn a_line_the_doctor_cannot_prove_never_makes_its_group_ready() {
     assert_eq!(readiness(&agents, "agents"), "unknown");
 }
 
+/// 07-T16 (DEC-135): the key that signs the terminal and the write authorizations is the package-signing key. The doctor says
+/// whether writing is available, and a key that is set and unusable is a failure, never "disabled".
+#[test]
+fn the_doctor_says_whether_the_terminal_and_writing_have_their_signing_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let (full, _) = full_env(dir.path());
+    let doctor = |vars: &Vars| run(&["doctor", "--json", "--offline"], vars, dir.path());
+    // Control: with the key the line is `ok`.
+    let with_key = doctor(&full);
+    assert_eq!(
+        check(&with_key, "write.signer"),
+        ("ok".into(), "configured".into()),
+        "{}",
+        with_key.all()
+    );
+    // Without it: disabled with the reason, and the write capability is not declared ready by another line.
+    let without_key = doctor(&without(&full, "TARANTULA_PACKAGE_SIGNING_KEY"));
+    assert_eq!(
+        check(&without_key, "write.signer"),
+        ("disabled".into(), "write_unavailable".into()),
+        "{}",
+        without_key.all()
+    );
+    // Set and unusable (not 64 hex) or repeating another key: a failure that names the code.
+    let repeated = hex_key(0x11);
+    for (value, code) in [("zz", "bad_format"), (repeated.as_str(), "not_independent")] {
+        let broken = doctor(&with(&full, "TARANTULA_PACKAGE_SIGNING_KEY", value));
+        assert_eq!(
+            check(&broken, "write.signer"),
+            ("fail".into(), code.into()),
+            "{}",
+            broken.all()
+        );
+        assert_eq!(broken.code, 4, "a failed line fails the doctor");
+    }
+}
+
 #[test]
 fn usage_errors_exit_2_for_every_command() {
     let dir = tempfile::tempdir().unwrap();
@@ -777,6 +814,7 @@ fn the_offline_doctor_does_not_touch_the_network_and_its_json_is_stable() {
         ("credentials.vault", "disabled", "not_configured"),
         ("agents.tls", "disabled", "not_configured"),
         ("package.signing", "disabled", "not_configured"),
+        ("write.signer", "disabled", "write_unavailable"),
         ("messaging.nats", "skipped", "offline"),
         ("notifications.smtp", "disabled", "not_configured"),
         ("git_export.config", "disabled", "agent_channel_off"),
