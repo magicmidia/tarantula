@@ -1451,6 +1451,7 @@ impl JobSync {
     /// credentials keep going), and the frames of the terminal are handed to the hub by `receive` the whole time. With
     /// no session (and no standby) the pass closes as it always did; the end of the flow closes every session (no
     /// resumption). The package and the certificate are renewed by the NEXT session, which starts as soon as the hold ends.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn drive(
         &self,
         channel: &Channel,

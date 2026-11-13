@@ -49,10 +49,6 @@ struct Fake {
     push: Pusher,
     hangup: Arc<Notify>,
     mute: Arc<Flag>,
-    /// The hub of the flow under test (when the test sets it): at every `JobPoll` the SERVER notes how many frames of the
-    /// terminal the hub had routed by then, so a test can tell WHEN the pass ran relative to a flood of frames.
-    watch: Arc<Mutex<Option<crate::terminal::Hub>>>,
-    snapshots: Arc<Mutex<Vec<u64>>>,
 }
 
 /// What the SERVER of these tests answers to a frame of the AGENT (the same for the scripted one).
@@ -99,7 +95,6 @@ impl AgentSession for Fake {
         let hangup = Arc::clone(&self.hangup);
         let push = Arc::clone(&self.push);
         let mute = Arc::clone(&self.mute);
-        let (watch, snapshots) = (Arc::clone(&self.watch), Arc::clone(&self.snapshots));
         tokio::spawn(async move {
             loop {
                 let frame = tokio::select! {
@@ -110,11 +105,6 @@ impl AgentSession for Fake {
                     () = hangup.notified() => break,
                 };
                 received.lock().unwrap().push(frame.clone());
-                if matches!(frame.body, Some(agent_frame::Body::JobPoll(_)))
-                    && let Some(hub) = watch.lock().unwrap().as_ref()
-                {
-                    snapshots.lock().unwrap().push(hub.strays());
-                }
                 let reply = if mute.load(Order::SeqCst)
                     && matches!(
                         frame.body,
@@ -145,8 +135,6 @@ struct Harness {
     input: Streaming<ServerFrame>,
     push: Pusher,
     mute: Arc<Flag>,
-    watch: Arc<Mutex<Option<crate::terminal::Hub>>>,
-    snapshots: Arc<Mutex<Vec<u64>>>,
     _volume: tempfile::TempDir,
 }
 
@@ -155,8 +143,6 @@ async fn harness(sync_interval: Duration) -> Harness {
     let push = Arc::new(Mutex::new(None));
     let hangup = Arc::new(Notify::new());
     let mute = Arc::new(Flag::new(false));
-    let watch = Arc::new(Mutex::new(None));
-    let snapshots = Arc::new(Mutex::new(Vec::new()));
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let service = AgentSessionServer::new(Fake {
@@ -164,8 +150,6 @@ async fn harness(sync_interval: Duration) -> Harness {
         push: Arc::clone(&push),
         hangup: Arc::clone(&hangup),
         mute: Arc::clone(&mute),
-        watch: Arc::clone(&watch),
-        snapshots: Arc::clone(&snapshots),
     });
     tokio::spawn(async move {
         let _ = Server::builder()
@@ -241,8 +225,6 @@ async fn harness(sync_interval: Duration) -> Harness {
         input,
         push,
         mute,
-        watch,
-        snapshots,
         _volume: volume,
     }
 }
