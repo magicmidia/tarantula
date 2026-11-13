@@ -171,7 +171,8 @@ async fn every_step_of_the_gate_refuses_with_its_own_code() {
     .await;
     refused(
         31,
-        changed(31, |b| b.not_before_unix_seconds = NOW + 10),
+        // Beyond the explicit tolerance of the start (30 s, see the test of the clock behind the SERVER).
+        changed(31, |b| b.not_before_unix_seconds = NOW + 31),
         code::REFUSED_EXPIRED,
     )
     .await;
@@ -931,6 +932,78 @@ async fn a_clock_that_cannot_tell_which_side_of_the_end_of_the_window_it_is_on_p
         .map(|_| ()),
         Err(code::REFUSED_EXPIRED)
     );
+}
+
+/// TFIX 1: the SERVER signs `issued_at = not_before = (its now)` at the `hello`, and the proven time of the AGENT is a
+/// sample of the PAST (reused for up to 15 s) that can also be a little behind the clock of the SERVER. The start of the
+/// window is therefore judged with the explicit tolerance `NOT_BEFORE_TOLERANCE_SECONDS`, and ONLY the start: the end
+/// (`valid_until`) and the proof of the time itself have no tolerance at all.
+#[tokio::test]
+async fn a_clock_a_little_behind_the_server_opens_the_terminal_but_only_at_the_start_of_the_window()
+{
+    let world = World::new(&PackageSpec::new(None)).await;
+    let lab = TargetPolicy::lab_loopback;
+    // The shape the SERVER really signs (migrations/0450_terminal.sql): the window starts the very second of the issue.
+    let server_shaped = |n: u8| {
+        let mut b = body(session_id(n), PORT);
+        b.issued_at_unix_seconds = NOW;
+        b.not_before_unix_seconds = NOW;
+        b.valid_until_unix_seconds = NOW + 60;
+        open_of(session_id(n), sign(&b), 80, 24)
+    };
+    let tolerance = tarantula_agent::terminal_gate::NOT_BEFORE_TOLERANCE_SECONDS;
+    assert_eq!(tolerance, 30, "the documented, short, explicit tolerance");
+
+    // The control: an exact clock at the start of the window is admitted (it was before the change too).
+    world.clock.set(NOW);
+    assert!(admit(&world, lab(), &server_shaped(1)).await.is_ok());
+    // Behind by 1, 5, 29 and exactly 30 s (the edge is inside): admitted.
+    for (n, lag) in [(2_u8, 1_i64), (3, 5), (4, 29), (5, tolerance)] {
+        world.clock.set(NOW - lag);
+        assert!(
+            admit(&world, lab(), &server_shaped(n)).await.is_ok(),
+            "{lag} s behind must open"
+        );
+    }
+    // A sample that is itself up to 15 s old and widened by the reuse (the real shape of the proven interval).
+    world.clock.set(NOW - 17);
+    world.clock.spread(15);
+    assert!(admit(&world, lab(), &server_shaped(6)).await.is_ok());
+    world.clock.spread(0);
+    // 31 s behind: the start is still ahead for certain: refused (the closed code of the window, not a new one).
+    world.clock.set(NOW - tolerance - 1);
+    assert_eq!(
+        admit(&world, lab(), &server_shaped(7)).await.map(|_| ()),
+        Err(code::REFUSED_EXPIRED)
+    );
+    // An interval that straddles the tolerated start proves nothing: `time_unproven`.
+    world.clock.set(NOW - tolerance - 5);
+    world.clock.spread(10);
+    assert_eq!(
+        admit(&world, lab(), &server_shaped(8)).await.map(|_| ()),
+        Err(code::TIME_UNPROVEN)
+    );
+    world.clock.spread(0);
+    // No proven time: refused whatever the tolerance (DEC-036 still asks for a trusted reference).
+    world.clock.set(NOW - 1);
+    world.clock.prove(false);
+    assert_eq!(
+        admit(&world, lab(), &server_shaped(9)).await.map(|_| ()),
+        Err(code::TIME_UNPROVEN)
+    );
+    world.clock.prove(true);
+    // The END has no tolerance: the last second is valid, the first second without validity is expired, and a clock
+    // inside the tolerance of the END is still expired.
+    world.clock.set(NOW + 59);
+    assert!(admit(&world, lab(), &server_shaped(10)).await.is_ok());
+    for (n, ahead) in [(11_u8, 60_i64), (12, 61), (13, 60 + tolerance - 1)] {
+        world.clock.set(NOW + ahead);
+        assert_eq!(
+            admit(&world, lab(), &server_shaped(n)).await.map(|_| ()),
+            Err(code::REFUSED_EXPIRED),
+            "{ahead} s: expired, no tolerance"
+        );
+    }
 }
 
 #[tokio::test]

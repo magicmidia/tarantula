@@ -127,10 +127,12 @@ def cenario5(st: dict) -> Cenario:
         time.sleep(45)
         ag = agente(st, adm2)
         visto1 = ag["presence"].get("last_seen_at_unix_seconds") if ag else None
-        # `presence=online` aqui seria enganoso: o `last_seen_at` restaurado e do instante do backup (menos de 120 s atras). O que prova
-        # que o AGENT NAO fala com o SERVER retido e o `last_seen_at` nao avancar.
+        # TFIX 4: `presence` online/delayed aqui seria enganoso (o `last_seen_at` restaurado e do instante do backup, menos de 120 s
+        # atras): o SERVER retido o deriva como `offline`. Alem disso, o `last_seen_at` nao avanca (o canal esta desligado).
+        c5.v("positivo", "TFIX 4: com o banco `held` a presenca do AGENT e `offline` (nunca online/delayed herdado do backup)",
+             bool(ag) and ag["presence"]["state"] == "offline", f"presence={ag['presence']['state'] if ag else None} last_seen={visto1}")
         c5.v("negativo", "com o banco `held` o canal de AGENTs fica desligado: o AGENT NAO fala com o SERVER (last_seen_at nao avanca)",
-             visto0 is not None and visto0 == visto1, f"last_seen no inicio={visto0} 45 s depois={visto1} (presence={ag['presence']['state'] if ag else None}, valor herdado do backup)")
+             visto0 is not None and visto0 == visto1, f"last_seen no inicio={visto0} 45 s depois={visto1} (valor herdado do backup)")
         ev = [e["event"] for e in linhas_json(logs_container(AGENT)) if e.get("ts_ms", 0) >= t0]
         c5.v("observacao", "o AGENT registra a indisponibilidade da sincronizacao enquanto isso", "sync_unavailable" in ev, f"eventos={sorted(set(e for e in ev if e != 'sync_completed'))[:5]}")
     # --- reconcile (console interativo, pseudoterminal) e reinicio ---------------------------------------------------------------

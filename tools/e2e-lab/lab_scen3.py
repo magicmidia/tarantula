@@ -7,7 +7,7 @@ import time
 
 from lab_agent import aguardar_online, agente
 from lab_core import AGENT, CLIENT, E_EXEC, E_FALHA, E_IMPED, ORIGIN_URL, SRV, esperar, msg, pm
-from lab_infra import api, construir_imagem, iniciar_nts
+from lab_infra import api
 from lab_scen import Cenario, coletar, curto, ctx, estado_persona, linhas_json, logs_container, resetar_persona, versoes
 from lab_scen2 import cancelar_abertas, confirmar, criar, esperar_mudanca, previa
 from lab_seed import codigo_totp, entrar, etag
@@ -62,25 +62,9 @@ def cenario3(st: dict) -> Cenario:
     c3.v("negativo", "ticket que ninguem emitiu nao abre sessao", not any(e.get("t") == "ready" for e in res["events"]) and res["handshake"]["status"] == 101,
          f"eventos={[(e['kind'], e.get('t_') or e.get('code') or e.get('t')) for e in res['events']][:6]}")
 
-    # ACHADO: abrir NA HORA em que o ticket nasce falha com `time_unproven` (a janela de incerteza do relogio NTS do AGENT ainda
-    # cobre o `not_before` da autorizacao; o AGENT so prova que o inicio passou com uma amostra NTS colhida DEPOIS dela).
-    imediata = sessao()
-    res = ws({"origin": ORIGIN_URL, "steps": [{"send_text": {"t": "hello", "ticket": imediata["ticket"]}}, {"expect_text": "ready", "timeout": 15}]})
-    fim_i = [e.get("code") for e in res["events"] if e.get("t") == "end"]
-    c3.v("observacao", "ACHADO: abrir o terminal no mesmo segundo em que o ticket nasce e recusado pelo AGENT (`time_unproven`)",
-         "time_unproven" in fim_i, f"fim={fim_i}")
-    # Mesmo esperando uma amostra NTS nova a recusa continua (a autorizacao so nasce NO `hello`, com `not_before` = `issued_at` =
-    # esse segundo; o AGENT so tem amostras do PASSADO e o portao nao adia terminal).
-    tardia = sessao()
-    time.sleep(20)
-    res = ws({"origin": ORIGIN_URL, "steps": [{"send_text": {"t": "hello", "ticket": tardia["ticket"]}}, {"expect_text": "ready", "timeout": 15}]})
-    fim_t = [e.get("code") for e in res["events"] if e.get("t") == "end"]
-    c3.v("observacao", "ACHADO: esperar 20 s (amostra NTS nova) antes do `hello` NAO resolve: continua `time_unproven`", "time_unproven" in fim_t, f"fim={fim_t}")
-    # Ensaio com o relogio NTS do laboratorio ADIANTADO 20 s em relacao ao SERVER: o `not_before` fica provadamente no passado e o
-    # terminal abre. NAO e correcao: mostra que a recusa vem de `not_before` no mesmo segundo da emissao, nao da rede nem do ticket.
-    construir_imagem()
-    iniciar_nts(20)
-    time.sleep(45)
+    # TFIX 1: com a hora NTS EXATA do laboratorio (sem adiantamento algum) o terminal abre no MESMO segundo em que o ticket nasce.
+    # A autorizacao nasce no `hello` com `not_before = issued_at = agora do SERVER` e o AGENT so tem amostras NTS do passado: ele
+    # aceita o inicio ate `NOT_BEFORE_TOLERANCE_SECONDS` (30 s) antes; a expiracao e a hora nao comprovada continuam sem tolerancia.
     sess = sessao()
     plano = {"origin": ORIGIN_URL, "steps": [
         {"send_text": {"t": "hello", "ticket": sess["ticket"]}}, {"expect_text": "ready", "timeout": 40},
@@ -89,7 +73,7 @@ def cenario3(st: dict) -> Cenario:
     res = ws(plano)
     ev = res["events"]
     ready = next((e for e in ev if e["kind"] == "text" and e.get("t") == "ready"), None)
-    c3.v("positivo", "WebSocket abre com Origin da instancia (101) e o ticket no PRIMEIRO quadro: `ready`", res["handshake"]["status"] == 101 and bool(ready),
+    c3.v("positivo", "com a hora NTS EXATA: WebSocket abre com Origin da instancia (101) e o ticket no PRIMEIRO quadro: `ready` (achado 6.1 corrigido)", res["handshake"]["status"] == 101 and bool(ready),
          f"handshake={json.dumps(res['handshake'])} ready={json.dumps(ready)}")
     c3.v("positivo", "trafego bidirecional contra a persona: comando enviado, saida do equipamento recebida", res["ok"] and "Version" in res["output"] or "SIM-" in res["output"],
          f"saida(ultimos 160)={res['output'][-160:]!r}")
@@ -110,10 +94,8 @@ def cenario3(st: dict) -> Cenario:
     saida = b"".join(bytes.fromhex(json.loads(l)["output_hex"]) for l in bruto.splitlines() if l.strip().startswith("{") and "output_hex" in l).decode("utf-8", "replace")
     c3.v("positivo", "gravacao da SAIDA (cifrada em repouso, aberta pelo administrador) contem o que o equipamento mostrou",
          g_adm["status"] == 200 and ("Cisco" in saida or "SIM-IOS" in saida), f"{curto(g_adm)} saida_gravada={saida[:90]!r}")
-    iniciar_nts(0)  # volta ao relogio exato; a ancora do AGENT (+20 s) suspende o tempo ate o relogio real alcanca-la
-    time.sleep(60)
     job, _ = coletar(st, op, "mikrotik", espera=120)
-    c3.v("positivo", "controle: com o relogio NTS exato de volta, o AGENT volta a ter hora confiavel (coleta conclui)", job["state"] == "completed", f"state={job['state']}")
+    c3.v("positivo", "controle: depois do terminal o AGENT segue com hora confiavel (coleta conclui)", job["state"] == "completed", f"state={job['state']}")
     c3.estado = E_EXEC if c3.ok else E_FALHA
     return c3
 

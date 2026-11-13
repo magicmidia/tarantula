@@ -12,7 +12,8 @@
 //!   vinculos with other organizations never appear, not even to a global administrator (DEC-013/030);
 //! - presence is derived from `last_seen_at` and the injected clock, never stored. It says whether
 //!   the AGENT talks to the SERVER. It says nothing about any asset (DEC-014: the AGENT may be
-//!   isolated and still collecting).
+//!   isolated and still collecting). On a SERVER started on a held (restored) database the channel is off and the
+//!   `last_seen_at` is the backup's, so every AGENT reads `offline` until the reconciled restart (TFIX 4).
 
 use axum::{
     Json, Router,
@@ -139,16 +140,17 @@ impl AgentRow {
     }
 
     /// An AGENT whose vinculo or identity was revoked cannot hold a session, so it is `offline`
-    /// whatever its last contact was.
-    fn presence(&self, now: i64) -> Presence {
-        if self.binding_status == "active" && self.identity_status == "active" {
+    /// whatever its last contact was. So is every AGENT of a SERVER on a held (restored) database: its channel is
+    /// off, and the `last_seen_at` it holds is the one of the backup (TFIX 4).
+    fn presence(&self, now: i64, held: bool) -> Presence {
+        if !held && self.binding_status == "active" && self.identity_status == "active" {
             presence(self.last_seen_at_unix_seconds, now)
         } else {
             Presence::Offline
         }
     }
 
-    fn json(&self, organization_id: &str, now: i64) -> Value {
+    fn json(&self, organization_id: &str, now: i64, held: bool) -> Value {
         json!({
             "id": self.id(),
             "organization_id": organization_id,
@@ -158,7 +160,7 @@ impl AgentRow {
             "bound_at_unix_seconds": self.bound_at_unix_seconds,
             "binding_revoked_at_unix_seconds": self.binding_revoked_at_unix_seconds,
             "presence": {
-                "state": self.presence(now).as_str(),
+                "state": self.presence(now, held).as_str(),
                 "last_seen_at_unix_seconds": self.last_seen_at_unix_seconds,
             },
             "reported": {
@@ -301,7 +303,7 @@ async fn list_agents(
         .map_err(|_| Problem::unavailable())?;
     let data: Vec<Value> = rows
         .iter()
-        .map(|row| row.json(&organization_id, now))
+        .map(|row| row.json(&organization_id, now, state.agent_channel_held))
         .collect();
     Ok(Json(json!({"data": data, "next_cursor": next_cursor})))
 }
@@ -358,7 +360,7 @@ async fn get_agent(
         .map_err(|_| Problem::unavailable())?;
     Ok((
         etag(row.binding_revision),
-        Json(row.json(&organization_id, now)),
+        Json(row.json(&organization_id, now, state.agent_channel_held)),
     ))
 }
 
@@ -527,7 +529,7 @@ async fn update_agent(
         _ => return Err(Problem::unavailable()),
     }
     let row = fetch_agent(&mut transaction, &organization_id, &agent).await?;
-    let body = row.json(&organization_id, now);
+    let body = row.json(&organization_id, now, state.agent_channel_held);
     save_idempotency(
         &mut transaction,
         IdempotencyRecord {

@@ -177,9 +177,14 @@ def cmd_selftest(_args) -> int:
     env = lab_infra.env_servidor({**st, "blocklist_pub": "ab" * 32})
     conferir("ambiente do SERVER: REST so em loopback e canal de AGENTs fora dele",
              env["TARANTULA_SERVER_BIND"].startswith("127.0.0.1:") and env["TARANTULA_AGENT_BIND"].startswith("0.0.0.0:"))
-    m = json.loads(lab_seed.modelo_escrita_e2e())
-    conferir("modelo de escrita derivado: id proprio e fato `firmware` lido da captura do fluxo de coleta",
-             m["id"] == core.MODELO_ESCRITA and m["facts"]["firmware"]["from"] == "running_config.version" and "actions" in m)
+    m = json.loads(lab_seed.MODELOS[core.MODELO_ESCRITA].read_text(encoding="utf-8"))
+    fonte, _, captura = m["facts"]["firmware"]["from"].partition(".")
+    fluxo = m["flows"][fonte]
+    conferir("modelo de escrita (arquivo de LAB2): o fato `firmware` vem de uma captura de um fluxo `config.collect` (o SERVER so coleta esse)",
+             m["id"] == core.MODELO_ESCRITA and fluxo["capability"] == "config.collect"
+             and any(p["op"] == "capture" and p["name"] == captura for p in fluxo["steps"]) and "actions" in m)
+    conferir("modelo de escrita: `captures[0]` do fluxo de coleta e a configuracao (o teste de escrita do AGENT compara essa)",
+             next(p["name"] for p in m["flows"]["running_config"]["steps"] if p["op"] == "capture") == "config")
     print(f"selftest: {'FALHOU em ' + str(len(falhas)) + ' verificacao(oes)' if falhas else 'todas as verificacoes passaram'}")
     return 1 if falhas else 0
 

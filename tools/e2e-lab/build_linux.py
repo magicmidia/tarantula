@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 import json
+import os
 import sys
 import tarfile
 from pathlib import Path
@@ -17,7 +18,8 @@ RAIZ = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(RAIZ / "tools"))
 import podman_rust  # noqa: E402
 
-VOLUME = "tarantula_e2elab_target"
+# O volume de cache pode ser outro por trilha (TFIX usa `tarantula_tfix_target`): TARANTULA_E2ELAB_TARGET_VOLUME; o `down --purge` so remove o padrao.
+VOLUME = os.environ.get("TARANTULA_E2ELAB_TARGET_VOLUME", "tarantula_e2elab_target")
 BIN = RAIZ / ".local" / "e2elab" / "bin"
 HELPER_ORIGEM = RAIZ / "docs" / "desenvolvimento" / "lab-visual" / "lab-helper"
 NTS_ORIGEM = Path(__file__).resolve().parent / "nts-lab"

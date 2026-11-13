@@ -112,6 +112,13 @@ pub type Code = &'static str;
 pub const IDLE_CEILING: Duration = Duration::from_secs(600);
 /// The ceiling of a whole session (4 hours) whatever the authorization says.
 pub const MAX_CEILING: Duration = Duration::from_secs(4 * 3600);
+/// How many seconds BEFORE `not_before` the AGENT already accepts the authorization (TFIX 1). The SERVER signs
+/// `issued_at = not_before = its own now` at the `hello`, while the proven time of the AGENT is a sample of the past
+/// (reused for up to 15 s, `nts_time::EVIDENCE_REUSE`) that may also lag the clock of the SERVER: judged exactly,
+/// the start of a fresh authorization was never proven and every terminal ended in `time_unproven`. Using a window
+/// at most this much early is harmless (the same single-use, scope and credential checks stand); it applies ONLY to
+/// the start: the end (`valid_until`) and the proof of the time itself have no tolerance (DEC-036).
+pub const NOT_BEFORE_TOLERANCE_SECONDS: i64 = 30;
 /// The only port of SSH of this delivery: the package does not carry the port of the model of the asset (debt).
 pub const SSH_PORT: u16 = 22;
 
@@ -320,7 +327,12 @@ impl Gate {
             Validity::Expired => return Err(REFUSED_EXPIRED),
             Validity::Unproven => return Err(TIME_UNPROVEN),
         }
-        match judge(body.not_before_unix_seconds, now) {
+        //    The START (only) is judged `NOT_BEFORE_TOLERANCE_SECONDS` early.
+        match judge(
+            body.not_before_unix_seconds
+                .saturating_sub(NOT_BEFORE_TOLERANCE_SECONDS),
+            now,
+        ) {
             // `Valid` here is "the start is still ahead for certain".
             Validity::Valid => return Err(REFUSED_EXPIRED),
             Validity::Unproven => return Err(TIME_UNPROVEN),

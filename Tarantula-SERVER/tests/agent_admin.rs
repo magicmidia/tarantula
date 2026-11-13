@@ -274,6 +274,62 @@ async fn presence_is_derived_from_the_last_contact_with_exact_boundaries() {
     assert!(!page.to_string().contains("asset"));
 }
 
+/// TFIX 4: a SERVER started on a restored (held) database keeps the AGENT channel off, so the `last_seen_at` it holds
+/// is the one of the BACKUP: it must never read as `online`/`delayed` (derived at request time, never stored). The
+/// control is the same row on a live SERVER, which still says `online`.
+#[tokio::test]
+async fn a_held_server_never_shows_the_backup_last_contact_as_presence() {
+    let Some(s) = scene().await else { return };
+    let agent = s.env.agent(&s.org).await;
+    let t = 1_900_000_000_i64;
+    s.set_last_seen(&agent, Some(t)).await;
+    let clock = TestClock::at(t + 5);
+    let build = |held: bool| {
+        let clock = clock.clone();
+        tarantula_server::http::router(
+            tarantula_server::http::AppState::with_totp_key(
+                s.env.db.runtime.clone(),
+                common::TOTP_KEY,
+            )
+            .with_clock(move || clock.now())
+            .with_agent_channel_held(held),
+        )
+    };
+    for held in [false, true] {
+        let app = build(held);
+        let want = if held { "offline" } else { "online" };
+        let (status, _, body) = call_on(
+            &app,
+            "GET",
+            &agent_url(&s.org, &agent),
+            Some(&s.reader.token),
+            &[],
+            Value::Null,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        assert_eq!(presence_of(&body), want, "detail, held={held}");
+        // The last contact is still reported as it is (it is the fact the SERVER holds), only the state is derived.
+        assert_eq!(body["presence"]["last_seen_at_unix_seconds"], t);
+        let (_, _, page) = call_on(
+            &app,
+            "GET",
+            &agents_url(&s.org),
+            Some(&s.reader.token),
+            &[],
+            Value::Null,
+        )
+        .await;
+        let listed = page["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["id"] == hex(&agent))
+            .unwrap();
+        assert_eq!(presence_of(listed), want, "listing, held={held}");
+    }
+}
+
 #[tokio::test]
 async fn an_agent_of_another_organization_is_a_plain_404_and_a_shared_one_is_seen_per_organization()
 {
