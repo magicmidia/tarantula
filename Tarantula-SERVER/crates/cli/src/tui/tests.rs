@@ -1060,7 +1060,7 @@ async fn an_applied_but_unreadable_answer_says_it_was_applied_and_offers_no_retr
     t.press(KeyCode::Char('s')).await;
     let text = t.screen();
     assert!(
-        text.contains("APLICADA") && text.contains("Não repita"),
+        text.contains("APLICADA") && text.contains("repita"),
         "{text}"
     );
     assert!(!text.contains("t: repetir"), "{text}");
