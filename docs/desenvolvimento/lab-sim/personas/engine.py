@@ -13,11 +13,14 @@ Autoteste (no host, sem contêiner): python -X utf8 -B docs/desenvolvimento/lab-
 """
 import argparse
 import json
+import os
 import re
 import sys
+import threading
 from pathlib import Path
 
 EXIT = "exit"
+ARG_ACTIONS = ("page_len", "vlan", "vlan_name")  # ações cujo comando leva exatamente um argumento
 WORD = re.compile(r"\S+")
 
 
@@ -51,12 +54,37 @@ class LineIO:
 
 
 class Persona:
-    def __init__(self, fixture_dir, secret):
+    def __init__(self, fixture_dir, secret, state_file=None):
         self.dir = Path(fixture_dir)
         self.m = json.loads((self.dir / "manifest.json").read_text(encoding="utf-8"))
         self.secret = secret
         self.host = self.m["hostname"]
         self.page = int(self.m.get("page_size", 0))  # 0 = sem paginação
+        # Estado de configuração de uma persona de ESCRITA (só ela muta; ver "vlan" e "state_file" abaixo). Em
+        # memória do processo (Telnet: um processo, várias sessões); o SSH roda um processo por sessão e por isso
+        # grava o mesmo estado em `state_file` (dentro do contêiner, nunca no host, nunca versionado).
+        self.vlans = {}
+        self.lock = threading.Lock()
+        self.state_file = state_file
+
+    def load_state(self):
+        if self.state_file and os.path.exists(self.state_file):
+            raw = json.loads(Path(self.state_file).read_text(encoding="utf-8"))
+            self.vlans = {int(k): v for k, v in raw["vlans"].items()}
+
+    def save_state(self):
+        if self.state_file:
+            tmp = f"{self.state_file}.tmp"
+            Path(tmp).write_text(json.dumps({"vlans": {str(k): v for k, v in self.vlans.items()}}), encoding="utf-8")
+            os.replace(tmp, self.state_file)
+
+    def running_config(self):
+        """A fixture com o estado mutado acrescentado antes do `end` final: `show running-config` reflete a escrita."""
+        lines = self.read(self.m["state"]["file"]).splitlines()
+        body = [ln for ln in lines if ln != "end"]
+        for number in sorted(self.vlans):
+            body += [f"vlan {number}", f" name {self.vlans[number]}", "!"]
+        return "\n".join(body + ["end"]) + "\n"
 
     def read(self, name):
         return (self.dir / name).read_text(encoding="utf-8")
@@ -70,13 +98,15 @@ class Session:
         self.p = persona
         self.io = io
         self.login_required = login
-        self.mode = "user"
+        self.mode = persona.m.get("initial_mode", "user")  # "priv": usuário de privilégio 15 já entra em `#`
+        self.vlan = None  # a VLAN aberta no modo "vlan"
         self.page = persona.page
         self.user = persona.secret.get("TSIM_USER", "tsim")
 
     def run(self):
         if self.login_required and not self.login():
             return
+        self.p.load_state()
         while True:
             self.io.write(self.p.prompt(self.mode, self.user))
             line = self.io.readline()
@@ -141,7 +171,42 @@ class Session:
                 return self.invalid(line, toks, words)
             self.emit(self.p.read(name))
             return None
+        if action == "state_file":  # `show running-config` de uma persona de escrita
+            self.emit(self.p.running_config())
+            return None
+        if action in ("vlan", "vlan_name"):
+            return self.config_write(action, cmd, line, toks, words, form)
         raise ValueError(f"ação desconhecida no manifest: {action}")
+
+    def config_write(self, action, cmd, line, toks, words, form):
+        """Escrita de configuração (persona de laboratório `lab-write-ios`): muta o estado e o mostra depois.
+        Argumento inválido recebe o erro do manifest (como qualquer comando). `drop_after_apply` encerra a conexão
+        DEPOIS de aplicar, sem responder: o cliente não sabe se valeu (estado incerto)."""
+        if len(words) == len(form):  # comando sem o argumento
+            self.io.write(self.p.m["errors"]["incomplete"] + "\n")
+            return None
+        arg = words[len(form)]
+        if action == "vlan":
+            # VLANs reservadas (manifest `reserved_vlans`) são recusadas pelo equipamento mesmo dentro do intervalo
+            # válido: o que o MODELO aceita e o equipamento nega (a rejeição que só o equipamento conhece).
+            if not (arg.isdigit() and 1 <= int(arg) <= 4094) or int(arg) in self.p.m.get("reserved_vlans", []):
+                return self.invalid(line, toks, words)
+            with self.p.lock:
+                self.p.load_state()  # outro processo (SSH) pode ter mudado o estado entre os comandos
+                self.p.vlans.setdefault(int(arg), f"VLAN{int(arg):04d}")
+                self.p.save_state()
+            self.vlan = int(arg)
+            self.mode = cmd["to"]
+        else:
+            if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", arg) or self.vlan is None:
+                return self.invalid(line, toks, words)
+            with self.p.lock:
+                self.p.load_state()
+                self.p.vlans[self.vlan] = arg
+                self.p.save_state()
+        if line.strip() in self.p.m.get("drop_after_apply", []):
+            return EXIT
+        return None
 
     def match(self, toks):
         """Casa a linha com um formato de comando do modo atual (o mais longo vence). Retorna (comando, tokens) ou None.
@@ -153,7 +218,7 @@ class Session:
                 continue
             for form in cmd["forms"]:
                 ft = form.split()
-                extra_ok = cmd["action"] == "page_len" and len(toks) == len(ft) + 1
+                extra_ok = cmd["action"] in ARG_ACTIONS and len(toks) == len(ft) + 1
                 if toks[:len(ft)] == ft and (len(toks) == len(ft) or extra_ok):
                     if best is None or len(ft) > len(best[1]):
                         best = (cmd, ft)
@@ -197,8 +262,9 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="Motor de personas (sintético, sem execução do sistema).")
     ap.add_argument("--fixture", required=True, help="diretório da fixture (contém manifest.json)")
     ap.add_argument("--secret", default="/etc/tsim/secret.env", help="KEY=VALUE de teste")
+    ap.add_argument("--state", default=None, help="arquivo do estado de configuração (persona de escrita via SSH)")
     args = ap.parse_args(argv)
-    persona = Persona(args.fixture, load_secret(args.secret))
+    persona = Persona(args.fixture, load_secret(args.secret), args.state)
     Session(persona, LineIO(sys.stdin.buffer, sys.stdout.buffer), login=False).run()
     return 0
 

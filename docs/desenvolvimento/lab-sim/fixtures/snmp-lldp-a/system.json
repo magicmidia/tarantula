@@ -1,0 +1,9 @@
+{
+  "versao_fixture": "1",
+  "origem": "sintetica; par LLDP de laboratorio (rotulo lab): dois equipamentos ficticios que se enxergam; nao e equipamento real",
+  "sysDescr": "PERSONA LLDP DE LABORATORIO A (sintetica, rotulo lab)",
+  "sysObjectID": "1.3.6.1.4.1.8072.3.2.10",
+  "sysName": "LAB-LLDP-A",
+  "sysLocation": "LABORATORIO-SIMULADO",
+  "sysContact": "equipe-teste@sim.tarantula.test"
+}

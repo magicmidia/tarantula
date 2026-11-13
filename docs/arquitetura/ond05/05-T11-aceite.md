@@ -132,4 +132,17 @@ Trilha `LAB`. O laboratório de personas (DEC-042/113/126; hoje em `docs/desenvo
 | B (port-check) | `open`/`open`/`open`/`closed`; endereço excluído recusado em `admit` | E3 (sem `filtered`/`unreachable`) |
 | C (topologia, leitura) | `neighbors::read` contra a persona SNMP: a persona não publica os subtipos da `lldpRemTable`, o AGENT não inventa: 0 vizinhos, `skipped = 2`, `complete = false` | E3 (só o fail-closed) |
 
+### LAB2 (13/11/2026): topologia positiva e bilateral, persona de escrita
+
+Relatório completo, comandos, mutações e o que falta para o ponta a ponta: [laboratorio-2-13-11-2026](../../desenvolvimento/homologacao/laboratorio-2-13-11-2026.md). Imagem das personas reconstruída (`localhost/tarantula-sim-debian:1`, ID `1759d7c8246e`, rótulo `tarantula.sim.src` `b99685c32785cc87`), sem rede (camada `apt` do cache). **A linha "C (topologia, leitura)" da tabela acima descreve a persona ANTIGA (sem subtipos); o estado atual é o desta tabela.**
+
+| Cenário | Resultado em laboratório | Nível |
+|---|---|---|
+| C (topologia, leitura, caminho positivo) | a persona `snmp-v2c` publica as colunas 4 e 6 da `lldpRemTable`; `neighbors::read` do AGENT devolve **2 vizinhos canônicos**, `skipped = 0`, `complete = true`, e o relatório passa pelo parser do SERVER (rede interna `tarantula-sim-net`) | E3 |
+| C (enlace bilateral) | par `snmp-lldp-a`/`-b`: A vê `LAB-LLDP-B` e B vê `LAB-LLDP-A`, mesma porta; as duas observações (as que a regra `high` do SERVER exige) passam pelo parser do SERVER | E3 (a confiança `high` no grafo é do SERVER com banco, E2, **não reexecutada** com persona) |
+| C (controle negativo) | comunidade errada FALHA o job, nunca vira "sem vizinhos" | E3 |
+| Escrita (OND-04 T15 "E3 com persona de escrita"), `Tarantula-AGENT/tests/lab_write_t15.rs` | persona de escrita de laboratório (rótulo `lab`, modelo `lab.write-ios.*` fora do catálogo) e o AGENT inteiro: aplicar com base comparada e leitura de volta independente, rejeição pelo equipamento (`partial`, nada depois), base mudada (`precondition_failed`, 0 comandos), autorização vencida/de outra chave (0 comandos), queda no meio (`uncertain`, zero reenvio), chave de host trocada em SSH (`host_key_changed`, 0 comandos), cada um com controle positivo | E3 (não é compatibilidade de fabricante) |
+
+**Continua não provado:** ponta a ponta com SERVER real, AGENT real e persona (sem imagens Linux, REST só em loopback, sem roteiro de inscrição/entrega; lista exata na seção 4 do relatório), logo **grant, autorização emitida pelo SERVER, auditoria e WebSocket do terminal contra persona** seguem só em E2.
+
 **Não provado (detalhe no relatório):** terminal ponta a ponta com SERVER real + AGENT real + persona (o AGENT de produção recusa loopback e as personas não são alcançáveis pelo host; falta um AGENT Linux na rede interna com SERVER, mTLS, entrega de pacote/credencial e cliente WebSocket); terminal por Telnet (o AGENT só carrega SSH; o D11 não existe nesta entrega); topologia positiva e LLDP bilateral por persona (a persona não publica subtipos); SNMP de descoberta e SNMP pelo host; ICMP, `filtered`/`unreachable`, L6 (centenas de personas), frota de AGENTs e relógio injetável (extensões da T11 ainda não existem); escrita contra persona (a persona não muta configuração: o "E3 com persona de escrita (T15)" da OND-04 segue sem prova). Os demais cenários do contrato (A1–A11, B1–B3, C1–C9, D1–D15, E1–E5) mantêm a evidência E2 já registrada e **não foram reexecutados** nesta trilha.

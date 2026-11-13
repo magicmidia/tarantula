@@ -1,0 +1,3 @@
+Laboratorio Persona de Escrita, Version 17.9.4a (SINTETICA, rotulo lab)
+LAB-WRITE-01 uptime is 1 day, 0 hours, 1 minute
+Processor board ID LABWRITE0001 (sintetico)

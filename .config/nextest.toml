@@ -33,7 +33,7 @@ test-group = "db-serial"
 [[profile.default.overrides]]
 filter = '''
 binary(=collector_rest_lab) | binary(=collector_ssh_lab) | binary(=catalog_lab) | binary(=jobs_e2e)
-| binary(=collector_ssh_net) | binary(=collector_ssh_store) | binary(=lab_accept_t11)
+| binary(=collector_ssh_net) | binary(=collector_ssh_store) | binary(=lab_accept_t11) | binary(=lab_write_t15)
 '''
 test-group = "lab-serial"
 

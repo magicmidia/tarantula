@@ -13,6 +13,7 @@ sys.path.insert(0, str(HERE / "personas"))
 sys.path.insert(0, str(HERE))
 import engine  # noqa: E402
 import lab_sim  # noqa: E402
+import snmp_passpersist  # noqa: E402
 import telnet_server  # noqa: E402
 
 FIXTURES = HERE / "fixtures"
@@ -144,6 +145,107 @@ class VendorTests(unittest.TestCase):
         out = session("huawei-vrp", ["display current-configuration"] + [""] * n + ["quit"])
         self.assertEqual(out.count("---- More ----\n"), n)
         self.assertIn("sysname SIM-VRP-01", out)
+
+
+class WritePersonaTests(unittest.TestCase):
+    """Persona de ESCRITA de laboratório (`lab-write-ios`, rótulo lab): muta o estado e o mostra depois."""
+
+    def persona(self, state_file=None):
+        return engine.Persona(FIXTURES / "lab-write-ios", SECRET, state_file)
+
+    def run_on(self, persona, lines):
+        io_ = FakeIO(lines)
+        engine.Session(persona, io_).run()
+        return io_.text
+
+    def test_the_change_is_applied_and_read_back_in_the_same_and_in_the_next_session(self):
+        persona = self.persona()
+        before = self.run_on(persona, ["show running-config", "exit"])
+        self.assertNotIn("vlan 10", before)
+        out = self.run_on(persona, ["configure terminal", "vlan 10", "name USUARIOS", "end", "show running-config", "exit"])
+        self.assertIn("vlan 10\n name USUARIOS\n!\nend\n", out)
+        self.assertIn("LAB-WRITE-01(config-vlan)# ", out)  # os prompts de cada modo
+        after = self.run_on(persona, ["show running-config", "exit"])  # outra sessão, mesmo processo (Telnet)
+        self.assertIn("vlan 10\n name USUARIOS\n", after)
+        self.assertEqual(after.count("hostname LAB-WRITE-01"), 1)
+
+    def test_an_invalid_command_is_rejected_with_the_error_pattern_and_changes_nothing(self):
+        persona = self.persona()
+        out = self.run_on(persona, ["configure terminal", "vlan 5000", "vlan abc", "bogus", "vlan", "end", "exit"])
+        self.assertEqual(out.count("% Invalid input detected at '^' marker."), 3)
+        self.assertEqual(out.count("% Incomplete command."), 1)
+        self.assertEqual(persona.vlans, {})
+        self.assertNotIn("vlan 5000", self.run_on(persona, ["show running-config", "exit"]))
+
+    def test_a_reserved_vlan_is_rejected_by_the_device_and_a_neighbouring_one_is_accepted(self):
+        persona = self.persona()
+        out = self.run_on(persona, ["configure terminal", "vlan 1002", "end", "exit"])  # `end` em modo config
+        self.assertEqual(out.count("% Invalid input detected at '^' marker."), 1)
+        self.assertEqual(persona.vlans, {})
+        self.run_on(persona, ["configure terminal", "vlan 1006", "end", "exit"])  # controle positivo
+        self.assertEqual(persona.vlans, {1006: "VLAN1006"})
+
+    def test_name_outside_a_vlan_and_a_bad_name_are_invalid(self):
+        persona = self.persona()
+        out = self.run_on(persona, ["configure terminal", "name X", "vlan 20", "name bad name", "name ok;rm", "end", "exit"])
+        self.assertEqual(out.count("% Invalid input detected"), 3)
+        self.assertEqual(persona.vlans, {20: "VLAN0020"})
+
+    def test_a_write_command_does_not_exist_outside_the_config_mode(self):
+        persona = self.persona()
+        out = self.run_on(persona, ["vlan 30", "exit"])
+        self.assertIn("% Invalid input detected", out)
+        self.assertEqual(persona.vlans, {})
+
+    def test_drop_after_apply_closes_the_session_after_mutating_without_answering(self):
+        persona = self.persona()
+        out = self.run_on(persona, ["configure terminal", "vlan 4090", "name NUNCA-LIDO", "end", "exit"])
+        self.assertTrue(out.endswith("LAB-WRITE-01(config)# "), out)  # o último prompt é o de antes do comando
+        self.assertEqual(persona.vlans, {4090: "VLAN4090"})  # aplicou, e o cliente não soube
+        self.assertNotIn("NUNCA-LIDO", persona.vlans.values())
+
+    def test_the_state_file_carries_the_change_to_another_process_ssh(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            state = str(Path(tmp) / "state.json")
+            self.run_on(self.persona(state), ["configure terminal", "vlan 40", "name SSH40", "end", "exit"])
+            fresh = self.run_on(self.persona(state), ["show running-config", "exit"])  # processo novo
+            self.assertIn("vlan 40\n name SSH40\n", fresh)
+            self.assertNotIn("vlan 40", self.run_on(self.persona(), ["show running-config", "exit"]))  # sem arquivo, sem estado
+
+
+class LldpPersistTests(unittest.TestCase):
+    """A lldpRemTable da persona traz os subtipos (colunas 4 e 6) que um equipamento real sempre traz."""
+
+    def rows(self, fixture):
+        return dict(snmp_passpersist.build(FIXTURES / fixture))
+
+    def test_every_neighbor_has_chassis_and_port_subtypes(self):
+        for fixture in ("snmp", "snmp-aruba", "snmp-huawei", "snmp-lldp-a", "snmp-lldp-b"):
+            rows = self.rows(fixture)
+            columns = {}
+            for key in rows:
+                if key[:len(snmp_passpersist.LLDP_REM)] == snmp_passpersist.LLDP_REM:
+                    columns.setdefault(key[len(snmp_passpersist.LLDP_REM)], 0)
+                    columns[key[len(snmp_passpersist.LLDP_REM)]] += 1
+            self.assertEqual(sorted(columns), [4, 5, 6, 7, 8, 9], fixture)
+            self.assertEqual(len(set(columns.values())), 1, fixture)  # todas as colunas têm o mesmo número de linhas
+
+    def test_the_subtype_values_default_to_local_and_interface_name_and_can_be_set(self):
+        rows = self.rows("snmp-lldp-a")
+        key = (0, 1, 1)
+        self.assertEqual(rows[snmp_passpersist.LLDP_REM + (4,) + key], ("INTEGER", 7))
+        self.assertEqual(rows[snmp_passpersist.LLDP_REM + (6,) + key], ("INTEGER", 5))
+        self.assertEqual(rows[snmp_passpersist.LLDP_REM + (9,) + key], ("STRING", "LAB-LLDP-B"))
+
+    def test_the_pair_is_bilateral_a_sees_b_and_b_sees_a(self):
+        a, b = self.rows("snmp-lldp-a"), self.rows("snmp-lldp-b")
+        names = lambda rows: {v for k, (_, v) in rows.items() if k[len(snmp_passpersist.LLDP_REM)] == 9}
+        self.assertEqual(names(a), {"LAB-LLDP-B"})
+        self.assertEqual(names(b), {"LAB-LLDP-A"})
+        for fixture, other in (("snmp-lldp-a", "LAB-LLDP-B"), ("snmp-lldp-b", "LAB-LLDP-A")):
+            system = json.loads((FIXTURES / fixture / "system.json").read_text(encoding="utf-8"))
+            self.assertNotEqual(system["sysName"], other)
 
 
 class FixtureRegistryTests(unittest.TestCase):

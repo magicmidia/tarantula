@@ -1,0 +1,16 @@
+{
+  "versao_fixture": "1",
+  "origem": "sintetica; colunas de lldpRemTable (IEEE 802.1AB) com os subtipos 4 e 6; o vizinho de A e B e o de B e A (enlace bilateral)",
+  "neighbors": [
+    {
+      "localPortNum": 1,
+      "index": 1,
+      "chassisId": "lab-lldp-b",
+      "chassisIdSubtype": 7,
+      "portId": "Gi0/1",
+      "portIdSubtype": 5,
+      "portDesc": "enlace-a-b",
+      "sysName": "LAB-LLDP-B"
+    }
+  ]
+}
