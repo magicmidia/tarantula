@@ -143,6 +143,14 @@ struct Lab {
 /// (write side); the others share the read side and run in parallel.
 static GATE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
 
+/// The purge of deleted assets is database-wide and skips what another transaction holds
+/// (`FOR UPDATE ... SKIP LOCKED`): two tests that call it at the same time take the same asset from
+/// each other (the loser purges 0 and still sees the row until the winner commits). The tests that
+/// delete an asset and call the purge take turns, as in `assets_lifecycle`. The turn is taken after
+/// `Lab::new` (the gate), never before: holding the turn while waiting for the gate would wait behind
+/// the writer, which waits for the readers, which may wait for the turn.
+static PURGE_TURN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 impl Lab {
     async fn new() -> Option<Self> {
         Self::build(Box::new(GATE.read().await)).await
@@ -1314,6 +1322,14 @@ async fn the_scheduler_applies_the_policy_by_itself_and_stops_when_asked() {
     }
     assert!(gone, "the scheduler never ran the policy");
     assert!(lab.exists(&versions[1]).await);
+    // The version leaves in the first transaction of a run; its file goes in the next phase, a
+    // moment later (a poll can see the row gone and the file still there).
+    for _ in 0..300 {
+        if !lab.file_exists(&lab.org, &versions[0].artifacts[0]) {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
     assert!(!lab.file_exists(&lab.org, &versions[0].artifacts[0]));
     stop.send(true).unwrap();
     tokio::time::timeout(Duration::from_secs(10), task)
@@ -1474,6 +1490,7 @@ async fn records_of_unchanged_and_failed_runs_leave_by_age_but_the_newest_stays(
 #[tokio::test]
 async fn a_deleted_asset_with_no_version_but_leftovers_is_cleaned_so_it_can_be_purged() {
     let Some(lab) = Lab::new().await else { return };
+    let _turn = PURGE_TURN.lock().await;
     let asset = lab.asset().await;
     // It only ever failed, and an upload was committed that no report ever described.
     let failure = lab.report(
@@ -1668,6 +1685,7 @@ async fn asset_row_exists(lab: &Lab, asset: &str) -> bool {
 #[tokio::test]
 async fn the_history_of_a_deleted_asset_leaves_with_it_and_the_asset_can_then_be_purged() {
     let Some(lab) = Lab::new().await else { return };
+    let _turn = PURGE_TURN.lock().await;
     let asset = lab.asset().await;
     let versions = history_of(&lab, &asset, &[300, 200, 100]).await;
     // A failed collection and a fact: they block the purge of the asset too.
@@ -2393,6 +2411,7 @@ async fn the_records_of_runs_that_found_nothing_follow_the_grace_of_the_policy_t
 #[tokio::test]
 async fn the_purge_of_deleted_assets_leaves_a_suspended_organization_alone() {
     let Some(lab) = Lab::new().await else { return };
+    let _turn = PURGE_TURN.lock().await;
     let asset = lab.asset().await;
     // Suspended first: no other test's purge can take the asset in between.
     lab.env.set_org_status(&lab.org, "suspended").await;
@@ -2649,6 +2668,7 @@ async fn a_run_skips_an_asset_in_ingestion_without_waiting_and_the_next_run_take
 #[tokio::test]
 async fn a_deleted_asset_with_many_records_is_cleaned_in_bounded_steps() {
     let Some(lab) = Lab::new().await else { return };
+    let _turn = PURGE_TURN.lock().await;
     let asset = lab.asset().await;
     let mut tx = lab.env.owner().await;
     sqlx::query("INSERT INTO tarantula.config_collections(id,organization_id,asset_id,report_id,report_sha256,agent_instance_id,outcome,observed_at,error_code) SELECT decode(md5($1||n::text),'hex'),$1,$2,'bulk-'||n::text,sha256(convert_to(n::text,'UTF8')),$3,'failed',now(),'timeout' FROM generate_series(1,25) AS n")
