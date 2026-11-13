@@ -59,8 +59,8 @@ test('o rótulo e o aviso da declaração dizem "declarada pelo administrador" e
 
 test('cada erro do SERVER da administração do terminal tem texto próprio e nunca devolve "não foi feito" quando é incerto', () => {
   const refused = (code, status = 409) => ({ ok: false, state: 'refused', status, code });
-  assert.match(adminProblemText(refused('credential_not_disjoint')), /já é usado na coleta ou nas mudanças deste ativo/);
-  assert.match(adminProblemText(refused('credential_not_disjoint')), /nenhum ativo da organização use na coleta/);
+  assert.match(adminProblemText(refused('credential_not_disjoint')), /já é usado em coleta\/escrita de algum ativo da organização/);
+  assert.match(adminProblemText(refused('credential_not_disjoint')), /Crie um perfil dedicado de leitura/);
   assert.match(adminProblemText(refused('credential_not_disjoint')), /Nada foi declarado/);
   for (const code of ['terminal_no_read_credential', 'no_read_credential']) assert.match(adminProblemText(refused(code)), /perfil mudou/);
   assert.match(adminProblemText(refused('recording_unavailable', 503)), /não tem a chave de gravação/);
@@ -94,7 +94,7 @@ test('"a declaração pode ter vencido" só quando há declarações E o SERVER 
 test('perfis: no máximo 2, nunca o da coleta do ativo nem o vencido; o que já está marcado pode ser desmarcado', () => {
   const p = (id, over = {}) => ({ id, name: id, type: 'ssh_password', username: 'u', expired: false, in_collection: false, ...over });
   assert.equal(blockedReason(p('a'), []), null);
-  assert.match(blockedReason(p('a', { in_collection: true }), []), /não aceita o mesmo perfil nas duas listas/);
+  assert.match(blockedReason(p('a', { in_collection: true }), []), /coleta\/escrita deste dispositivo.*mesmo perfil nas duas listas/);
   assert.equal(blockedReason(p('a', { in_collection: null }), []), null, 'coleta desconhecida: o SERVER decide');
   assert.match(blockedReason(p('a', { expired: true }), []), /vencido/);
   assert.match(blockedReason(p('c'), ['a', 'b']), /No máximo 2/);

@@ -52,7 +52,7 @@ export function durationText(seconds: number): string {
 }
 
 const CODES: Record<string, string> = {
-  credential_not_disjoint: 'Este perfil não pode ser a credencial de leitura: ele já é usado na coleta ou nas mudanças deste ativo, e o SERVER não deixa o mesmo perfil nas duas listas. Use um perfil dedicado, que nenhum ativo da organização use na coleta (perfis de coleta costumam ter privilégio de escrita no equipamento). Nada foi declarado.',
+  credential_not_disjoint: 'Este perfil já é usado em coleta/escrita de algum ativo da organização (por exemplo uma conta compartilhada, como as do TACACS): o SERVER não deixa o mesmo perfil nas duas listas, em nenhum ativo da organização. Crie um perfil dedicado de leitura. Nada foi declarado.',
   terminal_no_read_credential: 'Não há credencial de leitura declarada para este ativo (ou a declaração venceu porque o perfil mudou). Declare de novo, com o código do autenticador.',
   no_read_credential: 'Não há credencial de leitura declarada para este ativo (ou a declaração venceu porque o perfil mudou). Declare de novo, com o código do autenticador.',
   recording_unavailable: 'Esta instalação não tem a chave de gravação: a gravação não pode ser ligada. Nada foi alterado. Peça a quem opera o SERVER.',
@@ -90,11 +90,11 @@ export function declaredAtText(unixSeconds: number, locale = 'pt-BR'): string {
 }
 
 /**
- * Quais perfis a tela deixa marcar: máximo 2, nunca os que o SERVER já usa na coleta deste ativo (`in_collection`, cortesia: o SERVER decide) nem
+ * Quais perfis a tela deixa marcar: máximo 2, nunca os que já servem à coleta DESTE ativo (`in_collection`; a lista não vê os outros ativos: o SERVER recusa por organização, e decide) nem
  * os vencidos. Devolve o motivo do bloqueio, ou `null` se pode marcar.
  */
 export function blockedReason(profile: Profile, selected: readonly string[]): string | null {
-  if (profile.in_collection === true) return 'Já é usado na coleta ou nas mudanças deste ativo: o SERVER não aceita o mesmo perfil nas duas listas.';
+  if (profile.in_collection === true) return 'Já é usado em coleta/escrita deste dispositivo: o SERVER não aceita o mesmo perfil nas duas listas.';
   if (profile.expired) return 'Perfil vencido.';
   if (!selected.includes(profile.id) && selected.length >= 2) return 'No máximo 2 credenciais de leitura por ativo.';
   return null;

@@ -25,7 +25,7 @@ class TerminalCredentialsController extends Controller
 
     /**
      * Perfis que PODEM ser a credencial de leitura (finalidade `asset`, tipo SSH ou Telnet, ativos), com a marca dos que já servem à coleta/mudanças
-     * DESTE ativo (o SERVER recusa: disjunção). Só metadados; a API de perfis nunca devolve segredo. É cortesia da tela: a decisão é do SERVER.
+     * DESTE ativo (o SERVER recusa por ORGANIZAÇÃO, 0451: um perfil de coleta de qualquer ativo não pode ser de leitura; esta lista só vê os vínculos deste ativo). Só metadados; a API de perfis nunca devolve segredo. É cortesia da tela: a decisão é do SERVER.
      */
     public function candidates(Request $request, string $organizationId, string $assetId, ServerApi $api): JsonResponse
     {

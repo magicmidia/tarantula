@@ -136,6 +136,7 @@ const sorted = computed(() => [...props.readCredentials.data].sort((a: ReadCrede
               <span v-if="blockedReason(p, selected)" class="w4-note t9-profile-why">{{ blockedReason(p, selected) }}</span></span>
           </label>
           <p v-if="candidates.truncated" class="w4-note">Há mais perfis do que a lista mostra; refine em Credenciais.</p>
+          <p class="w4-note">A marca de "já usado" cobre só este dispositivo: o SERVER recusa também um perfil usado em coleta/escrita de <strong>qualquer</strong> dispositivo da organização (<code>credential_not_disjoint</code>). Use um perfil dedicado de leitura.</p>
           <p v-if="!candidates.links_known" class="w4-note">Não foi possível conferir quais perfis já servem à coleta deste dispositivo: o SERVER recusará um perfil compartilhado (<code>credential_not_disjoint</code>).</p>
         </fieldset>
         <FieldError id="t9-cred-list-error" :message="listError ?? undefined" />
