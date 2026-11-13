@@ -151,10 +151,9 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     // Credential secrets (03-T9): a key that is set and invalid, or equal to another key of the
     // installation, stops the service; an absent key only disables storing secrets.
     let credential_key = tarantula_server::bootstrap::load_credential_key()?;
-    // NOT wired on purpose (user decision pending, DEC-131; 05-T7 "Ligações que ficam para o Gerente" items 1 and 6; 04-T5/04-T7):
-    // `with_write_signer` (without it `POST .../terminal-sessions` answers 503 `terminal_unavailable`, no row and no ticket),
-    // `changes::Writable` (nothing is writable) and `connect_info` (M-3: only the global cap of 64 unauthenticated
-    // WebSockets). The WebSocket routes stay behind the feature `terminal-ws` (axum `ws`: P-01 pending approval).
+    // Wired by DEC-135 (07-T16): `with_write_authority` (the signer of the terminal and write authorizations, and the rule
+    // `changes::writable_by_model`) just after the package-signing key is checked, below. NOT wired: `connect_info` (M-3: only
+    // the global cap of 64 unauthenticated WebSockets). The WebSocket routes stay behind the feature `terminal-ws`.
     let mut http_state = AppState::with_totp_key(database.clone(), totp_key)
         .with_terminal(terminal)
         .with_observability(std::sync::Arc::clone(&observability));
@@ -209,6 +208,20 @@ async fn serve() -> Result<(), Box<dyn Error>> {
             return Err("TARANTULA_PACKAGE_SIGNING_KEY must be independent from TARANTULA_TOTP_KEY, TARANTULA_CREDENTIAL_KEY, TARANTULA_ARTIFACT_KEY and TARANTULA_PKI_KEY".into());
         }
     }
+    // Writing to equipment (DEC-135; 07-T16): the terminal session and the confirmation of a change need the signer. Both come
+    // from the key above; without it `POST .../terminal-sessions` answers 503 `terminal_unavailable` and no change is
+    // writable (nothing is accepted that the SERVER could not authorize). A key that is set and unusable stopped the start.
+    http_state = match &package_seed {
+        Some(seed) => http_state
+            .with_write_authority(seed)
+            .map_err(|_| "TARANTULA_PACKAGE_SIGNING_KEY could not be used")?,
+        None => {
+            eprintln!(
+                "Remote terminal and writing changes to equipment are disabled: set TARANTULA_PACKAGE_SIGNING_KEY (64 hex characters)."
+            );
+            http_state
+        }
+    };
     let credential_delivery = match (credential_key, &package_seed) {
         (Some(key), Some(seed)) => {
             let vault = tarantula_server::credential_profiles::CredentialVault::new(&key)
@@ -659,9 +672,9 @@ async fn serve() -> Result<(), Box<dyn Error>> {
             Ok(())
         });
     }
-    // The state machine of the changes to equipment (04-T5): snapshot, lease and verification. Nothing is
-    // writable in production until the model carries `error_patterns` (the rule `changes::Writable`), so the
-    // worker only expires and verifies what a test or a future model opens.
+    // The state machine of the changes to equipment (04-T5): snapshot, lease and verification. With the signing key, only
+    // an action whose SIGNED model declares `error_patterns` and `prompt` is writable (`changes::writable_by_model`); no
+    // shipped model does yet, so the worker only expires and verifies what a model that declares it opens.
     let (change_pool, change_stop) = (database.clone(), shutdown_tx.subscribe());
     let notification_stop = shutdown_tx.subscribe();
     let (sweeper_pool, sweeper_stop) = (database.clone(), shutdown_tx.subscribe());

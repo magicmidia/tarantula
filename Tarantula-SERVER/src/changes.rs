@@ -45,9 +45,9 @@ use crate::{
 };
 
 /// Whether an action may be WRITTEN: the model has to say how a rejected command shows (`error_patterns`),
-/// otherwise the AGENT cannot tell "applied" from "refused" (04-T6; Pergunta 6 of the index). The schema
-/// `tarantula.model/v1` has no such field yet, so by default NOTHING is writable (fail closed); the test of
-/// the machine and the future extension plug their own rule here.
+/// otherwise the AGENT cannot tell "applied" from "refused" (04-T6; Pergunta 6 of the index). The default of
+/// `AppState` is NOTHING (fail closed); production plugs [`writable_by_model`] together with the signer
+/// (`AppState::with_write_authority`, DEC-135), and the suites plug their own rule here.
 pub type Writable = fn(&Published, &str) -> bool;
 
 pub fn nothing_is_writable(_: &Published, _: &str) -> bool {
@@ -55,9 +55,9 @@ pub fn nothing_is_writable(_: &Published, _: &str) -> bool {
 }
 
 /// The rule the extension of the model makes possible (04-T6): the action is writable when the SIGNED model says
-/// how a rejection shows (`error_patterns`) and where each command ends (`prompt`). NOT plugged in production
-/// (`nothing_is_writable` stays the default until 04-T7 emits the authorization and the Manager decides); the
-/// test of the machine opens it with `AppState::with_change_writable`.
+/// how a rejection shows (`error_patterns`) and where each command ends (`prompt`). Plugged in production by
+/// `AppState::with_write_authority` (DEC-135) and only when the signing key exists; a model that declares nothing
+/// stays read-only, and the AGENT checks the same rule again in the signed model.
 pub fn writable_by_model(published: &Published, action: &str) -> bool {
     published
         .model

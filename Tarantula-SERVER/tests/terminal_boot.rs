@@ -628,6 +628,7 @@ fn main_wires_the_terminal_in_the_order_that_matters_and_leaves_the_pending_deci
         "TcpListener::bind(",
         "load_credential_key()",
         "PackageSigner::seed_from_env()",
+        ".with_write_authority(",
         "startup_check(",
         "enroll_bind.parse()",
     ] {
@@ -655,16 +656,20 @@ fn main_wires_the_terminal_in_the_order_that_matters_and_leaves_the_pending_deci
             && at(".close_all(") < at("while let Some(result) = tasks.join_next().await"),
         "the sessions are told to end when the stop starts, before the servers wait for their connections"
     );
-    // Pending decision of the user (DEC-131; 05-T7 "Ligacoes que ficam para o Gerente"): none of these is wired.
-    for not_wired in [
-        "with_write_signer",
-        "connect_info",
-        "writable_by_model",
-        "changes::Writable",
-    ] {
+    // DEC-135 opened the write authority (the signer and `writable_by_model` come together from the package-signing key, after
+    // the key is checked and only if it exists). What is still pending (05-FIA, the WebSocket trilha) stays unwired.
+    assert!(
+        !code.contains("connect_info"),
+        "`connect_info` is wired in main.rs: it waits for the decision of the user"
+    );
+    assert!(
+        at("PackageSigner::seed_from_env()") < at(".with_write_authority("),
+        "the signer is built from the key that was just checked"
+    );
+    for forgotten in ["with_write_signer(", "with_change_writable("] {
         assert!(
-            !code.contains(not_wired),
-            "`{not_wired}` is wired in main.rs: it waits for the decision of the user"
+            !code.contains(forgotten),
+            "`{forgotten}` is wired by hand in main.rs: the signer and the rule come only together, by `with_write_authority`"
         );
     }
 }
