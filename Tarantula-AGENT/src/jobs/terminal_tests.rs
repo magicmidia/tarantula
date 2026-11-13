@@ -845,16 +845,16 @@ async fn negotiation(with_terminal: bool, accept_minor: u32, announce: Option<u3
         standby: Duration::ZERO,
     });
     let jobs = JobSync::new(config);
-    let mut client = AgentSyncClient::from_channel_for_test(channel, [7; 16], [2; 16]);
-    if let Some(minor) = announce {
-        client = client.announcing_minor_for_test(minor);
-    }
-    let mut client = client
+    let mut client = AgentSyncClient::from_channel_for_test(channel, [7; 16], [2; 16])
         .with_package_sync(PackageSync {
             verifier: crate::package::PackageVerifier::new([1; 32], [7; 16]),
             time,
         })
         .with_jobs(jobs);
+    // After `with_jobs`, which derives the minor from the terminal: the hook overrides what production derives.
+    if let Some(minor) = announce {
+        client = client.announcing_minor_for_test(minor);
+    }
     let result = client.sync_stores(&[store.as_ref()]).await.map(|results| {
         assert!(
             results.iter().all(|sync| sync.result.is_ok()),
@@ -925,4 +925,21 @@ async fn the_agent_announces_the_latest_minor_and_still_works_with_a_server_that
     old_agent.result.expect("an AGENT of 1.4");
     assert_eq!(old_agent.announced, Some(4));
     assert_eq!(old_agent.negotiated, 4);
+}
+
+#[tokio::test]
+async fn an_agent_without_a_terminal_announces_the_minor_of_the_jobs_and_not_the_one_that_promises_it()
+ {
+    // 1.5 means "serves the terminal" (a SERVER sends `Terminal*` to whoever announces it): the executor without one
+    // announces 1.4, whatever the SERVER could negotiate (05-FIA2 B1).
+    let run = negotiation(false, crate::jobs::JOBS_MIN_MINOR, None).await;
+    run.result.expect("an AGENT of jobs without a terminal");
+    assert_eq!(run.announced, Some(crate::jobs::JOBS_MIN_MINOR));
+    assert_eq!(run.negotiated, crate::jobs::JOBS_MIN_MINOR);
+    let with = negotiation(true, job_kind::LATEST_MINOR, None).await;
+    assert_eq!(
+        with.announced,
+        Some(job_kind::LATEST_MINOR),
+        "control: the terminal on"
+    );
 }

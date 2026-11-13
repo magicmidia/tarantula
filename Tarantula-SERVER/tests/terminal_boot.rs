@@ -357,6 +357,140 @@ async fn the_scheduled_purge_removes_the_terminal_history_item_by_item_and_stops
         .unwrap();
 }
 
+/// A start that is refused AFTER the old place of the closing (a package signing key that is set and unusable) closes nothing.
+#[tokio::test]
+async fn a_start_refused_by_a_late_check_does_not_close_the_sessions_of_another_process() {
+    let _alone = exclusive().await;
+    let Some(url) = database_url() else { return };
+    let Some(s) = Scene::locked(terminal_state(fast(), false), false).await else {
+        return;
+    };
+    let [active, ..] = left_by_the_previous_process(&s).await;
+    let directory = tempfile::tempdir().unwrap();
+    match start(
+        directory.path(),
+        &url,
+        &[("TARANTULA_PACKAGE_SIGNING_KEY", "zz")],
+    ) {
+        Started::Listening(child) => {
+            stop(child);
+            panic!("serve started with an unusable package signing key");
+        }
+        Started::Stopped { code, stderr, .. } => {
+            assert_eq!(code, 1, "{stderr}");
+            assert!(stderr.contains("TARANTULA_PACKAGE_SIGNING_KEY"), "{stderr}");
+        }
+    }
+    assert_eq!(
+        s.state_of(&active).await.0,
+        "active",
+        "the refusal came before the closing: the live session of another process is untouched"
+    );
+}
+
+/// 05-FIA2 M1: one process per relay. The second SERVER on the same database is refused with a clear message and closes
+/// NOTHING; once the first is gone its lock goes with it and the next one starts (and closes what it left).
+#[tokio::test]
+async fn a_second_server_on_the_same_database_is_refused_and_does_not_close_the_sessions_of_the_first()
+ {
+    let _alone = exclusive().await;
+    let Some(url) = database_url() else { return };
+    let Some(s) = Scene::locked(terminal_state(fast(), false), false).await else {
+        return;
+    };
+    let directory = tempfile::tempdir().unwrap();
+    let Started::Listening(first) = start(directory.path(), &url, &[]) else {
+        panic!("the first serve did not start");
+    };
+    // Sessions that the first process "owns" now (it started before they existed, so it did not close them).
+    let [active, connecting, pending] = left_by_the_previous_process(&s).await;
+    match start(directory.path(), &url, &[]) {
+        Started::Listening(second) => {
+            stop(second);
+            panic!("a second SERVER on the same database started");
+        }
+        Started::Stopped {
+            code,
+            stdout,
+            stderr,
+        } => {
+            assert_eq!(code, 1, "{stderr}");
+            assert!(
+                stderr.contains("already owns the terminal relay"),
+                "the refusal says why: {stderr}"
+            );
+            assert!(!stdout.contains("listening"), "{stdout}");
+        }
+    }
+    for (session, state) in [
+        (active, "active"),
+        (connecting, "connecting"),
+        (pending, "pending"),
+    ] {
+        assert_eq!(
+            s.state_of(&session).await.0,
+            state,
+            "the refused process closed nothing of the first"
+        );
+    }
+    // The lock is the connection of the first process: it ends with it. (The database notices the closed socket at once;
+    // a few tries only absorb the scheduling of the test machine.)
+    stop(first);
+    let mut third = None;
+    for _ in 0..20 {
+        match start(directory.path(), &url, &[]) {
+            Started::Listening(child) => {
+                third = Some(child);
+                break;
+            }
+            Started::Stopped { stderr, .. } => {
+                assert!(stderr.contains("already owns"), "{stderr}");
+                tokio::time::sleep(Duration::from_millis(250)).await;
+            }
+        }
+    }
+    let third = third.expect("the lock goes away with the process that held it");
+    assert_eq!(
+        s.state_of(&active).await,
+        ("closed".into(), Some("server_restart".into())),
+        "control: the next owner closes what the previous one left"
+    );
+    stop(third);
+}
+
+/// 05-FIA2 B2: the stop does not wait for a purge pass that is blocked in the database.
+#[tokio::test]
+async fn the_scheduled_purge_stops_with_the_server_even_in_the_middle_of_a_pass() {
+    let _alone = exclusive().await;
+    let Some(s) = Scene::locked(terminal_state(fast(), false), false).await else {
+        return;
+    };
+    // The owner holds the table of the tickets: the pass blocks in its DELETE until the lock is released.
+    let mut blocker = s.env.owner().await;
+    sqlx::query("LOCK TABLE tarantula.terminal_tickets IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *blocker)
+        .await
+        .unwrap();
+    let (stop, stopped) = tokio::sync::watch::channel(false);
+    let scheduled = tokio::spawn(run_purge(
+        s.env.db.runtime.clone(),
+        Duration::ZERO,
+        Duration::from_secs(3600),
+        stopped,
+    ));
+    tokio::time::sleep(Duration::from_millis(700)).await;
+    assert!(
+        !scheduled.is_finished(),
+        "control: the pass is running and blocked"
+    );
+    stop.send(true).unwrap();
+    let ended = tokio::time::timeout(Duration::from_secs(5), scheduled).await;
+    blocker.rollback().await.unwrap();
+    ended
+        .expect("the purge task ends when the stop is announced, even blocked in a pass")
+        .unwrap();
+}
+
 #[test]
 fn main_wires_the_terminal_in_the_order_that_matters_and_leaves_the_pending_decisions_unwired() {
     // A guard over the SOURCE of the binary for what no process test can reach on Windows (the orderly stop needs a
@@ -379,9 +513,25 @@ fn main_wires_the_terminal_in_the_order_that_matters_and_leaves_the_pending_deci
         at("TerminalState::from_env()") < at("close_orphans("),
         "the settings can stop the start before the database is touched"
     );
+    // 05-FIA2 M1: the orphans close only after every check that can still refuse the start and after the bind, behind the
+    // lock of the relay, and before the process announces that it listens (nothing accepts a connection before it).
+    for late_check in [
+        "TcpListener::bind(",
+        "load_credential_key()",
+        "PackageSigner::seed_from_env()",
+        "startup_check(",
+        "enroll_bind.parse()",
+    ] {
+        assert!(
+            at(late_check) < at("RelayLock::acquire("),
+            "`{late_check}` can still refuse the start: it comes BEFORE the lock and the closing of the orphans"
+        );
+    }
     assert!(
-        at("close_orphans(") < at("TcpListener::bind("),
-        "the orphans close BEFORE the listener opens"
+        at("RelayLock::acquire(") < at("close_orphans(")
+            && at("close_orphans(") < at("listening on")
+            && at("close_orphans(") < at("axum::serve("),
+        "the lock comes first, then the orphans close, and all of it before the listener serves"
     );
     let _ = at(".with_terminal(");
     let _ = at("terminal_api::run_purge(");

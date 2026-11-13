@@ -226,6 +226,62 @@ async fn a_read_credential_of_an_asset_that_stopped_being_served_or_was_unlinked
     );
 }
 
+/// 05-FIA2 A1: the delivery of a read credential judges the profile NOW (purpose and kind of the guard of 0450), not only
+/// the link written when it was declared. The guards of the table forbid changing purpose or kind, so the fixture pauses
+/// them for one transaction (it owns the table) to reach a state no legal path reaches.
+#[tokio::test]
+async fn a_read_credential_whose_profile_left_the_asset_purpose_or_a_terminal_kind_is_not_delivered()
+ {
+    let Some(s) = Scene::new().await else { return };
+    allow_local_copies(&s).await;
+    let credential = real_credential(&s).await;
+    let _asset = served_asset_reading(&s, &credential).await;
+    assert_eq!(
+        ask(&s, &s.agent, &credential).await.ok(),
+        Some(()),
+        "control: purpose `asset`, kind `ssh_password`"
+    );
+    let change = |update: &'static str| {
+        let (s, credential) = (&s, &credential);
+        async move {
+            let mut tx = s.env.owner().await;
+            sqlx::query("ALTER TABLE tarantula.credential_profiles DISABLE TRIGGER USER")
+                .execute(&mut *tx)
+                .await
+                .expect("the owner pauses the guards");
+            sqlx::query(update)
+                .bind(&s.org)
+                .bind(credential)
+                .execute(&mut *tx)
+                .await
+                .expect("the fixture changes the profile");
+            sqlx::query("ALTER TABLE tarantula.credential_profiles ENABLE TRIGGER USER")
+                .execute(&mut *tx)
+                .await
+                .expect("the guards are back");
+            tx.commit().await.expect("commit");
+        }
+    };
+    change("UPDATE tarantula.credential_profiles SET purpose='notification' WHERE organization_id=$1 AND id=$2").await;
+    assert_eq!(
+        refused(ask(&s, &s.agent, &credential).await),
+        Some("not_linked"),
+        "a profile that left the purpose `asset`"
+    );
+    change("UPDATE tarantula.credential_profiles SET purpose='asset', kind='https_basic' WHERE organization_id=$1 AND id=$2").await;
+    assert_eq!(
+        refused(ask(&s, &s.agent, &credential).await),
+        Some("not_linked"),
+        "a profile that is no longer of a terminal kind"
+    );
+    change("UPDATE tarantula.credential_profiles SET kind='ssh_password' WHERE organization_id=$1 AND id=$2").await;
+    assert_eq!(
+        ask(&s, &s.agent, &credential).await.ok(),
+        Some(()),
+        "control: restored, it is delivered again"
+    );
+}
+
 /// `count` more assets this AGENT serves (one status schedule each, created in bulk), each with TWO read credentials
 /// (priorities 1 and 2): the shape of a normal configuration, written by the fixture the way the API would.
 async fn bulk_served_assets_reading_twice(s: &Scene, count: i32) {

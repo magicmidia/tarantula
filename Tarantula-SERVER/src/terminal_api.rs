@@ -1940,6 +1940,55 @@ impl SessionStore for PgStore {
     }
 }
 
+/// Key of the advisory lock of the relay: FNV-1a (64 bits) of a fixed name, computed at compile time. It is global to the
+/// PostgreSQL cluster, so the name carries the product; another application that picks the same number is not expected.
+const RELAY_LOCK_KEY: i64 = {
+    let name = b"tarantula.terminal.relay";
+    let (mut hash, mut i) = (0xcbf2_9ce4_8422_2325_u64, 0);
+    while i < name.len() {
+        hash = (hash ^ name[i] as u64).wrapping_mul(0x0000_0100_0000_01b3);
+        i += 1;
+    }
+    hash as i64
+};
+
+#[derive(Debug)]
+pub enum RelayLockError {
+    /// Another SERVER process on the same database owns the relay.
+    Held,
+    Database(sqlx::Error),
+}
+
+/// One process per relay (05-T7, Pergunta 13; 05-FIA2 M1): the sessions live in the memory of the process that opened them,
+/// so a second SERVER on the same database would close, as orphans, the live sessions of the first. The lock is a
+/// PostgreSQL SESSION advisory lock on a connection of its own, DETACHED from the pool (the pool recycles connections, and
+/// a transaction-mode pooler would hand the lock to anyone), held until the process ends: the connection drops with it and
+/// the lock goes with the connection. Limit: if that connection is lost while the process lives, the lock is lost too and a
+/// second process could start; the database going away takes the sessions with it anyway. Behind a transaction-mode
+/// pooler (PgBouncer) the session lock is not reliable: `TARANTULA_DATABASE_URL` must reach PostgreSQL directly or in
+/// session mode (docs/arquitetura/ond05/05-FIA-fiacao-terminal.md).
+pub struct RelayLock(#[allow(dead_code)] sqlx::PgConnection);
+
+impl RelayLock {
+    pub async fn acquire(pool: &PgPool) -> Result<Self, RelayLockError> {
+        let mut connection = pool
+            .acquire()
+            .await
+            .map_err(RelayLockError::Database)?
+            .detach();
+        let free: bool = sqlx::query_scalar("SELECT pg_try_advisory_lock($1)")
+            .bind(RELAY_LOCK_KEY)
+            .fetch_one(&mut connection)
+            .await
+            .map_err(RelayLockError::Database)?;
+        if free {
+            Ok(Self(connection))
+        } else {
+            Err(RelayLockError::Held)
+        }
+    }
+}
+
 /// At the start of the SERVER: every session that was `connecting` or `active` lost its relay with the process and
 /// closes with `server_restart` (audited), item by item. Returns how many.
 pub async fn close_orphans(pool: &PgPool) -> Result<i32, sqlx::Error> {
@@ -1978,8 +2027,16 @@ pub async fn run_purge(
             () = tokio::time::sleep(pause) => {}
             _ = shutdown.wait_for(|stop| *stop) => return,
         }
-        if purge(&pool).await.is_err() {
-            eprintln!("Terminal purge failed; the next pass reads the database again.");
+        // A pass is two calls to the database (each one transaction, at most 500 sessions): the stop does not wait for
+        // it. The client side is dropped; the database finishes the pass or discards it, and both are safe because the
+        // purge is idempotent (the next pass or the next start does what is left) (05-FIA2 B2).
+        tokio::select! {
+            result = purge(&pool) => {
+                if result.is_err() {
+                    eprintln!("Terminal purge failed; the next pass reads the database again.");
+                }
+            }
+            _ = shutdown.wait_for(|stop| *stop) => return,
         }
         pause = every;
     }
