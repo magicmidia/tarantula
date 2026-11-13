@@ -158,7 +158,8 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     // (`instance_settings.public_url`), not against `TARANTULA_PUBLIC_URL` (that one only builds notification links).
     let mut http_state = AppState::with_totp_key(database.clone(), totp_key)
         .with_terminal(terminal)
-        .with_observability(std::sync::Arc::clone(&observability));
+        .with_observability(std::sync::Arc::clone(&observability))
+        .with_agent_channel_held(!components.agent_channel);
     if let Some(key) = credential_key {
         let others = [
             Some(totp_key),

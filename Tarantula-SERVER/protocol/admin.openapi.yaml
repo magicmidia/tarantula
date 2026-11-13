@@ -2718,8 +2718,10 @@ paths:
         SERVER from the last contact and its clock, never stored: `online` when heard within 60 s (twice
         the reference heartbeat of 30 s, a provisional value until the session protocol fixes one),
         `delayed` within 300 s, `offline` beyond that, when never heard, or when the vinculo or the
-        identity is revoked. It says only whether the AGENT is talking to the SERVER: an `offline` AGENT
-        may be collecting in isolation (DEC-014) and `online` says nothing about any asset.
+        identity is revoked, or when this SERVER was started on a restored database that is still held (its AGENT
+        channel is off and the last contact it holds is the backup's: TFIX 4). It says only whether the AGENT is
+        talking to the SERVER: an `offline` AGENT may be collecting in isolation (DEC-014) and `online` says nothing
+        about any asset.
         `reported.*` is what the AGENT itself says (version, platform) and is null until the session
         protocol carries it. The last contact belongs to the AGENT process, which is ONE and shared by
         every organization it is bound to: while the vinculo is active it is shown as it is; once the

@@ -33,13 +33,15 @@
       "capability": "config.collect",
       "steps": [
         {"op": "send", "text": "show running-config"},
-        {"op": "capture", "name": "config", "until": "[A-Za-z0-9_.-]+# ?$", "timeout_ms": 10000}
+        {"op": "capture", "name": "config", "until": "[A-Za-z0-9_.-]+# ?$", "timeout_ms": 10000},
+        {"op": "send", "text": "show version"},
+        {"op": "capture", "name": "version", "until": "[A-Za-z0-9_.-]+# ?$", "timeout_ms": 10000}
       ]
     }
   },
   "facts": {
     "firmware": {
-      "from": "version.output",
+      "from": "running_config.version",
       "extract": {"by": "regex", "pattern": "Version ([0-9][0-9.a-z]*)", "group": 1}
     }
   },

@@ -67,6 +67,9 @@ pub struct AppState {
     pub(crate) observability: Arc<crate::metrics::Observability>,
     /// Statement timeout of the global search (07-T15), in milliseconds; the suites shorten it.
     pub(crate) search_timeout_ms: u32,
+    /// This process started on a HELD (restored) database: the AGENT channel is off, so the `last_seen_at` it knows is
+    /// the one of the backup and says nothing about the AGENTs now (TFIX 4). `serve` sets it; the default is a live one.
+    pub(crate) agent_channel_held: bool,
 }
 
 /// Simultaneous CSV exports (each keeps a database connection for the whole transfer).
@@ -96,6 +99,7 @@ impl AppState {
             terminal: crate::terminal_api::TerminalState::default(),
             observability: Arc::new(crate::metrics::Observability::quiet()),
             search_timeout_ms: crate::search_api::DEFAULT_TIMEOUT_MS,
+            agent_channel_held: false,
         }
     }
 
@@ -122,6 +126,7 @@ impl AppState {
             terminal: crate::terminal_api::TerminalState::default(),
             observability: Arc::new(crate::metrics::Observability::quiet()),
             search_timeout_ms: crate::search_api::DEFAULT_TIMEOUT_MS,
+            agent_channel_held: false,
         }
     }
 
@@ -129,6 +134,13 @@ impl AppState {
     /// unauthenticated WebSockets and a recording key.
     pub fn with_terminal(mut self, terminal: crate::terminal_api::TerminalState) -> Self {
         self.terminal = terminal;
+        self
+    }
+
+    /// A SERVER started on a held database (`restore_hold`): the presence of the AGENTs is not derived from the contact
+    /// of the backup (TFIX 4).
+    pub fn with_agent_channel_held(mut self, held: bool) -> Self {
+        self.agent_channel_held = held;
         self
     }
 

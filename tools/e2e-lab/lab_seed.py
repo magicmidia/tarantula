@@ -22,24 +22,7 @@ ATIVOS = {
 }
 _CATALOGO = LAB_SIM.parents[2] / "Tarantula-SERVER" / "models" / "catalog"
 MODELOS = {"huawei.vrp": _CATALOGO / "huawei.vrp.json", "mikrotik.routeros": _CATALOGO / "mikrotik.routeros.json",
-           MODELO_ESCRITA: None}  # None = derivado em memoria de lab.write-ios.ssh.json (modelo_escrita_e2e)
-
-
-def modelo_escrita_e2e() -> bytes:
-    """MODELO DE LABORATORIO derivado do `lab.write-ios.ssh` (LAB2): so a coleta muda. A prévia de escrita exige o fato `firmware`
-    (precondicao do `set_vlan`) e o SERVER so extrai fatos das capturas do fluxo que coleta a configuracao; o `lab.write-ios.ssh` as
-    tira do fluxo `version`, que `POST /collections` recusa (`flow_not_collectable`). Aqui o `running_config` captura os dois."""
-    modelo = json.loads((LAB_SIM / "models" / "lab.write-ios.ssh.json").read_text(encoding="utf-8"))
-    modelo["id"] = MODELO_ESCRITA
-    modelo["title"] = "LAB: persona de escrita por SSH, coleta com fatos (derivado; nao e fabricante, fora do catalogo)"
-    prompt = "[A-Za-z0-9_.-]+# ?$"
-    modelo["flows"]["running_config"]["steps"] = [
-        {"op": "send", "text": "show version"},
-        {"op": "capture", "name": "version", "until": prompt, "timeout_ms": 10000},
-        {"op": "send", "text": "show running-config"},
-        {"op": "capture", "name": "config", "until": prompt, "timeout_ms": 10000}]
-    modelo["facts"]["firmware"]["from"] = "running_config.version"
-    return (json.dumps(modelo, indent=1) + "\n").encode()
+           MODELO_ESCRITA: LAB_SIM / "models" / "lab.write-ios.ssh.json"}  # modelo de laboratorio de LAB2, sem derivar nada
 
 
 _ultimo_passo: dict[str, int] = {}

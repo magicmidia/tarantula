@@ -50,7 +50,7 @@ IMG_RUST = "docker.io/library/rust:1.97.1-bookworm"  # so para o openssl (CLI) q
 SIM_NET = "tarantula-sim-net"
 SERVER_NAME, NTS_NAME = "server.e2elab.test", "nts.e2elab.test"
 NTP_PORT = 12300
-MODELO_ESCRITA = "lab.write-ios.e2e"  # derivado de lab.write-ios.ssh (ver lab_seed.modelo_escrita_e2e)
+MODELO_ESCRITA = "lab.write-ios.ssh"  # o modelo de laboratorio de LAB2 como esta (TFIX 2: a captura da versao entra no fluxo de coleta)
 ORIGIN_URL = "https://tarantula.e2elab.test"  # URL publica da instancia (Origin do terminal)
 
 E_EXEC, E_FALHA, E_IMPED, E_NAOEX = "EXECUTADO", "FALHOU", "IMPEDIDO", "NAO EXECUTADO"
