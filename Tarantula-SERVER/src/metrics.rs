@@ -95,6 +95,7 @@ impl Default for Metrics {
 /// O que `render` junta aos contadores: estado lido de outros modulos, sempre de vocabulario fechado.
 pub struct Snapshot {
     pub messaging: &'static str,
+    pub maintenance: bool,
 }
 
 struct InFlight<'a>(&'a AtomicI64);
@@ -212,6 +213,16 @@ impl Metrics {
                 u8::from(snapshot.messaging == state)
             );
         }
+        let _ = writeln!(
+            out,
+            "# HELP tarantula_maintenance_mode 1 enquanto a instalacao esta em manutencao (escrita bloqueada)."
+        );
+        let _ = writeln!(out, "# TYPE tarantula_maintenance_mode gauge");
+        let _ = writeln!(
+            out,
+            "tarantula_maintenance_mode {}",
+            u8::from(snapshot.maintenance)
+        );
         let _ = writeln!(
             out,
             "# HELP tarantula_metrics_scrape_denied_total Leituras do /metrics recusadas por falta de token valido."
@@ -543,6 +554,9 @@ async fn scrape(State(state): State<ScrapeState>, headers: HeaderMap) -> Respons
     }
     let body = state.observability.metrics.render(&Snapshot {
         messaging: state.messaging.status().as_str(),
+        maintenance: crate::maintenance::Maintenance::installation()
+            .snapshot()
+            .enabled,
     });
     (
         StatusCode::OK,

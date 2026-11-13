@@ -49,6 +49,10 @@
       "cli": "instance set",
       "tui": "settings.general:form"
     },
+    "changeMaintenance": {
+      "cli": "maintenance set",
+      "tui": "settings.general:form"
+    },
     "changeOrganizationPasswordCheck": {
       "cli": "organizations password-check set",
       "tui": "settings.organizations:form"
@@ -365,6 +369,10 @@
     },
     "getInstanceSettings": {
       "cli": "instance get",
+      "tui": "settings.general:view"
+    },
+    "getMaintenance": {
+      "cli": "maintenance get",
       "tui": "settings.general:view"
     },
     "getNotificationChannel": {

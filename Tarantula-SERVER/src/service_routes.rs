@@ -41,6 +41,8 @@ pub const ROUTES: &[(&str, &str, Access)] = &[
     ("GET", "/changelog", Access::Denied),
     ("GET", "/instance", Access::Denied),
     ("PATCH", "/instance", Access::Denied),
+    ("GET", "/maintenance", Access::Denied),
+    ("PATCH", "/maintenance", Access::Denied),
     ("GET", "/models", Access::Denied),
     ("GET", "/models/{modelSha256}", Access::Denied),
     ("GET", "/notification-destinations", Access::Denied),

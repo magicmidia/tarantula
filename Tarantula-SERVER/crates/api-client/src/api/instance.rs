@@ -31,6 +31,27 @@ impl Client {
         self.versioned(call).await
     }
 
+    /// Read the maintenance mode and the minimum AGENT protocol version (global administrator only).
+    pub async fn get_maintenance(&self) -> Result<Versioned<MaintenanceState>> {
+        let call = Call::new(&operations::GET_MAINTENANCE);
+        self.versioned(call).await
+    }
+
+    /// Switch the maintenance mode, or change its retry delay or the minimum AGENT protocol version (global
+    /// administrator only).
+    ///
+    /// Mutation: carries an `Idempotency-Key`, generated once and reused in every repetition.
+    pub async fn change_maintenance(
+        &self,
+        revision: &Revision,
+        body: &MaintenancePatch,
+    ) -> Result<Versioned<MaintenanceState>> {
+        let call = Call::new(&operations::CHANGE_MAINTENANCE)
+            .if_match(revision)
+            .json(body)?;
+        self.versioned(call).await
+    }
+
     /// Read the installation settings of the remote password check (global administrator only).
     pub async fn get_password_check_settings(&self) -> Result<Versioned<PasswordCheckSettings>> {
         let call = Call::new(&operations::GET_PASSWORD_CHECK_SETTINGS);

@@ -28,6 +28,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
             let args: Vec<String> = env::args().skip(2).collect();
             if args.is_empty() {
                 migrate().await
+            } else if args.first().map(String::as_str) == Some("plan") {
+                process::exit(tarantula_server::maintenance::run_plan(&MIGRATOR, &args[1..]).await)
             } else {
                 process::exit(tarantula_server::doctor::run("migrate", &args, &MIGRATOR).await)
             }
@@ -84,6 +86,11 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     // Configuration errors (e.g. both PKI modes) fail before any connection is opened.
     let agent_tls = tarantula_server::pki::config::resolve_agent_tls(|name| env::var(name).ok())?;
     let database = runtime_database().await?;
+    // 07-T6: the maintenance mode and the minimum AGENT version survive a restart in the middle of an upgrade. Without
+    // reading them the SERVER does not start (never "no maintenance" for not having been able to tell).
+    tarantula_server::maintenance::load(&database)
+        .await
+        .map_err(|_| "the maintenance state could not be read (is the database migrated?)")?;
     let totp_key = tarantula_server::bootstrap::load_encryption_key()?;
     let bind: SocketAddr = env::var("TARANTULA_SERVER_BIND")
         .unwrap_or_else(|_| "127.0.0.1:8080".to_owned())

@@ -125,6 +125,8 @@ Gerado de `protocol/admin.openapi.yaml` em 11/11/2026 (script ad hoc do autor do
 | `getRoleCatalog` | GET `/roles` | `tarantula roles list` | `settings.organizations:list` | D |  |
 | `getInstanceSettings` | GET `/instance` | `tarantula instance get` | `settings.general:view` | D |  |
 | `changeInstanceSettings` | PATCH `/instance` | `tarantula instance set` | `settings.general:form` | D |  |
+| `getMaintenance` | GET `/maintenance` | `tarantula maintenance get` | `settings.general:view` | D |  |
+| `changeMaintenance` | PATCH `/maintenance` | `tarantula maintenance set` | `settings.general:form` | D |  |
 | `getPasswordCheckSettings` | GET `/password-check` | `tarantula password-check get` | `settings.general:view` | D |  |
 | `changePasswordCheckSettings` | PATCH `/password-check` | `tarantula password-check set` | `settings.general:form` | D |  |
 | `getOrganizationPasswordCheck` | GET `/o/{o}/password-check` | `tarantula organizations password-check get` | `settings.organizations:view` | R |  |
@@ -374,7 +376,7 @@ Gerado de `protocol/admin.openapi.yaml` em 11/11/2026 (script ad hoc do autor do
 | `putTerminalSettings` | PUT `/o/{o}/terminal-settings` | `tarantula terminal settings set` | `settings.terminal:secret` | D |  |
 | `connectTerminalWebSocket` | GET `/terminal/ws` | — | — | D | E-CLI-1, E-TUI-2 |
 
-Gerado por `tools/check_parity.py --tabela`: **268** operações, **267** com comando da CLI, **262** com tela da TUI, **7** isenções, **0** pendentes.
+Gerado por `tools/check_parity.py --tabela`: **270** operações, **269** com comando da CLI, **264** com tela da TUI, **7** isenções, **0** pendentes.
 <!-- parity:end -->
 
 Contagem (do mesmo script, 11/11/2026): **214** operações atuais com comando CLI (**214/214**); **211** com tela TUI e **3** isenções (`E-TUI-1`); 168 `R`, 46 `D`. Com a T2: **224** operações, **10** novas com comando e tela. O Gerente confere o total contra o lint do OpenAPI e a saída de `check_parity.py`, nunca contra este número.

@@ -265,6 +265,7 @@ pub fn router(state: AppState) -> Router {
         .nest("/api/v1", crate::host_keys::routes())
         .nest("/api/v1", crate::rest_trust::routes())
         .nest("/api/v1", crate::instance::routes())
+        .nest("/api/v1", crate::maintenance::routes())
         .nest("/api/v1", crate::models::routes())
         .nest("/api/v1", crate::notifications_api::routes())
         .nest("/api/v1", crate::notifications_inapp_api::routes())
@@ -299,6 +300,8 @@ pub fn router(state: AppState) -> Router {
             state.clone(),
             crate::service_accounts::service_gate,
         ))
+        // 07-T6: the maintenance mode refuses every write before anything below runs (the service-token layer included).
+        .layer(axum::middleware::from_fn(crate::maintenance::gate))
         // 07-T7: the OUTERMOST layer, so the counters and the log see every answer (a refusal of the layers below
         // included) and every answer carries the correlation ID.
         .layer(axum::middleware::from_fn_with_state(
@@ -355,6 +358,9 @@ struct ReadyResponse {
     /// Why messaging is degraded (a static code such as `stream_full`), when the publisher knows.
     #[serde(skip_serializing_if = "Option::is_none")]
     messaging_reason: Option<&'static str>,
+    /// Present (true) only while the installation is in maintenance (07-T6): a load balancer can drain on it.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    maintenance: bool,
 }
 
 async fn readiness(State(state): State<AppState>) -> Result<Json<ReadyResponse>, Problem> {
@@ -367,6 +373,9 @@ async fn readiness(State(state): State<AppState>) -> Result<Json<ReadyResponse>,
         status: "ready",
         messaging: state.messaging.status().as_str(),
         messaging_reason: state.messaging.reason(),
+        maintenance: crate::maintenance::Maintenance::installation()
+            .snapshot()
+            .enabled,
     }))
 }
 
