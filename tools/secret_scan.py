@@ -53,7 +53,14 @@ R_AWS = "chave de exemplo da documentação pública da AWS (AKIAIOSFODNN7EXAMPL
 R_TSA = "token de fixture (0123456789abcdef repetido) do cliente de API; não existe no banco"
 R_SLACK = "canário de teste de redação (xoxb-SEGREDO-DO-SLACK), não é token"
 R_APP = "APP_KEY de fixture (alfabeto em base64) do teste do detector de vazamento do empacotamento"
+R_SELF = "canário plantado pelo próprio autoteste do varredor (e o padrão da regra): não é segredo"
 ALLOW: dict[tuple[str, str, str], str] = {
+    ("tools/secret_scan.py", "pem-private-key", "28be152fbe344ae1"): R_SELF,
+    ("tools/secret_scan.py", "url-with-password", "3ec0afa0d3b3a4b3"): R_SELF,
+    ("tools/secret_scan.py", "jwt", "3202d96069c0d15a"): R_SELF,
+    ("tools/secret_scan.py", "aws-access-key-id", "1a5d44a2dca19669"): R_SELF,
+    ("tools/secret_scan.py", "aws-access-key-id", "457643f44d19aed8"): R_SELF,
+    ("tools/secret_scan.py", "slack-token", "2926b5839453ba65"): R_SELF,
     ("Tarantula-AGENT/src/collector/ssh.rs", "pem-private-key", "3021d90eb9437b2d"): R_PEM,
     ("Tarantula-AGENT/src/config.rs", "url-with-password", "87deaf5b915321a2"): R_URL,
     ("Tarantula-AGENT/src/key_provider.rs", "pem-private-key", "cde1227c3ac7eb6f"): R_PEM,
