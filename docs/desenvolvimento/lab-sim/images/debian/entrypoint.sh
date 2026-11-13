@@ -35,6 +35,8 @@ case "$ROLE" in
         fi
         mkdir -p /run/sshd
         cat /etc/tsim/ssh/sshd_config.base "/etc/tsim/ssh/sshd_config.$PROFILE" > /etc/ssh/sshd_config
+        # TSIM_SSH_PTY=1: a persona oferece PTY (o terminal remoto do AGENT exige); o padrão continua `PermitTTY no`.
+        if [ "${TSIM_SSH_PTY:-0}" = 1 ]; then sed -i 's/^PermitTTY no$/PermitTTY yes/' /etc/ssh/sshd_config; fi
         /usr/sbin/sshd -t -f /etc/ssh/sshd_config
         printf 'perfil SSH: %s\n' "$PROFILE"
         exec /usr/sbin/sshd -D -e -f /etc/ssh/sshd_config

@@ -1,0 +1,28 @@
+{
+  "persona": "lab-write-ios",
+  "versao_fixture": "1",
+  "origem": "sintetica; PERSONA DE ESCRITA DE LABORATORIO (rotulo lab): aceita um subconjunto minimo de configuracao no estilo IOS (configure terminal, vlan N, name X, end), muta um estado em memoria e o mostra em show running-config. NAO e Cisco IOS nem equipamento de fabricante; nao afirma compatibilidade (DEC-016/113).",
+  "hostname": "LAB-WRITE-01",
+  "initial_mode": "priv",
+  "prompts": {"user": "{host}> ", "priv": "{host}# ", "config": "{host}(config)# ", "vlan": "{host}(config-vlan)# "},
+  "page_size": 0,
+  "more": "--More--",
+  "banner": "banner.txt",
+  "caret": true,
+  "errors": {"invalid": "% Invalid input detected at '^' marker.", "incomplete": "% Incomplete command."},
+  "state": {"file": "running-config.txt"},
+  "drop_after_apply": ["vlan 4090"],
+  "reserved_vlans": [1, 1002, 1003, 1004, 1005],
+  "commands": [
+    {"forms": ["terminal length"], "action": "page_len", "modes": ["user", "priv"]},
+    {"forms": ["show version", "sh ver"], "action": "file", "file": "show-version.txt", "modes": ["user", "priv"]},
+    {"forms": ["show running-config", "show run", "sh run"], "action": "state_file", "modes": ["priv"]},
+    {"forms": ["configure terminal", "conf t"], "action": "mode", "to": "config", "modes": ["priv"]},
+    {"forms": ["vlan"], "action": "vlan", "to": "vlan", "modes": ["config"]},
+    {"forms": ["name"], "action": "vlan_name", "modes": ["vlan"]},
+    {"forms": ["exit"], "action": "mode", "to": "config", "modes": ["vlan"]},
+    {"forms": ["exit"], "action": "mode", "to": "priv", "modes": ["config"]},
+    {"forms": ["end"], "action": "mode", "to": "priv", "modes": ["config", "vlan"]},
+    {"forms": ["exit", "logout"], "action": "exit", "modes": ["user", "priv"]}
+  ]
+}

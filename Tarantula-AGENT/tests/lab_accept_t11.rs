@@ -4,10 +4,10 @@
 //!
 //! O que se exige do ambiente (sem eles o teste pula; com `TARANTULA_TEST_REQUIRE_LAB=1` falha):
 //! * `TARANTULA_LAB_SIM_RUNTIME` e as personas `ssh-cisco-ios` (16230, `PermitTTY no`) e Telnet (16323) no ar;
-//! * o terminal precisa de PTY e as personas padrao NAO o dao (`PermitTTY no`): os testes de terminal usam uma persona
-//!   `tarantula_lablab_ssh_pty` (mesma imagem, mesma fixture, mesmos segredos, so o `sshd_config.base` com `PermitTTY
-//!   yes` montado por cima) publicada em `127.0.0.1:TARANTULA_LAB_SSH_PTY_PORT` (padrao 16238); sem ela esses testes
-//!   pulam. O comando esta em `docs/desenvolvimento/homologacao/laboratorio-13-11-2026.md`.
+//! * o terminal precisa de PTY e as personas padrao NAO o dao (`PermitTTY no`): os testes de terminal usam a persona
+//!   `tarantula-sim-ssh-lab-pty` (`lab_sim.py`, `TSIM_SSH_PTY=1`: mesma imagem e fixture `cisco-ios`, segredos PROPRIOS,
+//!   `PermitTTY yes`) em `127.0.0.1:TARANTULA_LAB_SSH_PTY_PORT` (padrao 16238). Na LAB (13/11/2026) ela era um contêiner
+//!   ad hoc `tarantula_lablab_ssh_pty` com os segredos do `ssh-cisco-ios`; na LAB2 virou persona oficial do laboratorio.
 //!
 //! O terminal e SOMENTE LEITURA na v1 (DEC-137): nenhum teste aqui escreve no equipamento.
 
@@ -54,7 +54,7 @@ const QUIET: Duration = Duration::from_millis(600);
 const STOCK_SSH: u16 = ssh_support::PORT_CISCO_IOS;
 const TELNET: u16 = 16323;
 const REST: u16 = 16443;
-const PTY_CONTAINER: &str = "tarantula_lablab_ssh_pty";
+const PTY_CONTAINER: &str = "tarantula-sim-ssh-lab-pty";
 const STOCK_CONTAINER: &str = "tarantula-sim-ssh-cisco-ios";
 
 fn pty_port() -> u16 {
@@ -151,11 +151,17 @@ struct Rig {
     log: Arc<std::sync::Mutex<Vec<u8>>>,
 }
 
+/// O mundo do terminal contra a persona de PTY (`ssh-lab-pty`, 16238), com os segredos DELA.
 async fn rig(lab: &ssh_support::Lab, host_key: &str) -> Rig {
+    rig_for(lab, host_key, "ssh-lab-pty").await
+}
+
+/// O mesmo, com os segredos de outra persona (a padrao `ssh-cisco-ios`, `PermitTTY no`).
+async fn rig_for(lab: &ssh_support::Lab, host_key: &str, persona: &str) -> Rig {
     let mut spec = PackageSpec::new(None);
     spec.host_key = Some(host_key.to_owned());
-    let user = lab.secret("ssh-cisco-ios", "TSIM_USER");
-    let password = lab.secret("ssh-cisco-ios", "TSIM_PASSWORD");
+    let user = lab.secret(persona, "TSIM_USER");
+    let password = lab.secret(persona, "TSIM_PASSWORD");
     let world = lab_world(&spec, &user, &password).await;
     let (logger, log) = Logger::memory();
     let terminal = terminal_support::terminal(&world, fast_limits(), logger);
@@ -239,7 +245,7 @@ async fn the_terminal_opens_a_pty_on_a_real_sshd_persona_and_relays_a_read_only_
 
     // A senha nunca vai a um quadro nem ao log do AGENT (varredura; o controle e o proprio teste da senha plantada
     // em `terminal_e2e`).
-    let password = lab.secret("ssh-cisco-ios", "TSIM_PASSWORD");
+    let password = lab.secret("ssh-lab-pty", "TSIM_PASSWORD");
     assert!(
         !rig.flow
             .wire
@@ -262,7 +268,7 @@ async fn a_persona_without_pty_ends_the_open_with_a_closed_code_and_the_agent_st
     let Some(lab) = pty_lab() else { return };
     // A persona padrao (`PermitTTY no`) autentica, recusa o `pty-req`: o terminal fecha com um codigo da lista.
     let fingerprint = persona_fingerprint(STOCK_SSH).await;
-    let mut rig = rig(&lab, fingerprint.as_str()).await;
+    let mut rig = rig_for(&lab, fingerprint.as_str(), "ssh-cisco-ios").await;
     let before = auth_lines(STOCK_CONTAINER);
     let (ok, reason) = rig.open(1, STOCK_SSH).await;
     assert!(!ok, "a sessao nao pode abrir sem PTY");

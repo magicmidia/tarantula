@@ -1,6 +1,6 @@
 """Subagente pass_persist do Net-SNMP para as personas SNMP (DEC-127/DEC-126). Só biblioteca padrão.
 
-Serve ifTable (ifEntry, RFC 2863) e lldpRemTable (IEEE 802.1AB) a partir de fixtures/snmp/*.json.
+Serve ifTable (ifEntry, RFC 2863) e lldpRemTable (IEEE 802.1AB; colunas 4 a 9, com os subtipos) a partir de fixtures/snmp/*.json.
 Protocolo do snmpd: PING->PONG; get/getnext OID -> OID/TIPO/VALOR ou NONE; set -> not-writable (somente leitura).
 Limitação: ifXTable (ifName, ifAlias) não é servida nesta versão.
 """
@@ -36,7 +36,11 @@ def build(snmp_dir):
         rows[IF_ENTRY + (8, i)] = ("INTEGER", itf["ifOperStatus"])
     for nb in json.loads((snmp_dir / "lldp.json").read_text(encoding="utf-8"))["neighbors"]:
         key = (0, nb["localPortNum"], nb["index"])  # lldpRemTimeMark.lldpRemLocalPortNum.lldpRemIndex
+        # Subtipos (colunas 4 e 6): pass_persist só serve texto, então o identificador é texto e o subtipo é
+        # "local" (7) para o chassi e "interfaceName" (5) para a porta, salvo `chassisIdSubtype`/`portIdSubtype` na fixture.
+        rows[LLDP_REM + (4,) + key] = ("INTEGER", nb.get("chassisIdSubtype", 7))
         rows[LLDP_REM + (5,) + key] = ("STRING", nb["chassisId"])
+        rows[LLDP_REM + (6,) + key] = ("INTEGER", nb.get("portIdSubtype", 5))
         rows[LLDP_REM + (7,) + key] = ("STRING", nb["portId"])
         rows[LLDP_REM + (8,) + key] = ("STRING", nb["portDesc"])
         rows[LLDP_REM + (9,) + key] = ("STRING", nb["sysName"])

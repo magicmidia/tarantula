@@ -20,7 +20,8 @@ Decisões e resultados do L3: `docs/desenvolvimento/LAB-SIMULADORES.md`.
 | `test_engine.py` | Autoteste do motor de persona e do IAC do Telnet, sem contêiner. |
 | `pki-gen.sh`, `ca.cnf` | PKI de teste gerada dentro de contêiner openssl, sem rede. |
 | `images/debian/` | `Containerfile` (imagem única, base e pacotes fixados), `entrypoint.sh`, `ssh/sshd_config.{base,modern,legacy,pubkey}`. |
-| `personas/` | `engine.py` (motor de CLI compartilhado por SSH e Telnet), `ssh-persona.sh`, `telnet_server.py`, `rest_fortios.py`, `rest_aoscx.py`, `render_snmpd.py`, `snmp_passpersist.py`. |
+| `models/` | MODELOS DE LABORATÓRIO (`lab.write-ios.telnet.json`, `lab.write-ios.ssh.json`; rótulo `lab`, **fora do catálogo de produção**, sem afirmar compatibilidade de fabricante) da persona de escrita. |
+| `personas/` | `engine.py` (motor de CLI compartilhado por SSH e Telnet; a persona de ESCRITA muta VLANs em memória), `ssh-persona.sh`, `telnet_server.py`, `rest_fortios.py`, `rest_aoscx.py`, `render_snmpd.py`, `snmp_passpersist.py`. |
 | `clientes/snmp_v2c_probe.py` | Sonda SNMP v2c (BER próprio, stdlib) executada dentro da rede interna. |
 | `fixtures/<persona>/` | Saídas esperadas (manifest JSON + arquivos de texto/JSON). Sintéticas, a partir de documentação pública. |
 | `evidence/` | Relatórios JSON das execuções de `run_evidence.py`. |
@@ -63,9 +64,12 @@ Equivalente direto: `python -X utf8 -B docs\desenvolvimento\lab-sim\lab_sim.py <
 | `tarantula-sim-ssh-aruba-aoscx` | 16235 | 22 | SSH (perfil `modern`), CLI AOS-CX | senha | `aruba-aoscx` |
 | `tarantula-sim-ssh-aruba-os-switch` | 16236 | 22 | SSH (perfil `legacy`), CLI ArubaOS-Switch | senha; `enable` com senha | `aruba-os-switch` |
 | `tarantula-sim-ssh-huawei-vrp` | 16237 | 22 | SSH (perfil `modern`), CLI Huawei VRP | senha | `huawei-vrp` |
+| `tarantula-sim-ssh-lab-pty` | 16238 | 22 | SSH (perfil `modern`) **com PTY** (`TSIM_SSH_PTY=1`), CLI Cisco IOS sintética | senha; `enable` com senha | `cisco-ios` |
+| `tarantula-sim-ssh-lab-write` | 16240 | 22 | SSH (perfil `modern`), persona de **ESCRITA** (rótulo `lab`, privilégio 15) | senha | `lab-write-ios` |
 | `tarantula-sim-telnet-cisco-ios` (`--telnet`) | 16323 | 23 | Telnet legado (RFC 854/855 mínimo) | Username/Password | `cisco-ios` |
 | `tarantula-sim-telnet-aruba-os-switch` (`--telnet`) | 16324 | 23 | Telnet legado (mesmo motor) | Username/Password; `enable` | `aruba-os-switch` |
 | `tarantula-sim-telnet-huawei-vrp` (`--telnet`) | 16325 | 23 | Telnet legado (mesmo motor) | Username/Password | `huawei-vrp` |
+| `tarantula-sim-telnet-lab-write` (`--telnet`) | 16326 | 23 | Telnet legado, persona de **ESCRITA** (mesmo motor) | Username/Password | `lab-write-ios` |
 | `tarantula-sim-rest-fortios` | 16443 | 443 | HTTPS (TLS 1.2+, PKI de teste) | `Authorization: Bearer` | `fortios/rest` |
 | `tarantula-sim-rest-aoscx` | 16444 | 443 | HTTPS (TLS 1.2+, PKI de teste), REST v10.08 | login `POST /rest/v10.08/login` e cookie `id` | `aruba-aoscx/rest` |
 | `tarantula-sim-snmp-v2c` | 16161/udp | 161 | SNMP v2c (comunidade só leitura) | comunidade | `snmp` |
@@ -73,6 +77,8 @@ Equivalente direto: `python -X utf8 -B docs\desenvolvimento\lab-sim\lab_sim.py <
 | `tarantula-sim-snmp-aruba-v2c` | 16163/udp | 161 | SNMP v2c (sysObjectID de teste, família Aruba) | comunidade | `snmp-aruba` |
 | `tarantula-sim-snmp-aruba-v3` | 16164/udp | 161 | SNMP v3 authPriv SHA/AES (família Aruba) | usuário/senha | `snmp-aruba` |
 | `tarantula-sim-snmp-huawei-v2c` | 16165/udp | 161 | SNMP v2c (sysObjectID de teste, família Huawei) | comunidade | `snmp-huawei` |
+| `tarantula-sim-snmp-lldp-a-v2c` | 16167/udp | 161 | SNMP v2c, par LLDP bilateral (A enxerga B) | comunidade | `snmp-lldp-a` |
+| `tarantula-sim-snmp-lldp-b-v2c` | 16168/udp | 161 | SNMP v2c, par LLDP bilateral (B enxerga A) | comunidade | `snmp-lldp-b` |
 | `tarantula-sim-snmp-huawei-v3` | 16166/udp | 161 | SNMP v3 authPriv SHA/AES (família Huawei) | usuário/senha | `snmp-huawei` |
 | `tarantula-sim-nats` (L2) | 16422, 16822 | 4222, 8222 | NATS 2.15.1 com JetStream | — | — |
 | `tarantula-sim-toxiproxy` (L2) | 16474 (API); 16520, 16530–16532 (proxies) | — | toxiproxy 2.12.0 | — | — |
@@ -106,14 +112,23 @@ Prova (E3, "validado em simulador"), com a transcrição **inteira** comparada b
 - SNMP: `sysDescr`, `sysName`, `ifDescr`, `lldpRemSysName` e `sysObjectID` servidos de fixtures (famílias
   cisco, aruba e huawei); comunidade errada sem resposta; authPriv SHA/AES funciona e senha de privacidade errada
   não responde.
+- Persona de ESCRITA (`lab-write-ios`, LAB2 13/11/2026; **rótulo `lab`, não é equipamento de fabricante**): `configure terminal`,
+  `vlan N` (1 a 4094; as reservadas `reserved_vlans` do manifest são recusadas pelo "equipamento"), `name X`, `exit`, `end`;
+  o estado muta em memória do processo (Telnet) ou no arquivo `/tmp/tsim-state-lab-write-ios.json` dentro do contêiner (SSH,
+  um processo por sessão) e `show running-config` o reflete; comando inválido recebe o erro do manifest (`% Invalid input
+  detected at '^' marker.` / `% Incomplete command.`); `drop_after_apply` (`vlan 4090`) aplica e FECHA a conexão sem
+  responder (estado incerto). Reiniciar o contêiner zera o estado (Telnet) e regenera as chaves de host (SSH).
+- LLDP: `lldpRemTable` com as colunas 4 a 9 (os subtipos `lldpRemChassisIdSubtype` e `lldpRemPortIdSubtype` são
+  publicados: `local` (7) para o chassi e `interfaceName` (5) para a porta, porque o `pass_persist` só serve texto; o
+  subtipo `macAddress` com seis octetos não é servido); o par `snmp-lldp-a`/`snmp-lldp-b` se enxerga mutuamente.
 - Falhas: latência de 800 ms no banner SSH, corte (EOF ou recusa) e restauração pelo toxiproxy.
 - Isolamento: portas publicadas somente em 127.0.0.1.
 
 Não prova:
 - que o firmware ou o software real se comporta assim; as fixtures seguem documentação pública e são sintéticas;
 - E4 (VM ou host dedicado) nem E5 (equipamento físico);
-- cobertura de modelos, versões ou quirks de firmware; configuração gravada (`write memory`) e mutação de
-  configuração não existem nesta versão;
+- cobertura de modelos, versões ou quirks de firmware; configuração gravada (`write memory`) não existe e a
+  mutação de configuração existe só na persona de escrita de laboratório (VLANs, mínima; rótulo `lab`);
 - o cliente Rust do produto (os testes usam `ssh`/`snmpget` do OpenSSH/Net-SNMP e sondas stdlib);
 - SNMP v2c pelo **host** Windows: o UDP publicado pelo Podman no WSL não alcança o host (ICMP inalcançável, observado
   em 23/10/2026); a verificação v2c roda dentro da rede interna e o teste pelo host fica como "não executado";

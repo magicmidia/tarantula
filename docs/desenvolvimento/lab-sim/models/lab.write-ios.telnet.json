@@ -1,0 +1,64 @@
+{
+  "schema": "tarantula.model/v1",
+  "id": "lab.write-ios.telnet",
+  "title": "LAB: persona de escrita por Telnet (nao e fabricante, fora do catalogo)",
+  "identity": {
+    "vendor": "Laboratorio Tarantula",
+    "platform": "persona de escrita (lab)",
+    "family": "lab-write-ios"
+  },
+  "transports": [
+    {"kind": "telnet", "port": 23}
+  ],
+  "session_init": [
+    {"op": "expect", "pattern": "Username: ?$", "timeout_ms": 10000},
+    {"op": "send", "text": "{{username}}"},
+    {"op": "expect", "pattern": "Password: ?$", "timeout_ms": 10000},
+    {"op": "send", "text": "{{password}}", "secret": true},
+    {"op": "expect", "pattern": "[A-Za-z0-9_.-]+# ?$", "timeout_ms": 10000},
+    {"op": "send", "text": "terminal length 0"},
+    {"op": "expect", "pattern": "[A-Za-z0-9_.-]+# ?$", "timeout_ms": 10000}
+  ],
+  "flows": {
+    "version": {
+      "transport": "telnet",
+      "capability": "facts.collect",
+      "steps": [
+        {"op": "send", "text": "show version"},
+        {"op": "capture", "name": "output", "until": "[A-Za-z0-9_.-]+# ?$", "timeout_ms": 10000}
+      ]
+    },
+    "running_config": {
+      "transport": "telnet",
+      "capability": "config.collect",
+      "steps": [
+        {"op": "send", "text": "show running-config"},
+        {"op": "capture", "name": "config", "until": "[A-Za-z0-9_.-]+# ?$", "timeout_ms": 10000}
+      ]
+    }
+  },
+  "facts": {
+    "firmware": {
+      "from": "version.output",
+      "extract": {"by": "regex", "pattern": "Version ([0-9][0-9.a-z]*)", "group": 1}
+    }
+  },
+  "normalization": {
+    "volatile_lines": ["^Current configuration", "uptime is"]
+  },
+  "actions": {
+    "set_vlan": {
+      "transport": "telnet",
+      "params": {
+        "id": {"type": "integer", "min": 1, "max": 4094},
+        "name": {"type": "string", "pattern": "^[A-Za-z0-9_-]+$", "max_len": 32}
+      },
+      "preconditions": [{"fact": "firmware", "op": "present"}],
+      "commands": ["configure terminal", "vlan {{id}}", "name {{name}}", "end"],
+      "error_patterns": ["(?m)^% Invalid input", "(?m)^% Incomplete command"],
+      "prompt": "[A-Za-z0-9_-]+(\\([^)]*\\))?# ?$"
+    }
+  },
+  "capabilities": ["config.collect", "facts.collect"],
+  "limits": {"max_bytes": 262144, "max_lines": 5000, "max_duration_ms": 20000, "step_timeout_ms": 5000}
+}

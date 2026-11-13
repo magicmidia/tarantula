@@ -1,0 +1,14 @@
+Building configuration...
+
+Current configuration : 512 bytes (simulado)
+!
+! Configuracao SINTETICA da persona de escrita do laboratorio (nao e de equipamento real).
+!
+version 17.9
+hostname LAB-WRITE-01
+!
+interface Loopback0
+ description GERENCIA-SIMULADA
+ ip address 203.0.113.9 255.255.255.255
+!
+end
