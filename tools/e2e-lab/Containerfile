@@ -1,0 +1,6 @@
+# Imagem de LABORATORIO (trilha E2ELAB): os binarios Linux do SERVER, da CLI, do AGENT e das duas ferramentas de laboratorio
+# (lab-helper e tarantula-lab-nts), compilados por tools/e2e-lab/build_linux.py. NAO e entrega de produto (o produto usa
+# packaging/oci); nao tem rede nem `apt` (base ja em cache). Sem segredo: tudo entra por volume/ambiente em tempo de execucao.
+FROM docker.io/library/debian:bookworm-slim
+LABEL org.tarantula.lab="e2elab" org.tarantula.distribution="lab-only-not-for-distribution"
+COPY --chmod=0555 tarantula-server tarantula tarantula-agent tarantula-lab-helper tarantula-lab-nts /usr/local/bin/

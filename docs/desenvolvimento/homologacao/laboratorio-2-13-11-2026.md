@@ -57,6 +57,8 @@ test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; fini
 
 ## 4. C. Ponta a ponta (SERVER real + AGENT real + persona): NÃO FEITO
 
+> **Atualização (trilha E2ELAB, 13/11/2026):** as cinco lacunas abaixo foram fechadas por [e2e-linux-lab-13-11-2026](e2e-linux-lab-13-11-2026.md) (SERVER e AGENT reais em Linux, rede interna, mTLS e inscrição reais, NTS de laboratório, cenários de coleta, escrita, terminal, offline e backup; E3). O texto desta seção fica como registro do que faltava naquele dia.
+
 Não houve tentativa de subir SERVER/AGENT em contêineres: a leitura do código mostrou, antes de gastar a trilha, que faltam peças que não existem como roteiro (e que esta trilha não podia criar sem código de produto fora da propriedade). **Nenhum sucesso é presumido.** O que falta, exatamente:
 
 1. **Imagens/binários Linux do SERVER e do AGENT:** `podman images` não tem nenhuma; `tools/package_oci.py build` (estágio `builder` de `packaging/oci/server/Containerfile`, compilação offline com o registro de crates do host) as produz, mas **não foi executado** aqui. O AGENT Linux também não tem imagem própria (`packaging/oci/` só tem `server`, `web` e `compose`).
