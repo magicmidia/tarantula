@@ -10,12 +10,9 @@
 //! of decompression); the frame is 8 KiB and the message 16 KiB, in the transport, before the scheme of frames.
 //!
 //! **The transport is a thin adapter.** The relay, the ticket, the limits, the revocation and the recording live in
-//! `terminal.rs` over two channels of application frames and are tested with an in-memory transport. The adapter that
-//! pumps a real WebSocket into those channels needs the `ws` feature of `axum` (it brings `tungstenite`, a crate that is
-//! NOT in the lockfile and has no P-01 report approved). Until the Manager approves it, that adapter is behind the Cargo
-//! feature `terminal-ws`, OFF by default and NOT compiled here (see "Implementação" in `05-T7-terminal-server.md`): the
-//! route exists and answers `503 terminal_transport_unavailable` after the gate. Turning it on is: approve the report,
-//! add `features = ["ws"]` to `axum` in `Cargo.toml`, enable `terminal-ws`, and compile.
+//! `terminal.rs` over two channels of application frames and are tested with an in-memory transport; [`pump`] moves a
+//! real WebSocket (the `ws` feature of `axum`, DEC-135, report P-01 in `07-T17-terminal-websocket.md`) into those
+//! channels. The route is always compiled and always answers through the gate first.
 
 use std::{
     net::{IpAddr, SocketAddr},
@@ -147,28 +144,6 @@ async fn upgrade(State(state): State<AppState>, request: Request) -> Response {
     finish(state, parts, permit).await
 }
 
-#[cfg(not(feature = "terminal-ws"))]
-async fn finish(
-    _state: AppState,
-    _parts: axum::http::request::Parts,
-    permit: UnauthPermit,
-) -> Response {
-    // The gate passed; this build has no WebSocket transport (the feature is off until the P-01 report is approved).
-    drop(permit);
-    Problem::new(
-        StatusCode::SERVICE_UNAVAILABLE,
-        "Terminal transport unavailable",
-        "This build of the SERVER has no WebSocket transport for the terminal.",
-        "terminal_transport_unavailable",
-    )
-    .into_response()
-}
-
-// ---------------------------------------------------------------------------------------------
-// The adapter of a real WebSocket. NOT COMPILED in this build (needs `axum/ws`); written against axum 0.8.9.
-// ---------------------------------------------------------------------------------------------
-
-#[cfg(feature = "terminal-ws")]
 async fn finish(
     state: AppState,
     mut parts: axum::http::request::Parts,
@@ -187,9 +162,15 @@ async fn finish(
         .on_upgrade(move |socket| pump(socket, state, permit))
 }
 
+/// A frame the browser does not take in this long (it stopped reading) ends the connection: the relay never waits for it
+/// (it only `try_send`s), so without this a dead peer would park the pump for as long as the kernel keeps the socket.
+const SEND_TIMEOUT: Duration = Duration::from_secs(15);
+/// Control frames (WebSocket ping/pong; the application `ping` has its own 1/s limit in the relay) are answered by the
+/// library and never reach the relay: more than this many in a second is a flood, and the connection ends.
+const CONTROL_FRAMES_PER_SECOND: u32 = 20;
+
 /// Moves frames between the socket and the relay. The relay owns the life of the session: when it ends it drops its
 /// sender, the loop ends and the socket closes; when the socket ends the channel closes and the relay ends the session.
-#[cfg(feature = "terminal-ws")]
 async fn pump(mut socket: axum::extract::ws::WebSocket, state: AppState, permit: UnauthPermit) {
     use crate::{
         terminal::{ClientEnd, ClientFrame, Payload, ToClient, browser_pair, serve_browser},
@@ -205,40 +186,49 @@ async fn pump(mut socket: axum::extract::ws::WebSocket, state: AppState, permit:
         tokio::spawn(
             async move { serve_browser(store, limits, &links, key, io, Some(permit)).await },
         );
+    let mut control = (Instant::now(), 0_u32);
     loop {
-        tokio::select! {
-            incoming = socket.recv() => match incoming {
-                Some(Ok(Message::Text(text))) => {
-                    if tx.send(ClientFrame::Text(text.as_str().to_owned())).await.is_err() {
-                        break;
+        let outgoing = tokio::select! {
+            incoming = socket.recv() => {
+                let forwarded = match incoming {
+                    Some(Ok(Message::Text(text))) => {
+                        tx.send(ClientFrame::Text(text.as_str().to_owned())).await.is_ok()
                     }
-                }
-                Some(Ok(Message::Binary(bytes))) => {
-                    if tx.send(ClientFrame::Binary(Payload::new(bytes.to_vec()))).await.is_err() {
-                        break;
+                    Some(Ok(Message::Binary(bytes))) => {
+                        tx.send(ClientFrame::Binary(Payload::new(bytes.to_vec()))).await.is_ok()
                     }
-                }
-                // Ping and pong are answered by the library; a close, an error or the end is the browser going away.
-                Some(Ok(Message::Ping(_) | Message::Pong(_))) => {}
-                Some(Ok(Message::Close(_))) | Some(Err(_)) | None => break,
-            },
-            outgoing = rx.recv() => match outgoing {
-                Some(ToClient::Text(text)) => {
-                    if socket.send(Message::Text(text.into())).await.is_err() {
-                        break;
+                    Some(Ok(Message::Ping(_) | Message::Pong(_))) => {
+                        if control.0.elapsed() >= Duration::from_secs(1) {
+                            control = (Instant::now(), 0);
+                        }
+                        control.1 += 1;
+                        control.1 <= CONTROL_FRAMES_PER_SECOND
                     }
+                    // A close, a transport error (a frame or message over the limit among them) or the end is the browser
+                    // going away.
+                    Some(Ok(Message::Close(_))) | Some(Err(_)) | None => false,
+                };
+                if !forwarded {
+                    break;
                 }
-                Some(ToClient::Binary(payload)) => {
-                    if socket.send(Message::Binary(Bytes::from(payload.into_vec()))).await.is_err() {
-                        break;
-                    }
-                }
-                // The relay finished (`end` was the last frame).
-                None => break,
-            },
+                continue;
+            }
+            outgoing = rx.recv() => outgoing,
+        };
+        let message = match outgoing {
+            Some(ToClient::Text(text)) => Message::Text(text.into()),
+            Some(ToClient::Binary(payload)) => Message::Binary(Bytes::from(payload.into_vec())),
+            // The relay finished (`end` was the last frame).
+            None => break,
+        };
+        if !matches!(
+            tokio::time::timeout(SEND_TIMEOUT, socket.send(message)).await,
+            Ok(Ok(()))
+        ) {
+            break;
         }
     }
     drop(tx);
-    let _ = socket.send(Message::Close(None)).await;
+    let _ = tokio::time::timeout(SEND_TIMEOUT, socket.send(Message::Close(None))).await;
     let _ = relay.await;
 }

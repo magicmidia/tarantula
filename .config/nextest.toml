@@ -23,7 +23,7 @@ binary(=dispatch) | binary(=outbox) | binary(=diff_api) | binary(=recovery_mater
 | binary(=agent_admin) | binary(=agent_lifecycle) | binary(=audit_read) | binary(=changelog)
 | binary(=organization_rename) | binary(=roles) | binary(=search_api) | binary(=sessions_api) | binary(=users_profile)
 | binary(=service_accounts) | binary(=terminal) | binary(=terminal_package) | binary(=terminal_recording)
-| binary(=terminal_relay) | binary(=terminal_ws) | binary(=terminal_boot)
+| binary(=terminal_relay) | binary(=terminal_ws) | binary(=terminal_ws_e2e) | binary(=terminal_boot)
 '''
 test-group = "db-serial"
 

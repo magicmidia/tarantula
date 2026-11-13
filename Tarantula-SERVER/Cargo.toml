@@ -13,19 +13,14 @@ path = "src/lib.rs"
 name = "tarantula-server"
 path = "src/main.rs"
 
-[features]
-# 05-T7: the adapter of a real WebSocket (`src/terminal_ws.rs`). OFF by default and EMPTY on purpose: it needs the `ws`
-# feature of `axum` (it brings `tungstenite`, which is not in the lockfile and has no approved P-01 report). Declaring
-# `terminal-ws = ["axum/ws"]` here would put that crate in the lockfile of every build, so the integrator adds
-# `features = ["ws"]` to `axum` and turns this on together, after the Manager approves the report.
-terminal-ws = []
-
 [dependencies]
 argon2 = { version = "=0.6.0", features = ["zeroize"] }
 # NATS JetStream client (DEC-023/127). No `nkeys` (would bring ed25519-dalek, a new crypto crate:
 # `.creds` files are not supported) and no `websockets`/`object-store`/`kv`: TLS is rustls + ring.
 async-nats = { version = "=0.50.0", default-features = false, features = ["ring", "jetstream"] }
-axum = "=0.8.9"
+# `ws` (DEC-135, report P-01 in docs/arquitetura/ond07/07-T17-terminal-websocket.md): the WebSocket of the terminal
+# (`src/terminal_ws.rs`); brings `tungstenite`, and no TLS (the TLS of the SERVER stays rustls + ring).
+axum = { version = "=0.8.9", features = ["ws"] }
 http-body-util = "=0.1.5"
 hyper = { version = "=1.12.0", default-features = false, features = ["client", "http1"] }
 hyper-util = { version = "=0.1.21", default-features = false, features = ["tokio"] }
