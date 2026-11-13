@@ -54,6 +54,9 @@ PG_IMAGE = "docker.io/library/postgres:18.6"
 NATS_IMAGE = "docker.io/library/nats:2.15.1"
 SUPER, OWNER, APP, RECOVERY = "load_super", "tarantula_owner", "load_app", "load_recovery"
 MODELO = PREFIXO + "model"
+# A/B: `profile --server-exe` roda outro binario do SERVER (copia por variante, sem recompilar entre execucoes) e `--server-env` acrescenta variaveis
+# TARANTULA_* ao processo; o que foi usado vai para o resultado (`servidor`).
+SERVER_OVERRIDE = {"exe": None, "env": {}}
 SENHA_RAIZ = "load-root-" + "x" * 8 + "-passphrase"  # so protege a raiz da PKI descartavel (>= 15 caracteres)
 
 sys.path.insert(0, str(RAIZ / "tools"))
@@ -396,7 +399,8 @@ def cmd_up(a):
             # Unico ajuste: conexoes e memoria compativeis com a carga (o pool do SERVER tem 32).
             podman("run", "-d", "--pull=never", "--name", PG_CT, "--shm-size=512m", "-p", f"{LOOP}:{st['pg']['port']}:5432",
                    "-v", f"{PG_VOL}:/var/lib/postgresql", "--env-file", str(env), PG_IMAGE,
-                   "-c", "max_connections=200", "-c", "shared_buffers=1GB")
+                   "-c", "max_connections=200", "-c", "shared_buffers=1GB",
+                   *(["-c", "shared_preload_libraries=pg_stat_statements"] if getattr(a, "pg_stat", False) else []))
         finally:
             env.unlink(missing_ok=True)
         podman("run", "-d", "--pull=never", "--name", NATS_CT, "-p", f"{LOOP}:{st['nats']['port']}:4222", NATS_IMAGE, "-js", "-sd", "/data")
@@ -526,6 +530,7 @@ class Servidor:
             "TARANTULA_PKI_DIR": str(self.pki / "srv"), "TARANTULA_NATS_URL": f"nats://{LOOP}:{self.st['nats']['port']}",
             "TARANTULA_ARTIFACT_DIR": str(PRIVADO / "artifacts"), "TARANTULA_GIT_EXPORT_DIR": str(PRIVADO / "git-export"),
         })
+        e.update(SERVER_OVERRIDE["env"])
         return limpo_env(e)
 
     def bootstrap_admin(self):
@@ -540,7 +545,7 @@ class Servidor:
         """Sobe o processo e espera HTTP pronto E gRPC/enroll aceitando; devolve os segundos ate ficar pronto."""
         t0 = time.time()
         log = open(self.run / "server.log", "ab")
-        self.proc = subprocess.Popen([str(exe("tarantula-server")), "serve"], cwd=self.run, env=self.env(), stdout=log, stderr=log)
+        self.proc = subprocess.Popen([str(SERVER_OVERRIDE["exe"] or exe("tarantula-server")), "serve"], cwd=self.run, env=self.env(), stdout=log, stderr=log)
         self.eventos.append((time.time(), "server_iniciado"))
         p = self.st["ports"]
         while time.time() - t0 < espera:
@@ -889,6 +894,17 @@ def tamanhos(db) -> dict:
     return out
 
 
+def sql_top(db, n=25) -> list:
+    """As consultas de maior tempo total (pg_stat_statements), sem valores de parametro; so o inicio do texto."""
+    rows = psql("SELECT calls, round(total_exec_time::numeric,0), round(mean_exec_time::numeric,3), rows, left(CASE WHEN toplevel THEN '' ELSE '[interna] ' END || regexp_replace(query, '[[:space:]]+', ' ', 'g'), 120) "
+                f"FROM pg_stat_statements WHERE dbid=(SELECT oid FROM pg_database WHERE datname='{db}') ORDER BY total_exec_time DESC LIMIT {n}", db)
+    out = []
+    for r in rows.splitlines():
+        c, tot, mean, rw, q = (r.split("|", 4) + [""] * 5)[:5]
+        out.append({"chamadas": int(c), "total_ms": float(tot), "media_ms": float(mean), "linhas": int(rw), "consulta": q})
+    return out
+
+
 def estat_db(db) -> dict:
     r = psql(f"SELECT xact_commit,xact_rollback,blks_read,blks_hit,tup_inserted,tup_updated,tup_deleted,deadlocks,temp_files FROM pg_stat_database WHERE datname='{db}'")
     ch = ["xact_commit", "xact_rollback", "blks_read", "blks_hit", "tup_inserted", "tup_updated", "tup_deleted", "deadlocks", "temp_files"]
@@ -955,9 +971,10 @@ def analisar_recuperacao(rel: dict, registro: list) -> list:
 
 
 # O gargalo medido em 13/11/2026 (docs/arquitetura/ond07/07-T8-carga.md): `operation_package_snapshot` le `agent_status_schedules` por
-# (agent_instance_id, organization_id) e o unico indice com esse prefixo e PARCIAL (`WHERE status = 'active'`), que a leitura nao pode usar
-# porque tambem devolve as agendas revogadas: varredura sequencial da tabela inteira, com a politica de linha avaliada em cada linha.
-INDICE_PROPOSTO = "CREATE INDEX load_proposal_status_schedules_by_agent ON tarantula.agent_status_schedules (agent_instance_id, organization_id); ANALYZE tarantula.agent_status_schedules;"
+# (agent_instance_id, organization_id) e o unico indice com esse prefixo era PARCIAL (`WHERE status = 'active'`): varredura sequencial da tabela
+# inteira a cada sessao. A migracao 0540 criou o indice; `--sem-indice` o remove do clone descartavel para reproduzir o "antes" (o produto e as migracoes
+# nao mudam) e ANALYZE deixa as estatisticas como estariam em producao.
+SEM_INDICE = "DROP INDEX tarantula.agent_status_schedules_by_agent; ANALYZE tarantula.agent_status_schedules;"
 
 
 def cmd_profile(a):
@@ -972,6 +989,15 @@ def cmd_profile(a):
         v = getattr(a, chave.replace("-", "_"), None)
         if v is not None:
             params[chave] = v
+    for par in a.server_env or []:
+        k, _, v = par.partition("=")
+        if not k.startswith("TARANTULA_") or not v:
+            raise Erro(f"--server-env espera TARANTULA_NOME=valor (recebido {k!r})")
+        SERVER_OVERRIDE["env"][k] = v
+    if a.server_exe:
+        SERVER_OVERRIDE["exe"] = Path(a.server_exe).resolve()
+        if not SERVER_OVERRIDE["exe"].is_file():
+            raise Erro(f"--server-exe nao existe: {a.server_exe}")
     tam = a.fleet_agents or a.agents  # a frota pode ser maior que a parte usada (ex.: 5k dos 20k): o banco carrega a frota inteira
     if tam < a.agents:
         raise Erro("--fleet-agents menor que --agents")
@@ -982,10 +1008,13 @@ def cmd_profile(a):
     modelo_frota = nome_db_frota(tam, a.orgs, a.assets_per_agent)
     say(f"[{nome}] clonando a frota ({meta['tamanho_banco_mib']} MiB) para {db}")
     novo_banco(st, db, modelo_frota)
-    if a.com_indice:
-        # HIPOTESE DE CORRECAO, so no clone descartavel deste perfil (o produto e as migracoes ficam como estao): mede o que o indice proposto muda.
-        psql(INDICE_PROPOSTO, db)
-        say(f"[{nome}] variante: com o indice proposto no clone ({INDICE_PROPOSTO.split(' ON ')[0].strip()})")
+    if a.sem_indice:
+        # So no clone descartavel deste perfil: reproduz o "antes" da migracao 0540 (o produto e as migracoes ficam como estao).
+        psql(SEM_INDICE, db)
+        say(f"[{nome}] variante: SEM o indice da migracao 0540 no clone (reproduz o estado anterior)")
+    if a.pg_stat:
+        psql("CREATE EXTENSION IF NOT EXISTS pg_stat_statements", db)
+        psql("SELECT pg_stat_statements_reset()", db)
     run = BASE / "run"
     shutil.rmtree(run, ignore_errors=True)
     # Artefatos de uma execucao interrompida (mesmas organizacoes e ids de evento) fariam o SERVER recusar o reenvio como EVENT_CONFLICT
@@ -993,8 +1022,9 @@ def cmd_profile(a):
     shutil.rmtree(PRIVADO / "artifacts", ignore_errors=True)
     srv = Servidor(st, db, pki, run)
     amostrador = None
-    resultado = {"perfil": nome, "descricao": descr, "agentes": a.agents, "organizacoes": a.orgs, "ativos_por_agente": a.assets_per_agent, "agentes_na_frota": tam, "variante": "com-indice-proposto" if a.com_indice else "produto-como-esta",
-                 "data": datetime.now().isoformat(timespec="seconds"), "maquina": maquina(), "frota": meta, "params_gerador": params}
+    resultado = {"perfil": nome, "descricao": descr, "agentes": a.agents, "organizacoes": a.orgs, "ativos_por_agente": a.assets_per_agent, "agentes_na_frota": tam, "variante": "sem-indice-0540" if a.sem_indice else "produto-como-esta",
+                 "data": datetime.now().isoformat(timespec="seconds"), "maquina": maquina(), "frota": meta, "params_gerador": params,
+                 "servidor": {"exe": str(SERVER_OVERRIDE["exe"] or exe("tarantula-server")).replace(str(RAIZ), "."), "env_extra": dict(SERVER_OVERRIDE["env"])}}
     try:
         resultado["server_pronto_s"] = round(srv.iniciar(), 2)
         pids = {"server": srv.pid}
@@ -1056,6 +1086,8 @@ def cmd_profile(a):
         s1 = estat_db(db)
         resultado["banco_delta"] = {k: s1[k] - stats0[k] for k in s1}
         resultado["tabelas"] = tamanhos(db)
+        if a.pg_stat:
+            resultado["sql_top"] = sql_top(db)
         resultado["artefatos_em_disco"] = tamanho_pasta(PRIVADO / "artifacts")
         resultado["verificacoes"] = verificar(rel, db, a, nome, params, resultado)
     finally:
@@ -1066,7 +1098,7 @@ def cmd_profile(a):
         shutil.rmtree(PRIVADO / "artifacts", ignore_errors=True)
         shutil.rmtree(PRIVADO / "git-export", ignore_errors=True)
     RESULTADOS.mkdir(parents=True, exist_ok=True)
-    f = RESULTADOS / f"{datetime.now():%Y%m%d-%H%M%S}-{nome}-{a.agents}{'-idx' if a.com_indice else ''}.json"
+    f = RESULTADOS / f"{datetime.now():%Y%m%d-%H%M%S}-{nome}-{a.agents}{'-semidx' if a.sem_indice else ''}{a.sufixo}.json"
     f.write_text(json.dumps(resultado, indent=1), encoding="utf-8")
     imprimir(resultado)
     say(f"resultado: {f}")
@@ -1248,7 +1280,9 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     sp = ap.add_subparsers(dest="cmd", required=True)
     sp.add_parser("build").set_defaults(f=cmd_build)
-    sp.add_parser("up").set_defaults(f=cmd_up)
+    up = sp.add_parser("up")
+    up.add_argument("--pg-stat", action="store_true", help="PostgreSQL com pg_stat_statements (so na criacao do conteiner; os perfis com --pg-stat gravam as consultas mais caras)")
+    up.set_defaults(f=cmd_up)
     d = sp.add_parser("down")
     d.add_argument("--tudo", action="store_true")
     d.set_defaults(f=cmd_down)
@@ -1271,7 +1305,11 @@ def main(argv=None):
               "collect-bytes", "sync-timeout-secs", "reuse-channel"):
         pr.add_argument("--" + k, type=int, default=None)
     pr.add_argument("--jobs-per-org", type=int, default=50)
-    pr.add_argument("--com-indice", action="store_true", help="what-if: cria o indice proposto no clone descartavel antes de subir o SERVER (nao altera o produto)")
+    pr.add_argument("--sem-indice", action="store_true", help="remove o indice da migracao 0540 do clone descartavel antes de subir o SERVER (reproduz o estado anterior; nao altera o produto)")
+    pr.add_argument("--pg-stat", action="store_true", help="grava as consultas mais caras (pg_stat_statements; exige `up --pg-stat`)")
+    pr.add_argument("--server-exe", default=None, help="outro binario do SERVER (A/B entre variantes compiladas)")
+    pr.add_argument("--server-env", action="append", default=None, metavar="TARANTULA_X=v", help="variavel acrescentada ao ambiente do SERVER (repetivel)")
+    pr.add_argument("--sufixo", default="", help="texto acrescentado ao nome do arquivo de resultado (ex.: -r1)")
     pr.add_argument("--cfg-interval-secs", type=int, default=300, help="intervalo da agenda de configuracao (minimo 60 s; o 1o slot vence em criacao + intervalo, entao 6 h = 21600 e 24 h = 86400 nao cabem numa medicao de minutos)")
     pr.add_argument("--fleet-agents", type=int, default=None, help="tamanho da frota (padrao: --agents); use para 5k/10k dentro de uma frota de 20k")
     pr.add_argument("--falhas", type=lambda s: [(int(x.split(":")[0]), x.split(":")[1]) for x in s.split(",")], default=None, help="ex.: 90:server,200:pg,310:nats")
