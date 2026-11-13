@@ -9,7 +9,7 @@ use support_io::{ORG, TestIo, cli, token_file};
 
 #[tokio::test]
 async fn a_download_goes_to_a_new_file_or_to_a_piped_stdout_and_never_to_a_terminal() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support_io::private_dir();
     let token = token_file(dir.path(), TOKEN);
     let csv = "name,ip\nfw-1,10.0.0.1\n";
     let fake = Fake::start(move |_| {
@@ -64,7 +64,7 @@ async fn a_download_goes_to_a_new_file_or_to_a_piped_stdout_and_never_to_a_termi
 
 #[tokio::test]
 async fn the_output_stream_decides_not_the_input_a_terminal_screen_never_gets_raw_server_bytes() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support_io::private_dir();
     let token = token_file(dir.path(), TOKEN);
     // Um nome de ativo hostil (OSC 52 pedindo para escrever na area de transferencia).
     let csv = "name,ip\n\u{1b}]52;c;ZXZpbA==\u{7},10.0.0.1\n";
@@ -114,7 +114,7 @@ async fn the_output_stream_decides_not_the_input_a_terminal_screen_never_gets_ra
 
 #[tokio::test]
 async fn a_transfer_that_stops_early_leaves_no_file_with_the_final_name() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support_io::private_dir();
     let token = token_file(dir.path(), TOKEN);
     let out = dir.path().join("ativos.csv");
     let files = || {

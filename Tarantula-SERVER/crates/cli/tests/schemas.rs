@@ -116,7 +116,7 @@ async fn run(dir: &std::path::Path, mut line: Vec<&str>, base: &[&str]) -> (i32,
 
 #[tokio::test]
 async fn every_json_output_validates_against_its_schema() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support_io::private_dir();
     let token = token_file(dir.path(), TOKEN);
     let identity = r#"{"id":"u1","username":"ana","display_name":"Ana","is_global_administrator":false,"revision":1,"must_change_password":false}"#;
     let receipt = r#"{"id":"p1","state":"queued","wait_reason":"none","mode":"asset","scope_id":"sc","scope_revision":1,"authorized_until_unix_seconds":1,"created_at_unix_seconds":1}"#;
@@ -178,7 +178,7 @@ async fn every_json_output_validates_against_its_schema() {
 
 #[tokio::test]
 async fn doctor_reports_each_check_and_exits_with_the_code_of_the_first_failure() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support_io::private_dir();
     let fake = Fake::start(|_| {
         Plan::Answer(Answer::json(
             200,
@@ -231,7 +231,7 @@ async fn doctor_reports_each_check_and_exits_with_the_code_of_the_first_failure(
 
 #[tokio::test]
 async fn in_a_terminal_a_list_is_a_table_with_textual_state_labels_and_no_escape_codes() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support_io::private_dir();
     let token = token_file(dir.path(), TOKEN);
     let body = r#"{"data":[{"id":"p1","mode":"asset","scope_id":"sc","scope_revision":1,"ip":"10.0.0.1","ports":[22],"state":"failed","results":[],"requested_by":"fw-1","authorized_until_unix_seconds":1,"created_at_unix_seconds":0,"revision":2}],"next_cursor":null}"#;
     let fake = Fake::start(move |_| Plan::Answer(Answer::json(200, body))).await;

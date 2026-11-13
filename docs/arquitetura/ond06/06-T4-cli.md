@@ -66,7 +66,7 @@ Em `--output json` (padrão sem TTY) a saída é **um objeto JSON por chamada** 
 | `tarantula.cli.list/v1` | listas | `{"schema":"…/list/v1","data":[…],"next_cursor":null\|"…","truncated":false}`; com `--all` junta as páginas; `truncated:true` e código 13 ao atingir `--max-items` (padrão 10 000, **PROVISÓRIO**) |
 | `tarantula.cli.accepted/v1` | `202` | `{"schema":"…/accepted/v1","status":202,"receipt":{…},"location":"…"\|null,"final_state":null\|"…"}`; com `--wait`, `final_state` é o estado **final lido do SERVER** |
 | `tarantula.cli.empty/v1` | `204` | `{"schema":"…/empty/v1","status":204}` |
-| `tarantula.cli.error/v1` (**stderr** em `json`) | qualquer falha | `{"schema":"…/error/v1","exit_code":7,"status":409,"code":"…","title":"…","detail":"…","errors":{…}\|null,"retry_after_seconds":null\|N,"outcome_unknown":false,"idempotency_key":null\|"…"}`; stdout fica vazio |
+| `tarantula.cli.error/v1` (**stderr** em `json`) | qualquer falha **de execução** (exceção: uso inválido, código 2, sai como texto do `clap`; item 13 abaixo) | `{"schema":"…/error/v1","exit_code":7,"status":409,"code":"…","title":"…","detail":"…","errors":{…}\|null,"retry_after_seconds":null\|N,"outcome_unknown":false,"idempotency_key":null\|"…"}`; stdout fica vazio |
 | `tarantula.cli.whoami/v1` | `whoami` | `{"schema":"…/whoami/v1","kind":"session"\|"service_token","data":{…}}` (une `getCurrentIdentity` e `getOwnServiceToken`) |
 | `tarantula.cli.doctor/v1` | `tarantula doctor` | `{"schema":"…/doctor/v1","checks":[{"id":"…","status":"ok"\|"warn"\|"fail"\|"skipped","detail_code":"…"}]}` |
 

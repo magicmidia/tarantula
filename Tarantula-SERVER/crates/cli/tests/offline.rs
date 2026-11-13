@@ -35,7 +35,7 @@ async fn list(dir: &std::path::Path, url: &str, token: &str, extra: &[&str]) -> 
 
 #[tokio::test]
 async fn every_http_status_has_the_exit_code_of_the_contract_and_stdout_stays_empty() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support_io::private_dir();
     let token = token_file(dir.path(), TOKEN);
     let table = [
         (400, 3),
@@ -81,7 +81,7 @@ async fn every_http_status_has_the_exit_code_of_the_contract_and_stdout_stays_em
 
 #[tokio::test]
 async fn failures_outside_the_contract_and_unreachable_servers_have_their_codes() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support_io::private_dir();
     let token = token_file(dir.path(), TOKEN);
     // Resposta mutilada (JSON invalido com o tipo certo): 10.
     let fake = Fake::start(|_| Plan::Answer(Answer::json(200, "{\"data\": [oops"))).await;
@@ -122,7 +122,7 @@ async fn failures_outside_the_contract_and_unreachable_servers_have_their_codes(
 
 #[tokio::test]
 async fn usage_errors_are_code_2_and_help_and_version_are_0() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support_io::private_dir();
     for args in [
         &["nope"][..],
         &["sites", "list", "--nope"],
@@ -139,6 +139,12 @@ async fn usage_errors_are_code_2_and_help_and_version_are_0() {
         );
         assert!(io.out.is_empty());
     }
+    // A excecao documentada (T4 item 13, CONTRATO-CLI): uso invalido sai como texto do `clap`, nao como `error/v1`.
+    let mut io = TestIo::plain();
+    let args = ["sites", "list", "--nope", "--output", "json"];
+    assert_eq!(cli(&mut io, dir.path(), &args).await, 2);
+    assert!(io.err.starts_with("error:"), "{}", io.err);
+    assert!(serde_json::from_str::<Value>(io.err.trim()).is_err());
     for args in [
         &["--version"][..],
         &["--help"],
@@ -152,7 +158,7 @@ async fn usage_errors_are_code_2_and_help_and_version_are_0() {
 
 #[tokio::test]
 async fn json_output_is_a_versioned_envelope_and_a_page_walk_reads_every_page() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support_io::private_dir();
     let token = token_file(dir.path(), TOKEN);
     let site = |n: u32| SITE.replace("\"s1\"", &format!("\"s{n}\""));
     let page = move |items: &[u32], next: Option<&str>| {
@@ -230,7 +236,7 @@ async fn json_output_is_a_versioned_envelope_and_a_page_walk_reads_every_page() 
 
 #[tokio::test]
 async fn golden_json_of_a_read_and_of_an_update() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support_io::private_dir();
     let token = token_file(dir.path(), TOKEN);
     let fake = Fake::start(|_| Plan::Answer(Answer::json(200, SITE).header("etag", "\"3\""))).await;
     let mut io = TestIo::plain();
@@ -301,7 +307,7 @@ async fn golden_json_of_a_read_and_of_an_update() {
 
 #[tokio::test]
 async fn text_from_the_server_is_inert_in_human_output_and_escaped_in_json() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support_io::private_dir();
     let token = token_file(dir.path(), TOKEN);
     let hostile = "ev\u{1b}]52;c;ZXZpbA==\u{7}\u{1b}[2J\u{9b}31m!";
     let body = SITE.replace(
@@ -357,7 +363,7 @@ async fn text_from_the_server_is_inert_in_human_output_and_escaped_in_json() {
 
 #[tokio::test]
 async fn without_a_tty_the_cli_never_asks_and_a_missing_credential_is_code_4() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support_io::private_dir();
     let fake = Fake::start(|_| Plan::Answer(Answer::json(200, "{}"))).await;
     for tty in [false, true] {
         let mut io = if tty {
@@ -427,7 +433,7 @@ async fn without_a_tty_the_cli_never_asks_and_a_missing_credential_is_code_4() {
 
 #[tokio::test]
 async fn a_secret_field_is_never_accepted_in_set_because_it_would_land_in_argv() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support_io::private_dir();
     let token = token_file(dir.path(), TOKEN);
     let fake = Fake::start(|_| Plan::Answer(Answer::json(201, SITE).header("etag", "\"1\""))).await;
     for key in [
@@ -495,7 +501,7 @@ async fn a_secret_field_is_never_accepted_in_set_because_it_would_land_in_argv()
 
 #[tokio::test]
 async fn destructive_operations_need_yes_or_a_person_and_a_refusal_sends_nothing() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support_io::private_dir();
     let token = token_file(dir.path(), TOKEN);
     let fake = Fake::start(|_| Plan::Answer(Answer::json(200, SITE))).await;
     let base = |extra: &[&str]| {
@@ -572,7 +578,7 @@ async fn confirm_change(
 
 #[tokio::test]
 async fn confirming_a_change_always_needs_the_typed_word_and_yes_does_not_waive_it() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support_io::private_dir();
     let token = token_file(dir.path(), TOKEN);
     let change = r#"{"id":"c1","asset_id":"a1","origin":"manual","state":"proposed","row_version":1,"steps_count":1}"#;
     let fake = Fake::start(move |_| {
@@ -633,7 +639,7 @@ async fn confirming_a_change_always_needs_the_typed_word_and_yes_does_not_waive_
 
 #[tokio::test]
 async fn an_issued_secret_is_delivered_once_and_never_on_a_replay() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support_io::private_dir();
     let token = token_file(dir.path(), TOKEN);
     let secret = "enroll-planted-secret-0123";
     let first = format!(
@@ -706,9 +712,34 @@ async fn an_issued_secret_is_delivered_once_and_never_on_a_replay() {
     assert!(!io.out.contains(secret));
 }
 
+/// Controle do `private_dir`: o diretorio de configuracao com modo largo continua recusado (falha fechada), e o
+/// refugo nao deixa credencial nenhuma. Sem isto o helper poderia estar escondendo a recusa do produto.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_wide_config_dir_is_refused_and_no_credential_is_written() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = support_io::private_dir();
+    std::fs::set_permissions(dir.path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let server = Fake::start(|_| Plan::Answer(Answer::json(200, "{}"))).await;
+    let mut io = TestIo::plain();
+    assert_eq!(
+        cli(
+            &mut io,
+            dir.path(),
+            &["profile", "add", "lab", "--server", &server.url()]
+        )
+        .await,
+        4,
+        "{}",
+        io.err
+    );
+    assert_eq!(error_of(&io)["code"], "credential_store_insecure");
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+}
+
 #[tokio::test]
 async fn a_credential_stored_for_one_origin_is_never_sent_to_another() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support_io::private_dir();
     let a =
         Fake::start(|_| Plan::Answer(Answer::json(200, r#"{"data":[],"next_cursor":null}"#))).await;
     let b =
@@ -798,7 +829,7 @@ async fn a_credential_stored_for_one_origin_is_never_sent_to_another() {
 
 #[tokio::test]
 async fn wait_reads_the_final_state_from_the_server_and_a_failed_one_is_code_12() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support_io::private_dir();
     let token = token_file(dir.path(), TOKEN);
     let receipt = r#"{"id":"p1","state":"queued","wait_reason":"none","mode":"asset","scope_id":"sc","scope_revision":1,"authorized_until_unix_seconds":1,"created_at_unix_seconds":1}"#;
     let check = |state: &'static str| {
@@ -890,7 +921,7 @@ async fn wait_reads_the_final_state_from_the_server_and_a_failed_one_is_code_12(
 
 #[tokio::test]
 async fn an_organization_given_by_name_is_resolved_and_an_unknown_one_is_code_6() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support_io::private_dir();
     let token = token_file(dir.path(), TOKEN);
     let orgs = r#"{"data":[{"id":"11111111-1111-1111-1111-111111111111","name":"Acme Corp","status":"active","revision":1,"created_at_unix_seconds":1}],"next_cursor":null}"#;
     let fake = Fake::start(move |_| {
@@ -950,7 +981,7 @@ async fn an_organization_given_by_name_is_resolved_and_an_unknown_one_is_code_6(
 
 #[tokio::test]
 async fn the_secret_destination_is_reserved_before_the_request_and_never_left_behind() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support_io::private_dir();
     let token = token_file(dir.path(), TOKEN);
     let secret = "enroll-planted-secret-0123";
     let body = format!(
@@ -1042,7 +1073,7 @@ async fn the_secret_destination_is_reserved_before_the_request_and_never_left_be
 
 #[tokio::test]
 async fn an_unknown_outcome_only_says_to_repeat_with_the_key_when_the_command_has_one() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support_io::private_dir();
     let token = token_file(dir.path(), TOKEN);
     let fake = Fake::start(|_| Plan::DropAfterRequest).await;
     let run = |args: Vec<&'static str>| {
@@ -1080,7 +1111,7 @@ async fn an_unknown_outcome_only_says_to_repeat_with_the_key_when_the_command_ha
 #[tokio::test]
 async fn login_to_another_server_keeps_neither_the_old_ca_nor_organization_and_shows_the_origin_first()
  {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support_io::private_dir();
     let login_ok = format!(
         r#"{{"token":"{}","token_type":"Bearer","expires_in":28800,"must_change_password":false}}"#,
         &TOKEN["tsa_".len()..]
@@ -1189,7 +1220,7 @@ async fn login_to_another_server_keeps_neither_the_old_ca_nor_organization_and_s
 
 #[tokio::test]
 async fn a_change_that_moved_since_if_match_is_not_confirmed_and_nothing_is_sent() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support_io::private_dir();
     let token = token_file(dir.path(), TOKEN);
     let change = r#"{"id":"c1","asset_id":"a1","origin":"manual","state":"proposed","row_version":2,"steps_count":1}"#;
     // O SERVER mostra a revisao 2; a pessoa viu a 1 (`--if-match 1`).
@@ -1207,7 +1238,7 @@ async fn a_change_that_moved_since_if_match_is_not_confirmed_and_nothing_is_sent
 
 #[tokio::test]
 async fn a_terminal_ticket_is_a_secret_delivered_only_to_a_new_file_and_never_to_the_screen() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support_io::private_dir();
     let token = token_file(dir.path(), TOKEN);
     let ticket = "ticket-planted-secret-4242";
     let body = format!(

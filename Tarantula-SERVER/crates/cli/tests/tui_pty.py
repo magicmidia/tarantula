@@ -10,20 +10,43 @@ Prova (docs/arquitetura/ond06/06-T5-tui.md, "Provas exigidas"):
   4. `TERM=dumb` recusa com o codigo 11 e uma mensagem, sem desenhar nada.
 Sai com 0 se tudo passou, 1 com a lista do que falhou.
 """
+import fcntl
 import os
 import pty
 import select
-import subprocess
+import signal
+import struct
 import sys
 import tempfile
+import termios
 import time
 
 CTRL_C = b"\x03"
+ROWS, COLS = 40, 120  # em Linux o pty nasce 0x0 e a TUI não desenha sem janela (mínimo 80x24)
+EXIT_GRACE = 5.0  # prazo para o filho terminar depois da leitura; passado isso ele leva SIGKILL
+
+
+def reap(pid):
+    """Espera o filho por até EXIT_GRACE s; se não terminar, mata. Devolve True se terminou sozinho."""
+    end = time.time() + EXIT_GRACE
+    while time.time() < end:
+        try:
+            if os.waitpid(pid, os.WNOHANG)[0]:
+                return True
+        except ChildProcessError:
+            return True
+        time.sleep(0.05)
+    try:
+        os.kill(pid, signal.SIGKILL)
+        os.waitpid(pid, 0)
+    except (ProcessLookupError, ChildProcessError):
+        pass
+    return False
 
 
 def run_in_pty(binary, env_extra, keys, config_dir, wait_for=b"Menu", timeout=15.0):
     """Roda `sh -c 'stty -g > antes; tarantula tui; echo EXIT=$?; stty -g > depois'` num pty e devolve
-    (saida_bruta, codigo, antes, depois)."""
+    (saida_bruta, codigo, antes, depois, morto). `morto`: o filho não terminou no prazo e levou SIGKILL."""
     antes = os.path.join(config_dir, "antes")
     depois = os.path.join(config_dir, "depois")
     script = (
@@ -32,7 +55,8 @@ def run_in_pty(binary, env_extra, keys, config_dir, wait_for=b"Menu", timeout=15
     )
     env = dict(os.environ, TARANTULA_CONFIG_DIR=config_dir, **env_extra)
     pid, fd = pty.fork()
-    if pid == 0:  # filho
+    if pid == 0:  # filho: o stdin é o lado escravo do pty
+        fcntl.ioctl(0, termios.TIOCSWINSZ, struct.pack("HHHH", ROWS, COLS, 0, 0))
         os.execvpe("sh", ["sh", "-c", script], env)
     buf = b""
     sent = False
@@ -54,10 +78,8 @@ def run_in_pty(binary, env_extra, keys, config_dir, wait_for=b"Menu", timeout=15
         if b"EXIT=" in buf and sent or (not keys and b"EXIT=" in buf):
             time.sleep(0.2)
             break
-    try:
-        os.waitpid(pid, 0)
-    except ChildProcessError:
-        pass
+    killed = not reap(pid)
+    os.close(fd)  # o hangup do pty leva junto qualquer neto que sobrou
     code = None
     marker = buf.rfind(b"EXIT=")
     if marker >= 0:
@@ -69,7 +91,7 @@ def run_in_pty(binary, env_extra, keys, config_dir, wait_for=b"Menu", timeout=15
                 break
         code = int(digits) if digits else None
     read = lambda p: open(p).read().strip() if os.path.exists(p) else None
-    return buf, code, read(antes), read(depois)
+    return buf, code, read(antes), read(depois), killed
 
 
 def main():
@@ -79,7 +101,9 @@ def main():
     binary = os.path.abspath(sys.argv[1])
     failures = []
     with tempfile.TemporaryDirectory() as config_dir:
-        out, code, before, after = run_in_pty(binary, {"TERM": "xterm-256color"}, CTRL_C, config_dir)
+        out, code, before, after, killed = run_in_pty(binary, {"TERM": "xterm-256color"}, CTRL_C, config_dir)
+        if killed:
+            failures.append(f"a TUI não terminou em {EXIT_GRACE:.0f} s (foi morta com SIGKILL)")
         if b"Menu" not in out:
             failures.append("a TUI não desenhou o menu")
         if code != 0:
@@ -93,7 +117,9 @@ def main():
         if b"\x1b]52" in out or b"\x07" in out.replace(b"\x1b]", b""):
             failures.append("a saída tem OSC 52 ou BEL")
     with tempfile.TemporaryDirectory() as config_dir:
-        out, code, _, _ = run_in_pty(binary, {"TERM": "dumb"}, b"", config_dir, wait_for=b"EXIT=")
+        out, code, _, _, killed = run_in_pty(binary, {"TERM": "dumb"}, b"", config_dir, wait_for=b"EXIT=")
+        if killed:
+            failures.append(f"TERM=dumb não terminou em {EXIT_GRACE:.0f} s (foi morta com SIGKILL)")
         if code != 11:
             failures.append(f"TERM=dumb devia recusar com 11, saiu com {code}")
         if b"Menu" in out:

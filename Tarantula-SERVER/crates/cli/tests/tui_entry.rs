@@ -23,7 +23,7 @@ use tarantula_cli::{
 
 #[tokio::test]
 async fn without_a_terminal_the_tui_refuses_with_code_11_and_points_to_the_cli() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support_io::private_dir();
     let mut io = TestIo::plain();
     let code = cli(
         &mut io,
@@ -43,7 +43,7 @@ async fn without_a_terminal_the_tui_refuses_with_code_11_and_points_to_the_cli()
 
 #[tokio::test]
 async fn the_tui_is_a_leaf_of_the_binary_and_shows_in_the_help() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support_io::private_dir();
     let mut io = TestIo::plain();
     let code = cli(&mut io, dir.path(), &["--help"]).await;
     assert_eq!(code, 0);
@@ -90,7 +90,7 @@ async fn the_tui_session_logs_in_logs_out_and_logs_in_again_without_ever_keeping
         }))
     })
     .await;
-    let dir = tempfile::tempdir().unwrap();
+    let dir = support_io::private_dir();
     let mut io = TestIo::plain();
     let code = cli(
         &mut io,
