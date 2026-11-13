@@ -186,7 +186,7 @@ Login com senha e TOTP. A CLI pede os dois por prompt mascarado (`tarantula logi
 
 Passo da primeira subida, **depois do `bootstrap` e do login**, feito por um Administrador global. O terminal remoto só abre se o `Origin` que o navegador envia for **exatamente** a URL pública da **instância** (esquema, host e porta que aparecem na barra de endereço; `https://x` e `https://x:443` são o mesmo; o caminho da URL é ignorado). Ela fica **no banco** (`instance_settings.public_url`), **não** em `TARANTULA_PUBLIC_URL` (esta só monta links de notificações). Sem ela, ou diferente do que o navegador mostra, o terminal responde `403 origin_not_allowed`.
 
-- WEB: Configurações > Geral > URL pública (o texto de ajuda da tela ainda diz "Informativa"; para o terminal ela **vale**).
+- WEB: Configurações > Geral > URL pública (o texto de ajuda da tela explica que ela é o `Origin` aceito pelo terminal; para o terminal ela **vale**).
 - CLI (revisão de `instance get` em `--if-match`):
 
 ```bash
