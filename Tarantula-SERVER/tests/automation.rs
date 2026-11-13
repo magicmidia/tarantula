@@ -17,7 +17,14 @@ mod evaluation_support;
 mod org_fixture;
 mod policies_support;
 
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
+};
 
 use axum::http::StatusCode;
 use changes_support::{World, always, never};
@@ -144,6 +151,33 @@ impl Auto {
     }
 
     async fn violating_with(&self, doc: Value) -> (String, String) {
+        let asset = self.new_asset().await;
+        let policy = self.w.lab.policy(doc, true).await;
+        self.violate(&asset, &policy).await;
+        (asset, policy)
+    }
+
+    /// Another tagged asset, served by the AGENT and collected, that violates the rule of an existing policy.
+    async fn violating_over(&self, policy: &str) -> String {
+        let asset = self.new_asset().await;
+        self.violate(&asset, policy).await;
+        asset
+    }
+
+    async fn violate(&self, asset: &str, policy: &str) {
+        self.w
+            .lab
+            .evaluate(asset, policy, None)
+            .await
+            .expect("evaluate");
+        assert_eq!(
+            self.w.lab.outcome(asset, policy, "ntp9").await.0,
+            "violation"
+        );
+    }
+
+    /// A tagged asset served by the AGENT, with a collected configuration and no policy yet.
+    async fn new_asset(&self) -> String {
         let mut tx = self.w.lab.env.owner().await;
         let asset: String = sqlx::query_scalar("INSERT INTO tarantula.assets(organization_id,hostname,display_name,status,management_ip,tags) VALUES ($1,$2,$2,'active','192.0.2.8','[\"core\"]'::jsonb) RETURNING id")
             .bind(self.org())
@@ -164,17 +198,7 @@ impl Auto {
             .lab
             .collect(&asset, GOOD, &[("mode", json!("a"))], now() - 120)
             .await;
-        let policy = self.w.lab.policy(doc, true).await;
-        self.w
-            .lab
-            .evaluate(&asset, &policy, None)
-            .await
-            .expect("evaluate");
-        assert_eq!(
-            self.w.lab.outcome(&asset, &policy, "ntp9").await.0,
-            "violation"
-        );
-        (asset, policy)
+        asset
     }
 
     /// The configuration of the asset changes (a new version) and the policy is evaluated again: a NEW episode of
@@ -579,7 +603,7 @@ async fn an_expired_authorization_fires_nothing_and_a_renewal_does() {
     .fetch_one(&mut *tx)
     .await
     .expect("identity");
-    sqlx::query("INSERT INTO tarantula.automation_authorization_revisions(organization_id,authorization_id,revision,state,policy_id,rule_id,action,scope_kind,allow_offline,authorized_by,authorized_at,valid_until,changed_by) VALUES ($1,$2,1,'active',$3,'ntp9','set_ntp','organization',false,$4,clock_timestamp(),clock_timestamp()+interval '1 second',$4)")
+    sqlx::query("INSERT INTO tarantula.automation_authorization_revisions(organization_id,authorization_id,revision,state,policy_id,rule_id,action,scope_kind,allow_offline,authorized_by,authorized_at,valid_until,changed_by,policy_revision,remediation_sha256) VALUES ($1,$2,1,'active',$3,'ntp9','set_ntp','organization',false,$4,clock_timestamp(),clock_timestamp()+interval '1 second',$4,1,tarantula.automation_remediation_hash('set_ntp','{\"server\":\"192.0.2.9\"}'::jsonb))")
         .bind(a.org())
         .bind(&id)
         .bind(&policy)
@@ -1063,6 +1087,11 @@ async fn revoking_cancels_what_no_agent_holds_and_another_authorization_is_left_
 // ---------------------------------------------------------------------------------------------
 
 async fn requested_by_the_system(a: &Auto, asset: &str, policy: &str) -> String {
+    requested_with_server(a, asset, policy, "192.0.2.9").await
+}
+
+/// The change the system asks for, whose only step carries `server` as the parameter of the correction.
+async fn requested_with_server(a: &Auto, asset: &str, policy: &str, server: &str) -> String {
     let mut tx = a.w.lab.env.db.runtime.begin().await.expect("transaction");
     sqlx::query("SELECT set_config('tarantula.organization_id',$1,true)")
         .bind(a.org())
@@ -1071,7 +1100,7 @@ async fn requested_by_the_system(a: &Auto, asset: &str, policy: &str) -> String 
         .expect("context");
     let step = Step {
         action: "set_ntp".to_owned(),
-        params: BTreeMap::from([("server".to_owned(), "192.0.2.9".to_owned())]),
+        params: BTreeMap::from([("server".to_owned(), server.to_owned())]),
         rule_id: Some("ntp9".to_owned()),
         policy_id: Some(policy.to_owned()),
     };
@@ -1086,13 +1115,43 @@ async fn requested_by_the_system(a: &Auto, asset: &str, policy: &str) -> String 
     }
 }
 
+/// A refusal of the database: (SQLSTATE, message).
+type Refusal = (String, String);
+
+fn refusal_of(error: &sqlx::Error) -> Refusal {
+    match error {
+        sqlx::Error::Database(database) => (
+            database
+                .code()
+                .map(|code| code.into_owned())
+                .unwrap_or_default(),
+            database.message().to_owned(),
+        ),
+        other => (String::new(), other.to_string()),
+    }
+}
+
+/// The statement was refused by the guard, with SQLSTATE `42501` and a message that says `why` (a refusal for ANOTHER
+/// reason - a mistake in the statement, a dropped connection - does not pass for the one that is being proved).
+#[track_caller]
+fn assert_refused(result: Result<(), Refusal>, fragment: &str, what: &str) {
+    assert_refused_with(result, "42501", fragment, what);
+}
+
+#[track_caller]
+fn assert_refused_with(result: Result<(), Refusal>, sqlstate: &str, fragment: &str, what: &str) {
+    let (code, message) = result.expect_err(what);
+    assert_eq!(code, sqlstate, "{what}: {message}");
+    assert!(message.contains(fragment), "{what}: {message}");
+}
+
 /// The statement a system that was not authorized would write: the accept of an automatic change.
 async fn forced_accept(
     a: &Auto,
     change: &str,
     authorization: Option<&str>,
     as_owner: bool,
-) -> Result<(), String> {
+) -> Result<(), Refusal> {
     forced_accept_with(a, change, authorization, as_owner, 600, false).await
 }
 
@@ -1104,7 +1163,7 @@ async fn forced_accept_with(
     as_owner: bool,
     window_seconds: i64,
     offline: bool,
-) -> Result<(), String> {
+) -> Result<(), Refusal> {
     let mut tx = if as_owner {
         a.w.lab.env.owner().await
     } else {
@@ -1131,9 +1190,11 @@ async fn forced_accept_with(
             tx.commit().await.expect("commit");
             Ok(())
         }
-        Err(error) => Err(error.to_string()),
+        Err(error) => Err(refusal_of(&error)),
     }
 }
+
+const NOT_COVERED: &str = "does not cover";
 
 #[tokio::test]
 async fn the_database_confirms_an_automatic_change_only_under_an_authorization_in_force() {
@@ -1144,8 +1205,11 @@ async fn the_database_confirms_an_automatic_change_only_under_an_authorization_i
     let change = requested_by_the_system(&a, &asset, &policy).await;
     // Naming no authorization is refused (runtime and owner alike).
     for as_owner in [false, true] {
-        let refused = forced_accept(&a, &change, None, as_owner).await;
-        assert!(refused.is_err(), "no authorization (owner={as_owner})");
+        assert_refused(
+            forced_accept(&a, &change, None, as_owner).await,
+            "names the authorization",
+            &format!("no authorization (owner={as_owner})"),
+        );
     }
     // A person (the administrator, in his own session) never makes the accept of the system.
     let mut tx = a.w.lab.env.runtime_tx(a.admin(), false, a.org()).await;
@@ -1157,16 +1221,25 @@ async fn the_database_confirms_an_automatic_change_only_under_an_authorization_i
         .bind(&a.admin().id)
         .bind(&id)
         .execute(&mut *tx)
-        .await;
-    assert!(person.is_err(), "a person does not confirm for the system");
+        .await
+        .map(|_| ())
+        .map_err(|error| refusal_of(&error));
+    assert_refused(
+        person,
+        "only the system confirms an automatic change",
+        "a person does not confirm for the system",
+    );
     drop(tx);
     // Revoked, the very same statement is refused for the runtime and for the owner of the schema...
     for as_owner in [false, true] {
         let (fresh, policy) = requested_fresh(&a).await;
         let revoked = a.authorize(&policy, organization_scope()).await;
         assert_eq!(a.revoke(&revoked).await.0, StatusCode::OK);
-        let refused = forced_accept(&a, &fresh, Some(&revoked), as_owner).await;
-        assert!(refused.is_err(), "revoked (owner={as_owner})");
+        assert_refused(
+            forced_accept(&a, &fresh, Some(&revoked), as_owner).await,
+            NOT_COVERED,
+            &format!("revoked (owner={as_owner})"),
+        );
     }
     // ...and with an authorization in force it goes through (the control: the statement is not wrong in itself).
     let (fresh, policy) = requested_fresh(&a).await;
@@ -1179,17 +1252,15 @@ async fn the_database_confirms_an_automatic_change_only_under_an_authorization_i
     assert_eq!(status, StatusCode::CREATED, "{body}");
     let short = body["id"].as_str().expect("id").to_owned();
     for as_owner in [false, true] {
-        assert!(
-            forced_accept_with(&a, &short_change, Some(&short), as_owner, 600, false)
-                .await
-                .is_err(),
-            "a window of 10 minutes under a validity of 1 (owner={as_owner})"
+        assert_refused(
+            forced_accept_with(&a, &short_change, Some(&short), as_owner, 600, false).await,
+            NOT_COVERED,
+            &format!("a window of 10 minutes under a validity of 1 (owner={as_owner})"),
         );
-        assert!(
-            forced_accept_with(&a, &short_change, Some(&short), as_owner, 30, true)
-                .await
-                .is_err(),
-            "offline without allow_offline (owner={as_owner})"
+        assert_refused(
+            forced_accept_with(&a, &short_change, Some(&short), as_owner, 30, true).await,
+            NOT_COVERED,
+            &format!("offline without allow_offline (owner={as_owner})"),
         );
     }
     forced_accept_with(&a, &short_change, Some(&short), false, 30, false)
@@ -1210,21 +1281,19 @@ async fn the_database_confirms_an_automatic_change_only_under_an_authorization_i
         .await;
     assert_eq!(status, StatusCode::OK);
     for as_owner in [false, true] {
-        assert!(
-            forced_accept(&a, &stale_change, Some(&stale), as_owner)
-                .await
-                .is_err(),
-            "the earlier revision (owner={as_owner})"
+        assert_refused(
+            forced_accept(&a, &stale_change, Some(&stale), as_owner).await,
+            NOT_COVERED,
+            &format!("the earlier revision (owner={as_owner})"),
         );
     }
     // The organization's switch stands behind the guard too, not only behind the engine's list.
     a.switch_directly(false).await;
     for as_owner in [false, true] {
-        assert!(
-            forced_accept(&a, &fresh, Some(&live), as_owner)
-                .await
-                .is_err(),
-            "automation switched off (owner={as_owner})"
+        assert_refused(
+            forced_accept(&a, &fresh, Some(&live), as_owner).await,
+            NOT_COVERED,
+            &format!("automation switched off (owner={as_owner})"),
         );
     }
     a.switch_directly(true).await;
@@ -1377,15 +1446,35 @@ async fn the_history_of_the_authorization_is_never_rewritten_and_its_limits_hold
     );
     // The act is the administrator's: an operator (runtime role, his own session) cannot write a revision, and neither can
     // a revision skip a number or go beyond the ceiling.
-    let insert = "INSERT INTO tarantula.automation_authorization_revisions(organization_id,authorization_id,revision,state,policy_id,rule_id,action,scope_kind,allow_offline,authorized_by,authorized_at,valid_until,changed_by) VALUES ($1,$2,$3,'active',$4,'ntp9','set_ntp','organization',false,$5,clock_timestamp(),clock_timestamp()+make_interval(secs=>$6::double precision),$5)";
+    let insert = "INSERT INTO tarantula.automation_authorization_revisions(organization_id,authorization_id,revision,state,policy_id,rule_id,action,scope_kind,allow_offline,authorized_by,authorized_at,valid_until,changed_by,policy_revision,remediation_sha256) VALUES ($1,$2,$3,'active',$4,'ntp9','set_ntp','organization',false,$5,clock_timestamp(),clock_timestamp()+make_interval(secs=>$6::double precision),$5,1,tarantula.automation_remediation_hash('set_ntp','{\"server\":\"192.0.2.9\"}'::jsonb))";
     let operator = a.w.lab.operator.clone();
-    let cases: [(&Person, i64, f64, &str); 4] = [
-        (&operator, 2, 3600.0, "an operator does not authorize"),
-        (a.admin(), 3, 3600.0, "a revision is exactly the next one"),
-        (a.admin(), 2, 86_401.0, "above the ceiling"),
-        (a.admin(), 2, -5.0, "in the past"),
+    // Each refusal is the database's own (SQLSTATE 42501) and says why: no other guard stands in for it.
+    // (An operator cannot even see the identity the revision would hang from: 23503.)
+    let cases: [(&Person, i64, f64, &str, &str); 4] = [
+        (
+            &operator,
+            2,
+            3600.0,
+            "an operator does not authorize",
+            "not of this organization",
+        ),
+        (
+            a.admin(),
+            3,
+            3600.0,
+            "a revision is exactly the next one",
+            "exactly the next one",
+        ),
+        (
+            a.admin(),
+            2,
+            86_401.0,
+            "above the ceiling",
+            "automation: window",
+        ),
+        (a.admin(), 2, -5.0, "in the past", "automation: window"),
     ];
-    for (who, revision, seconds, why) in cases {
+    for (who, revision, seconds, why, message) in cases {
         let mut tx = a.w.lab.env.runtime_tx(who, false, a.org()).await;
         let refused = sqlx::query(insert)
             .bind(a.org())
@@ -1395,8 +1484,15 @@ async fn the_history_of_the_authorization_is_never_rewritten_and_its_limits_hold
             .bind(&who.id)
             .bind(seconds)
             .execute(&mut *tx)
-            .await;
-        assert!(refused.is_err(), "{why}");
+            .await
+            .map(|_| ())
+            .map_err(|error| refusal_of(&error));
+        let sqlstate = if who.id == operator.id {
+            "23503"
+        } else {
+            "42501"
+        };
+        assert_refused_with(refused, sqlstate, message, why);
     }
     // The positive control: the administrator, the next revision, inside the ceiling.
     let mut tx = a.w.lab.env.runtime_tx(a.admin(), false, a.org()).await;
@@ -1546,4 +1642,638 @@ async fn writing_offline_needs_the_authorization_the_organization_and_the_ceilin
     assert_eq!(a.tick().await.applied, 1);
     let degraded = window_of(&a, &degraded_asset).await;
     assert!(!degraded.0 && degraded.1 <= 900, "{degraded:?}");
+}
+
+// ---------------------------------------------------------------------------------------------
+// Review of the Senior (migration 0561)
+// ---------------------------------------------------------------------------------------------
+
+/// The rule with the parameter of the correction changed (the action stays `set_ntp`).
+fn rule_with(server: &str) -> Value {
+    let mut changed = rule();
+    changed["remediation"]["params"]["server"] = json!(server);
+    changed
+}
+
+impl Auto {
+    async fn authorization(&self, id: &str) -> Value {
+        let (status, _, body) = self
+            .http(
+                self.admin(),
+                "GET",
+                &format!("/automation-authorizations/{id}"),
+                &[],
+                Value::Null,
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    }
+
+    /// `PUT` of the authorization (a renewal or a change) by `who`, over the revision the administrator reads.
+    async fn renew_as(
+        &self,
+        who: &Person,
+        id: &str,
+        policy: &str,
+        scope: Value,
+    ) -> (StatusCode, Value) {
+        let version = self.revision(id).await;
+        let (status, _, body) = self
+            .http(
+                who,
+                "PUT",
+                &format!("/automation-authorizations/{id}"),
+                &[("If-Match", &version)],
+                json!({"policy_id": policy, "rule_id": "ntp9", "scope": scope, "allow_offline": false, "valid_for_seconds": 3600}),
+            )
+            .await;
+        (status, body)
+    }
+
+    async fn renew(&self, id: &str, policy: &str, scope: Value) -> Value {
+        let (status, body) = self.renew_as(self.admin(), id, policy, scope).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    }
+
+    /// The parameter `server` of the only step of a change.
+    async fn server_of(&self, change: &str) -> String {
+        sqlx::query_scalar(
+            "SELECT params->>'server' FROM tarantula.change_steps_def WHERE change_id=$1",
+        )
+        .bind(change)
+        .fetch_one(&mut *self.w.lab.env.owner().await)
+        .await
+        .expect("step")
+    }
+}
+
+#[tokio::test]
+async fn a_policy_republished_with_other_parameters_is_not_covered_until_the_administrator_renews()
+{
+    let Some(a) = auto().await else { return };
+    a.enable().await;
+    let (asset, policy) = a.violating("fix_automatically").await;
+    let (kept_asset, kept_policy) = a.violating("fix_automatically").await;
+    let id = a.authorize(&policy, organization_scope()).await;
+    let kept = a.authorize(&kept_policy, organization_scope()).await;
+    // Somebody else (another administrator, or the global one who holds `policy.manage`) republishes the policy with the
+    // SAME action and OTHER parameters: what the administrator authorized is not what the policy says now.
+    a.w.lab
+        .publish_next(
+            &policy,
+            document("fix_automatically", rule_with("192.0.2.77")),
+        )
+        .await;
+    a.w.lab
+        .evaluate(&asset, &policy, None)
+        .await
+        .expect("evaluate");
+    // The control, in the same pass: the republication keeps the remediation (only the title changes) and stays covered.
+    let mut retitled = rule();
+    retitled["title"] = json!("NTP nine, renamed");
+    a.w.lab
+        .publish_next(&kept_policy, document("fix_automatically", retitled))
+        .await;
+    a.w.lab
+        .evaluate(&kept_asset, &kept_policy, None)
+        .await
+        .expect("evaluate");
+    assert_eq!(
+        a.tick().await,
+        Pass {
+            applied: 1,
+            skipped: 1,
+            pending: 0
+        }
+    );
+    assert!(
+        a.changes_of(&asset).await.is_empty(),
+        "nothing was written in the name of the administrator"
+    );
+    assert_eq!(a.changes_of(&kept_asset).await.len(), 1);
+    assert_eq!(
+        a.runs_of(&id).await,
+        vec![("skipped".to_owned(), "remediation_changed".to_owned(), None)]
+    );
+    assert_eq!(a.audit_count("automation.skipped").await, 1);
+    // The API says so: still in force, but it needs a renewal for that reason.
+    let shown = a.authorization(&id).await;
+    assert_eq!(shown["state"], json!("active"));
+    assert_eq!(shown["renewal_reason"], json!("remediation_changed"));
+    assert_eq!(shown["policy_revision"], json!(1), "the revision he saw");
+    assert_eq!(
+        a.authorization(&kept).await["renewal_reason"],
+        Value::Null,
+        "the same remediation stays covered"
+    );
+    let (_, _, page) = a
+        .http(
+            a.admin(),
+            "GET",
+            "/automation-authorizations",
+            &[],
+            Value::Null,
+        )
+        .await;
+    let reasons: Vec<(String, Value)> = page["data"]
+        .as_array()
+        .expect("page")
+        .iter()
+        .map(|row| {
+            (
+                row["id"].as_str().expect("id").to_owned(),
+                row["renewal_reason"].clone(),
+            )
+        })
+        .collect();
+    assert!(reasons.contains(&(id.clone(), json!("remediation_changed"))));
+    assert!(reasons.contains(&(kept.clone(), Value::Null)));
+    // Nothing fires by itself, and the global administrator cannot renew it (DEC-130 #2).
+    assert_eq!(a.tick().await, Pass::default());
+    let global = a.w.lab.global.clone();
+    let (status, body) = a
+        .renew_as(&global, &id, &policy, organization_scope())
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert!(a.changes_of(&asset).await.is_empty());
+    // The administrator renews it (an act of his own, over what the policy says now) and it comes back.
+    let renewed = a.renew(&id, &policy, organization_scope()).await;
+    assert_eq!(renewed["revision"], json!(2));
+    assert_eq!(renewed["renewal_reason"], Value::Null);
+    assert_eq!(renewed["policy_revision"], json!(2));
+    assert_eq!(a.tick().await.applied, 1);
+    let change = a.changes_of(&asset).await[0].0.clone();
+    assert_eq!(
+        a.server_of(&change).await,
+        "192.0.2.77",
+        "the correction is the one he renewed"
+    );
+}
+
+/// An authorization as migration 0560 wrote it: no hash of what it authorizes.
+async fn legacy_authorization(a: &Auto, policy: &str) -> String {
+    let mut tx = a.w.lab.env.runtime_tx(a.admin(), false, a.org()).await;
+    let id: String = sqlx::query_scalar(
+        "INSERT INTO tarantula.automation_authorizations(organization_id,created_by) VALUES ($1,$2) RETURNING id",
+    )
+    .bind(a.org())
+    .bind(&a.admin().id)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("identity");
+    sqlx::query("INSERT INTO tarantula.automation_authorization_revisions(organization_id,authorization_id,revision,state,policy_id,rule_id,action,scope_kind,allow_offline,authorized_by,authorized_at,valid_until,changed_by) VALUES ($1,$2,1,'active',$3,'ntp9','set_ntp','organization',false,$4,clock_timestamp(),clock_timestamp()+interval '1 hour',$4)")
+        .bind(a.org())
+        .bind(&id)
+        .bind(policy)
+        .bind(&a.admin().id)
+        .execute(&mut *tx)
+        .await
+        .expect("revision");
+    tx.commit().await.expect("commit");
+    id
+}
+
+#[tokio::test]
+async fn an_authorization_without_the_hash_of_what_it_authorizes_covers_nothing_until_renewed() {
+    let Some(a) = auto().await else { return };
+    a.enable().await;
+    let (asset, policy) = a.violating("fix_automatically").await;
+    let id = legacy_authorization(&a, &policy).await;
+    // Fail closed: the engine records why, the API asks for a renewal.
+    assert_eq!(
+        a.tick().await,
+        Pass {
+            applied: 0,
+            skipped: 1,
+            pending: 0
+        }
+    );
+    assert!(a.changes_of(&asset).await.is_empty());
+    assert_eq!(a.runs_of(&id).await[0].1, "remediation_changed");
+    assert_eq!(
+        a.authorization(&id).await["renewal_reason"],
+        json!("remediation_changed")
+    );
+    // The database refuses it too, to the runtime and to the owner of the schema: a statement of its own.
+    let (other_asset, other_policy) = a.violating("fix_automatically").await;
+    let hand_made = requested_by_the_system(&a, &other_asset, &other_policy).await;
+    let legacy = legacy_authorization(&a, &other_policy).await;
+    for as_owner in [false, true] {
+        assert_refused(
+            forced_accept(&a, &hand_made, Some(&legacy), as_owner).await,
+            NOT_COVERED,
+            &format!("no hash covers nothing (owner={as_owner})"),
+        );
+    }
+    // Renewed, it is an authorization with a hash and the episode is reopened.
+    a.renew(&id, &policy, organization_scope()).await;
+    assert_eq!(a.tick().await.applied, 1);
+}
+
+#[tokio::test]
+async fn the_database_confirms_only_the_remediation_the_administrator_authorized() {
+    let Some(a) = auto().await else { return };
+    a.enable().await;
+    let (asset, policy) = a.violating("fix_automatically").await;
+    let sibling = a.violating_over(&policy).await;
+    let id = a.authorize(&policy, organization_scope()).await;
+    // A change whose only step carries OTHER parameters than the ones the administrator authorized.
+    let other = requested_with_server(&a, &asset, &policy, "192.0.2.77").await;
+    for as_owner in [false, true] {
+        assert_refused(
+            forced_accept(&a, &other, Some(&id), as_owner).await,
+            NOT_COVERED,
+            &format!("other parameters (owner={as_owner})"),
+        );
+    }
+    // The control, over the same authorization and the same policy: the authorized parameters go through.
+    let authorized = requested_by_the_system(&a, &sibling, &policy).await;
+    forced_accept(&a, &authorized, Some(&id), false)
+        .await
+        .expect("the remediation he authorized is confirmed");
+}
+
+#[tokio::test]
+async fn a_renewal_cancels_what_it_no_longer_covers_and_keeps_what_it_covers() {
+    let Some(a) = auto().await else { return };
+    a.enable().await;
+    let (inside, policy) = a.violating("fix_automatically").await;
+    let outside = a.violating_over(&policy).await;
+    let id = a.authorize(&policy, organization_scope()).await;
+    assert_eq!(a.tick().await.applied, 2, "one change per asset");
+    let kept = a.changes_of(&inside).await[0].0.clone();
+    let leaving = a.changes_of(&outside).await[0].0.clone();
+    // The control: a renewal over the same scope and the same remediation touches nothing.
+    let same = a.renew(&id, &policy, organization_scope()).await;
+    assert_eq!(same["cancelled_changes"], json!(0));
+    assert_eq!(a.w.state(&kept).await.0, "authorized");
+    assert_eq!(a.w.state(&leaving).await.0, "authorized");
+    // The scope shrinks to one asset: the change of the asset that left is cancelled (the signed authorization is
+    // revoked with it), the other one goes on.
+    let narrowed = a
+        .renew(&id, &policy, json!({"kind": "asset", "asset_id": inside}))
+        .await;
+    assert_eq!(narrowed["cancelled_changes"], json!(1));
+    assert_eq!(a.w.state(&leaving).await.0, "cancelled");
+    assert_eq!(a.w.state(&kept).await.0, "authorized");
+    assert_eq!(
+        a.w.count(
+            "SELECT count(*) FROM tarantula.write_authorizations WHERE change_id=$1 AND state='revoked'",
+            &[&leaving]
+        )
+        .await,
+        1
+    );
+    // The policy now says other parameters and the administrator renews over them: the change that still carries the
+    // old ones is not what he authorized any more and is cancelled too.
+    a.w.lab
+        .publish_next(
+            &policy,
+            document("fix_automatically", rule_with("192.0.2.77")),
+        )
+        .await;
+    let adopted = a
+        .renew(&id, &policy, json!({"kind": "asset", "asset_id": inside}))
+        .await;
+    assert_eq!(adopted["cancelled_changes"], json!(1));
+    assert_eq!(a.w.state(&kept).await.0, "cancelled");
+}
+
+#[tokio::test]
+async fn a_person_never_confirms_an_automatic_change_and_confirms_a_manual_one() {
+    let Some(a) = auto().await else { return };
+    a.enable().await;
+    let (asset, policy) = a.violating("fix_automatically").await;
+    let automatic = requested_by_the_system(&a, &asset, &policy).await;
+    // The same statement a person's confirmation is, for the operator and for the administrator.
+    let person_confirms = |who: &Person, change: String| {
+        let a = &a;
+        let who = who.clone();
+        async move {
+            let mut tx = a.w.lab.env.runtime_tx(&who, false, a.org()).await;
+            sqlx::query("UPDATE tarantula.changes SET state='authorized',preview_digest=$3,preview_base_version_id=$4,authorization_kind='user',authorized_by=$5,authorized_until=clock_timestamp()+interval '10 minutes',confirm_reason='x',totp_used=false,offline_ok=false WHERE organization_id=$1 AND id=$2")
+                .bind(a.org())
+                .bind(&change)
+                .bind(vec![1_u8; 32])
+                .bind(vec![2_u8; 16])
+                .bind(&who.id)
+                .execute(&mut *tx)
+                .await
+                .map(|_| ())
+                .map_err(|error| refusal_of(&error))
+        }
+    };
+    for who in [a.w.lab.operator.clone(), a.admin().clone()] {
+        assert_refused(
+            person_confirms(&who, automatic.clone()).await,
+            "only the system confirms an automatic change",
+            "a person confirming an automatic change",
+        );
+    }
+    assert_eq!(a.w.state(&automatic).await.0, "requested");
+    // The control: a manual change is confirmed by the same operator, through the API, in the same organization.
+    let asset = a.w.asset().await;
+    let operator = a.w.lab.operator.clone();
+    let (manual, digest) = a.w.request(&operator, &asset, World::vlan()).await;
+    let (status, _, body) = a.w.confirm(&operator, &manual, &digest, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(a.w.state(&manual).await.0, "authorized");
+}
+
+#[tokio::test]
+async fn an_asset_that_was_decommissioned_is_not_covered_either() {
+    let Some(a) = auto().await else { return };
+    a.enable().await;
+    let (asset, policy) = a.violating("fix_automatically").await;
+    let id = a.authorize(&policy, organization_scope()).await;
+    let change = requested_by_the_system(&a, &asset, &policy).await;
+    let set_status = |status: &'static str| {
+        let a = &a;
+        let asset = asset.clone();
+        async move {
+            let mut tx = a.w.lab.env.owner().await;
+            sqlx::query("UPDATE tarantula.assets SET status=$3 WHERE organization_id=$1 AND id=$2")
+                .bind(a.org())
+                .bind(&asset)
+                .bind(status)
+                .execute(&mut *tx)
+                .await
+                .expect("status of the asset");
+            tx.commit().await.expect("commit");
+        }
+    };
+    set_status("decommissioned").await;
+    for as_owner in [false, true] {
+        assert_refused(
+            forced_accept(&a, &change, Some(&id), as_owner).await,
+            NOT_COVERED,
+            &format!("decommissioned asset (owner={as_owner})"),
+        );
+    }
+    set_status("active").await;
+    forced_accept(&a, &change, Some(&id), false)
+        .await
+        .expect("the same statement over the asset in service goes through");
+}
+
+// The races: a transaction that stays open holds the row or the lock, the engine is stuck on it, the transaction ends,
+// and the engine decides on what it finds then. `held` never ends before the check that the other party is still
+// waiting; the holder runs on the owner's pool (the runtime pool of a suite has two connections).
+
+const RACE_LIMIT: Duration = Duration::from_secs(90);
+
+/// A revocation begun and not committed: the tombstone is written (the guard takes the lock of the authorization).
+async fn begin_revocation(a: &Auto, id: &str) -> sqlx::Transaction<'static, sqlx::Postgres> {
+    let mut tx = a.w.lab.env.owner_as(&a.admin().id).await;
+    sqlx::query("SELECT set_config('tarantula.organization_id',$1,true)")
+        .bind(a.org())
+        .execute(&mut *tx)
+        .await
+        .expect("context");
+    sqlx::query("INSERT INTO tarantula.automation_authorization_revisions(organization_id,authorization_id,revision,state,policy_id,rule_id,action,scope_kind,scope_site_id,scope_tag,scope_asset_id,allow_offline,authorized_by,authorized_at,valid_until,changed_by,policy_revision,remediation_sha256) SELECT organization_id,authorization_id,revision+1,'removed',policy_id,rule_id,action,scope_kind,scope_site_id,scope_tag,scope_asset_id,allow_offline,authorized_by,authorized_at,valid_until,$2,policy_revision,remediation_sha256 FROM tarantula.automation_authorization_revisions WHERE authorization_id=$1 AND revision=1")
+        .bind(id)
+        .bind(&a.admin().id)
+        .execute(&mut *tx)
+        .await
+        .expect("the tombstone, not committed");
+    tx
+}
+
+#[tokio::test]
+async fn an_accept_waits_for_a_revocation_in_flight_and_then_applies_nothing() {
+    let Some(a) = auto().await else { return };
+    a.enable().await;
+    let (asset, policy) = a.violating("fix_automatically").await;
+    let (control_asset, control_policy) = a.violating("fix_automatically").await;
+    let id = a.authorize(&policy, organization_scope()).await;
+    let control = a.authorize(&control_policy, organization_scope()).await;
+    let held = begin_revocation(&a, &id).await;
+    let waiting = AtomicBool::new(true);
+    let (pass, ()) = tokio::time::timeout(RACE_LIMIT, async {
+        tokio::join!(
+            async {
+                let pass = a.tick().await;
+                waiting.store(false, Ordering::SeqCst);
+                pass
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(2500)).await;
+                assert!(
+                    waiting.load(Ordering::SeqCst),
+                    "the decision on the authorization waits for the revocation that has not committed"
+                );
+                held.commit().await.expect("the revocation commits");
+            }
+        )
+    })
+    .await
+    .expect("neither party is stuck for ever");
+    // The revocation was seen: the accept did not happen. The unrelated authorization of the same pass applied.
+    assert_eq!(
+        pass,
+        Pass {
+            applied: 1,
+            skipped: 0,
+            pending: 1
+        }
+    );
+    assert!(a.changes_of(&asset).await.is_empty());
+    assert!(a.runs_of(&id).await.is_empty());
+    assert_eq!(a.changes_of(&control_asset).await.len(), 1);
+    assert_eq!(a.runs_of(&control).await.len(), 1);
+    assert_eq!(a.tick().await, Pass::default(), "revoked: not even listed");
+}
+
+#[tokio::test]
+async fn a_revocation_waits_for_an_accept_in_flight_and_then_cancels_what_it_created() {
+    let Some(a) = auto().await else { return };
+    a.enable().await;
+    let (asset, policy) = a.violating("fix_automatically").await;
+    let id = a.authorize(&policy, organization_scope()).await;
+    // The accept is made to stop after it took the lock of the authorization: the lock of the asset is held outside.
+    let mut held = a.w.lab.env.owner().await;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(format!("tarantula:change-asset:{}:{asset}", a.org()))
+        .execute(&mut *held)
+        .await
+        .expect("the lock of the asset");
+    let ticking = AtomicBool::new(true);
+    let revoking = AtomicBool::new(true);
+    let (pass, revoked, ()) = tokio::time::timeout(RACE_LIMIT, async {
+        tokio::join!(
+            async {
+                let pass = a.tick().await;
+                ticking.store(false, Ordering::SeqCst);
+                pass
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(800)).await;
+                let revoked = a.revoke(&id).await;
+                revoking.store(false, Ordering::SeqCst);
+                revoked
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(3000)).await;
+                assert!(ticking.load(Ordering::SeqCst), "the accept is in flight");
+                assert!(
+                    revoking.load(Ordering::SeqCst),
+                    "the revocation waits for the accept that holds the lock of the authorization"
+                );
+                held.commit().await.expect("the asset is free");
+            }
+        )
+    })
+    .await
+    .expect("neither party is stuck for ever");
+    assert_eq!(
+        pass,
+        Pass {
+            applied: 1,
+            skipped: 0,
+            pending: 0
+        },
+        "the accept had the lock first"
+    );
+    // ...and the revocation, that came second, saw what it created and cancelled it.
+    assert_eq!(revoked.0, StatusCode::OK, "{}", revoked.1);
+    assert_eq!(revoked.1["cancelled_changes"], json!(1));
+    let change = a.changes_of(&asset).await[0].0.clone();
+    assert_eq!(a.w.state(&change).await.0, "cancelled");
+}
+
+#[tokio::test]
+async fn an_accept_waits_for_the_switch_off_of_the_organization_in_flight_and_then_applies_nothing()
+{
+    let Some(a) = auto().await else { return };
+    a.enable().await;
+    let (asset, policy) = a.violating("fix_automatically").await;
+    a.authorize(&policy, organization_scope()).await;
+    // The switch is turned OFF in a transaction that has not committed: the row of the settings is held.
+    let mut held = a.w.lab.env.owner().await;
+    sqlx::query("SELECT set_config('tarantula.organization_id',$1,true)")
+        .bind(a.org())
+        .execute(&mut *held)
+        .await
+        .expect("context");
+    sqlx::query("UPDATE tarantula.automation_settings SET enabled=false WHERE organization_id=$1")
+        .bind(a.org())
+        .execute(&mut *held)
+        .await
+        .expect("the switch, not committed");
+    let waiting = AtomicBool::new(true);
+    let (pass, ()) = tokio::time::timeout(RACE_LIMIT, async {
+        tokio::join!(
+            async {
+                let pass = a.tick().await;
+                waiting.store(false, Ordering::SeqCst);
+                pass
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(2500)).await;
+                assert!(
+                    waiting.load(Ordering::SeqCst),
+                    "the accept waits for the switch that has not committed"
+                );
+                held.commit().await.expect("the switch commits");
+            }
+        )
+    })
+    .await
+    .expect("neither party is stuck for ever");
+    assert_eq!(
+        pass,
+        Pass {
+            applied: 0,
+            skipped: 0,
+            pending: 1
+        }
+    );
+    assert!(
+        a.changes_of(&asset).await.is_empty(),
+        "nothing was left behind"
+    );
+    // The control: the very same asset, once the switch is ON again.
+    a.switch_directly(true).await;
+    assert_eq!(a.tick().await.applied, 1);
+}
+
+#[tokio::test]
+async fn of_two_concurrent_renewals_the_loser_is_told_to_read_again_not_that_it_is_forbidden() {
+    let Some(a) = auto().await else { return };
+    a.enable().await;
+    let (_, policy) = a.violating("fix_automatically").await;
+    let id = a.authorize(&policy, organization_scope()).await;
+    let version = a.revision(&id).await;
+    let body = json!({"policy_id": policy, "rule_id": "ntp9", "scope": organization_scope(), "allow_offline": false, "valid_for_seconds": 3600});
+    let path = format!("/automation-authorizations/{id}");
+    // Both read revision 1 and both write: the lock of the authorization is held until both are in flight.
+    let mut held = a.w.lab.env.owner().await;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
+        .bind(format!("tarantula:automation:{id}"))
+        .execute(&mut *held)
+        .await
+        .expect("the lock");
+    let if_match = [("If-Match", version.as_str())];
+    let (first, second, ()) = tokio::time::timeout(RACE_LIMIT, async {
+        tokio::join!(
+            a.http(a.admin(), "PUT", &path, &if_match, body.clone()),
+            a.http(a.admin(), "PUT", &path, &if_match, body.clone()),
+            async {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                held.commit().await.expect("release");
+            }
+        )
+    })
+    .await
+    .expect("neither is stuck for ever");
+    let mut statuses = [first.0, second.0];
+    statuses.sort();
+    assert_eq!(
+        statuses,
+        [StatusCode::OK, StatusCode::PRECONDITION_FAILED],
+        "{} / {}",
+        first.2,
+        second.2
+    );
+    // A renewal against a revocation: exactly one wins; the loser is told what happened (409 or 412), never 403.
+    let version = a.revision(&id).await;
+    let mut held = a.w.lab.env.owner().await;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
+        .bind(format!("tarantula:automation:{id}"))
+        .execute(&mut *held)
+        .await
+        .expect("the lock");
+    let if_match = [("If-Match", version.as_str())];
+    let (renewal, revocation, ()) = tokio::time::timeout(RACE_LIMIT, async {
+        tokio::join!(
+            a.http(a.admin(), "PUT", &path, &if_match, body.clone()),
+            a.http(a.admin(), "DELETE", &path, &if_match, Value::Null),
+            async {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                held.commit().await.expect("release");
+            }
+        )
+    })
+    .await
+    .expect("neither is stuck for ever");
+    let outcomes = [renewal.0, revocation.0];
+    assert_eq!(
+        outcomes
+            .iter()
+            .filter(|status| **status == StatusCode::OK)
+            .count(),
+        1,
+        "{outcomes:?}"
+    );
+    assert!(
+        outcomes.iter().all(|status| [
+            StatusCode::OK,
+            StatusCode::CONFLICT,
+            StatusCode::PRECONDITION_FAILED
+        ]
+        .contains(status)),
+        "{outcomes:?}"
+    );
 }

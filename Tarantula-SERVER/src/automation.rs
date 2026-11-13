@@ -124,9 +124,20 @@ fn change_fail(error: ChangeError) -> Fail {
                 .first()
                 .map_or_else(|| "blocked".to_owned(), |c| code_of(c)),
         ),
-        // The cause is not the rule's: another change or a race holds the asset, the preview moved, a guard or the
-        // database refused. The next pass decides again.
-        _ => Fail::Pending,
+        // Lasting facts of the rule or of the model: trying again changes nothing, so the episode is recorded once (a
+        // renewal of the authorization, a new revision of it, reopens it) and is not retried every pass until the
+        // validity ends (review of 07-T18, item 8).
+        ChangeError::InvalidSteps(_) => skip("invalid_steps"),
+        ChangeError::CycleBlocked => skip("cycle_blocked"),
+        ChangeError::PreviewStale => skip("preview_stale"),
+        // The cause is not the rule's: another change or a race holds the asset, a guard or the database refused (the
+        // authorization was revoked, renewed or switched off between the list and the accept). The next pass decides
+        // again, or does not list it any more.
+        ChangeError::NotFound
+        | ChangeError::AssetBusy
+        | ChangeError::NotInState(_)
+        | ChangeError::Refused
+        | ChangeError::Database => Fail::Pending,
     }
 }
 
@@ -171,17 +182,26 @@ async fn remediation_step(tx: &mut Transaction<'_, Postgres>, c: &Candidate) -> 
     let (Some(true), Some(remediation)) = (rule.auto, rule.remediation.as_ref()) else {
         return Err(skip("rule_not_automatic"));
     };
-    let named: Option<String> = sqlx::query_scalar(
-        "SELECT action FROM tarantula.automation_authorization_revisions WHERE organization_id=$1 AND authorization_id=$2 AND revision=$3",
+    // What the administrator authorized is the action AND its parameters (the hash is the database's, one definition):
+    // a policy republished with the same action and other parameters is not covered until somebody renews it.
+    let authorized: Option<(String, bool)> = sqlx::query_as(
+        "SELECT action, COALESCE(remediation_sha256 = tarantula.automation_remediation_hash($4, $5::jsonb), false) FROM tarantula.automation_authorization_revisions WHERE organization_id=$1 AND authorization_id=$2 AND revision=$3",
     )
     .bind(&c.c_organization_id)
     .bind(&c.c_authorization_id)
     .bind(c.c_authorization_revision)
+    .bind(&remediation.action)
+    .bind(serde_json::to_value(&remediation.params).map_err(|_| skip("policy_invalid"))?)
     .fetch_optional(&mut **tx)
     .await
     .map_err(|_| Fail::Pending)?;
-    if named.as_deref() != Some(remediation.action.as_str()) {
-        return Err(skip("rule_changed"));
+    match authorized {
+        Some((action, same)) if action == remediation.action => {
+            if !same {
+                return Err(skip("remediation_changed"));
+            }
+        }
+        _ => return Err(skip("rule_changed")),
     }
     Ok(Step {
         action: remediation.action.clone(),
@@ -505,6 +525,51 @@ pub async fn run_worker(
                     eprintln!("automation: the pass could not list the candidates: {error:?}");
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use tarantula_contracts::change::State;
+
+    use super::*;
+
+    /// Review of 07-T18, item 8: what is lasting is recorded once (`Skip`); only what may change by itself is looked
+    /// at again (`Pending`). Each side has its control: a mistake in the classification fails one of the two lists.
+    #[test]
+    fn a_lasting_cause_is_skipped_and_only_a_transitory_one_is_tried_again() {
+        let skipped = |error: ChangeError| match change_fail(error) {
+            Fail::Skip(code) => Some(code),
+            Fail::Pending => None,
+        };
+        assert_eq!(
+            skipped(ChangeError::Blocked(vec!["precondition_unmet".to_owned()])).as_deref(),
+            Some("precondition_unmet")
+        );
+        assert_eq!(
+            skipped(ChangeError::InvalidSteps("params")).as_deref(),
+            Some("invalid_steps")
+        );
+        assert_eq!(
+            skipped(ChangeError::CycleBlocked).as_deref(),
+            Some("cycle_blocked")
+        );
+        assert_eq!(
+            skipped(ChangeError::PreviewStale).as_deref(),
+            Some("preview_stale")
+        );
+        for transitory in [
+            ChangeError::NotFound,
+            ChangeError::AssetBusy,
+            ChangeError::NotInState(State::Requested),
+            ChangeError::Refused,
+            ChangeError::Database,
+        ] {
+            assert!(
+                matches!(change_fail(transitory), Fail::Pending),
+                "a race or a busy asset is decided again by the next pass"
+            );
         }
     }
 }
