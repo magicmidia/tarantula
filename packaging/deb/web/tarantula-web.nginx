@@ -3,10 +3,15 @@
 #   ln -s /etc/nginx/sites-available/tarantula-web /etc/nginx/sites-enabled/tarantula-web && nginx -t && systemctl reload nginx
 # Fala HTTP só em 127.0.0.1:8081: o TLS é do proxy do operador (a aplicação exige APP_URL https, DEC-104). A CSP e os demais cabeçalhos
 # de segurança são da aplicação (middleware SecurityHeaders). Conffile: ajuste à vontade.
+# 07-T15: a busca global leva o texto em `?q=`. O log de acesso abaixo registra `$uri` (o caminho, SEM a query string), nunca `$request` nem
+# `$request_uri`. O proxy TLS do operador na frente deve fazer o mesmo (ver 07-T15, seção Implantação). `log_format` só vale fora de `server`.
+log_format tarantula_web_sem_query '$remote_addr [$time_local] "$request_method $uri" $status $body_bytes_sent';
+
 server {
     listen 127.0.0.1:8081 default_server;
     server_name _;
     server_tokens off;
+    access_log /var/log/nginx/tarantula-web.access.log tarantula_web_sem_query;
     root /usr/share/tarantula-web/public;
     index index.php;
 

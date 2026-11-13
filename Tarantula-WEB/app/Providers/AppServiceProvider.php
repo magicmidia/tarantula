@@ -34,6 +34,7 @@ class AppServiceProvider extends ServiceProvider
         TrustProxies::withHeaders(self::trustedProxyHeaders(config('services.tarantula.trusted_proxy_headers')));
         $this->requireHttpsInProduction();
         $this->loginRateLimiter();
+        $this->searchRateLimiter();
         Blade::directive('pageData', fn (): string => PageJson::markup());
     }
 
@@ -100,6 +101,16 @@ class AppServiceProvider extends ServiceProvider
         }
 
         return array_values(array_filter(array_map('trim', explode(',', $value)), fn (string $proxy): bool => $proxy !== ''));
+    }
+
+    /**
+     * GET /search (07-T15): a busca é uma varredura no SERVER (sem índice); 30/min por sessão, além do debounce de 300 ms do campo.
+     * A chave é a sessão, não o IP: atrás de proxy sem TRUSTED_PROXIES o IP seria um só para todos. Passou do limite: 429, que o
+     * campo mostra como "ocupado". Definido aqui (e não em routes/web.php) para valer também com `route:cache`.
+     */
+    private function searchRateLimiter(): void
+    {
+        RateLimiter::for('search', fn (Request $request): Limit => Limit::perMinute(30)->by(hash('sha256', (string) $request->session()->get('server_token'))));
     }
 
     /**

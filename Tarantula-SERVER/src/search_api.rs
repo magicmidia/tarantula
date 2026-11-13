@@ -9,6 +9,12 @@
 //! a second matrix. Matching is `position(lower(q) in lower(field))`: no `ILIKE`, so `%` and `_` are ordinary characters,
 //! and no extension (there is no `pg_trgm`): a scan of the scope, with no index.
 
+use std::{
+    collections::HashMap,
+    sync::{Mutex, OnceLock},
+    time::{Duration, Instant},
+};
+
 use axum::{
     Json, Router,
     extract::{Query, State, rejection::QueryRejection},
@@ -37,7 +43,65 @@ const DEFAULT_LIMIT: i64 = 20;
 const MAX_LIMIT: i64 = 50;
 const MIN_QUERY_CHARS: usize = 2;
 const MAX_QUERY_CHARS: usize = 64;
+/// The statement of the search runs at most this long (a scan of the scope, with no index): 503 `search_timeout`.
+pub(crate) const DEFAULT_TIMEOUT_MS: u32 = 3_000;
 const KINDS: [&str; 3] = ["asset", "organization", "user"];
+/// The reading of a global administrator without a link is audited once per (account, scope) in this window: the box
+/// asks again at every pause in the typing, and one event per ask would drown the trail (precedent: `agent_logs_api`).
+const AUDIT_WINDOW: Duration = Duration::from_secs(60);
+const AUDIT_TABLE_LIMIT: usize = 10_000;
+
+/// Which (account, scope) was audited when (committed). In memory: a restart forgets, and forgetting only means one more
+/// event, never fewer. Scope is the organization id, empty for the whole installation.
+type AuditTable = Mutex<HashMap<(String, String), Instant>>;
+
+fn audited() -> &'static AuditTable {
+    static LAST: OnceLock<AuditTable> = OnceLock::new();
+    LAST.get_or_init(Default::default)
+}
+
+/// True while the (account, scope) was audited less than `AUDIT_WINDOW` before `now`. A poisoned lock says false: when in
+/// doubt, audit.
+fn audited_within_window(table: &AuditTable, account: &str, scope: &str, now: Instant) -> bool {
+    let Ok(table) = table.lock() else {
+        return false;
+    };
+    table
+        .get(&(account.to_owned(), scope.to_owned()))
+        .is_some_and(|at| now.saturating_duration_since(*at) < AUDIT_WINDOW)
+}
+
+fn audit_mark(table: &AuditTable, account: &str, scope: &str, now: Instant) {
+    let Ok(mut table) = table.lock() else {
+        return;
+    };
+    if table.len() >= AUDIT_TABLE_LIMIT {
+        table.retain(|_, at| now.saturating_duration_since(*at) < AUDIT_WINDOW);
+    }
+    // Full of live entries: not marking means the next search audits again (never fewer events).
+    if table.len() < AUDIT_TABLE_LIMIT {
+        table.insert((account.to_owned(), scope.to_owned()), now);
+    }
+}
+
+/// The statement ran past `statement_timeout` (SQLSTATE 57014): the client waits and asks again, it is not a fault.
+fn search_timeout() -> Problem {
+    Problem::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Search timed out",
+        "The search took too long. Refine the text and try again shortly.",
+        "search_timeout",
+    )
+    .with_retry_after(5)
+}
+
+/// 1 to `MAX_LIMIT`; absent, not a number or past `i64`: the default.
+fn page_limit(raw: Option<&str>) -> i64 {
+    match raw.map(str::parse::<i64>) {
+        Some(Ok(value)) => value.clamp(1, MAX_LIMIT),
+        _ => DEFAULT_LIMIT,
+    }
+}
 
 #[derive(Deserialize)]
 struct SearchQuery {
@@ -45,7 +109,8 @@ struct SearchQuery {
     organization_id: Option<String>,
     r#type: Option<String>,
     cursor: Option<String>,
-    limit: Option<u16>,
+    /// Text on purpose: a number out of range (negative, past `u16`, past `i64`) is adjusted, never a 400.
+    limit: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -90,7 +155,7 @@ SELECT kind,id,title,subtitle,status,organization_id,organization_name,relevance
   FROM p CROSS JOIN ( \
     SELECT 'organization'::text AS kind, o.id, o.name AS title, NULL::text AS subtitle, o.status, o.id AS organization_id, o.name AS organization_name \
       FROM tarantula.organizations o CROSS JOIN p \
-      WHERE $3 AND position(p.q in lower(o.name))>0 \
+      WHERE $3 AND ($2::text IS NULL OR o.id=$2) AND position(p.q in lower(o.name))>0 \
     UNION ALL \
     SELECT 'asset', a.id, a.hostname, a.management_ip::text, a.status, a.organization_id, o.name \
       FROM tarantula.assets a \
@@ -130,7 +195,9 @@ fn decode_cursor(value: &str) -> Option<(i32, String, String, String)> {
     }
     let (relevance, key, kind, id): (i32, String, String, String) =
         serde_json::from_slice(&decode_hex(value)?).ok()?;
-    ((0..=2).contains(&relevance) && KINDS.contains(&kind.as_str()))
+    // A control character (NUL above all) is in no title and no id; PostgreSQL would refuse it as a 503.
+    let clean = |text: &str| !text.chars().any(char::is_control);
+    ((0..=2).contains(&relevance) && KINDS.contains(&kind.as_str()) && clean(&key) && clean(&id))
         .then_some((relevance, key, kind, id))
 }
 
@@ -185,14 +252,18 @@ async fn search(
         }
     };
     errors.finish()?;
-    let limit = query
-        .limit
-        .map_or(DEFAULT_LIMIT, i64::from)
-        .clamp(1, MAX_LIMIT);
+    let limit = page_limit(query.limit.as_deref());
 
     let mut transaction = state
         .database
         .begin()
+        .await
+        .map_err(|_| Problem::unavailable())?;
+    // The scan has no index: it runs at most this long (a lock wait counts), then 503 `search_timeout`. Local to the
+    // transaction, so the pooled connection goes back as it came.
+    sqlx::query("SELECT set_config('statement_timeout', $1, true)")
+        .bind(format!("{}ms", state.search_timeout_ms))
+        .execute(&mut *transaction)
         .await
         .map_err(|_| Problem::unavailable())?;
     let subject = Subject::of(&identity);
@@ -254,7 +325,12 @@ async fn search(
         .bind(limit + 1)
         .fetch_all(&mut *transaction)
         .await
-        .map_err(|_| Problem::unavailable())?;
+        .map_err(|error| match &error {
+            sqlx::Error::Database(database) if database.code().as_deref() == Some("57014") => {
+                search_timeout()
+            }
+            _ => Problem::unavailable(),
+        })?;
     let has_more = rows.len() as i64 > limit;
     if has_more {
         rows.truncate(limit as usize);
@@ -264,10 +340,16 @@ async fn search(
 
     // DEC-105: a member's reading leaves nothing; a global administrator without a link (or across the whole
     // installation) leaves one event with the count, never the text they typed (it may have been pasted from a secret).
-    if identity.global && !member {
+    // One per account and scope in `AUDIT_WINDOW`: the event carries the count of the first search of the window.
+    let audit_scope = organization_id.as_deref().unwrap_or_default();
+    let audit_due = identity.global
+        && !member
+        && !audited_within_window(audited(), &identity.id, audit_scope, Instant::now());
+    if audit_due {
         let details = serde_json::json!({
             "scope": if organization_id.is_some() { "organization" } else { "installation" },
             "count": rows.len(),
+            "window_seconds": AUDIT_WINDOW.as_secs(),
         });
         match organization_id.as_deref() {
             Some(organization) => {
@@ -295,6 +377,9 @@ async fn search(
         .commit()
         .await
         .map_err(|_| Problem::unavailable())?;
+    if audit_due {
+        audit_mark(audited(), &identity.id, audit_scope, Instant::now());
+    }
     Ok(Json(SearchPage {
         data: rows
             .into_iter()
@@ -310,4 +395,49 @@ async fn search(
             .collect(),
         next_cursor,
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_audit_window_is_per_account_and_scope_and_ends() {
+        let table = AuditTable::default();
+        let start = Instant::now();
+        assert!(!audited_within_window(&table, "u1", "", start));
+        audit_mark(&table, "u1", "", start);
+        assert!(audited_within_window(
+            &table,
+            "u1",
+            "",
+            start + AUDIT_WINDOW - Duration::from_secs(1)
+        ));
+        // Control: another account, another scope and the end of the window all audit again.
+        assert!(!audited_within_window(&table, "u2", "", start));
+        assert!(!audited_within_window(&table, "u1", "org-a", start));
+        assert!(!audited_within_window(
+            &table,
+            "u1",
+            "",
+            start + AUDIT_WINDOW
+        ));
+    }
+
+    #[test]
+    fn the_limit_is_adjusted_to_the_range_and_never_refused() {
+        let adjusted: Vec<i64> = [
+            None,
+            Some("7"),
+            Some("-3"),
+            Some("0"),
+            Some("9999999"),
+            Some("abc"),
+            Some(""),
+        ]
+        .into_iter()
+        .map(page_limit)
+        .collect();
+        assert_eq!(adjusted, vec![20, 7, 1, 1, 50, 20, 20]);
+    }
 }

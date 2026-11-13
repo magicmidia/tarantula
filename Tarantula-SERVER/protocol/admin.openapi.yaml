@@ -573,10 +573,13 @@ paths:
         global administrator or the administrator of the organization (`membership.manage`; only its ACTIVE members): an
         operator or a reader gets no users in a search without `type` and 403 with `type=user`. Rows come by relevance (0:
         title or subtitle equal to the text, 1: title starts with it, 2: contains it), then lowercase title, type and id,
-        with an opaque keyset cursor (`errors.cursor = invalid_format`); `limit` is 1 to 50 (default 20, out-of-range values
-        are adjusted). A read, with no `ETag` and no `Idempotency-Key`, like the other collection reads. Only a global
+        with an opaque keyset cursor (`errors.cursor = invalid_format`, also for control characters); `limit` is 1 to 50 (default
+        20): any number out of range is adjusted to it and what is not a number uses the default, never a 400. With
+        `organization_id` only that organization answers (also for a global administrator). A read, with no `ETag` and no `Idempotency-Key`, like the other collection reads. Only a global
         administrator without an active link in the searched organization (or across the installation) leaves an audit
-        event (DEC-105). The search scans the scope: it is not indexed.
+        event (DEC-105). The search scans the scope: it is not indexed, so a statement running past 3 seconds is cancelled and answers 503
+        `search_timeout` with `Retry-After` (busy, try again; any other 503 is the database). The audit event is written at
+        most once per account and scope in a 60 s window and carries the count of the first search of the window.
       security: [{ bearerAuth: [] }]
       parameters:
         - { name: q, in: query, required: true, schema: { type: string, minLength: 2, maxLength: 64 } }
