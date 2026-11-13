@@ -226,13 +226,12 @@ pub async fn reconcile(
         )
         .into());
     }
-    terminal.print(&format!(
-        "Ao liberar: {} trabalho(s) de mudança que o backup conhece como entregues ou em execução viram INCERTOS (uma pessoa decide; nunca são repetidos sozinhos). \
+    terminal.print(
+        "Ao liberar, nenhuma mudança nem trabalho é alterado: os trabalhos de mudança que o backup conhece como entregues ou em execução seguem, depois do reinício, o fluxo normal do worker de mudanças (nunca são repetidos sozinhos). \
          O que o AGENT fez depois do backup não está aqui (RPO = idade do backup).\n\
-         Já revogados pela restauração: sessões, tokens de conta de serviço, autorizações de escrita offline e concessões de mudança (change.apply).\n\
+         Já revogados pela restauração: sessões, tokens de conta de serviço, autorizações de escrita offline e concessões de mudança (change.apply) e de terminal (terminal.open).\n\
          CONFIRA ANTES, porque voltam ao estado do backup: usuários ou organizações suspensos depois dele, vínculos e papéis revogados, senha e TOTP trocados, certificados e vínculos de AGENT revogados e convites de enrolamento.\n",
-        count(&summary, "change_jobs_to_settle"),
-    ))?;
+    )?;
     let typed = terminal.read_line(&format!("Digite {CONFIRMATION} para liberar: "))?;
     if typed.trim() != CONFIRMATION {
         return Err("Confirmação não digitada; nada foi alterado.".into());

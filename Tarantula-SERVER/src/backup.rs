@@ -45,11 +45,12 @@ use zeroize::Zeroizing;
 pub const MANIFEST_SCHEMA: &str = "tarantula.server.backup/v1";
 pub const MANIFEST_FILE: &str = "manifest.json";
 pub const DATABASE_FILE: &str = "database.dump";
-/// The first migration that carries the COMPLETE restore fence (`restore_hold`, 0510; its review, 0511): the hold and the
-/// release that run on a restored database are the routines of the PACKAGE's schema, so a package older than this would
-/// restore with the first version of them (a predicate of the release that is wrong both ways, no revocation of service
-/// tokens and write authorizations) and the next `migrate` would turn it `live` with nobody having reconciled it.
-pub const FENCE_MIGRATION: i64 = 511;
+/// The first migration that carries the COMPLETE restore fence (`restore_hold`, 0510; its review, 0511; its
+/// reconfirmation, 0512): the hold and the release that run on a restored database are the routines of the PACKAGE's
+/// schema, so a package older than this would restore with an earlier version of them (a release predicate that is wrong
+/// both ways, a hold that does not revoke what it must, a release that settles jobs without audit) and the next
+/// `migrate` would turn it `live` with nobody having reconciled it.
+pub const FENCE_MIGRATION: i64 = 512;
 /// What a package never holds (the `excluded` list of the manifest is this, so a reader of a package sees it).
 pub const EXCLUDED: [&str; 7] = [
     "encryption_keys",
@@ -1558,14 +1559,14 @@ mod tests {
                 file: DATABASE_FILE.to_owned(),
                 bytes: 4,
                 sha256: sha(b"DUMP"),
-                latest_migration: 511,
+                latest_migration: 512,
                 migrations: vec![
                     MigrationEntry {
                         version: 1,
                         checksum: checksum(1),
                     },
                     MigrationEntry {
-                        version: 511,
+                        version: 512,
                         checksum: checksum(2),
                     },
                 ],
@@ -1720,7 +1721,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let manifest = package(dir.path());
         let embedded = |extra: Option<(i64, Vec<u8>)>| {
-            let mut list = vec![(1, vec![1; 48]), (511, vec![2; 48])];
+            let mut list = vec![(1, vec![1; 48]), (512, vec![2; 48])];
             list.extend(extra);
             list
         };
@@ -1748,9 +1749,9 @@ mod tests {
             check_schema(&diverged, &embedded(None)).unwrap_err().code,
             "schema_diverged"
         );
-        // Before the complete fence (0511): its hold and its release are the ones of the package's schema.
+        // Before the complete fence (0512): its hold and its release are the ones of the package's schema.
         let mut old = manifest.clone();
-        old.database.latest_migration = 510;
+        old.database.latest_migration = 511;
         assert_eq!(
             check_schema(&old, &embedded(None)).unwrap_err().code,
             "schema_too_old"

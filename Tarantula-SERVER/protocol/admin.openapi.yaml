@@ -1890,7 +1890,9 @@ paths:
         The very next authorization decision no longer finds the grant. The row stays as history
         (`state: revoked`, `revoked_cause: administrator`). A grant is also revoked automatically,
         with `revoked_cause: membership_changed`, when its holder's operator vinculo is revoked or
-        stops being an operator; reactivating the vinculo does not bring it back.
+        stops being an operator, or with `revoked_cause: restored` when the installation was restored from a
+        backup (`change.apply` and `terminal.open` grants that were active in it); reactivating the vinculo does not
+        bring either back.
       security: [{ bearerAuth: [] }]
       parameters:
         - { $ref: '#/components/parameters/IdempotencyKey' }
@@ -9449,7 +9451,7 @@ components:
         granted_by: { type: string }
         state: { type: string, enum: [scheduled, active, expired, revoked] }
         revoked_at_unix_seconds: { type: [integer, 'null'] }
-        revoked_cause: { type: [string, 'null'], enum: [administrator, membership_changed, null] }
+        revoked_cause: { type: [string, 'null'], enum: [administrator, membership_changed, restored, null] }
         revision: { type: integer, minimum: 1 }
     OperatorGrantPage:
       type: object
@@ -11710,7 +11712,7 @@ components:
         not_before_unix_seconds: { type: integer }
         valid_until_unix_seconds: { type: integer }
         revoked_at_unix_seconds: { type: integer, nullable: true }
-        revoked_code: { type: string, nullable: true, enum: [cancelled, change_closed, agent_revoked] }
+        revoked_code: { type: string, nullable: true, enum: [cancelled, change_closed, agent_revoked, restored] }
         row_version: { type: integer, minimum: 1 }
     WriteAuthorizationPage:
       type: object

@@ -675,7 +675,10 @@ pub async fn run_reload(
     loop {
         tokio::select! {
             () = tokio::time::sleep(every) => {
-                let _ = load_into(Maintenance::installation(), &database).await;
+                if load_into(Maintenance::installation(), &database).await.is_err() {
+                    // Código fixo (nunca URL nem texto do erro); o último estado lido continua valendo.
+                    eprintln!("maintenance: reload_failed (mantém o último estado lido)");
+                }
             }
             changed = shutdown.changed() => {
                 if changed.is_err() || *shutdown.borrow() {
