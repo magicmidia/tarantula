@@ -758,20 +758,7 @@ async fn import_assets(
 ) -> Result<Response, Problem> {
     let identity = authenticate(&state.database, &headers).await?;
     let organization_id = path_param(organization_id)?;
-    let query = query_params(query)?;
     let token_hash = bearer_hash(&headers)?;
-    let key = idempotency_key(&headers)?;
-    let commit = match query.mode.as_deref() {
-        Some("commit") => true,
-        Some("dry-run") => false,
-        Some(_) => return Err(Problem::invalid_field("mode", "invalid_value")),
-        None => return Err(Problem::invalid_field("mode", "required")),
-    };
-    if !is_utf8_csv(&headers) {
-        return Err(unsupported_media_type());
-    }
-    let body = body_or_problem(body)?;
-
     let mut transaction = state
         .database
         .begin()
@@ -814,6 +801,18 @@ async fn import_assets(
             false
         }
     };
+    let query = query_params(query)?;
+    let key = idempotency_key(&headers)?;
+    let commit = match query.mode.as_deref() {
+        Some("commit") => true,
+        Some("dry-run") => false,
+        Some(_) => return Err(Problem::invalid_field("mode", "invalid_value")),
+        None => return Err(Problem::invalid_field("mode", "required")),
+    };
+    if !is_utf8_csv(&headers) {
+        return Err(unsupported_media_type());
+    }
+    let body = body_or_problem(body)?;
 
     let request_hash = digest(&SHA256, &body);
     if commit {

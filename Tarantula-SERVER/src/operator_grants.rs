@@ -530,8 +530,23 @@ async fn create_grant(
 ) -> Result<impl IntoResponse, Problem> {
     let identity = authenticate(&state.database, &headers).await?;
     let organization_id = path_param(organization_id)?;
-    let input = json_body(input)?;
     let token_hash = bearer_hash(&headers)?;
+    let now = state.now();
+    let mut transaction = state
+        .database
+        .begin()
+        .await
+        .map_err(|_| Problem::unavailable())?;
+    set_organization_context(&mut transaction, &identity, &token_hash, &organization_id).await?;
+    require(
+        &mut transaction,
+        &Subject::of(&identity),
+        Capability::OperatorGrantManage,
+        &Target::Organization(&organization_id),
+        now,
+    )
+    .await?;
+    let input = json_body(input)?;
     let key = idempotency_key(&headers)?;
     let mut errors = FieldErrors::default();
     let capability = GrantCapability::parse(&input.capability);
@@ -570,21 +585,6 @@ async fn create_grant(
         )
         .as_bytes(),
     );
-    let now = state.now();
-    let mut transaction = state
-        .database
-        .begin()
-        .await
-        .map_err(|_| Problem::unavailable())?;
-    set_organization_context(&mut transaction, &identity, &token_hash, &organization_id).await?;
-    require(
-        &mut transaction,
-        &Subject::of(&identity),
-        Capability::OperatorGrantManage,
-        &Target::Organization(&organization_id),
-        now,
-    )
-    .await?;
     // Nobody grants to themself, whatever else they are (segregation of duties, DEC-074).
     if input.user_id == identity.id {
         return Err(Problem::forbidden());
@@ -770,8 +770,23 @@ async fn update_grant(
 ) -> Result<impl IntoResponse, Problem> {
     let identity = authenticate(&state.database, &headers).await?;
     let (organization_id, grant_id) = path_param(ids)?;
-    let patch = json_body(patch)?;
     let token_hash = bearer_hash(&headers)?;
+    let now = state.now();
+    let mut transaction = state
+        .database
+        .begin()
+        .await
+        .map_err(|_| Problem::unavailable())?;
+    set_organization_context(&mut transaction, &identity, &token_hash, &organization_id).await?;
+    require(
+        &mut transaction,
+        &Subject::of(&identity),
+        Capability::OperatorGrantManage,
+        &Target::Organization(&organization_id),
+        now,
+    )
+    .await?;
+    let patch = json_body(patch)?;
     let key = idempotency_key(&headers)?;
     let expected_revision = if_match_revision(&headers)?;
     if patch.valid_until_unix_seconds.is_none() && patch.reason.is_none() {
@@ -790,21 +805,6 @@ async fn update_grant(
         .as_bytes(),
     );
     let operation = format!("operator_grants.update:{grant_id}");
-    let now = state.now();
-    let mut transaction = state
-        .database
-        .begin()
-        .await
-        .map_err(|_| Problem::unavailable())?;
-    set_organization_context(&mut transaction, &identity, &token_hash, &organization_id).await?;
-    require(
-        &mut transaction,
-        &Subject::of(&identity),
-        Capability::OperatorGrantManage,
-        &Target::Organization(&organization_id),
-        now,
-    )
-    .await?;
     lock_idempotency(&mut transaction, &identity.id, &organization_id, key).await?;
     if let Some(saved) = replay(
         &mut transaction,
@@ -1062,8 +1062,23 @@ async fn set_limit(
 ) -> Result<Json<Value>, Problem> {
     let identity = authenticate(&state.database, &headers).await?;
     let (organization_id, capability) = path_param(ids)?;
-    let input = json_body(input)?;
     let token_hash = bearer_hash(&headers)?;
+    let now = state.now();
+    let mut transaction = state
+        .database
+        .begin()
+        .await
+        .map_err(|_| Problem::unavailable())?;
+    set_organization_context(&mut transaction, &identity, &token_hash, &organization_id).await?;
+    require(
+        &mut transaction,
+        &Subject::of(&identity),
+        Capability::OperatorGrantManage,
+        &Target::Organization(&organization_id),
+        now,
+    )
+    .await?;
+    let input = json_body(input)?;
     let key = idempotency_key(&headers)?;
     let mut errors = FieldErrors::default();
     let capability = GrantCapability::parse(&capability);
@@ -1080,21 +1095,6 @@ async fn set_limit(
         format!("{}|{}", capability.as_str(), input.max_seconds).as_bytes(),
     );
     let operation = format!("operator_grant_limits.set:{}", capability.as_str());
-    let now = state.now();
-    let mut transaction = state
-        .database
-        .begin()
-        .await
-        .map_err(|_| Problem::unavailable())?;
-    set_organization_context(&mut transaction, &identity, &token_hash, &organization_id).await?;
-    require(
-        &mut transaction,
-        &Subject::of(&identity),
-        Capability::OperatorGrantManage,
-        &Target::Organization(&organization_id),
-        now,
-    )
-    .await?;
     lock_idempotency(&mut transaction, &identity.id, &organization_id, key).await?;
     if let Some(saved) = replay(
         &mut transaction,

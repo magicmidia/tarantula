@@ -367,18 +367,7 @@ async fn create_site(
 ) -> Result<impl IntoResponse, Problem> {
     let identity = authenticate(&state.database, &headers).await?;
     let organization_id = path_param(organization_id)?;
-    let input = json_body(input)?;
     let token_hash = bearer_hash(&headers)?;
-    let key = idempotency_key(&headers)?;
-    let mut errors = FieldErrors::default();
-    let name = errors.check("name", normalize_name(&input.name));
-    let description = errors.check("description", normalize_description(input.description));
-    let cidrs = errors.check("cidrs", normalize_cidrs(input.cidrs.unwrap_or_default()));
-    errors.finish()?;
-    let request_hash = digest(
-        &SHA256,
-        json!([name, description, cidrs]).to_string().as_bytes(),
-    );
     let mut transaction = state
         .database
         .begin()
@@ -393,6 +382,17 @@ async fn create_site(
         &organization_id,
     )
     .await?;
+    let input = json_body(input)?;
+    let key = idempotency_key(&headers)?;
+    let mut errors = FieldErrors::default();
+    let name = errors.check("name", normalize_name(&input.name));
+    let description = errors.check("description", normalize_description(input.description));
+    let cidrs = errors.check("cidrs", normalize_cidrs(input.cidrs.unwrap_or_default()));
+    errors.finish()?;
+    let request_hash = digest(
+        &SHA256,
+        json!([name, description, cidrs]).to_string().as_bytes(),
+    );
     lock_idempotency(&mut transaction, &identity.id, &organization_id, key).await?;
     if let Some(saved) = replay(
         &mut transaction,
@@ -472,8 +472,22 @@ async fn update_site(
 ) -> Result<impl IntoResponse, Problem> {
     let identity = authenticate(&state.database, &headers).await?;
     let (organization_id, site_id) = path_param(ids)?;
-    let patch = json_body(patch)?;
     let token_hash = bearer_hash(&headers)?;
+    let mut transaction = state
+        .database
+        .begin()
+        .await
+        .map_err(|_| Problem::unavailable())?;
+    set_organization_context(&mut transaction, &identity, &token_hash, &organization_id).await?;
+    authorize(
+        &state,
+        &mut transaction,
+        &identity,
+        Capability::SiteManage,
+        &organization_id,
+    )
+    .await?;
+    let patch = json_body(patch)?;
     let key = idempotency_key(&headers)?;
     let expected_revision = if_match_revision(&headers)?;
     let clear_description = match patch.clear_fields.as_deref() {
@@ -529,20 +543,6 @@ async fn update_site(
         .as_bytes(),
     );
     let operation = format!("sites.update:{site_id}");
-    let mut transaction = state
-        .database
-        .begin()
-        .await
-        .map_err(|_| Problem::unavailable())?;
-    set_organization_context(&mut transaction, &identity, &token_hash, &organization_id).await?;
-    authorize(
-        &state,
-        &mut transaction,
-        &identity,
-        Capability::SiteManage,
-        &organization_id,
-    )
-    .await?;
     lock_idempotency(&mut transaction, &identity.id, &organization_id, key).await?;
     if let Some(saved) = replay(
         &mut transaction,

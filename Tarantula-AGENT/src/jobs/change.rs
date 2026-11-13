@@ -121,7 +121,7 @@ fn reborrow<'s, 'a: 's>(session: &'s mut Session<'a>) -> Session<'s> {
 
 /// The transport a change writes over: the same two as a collection, behind one type.
 enum Link {
-    Ssh(SshTransport),
+    Ssh(Box<SshTransport>),
     Telnet(Box<TelnetTransport<TcpStream>>),
 }
 
@@ -1093,7 +1093,7 @@ async fn connect(task: &Task, access: Access) -> Result<Link, &'static str> {
             };
             SshTransport::connect(&config, &auth, Box::new(binding), &attempts)
                 .await
-                .map(Link::Ssh)
+                .map(|transport| Link::Ssh(Box::new(transport)))
                 .map_err(|error| error.code())
         }
         Access::Telnet => TelnetTransport::connect(

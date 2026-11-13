@@ -1273,6 +1273,14 @@ async fn create_membership(
 ) -> Result<impl IntoResponse, Problem> {
     let identity = authenticate(&state.database, &headers).await?;
     let organization_id = path_param(organization_id)?;
+    let token_hash = bearer_hash(&headers)?;
+    let mut transaction = state
+        .database
+        .begin()
+        .await
+        .map_err(|_| Problem::unavailable())?;
+    set_organization_context(&mut transaction, &identity, &token_hash, &organization_id).await?;
+    ensure_can_manage_members(&mut transaction, &identity, &organization_id).await?;
     let input = json_body(input)?;
     let username = normalize_username(&input.username);
     let mut errors = FieldErrors::default();
@@ -1288,18 +1296,10 @@ async fn create_membership(
     }
     errors.finish()?;
     let idempotency_key = idempotency_key(&headers)?;
-    let token_hash = bearer_hash(&headers)?;
     let request_hash = digest::digest(
         &digest::SHA256,
         format!("{username}\0{}", input.role).as_bytes(),
     );
-    let mut transaction = state
-        .database
-        .begin()
-        .await
-        .map_err(|_| Problem::unavailable())?;
-    set_organization_context(&mut transaction, &identity, &token_hash, &organization_id).await?;
-    ensure_can_manage_members(&mut transaction, &identity, &organization_id).await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
         .bind(format!(
             "tarantula:idempotency:{}:{}:{}",
@@ -1405,6 +1405,14 @@ async fn update_membership(
 ) -> Result<impl IntoResponse, Problem> {
     let identity = authenticate(&state.database, &headers).await?;
     let (organization_id, user_id) = path_param(ids)?;
+    let token_hash = bearer_hash(&headers)?;
+    let mut transaction = state
+        .database
+        .begin()
+        .await
+        .map_err(|_| Problem::unavailable())?;
+    set_organization_context(&mut transaction, &identity, &token_hash, &organization_id).await?;
+    ensure_can_manage_members(&mut transaction, &identity, &organization_id).await?;
     let input = json_body(input)?;
     let mut errors = FieldErrors::default();
     if !valid_local_role(&input.role) {
@@ -1416,7 +1424,6 @@ async fn update_membership(
     errors.finish()?;
     let expected_revision = if_match_revision(&headers)?;
     let idempotency_key = idempotency_key(&headers)?;
-    let token_hash = bearer_hash(&headers)?;
     let request_hash = digest::digest(
         &digest::SHA256,
         format!(
@@ -1425,13 +1432,6 @@ async fn update_membership(
         )
         .as_bytes(),
     );
-    let mut transaction = state
-        .database
-        .begin()
-        .await
-        .map_err(|_| Problem::unavailable())?;
-    set_organization_context(&mut transaction, &identity, &token_hash, &organization_id).await?;
-    ensure_can_manage_members(&mut transaction, &identity, &organization_id).await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
         .bind(format!(
             "tarantula:idempotency:{}:{}:{}",

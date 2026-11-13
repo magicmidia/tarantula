@@ -681,15 +681,7 @@ async fn update_organization(
 ) -> Result<impl IntoResponse, Problem> {
     let identity = authenticate_unrestricted(&state.database, &headers).await?;
     let organization_id = path_param(organization_id)?;
-    let patch = json_body(patch)?;
-    let expected_revision = if_match_revision(&headers)?;
-    let key = idempotency_key(&headers)?;
     let token_hash = bearer_hash(&headers)?;
-    let request_hash = digest(
-        &SHA256,
-        format!("{organization_id}\0{}\0{expected_revision}", patch.enabled).as_bytes(),
-    );
-
     let mut transaction = state
         .database
         .begin()
@@ -697,6 +689,14 @@ async fn update_organization(
         .map_err(|_| Problem::unavailable())?;
     set_organization_context(&mut transaction, &identity, &token_hash, &organization_id).await?;
     ensure_can_manage_members(&mut transaction, &identity, &organization_id).await?;
+    let patch = json_body(patch)?;
+    let expected_revision = if_match_revision(&headers)?;
+    let key = idempotency_key(&headers)?;
+    let request_hash = digest(
+        &SHA256,
+        format!("{organization_id}\0{}\0{expected_revision}", patch.enabled).as_bytes(),
+    );
+
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
         .bind(format!(
             "tarantula:idempotency:{}:{}:{}",
