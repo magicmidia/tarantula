@@ -1,0 +1,4 @@
+# Segredos e estado do operador nunca entram no Git.
+/secrets/
+/blocklist/
+/.env

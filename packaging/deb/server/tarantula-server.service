@@ -1,0 +1,58 @@
+[Unit]
+Description=Tarantula SERVER (sem assinatura; nao distribuir)
+Documentation=file:///usr/share/doc/tarantula-server/README.Debian
+After=network-online.target postgresql.service
+Wants=network-online.target
+# Sem configuração a unidade nem tenta subir (o pacote instala o arquivo; o operador o preenche).
+ConditionPathExists=/etc/tarantula-server/server.env
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+User=tarantula-server
+Group=tarantula-server
+EnvironmentFile=/etc/tarantula-server/server.env
+# Só os NOMES das variáveis lidas de arquivo; o entrypoint transforma NOME_FILE em NOME no processo (nada em disco).
+Environment=TARANTULA_SECRET_ENV="TARANTULA_DATABASE_URL TARANTULA_MIGRATION_DATABASE_URL TARANTULA_RECOVERY_DATABASE_URL TARANTULA_TOTP_KEY TARANTULA_ARTIFACT_KEY TARANTULA_PKI_KEY TARANTULA_CREDENTIAL_KEY TARANTULA_PACKAGE_SIGNING_KEY TARANTULA_RECORDING_KEY TARANTULA_SMTP_PASSWORD"
+WorkingDirectory=/var/lib/tarantula-server
+# Falha fechada: configuração inválida impede a subida (config check não abre conexão nem imprime valor).
+ExecStartPre=/usr/lib/tarantula-server/entrypoint.sh /usr/bin/tarantula-server config check
+ExecStart=/usr/lib/tarantula-server/entrypoint.sh /usr/bin/tarantula-server serve
+KillSignal=SIGTERM
+TimeoutStopSec=30
+Restart=on-failure
+RestartSec=5
+
+# Diretórios: estado em /var/lib/tarantula-server (0750); o resto do sistema de arquivos é somente leitura para o serviço.
+StateDirectory=tarantula-server
+StateDirectoryMode=0750
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictSUIDSGID=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources
+
+[Install]
+WantedBy=multi-user.target

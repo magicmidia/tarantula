@@ -1,0 +1,13 @@
+Package: tarantula-agent
+Version: @VERSION@
+Architecture: amd64
+Section: admin
+Priority: optional
+Maintainer: Tarantula <packaging@tarantula.invalid>
+Depends: libc6 (>= 2.36), libgcc-s1, systemd
+Description: Tarantula AGENT (sem assinatura; nao distribuir)
+ Agente de coleta do Tarantula: coleta e status offline com spool local,
+ sincronizacao com o SERVER por gRPC/mTLS.
+ .
+ Artefato SEM ASSINATURA e nao destinado a distribuicao (DEC-133).
+ O pacote nao inscreve nem inicia o agente: veja README.Debian.

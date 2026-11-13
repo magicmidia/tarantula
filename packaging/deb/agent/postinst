@@ -1,0 +1,35 @@
+#!/bin/sh
+# tarantula-agent: usuário e diretório de estado. NÃO cria segredo mestre, NÃO inscreve e NÃO inicia o serviço (07-T2).
+set -e
+
+user=tarantula-agent
+
+case "$1" in
+    configure)
+        if ! getent passwd "$user" >/dev/null; then
+            useradd --system --user-group --no-create-home --home-dir /var/lib/tarantula-agent \
+                --shell /usr/sbin/nologin --comment "Tarantula AGENT" "$user"
+        fi
+        # Estado (identidade selada, spool por organização): 0700, só o serviço. Criado aqui e não empacotado: o dpkg nunca o apaga.
+        install -d -o "$user" -g "$user" -m 0700 /var/lib/tarantula-agent
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload || true
+        fi
+        if [ -n "$2" ]; then
+            if [ -e /run/tarantula-agent.was-active ]; then
+                rm -f /run/tarantula-agent.was-active
+                echo "tarantula-agent: o serviço estava ativo e foi parado para a atualização: systemctl start tarantula-agent" >&2
+            fi
+        else
+            echo "tarantula-agent: instalado. NÃO foi habilitado nem iniciado: siga /usr/share/doc/tarantula-agent/README.Debian" >&2
+            echo "  (credencial do segredo mestre, init, enroll, só então start)." >&2
+        fi
+        ;;
+    abort-upgrade | abort-remove | abort-deconfigure) ;;
+    *)
+        echo "postinst chamado com argumento desconhecido: $1" >&2
+        exit 1
+        ;;
+esac
+
+exit 0

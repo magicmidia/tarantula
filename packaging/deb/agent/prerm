@@ -1,0 +1,21 @@
+#!/bin/sh
+# tarantula-agent: para o serviço antes de remover ou atualizar (o AGENT desliga em até 10 s e o spool SQLite é durável). Nada é apagado.
+set -e
+
+case "$1" in
+    remove | upgrade | deconfigure)
+        if [ -d /run/systemd/system ] && systemctl is-active --quiet tarantula-agent.service; then
+            if [ "$1" = upgrade ]; then
+                : > /run/tarantula-agent.was-active
+            fi
+            systemctl stop tarantula-agent.service
+        fi
+        ;;
+    failed-upgrade) ;;
+    *)
+        echo "prerm chamado com argumento desconhecido: $1" >&2
+        exit 1
+        ;;
+esac
+
+exit 0

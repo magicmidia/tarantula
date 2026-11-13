@@ -1,0 +1,46 @@
+#!/bin/sh
+# tarantula-server: configura usuário e diretórios. NÃO inicia o serviço e NÃO aplica migrações (07-T2):
+# a migração é `tarantula-server migrate`, com a credencial do DONO do schema, rodada pelo operador com o SERVER parado.
+set -e
+
+user=tarantula-server
+
+case "$1" in
+    configure)
+        if ! getent passwd "$user" >/dev/null; then
+            # Usuário de sistema sem login e sem shell; o home é o diretório de estado (não é criado aqui).
+            useradd --system --user-group --no-create-home --home-dir /var/lib/tarantula-server \
+                --shell /usr/sbin/nologin --comment "Tarantula SERVER" "$user"
+        fi
+        # Diretórios separados: estado, artefatos (cópia canônica, DEC-044) e dados (PKI, exportação Git). Criados AQUI e não
+        # empacotados: o dpkg nunca os apaga (nem vazios) em remove/purge; só o postrm com TARANTULA_PURGE_DATA=yes.
+        install -d -o "$user" -g "$user" -m 0750 /var/lib/tarantula-server /var/lib/tarantula-server/artifacts /var/lib/tarantula-server/data
+        # Segredos: arquivos do operador, só leitura para o grupo do serviço.
+        install -d -o root -g "$user" -m 0750 /etc/tarantula-server/secrets
+        # Configuração 0750 root:tarantula-server; statoverride sobrevive às atualizações do pacote.
+        if ! dpkg-statoverride --list /etc/tarantula-server >/dev/null 2>&1; then
+            dpkg-statoverride --update --add root "$user" 0750 /etc/tarantula-server
+        fi
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload || true
+        fi
+        if [ -n "$2" ]; then
+            if [ -e /run/tarantula-server.was-active ]; then
+                rm -f /run/tarantula-server.was-active
+                echo "tarantula-server: o serviço foi PARADO para a atualização e não foi reiniciado." >&2
+            fi
+            echo "tarantula-server: atualizado de $2. Se a versão traz migrações novas: systemctl stop tarantula-server;" >&2
+            echo "  tarantula-server migrate (com TARANTULA_MIGRATION_DATABASE_URL do dono do schema); systemctl start tarantula-server." >&2
+        else
+            echo "tarantula-server: instalado. O serviço NÃO foi habilitado nem iniciado: edite /etc/tarantula-server/server.env," >&2
+            echo "  crie os segredos em /etc/tarantula-server/secrets e siga /usr/share/doc/tarantula-server/README.Debian." >&2
+        fi
+        ;;
+    abort-upgrade | abort-remove | abort-deconfigure) ;;
+    *)
+        echo "postinst chamado com argumento desconhecido: $1" >&2
+        exit 1
+        ;;
+esac
+
+exit 0

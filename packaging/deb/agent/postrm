@@ -1,0 +1,36 @@
+#!/bin/sh
+# tarantula-agent: remove NUNCA apaga o estado (identidade selada e spool com resultados ainda NÃO sincronizados: DEC-025). Purge apaga a
+# configuração do pacote; o estado e o usuário só com TARANTULA_PURGE_DATA=yes (perde o spool pendente e a identidade: nova inscrição).
+set -e
+
+case "$1" in
+    remove)
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload || true
+        fi
+        ;;
+    purge)
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload || true
+        fi
+        if [ "${TARANTULA_PURGE_DATA:-}" = yes ]; then
+            rm -rf /var/lib/tarantula-agent /etc/tarantula-agent
+            if getent passwd tarantula-agent >/dev/null; then
+                userdel tarantula-agent 2>/dev/null || true
+            fi
+            if getent group tarantula-agent >/dev/null; then
+                groupdel tarantula-agent 2>/dev/null || true
+            fi
+        else
+            echo "tarantula-agent: purge sem TARANTULA_PURGE_DATA=yes: MANTIDOS /var/lib/tarantula-agent (spool pendente!)," >&2
+            echo "  /etc/tarantula-agent (CA, credencial) e o usuário. Para apagá-los: TARANTULA_PURGE_DATA=yes dpkg --purge tarantula-agent" >&2
+        fi
+        ;;
+    upgrade | failed-upgrade | abort-install | abort-upgrade | disappear) ;;
+    *)
+        echo "postrm chamado com argumento desconhecido: $1" >&2
+        exit 1
+        ;;
+esac
+
+exit 0

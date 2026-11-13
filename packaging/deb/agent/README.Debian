@@ -1,0 +1,27 @@
+tarantula-agent (sem assinatura; nao distribuir)
+================================================
+
+O pacote instala `tarantula-agent`, a unidade systemd e uma configuracao MODELO invalida de proposito. Ele NAO cria o segredo mestre,
+NAO inscreve o AGENT e NAO inicia o servico. Estado e spool NUNCA sao apagados por `remove` nem por `upgrade`.
+
+Diretorios
+  /etc/tarantula-agent/agent.toml   configuracao (conffile)
+  /etc/tarantula-agent/ca.pem       CA do certificado de servidor do SERVER (voce coloca)
+  /etc/tarantula-agent/master-key.cred   credencial cifrada do segredo mestre (voce cria)
+  /var/lib/tarantula-agent          estado: identidade selada e spool por organizacao (0700 tarantula-agent)
+  logs                              journald (`journalctl -u tarantula-agent`; uma linha JSON por evento)
+
+Primeira instalacao (detalhes e codigos de saida: docs/desenvolvimento/agent-servico.md e agent-enroll.md)
+  1. Segredo mestre (32 bytes aleatorios, cifrados para este host):
+       head -c 32 /dev/urandom | systemd-creds encrypt --name=tarantula-agent-master-key - /etc/tarantula-agent/master-key.cred
+  2. Edite /etc/tarantula-agent/agent.toml e coloque ca.pem; `tarantula-agent check --config /etc/tarantula-agent/agent.toml`.
+  3. `init` e `enroll` rodam como o usuario do servico e com a credencial carregada, com o servico PARADO, por exemplo:
+       systemd-run --wait --pipe -p User=tarantula-agent -p LoadCredentialEncrypted=tarantula-agent-master-key:/etc/tarantula-agent/master-key.cred \
+         /usr/bin/tarantula-agent init --config /etc/tarantula-agent/agent.toml
+     (o token de inscricao entra por stdin ou arquivo 0600, nunca por argumento). Nao exercitado neste pacote.
+  4. `systemctl enable --now tarantula-agent`.
+  Descoberta ICMP sem privilegio exige o grupo do usuario dentro de net.ipv4.ping_group_range (sysctl do host; o pacote nao o altera).
+
+Atualizacao: o servico e parado e NAO reiniciado pelo pacote; `systemctl start tarantula-agent`. Configuracao preservada.
+Remocao: `remove` mantem tudo; `purge` remove so a configuracao do pacote; estado, CA, credencial e usuario so com
+TARANTULA_PURGE_DATA=yes (perde o spool pendente e a identidade). IRREVERSIVEL.
