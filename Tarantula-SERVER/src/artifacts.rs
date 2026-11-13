@@ -192,7 +192,10 @@ impl ArtifactStore {
                 observed_at_unix_seconds,
                 payload,
             ) {
-                Ok(key) => return Ok(key),
+                Ok(key) => {
+                    self.sync_existing(&final_path)?;
+                    return Ok(key);
+                }
                 Err(ArtifactError::Integrity) if replace_incomplete => {
                     fs::remove_file(&final_path)?;
                 }
@@ -320,13 +323,39 @@ impl ArtifactStore {
         file.write_all(MAGIC)?;
         file.write_all(nonce)?;
         file.write_all(ciphertext)?;
-        file.sync_all()?;
+        sync_file(&file)?;
         drop(file);
-        #[cfg(unix)]
-        File::open(&self.root)?.sync_all()?;
-
-        Ok(())
+        sync_directory(&self.root)
     }
+
+    /// Reusing a file another call (or an orphaned blocking task) wrote does not prove it reached the disk: make the
+    /// reuse durable before the caller treats the event as confirmed.
+    fn sync_existing(&self, final_path: &Path) -> Result<(), ArtifactError> {
+        sync_file(&OpenOptions::new().write(true).open(final_path)?)?;
+        sync_directory(&self.root)
+    }
+}
+
+fn sync_file(file: &File) -> Result<(), ArtifactError> {
+    #[cfg(test)]
+    SYNCS.with(|counts| counts.set((counts.get().0 + 1, counts.get().1)));
+    Ok(file.sync_all()?)
+}
+
+fn sync_directory(directory: &Path) -> Result<(), ArtifactError> {
+    #[cfg(test)]
+    SYNCS.with(|counts| counts.set((counts.get().0, counts.get().1 + 1)));
+    #[cfg(unix)]
+    File::open(directory)?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = directory; // shortcut: no directory fsync handle on Windows through std; needs platform work with the Windows matrix.
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    /// (file syncs, directory syncs) of this thread: the unit tests observe durability through it.
+    static SYNCS: std::cell::Cell<(usize, usize)> = const { std::cell::Cell::new((0, 0)) };
 }
 
 fn create_storage_root(path: &Path) -> Result<(), ArtifactError> {
@@ -494,5 +523,35 @@ mod tests {
         *encrypted.last_mut().unwrap() ^= 1;
         fs::write(file, encrypted).unwrap();
         assert!(store.read(&key, &payload_hash).is_err());
+    }
+
+    #[test]
+    fn reusing_an_existing_artifact_syncs_it_before_confirming() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = ArtifactStore::new(directory.path().join("artifacts"), &[5; 32]).unwrap();
+        let payload = b"already written by an orphaned task";
+        let args = (b"org".as_slice(), [6_u8; 16], hash(payload), [1_u8; 16]);
+        let write = || {
+            store
+                .persist(args.0, &args.1, &args.2, &args.3, 77, payload)
+                .unwrap()
+        };
+
+        SYNCS.with(|counts| counts.set((0, 0)));
+        let key = write();
+        assert_eq!(
+            SYNCS.with(|c| c.get()),
+            (1, 1),
+            "a new file syncs file and directory"
+        );
+
+        // The file already exists with equal content (a retry or a second replica): reuse must sync again.
+        SYNCS.with(|counts| counts.set((0, 0)));
+        assert_eq!(write(), key);
+        assert_eq!(
+            SYNCS.with(|c| c.get()),
+            (1, 1),
+            "reusing an existing artifact must sync the file and its directory before returning Ok"
+        );
     }
 }

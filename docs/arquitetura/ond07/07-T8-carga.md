@@ -84,6 +84,12 @@ Detalhe, números, hardware, comandos e o que ficou **não executado** em `docs/
 | Re-medição 1k/5k/10k | 1k e 5k saudáveis; 10k satura. **20k não executado** (inscrição de 20 000 AGENTs ≥ 33 min pelo limite de 600/min global e 10/min por origem, que está em código e não foi mudado; a 10k já satura). |
 | Contêiner Linux com rede própria | **Não executado**; é o que separaria o limite do produto do relé do ambiente (dívida). |
 
+### Ressalvas e dívidas da revisão do Sênior (PERFFIX)
+
+- O comentário da migração `0540` cita 899 ms (checksum: não editável). **899 ms não reproduzido; 7 a 21 ms isolado; efeito grande só sob carga** (ver `carga-2026-11-13-perf.md`, seções 2 e 8).
+- Corrigido: o reaproveitamento de artefato existente agora faz `fsync` do arquivo e do diretório antes de confirmar; a estatística do volume do teste de plano é refeita depois do rollback; o resultado de `run.py` grava só os **nomes** de `--server-env`.
+- **Dívida declarada:** (D3) o teste de plano usa uma cópia da forma da consulta, não a rotina real; (D5) `persist_event` clona o payload (até 64 KiB) para o `spawn_blocking`, custo não medido.
+
 ### Verificação da ferramenta e mutações
 
 `cargo fmt --check`, `cargo clippy --release --offline -- -D warnings` e `cargo test --release --offline` do `tools/loadgen`: 11 testes passando; `run.py selftest`: ok. Mutações (8, só de predicados de segurança e regras novas; a suíte foi rodada após cada uma e o arquivo restaurado, conferido por hash): **8 mortas, 0 sobreviventes**: aceitar `http://` ou hospedeiro por prefixo (guarda de loopback), payload opaco sem a sequência e id de evento sem o índice do AGENT (idempotência do reenvio), percentil por piso e aquecimento não descartado (medida), hash declarado de outra representação (artefato) e origens repetidas (inscrição).

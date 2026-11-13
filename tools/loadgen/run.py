@@ -57,6 +57,13 @@ MODELO = PREFIXO + "model"
 # A/B: `profile --server-exe` roda outro binario do SERVER (copia por variante, sem recompilar entre execucoes) e `--server-env` acrescenta variaveis
 # TARANTULA_* ao processo; o que foi usado vai para o resultado (`servidor`).
 SERVER_OVERRIDE = {"exe": None, "env": {}}
+
+
+def servidor_no_resultado():
+    """O SERVER como entra no JSON de resultado: o `--server-env` pode levar segredo, entao so os NOMES das variaveis (nunca os valores)."""
+    return {"exe": str(SERVER_OVERRIDE["exe"] or exe("tarantula-server")).replace(str(RAIZ), "."), "env_extra_nomes": sorted(SERVER_OVERRIDE["env"])}
+
+
 SENHA_RAIZ = "load-root-" + "x" * 8 + "-passphrase"  # so protege a raiz da PKI descartavel (>= 15 caracteres)
 
 sys.path.insert(0, str(RAIZ / "tools"))
@@ -1024,7 +1031,7 @@ def cmd_profile(a):
     amostrador = None
     resultado = {"perfil": nome, "descricao": descr, "agentes": a.agents, "organizacoes": a.orgs, "ativos_por_agente": a.assets_per_agent, "agentes_na_frota": tam, "variante": "sem-indice-0540" if a.sem_indice else "produto-como-esta",
                  "data": datetime.now().isoformat(timespec="seconds"), "maquina": maquina(), "frota": meta, "params_gerador": params,
-                 "servidor": {"exe": str(SERVER_OVERRIDE["exe"] or exe("tarantula-server")).replace(str(RAIZ), "."), "env_extra": dict(SERVER_OVERRIDE["env"])}}
+                 "servidor": servidor_no_resultado()}
     try:
         resultado["server_pronto_s"] = round(srv.iniciar(), 2)
         pids = {"server": srv.pid}
@@ -1273,6 +1280,12 @@ def selftest():
     r = analisar_recuperacao(rel, [{"alvo": "server", "inicio_s": 20, "fim_s": 26, "duracao_s": 6}])[0]
     assert r["sessoes_ok_por_s_antes"] == 10 and r["segundos_sem_sessao_ok"] == 10 and r["sessoes_com_erro_na_janela"] == 3 and r["janela_perturbada_s"] == 10, r
     assert pasta_frota(1000, 10, 5).name == "f1000-o10-a5" and nome_db_frota(1000, 10, 5) == "tarantula_load_f1000o10a5"
+    SERVER_OVERRIDE["env"]["TARANTULA_SEGREDO_PLANTADO"] = "valor-secreto-plantado-9f3a"
+    try:
+        saida = json.dumps(servidor_no_resultado())
+        assert "TARANTULA_SEGREDO_PLANTADO" in saida and "valor-secreto-plantado-9f3a" not in saida, saida  # controle: o nome entra, o valor nao
+    finally:
+        SERVER_OVERRIDE["env"].pop("TARANTULA_SEGREDO_PLANTADO")
     say("selftest ok")
 
 
