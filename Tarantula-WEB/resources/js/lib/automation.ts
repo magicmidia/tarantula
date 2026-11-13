@@ -9,7 +9,7 @@ export type ScopeKind = 'organization' | 'site' | 'tag' | 'asset';
 export type Scope = { kind: string; site_id?: string | null; tag?: string | null; asset_id?: string | null };
 export type Run = { outcome: string; code: string; change_id?: string | null; outside_window: boolean | null; at_unix_seconds: number };
 export type Authorization = {
-  id: string; revision: number; state: string; policy_id: string; policy_name: string | null; rule_id: string; action: string; scope: Scope; allow_offline: boolean;
+  id: string; revision: number; state: string; policy_id: string; policy_name: string | null; rule_id: string; action: string; policy_revision?: number | null; renewal_reason?: string | null; scope: Scope; allow_offline: boolean;
   authorized_by: string; authorized_at_unix_seconds: number; valid_until_unix_seconds: number; inactive_owner: boolean; last_run: Run | null; cancelled_changes?: number | null;
 };
 export type Settings = { enabled: boolean; offline_write_enabled: boolean; max_valid_for_seconds: number; row_version: number; updated_by: string | null };
@@ -96,6 +96,7 @@ const SKIPPED: Record<string, string> = {
   asset_not_served: 'nenhum AGENT atende este dispositivo.',
   asset_agent_ambiguous: 'mais de um AGENT atende este dispositivo; o SERVER não escolhe por conta própria.',
   rule_changed: 'a regra ou a ação da correção mudou depois da autorização. Renove a autorização para valer a ação atual.',
+  remediation_changed: 'a política agora diz outros parâmetros para a correção (ou a autorização é anterior a esta conferência). Nada foi gravado em nome de quem autorizou: renove a autorização para valer o que a política diz hoje.',
   owner_inactive: 'quem autorizou deixou de ser administrador da organização.',
   precondition_changed: 'a configuração do dispositivo mudou desde a avaliação; a próxima avaliação decide de novo.',
 };
@@ -116,6 +117,11 @@ export function scopeText(scope: Scope): string {
 }
 
 export const inactiveOwnerText = (): string => 'Quem autorizou deixou de ser administrador da organização: nada dispara até outro administrador renovar a autorização.';
+
+/** Autorização em vigor que não cobre mais o que a política diz (outra ação ou outros parâmetros): nada dispara até um administrador renovar. Motivo novo aparece com o próprio código. */
+export const renewalText = (reason: string): string => (reason === 'remediation_changed'
+  ? 'A política agora diz outra ação ou outros parâmetros (ou deixou de corrigir esta regra automaticamente) em relação ao que foi autorizado: nada dispara até um administrador renovar a autorização.'
+  : `Precisa renovar (${reason}).`);
 
 /** Depois de revogar: quantas mudanças não entregues foram canceladas, e o limite honesto do que o AGENT já recebeu. */
 export function cancelledText(count: number): string {

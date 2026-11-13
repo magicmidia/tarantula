@@ -5,7 +5,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
-  authorizationBody, cancelledText, durationLabel, durationOptions, eligibleRules, formIssues, inactiveOwnerText, offlineOffered, problemOf, remainingText, runText, scopeText, shownState, totpIssue,
+  authorizationBody, cancelledText, durationLabel, durationOptions, eligibleRules, formIssues, inactiveOwnerText, offlineOffered, problemOf, remainingText, renewalText, runText, scopeText, shownState, totpIssue,
 } from '../../resources/js/lib/automation.ts';
 
 const NOW = 1_777_000_000;
@@ -113,6 +113,13 @@ test('o escopo é dito por tipo e identificador; o autorizador caído é explica
   assert.match(inactiveOwnerText(), /deixou de ser administrador/);
   assert.match(inactiveOwnerText(), /nada dispara/);
   assert.match(inactiveOwnerText(), /outro administrador/);
+});
+
+test('a autorização em vigor que a política deixou para trás diz que nada dispara até renovar; motivo novo aparece com o código', () => {
+  assert.match(renewalText('remediation_changed'), /nada dispara/);
+  assert.match(renewalText('remediation_changed'), /renovar/);
+  assert.match(renewalText('motivo_novo'), /motivo_novo/);
+  assert.match(runText({ outcome: 'skipped', code: 'remediation_changed', at_unix_seconds: NOW, outside_window: null }), /renove a autorização/i);
 });
 
 test('o resultado da revogação diz quantas mudanças foram canceladas e que o que o AGENT já recebeu só depende da validade', () => {

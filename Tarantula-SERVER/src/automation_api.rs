@@ -174,17 +174,22 @@ struct SettingsInput {
 
 /// The automatic changes of the organization (or of one authorization) that no AGENT holds yet, cancelled with the
 /// cancellation of 04-T5 (the same proof of "nothing was written"), in the name of whoever acts. Returns how many.
+/// `renewed_as` limits it to what a renewal (that revision of the authorization) no longer covers: the asset left the
+/// scope, or the change carries another action or other parameters than the ones the renewal authorized; what the new
+/// revision still covers stays (DEC-071).
 async fn cancel_pending(
     transaction: &mut Transaction<'static, Postgres>,
     organization_id: &str,
     actor: &str,
     authorization_id: Option<&str>,
+    renewed_as: Option<i64>,
 ) -> Result<i64, Problem> {
     let ids: Vec<String> = sqlx::query_scalar(
-        "SELECT id FROM tarantula.changes WHERE organization_id=$1 AND origin='automatic' AND state IN ('requested','authorized','prepared') AND ($2::text IS NULL OR automation_authorization_id=$2) ORDER BY id",
+        "SELECT c.id FROM tarantula.changes c WHERE c.organization_id=$1 AND c.origin='automatic' AND c.state IN ('requested','authorized','prepared') AND ($2::text IS NULL OR c.automation_authorization_id=$2) AND ($3::bigint IS NULL OR NOT EXISTS (SELECT 1 FROM tarantula.automation_authorization_revisions r JOIN tarantula.assets a ON a.organization_id=r.organization_id AND a.id=c.asset_id AND a.deleted_at IS NULL JOIN tarantula.change_steps_def s ON s.organization_id=c.organization_id AND s.change_id=c.id WHERE r.authorization_id=$2 AND r.revision=$3 AND r.state='active' AND s.policy_id=r.policy_id AND s.rule_id=r.rule_id AND tarantula.automation_remediation_hash(s.action,s.params)=r.remediation_sha256 AND (r.scope_kind='organization' OR (r.scope_kind='site' AND r.scope_site_id=a.site_id) OR (r.scope_kind='tag' AND a.tags ? r.scope_tag) OR (r.scope_kind='asset' AND r.scope_asset_id=a.id)))) ORDER BY c.id",
     )
     .bind(organization_id)
     .bind(authorization_id)
+    .bind(renewed_as)
     .fetch_all(&mut **transaction)
     .await
     .map_err(database)?;
@@ -267,7 +272,7 @@ async fn put_settings(
         }
     }
     let cancelled = if was && !input.enabled {
-        cancel_pending(&mut transaction, &organization_id, &identity.id, None).await?
+        cancel_pending(&mut transaction, &organization_id, &identity.id, None, None).await?
     } else {
         0
     };
@@ -290,7 +295,7 @@ async fn put_settings(
 
 /// The latest revision of each authorization with what the engine last decided about it. `state` is derived: a
 /// revision whose validity passed is `expired`, never stored.
-const SELECT_AUTHORIZATION: &str = "SELECT a.id,r.revision,CASE WHEN r.state='removed' THEN 'removed' WHEN r.valid_until<=clock_timestamp() THEN 'expired' ELSE 'active' END AS state,r.policy_id,(SELECT p.name FROM tarantula.policies p WHERE p.organization_id=r.organization_id AND p.id=r.policy_id) AS policy_name,r.rule_id,r.action,r.scope_kind,r.scope_site_id,r.scope_tag,r.scope_asset_id,r.allow_offline,r.authorized_by,floor(extract(epoch FROM r.authorized_at))::bigint AS authorized_at,floor(extract(epoch FROM r.valid_until))::bigint AS valid_until,NOT tarantula.automation_owner_active(r.organization_id,r.authorized_by) AS inactive_owner,run.outcome AS run_outcome,run.code AS run_code,run.change_id AS run_change_id,run.outside_window AS run_outside_window,floor(extract(epoch FROM run.at))::bigint AS run_at,floor(extract(epoch FROM a.created_at)*1000000)::bigint AS created_micros FROM tarantula.automation_authorizations a JOIN tarantula.automation_authorization_revisions r ON r.organization_id=a.organization_id AND r.authorization_id=a.id AND r.revision=(SELECT max(x.revision) FROM tarantula.automation_authorization_revisions x WHERE x.authorization_id=a.id) LEFT JOIN LATERAL (SELECT u.outcome,u.code,u.change_id,u.outside_window,u.at FROM tarantula.automation_runs u WHERE u.organization_id=a.organization_id AND u.authorization_id=a.id ORDER BY u.at DESC,u.id DESC LIMIT 1) run ON true";
+const SELECT_AUTHORIZATION: &str = "SELECT a.id,r.revision,CASE WHEN r.state='removed' THEN 'removed' WHEN r.valid_until<=clock_timestamp() THEN 'expired' ELSE 'active' END AS state,r.policy_id,(SELECT p.name FROM tarantula.policies p WHERE p.organization_id=r.organization_id AND p.id=r.policy_id) AS policy_name,r.rule_id,r.action,r.policy_revision,r.remediation_sha256,r.scope_kind,r.scope_site_id,r.scope_tag,r.scope_asset_id,r.allow_offline,r.authorized_by,floor(extract(epoch FROM r.authorized_at))::bigint AS authorized_at,floor(extract(epoch FROM r.valid_until))::bigint AS valid_until,NOT tarantula.automation_owner_active(r.organization_id,r.authorized_by) AS inactive_owner,run.outcome AS run_outcome,run.code AS run_code,run.change_id AS run_change_id,run.outside_window AS run_outside_window,floor(extract(epoch FROM run.at))::bigint AS run_at,floor(extract(epoch FROM a.created_at)*1000000)::bigint AS created_micros FROM tarantula.automation_authorizations a JOIN tarantula.automation_authorization_revisions r ON r.organization_id=a.organization_id AND r.authorization_id=a.id AND r.revision=(SELECT max(x.revision) FROM tarantula.automation_authorization_revisions x WHERE x.authorization_id=a.id) LEFT JOIN LATERAL (SELECT u.outcome,u.code,u.change_id,u.outside_window,u.at FROM tarantula.automation_runs u WHERE u.organization_id=a.organization_id AND u.authorization_id=a.id ORDER BY u.at DESC,u.id DESC LIMIT 1) run ON true";
 
 #[derive(sqlx::FromRow)]
 struct AuthorizationRow {
@@ -301,6 +306,10 @@ struct AuthorizationRow {
     policy_name: Option<String>,
     rule_id: String,
     action: String,
+    /// The revision of the policy the administrator saw, and the hash of the remediation he authorized (`NULL` for an
+    /// authorization of migration 0560: it covers nothing until renewed).
+    policy_revision: Option<i64>,
+    remediation_sha256: Option<Vec<u8>>,
     scope_kind: String,
     scope_site_id: Option<String>,
     scope_tag: Option<String>,
@@ -318,7 +327,12 @@ struct AuthorizationRow {
     created_micros: i64,
 }
 
-fn authorization_json(row: &AuthorizationRow) -> Value {
+/// `remediation_changed` when the authorization is in force but no longer covers what the policy says now: the current
+/// revision names another action or other parameters (or no automatic remediation of that rule at all), or the
+/// authorization has no hash (0560). Nothing fires until an administrator renews it (the engine records the same code).
+const REMEDIATION_CHANGED: &str = "remediation_changed";
+
+fn authorization_json(row: &AuthorizationRow, renewal_reason: Option<&str>) -> Value {
     let mut scope = json!({"kind": row.scope_kind});
     if let Some(site) = &row.scope_site_id {
         scope["site_id"] = json!(site);
@@ -338,7 +352,8 @@ fn authorization_json(row: &AuthorizationRow) -> Value {
     };
     json!({
         "id": row.id, "revision": row.revision, "state": row.state, "policy_id": row.policy_id,
-        "policy_name": row.policy_name, "rule_id": row.rule_id, "action": row.action, "scope": scope,
+        "policy_name": row.policy_name, "rule_id": row.rule_id, "action": row.action,
+        "policy_revision": row.policy_revision, "renewal_reason": renewal_reason, "scope": scope,
         "allow_offline": row.allow_offline, "authorized_by": row.authorized_by,
         "authorized_at_unix_seconds": row.authorized_at, "valid_until_unix_seconds": row.valid_until,
         "inactive_owner": row.inactive_owner, "last_run": last_run,
@@ -451,7 +466,11 @@ async fn list_authorizations(
         json!({"count": page.len()}),
     )
     .await?;
-    let body = json!({"data": page.iter().map(|row| authorization_json(row)).collect::<Vec<_>>(), "next_cursor": next});
+    let mut data = Vec::with_capacity(page.len());
+    for row in &page {
+        data.push(present(&mut transaction, &organization_id, row).await?);
+    }
+    let body = json!({"data": data, "next_cursor": next});
     finish(transaction, &identity, &token_hash).await?;
     Ok(Json(body))
 }
@@ -482,8 +501,9 @@ async fn get_authorization(
         json!({"authorization_id": authorization_id}),
     )
     .await?;
+    let body = present(&mut transaction, &organization_id, &row).await?;
     finish(transaction, &identity, &token_hash).await?;
-    Ok((etag(row.revision), Json(authorization_json(&row))))
+    Ok((etag(row.revision), Json(body)))
 }
 
 #[derive(Deserialize)]
@@ -553,24 +573,33 @@ fn validate_shape(input: &AuthorizationInput) -> Result<(), Problem> {
     errors.finish()
 }
 
+/// What the administrator is authorizing: the action, its parameters and the revision of the policy they were read from
+/// (the database hashes the first two, `automation_remediation_hash`).
+struct Resolved {
+    action: String,
+    params: Value,
+    policy_revision: i64,
+}
+
 /// What the world says about the body, in the transaction: the policy is of the organization (`404` otherwise), active
-/// and `fix_automatically`, the rule has `auto` and a `remediation` (the action is the one the DOCUMENT names now), the
-/// scope names something of the organization (`404` otherwise), offline needs the organization's switch, and the validity
-/// fits the ceiling. Returns the action.
+/// and `fix_automatically`, the rule has `auto` and a `remediation` (the DOCUMENT names it now), the scope names
+/// something of the organization (`404` otherwise), offline needs the organization's switch, and the validity fits the
+/// ceiling.
 async fn resolve(
     transaction: &mut Transaction<'static, Postgres>,
     organization_id: &str,
     input: &AuthorizationInput,
-) -> Result<String, Problem> {
-    let state: Option<(String, Option<Vec<u8>>)> = sqlx::query_as(
-        "SELECT state.status,(SELECT revision.canonical FROM tarantula.policy_revisions revision WHERE revision.policy_id=state.policy_id AND revision.revision=state.current_revision) FROM tarantula.policy_state state WHERE state.organization_id=$1 AND state.policy_id=$2",
+) -> Result<Resolved, Problem> {
+    // The status, the revision and its document in ONE statement: the revision recorded is the document read.
+    let state: Option<(String, Option<Vec<u8>>, i64)> = sqlx::query_as(
+        "SELECT state.status,(SELECT revision.canonical FROM tarantula.policy_revisions revision WHERE revision.policy_id=state.policy_id AND revision.revision=state.current_revision),state.current_revision FROM tarantula.policy_state state WHERE state.organization_id=$1 AND state.policy_id=$2",
     )
     .bind(organization_id)
     .bind(&input.policy_id)
     .fetch_optional(&mut **transaction)
     .await
     .map_err(database)?;
-    let Some((status, canonical)) = state else {
+    let Some((status, canonical, policy_revision)) = state else {
         return Err(Problem::not_found());
     };
     let Some(canonical) = canonical.filter(|_| status == "active") else {
@@ -588,13 +617,16 @@ async fn resolve(
             "policy_not_automatic",
         ));
     }
-    let action = parsed
+    let (action, params) = parsed
         .policy
         .rules
         .iter()
         .find(|rule| rule.id == input.rule_id)
         .and_then(|rule| match (rule.auto, &rule.remediation) {
-            (Some(true), Some(remediation)) => Some(remediation.action.clone()),
+            (Some(true), Some(remediation)) => Some((
+                remediation.action.clone(),
+                serde_json::to_value(&remediation.params).ok()?,
+            )),
             _ => None,
         })
         .ok_or_else(|| {
@@ -641,7 +673,70 @@ async fn resolve(
             "offline_write_not_enabled",
         ));
     }
-    Ok(action)
+    Ok(Resolved {
+        action,
+        params,
+        policy_revision,
+    })
+}
+
+/// Whether the authorization (in force) still covers what the CURRENT revision of its policy says: the hash the
+/// administrator authorized against the hash of the remediation of the rule now. `None` when it does.
+async fn renewal_reason(
+    transaction: &mut Transaction<'static, Postgres>,
+    organization_id: &str,
+    row: &AuthorizationRow,
+) -> Result<Option<&'static str>, Problem> {
+    if row.state != "active" {
+        return Ok(None);
+    }
+    let current: Option<Vec<u8>> = match sqlx::query_scalar::<_, Option<Vec<u8>>>(
+        "SELECT revision.canonical FROM tarantula.policy_state state JOIN tarantula.policy_revisions revision ON revision.policy_id=state.policy_id AND revision.revision=state.current_revision WHERE state.organization_id=$1 AND state.policy_id=$2 AND state.status='active'",
+    )
+    .bind(organization_id)
+    .bind(&row.policy_id)
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(database)?
+    .flatten()
+    {
+        Some(canonical) => {
+            let remediation = policy::parse(&canonical)
+                .ok()
+                .filter(|parsed| parsed.policy.mode == Mode::FixAutomatically)
+                .and_then(|parsed| {
+                    parsed
+                        .policy
+                        .rules
+                        .into_iter()
+                        .find(|rule| rule.id == row.rule_id && rule.auto == Some(true))
+                        .and_then(|rule| rule.remediation)
+                });
+            match remediation {
+                Some(remediation) => sqlx::query_scalar::<_, Option<Vec<u8>>>(
+                    "SELECT tarantula.automation_remediation_hash($1,$2::jsonb)",
+                )
+                .bind(&remediation.action)
+                .bind(serde_json::to_value(&remediation.params).map_err(|_| Problem::unavailable())?)
+                .fetch_one(&mut **transaction)
+                .await
+                .map_err(database)?,
+                None => None,
+            }
+        }
+        None => None,
+    };
+    Ok((current.is_none() || current != row.remediation_sha256).then_some(REMEDIATION_CHANGED))
+}
+
+/// The authorization as the API shows it: the row and whether it needs a renewal.
+async fn present(
+    transaction: &mut Transaction<'static, Postgres>,
+    organization_id: &str,
+    row: &AuthorizationRow,
+) -> Result<Value, Problem> {
+    let reason = renewal_reason(transaction, organization_id, row).await?;
+    Ok(authorization_json(row, reason))
 }
 
 /// A refusal of the database guard (`automation_revisions_guard`, migration 0560), as the API answers it.
@@ -671,16 +766,16 @@ async fn insert_revision(
     authorization_id: &str,
     revision: i64,
     actor: &str,
-    action: &str,
+    resolved: &Resolved,
     input: &AuthorizationInput,
 ) -> Result<(), Problem> {
-    sqlx::query("INSERT INTO tarantula.automation_authorization_revisions(organization_id,authorization_id,revision,state,policy_id,rule_id,action,scope_kind,scope_site_id,scope_tag,scope_asset_id,allow_offline,authorized_by,authorized_at,valid_until,changed_by) VALUES ($1,$2,$3,'active',$4,$5,$6,$7,$8,$9,$10,$11,$12,clock_timestamp(),clock_timestamp()+make_interval(secs=>$13::double precision),$12)")
+    sqlx::query("INSERT INTO tarantula.automation_authorization_revisions(organization_id,authorization_id,revision,state,policy_id,rule_id,action,scope_kind,scope_site_id,scope_tag,scope_asset_id,allow_offline,authorized_by,authorized_at,valid_until,changed_by,policy_revision,remediation_sha256) VALUES ($1,$2,$3,'active',$4,$5,$6,$7,$8,$9,$10,$11,$12,clock_timestamp(),clock_timestamp()+make_interval(secs=>$13::double precision),$12,$14,tarantula.automation_remediation_hash($6,$15::jsonb))")
         .bind(organization_id)
         .bind(authorization_id)
         .bind(revision)
         .bind(&input.policy_id)
         .bind(&input.rule_id)
-        .bind(action)
+        .bind(&resolved.action)
         .bind(&input.scope.kind)
         .bind(&input.scope.site_id)
         .bind(&input.scope.tag)
@@ -688,6 +783,8 @@ async fn insert_revision(
         .bind(input.allow_offline)
         .bind(actor)
         .bind(input.valid_for_seconds as f64)
+        .bind(resolved.policy_revision)
+        .bind(&resolved.params)
         .execute(&mut **transaction)
         .await
         .map(|_| ())
@@ -778,7 +875,7 @@ async fn post_authorization(
             Json(saved.1),
         ));
     }
-    let action = resolve(&mut transaction, &organization_id, &input).await?;
+    let resolved = resolve(&mut transaction, &organization_id, &input).await?;
     // A quota with a visible refusal, under the lock of the organization's creations (provisional).
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
         .bind(format!("tarantula:automation-quota:{organization_id}"))
@@ -813,7 +910,7 @@ async fn post_authorization(
         &id,
         1,
         &identity.id,
-        &action,
+        &resolved,
         &input,
     )
     .await?;
@@ -827,7 +924,8 @@ async fn post_authorization(
         json!({}),
     )
     .await?;
-    let response = authorization_json(&row);
+    // Authorized from the document read in this very transaction: nothing to renew.
+    let response = authorization_json(&row, None);
     save_idempotency(
         &mut transaction,
         IdempotencyRecord {
@@ -856,13 +954,22 @@ async fn post_authorization(
 }
 
 /// The authorization as it stands, for a mutation: it exists in the organization (`404`), is not removed (`409`) and
-/// the `If-Match` is its revision (`412`).
+/// the `If-Match` is its revision (`412`). It is read AGAIN under the lock of the authorization (the one the database
+/// guard and the engine take): a concurrent renewal or revocation that commits first is seen here and answers `412` or
+/// `409`, instead of both reaching the guard and the loser being answered `403` (review of 07-T18, item 5). The first
+/// read is only the existence in the organization, so a foreign id never takes a lock.
 async fn current_for_change(
     transaction: &mut Transaction<'static, Postgres>,
     organization_id: &str,
     authorization_id: &str,
     expected: i64,
 ) -> Result<AuthorizationRow, Problem> {
+    load(transaction, organization_id, authorization_id).await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
+        .bind(format!("tarantula:automation:{authorization_id}"))
+        .execute(&mut **transaction)
+        .await
+        .map_err(database)?;
     let row = load(transaction, organization_id, authorization_id).await?;
     if row.state == "removed" {
         return Err(conflict(
@@ -905,15 +1012,25 @@ async fn put_authorization(
         expected,
     )
     .await?;
-    let action = resolve(&mut transaction, &organization_id, &input).await?;
+    let resolved = resolve(&mut transaction, &organization_id, &input).await?;
     insert_revision(
         &mut transaction,
         &organization_id,
         &authorization_id,
         current.revision + 1,
         &identity.id,
-        &action,
+        &resolved,
         &input,
+    )
+    .await?;
+    // What the new revision no longer covers (the asset left the scope, the parameters are not the ones it authorized)
+    // is cancelled as a revocation does, if no AGENT holds it yet; what it still covers goes on (DEC-071).
+    let cancelled = cancel_pending(
+        &mut transaction,
+        &organization_id,
+        &identity.id,
+        Some(&authorization_id),
+        Some(current.revision + 1),
     )
     .await?;
     let row = load(&mut transaction, &organization_id, &authorization_id).await?;
@@ -923,11 +1040,13 @@ async fn put_authorization(
         &organization_id,
         "automation.renewed",
         &row,
-        json!({}),
+        json!({"cancelled": cancelled}),
     )
     .await?;
+    let mut response = authorization_json(&row, None);
+    response["cancelled_changes"] = json!(cancelled);
     finish(transaction, &identity, &token_hash).await?;
-    Ok((etag(row.revision), Json(authorization_json(&row))))
+    Ok((etag(row.revision), Json(response)))
 }
 
 async fn delete_authorization(
@@ -957,7 +1076,7 @@ async fn delete_authorization(
     .await?;
     // The tombstone carries the last definition (the database checks it). Its guard takes the lock the engine takes, so
     // a decision in flight finishes first and the next one sees the revocation.
-    sqlx::query("INSERT INTO tarantula.automation_authorization_revisions(organization_id,authorization_id,revision,state,policy_id,rule_id,action,scope_kind,scope_site_id,scope_tag,scope_asset_id,allow_offline,authorized_by,authorized_at,valid_until,changed_by) SELECT organization_id,authorization_id,revision+1,'removed',policy_id,rule_id,action,scope_kind,scope_site_id,scope_tag,scope_asset_id,allow_offline,authorized_by,authorized_at,valid_until,$3 FROM tarantula.automation_authorization_revisions WHERE organization_id=$1 AND authorization_id=$2 AND revision=$4")
+    sqlx::query("INSERT INTO tarantula.automation_authorization_revisions(organization_id,authorization_id,revision,state,policy_id,rule_id,action,scope_kind,scope_site_id,scope_tag,scope_asset_id,allow_offline,authorized_by,authorized_at,valid_until,changed_by,policy_revision,remediation_sha256) SELECT organization_id,authorization_id,revision+1,'removed',policy_id,rule_id,action,scope_kind,scope_site_id,scope_tag,scope_asset_id,allow_offline,authorized_by,authorized_at,valid_until,$3,policy_revision,remediation_sha256 FROM tarantula.automation_authorization_revisions WHERE organization_id=$1 AND authorization_id=$2 AND revision=$4")
         .bind(&organization_id)
         .bind(&authorization_id)
         .bind(&identity.id)
@@ -970,6 +1089,7 @@ async fn delete_authorization(
         &organization_id,
         &identity.id,
         Some(&authorization_id),
+        None,
     )
     .await?;
     let row = load(&mut transaction, &organization_id, &authorization_id).await?;
@@ -982,7 +1102,7 @@ async fn delete_authorization(
         json!({"cancelled": cancelled}),
     )
     .await?;
-    let mut response = authorization_json(&row);
+    let mut response = authorization_json(&row, None);
     response["cancelled_changes"] = json!(cancelled);
     finish(transaction, &identity, &token_hash).await?;
     Ok((etag(row.revision), Json(response)))

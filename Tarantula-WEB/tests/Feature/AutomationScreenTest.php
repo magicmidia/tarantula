@@ -135,6 +135,17 @@ class AutomationScreenTest extends TestCase
         $this->assertEquals(['policy' => 'pol-1', 'limit' => '25', 'cursor' => 'cur-1', 'state' => 'active'], $query);
     }
 
+    /** Revisão do Sênior (07-T18, item 1): o motivo "precisa renovar" e a revisão da política chegam à tela; o que o SERVER não manda é nulo, não some. */
+    public function test_the_list_keeps_the_renewal_reason_and_the_policy_revision_the_server_sent(): void
+    {
+        $this->fake([self::AUTHS => Http::response(['data' => [$this->authorization(['policy_revision' => 3, 'renewal_reason' => 'remediation_changed']), $this->authorization(['id' => 'aut-2'])], 'next_cursor' => null])]);
+        $this->api('GET', '/automation-authorizations')->assertOk()
+            ->assertJson(['ok' => true, 'data' => ['data' => [
+                ['id' => 'aut-1', 'policy_revision' => 3, 'renewal_reason' => 'remediation_changed'],
+                ['id' => 'aut-2', 'policy_revision' => null, 'renewal_reason' => null],
+            ]]]);
+    }
+
     /** O controle positivo do teste anterior: nada além do pedido sobe. */
     public function test_the_list_sends_only_what_was_asked(): void
     {

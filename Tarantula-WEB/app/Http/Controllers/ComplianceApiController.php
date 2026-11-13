@@ -356,7 +356,7 @@ class ComplianceApiController extends Controller
 
     private const AUTOMATION_RUN = ['outcome' => 's', 'code' => 's', 'change_id' => '?s', 'outside_window' => '?b', 'at_unix_seconds' => 'i'];
 
-    private const AUTOMATION = ['id' => 's', 'revision' => 'i', 'state' => 's', 'policy_id' => 's', 'policy_name' => '?s', 'rule_id' => 's', 'action' => 's', 'scope' => 'a', 'allow_offline' => 'b',
+    private const AUTOMATION = ['id' => 's', 'revision' => 'i', 'state' => 's', 'policy_id' => 's', 'policy_name' => '?s', 'rule_id' => 's', 'action' => 's', 'policy_revision' => '?i', 'renewal_reason' => '?s', 'scope' => 'a', 'allow_offline' => 'b',
         'authorized_by' => 's', 'authorized_at_unix_seconds' => 'i', 'valid_until_unix_seconds' => 'i', 'inactive_owner' => 'b', 'last_run' => '?a', 'cancelled_changes' => '?i'];
 
     /** A chave da organização: quem pode ler, ligar e o teto de validade são do SERVER (`write_policy.manage`); o PHP não consulta papel. */

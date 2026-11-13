@@ -8919,7 +8919,10 @@ paths:
         `403`, DEC-130 #2 and Pergunta 19). A page by keyset cursor, newest first; filters `state` and `policy`.
         `state` is `active` (in force), `expired` (`valid_until` passed: it fires nothing) or `removed` (revoked).
         `inactive_owner` is true when whoever authorized it is no longer an administrator of the organization (it
-        fires nothing until another administrator renews it). `last_run` is the last decision of the engine about
+        fires nothing until another administrator renews it). `renewal_reason` is `remediation_changed` when it is in
+        force but the current revision of the policy no longer says what the administrator authorized (another action
+        or other parameters, no automatic remediation for the rule, or an authorization of migration 0560, which has no
+        hash): it covers nothing and fires nothing until an administrator renews it. `last_run` is the last decision of the engine about
         it: `applied` (a change was created) or `skipped` with the code.
       security: [{ bearerAuth: [] }]
       parameters:
@@ -9011,8 +9014,13 @@ paths:
         `automation.manage`. Replaces the definition with a NEW revision (history is immutable): a new act of the
         administrator who calls, a new validity counted from now (`valid_for_seconds`), the same checks as the
         creation. It is how an authorization is renewed (every 24 h or less by default: nothing renews it by itself,
-        DEC-035) or its scope changed. One that was revoked is final (`409 automation_removed`). `If-Match` is the
-        revision.
+        DEC-035) or its scope changed. It authorizes what the policy says NOW (the action and its parameters, read in
+        the same transaction): that is the renewal after `renewal_reason: remediation_changed`. The same act cancels,
+        as a revocation does, the automatic changes of this authorization that no AGENT holds yet and that the new
+        revision no longer covers (the asset left the scope, or the change carries another action or other parameters
+        than the ones now authorized); what it still covers goes on (`cancelled_changes`). One that was revoked is final
+        (`409 automation_removed`). `If-Match` is the revision; a concurrent renewal or revocation that committed first
+        answers `412` (or `409`), never `403`.
       security: [{ bearerAuth: [] }]
       x-idempotent-by-nature: the revision advances once; a repetition carries a stale If-Match and answers 412
       parameters:
@@ -12600,6 +12608,8 @@ components:
         policy_name: { type: string, nullable: true }
         rule_id: { type: string }
         action: { type: string }
+        policy_revision: { type: integer, minimum: 1, nullable: true, description: 'The revision of the policy the administrator saw when he authorized (null on an authorization of migration 0560).' }
+        renewal_reason: { type: string, enum: [remediation_changed], nullable: true, description: 'Why an authorization in force covers nothing until it is renewed (null: it covers what the policy says).' }
         scope: { $ref: '#/components/schemas/AutomationScope' }
         allow_offline: { type: boolean }
         authorized_by: { type: string }
@@ -12607,7 +12617,7 @@ components:
         valid_until_unix_seconds: { type: integer }
         inactive_owner: { type: boolean }
         last_run: { allOf: [{ $ref: '#/components/schemas/AutomationRun' }], nullable: true }
-        cancelled_changes: { type: integer, minimum: 0, description: 'Only on the answer of a revocation: the automatic changes cancelled with it.' }
+        cancelled_changes: { type: integer, minimum: 0, description: 'Only on the answer of a revocation or a renewal: the automatic changes cancelled with it.' }
     AutomationAuthorizationInput:
       type: object
       required: [policy_id, rule_id, scope, allow_offline, valid_for_seconds]

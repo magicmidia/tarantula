@@ -3,7 +3,7 @@ import { computed, onMounted, ref, useId } from 'vue';
 import ModalDialog from '../ModalDialog.vue';
 import StatusPill from '../StatusPill.vue';
 import { formatUnix } from '../../lib/activity';
-import { STATES, SCOPE_KINDS, authorizationBody, cancelledText, durationLabel, durationOptions, formIssues, inactiveOwnerText, offlineOffered, problemOf, remainingText, runText, scopeText, shownState, totpIssue, type Authorization, type Form, type Settings } from '../../lib/automation';
+import { STATES, SCOPE_KINDS, authorizationBody, cancelledText, durationLabel, durationOptions, formIssues, inactiveOwnerText, offlineOffered, problemOf, remainingText, renewalText, runText, scopeText, shownState, totpIssue, type Authorization, type Form, type Settings } from '../../lib/automation';
 import type { Failure } from '../../lib/compliance';
 import { callJson, mutate, query } from '../../lib/json';
 import type { Rule } from '../../lib/policyDocument';
@@ -114,7 +114,7 @@ async function submitAuthorization() {
   busy.value = false;
   if (!reply.ok) { problem.value = problemOf(reply); if (reply.status === 412 || reply.status === 409) void loadList(); return; }
   dialog.value = null; target.value = null;
-  notice.value = `${renewing ? 'Autorização renovada' : 'Autorização criada'}, válida até ${when(reply.data.valid_until_unix_seconds)}. Ela não se renova sozinha.`;
+  notice.value = `${renewing ? 'Autorização renovada' : 'Autorização criada'}, válida até ${when(reply.data.valid_until_unix_seconds)}. Ela não se renova sozinha.${renewing && (reply.data.cancelled_changes ?? 0) > 0 ? ` ${cancelledText(reply.data.cancelled_changes ?? 0)}` : ''}`;
   await loadList();
 }
 async function revoke() {
@@ -182,9 +182,11 @@ const pill = (auth: Authorization) => { const key = shownState(auth, now.value);
             <span class="v4-sub">{{ scopeText(auth.scope) }} · autorizada por <span class="mono">{{ auth.authorized_by }}</span> em {{ when(auth.authorized_at_unix_seconds) }} · válida até {{ when(auth.valid_until_unix_seconds) }}<template v-if="pill(auth).key !== 'removed'"> ({{ remainingText(auth.valid_until_unix_seconds, now) }})</template></span>
             <span class="v4-sub">{{ auth.last_run ? `${runText(auth.last_run)} · ${when(auth.last_run.at_unix_seconds)}` : 'O motor ainda não decidiu nada sobre esta autorização.' }}</span>
             <span v-if="auth.inactive_owner && pill(auth).key !== 'removed'" class="v4-sub"><strong>Autorizador inativo.</strong> {{ inactiveOwnerText() }}</span>
+            <span v-if="auth.renewal_reason && pill(auth).key === 'active'" class="v4-sub"><strong>Precisa renovar.</strong> {{ renewalText(auth.renewal_reason) }}</span>
           </span>
           <StatusPill :tone="pill(auth).tone" :label="pill(auth).label" />
           <StatusPill v-if="auth.inactive_owner && pill(auth).key !== 'removed'" tone="warn" label="Autorizador inativo" />
+          <StatusPill v-if="auth.renewal_reason && pill(auth).key === 'active'" tone="warn" label="Precisa renovar" />
           <StatusPill v-if="auth.allow_offline" tone="info" label="Offline permitido" />
           <span v-if="pill(auth).key !== 'removed'" class="cmp-inline">
             <button class="ui-btn ui-btn-outline" type="button" @click="openRenew(auth)">Renovar<span class="sr-only"> a autorização de {{ auth.rule_id }} ({{ scopeText(auth.scope) }})</span></button>

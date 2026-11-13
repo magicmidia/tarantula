@@ -7471,6 +7471,10 @@ pub struct AutomationAuthorization {
     pub policy_name: Option<String>,
     pub rule_id: String,
     pub action: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_revision: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub renewal_reason: Option<String>,
     pub scope: AutomationScope,
     pub allow_offline: bool,
     pub authorized_by: String,
