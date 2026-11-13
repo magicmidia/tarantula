@@ -199,6 +199,8 @@ struct Scene {
     _artifacts: tempfile::TempDir,
     /// Tudo que cada processo imprimiu e a linha de comando que ele tinha: a varredura de segredo le isto.
     log: Mutex<Vec<String>>,
+    /// Quantas linhas de comando o observador leu no total (em Unix cada invocacao do cenario e observada).
+    sampled: std::sync::atomic::AtomicUsize,
 }
 
 async fn scene() -> Option<Scene> {
@@ -241,6 +243,7 @@ async fn scene() -> Option<Scene> {
         dir: tempfile::tempdir().unwrap(),
         _artifacts: artifacts,
         log: Mutex::default(),
+        sampled: Default::default(),
     })
 }
 
@@ -282,6 +285,7 @@ impl Scene {
         let out = tokio::task::spawn_blocking(move || spawn(line, dir, stdin, poll))
             .await
             .unwrap();
+        self.sampled.fetch_add(out.samples.len(), Ordering::SeqCst);
         self.log.lock().unwrap().push(format!(
             "{argv}\n{}\n{}\n{}",
             out.out,
@@ -293,12 +297,19 @@ impl Scene {
 
     /// Como `person` na organizacao A.
     async fn run(&self, who: &Person, args: &[&str]) -> Out {
-        self.raw(&who.token, Some(&self.org.clone()), None, None, false, args)
-            .await
+        self.raw(
+            &who.token,
+            Some(&self.org.clone()),
+            None,
+            None,
+            cfg!(unix),
+            args,
+        )
+        .await
     }
 
     async fn run_in(&self, who: &Person, org: &str, args: &[&str]) -> Out {
-        self.raw(&who.token, Some(org), None, None, false, args)
+        self.raw(&who.token, Some(org), None, None, cfg!(unix), args)
             .await
     }
 
@@ -902,6 +913,11 @@ async fn the_binary_administers_each_domain_and_a_resumed_web_reads_the_same_rec
     assert!(
         s.sweep(&planted),
         "controle positivo: a varredura tem de achar o segredo plantado"
+    );
+    // Em Unix o observador leu a linha de comando de cada invocacao do cenario (a cada 10 ms): nenhuma tem segredo.
+    assert!(
+        !cfg!(unix) || s.sampled.load(Ordering::SeqCst) > 0,
+        "o observador nao leu nenhuma linha de comando"
     );
     assert!(
         s.files_left_by_the_cli().is_empty(),
