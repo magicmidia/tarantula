@@ -346,16 +346,17 @@ async fn an_issued_service_token_is_shown_once_and_the_second_look_does_not_have
         .await;
     t.ctrl('s').await;
     let text = t.screen();
-    assert!(
-        text.contains("UMA vez") && text.contains("VALOR: tsa_"),
-        "{text}"
-    );
-    let token = text
+    assert!(text.contains("UMA vez") && text.contains("tsa_"), "{text}");
+    // O valor vem em linha propria (sem prefixo) e inteiro em 80 colunas.
+    let token: String = text
         .lines()
-        .find_map(|l| l.split("VALOR: ").nth(1))
-        .and_then(|s| s.split_whitespace().next())
+        .find_map(|l| l.find("tsa_").map(|i| &l[i..]))
         .unwrap()
-        .to_owned();
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
+        .collect();
+    // (Um token cortado nao valeria: o controle positivo abaixo o usa contra o SERVER real.)
+    assert!(token.starts_with("tsa_"), "{token:?}");
     // Controle positivo: o valor mostrado e um token de verdade.
     let mut service = ClientSource::new(scene.client(&token));
     service
