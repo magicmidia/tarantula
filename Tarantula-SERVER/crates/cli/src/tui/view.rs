@@ -545,10 +545,12 @@ fn draw_picker(frame: &mut Frame<'_>, theme: Theme, area: Rect, picker: &Picker)
         };
         lines.push(Line::from(Span::styled(text, style)));
     }
-    lines.push(Line::from(Span::styled(
-        "↑/↓ · Enter escolhe · Esc fecha",
-        theme.dim(),
-    )));
+    let footer = if picker.orgs {
+        "↑/↓ · Enter escolhe · n/p página · / por id · Esc fecha"
+    } else {
+        "↑/↓ · Enter escolhe · Esc fecha"
+    };
+    lines.push(Line::from(Span::styled(footer, theme.dim())));
     popup(frame, theme, area, &picker.title, lines);
 }
 

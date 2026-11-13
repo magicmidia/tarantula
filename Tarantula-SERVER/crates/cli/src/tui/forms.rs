@@ -129,6 +129,8 @@ pub enum FormKind {
     Action,
     /// Os filtros de uma lista (so consulta, nada muda).
     Filter,
+    /// "Ir para a organizacao" pelo identificador (o SERVER nao filtra a lista de organizacoes).
+    OrgById,
     Login,
     ChangePassword,
     RotateTotp,

@@ -79,6 +79,13 @@ pub struct Request {
 pub enum Purpose {
     Whoami,
     Orgs,
+    /// Uma pagina do seletor de organizacoes (`n`/`p`).
+    OrgPage,
+    /// `getOrganization` pelo id: a dica do perfil que nao esta na lista, ou "ir para" do seletor. `hint` e o texto
+    /// do perfil (so ele); falhando, nunca se cai numa organizacao que ninguem escolheu.
+    OrgById {
+        hint: Option<String>,
+    },
     Unread,
     /// Carrega (ou recarrega) a vista de numero de serie `view`.
     Load {
@@ -171,6 +178,8 @@ pub struct Picker {
     pub title: String,
     pub items: Vec<PickItem>,
     pub selected: usize,
+    /// E o seletor de organizacoes (`n`/`p` mudam de pagina, `/` vai por identificador).
+    pub orgs: bool,
 }
 
 #[derive(Debug)]
@@ -228,7 +237,9 @@ pub struct App {
     pub org_hint: Option<String>,
     pub identity: Option<Identity>,
     pub orgs: Vec<Org>,
-    pub orgs_truncated: bool,
+    /// O cursor da proxima pagina de organizacoes e a pilha dos cursores ja lidos (a primeira pagina e `None`).
+    pub orgs_next: Option<String>,
+    pub org_cursors: Vec<Option<String>>,
     pub org: Option<Org>,
     pub unread: Option<u64>,
     pub conn: Conn,
@@ -339,7 +350,8 @@ impl App {
             org_hint,
             identity: None,
             orgs: Vec::new(),
-            orgs_truncated: false,
+            orgs_next: None,
+            org_cursors: vec![None],
             org: None,
             unread: None,
             conn: Conn::Unknown,
@@ -507,7 +519,41 @@ impl App {
                 Some(self.call("listOrganizations", args, Purpose::Orgs))
             }
             Purpose::Orgs => {
-                self.take_orgs(&out);
+                self.want_unread = true;
+                match self.take_orgs(&out) {
+                    // A dica do perfil nao esta nas 100 primeiras: o SERVER a resolve pelo id (nunca a primeira da lista).
+                    Some(hint) => {
+                        let args = Args {
+                            org: Some(hint.clone()),
+                            ..Args::default()
+                        };
+                        Some(self.call(
+                            "getOrganization",
+                            args,
+                            Purpose::OrgById { hint: Some(hint) },
+                        ))
+                    }
+                    None => self.enter_group(self.group, self.section),
+                }
+            }
+            Purpose::OrgPage => {
+                self.read_org_page(&out);
+                self.open_org_picker();
+                None
+            }
+            Purpose::OrgById { .. } => {
+                if let Out::Value(v) | Out::Versioned(v, _) = &out
+                    && let Some(id) = v.get("id").and_then(Value::as_str)
+                {
+                    self.org = Some(Org {
+                        id: id.to_owned(),
+                        name: v
+                            .get("name")
+                            .and_then(Value::as_str)
+                            .map_or_else(|| safe(id), safe),
+                    });
+                }
+                self.unread = None;
                 self.want_unread = true;
                 self.enter_group(self.group, self.section)
             }
@@ -555,7 +601,8 @@ impl App {
         }
     }
 
-    fn take_orgs(&mut self, out: &Out) {
+    /// Le uma pagina de organizacoes para o seletor.
+    fn read_org_page(&mut self, out: &Out) {
         let Out::Value(v) = out else { return };
         if let Shown::List {
             data, next_cursor, ..
@@ -570,23 +617,35 @@ impl App {
                     })
                 })
                 .collect();
-            self.orgs_truncated = next_cursor.is_some();
+            self.orgs_next = next_cursor;
         }
-        if self.org.is_none() {
-            let found = self.org_hint.as_deref().and_then(|hint| {
-                self.orgs
-                    .iter()
-                    .find(|o| o.id == hint || o.name.eq_ignore_ascii_case(hint))
-                    .cloned()
-            });
-            self.org = found.or_else(|| {
-                if self.is_global() {
-                    None
-                } else {
-                    self.orgs.first().cloned()
-                }
-            });
+    }
+
+    /// Escolhe a organizacao inicial. Sem dica: a primeira de quem nao e administrador global. Com dica (do perfil):
+    /// a da lista com esse id ou nome; se nao esta nas 100 primeiras devolve a dica para o SERVER a resolver pelo id.
+    /// Uma dica que nao se resolve NUNCA cai na primeira da lista: fica sem organizacao, com mensagem.
+    fn take_orgs(&mut self, out: &Out) -> Option<String> {
+        self.org_cursors = vec![None];
+        self.read_org_page(out);
+        if self.org.is_some() {
+            return None;
         }
+        let Some(hint) = self.org_hint.clone() else {
+            if !self.is_global() {
+                self.org = self.orgs.first().cloned();
+            }
+            return None;
+        };
+        let found = self
+            .orgs
+            .iter()
+            .find(|o| o.id == hint || o.name.eq_ignore_ascii_case(&hint))
+            .cloned();
+        if found.is_some() {
+            self.org = found;
+            return None;
+        }
+        Some(hint)
     }
 
     fn on_error(&mut self, request: Request, error: &CliError) -> Option<Task> {
@@ -615,6 +674,27 @@ impl App {
             Purpose::Orgs => {
                 self.status = problem(&report);
                 self.enter_group(self.group, self.section)
+            }
+            Purpose::OrgPage => {
+                // Volta a pagina que estava (o cursor empurrado nao valeu).
+                if self.org_cursors.len() > 1 {
+                    self.org_cursors.pop();
+                }
+                self.status = problem(&report);
+                None
+            }
+            Purpose::OrgById { hint: Some(hint) } => {
+                self.org = None;
+                self.status = format!(
+                    "[ALERTA] a organização do perfil ({}) não foi encontrada ({}): escolha uma com a tecla o",
+                    safe(&hint),
+                    report.status.map_or(report.code.clone(), |s| s.to_string())
+                );
+                self.enter_group(self.group, self.section)
+            }
+            Purpose::OrgById { hint: None } => {
+                self.status = problem(&report);
+                None
             }
             Purpose::Mutate { .. } => self.failed_mutation(request, &report),
             Purpose::PreConfirm { next, .. } => self.failed_mutation(*next, &report),
@@ -1217,15 +1297,17 @@ impl App {
                     .position(|i| matches!(&i.target, Target::Org(Some(x)) if x == o))
             })
             .unwrap_or(0);
-        let title = if self.orgs_truncated {
-            "Organização (as 100 primeiras)"
+        let page = self.org_cursors.len();
+        let title = if self.orgs_next.is_some() || page > 1 {
+            format!("Organização · página {page} (n próxima · p anterior)")
         } else {
-            "Organização"
+            "Organização".to_owned()
         };
         self.overlay = Overlay::Picker(Picker {
-            title: title.into(),
+            title,
             items,
             selected,
+            orgs: true,
         });
     }
 
@@ -1309,6 +1391,7 @@ impl App {
                 })
                 .collect(),
             selected: 0,
+            orgs: false,
         });
     }
 
@@ -1345,6 +1428,7 @@ impl App {
             title: "Ações".into(),
             items,
             selected: 0,
+            orgs: false,
         });
     }
 
@@ -1365,6 +1449,12 @@ impl App {
                 picker.selected = (picker.selected + 1).min(picker.items.len().saturating_sub(1));
                 None
             }
+            KeyCode::Char('/') if picker.orgs => {
+                self.open_org_by_id();
+                None
+            }
+            KeyCode::Char('n') if picker.orgs => self.org_page(true),
+            KeyCode::Char('p') if picker.orgs => self.org_page(false),
             KeyCode::Enter => {
                 let Overlay::Picker(picker) = std::mem::replace(&mut self.overlay, Overlay::None)
                 else {
@@ -1375,6 +1465,40 @@ impl App {
             }
             _ => None,
         }
+    }
+
+    /// `n`/`p` no seletor: a pagina seguinte (cursor do SERVER) ou a anterior (pilha de cursores).
+    fn org_page(&mut self, forward: bool) -> Option<Task> {
+        if forward {
+            let next = self.orgs_next.clone()?;
+            self.org_cursors.push(Some(next));
+        } else {
+            if self.org_cursors.len() <= 1 {
+                return None;
+            }
+            self.org_cursors.pop();
+        }
+        let mut args = Args::default();
+        args.query.set("limit", "100".into());
+        if let Some(Some(cursor)) = self.org_cursors.last() {
+            args.query.set("cursor", cursor.clone());
+        }
+        Some(self.call("listOrganizations", args, Purpose::OrgPage))
+    }
+
+    /// `/` no seletor: o SERVER nao filtra a lista de organizacoes (e a TUI nunca filtra no cliente uma pagina
+    /// parcial); a saida para alem das 100 primeiras e `n`/`p` ou ir direto por identificador.
+    fn open_org_by_id(&mut self) {
+        let mut form = Form::blank("Ir para a organização", FormKind::OrgById);
+        form.notes
+            .push("O SERVER resolve o identificador; nenhum filtro é aplicado no cliente.".into());
+        form.fields.push(Field::new(
+            "id da organização",
+            Role::Own("org_id"),
+            K::Str,
+            true,
+        ));
+        self.overlay = Overlay::Form(Box::new(form));
     }
 
     fn pick(&mut self, target: Target) -> Option<Task> {
@@ -1855,6 +1979,14 @@ impl App {
                 view.filter = filter;
                 view.state = State::Loading;
                 self.load_top()
+            }
+            FormKind::OrgById => {
+                let id = collected.own.get("org_id").cloned().unwrap_or_default();
+                let args = Args {
+                    org: Some(id),
+                    ..Args::default()
+                };
+                Some(self.call("getOrganization", args, Purpose::OrgById { hint: None }))
             }
             FormKind::Login => {
                 let username = collected.own.get("username").cloned().unwrap_or_default();

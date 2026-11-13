@@ -133,13 +133,18 @@ impl T {
     }
 
     async fn open_with(theme: Theme, global: bool, handler: Handler) -> Self {
+        Self::open_full(theme, None, global, handler).await
+    }
+
+    /// `hint` e a organizacao do perfil (`--organization`).
+    async fn open_full(theme: Theme, hint: Option<&str>, global: bool, handler: Handler) -> Self {
         let log = Rc::new(RefCell::new(Vec::new()));
         let mut src = Fake {
             log: log.clone(),
             handler,
             login_result: None,
         };
-        let mut app = App::new(theme, None, src.origin());
+        let mut app = App::new(theme, hint.map(str::to_owned), src.origin());
         let first = app.start(false);
         // A identidade do falso diz se e administrador global.
         if !global {
@@ -2071,4 +2076,120 @@ async fn a_secret_longer_than_the_frame_is_broken_into_lines_never_cut() {
             )
         );
     }
+}
+
+// ---- organizacao do perfil e seletor para alem das 100 primeiras (TUI2, M4) --------------------------------------------
+
+fn org_handler() -> Handler {
+    Box::new(|op, args| match op {
+        "getOrganization" => Some(match args.org.as_deref() {
+            Some("org-99") => Ok(doc(
+                json!({"id": "org-99", "name": "Distante", "status": "active"}),
+                "\"1\"",
+            )),
+            _ => Err(problem(404, "not_found", "Not Found", &[])),
+        }),
+        "listOrganizationAssets" => Some(Ok(page(assets(1), None))),
+        _ => None,
+    })
+}
+
+#[tokio::test]
+async fn the_profile_organization_outside_the_first_page_is_resolved_by_id_never_replaced_by_the_first()
+ {
+    // A dica nao esta nas 100 primeiras (o falso lista so Matriz e Filial): o SERVER a resolve pelo id.
+    let mut t = T::open_full(Theme::PLAIN, Some("org-99"), false, org_handler()).await;
+    assert_eq!(
+        t.calls("getOrganization")
+            .pop()
+            .unwrap()
+            .args
+            .org
+            .as_deref(),
+        Some("org-99")
+    );
+    assert!(t.lines()[0].contains("org: Distante"), "{}", t.lines()[0]);
+    t.group(1).await;
+    assert_eq!(
+        t.calls("listOrganizationAssets")
+            .last()
+            .unwrap()
+            .args
+            .org
+            .as_deref(),
+        Some("org-99")
+    );
+    // Dica que o SERVER tambem nao conhece: sem organizacao, com mensagem; nada vai a "org-1" (a primeira da lista).
+    let mut t = T::open_full(Theme::PLAIN, Some("org-404"), false, org_handler()).await;
+    assert!(t.lines()[0].contains("org: (todas)"), "{}", t.lines()[0]);
+    assert!(
+        t.screen().contains("não foi encontrada") && t.screen().contains("org-404"),
+        "{}",
+        t.screen()
+    );
+    t.group(1).await;
+    assert!(t.screen().contains("Selecione uma organização"));
+    assert!(t.calls("listOrganizationAssets").is_empty());
+    // Controle: a dica que esta na lista (por nome, sem diferenciar maiusculas) nao precisa do SERVER.
+    let t = T::open_full(Theme::PLAIN, Some("filial"), false, org_handler()).await;
+    assert!(t.lines()[0].contains("org: Filial"));
+    assert!(t.calls("getOrganization").is_empty());
+}
+
+#[tokio::test]
+async fn the_organization_picker_pages_with_n_and_p_and_goes_by_id_with_a_slash() {
+    let mut t = T::open(
+        true,
+        Box::new(|op, args| match op {
+            "listOrganizations" => Some(Ok(match args.query.get("cursor") {
+                None => page(vec![json!({"id": "org-1", "name": "Matriz"})], Some("N1")),
+                Some(_) => page(vec![json!({"id": "org-z", "name": "Zeta"})], None),
+            })),
+            "getOrganization" => Some(Ok(doc(json!({"id": "org-77", "name": "Setenta"}), "\"1\""))),
+            "listOrganizationAssets" => Some(Ok(page(assets(1), None))),
+            _ => None,
+        }),
+    )
+    .await;
+    t.press(KeyCode::Char('o')).await;
+    assert!(t.screen().contains("Matriz") && !t.screen().contains("Zeta"));
+    assert!(t.screen().contains("n próxima"), "{}", t.screen());
+    t.press(KeyCode::Char('n')).await;
+    assert!(
+        t.screen().contains("Zeta") && !t.screen().contains("Matriz"),
+        "{}",
+        t.screen()
+    );
+    // Ultima pagina: `n` nao pede nada; `p` volta a primeira.
+    let before = t.calls("listOrganizations").len();
+    t.press(KeyCode::Char('n')).await;
+    assert_eq!(t.calls("listOrganizations").len(), before);
+    t.press(KeyCode::Char('p')).await;
+    assert!(t.screen().contains("Matriz") && !t.screen().contains("Zeta"));
+    let cursors: Vec<Option<String>> = t
+        .calls("listOrganizations")
+        .iter()
+        .map(|c| c.args.query.get("cursor").map(str::to_owned))
+        .collect();
+    assert_eq!(cursors, [None, Some("N1".to_owned()), None]);
+    // Escolher uma organizacao da segunda pagina.
+    t.press(KeyCode::Char('n')).await;
+    t.press(KeyCode::Down).await; // "(todas as organizações)" -> Zeta
+    t.press(KeyCode::Enter).await;
+    assert!(t.lines()[0].contains("org: Zeta"), "{}", t.lines()[0]);
+    // `/`: vai direto por identificador (o SERVER resolve; nada e filtrado no cliente).
+    t.press(KeyCode::Char('o')).await;
+    t.press(KeyCode::Char('/')).await;
+    t.chars("org-77").await;
+    t.ctrl('s').await;
+    assert_eq!(
+        t.calls("getOrganization")
+            .pop()
+            .unwrap()
+            .args
+            .org
+            .as_deref(),
+        Some("org-77")
+    );
+    assert!(t.lines()[0].contains("org: Setenta"), "{}", t.lines()[0]);
 }
