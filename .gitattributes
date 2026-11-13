@@ -14,3 +14,5 @@
 *.yml text eol=lf
 *.css text eol=lf
 *.sh text eol=lf
+
+packaging/** text eol=lf
