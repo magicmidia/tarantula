@@ -91,9 +91,15 @@ impl Input {
 
     /// Trata uma tecla de edicao; `true` se a consumiu.
     pub fn handle(&mut self, key: &KeyEvent) -> bool {
-        let plain = !key
+        // Ctrl+Alt juntos e o AltGr de varios teclados (digita `@`, `\`, `{`...): a tecla e texto. Ctrl ou Alt
+        // sozinhos sao atalhos, nunca texto.
+        let both = key
             .modifiers
-            .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
+            .contains(KeyModifiers::CONTROL | KeyModifiers::ALT);
+        let plain = both
+            || !key
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT);
         match key.code {
             KeyCode::Char(c) if plain && !c.is_control() => {
                 if self.len() < MAX_CHARS {
@@ -172,6 +178,15 @@ mod tests {
         assert_eq!(input.shown(), "*".repeat(15));
         assert!(!format!("{input:?}").contains("hunter2"));
         assert_eq!(input.text(), "hunter2-planted");
+    }
+
+    #[test]
+    fn altgr_types_text_but_ctrl_or_alt_alone_are_shortcuts() {
+        let mut input = Input::new(false);
+        let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        assert!(input.handle(&KeyEvent::new(KeyCode::Char('@'), altgr)));
+        assert!(!input.handle(&KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT)));
+        assert_eq!(input.text(), "@");
     }
 
     #[test]
