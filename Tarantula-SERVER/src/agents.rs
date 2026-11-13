@@ -269,6 +269,7 @@ impl agent_session_server::AgentSession for AgentSessionService {
                     &session.agent_id,
                     session_epoch,
                     &hello,
+                    negotiated_minor,
                 )
                 .await?,
             ),
@@ -1215,6 +1216,7 @@ async fn load_operation_packages(
     agent_id: &[u8],
     session_epoch: u64,
     hello: &AgentHello,
+    negotiated_minor: u32,
 ) -> Result<Vec<ServerFrame>, Status> {
     let epoch = i64::try_from(session_epoch)
         .map_err(|_| Status::internal("invalid agent session epoch"))?;
@@ -1233,7 +1235,14 @@ async fn load_operation_packages(
             })),
         };
         match packages
-            .package_for(database, agent_id, epoch, organization_id, held)
+            .package_for_minor(
+                database,
+                agent_id,
+                epoch,
+                organization_id,
+                held,
+                negotiated_minor,
+            )
             .await
         {
             Ok(Some(package)) if package.revision != held => frames.push(ServerFrame {

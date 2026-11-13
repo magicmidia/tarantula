@@ -56,11 +56,16 @@ pub const KEY_ID_LEN: usize = 16;
 /// UUIDs e TODAS as secoes antigas cheias ao mesmo tempo o corpo pesa 4,84 MB de 5 MiB (5 242 880, fixo
 /// tambem no CHECK de `operation_packages`, migracao 0181: subi-lo exige migracao nova); os enderecos de
 /// gestao de 5 000 ativos somam ~85 KB, um escopo cheio (64 permitidos, 256 exclusoes) ~6,8 KB e uma
-/// referencia ~92 B. Os tetos abaixo cabem juntos nessa folga (~400 KB) com margem: 16 escopos e 1 500
-/// referencias de terminal (de ate 2 por ativo; acima disso o T7 deixa o excedente FORA do pacote e o
-/// terminal fica indisponivel para ele, nunca descarta o pacote inteiro).
+/// referencia ~92 B.
+///
+/// 05-T8 (TAG2): as referencias de leitura do terminal sao de ate 2 por ativo, entao o teto de ITENS e o das
+/// referencias de coleta (`MAX_CREDENTIAL_REFERENCES`, 5 000 ativos x 2). Um teto menor (1 500) recusava o pacote
+/// INTEIRO, coleta incluida, com uma configuracao normal (751 ativos x 2). O que ainda pode faltar e BYTES: com
+/// todas as outras secoes cheias a folga e ~400 KB (~4 000 referencias); o SERVER deixa o excedente de LEITURA fora
+/// do pacote, visivel e auditado (`terminal_withheld`), nunca descarta o pacote nem a coleta, e o terminal fica
+/// indisponivel so para esses ativos (falha fechada).
 pub const MAX_DISCOVERY_SCOPES: usize = 16;
-pub const MAX_TERMINAL_READ_CREDENTIALS: usize = 1_500;
+pub const MAX_TERMINAL_READ_CREDENTIALS: usize = MAX_CREDENTIAL_REFERENCES;
 
 const SIGNING_LABEL: &[u8] = b"tarantula/operation-package/signature/v1\0";
 
@@ -136,7 +141,15 @@ mod ceiling_tests {
 
     const UUID: &str = "0b0e7a52-6c1f-4d3e-9a47-2f8c5d1b7e90";
 
+    /// What fits with EVERY other section at its cap (measured 11/11/2026): the terminal references beyond it are
+    /// bounded by BYTES, and the SERVER leaves the excess out of the package (05-T8, TAG2).
+    const TERMINAL_ALWAYS_FITS: usize = 1_500;
+
     fn full_body(id: &str) -> OperationPackageBody {
+        full_body_with(id, TERMINAL_ALWAYS_FITS)
+    }
+
+    fn full_body_with(id: &str, terminal: usize) -> OperationPackageBody {
         OperationPackageBody {
             agent_instance_id: vec![7; AGENT_ID_LEN],
             organization_id: id.as_bytes().to_vec(),
@@ -216,7 +229,7 @@ mod ceiling_tests {
                     concurrency: 64,
                 })
                 .collect(),
-            terminal_read_credentials: (0..MAX_TERMINAL_READ_CREDENTIALS)
+            terminal_read_credentials: (0..terminal)
                 .map(|_| CredentialReference {
                     asset_id: id.to_owned(),
                     credential_id: id.to_owned(),
@@ -293,16 +306,27 @@ mod ceiling_tests {
     }
 
     #[test]
+    fn the_terminal_references_beyond_what_always_fits_are_bound_by_bytes_not_by_items() {
+        // 05-T8 (TAG2): the item ceiling of the terminal references is the one of the collection references (2 per asset
+        // of 5 000). With every OTHER section full, the references over `TERMINAL_ALWAYS_FITS` do not fit in bytes, which
+        // is why the SERVER leaves the excess of the terminal out (and never the package or the collection).
+        assert_eq!(MAX_TERMINAL_READ_CREDENTIALS, MAX_CREDENTIAL_REFERENCES);
+        let at_the_ceiling = full_body_with(UUID, MAX_TERMINAL_READ_CREDENTIALS);
+        assert_eq!(check_ond05_sections(&at_the_ceiling), Ok(()));
+        assert!(codec::encode_body(&at_the_ceiling).len() > MAX_BODY_BYTES);
+        // The control: the amount that always fits does.
+        assert!(codec::encode_body(&full_body(UUID)).len() < MAX_BODY_BYTES);
+    }
+
+    #[test]
     fn the_sections_of_ond05_are_accepted_at_their_caps_and_refused_above_without_cutting_anything()
     {
         // At the cap of every section (the body of the test above): accepted, and the check does not cut.
         let at_the_cap = full_body(UUID);
         assert_eq!(check_ond05_sections(&at_the_cap), Ok(()));
         assert_eq!(at_the_cap.discovery_scopes.len(), MAX_DISCOVERY_SCOPES);
-        assert_eq!(
-            at_the_cap.terminal_read_credentials.len(),
-            MAX_TERMINAL_READ_CREDENTIALS
-        );
+        let at_the_terminal_cap = full_body_with(UUID, MAX_TERMINAL_READ_CREDENTIALS);
+        assert_eq!(check_ond05_sections(&at_the_terminal_cap), Ok(()));
 
         let mut too_many_scopes = full_body(UUID);
         let extra = DiscoveryScopeEntry {
@@ -316,7 +340,7 @@ mod ceiling_tests {
             Err("discovery_scopes")
         );
 
-        let mut too_many_credentials = full_body(UUID);
+        let mut too_many_credentials = full_body_with(UUID, MAX_TERMINAL_READ_CREDENTIALS);
         too_many_credentials
             .terminal_read_credentials
             .push(CredentialReference::default());
