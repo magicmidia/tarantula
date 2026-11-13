@@ -522,7 +522,7 @@ async fn the_real_server_delivers_credentials_to_the_real_agent_in_every_mode() 
         None,
     )
     .unwrap();
-    let resolved = local_only.resolve(&cred, time).await.unwrap();
+    let resolved = local_only.resolve_revision(&cred, 1, time).await.unwrap();
     assert_eq!(
         (resolved.material.kind(), resolved.material.username()),
         ("ssh_password", Some("svc-tarantula"))
@@ -567,8 +567,19 @@ async fn the_real_server_delivers_credentials_to_the_real_agent_in_every_mode() 
         .await
         .unwrap();
     assert_eq!(reply, CredentialReply::Delivered { stored: true });
-    let rotated = local_only.resolve(&cred, time).await.unwrap();
+    let rotated = local_only.resolve_revision(&cred, 2, time).await.unwrap();
     assert_eq!(rotated.material.field("password"), Some("rotated-password"));
+    // The package decides the revision: an older or a newer reference than the copy is refused, never guessed.
+    for referenced in [1, 3] {
+        assert_eq!(
+            local_only
+                .resolve_revision(&cred, referenced, time)
+                .await
+                .err(),
+            Some(CredentialUnavailable::RevisionMismatch),
+            "revision {referenced}"
+        );
+    }
     assert_eq!(
         local
             .stored_version(&cred)
@@ -643,11 +654,14 @@ async fn the_real_server_delivers_credentials_to_the_real_agent_in_every_mode() 
     // 5. Expiry on the AGENT: long after the validity, the copy is not used and the reason is typed.
     let future = &at(trusted(valid_until + 10, valid_until + 10));
     assert_eq!(
-        local_only.resolve(&cred, future).await.err(),
+        local_only.resolve_revision(&cred, 2, future).await.err(),
         Some(CredentialUnavailable::Expired)
     );
     assert_eq!(
-        local_only.resolve(&cred, &no_time()).await.err(),
+        local_only
+            .resolve_revision(&cred, 2, &no_time())
+            .await
+            .err(),
         Some(CredentialUnavailable::TimeUnproven)
     );
 
@@ -683,7 +697,7 @@ async fn the_real_server_delivers_credentials_to_the_real_agent_in_every_mode() 
         Some(external(&fake, &token_file, &org_a)),
     )
     .unwrap();
-    let up = combined.resolve(&cred, time).await.unwrap();
+    let up = combined.resolve_revision(&cred, 2, time).await.unwrap();
     assert_eq!(
         (up.origin, up.material.field("password")),
         (CredentialOrigin::External, Some(SENTINEL))
@@ -693,7 +707,7 @@ async fn the_real_server_delivers_credentials_to_the_real_agent_in_every_mode() 
         "application/json",
         b"{}",
     )));
-    let down = combined.resolve(&cred, time).await.unwrap();
+    let down = combined.resolve_revision(&cred, 2, time).await.unwrap();
     assert_eq!(
         (down.origin, down.material.field("password")),
         (CredentialOrigin::Local, Some("rotated-password"))
@@ -704,7 +718,7 @@ async fn the_real_server_delivers_credentials_to_the_real_agent_in_every_mode() 
         b"{}",
     )));
     assert_eq!(
-        combined.resolve(&cred, time).await.err(),
+        combined.resolve_revision(&cred, 2, time).await.err(),
         Some(CredentialUnavailable::ExternalDenied),
         "a denial from the vault is not an outage"
     );
@@ -756,7 +770,11 @@ async fn the_real_server_delivers_credentials_to_the_real_agent_in_every_mode() 
     // 7. The SERVER goes away: the local copy keeps working (offline autonomy), a new request fails closed.
     server.shutdown().await;
     assert_eq!(
-        local_only.resolve(&cred, time).await.unwrap().origin,
+        local_only
+            .resolve_revision(&cred, 2, time)
+            .await
+            .unwrap()
+            .origin,
         CredentialOrigin::Local
     );
     let local = local_only.local().unwrap();
@@ -841,7 +859,7 @@ async fn the_real_server_delivers_credentials_to_the_real_agent_in_every_mode() 
     assert!(apply_refusal(local, &cred, &reply).await.unwrap());
     assert_eq!(
         local_only
-            .resolve(&cred, &at(trusted(now(), now())))
+            .resolve_revision(&cred, 2, &at(trusted(now(), now())))
             .await
             .err(),
         Some(CredentialUnavailable::NotFound)

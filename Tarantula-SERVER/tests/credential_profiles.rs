@@ -520,6 +520,70 @@ async fn fi4_the_routine_that_hands_over_the_sealed_secret_is_for_the_administra
         ask(&s.other_admin, &s.other_org, &s.other_org).await,
         Ok(vec![])
     );
+    // No user in the context (the same organization, but nobody behind it): refused, not "empty".
+    let nobody = Person {
+        id: String::new(),
+        ..s.admin.clone()
+    };
+    assert_eq!(
+        ask(&nobody, &s.org, &s.org).await,
+        Err(Some("42501".to_owned()))
+    );
+    // A deleted profile hands over nothing. The handler also drops the secret row, so the profile is marked deleted
+    // here with the secret row left in place: the routine's own filter is then the only thing in the way. The control
+    // is the same profile while alive.
+    let gone = s
+        .make(password_credential(&unique("sealed-gone"), "pw-gone-1"))
+        .await;
+    let gone_pair = s.stored(&gone).await;
+    let ask_for = |credential: &str| {
+        let (credential, env, admin, org) = (
+            credential.to_owned(),
+            &s.env,
+            s.admin.clone(),
+            s.org.clone(),
+        );
+        async move {
+            let mut tx = env.runtime_tx(&admin, false, &org).await;
+            sqlx::query_as::<_, (Vec<u8>, Vec<u8>)>(
+                "SELECT r_nonce,r_ciphertext FROM tarantula.credential_secret_sealed($1,$2)",
+            )
+            .bind(&org)
+            .bind(&credential)
+            .fetch_all(&mut *tx)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(ask_for(&gone).await, vec![gone_pair.clone()]);
+    let mut owner = s.env.owner().await;
+    sqlx::query(
+        "UPDATE tarantula.credential_profiles SET deleted_at=clock_timestamp() WHERE id=$1",
+    )
+    .bind(&gone)
+    .execute(&mut *owner)
+    .await
+    .unwrap();
+    owner.commit().await.unwrap();
+    assert_eq!(
+        s.stored(&gone).await,
+        gone_pair,
+        "the secret row is still there"
+    );
+    assert_eq!(ask_for(&gone).await, Vec::<(Vec<u8>, Vec<u8>)>::new());
+    // A suspended organization has no administrator for the routine: refused, even for its own administrator. (The
+    // organization of this scene belongs to this test alone.)
+    let mut owner = s.env.owner().await;
+    sqlx::query("UPDATE tarantula.organizations SET status='suspended' WHERE id=$1")
+        .bind(&s.org)
+        .execute(&mut *owner)
+        .await
+        .unwrap();
+    owner.commit().await.unwrap();
+    assert_eq!(
+        ask(&s.admin, &s.org, &s.org).await,
+        Err(Some("42501".to_owned()))
+    );
 }
 
 #[tokio::test]

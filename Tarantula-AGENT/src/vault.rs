@@ -832,7 +832,8 @@ impl CredentialSource {
     }
 
     /// A credencial pronta para uso, ou o motivo de nao poder ser usada agora. Vencida nunca sai. Aceita a copia local
-    /// de QUALQUER revisao: quem tem a referencia do pacote (coleta, terminal) usa `resolve_revision`.
+    /// de QUALQUER revisao: SO para os testes do cofre (`tests/vault*.rs`, que nao tem pacote); quem tem a referencia do
+    /// pacote (coleta, terminal, descoberta) usa `resolve_revision`, e nenhum caminho de producao chama esta.
     pub async fn resolve(
         &self,
         credential_id: &str,
