@@ -1093,18 +1093,18 @@
   "exemptions": {
     "E-TUI-1": {
       "text": "Operacao que entrega arquivo: a TUI mostra a mesma informacao pela leitura paginada e a CLI grava o arquivo (PROVISORIO, Pergunta 4).",
-      "decision": "CONTRATO-CLI Pergunta 4",
-      "approved_by": "pendente (recomendacao adotada como provisoria)"
+      "decision": "DEC-132",
+      "approved_by": "Responsavel, 12/11/2026"
     },
     "E-CLI-1": {
       "text": "connectTerminalWebSocket e o upgrade WebSocket do terminal interativo: nao e uma chamada REST de pedido e resposta e a CLI nao abre terminal. A CLI cria, lista, le e fecha sessoes (terminal sessions ...) e baixa a gravacao; o terminal remoto e so pela WEB na v1.",
-      "decision": "Gerente, 12/11/2026 (OND-06 T5, mensagem de coordenacao)",
-      "approved_by": "Gerente; confirmacao do responsavel pendente"
+      "decision": "DEC-132",
+      "approved_by": "Responsavel, 12/11/2026"
     },
     "E-TUI-2": {
       "text": "Terminal INTERATIVO (createTerminalSession, que so serve para abri-lo, e connectTerminalWebSocket): o terminal remoto e so pela WEB na v1. A TUI cobre a administracao do terminal: configuracoes, credenciais de leitura por ativo, lista, leitura e encerramento de sessoes; a gravacao (arquivo) segue E-TUI-1.",
-      "decision": "Gerente, 12/11/2026 (OND-06 T5, mensagem de coordenacao)",
-      "approved_by": "Gerente; confirmacao do responsavel pendente"
+      "decision": "DEC-132",
+      "approved_by": "Responsavel, 12/11/2026"
     }
   },
   "pending": []
