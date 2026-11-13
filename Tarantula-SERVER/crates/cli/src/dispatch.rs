@@ -87,6 +87,12 @@ static OPS: &[(&str, Op)] = &[
     ("changeInstanceSettings", |c, a| {
         Box::pin(async move { ver(c.change_instance_settings(a.rev()?, &a.body()?).await?) })
     }),
+    ("getMaintenance", |c, a| {
+        Box::pin(async move { ver(c.get_maintenance().await?) })
+    }),
+    ("changeMaintenance", |c, a| {
+        Box::pin(async move { ver(c.change_maintenance(a.rev()?, &a.body()?).await?) })
+    }),
     ("getPasswordCheckSettings", |c, a| {
         Box::pin(async move { ver(c.get_password_check_settings().await?) })
     }),

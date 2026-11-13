@@ -241,6 +241,22 @@ impl agent_session_server::AgentSession for AgentSessionService {
             None => PACKAGE_MIN_MINOR - 1,
         };
         let negotiated_minor = hello.protocol_minor.min(supported_minor);
+        // 07-T6: the minimum AGENT version is a floor on the minor ALREADY negotiated (no new header). A 1.0 client does
+        // not know typed frames, so it gets the plain gRPC error; any other gets the typed, final `PROTOCOL_VERSION`.
+        if crate::maintenance::Maintenance::installation().agent_below_floor(negotiated_minor) {
+            if negotiated_minor == 0 {
+                return Err(Status::failed_precondition(
+                    "agent protocol version is below the minimum of this SERVER",
+                ));
+            }
+            return Ok(Response::new(Box::pin(tokio_stream::iter([Ok(
+                rejected_event(
+                    SessionErrorCode::SessionErrorProtocolVersion,
+                    false,
+                    "this SERVER requires a newer AGENT version",
+                ),
+            )]))));
+        }
         let session = match self.open_session(&certificate_hash, &mut hello).await {
             Ok(session) => session,
             Err(OpenFailure::Status(status)) => return Err(status),

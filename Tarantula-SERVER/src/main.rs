@@ -28,6 +28,8 @@ async fn run() -> Result<(), Box<dyn Error>> {
             let args: Vec<String> = env::args().skip(2).collect();
             if args.is_empty() {
                 migrate().await
+            } else if args.first().map(String::as_str) == Some("plan") {
+                process::exit(tarantula_server::maintenance::run_plan(&MIGRATOR, &args[1..]).await)
             } else {
                 process::exit(tarantula_server::doctor::run("migrate", &args, &MIGRATOR).await)
             }
@@ -84,6 +86,11 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     // Configuration errors (e.g. both PKI modes) fail before any connection is opened.
     let agent_tls = tarantula_server::pki::config::resolve_agent_tls(|name| env::var(name).ok())?;
     let database = runtime_database().await?;
+    // 07-T6: the maintenance mode and the minimum AGENT version survive a restart in the middle of an upgrade. Without
+    // reading them the SERVER does not start (never "no maintenance" for not having been able to tell).
+    tarantula_server::maintenance::load(&database)
+        .await
+        .map_err(|_| "the maintenance state could not be read (is the database migrated?)")?;
     let totp_key = tarantula_server::bootstrap::load_encryption_key()?;
     let bind: SocketAddr = env::var("TARANTULA_SERVER_BIND")
         .unwrap_or_else(|_| "127.0.0.1:8080".to_owned())
@@ -102,6 +109,15 @@ async fn serve() -> Result<(), Box<dyn Error>> {
         "TARANTULA_RECORDING_KEY must be 64 hexadecimal characters (and not all zeros), or be absent to keep the recording off"
     })?;
 
+    // `/metrics` (07-T7): its own loopback listener and token, apart from the public API. Both variables or none; a
+    // wrong pair stops the start (fail closed), and the bind comes before the service accepts anything.
+    let metrics_config =
+        tarantula_server::metrics::MetricsConfig::from_lookup(|name| env::var(name).ok())?;
+    let metrics_listener = match &metrics_config {
+        Some(config) => Some(TcpListener::bind(config.bind).await?),
+        None => None,
+    };
+    let observability = std::sync::Arc::new(tarantula_server::metrics::Observability::stderr());
     let listener = TcpListener::bind(bind).await?;
     let pki_mode = agent_tls
         .as_ref()
@@ -113,8 +129,9 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     // `with_write_signer` (without it `POST .../terminal-sessions` answers 503 `terminal_unavailable`, no row and no ticket),
     // `changes::Writable` (nothing is writable) and `connect_info` (M-3: only the global cap of 64 unauthenticated
     // WebSockets). The WebSocket routes stay behind the feature `terminal-ws` (axum `ws`: P-01 pending approval).
-    let mut http_state =
-        AppState::with_totp_key(database.clone(), totp_key).with_terminal(terminal);
+    let mut http_state = AppState::with_totp_key(database.clone(), totp_key)
+        .with_terminal(terminal)
+        .with_observability(std::sync::Arc::clone(&observability));
     if let Some(key) = credential_key {
         let others = [
             Some(totp_key),
@@ -218,7 +235,7 @@ async fn serve() -> Result<(), Box<dyn Error>> {
         ),
     };
     let mut http_state = http_state
-        .with_messaging(messaging_health)
+        .with_messaging(messaging_health.clone())
         .with_pki_mode(pki_mode)
         .with_password_blocklist(
             tarantula_server::blocked_passwords::SignedPasswordBlocklist::from_env().map_err(
@@ -445,6 +462,20 @@ async fn serve() -> Result<(), Box<dyn Error>> {
             .await
             .map_err(|error| error.to_string())
     });
+    if let (Some(config), Some(metrics_listener)) = (metrics_config, metrics_listener) {
+        let router = tarantula_server::metrics::scrape_router(
+            config.auth,
+            std::sync::Arc::clone(&observability),
+            messaging_health,
+        );
+        let metrics_shutdown = shutdown_tx.subscribe();
+        tasks.spawn(async move {
+            axum::serve(metrics_listener, router)
+                .with_graceful_shutdown(wait_for_shutdown(metrics_shutdown))
+                .await
+                .map_err(|error| error.to_string())
+        });
+    }
     // Backend of the configuration artifacts, shared by the retention scheduler and the policy
     // evaluation (04-T3); both exist only when the AGENT channel (and so the artifact key) is set up.
     let evaluation_backend = retention

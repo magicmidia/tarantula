@@ -951,6 +951,30 @@ pub struct InstanceSettings {
     pub updated_by: Option<String>,
 }
 
+/// OpenAPI `MaintenanceState`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct MaintenanceState {
+    pub enabled: bool,
+    pub retry_after_seconds: i64,
+    pub min_agent_protocol_minor: i64,
+    pub server_protocol_minor: i64,
+    pub revision: i64,
+    pub updated_at_unix_seconds: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_by: Option<String>,
+}
+
+/// OpenAPI `MaintenancePatch`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize, Default)]
+pub struct MaintenancePatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enabled: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retry_after_seconds: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_agent_protocol_minor: Option<i64>,
+}
+
 /// OpenAPI `PasswordCheckSettings`.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct PasswordCheckSettings {

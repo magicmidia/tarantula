@@ -154,6 +154,11 @@ fn code_routes() -> (Operations, Operations, Vec<String>) {
     rust_sources(&root().join("src"), &mut files);
     for path in files {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if name == "metrics.rs" {
+            // `GET /metrics` (07-T7) pertence a OUTRO listener (loopback, token proprio): nao faz parte da API
+            // administrativa e nao entra na OpenAPI; `tests/metrics.rs` prova que o roteador publico nao o serve.
+            continue;
+        }
         if name == "agent_enroll_http.rs" {
             // `POST /agent/v1/enroll` (02-T9) pertence a OUTRO listener (HTTPS proprio, sem sessao
             // de usuario), nao ao roteador administrativo; o contrato dele esta em

@@ -17,6 +17,11 @@ pub static FORMS: &[(&str, &[F])] = &[
         F { name: "locale", kind: K::Enum(&["pt-BR"]), required: false, nullable: false },
         F { name: "clear_fields", kind: K::Json, required: false, nullable: false },
     ]),
+    ("changeMaintenance", &[
+        F { name: "enabled", kind: K::Bool, required: false, nullable: false },
+        F { name: "retry_after_seconds", kind: K::Int, required: false, nullable: false },
+        F { name: "min_agent_protocol_minor", kind: K::Int, required: false, nullable: false },
+    ]),
     ("changeOrganizationPasswordCheck", &[
         F { name: "enabled", kind: K::Bool, required: true, nullable: false },
     ]),

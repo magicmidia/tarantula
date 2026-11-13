@@ -245,6 +245,30 @@ pub static CHANGE_INSTANCE_SETTINGS: Operation = Operation {
     service_access: "denied",
 };
 
+pub static GET_MAINTENANCE: Operation = Operation {
+    id: "getMaintenance",
+    method: "GET",
+    path: "/maintenance",
+    idempotency_key: false,
+    if_match: false,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "denied",
+};
+
+pub static CHANGE_MAINTENANCE: Operation = Operation {
+    id: "changeMaintenance",
+    method: "PATCH",
+    path: "/maintenance",
+    idempotency_key: true,
+    if_match: true,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "denied",
+};
+
 pub static GET_PASSWORD_CHECK_SETTINGS: Operation = Operation {
     id: "getPasswordCheckSettings",
     method: "GET",
@@ -3243,6 +3267,8 @@ pub static OPERATIONS: &[&Operation] = &[
     &GET_ROLE_CATALOG,
     &GET_INSTANCE_SETTINGS,
     &CHANGE_INSTANCE_SETTINGS,
+    &GET_MAINTENANCE,
+    &CHANGE_MAINTENANCE,
     &GET_PASSWORD_CHECK_SETTINGS,
     &CHANGE_PASSWORD_CHECK_SETTINGS,
     &GET_ORGANIZATION_PASSWORD_CHECK,

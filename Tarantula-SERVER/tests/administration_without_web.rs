@@ -649,6 +649,10 @@ const NOT_SAMPLED: &[(&str, &str)] = &[
         "instance",
         "global singleton, proven by tests/instance_settings.rs",
     ),
+    (
+        "maintenance",
+        "global singleton whose switch closes every write of the router of the process (it would stop the rest of this suite): proven by tests/maintenance.rs",
+    ),
     ("compliance", "reads derived from evaluation"),
     ("diff", "read-only operations: no mutation to prove here"),
     ("models", "reads of the published models"),
