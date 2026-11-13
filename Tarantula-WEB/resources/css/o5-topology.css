@@ -124,3 +124,7 @@
 .topo-result { display: flex; flex-direction: column; gap: 8px; font-size: 12px; }
 .topo-refused { margin: 0; padding-left: 18px; }
 .topo-link-card { gap: 10px; }
+
+/* Dado vindo de equipamento (hostname, banner, sysDescr, chassi, porta, evidência): isolado do texto ao redor e sempre da esquerda para a direita, para um
+   caractere de controle bidirecional no dado não reordenar o que está em volta (05-T9/05-T6, revisão do Sênior B7). */
+.o5-data { direction: ltr; unicode-bidi: isolate; }

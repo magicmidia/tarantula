@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
-import { TAB_STOPS_UP_TO, fitView, panBy, pillWidth, showLabels, zoomAt, type ViewBox } from '../../lib/topology/detail';
+import { TAB_STOPS_UP_TO, fitView, nextFit, panBy, pillWidth, showLabels, uniqueById, zoomAt, type ViewBox } from '../../lib/topology/detail';
 import type { Pos } from '../../lib/topology/layoutHierarchical';
 import { groupByStyle, type TopoLink } from '../../lib/topology/model';
 
@@ -10,6 +10,8 @@ import { groupByStyle, type TopoLink } from '../../lib/topology/model';
 export type GNode = { id: string; label: string; kind: 'asset' | 'neighbor' | 'cluster'; sub?: string };
 const props = defineProps<{
   nodes: GNode[]; links: TopoLink[]; positions: Map<string, Pos>; selectedNode: string | null; selectedLink: string | null; matches: Set<string>; busy?: boolean; countText: string;
+  /** Muda numa ação explícita que troca o grafo (modo, site, foco, profundidade): é o único gatilho de reenquadramento além do primeiro layout. */
+  fitKey?: string;
 }>();
 const emit = defineEmits<{ 'select-node': [id: string]; 'select-link': [id: string]; clear: [] }>();
 
@@ -19,19 +21,31 @@ const view = ref<ViewBox>({ x: 400, y: 260, k: 1 });
 const labels = computed(() => showLabels(props.nodes.length, view.value.k));
 const tabbable = computed(() => props.nodes.length <= TAB_STOPS_UP_TO);
 
-function fit() { view.value = fitView(props.positions.values(), size.value.w, size.value.h); }
+// Enquadrar com o contêiner escondido (layout ainda sendo calculado) usaria o tamanho padrão: o primeiro tamanho real refaz o enquadramento.
+let measured = false;
+let fittedUnmeasured = false;
+function fit() { fittedUnmeasured = !measured; view.value = fitView(props.positions.values(), size.value.w, size.value.h); }
 let observer: ResizeObserver | null = null;
 onMounted(() => {
   const el = box.value;
   if (!el) return;
-  const measure = () => { size.value = { w: el.clientWidth || 800, h: el.clientHeight || 520 }; };
+  const measure = () => { measured = el.clientWidth > 0 && el.clientHeight > 0; size.value = { w: el.clientWidth || 800, h: el.clientHeight || 520 }; };
   measure();
-  fit();
-  if (typeof ResizeObserver !== 'undefined') { observer = new ResizeObserver(() => { measure(); }); observer.observe(el); }
+  if (props.positions.size > 0) { fit(); wantFit = false; }
+  if (typeof ResizeObserver !== 'undefined') {
+    observer = new ResizeObserver(() => { const was = measured; measure(); if (!was && measured && fittedUnmeasured) fit(); });
+    observer.observe(el);
+  }
 });
 onBeforeUnmount(() => observer?.disconnect());
-// Um layout novo (outro modo, outro grafo, filtro) reenquadra; selecionar não mexe na vista.
-watch(() => props.positions, fit);
+// Reenquadra só no primeiro layout e depois de uma ação explícita (`fitKey`); a atualização periódica (30 s) traz posições novas e NÃO mexe na
+// vista (B7). Selecionar também não. "Ajustar" e a tecla 0 reenquadram quando o usuário quiser.
+let wantFit = true;
+watch([() => props.fitKey, () => props.positions], ([key, positions], [oldKey, oldPositions]) => {
+  const next = nextFit(wantFit, key !== oldKey, positions !== oldPositions, positions.size);
+  wantFit = next.wantFit;
+  if (next.fit) fit();
+});
 
 const at = (id: string): Pos => props.positions.get(id) ?? { x: 0, y: 0 };
 const adjacent = computed(() => {
@@ -48,7 +62,7 @@ const groups = computed(() => [...groupByStyle(props.links).values()].map((g) =>
   d: g.links.filter((l) => props.positions.has(l.a.node_id) && props.positions.has(l.b.node_id)).map((l) => `M${at(l.a.node_id).x.toFixed(1)} ${at(l.a.node_id).y.toFixed(1)}L${at(l.b.node_id).x.toFixed(1)} ${at(l.b.node_id).y.toFixed(1)}`).join(''),
 })));
 const hot = computed(() => props.links.filter((l) => props.selectedNode !== null && (l.a.node_id === props.selectedNode || l.b.node_id === props.selectedNode) && props.positions.has(l.a.node_id) && props.positions.has(l.b.node_id)));
-const placed = computed(() => props.nodes.filter((n) => props.positions.has(n.id)).map((n) => {
+const placed = computed(() => uniqueById(props.nodes).filter((n) => props.positions.has(n.id)).map((n) => {
   const p = at(n.id);
   const w = pillWidth(n.label, labels.value || n.id === props.selectedNode);
   return { ...n, x: p.x, y: p.y, w, showLabel: labels.value || n.id === props.selectedNode, dim: props.selectedNode !== null && n.id !== props.selectedNode && !adjacent.value.has(n.id) };
@@ -106,8 +120,8 @@ const KIND_TEXT: Record<string, string> = { asset: 'equipamento gerenciado', nei
           <template v-for="l in hot" :key="l.id">
             <line class="topo-link-hot" :x1="at(l.a.node_id).x" :y1="at(l.a.node_id).y" :x2="at(l.b.node_id).x" :y2="at(l.b.node_id).y" :stroke-width="l.id === selectedLink ? 4 : 3" :stroke-dasharray="l.source === 'manual' ? '10 6' : l.stale ? '1.5 5' : undefined" />
             <line class="topo-hit" :x1="at(l.a.node_id).x" :y1="at(l.a.node_id).y" :x2="at(l.b.node_id).x" :y2="at(l.b.node_id).y" stroke="transparent" stroke-width="14" @click.stop="emit('select-link', l.id)"><title>{{ l.a.port }} ↔ {{ l.b.port }}</title></line>
-            <text class="topo-port" :x="at(l.a.node_id).x + (at(l.b.node_id).x - at(l.a.node_id).x) * 0.22" :y="at(l.a.node_id).y + (at(l.b.node_id).y - at(l.a.node_id).y) * 0.22" text-anchor="middle" dominant-baseline="middle">{{ l.a.port }}</text>
-            <text class="topo-port" :x="at(l.a.node_id).x + (at(l.b.node_id).x - at(l.a.node_id).x) * 0.78" :y="at(l.a.node_id).y + (at(l.b.node_id).y - at(l.a.node_id).y) * 0.78" text-anchor="middle" dominant-baseline="middle">{{ l.b.port }}</text>
+            <text class="topo-port o5-data" :x="at(l.a.node_id).x + (at(l.b.node_id).x - at(l.a.node_id).x) * 0.22" :y="at(l.a.node_id).y + (at(l.b.node_id).y - at(l.a.node_id).y) * 0.22" text-anchor="middle" dominant-baseline="middle">{{ l.a.port }}</text>
+            <text class="topo-port o5-data" :x="at(l.a.node_id).x + (at(l.b.node_id).x - at(l.a.node_id).x) * 0.78" :y="at(l.a.node_id).y + (at(l.b.node_id).y - at(l.a.node_id).y) * 0.78" text-anchor="middle" dominant-baseline="middle">{{ l.b.port }}</text>
           </template>
         </g>
         <g v-for="n in placed" :key="n.id" class="topo-node" :class="{ 'is-selected': n.id === selectedNode, 'is-match': matches.has(n.id), 'is-dim': n.dim }" :data-kind="n.kind" :transform="`translate(${n.x} ${n.y})`"
@@ -117,7 +131,7 @@ const KIND_TEXT: Record<string, string> = { asset: 'equipamento gerenciado', nei
           <rect class="topo-pill" :x="-n.w / 2" y="-18" :width="n.w" height="36" rx="18" />
           <circle class="topo-icon-bg" :cx="-n.w / 2 + 18" cy="0" r="12" />
           <path class="topo-icon" :d="ICON[n.kind]" :transform="`translate(${-n.w / 2 + 11.5} -6.5) scale(.54)`" fill="none" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" />
-          <text v-if="n.showLabel" class="topo-label" :x="-n.w / 2 + 36" y="0" dominant-baseline="central">{{ n.label.length > 16 ? `${n.label.slice(0, 15)}…` : n.label }}</text>
+          <text v-if="n.showLabel" class="topo-label o5-data" :x="-n.w / 2 + 36" y="0" dominant-baseline="central">{{ n.label.length > 16 ? `${n.label.slice(0, 15)}…` : n.label }}</text>
         </g>
       </g>
     </svg>
