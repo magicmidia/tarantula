@@ -4,7 +4,6 @@
 
 use ratatui_core::{
     layout::{Constraint, Layout, Position, Rect},
-    style::Style,
     symbols::border,
     terminal::Frame,
     text::{Line, Span},
@@ -739,6 +738,3 @@ pub fn rows_of(buffer: &ratatui_core::buffer::Buffer) -> Vec<String> {
         })
         .collect()
 }
-
-#[allow(dead_code)]
-const fn _style_check(_: Style) {}
