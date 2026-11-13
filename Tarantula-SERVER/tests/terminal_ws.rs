@@ -1,8 +1,9 @@
 //! 05-T7: o que se decide ANTES do aperto do WebSocket (S7-2, S7-21): o `Origin` comparado como URL contra a URL publica da
 //! instalacao, o subprotocolo e a versao, e o teto de conexoes que ainda nao se autenticaram (64 no total, 8 por endereco).
-//! A rota existe sempre; sem o transporte (a feature `terminal-ws` esta desligada: a crate `tungstenite` nao esta no
-//! lockfile) ela responde `503 terminal_transport_unavailable` DEPOIS do portao: por isso "passou o portao" nestes testes e
-//! esse `503`, e cada recusa tem o seu controle positivo. A URL publica e um singleton do banco: tudo corre num so teste.
+//! O roteador e chamado direto (`oneshot`, sem conexao HTTP real): depois do portao a biblioteca de WebSocket recusa o
+//! que nao pode ser promovido (`426 Upgrade Required`), por isso "passou o portao" nestes testes e esse `426`, e cada recusa
+//! tem o seu controle positivo. O aperto de verdade, no arame, esta em `terminal_ws_e2e.rs`. A URL publica e um singleton
+//! do banco: tudo corre num so teste.
 
 mod collection_support;
 mod common;
@@ -67,6 +68,8 @@ fn handshake(
     let mut headers = vec![
         ("Connection", "Upgrade".to_owned()),
         ("Upgrade", "websocket".to_owned()),
+        // O que a biblioteca exige para promover a conexao (so depois do portao).
+        ("Sec-WebSocket-Key", "dGhlIHNhbXBsZSBub25jZQ==".to_owned()),
     ];
     if let Some(origin) = origin {
         headers.push(("Origin", origin.to_owned()));
@@ -109,10 +112,7 @@ async fn the_gate_before_the_handshake_checks_the_origin_as_a_url_the_subprotoco
         terminal_support::terminal_state(terminal_support::fast(), false),
     );
     let good = |origin: &str| handshake(Some(origin), Some("tarantula.terminal.v1"), Some("13"));
-    let passed = |outcome: &(StatusCode, Value)| {
-        outcome.0 == StatusCode::SERVICE_UNAVAILABLE
-            && outcome.1["code"] == "terminal_transport_unavailable"
-    };
+    let passed = |outcome: &(StatusCode, Value)| outcome.0 == StatusCode::UPGRADE_REQUIRED;
 
     // No public URL configured: refused, whatever the Origin is (fail closed).
     set_public_url(&env, &admin.token, None).await;

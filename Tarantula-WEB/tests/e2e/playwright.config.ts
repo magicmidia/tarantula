@@ -10,6 +10,9 @@ import { defineConfig } from '@playwright/test';
 // Navegador: Microsoft Edge já instalado (channel 'msedge'); nenhum navegador é baixado.
 export const WEB_PORT = Number(process.env.E2E_WEB_PORT ?? 18310);
 export const SERVER_PORT = Number(process.env.E2E_SERVER_PORT ?? 18311);
+// Proxy reverso de mesma origem do terminal (07-T17): `/api/v1/terminal/ws` vai ao SERVER falso, o resto à WEB. Só o `terminal.spec.ts` o usa.
+export const PROXY_PORT = Number(process.env.E2E_PROXY_PORT ?? 18312);
+export const PROXY_URL = process.env.E2E_PROXY_URL ?? `http://127.0.0.1:${PROXY_PORT}`;
 export const EXTERNAL = Boolean(process.env.E2E_BASE_URL);
 export const BASE_URL = process.env.E2E_BASE_URL ?? `http://127.0.0.1:${WEB_PORT}`;
 const TMP = path.join(os.tmpdir(), 'tarantula-e2e');
@@ -18,7 +21,7 @@ export const STATE_LEITOR = process.env.E2E_STATE_LEITOR ?? path.join(TMP, 'stat
 
 export default defineConfig({
   testDir: '.',
-  testMatch: ['no-placeholders.spec.ts', 'a11y-*.spec.ts', 'busca-global.spec.ts'],
+  testMatch: ['no-placeholders.spec.ts', 'a11y-*.spec.ts', 'busca-global.spec.ts', 'terminal.spec.ts'],
   outputDir: path.join(TMP, 'results'),
   globalSetup: EXTERNAL ? undefined : './global-setup.ts',
   workers: 1,
@@ -55,5 +58,7 @@ export default defineConfig({
         SESSION_DRIVER: 'file', CACHE_STORE: 'file', LOGIN_THROTTLE_PER_USER: '1000', LOGIN_THROTTLE_PER_IP: '1000',
       },
     },
+    // 07-T17: a mesma origem que o navegador vê em produção (TLS à frente, nginx na WEB e no SERVER): WebSocket ao SERVER, o resto à WEB.
+    { command: 'node tests/e2e/support/reverse-proxy.mjs', url: `${PROXY_URL}/login`, reuseExistingServer: false, timeout: 30_000, cwd: '../..' },
   ],
 });

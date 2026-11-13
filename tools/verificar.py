@@ -181,10 +181,10 @@ SERVER_MODULE_SUITES = {
     "port_checks_api": ["port_checks", "service_access_contract", "authorization_matrix"],
     "topology": ["topology", "dispatch", "authorization_matrix"],
     "topology_api": ["topology", "service_access_contract", "authorization_matrix"],
-    "terminal": ["terminal", "terminal_relay", "terminal_recording", "terminal_ws", "terminal_package", "authorization_matrix"],
+    "terminal": ["terminal", "terminal_relay", "terminal_recording", "terminal_ws", "terminal_ws_e2e", "terminal_package", "authorization_matrix"],
     "terminal_api": ["terminal", "terminal_relay", "service_access_contract", "authorization_matrix"],
     "terminal_recording": ["terminal_recording", "terminal"],
-    "terminal_ws": ["terminal_ws", "terminal_relay"],
+    "terminal_ws": ["terminal_ws", "terminal_ws_e2e", "terminal_relay"],
 }
 AGENT_E2E = ["artifacts_e2e", "credential_delivery_e2e", "enroll_e2e", "jobs_e2e", "lifecycle_e2e", "managed_pki_e2e",
              "package_e2e", "schedule_e2e", "server_mtls_e2e"]
