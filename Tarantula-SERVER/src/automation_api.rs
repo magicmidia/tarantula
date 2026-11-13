@@ -176,7 +176,10 @@ struct SettingsInput {
 /// cancellation of 04-T5 (the same proof of "nothing was written"), in the name of whoever acts. Returns how many.
 /// `renewed_as` limits it to what a renewal (that revision of the authorization) no longer covers: the asset left the
 /// scope, or the change carries another action or other parameters than the ones the renewal authorized; what the new
-/// revision still covers stays (DEC-071).
+/// revision still covers stays (DEC-071). The test is the one `automation_authorization_check` applies at the accept:
+/// scope, action and parameters, an asset in service, and `allow_offline` for a change accepted offline (a renewal that
+/// drops offline cancels what was accepted offline and no AGENT holds; what the AGENT already received is limited only
+/// by the validity, DEC-020).
 async fn cancel_pending(
     transaction: &mut Transaction<'static, Postgres>,
     organization_id: &str,
@@ -185,7 +188,7 @@ async fn cancel_pending(
     renewed_as: Option<i64>,
 ) -> Result<i64, Problem> {
     let ids: Vec<String> = sqlx::query_scalar(
-        "SELECT c.id FROM tarantula.changes c WHERE c.organization_id=$1 AND c.origin='automatic' AND c.state IN ('requested','authorized','prepared') AND ($2::text IS NULL OR c.automation_authorization_id=$2) AND ($3::bigint IS NULL OR NOT EXISTS (SELECT 1 FROM tarantula.automation_authorization_revisions r JOIN tarantula.assets a ON a.organization_id=r.organization_id AND a.id=c.asset_id AND a.deleted_at IS NULL JOIN tarantula.change_steps_def s ON s.organization_id=c.organization_id AND s.change_id=c.id WHERE r.authorization_id=$2 AND r.revision=$3 AND r.state='active' AND s.policy_id=r.policy_id AND s.rule_id=r.rule_id AND tarantula.automation_remediation_hash(s.action,s.params)=r.remediation_sha256 AND (r.scope_kind='organization' OR (r.scope_kind='site' AND r.scope_site_id=a.site_id) OR (r.scope_kind='tag' AND a.tags ? r.scope_tag) OR (r.scope_kind='asset' AND r.scope_asset_id=a.id)))) ORDER BY c.id",
+        "SELECT c.id FROM tarantula.changes c WHERE c.organization_id=$1 AND c.origin='automatic' AND c.state IN ('requested','authorized','prepared') AND ($2::text IS NULL OR c.automation_authorization_id=$2) AND ($3::bigint IS NULL OR NOT EXISTS (SELECT 1 FROM tarantula.automation_authorization_revisions r JOIN tarantula.assets a ON a.organization_id=r.organization_id AND a.id=c.asset_id AND a.deleted_at IS NULL AND a.status<>'decommissioned' JOIN tarantula.change_steps_def s ON s.organization_id=c.organization_id AND s.change_id=c.id WHERE r.authorization_id=$2 AND r.revision=$3 AND r.state='active' AND (NOT c.offline_ok OR r.allow_offline) AND s.policy_id=r.policy_id AND s.rule_id=r.rule_id AND tarantula.automation_remediation_hash(s.action,s.params)=r.remediation_sha256 AND (r.scope_kind='organization' OR (r.scope_kind='site' AND r.scope_site_id=a.site_id) OR (r.scope_kind='tag' AND a.tags ? r.scope_tag) OR (r.scope_kind='asset' AND r.scope_asset_id=a.id)))) ORDER BY c.id",
     )
     .bind(organization_id)
     .bind(authorization_id)

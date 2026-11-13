@@ -1697,6 +1697,22 @@ impl Auto {
         body
     }
 
+    /// A renewal that keeps (`true`) or drops (`false`) the permission to write offline.
+    async fn renew_offline(&self, id: &str, policy: &str, scope: Value, offline: bool) -> Value {
+        let version = self.revision(id).await;
+        let (status, _, body) = self
+            .http(
+                self.admin(),
+                "PUT",
+                &format!("/automation-authorizations/{id}"),
+                &[("If-Match", &version)],
+                json!({"policy_id": policy, "rule_id": "ntp9", "scope": scope, "allow_offline": offline, "valid_for_seconds": 3600}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    }
+
     /// The parameter `server` of the only step of a change.
     async fn server_of(&self, change: &str) -> String {
         sqlx::query_scalar(
@@ -1942,6 +1958,84 @@ async fn a_renewal_cancels_what_it_no_longer_covers_and_keeps_what_it_covers() {
 }
 
 #[tokio::test]
+async fn a_renewal_that_drops_offline_cancels_the_offline_changes_and_keeps_the_online_ones() {
+    let Some(a) = auto().await else { return };
+    a.enable().await;
+    // The organization writes offline: the first change is accepted OFFLINE under an authorization that allows it.
+    let mut tx = a.w.lab.env.owner().await;
+    sqlx::query("INSERT INTO tarantula.write_policy(organization_id,offline_write_enabled) VALUES ($1,true)")
+        .bind(a.org())
+        .execute(&mut *tx)
+        .await
+        .expect("policy");
+    tx.commit().await.expect("commit");
+    let (offline_asset, policy) = a.violating("fix_automatically").await;
+    let (status, body) = a
+        .authorize_as(a.admin(), &policy, organization_scope(), true, 3600)
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+    let id = body["id"].as_str().expect("id").to_owned();
+    assert_eq!(a.tick().await.applied, 1);
+    let offline = a.changes_of(&offline_asset).await[0].0.clone();
+    assert!(window_of(&a, &offline_asset).await.0, "accepted offline");
+    // The control: a renewal that KEEPS offline touches nothing.
+    let kept = a
+        .renew_offline(&id, &policy, organization_scope(), true)
+        .await;
+    assert_eq!(kept["cancelled_changes"], json!(0));
+    assert_eq!(a.w.state(&offline).await.0, "authorized");
+    // The organization stops writing offline; the next asset is accepted ONLINE under the same authorization.
+    let mut tx = a.w.lab.env.owner().await;
+    sqlx::query(
+        "UPDATE tarantula.write_policy SET offline_write_enabled=false WHERE organization_id=$1",
+    )
+    .bind(a.org())
+    .execute(&mut *tx)
+    .await
+    .expect("switch off");
+    tx.commit().await.expect("commit");
+    let online_asset = a.violating_over(&policy).await;
+    assert_eq!(a.tick().await.applied, 1);
+    assert!(!window_of(&a, &online_asset).await.0, "accepted online");
+    let online = a.changes_of(&online_asset).await[0].0.clone();
+    // The renewal drops offline: what the AGENT does not hold yet and was accepted offline is not covered any more;
+    // the online one is (DEC-020: only the validity limits what the AGENT already received).
+    let dropped = a
+        .renew_offline(&id, &policy, organization_scope(), false)
+        .await;
+    assert_eq!(dropped["cancelled_changes"], json!(1), "{dropped}");
+    assert_eq!(a.w.state(&offline).await.0, "cancelled");
+    assert_eq!(a.w.state(&online).await.0, "authorized");
+}
+
+#[tokio::test]
+async fn a_renewal_cancels_the_change_of_an_asset_that_was_decommissioned() {
+    let Some(a) = auto().await else { return };
+    a.enable().await;
+    let (retired, policy) = a.violating("fix_automatically").await;
+    let in_service = a.violating_over(&policy).await;
+    let id = a.authorize(&policy, organization_scope()).await;
+    assert_eq!(a.tick().await.applied, 2, "one change per asset");
+    let leaving = a.changes_of(&retired).await[0].0.clone();
+    let staying = a.changes_of(&in_service).await[0].0.clone();
+    let mut tx = a.w.lab.env.owner().await;
+    sqlx::query(
+        "UPDATE tarantula.assets SET status='decommissioned' WHERE organization_id=$1 AND id=$2",
+    )
+    .bind(a.org())
+    .bind(&retired)
+    .execute(&mut *tx)
+    .await
+    .expect("decommissioned");
+    tx.commit().await.expect("commit");
+    // The same renewal covers the asset in service (the control) and not the one that left service.
+    let renewed = a.renew(&id, &policy, organization_scope()).await;
+    assert_eq!(renewed["cancelled_changes"], json!(1), "{renewed}");
+    assert_eq!(a.w.state(&leaving).await.0, "cancelled");
+    assert_eq!(a.w.state(&staying).await.0, "authorized");
+}
+
+#[tokio::test]
 async fn a_person_never_confirms_an_automatic_change_and_confirms_a_manual_one() {
     let Some(a) = auto().await else { return };
     a.enable().await;
@@ -2024,6 +2118,38 @@ async fn an_asset_that_was_decommissioned_is_not_covered_either() {
 
 const RACE_LIMIT: Duration = Duration::from_secs(90);
 
+// "The other side is waiting" is observed, never assumed from a sleep: a backend blocked on a lock shows up in
+// `pg_locks` as a row that is not granted. The key of an advisory lock is `(classid << 32) | objid` (`objsubid` = 1).
+const WAITERS_ON_THE_AUTHORIZATION: &str = "SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND NOT granted AND objsubid=1 AND ((classid::bigint<<32)|objid::bigint)=hashtextextended($1,0)";
+const WAITERS_ON_THE_ASSET: &str = "SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND NOT granted AND objsubid=1 AND ((classid::bigint<<32)|objid::bigint)=hashtext($1)::bigint";
+/// A row lock held by an open transaction is waited for as the lock of that transaction's id.
+const WAITERS_ON_THE_TRANSACTION: &str = "SELECT count(*) FROM pg_locks WHERE locktype='transactionid' AND NOT granted AND transactionid=$1::text::xid";
+
+/// Returns once at least `at_least` backends are blocked on the lock that `sql` counts (for `arg`); fails, with
+/// `what`, when that does not happen within the limit (a stuck or absent party must not look like a pass).
+async fn wait_until_blocked(a: &Auto, sql: &'static str, arg: &str, at_least: i64, what: &str) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+    loop {
+        let blocked: i64 = sqlx::query_scalar(sql)
+            .bind(arg)
+            .fetch_one(&mut *a.w.lab.env.owner().await)
+            .await
+            .expect("pg_locks");
+        if blocked >= at_least {
+            return;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "{what}: {blocked} of {at_least} blocked backends after 60 s"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+fn authorization_lock(id: &str) -> String {
+    format!("tarantula:automation:{id}")
+}
+
 /// A revocation begun and not committed: the tombstone is written (the guard takes the lock of the authorization).
 async fn begin_revocation(a: &Auto, id: &str) -> sqlx::Transaction<'static, sqlx::Postgres> {
     let mut tx = a.w.lab.env.owner_as(&a.admin().id).await;
@@ -2059,7 +2185,14 @@ async fn an_accept_waits_for_a_revocation_in_flight_and_then_applies_nothing() {
                 pass
             },
             async {
-                tokio::time::sleep(Duration::from_millis(2500)).await;
+                wait_until_blocked(
+                    &a,
+                    WAITERS_ON_THE_AUTHORIZATION,
+                    &authorization_lock(&id),
+                    1,
+                    "the decision waits for the lock of the revoked authorization",
+                )
+                .await;
                 assert!(
                     waiting.load(Ordering::SeqCst),
                     "the decision on the authorization waits for the revocation that has not committed"
@@ -2109,13 +2242,28 @@ async fn a_revocation_waits_for_an_accept_in_flight_and_then_cancels_what_it_cre
                 pass
             },
             async {
-                tokio::time::sleep(Duration::from_millis(800)).await;
+                // The revocation starts only once the accept is stuck on the asset (it holds the authorization).
+                wait_until_blocked(
+                    &a,
+                    WAITERS_ON_THE_ASSET,
+                    &format!("tarantula:change-asset:{}:{asset}", a.org()),
+                    1,
+                    "the accept reaches the lock of the asset",
+                )
+                .await;
                 let revoked = a.revoke(&id).await;
                 revoking.store(false, Ordering::SeqCst);
                 revoked
             },
             async {
-                tokio::time::sleep(Duration::from_millis(3000)).await;
+                wait_until_blocked(
+                    &a,
+                    WAITERS_ON_THE_AUTHORIZATION,
+                    &authorization_lock(&id),
+                    1,
+                    "the revocation waits for the lock the accept holds",
+                )
+                .await;
                 assert!(ticking.load(Ordering::SeqCst), "the accept is in flight");
                 assert!(
                     revoking.load(Ordering::SeqCst),
@@ -2162,6 +2310,10 @@ async fn an_accept_waits_for_the_switch_off_of_the_organization_in_flight_and_th
         .execute(&mut *held)
         .await
         .expect("the switch, not committed");
+    let holder: String = sqlx::query_scalar("SELECT pg_current_xact_id()::xid::text")
+        .fetch_one(&mut *held)
+        .await
+        .expect("the transaction that holds the row");
     let waiting = AtomicBool::new(true);
     let (pass, ()) = tokio::time::timeout(RACE_LIMIT, async {
         tokio::join!(
@@ -2171,7 +2323,14 @@ async fn an_accept_waits_for_the_switch_off_of_the_organization_in_flight_and_th
                 pass
             },
             async {
-                tokio::time::sleep(Duration::from_millis(2500)).await;
+                wait_until_blocked(
+                    &a,
+                    WAITERS_ON_THE_TRANSACTION,
+                    &holder,
+                    1,
+                    "the accept waits for the row of the switch",
+                )
+                .await;
                 assert!(
                     waiting.load(Ordering::SeqCst),
                     "the accept waits for the switch that has not committed"
@@ -2211,7 +2370,7 @@ async fn of_two_concurrent_renewals_the_loser_is_told_to_read_again_not_that_it_
     // Both read revision 1 and both write: the lock of the authorization is held until both are in flight.
     let mut held = a.w.lab.env.owner().await;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
-        .bind(format!("tarantula:automation:{id}"))
+        .bind(authorization_lock(&id))
         .execute(&mut *held)
         .await
         .expect("the lock");
@@ -2221,7 +2380,16 @@ async fn of_two_concurrent_renewals_the_loser_is_told_to_read_again_not_that_it_
             a.http(a.admin(), "PUT", &path, &if_match, body.clone()),
             a.http(a.admin(), "PUT", &path, &if_match, body.clone()),
             async {
-                tokio::time::sleep(Duration::from_millis(1500)).await;
+                // Both have read the revision N (the existence check, before the lock) and are stuck on the lock:
+                // nobody committed. Only now one of them may go first.
+                wait_until_blocked(
+                    &a,
+                    WAITERS_ON_THE_AUTHORIZATION,
+                    &authorization_lock(&id),
+                    2,
+                    "both writers reach the lock of the authorization",
+                )
+                .await;
                 held.commit().await.expect("release");
             }
         )
@@ -2241,7 +2409,7 @@ async fn of_two_concurrent_renewals_the_loser_is_told_to_read_again_not_that_it_
     let version = a.revision(&id).await;
     let mut held = a.w.lab.env.owner().await;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))")
-        .bind(format!("tarantula:automation:{id}"))
+        .bind(authorization_lock(&id))
         .execute(&mut *held)
         .await
         .expect("the lock");
@@ -2251,7 +2419,16 @@ async fn of_two_concurrent_renewals_the_loser_is_told_to_read_again_not_that_it_
             a.http(a.admin(), "PUT", &path, &if_match, body.clone()),
             a.http(a.admin(), "DELETE", &path, &if_match, Value::Null),
             async {
-                tokio::time::sleep(Duration::from_millis(1500)).await;
+                // Both have read the revision N (the existence check, before the lock) and are stuck on the lock:
+                // nobody committed. Only now one of them may go first.
+                wait_until_blocked(
+                    &a,
+                    WAITERS_ON_THE_AUTHORIZATION,
+                    &authorization_lock(&id),
+                    2,
+                    "both writers reach the lock of the authorization",
+                )
+                .await;
                 held.commit().await.expect("release");
             }
         )
