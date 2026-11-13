@@ -71,6 +71,8 @@ const DETAIL_KEYS: &[&str] = &[
     "alert_id",
     // alert.acknowledged, alert.silenced, alert.resolved_manual
     "alert_type",
+    // automation.*
+    "allow_offline",
     // notification_destination.*
     "allow_private",
     // retention.purged, retention.run_requested
@@ -97,6 +99,8 @@ const DETAIL_KEYS: &[&str] = &[
     "bytes_in",
     // terminal.session_closed
     "bytes_out",
+    // automation_settings.updated, automation.revoked
+    "cancelled",
     // discovery.candidate_*
     "candidate_id",
     // operator_grant.*, operator_grant_limit.updated
@@ -211,6 +215,8 @@ const DETAIL_KEYS: &[&str] = &[
     "origin",
     // model.evidence_attached
     "outcome",
+    // automation.applied (P-41: a signal only)
+    "outside_window",
     // change.failed
     "partial_effect",
     // account.recovered_with_material

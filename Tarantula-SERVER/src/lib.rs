@@ -16,6 +16,8 @@ pub mod assets_csv;
 pub mod audit_read;
 pub mod auth;
 pub mod authorization;
+pub mod automation;
+pub mod automation_api;
 pub mod backup;
 pub mod blocked_passwords;
 pub mod bootstrap;

@@ -690,6 +690,28 @@ async fn serve() -> Result<(), Box<dyn Error>> {
             .await;
             Ok(())
         });
+        // Automatic correction (07-T18): only with the signing key (without it nothing can be authorized, 07-T16) and only
+        // under an authorization of automation an administrator gave; the rule of what may be written is the same as above.
+        if let Some(Ok(signer)) = package_seed.as_ref().map(|seed| {
+            tarantula_server::credential_delivery::PackageSigner::from_seed(seed).map(|signer| {
+                std::sync::Arc::new(tarantula_server::write_authorizations::WriteSigner::new(
+                    signer,
+                ))
+            })
+        }) {
+            let (automation_pool, automation_stop) = (database.clone(), shutdown_tx.subscribe());
+            tasks.spawn(async move {
+                tarantula_server::automation::run_worker(
+                    automation_pool,
+                    signer,
+                    tarantula_server::changes::writable_by_model,
+                    std::time::Duration::from_secs(15),
+                    automation_stop,
+                )
+                .await;
+                Ok(())
+            });
+        }
         tasks.spawn(async move {
             tarantula_server::notifications::run_worker(
                 notifier,

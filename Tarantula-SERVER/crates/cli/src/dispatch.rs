@@ -933,6 +933,47 @@ static OPS: &[(&str, Op)] = &[
     ("putWritePolicy", |c, a| {
         Box::pin(async move { ver(c.put_write_policy(a.org()?, a.rev()?, &a.body()?).await?) })
     }),
+    ("getAutomationSettings", |c, a| {
+        Box::pin(async move { ver(c.get_automation_settings(a.org()?).await?) })
+    }),
+    ("putAutomationSettings", |c, a| {
+        Box::pin(async move {
+            ver(c
+                .put_automation_settings(a.org()?, a.rev()?, &a.body()?)
+                .await?)
+        })
+    }),
+    ("listAutomationAuthorizations", |c, a| {
+        Box::pin(async move {
+            val(c
+                .list_automation_authorizations(a.org()?, &a.query()?)
+                .await?)
+        })
+    }),
+    ("createAutomationAuthorization", |c, a| {
+        Box::pin(async move {
+            ver(c
+                .create_automation_authorization(a.org()?, &a.body()?)
+                .await?)
+        })
+    }),
+    ("getAutomationAuthorization", |c, a| {
+        Box::pin(async move { ver(c.get_automation_authorization(a.org()?, a.p(0)).await?) })
+    }),
+    ("renewAutomationAuthorization", |c, a| {
+        Box::pin(async move {
+            ver(c
+                .renew_automation_authorization(a.org()?, a.p(0), a.rev()?, &a.body()?)
+                .await?)
+        })
+    }),
+    ("revokeAutomationAuthorization", |c, a| {
+        Box::pin(async move {
+            ver(c
+                .revoke_automation_authorization(a.org()?, a.p(0), a.rev()?)
+                .await?)
+        })
+    }),
     ("listWriteAuthorizations", |c, a| {
         Box::pin(async move { val(c.list_write_authorizations(a.org()?, &a.query()?).await?) })
     }),

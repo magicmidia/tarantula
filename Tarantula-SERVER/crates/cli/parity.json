@@ -83,6 +83,10 @@
         "tui": "E-TUI-2"
       }
     },
+    "createAutomationAuthorization": {
+      "cli": "automation-authorizations create",
+      "tui": "compliance.settings:form"
+    },
     "createChange": {
       "cli": "changes create",
       "tui": "compliance.changes:form"
@@ -308,6 +312,14 @@
     "getAssetVersionContent": {
       "cli": "assets versions content",
       "tui": "devices.versions:view"
+    },
+    "getAutomationAuthorization": {
+      "cli": "automation-authorizations get",
+      "tui": "compliance.settings:view"
+    },
+    "getAutomationSettings": {
+      "cli": "automation-settings get",
+      "tui": "compliance.settings:view"
     },
     "getChange": {
       "cli": "changes get",
@@ -561,6 +573,10 @@
       "cli": "audit installation",
       "tui": "settings.activity:list"
     },
+    "listAutomationAuthorizations": {
+      "cli": "automation-authorizations list",
+      "tui": "compliance.settings:list"
+    },
     "listChangeCycleBlocks": {
       "cli": "change-cycle-blocks list",
       "tui": "compliance.changes:list"
@@ -789,6 +805,10 @@
       "cli": "alert-settings set",
       "tui": "alerts.settings:form"
     },
+    "putAutomationSettings": {
+      "cli": "automation-settings set",
+      "tui": "compliance.settings:secret"
+    },
     "putChangeSettings": {
       "cli": "change-settings set",
       "tui": "compliance.settings:secret"
@@ -856,6 +876,10 @@
     "removeSchedule": {
       "cli": "schedules remove",
       "tui": "schedules.detail:confirm"
+    },
+    "renewAutomationAuthorization": {
+      "cli": "automation-authorizations renew",
+      "tui": "compliance.settings:form"
     },
     "replaceChangeWindow": {
       "cli": "change-windows replace",
@@ -928,6 +952,10 @@
     "revokeAssetRestTrust": {
       "cli": "assets rest-trust revoke",
       "tui": "devices.resttrust:confirm"
+    },
+    "revokeAutomationAuthorization": {
+      "cli": "automation-authorizations revoke",
+      "tui": "compliance.settings:confirm"
     },
     "revokeOperatorGrant": {
       "cli": "operator-grants revoke",

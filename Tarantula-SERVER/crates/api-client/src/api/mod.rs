@@ -6,6 +6,7 @@ mod alerts;
 mod assets;
 mod audit;
 mod auth;
+mod automation;
 mod changes;
 mod collections;
 mod credentials;

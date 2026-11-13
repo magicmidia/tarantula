@@ -516,6 +516,11 @@ enum Endpoint {
     /// The revocation and the PUT need a real change and a TOTP code: `write_authorizations.rs`, role by role.
     ListWriteAuthorizations,
     GetWritePolicy,
+    /// 07-T18: the organization's switch of automatic correction (`write_policy.manage`) and its authorizations
+    /// (`automation.manage`: the organization administrator only, the global one denied). The act of authorizing needs a
+    /// policy, TOTP and an engine: `automation.rs`, role by role.
+    GetAutomationSettings,
+    ListAutomationAuthorizations,
     /// 06-T2: the service accounts and their tokens. Administrators only, for reading too. (Creating, adopting and
     /// issuing need a person with a vinculo of their own and, for the last two, a TOTP code: `service_accounts.rs`,
     /// role by role. The column of the TOKEN, every operation of the OpenAPI against a token, is there too.)
@@ -553,6 +558,8 @@ const ENDPOINTS: &[Endpoint] = &[
     Endpoint::GetChangeSettings,
     Endpoint::ListWriteAuthorizations,
     Endpoint::GetWritePolicy,
+    Endpoint::GetAutomationSettings,
+    Endpoint::ListAutomationAuthorizations,
     Endpoint::ListServiceAccounts,
     Endpoint::GetServiceAccount,
     Endpoint::ListServiceAccountTokens,
@@ -731,10 +738,6 @@ const COVERED_ELSEWHERE: &[(Capability, &str)] = &[
         "cancelling somebody else's change and resolving an uncertain one need real changes and TOTP: changes.rs and changes_guard.rs",
     ),
     (
-        Capability::AutomationManage,
-        "releasing a cycle block needs a block raised by the system: changes_guard.rs, role by role (global administrator denied)",
-    ),
-    (
         Capability::ProblemReportReadAll,
         "reading the reports of OTHER authors needs two people: problem_reports.rs, role by role",
     ),
@@ -865,7 +868,10 @@ impl Endpoint {
             | Self::UnreadNotificationCount
             | Self::ReadAllNotifications => Capability::NotificationRead,
             Self::ListChanges | Self::ListWriteAuthorizations => Capability::ChangeRead,
-            Self::GetChangeSettings | Self::GetWritePolicy => Capability::WritePolicyManage,
+            Self::GetChangeSettings | Self::GetWritePolicy | Self::GetAutomationSettings => {
+                Capability::WritePolicyManage
+            }
+            Self::ListAutomationAuthorizations => Capability::AutomationManage,
             Self::ListServiceAccounts
             | Self::GetServiceAccount
             | Self::ListServiceAccountTokens => Capability::ServiceAccountRead,
@@ -2100,6 +2106,18 @@ async fn call_for(
             headers: vec![],
             body: Value::Null,
         },
+        Endpoint::GetAutomationSettings => Call {
+            method: "GET",
+            uri: format!("{base}/automation-settings"),
+            headers: vec![],
+            body: Value::Null,
+        },
+        Endpoint::ListAutomationAuthorizations => Call {
+            method: "GET",
+            uri: format!("{base}/automation-authorizations"),
+            headers: vec![],
+            body: Value::Null,
+        },
         Endpoint::GetWritePolicy => Call {
             method: "GET",
             uri: format!("{base}/write-policy"),
@@ -2527,6 +2545,11 @@ fn expected(endpoint: Endpoint, role: Role, cond: Cond) -> Expect {
             if role.is_global() && matches!(endpoint, Endpoint::IssueEnrollmentGrant) =>
         {
             Expect::Status(StatusCode::SERVICE_UNAVAILABLE)
+        }
+        // 07-T18 (DEC-130 #2, Pergunta 19): the act of authorizing automatic correction is the ORGANIZATION
+        // administrator's; the global administrator is denied, whatever vinculo it has (fail closed, as in 04-T5).
+        _ if role.is_global() && endpoint.capability() == Some(Capability::AutomationManage) => {
+            Expect::Status(StatusCode::FORBIDDEN)
         }
         // DEC-126 #4 (Revisão Sênior B1): the global shortcut is for ADMINISTRATIVE capabilities
         // only. An endpoint that operates equipment applies the same table to the global

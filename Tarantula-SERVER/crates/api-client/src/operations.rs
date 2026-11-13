@@ -2573,6 +2573,90 @@ pub static PUT_WRITE_POLICY: Operation = Operation {
     service_access: "denied",
 };
 
+pub static GET_AUTOMATION_SETTINGS: Operation = Operation {
+    id: "getAutomationSettings",
+    method: "GET",
+    path: "/organizations/{organizationId}/automation-settings",
+    idempotency_key: false,
+    if_match: false,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "denied",
+};
+
+pub static PUT_AUTOMATION_SETTINGS: Operation = Operation {
+    id: "putAutomationSettings",
+    method: "PUT",
+    path: "/organizations/{organizationId}/automation-settings",
+    idempotency_key: false,
+    if_match: true,
+    idempotent_by_nature: true,
+    read_only: false,
+    authenticated: true,
+    service_access: "denied",
+};
+
+pub static LIST_AUTOMATION_AUTHORIZATIONS: Operation = Operation {
+    id: "listAutomationAuthorizations",
+    method: "GET",
+    path: "/organizations/{organizationId}/automation-authorizations",
+    idempotency_key: false,
+    if_match: false,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "denied",
+};
+
+pub static CREATE_AUTOMATION_AUTHORIZATION: Operation = Operation {
+    id: "createAutomationAuthorization",
+    method: "POST",
+    path: "/organizations/{organizationId}/automation-authorizations",
+    idempotency_key: true,
+    if_match: false,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "denied",
+};
+
+pub static GET_AUTOMATION_AUTHORIZATION: Operation = Operation {
+    id: "getAutomationAuthorization",
+    method: "GET",
+    path: "/organizations/{organizationId}/automation-authorizations/{authorizationId}",
+    idempotency_key: false,
+    if_match: false,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "denied",
+};
+
+pub static RENEW_AUTOMATION_AUTHORIZATION: Operation = Operation {
+    id: "renewAutomationAuthorization",
+    method: "PUT",
+    path: "/organizations/{organizationId}/automation-authorizations/{authorizationId}",
+    idempotency_key: false,
+    if_match: true,
+    idempotent_by_nature: true,
+    read_only: false,
+    authenticated: true,
+    service_access: "denied",
+};
+
+pub static REVOKE_AUTOMATION_AUTHORIZATION: Operation = Operation {
+    id: "revokeAutomationAuthorization",
+    method: "DELETE",
+    path: "/organizations/{organizationId}/automation-authorizations/{authorizationId}",
+    idempotency_key: false,
+    if_match: true,
+    idempotent_by_nature: true,
+    read_only: false,
+    authenticated: true,
+    service_access: "denied",
+};
+
 pub static LIST_WRITE_AUTHORIZATIONS: Operation = Operation {
     id: "listWriteAuthorizations",
     method: "GET",
@@ -3476,6 +3560,13 @@ pub static OPERATIONS: &[&Operation] = &[
     &LIST_WRITE_AUTHORIZATIONS,
     &GET_WRITE_AUTHORIZATION,
     &REVOKE_WRITE_AUTHORIZATION,
+    &GET_AUTOMATION_SETTINGS,
+    &PUT_AUTOMATION_SETTINGS,
+    &LIST_AUTOMATION_AUTHORIZATIONS,
+    &CREATE_AUTOMATION_AUTHORIZATION,
+    &GET_AUTOMATION_AUTHORIZATION,
+    &RENEW_AUTOMATION_AUTHORIZATION,
+    &REVOKE_AUTOMATION_AUTHORIZATION,
     &LIST_SERVICE_ACCOUNTS,
     &CREATE_SERVICE_ACCOUNT,
     &GET_SERVICE_ACCOUNT,

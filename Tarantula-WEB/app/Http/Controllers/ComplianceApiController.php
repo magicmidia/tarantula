@@ -348,6 +348,131 @@ class ComplianceApiController extends Controller
             ['Idempotency-Key' => $input['idempotency_key'], 'If-Match' => '"'.$input['row_version'].'"'], true, fn (mixed $json): ?array => ComplianceShapes::pick($json, ['id' => 's', 'released' => 'b', 'row_version' => 'i']));
     }
 
+    // ---------------------------------------------------------------- Correção automática (07-T18, P-47)
+
+    private const AUTOMATION_SETTINGS = ['enabled' => 'b', 'offline_write_enabled' => 'b', 'max_valid_for_seconds' => 'i', 'row_version' => 'i', 'updated_by' => '?s'];
+
+    private const AUTOMATION_SCOPE = ['kind' => 's', 'site_id' => '?s', 'tag' => '?s', 'asset_id' => '?s'];
+
+    private const AUTOMATION_RUN = ['outcome' => 's', 'code' => 's', 'change_id' => '?s', 'outside_window' => '?b', 'at_unix_seconds' => 'i'];
+
+    private const AUTOMATION = ['id' => 's', 'revision' => 'i', 'state' => 's', 'policy_id' => 's', 'policy_name' => '?s', 'rule_id' => 's', 'action' => 's', 'scope' => 'a', 'allow_offline' => 'b',
+        'authorized_by' => 's', 'authorized_at_unix_seconds' => 'i', 'valid_until_unix_seconds' => 'i', 'inactive_owner' => 'b', 'last_run' => '?a', 'cancelled_changes' => '?i'];
+
+    /** A chave da organização: quem pode ler, ligar e o teto de validade são do SERVER (`write_policy.manage`); o PHP não consulta papel. */
+    public function automationSettings(Request $request, string $organizationId, ServerApi $api): JsonResponse
+    {
+        return $this->relay($request, $api, 'GET', $this->org($organizationId).'/automation-settings', null, [], false, fn (mixed $json): ?array => ComplianceShapes::pick($json, self::AUTOMATION_SETTINGS));
+    }
+
+    /** Ligar exige o TOTP (só no corpo, só ao ligar); desligar não o leva ao SERVER mesmo que o navegador o mande. */
+    public function updateAutomationSettings(Request $request, string $organizationId, ServerApi $api): JsonResponse
+    {
+        $input = $this->input($request, ['row_version' => ['required', 'integer', 'min:1'], 'enabled' => ['required', 'boolean'], 'totp_code' => ['nullable', ...self::TOTP]], idempotent: false);
+        if ($input instanceof JsonResponse) {
+            return $input;
+        }
+        $on = (bool) $input['enabled'];
+
+        return $this->relay($request, $api, 'PUT', $this->org($organizationId).'/automation-settings', ['enabled' => $on] + ($on && ($input['totp_code'] ?? null) !== null ? ['totp_code' => $input['totp_code']] : []),
+            ['If-Match' => '"'.$input['row_version'].'"'], true, fn (mixed $json): ?array => ComplianceShapes::pick($json, self::AUTOMATION_SETTINGS));
+    }
+
+    /** Lista de autorizações (`automation.manage`: só o Administrador da organização; os outros e o global recebem 403 do SERVER). */
+    public function automationAuthorizations(Request $request, string $organizationId, ServerApi $api): JsonResponse
+    {
+        $input = $this->input($request, ['policy' => ['nullable', 'regex:/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/D'], 'state' => ['nullable', 'in:active,expired,removed'],
+            'cursor' => ['nullable', 'string', 'max:1024'], 'limit' => ['nullable', 'integer', 'between:1,100']], idempotent: false);
+        if ($input instanceof JsonResponse) {
+            return $input;
+        }
+        $query = array_filter(['policy' => $input['policy'] ?? null, 'state' => $input['state'] ?? null, 'cursor' => $input['cursor'] ?? null, 'limit' => $input['limit'] ?? null], fn ($v) => $v !== null);
+
+        return $this->relay($request, $api, 'GET', $this->org($organizationId).'/automation-authorizations'.($query === [] ? '' : '?'.http_build_query($query)), null, [], false, function (mixed $json): ?array {
+            $rows = is_array($json) ? ComplianceShapes::list($json['data'] ?? null, self::AUTOMATION, fn (array $row): ?array => self::automation($row)) : null;
+            $next = is_array($json) ? ($json['next_cursor'] ?? null) : null;
+
+            return $rows === null ? null : ['data' => $rows, 'next_cursor' => is_string($next) && $next !== '' ? $next : null];
+        });
+    }
+
+    public function automationAuthorization(Request $request, string $organizationId, string $authorizationId, ServerApi $api): JsonResponse
+    {
+        return $this->relay($request, $api, 'GET', $this->automationPath($organizationId, $authorizationId), null, [], false, self::automation(...));
+    }
+
+    public function createAutomationAuthorization(Request $request, string $organizationId, ServerApi $api): JsonResponse
+    {
+        $input = $this->input($request, $this->automationRules());
+
+        return $input instanceof JsonResponse ? $input : $this->relay($request, $api, 'POST', $this->org($organizationId).'/automation-authorizations', $this->automationBody($input),
+            ['Idempotency-Key' => $input['idempotency_key']], true, self::automation(...));
+    }
+
+    /** Renovar é a próxima revisão (a validade conta de agora): `If-Match` é a revisão que a tela leu. Nada renova sozinho. */
+    public function renewAutomationAuthorization(Request $request, string $organizationId, string $authorizationId, ServerApi $api): JsonResponse
+    {
+        $input = $this->input($request, $this->automationRules() + ['row_version' => ['required', 'integer', 'min:1']], idempotent: false);
+
+        return $input instanceof JsonResponse ? $input : $this->relay($request, $api, 'PUT', $this->automationPath($organizationId, $authorizationId), $this->automationBody($input),
+            ['If-Match' => '"'.$input['row_version'].'"'], true, self::automation(...));
+    }
+
+    /** Revogar é definitivo e cancela só o que o AGENT ainda não recebeu (o SERVER devolve quantas mudanças em `cancelled_changes`). */
+    public function revokeAutomationAuthorization(Request $request, string $organizationId, string $authorizationId, ServerApi $api): JsonResponse
+    {
+        $input = $this->input($request, ['row_version' => ['required', 'integer', 'min:1']], idempotent: false);
+
+        return $input instanceof JsonResponse ? $input : $this->relay($request, $api, 'DELETE', $this->automationPath($organizationId, $authorizationId), null,
+            ['If-Match' => '"'.$input['row_version'].'"'], true, self::automation(...));
+    }
+
+    private function automationPath(string $organizationId, string $authorizationId): string
+    {
+        return $this->org($organizationId).'/automation-authorizations/'.rawurlencode($authorizationId);
+    }
+
+    /** @return array<string,array<int,mixed>> */
+    private function automationRules(): array
+    {
+        $id = ['nullable', 'string', 'regex:/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/D'];
+
+        return ['policy_id' => self::ID, 'rule_id' => ['required', 'string', 'regex:/^[a-z][a-z0-9_]{0,31}$/D'], 'allow_offline' => ['required', 'boolean'], 'valid_for_seconds' => ['required', 'integer', 'between:60,604800'],
+            'scope' => ['required', 'array'], 'scope.kind' => ['required', 'in:organization,site,tag,asset'], 'scope.site_id' => ['required_if:scope.kind,site', ...$id],
+            'scope.tag' => ['required_if:scope.kind,tag', 'nullable', 'string', 'regex:/^[^\x00-\x1F\x7F]{1,64}$/u'], 'scope.asset_id' => ['required_if:scope.kind,asset', ...$id]];
+    }
+
+    /**
+     * Só o identificador do escopo escolhido segue ao SERVER (o resto do navegador é descartado).
+     *
+     * @param  array<string,mixed>  $input
+     * @return array<string,mixed>
+     */
+    private function automationBody(array $input): array
+    {
+        $kind = $input['scope']['kind'];
+        $key = ['site' => 'site_id', 'tag' => 'tag', 'asset' => 'asset_id'][$kind] ?? null;
+
+        return ['policy_id' => $input['policy_id'], 'rule_id' => $input['rule_id'], 'scope' => ['kind' => $kind] + ($key === null ? [] : [$key => $input['scope'][$key]]),
+            'allow_offline' => (bool) $input['allow_offline'], 'valid_for_seconds' => (int) $input['valid_for_seconds']];
+    }
+
+    /** Autorização como o SERVER a devolve; escopo ou última decisão fora da forma tornam a resposta inteira indisponível (nunca meia lista). */
+    private static function automation(mixed $row): ?array
+    {
+        $out = ComplianceShapes::pick($row, self::AUTOMATION);
+        if ($out === null) {
+            return null;
+        }
+        $scope = ComplianceShapes::pick($out['scope'], self::AUTOMATION_SCOPE);
+        $run = $out['last_run'] === null ? null : ComplianceShapes::pick($out['last_run'], self::AUTOMATION_RUN);
+        if ($scope === null || ($out['last_run'] !== null && $run === null)) {
+            return null;
+        }
+
+        return ['scope' => $scope, 'last_run' => $run] + $out;
+    }
+
     // ---------------------------------------------------------------- Apoio
 
     /** @return array<string,array<int,mixed>> */

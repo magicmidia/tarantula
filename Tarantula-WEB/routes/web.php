@@ -183,6 +183,7 @@ Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->
 foreach (['policyId', 'simulationId', 'exceptionId', 'changeId', 'blockId'] as $parameter) {
     Route::pattern($parameter, '[A-Za-z0-9][A-Za-z0-9._-]{0,63}');
 }
+Route::pattern('authorizationId', '[A-Za-z0-9][A-Za-z0-9._-]{0,63}');
 Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->prefix('/organizations/{organizationId}/compliance')->group(function (): void {
     Route::get('/', [ComplianceController::class, 'index'])->name('compliance.index');
     Route::get('/changes', [ComplianceController::class, 'changes'])->name('compliance.changes');
@@ -219,6 +220,14 @@ Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->
         Route::post('/change-cycle-blocks/{blockId}/release', [ComplianceApiController::class, 'releaseCycleBlock'])->name('compliance.api.cycle-blocks.release');
         Route::get('/change-settings', [ComplianceApiController::class, 'settings'])->name('compliance.api.settings.show');
         Route::put('/change-settings', [ComplianceApiController::class, 'updateSettings'])->name('compliance.api.settings.update');
+        // 07-T18 (correção automática, P-47): a chave da organização e as autorizações. Só repassa; papel e TOTP são do SERVER.
+        Route::get('/automation-settings', [ComplianceApiController::class, 'automationSettings'])->name('compliance.api.automation.settings');
+        Route::put('/automation-settings', [ComplianceApiController::class, 'updateAutomationSettings'])->name('compliance.api.automation.settings.update');
+        Route::get('/automation-authorizations', [ComplianceApiController::class, 'automationAuthorizations'])->name('compliance.api.automation.index');
+        Route::post('/automation-authorizations', [ComplianceApiController::class, 'createAutomationAuthorization'])->name('compliance.api.automation.create');
+        Route::get('/automation-authorizations/{authorizationId}', [ComplianceApiController::class, 'automationAuthorization'])->name('compliance.api.automation.show');
+        Route::put('/automation-authorizations/{authorizationId}', [ComplianceApiController::class, 'renewAutomationAuthorization'])->name('compliance.api.automation.renew');
+        Route::delete('/automation-authorizations/{authorizationId}', [ComplianceApiController::class, 'revokeAutomationAuthorization'])->name('compliance.api.automation.revoke');
     });
 });
 // --- 04-T14 (trilha WEB-T14: Alertas, Notificações, Agendas e janelas, Logs do AGENT e Relatório de problema). Bloco próprio, no fim, para a integração. ---

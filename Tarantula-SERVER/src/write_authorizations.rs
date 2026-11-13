@@ -154,7 +154,15 @@ pub struct Issued {
     pub valid_until_unix: i64,
 }
 
-type ChangeRow = (String, String, Option<String>, String, bool, Vec<u8>);
+type ChangeRow = (
+    String,
+    String,
+    Option<String>,
+    String,
+    bool,
+    Vec<u8>,
+    Option<String>,
+);
 type Facts = (
     i32,
     Option<Vec<u8>>,
@@ -177,14 +185,22 @@ pub async fn issue(
     valid_until_unix: i64,
 ) -> Result<Issued, IssueError> {
     let row: Option<ChangeRow> = sqlx::query_as(
-        "SELECT asset_id,origin,authorized_by,action_type,offline_ok,model_sha256 FROM tarantula.changes WHERE organization_id=$1 AND id=$2",
+        "SELECT asset_id,origin,authorized_by,action_type,offline_ok,model_sha256,automation_authorization_id FROM tarantula.changes WHERE organization_id=$1 AND id=$2",
     )
     .bind(organization_id)
     .bind(change_id)
     .fetch_optional(&mut **tx)
     .await
     .map_err(|e| refusal(&e))?;
-    let Some((asset_id, origin, Some(authorized_by), action_type, offline_ok, model_sha256)) = row
+    let Some((
+        asset_id,
+        origin,
+        Some(authorized_by),
+        action_type,
+        offline_ok,
+        model_sha256,
+        automation_id,
+    )) = row
     else {
         return Err(IssueError::Refused("scope"));
     };
@@ -247,7 +263,10 @@ pub async fn issue(
         action_digest: action_digest(&commands).to_vec(),
         expected_base_sha256: base,
         origin: origin.clone(),
-        authorized_by: authorized_by.clone(),
+        // An automatic change is signed in the name of the authorization of automation (04-T7), a person's in theirs.
+        authorized_by: automation_id
+            .clone()
+            .unwrap_or_else(|| authorized_by.clone()),
         action_type: action_type.clone(),
         offline_ok,
         trigger: TRIGGER_DELIVERED_CHANGE.to_owned(),
@@ -273,10 +292,12 @@ pub async fn issue(
         .execute(&mut **tx)
         .await
         .map_err(|e| refusal(&e))?;
+    // The system issues for an automatic change: nobody is in the context, so the audit has no actor (migration 0560).
+    let actor = automation_id.is_none().then_some(authorized_by.as_str());
     jobs::audit(
         tx,
         organization_id,
-        Some(&authorized_by),
+        actor,
         "write_authorization.issued",
         "completed",
         json!({

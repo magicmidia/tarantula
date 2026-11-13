@@ -88,7 +88,11 @@ export async function crawl(page: Page, origin: string, onPage: (url: string) =>
     for (const tab of await page.getByRole('tab').all()) {
       if (!(await tab.isVisible()) || !(await tab.isEnabled())) continue;
       await tab.click();
+      // A aba só passa a `aria-selected` quando a resposta chega (recarga parcial do Inertia): sem esta espera `networkidle` pode voltar antes de o pedido
+      // sair e o guarda leria o DOM da aba anterior (07-T18: a aba Regras ganhou o painel e passou a ter mais botões que as vizinhas).
+      await tab.evaluate((el) => new Promise<void>((resolve) => { const done = () => el.getAttribute('aria-selected') !== 'false'; if (done()) { resolve(); return; } const timer = setInterval(() => { if (done()) { clearInterval(timer); resolve(); } }, 50); setTimeout(() => { clearInterval(timer); resolve(); }, 3_000); })).catch(() => {});
       await page.waitForLoadState('networkidle', { timeout: 3_000 }).catch(() => {});
+      await page.waitForFunction(() => !document.querySelector('[aria-busy="true"]'), null, { timeout: 3_000 }).catch(() => {});
       await onPage(page.url());
     }
     const hrefs = await page.evaluate(() => Array.from(document.querySelectorAll('nav a[href], main a[href], footer a[href]')).map((a) => (a as HTMLAnchorElement).href));
