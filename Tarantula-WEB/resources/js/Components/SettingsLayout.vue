@@ -5,7 +5,7 @@ import AppLayout from './AppLayout.vue';
 
 // Navegação de seções do mockup (Geral, Retenção, Notificações, Integrações, Segurança) + Organizações e Agentes.
 // Seções sem backend ficam visíveis e desabilitadas ("Em breve"), sem formulário nem valores.
-type Section = 'general' | 'security' | 'organizations' | 'agents' | 'sites' | 'activity' | 'retention' | 'credential-policy' | 'git-export' | 'notifications' | 'notification-destinations' | 'terminal'; // W2: 'sites'; W3: 'activity', 'git-export'; V4: 'retention', 'credential-policy'
+type Section = 'general' | 'security' | 'organizations' | 'agents' | 'sites' | 'activity' | 'retention' | 'credential-policy' | 'git-export' | 'notifications' | 'notification-destinations' | 'terminal' | 'service-accounts'; // 06-T10: 'service-accounts'; W2: 'sites'; W3: 'activity', 'git-export'; V4: 'retention', 'credential-policy'
 const props = defineProps<{
   active: Section;
   subtitle?: string;
@@ -36,6 +36,8 @@ const items = computed<{ key: string; label: string; href: string | null; hint?:
   { key: 'credential-policy', label: 'Entrega de credenciais', href: shell.value?.activeOrganizationId ? `/organizations/${encodeURIComponent(shell.value.activeOrganizationId)}/credential-policy` : null, hint: 'Selecione uma organização para ver a entrega de credenciais' },
   { key: 'organizations', label: 'Organizações', href: '/settings/organizations' },
   { key: 'agents', label: 'Agentes', href: agentsHref.value, hint: 'Selecione uma organização para ver a inscrição de AGENTs' },
+  // --- 06-T10: contas de serviço (por organização). O papel local ainda não chega à WEB: o SERVER decide, e quem não administra vê a tela sem permissão ---
+  { key: 'service-accounts', label: 'Contas de serviço', href: shell.value?.activeOrganizationId ? `/organizations/${encodeURIComponent(shell.value.activeOrganizationId)}/service-accounts` : null, hint: 'Selecione uma organização para ver as contas de serviço' },
   // --- W2: Sites (por organização, como Agentes) ---
   { key: 'sites', label: 'Sites', href: shell.value?.activeOrganizationId ? `/organizations/${encodeURIComponent(shell.value.activeOrganizationId)}/sites` : null, hint: 'Selecione uma organização para ver os sites' },
   // --- W3: Atividade (auditoria). Com organização ativa, a dela; sem ela, a da instalação (o SERVER só a mostra ao administrador global) ---
