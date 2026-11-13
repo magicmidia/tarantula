@@ -7,7 +7,7 @@ export type GrantState = 'scheduled' | 'active' | 'expired' | 'revoked';
 export type Grant = {
   id: string; organization_id: string; user_id: string; username: string; capability: string; scope: GrantScope;
   valid_from_unix_seconds: number; valid_until_unix_seconds: number; reason: string; granted_by: string;
-  state: GrantState; revoked_at_unix_seconds: number | null; revoked_cause: 'administrator' | 'membership_changed' | null; revision: number;
+  state: GrantState; revoked_at_unix_seconds: number | null; revoked_cause: 'administrator' | 'membership_changed' | 'restored' | null; revision: number;
 };
 export type GrantLimit = {
   capability: string; installation_max_seconds: number; organization_max_seconds: number | null;
@@ -33,6 +33,7 @@ export const GRANT_STATES: Record<GrantState, { label: string; tone: Tone }> = {
 export const REVOKED_CAUSES: Record<string, string> = {
   administrator: 'revogada por um administrador',
   membership_changed: 'o vínculo de operador mudou',
+  restored: 'revogada na restauração de um backup',
 };
 
 /** Texto do escopo; site e ativo aparecem pelo nome quando a lista o traz, senão pelo id. */
