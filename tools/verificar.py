@@ -162,6 +162,7 @@ SERVER_MODULE_SUITES = {
     "problem_reports": ["problem_reports", "authorization_matrix"],
     "problem_reports_api": ["problem_reports", "authorization_matrix"],
     "schedules_server": ["schedules_server", "change_windows", "schedules"],
+    "search_api": ["search_api", "service_access_contract", "authorization_matrix"],
     "write_authorizations": ["write_authorizations", "changes", "authorization_matrix"],
     "write_authorizations_api": ["write_authorizations", "changes", "authorization_matrix"],
     "artifact_s3": ["artifact_s3", "artifacts", "retention"],

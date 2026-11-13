@@ -5480,6 +5480,33 @@ pub type OrganizationPage = Page<Organization>;
 /// OpenAPI `AccountPage`: a page of a list.
 pub type AccountPage = Page<Account>;
 
+open_enum! {
+    /// OpenAPI `SearchResult.type`; a value this client does not know is kept as `Other`.
+    SearchResultKind {
+        Organization = "organization",
+        Asset = "asset",
+        User = "user",
+    }
+}
+
+/// OpenAPI `SearchResult` (07-T15): one row of the global search.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct SearchResult {
+    pub r#type: SearchResultKind,
+    pub id: String,
+    pub title: String,
+    #[serde(default)]
+    pub subtitle: Option<String>,
+    pub status: String,
+    #[serde(default)]
+    pub organization_id: Option<String>,
+    #[serde(default)]
+    pub organization_name: Option<String>,
+}
+
+/// OpenAPI `SearchResultPage`: a page of a list.
+pub type SearchResultPage = Page<SearchResult>;
+
 /// OpenAPI `AccountMembershipPage`: a page of a list.
 pub type AccountMembershipPage = Page<AccountMembership>;
 
@@ -6240,6 +6267,28 @@ impl ListAuditEventsQuery {
         push(&mut pairs, "outcome", &self.outcome);
         push(&mut pairs, "from_unix_seconds", &self.from_unix_seconds);
         push(&mut pairs, "to_unix_seconds", &self.to_unix_seconds);
+        pairs
+    }
+}
+
+/// Query parameters of `searchGlobal`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SearchGlobalQuery {
+    pub q: String,
+    pub organization_id: Option<String>,
+    pub r#type: Option<String>,
+    pub cursor: Option<String>,
+    pub limit: Option<i64>,
+}
+
+impl SearchGlobalQuery {
+    pub(crate) fn pairs(&self) -> Vec<(&'static str, String)> {
+        let mut pairs = Vec::new();
+        push_required(&mut pairs, "q", &self.q);
+        push(&mut pairs, "organization_id", &self.organization_id);
+        push(&mut pairs, "type", &self.r#type);
+        push(&mut pairs, "cursor", &self.cursor);
+        push(&mut pairs, "limit", &self.limit);
         pairs
     }
 }

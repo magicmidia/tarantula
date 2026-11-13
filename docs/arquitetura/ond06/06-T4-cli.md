@@ -123,6 +123,7 @@ Gerado de `protocol/admin.openapi.yaml` em 11/11/2026 (script ad hoc do autor do
 | `revokeUserSessions` | DELETE `/users/{userId}/sessions` | `tarantula users sessions revoke-all` | `users.detail:confirm` | D |  |
 | `revokeUserSession` | DELETE `/users/{userId}/sessions/{sessionId}` | `tarantula users sessions revoke` | `users.detail:confirm` | D |  |
 | `getRoleCatalog` | GET `/roles` | `tarantula roles list` | `settings.organizations:list` | D |  |
+| `searchGlobal` | GET `/search` | `tarantula search` | `search:list` | D |  |
 | `getInstanceSettings` | GET `/instance` | `tarantula instance get` | `settings.general:view` | D |  |
 | `changeInstanceSettings` | PATCH `/instance` | `tarantula instance set` | `settings.general:form` | D |  |
 | `getMaintenance` | GET `/maintenance` | `tarantula maintenance get` | `settings.general:view` | D |  |
@@ -376,7 +377,7 @@ Gerado de `protocol/admin.openapi.yaml` em 11/11/2026 (script ad hoc do autor do
 | `putTerminalSettings` | PUT `/o/{o}/terminal-settings` | `tarantula terminal settings set` | `settings.terminal:secret` | D |  |
 | `connectTerminalWebSocket` | GET `/terminal/ws` | — | — | D | E-CLI-1, E-TUI-2 |
 
-Gerado por `tools/check_parity.py --tabela`: **270** operações, **269** com comando da CLI, **264** com tela da TUI, **7** isenções, **0** pendentes.
+Gerado por `tools/check_parity.py --tabela`: **271** operações, **270** com comando da CLI, **265** com tela da TUI, **7** isenções, **0** pendentes.
 <!-- parity:end -->
 
 Contagem (do mesmo script, 11/11/2026): **214** operações atuais com comando CLI (**214/214**); **211** com tela TUI e **3** isenções (`E-TUI-1`); 168 `R`, 46 `D`. Com a T2: **224** operações, **10** novas com comando e tela. O Gerente confere o total contra o lint do OpenAPI e a saída de `check_parity.py`, nunca contra este número.

@@ -1485,6 +1485,30 @@ async fn every_domain_is_administered_over_http_alone_and_a_resumed_web_reads_th
         "{trail_text}"
     );
     covered.push("audit");
+    // 07-T15: the global search answers the same to the CLI session and to a resumed WEB, and finds the organization it
+    // was asked about (positive control) by the name the SERVER holds.
+    let named = duo
+        .same_on_both(&format!("/api/v1/organizations/{org}"))
+        .await;
+    let part: String = named["name"]
+        .as_str()
+        .unwrap()
+        .chars()
+        .take(8)
+        .collect::<String>()
+        .replace(' ', "%20");
+    let found = duo
+        .same_on_both(&format!("/api/v1/search?q={part}&organization_id={org}"))
+        .await;
+    assert!(
+        found["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["type"] == "organization" && row["id"] == org.as_str()),
+        "positive control: the search finds the organization by its name: {found}"
+    );
+    covered.push("search");
     let database_trail = env
         .audit(&org)
         .await

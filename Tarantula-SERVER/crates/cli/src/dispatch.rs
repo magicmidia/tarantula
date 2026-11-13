@@ -414,6 +414,9 @@ static OPS: &[(&str, Op)] = &[
     ("listAuditEvents", |c, a| {
         Box::pin(async move { val(c.list_audit_events(&a.query()?).await?) })
     }),
+    ("searchGlobal", |c, a| {
+        Box::pin(async move { val(c.search_global(&a.query()?).await?) })
+    }),
     ("getChangelog", |c, a| {
         Box::pin(async move { val(c.get_changelog().await?) })
     }),

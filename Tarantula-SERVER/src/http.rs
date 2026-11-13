@@ -281,6 +281,7 @@ pub fn router(state: AppState) -> Router {
         .nest("/api/v1", crate::roles::routes())
         .nest("/api/v1", crate::change_windows::routes())
         .nest("/api/v1", crate::schedules_api::routes())
+        .nest("/api/v1", crate::search_api::routes())
         .nest("/api/v1", crate::sessions::routes())
         .nest("/api/v1", crate::sites::routes())
         .nest("/api/v1", crate::terminal_api::routes())

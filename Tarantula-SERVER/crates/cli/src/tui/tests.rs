@@ -418,6 +418,39 @@ async fn the_filter_goes_to_the_server_and_the_page_is_never_filtered_in_the_cli
 }
 
 #[tokio::test]
+async fn the_search_asks_for_the_text_first_then_sends_it_with_the_active_organization() {
+    // 07-T15: a tela de busca não chama o SERVER sem o texto (a consulta obrigatória) e depois o leva com a organização ativa.
+    let mut t = T::open(
+        false,
+        Box::new(|op, _| {
+            (op == "searchGlobal").then(|| {
+                Ok(page(
+                    vec![json!({"type": "asset", "id": "a-1", "title": "core-sw-9", "subtitle": "10.0.0.9",
+                                "status": "planned", "organization_id": "org-1", "organization_name": "Matriz"})],
+                    None,
+                ))
+            })
+        }),
+    )
+    .await;
+    let task = t.app.enter_group(0, 1); // Visão geral > Busca
+    drain(&mut t.app, &mut t.src, task, |_| {}).await;
+    assert!(
+        t.calls("searchGlobal").is_empty(),
+        "sem texto nada vai ao SERVER"
+    );
+    assert!(t.screen().contains("Informe q"), "{}", t.screen());
+    t.press(KeyCode::Char('/')).await;
+    t.chars("core").await;
+    t.ctrl('s').await;
+    let sent = t.calls("searchGlobal");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0].args.query.get("q"), Some("core"));
+    assert_eq!(sent[0].args.query.get("organization_id"), Some("org-1"));
+    assert!(t.screen().contains("core-sw-9"), "{}", t.screen());
+}
+
+#[tokio::test]
 async fn a_filter_resets_the_cursors_so_the_new_filter_starts_on_page_one() {
     let mut t = devices(Box::new(|op, args| {
         (op == "listOrganizationAssets").then(|| {

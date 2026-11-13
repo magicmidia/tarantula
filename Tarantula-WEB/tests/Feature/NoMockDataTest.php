@@ -50,7 +50,7 @@ class NoMockDataTest extends TestCase
      * corrigido (a exceção sem ocorrência falha o teste). Dono da correção: Gerente.
      */
     private const KNOWN_DEBT = [
-        ['resources/js/Components/AppLayout.vue', 'em breve', 'busca global desabilitada (P-07: decisão de produto pendente: remover, adiar ou implementar)'],
+        // Vazia desde a busca global real (07-T15, DEC-134): a exceção do "Buscar (em breve)" saiu.
     ];
 
     /** aria-disabled que não é "Em breve": item de Configurações que depende de organização escolhida (selo "Selecione" e dica). */
@@ -175,13 +175,15 @@ class NoMockDataTest extends TestCase
         mkdir($dir.'/resources/js/Components', 0777, true);
         mkdir($dir.'/resources/js/Pages', 0777, true);
         try {
-            file_put_contents($dir.'/resources/js/Components/AppLayout.vue', "<p>Buscar (em breve)</p>\n");
-            file_put_contents($dir.'/resources/js/Pages/Other.vue', "<p>Em breve</p>\n");
-            $this->assertSame([['resources/js/Pages/Other.vue', 'em breve', 1]], $this->violations($this->scan($dir, ['resources/js'])), 'Só o arquivo da exceção pode ter o marcador');
+            // A única exceção que resta (KNOWN_DISABLED): aria-disabled em SettingsLayout.vue.
+            file_put_contents($dir.'/resources/js/Components/SettingsLayout.vue', '<a aria-disabled="true">x</a>');
+            file_put_contents($dir.'/resources/js/Pages/Other.vue', '<a aria-disabled="true">x</a>');
+            $this->assertSame([['resources/js/Pages/Other.vue', 'aria-disabled', 1]], $this->violations($this->scan($dir, ['resources/js'])), 'Só o arquivo da exceção pode ter o marcador');
 
-            file_put_contents($dir.'/resources/js/Components/AppLayout.vue', "<p>core-sw-01</p>\n");
+            file_put_contents($dir.'/resources/js/Components/SettingsLayout.vue', '<p>Em breve</p><p>core-sw-01</p>');
             $names = array_map(fn (array $hit): string => $hit[1], $this->violations($this->scan($dir, ['resources/js'])));
-            $this->assertContains('core-sw-01', $names, 'A exceção de "em breve" não cobre dado do mockup no mesmo arquivo');
+            $this->assertContains('em breve', $names, 'A exceção de aria-disabled não cobre "em breve" no mesmo arquivo');
+            $this->assertContains('core-sw-01', $names, 'A exceção de aria-disabled não cobre dado do mockup no mesmo arquivo');
         } finally {
             array_map('unlink', glob($dir.'/resources/js/*/*'));
             rmdir($dir.'/resources/js/Components');
@@ -190,6 +192,15 @@ class NoMockDataTest extends TestCase
             rmdir($dir.'/resources');
             rmdir($dir);
         }
+    }
+
+    /** A busca global é real (07-T15): sem exceção de "em breve" e sem o rótulo antigo no campo do topo. */
+    public function test_the_global_search_has_no_exception_and_no_coming_soon_label(): void
+    {
+        $this->assertSame([], self::KNOWN_DEBT, 'A lista de dívidas de "em breve" ficou vazia com a busca real: não reabra sem decisão');
+        $layout = (string) file_get_contents(resource_path('js/Components/AppLayout.vue'));
+        $this->assertStringNotContainsString('em breve', mb_strtolower($layout));
+        $this->assertStringContainsString('<GlobalSearch', $layout);
     }
 
     /** Botão inerte: type="button" sem @click/v-on/v-bind, ou <button> solto sem tipo e sem manipulador, não faz nada. */

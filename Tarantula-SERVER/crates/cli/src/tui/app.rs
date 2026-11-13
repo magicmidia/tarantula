@@ -941,6 +941,19 @@ impl App {
         for (name, value) in &view.filter {
             args.query.set(name, value.clone());
         }
+        // 07-T15: a consulta obrigatória que ainda não foi informada (o texto da busca) pede o filtro; não chama o SERVER.
+        if let Some((name, _)) = view.cmd.query.iter().find(|(name, kind)| {
+            matches!(kind, Q::Req) && !view.filter.iter().any(|(n, v)| n == name && !v.is_empty())
+        }) {
+            return Err(format!("Informe {name}: a tecla / abre o filtro."));
+        }
+        // A busca vale na organização ativa da TUI (o filtro pode dizer outra); sem organização ativa, na instalação.
+        if view.cmd.query.iter().any(|(n, _)| *n == "organization_id")
+            && args.query.get("organization_id").is_none()
+            && let Some(org) = &self.org
+        {
+            args.query.set("organization_id", org.id.clone());
+        }
         if view.cmd.query.iter().any(|(n, _)| *n == "limit") {
             args.query.set("limit", PAGE.to_string());
         }

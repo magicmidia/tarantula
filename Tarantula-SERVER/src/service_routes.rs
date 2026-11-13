@@ -1219,6 +1219,7 @@ pub const ROUTES: &[(&str, &str, Access)] = &[
     ("PATCH", "/password-check", Access::Denied),
     ("GET", "/recovery-material", Access::Denied),
     ("GET", "/roles", Access::Denied),
+    ("GET", "/search", Access::Denied),
     ("GET", "/terminal/ws", Access::Denied),
     ("GET", "/users", Access::Denied),
     ("POST", "/users", Access::Denied),

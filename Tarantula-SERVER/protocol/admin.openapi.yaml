@@ -555,6 +555,46 @@ paths:
               schema: { $ref: '#/components/schemas/RoleCatalog' }
         '401': { $ref: '#/components/responses/Problem' }
         '403': { $ref: '#/components/responses/Problem' }
+  /search:
+    get:
+      operationId: searchGlobal
+      x-service-access: denied
+      summary: Search assets, organizations and users the caller can already read (07-T15, DEC-134)
+      description: >-
+        Case-insensitive substring over a closed list of fields, never `ILIKE` (`%` and `_` are ordinary characters) and
+        never an extension. Organizations: `name`. Assets (live ones only): `hostname`, `display_name`, `management_ip`,
+        `vendor`, `model`, the site name and each tag. Users: `username` and `display_name` (never the e-mail, credentials,
+        custom fields, serial number or any collected content). `q` is trimmed and NFC-normalized, 2 to 64 characters
+        (`errors.q` = `required`, `too_short`, `too_long` or `invalid_format`). Only a global administrator may omit
+        `organization_id` (the whole installation, audited as `search.performed` with the count and never the text); everyone
+        else must name it (`errors.organization_id = required`), and an organization the caller has no active link to answers
+        the same 404 as one that does not exist, a suspended one 403 to its members. Organizations are the ones the caller
+        already sees in the organization list (row level security). Assets need `asset.read` (every member). Users need a
+        global administrator or the administrator of the organization (`membership.manage`; only its ACTIVE members): an
+        operator or a reader gets no users in a search without `type` and 403 with `type=user`. Rows come by relevance (0:
+        title or subtitle equal to the text, 1: title starts with it, 2: contains it), then lowercase title, type and id,
+        with an opaque keyset cursor (`errors.cursor = invalid_format`); `limit` is 1 to 50 (default 20, out-of-range values
+        are adjusted). A read, with no `ETag` and no `Idempotency-Key`, like the other collection reads. Only a global
+        administrator without an active link in the searched organization (or across the installation) leaves an audit
+        event (DEC-105). The search scans the scope: it is not indexed.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: q, in: query, required: true, schema: { type: string, minLength: 2, maxLength: 64 } }
+        - { name: organization_id, in: query, required: false, schema: { type: string, maxLength: 64, pattern: '^[0-9A-Za-z_-]*$' } }
+        - { name: type, in: query, required: false, schema: { type: string, enum: [organization, asset, user] } }
+        - { $ref: '#/components/parameters/Cursor' }
+        - { name: limit, in: query, required: false, schema: { type: integer, minimum: 1, maximum: 50, default: 20 } }
+      responses:
+        '200':
+          description: The rows, best match first, and the cursor of the next page.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/SearchResultPage' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
   /instance:
     get:
       operationId: getInstanceSettings
@@ -8991,6 +9031,23 @@ components:
       required: [data, next_cursor]
       properties:
         data: { type: array, items: { $ref: '#/components/schemas/Account' } }
+        next_cursor: { type: [string, 'null'] }
+    SearchResult:
+      type: object
+      required: [type, id, title, subtitle, status, organization_id, organization_name]
+      properties:
+        type: { type: string, enum: [organization, asset, user] }
+        id: { type: string }
+        title: { type: string, description: 'Organization name, asset hostname or user display name.' }
+        subtitle: { type: [string, 'null'], description: 'Asset management address or user login; null for an organization.' }
+        status: { type: string, description: 'Organization, asset or account status.' }
+        organization_id: { type: [string, 'null'], description: 'The organization of an asset, the organization itself, or the one searched for a user (null across the installation).' }
+        organization_name: { type: [string, 'null'], description: 'Null for a user.' }
+    SearchResultPage:
+      type: object
+      required: [data, next_cursor]
+      properties:
+        data: { type: array, items: { $ref: '#/components/schemas/SearchResult' } }
         next_cursor: { type: [string, 'null'] }
     AccountDetail:
       description: An account as read or edited one by one; the list shows the fields of `Account`.
