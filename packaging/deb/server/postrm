@@ -1,0 +1,40 @@
+#!/bin/sh
+# tarantula-server: remove NUNCA apaga dados. Purge apaga os arquivos de configuração do pacote (o dpkg faz isso) e, SÓ com
+# TARANTULA_PURGE_DATA=yes no ambiente do comando, também o estado, os segredos e o usuário:
+#   TARANTULA_PURGE_DATA=yes apt-get purge tarantula-server        (ou: TARANTULA_PURGE_DATA=yes dpkg --purge tarantula-server)
+# Sem a variável, o purge mantém /var/lib/tarantula-server, /etc/tarantula-server/secrets e o usuário (as chaves não se recuperam).
+set -e
+
+case "$1" in
+    remove)
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload || true
+        fi
+        ;;
+    purge)
+        if [ -d /run/systemd/system ]; then
+            systemctl daemon-reload || true
+        fi
+        dpkg-statoverride --remove /etc/tarantula-server 2>/dev/null || true
+        if [ "${TARANTULA_PURGE_DATA:-}" = yes ]; then
+            rm -rf /var/lib/tarantula-server /etc/tarantula-server/secrets
+            rmdir /etc/tarantula-server 2>/dev/null || true
+            if getent passwd tarantula-server >/dev/null; then
+                userdel tarantula-server 2>/dev/null || true
+            fi
+            if getent group tarantula-server >/dev/null; then
+                groupdel tarantula-server 2>/dev/null || true
+            fi
+        else
+            echo "tarantula-server: purge sem TARANTULA_PURGE_DATA=yes: MANTIDOS /var/lib/tarantula-server," >&2
+            echo "  /etc/tarantula-server/secrets e o usuário tarantula-server. Para apagá-los: TARANTULA_PURGE_DATA=yes dpkg --purge tarantula-server" >&2
+        fi
+        ;;
+    upgrade | failed-upgrade | abort-install | abort-upgrade | disappear) ;;
+    *)
+        echo "postrm chamado com argumento desconhecido: $1" >&2
+        exit 1
+        ;;
+esac
+
+exit 0

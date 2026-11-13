@@ -1,0 +1,25 @@
+# Configuração do Tarantula AGENT (pacote tarantula-agent). Conffile: o dpkg preserva as suas alterações nas atualizações.
+# MODELO COM VALORES INVÁLIDOS DE PROPÓSITO: `tarantula-agent check` recusa este arquivo (saída 3) até você preencher; o serviço
+# não sobe com ele. Referência dos campos: docs/desenvolvimento/agent-servico.md. Segredo nenhum fica aqui (o segredo mestre vem
+# da credencial systemd `tarantula-agent-master-key`).
+
+[agent]
+# 32 hexadecimais ALEATÓRIOS e únicos por AGENT (ex.: head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n'). Não repita entre máquinas.
+instance_id = "PREENCHER-32-HEX-ALEATORIOS"
+state_dir = "/var/lib/tarantula-agent"
+
+[server]
+uri = "https://servidor.example.test:7443"
+name = "servidor.example.test"
+# CA que assina o certificado de SERVIDOR do SERVER (única âncora do enroll); coloque o arquivo aqui.
+root_certificate = "/etc/tarantula-agent/ca.pem"
+# enroll_url = "https://servidor.example.test:7444"
+
+[time]
+nts_ke_server = "tempo.example.test"
+source_uncertainty_ms = 50
+
+# Uma tabela [[organizations]] por organização atendida por este AGENT (id e binding_revision conforme o SERVER).
+# [[organizations]]
+# id = "org-a"
+# binding_revision = 1

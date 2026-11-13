@@ -1,0 +1,22 @@
+#!/bin/sh
+# tarantula-server: para o serviço antes de remover ou atualizar. Nada é apagado aqui.
+set -e
+
+case "$1" in
+    remove | upgrade | deconfigure)
+        if [ -d /run/systemd/system ] && systemctl is-active --quiet tarantula-server.service; then
+            # Só avisa o postinst de que ele estava ativo (o pacote não o reinicia: o banco pode precisar de migração antes).
+            if [ "$1" = upgrade ]; then
+                : > /run/tarantula-server.was-active
+            fi
+            systemctl stop tarantula-server.service
+        fi
+        ;;
+    failed-upgrade) ;;
+    *)
+        echo "prerm chamado com argumento desconhecido: $1" >&2
+        exit 1
+        ;;
+esac
+
+exit 0

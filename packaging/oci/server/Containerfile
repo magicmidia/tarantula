@@ -1,0 +1,64 @@
+# Imagem OCI do SERVER (07-T4). Artefato sem assinatura, não destinado à distribuição (DEC-133 / P-09).
+# Contexto de build: gerado por `tools/package_oci.py build` (workspace Cargo + packaging/, fim de linha LF).
+# Compilação OFFLINE: o registro de crates do host entra somente-leitura em /host-registry (`podman build -v`,
+# o mesmo método de tools/podman_rust.py); sem rede só a etapa `apt` da imagem final (git) a usa.
+ARG RUST_IMAGE=docker.io/library/rust:1.97.1-bookworm
+ARG RUNTIME_IMAGE=docker.io/library/debian:bookworm-slim
+
+# --- Etapa de compilação (não faz parte da imagem final) --------------------------------------------------
+FROM ${RUST_IMAGE} AS builder
+WORKDIR /work
+COPY Cargo.toml Cargo.lock ./
+COPY Tarantula-SERVER ./Tarantula-SERVER
+COPY Tarantula-AGENT ./Tarantula-AGENT
+# Os três binários numa só chamada (dependências compiladas uma vez); o .deb reutiliza esta etapa.
+RUN --mount=type=cache,target=/tmp/target,id=tarantula-release-target \
+    set -eu; \
+    [ -d /host-registry/index ] || { echo "faltou: podman build -v <CARGO_HOME>/registry:/host-registry:ro" >&2; exit 1; }; \
+    mkdir -p /cargo/registry /out; \
+    cp -r /host-registry/index /cargo/registry/index; \
+    ln -s /host-registry/cache /cargo/registry/cache; \
+    export CARGO_HOME=/cargo CARGO_NET_OFFLINE=true CARGO_TARGET_DIR=/tmp/target; \
+    cargo build --release --locked --offline -p tarantula-server -p tarantula-cli -p tarantula-agent; \
+    for bin in tarantula-server tarantula tarantula-agent; do \
+        install -m 0755 "/tmp/target/release/$bin" "/out/$bin"; \
+    done; \
+    strip --strip-unneeded /out/*
+
+# --- Imagem final ------------------------------------------------------------------------------------------
+FROM ${RUNTIME_IMAGE}
+# `git` só serve à exportação Git opcional (DEC-037); sem ele o SERVER sobe e mostra `git_unavailable`.
+ARG WITH_GIT=1
+ARG VERSION=0.1.0
+LABEL org.opencontainers.image.title="tarantula-server" \
+      org.opencontainers.image.version="${VERSION}" \
+      org.opencontainers.image.description="Tarantula SERVER (sem assinatura; nao distribuir)" \
+      org.tarantula.distribution="unsigned-not-for-distribution"
+RUN set -eu; \
+    if [ "$WITH_GIT" = 1 ]; then \
+        apt-get update; \
+        apt-get install -y --no-install-recommends git; \
+    fi; \
+    apt-get clean; \
+    rm -rf /var/lib/apt/lists/* /var/cache/apt/* /var/log/apt /var/log/dpkg.log /var/log/alternatives.log /var/log/apt.log; \
+    groupadd --system --gid 10001 tarantula; \
+    useradd --system --uid 10001 --gid 10001 --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin tarantula; \
+    install -d -o 10001 -g 10001 -m 0750 /var/lib/tarantula /var/lib/tarantula/artifacts /var/lib/tarantula/data
+# Binários e scripts pertencem ao root e ninguém os escreve: o usuário do processo não os altera.
+COPY --from=builder --chmod=0555 /out/tarantula-server /out/tarantula /usr/local/bin/
+COPY --chmod=0555 packaging/common/entrypoint.sh /usr/local/lib/tarantula/entrypoint.sh
+COPY --chmod=0555 packaging/oci/server/healthcheck.sh /usr/local/lib/tarantula/healthcheck.sh
+# Nenhum segredo aqui: só caminhos e os NOMES das variáveis que o entrypoint lê de arquivo.
+ENV TARANTULA_ARTIFACT_DIR=/var/lib/tarantula/artifacts \
+    TARANTULA_GIT_EXPORT_DIR=/var/lib/tarantula/data/git-export \
+    TARANTULA_SERVER_BIND=127.0.0.1:8080 \
+    TARANTULA_SECRET_ENV="TARANTULA_DATABASE_URL TARANTULA_MIGRATION_DATABASE_URL TARANTULA_RECOVERY_DATABASE_URL TARANTULA_TOTP_KEY TARANTULA_ARTIFACT_KEY TARANTULA_PKI_KEY TARANTULA_CREDENTIAL_KEY TARANTULA_PACKAGE_SIGNING_KEY TARANTULA_RECORDING_KEY TARANTULA_SMTP_PASSWORD"
+WORKDIR /var/lib/tarantula
+USER 10001:10001
+# Volumes explícitos: artefatos de configuração (cópia canônica, DEC-044) e dados do serviço (PKI, exportação Git).
+VOLUME ["/var/lib/tarantula/artifacts", "/var/lib/tarantula/data"]
+# Porta REST só em loopback (o SERVER recusa outro bind); 7443 = gRPC/mTLS dos AGENTs, 7444 = inscrição, ambos opcionais.
+EXPOSE 7443 7444
+HEALTHCHECK --interval=30s --timeout=10s --start-period=20s --retries=3 CMD ["/usr/local/lib/tarantula/healthcheck.sh"]
+ENTRYPOINT ["/usr/local/lib/tarantula/entrypoint.sh"]
+CMD ["tarantula-server", "serve"]

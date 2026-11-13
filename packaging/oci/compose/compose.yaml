@@ -1,0 +1,180 @@
+# Exemplo de composição do Tarântula (07-T4): SERVER + WEB + PostgreSQL + NATS JetStream. Artefatos sem assinatura, não destinados à distribuição.
+# NÃO é um manual de produção: mostra o desenho. Antes de subir: `sh gen-secrets.sh` (cria ./secrets com valores aleatórios, 0444 num
+# diretório 0700) e `cp env.example .env`. Valores de exemplo (nomes de host, URL) são fictícios (`example.test`).
+#
+# POR QUE O SERVER E A WEB DIVIDEM UM ESPAÇO DE REDE: hoje o SERVER recusa escutar fora do loopback ("SERVER currently accepts loopback
+# only") e só aceita `nats://` sem TLS para o loopback. Então a WEB e o NATS entram no espaço de rede do SERVER (`network_mode:
+# service:server`), onde `127.0.0.1:8080` (REST) e `127.0.0.1:4222` (NATS) são alcançáveis. O PostgreSQL fica numa rede interna
+# (sem saída), só do SERVER. Separar em redes distintas exige bind não-loopback no SERVER ou TLS no NATS (mudança de produto: DÍVIDA).
+#
+# Só o TLS (proxy reverso do operador) fica fora: a WEB fala HTTP em 127.0.0.1:8081 e a WEB exige APP_URL https (DEC-104).
+
+name: tarantula
+
+x-hardening: &hardening
+  read_only: true
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+  restart: unless-stopped
+
+services:
+  postgres:
+    <<: *hardening
+    image: docker.io/library/postgres:18.6
+    # A imagem oficial precisa escrever em /var/run/postgresql e /tmp; o resto fica somente leitura. O processo cai para o usuário `postgres`.
+    cap_add: [CHOWN, DAC_OVERRIDE, FOWNER, SETGID, SETUID]
+    tmpfs: ["/tmp", "/var/run/postgresql"]
+    environment:
+      POSTGRES_DB: tarantula
+      POSTGRES_PASSWORD_FILE: /run/secrets/pg_admin_password
+      TARANTULA_DB_OWNER_PASSWORD_FILE: /run/secrets/db_owner_password
+      TARANTULA_DB_APP_PASSWORD_FILE: /run/secrets/db_app_password
+      TARANTULA_DB_RECOVERY_PASSWORD_FILE: /run/secrets/db_recovery_password
+    secrets: [pg_admin_password, db_owner_password, db_app_password, db_recovery_password]
+    volumes:
+      - pgdata:/var/lib/postgresql
+      - ./postgres-init.sh:/docker-entrypoint-initdb.d/10-tarantula.sh:ro
+    networks: [backend]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d tarantula"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+
+  server:
+    <<: *hardening
+    image: localhost/tarantula-server:0.1.0
+    user: "10001:10001"
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=64m"]
+    environment:
+      TARANTULA_DATABASE_URL_FILE: /run/secrets/database_url
+      TARANTULA_TOTP_KEY_FILE: /run/secrets/totp_key
+      TARANTULA_ARTIFACT_KEY_FILE: /run/secrets/artifact_key
+      TARANTULA_CREDENTIAL_KEY_FILE: /run/secrets/credential_key
+      TARANTULA_PACKAGE_SIGNING_KEY_FILE: /run/secrets/package_signing_key
+      TARANTULA_RECORDING_KEY_FILE: /run/secrets/recording_key
+      TARANTULA_NATS_URL: nats://127.0.0.1:4222
+      TARANTULA_NATS_TOKEN_FILE: /run/secrets/nats_token
+      TARANTULA_PASSWORD_BLOCKLIST_PATH: /etc/tarantula/blocklist/passwords.txt
+      TARANTULA_PASSWORD_BLOCKLIST_PUBLIC_KEY: ${TARANTULA_PASSWORD_BLOCKLIST_PUBLIC_KEY:?chave pública Ed25519 (64 hex) da lista assinada}
+      TARANTULA_PUBLIC_URL: ${TARANTULA_PUBLIC_URL:-https://tarantula.example.test}
+      # Canal de AGENTs (gRPC/mTLS), desligado por padrão: só liga com certificado, chave e CA (ou PKI gerenciada). Ver env.example.
+      # TARANTULA_AGENT_BIND: 0.0.0.0:7443
+      # TARANTULA_AGENT_TLS_CERT: /run/secrets/agent_tls_cert
+      # TARANTULA_AGENT_TLS_KEY: /run/secrets/agent_tls_key        (caminho do arquivo da chave; monte-o como segredo de arquivo)
+      # TARANTULA_AGENT_CLIENT_CA: /run/secrets/agent_client_ca
+    secrets:
+      - database_url
+      - totp_key
+      - artifact_key
+      - credential_key
+      - package_signing_key
+      - recording_key
+      - nats_token
+    volumes:
+      - artifacts:/var/lib/tarantula/artifacts
+      - data:/var/lib/tarantula/data
+      - ./blocklist:/etc/tarantula/blocklist:ro
+    networks: [backend, edge]
+    ports:
+      # A WEB (nginx, :8081) é a única porta exposta, só no loopback do host: ponha o proxy TLS na frente.
+      - "127.0.0.1:8081:8081"
+      # Canal de AGENTs, quando ligado (precisa ser alcançável pelas redes dos AGENTs; escolha o endereço do host):
+      # - "7443:7443"
+      # - "7444:7444"
+    depends_on:
+      postgres:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "/usr/local/lib/tarantula/healthcheck.sh"]
+      interval: 30s
+      timeout: 10s
+      start_period: 20s
+      retries: 3
+
+  # Migração: contêiner de uso único com a credencial do DONO do schema (o serviço nunca a recebe). Pare o SERVER, migre, suba:
+  #   podman compose stop server web && podman compose --profile migrate run --rm migrate && podman compose up -d
+  migrate:
+    <<: *hardening
+    restart: "no"
+    profiles: ["migrate"]
+    image: localhost/tarantula-server:0.1.0
+    user: "10001:10001"
+    command: ["tarantula-server", "migrate"]
+    environment:
+      TARANTULA_MIGRATION_DATABASE_URL_FILE: /run/secrets/migration_database_url
+    secrets: [migration_database_url]
+    networks: [backend]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  nats:
+    <<: *hardening
+    image: docker.io/library/nats:2.15.1
+    # Imagem de terceiros: roda como o usuário da imagem; capacidades removidas e FS somente leitura. JetStream grava em /data.
+    network_mode: "service:server"
+    command: ["-c", "/etc/nats/nats.conf"]
+    volumes:
+      - natsdata:/data
+      - ./nats.conf:/etc/nats/nats.conf:ro
+    secrets:
+      - source: nats_auth_conf
+        target: /etc/nats/auth.conf
+    depends_on:
+      server:
+        condition: service_started
+
+  web:
+    <<: *hardening
+    image: localhost/tarantula-web:0.1.0
+    user: "10001:10001"
+    network_mode: "service:server"
+    tmpfs: ["/tmp:rw,noexec,nosuid,size=64m"]
+    environment:
+      APP_KEY_FILE: /run/secrets/app_key
+      # A WEB exige HTTPS em produção (DEC-104): APP_URL é a URL pública do proxy TLS (fictícia aqui).
+      APP_URL: ${TARANTULA_PUBLIC_URL:-https://tarantula.example.test}
+      TARANTULA_SERVER_URL: http://127.0.0.1:8080
+      # O proxy TLS fica no loopback do host, mas chega à WEB pela rede do contêiner: informe o IP/CIDR do proxy (DEC-101/104).
+      TRUSTED_PROXIES: ${TARANTULA_TRUSTED_PROXIES:-}
+    secrets: [app_key]
+    volumes:
+      - webdata:/var/lib/tarantula-web
+    depends_on:
+      server:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8081/up"]
+      interval: 30s
+      timeout: 10s
+      start_period: 30s
+      retries: 3
+
+networks:
+  backend:
+    internal: true
+  edge: {}
+
+volumes:
+  pgdata: {}
+  artifacts: {}
+  data: {}
+  natsdata: {}
+  webdata: {}
+
+secrets:
+  pg_admin_password: { file: ./secrets/pg_admin_password }
+  db_owner_password: { file: ./secrets/db_owner_password }
+  db_app_password: { file: ./secrets/db_app_password }
+  db_recovery_password: { file: ./secrets/db_recovery_password }
+  database_url: { file: ./secrets/database_url }
+  migration_database_url: { file: ./secrets/migration_database_url }
+  totp_key: { file: ./secrets/totp_key }
+  artifact_key: { file: ./secrets/artifact_key }
+  credential_key: { file: ./secrets/credential_key }
+  package_signing_key: { file: ./secrets/package_signing_key }
+  recording_key: { file: ./secrets/recording_key }
+  nats_token: { file: ./secrets/nats_token }
+  nats_auth_conf: { file: ./secrets/nats_auth.conf }
+  app_key: { file: ./secrets/app_key }

@@ -1,0 +1,17 @@
+Package: tarantula-web
+Version: @VERSION@
+Architecture: all
+Section: web
+Priority: optional
+Maintainer: Tarantula <packaging@tarantula.invalid>
+Depends: nginx, php-fpm (>= 2:8.4), php-cli (>= 2:8.4), php-sqlite3, php-mbstring, php-xml, php-curl, util-linux
+Suggests: tarantula-server
+Description: Tarantula WEB: aplicacao Laravel para nginx e PHP-FPM (sem assinatura; nao distribuir)
+ Meta-pacote da WEB do Tarantula: traz nginx, PHP-FPM e extensoes, a
+ aplicacao (somente leitura em /usr/share/tarantula-web) e um modelo de site
+ nginx. A entrega primaria da WEB e a imagem OCI; este pacote e a
+ alternativa em Ubuntu.
+ .
+ As dependencias travadas da aplicacao exigem PHP 8.4.1 ou mais novo:
+ em Ubuntu 24.04 (PHP 8.3) o pacote NAO e instalavel sem uma fonte de PHP 8.4+.
+ Artefato SEM ASSINATURA e nao destinado a distribuicao (DEC-133).

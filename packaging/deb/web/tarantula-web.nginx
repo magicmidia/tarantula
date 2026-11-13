@@ -1,0 +1,40 @@
+# Site nginx da Tarantula WEB (pacote tarantula-web). NÃO é habilitado pelo pacote:
+#   ln -s /etc/nginx/sites-available/tarantula-web /etc/nginx/sites-enabled/tarantula-web && nginx -t && systemctl reload nginx
+# Fala HTTP só em 127.0.0.1:8081: o TLS é do proxy do operador (a aplicação exige APP_URL https, DEC-104). A CSP e os demais cabeçalhos
+# de segurança são da aplicação (middleware SecurityHeaders). Conffile: ajuste à vontade.
+server {
+    listen 127.0.0.1:8081 default_server;
+    server_name _;
+    server_tokens off;
+    root /usr/share/tarantula-web/public;
+    index index.php;
+
+    location / {
+        try_files $uri $uri/ /index.php?$query_string;
+    }
+
+    location /build/ {
+        expires 1y;
+        add_header Cache-Control "public, immutable" always;
+        add_header X-Content-Type-Options "nosniff" always;
+        try_files $uri =404;
+    }
+
+    # Só o front controller executa PHP; qualquer outro .php é 404.
+    location = /index.php {
+        include /etc/nginx/fastcgi_params;
+        # Soquete do PHP-FPM padrão do Ubuntu (alternativa `php-fpm.sock` mantida pelo pacote php-fpm).
+        fastcgi_pass unix:/run/php/php-fpm.sock;
+        fastcgi_param SCRIPT_FILENAME $realpath_root$fastcgi_script_name;
+        fastcgi_param DOCUMENT_ROOT $realpath_root;
+        fastcgi_read_timeout 60s;
+    }
+
+    location ~ \.php$ {
+        return 404;
+    }
+
+    location ~ /\.(?!well-known) {
+        deny all;
+    }
+}

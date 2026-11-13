@@ -1,0 +1,36 @@
+tarantula-server (sem assinatura; nao distribuir)
+===================================================
+
+O pacote instala os binarios `tarantula-server` e `tarantula`, a unidade systemd e uma configuracao modelo. Ele NAO inicia o
+servico, NAO aplica migracoes e NAO cria segredos nem banco: isso e do operador. Dados e segredos NUNCA sao apagados por
+`remove` nem por `upgrade`.
+
+Diretorios
+  /etc/tarantula-server              configuracao (0750 root:tarantula-server)
+  /etc/tarantula-server/server.env   configuracao NAO secreta (conffile)
+  /etc/tarantula-server/secrets      segredos do operador (0750 root:tarantula-server; arquivos 0640)
+  /var/lib/tarantula-server          estado (0750 tarantula-server)
+    artifacts/                       artefatos de configuracao (copia canonica)
+    data/                            PKI gerenciada, exportacao Git
+  logs                               journald (`journalctl -u tarantula-server`); nada grava arquivo de log
+
+Primeira instalacao
+  1. Banco PostgreSQL e papeis (README do SERVER): tarantula_runtime, tarantula_recovery, dono do schema, login do runtime.
+  2. Segredos em /etc/tarantula-server/secrets (root:tarantula-server, 0640): database_url, totp_key e os opcionais.
+       head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' > /etc/tarantula-server/secrets/totp_key   # 64 hex
+  3. Lista de senhas bloqueadas assinada (do release) e a chave publica dela, em server.env.
+  4. `tarantula-server config check` (com o ambiente do servico) deve sair 0; depois, UMA vez:
+       TARANTULA_MIGRATION_DATABASE_URL=postgres://dono:SENHA@host/banco tarantula-server migrate
+     (credencial do DONO do schema: o servico nunca a recebe; o pacote nao roda a migracao).
+  5. `tarantula-server bootstrap` (terminal interativo; precisa do mesmo ambiente do servico: nao exercitado neste pacote) e
+     `systemctl enable --now tarantula-server`.
+
+Atualizacao (apt/dpkg)
+  O servico e PARADO durante a atualizacao e NAO e reiniciado pelo pacote (um binario novo contra banco antigo falha).
+  Depois: `systemctl stop tarantula-server` (ja parado), `tarantula-server migrate` se houver migracoes novas,
+  `systemctl start tarantula-server`. Alteracoes suas em server.env sao preservadas.
+
+Remocao
+  `apt remove` / `dpkg -r`: remove binarios e unidade; mantem configuracao, segredos, dados e usuario.
+  `purge`: remove tambem os arquivos de configuracao do pacote; segredos, dados e usuario so com
+  TARANTULA_PURGE_DATA=yes (ex.: TARANTULA_PURGE_DATA=yes dpkg --purge tarantula-server). IRREVERSIVEL.

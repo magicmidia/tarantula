@@ -1,0 +1,40 @@
+#!/bin/sh
+# tarantula-web: estado gravável e migração do SQLite LOCAL da WEB (sessões/cache; `php artisan migrate`, o caminho da própria WEB).
+# O banco do SERVER nunca é tocado aqui. Não habilita o site do nginx nem inicia nada (07-T2).
+set -e
+
+state=/var/lib/tarantula-web
+
+case "$1" in
+    configure)
+        install -d -o www-data -g www-data -m 0750 "$state" "$state/storage" "$state/storage/app" "$state/storage/logs" \
+            "$state/storage/framework" "$state/storage/framework/cache" "$state/storage/framework/cache/data" \
+            "$state/storage/framework/sessions" "$state/storage/framework/views"
+        if [ ! -e "$state/database.sqlite" ]; then
+            install -o www-data -g www-data -m 0640 /dev/null "$state/database.sqlite"
+        fi
+        # APP_KEY está neste arquivo: root:www-data 0640 (statoverride sobrevive às atualizações do pacote).
+        install -d -o root -g www-data -m 0750 /etc/tarantula-web
+        if ! dpkg-statoverride --list /etc/tarantula-web/web.env >/dev/null 2>&1; then
+            dpkg-statoverride --update --add root www-data 0640 /etc/tarantula-web/web.env
+        fi
+        if ! runuser -u www-data -- php /usr/share/tarantula-web/artisan migrate --force --no-interaction >/dev/null 2>&1; then
+            echo "tarantula-web: AVISO: 'php artisan migrate' falhou (veja /etc/tarantula-web/web.env); rode-o como www-data depois." >&2
+        fi
+        if [ -n "$2" ] && [ -d /run/systemd/system ]; then
+            # Atualização: o OPcache do PHP-FPM guarda o código antigo.
+            systemctl try-restart 'php*-fpm.service' >/dev/null 2>&1 || true
+        fi
+        if [ -z "$2" ]; then
+            echo "tarantula-web: instalado. Preencha APP_KEY e APP_URL em /etc/tarantula-web/web.env e habilite o site:" >&2
+            echo "  ln -s /etc/nginx/sites-available/tarantula-web /etc/nginx/sites-enabled/tarantula-web && nginx -t && systemctl reload nginx" >&2
+        fi
+        ;;
+    abort-upgrade | abort-remove | abort-deconfigure) ;;
+    *)
+        echo "postinst chamado com argumento desconhecido: $1" >&2
+        exit 1
+        ;;
+esac
+
+exit 0

@@ -1,0 +1,25 @@
+#!/bin/sh
+# tarantula-web: remove NUNCA apaga o estado local. Purge apaga a configuração do pacote; o estado (SQLite, storage, logs) só com
+# TARANTULA_PURGE_DATA=yes. (A autoridade de sessão é o SERVER: apagar este estado só desloga os usuários.)
+set -e
+
+case "$1" in
+    remove) ;;
+    purge)
+        dpkg-statoverride --remove /etc/tarantula-web/web.env 2>/dev/null || true
+        if [ "${TARANTULA_PURGE_DATA:-}" = yes ]; then
+            rm -rf /var/lib/tarantula-web
+            rmdir /etc/tarantula-web 2>/dev/null || true
+        else
+            echo "tarantula-web: purge sem TARANTULA_PURGE_DATA=yes: MANTIDO /var/lib/tarantula-web." >&2
+            echo "  Para apagá-lo: TARANTULA_PURGE_DATA=yes dpkg --purge tarantula-web" >&2
+        fi
+        ;;
+    upgrade | failed-upgrade | abort-install | abort-upgrade | disappear) ;;
+    *)
+        echo "postrm chamado com argumento desconhecido: $1" >&2
+        exit 1
+        ;;
+esac
+
+exit 0

@@ -1,0 +1,19 @@
+# Empacotamento dos .deb (07-T2): `dpkg-deb` num contêiner Debian (sem dependência no Windows). Consome as imagens de construção do
+# SERVER/AGENT (estágio `builder` de packaging/oci/server) e da WEB (estágio `app` de packaging/oci/web): rode antes
+# `tools/package_oci.py build`. Contexto: só `packaging/` (gerado por `tools/package_deb.py build`). Sem assinatura (DEC-133).
+ARG BUILD_IMAGE=localhost/tarantula-build:0.1.0
+ARG WEB_APP_IMAGE=localhost/tarantula-web-app:0.1.0
+ARG BASE_IMAGE=docker.io/library/debian:bookworm-slim
+
+FROM ${BUILD_IMAGE} AS bins
+FROM ${WEB_APP_IMAGE} AS webapp
+
+FROM ${BASE_IMAGE} AS pack
+ARG DEB_VERSION=0.1.0-1
+COPY --from=bins /out /bins
+COPY --from=webapp /app /webapp
+COPY packaging /packaging
+RUN DEB_VERSION="$DEB_VERSION" sh /packaging/deb/build-deb.sh
+
+FROM scratch AS dist
+COPY --from=pack /dist /
