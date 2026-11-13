@@ -1,4 +1,4 @@
-> Parte do [CONTRATO-CLI](../CONTRATO-CLI.md) (índice, matriz de permissões, regras transversais, arquivos compartilhados e perguntas abertas). Um arquivo por tarefa: trilhas paralelas editam arquivos diferentes. **Rascunho (06-T1); nada implementado. Revisão do Sênior não obrigatória (mas o fluxo do segredo de uma vez deve ser conferido contra o precedente `AgentEnrollmentController`).**
+> Parte do [CONTRATO-CLI](../CONTRATO-CLI.md) (índice, matriz de permissões, regras transversais, arquivos compartilhados e perguntas abertas). Um arquivo por tarefa: trilhas paralelas editam arquivos diferentes. **Contrato (06-T1); implementado em 06-T10 (ver "Implementação" no fim). Revisão do Sênior não obrigatória (mas o fluxo do segredo de uma vez deve ser conferido contra o precedente `AgentEnrollmentController`).**
 
 ## WEB: Contas de serviço (06-T10)
 
@@ -47,3 +47,44 @@ A rota é por organização (`/organizations/{organizationId}/service-accounts`,
 - **Reexibir** é impossível por desenho: perder o valor exige revogar e emitir outro (pode surpreender quem espera "copiar de novo"); o texto da tela diz isso claramente.
 - O cabeçalho `Cache-Control: no-store` da página que exibe o segredo vem do Laravel; conferir também atrás do proxy de produção (OND-07).
 - Operador e Leitor não veem a seção; a **gestão de token por quem não é Administrador** está fora (Pergunta 7).
+
+## Implementação (06-T10): o que entrou, provado, não provado, dívidas
+
+Estado: **WEB implementada e testada com `ServerApi` falso; revisão do Sênior não obrigatória (pedida ao Gerente a conferência do fluxo do segredo contra `AgentEnrollmentController`).** Sem migração, sem Rust, sem dependência nova. Fonte dos números: os comandos citados, em 12/11/2026.
+
+### O que entrou
+
+| Arquivo | Conteúdo |
+|---|---|
+| `Tarantula-WEB/app/Http/Controllers/ServiceAccountController.php` | `index` (lista com cursor/`q`/estado, detalhe por `?account=`, catálogo `GET /roles`), `store`, `update` (só reduz escopos), `destroy` (conta), `adopt`, `issueToken`, `revokeToken` (7 rotas, 6 mutações). `relay()` repassa `Idempotency-Key`, `If-Match` e corpo; `problem()` traduz o `code` do SERVER (com `limit` e `Retry-After` quando ele os envia). Só entram na tela os campos que o OpenAPI lista (um `token` indevido em lista nunca chega ao navegador). |
+| `Tarantula-WEB/routes/web.php` | bloco próprio no fim: 7 rotas `organizations.service-accounts.*`; a de leitura leva `cache.headers:no_store;private`. |
+| `resources/js/Pages/ServiceAccounts/{Index,Detail,CreateDialog,ActionDialog,SecretDialog}.vue`, `resources/js/lib/serviceAccounts.ts` | lista (estado em texto + cor), detalhe com tokens (só metadados), criar, emitir, reduzir, adotar, revogar conta, revogar token, diálogo "Copie o token agora". Só componentes e classes CSS existentes (`ModalDialog`, `StatusPill`, `FieldError`, `grant-grid`, `w2-dl`, `enrollment-secret`, `rule-check`…): **nenhum CSS novo**. |
+| `resources/js/Components/SettingsLayout.vue`, `AppLayout.vue` | item "Contas de serviço" na navegação de Configurações; `AppLayout` ganhou o caminho nas duas expressões regulares (seção ativa e troca de organização). |
+| `tests/Feature/ServiceAccountTest.php`, `ServiceAccountVueContractTest.php` | 23 + 6 testes. |
+
+### Decisões e desvios a confirmar pelo Gerente
+
+1. **O item de menu aparece para todos os papéis com organização ativa.** O papel local do usuário não chega à WEB (`AppLayout`: "o papel por organização ainda não chega à WEB") e a WEB não deve inventar regra. Operador e Leitor abrem a tela e veem "Sem permissão" (estado `forbidden` vindo do `403` do SERVER, nunca uma lista vazia). A matriz da T10 diz "não aparece no menu": para cumprir, o SERVER precisaria expor o papel local (por exemplo em `GET /organizations`); pergunta aberta.
+2. **Detalhe na mesma página** (`?account=ID`), sem página nova. Tokens: só os 50 mais recentes (aviso se há mais).
+3. **A lista não mostra "validade mais próxima" nem "última utilização"**: o `listServiceAccounts` não as traz e buscá-las seria uma chamada por conta; ficam no detalhe, por token.
+4. **Validade em dias inteiros (mínimo 1)**; vazio deixa o padrão ao SERVER (nenhum número do SERVER é copiado para a WEB). O SERVER aceita desde 1 h; a tela não oferece menos de 1 dia.
+5. **Revogar conta/token não levam `Idempotency-Key`** (o OpenAPI os declara idempotentes por natureza); levam `If-Match` quando o contrato pede (conta).
+6. **Fechar o diálogo do segredo sem ter copiado pede confirmação** (`window.confirm`, como a revogação de grant): Esc ou clique no fundo perderiam o único exemplar.
+7. **`AppLayout.vue` foi tocado** (duas expressões regulares), embora o brief liste só `routes/web.php`, `ServerApi.php` e `SettingsLayout.vue`; sem isso "Configurações" não ficava destacada nem a troca de organização mantinha a seção. `ServerApi.php` não precisou de mudança.
+
+### Provado (executado)
+
+- `php vendor/bin/phpunit tests/Feature/ServiceAccountTest.php tests/Feature/ServiceAccountVueContractTest.php`: `OK (29 tests)`. Suíte inteira da WEB: `php vendor/bin/phpunit`: `OK (1191 tests, 12034 assertions)`. `vendor/bin/pint --test`: `passed`. `npm.cmd run typecheck`: sem erro. `npm.cmd run build`: ok.
+- **Token uma vez** (varredura com o segredo plantado e controle positivo): a emissão deixa na sessão só o valor cifrado (`Crypt` o decifra, diferente do texto claro); a leitura seguinte o entrega como flash (e o HTML dessa resposta o contém: controle positivo); a segunda leitura não o traz (props, flash, HTML, sessão, log, `Location`); replay `200` com `token: null` não o reapresenta; um `200` que traga valor é recusado (falha fechada); `201` com valor fora da forma `tsa_` + 64 hex não é guardado nem ecoado. A página de leitura sai com `Cache-Control: no-store`. O controlador não usa `Log`, `report`, `DB`, `Storage` nem `cookie`.
+- **TOTP:** vai ao SERVER na requisição, nunca fica na sessão nem em log, não entra na chave de idempotência; `403 reauthentication_failed` e `429 reauthentication_locked` (com `Retry-After`, em segundos ou minutos) chegam ao campo do código; o código é esvaziado ao fim de cada envio (conferido no navegador).
+- **Fronteira:** `403`, `409` (`limit`), `412/428`, `422` e `429` chegam à tela traduzidos por `code`, sem regra duplicada; o teste varre PHP, Vue e `lang` por 19 nomes de capacidade (nenhum); a escolha de escopos vem de `service_eligible` do `GET /roles`.
+- **Navegador (SERVER falso local em loopback, valores sentinela, `APP_ENV=local`):** a tela renderiza em ~800 px e 375 px (sem rolagem horizontal da página depois de corrigir a barra de ações), os diálogos abrem, a emissão mostra o valor, e depois de fechar ele não está no DOM, no `history.state`, em `localStorage`/`sessionStorage` nem na URL; recarregar não o mostra; sem erro de console (nenhuma violação de CSP vista).
+- **Mutações (8 + 1 reescrita):** M1 token em claro na sessão, M3 token em log, M4 lista de capacidades em PHP, M5 sem `Idempotency-Key`, M6 token em props, M7 sem `no-store`: **mortas** (testes de `ServiceAccountTest`). M2 (aceitar valor fora do `201`): a primeira forma (`status !== 201 && token === null`) era equivalente; reescrita como "trata qualquer resposta com valor como emissão", virou teste novo e **morreu**. **M8 sobreviveu** (`get` no lugar de `pull`): redundância deliberada, o framework já descarta o dado de flash na requisição seguinte; `pull` é a segunda camada. Cada arquivo restaurado e conferido por SHA-256.
+
+### Não provado e dívidas
+
+- **Fidelidade visual NÃO comparada** com as telas vizinhas aprovadas (Credenciais, Agentes) por captura lado a lado em claro/escuro, 1280 e 375 px: o `docs/desenvolvimento/lab-visual/` exige o SERVER real, banco e Podman (não usados). Só olhei a tela renderizada (tema claro, ~800 e 375 px) com um SERVER falso; tema escuro e 1280 px não foram capturados, e nenhum relatório de gates visuais foi gerado.
+- **Não rodado contra o SERVER real** (a API é a do OpenAPI da T2 lida no repositório, não executada). `php artisan test` mostra "warnings" de `file_get_contents` mesmo nos testes antigos (caminho com acento no Windows); o resultado acima é de `php vendor/bin/phpunit`.
+- Produção: `Cache-Control: no-store` conferido só no Laravel (não atrás do proxy, OND-07); histórico cifrado em produção não foi exercitado (APP_ENV=local); o flash não ir ao histórico é o comportamento do Inertia 3 já usado pelo precedente, não provado de novo aqui.
+- Faltam: paginação de tokens, renomear conta/descrição (a API permite; fora do pedido).
+- Para o ambiente de verificação do worktree: `vendor` (46 MB) e `node_modules` (115 MB) foram **copiados** da árvore principal (junction faria o Composer carregar `App\` do outro checkout), e `npm run build` gerou `public/build` (ignorado pelo controle de versão).

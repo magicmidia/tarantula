@@ -28,6 +28,7 @@ use App\Http\Controllers\ProblemReportController;
 use App\Http\Controllers\ProfileController;
 use App\Http\Controllers\RetentionController;
 use App\Http\Controllers\ScheduleController;
+use App\Http\Controllers\ServiceAccountController;
 use App\Http\Controllers\SessionController;
 use App\Http\Controllers\SiteController;
 use App\Http\Controllers\StatusScheduleController;
@@ -332,4 +333,16 @@ Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->
     Route::put('/settings/terminal', [TerminalSettingsController::class, 'update'])->name('terminal-settings.update');
     Route::get('/assets/{assetId}/terminal-credentials/candidates', [TerminalCredentialsController::class, 'candidates'])->name('terminal-credentials.candidates');
     Route::put('/assets/{assetId}/terminal-credentials', [TerminalCredentialsController::class, 'update'])->name('terminal-credentials.update');
+});
+
+// --- 06-T10 (contas de serviço e tokens; DEC-131). O PHP só adapta: papel, escopo, TOTP e limites são do SERVER. Bloco próprio, no fim, para a integração. ---
+// A página que pode exibir o valor de um token (uma única vez) nunca é guardada por cache do navegador nem de intermediário.
+Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->prefix('/organizations/{organizationId}/service-accounts')->group(function (): void {
+    Route::get('/', [ServiceAccountController::class, 'index'])->middleware('cache.headers:no_store;private')->name('organizations.service-accounts.index');
+    Route::post('/', [ServiceAccountController::class, 'store'])->name('organizations.service-accounts.store');
+    Route::patch('/{accountId}', [ServiceAccountController::class, 'update'])->name('organizations.service-accounts.update');
+    Route::delete('/{accountId}', [ServiceAccountController::class, 'destroy'])->name('organizations.service-accounts.destroy');
+    Route::post('/{accountId}/adopt', [ServiceAccountController::class, 'adopt'])->name('organizations.service-accounts.adopt');
+    Route::post('/{accountId}/tokens', [ServiceAccountController::class, 'issueToken'])->name('organizations.service-accounts.tokens.store');
+    Route::delete('/{accountId}/tokens/{tokenId}', [ServiceAccountController::class, 'revokeToken'])->name('organizations.service-accounts.tokens.destroy');
 });
