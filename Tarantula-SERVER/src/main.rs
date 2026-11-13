@@ -153,7 +153,9 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     let credential_key = tarantula_server::bootstrap::load_credential_key()?;
     // Wired by DEC-135 (07-T16): `with_write_authority` (the signer of the terminal and write authorizations, and the rule
     // `changes::writable_by_model`) just after the package-signing key is checked, below. NOT wired: `connect_info` (M-3: only
-    // the global cap of 64 unauthenticated WebSockets). The WebSocket routes stay behind the feature `terminal-ws`.
+    // the global cap of 64 unauthenticated WebSockets). The WebSocket route is always compiled (07-T17: `axum/ws`; the feature
+    // `terminal-ws` was removed). Its `Origin` is checked against the public URL of the INSTANCE in the database
+    // (`instance_settings.public_url`), not against `TARANTULA_PUBLIC_URL` (that one only builds notification links).
     let mut http_state = AppState::with_totp_key(database.clone(), totp_key)
         .with_terminal(terminal)
         .with_observability(std::sync::Arc::clone(&observability));

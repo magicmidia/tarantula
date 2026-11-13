@@ -64,6 +64,11 @@ services:
       TARANTULA_NATS_TOKEN_FILE: /run/secrets/nats_token
       TARANTULA_PASSWORD_BLOCKLIST_PATH: /etc/tarantula/blocklist/passwords.txt
       TARANTULA_PASSWORD_BLOCKLIST_PUBLIC_KEY: ${TARANTULA_PASSWORD_BLOCKLIST_PUBLIC_KEY:?chave pública Ed25519 (64 hex) da lista assinada}
+      # SÓ os links das notificações. NÃO é o `Origin` do terminal remoto: este é validado contra a URL pública da INSTÂNCIA, gravada no banco.
+      # Depois do `bootstrap`, um Administrador global a configura (WEB: Configurações > Geral > URL pública; CLI: `tarantula instance set
+      # --if-match <revisão> --set public_url=https://...`) com o MESMO esquema, host e porta que o navegador mostra; sem isso o terminal
+      # responde `403 origin_not_allowed`. O nginx da WEB já encaminha /api/v1/terminal/ws ao SERVER (127.0.0.1:8080); o proxy TLS do
+      # operador na frente precisa repassar `Upgrade` e NÃO pode reescrever o `Origin`.
       TARANTULA_PUBLIC_URL: ${TARANTULA_PUBLIC_URL:-https://tarantula.example.test}
       # Canal de AGENTs (gRPC/mTLS), desligado por padrão: só liga com certificado, chave e CA (ou PKI gerenciada). Ver env.example.
       # TARANTULA_AGENT_BIND: 0.0.0.0:7443

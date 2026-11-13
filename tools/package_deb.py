@@ -2,6 +2,7 @@
 
     python -X utf8 tools/package_deb.py build                           # exige `package_oci.py build` antes (binários e app da WEB)
     python -X utf8 tools/package_deb.py verify [--releases 24.04,26.04]
+    python -X utf8 tools/package_deb.py verify --only static           # só texto, sem Podman: o site nginx e o proxy do terminal
     python -X utf8 tools/package_deb.py clean
 
 Contrato e limites: docs/arquitetura/ond07/07-T2-deb.md. A verificação roda em contêineres Ubuntu descartáveis. Sem systemd
@@ -555,8 +556,14 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", choices=["build", "verify", "clean"])
     parser.add_argument("--releases", default="24.04,26.04")
-    parser.add_argument("--only", default="all", choices=["all", "server", "systemd", "web"])
+    parser.add_argument("--only", default="all", choices=["all", "server", "systemd", "web", "static"])
     args = parser.parse_args()
+    if args.command == "verify" and args.only == "static":  # sem Podman nem .deb construído: só o texto do site nginx (07-T17)
+        from package_oci import static_proxy  # noqa: E402
+        report = Report()
+        static_proxy(report, ("deb",))
+        report.summary()
+        return report.exit_code
     if shutil.which("podman") is None:
         sys.exit("IMPEDIDO: podman ausente")
     if args.command == "clean":

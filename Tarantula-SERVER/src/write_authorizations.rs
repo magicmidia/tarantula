@@ -24,8 +24,9 @@
 //!   expired or been revoked is registered and changes nothing (DEC-071); one that arrives after `valid_until`
 //!   without trusted time is `late_unverified`: accepted, audited and announced, never undone.
 //!
-//! Production does not issue until `AppState::with_write_signer` is wired (`main.rs`, the integrator): without a
-//! signer the change has no authorization and its job is never handed out (fail closed).
+//! Production issues with the key it is configured with (07-T16): `main.rs` calls `AppState::with_write_authority` when
+//! `TARANTULA_PACKAGE_SIGNING_KEY` is set and valid. Without that key there is no signer, the change has no authorization
+//! and its job is never handed out (fail closed).
 
 use ring::rand::{SecureRandom, SystemRandom};
 use serde_json::json;

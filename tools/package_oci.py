@@ -2,7 +2,8 @@
 
     python -X utf8 tools/package_oci.py build  [server|web|all]
     python -X utf8 tools/package_oci.py verify [server|web|all]
-    python -X utf8 tools/package_oci.py clean            # remove imagens, volumes e contêineres desta trilha
+    python -X utf8 tools/package_oci.py verify static    # só texto, sem Podman: compose e proxy do WebSocket do terminal nos dois nginx
+    python -X utf8 tools/package_oci.py clean           # remove imagens, volumes e contêineres desta trilha
 
 Contrato e limites: docs/arquitetura/ond07/07-T4-oci.md. A verificação nunca usa banco ou segredo reais: tudo é
 descartável, gerado na hora, no loopback de um pod do Podman; nada é publicado.
@@ -465,6 +466,69 @@ def compose_secrets(compose: str) -> dict[str, list[str]]:
     return result
 
 
+WS_LOCATION = re.compile(r"location\s*=\s*/api/v1/terminal/ws\s*\{")
+NGINX_CONFS = {"oci": ("OCI nginx.conf", "packaging/oci/web/nginx.conf"),
+               "deb": ("DEB tarantula-web.nginx", "packaging/deb/web/tarantula-web.nginx")}
+
+
+def ws_proxy_findings(conf: str) -> list[str]:
+    """07-T17: defeitos do proxy do WebSocket do terminal num arquivo nginx (lista vazia = conforme). Só texto: não executa o nginx
+    (`nginx -t` é à parte). Comentários são ignorados, para o texto explicativo não valer como diretiva nem como defeito."""
+    conf = re.sub(r"(?m)#.*$", "", conf)
+    starts = WS_LOCATION.findall(conf)
+    if len(starts) != 1:
+        return [f"precisa de exatamente um `location = /api/v1/terminal/ws` (achou {len(starts)})"]
+    opening = WS_LOCATION.search(conf)
+    depth, end = 0, None
+    for index in range(opening.end() - 1, len(conf)):
+        depth += {"{": 1, "}": -1}.get(conf[index], 0)
+        if depth == 0:
+            end = index
+            break
+    block = conf[opening.end():end] if end is not None else ""
+    found = []
+    # Só esse caminho vai ao SERVER, e sem sufixo de URI (o caminho segue intacto), no loopback do SERVER.
+    if len(re.findall(r"\bproxy_pass\b", conf)) != 1 or not re.search(r"\bproxy_pass http://127\.0\.0\.1:\d+;", block):
+        found.append("o único `proxy_pass` do arquivo tem de estar nesse bloco, para http://127.0.0.1:<porta> sem caminho")
+    for needle, why in (("proxy_http_version 1.1;", "HTTP/1.1"), ("proxy_set_header Upgrade $http_upgrade;", "Upgrade"),
+                        ('proxy_set_header Connection "upgrade";', "Connection"), ("proxy_buffering off;", "sem armazenamento de quadros"),
+                        ("limit_except GET", "só GET (o aperto)")):
+        if needle not in block:
+            found.append(f"falta `{needle}` ({why})")
+    origins = re.findall(r"proxy_set_header\s+Origin\s+([^;]+);", conf)
+    if origins != ["$http_origin"] or "proxy_set_header Origin $http_origin;" not in block:
+        found.append("o `Origin` do navegador tem de seguir intacto (`proxy_set_header Origin $http_origin;`, nunca outro valor)")
+    timeout = re.search(r"proxy_read_timeout\s+(\d+)s;", block)
+    if not timeout or int(timeout.group(1)) < 660:
+        found.append("`proxy_read_timeout` ausente ou abaixo de 660 s (o tempo ocioso da organização chega a 600 s)")
+    # O ticket vai no primeiro quadro e a busca global leva texto em `?q=`: nenhum log com a URL completa, a query ou o corpo.
+    for statement in re.findall(r"\b(?:log_format|access_log)\b[^;]*;", conf):
+        if re.search(r"\$request_uri|\$request(?![_a-z])|\$args|\$query_string|\$is_args|\$request_body", statement):
+            found.append(f"log com a URL completa ou a query: `{' '.join(statement.split())}`")
+    return found
+
+
+def static_proxy(report: Report, which=("oci", "deb")) -> None:
+    """Conferência ESTÁTICA do proxy do terminal nos dois arquivos nginx, com controle positivo: defeitos plantados em memória (nada é
+    gravado) TÊM de ser acusados, senão a regra não prova nada."""
+    for key in which:
+        label, rel = NGINX_CONFS[key]
+        conf = (ROOT / rel).read_text(encoding="utf-8")
+        report.check(f"nginx {label}: o proxy do WebSocket do terminal (07-T17) está conforme", not (found := ws_proxy_findings(conf)), "; ".join(found))
+        plants = {
+            "sem o bloco": conf.replace("/api/v1/terminal/ws", "/api/v1/outra"),
+            "Origin reescrito": conf.replace("proxy_set_header Origin $http_origin;", "proxy_set_header Origin https://x.test;"),
+            "sem Upgrade": conf.replace("proxy_set_header Upgrade $http_upgrade;", ""),
+            "segundo proxy_pass (mais que esse caminho)": conf + "\nlocation /api/ { proxy_pass http://127.0.0.1:8080; }\n",
+            "access_log com $request_uri": conf + "\naccess_log /x.log '$remote_addr $request_uri';\n",
+            "log_format com $request": conf + "\nlog_format f '$request';\n",
+            "timeout curto": conf.replace("proxy_read_timeout 700s;", "proxy_read_timeout 60s;"),
+        }
+        missed = [name for name, planted in plants.items() if planted != conf and not ws_proxy_findings(planted)]
+        report.check(f"nginx {label}: controle positivo (7 defeitos plantados em memória, todos acusados)",
+                     not missed and all(p != conf for p in plants.values()), "não acusados: " + ", ".join(missed))
+
+
 def clean() -> None:
     podman("pod", "rm", "-f", PREFIX + "pod", check=False)
     for command, fmt, remove in ((["ps", "-a"], "{{.Names}}", ["rm", "-f", "-v"]), (["volume", "ls"], "{{.Name}}", ["volume", "rm", "-f"])):
@@ -483,8 +547,14 @@ def clean() -> None:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("command", choices=["build", "verify", "clean"])
-    parser.add_argument("what", nargs="?", default="all", choices=["server", "web", "all"])
+    parser.add_argument("what", nargs="?", default="all", choices=["server", "web", "all", "static"])
     args = parser.parse_args()
+    if args.command == "verify" and args.what == "static":  # sem Podman nem imagens: só texto (compose e proxy do terminal)
+        report = Report()
+        static_compose(report)
+        static_proxy(report)
+        report.summary()
+        return report.exit_code
     if shutil.which("podman") is None:
         sys.exit("IMPEDIDO: podman ausente")
     if args.command == "clean":

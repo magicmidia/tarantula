@@ -27,6 +27,11 @@ Primeira instalacao
      (o servico nunca recebe essa credencial; o pacote nao roda a migracao).
   5. `tarantula-server bootstrap` (terminal interativo; precisa do mesmo ambiente do servico: nao exercitado neste pacote) e
      `systemctl enable --now tarantula-server`.
+  6. Terminal remoto pela WEB: depois do primeiro login, um Administrador global configura a URL publica da INSTANCIA (banco; NAO e
+     a TARANTULA_PUBLIC_URL, que so monta links de notificacoes), igual ao que o navegador mostra (esquema, host, porta):
+       tarantula instance set --if-match <revisao> --set public_url=https://tarantula.empresa.local   (ou WEB: Configuracoes > Geral)
+     Sem isso o terminal responde `403 origin_not_allowed`. O proxy TLS da frente precisa repassar `Upgrade` e NAO pode reescrever o
+     `Origin` (o nginx do pacote tarantula-web ja encaminha /api/v1/terminal/ws ao SERVER em 127.0.0.1:8080).
 
 Atualizacao (apt/dpkg)
   O servico e PARADO durante a atualizacao e NAO e reiniciado pelo pacote (um binario novo contra banco antigo falha).

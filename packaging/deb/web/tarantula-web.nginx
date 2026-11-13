@@ -26,6 +26,27 @@ server {
         try_files $uri =404;
     }
 
+    # 07-T17 (DEC-135): terminal remoto. ÚNICO caminho encaminhado ao SERVER; todo o resto é da WEB. O PHP nunca vê o WebSocket: o ticket de
+    # uso único vai no PRIMEIRO QUADRO (não na URL: nenhum log guarda a credencial) e a autorização final é do SERVER. O SERVER só escuta em
+    # loopback: se mudou TARANTULA_SERVER_BIND em server.env, ajuste a porta abaixo. O `Origin` do navegador tem de chegar INTACTO (o SERVER o
+    # compara com a URL pública da INSTÂNCIA, `tarantula instance set`; ver operacao.md): nem este nginx nem o proxy TLS da frente podem
+    # reescrevê-lo. O SERVER limita quadros a 8 KiB e mensagens a 16 KiB (o nginx não os inspeciona).
+    location = /api/v1/terminal/ws {
+        limit_except GET { deny all; }            # o aperto é um GET sem corpo
+        client_max_body_size 1k;
+        proxy_pass http://127.0.0.1:8080;
+        proxy_http_version 1.1;
+        proxy_set_header Upgrade $http_upgrade;
+        proxy_set_header Connection "upgrade";
+        proxy_set_header Host $host;
+        proxy_set_header Origin $http_origin;
+        proxy_set_header Cookie "";                # o SERVER não lê cookie nem bearer neste caminho: não repasse a sessão da WEB
+        proxy_set_header Authorization "";
+        proxy_buffering off;
+        proxy_read_timeout 700s;                   # >= o tempo ocioso da organização (até 600 s) mais a folga do ping
+        proxy_send_timeout 700s;
+    }
+
     # Só o front controller executa PHP; qualquer outro .php é 404.
     location = /index.php {
         include /etc/nginx/fastcgi_params;
