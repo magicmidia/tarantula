@@ -156,6 +156,16 @@ struct AgentSessionService {
     options: SessionOptions,
 }
 
+/// A versão menor mais nova que ESTE SERVER negocia, como configurado: sem chave de assinatura 2, com ela mas sem despacho de
+/// jobs 3, com despacho o máximo do binário. É o teto do piso de AGENT (07-T6): um piso acima disso recusaria todos.
+fn supported_minor(options: &SessionOptions) -> u32 {
+    match &options.operation_packages {
+        Some(packages) if packages.dispatch().is_some() => PROTOCOL_MINOR,
+        Some(_) => PACKAGE_MIN_MINOR,
+        None => PACKAGE_MIN_MINOR - 1,
+    }
+}
+
 type ResponseStream = Pin<Box<dyn tokio_stream::Stream<Item = Result<ServerFrame, Status>> + Send>>;
 
 /// Falha ao abrir a sessao: erro gRPC comum ou rejeicao tipada (o AGENT sabe o que fazer).
@@ -235,12 +245,7 @@ impl agent_session_server::AgentSession for AgentSessionService {
         // Sem chave de assinatura o SERVER nao fala a 1.3: um AGENT que verifica pacotes recebe
         // entao as agendas sem selo da 1.2, em vez de uma sessao 1.3 sem pacote.
         // O despacho de jobs (03-T13) vive no `OperationPackages`: so ha jobs onde ha pacote assinado.
-        let supported_minor = match &self.options.operation_packages {
-            Some(packages) if packages.dispatch().is_some() => PROTOCOL_MINOR,
-            Some(_) => PACKAGE_MIN_MINOR,
-            None => PACKAGE_MIN_MINOR - 1,
-        };
-        let negotiated_minor = hello.protocol_minor.min(supported_minor);
+        let negotiated_minor = hello.protocol_minor.min(supported_minor(&self.options));
         // 07-T6: the minimum AGENT version is a floor on the minor ALREADY negotiated (no new header). A 1.0 client does
         // not know typed frames, so it gets the plain gRPC error; any other gets the typed, final `PROTOCOL_VERSION`.
         if crate::maintenance::Maintenance::installation().agent_below_floor(negotiated_minor) {
@@ -1832,6 +1837,15 @@ pub async fn serve_with_listener_options(
     let tls = ServerTlsConfig::new()
         .identity(identity)
         .client_ca_root(client_ca);
+    // 07-T6: the ceiling of the AGENT floor is what THIS configuration negotiates, not the binary's constant.
+    let maintenance = crate::maintenance::Maintenance::installation();
+    maintenance.set_server_minor(supported_minor(&options));
+    if maintenance.agent_below_floor(supported_minor(&options)) {
+        eprintln!(
+            "The stored minimum AGENT protocol minor is above what this configuration negotiates ({}): every AGENT is refused until the floor is lowered.",
+            supported_minor(&options)
+        );
+    }
     let uploads = options.artifacts.clone().map(|uploads| {
         ArtifactGrpc::new(
             database.clone(),
@@ -1979,6 +1993,14 @@ mod tests {
             "terminal_agent_outdated"
         );
         assert_eq!(TerminalAgentOutdated::AVAILABILITY_REASON, "agent_outdated");
+    }
+
+    #[test]
+    fn the_ceiling_of_the_agent_floor_is_what_the_configuration_negotiates() {
+        // 07-T6: without the package-signing key the SERVER negotiates 1.2 at most, whatever the constant of the binary says.
+        let options = SessionOptions::in_mode(PkiMode::External);
+        assert_eq!(supported_minor(&options), PACKAGE_MIN_MINOR - 1);
+        assert!(supported_minor(&options) < PROTOCOL_MINOR);
     }
 
     #[test]

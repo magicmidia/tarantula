@@ -114,40 +114,56 @@ async fn a_request_accepted_before_the_switch_finishes_and_the_next_is_refused_w
     assert_eq!(runs.load(Ordering::SeqCst), 2);
 }
 
-/// DEC-071: so o HTTP e o canal de AGENTs (o piso) leem o estado; nenhum trabalhador o consulta. A lista e fechada: um
-/// modulo novo que passe a ler a manutencao precisa entrar aqui de proposito (e justificar por que nao cancela trabalho aceito).
+/// Todo `.rs` sob `dir`, recursivamente (um modulo em subpasta, como `git_export/`, tambem conta).
+fn rust_sources(dir: &std::path::Path, found: &mut Vec<std::path::PathBuf>) {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            rust_sources(&path, found);
+        } else if path.extension().is_some_and(|ext| ext == "rs") {
+            found.push(path);
+        }
+    }
+}
+
+/// DEC-071: so o HTTP, o canal de AGENTs (o piso) e a porta de inscricao leem o estado; nenhum trabalhador o consulta. A lista
+/// e fechada: um modulo novo que passe a ler a manutencao precisa entrar aqui de proposito (e justificar por que nao cancela
+/// trabalho aceito). A varredura e recursiva: um trabalhador numa subpasta nao escapa.
 #[test]
 fn only_the_http_door_the_agent_floor_and_the_reports_read_the_maintenance_state() {
-    const ALLOWED: [&str; 6] = [
+    const ALLOWED: [&str; 7] = [
         "maintenance.rs",
         "http.rs",
         "agents.rs",
+        "agent_enroll_http.rs",
         "main.rs",
         "metrics.rs",
         "lib.rs",
     ];
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    let mut sources = Vec::new();
+    rust_sources(&root, &mut sources);
+    assert!(
+        sources.iter().any(|path| path.parent() != Some(&root)),
+        "a varredura nao desceu as subpastas"
+    );
     let mut offenders = Vec::new();
     let mut readers = 0;
-    for entry in
-        std::fs::read_dir(std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")).unwrap()
-    {
-        let path = entry.unwrap().path();
-        if path.extension().is_none_or(|ext| ext != "rs") {
-            continue;
-        }
+    for path in sources {
         let name = path.file_name().unwrap().to_string_lossy().into_owned();
         if std::fs::read_to_string(&path)
             .unwrap()
             .contains("maintenance::")
         {
             readers += 1;
-            if !ALLOWED.contains(&name.as_str()) {
-                offenders.push(name);
+            // Um arquivo de subpasta nunca esta na lista (ela cita so arquivos da raiz).
+            if path.parent() != Some(&root) || !ALLOWED.contains(&name.as_str()) {
+                offenders.push(path.strip_prefix(&root).unwrap().display().to_string());
             }
         }
     }
     assert!(
-        readers >= 4,
+        readers >= 5,
         "o leitor nao achou os usos conhecidos ({readers}): o formato mudou?"
     );
     assert!(

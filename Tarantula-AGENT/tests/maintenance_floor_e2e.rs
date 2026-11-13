@@ -631,6 +631,8 @@ async fn the_minimum_agent_version_refuses_a_session_below_the_floor_and_opens_t
         .unwrap();
     assert_eq!(accepted(&mut session).await, 1);
     drop(session);
+    // A1: o canal declarou, ao subir, o minor EFETIVO (sem chave de pacote: 2), o teto do piso na API; nao o maximo do binario.
+    assert_eq!(Maintenance::installation().server_minor(), 2);
 
     // Piso 2 (o que este SERVER sem pacote assinado fala): a 1.1 NEGOCIADA esta abaixo e e recusada, tipada e final
     // (`retryable = false`); a 1.2 abre, e uma versao mais nova que a do SERVER negocia 1.2 e tambem abre.
@@ -655,6 +657,17 @@ async fn the_minimum_agent_version_refuses_a_session_below_the_floor_and_opens_t
     assert_eq!(
         old.err().map(|status| status.code()),
         Some(tonic::Code::FailedPrecondition)
+    );
+
+    // Por que o teto e o minor efetivo: um piso acima dele (3, que a API recusa) recusaria ate o AGENT mais novo, que negocia 2.
+    floor(3, 1_001);
+    let mut newest = open_session(&server, &agent.identity, id, &[], 5, Vec::new())
+        .await
+        .unwrap();
+    let rejection = rejected(&mut newest).await;
+    assert_eq!(
+        rejection.code,
+        SessionErrorCode::SessionErrorProtocolVersion as i32
     );
 
     // Tirar o piso reabre a 1.1 (nada ficou preso no AGENT nem no banco).

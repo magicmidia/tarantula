@@ -625,8 +625,8 @@ paths:
         HTTP door: work the SERVER already accepted (durable receipt, outbox, running jobs, AGENT sessions) is not cancelled and keeps
         its original authorization and validity. `min_agent_protocol_minor` is a floor on the minor version of the AGENT protocol
         negotiated in the session (0 = no floor): an AGENT below it is refused with the final `PROTOCOL_VERSION` rejection (the
-        AGENT keeps collecting and spooling offline). `server_protocol_minor` is the newest minor this SERVER speaks, the ceiling of
-        the floor.
+        AGENT keeps collecting and spooling offline). `server_protocol_minor` is the newest minor this SERVER negotiates with its
+        current configuration (not the maximum of the binary: without the package-signing key it is lower), the ceiling of the floor.
       security: [{ bearerAuth: [] }]
       responses:
         '200':
@@ -9408,10 +9408,10 @@ components:
         enabled: { type: boolean }
         retry_after_seconds: { type: integer, minimum: 5, maximum: 86400, description: 'What `Retry-After` says in the `503` of a blocked write.' }
         min_agent_protocol_minor: { type: integer, minimum: 0, maximum: 255, description: 'Floor on the AGENT protocol minor negotiated in the session; 0 = none.' }
-        server_protocol_minor: { type: integer, minimum: 0, description: 'The newest AGENT protocol minor this SERVER speaks (the ceiling of the floor).' }
+        server_protocol_minor: { type: integer, minimum: 0, description: 'The newest AGENT protocol minor this SERVER negotiates with its current configuration (the ceiling of the floor).' }
         revision: { type: integer, minimum: 1 }
         updated_at_unix_seconds: { type: integer }
-        updated_by: { type: string, description: 'Absent before the first change.' }
+        updated_by: { type: string, description: 'Absent before the first change and after a change made by the local console (`tarantula-server maintenance off`).' }
     MaintenancePatch:
       type: object
       minProperties: 1

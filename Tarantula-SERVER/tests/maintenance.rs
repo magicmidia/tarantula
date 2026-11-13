@@ -109,6 +109,9 @@ async fn the_maintenance_mode_blocks_writes_keeps_reads_and_is_audited() {
     // A subida carrega o estado do banco (desligado, sem piso, na primeira vez) e o guarda em memoria.
     load(&db.runtime).await.expect("load");
     assert!(!installation.snapshot().enabled);
+    // 07-T6 A1: o teto do piso e o minor EFETIVO deste SERVER (aqui o de um SERVER sem chave de pacote: 2), nao a constante do
+    // binario (5). O canal de AGENTs o declara ao subir (`serve_with_listener_options`); este teste nao sobe o canal.
+    installation.set_server_minor(2);
 
     // --- Autenticacao e autorizacao: 401 antes de tudo, so o Administrador global, 428 e 400 como os outros recursos.
     let (status, headers, body) = get_state(&app, None).await;
@@ -128,7 +131,10 @@ async fn the_maintenance_mode_blocks_writes_keeps_reads_and_is_audited() {
         ),
         (Some(false), Some(0))
     );
-    assert!(body["server_protocol_minor"].as_u64().unwrap() >= 2);
+    assert_eq!(
+        body["server_protocol_minor"], 2,
+        "o GET traz o minor efetivo, nao o maximo do binario"
+    );
     assert!(body["retry_after_seconds"].as_i64().unwrap() >= 5);
 
     let (status, ..) =
@@ -172,6 +178,7 @@ async fn the_maintenance_mode_blocks_writes_keeps_reads_and_is_audited() {
             "retry_after_seconds",
             "out_of_range",
         ),
+        // 3 esta abaixo do maximo do binario (5), mas acima do que ESTE SERVER negocia (2): expulsaria todos os AGENTs.
         (
             json!({"min_agent_protocol_minor": ceiling + 1}),
             "min_agent_protocol_minor",
@@ -189,11 +196,20 @@ async fn the_maintenance_mode_blocks_writes_keeps_reads_and_is_audited() {
         assert_eq!(status, StatusCode::BAD_REQUEST, "{payload}");
         assert_eq!(body["errors"][field], code, "{payload} -> {body}");
     }
+    // 428 antes de 400: um corpo ruim SEM `If-Match` pede o `If-Match` primeiro, como o contrato diz.
+    for payload in [json!({}), json!({"unknown": true})] {
+        let (status, ..) =
+            patch_state(&app, Some(&admin_token), None, &key("x"), payload.clone()).await;
+        assert_eq!(status, StatusCode::PRECONDITION_REQUIRED, "{payload}");
+    }
     for payload in [
         json!({}),
         json!({"unknown": true}),
         json!({"enabled": "yes"}),
         json!({"enabled": null}),
+        // `null` explicito num campo nao e "deixe como esta": 400, mesmo havendo outro campo valido.
+        json!({"enabled": true, "retry_after_seconds": null}),
+        json!({"retry_after_seconds": 60, "min_agent_protocol_minor": null}),
     ] {
         let (status, ..) = patch_state(
             &app,
@@ -488,4 +504,97 @@ async fn the_runtime_role_reaches_the_state_only_through_the_routines() {
         .await
         .unwrap();
     assert_eq!(rows.len(), 1);
+}
+
+/// D2 (LICOES 11/14): a rotina de mudanca recusa quem nao e Administrador global com sessao viva, e o dono do schema sem sessao
+/// tambem (a RLS e forcada nele). Nada aqui muda o estado: so recusas, com o controle positivo da leitura de quem pode.
+#[tokio::test]
+async fn the_update_routine_refuses_a_non_global_session_and_the_owner_without_one() {
+    let Some(db) = database().await else { return };
+    let (admin, reader) = (
+        format!("maint-d2-admin-{}", random_hex()),
+        format!("maint-d2-reader-{}", random_hex()),
+    );
+    let admin_id = insert_user(&db.migration, &admin, true).await;
+    let reader_id = insert_user(&db.migration, &reader, false).await;
+    let app = app(db.runtime.clone());
+    let (admin_token, reader_token) = (
+        token_for(&app, &admin).await,
+        token_for(&app, &reader).await,
+    );
+    let session_hash = |token: &str| -> String {
+        let bytes: Vec<u8> = (0..token.len())
+            .step_by(2)
+            .map(|index| u8::from_str_radix(&token[index..index + 2], 16).unwrap())
+            .collect();
+        ring::digest::digest(&ring::digest::SHA256, &bytes)
+            .as_ref()
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect()
+    };
+    let in_session = |user: &str, global: bool, token: &str| {
+        let (user, global, hash) = (user.to_owned(), global.to_string(), session_hash(token));
+        let pool = db.runtime.clone();
+        async move {
+            let mut transaction = pool.begin().await.unwrap();
+            sqlx::query("SELECT set_config('tarantula.user_id',$1,true), set_config('tarantula.global_administrator',$2,true), set_config('tarantula.session_token_hash',$3,true)")
+                .bind(user)
+                .bind(global)
+                .bind(hash)
+                .execute(&mut *transaction)
+                .await
+                .unwrap();
+            transaction
+        }
+    };
+    let code = |error: sqlx::Error| match error {
+        sqlx::Error::Database(database) => database.code().map(|code| code.to_string()),
+        other => panic!("{other}"),
+    };
+
+    // Controle positivo: a sessao do Administrador global le o estado pela rotina.
+    let mut transaction = in_session(&admin_id, true, &admin_token).await;
+    let rows = sqlx::query("SELECT * FROM tarantula.read_maintenance_state()")
+        .fetch_all(&mut *transaction)
+        .await
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    drop(transaction);
+
+    // Um leitor com sessao viva (contexto coerente, sem ser global) nem le nem muda: 42501.
+    let mut transaction = in_session(&reader_id, false, &reader_token).await;
+    let error =
+        sqlx::query("SELECT * FROM tarantula.update_maintenance_state(1, true, NULL, NULL)")
+            .fetch_all(&mut *transaction)
+            .await
+            .unwrap_err();
+    assert_eq!(code(error).as_deref(), Some("42501"));
+    drop(transaction);
+    // Quem se diz global sem ser (a sessao e do leitor) tambem recai em 42501: o contexto nao confere com a sessao.
+    let mut transaction = in_session(&reader_id, true, &reader_token).await;
+    let error =
+        sqlx::query("SELECT * FROM tarantula.update_maintenance_state(1, true, NULL, NULL)")
+            .fetch_all(&mut *transaction)
+            .await
+            .unwrap_err();
+    assert_eq!(code(error).as_deref(), Some("42501"));
+    drop(transaction);
+
+    // O dono do schema (a credencial de manutencao) com o contexto de global mas SEM sessao: a rotina e a tabela o recusam.
+    let mut transaction = begin_global(&db.migration).await;
+    let error =
+        sqlx::query("SELECT * FROM tarantula.update_maintenance_state(1, true, NULL, NULL)")
+            .fetch_all(&mut *transaction)
+            .await
+            .unwrap_err();
+    assert_eq!(code(error).as_deref(), Some("42501"));
+    drop(transaction);
+    let mut transaction = begin_global(&db.migration).await;
+    let changed = sqlx::query("UPDATE tarantula.maintenance_state SET enabled = true")
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+    assert_eq!(changed.rows_affected(), 0, "a RLS forcada vale para o dono");
+    drop(transaction);
 }
