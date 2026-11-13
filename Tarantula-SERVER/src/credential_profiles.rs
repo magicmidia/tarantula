@@ -967,8 +967,16 @@ async fn create_credential(
 ) -> Result<impl IntoResponse, Problem> {
     let identity = authenticate(&state.database, &headers).await?;
     let organization_id = path_param(organization_id)?;
-    let input = json_body(input)?;
     let token_hash = bearer_hash(&headers)?;
+    let (mut transaction, _) = begin(
+        &state,
+        &identity,
+        &token_hash,
+        &organization_id,
+        Capability::CredentialManage,
+    )
+    .await?;
+    let input = json_body(input)?;
     let key = idempotency_key(&headers)?;
     let mut errors = FieldErrors::default();
     let name = errors.check("name", normalize_name(&input.name));
@@ -1022,14 +1030,6 @@ async fn create_credential(
     }
     errors.finish()?;
     let kind = kind.ok_or_else(Problem::invalid_request)?;
-    let (mut transaction, _) = begin(
-        &state,
-        &identity,
-        &token_hash,
-        &organization_id,
-        Capability::CredentialManage,
-    )
-    .await?;
     // After authorization: whoever may not manage credentials gets 403, not a 503 about the key.
     let vault = vault(&state)?;
     let plaintext = input.secret.plaintext()?;
@@ -1224,8 +1224,16 @@ async fn update_credential(
 ) -> Result<impl IntoResponse, Problem> {
     let identity = authenticate(&state.database, &headers).await?;
     let (organization_id, credential_id) = path_param(ids)?;
-    let patch = json_body(patch)?;
     let token_hash = bearer_hash(&headers)?;
+    let (mut transaction, _) = begin(
+        &state,
+        &identity,
+        &token_hash,
+        &organization_id,
+        Capability::CredentialManage,
+    )
+    .await?;
+    let patch = json_body(patch)?;
     let key = idempotency_key(&headers)?;
     let expected_revision = if_match_revision(&headers)?;
     let (mut clear_description, mut clear_username, mut clear_expiry) = (false, false, false);
@@ -1318,14 +1326,6 @@ async fn update_credential(
         .as_bytes(),
     );
     let operation = format!("credentials.update:{credential_id}");
-    let (mut transaction, _) = begin(
-        &state,
-        &identity,
-        &token_hash,
-        &organization_id,
-        Capability::CredentialManage,
-    )
-    .await?;
     lock_idempotency(&mut transaction, &identity.id, &organization_id, key).await?;
     if let Some(saved) = replay(
         &mut transaction,
@@ -1459,8 +1459,16 @@ async fn replace_secret(
 ) -> Result<impl IntoResponse, Problem> {
     let identity = authenticate(&state.database, &headers).await?;
     let (organization_id, credential_id) = path_param(ids)?;
-    let input = json_body(input)?;
     let token_hash = bearer_hash(&headers)?;
+    let (mut transaction, _) = begin(
+        &state,
+        &identity,
+        &token_hash,
+        &organization_id,
+        Capability::CredentialManage,
+    )
+    .await?;
+    let input = json_body(input)?;
     let key = idempotency_key(&headers)?;
     let expected_revision = if_match_revision(&headers)?;
     // The shape of each value first (what the type takes is checked once the profile is known):
@@ -1471,14 +1479,6 @@ async fn replace_secret(
     }
     errors.finish()?;
     let operation = format!("credentials.secret:{credential_id}");
-    let (mut transaction, _) = begin(
-        &state,
-        &identity,
-        &token_hash,
-        &organization_id,
-        Capability::CredentialManage,
-    )
-    .await?;
     let vault = vault(&state)?;
     let plaintext = input.secret.plaintext()?;
     let request_hash = vault.request_digest(&digest_input(
@@ -1772,8 +1772,16 @@ async fn link_credential(
 ) -> Result<impl IntoResponse, Problem> {
     let identity = authenticate(&state.database, &headers).await?;
     let (organization_id, asset_id) = path_param(ids)?;
-    let input = json_body(input)?;
     let token_hash = bearer_hash(&headers)?;
+    let (mut transaction, _) = begin(
+        &state,
+        &identity,
+        &token_hash,
+        &organization_id,
+        Capability::CredentialManage,
+    )
+    .await?;
+    let input = json_body(input)?;
     let key = idempotency_key(&headers)?;
     let mut errors = FieldErrors::default();
     let priority = errors.check("priority", check_priority(input.priority));
@@ -1789,14 +1797,6 @@ async fn link_credential(
             .as_bytes(),
     );
     let operation = format!("asset_credentials.link:{asset_id}");
-    let (mut transaction, _) = begin(
-        &state,
-        &identity,
-        &token_hash,
-        &organization_id,
-        Capability::CredentialManage,
-    )
-    .await?;
     lock_idempotency(&mut transaction, &identity.id, &organization_id, key).await?;
     if let Some(saved) = replay(
         &mut transaction,
@@ -1922,8 +1922,16 @@ async fn update_link(
 ) -> Result<impl IntoResponse, Problem> {
     let identity = authenticate(&state.database, &headers).await?;
     let (organization_id, asset_id, credential_id) = path_param(ids)?;
-    let patch = json_body(patch)?;
     let token_hash = bearer_hash(&headers)?;
+    let (mut transaction, _) = begin(
+        &state,
+        &identity,
+        &token_hash,
+        &organization_id,
+        Capability::CredentialManage,
+    )
+    .await?;
+    let patch = json_body(patch)?;
     let key = idempotency_key(&headers)?;
     let expected_revision = if_match_revision(&headers)?;
     let mut errors = FieldErrors::default();
@@ -1936,14 +1944,6 @@ async fn update_link(
             .as_bytes(),
     );
     let operation = format!("asset_credentials.update:{asset_id}:{credential_id}");
-    let (mut transaction, _) = begin(
-        &state,
-        &identity,
-        &token_hash,
-        &organization_id,
-        Capability::CredentialManage,
-    )
-    .await?;
     lock_idempotency(&mut transaction, &identity.id, &organization_id, key).await?;
     if let Some(saved) = replay(
         &mut transaction,

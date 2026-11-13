@@ -1141,14 +1141,15 @@ async fn another_persons_session_id_is_an_unknown_id_and_the_session_stays_alive
     );
 }
 
-/// FINDING F1 of 07-T11 (low): the body of the request is validated BEFORE the caller is authorized, so an empty or
-/// invalid body on an organization route answers `400` to anybody with a session, member or not, instead of `404`
-/// (LICOES-REVISAO #1: 401, then 404, 403, and only then 400). It is not an existence oracle (`400` for an alien and
-/// for a missing organization alike), which is why the main sweep sends well-formed bodies. This test states the
-/// order the project wants; it fails today, so it is ignored: run it with `-- --ignored` to reproduce.
+/// FINDING F1 of 07-T11 (low, fixed by SECFIX): the body of the request used to be validated BEFORE the caller was
+/// authorized, so an empty or invalid body on an organization route answered `400` to anybody with a session, member
+/// or not (LICOES-REVISAO #1: 401, then 404/403, and only then 400). It was not an existence oracle (`400` for an
+/// alien and for a missing organization alike), which is why the main sweep sends well-formed bodies. The denial is
+/// `404` for the rule-driven routes and `403` for the member-management routes (their documented answer to anybody
+/// who is not an administrator of the organization); what is never accepted is `400`. The positive control: the same
+/// kind of body from an administrator of the organization still reaches the validation (`400`).
 #[tokio::test]
-#[ignore = "07-T11 F1: validation precedes authorization (400 for an alien organization); fix in the handlers, then drop the ignore"]
-async fn an_empty_body_on_an_alien_organization_is_a_404_not_a_400() {
+async fn an_empty_body_on_an_alien_organization_is_denied_not_a_400() {
     let Some(s) = scene().await else { return };
     let mut wrong = Vec::new();
     for op in org_operations() {
@@ -1165,7 +1166,7 @@ async fn an_empty_body_on_an_alien_organization_is_a_404_not_a_400() {
                 json!({}),
             )
             .await;
-        if status != StatusCode::NOT_FOUND {
+        if !matches!(status, StatusCode::NOT_FOUND | StatusCode::FORBIDDEN) {
             wrong.push(format!("{} {} -> {status}", op.method, op.path));
         }
     }
@@ -1175,4 +1176,15 @@ async fn an_empty_body_on_an_alien_organization_is_a_404_not_a_400() {
         wrong.len(),
         wrong.join("\n")
     );
+    // Positive control: authorization first does not mean no validation; the administrator of A gets the 400.
+    let (status, _, _) =
+        s.c.call(
+            "POST",
+            &format!("/api/v1/organizations/{}/sites", s.org_a),
+            Some(&s.admin_a),
+            &[("Idempotency-Key", &key("f1-control"))],
+            json!({}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
 }

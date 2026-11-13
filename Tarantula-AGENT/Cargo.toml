@@ -36,7 +36,7 @@ rustls = { version = "=0.23.46", default-features = false, features = ["ring", "
 tokio-rustls = { version = "=0.26.6", default-features = false, features = ["ring", "tls12"] }
 zeroize = { version = "=1.9.1", features = ["alloc"] }
 # 03-T5 (DEC-127, P-01): cliente SSH. Backend de cripto `ring` (ja no lockfile); sem `aws-lc-rs` (C/cmake), sem compressao.
-russh = { version = "=0.63.3", default-features = false, features = ["ring", "rsa"] }
+russh = { version = "=0.65.1", default-features = false, features = ["ring", "rsa"] }
 # 03-T8 (P-01): bloco AES para o CFB-128 do SNMPv3/RFC 3826. Mesma versao ja no lockfile (via aes-siv/rkik-nts); `ring` nao expoe AES cru.
 aes = { version = "=0.8.4", features = ["zeroize"] }
 

@@ -2705,8 +2705,16 @@ async fn write_policy(
 ) -> Result<impl IntoResponse, Problem> {
     let identity = authenticate(&state.database, &headers).await?;
     let organization_id = path_param(path)?;
-    let input = json_body(body)?;
     let token_hash = bearer_hash(&headers)?;
+    let (mut transaction, _) = begin(
+        &state,
+        &identity,
+        &token_hash,
+        &organization_id,
+        Capability::ScheduleManage,
+    )
+    .await?;
+    let input = json_body(body)?;
     let key = idempotency_key(&headers)?;
     let expected = if_match_revision(&headers)?;
     if !(MIN_VALID_FOR_SECONDS..=MAX_VALID_FOR_SECONDS).contains(&input.max_authorization_seconds) {
@@ -2716,14 +2724,6 @@ async fn write_policy(
         ));
     }
     let hash = request_hash(&json!([expected, input.max_authorization_seconds]));
-    let (mut transaction, _) = begin(
-        &state,
-        &identity,
-        &token_hash,
-        &organization_id,
-        Capability::ScheduleManage,
-    )
-    .await?;
     lock_idempotency(&mut transaction, &identity.id, &organization_id, key).await?;
     if let Some(saved) = replay(
         &mut transaction,

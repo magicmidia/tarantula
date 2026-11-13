@@ -619,7 +619,21 @@ async fn json_body_failures_authenticate_first_and_are_problems_without_echo() {
     let token = token_for(&app, &admin).await;
 
     const MARKER: &str = "zq-marker-9f3";
-    let org = "00000000-0000-0000-0000-000000000000";
+    // A REAL organization: the body is validated after the caller is authorized (404, 403, then 400), so a
+    // missing one would answer 404 here (07-T11 F1).
+    let k = key();
+    let created = call(
+        &app,
+        "POST",
+        "/api/v1/organizations",
+        &token,
+        &[("Idempotency-Key", &k)],
+        json!({"name": format!("m1-org-{}", random_hex())}),
+    )
+    .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{}", created.body);
+    let org = created.body["id"].as_str().unwrap().to_owned();
+    let org = org.as_str();
     let id = "11111111-1111-1111-1111-111111111111";
     // One endpoint per handler with a JSON body (auth, assets, enrollment, instance).
     let endpoints: Vec<(&str, String)> = vec![

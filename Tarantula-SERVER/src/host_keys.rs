@@ -318,8 +318,16 @@ async fn register_host_key(
 ) -> Result<impl IntoResponse, Problem> {
     let identity = authenticate(&state.database, &headers).await?;
     let (organization_id, asset_id) = path_param(ids)?;
-    let input = json_body(input)?;
     let token_hash = bearer_hash(&headers)?;
+    let (mut transaction, _) = begin(
+        &state,
+        &identity,
+        &token_hash,
+        &organization_id,
+        Capability::HostKeyManage,
+    )
+    .await?;
+    let input = json_body(input)?;
     let key = idempotency_key(&headers)?;
     let mut errors = FieldErrors::default();
     let algorithm = errors.check("algorithm", check_algorithm(&input.algorithm));
@@ -332,14 +340,6 @@ async fn register_host_key(
             .as_bytes(),
     );
     let operation = format!("asset_host_keys.register:{asset_id}");
-    let (mut transaction, _) = begin(
-        &state,
-        &identity,
-        &token_hash,
-        &organization_id,
-        Capability::HostKeyManage,
-    )
-    .await?;
     lock_idempotency(&mut transaction, &identity.id, &organization_id, key).await?;
     if let Some(saved) = replay(
         &mut transaction,
@@ -506,8 +506,16 @@ async fn decide_host_key(
 ) -> Result<impl IntoResponse, Problem> {
     let identity = authenticate(&state.database, &headers).await?;
     let (organization_id, asset_id, host_key_id) = path_param(ids)?;
-    let input = json_body(input)?;
     let token_hash = bearer_hash(&headers)?;
+    let (mut transaction, _) = begin(
+        &state,
+        &identity,
+        &token_hash,
+        &organization_id,
+        Capability::HostKeyManage,
+    )
+    .await?;
+    let input = json_body(input)?;
     let key = idempotency_key(&headers)?;
     let expected_revision = if_match_revision(&headers)?;
     let mut errors = FieldErrors::default();
@@ -527,14 +535,6 @@ async fn decide_host_key(
             .as_bytes(),
     );
     let operation = format!("asset_host_keys.decide:{asset_id}:{host_key_id}");
-    let (mut transaction, _) = begin(
-        &state,
-        &identity,
-        &token_hash,
-        &organization_id,
-        Capability::HostKeyManage,
-    )
-    .await?;
     lock_idempotency(&mut transaction, &identity.id, &organization_id, key).await?;
     if let Some(saved) = replay(
         &mut transaction,

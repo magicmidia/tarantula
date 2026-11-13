@@ -1,6 +1,21 @@
 # Revisão de segurança global (07-T11), parte automatizável
 
-Relatório de 13/11/2026, worktree `agent-a584d90352586c9af`, slot de build `e3`. Contrato e o que foi provado em [07-T11](../../arquitetura/ond07/07-T11-seguranca.md). Distingue executado, não executado e impedido; nada aqui é homologação (sem plataforma da matriz, sem laboratório). Achados são relato para decisão do Gerente: **nenhum código de produto foi alterado.**
+Relatório de 13/11/2026, worktree `agent-a584d90352586c9af`, slot de build `e3`. Contrato e o que foi provado em [07-T11](../../arquitetura/ond07/07-T11-seguranca.md). Distingue executado, não executado e impedido; nada aqui é homologação (sem plataforma da matriz, sem laboratório). Achados são relato para decisão do Gerente: **nenhum código de produto foi alterado nesta tarefa (07-T11)**; a trilha SECFIX (13/11/2026) tratou os achados, conforme o status abaixo. A tabela de achados e a seção de execução seguem como foram registradas na 07-T11.
+
+## Status após a trilha SECFIX (13/11/2026)
+
+Detalhe, relatório de dependências e opções em [07-T11](../../arquitetura/ond07/07-T11-seguranca.md#correções-dos-achados-trilha-secfix-13112026).
+
+| # | Status | O que foi feito / o que falta |
+|---|---|---|
+| F1 | corrigido | autorização antes do corpo nos 22 handlers; `an_empty_body_on_an_alien_organization_is_denied_not_a_400` sem `#[ignore]` (negação `404`, ou `403` nas rotas de gestão de membros; nunca `400`), com controle positivo |
+| F2 | corrigido | `composer.lock`: Symfony http-foundation/http-kernel/routing 8.1.11, mime 8.1.10 (+ patch/minor do mesmo conjunto); `composer audit --locked` limpo |
+| F3 | **aberto, parado** | `sqlx` 0.9.0 é o último e exige `libsqlite3-sys` < 0.38; opções (a) esperar e aceitar no `deny.toml`, (b) `[patch]` local, (c) SQLite do sistema; aguarda o Gerente |
+| F4 | corrigido | `russh` `=0.65.1`; a API do cliente SSH não mudou; único ajuste: `Box` em `Link::Ssh` (`jobs/change.rs`) por causa do clippy |
+| F5 | corrigido / aceito | `pulldown-cmark` 0.13.6 e `rustix` 1.1.6 no lock; `rsa` segue aceito (o `russh` fixa `=0.10.0-rc.18`; a aceitação formal do responsável a confirmar) |
+| F6 | documentado | `web.env` e `env.example`: HSTS exige `TRUSTED_PROXIES` correto; `SecurityHeaders.php` não mudou |
+| F7 | dívida registrada | sem código; recomendação no contrato 07-T11 |
+| F8 | sem ação | allowlist do `secret_scan.py` |
 
 ## Achados (por gravidade)
 

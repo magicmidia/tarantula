@@ -454,8 +454,22 @@ async fn update_agent(
 ) -> Result<impl IntoResponse, Problem> {
     let identity = authenticate(&state.database, &headers).await?;
     let (organization_id, agent_id) = path_param(ids)?;
-    let patch = json_body(patch)?;
     let token_hash = bearer_hash(&headers)?;
+    let mut transaction = state
+        .database
+        .begin()
+        .await
+        .map_err(|_| Problem::unavailable())?;
+    set_organization_context(&mut transaction, &identity, &token_hash, &organization_id).await?;
+    authorize(
+        &state,
+        &mut transaction,
+        &identity,
+        Capability::AgentManage,
+        &organization_id,
+    )
+    .await?;
+    let patch = json_body(patch)?;
     let key = idempotency_key(&headers)?;
     let expected_revision = if_match_revision(&headers)?;
     let change = label_change(patch)?;
@@ -471,20 +485,6 @@ async fn update_agent(
     );
     let operation = format!("agents.update:{agent_id}");
     let now = state.now();
-    let mut transaction = state
-        .database
-        .begin()
-        .await
-        .map_err(|_| Problem::unavailable())?;
-    set_organization_context(&mut transaction, &identity, &token_hash, &organization_id).await?;
-    authorize(
-        &state,
-        &mut transaction,
-        &identity,
-        Capability::AgentManage,
-        &organization_id,
-    )
-    .await?;
     let agent = parse_agent_id(&agent_id)?;
     lock_idempotency(&mut transaction, &identity.id, &organization_id, key).await?;
     if let Some(saved) = replay(

@@ -1102,14 +1102,7 @@ async fn create_asset(
 ) -> Result<impl IntoResponse, Problem> {
     let identity = authenticate(&state.database, &headers).await?;
     let organization_id = path_param(organization_id)?;
-    let input = json_body(input)?;
     let token_hash = bearer_hash(&headers)?;
-    let key = idempotency_key(&headers)?;
-    let values = normalize_input(input)?;
-    let request_hash = digest(
-        &SHA256,
-        &serde_json::to_vec(&values).map_err(|_| Problem::invalid_request())?,
-    );
     let mut transaction = state
         .database
         .begin()
@@ -1124,6 +1117,13 @@ async fn create_asset(
         &organization_id,
     )
     .await?;
+    let input = json_body(input)?;
+    let key = idempotency_key(&headers)?;
+    let values = normalize_input(input)?;
+    let request_hash = digest(
+        &SHA256,
+        &serde_json::to_vec(&values).map_err(|_| Problem::invalid_request())?,
+    );
     lock_idempotency(&mut transaction, &identity.id, &organization_id, key).await?;
     if let Some(saved) = replay(
         &mut transaction,
@@ -1197,18 +1197,7 @@ async fn update_asset(
 ) -> Result<Json<Value>, Problem> {
     let identity = authenticate(&state.database, &headers).await?;
     let (organization_id, asset_id) = path_param(ids)?;
-    let patch = json_body(patch)?;
     let token_hash = bearer_hash(&headers)?;
-    let key = idempotency_key(&headers)?;
-    let expected_revision = if_match_revision(&headers)?;
-    if !patch_has_values(&patch) {
-        return Err(Problem::invalid_request());
-    }
-    let patch = normalize_patch(patch)?;
-    let request_hash = digest(
-        &SHA256,
-        &serde_json::to_vec(&patch).map_err(|_| Problem::invalid_request())?,
-    );
     let mut transaction = state
         .database
         .begin()
@@ -1223,6 +1212,17 @@ async fn update_asset(
         &organization_id,
     )
     .await?;
+    let patch = json_body(patch)?;
+    let key = idempotency_key(&headers)?;
+    let expected_revision = if_match_revision(&headers)?;
+    if !patch_has_values(&patch) {
+        return Err(Problem::invalid_request());
+    }
+    let patch = normalize_patch(patch)?;
+    let request_hash = digest(
+        &SHA256,
+        &serde_json::to_vec(&patch).map_err(|_| Problem::invalid_request())?,
+    );
     lock_idempotency(&mut transaction, &identity.id, &organization_id, key).await?;
     let operation = format!("assets.update:{asset_id}");
     if let Some(saved) = replay(
@@ -1542,14 +1542,7 @@ async fn create_status_schedule(
 ) -> Result<impl IntoResponse, Problem> {
     let identity = authenticate(&state.database, &headers).await?;
     let organization_id = path_param(organization_id)?;
-    let input = json_body(input)?;
     let token_hash = bearer_hash(&headers)?;
-    let key = idempotency_key(&headers)?;
-    let agent_id = validate_schedule(&input)?;
-    let request_hash = digest(
-        &SHA256,
-        &serde_json::to_vec(&input).map_err(|_| Problem::invalid_request())?,
-    );
     let mut transaction = state
         .database
         .begin()
@@ -1564,6 +1557,13 @@ async fn create_status_schedule(
         &organization_id,
     )
     .await?;
+    let input = json_body(input)?;
+    let key = idempotency_key(&headers)?;
+    let agent_id = validate_schedule(&input)?;
+    let request_hash = digest(
+        &SHA256,
+        &serde_json::to_vec(&input).map_err(|_| Problem::invalid_request())?,
+    );
     lock_idempotency(&mut transaction, &identity.id, &organization_id, key).await?;
     if let Some(saved) = replay(
         &mut transaction,
@@ -1755,16 +1755,7 @@ async fn update_status_schedule(
 ) -> Result<Json<Value>, Problem> {
     let identity = authenticate(&state.database, &headers).await?;
     let (organization_id, schedule_id) = path_param(ids)?;
-    let input = json_body(input)?;
     let token_hash = bearer_hash(&headers)?;
-    let key = idempotency_key(&headers)?;
-    let expected_revision = if_match_revision(&headers)?;
-    let agent_id = validate_schedule(&input)?;
-    let request_hash = digest(
-        &SHA256,
-        &serde_json::to_vec(&input).map_err(|_| Problem::invalid_request())?,
-    );
-    let operation = format!("status_schedules.update:{schedule_id}");
     let mut transaction = state
         .database
         .begin()
@@ -1779,6 +1770,15 @@ async fn update_status_schedule(
         &organization_id,
     )
     .await?;
+    let input = json_body(input)?;
+    let key = idempotency_key(&headers)?;
+    let expected_revision = if_match_revision(&headers)?;
+    let agent_id = validate_schedule(&input)?;
+    let request_hash = digest(
+        &SHA256,
+        &serde_json::to_vec(&input).map_err(|_| Problem::invalid_request())?,
+    );
+    let operation = format!("status_schedules.update:{schedule_id}");
     lock_idempotency(&mut transaction, &identity.id, &organization_id, key).await?;
     if let Some(saved) = replay(
         &mut transaction,
