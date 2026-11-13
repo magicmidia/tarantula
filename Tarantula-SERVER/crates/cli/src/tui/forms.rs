@@ -69,8 +69,11 @@ pub struct Field {
     pub nullable: bool,
     pub input: Input,
     pub error: Option<String>,
-    /// O texto de partida (o valor lido do recurso): num PATCH so vai o que mudou.
+    /// O texto de partida (o valor lido do recurso, sem controle): num PATCH so vai o que mudou.
     pub original: Option<String>,
+    /// O valor lido do recurso, BRUTO e nunca desenhado: num PUT, o campo que ninguem editou volta como veio (o texto
+    /// limpo que a tela mostra nao pode trocar os bytes que o SERVER guarda).
+    pub raw: Option<Value>,
 }
 
 impl Field {
@@ -85,6 +88,7 @@ impl Field {
             input: Input::new(masked),
             error: None,
             original: None,
+            raw: None,
         }
     }
 
@@ -137,7 +141,6 @@ pub enum FormKind {
     CreateUser,
 }
 
-#[derive(Debug)]
 pub struct Form {
     pub title: String,
     pub kind: FormKind,
@@ -154,6 +157,27 @@ pub struct Form {
     /// Os identificadores de caminho que a navegacao ja conhecia quando o formulario abriu.
     pub resolved: BTreeMap<String, String>,
     pub class: Option<Class>,
+}
+
+impl fmt::Debug for Form {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // O segredo TOTP gerado nunca sai em `Debug`.
+        f.debug_struct("Form")
+            .field("title", &self.title)
+            .field("kind", &self.kind)
+            .field("cmd", &self.cmd.map(|c| c.op))
+            .field("fields", &self.fields)
+            .field("focus", &self.focus)
+            .field("notes", &self.notes)
+            .field("error", &self.error)
+            .field(
+                "generated_totp",
+                &self.generated_totp.as_ref().map(|_| "<oculto>"),
+            )
+            .field("patch", &self.patch)
+            .field("class", &self.class)
+            .finish_non_exhaustive()
+    }
 }
 
 /// O que a leitura do formulario produz quando tudo e valido.
@@ -290,6 +314,19 @@ impl Form {
                     let text = text_of(value);
                     field.input.set(&text);
                     field.original = Some(text);
+                    field.raw = Some(value.clone());
+                    if hides_controls(value) {
+                        form.notes.push(format!(
+                            "{}: o texto tem caracteres de controle que não são exibidos; salvar sem editar preserva o original.",
+                            f.name
+                        ));
+                    }
+                    if matches!(f.kind, K::List) && has_comma_item(value) {
+                        form.notes.push(format!(
+                            "{}: um item tem vírgula; editar este campo o dividiria em dois (salvar sem editar preserva o original).",
+                            f.name
+                        ));
+                    }
                 }
                 form.fields.push(field);
             }
@@ -385,8 +422,14 @@ impl Form {
                     out.own.insert((*name).to_owned(), text);
                 }
                 Role::Body(name) => {
-                    if self.patch && field.original.as_deref() == Some(text.as_str()) {
-                        continue; // PATCH: so o que mudou
+                    if field.original.as_deref().map(str::trim) == Some(text.as_str()) {
+                        // Ninguem editou o campo: PATCH nao o envia; PUT o devolve como o SERVER o deu (bruto).
+                        if !self.patch
+                            && let Some(raw) = &field.raw
+                        {
+                            out.body.insert(name.clone(), raw.clone());
+                        }
+                        continue;
                     }
                     match parse(field.kind, &text, field.nullable) {
                         Ok(value) => {
@@ -430,6 +473,19 @@ impl Form {
         }
         any
     }
+}
+
+/// O texto lido tem controle que `text_of` remove (e a tela por isso nao mostra)?
+fn hides_controls(value: &Value) -> bool {
+    match value {
+        Value::String(text) => safe(text) != *text,
+        Value::Array(items) => items.iter().any(hides_controls),
+        _ => false,
+    }
+}
+
+fn has_comma_item(value: &Value) -> bool {
+    matches!(value, Value::Array(items) if items.iter().any(|i| i.as_str().is_some_and(|t| t.contains(','))))
 }
 
 fn kinds_required(cmd: &Cmd, name: &str) -> Option<bool> {
@@ -665,6 +721,55 @@ mod tests {
         let collected = f.collect().unwrap();
         assert_eq!(collected.secret_file.as_deref(), Some("/tmp/segredo.json"));
         assert!(collected.secrets.is_empty());
+    }
+
+    #[test]
+    fn a_put_returns_an_unedited_field_exactly_as_the_server_gave_it() {
+        let current = json!({"name": "a\u{1b}[2Jb", "cidrs": ["a,b", "c"]});
+        let mut f = form("updateSite", Some(&current));
+        f.patch = false; // como um PUT: todos os campos vao
+        assert_eq!(
+            f.fields[0].input.text(),
+            "ab",
+            "a tela mostra o texto limpo"
+        );
+        let warnings = f.notes.join("\n");
+        assert!(
+            warnings.contains("name: o texto tem caracteres de controle"),
+            "{warnings}"
+        );
+        assert!(
+            warnings.contains("cidrs: um item tem vírgula"),
+            "{warnings}"
+        );
+        let sent = f.collect().unwrap().body;
+        assert_eq!(sent["name"], "a\u{1b}[2Jb", "o original bruto, não o limpo");
+        assert_eq!(
+            sent["cidrs"],
+            json!(["a,b", "c"]),
+            "item com vírgula não vira dois"
+        );
+        // Controle positivo: editado, vai o texto digitado (e a lista se divide pela vírgula).
+        set(&mut f, "name", "novo");
+        set(&mut f, "cidrs", "x,y");
+        let sent = f.collect().unwrap().body;
+        assert_eq!(sent["name"], "novo");
+        assert_eq!(sent["cidrs"], json!(["x", "y"]));
+        // E um PATCH nao envia o campo que ninguem editou.
+        let mut f = form("updateSite", Some(&current));
+        assert!(f.collect().unwrap().body.is_empty());
+    }
+
+    #[test]
+    fn a_form_never_debugs_the_generated_totp() {
+        let mut f = form("createSite", None);
+        f.generated_totp = Some(zeroize::Zeroizing::new("BASE32-PLANTED".to_owned()));
+        assert_eq!(
+            f.generated_totp.as_deref().map(String::as_str),
+            Some("BASE32-PLANTED")
+        );
+        let shown = format!("{f:?}");
+        assert!(!shown.contains("PLANTED"), "{shown}");
     }
 
     #[test]

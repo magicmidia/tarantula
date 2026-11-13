@@ -1028,6 +1028,10 @@ async fn an_unknown_outcome_offers_only_a_retry_with_the_same_key_never_a_fresh_
         "{text}"
     );
     assert!(text.contains("t: repetir com a MESMA chave"), "{text}");
+    assert!(
+        text.contains("vencido"),
+        "o aviso de TOTP vencido falta: {text}"
+    );
     assert_eq!(
         t.calls("deleteOrganizationAsset").len(),
         1,
@@ -2192,4 +2196,120 @@ async fn the_organization_picker_pages_with_n_and_p_and_goes_by_id_with_a_slash(
         Some("org-77")
     );
     assert!(t.lines()[0].contains("org: Setenta"), "{}", t.lines()[0]);
+}
+
+// ---- TOTP gerado e reenvio, Debug sem segredo, repeticao (TUI2, M5, B1, B3) -----------------------------------------
+
+#[tokio::test]
+async fn a_rejected_user_creation_keeps_the_generated_totp_secret_for_the_resend() {
+    let attempts = Rc::new(RefCell::new(0_u32));
+    let a = attempts.clone();
+    let mut t = T::open(
+        true,
+        Box::new(move |op, _| {
+            (op == "createUser").then(|| {
+                *a.borrow_mut() += 1;
+                if *a.borrow() == 1 {
+                    Err(problem(
+                        422,
+                        "invalid_request",
+                        "Invalid",
+                        &[("username", "user_exists")],
+                    ))
+                } else {
+                    Ok(Out::Value(json!({"id": "u-1"})))
+                }
+            })
+        }),
+    )
+    .await;
+    let users = super::registry::GROUPS
+        .iter()
+        .position(|(id, _)| *id == "users")
+        .unwrap();
+    t.group(users).await;
+    pick_action(&mut t, "users create").await;
+    let base32 = t
+        .screen()
+        .lines()
+        .find_map(|l| l.split("base32: ").nth(1))
+        .and_then(|s| s.split_whitespace().next())
+        .map(str::to_owned)
+        .unwrap();
+    for (label, value) in [("username", "bia"), ("display_name", "Bia")] {
+        focus_field(&mut t, label).await;
+        t.chars(value).await;
+    }
+    for label in ["senha", "repita a senha"] {
+        focus_field(&mut t, label).await;
+        t.chars("senha-planted-9").await;
+    }
+    focus_field(&mut t, "Código TOTP").await;
+    t.chars("111111").await;
+    t.ctrl('s').await;
+    // O SERVER recusou o username (422): o formulário volta aberto, com o erro ao lado do campo e o MESMO segredo.
+    assert!(matches!(t.app.overlay, Overlay::Form(_)), "{}", t.screen());
+    assert!(t.screen().contains("user_exists"), "{}", t.screen());
+    assert!(
+        t.screen().contains(&base32),
+        "o segredo que a pessoa já cadastrou continua à vista"
+    );
+    focus_field(&mut t, "username").await;
+    t.send(ctrl('u')).await;
+    t.chars("bia2").await;
+    t.ctrl('s').await;
+    let calls = t.calls("createUser");
+    assert_eq!(calls.len(), 2);
+    for call in &calls {
+        assert_eq!(
+            call.args.body.as_ref().unwrap()["totp_secret_base32"],
+            base32.as_str(),
+            "o reenvio leva o mesmo segredo mostrado (não nulo, não outro)"
+        );
+    }
+    assert_eq!(calls[1].args.body.as_ref().unwrap()["username"], "bia2");
+}
+
+#[tokio::test]
+async fn debug_output_never_carries_a_password_a_totp_or_an_issued_token() {
+    let args = Args {
+        body: Some(json!({"password": "hunter2-planted", "totp_code": "654321"})),
+        ..Args::default()
+    };
+    // Controle positivo: o corpo realmente tem o segredo.
+    assert!(format!("{:?}", args.body).contains("hunter2-planted"));
+    let request = super::app::Request {
+        id: 1,
+        op: "createUser",
+        args,
+        key: None,
+        purpose: super::app::Purpose::Whoami,
+    };
+    let shown = format!("{request:?}{:?}", Task::Call(request.clone()));
+    assert!(
+        !shown.contains("hunter2") && !shown.contains("654321"),
+        "{shown}"
+    );
+    let mut t = T::open(true, Box::new(|_, _| None)).await;
+    t.app.overlay = Overlay::Notice(Box::new(super::app::Notice {
+        title: "t".into(),
+        lines: vec!["ATENÇÃO".into()],
+        kind: super::app::NoticeKind::Ok,
+        secret: Some(zeroize::Zeroizing::new("tsa_PLANTED-TOKEN".into())),
+        reload: false,
+        retry: Some(request),
+        scroll: 0,
+    }));
+    assert!(
+        t.screen().contains("tsa_PLANTED-TOKEN"),
+        "controle: a tela o mostra"
+    );
+    let Overlay::Notice(notice) = &t.app.overlay else {
+        panic!()
+    };
+    let shown = format!("{notice:?}");
+    assert!(
+        !shown.contains("PLANTED") && !shown.contains("hunter2"),
+        "{shown}"
+    );
 }

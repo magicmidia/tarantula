@@ -5,7 +5,7 @@
 //! A TUI nao tem regra: "concluido" so aparece depois da resposta do SERVER, uma acao destrutiva so sai depois da
 //! confirmacao, e todo texto vindo do SERVER chega aqui ja sanitizado (`render`) ou passa por `text::safe`.
 
-use std::collections::BTreeMap;
+use std::{collections::BTreeMap, fmt};
 
 use crossterm::event::{Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use serde_json::{Map, Value};
@@ -65,7 +65,7 @@ pub enum Task {
     Logout,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct Request {
     pub id: u64,
     pub op: &'static str,
@@ -73,6 +73,19 @@ pub struct Request {
     /// A chave de idempotencia de uma repeticao (so depois de um desfecho desconhecido).
     pub key: Option<String>,
     pub purpose: Purpose,
+}
+
+impl fmt::Debug for Request {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // O corpo pode levar senha, TOTP ou segredo de credencial: nunca sai em `Debug`.
+        f.debug_struct("Request")
+            .field("id", &self.id)
+            .field("op", &self.op)
+            .field("args", &"<omitido>")
+            .field("key", &self.key)
+            .field("purpose", &self.purpose)
+            .finish()
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -196,7 +209,6 @@ pub enum NoticeKind {
     Error,
 }
 
-#[derive(Debug)]
 pub struct Notice {
     pub title: String,
     pub lines: Vec<String>,
@@ -207,6 +219,20 @@ pub struct Notice {
     /// A mesma chamada, com a mesma chave de idempotencia (so depois de um desfecho desconhecido).
     pub retry: Option<Request>,
     pub scroll: usize,
+}
+
+impl fmt::Debug for Notice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // O valor emitido (token de inscricao ou de servico) nunca sai em `Debug`.
+        f.debug_struct("Notice")
+            .field("title", &self.title)
+            .field("lines", &self.lines)
+            .field("kind", &self.kind)
+            .field("secret", &self.secret.as_ref().map(|_| "<oculto>"))
+            .field("reload", &self.reload)
+            .field("retry", &self.retry)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Notice {
@@ -742,6 +768,10 @@ impl App {
                 lines.push(format!("Chave de idempotência: {}", safe(key)));
                 lines.push(
                     "t: repetir com a MESMA chave (um só efeito, mesmo se já foi aplicada).".into(),
+                );
+                lines.push(
+                    "Se a ação pediu TOTP, o código pode ter vencido: a repetição o reenvia como estava e o SERVER pode recusá-lo."
+                        .into(),
                 );
                 let mut again = request;
                 again.key = Some(key.clone());
@@ -2011,7 +2041,7 @@ impl App {
         }
     }
 
-    fn submit_dedicated(&mut self, mut form: Box<Form>, collected: Collected) -> Option<Task> {
+    fn submit_dedicated(&mut self, form: Box<Form>, collected: Collected) -> Option<Task> {
         let secret = |name: &str| collected.secrets.get(name).cloned().unwrap_or(Value::Null);
         let totp = collected
             .totp
@@ -2087,7 +2117,8 @@ impl App {
             key: None,
             purpose: Purpose::Mutate { cmd },
         };
-        form.generated_totp = None;
+        // O segredo TOTP gerado fica no formulario ate o SERVER aceitar: um 422 reabre o formulario e o reenvio leva o
+        // MESMO segredo que a pessoa ja cadastrou no autenticador (o formulario so e descartado no sucesso).
         self.held_form = Some(form);
         self.busy = Some(cmd.words.to_owned());
         Some(Task::Call(request))
