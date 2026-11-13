@@ -6,7 +6,14 @@
 //! the very first administrator, whom the console creates in production (`bootstrap`, never a
 //! network operation). Every error met on the way must be a Problem Details response.
 
+// 06-T8 (the tests below the first one) reuse the fixtures of the change suites: a lab with two organizations,
+// people with real sessions, an AGENT, a published model and collected assets.
+mod changes_support;
+mod collection_support;
 mod common;
+mod evaluation_support;
+mod org_fixture;
+mod policies_support;
 
 use axum::http::{HeaderMap, StatusCode};
 use common::{PASSWORD, now, random_hex, request, send, totp_code};
@@ -591,4 +598,957 @@ async fn an_installation_is_administered_end_to_end_over_http_alone() {
         assert_eq!(body["status"], status.as_u16(), "{what}");
     }
     let _ = totp_code; // the helper is shared with the other suites
+}
+
+// =====================================================================================================
+// 06-T8, DEC-033: continuity without the WEB. Everything below is the administration of the domains the
+// OpenAPI covers by HTTP alone, by a "CLI" session, read back by a second session of the same account over
+// another router on the same database (what a WEB backend resumed after being down would hold). The
+// binary itself runs in `crates/cli/tests/administration_without_web.rs`.
+// =====================================================================================================
+
+use std::sync::Mutex;
+
+use axum::Router;
+use changes_support::World;
+use collection_support::{GrantScope, grant_collection, hex};
+use org_fixture::{Person, call_on};
+
+/// The CLI groups of `parity.json` whose domain the first test above already administers.
+const COVERED_ABOVE: &[&str] = &[
+    "login",
+    "logout",
+    "whoami",
+    "account",
+    "organizations",
+    "users",
+    "assets",
+];
+
+/// The groups that no HTTP sample below touches, each with the reason (a group without a reason fails).
+const NOT_SAMPLED: &[(&str, &str)] = &[
+    (
+        "agents",
+        "need an AGENT enrolled over mTLS (OND-03/04, E3 with a lab)",
+    ),
+    ("status-agents", "need an AGENT enrolled over mTLS to list"),
+    (
+        "status-schedules",
+        "need an AGENT enrolled over mTLS to serve it",
+    ),
+    ("port-checks", "need an AGENT enrolled to run the check"),
+    (
+        "git-destinations",
+        "need a reachable repository and the egress allowlist; no real Git here",
+    ),
+    (
+        "write-policy",
+        "TOTP of a person plus offline-write authorization (04-T7); `changes` below proves the blocked mode",
+    ),
+    (
+        "write-authorizations",
+        "born of the write policy above, which needs a TOTP",
+    ),
+    ("change-settings", "TOTP of a person (04-T5 suites)"),
+    (
+        "change-cycle-blocks",
+        "born of failed changes (04-T5 suites)",
+    ),
+    (
+        "alerts",
+        "alerts are born of real sources (AGENT, evaluation): none to acknowledge here",
+    ),
+    ("notifications", "born of alerts, which need a real source"),
+    (
+        "notification-deliveries",
+        "born of alerts, which need a real source",
+    ),
+    ("problem-reports", "build a file from the logs of an AGENT"),
+    (
+        "password-check",
+        "global singleton, proven by tests/password_check.rs",
+    ),
+    (
+        "instance",
+        "global singleton, proven by tests/instance_settings.rs",
+    ),
+    (
+        "schedule-policy",
+        "singleton with If-Match like the retention policy sampled below",
+    ),
+    ("compliance", "reads derived from evaluation"),
+    ("diff", "read-only operations: no mutation to prove here"),
+    ("models", "reads of the published models"),
+    (
+        "changelog",
+        "read-only operations: no mutation to prove here",
+    ),
+    ("roles", "read-only operations: no mutation to prove here"),
+    (
+        "server-runs",
+        "read-only operations: no mutation to prove here",
+    ),
+    (
+        "recovery-material",
+        "read-only operations: no mutation to prove here",
+    ),
+];
+
+fn etag(headers: &HeaderMap) -> Option<String> {
+    headers
+        .get("etag")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+}
+
+/// One account as two clients: `cli` is what the CLI/TUI holds; `web` is what a WEB backend that came back holds:
+/// ANOTHER live session of the same account, over ANOTHER router (another "process") on the same database. Everything
+/// either of them saw is kept, to sweep it for a planted secret.
+struct Duo {
+    cli_app: Router,
+    web_app: Router,
+    base: String,
+    cli: String,
+    web: String,
+    seen: Mutex<Vec<String>>,
+}
+
+impl Duo {
+    async fn new(w: &World, person: &Person) -> Self {
+        Self {
+            cli_app: w.app.clone(),
+            web_app: common::app(w.lab.env.db.runtime.clone()),
+            base: w.base(),
+            cli: person.token.clone(),
+            web: w.lab.env.session(&person.id).await,
+            seen: Mutex::default(),
+        }
+    }
+
+    fn uri(&self, path: &str) -> String {
+        if path.starts_with("/api/") {
+            path.to_owned()
+        } else {
+            format!("{}{path}", self.base)
+        }
+    }
+
+    async fn run(
+        &self,
+        app: &Router,
+        token: &str,
+        method: &str,
+        path: &str,
+        headers: &[(&str, &str)],
+        body: Value,
+    ) -> Reply {
+        let reply = call_on(app, method, &self.uri(path), Some(token), headers, body).await;
+        self.seen.lock().unwrap().push(format!(
+            "{method} {path} -> {} {:?} {}",
+            reply.0, reply.1, reply.2
+        ));
+        reply
+    }
+
+    /// As the CLI does: a mutation always carries an `Idempotency-Key`.
+    async fn cli(&self, method: &str, path: &str, headers: &[(&str, &str)], body: Value) -> Reply {
+        let fresh = key("cli");
+        let mut all = headers.to_vec();
+        if method != "GET" && !all.iter().any(|(name, _)| *name == "Idempotency-Key") {
+            all.push(("Idempotency-Key", &fresh));
+        }
+        self.run(&self.cli_app, &self.cli, method, path, &all, body)
+            .await
+    }
+
+    async fn web(&self, method: &str, path: &str, headers: &[(&str, &str)], body: Value) -> Reply {
+        self.run(&self.web_app, &self.web, method, path, headers, body)
+            .await
+    }
+
+    /// The record as the CLI shows it and as the resumed WEB reads it: the same `data` and the same `ETag`.
+    async fn same_on_both(&self, path: &str) -> Value {
+        let by_cli = self.cli("GET", path, &[], Value::Null).await;
+        let by_web = self.web("GET", path, &[], Value::Null).await;
+        assert_eq!(by_cli.0, StatusCode::OK, "{path}: {}", by_cli.2);
+        assert_eq!(by_web.0, StatusCode::OK, "{path}: {}", by_web.2);
+        assert_eq!(by_cli.2, by_web.2, "{path}: the WEB read another record");
+        assert_eq!(etag(&by_cli.1), etag(&by_web.1), "{path}: another ETag");
+        by_cli.2
+    }
+
+    /// A singleton document (revision 1 until someone writes): the CLI writes it, both read revision 2.
+    async fn put_singleton(&self, path: &str, body: Value) -> Value {
+        let put = self.cli("PUT", path, &[("If-Match", "\"1\"")], body).await;
+        assert_eq!(put.0, StatusCode::OK, "{path}: {}", put.2);
+        let read = self.same_on_both(path).await;
+        assert_eq!(read["revision"], 2, "{path}: {read}");
+        read
+    }
+
+    fn leaked(&self, secret: &str) -> bool {
+        self.seen
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|line| line.contains(secret))
+    }
+}
+
+fn created(reply: &Reply, what: &str) -> String {
+    assert_eq!(reply.0, StatusCode::CREATED, "{what}: {}", reply.2);
+    reply.2["id"]
+        .as_str()
+        .unwrap_or_else(|| panic!("{what}: no id in {}", reply.2))
+        .to_owned()
+}
+
+/// A service token for `account` of `duo`'s organization, issued by the CLI session with a fresh TOTP code.
+async fn service_token(
+    duo: &Duo,
+    admin: &Person,
+    scopes: &[&str],
+    step: u64,
+) -> (String, String, String) {
+    let account = duo
+        .cli(
+            "POST",
+            "/service-accounts",
+            &[],
+            json!({"name": format!("ci-{}", random_hex()), "role": "reader", "scopes": scopes}),
+        )
+        .await;
+    let account_id = created(&account, "service account");
+    let issued = duo
+        .cli(
+            "POST",
+            &format!("/service-accounts/{account_id}/tokens"),
+            &[],
+            json!({"totp_code": common::totp_code(&admin.username, now() + step * 30)}),
+        )
+        .await;
+    assert!(issued.0.is_success(), "token: {}", issued.2);
+    (
+        issued.2["token"]
+            .as_str()
+            .expect("the token, once")
+            .to_owned(),
+        account_id,
+        issued.2["id"].as_str().expect("token id").to_owned(),
+    )
+}
+
+#[tokio::test]
+async fn every_domain_is_administered_over_http_alone_and_a_resumed_web_reads_the_same_records() {
+    let Some(w) = World::new().await else { return };
+    let lab = &w.lab;
+    let env = &lab.env;
+    let org = lab.org.clone();
+    let mut duo = Duo::new(&w, &lab.admin).await;
+    // The simulation of a policy reads configurations from the artifact storage: this SERVER has one.
+    duo.cli_app = common::app_with_state(env.db.runtime.clone(), |state| {
+        state
+            .with_change_writable(changes_support::always)
+            .with_artifact_backend(lab.backend.clone())
+    });
+    let planted = format!("S3cr3t-{}", random_hex());
+    let mut covered: Vec<&str> = Vec::new();
+
+    // ---- Sites and credentials (the secret goes in once and never comes back). -----------------
+    let site = created(
+        &duo.cli(
+            "POST",
+            "/sites",
+            &[],
+            json!({"name": "Matriz", "cidrs": ["10.0.0.0/8"]}),
+        )
+        .await,
+        "site",
+    );
+    assert_eq!(
+        duo.same_on_both(&format!("/sites/{site}")).await["name"],
+        "Matriz"
+    );
+    covered.push("sites");
+    let credential = created(
+        &duo.cli(
+            "POST",
+            "/credentials",
+            &[],
+            json!({"name": "enable-sw", "type": "ssh_password", "username": "admin", "secret": {"password": planted}}),
+        )
+        .await,
+        "credential",
+    );
+    let read = duo
+        .same_on_both(&format!("/credentials/{credential}"))
+        .await;
+    assert_eq!(read["name"], "enable-sw");
+    covered.push("credentials");
+
+    // ---- Membership and a grant of an operator (an administrator never grants to himself). ------
+    let guest = env.person("guest", None).await;
+    let member = duo
+        .cli(
+            "POST",
+            "/memberships",
+            &[],
+            json!({"username": guest.username, "role": "reader"}),
+        )
+        .await;
+    assert_eq!(member.0, StatusCode::CREATED, "{}", member.2);
+    assert!(
+        duo.same_on_both("/memberships")
+            .await
+            .to_string()
+            .contains(&guest.id)
+    );
+    covered.push("members");
+    let grant = created(
+        &duo.cli(
+            "POST",
+            "/operator-grants",
+            &[],
+            json!({"user_id": lab.operator.id, "capability": "terminal.open", "scope": {"kind": "organization"},
+                   "valid_until_unix_seconds": now() + 3600, "reason": "06-T8 sample"}),
+        )
+        .await,
+        "operator grant",
+    );
+    assert_eq!(
+        duo.same_on_both(&format!("/operator-grants/{grant}")).await["capability"],
+        "terminal.open"
+    );
+    covered.push("operator-grants");
+
+    // ---- The singletons of the organization: policy of retention, transport, credential, alerts, topology.
+    let retention = duo
+        .put_singleton(
+            "/retention-policy",
+            json!({"enabled": true, "max_age_days": 90}),
+        )
+        .await;
+    assert_eq!(retention["enabled"], true);
+    covered.push("retention");
+    duo.put_singleton("/transport-policy", json!({"telnet_enabled": false}))
+        .await;
+    covered.push("transport-policy");
+    duo.put_singleton("/credential-policy", json!({"local_copy_allowed": false}))
+        .await;
+    covered.push("credential-policy");
+    duo.put_singleton(
+        "/alert-settings",
+        json!({"settings": [{"type": "agent_offline", "enabled": true, "threshold": 30}]}),
+    )
+    .await;
+    covered.push("alert-settings");
+    duo.put_singleton("/topology-settings", json!({"stale_after_seconds": 86400}))
+        .await;
+
+    // ---- Notifications: a channel, a rule that points at it, and the destinations the installation allows.
+    let channel = created(
+        &duo.cli(
+            "POST",
+            "/notification-channels",
+            &[],
+            json!({"schema": "tarantula.channel/v1", "name": "NOC", "kind": "email", "email": {"to": ["noc@example.net"]}}),
+        )
+        .await,
+        "channel",
+    );
+    duo.same_on_both(&format!("/notification-channels/{channel}"))
+        .await;
+    covered.push("notification-channels");
+    let rule = created(
+        &duo.cli(
+            "POST",
+            "/notification-rules",
+            &[],
+            json!({"name": "Tudo", "channel_ids": [channel], "alert_types": "all"}),
+        )
+        .await,
+        "rule",
+    );
+    assert!(
+        duo.same_on_both("/notification-rules")
+            .await
+            .to_string()
+            .contains(&rule)
+    );
+    covered.push("notification-rules");
+    let global = Duo::new(&w, &lab.global).await;
+    created(
+        &global
+            .cli(
+                "POST",
+                "/api/v1/notification-destinations",
+                &[],
+                json!({"host": "hooks.example.net"}),
+            )
+            .await,
+        "destination",
+    );
+    assert!(
+        global
+            .same_on_both("/api/v1/notification-destinations")
+            .await
+            .to_string()
+            .contains("hooks.example.net")
+    );
+    covered.push("notification-destinations");
+
+    // ---- Windows, policies (with a simulation: accepted, never completed) and the topology. ------
+    let window = created(
+        &duo.cli(
+            "POST",
+            "/change-windows",
+            &[],
+            json!({"name": "Madrugada", "scope": {"kind": "all"}, "cron": "0 2 * * *", "time_zone": "UTC", "duration_minutes": 60}),
+        )
+        .await,
+        "window",
+    );
+    duo.same_on_both(&format!("/change-windows/{window}")).await;
+    covered.push("change-windows");
+    let mut policy_body = evaluation_support::Lab::doc(json!([
+        {"id": "ntp1", "title": "NTP", "kind": "lines_present", "lines": [{"text": "ntp server 192.0.2.1", "match": "exact"}]}
+    ]));
+    policy_body["name"] = json!(format!("Baseline {}", random_hex()));
+    let policy = created(
+        &duo.cli("POST", "/policies", &[], policy_body).await,
+        "policy",
+    );
+    duo.same_on_both(&format!("/policies/{policy}")).await;
+    let simulation = duo
+        .cli(
+            "POST",
+            &format!("/policies/{policy}/simulate"),
+            &[],
+            json!({"source": "draft"}),
+        )
+        .await;
+    assert_eq!(simulation.0, StatusCode::ACCEPTED, "{}", simulation.2);
+    let simulation_id = simulation.2["id"].as_str().expect("receipt").to_owned();
+    let state = duo
+        .same_on_both(&format!("/policies/{policy}/simulations/{simulation_id}"))
+        .await;
+    assert_ne!(
+        state["status"], "completed",
+        "accepted is not completed: nobody ran it: {state}"
+    );
+    covered.push("policies");
+    let (a, b) = (env.asset_with_ip(&org).await, env.asset_with_ip(&org).await);
+    let link = created(
+        &duo.cli(
+            "POST",
+            "/topology/links",
+            &[],
+            json!({"a": {"asset_id": a, "port": "p1"}, "b": {"asset_id": b, "port": "q1"}, "note": "patch panel"}),
+        )
+        .await,
+        "link",
+    );
+    duo.same_on_both(&format!("/topology/links/{link}")).await;
+    covered.push("topology");
+    let scope = created(
+        &duo.cli(
+            "POST",
+            "/discovery-scopes",
+            &[],
+            json!({"name": "Matriz", "agent_id": hex(&lab.agent), "allow": ["10.20.0.0/24"], "protocols": ["icmp"]}),
+        )
+        .await,
+        "discovery scope",
+    );
+    duo.same_on_both(&format!("/discovery-scopes/{scope}"))
+        .await;
+    covered.push("discovery");
+
+    // ---- Work on equipment needs the grant of every role: the administrator has none yet. --------
+    let target = env.asset_with_ip(&org).await;
+    let collect = json!({"model_sha256": hex(&lab.model), "asset_id": target});
+    let schedule = json!({"name": "Coleta noturna", "kind": "config", "model_sha256": hex(&lab.model),
+        "asset_id": target, "cadence": {"type": "interval", "seconds": 3600}, "valid_for_seconds": 3600});
+    let refused = duo.cli("POST", "/collections", &[], collect.clone()).await;
+    assert_eq!(refused.0, StatusCode::FORBIDDEN, "{}", refused.2);
+    let refused = duo.cli("POST", "/schedules", &[], schedule.clone()).await;
+    assert_eq!(refused.0, StatusCode::FORBIDDEN, "{}", refused.2);
+    grant_collection(
+        env,
+        &org,
+        &lab.admin.id,
+        &w.grantor.id,
+        GrantScope::Organization,
+        3600,
+    )
+    .await;
+    let schedule_id = created(
+        &duo.cli("POST", "/schedules", &[], schedule).await,
+        "schedule",
+    );
+    duo.same_on_both(&format!("/schedules/{schedule_id}")).await;
+    covered.push("schedules");
+    // Accepted with a receipt: the job exists and says why nothing runs; a repeat is the same receipt; the
+    // resumed WEB reads the same collection. It is never "completed" (no AGENT here).
+    let operator = Duo::new(&w, &lab.operator).await;
+    grant_collection(
+        env,
+        &org,
+        &lab.operator.id,
+        &w.grantor.id,
+        GrantScope::Organization,
+        3600,
+    )
+    .await;
+    let asset = env.asset_with_ip(&org).await;
+    let request = json!({"model_sha256": hex(&lab.model), "asset_id": asset});
+    let receipt_key = key("receipt");
+    let headers = [("Idempotency-Key", receipt_key.as_str())];
+    let first = operator
+        .cli("POST", "/collections", &headers, request.clone())
+        .await;
+    assert_eq!(first.0, StatusCode::ACCEPTED, "{}", first.2);
+    let again = operator
+        .web("POST", "/collections", &headers, request.clone())
+        .await;
+    assert_eq!(again.0, StatusCode::ACCEPTED, "{}", again.2);
+    assert_eq!(
+        again.2["id"], first.2["id"],
+        "the repeat is the same receipt"
+    );
+    let collection = first.2["id"].as_str().unwrap().to_owned();
+    let seen = duo
+        .same_on_both(&format!("/collections/{collection}"))
+        .await;
+    assert_eq!(seen["jobs"][0]["state"], "accepted", "{seen}");
+    assert_eq!(seen["jobs"][0]["waiting_reason"], "no_agent_assigned");
+    covered.push("collections");
+
+    // ---- A change in the blocked mode of production: nothing is writable, and no change is born. --
+    let blocked_asset = w.asset().await;
+    let preview = call_on(
+        &env.app,
+        "POST",
+        &format!("{}/changes/preview", w.base()),
+        Some(&lab.operator.token),
+        &[],
+        json!({"asset_id": blocked_asset, "steps": World::vlan()}),
+    )
+    .await;
+    assert_eq!(preview.0, StatusCode::OK, "{}", preview.2);
+    assert!(
+        preview.2["blocked"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|code| code == "action_not_writable"),
+        "{}",
+        preview.2
+    );
+    assert!(preview.2["preview"].is_null());
+    let fake = operator
+        .cli(
+            "POST",
+            "/changes",
+            &[],
+            json!({"preview_id": "nao-existe", "digest": "0".repeat(64), "reason": "tentativa sem previa"}),
+        )
+        .await;
+    assert!(!fake.0.is_success(), "{}", fake.2);
+    assert_eq!(
+        duo.same_on_both("/changes").await["data"],
+        json!([]),
+        "a refused change leaves nothing behind"
+    );
+    covered.push("changes");
+
+    // ---- The terminal is unavailable here, and the opening is refused (grant, AGENT, credential). --
+    let availability = duo
+        .same_on_both(&format!("/assets/{asset}/terminal-availability"))
+        .await;
+    assert_eq!(availability["read"]["available"], false, "{availability}");
+    let opened = operator
+        .cli(
+            "POST",
+            &format!("/assets/{asset}/terminal-sessions"),
+            &[],
+            json!({"reason": "diagnostico da trilha CLI3"}),
+        )
+        .await;
+    assert!(!opened.0.is_success(), "{}", opened.2);
+    duo.put_singleton("/terminal-settings", json!({"idle_seconds": 300}))
+        .await;
+    covered.push("terminal");
+
+    // ---- A service account, its token (once), what the token may and may not do, and its revocation.
+    let (token, account, token_id) = service_token(&duo, &lab.admin, &["site.read"], 0).await;
+    duo.same_on_both(&format!("/service-accounts/{account}"))
+        .await;
+    let bearer = |method: &'static str, path: String, body: Value| {
+        let (app, token) = (w.app.clone(), token.clone());
+        async move {
+            call_on(
+                &app,
+                method,
+                &path,
+                Some(&token),
+                &[("Idempotency-Key", &key("svc"))],
+                body,
+            )
+            .await
+        }
+    };
+    let sites = format!("{}/sites", w.base());
+    assert_eq!(
+        bearer("GET", sites.clone(), Value::Null).await.0,
+        StatusCode::OK,
+        "the token reads with its scope"
+    );
+    assert_eq!(
+        bearer("POST", sites.clone(), json!({"name": "Por token"}))
+            .await
+            .0,
+        StatusCode::FORBIDDEN,
+        "and stops at the limit of its scope"
+    );
+    let revoked = duo
+        .cli(
+            "DELETE",
+            &format!("/service-accounts/{account}/tokens/{token_id}"),
+            &[],
+            Value::Null,
+        )
+        .await;
+    assert!(revoked.0.is_success(), "{}", revoked.2);
+    assert_eq!(
+        bearer("GET", sites, Value::Null).await.0,
+        StatusCode::UNAUTHORIZED,
+        "a revoked token is refused on the very next request"
+    );
+    covered.push("service-accounts");
+
+    // ---- The trail: the actions above are on the record, and the secret is nowhere. -------------
+    let trail = duo.same_on_both("/audit-events?limit=100").await;
+    let trail_text = trail.to_string();
+    assert!(
+        trail["data"].as_array().unwrap().len() >= 10,
+        "{trail_text}"
+    );
+    covered.push("audit");
+    let database_trail = env
+        .audit(&org)
+        .await
+        .into_iter()
+        .map(|(action, details)| format!("{action} {details}"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(
+        !duo.leaked(&planted) && !global.leaked(&planted) && !operator.leaked(&planted),
+        "the planted secret came back in an answer"
+    );
+    assert!(
+        !trail_text.contains(&planted) && !database_trail.contains(&planted),
+        "the planted secret reached the audit trail"
+    );
+    // Positive control: the sweep FINDS a secret that is there.
+    duo.seen.lock().unwrap().push(format!("leak {planted}"));
+    assert!(duo.leaked(&planted), "the sweep must find a planted secret");
+    assert!(!database_trail.is_empty());
+
+    // ---- Every group of the manifest is sampled above, covered by the first test, or justified. --
+    let manifest: Value = serde_json::from_str(include_str!("../crates/cli/parity.json")).unwrap();
+    let groups: std::collections::BTreeSet<&str> = manifest["operations"]
+        .as_object()
+        .unwrap()
+        .values()
+        .filter_map(|entry| entry["cli"].as_str())
+        .filter_map(|words| words.split(' ').next())
+        .collect();
+    let justified: Vec<&str> = NOT_SAMPLED.iter().map(|(group, _)| *group).collect();
+    assert!(NOT_SAMPLED.iter().all(|(_, reason)| reason.len() > 10));
+    for group in &groups {
+        let places = [
+            covered.contains(group),
+            COVERED_ABOVE.contains(group),
+            justified.contains(group),
+        ];
+        assert_eq!(
+            places.iter().filter(|p| **p).count(),
+            1,
+            "the CLI group `{group}` must be in exactly one of: sampled here, covered above, not sampled with a reason"
+        );
+    }
+    for name in covered.iter().chain(COVERED_ABOVE).chain(&justified) {
+        assert!(groups.contains(name), "`{name}` is not a CLI group");
+    }
+}
+
+/// The status of `GET /sites` of an organization with the token of a person: the probe of "can he still get in".
+async fn can_read_sites(w: &World, token: &str, organization: &str) -> StatusCode {
+    call_on(
+        &w.app,
+        "GET",
+        &format!("/api/v1/organizations/{organization}/sites"),
+        Some(token),
+        &[],
+        Value::Null,
+    )
+    .await
+    .0
+}
+
+#[tokio::test]
+async fn an_access_that_ends_stops_working_on_the_very_next_request_with_no_cached_authorization() {
+    let Some(w) = World::new().await else { return };
+    let lab = &w.lab;
+    let env = &lab.env;
+    let (a, b) = (lab.org.clone(), lab.other_org.clone());
+    let member = env.person("m", Some((&a, "operator"))).await;
+    env.link(&member.id, &b, "reader").await;
+    let admin = Duo::new(&w, &lab.admin).await;
+    let global = Duo::new(&w, &lab.global).await;
+
+    // Controls first: the member gets in on both organizations (a refusal below is not a broken setup).
+    assert_eq!(can_read_sites(&w, &member.token, &a).await, StatusCode::OK);
+    assert_eq!(can_read_sites(&w, &member.token, &b).await, StatusCode::OK);
+
+    // 1. Sessions revoked by an administrator of the installation: the old token dies, a new session lives.
+    let revoked = global
+        .cli(
+            "DELETE",
+            &format!("/api/v1/users/{}/sessions", member.id),
+            &[],
+            Value::Null,
+        )
+        .await;
+    assert_eq!(revoked.0, StatusCode::NO_CONTENT, "{}", revoked.2);
+    assert_eq!(
+        can_read_sites(&w, &member.token, &a).await,
+        StatusCode::UNAUTHORIZED
+    );
+    let fresh = env.session(&member.id).await;
+    assert_eq!(can_read_sites(&w, &fresh, &a).await, StatusCode::OK);
+
+    // 2. The vinculo to A revoked: A closes (404, never 403: no oracle), B stays open for the same session.
+    let link = format!("/memberships/{}", member.id);
+    let revoked = admin
+        .cli(
+            "PATCH",
+            &link,
+            &[("If-Match", "\"1\"")],
+            json!({"role": "operator", "status": "revoked"}),
+        )
+        .await;
+    assert_eq!(revoked.0, StatusCode::OK, "{}", revoked.2);
+    assert_eq!(can_read_sites(&w, &fresh, &a).await, StatusCode::NOT_FOUND);
+    assert_eq!(can_read_sites(&w, &fresh, &b).await, StatusCode::OK);
+
+    // 3. The organization B suspended: no new work there; the others go on (A is untouched).
+    let site = |name: &str| json!({"name": name});
+    let before = call_on(
+        &w.app,
+        "POST",
+        &format!("/api/v1/organizations/{b}/sites"),
+        Some(&lab.other_admin.token),
+        &[("Idempotency-Key", &key("b1"))],
+        site("Antes"),
+    )
+    .await;
+    assert_eq!(before.0, StatusCode::CREATED, "{}", before.2);
+    let current = global
+        .cli(
+            "GET",
+            &format!("/api/v1/organizations/{b}"),
+            &[],
+            Value::Null,
+        )
+        .await;
+    let revision = etag(&current.1).expect("etag of the organization");
+    let suspended = global
+        .cli(
+            "PATCH",
+            &format!("/api/v1/organizations/{b}"),
+            &[("If-Match", &revision)],
+            json!({"status": "suspended"}),
+        )
+        .await;
+    assert_eq!(suspended.0, StatusCode::OK, "{}", suspended.2);
+    let after = call_on(
+        &w.app,
+        "POST",
+        &format!("/api/v1/organizations/{b}/sites"),
+        Some(&lab.other_admin.token),
+        &[("Idempotency-Key", &key("b2"))],
+        site("Depois"),
+    )
+    .await;
+    assert_eq!(after.0, StatusCode::FORBIDDEN, "{}", after.2);
+    let in_a = admin.cli("POST", "/sites", &[], site("Em A")).await;
+    assert_eq!(in_a.0, StatusCode::CREATED, "A goes on: {}", in_a.2);
+
+    // 4. The account suspended: the old session AND a session opened later are both refused, at once.
+    let account = global
+        .cli(
+            "GET",
+            &format!("/api/v1/users/{}", member.id),
+            &[],
+            Value::Null,
+        )
+        .await;
+    let revision = etag(&account.1).expect("etag of the account");
+    let suspended = global
+        .cli(
+            "PATCH",
+            &format!("/api/v1/users/{}", member.id),
+            &[("If-Match", &revision)],
+            json!({"status": "suspended"}),
+        )
+        .await;
+    assert_eq!(suspended.0, StatusCode::OK, "{}", suspended.2);
+    assert_eq!(
+        can_read_sites(&w, &fresh, &b).await,
+        StatusCode::UNAUTHORIZED
+    );
+    let later = env.session(&member.id).await;
+    assert_eq!(
+        can_read_sites(&w, &later, &b).await,
+        StatusCode::UNAUTHORIZED
+    );
+}
+
+#[tokio::test]
+async fn organizations_do_not_see_each_other_and_an_old_form_never_overwrites_what_the_cli_changed()
+{
+    let Some(w) = World::new().await else { return };
+    let lab = &w.lab;
+    let (a, b) = (lab.org.clone(), lab.other_org.clone());
+    let cli = Duo::new(&w, &lab.admin).await;
+    let name = format!("Matriz {}", random_hex());
+    let site = created(
+        &cli.cli("POST", "/sites", &[], json!({"name": name})).await,
+        "site",
+    );
+
+    // Isolation: A's site by the id, from B, and B's own path with A's id: 404 both, never 403 (no oracle).
+    let from_b = |org: &str| {
+        let (app, token, uri) = (
+            w.app.clone(),
+            lab.other_admin.token.clone(),
+            format!("/api/v1/organizations/{org}/sites/{site}"),
+        );
+        async move { call_on(&app, "GET", &uri, Some(&token), &[], Value::Null).await }
+    };
+    assert_eq!(from_b(&a).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(from_b(&b).await.0, StatusCode::NOT_FOUND);
+    // The control: the same read as A's own administrator.
+    assert_eq!(
+        cli.same_on_both(&format!("/sites/{site}")).await["name"],
+        json!(name)
+    );
+    // A token of A is not a key to B: 404 on B's path, and it reads A normally.
+    let (token, ..) = service_token(&cli, &lab.admin, &["site.read"], 0).await;
+    let with_token = |org: &str| {
+        let (app, token, uri) = (
+            w.app.clone(),
+            token.clone(),
+            format!("/api/v1/organizations/{org}/sites"),
+        );
+        async move {
+            call_on(&app, "GET", &uri, Some(&token), &[], Value::Null)
+                .await
+                .0
+        }
+    };
+    assert_eq!(with_token(&a).await, StatusCode::OK);
+    assert_eq!(with_token(&b).await, StatusCode::NOT_FOUND);
+
+    // An old form: the WEB holds the ETag, the CLI changes the site, the WEB's PATCH loses (412) and changes
+    // nothing; then the same the other way round.
+    let path = format!("/sites/{site}");
+    let stale = etag(&cli.web("GET", &path, &[], Value::Null).await.1).expect("etag");
+    let by_cli = cli
+        .cli(
+            "PATCH",
+            &path,
+            &[("If-Match", &stale)],
+            json!({"name": format!("{name} (CLI)")}),
+        )
+        .await;
+    assert_eq!(by_cli.0, StatusCode::OK, "{}", by_cli.2);
+    let by_web = cli
+        .web(
+            "PATCH",
+            &path,
+            &[("If-Match", &stale), ("Idempotency-Key", &key("web"))],
+            json!({"name": format!("{name} (WEB)")}),
+        )
+        .await;
+    assert_eq!(by_web.0, StatusCode::PRECONDITION_FAILED, "{}", by_web.2);
+    assert_eq!(
+        cli.same_on_both(&path).await["name"],
+        json!(format!("{name} (CLI)")),
+        "the old form overwrote nothing"
+    );
+    let current = etag(&cli.web("GET", &path, &[], Value::Null).await.1).expect("etag");
+    let by_web = cli
+        .web(
+            "PATCH",
+            &path,
+            &[("If-Match", &current), ("Idempotency-Key", &key("web2"))],
+            json!({"name": format!("{name} (WEB)")}),
+        )
+        .await;
+    assert_eq!(by_web.0, StatusCode::OK, "{}", by_web.2);
+    let by_cli = cli
+        .cli(
+            "PATCH",
+            &path,
+            &[("If-Match", &current)],
+            json!({"name": format!("{name} (CLI 2)")}),
+        )
+        .await;
+    assert_eq!(by_cli.0, StatusCode::PRECONDITION_FAILED, "{}", by_cli.2);
+    assert_eq!(
+        cli.same_on_both(&path).await["name"],
+        json!(format!("{name} (WEB)"))
+    );
+
+    // Idempotent replay across the two clients: one key and one body is ONE effect, however it arrives; the
+    // same key with another body is a conflict and creates nothing.
+    let once = key("once");
+    let body = json!({"name": format!("Uma vez {}", random_hex())});
+    let first = cli
+        .cli(
+            "POST",
+            "/sites",
+            &[("Idempotency-Key", &once)],
+            body.clone(),
+        )
+        .await;
+    let second = cli
+        .web(
+            "POST",
+            "/sites",
+            &[("Idempotency-Key", &once)],
+            body.clone(),
+        )
+        .await;
+    assert_eq!(created(&first, "first"), created(&second, "replay"));
+    let list = cli.same_on_both("/sites?limit=100").await;
+    let mine = list["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["name"] == body["name"])
+        .count();
+    assert_eq!(mine, 1, "two deliveries, one site");
+    let other_body = cli
+        .web(
+            "POST",
+            "/sites",
+            &[("Idempotency-Key", &once)],
+            json!({"name": "Outro"}),
+        )
+        .await;
+    problem(&other_body, StatusCode::CONFLICT, "idempotency_conflict");
 }
