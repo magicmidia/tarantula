@@ -87,6 +87,17 @@ query!(ListAuditEventsQuery {
     from_unix_seconds: i,
     to_unix_seconds: i
 });
+impl FromQuery for SearchGlobalQuery {
+    fn from_query(q: &Query) -> Result<Self, CliError> {
+        Ok(Self {
+            q: q.r("q")?,
+            organization_id: q.s("organization_id")?,
+            r#type: q.s("type")?,
+            cursor: q.s("cursor")?,
+            limit: q.i("limit")?,
+        })
+    }
+}
 query!(ListChangeCycleBlocksQuery { released: b });
 query!(ListChangeWindowsQuery {
     cursor: s,

@@ -221,6 +221,18 @@ pub static GET_ROLE_CATALOG: Operation = Operation {
     service_access: "denied",
 };
 
+pub static SEARCH_GLOBAL: Operation = Operation {
+    id: "searchGlobal",
+    method: "GET",
+    path: "/search",
+    idempotency_key: false,
+    if_match: false,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "denied",
+};
+
 pub static GET_INSTANCE_SETTINGS: Operation = Operation {
     id: "getInstanceSettings",
     method: "GET",
@@ -3265,6 +3277,7 @@ pub static OPERATIONS: &[&Operation] = &[
     &REVOKE_USER_SESSIONS,
     &REVOKE_USER_SESSION,
     &GET_ROLE_CATALOG,
+    &SEARCH_GLOBAL,
     &GET_INSTANCE_SETTINGS,
     &CHANGE_INSTANCE_SETTINGS,
     &GET_MAINTENANCE,

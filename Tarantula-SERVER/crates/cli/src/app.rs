@@ -582,6 +582,15 @@ pub(crate) async fn run_api(ctx: &mut Ctx<'_>, cmd: &'static Cmd) -> Result<i32,
             args.query.set(name, text);
         }
     }
+    // 07-T15: a busca leva a organização como consulta; `--organization` (ID ou nome) vale quando `--organization-id` não veio.
+    // O padrão do perfil não entra: o administrador global sem `--organization` busca na instalação inteira.
+    if cmd.query.iter().any(|(name, _)| *name == "organization_id")
+        && args.query.get("organization_id").is_none()
+        && let Some(org) = ctx.text("organization").map(str::to_owned)
+    {
+        args.query
+            .set("organization_id", resolve_org(&client, &org).await?);
+    }
     if let Some(text) = ctx.text("if-match") {
         args.rev = Some(Revision::parse(text)?);
     }

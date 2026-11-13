@@ -99,6 +99,17 @@ button:focus-visible, a:focus-visible, input:focus-visible, select:focus-visible
 .sidebar-search:focus-within { border-color: var(--pri); box-shadow: 0 0 0 3px var(--acc); }
 .sidebar-search input { min-width: 0; flex: 1; border: 0; outline: 0; background: transparent; color: var(--fg); font-size: 12px; font-weight: 500; line-height: normal; padding: 8px 0; }
 .sidebar-search input::placeholder { color: #8FA39C; opacity: 1; }
+/* Busca global (07-T15): o painel de resultados reaproveita os tokens do sino e do painel de conta; o campo é o do mockup. */
+.search-box { position: relative; }
+.search-panel { position: absolute; z-index: 20; top: calc(100% - 4px); left: 12px; width: min(380px, calc(100vw - 24px)); max-height: min(70dvh, 420px); overflow-y: auto; border: 1px solid var(--bd); border-radius: var(--r2); background: var(--card); box-shadow: 0 16px 48px -12px rgba(21,32,29,.35); }
+.search-group-title { padding: 8px 12px 4px; color: var(--mfg); font-size: 11px; font-weight: 700; letter-spacing: .04em; text-transform: uppercase; }
+.search-row { display: flex; flex-direction: column; gap: 2px; padding: 8px 12px; font-size: 12px; cursor: pointer; }
+.search-row:hover, .search-row[aria-selected="true"] { background: var(--sec); }
+.search-row[aria-selected="true"] { box-shadow: inset 3px 0 0 var(--pri); }
+.search-row-title { color: var(--fg); font-weight: 600; overflow-wrap: anywhere; }
+.search-row-sub { color: var(--mfg); overflow-wrap: anywhere; }
+.search-note { margin: 0; padding: 14px 12px; color: var(--mfg); font-size: 12px; }
+.search-note[data-tone="err"] { color: var(--err-text); }
 kbd { border: 1px solid var(--bd); border-radius: 4px; padding: 1px 5px; color: var(--mfg); font-family: var(--font-technical), monospace; font-size: 10px; font-weight: 500; line-height: normal; white-space: nowrap; }
 .primary-nav { display: flex; min-height: 0; flex: 1; flex-direction: column; gap: 2px; overflow-y: auto; padding: 4px 12px; }
 .nav-item { display: flex; align-items: center; gap: 10px; border-radius: calc(var(--r) - 2px); padding: 8px 10px; background: transparent; color: var(--mfg); font-size: 13px; font-weight: 600; line-height: normal; text-decoration: none; }

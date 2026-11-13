@@ -19,6 +19,7 @@ mod policies;
 mod problem_reports;
 mod retention;
 mod schedules;
+mod search;
 mod service_accounts;
 mod sites;
 mod terminal;

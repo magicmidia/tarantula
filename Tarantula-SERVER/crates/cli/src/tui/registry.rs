@@ -73,6 +73,8 @@ pub static SCREENS: &[Screen] = &[
         Open::Row,
         "",
     ),
+    // 07-T15 (DEC-134): a busca global do topo da WEB; o texto entra pelo filtro (`/`), o SERVER decide o que se pode ler.
+    s("search", "Busca", "overview", "searchGlobal", Open::Row, ""),
     s(
         "devices.list",
         "Dispositivos",

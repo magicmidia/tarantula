@@ -84,6 +84,7 @@ pub mod runtime_guard;
 pub mod schedules;
 pub mod schedules_api;
 pub mod schedules_server;
+pub mod search_api;
 pub mod server_config;
 pub mod service_accounts;
 pub mod service_accounts_api;

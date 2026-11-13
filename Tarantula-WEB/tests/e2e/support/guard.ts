@@ -20,9 +20,9 @@ export type Hit = { kind: string; text: string; url: string };
  * Exceções: dívida declarada do produto, não permissão. Cada uma casa uma frase exata (e a rota) e é conferida contra
  * obsolescência (sem ocorrência na varredura do administrador, o teste falha: corrigido, apague a exceção).
  */
-export const KNOWN_DEBT: { kind: string; text: RegExp; onlyPath?: RegExp; reason: string }[] = [
-  { kind: 'em breve', text: /^Buscar \(em breve\)$/, reason: 'busca global desabilitada (P-07: decisão de produto pendente)' },
-];
+export type Debt = { kind: string; text: RegExp; onlyPath?: RegExp; reason: string };
+// Vazia desde a busca global (07-T15, DEC-134): a busca do topo é real e não tem mais exceção. O mecanismo fica para a próxima dívida.
+export const KNOWN_DEBT: Debt[] = [];
 
 /** Textos e atributos visíveis ao usuário ou a tecnologia assistiva, um por item. */
 export async function collectTexts(page: Page): Promise<string[]> {
@@ -63,8 +63,8 @@ export async function inertNavigation(page: Page): Promise<string[]> {
   });
 }
 
-export function isDebt(hit: Hit): boolean {
-  return KNOWN_DEBT.some((debt) => debt.kind === hit.kind && debt.text.test(hit.text) && (!debt.onlyPath || debt.onlyPath.test(new URL(hit.url).pathname)));
+export function isDebt(hit: Hit, debts: Debt[] = KNOWN_DEBT): boolean {
+  return debts.some((debt) => debt.kind === hit.kind && debt.text.test(hit.text) && (!debt.onlyPath || debt.onlyPath.test(new URL(hit.url).pathname)));
 }
 
 const SKIP_LINK = /\/(logout|export|download|recordings?)(\/|$|\?)|\/api\//;

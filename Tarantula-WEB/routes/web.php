@@ -28,6 +28,7 @@ use App\Http\Controllers\ProblemReportController;
 use App\Http\Controllers\ProfileController;
 use App\Http\Controllers\RetentionController;
 use App\Http\Controllers\ScheduleController;
+use App\Http\Controllers\SearchController;
 use App\Http\Controllers\ServiceAccountController;
 use App\Http\Controllers\SessionController;
 use App\Http\Controllers\SiteController;
@@ -58,6 +59,7 @@ Route::post('/login', [SessionController::class, 'store'])->middleware('throttle
 
 Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->group(function (): void {
     Route::get('/', [OverviewController::class, 'index'])->name('overview');
+    Route::get('/search', [SearchController::class, 'index'])->name('search'); // 07-T15: busca global do topo (JSON)
     Route::get('/settings/general', [InstanceController::class, 'index'])->name('settings.general');
     Route::patch('/settings/general', [InstanceController::class, 'update'])->name('settings.general.update');
     Route::get('/settings/security', [PasswordController::class, 'index'])->name('settings.security');

@@ -2,6 +2,7 @@
 import { Head, Link, router, usePage } from '@inertiajs/vue3';
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue';
 import BrandMark from './BrandMark.vue';
+import GlobalSearch from './GlobalSearch.vue';
 import NotificationBell from './NotificationBell.vue';
 import ProblemReportDialog from './ProblemReportDialog.vue';
 import { applyDensity, applyTheme, currentDensity, currentTheme } from '../theme';
@@ -157,11 +158,7 @@ onBeforeUnmount(() => window.removeEventListener('keydown', onKeydown));
         <span class="brand-copy"><span class="brand-name">Tarantula</span><span class="brand-sub">Network Config Manager</span></span>
       </Link>
 
-      <label class="sidebar-search" title="A busca global ainda não está disponível">
-        <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="M20 20l-3.5-3.5" /></svg>
-        <input type="search" placeholder="Buscar…" aria-label="Buscar (em breve)" disabled>
-        <kbd aria-hidden="true">⌘K</kbd>
-      </label>
+      <GlobalSearch :organization-id="activeId" :global-administrator="!!user?.is_global_administrator" />
 
       <nav class="primary-nav" aria-label="Principal">
         <template v-for="item in items" :key="item.key">

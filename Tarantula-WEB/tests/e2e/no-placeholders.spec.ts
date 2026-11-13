@@ -21,8 +21,8 @@ test.describe('controle do guarda (o guarda acusa o plantado e aceita o limpo)',
     for (const expected of ['em breve', 'coming soon', 'TODO', 'lorem ipsum', 'core-sw-01', 'Ana Souza']) expect(kinds, `não acusou ${expected}`).toContain(expected);
     expect(inert.join('|')).toContain('aria-disabled sem justificativa');
     expect(inert.join('|')).toContain('link de navegação sem destino');
-    // A exceção cobre só a frase declarada: o "Em breve" solto do selo continua violação.
-    expect(hits.filter((hit) => !isDebt(hit) && hit.kind === 'em breve').length).toBeGreaterThan(0);
+    // Sem exceção nenhuma: o "Em breve" do selo e o rótulo "Buscar (em breve)" são violação.
+    expect(hits.filter((hit) => !isDebt(hit) && hit.kind === 'em breve').length).toBeGreaterThan(1);
   });
 
   test('aceita a página limpa e o item desabilitado por organização (selo Selecione com dica)', async ({ page }) => {
@@ -36,13 +36,17 @@ test.describe('controle do guarda (o guarda acusa o plantado e aceita o limpo)',
   });
 
   test('uma exceção declarada só vale para a sua frase e a sua rota', async () => {
-    const search: Hit = { kind: 'em breve', text: 'Buscar (em breve)', url: 'http://x.invalid/qualquer' };
-    const kpi: Hit = { kind: 'em breve', text: 'Em breve · sem dados de alertas ainda', url: 'http://x.invalid/' };
+    // O mecanismo de exceção continua testado com uma dívida de mentira: a lista real está vazia (a busca global é real, 07-T15).
+    const debts = [{ kind: 'em breve', text: /^Selo de teste$/, onlyPath: /^\/qualquer$/, reason: 'dívida de teste' }];
+    const declared: Hit = { kind: 'em breve', text: 'Selo de teste', url: 'http://x.invalid/qualquer' };
 
-    expect(isDebt(search)).toBe(true);
-    expect(isDebt(kpi), 'o "Em breve" dos KPIs da Visão geral não tem mais exceção (OVR)').toBe(false);
-    expect(isDebt({ ...search, text: 'Em breve' })).toBe(false);
-    expect(isDebt({ ...search, kind: 'core-sw-01' })).toBe(false);
+    expect(isDebt(declared, debts)).toBe(true);
+    expect(isDebt({ ...declared, url: 'http://x.invalid/outra' }, debts)).toBe(false);
+    expect(isDebt({ ...declared, text: 'Em breve' }, debts)).toBe(false);
+    expect(isDebt({ ...declared, kind: 'core-sw-01' }, debts)).toBe(false);
+    // Sem exceção na lista real: o "Em breve" da busca e o dos KPIs são violação.
+    expect(isDebt({ kind: 'em breve', text: 'Buscar (em breve)', url: 'http://x.invalid/' })).toBe(false);
+    expect(isDebt({ kind: 'em breve', text: 'Em breve · sem dados de alertas ainda', url: 'http://x.invalid/' })).toBe(false);
   });
 });
 

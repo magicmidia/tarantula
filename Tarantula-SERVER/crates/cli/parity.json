@@ -985,6 +985,10 @@
       "cli": "schedules run",
       "tui": "schedules.detail:confirm"
     },
+    "searchGlobal": {
+      "cli": "search",
+      "tui": "search:list"
+    },
     "setAssetRestTrust": {
       "cli": "assets rest-trust set",
       "tui": "devices.resttrust:doc"

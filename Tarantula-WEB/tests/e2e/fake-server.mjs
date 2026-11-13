@@ -24,7 +24,7 @@ const userFor = (token) => (token.startsWith('adm')
   ? { id: 'u-admin', username: 'admin', display_name: 'Administrador de ensaio', is_global_administrator: true }
   : { id: 'u-leitor', username: 'leitor', display_name: 'Leitor de ensaio', is_global_administrator: false });
 
-function route(method, path, token, body) {
+function route(method, path, token, body, query = new URLSearchParams()) {
   if (method === 'POST' && path === '/api/v1/auth/login') {
     const username = String(JSON.parse(body || '{}').username ?? '');
     return { token: (username === 'admin' ? 'adm' : 'lei') + 'x'.repeat(61), must_change_password: false };
@@ -37,6 +37,18 @@ function route(method, path, token, body) {
   if (path === `/api/v1/organizations/${ORG.id}/assets/summary`) return SUMMARY;
   if (path === `/api/v1/organizations/${ORG.id}/assets`) return { data: [ASSET], next_cursor: null };
   if (path === `/api/v1/organizations/${ORG.id}/assets/${ASSET.id}`) return ASSET;
+  // Busca global (07-T15): responde por texto, SEM regra de permissão (o recorte por papel e por organização é do SERVER real).
+  if (path === '/api/v1/search') {
+    const text = (query.get('q') ?? '').toLowerCase();
+    if (!text.includes('ensaio')) return EMPTY;
+    const rows = [
+      { type: 'asset', id: ASSET.id, title: ASSET.hostname, subtitle: ASSET.management_ip, status: 'active', organization_id: ORG.id, organization_name: ORG.name },
+      { type: 'asset', id: 'asset-e2e-2', title: 'ensaio-sw-02.invalid', subtitle: null, status: 'planned', organization_id: ORG.id, organization_name: ORG.name },
+      { type: 'organization', id: ORG.id, title: ORG.name, subtitle: null, status: 'active', organization_id: ORG.id, organization_name: ORG.name },
+    ];
+    if (token.startsWith('adm')) rows.push({ type: 'user', id: 'u-ensaio', title: 'Pessoa de ensaio', subtitle: 'pessoa.ensaio', status: 'active', organization_id: null, organization_name: null });
+    return { data: rows, next_cursor: null };
+  }
   return EMPTY;
 }
 
@@ -47,6 +59,7 @@ http.createServer((req, res) => {
     const url = new URL(req.url ?? '/', 'http://127.0.0.1');
     const token = String(req.headers.authorization ?? '').replace(/^Bearer /, '');
     res.setHeader('content-type', 'application/json');
-    res.end(JSON.stringify(route(req.method ?? 'GET', url.pathname, token, Buffer.concat(chunks).toString('utf8'))));
+    if (url.pathname === '/api/v1/search' && (url.searchParams.get('q') ?? '').includes('falha')) { res.statusCode = 503; res.end('{"code":"unavailable"}'); return; }
+    res.end(JSON.stringify(route(req.method ?? 'GET', url.pathname, token, Buffer.concat(chunks).toString('utf8'), url.searchParams)));
   });
 }).listen(PORT, '127.0.0.1');

@@ -15,13 +15,13 @@ lab-serial = { max-threads = 1 }
 # SERVER: trava SUPERVISOR (dispatch), ONE_PUBLISHER (outbox), SERIAL (diff_api, recovery_material), PURGE_TURN
 # (assets_lifecycle), GATE (retention, git_export), PROBES (runtime_guard), LOCK (models) e GLOBAL_ADMIN_LOCK
 # (tests/trilha_a: agent_admin, agent_lifecycle, audit_read, changelog, models, organization_rename, roles,
-# sessions_api, users_profile). agent_path_owner cria papéis no cluster como runtime_guard.
+# search_api, sessions_api, users_profile). agent_path_owner cria papéis no cluster como runtime_guard.
 [[profile.default.overrides]]
 filter = '''
 binary(=dispatch) | binary(=outbox) | binary(=diff_api) | binary(=recovery_material) | binary(=assets_lifecycle)
 | binary(=retention) | binary(=git_export) | binary(=runtime_guard) | binary(=models) | binary(=agent_path_owner)
 | binary(=agent_admin) | binary(=agent_lifecycle) | binary(=audit_read) | binary(=changelog)
-| binary(=organization_rename) | binary(=roles) | binary(=sessions_api) | binary(=users_profile)
+| binary(=organization_rename) | binary(=roles) | binary(=search_api) | binary(=sessions_api) | binary(=users_profile)
 | binary(=service_accounts) | binary(=terminal) | binary(=terminal_package) | binary(=terminal_recording)
 | binary(=terminal_relay) | binary(=terminal_ws) | binary(=terminal_boot)
 '''

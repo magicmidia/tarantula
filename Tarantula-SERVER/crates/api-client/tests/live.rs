@@ -28,7 +28,8 @@ use tarantula_api_client::{
     models::{
         AssetInput, AssetPatch, AssetPatchClearFieldsItem, CreateOrganizationMembershipRequest,
         ImportOrganizationAssetsQuery, ImportOrganizationAssetsResponse, ListSitesQuery, LocalRole,
-        ServiceAccountInput, ServiceAccountInputRole, ServiceTokenIssue, SiteInput, SitePatch,
+        SearchGlobalQuery, ServiceAccountInput, ServiceAccountInputRole, ServiceTokenIssue,
+        SiteInput, SitePatch,
     },
 };
 use tarantula_server::service_accounts::{ServiceLimiter, ServiceLimits};
@@ -732,6 +733,13 @@ async fn what_the_server_really_sends_is_read_by_the_typed_models() {
     ok!(global.list_users(&page));
     ok!(global.list_organizations(&page));
     ok!(global.list_audit_events(&Default::default()));
+    ok!(global.search_global(&SearchGlobalQuery {
+        q: "api".into(),
+        organization_id: None,
+        r#type: None,
+        cursor: None,
+        limit: None
+    }));
     ok!(global.list_notification_destinations());
     // A write that returns what it created.
     let newcomer = scene.env.person("api-newcomer", None).await;
