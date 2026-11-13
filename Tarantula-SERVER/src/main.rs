@@ -36,6 +36,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
             let args: Vec<String> = env::args().skip(2).collect();
             process::exit(tarantula_server::doctor::run(command, &args, &MIGRATOR).await)
         }
+        // 07-T5: coordinated backup and restore (docs/arquitetura/ond07/07-T5-backup-restauracao.md).
+        Some("backup") => {
+            let args: Vec<String> = env::args().skip(2).collect();
+            process::exit(tarantula_server::backup::run(&args, &MIGRATOR).await)
+        }
         Some("bootstrap") => bootstrap().await,
         Some("recover-account") => recover_account().await,
         Some("recover-with-material") => recover_with_material().await,
@@ -55,7 +60,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         Some("serve") => serve().await,
         _ => {
             eprintln!(
-                "Usage: tarantula-server <migrate|doctor|config|bootstrap|recover-account|recover-with-material|rotate-recovery-material|pki|models|collections|serve>"
+                "Usage: tarantula-server <migrate|doctor|config|backup|bootstrap|recover-account|recover-with-material|rotate-recovery-material|pki|models|collections|serve>"
             );
             process::exit(2);
         }
@@ -84,6 +89,23 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     // Configuration errors (e.g. both PKI modes) fail before any connection is opened.
     let agent_tls = tarantula_server::pki::config::resolve_agent_tls(|name| env::var(name).ok())?;
     let database = runtime_database().await?;
+    // Restore fence (07-T5, migration 0510): a database restored from a backup package is `held` until a global
+    // administrator reconciles it (`backup reconcile`) and the SERVER is restarted. Held, the SERVER serves the
+    // administrative API only: no AGENT channel (nothing is handed out or received), no broker, no background worker.
+    // The state cannot be read (database not migrated): the SERVER does not start.
+    let components = tarantula_server::restore_hold::read(&database)
+        .await?
+        .components();
+    if !components.agent_channel {
+        eprintln!(
+            "This database was restored from a backup and is HELD: the AGENT channel, the broker and the background workers stay off. Reconcile it with `tarantula-server backup reconcile` and restart."
+        );
+    }
+    let agent_tls = if components.agent_channel {
+        agent_tls
+    } else {
+        None
+    };
     let totp_key = tarantula_server::bootstrap::load_encryption_key()?;
     let bind: SocketAddr = env::var("TARANTULA_SERVER_BIND")
         .unwrap_or_else(|_| "127.0.0.1:8080".to_owned())
@@ -205,6 +227,7 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     // client connects in the background, so a broker that is down at start does not block it.
     let messaging_health = tarantula_server::bus::Health::default();
     let bus = match tarantula_server::bus::BusConfig::from_env()? {
+        Some(_) if !components.broker => None,
         None => {
             eprintln!(
                 "Messaging is disabled: set TARANTULA_NATS_URL to enable the NATS publisher."
@@ -575,48 +598,52 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     }
     // Schedules whose executor is the SERVER (04-T12): the policy evaluation and the internal runs.
     let (schedule_pool, schedule_stop) = (database.clone(), shutdown_tx.subscribe());
-    tasks.spawn(async move {
-        tarantula_server::schedules_server::run_worker(
-            schedule_pool,
-            std::time::Duration::from_secs(30),
-            schedule_stop,
-        )
-        .await;
-        Ok(())
-    });
+    if components.workers {
+        tasks.spawn(async move {
+            tarantula_server::schedules_server::run_worker(
+                schedule_pool,
+                std::time::Duration::from_secs(30),
+                schedule_stop,
+            )
+            .await;
+            Ok(())
+        });
+    }
     // The state machine of the changes to equipment (04-T5): snapshot, lease and verification. Nothing is
     // writable in production until the model carries `error_patterns` (the rule `changes::Writable`), so the
     // worker only expires and verifies what a test or a future model opens.
     let (change_pool, change_stop) = (database.clone(), shutdown_tx.subscribe());
-    tasks.spawn(async move {
-        tarantula_server::changes::run_worker(
-            change_pool,
-            std::time::Duration::from_secs(5),
-            change_stop,
-        )
-        .await;
-        Ok(())
-    });
     let notification_stop = shutdown_tx.subscribe();
-    tasks.spawn(async move {
-        tarantula_server::notifications::run_worker(
-            notifier,
-            tarantula_server::notifications::CYCLE_EVERY,
-            notification_stop,
-        )
-        .await;
-        Ok(())
-    });
     let (sweeper_pool, sweeper_stop) = (database.clone(), shutdown_tx.subscribe());
-    tasks.spawn(async move {
-        tarantula_server::alerts::run_sweeper(
-            sweeper_pool,
-            tarantula_server::alerts::SWEEP_EVERY,
-            sweeper_stop,
-        )
-        .await;
-        Ok(())
-    });
+    if components.workers {
+        tasks.spawn(async move {
+            tarantula_server::changes::run_worker(
+                change_pool,
+                std::time::Duration::from_secs(5),
+                change_stop,
+            )
+            .await;
+            Ok(())
+        });
+        tasks.spawn(async move {
+            tarantula_server::notifications::run_worker(
+                notifier,
+                tarantula_server::notifications::CYCLE_EVERY,
+                notification_stop,
+            )
+            .await;
+            Ok(())
+        });
+        tasks.spawn(async move {
+            tarantula_server::alerts::run_sweeper(
+                sweeper_pool,
+                tarantula_server::alerts::SWEEP_EVERY,
+                sweeper_stop,
+            )
+            .await;
+            Ok(())
+        });
+    }
     if let Some((backend, options)) = retention {
         let (retention_database, retention_shutdown) = (database.clone(), shutdown_tx.subscribe());
         tasks.spawn(async move {
@@ -667,15 +694,17 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     // (never repeated by itself) and a job whose authorization ended is closed.
     let supervisor_shutdown = shutdown_tx.subscribe();
     let supervisor_database = database.clone();
-    tasks.spawn(async move {
-        tarantula_server::dispatch::run_supervisor(
-            supervisor_database,
-            std::time::Duration::from_secs(15),
-            supervisor_shutdown,
-        )
-        .await;
-        Ok(())
-    });
+    if components.workers {
+        tasks.spawn(async move {
+            tarantula_server::dispatch::run_supervisor(
+                supervisor_database,
+                std::time::Duration::from_secs(15),
+                supervisor_shutdown,
+            )
+            .await;
+            Ok(())
+        });
+    }
     if let Some((grpc_database, grpc_artifacts, grpc_bind, certificate, key, client_ca, uploads)) =
         grpc_task
     {
