@@ -20,7 +20,7 @@ Escopo: perfis de credencial por organização e vínculo ativo↔credencial no 
 
 Metadados visíveis: `id`, `name` (único por organização sem caixa, entre os perfis não excluídos), `type` (imutável), `description`,
 `username`, `expires_at_unix_seconds` (opcional; primeiro segundo sem validade), `state` (`active`/`expired`, calculado), `revision`
-(ETag, move a cada mudança, inclusive do segredo), `secret_revision` (move só na troca do segredo). Protocolos SNMPv3 (SHA/AES) e outros
+(ETag, move a cada mudança, inclusive do segredo), `secret_revision` (move na troca do segredo e, desde a 0457/FIA4, na troca do usuário, que também é material entregue ao AGENT). Protocolos SNMPv3 (SHA/AES) e outros
 parâmetros não secretos de transporte viajam com o transporte em 03-T10, não aqui.
 
 **Requisito aberto (SNMPv3, decisão do Gerente; 03-T10):** o engine ID do agente SNMP é guardado **por ativo** no inventário/credencial (confiança no primeiro uso ou valor configurado) e uma mudança gera alerta. A descoberta de engine do USM (RFC 3414 §4) não é autenticada e a mesma credencial pode servir a vários ativos; sem a fixação por ativo o cliente só fixa o engine dentro da sessão (`SnmpClient::engine_id()`). Detalhes em `docs/desenvolvimento/agent-snmp.md`.
