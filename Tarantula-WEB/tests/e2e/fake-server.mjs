@@ -60,6 +60,8 @@ http.createServer((req, res) => {
     const token = String(req.headers.authorization ?? '').replace(/^Bearer /, '');
     res.setHeader('content-type', 'application/json');
     if (url.pathname === '/api/v1/search' && (url.searchParams.get('q') ?? '').includes('falha')) { res.statusCode = 503; res.end('{"code":"unavailable"}'); return; }
+    // Varredura que estourou o tempo no SERVER real (`search_timeout`): 503 com Retry-After.
+    if (url.pathname === '/api/v1/search' && (url.searchParams.get('q') ?? '').includes('ocupada')) { res.statusCode = 503; res.setHeader('retry-after', '5'); res.end('{"code":"search_timeout"}'); return; }
     res.end(JSON.stringify(route(req.method ?? 'GET', url.pathname, token, Buffer.concat(chunks).toString('utf8'), url.searchParams)));
   });
 }).listen(PORT, '127.0.0.1');

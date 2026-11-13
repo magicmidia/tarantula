@@ -28,6 +28,10 @@ class SearchController extends Controller
             $query['organization_id'] = $organization;
         }
         $read = OpsRead::get($api, (string) $request->session()->get('server_token'), '/api/v1/search?'.http_build_query($query, '', '&', PHP_QUERY_RFC3986));
+        // 503 com Retry-After é o tempo esgotado da varredura no SERVER (`search_timeout`): a tela mostra "ocupado" e espera, não "falha".
+        if ($read['state'] === 'unavailable' && $read['retryAfter'] !== null) {
+            $read['state'] = 'busy';
+        }
         $rows = $read['state'] === 'ready' ? OpsRead::rows($read['json']['data'] ?? null, self::ROW, fn (array $row): ?array => in_array($row['type'], ['asset', 'organization', 'user'], true) ? $row : null) : null;
         if ($read['state'] === 'ready' && $rows === null) {
             $read['state'] = 'unavailable';

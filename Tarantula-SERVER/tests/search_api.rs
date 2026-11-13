@@ -616,6 +616,146 @@ async fn results_come_by_relevance_and_the_cursor_walks_them_exactly_once() {
     assert!(rows(&search(&s, &s.admin_a, &s.t, &format!("{org}&limit=1000")).await).len() <= 50);
 }
 
+#[tokio::test]
+async fn a_search_that_runs_too_long_answers_503_and_a_free_one_is_served() {
+    let Some(s) = scene().await else { return };
+    let slow = common::app_with_state(s.c.db.runtime.clone(), |state| {
+        state.with_search_timeout_ms(150)
+    });
+    let uri = format!("{URI}?q={}&organization_id={}", enc(&s.t), s.org_a);
+    let ask = || {
+        common::send(
+            &slow,
+            common::request("GET", &uri, Some(&s.admin_a), &[], Value::Null),
+        )
+    };
+    // The statement waits on a table somebody holds (the sites of the join): deterministic, no sleep inside the SQL.
+    let mut holder = owner_tx(&s.c.db.migration).await;
+    sqlx::query("LOCK TABLE tarantula.sites IN ACCESS EXCLUSIVE MODE")
+        .execute(&mut *holder)
+        .await
+        .expect("lock");
+    // Bounded here too: without the timeout the statement would wait for the holder forever.
+    let blocked = tokio::time::timeout(std::time::Duration::from_secs(10), ask())
+        .await
+        .expect("the search must give up by itself (statement_timeout)");
+    assert_problem(&blocked, StatusCode::SERVICE_UNAVAILABLE, "search_timeout");
+    assert!(
+        blocked.1.get("Retry-After").is_some(),
+        "the client must be told to wait: {:?}",
+        blocked.1
+    );
+    holder.rollback().await.expect("release");
+    // Control: the same search, nobody holding anything, is served (the 503 above was the timeout, not a broken scene).
+    let served = ask().await;
+    assert_eq!(served.0, StatusCode::OK, "{}", served.2);
+    assert!(!served.2["data"].as_array().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_cursor_with_control_characters_is_a_400_not_a_503() {
+    let Some(s) = scene().await else { return };
+    let org = format!("&organization_id={}", s.org_a);
+    for (key, id) in [
+        ("a\u{0}b", "x"),
+        ("ok", "x\u{0}"),
+        ("ok", "x\u{1f}"),
+        ("\u{7f}", "x"),
+    ] {
+        let cursor = hex_cursor(1, key, "asset", id);
+        let reply = search(&s, &s.admin_a, &s.t, &format!("{org}&cursor={cursor}")).await;
+        assert_problem(&reply, StatusCode::BAD_REQUEST, "invalid_request");
+        assert_eq!(
+            reply.2["errors"]["cursor"], "invalid_format",
+            "{key:?} {id:?}"
+        );
+    }
+    // Control: a clean cursor of the same shape is accepted.
+    let cursor = hex_cursor(1, "ok", "asset", "x");
+    let clean = search(&s, &s.admin_a, &s.t, &format!("{org}&cursor={cursor}")).await;
+    assert_eq!(clean.0, StatusCode::OK, "{}", clean.2);
+}
+
+#[tokio::test]
+async fn a_limit_out_of_range_is_adjusted_never_refused() {
+    let Some(s) = scene().await else { return };
+    let org = format!("&organization_id={}", s.org_a);
+    // The scene has 4 rows for administrator A (2 assets, the organization, alice).
+    let mut counts = Vec::new();
+    for limit in ["3", "-1", "0", "65536", "99999999999999999999", "abc", ""] {
+        let reply = search(&s, &s.admin_a, &s.t, &format!("{org}&limit={limit}")).await;
+        counts.push((limit, rows(&reply).len()));
+    }
+    assert_eq!(
+        counts,
+        vec![
+            ("3", 3), // control: a limit in range is honoured
+            ("-1", 1),
+            ("0", 1),
+            ("65536", 4),
+            ("99999999999999999999", 4),
+            ("abc", 4),
+            ("", 4)
+        ]
+    );
+}
+
+#[tokio::test]
+async fn the_organization_branch_answers_only_the_one_asked_for() {
+    let Some(s) = scene().await else { return };
+    let named = |org: &str| format!("&organization_id={org}");
+    // `both` belongs to A and B: asking for A must not bring B along (the RLS lets it see both).
+    let in_a = search(&s, &s.both, &s.t, &named(&s.org_a)).await;
+    assert_eq!(
+        titles(rows(&in_a), "organization"),
+        vec![format!("Org {} A", s.t)],
+        "{}",
+        in_a.2
+    );
+    let in_b = search(&s, &s.both, &s.t, &named(&s.org_b)).await;
+    assert_eq!(
+        titles(rows(&in_b), "organization"),
+        vec![format!("Org {} B", s.t)],
+        "{}",
+        in_b.2
+    );
+    // The global administrator naming an organization gets that one too (as the audit says: scope organization).
+    let global = search(&s, &s.global, &s.t, &named(&s.org_a)).await;
+    assert_eq!(
+        titles(rows(&global), "organization"),
+        vec![format!("Org {} A", s.t)],
+        "{}",
+        global.2
+    );
+    // Control: without an organization the global administrator still sees both.
+    let all = search(&s, &s.global, &s.t, "").await;
+    assert_eq!(titles(rows(&all), "organization").len(), 2, "{}", all.2);
+}
+
+#[tokio::test]
+async fn the_audit_of_the_unlinked_global_administrator_is_one_event_per_scope_in_the_window() {
+    let Some(s) = scene().await else { return };
+    let named = |org: &str| format!("&organization_id={org}");
+    // Control: the first search of each scope is audited.
+    search(&s, &s.global, &s.t, "").await;
+    search(&s, &s.global, &s.t, &named(&s.org_a)).await;
+    assert_eq!(s.c.audit("search.performed", &s.global_id).await.len(), 2);
+    // The same scopes again, inside the window: nothing more (the box types and asks again).
+    for _ in 0..3 {
+        search(&s, &s.global, &s.t, "").await;
+        search(&s, &s.global, &s.t, &named(&s.org_a)).await;
+    }
+    let audits = s.c.audit("search.performed", &s.global_id).await;
+    assert_eq!(audits.len(), 2, "{audits:?}");
+    // A scope not seen yet is audited, and another administrator has their own window.
+    search(&s, &s.global, &s.t, &named(&s.org_b)).await;
+    assert_eq!(s.c.audit("search.performed", &s.global_id).await.len(), 3);
+    let (_, other_id) = s.c.user("srch-global2", true).await;
+    let other = s.c.session(&other_id).await;
+    search(&s, &other, &s.t, "").await;
+    assert_eq!(s.c.audit("search.performed", &other_id).await.len(), 1);
+}
+
 /// A syntactically valid cursor: hex of the JSON tuple the SERVER writes (the SERVER never trusts what is in it).
 fn hex_cursor(rank: i64, key: &str, kind: &str, id: &str) -> String {
     serde_json::to_vec(&(rank, key, kind, id))

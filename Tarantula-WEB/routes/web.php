@@ -59,7 +59,7 @@ Route::post('/login', [SessionController::class, 'store'])->middleware('throttle
 
 Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->group(function (): void {
     Route::get('/', [OverviewController::class, 'index'])->name('overview');
-    Route::get('/search', [SearchController::class, 'index'])->name('search'); // 07-T15: busca global do topo (JSON)
+    Route::get('/search', [SearchController::class, 'index'])->middleware('throttle:search')->name('search'); // 07-T15: busca global do topo (JSON), 30/min por sessão (AppServiceProvider)
     Route::get('/settings/general', [InstanceController::class, 'index'])->name('settings.general');
     Route::patch('/settings/general', [InstanceController::class, 'update'])->name('settings.general.update');
     Route::get('/settings/security', [PasswordController::class, 'index'])->name('settings.security');

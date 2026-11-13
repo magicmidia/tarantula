@@ -43,6 +43,33 @@ test.describe('busca global do topo como administrador global', () => {
     await expect(list.getByRole('option')).toHaveCount(4);
   });
 
+  test('aria-controls só aponta para a lista quando ela existe (nunca para um id ausente)', async ({ page }) => {
+    const box = await ready(page);
+    const target = async () => {
+      const id = await box.getAttribute('aria-controls');
+      return { id, exists: id === null ? null : (await page.locator(`[id="${id}"]`).count()) > 0 };
+    };
+    expect(await target()).toEqual({ id: null, exists: null }); // ocioso: sem painel
+    await box.fill('ensaio');
+    await expect(results(page)).toHaveCount(4);
+    expect(await target()).toEqual({ id: 'busca-global-lista', exists: true }); // aberto: o listbox existe
+    await expect(page.getByRole('listbox', { name: 'Resultados da busca' })).toHaveAttribute('id', 'busca-global-lista');
+    await box.press('Escape'); // painel fechado, texto guardado
+    await expect(page.getByRole('listbox')).toHaveCount(0);
+    expect(await target()).toEqual({ id: null, exists: null });
+    await box.fill('zzzz'); // vazio: há painel, mas não há lista
+    await expect(page.getByText(/Nada encontrado para “zzzz”/)).toBeVisible();
+    expect(await target()).toEqual({ id: null, exists: null });
+  });
+
+  test('varredura que estourou o tempo no SERVER (503 com Retry-After) aparece como ocupado, não como falha', async ({ page }) => {
+    const box = await ready(page);
+    await box.fill('ocupada');
+    await expect(page.locator('.search-panel')).toContainText('A busca está ocupada ou demorou demais');
+    await expect(page.locator('.search-panel').getByRole('alert')).toHaveCount(0); // não é o erro de falha
+    await expect(page.getByText(/Nada encontrado/)).toHaveCount(0);
+  });
+
   test('o teclado percorre as opções, Enter abre, Esc fecha o painel e depois limpa o campo', async ({ page }) => {
     const box = await ready(page);
     await box.fill('ensaio');

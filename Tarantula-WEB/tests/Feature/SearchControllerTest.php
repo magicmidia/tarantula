@@ -102,6 +102,29 @@ class SearchControllerTest extends TestCase
         }
     }
 
+    public function test_a_search_timeout_of_the_server_is_busy_but_a_plain_503_is_a_failure(): void
+    {
+        // 503 com Retry-After = `search_timeout` do SERVER: a tela espera ("ocupado"). 503 sem ele continua sendo falha.
+        $this->fakeServer(Http::response(['code' => 'search_timeout'], 503, ['Retry-After' => '5']));
+        $this->search('q=core&organization_id=org-1')->assertOk()->assertJsonPath('state', 'busy')->assertJsonPath('data', [])->assertJsonPath('more', false);
+
+        $this->fakeServer(Http::response(['code' => 'database_unavailable'], 503));
+        $this->search('q=core&organization_id=org-1')->assertOk()->assertJsonPath('state', 'unavailable');
+    }
+
+    public function test_the_search_is_limited_per_session_and_the_limit_is_a_429_the_field_shows_as_busy(): void
+    {
+        $this->fakeServer(Http::response(['data' => [], 'next_cursor' => null]));
+
+        for ($i = 0; $i < 30; $i++) {
+            $this->search('q=core&organization_id=org-1')->assertOk();
+        }
+        $this->search('q=core&organization_id=org-1')->assertStatus(429);
+        $this->assertCount(30, $this->sent(), 'a 31ª não chega ao SERVER');
+        // Controle: outra sessão tem a sua própria cota (o limite é por sessão, não da instalação).
+        $this->withSession(['server_token' => 'outra-'.self::TOKEN])->getJson('/search?q=core&organization_id=org-1')->assertOk();
+    }
+
     public function test_a_row_out_of_the_contract_invalidates_the_whole_answer(): void
     {
         foreach ([$this->row('vlan', 'v1', 'inventado'), ['type' => 'asset', 'id' => 'a1'], 'texto'] as $bad) {

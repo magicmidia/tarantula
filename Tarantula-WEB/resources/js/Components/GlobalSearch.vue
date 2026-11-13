@@ -35,7 +35,7 @@ const announce = computed(() => {
     case 'ready': return `${rows.value.length} ${rows.value.length === 1 ? 'resultado' : 'resultados'}. Use as setas para escolher e Enter para abrir.`;
     case 'empty': return 'Nada encontrado.';
     case 'forbidden': return 'Busca não liberada para a sua conta.';
-    case 'busy': return 'Muitas buscas seguidas.';
+    case 'busy': return 'A busca está ocupada.';
     case 'error': return 'Não foi possível buscar agora.';
     default: return '';
   }
@@ -135,7 +135,7 @@ onBeforeUnmount(() => { window.removeEventListener('keydown', onShortcut); cance
       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.75" stroke-linecap="round" aria-hidden="true"><circle cx="11" cy="11" r="7" /><path d="M20 20l-3.5-3.5" /></svg>
       <input
         ref="input" v-model="query" type="search" role="combobox" placeholder="Buscar…" aria-label="Buscar dispositivos, organizações e usuários"
-        autocomplete="off" spellcheck="false" maxlength="64" aria-autocomplete="list" aria-haspopup="listbox" aria-controls="busca-global-lista"
+        autocomplete="off" spellcheck="false" maxlength="64" aria-autocomplete="list" aria-haspopup="listbox" :aria-controls="expanded ? 'busca-global-lista' : undefined"
         aria-describedby="busca-global-dica" :aria-expanded="expanded" :aria-activedescendant="activeId"
         @input="schedule" @keydown="onKeydown" @focus="onFocus"
       >
@@ -148,7 +148,7 @@ onBeforeUnmount(() => { window.removeEventListener('keydown', onShortcut); cance
       <p v-if="view.phase === 'loading'" class="search-note">Buscando…</p>
       <p v-else-if="view.phase === 'empty'" class="search-note">Nada encontrado para “{{ searchText(query) }}”. A busca olha o que a sua conta pode ler.</p>
       <p v-else-if="view.phase === 'forbidden'" class="search-note">O SERVER não liberou a busca nesta organização para a sua conta.</p>
-      <p v-else-if="view.phase === 'busy'" class="search-note" data-tone="err">Muitas buscas seguidas. Aguarde um instante e tente de novo.</p>
+      <p v-else-if="view.phase === 'busy'" class="search-note" data-tone="err">A busca está ocupada ou demorou demais. Aguarde um instante e tente de novo.</p>
       <p v-else-if="view.phase === 'error'" class="search-note" data-tone="err" role="alert">Não foi possível buscar agora. Isso não significa que não haja resultados: tente de novo em instantes.</p>
       <template v-else-if="view.phase === 'ready'">
         <div id="busca-global-lista" role="listbox" aria-label="Resultados da busca">

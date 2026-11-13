@@ -65,6 +65,8 @@ pub struct AppState {
     pub(crate) terminal: crate::terminal_api::TerminalState,
     /// Contadores e log de requisicao (07-T7); `serve` compartilha o mesmo com o listener do `/metrics`.
     pub(crate) observability: Arc<crate::metrics::Observability>,
+    /// Statement timeout of the global search (07-T15), in milliseconds; the suites shorten it.
+    pub(crate) search_timeout_ms: u32,
 }
 
 /// Simultaneous CSV exports (each keeps a database connection for the whole transfer).
@@ -93,6 +95,7 @@ impl AppState {
             )),
             terminal: crate::terminal_api::TerminalState::default(),
             observability: Arc::new(crate::metrics::Observability::quiet()),
+            search_timeout_ms: crate::search_api::DEFAULT_TIMEOUT_MS,
         }
     }
 
@@ -118,6 +121,7 @@ impl AppState {
             )),
             terminal: crate::terminal_api::TerminalState::default(),
             observability: Arc::new(crate::metrics::Observability::quiet()),
+            search_timeout_ms: crate::search_api::DEFAULT_TIMEOUT_MS,
         }
     }
 
@@ -200,6 +204,12 @@ impl AppState {
         limiter: crate::service_accounts::ServiceLimiter,
     ) -> Self {
         self.service_limiter = Arc::new(limiter);
+        self
+    }
+
+    /// Replaces the statement timeout of the global search (07-T15).
+    pub fn with_search_timeout_ms(mut self, milliseconds: u32) -> Self {
+        self.search_timeout_ms = milliseconds;
         self
     }
 
