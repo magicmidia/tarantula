@@ -48,7 +48,9 @@ RESULTADOS = BASE / "results"
 PRIVADO = Path(os.environ.get("LOADGEN_PRIVATE_DIR") or (Path(os.environ["LOCALAPPDATA"]) / "tarantula-loadgen" if os.name == "nt" else BASE / "private"))
 EXE = ".exe" if os.name == "nt" else ""
 LOOP = "127.0.0.1"
-PREFIXO = "tarantula_load_"
+PREFIXO = os.environ.get("LOADGEN_PREFIX") or "tarantula_load_"  # outra trilha usa outro prefixo (ex.: tarantula_scale_) e nao colide no mesmo Podman
+if not re.fullmatch(r"tarantula_[a-z0-9]+_", PREFIXO):
+    raise SystemExit("LOADGEN_PREFIX deve ser tarantula_<nome>_ (minusculas e digitos)")
 PG_CT, NATS_CT, PG_VOL = PREFIXO + "pg", PREFIXO + "nats", PREFIXO + "pgdata"
 PG_IMAGE = "docker.io/library/postgres:18.6"
 NATS_IMAGE = "docker.io/library/nats:2.15.1"
@@ -56,7 +58,24 @@ SUPER, OWNER, APP, RECOVERY = "load_super", "tarantula_owner", "load_app", "load
 MODELO = PREFIXO + "model"
 # A/B: `profile --server-exe` roda outro binario do SERVER (copia por variante, sem recompilar entre execucoes) e `--server-env` acrescenta variaveis
 # TARANTULA_* ao processo; o que foi usado vai para o resultado (`servidor`).
-SERVER_OVERRIDE = {"exe": None, "env": {}}
+SERVER_OVERRIDE = {"exe": None, "env": {}, "pg_direto": False}
+
+
+def pid_por_nome(nome: str):
+    """PID do primeiro processo do Windows com esse nome (None se nao ha ou fora do Windows)."""
+    if os.name != "nt":
+        return None
+    visto = _PID_CACHE.get(nome)
+    if visto and time.time() - visto[1] < 10:  # o amostrador pergunta a cada segundo; `tasklist` e um processo novo
+        return visto[0]
+    c, o, _ = sh(["tasklist", "/FI", f"IMAGENAME eq {nome}", "/FO", "CSV", "/NH"], env=os.environ.copy(), timeout=20)
+    m = re.search(r'^"[^"]+","(\d+)"', o, re.M)
+    pid = int(m.group(1)) if c == 0 and m else None
+    _PID_CACHE[nome] = (pid, time.time())
+    return pid
+
+
+_PID_CACHE: dict = {}
 
 
 def servidor_no_resultado():
@@ -185,8 +204,13 @@ def psql(sql: str, db="postgres", check=True) -> str:
     return o.strip()
 
 
-def pg_url(st, papel, db):
+def pg_url(st, papel, db, direto=False):
     chave = {OWNER: "owner", APP: "app", RECOVERY: "recovery", SUPER: "super"}[papel]
+    if direto:
+        d = st["pg"].get("direto")
+        if not d:
+            raise Erro("--pg-direto exige `up --pg-direto-ip IP` (PostgreSQL publicado no IP da VM do Podman)")
+        return f"postgres://{papel}:{st['pg'][chave]}@{d['host']}:{d['port']}/{db}"
     return f"postgres://{papel}:{st['pg'][chave]}@{LOOP}:{st['pg']['port']}/{db}"
 
 
@@ -404,7 +428,15 @@ def cmd_up(a):
         try:
             # Padroes do PostgreSQL (fsync LIGADO, commit sincrono): o SERVER ja forca `synchronous_commit = on` no evento.
             # Unico ajuste: conexoes e memoria compativeis com a carga (o pool do SERVER tem 32).
+            ip_vm = getattr(a, "pg_direto_ip", None)
+            if ip_vm:
+                # So o IP da VM do Podman (rede NAT interna do host), nunca 0.0.0.0: o A/B do caminho do banco (sem o wslrelay) nao expoe nada a mais.
+                if not re.fullmatch(r"(172\.(1[6-9]|2\d|3[01])|192\.168|10)\.\d{1,3}(\.\d{1,3})?", ip_vm):
+                    raise Erro("--pg-direto-ip deve ser um IP privado da VM do Podman (ex.: o de `wsl -d podman-machine-default -- ip -4 addr show eth0`)")
+                st["pg"]["direto"] = {"host": ip_vm, "port": porta_livre()}
+                gravar_estado(st)
             podman("run", "-d", "--pull=never", "--name", PG_CT, "--shm-size=512m", "-p", f"{LOOP}:{st['pg']['port']}:5432",
+                   *(["-p", f"{ip_vm}:{st['pg']['direto']['port']}:5432"] if ip_vm else []),
                    "-v", f"{PG_VOL}:/var/lib/postgresql", "--env-file", str(env), PG_IMAGE,
                    "-c", "max_connections=200", "-c", "shared_buffers=1GB",
                    *(["-c", "shared_preload_libraries=pg_stat_statements"] if getattr(a, "pg_stat", False) else []))
@@ -530,7 +562,7 @@ class Servidor:
         p = self.st["ports"]
         e = dict(self.base_env)
         e.update({
-            "TARANTULA_DATABASE_URL": pg_url(self.st, APP, self.db),
+            "TARANTULA_DATABASE_URL": pg_url(self.st, APP, self.db, SERVER_OVERRIDE["pg_direto"]),
             "TARANTULA_SERVER_BIND": f"{LOOP}:{p['http']}", "TARANTULA_AGENT_BIND": f"{LOOP}:{p['grpc']}",
             "TARANTULA_ENROLL_BIND": f"{LOOP}:{p['enroll']}",
             "TARANTULA_AGENT_TLS_CERT": str(self.pki / "server.pem"), "TARANTULA_AGENT_TLS_KEY": str(self.pki / "server.key"),
@@ -695,7 +727,17 @@ def em_pool(n, f, itens, rotulo, passo=2000):
     return ok, falhas, time.time() - t0
 
 
+def aplicar_server_env(pares):
+    """`--server-env TARANTULA_NOME=valor` (repetivel): acrescenta ao ambiente do SERVER; so o nome vai para o resultado."""
+    for par in pares or []:
+        k, _, v = par.partition("=")
+        if not k.startswith("TARANTULA_") or not v:
+            raise Erro(f"--server-env espera TARANTULA_NOME=valor (recebido {k!r})")
+        SERVER_OVERRIDE["env"][k] = v
+
+
 def cmd_fleet(a):
+    aplicar_server_env(getattr(a, "server_env", None))
     st, n, orgs, apa = estado(), a.agents, a.orgs, a.assets_per_agent
     if orgs > n:
         raise Erro("--orgs maior que --agents")
@@ -912,9 +954,19 @@ def sql_top(db, n=25) -> list:
     return out
 
 
+def varreduras(db, n=6) -> list:
+    """As tabelas do esquema com mais linhas lidas por varredura sequencial (contadores do clone, zerados na criacao): `seq_tup_read` alto com `idx_scan` baixo
+    e o sinal de consulta sem indice (hipotese de escala a medir, nao a presumir)."""
+    rows = psql("SELECT relname, seq_scan, seq_tup_read, coalesce(idx_scan,0), n_live_tup FROM pg_stat_user_tables WHERE schemaname='tarantula' "
+                f"ORDER BY seq_tup_read DESC LIMIT {n}", db)
+    return [dict(zip(("tabela", "seq_scan", "seq_tup_read", "idx_scan", "linhas_vivas"), (r.split("|")[0], *(int(x) for x in r.split("|")[1:])))) for r in rows.splitlines() if r]
+
+
 def estat_db(db) -> dict:
-    r = psql(f"SELECT xact_commit,xact_rollback,blks_read,blks_hit,tup_inserted,tup_updated,tup_deleted,deadlocks,temp_files FROM pg_stat_database WHERE datname='{db}'")
-    ch = ["xact_commit", "xact_rollback", "blks_read", "blks_hit", "tup_inserted", "tup_updated", "tup_deleted", "deadlocks", "temp_files"]
+    # active/idle_in_transaction/session_time (ms acumulados de TODAS as sessoes do banco): o tempo que as conexoes do pool passaram executando, esperando o
+    # SERVER dentro da transacao e vivas; `sessions` conta as conexoes abertas (churn do pool: muito acima do tamanho do pool = reconexoes).
+    r = psql(f"SELECT xact_commit,xact_rollback,blks_read,blks_hit,tup_inserted,tup_updated,tup_deleted,deadlocks,temp_files,sessions,round(active_time),round(idle_in_transaction_time),round(session_time) FROM pg_stat_database WHERE datname='{db}'")
+    ch = ["xact_commit", "xact_rollback", "blks_read", "blks_hit", "tup_inserted", "tup_updated", "tup_deleted", "deadlocks", "temp_files", "sessions", "active_time_ms", "idle_in_tx_time_ms", "session_time_ms"]
     return dict(zip(ch, (int(x) for x in r.split("|"))))
 
 
@@ -996,11 +1048,8 @@ def cmd_profile(a):
         v = getattr(a, chave.replace("-", "_"), None)
         if v is not None:
             params[chave] = v
-    for par in a.server_env or []:
-        k, _, v = par.partition("=")
-        if not k.startswith("TARANTULA_") or not v:
-            raise Erro(f"--server-env espera TARANTULA_NOME=valor (recebido {k!r})")
-        SERVER_OVERRIDE["env"][k] = v
+    aplicar_server_env(a.server_env)
+    SERVER_OVERRIDE["pg_direto"] = bool(getattr(a, "pg_direto", False))
     if a.server_exe:
         SERVER_OVERRIDE["exe"] = Path(a.server_exe).resolve()
         if not SERVER_OVERRIDE["exe"].is_file():
@@ -1031,10 +1080,12 @@ def cmd_profile(a):
     amostrador = None
     resultado = {"perfil": nome, "descricao": descr, "agentes": a.agents, "organizacoes": a.orgs, "ativos_por_agente": a.assets_per_agent, "agentes_na_frota": tam, "variante": "sem-indice-0540" if a.sem_indice else "produto-como-esta",
                  "data": datetime.now().isoformat(timespec="seconds"), "maquina": maquina(), "frota": meta, "params_gerador": params,
-                 "servidor": servidor_no_resultado()}
+                 "servidor": servidor_no_resultado(), "pg_direto": SERVER_OVERRIDE["pg_direto"]}
     try:
         resultado["server_pronto_s"] = round(srv.iniciar(), 2)
         pids = {"server": srv.pid}
+        for nome_proc in a.amostrar_processo or []:
+            pids[re.sub(r"\W", "_", nome_proc.lower().removesuffix(".exe"))] = (lambda n=nome_proc: pid_por_nome(n))
         amostrador = Amostrador(pids, db)
         stats0 = estat_db(db)
         out = BASE / "run" / f"{nome}-{a.agents}.json"
@@ -1078,6 +1129,9 @@ def cmd_profile(a):
         resultado["gerador"] = rel
         resultado["server"] = resumo_amostras([r for r in amostrador.linhas if "server_cpu_pct" in r], "server_cpu_pct", "server_rss_mib")
         resultado["server"]["handles_max"] = max((r.get("server_handles", 0) for r in amostrador.linhas), default=0)
+        for k in list(pids):
+            if k not in ("server", "loadgen"):
+                resultado[f"processo_{k}"] = resumo_amostras([r for r in amostrador.linhas if f"{k}_cpu_pct" in r], f"{k}_cpu_pct", f"{k}_rss_mib")
         resultado["gerador_processo"] = resumo_amostras([r for r in amostrador.linhas if "loadgen_cpu_pct" in r], "loadgen_cpu_pct", "loadgen_rss_mib")
         resultado["postgres_conteiner"] = resumo_amostras(amostrador.pg, "pg_cpu_pct", "pg_mem_mib")
         resultado["postgres_conexoes"] = {"ativas_max": max((r.get("pg_conn_active", 0) for r in amostrador.pg), default=0),
@@ -1093,6 +1147,7 @@ def cmd_profile(a):
         s1 = estat_db(db)
         resultado["banco_delta"] = {k: s1[k] - stats0[k] for k in s1}
         resultado["tabelas"] = tamanhos(db)
+        resultado["varreduras_sequenciais"] = varreduras(db)
         if a.pg_stat:
             resultado["sql_top"] = sql_top(db)
         resultado["artefatos_em_disco"] = tamanho_pasta(PRIVADO / "artifacts")
@@ -1279,7 +1334,20 @@ def selftest():
     rel = {"warmup_secs": 0, "timeline": [[t, 10 if not 20 <= t < 30 else 0, 3 if t == 21 else 0, 0, 0, 0] for t in range(120)]}
     r = analisar_recuperacao(rel, [{"alvo": "server", "inicio_s": 20, "fim_s": 26, "duracao_s": 6}])[0]
     assert r["sessoes_ok_por_s_antes"] == 10 and r["segundos_sem_sessao_ok"] == 10 and r["sessoes_com_erro_na_janela"] == 3 and r["janela_perturbada_s"] == 10, r
-    assert pasta_frota(1000, 10, 5).name == "f1000-o10-a5" and nome_db_frota(1000, 10, 5) == "tarantula_load_f1000o10a5"
+    assert pasta_frota(1000, 10, 5).name == "f1000-o10-a5" and nome_db_frota(1000, 10, 5) == PREFIXO + "f1000o10a5"
+    for ruim in (["PATH=x"], ["TARANTULA_SEM_VALOR="]):
+        try:
+            aplicar_server_env(ruim)
+            raise AssertionError(f"--server-env aceitou {ruim}")
+        except Erro:
+            pass
+    st_t = {"pg": {"port": 1, "app": "a", "direto": {"host": "172.17.0.2", "port": 2}}}
+    assert pg_url(st_t, APP, "d", True) == f"postgres://{APP}:a@172.17.0.2:2/d" and pg_url(st_t, APP, "d") == f"postgres://{APP}:a@{LOOP}:1/d"
+    try:
+        pg_url({"pg": {"port": 1, "app": "a"}}, APP, "d", True)
+        raise AssertionError("--pg-direto sem `up --pg-direto-ip` deveria falhar")
+    except Erro:
+        pass
     SERVER_OVERRIDE["env"]["TARANTULA_SEGREDO_PLANTADO"] = "valor-secreto-plantado-9f3a"
     try:
         saida = json.dumps(servidor_no_resultado())
@@ -1295,6 +1363,7 @@ def main(argv=None):
     sp.add_parser("build").set_defaults(f=cmd_build)
     up = sp.add_parser("up")
     up.add_argument("--pg-stat", action="store_true", help="PostgreSQL com pg_stat_statements (so na criacao do conteiner; os perfis com --pg-stat gravam as consultas mais caras)")
+    up.add_argument("--pg-direto-ip", default=None, metavar="IP", help="publica TAMBEM o PostgreSQL neste IP privado da VM do Podman (so na criacao do conteiner), para o A/B `profile --pg-direto` sem o wslrelay")
     up.set_defaults(f=cmd_up)
     d = sp.add_parser("down")
     d.add_argument("--tudo", action="store_true")
@@ -1306,6 +1375,7 @@ def main(argv=None):
         p.add_argument("--assets-per-agent", type=int, default=5)
         p.add_argument("--per-min", type=int, default=540)
         p.add_argument("--refazer", action="store_true")
+        p.add_argument("--server-env", action="append", default=None, metavar="TARANTULA_X=v", help="variavel acrescentada ao ambiente do SERVER da inscricao (ex.: TARANTULA_ENROLL_RATE_GLOBAL=6000 acelera a frota grande; repetivel)")
         p.add_argument("--retomar", action="store_true", help="inscricao ja feita: so cria ativos e agendas (restaura as credenciais do administrador)")
     fl.set_defaults(f=cmd_fleet)
     pr = sp.add_parser("profile")
@@ -1320,6 +1390,8 @@ def main(argv=None):
     pr.add_argument("--jobs-per-org", type=int, default=50)
     pr.add_argument("--sem-indice", action="store_true", help="remove o indice da migracao 0540 do clone descartavel antes de subir o SERVER (reproduz o estado anterior; nao altera o produto)")
     pr.add_argument("--pg-stat", action="store_true", help="grava as consultas mais caras (pg_stat_statements; exige `up --pg-stat`)")
+    pr.add_argument("--pg-direto", action="store_true", help="o SERVER fala com o PostgreSQL pelo IP da VM do Podman (exige `up --pg-direto-ip`), sem o wslrelay do localhost: A/B do caminho do banco")
+    pr.add_argument("--amostrar-processo", action="append", default=None, metavar="NOME.exe", help="amostra tambem a CPU deste processo do Windows (ex.: wslrelay.exe; repetivel)")
     pr.add_argument("--server-exe", default=None, help="outro binario do SERVER (A/B entre variantes compiladas)")
     pr.add_argument("--server-env", action="append", default=None, metavar="TARANTULA_X=v", help="variavel acrescentada ao ambiente do SERVER (repetivel)")
     pr.add_argument("--sufixo", default="", help="texto acrescentado ao nome do arquivo de resultado (ex.: -r1)")
