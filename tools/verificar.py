@@ -126,7 +126,7 @@ SERVER_MODULE_SUITES = {
     "models": ["models"],
     "operation_package": ["operation_package", "credential_delivery", "schedules_flow"],
     "operator_grants": ["operator_grants", "operations_require_grant", "authorization_matrix", "roles"],
-    "organizations": ["organization_rename", "membership_lookup", "users_profile"],
+    "organizations": ["organization_rename", "membership_lookup", "users_profile", "organization_capabilities"],
     "outbox": ["outbox", "config_ingest", "jobs", "dispatch"],
     "pki": ["pki_cli", "agent_pki", "agent_lifecycle", "migration_agent_lifecycle"],
     "recovery": ["account_recovery", "recovery_material", "console_bootstrap"],
