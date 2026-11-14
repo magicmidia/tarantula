@@ -21,7 +21,7 @@ export const STATE_LEITOR = process.env.E2E_STATE_LEITOR ?? path.join(TMP, 'stat
 
 export default defineConfig({
   testDir: '.',
-  testMatch: ['no-placeholders.spec.ts', 'a11y-*.spec.ts', 'busca-global.spec.ts', 'terminal.spec.ts'],
+  testMatch: ['no-placeholders.spec.ts', 'a11y-*.spec.ts', 'busca-global.spec.ts', 'menu-papel.spec.ts', 'terminal.spec.ts'],
   outputDir: path.join(TMP, 'results'),
   globalSetup: EXTERNAL ? undefined : './global-setup.ts',
   workers: 1,

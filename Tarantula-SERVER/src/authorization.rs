@@ -502,6 +502,33 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
     }
 }
 
+/// What the caller may do in one organization by ROLE alone, for `GET /organizations` (ROLE): the names of the
+/// administrative capabilities `require` would allow without looking at a grant, so the WEB can hide what the SERVER
+/// refuses. A hint only: every request is decided again by `require`. It follows `require` branch by branch: the
+/// global administrator is admitted to every non-operation capability (a suspended organization included) except
+/// `automation.manage`; anyone else needs an active organization and an active vinculo whose role table row is
+/// `Allowed`. Operations and `NeedsGrant` rows are never listed: a grant is not a role fact.
+pub fn role_capabilities(
+    global: bool,
+    organization_active: bool,
+    role: Option<&str>,
+) -> Vec<&'static str> {
+    let role = role.and_then(OrganizationRole::parse);
+    Capability::ALL
+        .iter()
+        .copied()
+        .filter(|capability| {
+            if global {
+                !capability.is_operation() && *capability != Capability::AutomationManage
+            } else {
+                organization_active
+                    && role.is_some_and(|role| role_rule(role, *capability) == RoleRule::Allowed)
+            }
+        })
+        .map(Capability::name)
+        .collect()
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Scope {
     Organization,

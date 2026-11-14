@@ -120,12 +120,14 @@ struct PasswordCheckOrganization {
     name: String,
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Serialize)]
 struct OrganizationResponse {
     id: String,
     name: String,
     status: String,
     revision: i64,
+    /// ROLE: what the caller's role allows here (`authorization::role_capabilities`), a hint for the menus.
+    capabilities: Vec<&'static str>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -1077,12 +1079,14 @@ async fn organizations(
         .as_deref()
         .map(crate::assets::decode_cursor)
         .transpose()?;
-    let rows = sqlx::query_as::<_, (String, String, String, i64)>(
-        "SELECT id,name,status,revision FROM tarantula.organizations WHERE ($1::text IS NULL OR (lower(name),id) > (lower($1),$2)) ORDER BY lower(name),id LIMIT $3",
+    // The active vinculo is joined the way `authorization::require` reads it, for `capabilities` (ROLE).
+    let rows = sqlx::query_as::<_, (String, String, String, i64, Option<String>)>(
+        "SELECT organization.id,organization.name,organization.status,organization.revision,membership.role FROM tarantula.organizations organization LEFT JOIN tarantula.memberships membership ON membership.organization_id=organization.id AND membership.user_id=$4 AND membership.status='active' WHERE ($1::text IS NULL OR (lower(organization.name),organization.id) > (lower($1),$2)) ORDER BY lower(organization.name),organization.id LIMIT $3",
     )
     .bind(cursor.as_ref().map(|value| value.0.as_str()))
     .bind(cursor.as_ref().map(|value| value.1.as_str()))
     .bind(limit + 1)
+    .bind(&identity.id)
     .fetch_all(&mut *transaction)
     .await
     .map_err(|_| Problem::unavailable())?;
@@ -1104,6 +1108,11 @@ async fn organizations(
         data: rows
             .into_iter()
             .map(|row| OrganizationResponse {
+                capabilities: crate::authorization::role_capabilities(
+                    identity.global,
+                    row.2 == "active",
+                    row.4.as_deref(),
+                ),
                 id: row.0,
                 name: row.1,
                 status: row.2,

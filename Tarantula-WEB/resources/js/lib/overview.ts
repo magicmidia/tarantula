@@ -155,7 +155,7 @@ export type Attention = { key: string; tone: Tone; title: string; detail: string
 const plural = (n: number, one: string, many: string) => `${n} ${n === 1 ? one : many}`;
 
 /** Pontos de atenção calculados dos dados reais acima (não há mecanismo de alertas ainda): vazio = nada a apontar. */
-export function attentionItems(op: Operational, nowSeconds: number, organizationBase: string): Attention[] {
+export function attentionItems(op: Operational, nowSeconds: number, organizationBase: string, canManageAgents = true): Attention[] {
   const items: Attention[] = [];
   const credentials = op.credentials;
   if (credentials?.state === 'ready') {
@@ -165,8 +165,8 @@ export function attentionItems(op: Operational, nowSeconds: number, organization
   const agents = op.agents;
   if (agents?.state === 'ready') {
     const counts = agentCounts(agents.items);
-    if (counts.offline > 0) items.push({ key: 'agent-offline', tone: 'err', title: `${plural(counts.offline, 'AGENT sem contato', 'AGENTs sem contato')} com o SERVER`, detail: 'Um AGENT sem contato pode estar coletando isolado; o que ele guarda chega quando voltar.', href: `${organizationBase}/agent-enrollment-grants` });
-    if (counts.delayed > 0) items.push({ key: 'agent-delayed', tone: 'warn', title: plural(counts.delayed, 'AGENT atrasado', 'AGENTs atrasados'), detail: 'O último contato está mais antigo que o esperado.', href: `${organizationBase}/agent-enrollment-grants` });
+    if (counts.offline > 0) items.push({ key: 'agent-offline', tone: 'err', title: `${plural(counts.offline, 'AGENT sem contato', 'AGENTs sem contato')} com o SERVER`, detail: 'Um AGENT sem contato pode estar coletando isolado; o que ele guarda chega quando voltar.', href: canManageAgents ? `${organizationBase}/agent-enrollment-grants` : null });
+    if (counts.delayed > 0) items.push({ key: 'agent-delayed', tone: 'warn', title: plural(counts.delayed, 'AGENT atrasado', 'AGENTs atrasados'), detail: 'O último contato está mais antigo que o esperado.', href: canManageAgents ? `${organizationBase}/agent-enrollment-grants` : null });
   }
   const jobs = op.jobs;
   if (jobs?.state === 'ready') {

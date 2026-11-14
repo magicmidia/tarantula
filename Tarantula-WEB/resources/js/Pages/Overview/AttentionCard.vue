@@ -1,7 +1,8 @@
 <script setup lang="ts">
-import { Link } from '@inertiajs/vue3';
+import { Link, usePage } from '@inertiajs/vue3';
 import { computed } from 'vue';
 import OverviewCard from '../../Components/OverviewCard.vue';
+import { canManageAgents } from '../../lib/menuAccess';
 import { attentionItems, type Operational } from '../../lib/overview';
 
 // Pontos de atenção CALCULADOS dos dados reais da própria Visão geral (credenciais, AGENTs, coletas, retenção). Não são os
@@ -9,7 +10,8 @@ import { attentionItems, type Operational } from '../../lib/overview';
 const props = defineProps<{ operational: Operational | null; scopeKind: 'organization' | 'all' | 'none'; organizationId: string | null; nowSeconds: number }>();
 
 const base = computed(() => `/organizations/${encodeURIComponent(props.organizationId ?? '')}`);
-const items = computed(() => (props.operational ? attentionItems(props.operational, props.nowSeconds, base.value) : []));
+const page = usePage<{ shell?: { capabilities?: string[] | null } }>();
+const items = computed(() => (props.operational ? attentionItems(props.operational, props.nowSeconds, base.value, canManageAgents(page.props.shell?.capabilities)) : []));
 const sources = computed(() => {
   const op = props.operational;
   return op ? [op.jobs, op.agents, op.credentials, op.retention] : [];
