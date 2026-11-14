@@ -231,6 +231,47 @@ async fn connect_runtime_applies_the_guard() {
     assert!(refused.to_string().contains("superusuário"), "{refused}");
 }
 
+/// 07-T8b: the pool size and the wait for a free connection are the ones the caller sets (`serve` reads them from
+/// `TARANTULA_DB_POOL_MAX` and `TARANTULA_DB_ACQUIRE_TIMEOUT_SECONDS`), not the old literals (32 and 3 s).
+#[tokio::test]
+async fn connect_runtime_pool_applies_its_size_and_its_wait_for_a_connection() {
+    let Ok(runtime_url) = env::var("TARANTULA_TEST_DATABASE_URL") else {
+        common::skip("TARANTULA_TEST_DATABASE_URL is not configured");
+        return;
+    };
+    let wait = std::time::Duration::from_secs(1);
+    // Control: with room for two connections, two are held at once.
+    let roomy = tarantula_server::runtime_guard::connect_runtime_pool(&runtime_url, 2, wait)
+        .await
+        .expect("runtime pool");
+    let (first, second) = (roomy.acquire().await, roomy.acquire().await);
+    assert!(
+        first.is_ok() && second.is_ok(),
+        "two connections fit in a pool of two"
+    );
+    drop((first, second));
+    roomy.close().await;
+    // One connection: the second request waits for the configured time, no longer, and fails visibly.
+    let tight = tarantula_server::runtime_guard::connect_runtime_pool(&runtime_url, 1, wait)
+        .await
+        .expect("runtime pool");
+    let held = tight.acquire().await.expect("the only connection");
+    let started = std::time::Instant::now();
+    let refused = tight.acquire().await;
+    let waited = started.elapsed();
+    assert!(
+        matches!(refused, Err(sqlx::Error::PoolTimedOut)),
+        "the second connection must time out"
+    );
+    assert!(
+        waited >= std::time::Duration::from_millis(900)
+            && waited < std::time::Duration::from_millis(2500),
+        "waited {waited:?} for a configured 1 s (the old fixed wait was 3 s)"
+    );
+    drop(held);
+    tight.close().await;
+}
+
 // --- DEC-097 phase 2: two application roles that must stay apart ----------------------------------
 
 use tarantula_server::runtime_guard::{connect_recovery, verify_recovery_role};

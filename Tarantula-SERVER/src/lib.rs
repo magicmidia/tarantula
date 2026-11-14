@@ -83,6 +83,7 @@ pub mod restore_hold;
 pub mod retention;
 pub mod roles;
 pub mod runtime_guard;
+pub mod scale_limits;
 pub mod schedules;
 pub mod schedules_api;
 pub mod schedules_server;
