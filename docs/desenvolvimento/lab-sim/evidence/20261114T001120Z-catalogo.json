@@ -1,0 +1,2296 @@
+{
+  "gerado_em_utc": "20261114T001120Z",
+  "nivel": "E3 (simulador de laboratório; NÃO é E4/E5; não declara compatibilidade com equipamento real; DEC-016/113)",
+  "aviso": "Fixtures e personas são sintéticas e não foram conferidas contra a documentação oficial dos fabricantes. 'executado_em_simulador_E3' significa que o fluxo do modelo rodou contra a persona e a saída coube nas expectativas; 'nao_homologado' significa que não há persona ou que não houve execução.",
+  "podman": "6.1.0",
+  "imagem": {
+    "referencia": "localhost/tarantula-sim-debian:1",
+    "image_id_sha256": "5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0",
+    "tamanho_bytes": 190132462,
+    "fonte_sha256_16": "0573073cfb0aa02c",
+    "base": "docker.io/library/debian@sha256:7c7b2c966bc9ee8cedfeef67e0e279108992c77681fa595db4a9d65c06ccc587",
+    "pacotes": {
+      "openssh-server": "1:9.2p1-2+deb12u10",
+      "openssh-client": "1:9.2p1-2+deb12u10",
+      "snmpd": "5.9.3+dfsg-2+deb12u1",
+      "snmp": "5.9.3+dfsg-2+deb12u1",
+      "python3-minimal": "3.11.2-1+b1",
+      "python3.11-minimal": "3.11.2-6+deb12u9",
+      "libpython3.11-stdlib": "3.11.2-6+deb12u9"
+    },
+    "imagem_dos_conteineres": {
+      "tarantula-sim-rest-fortios": "5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0",
+      "tarantula-sim-snmp-aruba-v2c": "5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0",
+      "tarantula-sim-snmp-aruba-v3": "5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0",
+      "tarantula-sim-snmp-huawei-v2c": "5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0",
+      "tarantula-sim-snmp-huawei-v3": "5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0",
+      "tarantula-sim-snmp-v2c": "5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0",
+      "tarantula-sim-snmp-v3": "5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0",
+      "tarantula-sim-ssh-aruba-aoscx": "5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0",
+      "tarantula-sim-ssh-aruba-os-switch": "5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0",
+      "tarantula-sim-ssh-cisco-ios": "5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0",
+      "tarantula-sim-ssh-fortios": "5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0",
+      "tarantula-sim-ssh-huawei-vrp": "5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0",
+      "tarantula-sim-ssh-junos": "5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0",
+      "tarantula-sim-ssh-mikrotik": "5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0",
+      "tarantula-sim-telnet-aruba-os-switch": "5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0",
+      "tarantula-sim-telnet-cisco-ios": "5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0",
+      "tarantula-sim-telnet-huawei-vrp": "5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0"
+    }
+  },
+  "validacao_do_catalogo": {
+    "comando": "cargo test -p tarantula-device-model --offline --test catalog",
+    "codigo": 0,
+    "resumo": "test result: ok. 14 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.12s",
+    "aprovado": true
+  },
+  "motor_do_agent": {
+    "comando": "cargo test -p tarantula-agent --offline --test catalog_lab (REQUIRE_LAB=1)",
+    "codigo": 0,
+    "resumo": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 19.79s",
+    "telnet_habilitado": true,
+    "falha_de_execucao": false
+  },
+  "catalogo": [
+    {
+      "modelo": "aruba.aoscx",
+      "sha256": "a57e4d8fcd40e141ff76f879c0cbabc8c0b7d49baf6c56bbdef56f026f1becde",
+      "familia": "aruba-aoscx",
+      "extends": []
+    },
+    {
+      "modelo": "aruba.os-switch",
+      "sha256": "b5fbd442ca7ae6ef3835a43c3c02d1410b51c92d493877e1a7f4e0a811c17ed9",
+      "familia": "aruba-os-switch",
+      "extends": []
+    },
+    {
+      "modelo": "aruba.os-switch.telnet",
+      "sha256": "70a69dcf32219dda9245d69b51d319be11897755d14fd9bd4f9981c279e68ad8",
+      "familia": "aruba-os-switch",
+      "extends": [
+        "aruba.os-switch"
+      ]
+    },
+    {
+      "modelo": "cisco.ios",
+      "sha256": "b50e79d9af97f0d668611ecb5058580e55d11f02795e7c6585036c1e90d03143",
+      "familia": "cisco-ios",
+      "extends": []
+    },
+    {
+      "modelo": "cisco.ios.telnet",
+      "sha256": "6112ccc2bf350b6edf971742338df093f015591cc2b3989aee943ce86f1617bc",
+      "familia": "cisco-ios",
+      "extends": [
+        "cisco.ios"
+      ]
+    },
+    {
+      "modelo": "fortinet.fortios",
+      "sha256": "6a81ec001925afc8e1407fe833fe9533dcf845503a1621b8637f8e8ff933b49c",
+      "familia": "fortigate",
+      "extends": []
+    },
+    {
+      "modelo": "huawei.vrp",
+      "sha256": "2c58c4e7e4a77e5b9484396fa16bd4e3637d16f1d527ef0175aa705757bf23e9",
+      "familia": "huawei-vrp",
+      "extends": []
+    },
+    {
+      "modelo": "huawei.vrp.telnet",
+      "sha256": "3835ab387d8f9869a8ddcfb97ab0403efad57caa06d97b9b0f6b72db9951880f",
+      "familia": "huawei-vrp",
+      "extends": [
+        "huawei.vrp"
+      ]
+    },
+    {
+      "modelo": "juniper.junos",
+      "sha256": "5c2b5e3d5daa7700594b5e5bed01cf2e542d55b128d0a0c78d657dbfd9af1580",
+      "familia": "junos",
+      "extends": []
+    },
+    {
+      "modelo": "mikrotik.routeros",
+      "sha256": "2dbe5a69372876b14723ae39a4daf2e85f1d1c997ee0c8dfcde6611c863a8f5d",
+      "familia": "routeros",
+      "extends": []
+    },
+    {
+      "modelo": "snmp.generic",
+      "sha256": "c0d04d240b95f350a4e7d93fd76d796f0b085c6a2b1e7d40b67eb08a6dc3c00a",
+      "familia": "snmp-generic",
+      "extends": []
+    }
+  ],
+  "execucoes": [
+    {
+      "detail": {
+        "bytes_raw": 594,
+        "capture": "output",
+        "facts": {},
+        "flow": "interfaces",
+        "normalized_sha256": "1b0af066993ccc00b55bfa6da3a2f2a358aa6428a9443dc6a81472199ae2affa",
+        "pages": 0,
+        "raw_sha256": "bbe168f7b2484e5eee7c742f3c3bbdf312654a5f630bbd022651a6f49bcc2688",
+        "sanitized_sha256": "1b0af066993ccc00b55bfa6da3a2f2a358aa6428a9443dc6a81472199ae2affa",
+        "scrubbed": 0,
+        "steps": 3
+      },
+      "flow": "interfaces",
+      "kind": "run",
+      "model_id": "aruba.aoscx",
+      "model_sha256": "a57e4d8fcd40e141ff76f879c0cbabc8c0b7d49baf6c56bbdef56f026f1becde",
+      "persona": "ssh-aruba-aoscx",
+      "status": "passed",
+      "transport": "ssh",
+      "executor": "motor do AGENT (Tarantula-AGENT, transporte do produto)"
+    },
+    {
+      "detail": {
+        "bytes_raw": 295,
+        "capture": "output",
+        "facts": {},
+        "flow": "neighbors",
+        "normalized_sha256": "b32f8ced6682fc4e34542204b7be7af7e646b1eab5c28c0d9de2a976ac8ea6aa",
+        "pages": 0,
+        "raw_sha256": "e3ac84f2bec8a13410d979782402ec703ed37bc555f13795ab88a079ed5224c5",
+        "sanitized_sha256": "b32f8ced6682fc4e34542204b7be7af7e646b1eab5c28c0d9de2a976ac8ea6aa",
+        "scrubbed": 0,
+        "steps": 2
+      },
+      "flow": "neighbors",
+      "kind": "run",
+      "model_id": "aruba.aoscx",
+      "model_sha256": "a57e4d8fcd40e141ff76f879c0cbabc8c0b7d49baf6c56bbdef56f026f1becde",
+      "persona": "ssh-aruba-aoscx",
+      "status": "passed",
+      "transport": "ssh",
+      "executor": "motor do AGENT (Tarantula-AGENT, transporte do produto)"
+    },
+    {
+      "detail": {
+        "bytes_raw": 1714,
+        "capture": "config",
+        "facts": {
+          "hostname": "SIM-CX-01"
+        },
+        "flow": "running_config",
+        "normalized_sha256": "61687af3540ae70690eaa753f78b65afa23aca167cb75ae946235cb66327610f",
+        "pages": 3,
+        "raw_sha256": "75fdcf6e9a5f00b515f60e51022a8e8f64617a83047c1891d8d60c2aab869c61",
+        "sanitized_sha256": "33855a2b0784288cd4824be409cf373ab43a8008c402df3ac48c7bbab42a8174",
+        "scrubbed": 0,
+        "steps": 2
+      },
+      "flow": "running_config",
+      "kind": "run",
+      "model_id": "aruba.aoscx",
+      "model_sha256": "a57e4d8fcd40e141ff76f879c0cbabc8c0b7d49baf6c56bbdef56f026f1becde",
+      "persona": "ssh-aruba-aoscx",
+      "status": "passed",
+      "transport": "ssh",
+      "executor": "motor do AGENT (Tarantula-AGENT, transporte do produto)"
+    },
+    {
+      "detail": {
+        "bytes_raw": 482,
+        "capture": "output",
+        "facts": {
+          "firmware": "TL.10.08.0001",
+          "model": "SIM-AOS-CX-6300",
+          "serial": "SIM0000CX01"
+        },
+        "flow": "version",
+        "normalized_sha256": "2e18dd65abc8ae988061f828f16587d03fb068d7bb4c10669d2f62e93f15bfde",
+        "pages": 0,
+        "raw_sha256": "dcebe9a685dd65fcd74eb38363ec7007bb4a793f4e226330a28654c564966039",
+        "sanitized_sha256": "2e18dd65abc8ae988061f828f16587d03fb068d7bb4c10669d2f62e93f15bfde",
+        "scrubbed": 0,
+        "steps": 2
+      },
+      "flow": "version",
+      "kind": "run",
+      "model_id": "aruba.aoscx",
+      "model_sha256": "a57e4d8fcd40e141ff76f879c0cbabc8c0b7d49baf6c56bbdef56f026f1becde",
+      "persona": "ssh-aruba-aoscx",
+      "status": "passed",
+      "transport": "ssh",
+      "executor": "motor do AGENT (Tarantula-AGENT, transporte do produto)"
+    },
+    {
+      "detail": {
+        "bytes_raw": 1409,
+        "capture": "config",
+        "facts": {
+          "hostname": "SIM-ASW-01"
+        },
+        "flow": "running_config",
+        "normalized_sha256": "cc930fece7fcd2e050f94f0de8db2399553dde7b13b6b1f57271cc99cb5057ed",
+        "pages": 2,
+        "raw_sha256": "b19d9ed01199be054dbc17440e0f76a299395b84111d2a9ec7b609f44533e326",
+        "sanitized_sha256": "241c75207f6923b6befdae7e08cb9c78d7ea1ca2f5d8ad117be80e9bcaa35283",
+        "scrubbed": 0,
+        "steps": 7
+      },
+      "flow": "running_config",
+      "kind": "run",
+      "model_id": "aruba.os-switch",
+      "model_sha256": "b5fbd442ca7ae6ef3835a43c3c02d1410b51c92d493877e1a7f4e0a811c17ed9",
+      "persona": "ssh-aruba-os-switch",
+      "status": "passed",
+      "transport": "ssh",
+      "executor": "motor do AGENT (Tarantula-AGENT, transporte do produto)"
+    },
+    {
+      "detail": {
+        "bytes_raw": 583,
+        "capture": "output",
+        "facts": {
+          "firmware": "WB.16.10.0001",
+          "serial": "SIM0000ASW1",
+          "system_name": "SIM-ASW-01"
+        },
+        "flow": "system",
+        "normalized_sha256": "ae83adab119bcaacaa6ae7b8477c98d1907baef21820320425a5eb6e4beb7dea",
+        "pages": 0,
+        "raw_sha256": "37b0ad8f7e7b3fba0acb609f76e241bb28e59fd5e356246ba44c1d9b98fcc11f",
+        "sanitized_sha256": "ae83adab119bcaacaa6ae7b8477c98d1907baef21820320425a5eb6e4beb7dea",
+        "scrubbed": 0,
+        "steps": 2
+      },
+      "flow": "system",
+      "kind": "run",
+      "model_id": "aruba.os-switch",
+      "model_sha256": "b5fbd442ca7ae6ef3835a43c3c02d1410b51c92d493877e1a7f4e0a811c17ed9",
+      "persona": "ssh-aruba-os-switch",
+      "status": "passed",
+      "transport": "ssh",
+      "executor": "motor do AGENT (Tarantula-AGENT, transporte do produto)"
+    },
+    {
+      "detail": {
+        "bytes_raw": 1465,
+        "capture": "config",
+        "facts": {
+          "hostname": "SIM-ASW-01"
+        },
+        "flow": "running_config",
+        "normalized_sha256": "cc930fece7fcd2e050f94f0de8db2399553dde7b13b6b1f57271cc99cb5057ed",
+        "pages": 2,
+        "raw_sha256": "b25318ff8aaa1d8e291f2d237999d3cb6f897289e60ec3ca7a68817a021991d4",
+        "sanitized_sha256": "241c75207f6923b6befdae7e08cb9c78d7ea1ca2f5d8ad117be80e9bcaa35283",
+        "scrubbed": 0,
+        "steps": 11
+      },
+      "flow": "running_config",
+      "kind": "run",
+      "model_id": "aruba.os-switch.telnet",
+      "model_sha256": "70a69dcf32219dda9245d69b51d319be11897755d14fd9bd4f9981c279e68ad8",
+      "persona": "telnet-aruba-os-switch",
+      "status": "passed",
+      "transport": "telnet",
+      "executor": "motor do AGENT (Tarantula-AGENT, transporte do produto)"
+    },
+    {
+      "detail": {
+        "bytes_raw": 595,
+        "capture": "output",
+        "facts": {
+          "firmware": "WB.16.10.0001",
+          "serial": "SIM0000ASW1",
+          "system_name": "SIM-ASW-01"
+        },
+        "flow": "system",
+        "normalized_sha256": "ae83adab119bcaacaa6ae7b8477c98d1907baef21820320425a5eb6e4beb7dea",
+        "pages": 0,
+        "raw_sha256": "bdb30c2324221130a9af2980e8c45a2d29dc626cb294266e1b2b11aa3fa7b550",
+        "sanitized_sha256": "ae83adab119bcaacaa6ae7b8477c98d1907baef21820320425a5eb6e4beb7dea",
+        "scrubbed": 0,
+        "steps": 2
+      },
+      "flow": "system",
+      "kind": "run",
+      "model_id": "aruba.os-switch.telnet",
+      "model_sha256": "70a69dcf32219dda9245d69b51d319be11897755d14fd9bd4f9981c279e68ad8",
+      "persona": "telnet-aruba-os-switch",
+      "status": "passed",
+      "transport": "telnet",
+      "executor": "motor do AGENT (Tarantula-AGENT, transporte do produto)"
+    },
+    {
+      "detail": {
+        "bytes_raw": 1369,
+        "capture": "output",
+        "facts": {},
+        "flow": "interfaces",
+        "normalized_sha256": "521e48d2cbb5ecc7d7578d516bdbb9eeb453172cd398c6a4fd9bd5e7be180293",
+        "pages": 0,
+        "raw_sha256": "e56557e483f9ee7b0c1c53a5ee5e81db7d99efa3cecc4eb4a03fbbfe95df5022",
+        "sanitized_sha256": "521e48d2cbb5ecc7d7578d516bdbb9eeb453172cd398c6a4fd9bd5e7be180293",
+        "scrubbed": 0,
+        "steps": 9
+      },
+      "flow": "interfaces",
+      "kind": "run",
+      "model_id": "cisco.ios",
+      "model_sha256": "b50e79d9af97f0d668611ecb5058580e55d11f02795e7c6585036c1e90d03143",
+      "persona": "ssh-cisco-ios",
+      "status": "passed",
+      "transport": "ssh",
+      "executor": "motor do AGENT (Tarantula-AGENT, transporte do produto)"
+    },
+    {
+      "detail": {
+        "bytes_raw": 2373,
+        "capture": "config",
+        "facts": {
+          "hostname": "SIM-IOS-01"
+        },
+        "flow": "running_config",
+        "normalized_sha256": "f5ab1a02d201ab1a9632e62ccd077e26ac07db1fa90e54a7bd6eb3af1b2c1f87",
+        "pages": 0,
+        "raw_sha256": "0a7433a8547fc9021b6cbb4950aa7d81ea5a53c02455acc81877c34fe3ce38bd",
+        "sanitized_sha256": "498d3c2ef60a58d18449c008ed635ece03f633a0997a3d8fafc9036d9da5cf64",
+        "scrubbed": 0,
+        "steps": 2
+      },
+      "flow": "running_config",
+      "kind": "run",
+      "model_id": "cisco.ios",
+      "model_sha256": "b50e79d9af97f0d668611ecb5058580e55d11f02795e7c6585036c1e90d03143",
+      "persona": "ssh-cisco-ios",
+      "status": "passed",
+      "transport": "ssh",
+      "executor": "motor do AGENT (Tarantula-AGENT, transporte do produto)"
+    },
+    {
+      "detail": {
+        "bytes_raw": 696,
+        "capture": "output",
+        "facts": {
+          "firmware": "17.09.04a",
+          "model": "C1111-8P",
+          "serial": "FDO0000SIM1"
+        },
+        "flow": "version",
+        "normalized_sha256": "30b5c9093a38e4350fd51b2236d70471b049f63ae412582605c629e170e45a80",
+        "pages": 0,
+        "raw_sha256": "38e8874f0fb85eeaf6d25fde866ef11b12d8e2fca706dc1d43d43eda47f60d52",
+        "sanitized_sha256": "30b5c9093a38e4350fd51b2236d70471b049f63ae412582605c629e170e45a80",
+        "scrubbed": 0,
+        "steps": 2
+      },
+      "flow": "version",
+      "kind": "run",
+      "model_id": "cisco.ios",
+      "model_sha256": "b50e79d9af97f0d668611ecb5058580e55d11f02795e7c6585036c1e90d03143",
+      "persona": "ssh-cisco-ios",
+      "status": "passed",
+      "transport": "ssh",
+      "executor": "motor do AGENT (Tarantula-AGENT, transporte do produto)"
+    },
+    {
+      "detail": {
+        "bytes_raw": 1395,
+        "capture": "output",
+        "facts": {},
+        "flow": "interfaces",
+        "normalized_sha256": "521e48d2cbb5ecc7d7578d516bdbb9eeb453172cd398c6a4fd9bd5e7be180293",
+        "pages": 0,
+        "raw_sha256": "bd638219146424e64d04a803853a2364a6c527fbec2e344425df655ede876f4e",
+        "sanitized_sha256": "521e48d2cbb5ecc7d7578d516bdbb9eeb453172cd398c6a4fd9bd5e7be180293",
+        "scrubbed": 0,
+        "steps": 13
+      },
+      "flow": "interfaces",
+      "kind": "run",
+      "model_id": "cisco.ios.telnet",
+      "model_sha256": "6112ccc2bf350b6edf971742338df093f015591cc2b3989aee943ce86f1617bc",
+      "persona": "telnet-cisco-ios",
+      "status": "passed",
+      "transport": "telnet",
+      "executor": "motor do AGENT (Tarantula-AGENT, transporte do produto)"
+    },
+    {
+      "detail": {
+        "bytes_raw": 2480,
+        "capture": "config",
+        "facts": {
+          "hostname": "SIM-IOS-01"
+        },
+        "flow": "running_config",
+        "normalized_sha256": "f5ab1a02d201ab1a9632e62ccd077e26ac07db1fa90e54a7bd6eb3af1b2c1f87",
+        "pages": 0,
+        "raw_sha256": "8987605a38959a9ade76b837f6c4b6985469ee885c4e76444e1f26fa8b08b00c",
+        "sanitized_sha256": "498d3c2ef60a58d18449c008ed635ece03f633a0997a3d8fafc9036d9da5cf64",
+        "scrubbed": 0,
+        "steps": 2
+      },
+      "flow": "running_config",
+      "kind": "run",
+      "model_id": "cisco.ios.telnet",
+      "model_sha256": "6112ccc2bf350b6edf971742338df093f015591cc2b3989aee943ce86f1617bc",
+      "persona": "telnet-cisco-ios",
+      "status": "passed",
+      "transport": "telnet",
+      "executor": "motor do AGENT (Tarantula-AGENT, transporte do produto)"
+    },
+    {
+      "detail": {
+        "bytes_raw": 713,
+        "capture": "output",
+        "facts": {
+          "firmware": "17.09.04a",
+          "model": "C1111-8P",
+          "serial": "FDO0000SIM1"
+        },
+        "flow": "version",
+        "normalized_sha256": "30b5c9093a38e4350fd51b2236d70471b049f63ae412582605c629e170e45a80",
+        "pages": 0,
+        "raw_sha256": "db2797d1df7d368ac4c28b406401794d863ad2c3e65090dfaa1b93e02ec42f9a",
+        "sanitized_sha256": "30b5c9093a38e4350fd51b2236d70471b049f63ae412582605c629e170e45a80",
+        "scrubbed": 0,
+        "steps": 2
+      },
+      "flow": "version",
+      "kind": "run",
+      "model_id": "cisco.ios.telnet",
+      "model_sha256": "6112ccc2bf350b6edf971742338df093f015591cc2b3989aee943ce86f1617bc",
+      "persona": "telnet-cisco-ios",
+      "status": "passed",
+      "transport": "telnet",
+      "executor": "motor do AGENT (Tarantula-AGENT, transporte do produto)"
+    },
+    {
+      "detail": {
+        "bytes_raw": 537,
+        "capture": "status",
+        "facts": {
+          "rest_firmware": "v7.4.0",
+          "rest_serial": "FGSIM0000000001"
+        },
+        "flow": "rest_status",
+        "normalized_sha256": "1bfee4dbb396882b729a57d1f250dc65fd18497e0f650416271f5c80bfd75c67",
+        "pages": 0,
+        "raw_sha256": "1bfee4dbb396882b729a57d1f250dc65fd18497e0f650416271f5c80bfd75c67",
+        "sanitized_sha256": "1bfee4dbb396882b729a57d1f250dc65fd18497e0f650416271f5c80bfd75c67",
+        "scrubbed": 0,
+        "steps": 1
+      },
+      "flow": "rest_status",
+      "kind": "run",
+      "model_id": "fortinet.fortios",
+      "model_sha256": "6a81ec001925afc8e1407fe833fe9533dcf845503a1621b8637f8e8ff933b49c",
+      "persona": "rest-fortios",
+      "status": "passed",
+      "transport": "rest",
+      "executor": "motor do AGENT (Tarantula-AGENT, transporte do produto)"
+    },
+    {
+      "detail": {
+        "bytes_raw": 3349,
+        "capture": "config",
+        "facts": {},
+        "flow": "running_config",
+        "normalized_sha256": "39482b30d984e260bcb2a73849abbbb20653b371963c45483328c57e5fc075c2",
+        "pages": 6,
+        "raw_sha256": "514e0a32e87f28aa8bad518062e6c7a8246ff808ccab1e72a99598adc4f23feb",
+        "sanitized_sha256": "631400693d42f99a4463f9e750143e85d77e4a1b52e6c2e0d99a2d1a5167f411",
+        "scrubbed": 0,
+        "steps": 3
+      },
+      "flow": "running_config",
+      "kind": "run",
+      "model_id": "fortinet.fortios",
+      "model_sha256": "6a81ec001925afc8e1407fe833fe9533dcf845503a1621b8637f8e8ff933b49c",
+      "persona": "ssh-fortios",
+      "status": "passed",
+      "transport": "ssh",
+      "executor": "motor do AGENT (Tarantula-AGENT, transporte do produto)"
+    },
+    {
+      "detail": {
+        "bytes_raw": 595,
+        "capture": "output",
+        "facts": {
+          "firmware": "v7.4.0",
+          "hostname": "SIM-FGT-01",
+          "model": "FortiGate-SIMULATED",
+          "serial": "FGSIM0000000001"
+        },
+        "flow": "status",
+        "normalized_sha256": "24cb65c5ae1a0a88877940a0c46a0717702c0c3fd1074732f71a44b711d1d74e",
+        "pages": 0,
+        "raw_sha256": "acb37f83d8a7e5471cc29bbdc04c79d82b9807445dfbf042be1e200bf56d44e3",
+        "sanitized_sha256": "24cb65c5ae1a0a88877940a0c46a0717702c0c3fd1074732f71a44b711d1d74e",
+        "scrubbed": 0,
+        "steps": 2
+      },
+      "flow": "status",
+      "kind": "run",
+      "model_id": "fortinet.fortios",
+      "model_sha256": "6a81ec001925afc8e1407fe833fe9533dcf845503a1621b8637f8e8ff933b49c",
+      "persona": "ssh-fortios",
+      "status": "passed",
+      "transport": "ssh",
+      "executor": "motor do AGENT (Tarantula-AGENT, transporte do produto)"
+    },
+    {
+      "detail": {
+        "bytes_raw": 706,
+        "capture": "output",
+        "facts": {},
+        "flow": "interfaces",
+        "normalized_sha256": "f91f07f91b743e60efd7749bf8afcaa5777ee93f64bab16f5b5260f48837a4c1",
+        "pages": 0,
+        "raw_sha256": "b2cbf95d69d9bf2cec841c00ab941b4d0eecfd66b97d615f66acce45a429fe6b",
+        "sanitized_sha256": "f91f07f91b743e60efd7749bf8afcaa5777ee93f64bab16f5b5260f48837a4c1",
+        "scrubbed": 0,
+        "steps": 3
+      },
+      "flow": "interfaces",
+      "kind": "run",
+      "model_id": "huawei.vrp",
+      "model_sha256": "2c58c4e7e4a77e5b9484396fa16bd4e3637d16f1d527ef0175aa705757bf23e9",
+      "persona": "ssh-huawei-vrp",
+      "status": "passed",
+      "transport": "ssh",
+      "executor": "motor do AGENT (Tarantula-AGENT, transporte do produto)"
+    },
+    {
+      "detail": {
+        "bytes_raw": 1530,
+        "capture": "config",
+        "facts": {
+          "hostname": "SIM-VRP-01"
+        },
+        "flow": "running_config",
+        "normalized_sha256": "0657ba4a45a38e0f20f592fe8f6ea0b7c6c7359ae84adca707ebd647bf82f117",
+        "pages": 2,
+        "raw_sha256": "02d5d3d8aee291b72a3dbfcae957b7266044e54f5f714bb100c035e1946ec1a2",
+        "sanitized_sha256": "e66a07d2b9812c82700375bd320cd00fa3eb91241160e4403493c33cf8b37dad",
+        "scrubbed": 0,
+        "steps": 2
+      },
+      "flow": "running_config",
+      "kind": "run",
+      "model_id": "huawei.vrp",
+      "model_sha256": "2c58c4e7e4a77e5b9484396fa16bd4e3637d16f1d527ef0175aa705757bf23e9",
+      "persona": "ssh-huawei-vrp",
+      "status": "passed",
+      "transport": "ssh",
+      "executor": "motor do AGENT (Tarantula-AGENT, transporte do produto)"
+    },
+    {
+      "detail": {
+        "bytes_raw": 446,
+        "capture": "output",
+        "facts": {
+          "firmware": "8.180",
+          "model": "S5735-S48T4X",
+          "serial": "SIM0000VRP1"
+        },
+        "flow": "version",
+        "normalized_sha256": "00b0b6fe2b8f3f8102f1a4374f35d428864e2b6b2cfd9c53af24f6682270283d",
+        "pages": 0,
+        "raw_sha256": "a6e817f6cc34bb99737f195d6069d72b3b877e02d347e0588d0478bb863f584f",
+        "sanitized_sha256": "00b0b6fe2b8f3f8102f1a4374f35d428864e2b6b2cfd9c53af24f6682270283d",
+        "scrubbed": 0,
+        "steps": 2
+      },
+      "flow": "version",
+      "kind": "run",
+      "model_id": "huawei.vrp",
+      "model_sha256": "2c58c4e7e4a77e5b9484396fa16bd4e3637d16f1d527ef0175aa705757bf23e9",
+      "persona": "ssh-huawei-vrp",
+      "status": "passed",
+      "transport": "ssh",
+      "executor": "motor do AGENT (Tarantula-AGENT, transporte do produto)"
+    },
+    {
+      "detail": {
+        "bytes_raw": 723,
+        "capture": "output",
+        "facts": {},
+        "flow": "interfaces",
+        "normalized_sha256": "f91f07f91b743e60efd7749bf8afcaa5777ee93f64bab16f5b5260f48837a4c1",
+        "pages": 0,
+        "raw_sha256": "6b3fd2c092e123c2fc7d2777e72ef83fe24f69c5a9e0ca125b710d0e47dd10e5",
+        "sanitized_sha256": "f91f07f91b743e60efd7749bf8afcaa5777ee93f64bab16f5b5260f48837a4c1",
+        "scrubbed": 0,
+        "steps": 7
+      },
+      "flow": "interfaces",
+      "kind": "run",
+      "model_id": "huawei.vrp.telnet",
+      "model_sha256": "3835ab387d8f9869a8ddcfb97ab0403efad57caa06d97b9b0f6b72db9951880f",
+      "persona": "telnet-huawei-vrp",
+      "status": "passed",
+      "transport": "telnet",
+      "executor": "motor do AGENT (Tarantula-AGENT, transporte do produto)"
+    },
+    {
+      "detail": {
+        "bytes_raw": 1593,
+        "capture": "config",
+        "facts": {
+          "hostname": "SIM-VRP-01"
+        },
+        "flow": "running_config",
+        "normalized_sha256": "0657ba4a45a38e0f20f592fe8f6ea0b7c6c7359ae84adca707ebd647bf82f117",
+        "pages": 2,
+        "raw_sha256": "ef26c364a5db6a38852f059c92d1cb129e5ee1c942e903aaca0f5885b03902cb",
+        "sanitized_sha256": "e66a07d2b9812c82700375bd320cd00fa3eb91241160e4403493c33cf8b37dad",
+        "scrubbed": 0,
+        "steps": 2
+      },
+      "flow": "running_config",
+      "kind": "run",
+      "model_id": "huawei.vrp.telnet",
+      "model_sha256": "3835ab387d8f9869a8ddcfb97ab0403efad57caa06d97b9b0f6b72db9951880f",
+      "persona": "telnet-huawei-vrp",
+      "status": "passed",
+      "transport": "telnet",
+      "executor": "motor do AGENT (Tarantula-AGENT, transporte do produto)"
+    },
+    {
+      "detail": {
+        "bytes_raw": 456,
+        "capture": "output",
+        "facts": {
+          "firmware": "8.180",
+          "model": "S5735-S48T4X",
+          "serial": "SIM0000VRP1"
+        },
+        "flow": "version",
+        "normalized_sha256": "00b0b6fe2b8f3f8102f1a4374f35d428864e2b6b2cfd9c53af24f6682270283d",
+        "pages": 0,
+        "raw_sha256": "c578d4df569b99bde1a515dd2e4aec6f94e63fe0109a965c17b4ff8208b7c182",
+        "sanitized_sha256": "00b0b6fe2b8f3f8102f1a4374f35d428864e2b6b2cfd9c53af24f6682270283d",
+        "scrubbed": 0,
+        "steps": 2
+      },
+      "flow": "version",
+      "kind": "run",
+      "model_id": "huawei.vrp.telnet",
+      "model_sha256": "3835ab387d8f9869a8ddcfb97ab0403efad57caa06d97b9b0f6b72db9951880f",
+      "persona": "telnet-huawei-vrp",
+      "status": "passed",
+      "transport": "telnet",
+      "executor": "motor do AGENT (Tarantula-AGENT, transporte do produto)"
+    },
+    {
+      "detail": {
+        "bytes_raw": 2116,
+        "capture": "config",
+        "facts": {},
+        "flow": "running_config",
+        "normalized_sha256": "1b958852e8c3a1a3c7822b97681b92d3e44bd1117646a57ebc2373b2231b1329",
+        "pages": 1,
+        "raw_sha256": "eb434cf20ce37c5f25c39884713faed6d2d32aac000a600053e4969d3acd9e2e",
+        "sanitized_sha256": "9e0873f5b162ce0ebcf3b8898cb843722c88369d95902c499c4183144fd00125",
+        "scrubbed": 0,
+        "steps": 3
+      },
+      "flow": "running_config",
+      "kind": "run",
+      "model_id": "juniper.junos",
+      "model_sha256": "5c2b5e3d5daa7700594b5e5bed01cf2e542d55b128d0a0c78d657dbfd9af1580",
+      "persona": "ssh-junos",
+      "status": "passed",
+      "transport": "ssh",
+      "executor": "motor do AGENT (Tarantula-AGENT, transporte do produto)"
+    },
+    {
+      "detail": {
+        "bytes_raw": 139,
+        "capture": "output",
+        "facts": {
+          "firmware": "23.4R1-SIM",
+          "hostname": "SIM-JNPR-01",
+          "model": "simulated-srx"
+        },
+        "flow": "version",
+        "normalized_sha256": "742d87be5d46fc4495eb8e5f9563f2973130d188259cfa5c0b689ebcc753bd09",
+        "pages": 0,
+        "raw_sha256": "c466ad4f575cc972ac1d2b7060e87caad0ebcf28419395fa42926c80e50fe69e",
+        "sanitized_sha256": "742d87be5d46fc4495eb8e5f9563f2973130d188259cfa5c0b689ebcc753bd09",
+        "scrubbed": 0,
+        "steps": 2
+      },
+      "flow": "version",
+      "kind": "run",
+      "model_id": "juniper.junos",
+      "model_sha256": "5c2b5e3d5daa7700594b5e5bed01cf2e542d55b128d0a0c78d657dbfd9af1580",
+      "persona": "ssh-junos",
+      "status": "passed",
+      "transport": "ssh",
+      "executor": "motor do AGENT (Tarantula-AGENT, transporte do produto)"
+    },
+    {
+      "detail": {
+        "bytes_raw": 1598,
+        "capture": "config",
+        "facts": {
+          "hostname": "SIM-MT-01",
+          "serial": "SIM0000001"
+        },
+        "flow": "running_config",
+        "normalized_sha256": "f81c7eb508e23b84d60b3930305e010f70bb98a556579730a696cd584ab2f225",
+        "pages": 0,
+        "raw_sha256": "ec0e72cb24145dcc36d867ead9a871b51cff3c2ae0389a11b208142e13a68e8a",
+        "sanitized_sha256": "f81c7eb508e23b84d60b3930305e010f70bb98a556579730a696cd584ab2f225",
+        "scrubbed": 0,
+        "steps": 3
+      },
+      "flow": "running_config",
+      "kind": "run",
+      "model_id": "mikrotik.routeros",
+      "model_sha256": "2dbe5a69372876b14723ae39a4daf2e85f1d1c997ee0c8dfcde6611c863a8f5d",
+      "persona": "ssh-mikrotik",
+      "status": "passed",
+      "transport": "ssh",
+      "executor": "motor do AGENT (Tarantula-AGENT, transporte do produto)"
+    },
+    {
+      "detail": {
+        "bytes_raw": 440,
+        "capture": "output",
+        "facts": {
+          "firmware": "7.15",
+          "model": "SIM-CHR"
+        },
+        "flow": "system_resource",
+        "normalized_sha256": "968fea97375caf89e6c33068a61c693c3df1ed6fb672ba9d4a22fcd882268c72",
+        "pages": 0,
+        "raw_sha256": "b98e8f75e16e41c2a807a08ed86c60f1e662cec65e42edb9647061271a7ad38e",
+        "sanitized_sha256": "968fea97375caf89e6c33068a61c693c3df1ed6fb672ba9d4a22fcd882268c72",
+        "scrubbed": 0,
+        "steps": 2
+      },
+      "flow": "system_resource",
+      "kind": "run",
+      "model_id": "mikrotik.routeros",
+      "model_sha256": "2dbe5a69372876b14723ae39a4daf2e85f1d1c997ee0c8dfcde6611c863a8f5d",
+      "persona": "ssh-mikrotik",
+      "status": "passed",
+      "transport": "ssh",
+      "executor": "motor do AGENT (Tarantula-AGENT, transporte do produto)"
+    },
+    {
+      "kind": "run",
+      "model_id": "cisco.ios",
+      "transport": "snmp",
+      "snmp_version": "v2c",
+      "persona": "snmp-v2c",
+      "flow": "snmp_system",
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "status": "passed",
+      "detail": {
+        "flow": "snmp_system",
+        "varbinds": 3,
+        "result_sha256": "9f0d03cedb742b3066e10f3cf119a979f887b23649383489ef83caf04958b330"
+      }
+    },
+    {
+      "kind": "run",
+      "model_id": "cisco.ios",
+      "transport": "snmp",
+      "snmp_version": "v2c",
+      "persona": "snmp-v2c",
+      "flow": "snmp_interfaces",
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "status": "passed",
+      "detail": {
+        "flow": "snmp_interfaces",
+        "varbinds": 3,
+        "result_sha256": "d508567b39e0ed95ca74342033b4da953424b90da271d1db270e7506a753da31"
+      }
+    },
+    {
+      "kind": "run",
+      "model_id": "cisco.ios",
+      "transport": "snmp",
+      "snmp_version": "v2c",
+      "persona": "snmp-v2c",
+      "flow": "snmp_neighbors",
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "status": "passed",
+      "detail": {
+        "flow": "snmp_neighbors",
+        "varbinds": 12,
+        "result_sha256": "e99f9dd541470be2e1c27b66838bcac325e3d613403825dd76b0df853116a1b2"
+      }
+    },
+    {
+      "kind": "run",
+      "model_id": "cisco.ios",
+      "transport": "snmp",
+      "snmp_version": "v3",
+      "persona": "snmp-v3",
+      "flow": "snmp_system",
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "status": "passed",
+      "detail": {
+        "flow": "snmp_system",
+        "varbinds": 3,
+        "result_sha256": "9f0d03cedb742b3066e10f3cf119a979f887b23649383489ef83caf04958b330"
+      }
+    },
+    {
+      "kind": "run",
+      "model_id": "cisco.ios",
+      "transport": "snmp",
+      "snmp_version": "v3",
+      "persona": "snmp-v3",
+      "flow": "snmp_interfaces",
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "status": "passed",
+      "detail": {
+        "flow": "snmp_interfaces",
+        "varbinds": 3,
+        "result_sha256": "d508567b39e0ed95ca74342033b4da953424b90da271d1db270e7506a753da31"
+      }
+    },
+    {
+      "kind": "run",
+      "model_id": "cisco.ios",
+      "transport": "snmp",
+      "snmp_version": "v3",
+      "persona": "snmp-v3",
+      "flow": "snmp_neighbors",
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "status": "passed",
+      "detail": {
+        "flow": "snmp_neighbors",
+        "varbinds": 12,
+        "result_sha256": "e99f9dd541470be2e1c27b66838bcac325e3d613403825dd76b0df853116a1b2"
+      }
+    },
+    {
+      "kind": "run",
+      "model_id": "cisco.ios.telnet",
+      "transport": "snmp",
+      "snmp_version": "v2c",
+      "persona": "snmp-v2c",
+      "flow": "snmp_system",
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "status": "passed",
+      "detail": {
+        "flow": "snmp_system",
+        "varbinds": 3,
+        "result_sha256": "9f0d03cedb742b3066e10f3cf119a979f887b23649383489ef83caf04958b330"
+      }
+    },
+    {
+      "kind": "run",
+      "model_id": "cisco.ios.telnet",
+      "transport": "snmp",
+      "snmp_version": "v2c",
+      "persona": "snmp-v2c",
+      "flow": "snmp_interfaces",
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "status": "passed",
+      "detail": {
+        "flow": "snmp_interfaces",
+        "varbinds": 3,
+        "result_sha256": "d508567b39e0ed95ca74342033b4da953424b90da271d1db270e7506a753da31"
+      }
+    },
+    {
+      "kind": "run",
+      "model_id": "cisco.ios.telnet",
+      "transport": "snmp",
+      "snmp_version": "v2c",
+      "persona": "snmp-v2c",
+      "flow": "snmp_neighbors",
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "status": "passed",
+      "detail": {
+        "flow": "snmp_neighbors",
+        "varbinds": 12,
+        "result_sha256": "e99f9dd541470be2e1c27b66838bcac325e3d613403825dd76b0df853116a1b2"
+      }
+    },
+    {
+      "kind": "run",
+      "model_id": "cisco.ios.telnet",
+      "transport": "snmp",
+      "snmp_version": "v3",
+      "persona": "snmp-v3",
+      "flow": "snmp_system",
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "status": "passed",
+      "detail": {
+        "flow": "snmp_system",
+        "varbinds": 3,
+        "result_sha256": "9f0d03cedb742b3066e10f3cf119a979f887b23649383489ef83caf04958b330"
+      }
+    },
+    {
+      "kind": "run",
+      "model_id": "cisco.ios.telnet",
+      "transport": "snmp",
+      "snmp_version": "v3",
+      "persona": "snmp-v3",
+      "flow": "snmp_interfaces",
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "status": "passed",
+      "detail": {
+        "flow": "snmp_interfaces",
+        "varbinds": 3,
+        "result_sha256": "d508567b39e0ed95ca74342033b4da953424b90da271d1db270e7506a753da31"
+      }
+    },
+    {
+      "kind": "run",
+      "model_id": "cisco.ios.telnet",
+      "transport": "snmp",
+      "snmp_version": "v3",
+      "persona": "snmp-v3",
+      "flow": "snmp_neighbors",
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "status": "passed",
+      "detail": {
+        "flow": "snmp_neighbors",
+        "varbinds": 12,
+        "result_sha256": "e99f9dd541470be2e1c27b66838bcac325e3d613403825dd76b0df853116a1b2"
+      }
+    },
+    {
+      "kind": "run",
+      "model_id": "aruba.aoscx",
+      "transport": "snmp",
+      "snmp_version": "v2c",
+      "persona": "snmp-aruba-v2c",
+      "flow": "snmp_system",
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "status": "passed",
+      "detail": {
+        "flow": "snmp_system",
+        "varbinds": 3,
+        "result_sha256": "25467deb2685619124e24f454e547f3ad37f9668846ee3257bb48873ebe0c07a"
+      }
+    },
+    {
+      "kind": "run",
+      "model_id": "aruba.aoscx",
+      "transport": "snmp",
+      "snmp_version": "v2c",
+      "persona": "snmp-aruba-v2c",
+      "flow": "snmp_interfaces",
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "status": "passed",
+      "detail": {
+        "flow": "snmp_interfaces",
+        "varbinds": 3,
+        "result_sha256": "503beb4c51c54c795004efa30a148396e1497cda1adc4127592d2937a4a4530b"
+      }
+    },
+    {
+      "kind": "run",
+      "model_id": "aruba.aoscx",
+      "transport": "snmp",
+      "snmp_version": "v2c",
+      "persona": "snmp-aruba-v2c",
+      "flow": "snmp_neighbors",
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "status": "passed",
+      "detail": {
+        "flow": "snmp_neighbors",
+        "varbinds": 6,
+        "result_sha256": "72593c645ff8f71342d70d20ea770bff62d308bdbe43f64ed0dc0aca09b7e761"
+      }
+    },
+    {
+      "kind": "run",
+      "model_id": "aruba.aoscx",
+      "transport": "snmp",
+      "snmp_version": "v3",
+      "persona": "snmp-aruba-v3",
+      "flow": "snmp_system",
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "status": "passed",
+      "detail": {
+        "flow": "snmp_system",
+        "varbinds": 3,
+        "result_sha256": "25467deb2685619124e24f454e547f3ad37f9668846ee3257bb48873ebe0c07a"
+      }
+    },
+    {
+      "kind": "run",
+      "model_id": "aruba.aoscx",
+      "transport": "snmp",
+      "snmp_version": "v3",
+      "persona": "snmp-aruba-v3",
+      "flow": "snmp_interfaces",
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "status": "passed",
+      "detail": {
+        "flow": "snmp_interfaces",
+        "varbinds": 3,
+        "result_sha256": "503beb4c51c54c795004efa30a148396e1497cda1adc4127592d2937a4a4530b"
+      }
+    },
+    {
+      "kind": "run",
+      "model_id": "aruba.aoscx",
+      "transport": "snmp",
+      "snmp_version": "v3",
+      "persona": "snmp-aruba-v3",
+      "flow": "snmp_neighbors",
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "status": "passed",
+      "detail": {
+        "flow": "snmp_neighbors",
+        "varbinds": 6,
+        "result_sha256": "72593c645ff8f71342d70d20ea770bff62d308bdbe43f64ed0dc0aca09b7e761"
+      }
+    },
+    {
+      "kind": "run",
+      "model_id": "huawei.vrp",
+      "transport": "snmp",
+      "snmp_version": "v2c",
+      "persona": "snmp-huawei-v2c",
+      "flow": "snmp_system",
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "status": "passed",
+      "detail": {
+        "flow": "snmp_system",
+        "varbinds": 3,
+        "result_sha256": "f9816a6c8aeefc8b0197bf757d50f93c822be0377409773e1a779f16cb0083b1"
+      }
+    },
+    {
+      "kind": "run",
+      "model_id": "huawei.vrp",
+      "transport": "snmp",
+      "snmp_version": "v2c",
+      "persona": "snmp-huawei-v2c",
+      "flow": "snmp_interfaces",
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "status": "passed",
+      "detail": {
+        "flow": "snmp_interfaces",
+        "varbinds": 3,
+        "result_sha256": "5f00b9f2c8b9255573eb8bacc418eea4df5eb5747594b421358a4cdb9fc6dc1f"
+      }
+    },
+    {
+      "kind": "run",
+      "model_id": "huawei.vrp",
+      "transport": "snmp",
+      "snmp_version": "v2c",
+      "persona": "snmp-huawei-v2c",
+      "flow": "snmp_neighbors",
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "status": "passed",
+      "detail": {
+        "flow": "snmp_neighbors",
+        "varbinds": 6,
+        "result_sha256": "cff7f9d9affab52a92e1f7e1f5f6a81ca4e5fc4852b3d82d3b854c9052178ef9"
+      }
+    },
+    {
+      "kind": "run",
+      "model_id": "huawei.vrp",
+      "transport": "snmp",
+      "snmp_version": "v3",
+      "persona": "snmp-huawei-v3",
+      "flow": "snmp_system",
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "status": "passed",
+      "detail": {
+        "flow": "snmp_system",
+        "varbinds": 3,
+        "result_sha256": "f9816a6c8aeefc8b0197bf757d50f93c822be0377409773e1a779f16cb0083b1"
+      }
+    },
+    {
+      "kind": "run",
+      "model_id": "huawei.vrp",
+      "transport": "snmp",
+      "snmp_version": "v3",
+      "persona": "snmp-huawei-v3",
+      "flow": "snmp_interfaces",
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "status": "passed",
+      "detail": {
+        "flow": "snmp_interfaces",
+        "varbinds": 3,
+        "result_sha256": "5f00b9f2c8b9255573eb8bacc418eea4df5eb5747594b421358a4cdb9fc6dc1f"
+      }
+    },
+    {
+      "kind": "run",
+      "model_id": "huawei.vrp",
+      "transport": "snmp",
+      "snmp_version": "v3",
+      "persona": "snmp-huawei-v3",
+      "flow": "snmp_neighbors",
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "status": "passed",
+      "detail": {
+        "flow": "snmp_neighbors",
+        "varbinds": 6,
+        "result_sha256": "cff7f9d9affab52a92e1f7e1f5f6a81ca4e5fc4852b3d82d3b854c9052178ef9"
+      }
+    },
+    {
+      "kind": "run",
+      "model_id": "huawei.vrp.telnet",
+      "transport": "snmp",
+      "snmp_version": "v2c",
+      "persona": "snmp-huawei-v2c",
+      "flow": "snmp_system",
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "status": "passed",
+      "detail": {
+        "flow": "snmp_system",
+        "varbinds": 3,
+        "result_sha256": "f9816a6c8aeefc8b0197bf757d50f93c822be0377409773e1a779f16cb0083b1"
+      }
+    },
+    {
+      "kind": "run",
+      "model_id": "huawei.vrp.telnet",
+      "transport": "snmp",
+      "snmp_version": "v3",
+      "persona": "snmp-huawei-v3",
+      "flow": "snmp_system",
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "status": "passed",
+      "detail": {
+        "flow": "snmp_system",
+        "varbinds": 3,
+        "result_sha256": "f9816a6c8aeefc8b0197bf757d50f93c822be0377409773e1a779f16cb0083b1"
+      }
+    },
+    {
+      "kind": "run",
+      "model_id": "snmp.generic",
+      "transport": "snmp",
+      "snmp_version": "v2c",
+      "persona": "snmp-v2c",
+      "flow": "snmp_system",
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "status": "passed",
+      "detail": {
+        "flow": "snmp_system",
+        "varbinds": 3,
+        "result_sha256": "9f0d03cedb742b3066e10f3cf119a979f887b23649383489ef83caf04958b330"
+      }
+    },
+    {
+      "kind": "run",
+      "model_id": "snmp.generic",
+      "transport": "snmp",
+      "snmp_version": "v2c",
+      "persona": "snmp-v2c",
+      "flow": "snmp_interfaces",
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "status": "passed",
+      "detail": {
+        "flow": "snmp_interfaces",
+        "varbinds": 3,
+        "result_sha256": "d508567b39e0ed95ca74342033b4da953424b90da271d1db270e7506a753da31"
+      }
+    },
+    {
+      "kind": "run",
+      "model_id": "snmp.generic",
+      "transport": "snmp",
+      "snmp_version": "v2c",
+      "persona": "snmp-v2c",
+      "flow": "snmp_neighbors",
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "status": "passed",
+      "detail": {
+        "flow": "snmp_neighbors",
+        "varbinds": 12,
+        "result_sha256": "e99f9dd541470be2e1c27b66838bcac325e3d613403825dd76b0df853116a1b2"
+      }
+    },
+    {
+      "kind": "run",
+      "model_id": "snmp.generic",
+      "transport": "snmp",
+      "snmp_version": "v3",
+      "persona": "snmp-v3",
+      "flow": "snmp_system",
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "status": "passed",
+      "detail": {
+        "flow": "snmp_system",
+        "varbinds": 3,
+        "result_sha256": "9f0d03cedb742b3066e10f3cf119a979f887b23649383489ef83caf04958b330"
+      }
+    },
+    {
+      "kind": "run",
+      "model_id": "snmp.generic",
+      "transport": "snmp",
+      "snmp_version": "v3",
+      "persona": "snmp-v3",
+      "flow": "snmp_interfaces",
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "status": "passed",
+      "detail": {
+        "flow": "snmp_interfaces",
+        "varbinds": 3,
+        "result_sha256": "d508567b39e0ed95ca74342033b4da953424b90da271d1db270e7506a753da31"
+      }
+    },
+    {
+      "kind": "run",
+      "model_id": "snmp.generic",
+      "transport": "snmp",
+      "snmp_version": "v3",
+      "persona": "snmp-v3",
+      "flow": "snmp_neighbors",
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "status": "passed",
+      "detail": {
+        "flow": "snmp_neighbors",
+        "varbinds": 12,
+        "result_sha256": "e99f9dd541470be2e1c27b66838bcac325e3d613403825dd76b0df853116a1b2"
+      }
+    }
+  ],
+  "matriz": [
+    {
+      "familia": "aruba-aoscx",
+      "modelo": "aruba.aoscx",
+      "protocolo": "ssh",
+      "versao_snmp": null,
+      "persona": "ssh-aruba-aoscx",
+      "fluxos_declarados": [
+        "interfaces",
+        "neighbors",
+        "running_config",
+        "version"
+      ],
+      "fluxos_executados": [
+        "interfaces",
+        "neighbors",
+        "running_config",
+        "version"
+      ],
+      "fluxos_nao_executados": [],
+      "executor": "motor do AGENT (Tarantula-AGENT, transporte do produto)",
+      "adaptacoes": [
+        "casca de teste do harness: a persona pagina por linha (marcador + quebra de linha, espera Enter); a casca o apresenta como um pager de terminal (marcador em andamento, tecla = Enter)"
+      ],
+      "imagem_sha256": "5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0",
+      "estado": "executado_em_simulador_E3",
+      "motivo": "simulador de laboratório; não é equipamento real"
+    },
+    {
+      "familia": "aruba-aoscx",
+      "modelo": "aruba.aoscx",
+      "protocolo": "snmp",
+      "versao_snmp": "v3",
+      "persona": "snmp-aruba-v3",
+      "fluxos_declarados": [
+        "snmp_interface_names",
+        "snmp_interfaces",
+        "snmp_neighbors",
+        "snmp_system"
+      ],
+      "fluxos_executados": [
+        "snmp_interfaces",
+        "snmp_neighbors",
+        "snmp_system"
+      ],
+      "fluxos_nao_executados": [
+        "snmp_interface_names"
+      ],
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "adaptacoes": [],
+      "imagem_sha256": "5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0",
+      "estado": "executado_em_simulador_E3",
+      "motivo": "simulador de laboratório; não é equipamento real; fluxos declarados sem exercício na persona (comando ou OID que a persona não serve): snmp_interface_names"
+    },
+    {
+      "familia": "aruba-aoscx",
+      "modelo": "aruba.aoscx",
+      "protocolo": "snmp",
+      "versao_snmp": "v2c",
+      "persona": "snmp-aruba-v2c",
+      "fluxos_declarados": [
+        "snmp_interface_names",
+        "snmp_interfaces",
+        "snmp_neighbors",
+        "snmp_system"
+      ],
+      "fluxos_executados": [
+        "snmp_interfaces",
+        "snmp_neighbors",
+        "snmp_system"
+      ],
+      "fluxos_nao_executados": [
+        "snmp_interface_names"
+      ],
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "adaptacoes": [],
+      "imagem_sha256": "5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0",
+      "estado": "executado_em_simulador_E3",
+      "motivo": "simulador de laboratório; não é equipamento real; fluxos declarados sem exercício na persona (comando ou OID que a persona não serve): snmp_interface_names"
+    },
+    {
+      "familia": "aruba-os-switch",
+      "modelo": "aruba.os-switch",
+      "protocolo": "ssh",
+      "versao_snmp": null,
+      "persona": "ssh-aruba-os-switch",
+      "fluxos_declarados": [
+        "interfaces",
+        "neighbors",
+        "running_config",
+        "system"
+      ],
+      "fluxos_executados": [
+        "running_config",
+        "system"
+      ],
+      "fluxos_nao_executados": [
+        "interfaces",
+        "neighbors"
+      ],
+      "executor": "motor do AGENT (Tarantula-AGENT, transporte do produto)",
+      "adaptacoes": [
+        "casca de teste do harness: a persona pagina por linha (marcador + quebra de linha, espera Enter); a casca o apresenta como um pager de terminal (marcador em andamento, tecla = Enter)"
+      ],
+      "imagem_sha256": "5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0",
+      "estado": "executado_em_simulador_E3",
+      "motivo": "simulador de laboratório; não é equipamento real; fluxos declarados sem exercício na persona (comando ou OID que a persona não serve): interfaces, neighbors"
+    },
+    {
+      "familia": "aruba-os-switch",
+      "modelo": "aruba.os-switch",
+      "protocolo": "snmp",
+      "versao_snmp": "v3",
+      "persona": null,
+      "fluxos_declarados": [
+        "snmp_interface_names",
+        "snmp_interfaces",
+        "snmp_neighbors",
+        "snmp_system"
+      ],
+      "fluxos_executados": [],
+      "fluxos_nao_executados": [
+        "snmp_interface_names",
+        "snmp_interfaces",
+        "snmp_neighbors",
+        "snmp_system"
+      ],
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "adaptacoes": [],
+      "imagem_sha256": null,
+      "estado": "nao_homologado",
+      "motivo": "sem persona no laboratório para este protocolo/família"
+    },
+    {
+      "familia": "aruba-os-switch",
+      "modelo": "aruba.os-switch",
+      "protocolo": "snmp",
+      "versao_snmp": "v2c",
+      "persona": null,
+      "fluxos_declarados": [
+        "snmp_interface_names",
+        "snmp_interfaces",
+        "snmp_neighbors",
+        "snmp_system"
+      ],
+      "fluxos_executados": [],
+      "fluxos_nao_executados": [
+        "snmp_interface_names",
+        "snmp_interfaces",
+        "snmp_neighbors",
+        "snmp_system"
+      ],
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "adaptacoes": [],
+      "imagem_sha256": null,
+      "estado": "nao_homologado",
+      "motivo": "sem persona no laboratório para este protocolo/família"
+    },
+    {
+      "familia": "aruba-os-switch",
+      "modelo": "aruba.os-switch.telnet",
+      "protocolo": "telnet",
+      "versao_snmp": null,
+      "persona": "telnet-aruba-os-switch",
+      "fluxos_declarados": [
+        "interfaces",
+        "neighbors",
+        "running_config",
+        "system"
+      ],
+      "fluxos_executados": [
+        "running_config",
+        "system"
+      ],
+      "fluxos_nao_executados": [
+        "interfaces",
+        "neighbors"
+      ],
+      "executor": "motor do AGENT (Tarantula-AGENT, transporte do produto)",
+      "adaptacoes": [
+        "casca de teste do harness: a persona pagina por linha (marcador + quebra de linha, espera Enter); a casca o apresenta como um pager de terminal (marcador em andamento, tecla = Enter)"
+      ],
+      "imagem_sha256": "5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0",
+      "estado": "executado_em_simulador_E3",
+      "motivo": "simulador de laboratório; não é equipamento real; fluxos declarados sem exercício na persona (comando ou OID que a persona não serve): interfaces, neighbors"
+    },
+    {
+      "familia": "aruba-os-switch",
+      "modelo": "aruba.os-switch.telnet",
+      "protocolo": "snmp",
+      "versao_snmp": "v3",
+      "persona": null,
+      "fluxos_declarados": [
+        "snmp_interface_names",
+        "snmp_interfaces",
+        "snmp_neighbors",
+        "snmp_system"
+      ],
+      "fluxos_executados": [],
+      "fluxos_nao_executados": [
+        "snmp_interface_names",
+        "snmp_interfaces",
+        "snmp_neighbors",
+        "snmp_system"
+      ],
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "adaptacoes": [],
+      "imagem_sha256": null,
+      "estado": "nao_homologado",
+      "motivo": "sem persona no laboratório para este protocolo/família"
+    },
+    {
+      "familia": "aruba-os-switch",
+      "modelo": "aruba.os-switch.telnet",
+      "protocolo": "snmp",
+      "versao_snmp": "v2c",
+      "persona": null,
+      "fluxos_declarados": [
+        "snmp_interface_names",
+        "snmp_interfaces",
+        "snmp_neighbors",
+        "snmp_system"
+      ],
+      "fluxos_executados": [],
+      "fluxos_nao_executados": [
+        "snmp_interface_names",
+        "snmp_interfaces",
+        "snmp_neighbors",
+        "snmp_system"
+      ],
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "adaptacoes": [],
+      "imagem_sha256": null,
+      "estado": "nao_homologado",
+      "motivo": "sem persona no laboratório para este protocolo/família"
+    },
+    {
+      "familia": "cisco-ios",
+      "modelo": "cisco.ios",
+      "protocolo": "ssh",
+      "versao_snmp": null,
+      "persona": "ssh-cisco-ios",
+      "fluxos_declarados": [
+        "interfaces",
+        "neighbors",
+        "running_config",
+        "version"
+      ],
+      "fluxos_executados": [
+        "interfaces",
+        "running_config",
+        "version"
+      ],
+      "fluxos_nao_executados": [
+        "neighbors"
+      ],
+      "executor": "motor do AGENT (Tarantula-AGENT, transporte do produto)",
+      "adaptacoes": [],
+      "imagem_sha256": "5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0",
+      "estado": "executado_em_simulador_E3",
+      "motivo": "simulador de laboratório; não é equipamento real; fluxos declarados sem exercício na persona (comando ou OID que a persona não serve): neighbors"
+    },
+    {
+      "familia": "cisco-ios",
+      "modelo": "cisco.ios",
+      "protocolo": "snmp",
+      "versao_snmp": "v3",
+      "persona": "snmp-v3",
+      "fluxos_declarados": [
+        "snmp_interface_names",
+        "snmp_interfaces",
+        "snmp_neighbors",
+        "snmp_system"
+      ],
+      "fluxos_executados": [
+        "snmp_interfaces",
+        "snmp_neighbors",
+        "snmp_system"
+      ],
+      "fluxos_nao_executados": [
+        "snmp_interface_names"
+      ],
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "adaptacoes": [],
+      "imagem_sha256": "5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0",
+      "estado": "executado_em_simulador_E3",
+      "motivo": "simulador de laboratório; não é equipamento real; fluxos declarados sem exercício na persona (comando ou OID que a persona não serve): snmp_interface_names"
+    },
+    {
+      "familia": "cisco-ios",
+      "modelo": "cisco.ios",
+      "protocolo": "snmp",
+      "versao_snmp": "v2c",
+      "persona": "snmp-v2c",
+      "fluxos_declarados": [
+        "snmp_interface_names",
+        "snmp_interfaces",
+        "snmp_neighbors",
+        "snmp_system"
+      ],
+      "fluxos_executados": [
+        "snmp_interfaces",
+        "snmp_neighbors",
+        "snmp_system"
+      ],
+      "fluxos_nao_executados": [
+        "snmp_interface_names"
+      ],
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "adaptacoes": [],
+      "imagem_sha256": "5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0",
+      "estado": "executado_em_simulador_E3",
+      "motivo": "simulador de laboratório; não é equipamento real; fluxos declarados sem exercício na persona (comando ou OID que a persona não serve): snmp_interface_names"
+    },
+    {
+      "familia": "cisco-ios",
+      "modelo": "cisco.ios.telnet",
+      "protocolo": "telnet",
+      "versao_snmp": null,
+      "persona": "telnet-cisco-ios",
+      "fluxos_declarados": [
+        "interfaces",
+        "neighbors",
+        "running_config",
+        "version"
+      ],
+      "fluxos_executados": [
+        "interfaces",
+        "running_config",
+        "version"
+      ],
+      "fluxos_nao_executados": [
+        "neighbors"
+      ],
+      "executor": "motor do AGENT (Tarantula-AGENT, transporte do produto)",
+      "adaptacoes": [],
+      "imagem_sha256": "5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0",
+      "estado": "executado_em_simulador_E3",
+      "motivo": "simulador de laboratório; não é equipamento real; fluxos declarados sem exercício na persona (comando ou OID que a persona não serve): neighbors"
+    },
+    {
+      "familia": "cisco-ios",
+      "modelo": "cisco.ios.telnet",
+      "protocolo": "snmp",
+      "versao_snmp": "v3",
+      "persona": "snmp-v3",
+      "fluxos_declarados": [
+        "snmp_interface_names",
+        "snmp_interfaces",
+        "snmp_neighbors",
+        "snmp_system"
+      ],
+      "fluxos_executados": [
+        "snmp_interfaces",
+        "snmp_neighbors",
+        "snmp_system"
+      ],
+      "fluxos_nao_executados": [
+        "snmp_interface_names"
+      ],
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "adaptacoes": [],
+      "imagem_sha256": "5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0",
+      "estado": "executado_em_simulador_E3",
+      "motivo": "simulador de laboratório; não é equipamento real; fluxos declarados sem exercício na persona (comando ou OID que a persona não serve): snmp_interface_names"
+    },
+    {
+      "familia": "cisco-ios",
+      "modelo": "cisco.ios.telnet",
+      "protocolo": "snmp",
+      "versao_snmp": "v2c",
+      "persona": "snmp-v2c",
+      "fluxos_declarados": [
+        "snmp_interface_names",
+        "snmp_interfaces",
+        "snmp_neighbors",
+        "snmp_system"
+      ],
+      "fluxos_executados": [
+        "snmp_interfaces",
+        "snmp_neighbors",
+        "snmp_system"
+      ],
+      "fluxos_nao_executados": [
+        "snmp_interface_names"
+      ],
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "adaptacoes": [],
+      "imagem_sha256": "5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0",
+      "estado": "executado_em_simulador_E3",
+      "motivo": "simulador de laboratório; não é equipamento real; fluxos declarados sem exercício na persona (comando ou OID que a persona não serve): snmp_interface_names"
+    },
+    {
+      "familia": "fortigate",
+      "modelo": "fortinet.fortios",
+      "protocolo": "ssh",
+      "versao_snmp": null,
+      "persona": "ssh-fortios",
+      "fluxos_declarados": [
+        "interfaces",
+        "running_config",
+        "status"
+      ],
+      "fluxos_executados": [
+        "running_config",
+        "status"
+      ],
+      "fluxos_nao_executados": [
+        "interfaces"
+      ],
+      "executor": "motor do AGENT (Tarantula-AGENT, transporte do produto)",
+      "adaptacoes": [
+        "casca de teste do harness: a persona pagina por linha (marcador + quebra de linha, espera Enter); a casca o apresenta como um pager de terminal (marcador em andamento, tecla = Enter)"
+      ],
+      "imagem_sha256": "5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0",
+      "estado": "executado_em_simulador_E3",
+      "motivo": "simulador de laboratório; não é equipamento real; fluxos declarados sem exercício na persona (comando ou OID que a persona não serve): interfaces"
+    },
+    {
+      "familia": "fortigate",
+      "modelo": "fortinet.fortios",
+      "protocolo": "rest",
+      "versao_snmp": null,
+      "persona": "rest-fortios",
+      "fluxos_declarados": [
+        "rest_interfaces",
+        "rest_status"
+      ],
+      "fluxos_executados": [
+        "rest_status"
+      ],
+      "fluxos_nao_executados": [
+        "rest_interfaces"
+      ],
+      "executor": "motor do AGENT (Tarantula-AGENT, transporte do produto)",
+      "adaptacoes": [],
+      "imagem_sha256": "5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0",
+      "estado": "executado_em_simulador_E3",
+      "motivo": "simulador de laboratório; não é equipamento real; fluxos declarados sem exercício na persona (comando ou OID que a persona não serve): rest_interfaces"
+    },
+    {
+      "familia": "fortigate",
+      "modelo": "fortinet.fortios",
+      "protocolo": "snmp",
+      "versao_snmp": "v3",
+      "persona": null,
+      "fluxos_declarados": [
+        "snmp_interface_names",
+        "snmp_interfaces",
+        "snmp_neighbors",
+        "snmp_system"
+      ],
+      "fluxos_executados": [],
+      "fluxos_nao_executados": [
+        "snmp_interface_names",
+        "snmp_interfaces",
+        "snmp_neighbors",
+        "snmp_system"
+      ],
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "adaptacoes": [],
+      "imagem_sha256": null,
+      "estado": "nao_homologado",
+      "motivo": "sem persona no laboratório para este protocolo/família"
+    },
+    {
+      "familia": "fortigate",
+      "modelo": "fortinet.fortios",
+      "protocolo": "snmp",
+      "versao_snmp": "v2c",
+      "persona": null,
+      "fluxos_declarados": [
+        "snmp_interface_names",
+        "snmp_interfaces",
+        "snmp_neighbors",
+        "snmp_system"
+      ],
+      "fluxos_executados": [],
+      "fluxos_nao_executados": [
+        "snmp_interface_names",
+        "snmp_interfaces",
+        "snmp_neighbors",
+        "snmp_system"
+      ],
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "adaptacoes": [],
+      "imagem_sha256": null,
+      "estado": "nao_homologado",
+      "motivo": "sem persona no laboratório para este protocolo/família"
+    },
+    {
+      "familia": "huawei-vrp",
+      "modelo": "huawei.vrp",
+      "protocolo": "ssh",
+      "versao_snmp": null,
+      "persona": "ssh-huawei-vrp",
+      "fluxos_declarados": [
+        "interfaces",
+        "neighbors",
+        "running_config",
+        "version"
+      ],
+      "fluxos_executados": [
+        "interfaces",
+        "running_config",
+        "version"
+      ],
+      "fluxos_nao_executados": [
+        "neighbors"
+      ],
+      "executor": "motor do AGENT (Tarantula-AGENT, transporte do produto)",
+      "adaptacoes": [
+        "casca de teste do harness: a persona pagina por linha (marcador + quebra de linha, espera Enter); a casca o apresenta como um pager de terminal (marcador em andamento, tecla = Enter)"
+      ],
+      "imagem_sha256": "5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0",
+      "estado": "executado_em_simulador_E3",
+      "motivo": "simulador de laboratório; não é equipamento real; fluxos declarados sem exercício na persona (comando ou OID que a persona não serve): neighbors"
+    },
+    {
+      "familia": "huawei-vrp",
+      "modelo": "huawei.vrp",
+      "protocolo": "snmp",
+      "versao_snmp": "v3",
+      "persona": "snmp-huawei-v3",
+      "fluxos_declarados": [
+        "snmp_interface_names",
+        "snmp_interfaces",
+        "snmp_neighbors",
+        "snmp_system"
+      ],
+      "fluxos_executados": [
+        "snmp_interfaces",
+        "snmp_neighbors",
+        "snmp_system"
+      ],
+      "fluxos_nao_executados": [
+        "snmp_interface_names"
+      ],
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "adaptacoes": [],
+      "imagem_sha256": "5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0",
+      "estado": "executado_em_simulador_E3",
+      "motivo": "simulador de laboratório; não é equipamento real; fluxos declarados sem exercício na persona (comando ou OID que a persona não serve): snmp_interface_names"
+    },
+    {
+      "familia": "huawei-vrp",
+      "modelo": "huawei.vrp",
+      "protocolo": "snmp",
+      "versao_snmp": "v2c",
+      "persona": "snmp-huawei-v2c",
+      "fluxos_declarados": [
+        "snmp_interface_names",
+        "snmp_interfaces",
+        "snmp_neighbors",
+        "snmp_system"
+      ],
+      "fluxos_executados": [
+        "snmp_interfaces",
+        "snmp_neighbors",
+        "snmp_system"
+      ],
+      "fluxos_nao_executados": [
+        "snmp_interface_names"
+      ],
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "adaptacoes": [],
+      "imagem_sha256": "5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0",
+      "estado": "executado_em_simulador_E3",
+      "motivo": "simulador de laboratório; não é equipamento real; fluxos declarados sem exercício na persona (comando ou OID que a persona não serve): snmp_interface_names"
+    },
+    {
+      "familia": "huawei-vrp",
+      "modelo": "huawei.vrp.telnet",
+      "protocolo": "telnet",
+      "versao_snmp": null,
+      "persona": "telnet-huawei-vrp",
+      "fluxos_declarados": [
+        "interfaces",
+        "neighbors",
+        "running_config",
+        "version"
+      ],
+      "fluxos_executados": [
+        "interfaces",
+        "running_config",
+        "version"
+      ],
+      "fluxos_nao_executados": [
+        "neighbors"
+      ],
+      "executor": "motor do AGENT (Tarantula-AGENT, transporte do produto)",
+      "adaptacoes": [
+        "casca de teste do harness: a persona pagina por linha (marcador + quebra de linha, espera Enter); a casca o apresenta como um pager de terminal (marcador em andamento, tecla = Enter)"
+      ],
+      "imagem_sha256": "5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0",
+      "estado": "executado_em_simulador_E3",
+      "motivo": "simulador de laboratório; não é equipamento real; fluxos declarados sem exercício na persona (comando ou OID que a persona não serve): neighbors"
+    },
+    {
+      "familia": "huawei-vrp",
+      "modelo": "huawei.vrp.telnet",
+      "protocolo": "snmp",
+      "versao_snmp": "v3",
+      "persona": "snmp-huawei-v3",
+      "fluxos_declarados": [
+        "snmp_interface_names",
+        "snmp_interfaces",
+        "snmp_neighbors",
+        "snmp_system"
+      ],
+      "fluxos_executados": [
+        "snmp_system"
+      ],
+      "fluxos_nao_executados": [
+        "snmp_interface_names",
+        "snmp_interfaces",
+        "snmp_neighbors"
+      ],
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "adaptacoes": [],
+      "imagem_sha256": "5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0",
+      "estado": "executado_em_simulador_E3",
+      "motivo": "simulador de laboratório; não é equipamento real; fluxos declarados sem exercício na persona (comando ou OID que a persona não serve): snmp_interface_names, snmp_interfaces, snmp_neighbors"
+    },
+    {
+      "familia": "huawei-vrp",
+      "modelo": "huawei.vrp.telnet",
+      "protocolo": "snmp",
+      "versao_snmp": "v2c",
+      "persona": "snmp-huawei-v2c",
+      "fluxos_declarados": [
+        "snmp_interface_names",
+        "snmp_interfaces",
+        "snmp_neighbors",
+        "snmp_system"
+      ],
+      "fluxos_executados": [
+        "snmp_system"
+      ],
+      "fluxos_nao_executados": [
+        "snmp_interface_names",
+        "snmp_interfaces",
+        "snmp_neighbors"
+      ],
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "adaptacoes": [],
+      "imagem_sha256": "5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0",
+      "estado": "executado_em_simulador_E3",
+      "motivo": "simulador de laboratório; não é equipamento real; fluxos declarados sem exercício na persona (comando ou OID que a persona não serve): snmp_interface_names, snmp_interfaces, snmp_neighbors"
+    },
+    {
+      "familia": "junos",
+      "modelo": "juniper.junos",
+      "protocolo": "ssh",
+      "versao_snmp": null,
+      "persona": "ssh-junos",
+      "fluxos_declarados": [
+        "chassis",
+        "interfaces",
+        "neighbors",
+        "running_config",
+        "version"
+      ],
+      "fluxos_executados": [
+        "running_config",
+        "version"
+      ],
+      "fluxos_nao_executados": [
+        "chassis",
+        "interfaces",
+        "neighbors"
+      ],
+      "executor": "motor do AGENT (Tarantula-AGENT, transporte do produto)",
+      "adaptacoes": [
+        "casca de teste do harness: a persona pagina por linha (marcador + quebra de linha, espera Enter); a casca o apresenta como um pager de terminal (marcador em andamento, tecla = Enter)"
+      ],
+      "imagem_sha256": "5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0",
+      "estado": "executado_em_simulador_E3",
+      "motivo": "simulador de laboratório; não é equipamento real; fluxos declarados sem exercício na persona (comando ou OID que a persona não serve): chassis, interfaces, neighbors"
+    },
+    {
+      "familia": "junos",
+      "modelo": "juniper.junos",
+      "protocolo": "snmp",
+      "versao_snmp": "v3",
+      "persona": null,
+      "fluxos_declarados": [
+        "snmp_interface_names",
+        "snmp_interfaces",
+        "snmp_neighbors",
+        "snmp_system"
+      ],
+      "fluxos_executados": [],
+      "fluxos_nao_executados": [
+        "snmp_interface_names",
+        "snmp_interfaces",
+        "snmp_neighbors",
+        "snmp_system"
+      ],
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "adaptacoes": [],
+      "imagem_sha256": null,
+      "estado": "nao_homologado",
+      "motivo": "sem persona no laboratório para este protocolo/família"
+    },
+    {
+      "familia": "junos",
+      "modelo": "juniper.junos",
+      "protocolo": "snmp",
+      "versao_snmp": "v2c",
+      "persona": null,
+      "fluxos_declarados": [
+        "snmp_interface_names",
+        "snmp_interfaces",
+        "snmp_neighbors",
+        "snmp_system"
+      ],
+      "fluxos_executados": [],
+      "fluxos_nao_executados": [
+        "snmp_interface_names",
+        "snmp_interfaces",
+        "snmp_neighbors",
+        "snmp_system"
+      ],
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "adaptacoes": [],
+      "imagem_sha256": null,
+      "estado": "nao_homologado",
+      "motivo": "sem persona no laboratório para este protocolo/família"
+    },
+    {
+      "familia": "routeros",
+      "modelo": "mikrotik.routeros",
+      "protocolo": "ssh",
+      "versao_snmp": null,
+      "persona": "ssh-mikrotik",
+      "fluxos_declarados": [
+        "interfaces",
+        "neighbors",
+        "running_config",
+        "system_resource"
+      ],
+      "fluxos_executados": [
+        "running_config",
+        "system_resource"
+      ],
+      "fluxos_nao_executados": [
+        "interfaces",
+        "neighbors"
+      ],
+      "executor": "motor do AGENT (Tarantula-AGENT, transporte do produto)",
+      "adaptacoes": [],
+      "imagem_sha256": "5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0",
+      "estado": "executado_em_simulador_E3",
+      "motivo": "simulador de laboratório; não é equipamento real; fluxos declarados sem exercício na persona (comando ou OID que a persona não serve): interfaces, neighbors"
+    },
+    {
+      "familia": "routeros",
+      "modelo": "mikrotik.routeros",
+      "protocolo": "rest",
+      "versao_snmp": null,
+      "persona": null,
+      "fluxos_declarados": [
+        "rest_identity",
+        "rest_interfaces",
+        "rest_neighbors",
+        "rest_resource"
+      ],
+      "fluxos_executados": [],
+      "fluxos_nao_executados": [
+        "rest_identity",
+        "rest_interfaces",
+        "rest_neighbors",
+        "rest_resource"
+      ],
+      "executor": "motor do AGENT (Tarantula-AGENT, transporte do produto)",
+      "adaptacoes": [],
+      "imagem_sha256": null,
+      "estado": "nao_homologado",
+      "motivo": "sem persona no laboratório para este protocolo/família"
+    },
+    {
+      "familia": "routeros",
+      "modelo": "mikrotik.routeros",
+      "protocolo": "snmp",
+      "versao_snmp": "v3",
+      "persona": null,
+      "fluxos_declarados": [
+        "snmp_interface_names",
+        "snmp_interfaces",
+        "snmp_neighbors",
+        "snmp_system"
+      ],
+      "fluxos_executados": [],
+      "fluxos_nao_executados": [
+        "snmp_interface_names",
+        "snmp_interfaces",
+        "snmp_neighbors",
+        "snmp_system"
+      ],
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "adaptacoes": [],
+      "imagem_sha256": null,
+      "estado": "nao_homologado",
+      "motivo": "sem persona no laboratório para este protocolo/família"
+    },
+    {
+      "familia": "routeros",
+      "modelo": "mikrotik.routeros",
+      "protocolo": "snmp",
+      "versao_snmp": "v2c",
+      "persona": null,
+      "fluxos_declarados": [
+        "snmp_interface_names",
+        "snmp_interfaces",
+        "snmp_neighbors",
+        "snmp_system"
+      ],
+      "fluxos_executados": [],
+      "fluxos_nao_executados": [
+        "snmp_interface_names",
+        "snmp_interfaces",
+        "snmp_neighbors",
+        "snmp_system"
+      ],
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "adaptacoes": [],
+      "imagem_sha256": null,
+      "estado": "nao_homologado",
+      "motivo": "sem persona no laboratório para este protocolo/família"
+    },
+    {
+      "familia": "snmp-generic",
+      "modelo": "snmp.generic",
+      "protocolo": "snmp",
+      "versao_snmp": "v3",
+      "persona": "snmp-v3",
+      "fluxos_declarados": [
+        "snmp_interface_names",
+        "snmp_interfaces",
+        "snmp_neighbors",
+        "snmp_system"
+      ],
+      "fluxos_executados": [
+        "snmp_interfaces",
+        "snmp_neighbors",
+        "snmp_system"
+      ],
+      "fluxos_nao_executados": [
+        "snmp_interface_names"
+      ],
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "adaptacoes": [],
+      "imagem_sha256": "5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0",
+      "estado": "executado_em_simulador_E3",
+      "motivo": "simulador de laboratório; não é equipamento real; fluxos declarados sem exercício na persona (comando ou OID que a persona não serve): snmp_interface_names"
+    },
+    {
+      "familia": "snmp-generic",
+      "modelo": "snmp.generic",
+      "protocolo": "snmp",
+      "versao_snmp": "v2c",
+      "persona": "snmp-v2c",
+      "fluxos_declarados": [
+        "snmp_interface_names",
+        "snmp_interfaces",
+        "snmp_neighbors",
+        "snmp_system"
+      ],
+      "fluxos_executados": [
+        "snmp_interfaces",
+        "snmp_neighbors",
+        "snmp_system"
+      ],
+      "fluxos_nao_executados": [
+        "snmp_interface_names"
+      ],
+      "executor": "cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; NÃO é o motor do AGENT (o motor ainda não executa SNMP)",
+      "adaptacoes": [],
+      "imagem_sha256": "5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0",
+      "estado": "executado_em_simulador_E3",
+      "motivo": "simulador de laboratório; não é equipamento real; fluxos declarados sem exercício na persona (comando ou OID que a persona não serve): snmp_interface_names"
+    }
+  ],
+  "entradas_elegiveis_a_validated_simulator": [
+    {
+      "modelo": "aruba.aoscx",
+      "entrada": "ssh/facts.collect",
+      "persona": "ssh-aruba-aoscx",
+      "result_sha256": "64e9909f1950fc0b34fbc0bea8f93554bda2aae95e91fa1c80c5c2dec6926be0",
+      "comando_sugerido": "tarantula-server models attach-evidence a57e4d8fcd40e141ff76f879c0cbabc8c0b7d49baf6c56bbdef56f026f1becde --entry ssh/facts.collect --kind simulator --persona ssh-aruba-aoscx --image-digest 5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0 --result 64e9909f1950fc0b34fbc0bea8f93554bda2aae95e91fa1c80c5c2dec6926be0 --outcome passed"
+    },
+    {
+      "modelo": "aruba.aoscx",
+      "entrada": "ssh/interfaces.collect",
+      "persona": "ssh-aruba-aoscx",
+      "result_sha256": "7c2626585391bc6f9f9674801e15a24b788bd6db652bf614cbaede3ca0fe36c7",
+      "comando_sugerido": "tarantula-server models attach-evidence a57e4d8fcd40e141ff76f879c0cbabc8c0b7d49baf6c56bbdef56f026f1becde --entry ssh/interfaces.collect --kind simulator --persona ssh-aruba-aoscx --image-digest 5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0 --result 7c2626585391bc6f9f9674801e15a24b788bd6db652bf614cbaede3ca0fe36c7 --outcome passed"
+    },
+    {
+      "modelo": "aruba.aoscx",
+      "entrada": "ssh/neighbors.collect",
+      "persona": "ssh-aruba-aoscx",
+      "result_sha256": "66e4f2ec79ad7efd9245aa3b92274d3928b795065e412b97b75d259e7274ebfd",
+      "comando_sugerido": "tarantula-server models attach-evidence a57e4d8fcd40e141ff76f879c0cbabc8c0b7d49baf6c56bbdef56f026f1becde --entry ssh/neighbors.collect --kind simulator --persona ssh-aruba-aoscx --image-digest 5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0 --result 66e4f2ec79ad7efd9245aa3b92274d3928b795065e412b97b75d259e7274ebfd --outcome passed"
+    },
+    {
+      "modelo": "aruba.os-switch",
+      "entrada": "ssh/facts.collect",
+      "persona": "ssh-aruba-os-switch",
+      "result_sha256": "4de5af2bb78647f224729989e34d893e7e3719c73eae41f1554d25f52f771d5c",
+      "comando_sugerido": "tarantula-server models attach-evidence b5fbd442ca7ae6ef3835a43c3c02d1410b51c92d493877e1a7f4e0a811c17ed9 --entry ssh/facts.collect --kind simulator --persona ssh-aruba-os-switch --image-digest 5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0 --result 4de5af2bb78647f224729989e34d893e7e3719c73eae41f1554d25f52f771d5c --outcome passed"
+    },
+    {
+      "modelo": "aruba.os-switch.telnet",
+      "entrada": "telnet/facts.collect",
+      "persona": "telnet-aruba-os-switch",
+      "result_sha256": "aaa8e9614f407d3e1b4d8f4509959c8557328f16fc1b5344ca1344e4a59ffd75",
+      "comando_sugerido": "tarantula-server models attach-evidence 70a69dcf32219dda9245d69b51d319be11897755d14fd9bd4f9981c279e68ad8 --entry telnet/facts.collect --kind simulator --persona telnet-aruba-os-switch --image-digest 5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0 --result aaa8e9614f407d3e1b4d8f4509959c8557328f16fc1b5344ca1344e4a59ffd75 --outcome passed"
+    },
+    {
+      "modelo": "cisco.ios",
+      "entrada": "ssh/config.collect",
+      "persona": "ssh-cisco-ios",
+      "result_sha256": "ec9970320f8bccd32d062f0458c2b2c175f8a2f86ea6057bc7cff03470876c06",
+      "comando_sugerido": "tarantula-server models attach-evidence b50e79d9af97f0d668611ecb5058580e55d11f02795e7c6585036c1e90d03143 --entry ssh/config.collect --kind simulator --persona ssh-cisco-ios --image-digest 5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0 --result ec9970320f8bccd32d062f0458c2b2c175f8a2f86ea6057bc7cff03470876c06 --outcome passed"
+    },
+    {
+      "modelo": "cisco.ios",
+      "entrada": "ssh/facts.collect",
+      "persona": "ssh-cisco-ios",
+      "result_sha256": "34d8a14f8be1e6c680d74c83b2d55afdcbe7c527eaca7f732ecd72aed99ece7f",
+      "comando_sugerido": "tarantula-server models attach-evidence b50e79d9af97f0d668611ecb5058580e55d11f02795e7c6585036c1e90d03143 --entry ssh/facts.collect --kind simulator --persona ssh-cisco-ios --image-digest 5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0 --result 34d8a14f8be1e6c680d74c83b2d55afdcbe7c527eaca7f732ecd72aed99ece7f --outcome passed"
+    },
+    {
+      "modelo": "cisco.ios",
+      "entrada": "ssh/interfaces.collect",
+      "persona": "ssh-cisco-ios",
+      "result_sha256": "ee863c93bddd347815d5acacd10055dd3c2c1d2fc8108b8de0246d6aa875c2f2",
+      "comando_sugerido": "tarantula-server models attach-evidence b50e79d9af97f0d668611ecb5058580e55d11f02795e7c6585036c1e90d03143 --entry ssh/interfaces.collect --kind simulator --persona ssh-cisco-ios --image-digest 5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0 --result ee863c93bddd347815d5acacd10055dd3c2c1d2fc8108b8de0246d6aa875c2f2 --outcome passed"
+    },
+    {
+      "modelo": "cisco.ios.telnet",
+      "entrada": "telnet/config.collect",
+      "persona": "telnet-cisco-ios",
+      "result_sha256": "1ee31a5cd41531a059dbea509578c9784c613c27d9caad96b63a87ff66eac9a4",
+      "comando_sugerido": "tarantula-server models attach-evidence 6112ccc2bf350b6edf971742338df093f015591cc2b3989aee943ce86f1617bc --entry telnet/config.collect --kind simulator --persona telnet-cisco-ios --image-digest 5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0 --result 1ee31a5cd41531a059dbea509578c9784c613c27d9caad96b63a87ff66eac9a4 --outcome passed"
+    },
+    {
+      "modelo": "cisco.ios.telnet",
+      "entrada": "telnet/facts.collect",
+      "persona": "telnet-cisco-ios",
+      "result_sha256": "dabf0f5cba657f345da7a6313bf732ff3a8d52637f854a430cff1628783c80ad",
+      "comando_sugerido": "tarantula-server models attach-evidence 6112ccc2bf350b6edf971742338df093f015591cc2b3989aee943ce86f1617bc --entry telnet/facts.collect --kind simulator --persona telnet-cisco-ios --image-digest 5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0 --result dabf0f5cba657f345da7a6313bf732ff3a8d52637f854a430cff1628783c80ad --outcome passed"
+    },
+    {
+      "modelo": "cisco.ios.telnet",
+      "entrada": "telnet/interfaces.collect",
+      "persona": "telnet-cisco-ios",
+      "result_sha256": "6af8765e7cd68f1bc222b645fbaad3c0ccf0db4f3136cec1b94630ebcd73dbd4",
+      "comando_sugerido": "tarantula-server models attach-evidence 6112ccc2bf350b6edf971742338df093f015591cc2b3989aee943ce86f1617bc --entry telnet/interfaces.collect --kind simulator --persona telnet-cisco-ios --image-digest 5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0 --result 6af8765e7cd68f1bc222b645fbaad3c0ccf0db4f3136cec1b94630ebcd73dbd4 --outcome passed"
+    },
+    {
+      "modelo": "fortinet.fortios",
+      "entrada": "rest/facts.collect",
+      "persona": "rest-fortios",
+      "result_sha256": "2916fcf0615ec03329aef7ea55ca8a4638b2b26c8a7cfc8f2b1968daeb66c49d",
+      "comando_sugerido": "tarantula-server models attach-evidence 6a81ec001925afc8e1407fe833fe9533dcf845503a1621b8637f8e8ff933b49c --entry rest/facts.collect --kind simulator --persona rest-fortios --image-digest 5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0 --result 2916fcf0615ec03329aef7ea55ca8a4638b2b26c8a7cfc8f2b1968daeb66c49d --outcome passed"
+    },
+    {
+      "modelo": "fortinet.fortios",
+      "entrada": "ssh/facts.collect",
+      "persona": "ssh-fortios",
+      "result_sha256": "81190c2541770ee1f32d61b1fbced3ce31738242de427ff0f4db54102047a2df",
+      "comando_sugerido": "tarantula-server models attach-evidence 6a81ec001925afc8e1407fe833fe9533dcf845503a1621b8637f8e8ff933b49c --entry ssh/facts.collect --kind simulator --persona ssh-fortios --image-digest 5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0 --result 81190c2541770ee1f32d61b1fbced3ce31738242de427ff0f4db54102047a2df --outcome passed"
+    },
+    {
+      "modelo": "huawei.vrp",
+      "entrada": "ssh/facts.collect",
+      "persona": "ssh-huawei-vrp",
+      "result_sha256": "16eba2d523de78e3ff0d18a8433bcf4ca787cd921ee735c6751d97a8ad6793d7",
+      "comando_sugerido": "tarantula-server models attach-evidence 2c58c4e7e4a77e5b9484396fa16bd4e3637d16f1d527ef0175aa705757bf23e9 --entry ssh/facts.collect --kind simulator --persona ssh-huawei-vrp --image-digest 5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0 --result 16eba2d523de78e3ff0d18a8433bcf4ca787cd921ee735c6751d97a8ad6793d7 --outcome passed"
+    },
+    {
+      "modelo": "huawei.vrp",
+      "entrada": "ssh/interfaces.collect",
+      "persona": "ssh-huawei-vrp",
+      "result_sha256": "618c82eeeb3b29328bf74c44d91fdc2a2f53eb8bd5e784ac941d07130fc105b2",
+      "comando_sugerido": "tarantula-server models attach-evidence 2c58c4e7e4a77e5b9484396fa16bd4e3637d16f1d527ef0175aa705757bf23e9 --entry ssh/interfaces.collect --kind simulator --persona ssh-huawei-vrp --image-digest 5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0 --result 618c82eeeb3b29328bf74c44d91fdc2a2f53eb8bd5e784ac941d07130fc105b2 --outcome passed"
+    },
+    {
+      "modelo": "huawei.vrp.telnet",
+      "entrada": "telnet/facts.collect",
+      "persona": "telnet-huawei-vrp",
+      "result_sha256": "a9085de198f164b91b3e87287554a041277e6b83ad4e71f21c0b2f342c32c93e",
+      "comando_sugerido": "tarantula-server models attach-evidence 3835ab387d8f9869a8ddcfb97ab0403efad57caa06d97b9b0f6b72db9951880f --entry telnet/facts.collect --kind simulator --persona telnet-huawei-vrp --image-digest 5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0 --result a9085de198f164b91b3e87287554a041277e6b83ad4e71f21c0b2f342c32c93e --outcome passed"
+    },
+    {
+      "modelo": "huawei.vrp.telnet",
+      "entrada": "telnet/interfaces.collect",
+      "persona": "telnet-huawei-vrp",
+      "result_sha256": "b049fcbc11d152b05e3ab6be014506da5182123599647a6f38e84db4f7d0706d",
+      "comando_sugerido": "tarantula-server models attach-evidence 3835ab387d8f9869a8ddcfb97ab0403efad57caa06d97b9b0f6b72db9951880f --entry telnet/interfaces.collect --kind simulator --persona telnet-huawei-vrp --image-digest 5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0 --result b049fcbc11d152b05e3ab6be014506da5182123599647a6f38e84db4f7d0706d --outcome passed"
+    },
+    {
+      "modelo": "mikrotik.routeros",
+      "entrada": "ssh/config.collect",
+      "persona": "ssh-mikrotik",
+      "result_sha256": "d0ebaf951421f21578c1b1aa13394c28116c7d5e3bcd8eea43600067660ced94",
+      "comando_sugerido": "tarantula-server models attach-evidence 2dbe5a69372876b14723ae39a4daf2e85f1d1c997ee0c8dfcde6611c863a8f5d --entry ssh/config.collect --kind simulator --persona ssh-mikrotik --image-digest 5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0 --result d0ebaf951421f21578c1b1aa13394c28116c7d5e3bcd8eea43600067660ced94 --outcome passed"
+    },
+    {
+      "modelo": "mikrotik.routeros",
+      "entrada": "ssh/facts.collect",
+      "persona": "ssh-mikrotik",
+      "result_sha256": "fe025d8a03b985936211c4266a791c79964f96a78349135e522d2eec10378d2d",
+      "comando_sugerido": "tarantula-server models attach-evidence 2dbe5a69372876b14723ae39a4daf2e85f1d1c997ee0c8dfcde6611c863a8f5d --entry ssh/facts.collect --kind simulator --persona ssh-mikrotik --image-digest 5144434b46eb1bfc9940d806f7f148face36256b0455d5bf17037631bec47cd0 --result fe025d8a03b985936211c4266a791c79964f96a78349135e522d2eec10378d2d --outcome passed"
+    }
+  ],
+  "nao_executado_nem_homologado": [
+    "aruba.os-switch snmp v3",
+    "aruba.os-switch snmp v2c",
+    "aruba.os-switch.telnet snmp v3",
+    "aruba.os-switch.telnet snmp v2c",
+    "fortinet.fortios snmp v3",
+    "fortinet.fortios snmp v2c",
+    "juniper.junos snmp v3",
+    "juniper.junos snmp v2c",
+    "mikrotik.routeros rest",
+    "mikrotik.routeros snmp v3",
+    "mikrotik.routeros snmp v2c"
+  ]
+}

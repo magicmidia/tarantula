@@ -30,41 +30,55 @@ class TelnetIO:
             self.pending.extend(chunk)
         return self.pending.pop(0)
 
+    def _data_byte(self):
+        """Próximo byte de DADOS: a negociação (IAC) é recusada/ignorada aqui e IAC IAC é o byte 255. None = conexão fechada."""
+        while True:
+            b = self._byte()
+            if b != IAC:
+                return b
+            cmd = self._byte()
+            if cmd is None:
+                return None
+            if cmd == IAC:
+                return IAC
+            if cmd in (DO, DONT, WILL, WONT):
+                opt = self._byte()
+                if opt is None:
+                    return None
+                if cmd == DO:
+                    self.sock.sendall(bytes([IAC, WONT, opt]))
+                elif cmd == WILL:
+                    self.sock.sendall(bytes([IAC, DONT, opt]))
+            elif cmd == SB:
+                prev = 0
+                while True:
+                    x = self._byte()
+                    if x is None:
+                        return None
+                    if prev == IAC and x == SE:
+                        break
+                    prev = x
+
     def readline(self):
         line = bytearray()
         while True:
-            b = self._byte()
+            b = self._data_byte()
             if b is None:
                 return line.decode("utf-8", "replace") if line else None
-            if b == IAC:
-                cmd = self._byte()
-                if cmd is None:
-                    return None
-                if cmd == IAC:
-                    line.append(IAC)
-                elif cmd in (DO, DONT, WILL, WONT):
-                    opt = self._byte()
-                    if opt is None:
-                        return None
-                    if cmd == DO:
-                        self.sock.sendall(bytes([IAC, WONT, opt]))
-                    elif cmd == WILL:
-                        self.sock.sendall(bytes([IAC, DONT, opt]))
-                elif cmd == SB:
-                    prev = 0
-                    while True:
-                        x = self._byte()
-                        if x is None:
-                            return None
-                        if prev == IAC and x == SE:
-                            break
-                        prev = x
-                continue
             if b == 0x0A:
                 return line.decode("utf-8", "replace")
             if b in (0x0D, 0x00):  # CR e NUL (CR NUL e CRLF) são ignorados
                 continue
             line.append(b)
+
+    def read_key(self):
+        """UM caractere (a tecla de página). CR seguido de LF/NUL já recebido conta como uma tecla só."""
+        b = self._data_byte()
+        if b is None:
+            return None
+        if b == 0x0D and self.pending[:1] in (b"\n", b"\x00"):
+            self.pending.pop(0)
+        return chr(b) if b < 0x80 else "?"
 
     def write(self, text):
         self.sock.sendall(text.replace("\n", "\r\n").encode("utf-8"))

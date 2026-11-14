@@ -48,6 +48,11 @@ class LineIO:
             return None
         return raw.decode("utf-8", "replace").replace("\x00", "").rstrip("\r\n")
 
+    def read_key(self):
+        """UM caractere (a tecla de página: o equipamento real avança sem esperar fim de linha). None = fim da entrada."""
+        raw = self.rfile.read(1)
+        return raw.decode("utf-8", "replace") if raw else None
+
     def write(self, text):
         self.wfile.write(text.encode("utf-8"))
         self.wfile.flush()
@@ -247,13 +252,17 @@ class Session:
         return None
 
     def emit(self, text):
-        """Paginação: a cada `page` linhas escreve o marcador e aguarda uma linha ('q' interrompe)."""
+        """Paginação como o equipamento real: a cada `page` linhas escreve o marcador SEM fim de linha (fica como a linha
+        em andamento), espera UMA tecla (`q` ou Ctrl-C interrompe; qualquer outra avança), apaga o marcador (CR, espaços,
+        CR) e segue. O cliente que avança com uma linha (Enter) também funciona: o primeiro caractere é a tecla."""
         size = self.page
+        marker = self.p.m["more"]
         for idx, line in enumerate(text.splitlines(keepends=True)):
             if size and idx and idx % size == 0:
-                self.io.write(self.p.m["more"] + "\n")
-                answer = self.io.readline()
-                if answer is None or answer.strip().lower() == "q":
+                self.io.write(marker)
+                key = self.io.read_key()
+                self.io.write("\r" + " " * len(marker) + "\r")
+                if key is None or key in ("q", "Q", "\x03"):
                     return
             self.io.write(line)
 

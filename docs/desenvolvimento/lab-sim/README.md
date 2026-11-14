@@ -94,7 +94,9 @@ Personas REST de cenário negativo (mesmo token): `/api/v2/monitor/redirect` (30
 
 Prova (E3, "validado em simulador"), com a transcrição **inteira** comparada byte a byte com a fixture:
 - SSH: conexão, autenticação ok e errada (`Permission denied`), prompts de modo (`>`/`#`/`[user@host] >`/`<host>`/
-  `[host]`), `terminal length`, `enable` com senha, paginação com marcador (`--More--`, `---(more)---`,
+  `[host]`), `terminal length`, `enable` com senha, paginação com marcador SEM fim de linha, que espera UMA tecla
+  (`q`/Ctrl-C interrompe; qualquer outra, inclusive Enter, avança) e é apagado por CR, espaços, CR, como no
+  equipamento real e como o AGENT avança (`send_key`) (`--More--`, `---(more)---`,
   `-- MORE --`, `---- More ----`), erro de comando no formato do alvo (caret e `% Invalid input detected`,
   `Unknown action 0`, `unknown command.`, `bad command name`, `Invalid input: '<token>'`,
   `Error: Unrecognized command found at '^' position.`), `show full-configuration`,

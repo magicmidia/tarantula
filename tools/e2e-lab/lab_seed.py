@@ -88,16 +88,20 @@ def chave_de_host(persona: str) -> tuple[str, str]:
     return fingerprint_ssh(r.stdout.strip())
 
 
-def semear_ativo(st: dict, admin: str, chave: str) -> None:
+def semear_ativo(st: dict, admin: str, chave: str, *, persona: str | None = None, hostname: str | None = None, modelo: str | None = None,
+                 senha: str | None = None, agente: str | None = None) -> None:
+    """Cadastra o ativo (e credencial, chave de host aprovada, cobertura). Sem argumentos usa `ATIVOS[chave]`; os argumentos
+    cadastram um ativo extra do aceite (ACE34) na mesma persona, com `senha` propria (ex.: errada, para a falha de autenticacao)."""
     sd, org = st["seed"], st["seed"]["org"]
-    persona, hostname, modelo, _papel = ATIVOS[chave]
+    p0, h0, m0, _papel = ATIVOS.get(chave, (None, None, None, None))
+    persona, hostname, modelo = persona or p0, hostname or h0, modelo or m0
     ip = ip_persona(f"tarantula-sim-{persona}")
     sec = segredo_persona(persona)
     ativo = ok(api("POST", f"/organizations/{org}/assets", {
         "hostname": hostname, "display_name": f"{hostname} (persona de laboratorio)", "management_ip": ip, "vendor": "Laboratorio",
         "platform": persona, "status": "active", "tags": ["e2e-lab"]}, token=admin), 201)
     cred = ok(api("POST", f"/organizations/{org}/credentials", {
-        "name": f"cred-{persona}", "type": "ssh_password", "username": sec["TSIM_USER"], "secret": {"password": sec["TSIM_PASSWORD"]}},
+        "name": f"cred-{persona}" + ("" if chave in ATIVOS else f"-{chave}"), "type": "ssh_password", "username": sec["TSIM_USER"], "secret": {"password": senha or sec["TSIM_PASSWORD"]}},
         token=admin), 201)
     if chave != "pty":  # a credencial de leitura do terminal NAO pode ser a de coleta/mudanca (`credential_not_disjoint`)
         ok(api("POST", f"/organizations/{org}/assets/{ativo['id']}/credentials", {"credential_id": cred["id"], "priority": 1}, token=admin), 201)
@@ -109,7 +113,7 @@ def semear_ativo(st: dict, admin: str, chave: str) -> None:
     # Cobertura: o SERVER so atribui um job a um ativo que o AGENT cobre por uma agenda de status (migracao 0161).
     now = int(time.time())
     ok(api("POST", f"/organizations/{org}/status-schedules", {
-        "agent_instance_id": st["agent_instance_id"], "asset_id": ativo["id"], "port": 22, "interval_seconds": 30,
+        "agent_instance_id": agente or st["agent_instance_id"], "asset_id": ativo["id"], "port": 22, "interval_seconds": 30,
         "next_due_at_unix_seconds": now, "expires_at_unix_seconds": now + 7 * 86400, "timeout_millis": 3000}, token=admin), 201)
     sd.setdefault("ativos", {})[chave] = {"id": ativo["id"], "ip": ip, "hostname": hostname, "credential_id": cred["id"], "persona": persona,
                                           "hostkey": fp, "modelo": modelo}

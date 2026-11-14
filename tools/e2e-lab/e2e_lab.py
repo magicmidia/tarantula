@@ -18,6 +18,7 @@ Codigo de saida: 0 sem falha, 1 algum cenario FALHOU, 2 uso/ambiente. IMPEDIDO e
 from __future__ import annotations
 
 import argparse
+import os
 import shutil
 import subprocess
 import sys
@@ -141,6 +142,11 @@ def cmd_selftest(_args) -> int:
             conferir(f"so_nosso (negativo) recusa '{estranho}'", False)
         except SystemExit:
             conferir(f"so_nosso (negativo) recusa '{estranho}'", True)
+    # prefixo por trilha: aceita o proprio e RECUSA o de outro projeto ou fora do formato (o import do modulo sai com erro)
+    for pref, deve_aceitar in (("tarantula_ace34_", True), ("tarantula_lab_", False), ("tarantula_vfy_", False), ("e2elab_", False), ("tarantula_x_", False)):
+        r = subprocess.run([sys.executable, "-X", "utf8", "-c", "import lab_core"], cwd=str(Path(__file__).resolve().parent), capture_output=True,
+                           env={**os.environ, "TARANTULA_E2ELAB_PREFIX": pref})
+        conferir(f"prefixo do laboratorio {pref!r}: {'aceito' if deve_aceitar else '(negativo) recusado'}", (r.returncode == 0) == deve_aceitar)
     # tar com modos
     dados = core.tar_modos({"d": (None, 0o700), "d/seg": (b"x", 0o600)})
     with tarfile.open(fileobj=io.BytesIO(dados)) as tar:
@@ -204,8 +210,9 @@ def cmd_down(args) -> int:
     for v in list(VOLS.values()) + ([P + "target"] if args.purge else []):
         if existe("volume", v):
             pm("volume", "rm", "-f", so_nosso(v), check=False)
-    if args.purge and existe("volume", "tarantula_e2elab_target"):
-        pm("volume", "rm", "-f", "tarantula_e2elab_target", check=False)
+    alvo = os.environ.get("TARANTULA_E2ELAB_TARGET_VOLUME", P + "target")
+    if args.purge and alvo.startswith(P) and existe("volume", alvo):
+        pm("volume", "rm", "-f", so_nosso(alvo), check=False)
     if LOCAL.exists():
         for filho in LOCAL.iterdir():
             if filho.name == "bin" and not args.purge:
