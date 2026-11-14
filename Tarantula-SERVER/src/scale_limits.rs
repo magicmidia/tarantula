@@ -29,12 +29,12 @@ pub const ENROLL_MAX_CONNECTIONS: &str = "TARANTULA_ENROLL_MAX_CONNECTIONS";
 pub const ENROLL_MAX_CONNECTIONS_PER_ADDRESS: &str = "TARANTULA_ENROLL_MAX_CONNECTIONS_PER_ADDRESS";
 
 /// Padrão e faixa (inclusive) de cada variável. Os tetos: `max_connections` do PostgreSQL vai até 262 143; prazo do
-/// pool acima de 10 min nunca devolveria erro útil a um AGENT (a sessão corta em 30 s); contadores de inscrição e de
+/// pool acima de 30 s nunca devolveria erro útil a um AGENT (a sessão do AGENT corta em 30 s); contadores de inscrição e de
 /// conexão acima de 1 000 000 por janela/listener passam do que um processo sustenta (descritores); a tabela de origens
 /// acima de 10 000 000 passa de ~0,5 GiB.
 const RANGES: [(&str, u64, u64); 8] = [
     (DB_POOL_MAX, 1, 262_143),
-    (DB_ACQUIRE_TIMEOUT, 1, 600),
+    (DB_ACQUIRE_TIMEOUT, 1, 30),
     (ENROLL_RATE_GLOBAL, 1, 1_000_000),
     (ENROLL_RATE_PER_ADDRESS, 1, 1_000_000),
     (ENROLL_RATE_WINDOW, 1, 86_400),
@@ -48,21 +48,26 @@ pub const DEFAULT_POOL_MAX: u32 = 32;
 /// Padrão da espera por conexão do pool (era o literal de `runtime_guard`).
 pub const DEFAULT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// Uma variável fora da faixa. Nunca carrega o valor lido.
+/// Uma variável fora da faixa, ou incoerente com outra (`exceeds`). Nunca carrega o valor lido.
 #[derive(Debug, Eq, PartialEq)]
 pub struct LimitError {
     pub variable: &'static str,
     pub min: u64,
     pub max: u64,
+    /// A variável que `variable` não pode superar (limite por origem acima do total).
+    pub exceeds: Option<&'static str>,
 }
 
 impl fmt::Display for LimitError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(
-            f,
-            "{} must be an integer between {} and {}",
-            self.variable, self.min, self.max
-        )
+        match self.exceeds {
+            Some(total) => write!(f, "{} must not exceed {total}", self.variable),
+            None => write!(
+                f,
+                "{} must be an integer between {} and {}",
+                self.variable, self.min, self.max
+            ),
+        }
     }
 }
 
@@ -106,6 +111,7 @@ impl ScaleLimits {
                     variable: name,
                     min: 0,
                     max: 0,
+                    exceeds: None,
                 })?;
             text.trim()
                 .parse::<u64>()
@@ -116,6 +122,7 @@ impl ScaleLimits {
                     variable: name,
                     min,
                     max,
+                    exceeds: None,
                 })
         };
         let mut limits = Self::default();
@@ -152,6 +159,23 @@ impl ScaleLimits {
         if let Some(value) = read(ENROLL_MAX_CONNECTIONS_PER_ADDRESS)? {
             limits.enroll_connections.per_address =
                 usize::try_from(value).unwrap_or(limits.enroll_connections.per_address);
+        }
+        // Um limite por origem acima do total nunca seria atingido: configuração incoerente, recusada. Não há outro teto de taxa ou
+        // de conexões além de `RANGES` e desta coerência (decisão de produto pendente).
+        let incoherent = |variable, exceeds| LimitError {
+            variable,
+            min: 0,
+            max: 0,
+            exceeds: Some(exceeds),
+        };
+        if limits.enroll_rate.per_address > limits.enroll_rate.global {
+            return Err(incoherent(ENROLL_RATE_PER_ADDRESS, ENROLL_RATE_GLOBAL));
+        }
+        if limits.enroll_connections.per_address > limits.enroll_connections.max_total {
+            return Err(incoherent(
+                ENROLL_MAX_CONNECTIONS_PER_ADDRESS,
+                ENROLL_MAX_CONNECTIONS,
+            ));
         }
         Ok(limits)
     }
@@ -244,13 +268,29 @@ mod tests {
                     LimitError {
                         variable: name,
                         min,
-                        max
+                        max,
+                        exceeds: None
                     },
                     "{name}={bad}"
                 );
             }
-            assert!(with(&[(name, &min.to_string())]).is_ok(), "{name} min");
-            assert!(with(&[(name, &max.to_string())]).is_ok(), "{name} max");
+            // O limite por origem não pode superar o total: nas pontas, o parceiro acompanha.
+            for value in [min.to_string(), max.to_string()] {
+                let mut vars = vec![(name, value.clone())];
+                match name {
+                    ENROLL_RATE_GLOBAL => vars.push((ENROLL_RATE_PER_ADDRESS, "1".to_owned())),
+                    ENROLL_RATE_PER_ADDRESS => vars.push((ENROLL_RATE_GLOBAL, value.clone())),
+                    ENROLL_MAX_CONNECTIONS => {
+                        vars.push((ENROLL_MAX_CONNECTIONS_PER_ADDRESS, "1".to_owned()))
+                    }
+                    ENROLL_MAX_CONNECTIONS_PER_ADDRESS => {
+                        vars.push((ENROLL_MAX_CONNECTIONS, value.clone()))
+                    }
+                    _ => {}
+                }
+                let vars: Vec<(&str, &str)> = vars.iter().map(|(k, v)| (*k, v.as_str())).collect();
+                assert!(with(&vars).is_ok(), "{name}={value}");
+            }
         }
     }
 
@@ -260,6 +300,25 @@ mod tests {
         let text = error.to_string();
         assert!(text.contains(DB_POOL_MAX) && text.contains("262143"));
         assert!(!text.contains("secret-looking-value-77"));
+    }
+
+    #[test]
+    fn a_per_origin_limit_above_its_total_is_refused_and_equal_is_accepted() {
+        // Padrões: 10 por origem e 600 no total; 8 por origem e 256 conexões.
+        let rate = with(&[(ENROLL_RATE_GLOBAL, "5")]).unwrap_err();
+        assert_eq!(rate.variable, ENROLL_RATE_PER_ADDRESS);
+        assert_eq!(rate.exceeds, Some(ENROLL_RATE_GLOBAL));
+        let connections = with(&[(ENROLL_MAX_CONNECTIONS, "4")]).unwrap_err();
+        assert_eq!(connections.variable, ENROLL_MAX_CONNECTIONS_PER_ADDRESS);
+        assert_eq!(connections.exceeds, Some(ENROLL_MAX_CONNECTIONS));
+        let text = rate.to_string();
+        assert!(text.contains(ENROLL_RATE_PER_ADDRESS) && text.contains(ENROLL_RATE_GLOBAL));
+        assert!(!text.contains('5'), "{text}");
+        // Controle positivo: igual passa, e subir os dois juntos passa.
+        assert!(with(&[(ENROLL_RATE_GLOBAL, "10")]).is_ok());
+        assert!(with(&[(ENROLL_MAX_CONNECTIONS, "8")]).is_ok());
+        assert!(with(&[(ENROLL_RATE_GLOBAL, "50"), (ENROLL_RATE_PER_ADDRESS, "50")]).is_ok());
+        assert!(with(&[(ENROLL_RATE_PER_ADDRESS, "601")]).is_err());
     }
 
     #[test]

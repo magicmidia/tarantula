@@ -264,7 +264,8 @@ async fn open(
     Ok(database)
 }
 
-/// The single place that opens the runtime pool (`serve`, `bootstrap`, `recover-account`): login,
+/// The runtime pool is opened only through here (`connect_runtime_pool` for `serve`, with its size and wait from the environment; this
+/// one for `bootstrap`, `recover-account` and the tests, with the default wait): login,
 /// `SET ROLE tarantula_runtime`, then the invariant above. Warnings go to stderr.
 pub async fn connect_runtime(
     url: &str,

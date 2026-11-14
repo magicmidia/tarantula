@@ -25,6 +25,7 @@ import ctypes
 import hashlib
 import hmac
 import http.client
+import ipaddress
 import json
 import os
 import platform
@@ -59,6 +60,29 @@ MODELO = PREFIXO + "model"
 # A/B: `profile --server-exe` roda outro binario do SERVER (copia por variante, sem recompilar entre execucoes) e `--server-env` acrescenta variaveis
 # TARANTULA_* ao processo; o que foi usado vai para o resultado (`servidor`).
 SERVER_OVERRIDE = {"exe": None, "env": {}, "pg_direto": False}
+
+
+def ip_da_vm(informado: str) -> str:
+    """IP IPv4 da VM do Podman (`wsl -d podman-machine-default -- ip -4 addr show eth0`), conferido com o `informado` (ou `auto`)
+    e validado com `ipaddress`: privado, nem loopback nem nao especificado. Recusa se o informado difere do da VM."""
+    c, o, e = sh(["wsl", "-d", "podman-machine-default", "--", "ip", "-4", "-o", "addr", "show", "eth0"], env=os.environ.copy(), timeout=30)
+    m = re.search(r"inet (\d{1,3}(?:\.\d{1,3}){3})/", o)
+    if c != 0 or not m:
+        raise Erro("nao consegui obter o IP da VM do Podman por `wsl -d podman-machine-default -- ip -4 addr show eth0`")
+    return validar_ip_vm(m.group(1), informado)
+
+
+def validar_ip_vm(da_vm: str, informado: str) -> str:
+    try:
+        ip = ipaddress.IPv4Address(da_vm)
+        digitado = None if informado == "auto" else ipaddress.IPv4Address(informado)
+    except ValueError:
+        raise Erro("IP invalido em --pg-direto-ip (use `auto` ou o IPv4 da VM)")
+    if not ip.is_private or ip.is_loopback or ip.is_unspecified:
+        raise Erro("o IP da VM nao e privado/nao-loopback: recusado (a publicacao so vale na rede NAT interna do host)")
+    if digitado is not None and digitado != ip:
+        raise Erro("--pg-direto-ip difere do IP da VM do Podman: recusado")
+    return str(ip)
 
 
 def pid_por_nome(nome: str):
@@ -430,9 +454,8 @@ def cmd_up(a):
             # Unico ajuste: conexoes e memoria compativeis com a carga (o pool do SERVER tem 32).
             ip_vm = getattr(a, "pg_direto_ip", None)
             if ip_vm:
-                # So o IP da VM do Podman (rede NAT interna do host), nunca 0.0.0.0: o A/B do caminho do banco (sem o wslrelay) nao expoe nada a mais.
-                if not re.fullmatch(r"(172\.(1[6-9]|2\d|3[01])|192\.168|10)\.\d{1,3}(\.\d{1,3})?", ip_vm):
-                    raise Erro("--pg-direto-ip deve ser um IP privado da VM do Podman (ex.: o de `wsl -d podman-machine-default -- ip -4 addr show eth0`)")
+                # O IP vem da propria VM (nunca so do que foi digitado); so ele recebe a publicacao, nunca 0.0.0.0.
+                ip_vm = ip_da_vm(ip_vm)
                 st["pg"]["direto"] = {"host": ip_vm, "port": porta_livre()}
                 gravar_estado(st)
             podman("run", "-d", "--pull=never", "--name", PG_CT, "--shm-size=512m", "-p", f"{LOOP}:{st['pg']['port']}:5432",
@@ -1341,6 +1364,13 @@ def selftest():
             raise AssertionError(f"--server-env aceitou {ruim}")
         except Erro:
             pass
+    assert validar_ip_vm("172.17.40.72", "auto") == "172.17.40.72" and validar_ip_vm("172.17.40.72", "172.17.40.72") == "172.17.40.72"
+    for da_vm, digitado in (("172.17.40.72", "172.17.40.73"), ("127.0.0.1", "auto"), ("0.0.0.0", "auto"), ("8.8.8.8", "auto"), ("172.17.40.72", "0.0.0.0"), ("172.17.40.72", "abc")):
+        try:
+            validar_ip_vm(da_vm, digitado)
+            raise AssertionError(f"IP da VM aceito indevidamente: {da_vm}/{digitado}")
+        except Erro:
+            pass
     st_t = {"pg": {"port": 1, "app": "a", "direto": {"host": "172.17.0.2", "port": 2}}}
     assert pg_url(st_t, APP, "d", True) == f"postgres://{APP}:a@172.17.0.2:2/d" and pg_url(st_t, APP, "d") == f"postgres://{APP}:a@{LOOP}:1/d"
     try:
@@ -1363,7 +1393,7 @@ def main(argv=None):
     sp.add_parser("build").set_defaults(f=cmd_build)
     up = sp.add_parser("up")
     up.add_argument("--pg-stat", action="store_true", help="PostgreSQL com pg_stat_statements (so na criacao do conteiner; os perfis com --pg-stat gravam as consultas mais caras)")
-    up.add_argument("--pg-direto-ip", default=None, metavar="IP", help="publica TAMBEM o PostgreSQL neste IP privado da VM do Podman (so na criacao do conteiner), para o A/B `profile --pg-direto` sem o wslrelay")
+    up.add_argument("--pg-direto-ip", default=None, metavar="IP", help="`auto` ou o IPv4 da VM do Podman: publica TAMBEM o PostgreSQL so nesse IP (obtido e conferido por `wsl -d podman-machine-default -- ip -4 addr show eth0`; recusa se diferir), so na criacao do conteiner, para o A/B `profile --pg-direto` sem o wslrelay")
     up.set_defaults(f=cmd_up)
     d = sp.add_parser("down")
     d.add_argument("--tudo", action="store_true")

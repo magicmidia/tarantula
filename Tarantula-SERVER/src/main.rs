@@ -944,7 +944,8 @@ async fn recovery_database() -> Result<PgPool, Box<dyn Error>> {
 }
 
 async fn runtime_database() -> Result<PgPool, Box<dyn Error>> {
-    // The only place that opens the runtime pool; it also enforces the login invariants.
+    // Pool of `bootstrap` and `recover-account` (default size). `serve` opens its own, sized by `ScaleLimits`, through the same
+    // `runtime_guard`, which enforces the login invariants either way.
     tarantula_server::runtime_guard::connect_runtime(
         &env::var("TARANTULA_DATABASE_URL")?,
         tarantula_server::scale_limits::DEFAULT_POOL_MAX,
