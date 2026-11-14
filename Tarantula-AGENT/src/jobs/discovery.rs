@@ -4,7 +4,7 @@
 //! What differs from a collection (and why):
 //!
 //! * **Refusal is whole and comes first.** The order is fixed (`prepare`): authorization (trusted time, DEC-036),
-//!   disk (DEC-025), the package (DEC-026) and its scope (`discovery_scope::admit`: one target outside the scope
+//!   disk (DEC-025: a paused volume fails the run with `storage_full`, 03-T5c), the package (DEC-026) and its scope (`discovery_scope::admit`: one target outside the scope
 //!   refuses the WHOLE job; a revision of the package that is not the authorized one is refused, `scope_changed`
 //!   when newer), the window (proven time), the credentials of the scope (local vault only). Only then `JobStart`,
 //!   and only after it the sockets, each behind `Scope::permit`.
@@ -117,7 +117,7 @@ pub(super) async fn insert_run(
     scope: (&str, u64),
     attempt: u32,
     token: u64,
-) -> bool {
+) -> Result<bool, SpoolError> {
     sqlx::query(
         "INSERT INTO discovery_jobs (job_id,scope_id,scope_revision,attempt,fencing_token,state,started_at_unix,updated_at_unix) VALUES (?1,?2,?3,?4,?5,'started',?6,?6) \
          ON CONFLICT(job_id) DO UPDATE SET scope_id=excluded.scope_id,scope_revision=excluded.scope_revision,attempt=excluded.attempt,fencing_token=excluded.fencing_token,state='started',outcome=NULL,code=NULL,report=NULL,rejected_batches=0,started_at_unix=excluded.started_at_unix,updated_at_unix=excluded.updated_at_unix \
@@ -131,7 +131,37 @@ pub(super) async fn insert_run(
     .bind(unix_now())
     .execute(store.pool())
     .await
-    .is_ok_and(|result| result.rows_affected() == 1)
+    .map(|result| result.rows_affected() == 1)
+    .map_err(SpoolError::from)
+}
+
+/// Closes a run that ends before anything was probed as FAILED with `code` and no report (nothing was opened).
+/// `true`: the SERVER accepted it.
+pub(super) async fn finish_failed(
+    out: Out<'_>,
+    input: In<'_>,
+    organization: &str,
+    job_id: &str,
+    token: u64,
+    code: &str,
+) -> Result<bool, AgentSyncError> {
+    let verdict = job_call(
+        out,
+        input,
+        organization,
+        job_id,
+        token,
+        agent_frame::Body::JobFinish(JobFinish {
+            organization_id: organization.as_bytes().to_vec(),
+            job_id: job_id.to_owned(),
+            fencing_token: token,
+            outcome: JobOutcome::Failed as i32,
+            code: safe_code(code),
+            report: Vec::new(),
+        }),
+    )
+    .await?;
+    Ok(matches!(verdict, Verdict::Ok { .. }))
 }
 
 async fn set_run_collected(
@@ -411,23 +441,7 @@ impl JobSync {
                         ("reason", Field::Str(&code)),
                     ],
                 );
-                let verdict = job_call(
-                    out,
-                    input,
-                    organization,
-                    &job_id,
-                    token,
-                    agent_frame::Body::JobFinish(JobFinish {
-                        organization_id: organization.as_bytes().to_vec(),
-                        job_id: job_id.clone(),
-                        fencing_token: token,
-                        outcome: JobOutcome::Failed as i32,
-                        code: safe_code(&code),
-                        report: Vec::new(),
-                    }),
-                )
-                .await?;
-                if !matches!(verdict, Verdict::Ok { .. }) {
+                if !finish_failed(out, input, organization, &job_id, token, &code).await? {
                     waits("failure_not_accepted");
                 }
                 return Ok(());
@@ -486,7 +500,7 @@ impl JobSync {
         };
         let scope_id = prepared.admission.scope.id().to_owned();
         let scope_revision = prepared.admission.scope.revision();
-        if !insert_run(
+        match insert_run(
             &jobs.store,
             &job_id,
             (&scope_id, scope_revision),
@@ -495,8 +509,23 @@ impl JobSync {
         )
         .await
         {
-            waits("local_state_unavailable");
-            return Ok(());
+            Ok(true) => {}
+            // The volume filled after the gate (03-T5c): nothing was probed, so the failure is certain and the SERVER
+            // is told now, instead of seeing the run `running` until the lease lapses.
+            Err(SpoolError::StorageFull) => {
+                waits(STORAGE_FULL);
+                if let Some(guard) = jobs.store.storage_guard() {
+                    guard.evaluate();
+                }
+                if !finish_failed(out, input, organization, &job_id, token, STORAGE_FULL).await? {
+                    waits("failure_not_accepted");
+                }
+                return Ok(());
+            }
+            _ => {
+                waits("local_state_unavailable");
+                return Ok(());
+            }
         }
         let (deadline_tx, deadline_rx) =
             watch::channel(deadline(sent, lease_seconds, self.inner.margin));
@@ -616,13 +645,10 @@ impl JobSync {
             Validity::Expired => return Ok(Err(Refusal::Fail("authorization_expired".to_owned()))),
             Validity::Unproven => return Ok(Err(Refusal::Wait("time_unproven"))),
         }
-        // 2. Disk (DEC-025): a discovery is NEW work that needs room; the pending results are never dropped for it.
-        if jobs
-            .store
-            .storage_guard()
-            .is_some_and(|guard| !guard.allows_new_work())
-        {
-            return Ok(Err(Refusal::Wait("storage_paused")));
+        // 2. Disk (DEC-025): a discovery is NEW work that needs room; the pending results are never dropped for it. A
+        //    paused volume fails the run with `storage_full` (03-T5c), visible to the SERVER, before anything is opened.
+        if let Some(refusal) = storage_refusal(&jobs.store) {
+            return Ok(Err(refusal));
         }
         // 3. The signed package and its scope. Absent package, absent scope, organization suspended (an empty
         //    package) and a revision that is not the authorized one refuse the job; nothing was opened.

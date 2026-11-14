@@ -2644,6 +2644,15 @@ async fn change_agent(
     world: &World,
     sync_interval: Duration,
 ) -> (Agent, Arc<Probe>, Arc<Mutex<Vec<u8>>>) {
+    change_agent_guarded(world, sync_interval, None).await
+}
+
+/// The same, with the storage guard of the volume on the stores (03-T5c).
+async fn change_agent_guarded(
+    world: &World,
+    sync_interval: Duration,
+    guard: Option<Arc<StorageGuard>>,
+) -> (Agent, Arc<Probe>, Arc<Mutex<Vec<u8>>>) {
     let probe = Arc::new(Probe {
         time: clock_at(0),
         jobs: OnceLock::new(),
@@ -2656,7 +2665,7 @@ async fn change_agent(
     let agent = agent_over_time(
         world,
         &[&world.org],
-        None,
+        guard,
         Arc::clone(&probe) as Arc<dyn tarantula_agent::vault::TimeSource + Send>,
         logger,
         sync_interval,
@@ -2828,6 +2837,56 @@ async fn a_refusal_before_the_start_closes_the_change_from_prepared_to_failed_an
         assert!(!intent_log::authorization_used(&agent.stores[0], &s.spec.id).await);
         world.shutdown().await;
     }
+}
+
+/// 03-T5c: with the volume paused the change is REFUSED with `storage_full` and the SERVER takes it as the terminal
+/// refusal it is (`failed`, code `storage_full`, job `failed`): never `uncertain` (nothing was written, so there is no
+/// doubt to alert on) and never a wait with no conclusion. The control is the neighboring test: the same setup with
+/// room runs and ends `verifying`.
+#[tokio::test]
+async fn a_paused_volume_fails_the_change_with_storage_full_and_the_server_never_sees_it_uncertain()
+{
+    let Some(world) = world(test_dispatch()).await else {
+        return;
+    };
+    let s = setup(&world, change_support::device(), false, |_| {}).await;
+    let meter = ManualSpaceMeter::new(100 * MIB, MIB);
+    let volume = tempfile::tempdir().unwrap();
+    let guard = Arc::new(StorageGuard::new(
+        StoragePolicy {
+            min_free_bytes: 4 * MIB,
+            critical_reserve_bytes: MIB,
+            ..StoragePolicy::default()
+        },
+        Arc::new(meter),
+        volume.path(),
+        &volume.path().join("storage-reserve.bin"),
+        Logger::stderr(),
+    ));
+    assert_ne!(guard.evaluate().state, StorageState::Normal);
+    let (agent, _probe, log) =
+        change_agent_guarded(&world, Duration::from_secs(1), Some(guard)).await;
+    agent.sync(&world).await;
+    let refused = final_intent(&agent, &s.prepared.change).await;
+    assert_eq!(refused.state, IntentState::Refused);
+    assert_eq!(refused.refusal_code.as_deref(), Some("storage_full"));
+    let result = parse_report(refused.report.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        (result.outcome, result.commands_attempted),
+        (Outcome::Refused, 0)
+    );
+    assert_eq!(
+        change_state(&world, &s.prepared.change).await,
+        ("failed".to_owned(), Some("storage_full".to_owned()))
+    );
+    assert_eq!(job_state(&world, &s.prepared.job).await, "failed");
+    assert_eq!(refused.report_state, "receipted");
+    assert!(logged(&log, "change_refused"));
+    // not a socket, not a byte, and the authorization was not spent
+    assert_eq!(s.lab.connections.load(Ordering::SeqCst), 0);
+    assert_eq!(writes(&s.lab), 0);
+    assert!(!intent_log::authorization_used(&agent.stores[0], &s.spec.id).await);
+    world.shutdown().await;
 }
 
 #[tokio::test]

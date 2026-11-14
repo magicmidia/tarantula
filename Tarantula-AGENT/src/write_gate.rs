@@ -8,10 +8,11 @@
 //!
 //! * `Go`: write;
 //! * `Refuse(code)`: a TERMINAL refusal, with a code of the closed list of the report; nothing is written and
-//!   nothing is opened on the equipment;
-//! * `Defer(reason)`: **not a refusal** (DEC-036/DEC-025): the time cannot be proven or the disk is paused.
-//!   The AGENT waits and decides again later; the authorization gains no time (when the proof comes back after
-//!   `valid_until` the answer is `Refuse(expired)`), is not consumed and the job is not finished.
+//!   nothing is opened on the equipment. A paused volume is one (`storage_full`, 03-T5c): the SERVER sees the
+//!   change fail instead of waiting with no answer, and nothing already kept is dropped (DEC-025);
+//! * `Defer(reason)`: **not a refusal** (DEC-036): the time cannot be proven. The AGENT waits and decides again
+//!   later; the authorization gains no time (when the proof comes back after `valid_until` the answer is
+//!   `Refuse(expired)`), is not consumed and the job is not finished.
 //!
 //! Pure: no database, no clock of its own (`time` is the trusted time of the AGENT), no network.
 //! `revoked` (a revocation known locally) has no source yet: it arrives with 04-T7 (a package that carries it).
@@ -183,7 +184,7 @@ pub struct Facts<'a> {
 pub enum Decision {
     Go,
     Refuse(Code),
-    /// `time_untrusted`, `not_yet_valid` or `storage_paused`: wait, do not finish the job, do not renew.
+    /// `time_untrusted` or `not_yet_valid`: wait, do not finish the job, do not renew.
     Defer(&'static str),
 }
 
@@ -266,9 +267,10 @@ pub fn decide(authorization: &Authorization, facts: &Facts<'_>) -> Decision {
         Validity::Unproven => return Decision::Defer("time_untrusted"),
         Validity::Expired => {}
     }
-    // 8. Space (DEC-025): a paused disk waits; the result of earlier work is never dropped to make room.
+    // 8. Space (DEC-025, 03-T5c): a paused disk is a terminal refusal (`storage_full`), as visible to the SERVER as
+    //    the failed collection; the result of earlier work is never dropped to make room.
     if facts.storage_paused {
-        return Decision::Defer("storage_paused");
+        return Decision::Refuse("storage_full");
     }
     Decision::Go
 }

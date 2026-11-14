@@ -4,8 +4,8 @@
 //! loopback (o mesmo `Device` dos testes do executor, agora atras de um soquete TCP). Mostra: a escrita
 //! ponta a ponta; Telnet com uma chave so (nenhum soquete aberto); a autorizacao adulterada, de outra
 //! organizacao, com comandos diferentes ou de modelo sem `error_patterns` (recusa terminal, nada gasto, nenhum
-//! soquete); o relogio nao comprovado e o disco pausado ADIAM (nada e recusado nem gasto, a espera nao ganha
-//! prazo) e executam quando a prova volta; a queda no meio e a reinicializacao (incerta, nada reenviado); e duas
+//! soquete); o relogio nao comprovado ADIA (nada e recusado nem gasto, a espera nao ganha prazo) e executa quando
+//! a prova volta; o disco pausado RECUSA com `storage_full` (03-T5c); a queda no meio e a reinicializacao (incerta, nada reenviado); e duas
 //! organizacoes num AGENT compartilhado sem se tocar. Sem sessao com o SERVER: o inicio e o do offline (DEC-020).
 
 mod change_support;
@@ -696,21 +696,38 @@ async fn change_named(
     .await
 }
 
+/// 03-T5c: a paused disk is a TERMINAL refusal (`storage_full`) with its report kept for the SERVER (it was a silent
+/// wait before): no socket, no byte, the authorization not spent. The refused change is final and never runs on its
+/// own when space returns; a new change then runs (positive control, same agent and lab).
 #[tokio::test]
-async fn a_paused_disk_defers_the_write_and_a_freed_one_runs_it() {
+async fn a_paused_disk_refuses_the_write_with_storage_full_and_a_freed_one_runs_a_new_change() {
     let lab = lab(device()).await;
     let agent = agent(&["org-a"], &Options::open(), true).await;
     let change = change_named("org-a", "c1", &lab, |_| {}).await;
     agent.offer("org-a", &change).await;
-    agent.absent(0, "c1").await;
+    let refused = agent.finished(0, "c1").await;
+    assert_eq!(refused.state, State::Refused);
+    assert_eq!(refused.refusal_code.as_deref(), Some("storage_full"));
+    assert_eq!(refused.report_state, "pending", "kept for the SERVER");
+    let result = parse_report(refused.report.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        (
+            result.outcome,
+            result.refusal_code.as_deref(),
+            result.commands_attempted
+        ),
+        (Outcome::Refused, Some("storage_full"), 0)
+    );
     assert_eq!(
         lab.connections.load(Ordering::SeqCst),
         0,
         "no socket while the disk is paused"
     );
+    assert_eq!(writes(&lab), 0);
     assert!(!intent_log::authorization_used(agent.store(0), &change.spec.id).await);
-    assert!(contains(&agent.log, "storage_paused"));
-    // the space comes back (DEC-025: nothing was dropped, nothing was spent)
+    assert!(contains(&agent.log, "change_refused"));
+    assert!(contains(&agent.log, "storage_full"));
+    // the space comes back (DEC-025: nothing was dropped): the refusal is final, nothing runs by itself
     agent.meter.as_ref().unwrap().set_available(90 * MIB);
     // the monitor's cycle: with space again it recreates the reserve and the volume is resumed
     assert_eq!(
@@ -718,7 +735,13 @@ async fn a_paused_disk_defers_the_write_and_a_freed_one_runs_it() {
         StorageState::Normal
     );
     agent.jobs.run_deferred_changes("org-a").await;
-    assert_eq!(agent.finished(0, "c1").await.state, State::Done);
+    tokio::time::sleep(Duration::from_millis(150)).await;
+    assert_eq!(writes(&lab), 0, "a refused change is never run again");
+    // Control: a new change with room runs.
+    let again = change_named("org-a", "c2", &lab, |_| {}).await;
+    agent.offer("org-a", &again).await;
+    assert_eq!(agent.finished(0, "c2").await.state, State::Done);
+    assert_eq!(writes(&lab), 4);
 }
 
 #[tokio::test]

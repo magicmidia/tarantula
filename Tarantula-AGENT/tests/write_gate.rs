@@ -497,7 +497,8 @@ fn an_authorization_that_has_not_started_waits() {
 }
 
 #[test]
-fn a_paused_disk_defers_and_a_freed_one_runs() {
+fn a_paused_disk_refuses_with_storage_full_and_a_freed_one_runs() {
+    // 03-T5c: a paused volume is a TERMINAL refusal the SERVER sees (it was a silent deferral before).
     let authorization = verified(&spec());
     assert_eq!(
         Case {
@@ -505,7 +506,7 @@ fn a_paused_disk_defers_and_a_freed_one_runs() {
             ..Case::ok()
         }
         .decide(&authorization),
-        Decision::Defer("storage_paused")
+        Decision::Refuse("storage_full")
     );
     assert_eq!(Case::ok().decide(&authorization), Decision::Go);
     // Uma recusa terminal vem antes do adiamento: disco pausado nao esconde um escopo errado.

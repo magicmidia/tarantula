@@ -6,8 +6,10 @@
 //! What differs from a collection (and why):
 //!
 //! * **Refusal is terminal, deferral is not.** A refusal (`refused` + code, nothing opened on the equipment) is
-//!   recorded and reported. `time_untrusted`, `not_yet_valid` and `storage_paused` are NOT refusals (DEC-036,
-//!   DEC-025): the job waits here (`Inner.deferred`), is decided again at every session and every scheduler
+//!   recorded and reported. A paused volume is one (`storage_full`, 03-T5c, DEC-025): the SERVER sees the change
+//!   fail; the refusal is written with the reserve of the storage guard (`intent_log::record_refusal`).
+//!   `time_untrusted` and `not_yet_valid` are NOT refusals (DEC-036):
+//!   the job waits here (`Inner.deferred`), is decided again at every session and every scheduler
 //!   tick, and the authorization gains no time. The wait is also persisted (`change_deferrals`, review M4): a
 //!   restart reads it back and the gate judges it again (validity, replay), so an `offline_ok` change does not
 //!   depend on the process that deferred it.
@@ -560,7 +562,7 @@ impl JobSync {
         self.session_active(organization)
     }
 
-    /// Decides again the changes of this organization that were waiting (time proven, disk free, a session).
+    /// Decides again the changes of this organization that were waiting (time proven, a session). A change that was waiting from an older process and finds the volume paused is refused `storage_full` here.
     pub(super) async fn retry_deferred(
         &self,
         jobs: &OrgJobs,

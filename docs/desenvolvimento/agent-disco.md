@@ -63,6 +63,18 @@ Não executado: volume pequeno real no Windows (VHD), Windows Server, cotas por 
 - Campos de armazenamento no heartbeat (`HeartbeatLoad`): mudança de protocolo (G1), decisão do Gerente. Com o 03-T5b o disco cheio vira job `failed storage_full` para quem pediu a coleta (exceto se nem a reserva basta para gravar o fim de um job já em execução: ver 03-T5b); um ativo só de coleta agendada continua sem sinal no SERVER.
 - `[storage]` ainda não consta de `agent-servico.md` (arquivo de outra trilha).
 
+## Descoberta, verificação de porta e mudança com o volume pausado (03-T5c)
+
+Antes, só a coleta falhava visível com o volume pausado (03-T5b); os outros três tipos **esperavam** (descoberta e `port.check`: `Wait("storage_paused")`; `change.apply`: adiamento do gate). Agora o volume pausado é uma **falha visível** para os quatro, antes de tocar o equipamento e sem descartar pendência (DEC-025):
+
+| Tipo | Efeito com a guarda pausada | Se o volume encheu depois do gate |
+|---|---|---|
+| `discovery.run` | `JobFinish failed storage_full`, sem relatório, antes de `JobStart`/pacote/credencial/soquetes | `insert_run` devolve `StorageFull`: `JobFinish failed storage_full` na mesma sessão (nada foi sondado) |
+| `port.check` | `JobFinish failed storage_full` antes de `JobStart` e de qualquer soquete | (não grava nada localmente) |
+| `change.apply` | recusa terminal `storage_full` (`write_gate::decide`, passo 8): relatório `refused` mantido em `change_intents` e enviado; a autorização **não** é gasta | `intent_log::record` devolve `StorageFull`: a mesma recusa (antes: parada silenciosa, job `running` e depois `uncertain`) |
+
+A gravação da recusa da mudança é escrita crítica (usa a reserva em ENOSPC). O SERVER aceita o código porque `storage_full` entrou em `REFUSAL_CODES` (mudança) e em `FAILURE_CODES` (descoberta e `port.check`). Detalhes, provas, o limite da dupla falha e a dívida do heartbeat em [03-T5c](../arquitetura/ond03/03-T5c-disco-cheio-demais-jobs.md).
+
 ## Limites conhecidos
 
 - O episódio em curso não é persistido entre reinícios: se o processo morre pausado, o diagnóstico daquele episódio se perde (ao reiniciar ainda pausado começa outro).

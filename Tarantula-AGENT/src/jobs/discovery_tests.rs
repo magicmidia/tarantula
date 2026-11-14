@@ -257,6 +257,14 @@ async fn install_with(
 
 /// `organizations`: name and the scopes of its package (`None`: no package at all).
 async fn new_world(organizations: Vec<(&str, Option<Vec<DiscoveryScopeEntry>>)>) -> World {
+    world_with_guard(organizations, None).await
+}
+
+/// The same, with the storage guard of the volume on every store (03-T5c).
+async fn world_with_guard(
+    organizations: Vec<(&str, Option<Vec<DiscoveryScopeEntry>>)>,
+    guard: Option<Arc<crate::storage_guard::StorageGuard>>,
+) -> World {
     let received = Arc::new(Mutex::new(Vec::new()));
     let offers = Arc::new(Mutex::new(HashMap::new()));
     let behaviour = Arc::new(Mutex::new(Behaviour::default()));
@@ -291,11 +299,13 @@ async fn new_world(organizations: Vec<(&str, Option<Vec<DiscoveryScopeEntry>>)>)
     let mut orgs = Vec::new();
     for (name, scopes) in organizations {
         let organization = OrganizationId::new(name.to_owned()).unwrap();
-        let store = Arc::new(
-            OrganizationStore::open(root.path(), organization.clone(), key.clone())
-                .await
-                .unwrap(),
-        );
+        let opened = OrganizationStore::open(root.path(), organization.clone(), key.clone())
+            .await
+            .unwrap();
+        let store = Arc::new(match &guard {
+            Some(guard) => opened.with_storage_guard(Arc::clone(guard)),
+            None => opened,
+        });
         if let Some(scopes) = scopes {
             install(&store, scopes).await;
         }
@@ -823,7 +833,10 @@ async fn what_the_server_did_not_confirm_is_resent_with_the_same_seq_and_a_run_t
 
     // A run that died with the process: a `started` row with no executor and a batch in the spool.
     let store = Arc::clone(&world.org("org-a").store);
-    assert!(insert_run(&store, "job-dead", ("scope-1", 3), 1, 9).await);
+    assert!(matches!(
+        insert_run(&store, "job-dead", ("scope-1", 3), 1, 9).await,
+        Ok(true)
+    ));
     assert!(
         spool_put(
             &store,
@@ -1513,4 +1526,203 @@ async fn a_port_check_respects_the_window_of_the_scope_and_needs_tcp_in_its_prot
     );
     world.poll("org-a").await;
     assert!(world.finishes().is_empty() && world.starts() == 0 && world.logged("time_unproven"));
+}
+
+// ---------------------------------------------------------------------------------------------
+// 03-T5c: a full volume is a visible failure (`storage_full`), never a wait with no conclusion
+// ---------------------------------------------------------------------------------------------
+
+/// A paused volume fails a discovery and a port check with `storage_full` BEFORE the SERVER is asked to start them
+/// and before a socket is opened; what an earlier run left in the spool is untouched (DEC-025); with room again the
+/// same kinds run. Each refusal has its positive control (the same scenario with room).
+#[tokio::test]
+async fn a_paused_volume_fails_discovery_and_port_check_with_storage_full_before_anything_opens() {
+    use crate::storage_guard::{MIB, ManualSpaceMeter, StorageGuard, StoragePolicy, StorageState};
+    let target = control().await;
+    let port = u32::from(target.port);
+    let volume = tempfile::tempdir().unwrap();
+    let meter = ManualSpaceMeter::new(100 * MIB, 90 * MIB);
+    let guard = Arc::new(StorageGuard::new(
+        StoragePolicy {
+            min_free_bytes: 4 * MIB,
+            critical_reserve_bytes: MIB,
+            ..StoragePolicy::default()
+        },
+        Arc::new(meter.clone()),
+        volume.path(),
+        &volume.path().join("storage-reserve.bin"),
+        Logger::memory().0,
+    ));
+    assert_eq!(guard.evaluate().state, StorageState::Normal);
+    let mut world = world_with_guard(
+        vec![("org-a", Some(vec![scope("scope-1", 3, &[port], 50)]))],
+        Some(Arc::clone(&guard)),
+    )
+    .await;
+    // Control, with room: both kinds run.
+    world.offer(
+        "org-a",
+        vec![
+            job("job-ok", "scope-1", 3, &["127.0.0.1/32"], &[port]),
+            port_job("p-ok", "scope", "127.0.0.1", &[port]),
+        ],
+    );
+    world.poll("org-a").await;
+    world.wait_for("org-a", "job-ok", "collected").await;
+    assert_eq!(world.starts(), 2);
+    let started = target.connections().await;
+    assert!(started >= 2, "both were probed");
+    // A result an earlier run left to be delivered.
+    let store = Arc::clone(&world.org("org-a").store);
+    assert!(
+        spool_put(
+            &store,
+            "job-old",
+            1,
+            b"TARANTULA_AGENT_DISCOVERY_V1\n{\"hosts\":[]}"
+        )
+        .await
+    );
+
+    // The volume fills: the guard pauses.
+    meter.set_available(MIB);
+    assert_eq!(guard.evaluate().state, StorageState::Paused);
+    world.offer(
+        "org-a",
+        vec![
+            job("job-full", "scope-1", 3, &["127.0.0.1/32"], &[port]),
+            port_job("p-full", "scope", "127.0.0.1", &[port]),
+        ],
+    );
+    world.poll("org-a").await;
+    for refused in ["job-full", "p-full"] {
+        let closing = world
+            .finishes()
+            .into_iter()
+            .find(|(job, ..)| job == refused)
+            .unwrap_or_else(|| panic!("{refused} was not closed: it waits with no conclusion"));
+        assert_eq!(
+            (closing.1, closing.2.as_str(), closing.3.is_empty()),
+            (JobOutcome::Failed as i32, "storage_full", true),
+            "{refused}"
+        );
+    }
+    assert_eq!(
+        world.starts(),
+        2,
+        "nothing was started after the volume paused"
+    );
+    assert_eq!(target.connections().await, started, "no socket was opened");
+    assert!(
+        local_runs(&store)
+            .await
+            .iter()
+            .all(|run| run.job_id != "job-full"),
+        "no local row on a volume with no room"
+    );
+    assert_eq!(
+        spool_pending(&store, "job-old").await.len(),
+        1,
+        "what was waiting for the SERVER is never dropped (DEC-025)"
+    );
+
+    // Room returns: the guard resumes and the same kinds run (nothing stuck).
+    meter.set_available(90 * MIB);
+    assert_eq!(guard.maintain().await.state, StorageState::Normal);
+    world.offer(
+        "org-a",
+        vec![
+            job("job-after", "scope-1", 3, &["127.0.0.1/32"], &[port]),
+            port_job("p-after", "scope", "127.0.0.1", &[port]),
+        ],
+    );
+    world.poll("org-a").await;
+    world.wait_for("org-a", "job-after", "collected").await;
+    let closing = world
+        .finishes()
+        .into_iter()
+        .find(|(job, ..)| job == "p-after")
+        .expect("closed inline");
+    assert_eq!(
+        (closing.1, closing.2.as_str()),
+        (JobOutcome::Completed as i32, "checked")
+    );
+}
+
+/// The volume filled AFTER the gate (the guard still said `Normal`): the run cannot write its local row, and the
+/// SERVER, which already confirmed `JobStart`, is told `storage_full` now instead of seeing the run `running` until
+/// the lease lapses. Nothing was probed.
+#[tokio::test]
+async fn a_database_that_filled_after_the_gate_fails_the_discovery_with_storage_full() {
+    let target = control().await;
+    let port = u32::from(target.port);
+    let mut world = new_world(vec![(
+        "org-a",
+        Some(vec![scope("scope-1", 3, &[port], 50)]),
+    )])
+    .await;
+    // Control: with room it runs.
+    world.offer(
+        "org-a",
+        vec![job("job-ok-0001", "scope-1", 3, &["127.0.0.1/32"], &[port])],
+    );
+    world.poll("org-a").await;
+    world.wait_for("org-a", "job-ok-0001", "collected").await;
+    world.flush("org-a").await;
+    let started = target.connections().await;
+    assert!(started >= 1);
+    // The database cannot grow: fill it until a row is refused (ids of one length, so the next one needs a page too).
+    let store = Arc::clone(&world.org("org-a").store);
+    store
+        .limit_pages_for_test(store.page_count_for_test().await)
+        .await;
+    let mut full = false;
+    for index in 0..5_000 {
+        if matches!(
+            insert_run(&store, &format!("job-fil-{index:04}"), ("scope-1", 3), 1, 9).await,
+            Err(SpoolError::StorageFull)
+        ) {
+            full = true;
+            break;
+        }
+    }
+    assert!(full, "the database filled");
+    // The filler rows must not hold the AGENT's capacity (`stopped` rows are not open); the pages stay allocated.
+    sqlx::query("UPDATE discovery_jobs SET state='stopped' WHERE job_id LIKE 'job-fil-%'")
+        .execute(store.pool())
+        .await
+        .unwrap();
+    let starts = world.starts();
+    world.offer(
+        "org-a",
+        vec![job(
+            "job-new-0001",
+            "scope-1",
+            3,
+            &["127.0.0.1/32"],
+            &[port],
+        )],
+    );
+    world.poll("org-a").await;
+    let closing = world
+        .finishes()
+        .into_iter()
+        .find(|(job, ..)| job == "job-new-0001")
+        .unwrap_or_else(|| {
+            panic!(
+                "the run is closed, not left running\nAGENT log:\n{}",
+                String::from_utf8_lossy(&world.log.lock().unwrap())
+            )
+        });
+    assert_eq!(
+        (closing.1, closing.2.as_str(), closing.3.is_empty()),
+        (JobOutcome::Failed as i32, "storage_full", true)
+    );
+    assert_eq!(
+        world.starts(),
+        starts + 1,
+        "the SERVER had confirmed the start"
+    );
+    assert_eq!(target.connections().await, started, "nothing was probed");
+    assert!(world.logged("storage_full"));
 }
