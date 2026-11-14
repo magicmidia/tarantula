@@ -269,7 +269,7 @@ impl OrganizationStore {
 
     /// Escrita critica (status em andamento, recibo): com guarda, repete uma vez
     /// apos liberar a reserva se o disco encher fisicamente.
-    async fn critical<T, F, Fut>(&self, operation: F) -> Result<T, SpoolError>
+    pub(crate) async fn critical<T, F, Fut>(&self, operation: F) -> Result<T, SpoolError>
     where
         F: FnMut() -> Fut,
         Fut: std::future::Future<Output = Result<T, SpoolError>>,

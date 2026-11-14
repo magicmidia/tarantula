@@ -1,6 +1,6 @@
 # Disco, reserva e retenção local pós-recibo do AGENT (02-T15)
 
-Código: `Tarantula-AGENT/src/storage_guard.rs` (medidor, política, guarda, monitor), `src/spool.rs` (`purge_confirmed`, gate de novas ocorrências, escrita crítica), `migrations/0006_receipt_confirmed_at.sql`, `[storage]` em `src/config.rs`, ligação em `src/supervisor.rs`. Testes: `tests/storage_guard.rs` e testes unitários de `storage_guard.rs`/`config.rs`. Decisões: DEC-025, DEC-083, P-22, P-23 (provisórias e configuráveis).
+Código: `Tarantula-AGENT/src/storage_guard.rs` (medidor, política, guarda, monitor), `src/jobs.rs` (`storage_refusal`, `set_collected`: 03-T5b), `src/spool.rs` (`purge_confirmed`, gate de novas ocorrências, escrita crítica), `migrations/0006_receipt_confirmed_at.sql`, `[storage]` em `src/config.rs`, ligação em `src/supervisor.rs`. Testes: `tests/storage_guard.rs` e testes unitários de `storage_guard.rs`/`config.rs`. Decisões: DEC-025, DEC-083, P-22, P-23 (provisórias e configuráveis).
 
 ## Comportamento
 
@@ -12,6 +12,9 @@ Código: `Tarantula-AGENT/src/storage_guard.rs` (medidor, política, guarda, mon
 | Volume não mensurável | `Paused (measure_failed)`: falha fechada |
 | ENOSPC físico numa escrita crítica | libera o arquivo de reserva (64 MiB, `state_dir/storage-reserve.bin`, bytes aleatórios para que compressão/deduplicação do volume não o reduzam), repete a escrita **uma** vez e passa a `Paused (reserve_consumed)`. Sem reserva a escrita falha com `StorageFull`, sem falso sucesso |
 | Espaço recuperado | recria a reserva **antes** de voltar a `Normal`; o episódio encerrado vira evento `TARANTULA_AGENT_DIAG_V1` (JSON opaco, DEC-083) em cada organização; se a gravação falhar (disco cheio de novo), é repetida a cada ciclo |
+| Job de coleta entregue pelo SERVER com a guarda pausada (03-T5b) | fecha `failed` com código `storage_full` **antes** de cofre, SERVER e equipamento, sem linha local; o ativo mostra a falha. Antes não havia essa checagem: o job tocava o equipamento e só falhava ao gravar o artefato |
+| Volume encheu entre a última medição e o início do job (03-T5b) | `insert_started` devolve `StorageFull` e o job fecha `failed storage_full` na mesma sessão. Antes o AGENT só registrava `local_state_unavailable` em log: o SERVER via o job `running` até o lease vencer (achado 2 da ACE34) |
+| Fim de um job **em execução** com o volume cheio (03-T5b) | `set_collected` usa a escrita crítica (reserva liberada, uma repetição); sem reserva e sem espaço, log `job_collected` com `kept=false` (nível erro) e `recover` fecha a linha como incerta. Detalhes em [03-T5b](../arquitetura/ond03/03-T5b-disco-cheio-job.md) |
 
 Nunca se descarta pendência para abrir espaço (DEC-025). A única remoção é a purga abaixo.
 
@@ -41,7 +44,7 @@ Valor fora da faixa recusa o arquivo (código 3, mensagem `storage.<campo>: moti
 
 ## Provas
 
-Executado no Windows: testes unitários e `tests/storage_guard.rs` com medidor injetado (`ManualSpaceMeter`); disco cheio por `PRAGMA max_page_count`. Executado no Linux (Podman, `tools/agent-linux-test.py` monta um tmpfs de 16 MiB em `TARANTULA_TEST_SMALL_VOLUME`): ENOSPC físico real (reserva liberada, escrita crítica concluída, escrita seguinte recusada, pendências intactas, retomada, reserva recriada, episódio registrado). No Windows esse teste só passa por injeção do medidor (não há volume pequeno automatizado).
+Executado no Windows: testes unitários e `tests/storage_guard.rs` com medidor injetado (`ManualSpaceMeter`); disco cheio por `PRAGMA max_page_count`. Executado no Linux (Podman, `tools/agent-linux-test.py` monta um tmpfs de 16 MiB em `TARANTULA_TEST_SMALL_VOLUME`): ENOSPC físico real (reserva liberada, escrita crítica concluída, escrita seguinte recusada, pendências intactas, retomada, reserva recriada, episódio registrado). No Windows esse teste só passa por injeção do medidor (não há volume pequeno automatizado). O job de coleta com o volume cheio (03-T5b) tem teste ponta a ponta com SERVER real e o estado do AGENT num tmpfs de 16 MiB (`jobs_e2e`, só no Linux com PostgreSQL descartável em loopback: `--network host`, `TARANTULA_TEST_SMALL_VOLUME`); `tools/agent-linux-test.py` usa `--network none` e por isso **não** roda esses testes (sem PostgreSQL eles se auto-ignoram).
 
 Não executado: volume pequeno real no Windows (VHD), Windows Server, cotas por organização (não há valor aprovado; a política atua por volume), desempenho da purga com milhões de linhas, `statvfs` em NFS/overlay com cotas.
 
@@ -57,7 +60,7 @@ Não executado: volume pequeno real no Windows (VHD), Windows Server, cotas por 
 ## Dívida registrada (não feita)
 
 - **M4 — cotas por organização**: aguardam valor de produto; hoje só limiares por volume.
-- Campos de armazenamento no heartbeat (`HeartbeatLoad`): mudança de protocolo (G1), decisão do Gerente.
+- Campos de armazenamento no heartbeat (`HeartbeatLoad`): mudança de protocolo (G1), decisão do Gerente. Com o 03-T5b o disco cheio vira job `failed storage_full` para quem pediu a coleta (exceto se nem a reserva basta para gravar o fim de um job já em execução: ver 03-T5b); um ativo só de coleta agendada continua sem sinal no SERVER.
 - `[storage]` ainda não consta de `agent-servico.md` (arquivo de outra trilha).
 
 ## Limites conhecidos

@@ -72,7 +72,7 @@ use crate::{
     },
     schedule,
     session::{AgentSyncError, CredentialReply},
-    spool::OrganizationStore,
+    spool::{OrganizationStore, SpoolError},
     vault::{
         CredentialMaterial, CredentialSource, CredentialUnavailable, TimeSource, Validity, judge,
     },
@@ -677,6 +677,8 @@ async fn jobs_with_artifacts(store: &OrganizationStore) -> Vec<LocalJob> {
     }
 }
 
+/// `Ok(true)`: the row was written; `Ok(false)`: a row of this job is still open. A full volume is
+/// `Err(SpoolError::StorageFull)`, which is not "cannot say": the job fails with `storage_full` (03-T5b).
 async fn insert_started(
     store: &OrganizationStore,
     job_id: &str,
@@ -684,7 +686,7 @@ async fn insert_started(
     attempt: u32,
     token: u64,
     kind: &str,
-) -> bool {
+) -> Result<bool, SpoolError> {
     // A row of a finished or stopped earlier hand-out is replaced; one still open is never.
     sqlx::query(
         "INSERT INTO agent_jobs (job_id,asset_id,attempt,fencing_token,state,started_at_unix,updated_at_unix,kind) VALUES (?1,?2,?3,?4,'started',?5,?5,?6) \
@@ -699,7 +701,8 @@ async fn insert_started(
     .bind(kind)
     .execute(store.pool())
     .await
-    .is_ok_and(|result| result.rows_affected() == 1)
+    .map(|result| result.rows_affected() == 1)
+    .map_err(SpoolError::from)
 }
 
 /// The row of an occurrence of a schedule that starts now (or that ended before it started: `state`
@@ -754,20 +757,30 @@ struct Collected {
     artifacts: [Option<[u8; 16]>; 3],
 }
 
-async fn set_collected(store: &OrganizationStore, job_id: &str, done: &Collected) {
-    let _ = sqlx::query(
-        "UPDATE agent_jobs SET state='collected',outcome=?2,code=?3,report=?4,raw_artifact=?5,normalized_artifact=?6,sanitized_artifact=?7,updated_at_unix=?8 WHERE job_id=?1 AND state='started'",
-    )
-    .bind(job_id)
-    .bind(done.outcome)
-    .bind(&done.code)
-    .bind(&done.report)
-    .bind(done.artifacts[0].map(|id| id.to_vec()))
-    .bind(done.artifacts[1].map(|id| id.to_vec()))
-    .bind(done.artifacts[2].map(|id| id.to_vec()))
-    .bind(unix_now())
-    .execute(store.pool())
-    .await;
+/// The end of a job that is running: its result or its failure. A full volume must not swallow it (03-T5b): the job
+/// holds the SERVER's lease, so, like a receipt, this write may use the reserve of the storage guard and is repeated
+/// once (DEC-025). `false`: not written even so; the job stays `started` and `recover` closes it.
+async fn set_collected(store: &OrganizationStore, job_id: &str, done: &Collected) -> bool {
+    store
+        .critical(|| async {
+            sqlx::query(
+                "UPDATE agent_jobs SET state='collected',outcome=?2,code=?3,report=?4,raw_artifact=?5,normalized_artifact=?6,sanitized_artifact=?7,updated_at_unix=?8 WHERE job_id=?1 AND state='started'",
+            )
+            .bind(job_id)
+            .bind(done.outcome)
+            .bind(&done.code)
+            .bind(&done.report)
+            .bind(done.artifacts[0].map(|id| id.to_vec()))
+            .bind(done.artifacts[1].map(|id| id.to_vec()))
+            .bind(done.artifacts[2].map(|id| id.to_vec()))
+            .bind(unix_now())
+            .execute(store.pool())
+            .await
+            .map(|_| ())
+            .map_err(SpoolError::from)
+        })
+        .await
+        .is_ok()
 }
 
 async fn set_reported(store: &OrganizationStore, job_id: &str) {
@@ -1208,20 +1221,34 @@ async fn execute(mut task: Task, stopped: Arc<AtomicBool>) {
             },
         },
     };
-    if stopped.load(Ordering::SeqCst) {
+    let kept = if stopped.load(Ordering::SeqCst) {
         // The SERVER took the lease back while we worked: the result is not ours to report.
         set_stopped(&task.store, &task.job_id).await;
+        true
     } else {
-        set_collected(&task.store, &task.job_id, &done).await;
+        set_collected(&task.store, &task.job_id, &done).await
+    };
+    if kept {
+        task.log.info(
+            "job_collected",
+            &[
+                ("organization", Field::Str(&task.organization)),
+                ("job", Field::Str(&task.job_id)),
+                ("outcome", Field::Str(done.outcome)),
+            ],
+        );
+    } else {
+        // A result the volume could not keep is an error, not news (03-T5b): the row stays `started` for `recover`.
+        task.log.error(
+            "job_collected",
+            &[
+                ("organization", Field::Str(&task.organization)),
+                ("job", Field::Str(&task.job_id)),
+                ("outcome", Field::Str(done.outcome)),
+                ("kept", Field::Bool(false)),
+            ],
+        );
     }
-    task.log.info(
-        "job_collected",
-        &[
-            ("organization", Field::Str(&task.organization)),
-            ("job", Field::Str(&task.job_id)),
-            ("outcome", Field::Str(done.outcome)),
-        ],
-    );
 }
 
 /// The result of a facts collection: the facts the model extracted, in a report of their own; nothing is
@@ -1306,7 +1333,7 @@ async fn store_result(
                     let _ = artifacts.discard_pending(&kept.local_id).await;
                 }
                 return failed(match error {
-                    ArtifactError::StorageFull | ArtifactError::StoragePaused => "storage_full",
+                    ArtifactError::StorageFull | ArtifactError::StoragePaused => STORAGE_FULL,
                     ArtifactError::TooLarge => "artifact_too_large",
                     _ => "artifact_store_failed",
                 });
@@ -1348,6 +1375,18 @@ enum Refusal {
     /// AGENT's own state, which a later session may fix).
     Wait(&'static str),
 }
+
+/// A volume the storage guard has paused (low space, full, unmeasurable: DEC-025) starts no new collection: the job
+/// is closed as failed with `storage_full` BEFORE the equipment is touched and without a local write (03-T5b). It
+/// never waits for a lease to lapse, which on a full volume is what "no conclusion" was.
+fn storage_refusal(store: &OrganizationStore) -> Option<Refusal> {
+    store
+        .storage_guard()
+        .filter(|guard| !guard.allows_new_work())
+        .map(|_| Refusal::Fail(STORAGE_FULL.to_owned()))
+}
+
+const STORAGE_FULL: &str = "storage_full";
 
 impl JobSync {
     pub fn new(config: JobConfig) -> Self {
@@ -1954,7 +1993,7 @@ impl JobSync {
                 .lock()
                 .is_ok_and(|running| running.contains_key(&job.job_id));
             if !alive {
-                set_collected(
+                let _ = set_collected(
                     &jobs.store,
                     &job.job_id,
                     &Collected {
@@ -2366,7 +2405,11 @@ impl JobSync {
             described("job_already_held");
             return Ok(());
         }
-        let prepared = self.prepare(jobs, &assignment, Some((out, input))).await?;
+        // A paused volume starts nothing new (03-T5b): the check comes first, before the vault or the SERVER is asked.
+        let prepared = match storage_refusal(&jobs.store) {
+            Some(refusal) => Err(refusal),
+            None => self.prepare(jobs, &assignment, Some((out, input))).await?,
+        };
         let task = match prepared {
             Ok(task) => task,
             Err(Refusal::Wait(why)) => {
@@ -2385,35 +2428,9 @@ impl JobSync {
                 );
                 // Not started, so the equipment was not touched: a certain failure, with a report so
                 // the asset shows it (a missing credential is the degradation `auth_failed`).
-                let report = failure_report_of(
-                    kind_of(&assignment.kind),
-                    &assignment.asset_id,
-                    &job_id,
-                    assignment.attempt,
-                    observed_now(&*self.inner.time),
-                    0,
-                    &code,
-                );
-                let verdict = job_call(
-                    out,
-                    input,
-                    organization,
-                    &job_id,
-                    token,
-                    agent_frame::Body::JobFinish(JobFinish {
-                        organization_id: organization.as_bytes().to_vec(),
-                        job_id: job_id.clone(),
-                        fencing_token: token,
-                        outcome: JobOutcome::Failed as i32,
-                        code: safe_code(&code),
-                        report,
-                    }),
-                )
-                .await?;
-                if !matches!(verdict, Verdict::Ok { .. }) {
-                    described("failure_not_accepted");
-                }
-                return Ok(());
+                return self
+                    .close_failed(organization, &assignment, &code, out, input)
+                    .await;
             }
         };
         // The start: only now the equipment may be touched. The authorization is judged ONE MORE time,
@@ -2470,7 +2487,7 @@ impl JobSync {
                 return Ok(());
             }
         };
-        if !insert_started(
+        match insert_started(
             &jobs.store,
             &job_id,
             &assignment.asset_id,
@@ -2480,10 +2497,21 @@ impl JobSync {
         )
         .await
         {
-            // The SERVER believes it runs but the AGENT cannot keep the row: it will not run it. The
-            // lease lapses and the job becomes uncertain (visible), never executed unrecorded.
-            described("local_state_unavailable");
-            return Ok(());
+            Ok(true) => {}
+            // The volume filled between the guard's last measure and now (03-T5b): the equipment was not touched, so
+            // the failure is certain and the SERVER is told now, not when the lease lapses.
+            Err(SpoolError::StorageFull) => {
+                described(STORAGE_FULL);
+                return self
+                    .close_failed(organization, &assignment, STORAGE_FULL, out, input)
+                    .await;
+            }
+            _ => {
+                // The SERVER believes it runs but the AGENT cannot keep the row: it will not run it. The
+                // lease lapses and the job becomes uncertain (visible), never executed unrecorded.
+                described("local_state_unavailable");
+                return Ok(());
+            }
         }
         let (deadline_tx, deadline_rx) =
             watch::channel(deadline(sent, lease_seconds, self.inner.margin));
@@ -2514,6 +2542,54 @@ impl JobSync {
                 running.remove(&job_id);
             }
         });
+        Ok(())
+    }
+
+    /// Says to the SERVER that a job of the collection kinds FAILED with `code`, with a report so the asset shows the
+    /// degradation. Only for what ended before the equipment was touched.
+    async fn close_failed(
+        &self,
+        organization: &str,
+        assignment: &crate::protocol::JobAssignment,
+        code: &str,
+        out: Out<'_>,
+        input: In<'_>,
+    ) -> Result<(), AgentSyncError> {
+        let report = failure_report_of(
+            kind_of(&assignment.kind),
+            &assignment.asset_id,
+            &assignment.job_id,
+            assignment.attempt,
+            observed_now(&*self.inner.time),
+            0,
+            code,
+        );
+        let verdict = job_call(
+            out,
+            input,
+            organization,
+            &assignment.job_id,
+            assignment.fencing_token,
+            agent_frame::Body::JobFinish(JobFinish {
+                organization_id: organization.as_bytes().to_vec(),
+                job_id: assignment.job_id.clone(),
+                fencing_token: assignment.fencing_token,
+                outcome: JobOutcome::Failed as i32,
+                code: safe_code(code),
+                report,
+            }),
+        )
+        .await?;
+        if !matches!(verdict, Verdict::Ok { .. }) {
+            self.inner.log.warn(
+                "job_not_started",
+                &[
+                    ("organization", Field::Str(organization)),
+                    ("job", Field::Str(&assignment.job_id)),
+                    ("reason", Field::Str("failure_not_accepted")),
+                ],
+            );
+        }
         Ok(())
     }
 
@@ -3081,6 +3157,168 @@ mod tests {
                 "referenced {referenced}"
             );
         }
+    }
+
+    // ---- 03-T5b: disk full ----------------------------------------------------------------
+
+    async fn store_with_guard(
+        root: &std::path::Path,
+        organization: &str,
+        guard: Option<Arc<crate::storage_guard::StorageGuard>>,
+    ) -> OrganizationStore {
+        let store = OrganizationStore::open(
+            root,
+            crate::spool::OrganizationId::new(organization.to_owned()).unwrap(),
+            Zeroizing::new([0x2c; 32]),
+        )
+        .await
+        .unwrap();
+        match guard {
+            Some(guard) => store.with_storage_guard(guard),
+            None => store,
+        }
+    }
+
+    fn guard_over(
+        dir: &std::path::Path,
+        meter: Arc<dyn crate::storage_guard::SpaceMeter>,
+    ) -> Arc<crate::storage_guard::StorageGuard> {
+        use crate::storage_guard::{MIB, StorageGuard, StoragePolicy};
+        Arc::new(StorageGuard::new(
+            StoragePolicy {
+                min_free_bytes: 4 * MIB,
+                critical_reserve_bytes: MIB,
+                ..StoragePolicy::default()
+            },
+            meter,
+            dir,
+            &dir.join("storage-reserve.bin"),
+            Logger::memory().0,
+        ))
+    }
+
+    /// A job handed to an AGENT whose volume the guard paused is refused BEFORE anything else (no vault, no SERVER,
+    /// no equipment) with `storage_full`; with room, or with no guard at all, nothing is refused.
+    #[tokio::test]
+    async fn a_paused_volume_refuses_the_job_with_storage_full_and_a_volume_with_room_does_not() {
+        use crate::storage_guard::{MIB, ManualSpaceMeter};
+        let volume = tempfile::tempdir().unwrap();
+        let meter = ManualSpaceMeter::new(100 * MIB, 50 * MIB);
+        let guard = guard_over(volume.path(), Arc::new(meter.clone()));
+        let guarded = store_with_guard(volume.path(), "org-fullvol-a", Some(guard.clone())).await;
+        // Control: with room, and with no guard, the job is not refused here.
+        assert!(storage_refusal(&guarded).is_none());
+        let unguarded = store_with_guard(volume.path(), "org-fullvol-b", None).await;
+        assert!(storage_refusal(&unguarded).is_none());
+        // The volume fills: the guard pauses, and the refusal is a failure with the code the SERVER shows.
+        meter.set_available(MIB);
+        guard.evaluate();
+        assert!(matches!(
+            storage_refusal(&guarded),
+            Some(Refusal::Fail(code)) if code == "storage_full"
+        ));
+    }
+
+    /// The start of a job on a database that cannot grow says so (`StorageFull`), which is what lets the job fail with
+    /// `storage_full`; it is not the "cannot say" that leaves the job open at the SERVER until the lease lapses.
+    #[tokio::test]
+    async fn the_start_of_a_job_on_a_full_database_is_storage_full_and_earlier_rows_stay() {
+        let volume = tempfile::tempdir().unwrap();
+        let store = store_with_guard(volume.path(), "org-fullvol-c", None).await;
+        assert!(matches!(
+            insert_started(&store, "job-0", "asset-1", 1, 5, "config.collect").await,
+            Ok(true)
+        ));
+        // Control: a job whose row is still open is never started twice (`Ok(false)`), which is not an error.
+        assert!(matches!(
+            insert_started(&store, "job-0", "asset-1", 1, 5, "config.collect").await,
+            Ok(false)
+        ));
+        store
+            .limit_pages_for_test(store.page_count_for_test().await)
+            .await;
+        let mut refused = None;
+        for index in 1..2_000 {
+            let outcome = insert_started(
+                &store,
+                &format!("job-{index}"),
+                "asset-1",
+                1,
+                5,
+                "config.collect",
+            )
+            .await;
+            if outcome.is_err() {
+                refused = Some(outcome);
+                break;
+            }
+        }
+        assert!(
+            matches!(refused, Some(Err(SpoolError::StorageFull))),
+            "{refused:?}"
+        );
+        assert!(
+            local_jobs(&store)
+                .await
+                .iter()
+                .any(|job| job.job_id == "job-0"),
+            "a row written before the volume filled is never lost"
+        );
+    }
+
+    /// Real ENOSPC (a small volume, Linux): the end of a job that is RUNNING is written with the reserve of the guard,
+    /// so a collection that fails with `storage_full` still leaves that failure in the local table to be reported; new
+    /// work (the start of another job) is refused with the reserve gone.
+    #[tokio::test]
+    async fn the_end_of_a_running_job_survives_a_physically_full_volume() {
+        use crate::storage_guard::{OsSpaceMeter, PauseCause, StorageState};
+        let Some(small) = std::env::var_os("TARANTULA_TEST_SMALL_VOLUME") else {
+            eprintln!("skipped: TARANTULA_TEST_SMALL_VOLUME not set");
+            return;
+        };
+        let work = tempfile::tempdir_in(small).unwrap();
+        let state = work.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        let guard = guard_over(&state, Arc::new(OsSpaceMeter));
+        let store = store_with_guard(&state, "org-fullvol-d", Some(guard.clone())).await;
+        for job in ["job-control", "job-full"] {
+            assert!(matches!(
+                insert_started(&store, job, "asset-1", 1, 5, "config.collect").await,
+                Ok(true)
+            ));
+        }
+        // Control: with room the end is written as it always was.
+        let failed = |report: Vec<u8>| Collected {
+            outcome: "failed",
+            code: Some("storage_full".to_owned()),
+            report: Some(report),
+            artifacts: [None; 3],
+        };
+        assert!(set_collected(&store, "job-control", &failed(vec![1; 100])).await);
+        // Another process fills the volume to the last byte.
+        let filler = work.path().join("filler.bin");
+        {
+            use std::io::Write;
+            let mut file = std::fs::File::create(&filler).unwrap();
+            let chunk = vec![0x5A_u8; 64 * 1024];
+            while file.write_all(&chunk).is_ok() && file.sync_all().is_ok() {}
+        }
+        // A report large enough to need new pages: without the reserve this write is the one that failed silently.
+        assert!(
+            set_collected(&store, "job-full", &failed(vec![0xC3; 600 * 1024])).await,
+            "the end of a running job uses the reserve"
+        );
+        let kept = local_jobs(&store)
+            .await
+            .into_iter()
+            .find(|job| job.job_id == "job-full")
+            .unwrap();
+        assert_eq!(
+            (kept.state.as_str(), kept.code.as_deref()),
+            ("collected", Some("storage_full"))
+        );
+        assert_eq!(guard.snapshot().state, StorageState::Paused);
+        assert_eq!(guard.snapshot().cause, Some(PauseCause::ReserveConsumed));
     }
 
     #[tokio::test(start_paused = true)]

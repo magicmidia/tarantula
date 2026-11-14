@@ -41,7 +41,9 @@ use tarantula_agent::{
     package::PackageVerifier,
     session::{AgentSyncClient, AgentSyncError, PackageSync, StoreSync},
     spool::{OrganizationId, OrganizationStore},
-    storage_guard::{MIB, ManualSpaceMeter, StorageGuard, StoragePolicy, StorageState},
+    storage_guard::{
+        MIB, ManualSpaceMeter, OsSpaceMeter, StorageGuard, StoragePolicy, StorageState,
+    },
     vault::{CredentialSource, ExpirationScope, LocalVault, OrganizationVaultPolicy, VaultMode},
 };
 use tarantula_device_model::{Published, parse_source};
@@ -270,6 +272,12 @@ fn test_dispatch() -> DispatchConfig {
 /// A SERVER (dispatching, delivering credentials, receiving artifacts), an organization with one
 /// bound AGENT enrolled through the real one-time grant, and a creator user for the fixtures.
 async fn world(dispatch: DispatchConfig) -> Option<World> {
+    world_in(dispatch, tempfile::tempdir().unwrap()).await
+}
+
+/// The same, with the directory where the AGENT keeps its stores and vaults chosen by the test (the physical disk-full
+/// tests put it on a small real volume).
+async fn world_in(dispatch: DispatchConfig, agent_root: tempfile::TempDir) -> Option<World> {
     let db = database().await?;
     let scratch = tempfile::tempdir().unwrap();
     let ca = common::TestCa::new();
@@ -330,7 +338,6 @@ async fn world(dispatch: DispatchConfig) -> Option<World> {
         .await
         .unwrap();
     let server = start_server(&db, scratch.path(), &paths, &dispatch).await;
-    let agent_root = tempfile::tempdir().unwrap();
     let world = World {
         db,
         ca_pem: ca.ca_pem(),
@@ -1724,21 +1731,19 @@ async fn a_full_disk_is_a_visible_failure_and_nothing_is_lost_or_pretended() {
     ));
     assert_ne!(guard.evaluate().state, StorageState::Normal);
     let agent = agent_with(&world, &[&world.org], Some(guard), 0, Logger::stderr()).await;
+    // 03-T5b: a paused volume starts nothing: the job is closed as failed in the same session, BEFORE the equipment is
+    // touched and with no local row (nothing to write on a volume that has no room).
     agent.sync(&world).await;
-    until("the collection to end", 20, || async {
-        agent
-            .local_job(0, &job)
-            .await
-            .is_some_and(|local| local.state == "collected")
-    })
-    .await;
-    let local = agent.local_job(0, &job).await.unwrap();
     assert_eq!(
-        (local.outcome.as_deref(), local.code.as_deref()),
-        (Some("failed"), Some("storage_full"))
+        job_failure(&world, &job).await,
+        ("failed".to_owned(), Some("storage_full".to_owned()))
     );
-    agent.sync(&world).await;
-    assert_eq!(job_state(&world, &job).await, "failed");
+    assert!(agent.local_job(0, &job).await.is_none());
+    assert_eq!(
+        device.connections.load(Ordering::SeqCst),
+        0,
+        "the device was never touched"
+    );
     let status: String =
         sqlx::query_scalar("SELECT observed_status FROM tarantula.assets WHERE id=$1")
             .bind(&asset)
@@ -1759,6 +1764,140 @@ async fn a_full_disk_is_a_visible_failure_and_nothing_is_lost_or_pretended() {
         0
     );
     world.shutdown().await;
+}
+
+// ---- 03-T5b: the volume 100% full (real ENOSPC on a small volume, Linux) -----------------------
+
+/// The small real volume of the physical tests (a 16 MiB tmpfs on Linux); `None` elsewhere, where they skip.
+fn small_volume() -> Option<std::path::PathBuf> {
+    match env::var_os("TARANTULA_TEST_SMALL_VOLUME") {
+        Some(path) => Some(std::path::PathBuf::from(path)),
+        None => {
+            assert!(
+                env::var("TARANTULA_TEST_REQUIRE_PLATFORM").as_deref() != Ok("1") || cfg!(windows),
+                "TARANTULA_TEST_REQUIRE_PLATFORM=1 but no small volume was provided"
+            );
+            eprintln!("skipped: TARANTULA_TEST_SMALL_VOLUME not set");
+            None
+        }
+    }
+}
+
+/// Fills the volume up to ENOSPC with a file and returns its path.
+fn fill_volume(dir: &std::path::Path) -> std::path::PathBuf {
+    use std::io::Write;
+    let filler = dir.join("filler.bin");
+    let mut file = std::fs::File::create(&filler).unwrap();
+    let chunk = vec![0x5A_u8; 64 * 1024];
+    while file.write_all(&chunk).is_ok() && file.sync_all().is_ok() {}
+    filler
+}
+
+/// A collection that ends, closed at the SERVER: the control of the physical tests (it also leaves the credential in
+/// the vault, so the later jobs need no write to get it).
+async fn collect_and_close(world: &World, agent: &Agent, asset: &str, model: &[u8; 32]) -> String {
+    let job = accept_job(world, &world.org, asset, model, 3600).await;
+    agent.sync(world).await;
+    until("the collection to end", 20, || async {
+        agent
+            .local_job(0, &job)
+            .await
+            .is_some_and(|local| local.state == "collected")
+    })
+    .await;
+    agent.sync(world).await;
+    assert_eq!(job_state(world, &job).await, "completed");
+    job
+}
+
+/// The job as the SERVER shows it and the code it failed with.
+async fn job_failure(world: &World, job: &str) -> (String, Option<String>) {
+    sqlx::query_as("SELECT state,failure_code FROM tarantula.jobs WHERE id=$1")
+        .bind(job)
+        .fetch_one(&world.db.migration)
+        .await
+        .unwrap()
+}
+
+/// A job handed to an AGENT whose volume is physically full ends `failed` with `storage_full` at the SERVER (never
+/// completed, never left open), nothing is discarded or invented, and once space returns the next job completes.
+/// `notice`: the guard measured the volume (the monitor ran); without it the guard still says `Normal` (the 10 s
+/// window in which the volume filled and nobody noticed yet).
+async fn a_full_volume_ends_the_job(notice: bool) {
+    let Some(small) = small_volume() else { return };
+    let Some(world) = world_in(test_dispatch(), tempfile::tempdir_in(&small).unwrap()).await else {
+        return;
+    };
+    let device = device(Behavior::Answer).await;
+    let (asset, model) = telnet_asset(&world, &world.org, device.port).await;
+    let state = world.agent_root.path().to_path_buf();
+    let guard = Arc::new(StorageGuard::new(
+        StoragePolicy {
+            min_free_bytes: 2 * MIB,
+            critical_reserve_bytes: MIB,
+            ..StoragePolicy::default()
+        },
+        Arc::new(OsSpaceMeter),
+        &state,
+        &state.join("storage-reserve.bin"),
+        Logger::stderr(),
+    ));
+    assert_eq!(guard.snapshot().state, StorageState::Normal);
+    let (log, shipped) = Logger::memory();
+    let agent = agent_with(&world, &[&world.org], Some(Arc::clone(&guard)), 0, log).await;
+    // Control: with space the collection completes and enters the history.
+    collect_and_close(&world, &agent, &asset, &model).await;
+    let versions = "SELECT count(*) FROM tarantula.config_versions WHERE asset_id=$1";
+    assert_eq!(count(&world, versions, &[&asset]).await, 1);
+
+    // The volume fills to the last byte (another process).
+    let filler_dir = tempfile::tempdir_in(&small).unwrap();
+    let filler = fill_volume(filler_dir.path());
+    if notice {
+        assert!(!guard.evaluate().state.eq(&StorageState::Normal));
+    }
+    let job = accept_job(&world, &world.org, &asset, &model, 3600).await;
+    let mut closed = false;
+    for _ in 0..4 {
+        let _ = agent.try_sync(&world).await;
+        if job_state(&world, &job).await != "running" && job_state(&world, &job).await != "accepted"
+        {
+            closed = true;
+            break;
+        }
+    }
+    let (state_at_server, code) = job_failure(&world, &job).await;
+    let log_text = String::from_utf8_lossy(&shipped.lock().unwrap()).into_owned();
+    assert!(
+        closed && state_at_server == "failed" && code.as_deref() == Some("storage_full"),
+        "state={state_at_server} code={code:?}
+AGENT log:
+{log_text}"
+    );
+    assert_eq!(
+        count(&world, versions, &[&asset]).await,
+        1,
+        "no version is born without space, and the earlier one stays"
+    );
+
+    // Space returns: the guard resumes and the next collection completes (nothing stuck).
+    std::fs::remove_file(&filler).unwrap();
+    guard.maintain().await;
+    assert_eq!(guard.snapshot().state, StorageState::Normal);
+    collect_and_close(&world, &agent, &asset, &model).await;
+    // (The configuration did not change: the collection completes as "unchanged" and no new version is born.)
+    assert_eq!(count(&world, versions, &[&asset]).await, 1);
+    world.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_volume_full_to_the_last_byte_fails_the_job_visibly_and_it_recovers() {
+    a_full_volume_ends_the_job(true).await;
+}
+
+#[tokio::test]
+async fn a_volume_that_filled_before_the_guard_noticed_fails_the_job_visibly_too() {
+    a_full_volume_ends_the_job(false).await;
 }
 
 #[tokio::test]
