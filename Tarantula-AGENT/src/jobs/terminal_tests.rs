@@ -337,7 +337,7 @@ async fn the_flow_is_held_while_a_session_lives_the_pass_repeats_and_a_running_j
 {
     let mut world = harness(Duration::from_millis(150)).await;
     // A collection in progress: its lease would lapse in 300 ms if nobody renewed it.
-    assert!(
+    assert!(matches!(
         insert_started(
             &world.jobs.store,
             "job-run",
@@ -346,8 +346,9 @@ async fn the_flow_is_held_while_a_session_lives_the_pass_repeats_and_a_running_j
             5,
             "config.collect"
         )
-        .await
-    );
+        .await,
+        Ok(true)
+    ));
     let (deadline_tx, deadline_rx) = watch::channel(Instant::now() + Duration::from_millis(300));
     let (cancel_tx, _cancel_rx) = watch::channel(false);
     world.agent.inner.running.lock().unwrap().insert(

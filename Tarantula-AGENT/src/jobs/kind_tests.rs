@@ -433,10 +433,22 @@ async fn the_local_table_keeps_a_neighbors_job_and_still_refuses_a_kind_it_does_
     let store = OrganizationStore::open(volume.path(), organization.clone(), key.clone())
         .await
         .unwrap();
-    assert!(insert_started(&store, "job-n", "asset-1", 1, 5, "neighbors.collect").await);
-    assert!(insert_started(&store, "job-f", "asset-1", 1, 6, "facts.collect").await);
+    assert!(matches!(
+        insert_started(&store, "job-n", "asset-1", 1, 5, "neighbors.collect").await,
+        Ok(true)
+    ));
+    assert!(matches!(
+        insert_started(&store, "job-f", "asset-1", 1, 6, "facts.collect").await,
+        Ok(true)
+    ));
     // Control: a kind outside the vocabulary is refused by the CHECK, whoever writes.
-    assert!(!insert_started(&store, "job-x", "asset-1", 1, 7, "x.novo").await);
+    assert!(
+        !matches!(
+            insert_started(&store, "job-x", "asset-1", 1, 7, "x.novo").await,
+            Ok(true)
+        ),
+        "a kind outside the vocabulary is never written"
+    );
     let kinds: Vec<(String, String)> = local_jobs(&store)
         .await
         .into_iter()
