@@ -105,6 +105,17 @@ impl Error for StoreError {
     }
 }
 
+/// Leitura exata de um arquivo final: arquivo curto (`UnexpectedEof`) e adulteracao/truncamento (`Integrity`); qualquer outra
+/// falha de E/S e do armazenamento (`Io`), nunca "conteudo corrompido".
+fn read_exact_or_integrity(reader: &mut impl Read, buffer: &mut [u8]) -> Result<(), StoreError> {
+    reader
+        .read_exact(buffer)
+        .map_err(|error| match error.kind() {
+            io::ErrorKind::UnexpectedEof => StoreError::Integrity,
+            _ => StoreError::Io(error),
+        })
+}
+
 impl From<io::Error> for StoreError {
     fn from(error: io::Error) -> Self {
         match error.kind() {
@@ -489,8 +500,7 @@ impl ArtifactBackend for LocalBackend {
     ) -> Result<Box<dyn BlockSource>, StoreError> {
         let mut file = File::open(self.final_path(organization_id, artifact_id))?;
         let mut header = [0_u8; HEADER_LEN as usize];
-        file.read_exact(&mut header)
-            .map_err(|_| StoreError::Integrity)?;
+        read_exact_or_integrity(&mut file, &mut header)?;
         if &header[..8] != MAGIC {
             return Err(StoreError::Integrity);
         }
@@ -866,9 +876,7 @@ impl BlockSource for LocalReader {
             return Ok(None);
         }
         let mut record = vec![0_u8; layout.record_len(self.next) as usize];
-        self.file
-            .read_exact(&mut record)
-            .map_err(|_| StoreError::Integrity)?;
+        read_exact_or_integrity(&mut self.file, &mut record)?;
         let block = self.sealer.open(self.next, &record)?;
         self.next += 1;
         Ok(Some(block))
@@ -1164,6 +1172,29 @@ mod windows_acl {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct Failing;
+
+    impl Read for Failing {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            Err(io::Error::other("disk error"))
+        }
+    }
+
+    #[test]
+    fn a_short_file_is_integrity_and_an_io_error_is_not() {
+        let mut buffer = [0_u8; 8];
+        // controle positivo: leitura completa
+        assert!(read_exact_or_integrity(&mut &[1_u8; 8][..], &mut buffer).is_ok());
+        assert!(matches!(
+            read_exact_or_integrity(&mut &[1_u8; 3][..], &mut buffer),
+            Err(StoreError::Integrity)
+        ));
+        assert!(matches!(
+            read_exact_or_integrity(&mut Failing, &mut buffer),
+            Err(StoreError::Io(_))
+        ));
+    }
 
     const MASTER: [u8; 32] = [7; 32];
     const ORG: &str = "org-a";

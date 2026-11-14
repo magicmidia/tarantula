@@ -1517,6 +1517,69 @@ async fn a_tampered_file_header_is_artifact_corrupt_not_a_database_outage() {
     assert_eq!(body["code"], "artifact_corrupt");
 }
 
+/// Arquivo removido com a linha ainda `committed`: falta de armazenamento, NAO adulteracao. O codigo nao pode ser
+/// `artifact_corrupt` (o operador procuraria o conteudo, nao o disco/volume); continua fechado (503, nenhum byte).
+#[tokio::test]
+async fn a_missing_file_with_a_committed_row_is_unavailable_not_artifact_corrupt() {
+    use axum::response::IntoResponse;
+    let Some(scene) = Scene::new().await else {
+        return;
+    };
+    let people = readers(&scene).await;
+    let org = scene.org.clone();
+    let agent = scene.agent.clone();
+    let content = data(2 * BLOCK as usize, 19);
+    let ticket = scene
+        .issue(&agent, &org, None, Representation::Sanitized, &content)
+        .await;
+    let stored = committed(
+        scene
+            .run(&agent, full_upload(&org, &ticket.token[..], &content))
+            .await,
+    );
+    assert_eq!(
+        read_all(&scene, &people.admin, false, &org, &stored.artifact_id)
+            .await
+            .unwrap()
+            .0,
+        content
+    );
+    let name = format!(
+        "{}.tab",
+        stored
+            .artifact_id
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+    let path = walk(&scene._root.path().join("artifacts/blobs"))
+        .into_iter()
+        .find(|p| p.file_name().unwrap().to_str() == Some(&name))
+        .unwrap();
+    std::fs::remove_file(path).unwrap();
+
+    let mut tx = scene.env.runtime_tx(&people.admin, false, &org).await;
+    let subject = Subject {
+        user_id: people.admin.id.clone(),
+        global: false,
+        service: None,
+    };
+    let artifact: [u8; 16] = stored.artifact_id.clone().try_into().unwrap();
+    let Err(problem) =
+        open_artifact(&mut tx, &*scene.backend, &subject, &org, &artifact, now()).await
+    else {
+        panic!("a missing file must not open");
+    };
+    let response = problem.into_response();
+    assert_eq!(response.status().as_u16(), 503);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_ne!(body["code"], "artifact_corrupt");
+    assert_eq!(body["code"], "database_unavailable");
+}
+
 fn walk(path: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut found = Vec::new();
     for entry in std::fs::read_dir(path).unwrap() {
