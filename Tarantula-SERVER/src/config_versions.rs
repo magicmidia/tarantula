@@ -184,6 +184,7 @@ struct VersionRow {
     normalized_sha256: Vec<u8>,
     sanitized_sha256: Vec<u8>,
     is_current: bool,
+    is_protected: bool,
 }
 
 impl VersionRow {
@@ -197,6 +198,7 @@ impl VersionRow {
             "created_at_unix_seconds": self.created_at,
             "previous_version_id": self.previous_version_id.as_deref().map(hex),
             "current": self.is_current,
+            "protected": self.is_protected,
             "device_model_sha256": hex(&self.device_model_sha256),
             "sanitized_sha256": hex(&self.sanitized_sha256),
         });
@@ -211,7 +213,7 @@ impl VersionRow {
     }
 }
 
-const VERSION_COLUMNS: &str = "v.id,v.asset_id,v.sequence_number,floor(extract(epoch FROM v.observed_at))::bigint AS observed_at,floor(extract(epoch FROM v.created_at))::bigint AS created_at,v.previous_version_id,v.device_model_sha256,v.raw_sha256,v.normalized_sha256,v.sanitized_sha256,COALESCE(s.current_version_id=v.id,false) AS is_current";
+const VERSION_COLUMNS: &str = "v.id,v.asset_id,v.sequence_number,floor(extract(epoch FROM v.observed_at))::bigint AS observed_at,floor(extract(epoch FROM v.created_at))::bigint AS created_at,v.previous_version_id,v.device_model_sha256,v.raw_sha256,v.normalized_sha256,v.sanitized_sha256,COALESCE(s.current_version_id=v.id,false) AS is_current,EXISTS(SELECT 1 FROM tarantula.config_version_protections p WHERE p.organization_id=v.organization_id AND p.version_id=v.id) AS is_protected";
 const VERSION_FROM: &str = "FROM tarantula.config_versions v LEFT JOIN tarantula.asset_configuration_state s ON s.organization_id=v.organization_id AND s.asset_id=v.asset_id";
 
 #[derive(Deserialize)]
@@ -369,13 +371,14 @@ async fn get_version(
         .await?;
     }
     finish(transaction, &identity, &token_hash).await?;
-    // The body changes with the reader (administrators see more) and with `current`: the tag says
-    // which body it is.
+    // The body changes with the reader (administrators see more), with `current` and with `protected`: the tag
+    // says which body it is.
     Ok((
         etag(&format!(
-            "{version_id}{}{}",
+            "{version_id}{}{}{}",
             if raw { "-a" } else { "" },
-            if row.is_current { "-c" } else { "" }
+            if row.is_current { "-c" } else { "" },
+            if row.is_protected { "-p" } else { "" }
         )),
         Json(row.json(raw)),
     ))

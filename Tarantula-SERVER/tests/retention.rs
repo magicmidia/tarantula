@@ -738,6 +738,47 @@ async fn a_protected_version_survives_the_policy_until_it_is_unprotected() {
         .await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["protected"], json!(true));
+    // 07-T16: the version says it is retained, to every member (a reader included), in the list and in the detail; the
+    // other versions say they are not; the tag of the detail follows the state.
+    let versions_uri = format!("{}/assets/{asset}/versions", lab.base_uri());
+    let retained = |page: &Value| -> Vec<(String, bool)> {
+        page["data"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|version| {
+                (
+                    version["id"].as_str().unwrap().to_owned(),
+                    version["protected"]
+                        .as_bool()
+                        .expect("`protected` is always present"),
+                )
+            })
+            .collect()
+    };
+    let (status, _, page) = lab
+        .call(Some(&lab.reader), "GET", &versions_uri, &[], Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{page}");
+    let shown = retained(&page);
+    assert_eq!(shown.len(), 3, "{page}");
+    for version in &versions {
+        assert_eq!(
+            shown
+                .iter()
+                .find(|(id, _)| *id == hex(&version.id))
+                .map(|(_, held)| *held),
+            Some(hex(&version.id) == hex(&versions[0].id)),
+            "only the protected version is retained"
+        );
+    }
+    let detail_uri = format!("{versions_uri}/{}", hex(&versions[0].id));
+    let (status, headers, detail) = lab
+        .call(Some(&lab.reader), "GET", &detail_uri, &[], Value::Null)
+        .await;
+    assert_eq!(status, StatusCode::OK, "{detail}");
+    assert_eq!(detail["protected"], json!(true));
+    let protected_tag = headers.get("etag").cloned();
     // A second PUT is the same state and writes no second audit event.
     let (status, ..) = lab
         .call(Some(&lab.admin), "PUT", &uri, &[], Value::Null)
@@ -751,6 +792,19 @@ async fn a_protected_version_survives_the_policy_until_it_is_unprotected() {
         .call(Some(&lab.admin), "DELETE", &uri, &[], Value::Null)
         .await;
     assert_eq!(status, StatusCode::NO_CONTENT);
+    let (_, headers, detail) = lab
+        .call(Some(&lab.reader), "GET", &detail_uri, &[], Value::Null)
+        .await;
+    assert_eq!(
+        detail["protected"],
+        json!(false),
+        "the protection was lifted: not retained any more"
+    );
+    assert_ne!(
+        headers.get("etag").cloned(),
+        protected_tag,
+        "the tag follows the body"
+    );
     assert_eq!(lab.run().await.versions, 1);
     assert!(!lab.exists(&versions[0]).await);
     let actions: Vec<String> = lab

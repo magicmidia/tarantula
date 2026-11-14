@@ -341,6 +341,30 @@ pub static GET_RECOVERY_MATERIAL_STATE: Operation = Operation {
     service_access: "denied",
 };
 
+pub static GET_RESTORE_HOLD: Operation = Operation {
+    id: "getRestoreHold",
+    method: "GET",
+    path: "/restore-hold",
+    idempotency_key: false,
+    if_match: false,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "denied",
+};
+
+pub static RELEASE_RESTORE_HOLD: Operation = Operation {
+    id: "releaseRestoreHold",
+    method: "POST",
+    path: "/restore-hold/release",
+    idempotency_key: true,
+    if_match: false,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "denied",
+};
+
 pub static LIST_ORGANIZATIONS: Operation = Operation {
     id: "listOrganizations",
     method: "GET",
@@ -3371,6 +3395,8 @@ pub static OPERATIONS: &[&Operation] = &[
     &GET_ORGANIZATION_PASSWORD_CHECK,
     &CHANGE_ORGANIZATION_PASSWORD_CHECK,
     &GET_RECOVERY_MATERIAL_STATE,
+    &GET_RESTORE_HOLD,
+    &RELEASE_RESTORE_HOLD,
     &LIST_ORGANIZATIONS,
     &CREATE_ORGANIZATION,
     &GET_ORGANIZATION,

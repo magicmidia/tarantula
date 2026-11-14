@@ -1052,6 +1052,62 @@ pub struct RecoveryMaterialState {
 }
 
 open_enum! {
+    /// OpenAPI `RestoreHoldStateState`; a value this client does not know is kept as `Other`.
+    RestoreHoldStateState {
+        Held = "held",
+        Live = "live",
+    }
+}
+
+/// OpenAPI `RestoreHoldSummary`: numbers only; the members after `last_audit_at` exist only in the summary recorded at a release.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct RestoreHoldSummary {
+    pub jobs: BTreeMap<String, i64>,
+    pub changes_to_cancel: i64,
+    pub outbox_pending: i64,
+    #[serde(default)]
+    pub last_receipt_at: Option<i64>,
+    #[serde(default)]
+    pub last_audit_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sessions_revoked: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tokens_revoked: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub write_authorizations_revoked: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub change_grants_revoked: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub terminal_grants_revoked: Option<i64>,
+}
+
+/// OpenAPI `RestoreHoldState`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct RestoreHoldState {
+    pub state: RestoreHoldStateState,
+    #[serde(default)]
+    pub backup_id: Option<String>,
+    #[serde(default)]
+    pub held_at_unix_seconds: Option<i64>,
+    #[serde(default)]
+    pub released_at_unix_seconds: Option<i64>,
+    #[serde(default)]
+    pub released_by: Option<String>,
+    pub restart_required: bool,
+    #[serde(default)]
+    pub summary: Option<RestoreHoldSummary>,
+}
+
+/// OpenAPI `RestoreHoldRelease`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct RestoreHoldRelease {
+    /// The word `LIBERAR` (the console asks for it too): the explicit confirmation of an irreversible act.
+    pub confirmation: String,
+    pub note: String,
+    pub totp_code: String,
+}
+
+open_enum! {
     /// OpenAPI `InstanceSettingsPatchLocale`; a value this client does not know is kept as `Other`.
     InstanceSettingsPatchLocale {
         PtBR = "pt-BR",
@@ -1804,6 +1860,8 @@ pub struct ConfigVersion {
     #[serde(default)]
     pub previous_version_id: Option<String>,
     pub current: bool,
+    #[serde(default)]
+    pub protected: bool,
     pub device_model_sha256: String,
     pub sanitized_sha256: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]

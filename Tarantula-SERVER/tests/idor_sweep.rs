@@ -207,6 +207,8 @@ fn global_table() -> BTreeMap<(&'static str, &'static str), Global> {
         (("GET", "/password-check"), InstallationAdmin),
         (("PATCH", "/password-check"), InstallationAdmin),
         (("GET", "/recovery-material"), InstallationAdmin),
+        (("GET", "/restore-hold"), InstallationAdmin),
+        (("POST", "/restore-hold/release"), InstallationAdmin),
         (("POST", "/organizations"), InstallationAdmin),
         (("GET", "/audit-events"), InstallationAdmin),
         (("GET", "/notification-destinations"), InstallationAdmin),

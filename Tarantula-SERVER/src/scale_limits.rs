@@ -28,19 +28,21 @@ pub const ENROLL_MAX_CONNECTIONS: &str = "TARANTULA_ENROLL_MAX_CONNECTIONS";
 /// Conexões simultâneas por endereço de origem no listener de inscrição (padrão 8).
 pub const ENROLL_MAX_CONNECTIONS_PER_ADDRESS: &str = "TARANTULA_ENROLL_MAX_CONNECTIONS_PER_ADDRESS";
 
-/// Padrão e faixa (inclusive) de cada variável. Os tetos: `max_connections` do PostgreSQL vai até 262 143; prazo do
-/// pool acima de 30 s nunca devolveria erro útil a um AGENT (a sessão do AGENT corta em 30 s); contadores de inscrição e de
-/// conexão acima de 1 000 000 por janela/listener passam do que um processo sustenta (descritores); a tabela de origens
-/// acima de 10 000 000 passa de ~0,5 GiB.
+/// Padrão e faixa (inclusive) de cada variável. Os tetos são PROTEÇÃO escolhida (07-T16), não capacidade medida nem
+/// limite de produto (DEC-015): `max_connections` do PostgreSQL vai até 262 143; prazo do pool acima de 30 s nunca
+/// devolveria erro útil a um AGENT (a sessão do AGENT corta em 30 s); inscrições por janela acima de 100 000 e conexões
+/// de inscrição acima de 65 535 (uma conexão por porta de origem; também o limite de descritores de um processo comum)
+/// passam do que a porta sem mTLS deve admitir; a tabela de origens acima de 1 000 000 passa de ~50 MiB. Os limites por
+/// origem seguem os tetos dos totais (ficam sempre ≤ total, ver `from_lookup`). A janela mínima é 1 s.
 const RANGES: [(&str, u64, u64); 8] = [
     (DB_POOL_MAX, 1, 262_143),
     (DB_ACQUIRE_TIMEOUT, 1, 30),
-    (ENROLL_RATE_GLOBAL, 1, 1_000_000),
-    (ENROLL_RATE_PER_ADDRESS, 1, 1_000_000),
+    (ENROLL_RATE_GLOBAL, 1, 100_000),
+    (ENROLL_RATE_PER_ADDRESS, 1, 100_000),
     (ENROLL_RATE_WINDOW, 1, 86_400),
-    (ENROLL_MAX_TRACKED, 1, 10_000_000),
-    (ENROLL_MAX_CONNECTIONS, 1, 1_000_000),
-    (ENROLL_MAX_CONNECTIONS_PER_ADDRESS, 1, 1_000_000),
+    (ENROLL_MAX_TRACKED, 1, 1_000_000),
+    (ENROLL_MAX_CONNECTIONS, 1, 65_535),
+    (ENROLL_MAX_CONNECTIONS_PER_ADDRESS, 1, 65_535),
 ];
 
 /// Padrão do pool de runtime de `serve` (era o literal de `main.rs`).
@@ -160,8 +162,8 @@ impl ScaleLimits {
             limits.enroll_connections.per_address =
                 usize::try_from(value).unwrap_or(limits.enroll_connections.per_address);
         }
-        // Um limite por origem acima do total nunca seria atingido: configuração incoerente, recusada. Não há outro teto de taxa ou
-        // de conexões além de `RANGES` e desta coerência (decisão de produto pendente).
+        // Um limite por origem acima do total nunca seria atingido: configuração incoerente, recusada. Os tetos de `RANGES`
+        // protegem a porta; não são capacidade (DEC-015).
         let incoherent = |variable, exceeds| LimitError {
             variable,
             min: 0,
@@ -292,6 +294,42 @@ mod tests {
                 assert!(with(&vars).is_ok(), "{name}={value}");
             }
         }
+    }
+
+    #[test]
+    fn the_protection_ceilings_are_the_documented_ones_and_one_above_is_refused() {
+        // Valores literais de propósito (07-T16): mexer num teto sem mexer na documentação quebra aqui.
+        for (name, ceiling, partner) in [
+            (ENROLL_RATE_GLOBAL, 100_000_u64, None),
+            (ENROLL_MAX_CONNECTIONS, 65_535, None),
+            (ENROLL_MAX_TRACKED, 1_000_000, None),
+            (
+                ENROLL_RATE_PER_ADDRESS,
+                100_000,
+                Some((ENROLL_RATE_GLOBAL, "100000")),
+            ),
+            (
+                ENROLL_MAX_CONNECTIONS_PER_ADDRESS,
+                65_535,
+                Some((ENROLL_MAX_CONNECTIONS, "65535")),
+            ),
+        ] {
+            let at = ceiling.to_string();
+            let mut ok = vec![(name, at.as_str())];
+            ok.extend(partner);
+            assert!(with(&ok).is_ok(), "{name}={ceiling}");
+            let above = (ceiling + 1).to_string();
+            let mut bad = vec![(name, above.as_str())];
+            bad.extend(partner);
+            let error = with(&bad).unwrap_err();
+            assert_eq!(error.variable, name, "{name}={}", ceiling + 1);
+            assert_eq!(error.max, ceiling);
+        }
+        // A janela mínima é de 1 s: zero é recusado, 1 passa.
+        assert!(with(&[(ENROLL_RATE_WINDOW, "1")]).is_ok());
+        assert_eq!(with(&[(ENROLL_RATE_WINDOW, "0")]).unwrap_err().min, 1);
+        // Os tetos de proteção também valem sem o parceiro: o antigo 1 000 000 de taxa já não passa.
+        assert!(with(&[(ENROLL_RATE_GLOBAL, "1000000")]).is_err());
     }
 
     #[test]

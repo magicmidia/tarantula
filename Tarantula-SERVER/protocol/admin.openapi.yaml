@@ -879,6 +879,79 @@ paths:
         '401': { $ref: '#/components/responses/Problem' }
         '403': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
+  /restore-hold:
+    get:
+      operationId: getRestoreHold
+      x-service-access: denied
+      summary: Read the restore fence of this database and what releasing it would meet (global administrator only)
+      description: >-
+        07-T5/07-T16, DEC-062. A database restored from a backup package is `held`: the SERVER started on it serves this API and
+        nothing else (no AGENT channel, no broker, no notifications, schedules, changes worker or job supervisor) until a global
+        administrator releases it. `state` is `held` or `live` (a database that was never restored is `live`; an empty fence
+        table reads `held`, fail closed). While `held`, `summary` is what a release would meet now, numbers only: `jobs` by
+        state, `changes_to_cancel` (changes that could still be handed to an AGENT; while it is above zero the release is
+        refused), `outbox_pending`, and the instants of the last AGENT receipt and the last audit event that is not about the
+        restore. Once `live`, it is the summary recorded at the release (with what the restore revoked when the fence table had
+        been emptied), or null on a database that was never restored. `restart_required` is true when the database is `live`
+        but THIS process still runs as it was started, on the held one: the release never turns the AGENT channel on, restart
+        the SERVER. The fence has no revision, so there is no `ETag`; the release is guarded by the state, a fresh TOTP code and
+        its own idempotency key. Creating and restoring backups are not on the API: they need the privileged database
+        credentials and `pg_dump`/`pg_restore` of the SERVER host (`tarantula-server backup ...`). Not audited, like every
+        read of installation-level data (DEC-105). A service token and every organization role answer 403.
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: The state of the fence.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RestoreHoldState' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /restore-hold/release:
+    post:
+      operationId: releaseRestoreHold
+      x-service-access: denied
+      summary: Release the restore fence after reconciling the restored database (global administrator only)
+      description: >-
+        07-T5/07-T16, DEC-062. IRREVERSIBLE: a `live` fence is final (a database is held again only by being restored again). It
+        calls the same database routine as `tarantula-server backup reconcile`: one transaction that consumes the person's TOTP
+        step, refuses while a change could still be handed to an AGENT, records the summary and writes the audit event
+        `restore.reconciled` (actor, note and summary), and touches no job or change. It does NOT turn the AGENT channel on: the
+        answer carries `restart_required: true` while this process still runs as it was started; restart the SERVER. Before
+        releasing, check what the restore cannot revoke (the checklist of `docs/operacao/backup-restauracao.md`: users and
+        organizations suspended after the backup, revoked memberships and roles, changed passwords and TOTP, revoked AGENT
+        certificates and enrollment invitations come back as the backup had them).
+        The body confirms explicitly: `confirmation` must be the word `LIBERAR` (the console asks for it too), `note` is the
+        audit note (1 to 500 characters, no control characters) and `totp_code` is a fresh code of the person (a code already used
+        is refused; a wrong one counts in the login throttle and is audited as `restore.reconcile_denied`). Retrying with the same
+        Idempotency-Key and the same `note` replays the stored answer (the code is not part of the fingerprint, so the retry may carry
+        the next one); the key reused with another note answers 409 `idempotency_conflict`. `409 restore_not_held`: the database is
+        not held (not restored, or released already). `409 restore_changes_pending` (with the member `changes_to_cancel`): cancel those
+        changes through the API, which stays up while held, and repeat; no code is spent. `403 reauthentication_failed`: wrong or used code.
+        `429 authentication_throttled`: too many wrong codes. While the maintenance mode is on this write answers 503 like every other
+        (switch it off first, `PATCH /maintenance`).
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RestoreHoldRelease' }
+      responses:
+        '200':
+          description: The fence is `live` (or the stored answer of the same request).
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/RestoreHoldState' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '429': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
   /organizations:
     get:
       operationId: listOrganizations
@@ -9735,6 +9808,40 @@ components:
         enabled: { type: boolean }
         retry_after_seconds: { type: integer, minimum: 5, maximum: 86400 }
         min_agent_protocol_minor: { type: integer, minimum: 0, maximum: 255, description: 'At most `server_protocol_minor`; otherwise 400 `above_server_protocol`.' }
+    RestoreHoldState:
+      type: object
+      required: [state, backup_id, held_at_unix_seconds, released_at_unix_seconds, released_by, restart_required, summary]
+      properties:
+        state: { type: string, enum: [held, live] }
+        backup_id: { type: [string, 'null'], pattern: '^[0-9a-f]{32}$', description: 'The package this database was restored from; null on a database that was never restored.' }
+        held_at_unix_seconds: { type: [integer, 'null'] }
+        released_at_unix_seconds: { type: [integer, 'null'] }
+        released_by: { type: [string, 'null'], description: 'The global administrator who released it (a user id).' }
+        restart_required: { type: boolean, description: 'The database is `live` but this process still runs as it was started, held: restart the SERVER.' }
+        summary: { oneOf: [{ $ref: '#/components/schemas/RestoreHoldSummary' }, { type: 'null' }] }
+    RestoreHoldSummary:
+      type: object
+      description: Numbers only. The members after `last_audit_at` exist only in the summary recorded at a release.
+      required: [jobs, changes_to_cancel, outbox_pending, last_receipt_at, last_audit_at]
+      properties:
+        jobs: { type: object, additionalProperties: { type: integer, minimum: 0 }, description: 'Jobs by state.' }
+        changes_to_cancel: { type: integer, minimum: 0, description: 'Changes the worker could still hand to an AGENT; above zero blocks the release.' }
+        outbox_pending: { type: integer, minimum: 0 }
+        last_receipt_at: { type: [integer, 'null'], description: 'Unix seconds of the last AGENT event receipt.' }
+        last_audit_at: { type: [integer, 'null'], description: 'Unix seconds of the last audit event that is not about the restore.' }
+        sessions_revoked: { type: integer, minimum: 0 }
+        service_tokens_revoked: { type: integer, minimum: 0 }
+        write_authorizations_revoked: { type: integer, minimum: 0 }
+        change_grants_revoked: { type: integer, minimum: 0 }
+        terminal_grants_revoked: { type: integer, minimum: 0 }
+    RestoreHoldRelease:
+      type: object
+      additionalProperties: false
+      required: [confirmation, note, totp_code]
+      properties:
+        confirmation: { type: string, enum: [LIBERAR], description: 'The word the console asks for: the explicit confirmation of an irreversible act.' }
+        note: { type: string, minLength: 1, maxLength: 500, description: 'For the audit trail; trimmed, no control characters.' }
+        totp_code: { type: string, pattern: '^[0-9]{6}$', description: 'A fresh code of the person; it is consumed by the release.' }
     GrantCapability:
       type: string
       enum: [asset.delete, collection.run, discovery.run, terminal.open, change.apply]
@@ -10202,7 +10309,7 @@ components:
         next_cursor: { type: [string, 'null'] }
     ConfigVersion:
       type: object
-      required: [id, asset_id, sequence_number, observed_at_unix_seconds, created_at_unix_seconds, previous_version_id, current, device_model_sha256, sanitized_sha256]
+      required: [id, asset_id, sequence_number, observed_at_unix_seconds, created_at_unix_seconds, previous_version_id, current, protected, device_model_sha256, sanitized_sha256]
       properties:
         id: { type: string, pattern: '^[0-9a-f]{32}$' }
         asset_id: { type: string }
@@ -10211,6 +10318,7 @@ components:
         created_at_unix_seconds: { type: integer, description: 'Central confirmation instant (the age of a version counts from here, DEC-027).' }
         previous_version_id: { type: [string, 'null'], description: 'The version in force at the observed instant when this one was recorded; null for the first.' }
         current: { type: boolean }
+        protected: { type: boolean, description: 'RETAINED: an administrator protected this version from the retention (`PUT .../protection`, DEC-027), so no policy removes it until the protection is lifted. A version that is only referenced by a feature (diff, restore, running job, Git export) is not marked: that hold is temporary and belongs to its holder.' }
         device_model_sha256: { type: string, pattern: '^[0-9a-f]{64}$', description: 'The published model that produced the collection (GET /models/{modelSha256}).' }
         sanitized_sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
         raw_sha256: { type: string, pattern: '^[0-9a-f]{64}$', description: 'Administrators only (artifact.read_raw).' }

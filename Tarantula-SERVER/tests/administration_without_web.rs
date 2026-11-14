@@ -658,6 +658,10 @@ const NOT_SAMPLED: &[(&str, &str)] = &[
         "global singleton, proven by tests/instance_settings.rs",
     ),
     (
+        "restore-hold",
+        "global singleton, installation-level and irreversible (a release needs a held database, a fresh TOTP code and the typed word; it would also revoke the sessions of this suite): proven by tests/restore_hold_api.rs",
+    ),
+    (
         "maintenance",
         "global singleton whose switch closes every write of the router of the process (it would stop the rest of this suite): proven by tests/maintenance.rs",
     ),

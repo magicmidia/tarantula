@@ -316,6 +316,7 @@ pub fn router(state: AppState) -> Router {
         .nest("/api/v1", crate::problem_reports_api::routes())
         .nest("/api/v1", crate::policy_simulation_api::routes())
         .nest("/api/v1", crate::recovery_material::routes())
+        .nest("/api/v1", crate::restore_hold_api::routes())
         .nest("/api/v1", crate::retention::routes())
         .nest("/api/v1", crate::git_export::routes())
         .nest("/api/v1", crate::roles::routes())

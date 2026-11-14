@@ -317,6 +317,47 @@ impl GrantCapability {
     }
 }
 
+catalog! {
+/// What belongs to the INSTALLATION and to no organization (07-T16): there is no organization to name, so these are not
+/// in `Capability` (whose rows are the roles of an organization, `GET /roles` and the matrix). Not operations on
+/// equipment, so no grant (DEC-126 #4 is about operating equipment).
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum InstallationCapability, name {
+    /// Reading the restore fence and what a release would meet (07-T5).
+    RestoreHoldRead => "restore_hold.read",
+    /// Releasing the restore fence of a restored database (07-T5, DEC-062): the global administrator's act, with a
+    /// TOTP code of the person and a typed confirmation; irreversible (a `live` fence is final).
+    RestoreHoldRelease => "restore_hold.release",
+}
+}
+
+/// The table of the installation capabilities, spelled out per capability (a new one does not compile without a
+/// decision). Only a global administrator, through a PERSON's session: a service token (06-T2) never reaches the
+/// installation, whoever owns it, and the organization roles have no row here at all.
+pub fn installation_rule(
+    global: bool,
+    service_token: bool,
+    capability: InstallationCapability,
+) -> bool {
+    match capability {
+        InstallationCapability::RestoreHoldRead | InstallationCapability::RestoreHoldRelease => {
+            global && !service_token
+        }
+    }
+}
+
+/// `403` unless `installation_rule` allows. Call it AFTER `authenticate` (`401` comes first) and before reading a body.
+pub fn require_installation(
+    subject: &Subject,
+    capability: InstallationCapability,
+) -> Result<(), Problem> {
+    if installation_rule(subject.global, subject.service.is_some(), capability) {
+        Ok(())
+    } else {
+        Err(Problem::forbidden())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum RoleRule {
     Allowed,
@@ -856,6 +897,39 @@ mod tests {
         assert_eq!(kinds.len(), GrantCapability::ALL.len());
         for grant in GrantCapability::ALL {
             assert_eq!(GrantCapability::parse(grant.as_str()), Some(*grant));
+        }
+    }
+
+    /// 07-T16: the installation capabilities belong to the global administrator's own session and to nobody else. A
+    /// service token never does, even when its owner is global (`global` is false for it; the second column is the
+    /// belt to that braces), and a person who is not global does not.
+    #[test]
+    fn an_installation_capability_is_for_a_global_person_only() {
+        let names: HashSet<_> = InstallationCapability::ALL
+            .iter()
+            .map(|c| c.name())
+            .collect();
+        assert_eq!(names.len(), InstallationCapability::ALL.len());
+        for (index, capability) in InstallationCapability::ALL.iter().enumerate() {
+            assert_eq!(*capability as usize, index, "{capability:?}");
+            assert!(
+                installation_rule(true, false, *capability),
+                "{capability:?}"
+            );
+            assert!(
+                !installation_rule(true, true, *capability),
+                "{capability:?}"
+            );
+            assert!(
+                !installation_rule(false, false, *capability),
+                "{capability:?}"
+            );
+            assert!(
+                !installation_rule(false, true, *capability),
+                "{capability:?}"
+            );
+            // An installation capability is not an organization one: none shares a name with `GET /roles`.
+            assert!(Capability::from_name(capability.name()).is_none());
         }
     }
 

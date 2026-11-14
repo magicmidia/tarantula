@@ -133,6 +133,8 @@ Gerado de `protocol/admin.openapi.yaml` em 11/11/2026 (script ad hoc do autor do
 | `getOrganizationPasswordCheck` | GET `/o/{o}/password-check` | `tarantula organizations password-check get` | `settings.organizations:view` | R |  |
 | `changeOrganizationPasswordCheck` | PATCH `/o/{o}/password-check` | `tarantula organizations password-check set` | `settings.organizations:form` | R |  |
 | `getRecoveryMaterialState` | GET `/recovery-material` | `tarantula recovery-material status` | `settings.security:view` | D |  |
+| `getRestoreHold` | GET `/restore-hold` | `tarantula restore-hold get` | `settings.general:view` | D |  |
+| `releaseRestoreHold` | POST `/restore-hold/release` | `tarantula restore-hold release` | `settings.general:form` | D |  |
 | `listOrganizations` | GET `/organizations` | `tarantula organizations list` | `settings.organizations:list` | D |  |
 | `createOrganization` | POST `/organizations` | `tarantula organizations create` | `settings.organizations:form` | D |  |
 | `getOrganization` | GET `/o/{o}` | `tarantula organizations get` | `settings.organizations:view` | R |  |
@@ -384,7 +386,7 @@ Gerado de `protocol/admin.openapi.yaml` em 11/11/2026 (script ad hoc do autor do
 | `renewAutomationAuthorization` | PUT `/o/{o}/automation-authorizations/{authorizationId}` | `tarantula automation-authorizations renew` | `compliance.settings:form` | D |  |
 | `revokeAutomationAuthorization` | DELETE `/o/{o}/automation-authorizations/{authorizationId}` | `tarantula automation-authorizations revoke` | `compliance.settings:confirm` | D |  |
 
-Gerado por `tools/check_parity.py --tabela`: **278** operações, **277** com comando da CLI, **272** com tela da TUI, **7** isenções, **0** pendentes.
+Gerado por `tools/check_parity.py --tabela`: **280** operações, **279** com comando da CLI, **274** com tela da TUI, **7** isenções, **0** pendentes.
 <!-- parity:end -->
 
 Contagem (do mesmo script, 11/11/2026): **214** operações atuais com comando CLI (**214/214**); **211** com tela TUI e **3** isenções (`E-TUI-1`); 168 `R`, 46 `D`. Com a T2: **224** operações, **10** novas com comando e tela. O Gerente confere o total contra o lint do OpenAPI e a saída de `check_parity.py`, nunca contra este número.

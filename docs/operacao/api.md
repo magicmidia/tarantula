@@ -28,7 +28,7 @@ Regra da v1 declarada no próprio OpenAPI: o documento cobre o que o código já
 Colunas: **Autorização de acesso** vem de `security` e `x-service-access`; **Capacidade** é a que o portão de conta de serviço exige, não a decisão final por papel (o papel e o grant são decididos no handler; a matriz de papéis está em `docs/arquitetura/CONTRATO-OND-01.md` e é testada em `Tarantula-SERVER/tests/authorization_matrix.rs`). O WebSocket do terminal (`GET /terminal/ws`) aparece como operação do contrato, **mas a camada real de WebSocket está desligada**: veja [operacao.md](operacao.md#terminal-remoto).
 
 <!-- gerado:api:inicio -->
-**278 operações** em 60 grupos, lidas de `Tarantula-SERVER/protocol/admin.openapi.yaml` (caminhos relativos a `/api/v1`). Capacidade = a que o portão de conta de serviço exige (`Tarantula-SERVER/src/service_routes.rs`); `—` = fechada a token ou sem escopo de capacidade; `n/d` = a rota não está na tabela do portão.
+**280 operações** em 61 grupos, lidas de `Tarantula-SERVER/protocol/admin.openapi.yaml` (caminhos relativos a `/api/v1`). Capacidade = a que o portão de conta de serviço exige (`Tarantula-SERVER/src/service_routes.rs`); `—` = fechada a token ou sem escopo de capacidade; `n/d` = a rota não está na tabela do portão.
 
 #### Grupo `agent-enrollment-grants` (3)
 
@@ -433,6 +433,13 @@ Colunas: **Autorização de acesso** vem de `security` e `x-service-access`; **C
 | Método | Caminho | operationId | Autorização de acesso | Capacidade | CLI |
 |---|---|---|---|---|---|
 | GET | `/recovery-material` | `getRecoveryMaterialState` | só sessão (token de serviço recusado) | — | `tarantula recovery-material status` |
+
+#### Grupo `restore-hold` (2)
+
+| Método | Caminho | operationId | Autorização de acesso | Capacidade | CLI |
+|---|---|---|---|---|---|
+| GET | `/restore-hold` | `getRestoreHold` | só sessão (token de serviço recusado) | — | `tarantula restore-hold get` |
+| POST | `/restore-hold/release` | `releaseRestoreHold` | só sessão (token de serviço recusado) | — | `tarantula restore-hold release` |
 
 #### Grupo `retention` (3)
 
