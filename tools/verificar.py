@@ -163,6 +163,8 @@ SERVER_MODULE_SUITES = {
     "problem_reports_api": ["problem_reports", "authorization_matrix"],
     "schedules_server": ["schedules_server", "change_windows", "schedules"],
     "search_api": ["search_api", "service_access_contract", "authorization_matrix"],
+    "automation": ["automation", "administration_without_web", "migrations_checksums", "migration_routine_regression"],
+    "automation_api": ["automation", "administration_without_web", "service_access_contract", "authorization_matrix"],
     "backup": ["backup", "recovery_material", "migrations_checksums"],
     "maintenance": ["maintenance", "maintenance_console", "maintenance_enroll", "maintenance_gate", "maintenance_plan", "service_access_contract"],
     "metrics": ["metrics"],

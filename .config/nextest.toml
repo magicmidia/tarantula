@@ -24,7 +24,7 @@ binary(=dispatch) | binary(=outbox) | binary(=diff_api) | binary(=recovery_mater
 | binary(=organization_rename) | binary(=roles) | binary(=search_api) | binary(=sessions_api) | binary(=users_profile)
 | binary(=service_accounts) | binary(=terminal) | binary(=terminal_package) | binary(=terminal_recording)
 | binary(=terminal_relay) | binary(=terminal_ws) | binary(=terminal_ws_e2e) | binary(=terminal_boot)
-| binary(=idor_sweep) | binary(=terminal_open_e2e) | binary(=query_plans)
+| binary(=idor_sweep) | binary(=terminal_open_e2e) | binary(=query_plans) | binary(=organization_capabilities)
 '''
 test-group = "db-serial"
 
