@@ -7,7 +7,7 @@ import SettingsLayout from '../../Components/SettingsLayout.vue';
 import StatusPill from '../../Components/StatusPill.vue';
 import { when } from '../../lib/configView';
 import { forgetIdempotencyKey, idempotencyKey } from '../../lib/idempotency';
-import { jobCount, releaseReady, REVOKED_LABELS, type HoldState, type MaintenanceState, type Panel } from '../../lib/maintenance';
+import { jobCount, noteHasControl, releaseReady, REVOKED_LABELS, type HoldState, type MaintenanceState, type Panel } from '../../lib/maintenance';
 
 // Configurações > Manutenção (07-T17, DEC-138). Só mostra e envia: quem decide (administrador global, TOTP, mudança pendente) é o SERVER.
 // Criar e restaurar pacotes de backup não existem na API; aqui há só a orientação, sem botão que finja fazê-los.
@@ -27,6 +27,7 @@ const refresh = () => router.reload({ only: ['maintenance', 'hold', 'success'] }
 const open = ref(false);
 const form = useForm({ confirmation: '', note: '', totp_code: '', idempotency_key: '' });
 const errors = computed(() => form.errors as Record<string, string>);
+const noteError = computed(() => (noteHasControl(form.note) ? 'A observação é de uma linha só, sem quebras de linha nem caracteres de controle.' : errors.value.note));
 const ready = computed(() => releaseReady(form.confirmation, form.note, form.totp_code) && pending.value === 0 && !form.processing);
 
 function openDialog() { form.reset(); form.clearErrors(); open.value = true; }
@@ -80,7 +81,7 @@ async function submit() {
             <div><dt>Revisão</dt><dd class="mono">{{ maintenance.data.revision }}</dd></div>
           </dl>
           <p class="field-hint">Atualizado em {{ when(maintenance.data.updated_at_unix_seconds) }}<template v-if="maintenance.data.updated_by"> por <span class="mono">{{ maintenance.data.updated_by }}</span></template>.
-            Esta tela só mostra o estado: para ligar, desligar ou mudar os valores use a CLI (<span class="mono">tarantula maintenance set --if-match {{ maintenance.data.revision }} --set enabled=true</span>).</p>
+            Esta tela só mostra o estado: para ligar, desligar ou mudar os valores use a CLI (<span class="mono">tarantula maintenance set --if-match {{ maintenance.data.revision }} --set enabled={{ !maintenance.data.enabled }}</span>).</p>
         </template>
       </section>
 
@@ -101,7 +102,8 @@ async function submit() {
         <template v-else-if="hold.data.state === 'held'">
           <p class="notice" data-tone="warn" role="status">
             <StatusPill tone="warn" label="Retida" />
-            Este banco foi restaurado do pacote <span class="mono">{{ hold.data.backup_id }}</span><template v-if="hold.data.held_at_unix_seconds"> em {{ when(hold.data.held_at_unix_seconds) }}</template>.
+            <template v-if="hold.data.backup_id">Este banco foi restaurado do pacote <span class="mono">{{ hold.data.backup_id }}</span><template v-if="hold.data.held_at_unix_seconds"> em {{ when(hold.data.held_at_unix_seconds) }}</template>.</template>
+            <template v-else>A tabela da cerca está vazia ou a restauração ficou incompleta; o pacote é desconhecido.</template>
             O SERVER atende só esta API: sem canal dos AGENTs, broker, notificações, agendas, execução de mudanças e supervisão de tarefas.
           </p>
           <template v-if="hold.data.summary">
@@ -116,7 +118,7 @@ async function submit() {
           <p v-if="pending > 0" class="notice" data-tone="err" role="alert">Há {{ jobCount(pending, 'mudança', 'mudanças') }} que o SERVER ainda poderia entregar a um AGENT. A liberação é recusada enquanto existirem: cancele-as pela API, que continua no ar, e atualize o estado.</p>
           <ul class="v4-rules" aria-label="O que conferir antes de liberar">
             <li>Antes de liberar, confira o que a restauração <strong>não revoga</strong>: usuários e organizações suspensos depois do backup, vínculos e papéis revogados, senhas e TOTP trocados, certificados de AGENT revogados e convites de inscrição voltam como o backup os tinha.</li>
-            <li>Liberar é <strong>irreversível</strong>: só uma nova restauração retém o banco de novo. A liberação revoga as sessões abertas, inclusive a sua, e <strong>não</strong> liga o canal dos AGENTs: isso exige reiniciar o SERVER.</li>
+            <li>Liberar é <strong>irreversível</strong>: só uma nova restauração retém o banco de novo. A restauração já revogou as sessões e as credenciais do backup; a liberação mantém a sua. Só se a tabela da cerca estava vazia ela revoga todas as sessões, inclusive a sua. Ela <strong>não</strong> liga o canal dos AGENTs: isso exige reiniciar o SERVER.</li>
           </ul>
           <div class="panel-actions">
             <p class="field-hint">Exige uma observação para a auditoria, a palavra LIBERAR e um código TOTP novo da sua conta.</p>
@@ -153,12 +155,12 @@ async function submit() {
     <ModalDialog v-if="open" title="Liberar a cerca de restauração" subtitle="A liberação é irreversível." @close="open = false">
       <form @submit.prevent="submit">
         <div class="dlg-body">
-          <p class="wide">Você vai liberar o banco restaurado do pacote <span class="mono">{{ hold.data?.backup_id }}</span>. Isto revoga as sessões abertas, inclusive a sua, e fica na auditoria com a sua observação.</p>
+          <p class="wide">Você vai liberar o banco restaurado<template v-if="hold.data?.backup_id"> do pacote <span class="mono">{{ hold.data.backup_id }}</span></template>. A liberação fica na auditoria com a sua observação e mantém a sua sessão; só se a tabela da cerca estava vazia ela revoga todas as sessões, inclusive a sua.</p>
           <div class="field wide">
             <label :for="`${id}-note`">Observação para a auditoria</label>
-            <textarea :id="`${id}-note`" v-model="form.note" class="ui-input" rows="3" maxlength="500" required :aria-invalid="Boolean(errors.note)" :aria-describedby="errors.note ? `${id}-note-error` : `${id}-note-hint`"></textarea>
-            <p :id="`${id}-note-hint`" class="field-hint">Até 500 caracteres. Diga o que você conferiu (por exemplo, o checklist de restauração e as mudanças canceladas).</p>
-            <FieldError :id="`${id}-note-error`" :message="errors.note" />
+            <textarea :id="`${id}-note`" v-model="form.note" class="ui-input" rows="3" maxlength="500" required :aria-invalid="Boolean(noteError)" :aria-describedby="noteError ? `${id}-note-error` : `${id}-note-hint`"></textarea>
+            <p :id="`${id}-note-hint`" class="field-hint">Uma linha, até 500 caracteres, sem quebras de linha. Diga o que você conferiu (por exemplo, o checklist de restauração e as mudanças canceladas).</p>
+            <FieldError :id="`${id}-note-error`" :message="noteError" />
           </div>
           <div class="field">
             <label :for="`${id}-confirm`">Digite LIBERAR para confirmar</label>

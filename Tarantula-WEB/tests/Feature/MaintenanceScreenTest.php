@@ -39,12 +39,21 @@ class MaintenanceScreenTest extends TestCase
                 'last_receipt_at' => 1789999000, 'last_audit_at' => null]];
     }
 
+    /** Caso normal: a restauração já revogou as sessões e credenciais; o resumo da liberação não tem os membros `*_revoked`. */
     private function live(array $override = []): array
     {
         return $override + ['state' => 'live', 'backup_id' => str_repeat('a', 32), 'held_at_unix_seconds' => 1790000100, 'released_at_unix_seconds' => 1790000900,
             'released_by' => 'a-1', 'restart_required' => true, 'summary' => ['jobs' => ['completed' => 4], 'changes_to_cancel' => 0, 'outbox_pending' => 2,
-                'last_receipt_at' => 1789999000, 'last_audit_at' => 1789999500, 'sessions_revoked' => 3, 'service_tokens_revoked' => 0,
-                'write_authorizations_revoked' => 1, 'change_grants_revoked' => 0, 'terminal_grants_revoked' => 2]];
+                'last_receipt_at' => 1789999000, 'last_audit_at' => 1789999500]];
+    }
+
+    /** Tabela da cerca vazia: a liberação revogou TUDO, a sessão de quem liberou inclusive (SERVER: 0512). */
+    private function liveEmptied(): array
+    {
+        $live = $this->live();
+        $live['summary'] += ['sessions_revoked' => 3, 'service_tokens_revoked' => 0, 'write_authorizations_revoked' => 1, 'change_grants_revoked' => 0, 'terminal_grants_revoked' => 2];
+
+        return $live;
     }
 
     private function fake(array $stubs): void
@@ -109,7 +118,7 @@ class MaintenanceScreenTest extends TestCase
 
     public function test_a_released_fence_carries_restart_required_and_what_the_release_revoked(): void
     {
-        $this->readers(self::ADMIN, Http::response(['enabled' => true] + self::MAINTENANCE), Http::response($this->live()));
+        $this->readers(self::ADMIN, Http::response(['enabled' => true] + self::MAINTENANCE), Http::response($this->liveEmptied()));
 
         $this->authed()->get('/settings/maintenance')->assertInertia(fn (Assert $page) => $page
             ->where('maintenance.data.enabled', true)->where('hold.data.state', 'live')->where('hold.data.restart_required', true)
@@ -220,7 +229,55 @@ class MaintenanceScreenTest extends TestCase
         $this->release($override)->assertRedirect('/settings/maintenance');
 
         $this->assertArrayHasKey($field, $this->errors());
+        $this->assertStringNotContainsString(self::CODE, json_encode(session()->all()), 'o código TOTP não pode ficar na sessão nem quando a forma é recusada');
         Http::assertNothingSent();
+    }
+
+    public function test_a_release_that_emptied_the_fence_table_revoked_the_callers_session_so_the_web_ends_it_and_says_why(): void
+    {
+        $this->fake(['*/api/v1/restore-hold/release' => Http::response($this->liveEmptied())]);
+
+        $this->release()->assertRedirect('/login')->assertSessionMissing('server_token');
+
+        $status = (string) session('status');
+        $this->assertStringContainsString('revogou todas as sessões, inclusive a sua', $status);
+        $this->assertStringContainsString('entre novamente', $status);
+        $this->assertStringContainsString('Reinicie o SERVER', $status);
+        $this->assertStringNotContainsString(self::CODE, json_encode(session()->all()));
+    }
+
+    public function test_the_normal_release_keeps_the_callers_session(): void
+    {
+        $this->fake(['*/api/v1/restore-hold/release' => Http::response($this->live())]);
+
+        $this->release()->assertRedirect('/settings/maintenance')->assertSessionHas('server_token')->assertSessionHas('success');
+    }
+
+    public function test_a_held_fence_without_a_package_is_read_as_unknown_not_as_a_restored_package(): void
+    {
+        $this->readers(self::ADMIN, Http::response(self::MAINTENANCE), Http::response($this->held(['backup_id' => null, 'held_at_unix_seconds' => null])));
+
+        $this->authed()->get('/settings/maintenance')->assertInertia(fn (Assert $page) => $page
+            ->where('hold.state', 'ready')->where('hold.data.state', 'held')->where('hold.data.backup_id', null));
+        $source = (string) file_get_contents(resource_path('js/Pages/Settings/Maintenance.vue'));
+        $this->assertStringContainsString('A tabela da cerca está vazia ou a restauração ficou incompleta; o pacote é desconhecido.', $source);
+    }
+
+    public function test_the_page_does_not_claim_the_release_revokes_the_callers_session_in_the_normal_case(): void
+    {
+        $source = (string) file_get_contents(resource_path('js/Pages/Settings/Maintenance.vue')).(string) file_get_contents(resource_path('js/lib/maintenance.ts'));
+
+        $this->assertStringContainsString('A restauração já revogou as sessões e as credenciais do backup; a liberação mantém a sua. Só se a tabela da cerca estava vazia ela revoga todas as sessões, inclusive a sua.', $source);
+        $this->assertStringNotContainsString('revoga as sessões abertas, inclusive a sua', $source);
+    }
+
+    public function test_the_idempotency_key_follows_only_the_note_and_the_cli_hint_follows_the_current_state(): void
+    {
+        $source = (string) file_get_contents(resource_path('js/Pages/Settings/Maintenance.vue'));
+
+        // O código (de uso único) fora da impressão digital: o mesmo texto de observação repete a chave; observação nova, chave nova.
+        $this->assertStringContainsString("idempotencyKey('restore-release', { note: form.note.trim() })", $source);
+        $this->assertStringContainsString('--set enabled={{ !maintenance.data.enabled }}', $source);
     }
 
     public function test_a_note_of_exactly_500_characters_goes_through(): void
@@ -270,7 +327,7 @@ class MaintenanceScreenTest extends TestCase
         $this->release()->assertSessionMissing('success');
 
         $this->assertStringContainsString($expected, $this->errors()['release']);
-        $this->assertStringNotContainsString('pode ter aplicado', $this->errors()['release'], 'recusa definitiva nunca vira "incerto"');
+        $this->assertStringNotContainsString('pode ter liberado', $this->errors()['release'], 'recusa definitiva nunca vira "incerto"');
     }
 
     public function test_a_server_failure_or_a_dropped_connection_is_uncertain_never_a_plain_refusal(): void

@@ -16,7 +16,10 @@ export type HoldState = {
   released_by: string | null; restart_required: boolean; summary: HoldSummary | null;
 };
 
-/** O que a liberação revogou (só existe no resumo gravado na liberação); membro ausente não aparece. */
+/**
+ * O que foi revogado (resumo gravado na liberação). No caso normal a restauração já revogou sessões e credenciais e estes membros nem existem;
+ * só se a tabela da cerca estava vazia a liberação revoga (inclusive a sessão de quem liberou). Membro ausente não aparece.
+ */
 export const REVOKED_LABELS: { key: 'sessions_revoked' | 'service_tokens_revoked' | 'write_authorizations_revoked' | 'change_grants_revoked' | 'terminal_grants_revoked'; label: string }[] = [
   { key: 'sessions_revoked', label: 'Sessões revogadas' },
   { key: 'service_tokens_revoked', label: 'Tokens de serviço revogados' },
@@ -29,5 +32,8 @@ export const jobCount = (count: number, one: string, many: string): string => `$
 
 /** Forma do formulário de liberação (o mesmo que a WEB valida antes de chamar o SERVER): LIBERAR exato, observação, código de 6 dígitos. */
 export function releaseReady(confirmation: string, note: string, code: string): boolean {
-  return confirmation === 'LIBERAR' && note.trim() !== '' && note.trim().length <= 500 && /^[0-9]{6}$/.test(code);
+  return confirmation === 'LIBERAR' && note.trim() !== '' && note.trim().length <= 500 && !noteHasControl(note) && /^[0-9]{6}$/.test(code);
 }
+
+/** O SERVER (e a WEB) recusam caractere de controle na observação, inclusive a quebra de linha que um campo de várias linhas aceitaria. */
+export const noteHasControl = (note: string): boolean => /\p{Cc}/u.test(note.trim());

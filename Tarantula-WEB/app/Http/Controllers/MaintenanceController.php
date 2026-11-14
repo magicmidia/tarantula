@@ -51,7 +51,7 @@ class MaintenanceController extends Controller
     {
         $validator = Validator::make($request->all(), [
             'confirmation' => ['required', 'string', 'in:LIBERAR'],
-            'note' => ['required', 'string', 'max:500', 'regex:/^[^\p{Cc}]+$/u'],
+            'note' => ['required', 'string', 'max:500', 'regex:/^[^\p{Cc}]+$/uD'],
             'totp_code' => ['required', 'string', 'regex:/^[0-9]{6}$/D'],
             'idempotency_key' => self::idempotencyKeyRules(),
         ], [
@@ -90,10 +90,20 @@ class MaintenanceController extends Controller
             return $this->refused($response, is_string($code) ? $code : null);
         }
 
-        $restart = $response->json('restart_required') === true;
+        $restart = $response->json('restart_required') === true ? ' Reinicie o SERVER: a liberação não liga o canal dos AGENTs, só o reinício liga.' : '';
 
-        return redirect()->route('settings.maintenance')->with('success', 'Cerca de restauração liberada pelo SERVER.'
-            .($restart ? ' Reinicie o SERVER: a liberação não liga o canal dos AGENTs, só o reinício liga.' : ''));
+        // `sessions_revoked` só existe no resumo quando a tabela da cerca estava vazia: então o SERVER revogou TODAS as sessões, a de quem liberou
+        // inclusive (no caso normal a restauração já as revogou e a liberação mantém esta). A sessão da WEB acabou: sem isto o próximo GET
+        // daria 401 e a mensagem de sucesso se perderia.
+        if (is_int($response->json('summary.sessions_revoked'))) {
+            $request->session()->invalidate();
+            $request->session()->regenerateToken();
+            Inertia::clearHistory();
+
+            return redirect()->route('login')->with('status', 'Cerca de restauração liberada pelo SERVER. A tabela da cerca estava vazia, então o SERVER revogou todas as sessões, inclusive a sua: entre novamente.'.$restart);
+        }
+
+        return redirect()->route('settings.maintenance')->with('success', 'Cerca de restauração liberada pelo SERVER.'.$restart);
     }
 
     private function refused(ServerResponse $response, ?string $code): RedirectResponse
