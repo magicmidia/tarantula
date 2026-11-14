@@ -1452,6 +1452,71 @@ async fn a_stored_file_that_was_replaced_never_reads_as_intact() {
     );
 }
 
+/// ACE34 (achado 1, FIX7): o cabecalho do arquivo guardado adulterado e o MESMO caso de integridade que a carga adulterada:
+/// `503 artifact_corrupt` (o codigo que o contrato documenta), nunca `database_unavailable` (que mandaria o operador procurar
+/// o banco) e nunca o conteudo. Controle positivo: o mesmo artefato, antes da adulteracao, le por inteiro.
+#[tokio::test]
+async fn a_tampered_file_header_is_artifact_corrupt_not_a_database_outage() {
+    use axum::response::IntoResponse;
+    let Some(scene) = Scene::new().await else {
+        return;
+    };
+    let people = readers(&scene).await;
+    let org = scene.org.clone();
+    let agent = scene.agent.clone();
+    let content = data(2 * BLOCK as usize, 18);
+    let ticket = scene
+        .issue(&agent, &org, None, Representation::Sanitized, &content)
+        .await;
+    let stored = committed(
+        scene
+            .run(&agent, full_upload(&org, &ticket.token[..], &content))
+            .await,
+    );
+    assert_eq!(
+        read_all(&scene, &people.admin, false, &org, &stored.artifact_id)
+            .await
+            .unwrap()
+            .0,
+        content
+    );
+    let name = format!(
+        "{}.tab",
+        stored
+            .artifact_id
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    );
+    let path = walk(&scene._root.path().join("artifacts/blobs"))
+        .into_iter()
+        .find(|p| p.file_name().unwrap().to_str() == Some(&name))
+        .unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    bytes[0] ^= 0xff; // o primeiro byte do cabecalho (a assinatura do formato)
+    std::fs::write(&path, bytes).unwrap();
+
+    let mut tx = scene.env.runtime_tx(&people.admin, false, &org).await;
+    let subject = Subject {
+        user_id: people.admin.id.clone(),
+        global: false,
+        service: None,
+    };
+    let artifact: [u8; 16] = stored.artifact_id.clone().try_into().unwrap();
+    let Err(problem) =
+        open_artifact(&mut tx, &*scene.backend, &subject, &org, &artifact, now()).await
+    else {
+        panic!("a tampered header must not open");
+    };
+    let response = problem.into_response();
+    assert_eq!(response.status().as_u16(), 503);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(body["code"], "artifact_corrupt");
+}
+
 fn walk(path: &std::path::Path) -> Vec<std::path::PathBuf> {
     let mut found = Vec::new();
     for entry in std::fs::read_dir(path).unwrap() {
