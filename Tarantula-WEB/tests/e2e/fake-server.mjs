@@ -76,6 +76,12 @@ function route(method, path, token, body, query = new URLSearchParams()) {
   }
   if (path === '/api/v1/auth/me') return userFor(token);
   if (path === '/api/v1/instance') return { instance_name: 'Instância de ensaio', revision: 1 };
+  // Manutenção (07-T17): dado de ensaio da tela (cerca retida, com o resumo); NÃO simula a regra do SERVER. O leitor recebe 403 abaixo.
+  if (path === '/api/v1/maintenance') return { enabled: false, retry_after_seconds: 30, min_agent_protocol_minor: 0, server_protocol_minor: 1, revision: 1, updated_at_unix_seconds: 1_777_000_000 };
+  if (path === '/api/v1/restore-hold') {
+    return { state: 'held', backup_id: 'ab'.repeat(16), held_at_unix_seconds: 1_777_000_100, released_at_unix_seconds: null, released_by: null, restart_required: false,
+      summary: { jobs: { completed: 2 }, changes_to_cancel: 0, outbox_pending: 1, last_receipt_at: 1_776_990_000, last_audit_at: null } };
+  }
   if (path === '/api/v1/organizations') return { data: [{ ...ORG, capabilities: CAPABILITIES[token.startsWith('adm') ? 'admin' : 'leitor'] }], next_cursor: null };
   if (path === `/api/v1/organizations/${ORG.id}`) return ORG;
   if (path === `/api/v1/organizations/${ORG.id}/assets/summary`) return SUMMARY;
@@ -111,7 +117,7 @@ const server = http.createServer((req, res) => {
     const terminal = terminalRest(req.method ?? 'GET', url.pathname, Buffer.concat(chunks).toString('utf8'));
     if (terminal) { res.statusCode = terminal[0]; res.end(JSON.stringify(terminal[1])); return; }
     // Só o administrador de ensaio alcança a automação; o leitor recebe 403 para a tela mostrar o estado "sem permissão" (o SERVER real decide pelo papel).
-    if (/\/(automation-(settings|authorizations)|service-accounts)/.test(url.pathname) && !token.startsWith('adm')) { res.statusCode = 403; res.end('{"code":"forbidden"}'); return; }
+    if (/\/(automation-(settings|authorizations)|service-accounts|maintenance|restore-hold)/.test(url.pathname) && !token.startsWith('adm')) { res.statusCode = 403; res.end('{"code":"forbidden"}'); return; }
     if (url.pathname === '/api/v1/search' && (url.searchParams.get('q') ?? '').includes('falha')) { res.statusCode = 503; res.end('{"code":"unavailable"}'); return; }
     // Varredura que estourou o tempo no SERVER real (`search_timeout`): 503 com Retry-After.
     if (url.pathname === '/api/v1/search' && (url.searchParams.get('q') ?? '').includes('ocupada')) { res.statusCode = 503; res.setHeader('retry-after', '5'); res.end('{"code":"search_timeout"}'); return; }

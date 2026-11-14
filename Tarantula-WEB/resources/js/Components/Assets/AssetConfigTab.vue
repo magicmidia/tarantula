@@ -71,6 +71,7 @@ const label = computed(() => REPRESENTATIONS.find((r) => r.key === props.content
     <div class="w4-bar">
       <div class="w4-bar-group">
         <span v-if="content.version" class="w4-ver" data-on="true"><span class="mono">{{ versionLabel(content.version) }}</span><span>{{ content.version.current ? 'atual' : 'versão anterior' }}</span></span>
+        <StatusPill v-if="content.version?.protected === true" tone="info" label="Retida" />
         <Link v-if="content.version && !content.version.current" class="page-btn" :href="base" :data="tabQuery('configuracao')" preserve-scroll>Ver a versão atual</Link>
         <div v-if="isAdministrator" class="w4-seg" role="group" aria-label="Representação do conteúdo">
           <button v-for="r in REPRESENTATIONS" :key="r.key" type="button" :aria-pressed="content.representation === r.key" @click="show(r.key)">{{ r.label }}</button>

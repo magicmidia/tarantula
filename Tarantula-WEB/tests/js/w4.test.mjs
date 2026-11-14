@@ -136,3 +136,9 @@ test('patchFileName só tem caracteres seguros', () => {
   assert.equal(patchFileName('sw-01.example.net', 'v3 4b1d0e7', 'v4 a9f3c2e'), 'sw-01.example.net_v3-4b1d0e7_v4-a9f3c2e.patch');
   assert.doesNotMatch(patchFileName('../../x\\y', 'a b', ''), /[\\/ ]/);
 });
+
+test('coleta que falhou com storage_full diz que o volume do AGENT está cheio e que o equipamento não foi tocado (03-T5b)', () => {
+  const failed = { versions_count: 3, last_collected_at_unix_seconds: 10, last_attempt: { observed_at_unix_seconds: 20, ok: false, error_code: 'storage_full' }, last_collection: null, current_version: null, asset_id: 'a' };
+  assert.match(collectionHealth(failed).detail, /volume do AGENT está cheio/);
+  assert.match(collectionHealth(failed).detail, /equipamento não foi tocado/);
+});
