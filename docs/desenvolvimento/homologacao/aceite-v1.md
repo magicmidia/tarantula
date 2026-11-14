@@ -24,7 +24,7 @@ Estado: **rascunho do Gerente, sem aprovação G5.** O nível é o maior **prova
 | 016 Isolamento entre organizações | E2 | IDOR em 232 operações sem vazamento; RLS e papéis provados por testes de banco; sem auditoria independente |
 | 017 Auditoria e cadeia de evidência | E2 | adulteração sob ameaça avançada não provada |
 | 018 Coleta repetida sem revisão nova | E3 | provado em laboratório e suítes |
-| 019 Quotas e degradação | E2 | volume 100% cheio deixa coleta sem conclusão (achado da ACE34); heartbeat sem estado de armazenamento |
+| 019 Quotas e degradação | E2 | volume cheio fecha o job `failed storage_full` (03-T5b; ENOSPC físico em Linux tmpfs); heartbeat sem estado de armazenamento; descoberta/port_check/change.apply esperam sem falha visível; disco cheio no Windows não executado |
 | 020 Fidelidade visual | E1 | comparação renderizada parcial; itens novos (busca, KPIs) sem comparação |
 | 021 Acessibilidade e teclado | E2 | axe-core 0 violações serious/critical; leitor de tela real não testado |
 | 022 Restauração e correções manual/automática, escrita offline | E3 | escrita e correção só em simulador (assinador ligado só em laboratório); correção automática sem prova de laboratório; nenhum equipamento real |
@@ -47,11 +47,9 @@ Estado: **rascunho do Gerente, sem aprovação G5.** O nível é o maior **prova
 
 ## Falhas conhecidas no HEAD
 
-- `agent/lab_write_t15` vermelha (6 de 7): edição do modelo de laboratório da TFIX, não da persona.
-- Artefato com cabeçalho adulterado devolve 503 `database_unavailable` em vez de `artifact_corrupt` (gravidade baixa).
-- Mudanças `failed`/`uncertain` não geram alerta `change_*`; `partial_effect` é conservador.
+- Fechados em 14/11/2026 (FIX7, FULLVOL, CHG-ALERT): `lab_write_t15` 7/7, `artifact_corrupt`, disco cheio, alertas `change_*`. Continuam: organização suspensa não gera alerta de mudança (DEC-067); `partial_effect` é conservador.
 - Riscos aceitos com prazo (DEC-136): RUSTSEC-2023-0071 (`rsa` via `russh`) e RUSTSEC-2026-0459 (`libsqlite3-sys`), a reavaliar antes do 1.0.0.
 
 ## Resultado do `run --completo`
 
-13/11/2026, HEAD `58990c7`: VERDE COM RESSALVAS, 4667 passam, 0 falham, 6 ignorados, 22 puladas e 4 impedidas (laboratório de personas parado, volume pequeno, DST, SNMP real). Detalhe na seção "Onda 7 — fechamento" de `docs/STATUS-IMPLEMENTACAO.md`.
+14/11/2026, HEAD pós-CHG-ALERT: VERDE COM RESSALVAS, 4683 passam, 0 falham, 6 ignorados, 24 puladas e 4 impedidas (laboratório de personas parado, volume pequeno, DST, SNMP real). Detalhe na seção "Onda 7 — fechamento" de `docs/STATUS-IMPLEMENTACAO.md`.
