@@ -759,8 +759,21 @@ struct Collected {
 
 /// The end of a job that is running: its result or its failure. A full volume must not swallow it (03-T5b): the job
 /// holds the SERVER's lease, so, like a receipt, this write may use the reserve of the storage guard and is repeated
-/// once (DEC-025). `false`: not written even so; the job stays `started` and `recover` closes it.
+/// once (DEC-025). `false`: not written even so; the job stays `started` and `recover` closes it, and the copies kept
+/// for it are discarded here: no report will ever name them, so they are leftovers, not results waiting for the SERVER
+/// (and with the volume full they would be orphans nobody frees).
 async fn set_collected(store: &OrganizationStore, job_id: &str, done: &Collected) -> bool {
+    let written = write_end(store, job_id, done).await;
+    if !written {
+        let artifacts = ArtifactStore::new(store);
+        for id in done.artifacts.iter().flatten() {
+            let _ = artifacts.discard_pending(id).await;
+        }
+    }
+    written
+}
+
+async fn write_end(store: &OrganizationStore, job_id: &str, done: &Collected) -> bool {
     store
         .critical(|| async {
             sqlx::query(
@@ -812,12 +825,13 @@ async fn set_refused(store: &OrganizationStore, job_id: &str, reason: &str) {
         .await;
 }
 
-async fn set_stopped(store: &OrganizationStore, job_id: &str) {
-    let _ = sqlx::query("UPDATE agent_jobs SET state='stopped',outcome=NULL,report=NULL,updated_at_unix=?2 WHERE job_id=?1 AND state IN ('started','collected')")
+async fn set_stopped(store: &OrganizationStore, job_id: &str) -> bool {
+    sqlx::query("UPDATE agent_jobs SET state='stopped',outcome=NULL,report=NULL,updated_at_unix=?2 WHERE job_id=?1 AND state IN ('started','collected')")
         .bind(job_id)
         .bind(unix_now())
         .execute(store.pool())
-        .await;
+        .await
+        .is_ok()
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1223,8 +1237,7 @@ async fn execute(mut task: Task, stopped: Arc<AtomicBool>) {
     };
     let kept = if stopped.load(Ordering::SeqCst) {
         // The SERVER took the lease back while we worked: the result is not ours to report.
-        set_stopped(&task.store, &task.job_id).await;
-        true
+        set_stopped(&task.store, &task.job_id).await
     } else {
         set_collected(&task.store, &task.job_id, &done).await
     };
@@ -2502,6 +2515,11 @@ impl JobSync {
             // the failure is certain and the SERVER is told now, not when the lease lapses.
             Err(SpoolError::StorageFull) => {
                 described(STORAGE_FULL);
+                // The guard learns it now, so the other jobs of this offer fail at the gate instead of each one
+                // finding the volume full for itself (the monitor would only measure again in up to 10 s).
+                if let Some(guard) = jobs.store.storage_guard() {
+                    guard.evaluate();
+                }
                 return self
                     .close_failed(organization, &assignment, STORAGE_FULL, out, input)
                     .await;
@@ -3266,6 +3284,69 @@ mod tests {
         );
     }
 
+    /// The end of a job the volume could not keep leaves no artifact behind: the three copies were kept `pending` for a
+    /// report that will never name them, so with the volume full they would be orphans nobody discards (03-T5b, M1).
+    /// Control: when the end IS written, the copies stay pending (they are the result waiting for the SERVER).
+    #[tokio::test]
+    async fn the_artifacts_of_an_end_the_volume_could_not_keep_are_not_left_pending() {
+        let volume = tempfile::tempdir().unwrap();
+        let store = store_with_guard(volume.path(), "org-fullvol-e", None).await;
+        let artifacts = ArtifactStore::new(&store);
+        // Three copies per job, each job its own (a job never names the copies of another).
+        let mut copies = Vec::new();
+        for job in 0..2_u8 {
+            let mut ids = [None; 3];
+            for (slot, representation) in REPRESENTATIONS.iter().enumerate() {
+                let stored = artifacts
+                    .put(
+                        Some("asset-1"),
+                        *representation,
+                        &[job * 3 + slot as u8 + 1; 64],
+                        1,
+                    )
+                    .await
+                    .unwrap();
+                ids[slot] = Some(stored.local_id);
+            }
+            copies.push(ids);
+        }
+        let done = |report: Vec<u8>, job: usize| Collected {
+            outcome: "completed",
+            code: None,
+            report: Some(report),
+            artifacts: copies[job],
+        };
+        for job in ["job-kept", "job-lost"] {
+            assert!(matches!(
+                insert_started(&store, job, "asset-1", 1, 5, "config.collect").await,
+                Ok(true)
+            ));
+        }
+        // Control: written, the copies stay pending.
+        assert!(set_collected(&store, "job-kept", &done(vec![1; 100], 0)).await);
+        assert_eq!(artifacts.pending().await.unwrap().len(), 6);
+        // The database cannot grow: a report that needs new pages is not written.
+        store
+            .limit_pages_for_test(store.page_count_for_test().await)
+            .await;
+        assert!(!set_collected(&store, "job-lost", &done(vec![0xC3; 600 * 1024], 1)).await);
+        // Every copy still pending is named by a job that was written; those of the lost end are gone (row and file).
+        let left = artifacts.pending().await.unwrap();
+        let named: Vec<[u8; 16]> = local_jobs(&store)
+            .await
+            .iter()
+            .flat_map(|job| job.artifacts.iter().flatten().copied())
+            .collect();
+        assert_eq!(left.len(), 3, "{left:?}");
+        assert!(
+            left.iter()
+                .all(|artifact| named.contains(&artifact.local_id))
+        );
+        for id in copies[1].iter().flatten() {
+            assert!(!left.iter().any(|artifact| &artifact.local_id == id));
+        }
+    }
+
     /// Real ENOSPC (a small volume, Linux): the end of a job that is RUNNING is written with the reserve of the guard,
     /// so a collection that fails with `storage_full` still leaves that failure in the local table to be reported; new
     /// work (the start of another job) is refused with the reserve gone.
@@ -3273,6 +3354,11 @@ mod tests {
     async fn the_end_of_a_running_job_survives_a_physically_full_volume() {
         use crate::storage_guard::{OsSpaceMeter, PauseCause, StorageState};
         let Some(small) = std::env::var_os("TARANTULA_TEST_SMALL_VOLUME") else {
+            assert!(
+                std::env::var("TARANTULA_TEST_REQUIRE_PLATFORM").as_deref() != Ok("1")
+                    || cfg!(windows),
+                "TARANTULA_TEST_REQUIRE_PLATFORM=1 but no small volume was provided"
+            );
             eprintln!("skipped: TARANTULA_TEST_SMALL_VOLUME not set");
             return;
         };

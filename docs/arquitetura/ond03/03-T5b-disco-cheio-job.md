@@ -21,7 +21,9 @@ Prova da causa (antes da correção), teste `jobs_e2e` com SERVER real, PostgreS
 | Job **em execução** quando o volume enche | `set_collected` (fim do job) usa a escrita crítica da guarda: libera a reserva (64 MiB), repete uma vez e grava o resultado/falha. Sem reserva e sem espaço a escrita falha de forma **visível** (log `job_collected` com `kept=false`, nível erro) e a linha fica `started`; `recover` a fecha como incerta na próxima sessão com espaço |
 | Espaço devolvido | a guarda retoma (histerese, reserva recriada) e a coleta seguinte conclui; nada ficou preso |
 
-Nada é descartado: a refusal não escreve nada, e a escrita crítica só acrescenta. Artefatos pendentes e eventos não sincronizados continuam intactos (DEC-025; a purga continua só pós-recibo).
+Nada que possa ser sincronizado é descartado: a recusa não escreve nada, e a escrita crítica só acrescenta. Artefatos pendentes de jobs gravados e eventos não sincronizados continuam intactos (DEC-025; a purga continua só pós-recibo). A única remoção nova são as cópias de um fim de job que **não** pôde ser gravado: nenhum relatório as nomeia, são sobra e não resultado à espera do SERVER (mesma regra do `store_result` quando uma das três falha).
+
+Ao encontrar o volume cheio no início (`StorageFull`), o AGENT chama `StorageGuard::evaluate` para que os demais jobs da mesma oferta falhem no portão, sem esperar a próxima medição do monitor (até 10 s).
 
 ### Provas
 
@@ -31,24 +33,29 @@ Nada é descartado: a refusal não escreve nada, e a escrita crítica só acresc
 ### Limites e dívidas (não resolvidos aqui)
 
 - **Heartbeat sem estado de armazenamento** (achado 2 da ACE34): o SERVER continua vendo o disco cheio só pelo job `failed`/`last_attempt`; um ativo de coleta **só agendada** não tem job pedido. Exige mudar o protocolo (G1); decisão do Gerente.
-- Jobs `change.apply`, descoberta e verificação de porta têm conversa própria e **não** passaram por `storage_refusal`; não foram exercitados com o volume cheio.
-- Se nem a reserva basta para gravar o fim do job, o resultado em memória se perde (a linha vira incerta no próximo `recover`, com o código `agent_restarted`). Não há fila em memória de reenvio; seria desenho novo.
+- **Descoberta, verificação de porta e `change.apply`** já consultam a guarda (`Tarantula-AGENT/src/jobs/discovery.rs:620-626`, `src/jobs/port_check.rs:96-101`, `src/jobs/change.rs:272-275`), mas com o volume pausado **esperam/adiam** sem falha visível (`Refusal::Wait("storage_paused")`; em `change.rs` o `storage_paused` não é recusa, ver o cabeçalho do módulo): o mesmo "sem conclusão" para esses tipos, mantido de propósito aqui (outra conversa, outro contrato). Não foram exercitados com o volume cheio. Decisão do Gerente: falhar visível como a coleta, ou manter a espera.
+- `src/jobs/discovery.rs:489-500` tem a mesma lacuna do `local_state_unavailable`: a linha local não grava e o ramo só avisa por log (`waits(...)`), sem dizer ao SERVER.
+- `measure_failed` (volume não mensurável) chega ao SERVER como `storage_full`: o código é o único do contrato para falta de armazenamento e a causa fina só aparece no log do AGENT (`storage_paused`, campo `cause`).
+- Se nem a reserva basta para gravar o fim do job, **perde-se só o resultado em memória**: os artefatos mantidos para ele são descartados na hora (`set_collected`, M1 da revisão do Sênior; senão ficariam `pending` órfãos com o disco cheio), a linha fica `started` e vira incerta no próximo `recover` (código `agent_restarted`). Não há fila em memória de reenvio; seria desenho novo.
+- O `set_stopped` que falha (job que perdeu o lease) não descarta os artefatos: o `release_closed` os libera quando a linha for `stopped`.
 - Disco cheio no Windows (VHD pequeno, Windows Server) continua não executado; o ENOSPC físico é o de tmpfs no Linux.
 
-### Mutações (6, todas mortas; arquivo restaurado e conferido por hash)
+### Mutações (8, todas mortas; arquivo restaurado e conferido por hash)
 
 | # | Mutação em `jobs.rs` | Quem a mata |
 |---|---|---|
 | A | `storage_refusal` nunca recusa (guarda desligada) | `a_paused_volume_refuses_...` e `jobs_e2e::a_full_disk_...` |
 | B | `storage_refusal` recusa com a guarda `Normal` (filtro invertido) | `a_paused_volume_refuses_...` |
-| C | `Err(StorageFull)` do `insert_started` volta ao ramo silencioso | só a variante "guarda ainda `Normal`" do e2e físico (Linux); a variante com a guarda pausada passa, porque a recusa vem antes |
+| C | `Err(StorageFull)` do `insert_started` volta ao ramo silencioso | só a variante "guarda ainda `Normal`" do e2e físico (Linux), que exige o log `job_not_started` com `reason=storage_full`, o equipamento intocado e o job `failed`; a variante com a guarda pausada exige `job_failed_before_start` com o mesmo motivo (a recusa vem antes). Se o INSERT couber no WAL, o job começa e falha mais tarde: o teste não aceita isso, exige o mesmo contrato |
 | D | `set_collected` sem a escrita crítica | só o teste de biblioteca físico (Linux): sem a reserva a escrita falha |
 | E | `insert_started` devolve `Ok(true)` para linha ainda aberta | `the_start_of_a_job_on_a_full_database_...` (controle `Ok(false)`) |
 | F | `close_failed` fecha como `Uncertain` em vez de `Failed` | `jobs_e2e::a_full_disk_...` (e outros 2 testes do mesmo ramo) |
+| G | `set_collected` não descarta as cópias quando o fim não grava (M1) | `the_artifacts_of_an_end_the_volume_could_not_keep_are_not_left_pending` (controle: gravado, as cópias ficam `pending`) |
+| H | o `StorageFull` no início não chama `guard.evaluate()` (B2) | e2e físico, variante "guarda ainda `Normal`": exige a guarda `Paused` logo após a falha |
 
 ### Verificação (14/11/2026)
 
 - `python -X utf8 tools/verificar.py run --afetados` (Windows, perfil `dev`): resumo em `.local/verificar/ultimo.md` (não versionado) e no relatório da trilha.
-- Linux (Podman, tmpfs de 16 MiB, `--network host` para o PostgreSQL descartável): `--lib --test jobs_e2e -- a_volume the_end_of_a_running` passa 4 testes (2 de biblioteca, 2 de ponta a ponta); antes da correção os 2 de ponta a ponta falhavam com `state=running` e o log `job_not_started ... local_state_unavailable`.
+- Linux (Podman, tmpfs de 16 MiB, `--network host` para o PostgreSQL descartável): `--lib --test jobs_e2e -- a_volume the_end_of_a_running` passa 4 testes (2 de biblioteca, 2 de ponta a ponta; refeito após a revisão do Sênior, com `verificar --afetados`: `VERDE COM RESSALVAS | passou 831, falhou 0`); antes da correção os 2 de ponta a ponta falhavam com `state=running` e o log `job_not_started ... local_state_unavailable`.
 - Contêineres e bancos desta trilha: banco `tarantula_fullvol_e2e` (removido ao fim de cada execução) e volume de build `tarantula_fullvol_target` (cache; remover com `podman volume rm tarantula_fullvol_target`).
 - Flake observado, **não** causado por esta trilha: `jobs::kind_tests::a_terminal_frame_that_was_not_negotiated_is_a_counted_protocol_error` falhou uma vez numa execução do `verificar` (contador global `protocol_errors()` lido por testes concorrentes) e passou em 3 execuções seguintes da biblioteca (277/277).

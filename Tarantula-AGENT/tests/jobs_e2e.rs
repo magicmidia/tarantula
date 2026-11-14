@@ -1850,6 +1850,7 @@ async fn a_full_volume_ends_the_job(notice: bool) {
     let versions = "SELECT count(*) FROM tarantula.config_versions WHERE asset_id=$1";
     assert_eq!(count(&world, versions, &[&asset]).await, 1);
 
+    let touched = device.connections.load(Ordering::SeqCst);
     // The volume fills to the last byte (another process).
     let filler_dir = tempfile::tempdir_in(&small).unwrap();
     let filler = fill_volume(filler_dir.path());
@@ -1878,6 +1879,30 @@ AGENT log:
         count(&world, versions, &[&asset]).await,
         1,
         "no version is born without space, and the earlier one stays"
+    );
+    // Both ways the equipment is never touched (the failure is certain), and the AGENT says why in its log: the gate
+    // before the start, or the full volume found at the start (which also makes the guard pause by itself).
+    assert_eq!(
+        device.connections.load(Ordering::SeqCst),
+        touched,
+        "the device was touched\nAGENT log:\n{log_text}"
+    );
+    let event = if notice {
+        "job_failed_before_start"
+    } else {
+        "job_not_started"
+    };
+    assert!(
+        log_text
+            .lines()
+            .any(|line| line.contains(&format!("\"event\":\"{event}\""))
+                && line.contains("\"reason\":\"storage_full\"")),
+        "no {event} with reason storage_full\nAGENT log:\n{log_text}"
+    );
+    assert_eq!(
+        guard.snapshot().state,
+        StorageState::Paused,
+        "the guard reflects the full volume at once"
     );
 
     // Space returns: the guard resumes and the next collection completes (nothing stuck).
