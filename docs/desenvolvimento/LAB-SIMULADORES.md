@@ -226,7 +226,7 @@ python -X utf8 -B docs\desenvolvimento\lab-sim\run_model_evidence.py --no-telnet
 
 O runner (`run_model_evidence.py`, ao lado de `run_evidence.py`, que continua sendo a evidência das personas) valida o catálogo (`cargo test -p tarantula-device-model --test catalog`), executa o **motor do AGENT** contra as personas SSH, Telnet e REST (`Tarantula-AGENT/tests/catalog_lab.rs`, com `TARANTULA_TEST_REQUIRE_LAB=1`) e executa os passos SNMP do modelo com o cliente Net-SNMP do laboratório (v2c e v3, rede interna). Grava `evidence/<UTC>-catalogo.json`: persona, ID da imagem do contêiner, hash do modelo, hashes das saídas, `executor` e resultado, e rotula `nao_homologado` o que não tem persona ou não foi executado. Nunca grava segredo.
 
-**Resultado (27/10/2026 00:35 UTC, `evidence/20261027T003553Z-catalogo.json`):** validação do catálogo 14/14; motor do AGENT 27 fluxos aprovados, 0 falhas; Net-SNMP 32 aprovados; 59 aprovados no total; 19 entradas elegíveis a `validated_simulator` (listadas no relatório como comandos `attach-evidence`, **não executados**).
+**Resultado (27/10/2026 00:35 UTC, `evidence/20261027T003553Z-catalogo.json`):** validação do catálogo 14/14; motor do AGENT 27 fluxos aprovados, 0 falhas; Net-SNMP 32 aprovados; 59 aprovados no total; 19 entradas elegíveis a `validated_simulator` (listadas no relatório como comandos `attach-evidence`, **não executados**). Em 14/11/2026 (FIX7, sem a casca de paginação; 07-T15a) são **26**, registradas em `Tarantula-SERVER/models/maturity.json`.
 
 **Limites desta evidência (somam-se a §8.4/§8.5):**
 - E3 apenas. Simulador não certifica equipamento (DEC-113); nada é E4/E5.

@@ -1,0 +1,192 @@
+{
+  "note": "Registro desejado de maturidade do catalogo (07-T15a; DEC-016/017/113). Cada linha e uma entrada que o laboratorio de personas exercitou de fato (todos os fluxos da entrada passaram pelo MOTOR do AGENT contra a persona do modelo) e que o teste crates/device-model/tests/catalog.rs reprova se nao bater com o relatorio de evidencia E3. E dado: o estado `validated_simulator` so nasce no registro (`models attach-evidence` + `set-maturity`, ato do operador); nada foi aplicado a banco aqui. NUNCA e compatibilidade com equipamento (E4/E5); SNMP nunca entra.",
+  "state": "validated_simulator",
+  "kind": "simulator",
+  "outcome": "passed",
+  "evidence_report": "docs/desenvolvimento/lab-sim/evidence/20261114T110334Z-catalogo.json",
+  "image_digest": "02c70a20f7066eef50a5af05867f989e676bf14735f92a2d0d01a70238181541",
+  "entries": [
+    {
+      "model": "aruba.aoscx",
+      "model_sha256": "a57e4d8fcd40e141ff76f879c0cbabc8c0b7d49baf6c56bbdef56f026f1becde",
+      "entry": "ssh/config.collect",
+      "persona": "ssh-aruba-aoscx",
+      "result_sha256": "4ceeef10ed162099d3623c2c629aff5b5b110be020f26cc8341cd9ba348a8c3a"
+    },
+    {
+      "model": "aruba.aoscx",
+      "model_sha256": "a57e4d8fcd40e141ff76f879c0cbabc8c0b7d49baf6c56bbdef56f026f1becde",
+      "entry": "ssh/facts.collect",
+      "persona": "ssh-aruba-aoscx",
+      "result_sha256": "64e9909f1950fc0b34fbc0bea8f93554bda2aae95e91fa1c80c5c2dec6926be0"
+    },
+    {
+      "model": "aruba.aoscx",
+      "model_sha256": "a57e4d8fcd40e141ff76f879c0cbabc8c0b7d49baf6c56bbdef56f026f1becde",
+      "entry": "ssh/interfaces.collect",
+      "persona": "ssh-aruba-aoscx",
+      "result_sha256": "7c2626585391bc6f9f9674801e15a24b788bd6db652bf614cbaede3ca0fe36c7"
+    },
+    {
+      "model": "aruba.aoscx",
+      "model_sha256": "a57e4d8fcd40e141ff76f879c0cbabc8c0b7d49baf6c56bbdef56f026f1becde",
+      "entry": "ssh/neighbors.collect",
+      "persona": "ssh-aruba-aoscx",
+      "result_sha256": "66e4f2ec79ad7efd9245aa3b92274d3928b795065e412b97b75d259e7274ebfd"
+    },
+    {
+      "model": "aruba.os-switch",
+      "model_sha256": "b5fbd442ca7ae6ef3835a43c3c02d1410b51c92d493877e1a7f4e0a811c17ed9",
+      "entry": "ssh/config.collect",
+      "persona": "ssh-aruba-os-switch",
+      "result_sha256": "ab8ec72afdc3593fb29bc485c4bddbb2cd9d0286b69cdf7dbe1b6d8600800ee1"
+    },
+    {
+      "model": "aruba.os-switch",
+      "model_sha256": "b5fbd442ca7ae6ef3835a43c3c02d1410b51c92d493877e1a7f4e0a811c17ed9",
+      "entry": "ssh/facts.collect",
+      "persona": "ssh-aruba-os-switch",
+      "result_sha256": "4de5af2bb78647f224729989e34d893e7e3719c73eae41f1554d25f52f771d5c"
+    },
+    {
+      "model": "aruba.os-switch.telnet",
+      "model_sha256": "70a69dcf32219dda9245d69b51d319be11897755d14fd9bd4f9981c279e68ad8",
+      "entry": "telnet/config.collect",
+      "persona": "telnet-aruba-os-switch",
+      "result_sha256": "6107ec6f601b1d78b45a5e70d2396f7f86f1b63d2608b89fdccc71536ad5e8c6"
+    },
+    {
+      "model": "aruba.os-switch.telnet",
+      "model_sha256": "70a69dcf32219dda9245d69b51d319be11897755d14fd9bd4f9981c279e68ad8",
+      "entry": "telnet/facts.collect",
+      "persona": "telnet-aruba-os-switch",
+      "result_sha256": "aaa8e9614f407d3e1b4d8f4509959c8557328f16fc1b5344ca1344e4a59ffd75"
+    },
+    {
+      "model": "cisco.ios",
+      "model_sha256": "b50e79d9af97f0d668611ecb5058580e55d11f02795e7c6585036c1e90d03143",
+      "entry": "ssh/config.collect",
+      "persona": "ssh-cisco-ios",
+      "result_sha256": "ec9970320f8bccd32d062f0458c2b2c175f8a2f86ea6057bc7cff03470876c06"
+    },
+    {
+      "model": "cisco.ios",
+      "model_sha256": "b50e79d9af97f0d668611ecb5058580e55d11f02795e7c6585036c1e90d03143",
+      "entry": "ssh/facts.collect",
+      "persona": "ssh-cisco-ios",
+      "result_sha256": "34d8a14f8be1e6c680d74c83b2d55afdcbe7c527eaca7f732ecd72aed99ece7f"
+    },
+    {
+      "model": "cisco.ios",
+      "model_sha256": "b50e79d9af97f0d668611ecb5058580e55d11f02795e7c6585036c1e90d03143",
+      "entry": "ssh/interfaces.collect",
+      "persona": "ssh-cisco-ios",
+      "result_sha256": "ee863c93bddd347815d5acacd10055dd3c2c1d2fc8108b8de0246d6aa875c2f2"
+    },
+    {
+      "model": "cisco.ios.telnet",
+      "model_sha256": "6112ccc2bf350b6edf971742338df093f015591cc2b3989aee943ce86f1617bc",
+      "entry": "telnet/config.collect",
+      "persona": "telnet-cisco-ios",
+      "result_sha256": "1ee31a5cd41531a059dbea509578c9784c613c27d9caad96b63a87ff66eac9a4"
+    },
+    {
+      "model": "cisco.ios.telnet",
+      "model_sha256": "6112ccc2bf350b6edf971742338df093f015591cc2b3989aee943ce86f1617bc",
+      "entry": "telnet/facts.collect",
+      "persona": "telnet-cisco-ios",
+      "result_sha256": "dabf0f5cba657f345da7a6313bf732ff3a8d52637f854a430cff1628783c80ad"
+    },
+    {
+      "model": "cisco.ios.telnet",
+      "model_sha256": "6112ccc2bf350b6edf971742338df093f015591cc2b3989aee943ce86f1617bc",
+      "entry": "telnet/interfaces.collect",
+      "persona": "telnet-cisco-ios",
+      "result_sha256": "6af8765e7cd68f1bc222b645fbaad3c0ccf0db4f3136cec1b94630ebcd73dbd4"
+    },
+    {
+      "model": "fortinet.fortios",
+      "model_sha256": "6a81ec001925afc8e1407fe833fe9533dcf845503a1621b8637f8e8ff933b49c",
+      "entry": "rest/facts.collect",
+      "persona": "rest-fortios",
+      "result_sha256": "2916fcf0615ec03329aef7ea55ca8a4638b2b26c8a7cfc8f2b1968daeb66c49d"
+    },
+    {
+      "model": "fortinet.fortios",
+      "model_sha256": "6a81ec001925afc8e1407fe833fe9533dcf845503a1621b8637f8e8ff933b49c",
+      "entry": "ssh/config.collect",
+      "persona": "ssh-fortios",
+      "result_sha256": "417f9b7f428633e4ae2c31cd49a9a1a4f195cf426a012ec0d7bf1c5f96e5224a"
+    },
+    {
+      "model": "fortinet.fortios",
+      "model_sha256": "6a81ec001925afc8e1407fe833fe9533dcf845503a1621b8637f8e8ff933b49c",
+      "entry": "ssh/facts.collect",
+      "persona": "ssh-fortios",
+      "result_sha256": "81190c2541770ee1f32d61b1fbced3ce31738242de427ff0f4db54102047a2df"
+    },
+    {
+      "model": "huawei.vrp",
+      "model_sha256": "2c58c4e7e4a77e5b9484396fa16bd4e3637d16f1d527ef0175aa705757bf23e9",
+      "entry": "ssh/config.collect",
+      "persona": "ssh-huawei-vrp",
+      "result_sha256": "06899d923fa2964ff2f3373c663ed3d613557ae776be58b0c25e37050e8bc081"
+    },
+    {
+      "model": "huawei.vrp",
+      "model_sha256": "2c58c4e7e4a77e5b9484396fa16bd4e3637d16f1d527ef0175aa705757bf23e9",
+      "entry": "ssh/facts.collect",
+      "persona": "ssh-huawei-vrp",
+      "result_sha256": "16eba2d523de78e3ff0d18a8433bcf4ca787cd921ee735c6751d97a8ad6793d7"
+    },
+    {
+      "model": "huawei.vrp",
+      "model_sha256": "2c58c4e7e4a77e5b9484396fa16bd4e3637d16f1d527ef0175aa705757bf23e9",
+      "entry": "ssh/interfaces.collect",
+      "persona": "ssh-huawei-vrp",
+      "result_sha256": "618c82eeeb3b29328bf74c44d91fdc2a2f53eb8bd5e784ac941d07130fc105b2"
+    },
+    {
+      "model": "huawei.vrp.telnet",
+      "model_sha256": "3835ab387d8f9869a8ddcfb97ab0403efad57caa06d97b9b0f6b72db9951880f",
+      "entry": "telnet/config.collect",
+      "persona": "telnet-huawei-vrp",
+      "result_sha256": "90d6a89aff66c9da3a6887b98aedf5d498e5855eecb6790c241e1640e2e51225"
+    },
+    {
+      "model": "huawei.vrp.telnet",
+      "model_sha256": "3835ab387d8f9869a8ddcfb97ab0403efad57caa06d97b9b0f6b72db9951880f",
+      "entry": "telnet/facts.collect",
+      "persona": "telnet-huawei-vrp",
+      "result_sha256": "a9085de198f164b91b3e87287554a041277e6b83ad4e71f21c0b2f342c32c93e"
+    },
+    {
+      "model": "huawei.vrp.telnet",
+      "model_sha256": "3835ab387d8f9869a8ddcfb97ab0403efad57caa06d97b9b0f6b72db9951880f",
+      "entry": "telnet/interfaces.collect",
+      "persona": "telnet-huawei-vrp",
+      "result_sha256": "b049fcbc11d152b05e3ab6be014506da5182123599647a6f38e84db4f7d0706d"
+    },
+    {
+      "model": "juniper.junos",
+      "model_sha256": "5c2b5e3d5daa7700594b5e5bed01cf2e542d55b128d0a0c78d657dbfd9af1580",
+      "entry": "ssh/config.collect",
+      "persona": "ssh-junos",
+      "result_sha256": "c56bf493bc0f4d0dd86c46ccae6faa69ef456486073ddada8e9f956396347f44"
+    },
+    {
+      "model": "mikrotik.routeros",
+      "model_sha256": "2dbe5a69372876b14723ae39a4daf2e85f1d1c997ee0c8dfcde6611c863a8f5d",
+      "entry": "ssh/config.collect",
+      "persona": "ssh-mikrotik",
+      "result_sha256": "d0ebaf951421f21578c1b1aa13394c28116c7d5e3bcd8eea43600067660ced94"
+    },
+    {
+      "model": "mikrotik.routeros",
+      "model_sha256": "2dbe5a69372876b14723ae39a4daf2e85f1d1c997ee0c8dfcde6611c863a8f5d",
+      "entry": "ssh/facts.collect",
+      "persona": "ssh-mikrotik",
+      "result_sha256": "fe025d8a03b985936211c4266a791c79964f96a78349135e522d2eec10378d2d"
+    }
+  ]
+}

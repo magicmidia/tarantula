@@ -721,3 +721,221 @@ fn inheritance_cycles_and_excess_depth_among_catalog_models_are_refused() {
         Err(ModelError::MissingParent(_))
     ));
 }
+
+// ---- maturidade validada em simulador (07-T15a) ----------------------------------------------------
+//
+// `models/maturity.json` e o registro desejado do estado `validated_simulator`. Ele so pode conter
+// uma entrada que o laboratorio exercitou de fato: TODOS os fluxos nao-SNMP do modelo naquela entrada
+// (`<transporte>/<capacidade>`) rodaram pelo motor do AGENT contra a persona do modelo e passaram, para o
+// hash ATUAL do modelo. O teste rederiva esse conjunto do relatorio de evidencia E3 e exige igualdade
+// exata (nem a mais, nem a menos). Nunca e compatibilidade com equipamento (DEC-016/113).
+
+fn repo_root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../")
+}
+
+fn json_file(path: &Path) -> Value {
+    serde_json::from_str(&lf(path)).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+}
+
+fn text_of(value: impl serde::Serialize) -> String {
+    serde_json::to_value(value)
+        .expect("valor")
+        .as_str()
+        .expect("texto")
+        .to_string()
+}
+
+type Key = (String, String);
+
+/// Entradas (modelo, entrada) elegiveis, com a persona que as exercitou.
+fn eligible_entries(
+    catalog: &BTreeMap<String, Published>,
+    expectations: &Value,
+    report: &Value,
+) -> BTreeMap<Key, String> {
+    let runs = report["execucoes"].as_array().expect("execucoes");
+    let mut out = BTreeMap::new();
+    for (id, published) in catalog {
+        let hash = published.sha256_hex();
+        let mut by_entry: BTreeMap<String, Vec<&String>> = BTreeMap::new();
+        for (name, flow) in &published.model.flows {
+            let transport = text_of(flow.transport);
+            if transport == "snmp" {
+                continue; // o motor do AGENT nao executa SNMP: nunca elegivel
+            }
+            let entry = format!("{transport}/{}", text_of(flow.capability));
+            by_entry.entry(entry).or_default().push(name);
+        }
+        for (entry, names) in by_entry {
+            let transport = entry.split('/').next().expect("transporte");
+            let Some(persona) =
+                expectations["personas"][id.as_str()][transport]["persona"].as_str()
+            else {
+                continue; // sem persona para o modelo neste transporte
+            };
+            let exercised = names.iter().all(|name| {
+                let mine: Vec<&Value> = runs
+                    .iter()
+                    .filter(|r| {
+                        r["model_id"] == id.as_str()
+                            && r["model_sha256"] == hash.as_str()
+                            && r["transport"] == transport
+                            && r["flow"] == name.as_str()
+                            && r["persona"] == persona
+                            && r["executor"]
+                                .as_str()
+                                .is_some_and(|e| e.starts_with("motor do AGENT"))
+                    })
+                    .collect();
+                !mine.is_empty() && mine.iter().all(|r| r["status"] == "passed")
+            });
+            if exercised {
+                out.insert((id.clone(), entry), persona.to_string());
+            }
+        }
+    }
+    out
+}
+
+fn is_hex64(value: &Value) -> bool {
+    value
+        .as_str()
+        .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+fn manifest_and_report() -> (Value, Value) {
+    let manifest = json_file(&models_dir().join("maturity.json"));
+    let report =
+        json_file(&repo_root().join(manifest["evidence_report"].as_str().expect("relatorio")));
+    (manifest, report)
+}
+
+fn keyed<'a>(rows: &'a Value, model: &str, entry: &str) -> BTreeMap<Key, &'a Value> {
+    rows.as_array()
+        .expect("lista")
+        .iter()
+        .map(|e| {
+            (
+                (
+                    e[model].as_str().expect("modelo").to_string(),
+                    e[entry].as_str().expect("entrada").to_string(),
+                ),
+                e,
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn validated_simulator_entries_are_exactly_the_ones_the_lab_exercised() {
+    let catalog = catalog();
+    let (manifest, report) = manifest_and_report();
+
+    // A evidencia em si: catalogo validado, motor sem falha de execucao, imagem a mesma do manifesto.
+    assert_eq!(report["validacao_do_catalogo"]["aprovado"], true);
+    assert_eq!(report["motor_do_agent"]["codigo"], 0);
+    assert_eq!(report["motor_do_agent"]["falha_de_execucao"], false);
+    assert!(is_hex64(&manifest["image_digest"]));
+    assert_eq!(
+        manifest["image_digest"],
+        report["imagem"]["image_id_sha256"]
+    );
+    // Somente o que o registro aceita para evidencia de simulador; nunca equipamento.
+    assert_eq!(manifest["state"], "validated_simulator");
+    assert_eq!(manifest["kind"], "simulator");
+    assert_eq!(manifest["outcome"], "passed");
+
+    let derived = eligible_entries(&catalog, &expectations(), &report);
+    let listed = keyed(&manifest["entries"], "model", "entry");
+    assert_eq!(
+        manifest["entries"].as_array().unwrap().len(),
+        listed.len(),
+        "entrada repetida no manifesto"
+    );
+    assert_eq!(
+        listed.keys().cloned().collect::<BTreeSet<_>>(),
+        derived.keys().cloned().collect::<BTreeSet<_>>(),
+        "o manifesto promove (ou omite) entrada que o laboratorio nao exercitou por inteiro"
+    );
+
+    let suggested = keyed(
+        &report["entradas_elegiveis_a_validated_simulator"],
+        "modelo",
+        "entrada",
+    );
+    for (key, row) in &listed {
+        let (id, entry) = key;
+        let published = &catalog[id];
+        assert!(
+            !entry.starts_with("snmp"),
+            "{id}/{entry}: SNMP nunca e elegivel"
+        );
+        assert!(
+            published.model.maturity.contains_key(entry),
+            "{id}/{entry}: o modelo nao declara a entrada (o registro recusaria a evidencia)"
+        );
+        assert_eq!(
+            row["model_sha256"],
+            published.sha256_hex().as_str(),
+            "{id}/{entry}: hash do modelo"
+        );
+        assert_eq!(
+            row["persona"],
+            derived[key].as_str(),
+            "{id}/{entry}: persona"
+        );
+        assert!(is_hex64(&row["result_sha256"]), "{id}/{entry}");
+        let reported = suggested
+            .get(key)
+            .unwrap_or_else(|| panic!("{id}/{entry}: ausente da lista do runner"));
+        assert_eq!(
+            row["result_sha256"], reported["result_sha256"],
+            "{id}/{entry}"
+        );
+        assert_eq!(row["persona"], reported["persona"], "{id}/{entry}");
+    }
+}
+
+#[test]
+fn an_entry_with_a_flow_the_lab_did_not_pass_is_not_eligible() {
+    let catalog = catalog();
+    let expectations = expectations();
+    let (_, report) = manifest_and_report();
+    let key = |m: &str, e: &str| (m.to_string(), e.to_string());
+
+    // Controles do relatorio real: o fluxo `chassis` do Junos nao tem persona, logo `ssh/facts.collect`
+    // (version + chassis) fica de fora; interfaces do ArubaOS-Switch nao rodou; SNMP e REST do
+    // RouterOS (sem persona) tambem nao entram.
+    let base = eligible_entries(&catalog, &expectations, &report);
+    assert!(base.contains_key(&key("juniper.junos", "ssh/config.collect")));
+    assert!(!base.contains_key(&key("juniper.junos", "ssh/facts.collect")));
+    assert!(!base.contains_key(&key("aruba.os-switch", "ssh/interfaces.collect")));
+    assert!(!base.keys().any(|(_, e)| e.starts_with("snmp")));
+    assert!(
+        !base
+            .keys()
+            .any(|(m, e)| m == "mikrotik.routeros" && e.starts_with("rest"))
+    );
+
+    // Um fluxo que falhou, persona trocada, hash de modelo diferente ou executor que nao e o motor
+    // derrubam a entrada (com o controle positivo irmao acima).
+    let target = key("cisco.ios", "ssh/config.collect");
+    assert!(base.contains_key(&target));
+    let changed = |what: &dyn Fn(&mut Value)| {
+        let mut other = report.clone();
+        for run in other["execucoes"].as_array_mut().unwrap() {
+            if run["model_id"] == "cisco.ios" && run["flow"] == "running_config" {
+                what(run);
+            }
+        }
+        eligible_entries(&catalog, &expectations, &other)
+    };
+    assert!(!changed(&|r| r["status"] = json!("failed")).contains_key(&target));
+    assert!(!changed(&|r| r["persona"] = json!("telnet-cisco-ios")).contains_key(&target));
+    assert!(!changed(&|r| r["model_sha256"] = json!("0".repeat(64))).contains_key(&target));
+    assert!(
+        !changed(&|r| r["executor"] = json!("cliente Net-SNMP do laboratorio"))
+            .contains_key(&target)
+    );
+}
