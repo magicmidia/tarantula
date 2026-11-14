@@ -30,7 +30,7 @@ Estado: **rascunho do Gerente, sem aprovação G5.** O nível é o maior **prova
 | 022 Restauração e correções manual/automática, escrita offline | E3 | escrita e correção só em simulador (assinador ligado só em laboratório); correção automática sem prova de laboratório; nenhum equipamento real |
 | 023 API versionada | E2 | lint OpenAPI 0 violações; paridade rota↔contrato |
 | 024 Desenvolvimento assistido por IA | E0 | papéis e skills documentados; resultado de ferramenta não vale como aprovação |
-| 025 Milhares de ativos | E2 | 5k AGENTs ok; **10k satura (causa não provada), 20k impedido** por limites de inscrição fixos; sem medição em AGENT real nem Linux/OCI |
+| 025 Milhares de ativos | E2 | 5k AGENTs ok; **10k satura (causa dominante medida: relé `wslrelay` e durabilidade em disco, n=2 a 4, host compartilhado), 20k impedido neste host**; limites de inscrição agora configuráveis (07-T8b); sem medição em AGENT real nem Linux/OCI |
 | 026 Todos os fabricantes e extensão | E3 | 7 famílias, 11 modelos, nenhum físico; "todos os fabricantes" não é afirmado |
 | 027 Matriz de plataformas | E1 | pacotes OCI e `.deb` compilam e instalam sob teste; **nenhuma VM da matriz (E4 ausente)**; `.msi` fora (EULA WiX); sem assinatura (P-09) |
 | 028 Terminal remoto pela WEB | E3 | somente leitura na v1 (DEC-132/135); escrita fora; WebSocket real provado em laboratório; Telnet não existe no terminal |
