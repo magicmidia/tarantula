@@ -28,7 +28,6 @@ use serde_json::{Value, json};
 use tarantula_agent::{
     collector::{
         Capture, CollectionOutcome, Collector, Credentials, EngineConfig, Status, Transport,
-        TransportError,
         host_keys::HostKeyPolicy,
         normalize_text,
         rest::{RestAuth, RestCollector, RestConfig, TlsTrust},
@@ -142,95 +141,6 @@ fn secret_values(secrets: &BTreeMap<String, String>) -> Vec<String> {
         })
         .map(|(_, v)| v.clone())
         .collect()
-}
-
-/// Marcadores de pagina que as personas escrevem (um por familia).
-const PERSONA_PAGER_MARKS: [&str; 4] = ["--More--", "-- MORE --", "---- More ----", "---(more)---"];
-
-/// ADAPTACAO DE TESTE, declarada no relatorio: as personas paginam como um filtro de linhas (escrevem
-/// o marcador SEGUIDO DE NOVA LINHA e esperam uma LINHA do cliente), enquanto um pager de terminal deixa
-/// o marcador como linha em andamento e avanca com uma tecla. Esta casca faz o que o terminal faria:
-/// engole a quebra de linha depois de um marcador conhecido, entrega a tecla do modelo ao persona como
-/// Enter e apaga o marcador (CR, espacos, CR) antes do proximo dado. Nao toca em mais nada; o
-/// transporte e o motor sao os do produto. Sem ela, nenhum `config.collect` com pagina e exercitavel
-/// nestas personas.
-struct PagerShim<T> {
-    inner: T,
-    line: Vec<u8>,
-    out: std::collections::VecDeque<u8>,
-    armed: Option<usize>,
-    erase: Option<usize>,
-}
-
-impl<T> PagerShim<T> {
-    fn new(inner: T) -> Self {
-        Self {
-            inner,
-            line: Vec::new(),
-            out: std::collections::VecDeque::new(),
-            armed: None,
-            erase: None,
-        }
-    }
-
-    fn feed(&mut self, bytes: &[u8]) {
-        if let Some(width) = self.erase.take() {
-            self.out.push_back(b'\r');
-            self.out.extend(std::iter::repeat_n(b' ', width));
-            self.out.push_back(b'\r');
-        }
-        for &byte in bytes {
-            let is_mark = PERSONA_PAGER_MARKS
-                .iter()
-                .any(|m| m.as_bytes() == self.line.as_slice());
-            match byte {
-                b'\r' | b'\n' if is_mark => {
-                    if byte == b'\n' {
-                        self.armed = Some(self.line.len());
-                        self.line.clear();
-                    }
-                }
-                b'\n' => {
-                    self.line.clear();
-                    self.out.push_back(byte);
-                }
-                _ => {
-                    self.line.push(byte);
-                    self.out.push_back(byte);
-                }
-            }
-        }
-    }
-}
-
-impl<T: Transport> Transport for PagerShim<T> {
-    async fn send_line(&mut self, line: &str) -> Result<(), TransportError> {
-        self.inner.send_line(line).await
-    }
-
-    async fn send_key(&mut self, _key: &str) -> Result<(), TransportError> {
-        self.erase = self.armed.take();
-        self.inner.send_line("").await
-    }
-
-    async fn read_chunk(
-        &mut self,
-        max_bytes: usize,
-        timeout: Duration,
-    ) -> Result<Vec<u8>, TransportError> {
-        loop {
-            if !self.out.is_empty() {
-                let count = self.out.len().min(max_bytes.max(1));
-                return Ok(self.out.drain(..count).collect());
-            }
-            let chunk = self.inner.read_chunk(max_bytes, timeout).await?;
-            self.feed(&chunk);
-        }
-    }
-
-    async fn close(&mut self) {
-        self.inner.close().await;
-    }
 }
 
 struct Target {
@@ -523,7 +433,7 @@ async fn run_ssh(ctx: &Ctx<'_>, runtime: &Path, secrets: &BTreeMap<String, Strin
                 .collect();
         }
     };
-    run_session(ctx, PagerShim::new(transport), credentials).await
+    run_session(ctx, transport, credentials).await
 }
 
 async fn run_telnet(ctx: &Ctx<'_>, secrets: &BTreeMap<String, String>) -> Vec<Value> {
@@ -540,7 +450,7 @@ async fn run_telnet(ctx: &Ctx<'_>, secrets: &BTreeMap<String, String>) -> Vec<Va
                     .collect();
             }
         };
-    run_session(ctx, PagerShim::new(transport), credentials_for(secrets)).await
+    run_session(ctx, transport, credentials_for(secrets)).await
 }
 
 async fn run_rest(ctx: &Ctx<'_>, runtime: &Path, secrets: &BTreeMap<String, String>) -> Vec<Value> {

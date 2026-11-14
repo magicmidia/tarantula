@@ -1008,7 +1008,17 @@ pub async fn open_artifact(
     let size = u64::try_from(size).map_err(|_| Problem::unavailable())?;
     let source = backend
         .open_read(organization_id, artifact_id)
-        .map_err(|_| Problem::unavailable())?;
+        .map_err(|error| match error {
+            // O cabecalho do arquivo guardado nao autentica: o mesmo caso da carga adulterada (`503 artifact_corrupt`,
+            // documentado), nao uma falha do banco. Qualquer outra falha do armazenamento continua indisponibilidade.
+            StoreError::Integrity => Problem::new(
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                "Stored content failed verification",
+                "The stored representation did not pass its integrity check and is not served.",
+                "artifact_corrupt",
+            ),
+            _ => Problem::unavailable(),
+        })?;
     Ok(OpenedArtifact {
         representation,
         asset_id,

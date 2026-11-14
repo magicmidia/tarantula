@@ -42,8 +42,6 @@ import lab_sim  # noqa: E402  (constantes de rede e imagem; sem efeitos colatera
 EXECUTOR_ENGINE = "motor do AGENT (Tarantula-AGENT, transporte do produto)"
 EXECUTOR_NETSNMP = ("cliente Net-SNMP do laboratório (snmpget/snmpwalk) executando os passos do modelo; "
                     "NÃO é o motor do AGENT (o motor ainda não executa SNMP)")
-ADAPTATION_PAGER = ("casca de teste do harness: a persona pagina por linha (marcador + quebra de linha, espera Enter); "
-                    "a casca o apresenta como um pager de terminal (marcador em andamento, tecla = Enter)")
 SECRET_KEY_PARTS = ("PASSWORD", "TOKEN", "COMMUNITY", "AUTH", "PRIV")
 
 
@@ -281,7 +279,8 @@ def protocol_rows(catalog: dict, expectations: dict, runs: list[dict], image_dig
                        "versao_snmp": version, "persona": persona, "fluxos_declarados": declared,
                        "fluxos_executados": sorted(r["flow"] for r in executed),
                        "fluxos_nao_executados": sorted(set(declared) - {r["flow"] for r in executed}),
-                       "executor": None, "adaptacoes": [], "imagem_sha256": image_digest if persona else None}
+                       "executor": None, "adaptacoes": [],  # sempre vazio desde FIX7 (sem casca de paginação); o esquema é lido por check_docs.py
+                       "imagem_sha256": image_digest if persona else None}
                 if not persona:
                     row.update(estado="nao_homologado", motivo="sem persona no laboratório para este protocolo/família")
                 elif not executed:
@@ -293,8 +292,6 @@ def protocol_rows(catalog: dict, expectations: dict, runs: list[dict], image_dig
                 else:
                     row.update(estado="executado_em_simulador_E3", motivo="simulador de laboratório; não é equipamento real")
                 row["executor"] = EXECUTOR_NETSNMP if kind == "snmp" else EXECUTOR_ENGINE
-                if any(r.get("detail", {}).get("pages", 0) for r in executed):
-                    row["adaptacoes"] = [ADAPTATION_PAGER]
                 if row["estado"] == "executado_em_simulador_E3" and row["fluxos_nao_executados"]:
                     row["motivo"] += (f"; fluxos declarados sem exercício na persona (comando ou OID que a persona "
                                       f"não serve): {', '.join(row['fluxos_nao_executados'])}")
@@ -317,8 +314,6 @@ def attach_evidence(catalog: dict, model_hashes: dict, runs: list[dict], image_d
                     and r["status"] in ("passed", "failed")}
             if not all(n in mine and mine[n]["status"] == "passed" for n in names):
                 continue
-            if any(mine[n]["detail"]["pages"] for n in names):
-                continue  # usou a casca de paginação do harness: não é o comportamento do transporte do produto
             persona = mine[names[0]]["persona"]
             result = sha(json.dumps([mine[n]["detail"] for n in sorted(names)], sort_keys=True, separators=(",", ":")))
             entries.append({
