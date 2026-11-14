@@ -184,6 +184,13 @@ pub fn check() -> Vec<Rule> {
             }
         }),
     ));
+    // 07-T8b: pool, prazo do pool e limites de inscrição (o `serve` os lê antes da primeira conexão).
+    rules.push(verdict(
+        "scale_limits",
+        crate::scale_limits::ScaleLimits::from_lookup(get)
+            .map(|_| "ok")
+            .map_err(|_| "bad_format"),
+    ));
     rules.push(verdict(
         "messaging_nats",
         match crate::bus::BusConfig::from_lookup(get) {

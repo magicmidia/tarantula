@@ -23,6 +23,8 @@
 
 use sqlx::{PgPool, postgres::PgPoolOptions};
 
+use crate::scale_limits::DEFAULT_ACQUIRE_TIMEOUT;
+
 const SERVER_FILE_ROLES: [&str; 5] = [
     "pg_execute_server_program",
     "pg_write_server_files",
@@ -227,12 +229,13 @@ pub async fn verify_recovery_role(database: &PgPool) -> Result<Option<String>, S
 async fn open(
     url: &str,
     max_connections: u32,
+    acquire_timeout: std::time::Duration,
     profile: Profile,
 ) -> Result<PgPool, Box<dyn std::error::Error>> {
     let role = profile.role();
     let database = PgPoolOptions::new()
         .max_connections(max_connections)
-        .acquire_timeout(std::time::Duration::from_secs(3))
+        .acquire_timeout(acquire_timeout)
         .after_connect(move |connection, _metadata| {
             Box::pin(async move {
                 sqlx::query(sqlx::AssertSqlSafe(format!("SET ROLE {role}")))
@@ -267,7 +270,16 @@ pub async fn connect_runtime(
     url: &str,
     max_connections: u32,
 ) -> Result<PgPool, Box<dyn std::error::Error>> {
-    open(url, max_connections, Profile::Runtime).await
+    connect_runtime_pool(url, max_connections, DEFAULT_ACQUIRE_TIMEOUT).await
+}
+
+/// `connect_runtime` with the wait for a free connection set by the caller (`serve`: `TARANTULA_DB_ACQUIRE_TIMEOUT_SECONDS`).
+pub async fn connect_runtime_pool(
+    url: &str,
+    max_connections: u32,
+    acquire_timeout: std::time::Duration,
+) -> Result<PgPool, Box<dyn std::error::Error>> {
+    open(url, max_connections, acquire_timeout, Profile::Runtime).await
 }
 
 /// The single place that opens the recovery console pool (`recover-with-material`,
@@ -276,7 +288,13 @@ pub async fn connect_recovery(
     url: &str,
     max_connections: u32,
 ) -> Result<PgPool, Box<dyn std::error::Error>> {
-    open(url, max_connections, Profile::Recovery).await
+    open(
+        url,
+        max_connections,
+        DEFAULT_ACQUIRE_TIMEOUT,
+        Profile::Recovery,
+    )
+    .await
 }
 
 #[cfg(test)]

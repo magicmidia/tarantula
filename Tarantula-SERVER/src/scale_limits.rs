@@ -1,0 +1,270 @@
+//! Limites de escala do SERVER (07-T8b, DEC-015): os valores que ficavam fixos em código e que a carga de 07-T8
+//! mostrou serem os que decidem quantos AGENTs uma instalação aguenta, lidos do ambiente `TARANTULA_*` como as demais
+//! configurações.
+//!
+//! Sem variável, o valor é EXATAMENTE o de antes (`Default`; um teste o fixa): configurar é decisão do operador, e
+//! nenhum padrão aqui é capacidade medida. Presente e inválido (não numérico, zero ou acima do teto de sanidade) impede a
+//! subida, como as outras variáveis; o teto só barra o absurdo (cada um vem de um limite real do sistema, ver `RANGES`),
+//! não é um limite de produto. A mensagem de erro cita a variável e a faixa, nunca o valor lido.
+
+use std::{error::Error, fmt, time::Duration};
+
+use crate::agent_enroll_http::{ConnectionLimits, EnrollLimits};
+
+/// Conexões máximas do pool de runtime (padrão 32).
+pub const DB_POOL_MAX: &str = "TARANTULA_DB_POOL_MAX";
+/// Espera máxima por uma conexão livre do pool, em segundos (padrão 3).
+pub const DB_ACQUIRE_TIMEOUT: &str = "TARANTULA_DB_ACQUIRE_TIMEOUT_SECONDS";
+/// Inscrições por janela, no total (padrão 600).
+pub const ENROLL_RATE_GLOBAL: &str = "TARANTULA_ENROLL_RATE_GLOBAL";
+/// Inscrições por janela por endereço de origem (padrão 10).
+pub const ENROLL_RATE_PER_ADDRESS: &str = "TARANTULA_ENROLL_RATE_PER_ADDRESS";
+/// Janela dos dois limites acima, em segundos (padrão 60).
+pub const ENROLL_RATE_WINDOW: &str = "TARANTULA_ENROLL_RATE_WINDOW_SECONDS";
+/// Endereços de origem acompanhados ao mesmo tempo (padrão: o maior entre 4096 e o limite global).
+pub const ENROLL_MAX_TRACKED: &str = "TARANTULA_ENROLL_MAX_TRACKED_ADDRESSES";
+/// Conexões simultâneas no listener de inscrição (padrão 256).
+pub const ENROLL_MAX_CONNECTIONS: &str = "TARANTULA_ENROLL_MAX_CONNECTIONS";
+/// Conexões simultâneas por endereço de origem no listener de inscrição (padrão 8).
+pub const ENROLL_MAX_CONNECTIONS_PER_ADDRESS: &str = "TARANTULA_ENROLL_MAX_CONNECTIONS_PER_ADDRESS";
+
+/// Padrão e faixa (inclusive) de cada variável. Os tetos: `max_connections` do PostgreSQL vai até 262 143; prazo do
+/// pool acima de 10 min nunca devolveria erro útil a um AGENT (a sessão corta em 30 s); contadores de inscrição e de
+/// conexão acima de 1 000 000 por janela/listener passam do que um processo sustenta (descritores); a tabela de origens
+/// acima de 10 000 000 passa de ~0,5 GiB.
+const RANGES: [(&str, u64, u64); 8] = [
+    (DB_POOL_MAX, 1, 262_143),
+    (DB_ACQUIRE_TIMEOUT, 1, 600),
+    (ENROLL_RATE_GLOBAL, 1, 1_000_000),
+    (ENROLL_RATE_PER_ADDRESS, 1, 1_000_000),
+    (ENROLL_RATE_WINDOW, 1, 86_400),
+    (ENROLL_MAX_TRACKED, 1, 10_000_000),
+    (ENROLL_MAX_CONNECTIONS, 1, 1_000_000),
+    (ENROLL_MAX_CONNECTIONS_PER_ADDRESS, 1, 1_000_000),
+];
+
+/// Padrão do pool de runtime de `serve` (era o literal de `main.rs`).
+pub const DEFAULT_POOL_MAX: u32 = 32;
+/// Padrão da espera por conexão do pool (era o literal de `runtime_guard`).
+pub const DEFAULT_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(3);
+
+/// Uma variável fora da faixa. Nunca carrega o valor lido.
+#[derive(Debug, Eq, PartialEq)]
+pub struct LimitError {
+    pub variable: &'static str,
+    pub min: u64,
+    pub max: u64,
+}
+
+impl fmt::Display for LimitError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{} must be an integer between {} and {}",
+            self.variable, self.min, self.max
+        )
+    }
+}
+
+impl Error for LimitError {}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ScaleLimits {
+    pub pool_max: u32,
+    pub acquire_timeout: Duration,
+    pub enroll_rate: EnrollLimits,
+    pub enroll_connections: ConnectionLimits,
+}
+
+impl Default for ScaleLimits {
+    fn default() -> Self {
+        Self {
+            pool_max: DEFAULT_POOL_MAX,
+            acquire_timeout: DEFAULT_ACQUIRE_TIMEOUT,
+            enroll_rate: EnrollLimits::default(),
+            enroll_connections: ConnectionLimits::default(),
+        }
+    }
+}
+
+impl ScaleLimits {
+    pub fn from_env() -> Result<Self, LimitError> {
+        Self::from_lookup(|name| std::env::var(name).ok())
+    }
+
+    /// Lê as oito variáveis (as ausentes ficam no padrão) e recusa a primeira inválida. Os campos que as variáveis não
+    /// tocam (prazos do handshake e da conexão de inscrição) mantêm o padrão.
+    pub fn from_lookup(get: impl Fn(&str) -> Option<String>) -> Result<Self, LimitError> {
+        let read = |name: &'static str| -> Result<Option<u64>, LimitError> {
+            let Some(text) = get(name) else {
+                return Ok(None);
+            };
+            let &(_, min, max) = RANGES
+                .iter()
+                .find(|(variable, ..)| *variable == name)
+                .ok_or(LimitError {
+                    variable: name,
+                    min: 0,
+                    max: 0,
+                })?;
+            text.trim()
+                .parse::<u64>()
+                .ok()
+                .filter(|value| (min..=max).contains(value))
+                .map(Some)
+                .ok_or(LimitError {
+                    variable: name,
+                    min,
+                    max,
+                })
+        };
+        let mut limits = Self::default();
+        // As conversões não falham: cada faixa cabe no tipo do campo (a de `u32` termina em 262 143 ou 1 000 000).
+        if let Some(value) = read(DB_POOL_MAX)? {
+            limits.pool_max = u32::try_from(value).unwrap_or(DEFAULT_POOL_MAX);
+        }
+        if let Some(value) = read(DB_ACQUIRE_TIMEOUT)? {
+            limits.acquire_timeout = Duration::from_secs(value);
+        }
+        if let Some(value) = read(ENROLL_RATE_GLOBAL)? {
+            limits.enroll_rate.global = u32::try_from(value).unwrap_or(limits.enroll_rate.global);
+            // O mapa de origens precisa caber o que o limite global admite numa janela, ou ele passa a ser o limite.
+            limits.enroll_rate.max_tracked_addresses = limits
+                .enroll_rate
+                .max_tracked_addresses
+                .max(usize::try_from(value).unwrap_or(0));
+        }
+        if let Some(value) = read(ENROLL_RATE_PER_ADDRESS)? {
+            limits.enroll_rate.per_address =
+                u32::try_from(value).unwrap_or(limits.enroll_rate.per_address);
+        }
+        if let Some(value) = read(ENROLL_RATE_WINDOW)? {
+            limits.enroll_rate.window = Duration::from_secs(value);
+        }
+        if let Some(value) = read(ENROLL_MAX_TRACKED)? {
+            limits.enroll_rate.max_tracked_addresses =
+                usize::try_from(value).unwrap_or(limits.enroll_rate.max_tracked_addresses);
+        }
+        if let Some(value) = read(ENROLL_MAX_CONNECTIONS)? {
+            limits.enroll_connections.max_total =
+                usize::try_from(value).unwrap_or(limits.enroll_connections.max_total);
+        }
+        if let Some(value) = read(ENROLL_MAX_CONNECTIONS_PER_ADDRESS)? {
+            limits.enroll_connections.per_address =
+                usize::try_from(value).unwrap_or(limits.enroll_connections.per_address);
+        }
+        Ok(limits)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn with(vars: &[(&str, &str)]) -> Result<ScaleLimits, LimitError> {
+        let owned: Vec<(String, String)> = vars
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
+        ScaleLimits::from_lookup(|name| {
+            owned
+                .iter()
+                .find(|(k, _)| k == name)
+                .map(|(_, v)| v.clone())
+        })
+    }
+
+    #[test]
+    fn without_variables_every_limit_is_the_value_that_was_fixed_in_code() {
+        let limits = with(&[]).unwrap();
+        assert_eq!(limits.pool_max, 32);
+        assert_eq!(limits.acquire_timeout, Duration::from_secs(3));
+        assert_eq!(limits.enroll_rate.global, 600);
+        assert_eq!(limits.enroll_rate.per_address, 10);
+        assert_eq!(limits.enroll_rate.window, Duration::from_secs(60));
+        assert_eq!(limits.enroll_rate.max_tracked_addresses, 4096);
+        assert_eq!(limits.enroll_connections.max_total, 256);
+        assert_eq!(limits.enroll_connections.per_address, 8);
+        assert_eq!(limits.enroll_connections.handshake, Duration::from_secs(10));
+        assert_eq!(limits.enroll_connections.total, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn each_variable_reaches_its_own_field_and_only_it() {
+        let limits = with(&[
+            (DB_POOL_MAX, "128"),
+            (DB_ACQUIRE_TIMEOUT, "20"),
+            (ENROLL_RATE_GLOBAL, "6000"),
+            (ENROLL_RATE_PER_ADDRESS, "50"),
+            (ENROLL_RATE_WINDOW, "30"),
+            (ENROLL_MAX_TRACKED, "9000"),
+            (ENROLL_MAX_CONNECTIONS, "1024"),
+            (ENROLL_MAX_CONNECTIONS_PER_ADDRESS, "16"),
+        ])
+        .unwrap();
+        assert_eq!(limits.pool_max, 128);
+        assert_eq!(limits.acquire_timeout, Duration::from_secs(20));
+        assert_eq!(limits.enroll_rate.global, 6000);
+        assert_eq!(limits.enroll_rate.per_address, 50);
+        assert_eq!(limits.enroll_rate.window, Duration::from_secs(30));
+        assert_eq!(limits.enroll_rate.max_tracked_addresses, 9000);
+        assert_eq!(limits.enroll_connections.max_total, 1024);
+        assert_eq!(limits.enroll_connections.per_address, 16);
+        // O que nenhuma variável toca fica no padrão.
+        assert_eq!(limits.enroll_connections.handshake, Duration::from_secs(10));
+        assert_eq!(limits.enroll_connections.total, Duration::from_secs(30));
+    }
+
+    #[test]
+    fn a_raised_global_enroll_limit_raises_the_tracking_map_unless_that_is_set() {
+        let raised = with(&[(ENROLL_RATE_GLOBAL, "20000")]).unwrap();
+        assert_eq!(raised.enroll_rate.max_tracked_addresses, 20_000);
+        let lowered = with(&[(ENROLL_RATE_GLOBAL, "100")]).unwrap();
+        assert_eq!(lowered.enroll_rate.max_tracked_addresses, 4096);
+        let explicit = with(&[(ENROLL_RATE_GLOBAL, "20000"), (ENROLL_MAX_TRACKED, "512")]).unwrap();
+        assert_eq!(explicit.enroll_rate.max_tracked_addresses, 512);
+    }
+
+    #[test]
+    fn every_variable_refuses_zero_text_and_the_absurd_and_accepts_both_ends() {
+        for (name, min, max) in RANGES {
+            for bad in [
+                "0".to_owned(),
+                "abc".to_owned(),
+                "-1".to_owned(),
+                String::new(),
+                "1.5".to_owned(),
+                (max + 1).to_string(),
+                u64::MAX.to_string(),
+                "99999999999999999999999".to_owned(),
+            ] {
+                let error = with(&[(name, &bad)]).unwrap_err();
+                assert_eq!(
+                    error,
+                    LimitError {
+                        variable: name,
+                        min,
+                        max
+                    },
+                    "{name}={bad}"
+                );
+            }
+            assert!(with(&[(name, &min.to_string())]).is_ok(), "{name} min");
+            assert!(with(&[(name, &max.to_string())]).is_ok(), "{name} max");
+        }
+    }
+
+    #[test]
+    fn the_error_names_the_variable_and_the_range_but_never_the_value() {
+        let error = with(&[(DB_POOL_MAX, "secret-looking-value-77")]).unwrap_err();
+        let text = error.to_string();
+        assert!(text.contains(DB_POOL_MAX) && text.contains("262143"));
+        assert!(!text.contains("secret-looking-value-77"));
+    }
+
+    #[test]
+    fn the_first_invalid_variable_stops_the_read_even_if_others_are_fine() {
+        let error = with(&[(DB_POOL_MAX, "64"), (ENROLL_RATE_WINDOW, "0")]).unwrap_err();
+        assert_eq!(error.variable, ENROLL_RATE_WINDOW);
+    }
+}

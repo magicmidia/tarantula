@@ -10,6 +10,7 @@ Manual de instalação, operação, backup, runbooks e referência do Tarântula
 |---|---|
 | [instalacao.md](instalacao.md) | `.deb` (Ubuntu 24.04 e 26.04), imagem OCI, Windows (o que existe e o que não), primeira subida (`migrate`, `bootstrap`, TOTP, lista de senhas assinada), primeiro administrador, inscrição de AGENT, PKI |
 | [operacao.md](operacao.md) | systemd, variáveis de ambiente, logs, `/metrics`, diagnóstico do AGENT, modo manutenção, upgrade, SemVer, terminal remoto, busca global |
+| [escala.md](escala.md) | limites de escala configuráveis do SERVER (pool do PostgreSQL, espera por conexão, taxa e conexões de inscrição de AGENT): variáveis, faixas, o que continua fixo (07-T8b) |
 | [backup-restauracao.md](backup-restauracao.md) | backup coordenado, verificação, restauração isolada, cerca de restauração, reconciliação, checklist de credenciais, ensaio de restauração |
 | [runbooks.md](runbooks.md) | recuperação de conta, perda de energia, disco cheio no AGENT, AGENT offline, relógio, rotação de chaves e certificados, suspensão de organização, SERVER/NATS/PostgreSQL indisponíveis, falha de sincronização |
 | [autoria-de-modelos.md](autoria-de-modelos.md) | como escrever, validar e registrar um modelo JSON de equipamento (DEC-016, DEC-017) |

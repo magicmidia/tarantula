@@ -555,6 +555,13 @@ fn fixtures() -> Vec<(
             "loopback only",
         ),
         (
+            "TARANTULA_DB_POOL_MAX",
+            Some("0".into()),
+            "scale_limits",
+            "bad_format",
+            "TARANTULA_DB_POOL_MAX",
+        ),
+        (
             "TARANTULA_CREDENTIAL_KEY",
             Some(hex_key(0x11)),
             "credential_key",
@@ -742,6 +749,7 @@ fn the_json_of_config_check_is_stable() {
             "recording_key",
             "password_blocklist",
             "server_bind",
+            "scale_limits",
             "messaging_nats",
             "notifications_smtp",
             "agent_tls",

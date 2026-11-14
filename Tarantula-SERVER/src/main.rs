@@ -94,7 +94,14 @@ async fn migrate() -> Result<(), Box<dyn Error>> {
 async fn serve() -> Result<(), Box<dyn Error>> {
     // Configuration errors (e.g. both PKI modes) fail before any connection is opened.
     let agent_tls = tarantula_server::pki::config::resolve_agent_tls(|name| env::var(name).ok())?;
-    let database = runtime_database().await?;
+    // 07-T8b: the scale limits come from the environment, also before the first connection (a wrong one stops the start).
+    let limits = tarantula_server::scale_limits::ScaleLimits::from_env()?;
+    let database = tarantula_server::runtime_guard::connect_runtime_pool(
+        &env::var("TARANTULA_DATABASE_URL")?,
+        limits.pool_max,
+        limits.acquire_timeout,
+    )
+    .await?;
     // 07-T6: the maintenance mode and the minimum AGENT version survive a restart in the middle of an upgrade. Without
     // reading them the SERVER does not start (never "no maintenance" for not having been able to tell).
     tarantula_server::maintenance::load(&database)
@@ -832,13 +839,19 @@ async fn serve() -> Result<(), Box<dyn Error>> {
     if let Some((authority, enroll_bind, certificate, key)) = enroll_task {
         let enroll_shutdown = shutdown_tx.subscribe();
         let enroll_state =
-            tarantula_server::agent_enroll_http::EnrollState::new(database.clone(), authority);
+            tarantula_server::agent_enroll_http::EnrollState::new(database.clone(), authority)
+                .with_limits(limits.enroll_rate);
+        let enroll_connections = limits.enroll_connections;
         tasks.spawn(async move {
-            tarantula_server::agent_enroll_http::serve(
+            let tcp = TcpListener::bind(enroll_bind)
+                .await
+                .map_err(|error| error.to_string())?;
+            tarantula_server::agent_enroll_http::serve_with_limits(
                 enroll_state,
-                enroll_bind,
+                tcp,
                 std::path::Path::new(&certificate),
                 std::path::Path::new(&key),
+                enroll_connections,
                 wait_for_shutdown(enroll_shutdown),
             )
             .await
@@ -932,7 +945,11 @@ async fn recovery_database() -> Result<PgPool, Box<dyn Error>> {
 
 async fn runtime_database() -> Result<PgPool, Box<dyn Error>> {
     // The only place that opens the runtime pool; it also enforces the login invariants.
-    tarantula_server::runtime_guard::connect_runtime(&env::var("TARANTULA_DATABASE_URL")?, 32).await
+    tarantula_server::runtime_guard::connect_runtime(
+        &env::var("TARANTULA_DATABASE_URL")?,
+        tarantula_server::scale_limits::DEFAULT_POOL_MAX,
+    )
+    .await
 }
 
 async fn wait_for_shutdown(mut shutdown: tokio::sync::watch::Receiver<bool>) {
