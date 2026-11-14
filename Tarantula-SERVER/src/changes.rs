@@ -852,8 +852,11 @@ pub(crate) async fn announce(
     mut payload: Value,
 ) -> Result<()> {
     payload["revision"] = json!(revision);
-    // Every event names its change (the resolution events did not): a consumer reads the change by this id.
-    payload["change_id"] = json!(aggregate_id);
+    // Every event of a change names it (the resolution events did not): a consumer reads the change by this id.
+    // The cycle events are about a block, whose id is not a change's.
+    if !event_type.starts_with("change.cycle_") {
+        payload["change_id"] = json!(aggregate_id);
+    }
     outbox::enqueue(
         tx,
         &NewEvent {

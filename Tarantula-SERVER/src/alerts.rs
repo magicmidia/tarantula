@@ -123,9 +123,11 @@ async fn change_alerts(
     transaction: &mut Transaction<'_, Postgres>,
     organization_id: &str,
     change_id: &str,
+    raise_failure: bool,
 ) -> Result<(), HandlerError> {
+    // FOR SHARE: the state read cannot move under the raise that follows (the runtime already locks `changes` so).
     let found: Option<(String, Option<String>, bool)> = sqlx::query_as(
-        "SELECT state,state_code,partial_effect FROM tarantula.changes WHERE organization_id=$1 AND id=$2",
+        "SELECT state,state_code,partial_effect FROM tarantula.changes WHERE organization_id=$1 AND id=$2 FOR SHARE",
     )
     .bind(organization_id)
     .bind(change_id)
@@ -136,7 +138,9 @@ async fn change_alerts(
         return Ok(());
     };
     match state.as_str() {
-        "failed" => {
+        // Only the event of the failure raises it: a person may have resolved the alert, and any other event of the
+        // same change (delivered late or again) must not open it again.
+        "failed" if raise_failure => {
             let severity = if partial { "critical" } else { "medium" };
             sqlx::query("SELECT r_id,r_action FROM tarantula.alert_raise($1,'change_failed','change',$2,'',$3,$4)")
                 .bind(organization_id)
@@ -239,7 +243,7 @@ impl Handler for AlertConsumer {
             "change.failed" | "change.uncertain" | "change.verifying" | "change.completed" => {
                 let change = text_field(&payload, "change_id", 64)
                     .ok_or(HandlerError("invalid_payload"))?;
-                change_alerts(transaction, organization, &change).await
+                change_alerts(transaction, organization, &change, kind == "change.failed").await
             }
             "retention.run_failed" => sqlx::query(
                 "SELECT r_id,r_action FROM tarantula.alert_raise($1,'retention_error','organization',$1,'',NULL,'{}'::jsonb)",

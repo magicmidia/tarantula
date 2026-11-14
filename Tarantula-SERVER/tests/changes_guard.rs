@@ -659,6 +659,8 @@ async fn the_fourth_correction_of_a_rule_in_a_day_does_not_exist_and_only_the_ad
     );
     assert_eq!(w.count("SELECT count(*) FROM tarantula.outbox WHERE organization_id=$1 AND event_type='change.cycle_blocked'", &[w.org()]).await, 1);
     assert_eq!(w.count("SELECT count(*) FROM tarantula.audit_events WHERE organization_id=$1 AND action='change.cycle_blocked'", &[w.org()]).await, 1);
+    // The aggregate of a cycle event is a block, not a change: its payload must not name a change (04-T8b).
+    assert_eq!(w.count("SELECT count(*) FROM tarantula.outbox WHERE organization_id=$1 AND event_type='change.cycle_blocked' AND payload ? 'change_id'", &[w.org()]).await, 0);
     // A manual change is never counted nor blocked (a person decides; positive control).
     let (change, _) = w.request(&w.lab.operator, &asset, json!([{"action": "set_ntp", "params": {"server": "192.0.2.9"}, "rule_id": "ntp9", "policy_id": policy}])).await;
     cancel_as_operator(&w, &change).await;
@@ -736,6 +738,7 @@ async fn the_fourth_correction_of_a_rule_in_a_day_does_not_exist_and_only_the_ad
     .unwrap();
     assert_eq!((by, at), (w.lab.admin.id.clone(), true));
     assert_eq!(w.count("SELECT count(*) FROM tarantula.outbox WHERE organization_id=$1 AND event_type='change.cycle_released'", &[w.org()]).await, 1, "announced, so the alert resolves");
+    assert_eq!(w.count("SELECT count(*) FROM tarantula.outbox WHERE organization_id=$1 AND event_type='change.cycle_released' AND payload ? 'change_id'", &[w.org()]).await, 0);
     let (status, _, again) = call(&w.lab.admin, block.1 + 1, body).await;
     assert_eq!(
         (status, again["code"].as_str()),

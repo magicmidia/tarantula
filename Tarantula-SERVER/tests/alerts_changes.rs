@@ -14,7 +14,9 @@ mod evaluation_support;
 mod org_fixture;
 mod policies_support;
 
-use alerts_support::{alerts, announced, event, outbox_events, trail, unresolved};
+use alerts_support::{
+    RESOLVE, alerts, announced, as_person, event, outbox_events, trail, unresolved,
+};
 use axum::http::StatusCode;
 use changes_support::{World, report};
 use serde_json::json;
@@ -328,6 +330,73 @@ async fn an_old_event_delivered_late_never_reopens_what_is_over() {
             .await
             .is_empty(),
         "the doubt of a change that is over stays closed"
+    );
+}
+
+#[tokio::test]
+async fn a_failure_a_person_resolved_is_not_reopened_by_the_other_events_of_the_change() {
+    let Some(w) = World::with(Default::default(), |s| s).await else {
+        return;
+    };
+    let change = reported(&w, "rejected").await;
+    deliver(&w).await;
+    let opened = unresolved(&w.lab.env, w.org(), "change_failed").await;
+    assert_eq!(opened.len(), 1);
+    // A person looked at it and resolved it (the only way a failure alert closes).
+    as_person(
+        &w.lab.env,
+        &w.lab.admin,
+        false,
+        w.org(),
+        RESOLVE,
+        &opened[0].id,
+        opened[0].revision,
+    )
+    .await
+    .expect("a person resolves a failure alert");
+    assert!(
+        unresolved(&w.lab.env, w.org(), "change_failed")
+            .await
+            .is_empty()
+    );
+    // The other events that name this (failed) change, delivered late or again, only read: nothing opens again.
+    for (index, kind) in ["change.uncertain", "change.verifying", "change.completed"]
+        .into_iter()
+        .enumerate()
+    {
+        let late = event(
+            w.org(),
+            kind,
+            &format!("late-{index}"),
+            &json!({"change_id": change}),
+        );
+        let done = outbox::apply(&w.lab.env.db.runtime, CONSUMER, &late, &AlertConsumer).await;
+        assert!(matches!(done, Ok(Applied::Processed)), "{kind}: {done:?}");
+    }
+    assert!(
+        unresolved(&w.lab.env, w.org(), "change_failed")
+            .await
+            .is_empty(),
+        "only the event of the failure raises the failure alert"
+    );
+    assert_eq!(
+        alerts(&w.lab.env, w.org(), Some("change_failed"))
+            .await
+            .len(),
+        1
+    );
+    // The control: the failure's own event (a new message) is what raises it.
+    let again = event(
+        w.org(),
+        "change.failed",
+        "again",
+        &json!({"change_id": change}),
+    );
+    let done = outbox::apply(&w.lab.env.db.runtime, CONSUMER, &again, &AlertConsumer).await;
+    assert!(matches!(done, Ok(Applied::Processed)), "{done:?}");
+    assert_eq!(
+        unresolved(&w.lab.env, w.org(), "change_failed").await.len(),
+        1
     );
 }
 
