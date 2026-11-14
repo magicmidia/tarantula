@@ -24,6 +24,10 @@ Regras:
 - **Os limites de inscrição são defesa contra abuso** (DoS da porta sem mTLS): elevá-los para inscrever uma frota grande de uma vez é razoável numa janela de implantação controlada; deixá-los altos em operação normal amplia a superfície. Volte ao padrão depois da implantação.
 - O limite global de inscrição só vale por **instalação com a inscrição aberta** (modo `managed`); no modo `external` não há listener de inscrição.
 
+## Nota de upgrade (07-T16): tetos novos
+
+Os tetos de inscrição desta versão são **menores** que os da anterior (taxa global e por origem 100000, conexões 65535, origens acompanhadas 1000000; a janela mínima segue 1 s). Quem tinha configurado um valor **acima** do novo teto (por exemplo `TARANTULA_ENROLL_RATE_GLOBAL=1000000`, usado nos ensaios de escala) **não consegue mais subir o `serve`** depois da atualização: ele sai citando a variável e a faixa, e `tarantula-server config check` acusa `scale_limits`/`bad_format`. Antes de atualizar, confira as variáveis `TARANTULA_ENROLL_*` do serviço e baixe o que passar do teto (`tarantula-server config check` com o ambiente novo, antes de reiniciar). Os tetos são proteção, não capacidade (DEC-015).
+
 ## O que continua fixo (e por quê)
 
 Estes limites existem no código, **não impedem escalar o número de AGENTs** e não foram transformados em variável (sem abstração especulativa; a carga não os atingiu):

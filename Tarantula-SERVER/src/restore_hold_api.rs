@@ -95,7 +95,7 @@ fn database_problem(error: &sqlx::Error) -> Problem {
         sqlx::Error::Database(database) => match database.code().as_deref() {
             Some("42501") => Problem::forbidden(),
             Some("55000") => not_held(),
-            Some("55006") => changes_pending(0),
+            Some("55006") => changes_pending(None),
             Some("22023") => Problem::invalid_request(),
             _ => Problem::unavailable(),
         },
@@ -112,14 +112,18 @@ fn not_held() -> Problem {
     )
 }
 
-fn changes_pending(count: i64) -> Problem {
-    Problem::new(
+/// `count`: what the summary said; `None` when only the database refused (a change appeared after the summary was read).
+fn changes_pending(count: Option<i64>) -> Problem {
+    let problem = Problem::new(
         StatusCode::CONFLICT,
         "A change may still write to equipment",
         "Cancel the changes that could still be handed to an AGENT (requested, authorized or prepared without delivery) and repeat.",
         "restore_changes_pending",
-    )
-    .with_counts(&[("changes_to_cancel", count)])
+    );
+    match count {
+        Some(count) => problem.with_counts(&[("changes_to_cancel", count)]),
+        None => problem,
+    }
 }
 
 async fn read_status(
@@ -224,7 +228,9 @@ async fn release(
         .map_err(|_| Problem::unavailable())?;
     set_context(&mut transaction, &identity.id, true, &token_hash).await?;
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
-        .bind(format!("tarantula:restore-release:{}:{key}", identity.id))
+        // Per USER, like the password change: parallel attempts of one person (any key) are serialized, so the throttle of
+        // wrong codes cannot be raced and a code cannot be spent twice. The replay below is still filtered by the key.
+        .bind(format!("tarantula:restore-release:{}", identity.id))
         .execute(&mut *transaction)
         .await
         .map_err(|_| Problem::unavailable())?;
@@ -242,7 +248,10 @@ async fn release(
         if saved_hash.as_slice() != request_hash.as_ref() {
             return Err(Problem::conflict());
         }
-        let replay: Body = serde_json::from_value(saved_body).map_err(|_| Problem::unavailable())?;
+        let mut replay: Body =
+            serde_json::from_value(saved_body).map_err(|_| Problem::unavailable())?;
+        // What was stored was true for the process that released; the answer is about the one that replays.
+        replay.restart_required = replay.state == "live" && state.agent_channel_held;
         refresh_session(&mut transaction, &identity.id, &token_hash).await?;
         transaction
             .commit()
@@ -257,7 +266,7 @@ async fn release(
         return Err(not_held());
     }
     if current.changes_to_cancel() > 0 {
-        return Err(changes_pending(current.changes_to_cancel()));
+        return Err(changes_pending(Some(current.changes_to_cancel())));
     }
 
     let (username, encrypted, last_step): (String, Vec<u8>, i64) = sqlx::query_as(

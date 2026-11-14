@@ -651,6 +651,18 @@ async fn the_release_goes_live_audits_the_person_and_the_note_and_a_retry_replay
     .await;
     assert_eq!(replay.0, StatusCode::OK, "{}", replay.1);
     assert_eq!(replay.1, released.1);
+    // ... and answers about the process that replays: one that started live has nothing to restart (S2).
+    let live_process = app_with_state(db.runtime.clone(), |state| state);
+    let from_live = release(
+        &live_process,
+        Some(&token),
+        Some("k-release"),
+        release_body(note, &totp_at(&login, 60)),
+    )
+    .await;
+    assert_eq!(from_live.0, StatusCode::OK, "{}", from_live.1);
+    assert_eq!(from_live.1["state"], "live");
+    assert_eq!(from_live.1["restart_required"], false, "{}", from_live.1);
     assert_eq!(db.audit("restore.reconciled").await.len(), 1);
     // The same key for another note is a conflict; a new key finds nothing to release; neither spends the code.
     let other = release(
@@ -793,8 +805,74 @@ async fn the_database_routines_of_the_api_refuse_a_context_that_is_not_a_live_gl
         .await
         .unwrap();
 
+    // The actor's OWN session, each defective in exactly one way (07-T16 review C2): the routines must refuse them all.
+    // (label, created, expires, last activity, revoked, account suspended)
+    let defects: [(&str, &str, &str, &str, bool, bool); 4] = [
+        (
+            "own session revoked",
+            "now()",
+            "now()+interval '8 hours'",
+            "now()",
+            true,
+            false,
+        ),
+        (
+            "own session expired",
+            "now()-interval '9 hours'",
+            "now()-interval '1 hour'",
+            "now()", // recent activity: only the expiry is wrong, so the idle rule cannot hide it
+            false,
+            false,
+        ),
+        (
+            "own session idle for 16 minutes",
+            "now()-interval '1 hour'",
+            "now()+interval '8 hours'",
+            "now()-interval '16 minutes'",
+            false,
+            false,
+        ),
+        (
+            "own account suspended",
+            "now()",
+            "now()+interval '8 hours'",
+            "now()",
+            false,
+            true,
+        ),
+    ];
+    let mut flawed: Vec<(&str, String, Vec<u8>)> = Vec::new();
+    for (index, (label, created, expires, activity, revoked, suspended)) in
+        defects.iter().enumerate()
+    {
+        let actor = insert_user(
+            &db.owner,
+            &format!("t16-flaw{index}-{}", random_hex()),
+            true,
+        )
+        .await;
+        let hash = vec![20 + index as u8; 32];
+        sqlx::query(sqlx::AssertSqlSafe(format!(
+            "INSERT INTO tarantula.sessions(token_hash,user_id,created_at,last_activity_at,expires_at,revoked_at) VALUES ($1,$2,{created},{activity},{expires},{})",
+            if *revoked { "clock_timestamp()" } else { "NULL" }
+        )))
+        .bind(&hash)
+        .bind(&actor)
+        .execute(&db.super_pool)
+        .await
+        .unwrap();
+        if *suspended {
+            sqlx::query("UPDATE tarantula.users SET status='suspended' WHERE id=$1")
+                .bind(&actor)
+                .execute(&db.super_pool)
+                .await
+                .unwrap();
+        }
+        flawed.push((label, actor, hash));
+    }
+
     // (user in the context, global flag, session hash in the context, actor passed): all refuse except the control.
-    let cases: Vec<(&str, &str, &str, String, String)> = vec![
+    let mut cases: Vec<(&str, &str, &str, String, String)> = vec![
         ("no context", "", "false", String::new(), id.clone()),
         (
             "global flag but no session",
@@ -839,6 +917,9 @@ async fn the_database_routines_of_the_api_refuse_a_context_that_is_not_a_live_gl
             id.clone(),
         ),
     ];
+    for (label, actor, hash) in &flawed {
+        cases.push((*label, actor.as_str(), "true", hex(hash), actor.clone()));
+    }
     for (label, user, global, session, actor) in cases {
         for sql in [
             "SELECT tarantula.restore_hold_status($1)::text",
@@ -903,4 +984,95 @@ async fn the_database_routines_of_the_api_refuse_a_context_that_is_not_a_live_gl
             other => panic!("{sql} answered {other:?}"),
         }
     }
+}
+
+/// C1 (review): the lock of the release is per USER, so parallel attempts of one person are serialized whatever their keys.
+/// Deterministic: the test holds the very lock in an open transaction, proves with `pg_locks` that every attempt is WAITING
+/// on it, then lets them go. Serialized, the throttle of wrong codes sees them one by one (five refusals, then the lock of
+/// the login, `429`); with a lock per key they would not wait at all.
+#[tokio::test]
+async fn parallel_attempts_of_one_person_are_serialized_and_the_throttle_cannot_be_raced() {
+    let Some(mut scene) = Scene::open().await else {
+        return;
+    };
+    let db = scene.database("race").await;
+    db.hold().await;
+    // Room for every waiting attempt: each holds a connection while it waits for the lock.
+    let runtime = PgPoolOptions::new()
+        .max_connections(12)
+        .after_connect(|connection, _| {
+            Box::pin(async move {
+                sqlx::query("SET ROLE tarantula_runtime")
+                    .execute(connection)
+                    .await
+                    .map(|_| ())
+            })
+        })
+        .connect_with((*db.runtime.connect_options()).clone())
+        .await
+        .expect("a larger runtime pool");
+    let app = app_with_state(runtime.clone(), |state| state);
+    let (login, id) = admin(&db).await;
+    let token = common::token_for(&app, &login).await;
+    let wrong = totp_at(&login, 3000);
+
+    let mut holder = db.super_pool.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
+        .bind(format!("tarantula:restore-release:{id}"))
+        .execute(&mut *holder)
+        .await
+        .unwrap();
+    let attempts = 6;
+    let mut tasks = Vec::new();
+    for attempt in 0..attempts {
+        let (app, token, wrong) = (app.clone(), token.clone(), wrong.clone());
+        tasks.push(tokio::spawn(async move {
+            release(
+                &app,
+                Some(&token),
+                Some(&format!("k-race-{attempt}")),
+                release_body("n", &wrong),
+            )
+            .await
+        }));
+    }
+    // Every attempt is parked on the lock: none can have been judged, whatever its key.
+    let mut waiting = 0;
+    for _ in 0..200 {
+        waiting = db
+            .scalar("SELECT count(*) FROM pg_locks WHERE locktype='advisory' AND NOT granted AND database=(SELECT oid FROM pg_database WHERE datname=current_database())")
+            .await;
+        if waiting == attempts {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(
+        waiting, attempts,
+        "every attempt waits on the lock of the person"
+    );
+    assert!(tasks.iter().all(|task| !task.is_finished()));
+    assert!(db.audit("restore.reconcile_denied").await.is_empty());
+
+    holder.commit().await.unwrap();
+    let mut statuses = Vec::new();
+    for task in tasks {
+        statuses.push(task.await.unwrap().0);
+    }
+    let refused = statuses
+        .iter()
+        .filter(|s| **s == StatusCode::FORBIDDEN)
+        .count();
+    let throttled = statuses
+        .iter()
+        .filter(|s| **s == StatusCode::TOO_MANY_REQUESTS)
+        .count();
+    assert_eq!(
+        (refused, throttled),
+        (5, 1),
+        "five wrong codes, then the lock of the login: {statuses:?}"
+    );
+    assert_eq!(db.audit("restore.reconcile_denied").await.len(), 5);
+    assert_eq!(db.fence().await, "held");
+    runtime.close().await;
 }

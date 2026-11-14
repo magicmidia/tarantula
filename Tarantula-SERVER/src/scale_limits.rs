@@ -4,8 +4,9 @@
 //!
 //! Sem variável, o valor é EXATAMENTE o de antes (`Default`; um teste o fixa): configurar é decisão do operador, e
 //! nenhum padrão aqui é capacidade medida. Presente e inválido (não numérico, zero ou acima do teto de sanidade) impede a
-//! subida, como as outras variáveis; o teto só barra o absurdo (cada um vem de um limite real do sistema, ver `RANGES`),
-//! não é um limite de produto. A mensagem de erro cita a variável e a faixa, nunca o valor lido.
+//! subida, como as outras variáveis; o teto é PROTEÇÃO escolhida (07-T16: a porta de inscrição não tem mTLS; o do pool é o
+//! `max_connections` do PostgreSQL), nunca capacidade medida nem limite de produto (ver `RANGES`). Um valor que já estava
+//! configurado acima do teto novo deixa de subir. A mensagem de erro cita a variável e a faixa, nunca o valor lido.
 
 use std::{error::Error, fmt, time::Duration};
 
@@ -32,7 +33,7 @@ pub const ENROLL_MAX_CONNECTIONS_PER_ADDRESS: &str = "TARANTULA_ENROLL_MAX_CONNE
 /// limite de produto (DEC-015): `max_connections` do PostgreSQL vai até 262 143; prazo do pool acima de 30 s nunca
 /// devolveria erro útil a um AGENT (a sessão do AGENT corta em 30 s); inscrições por janela acima de 100 000 e conexões
 /// de inscrição acima de 65 535 (uma conexão por porta de origem; também o limite de descritores de um processo comum)
-/// passam do que a porta sem mTLS deve admitir; a tabela de origens acima de 1 000 000 passa de ~50 MiB. Os limites por
+/// passam do que a porta sem mTLS deve admitir; a tabela de origens acima de 1 000 000 é memória sem ganho. Os limites por
 /// origem seguem os tetos dos totais (ficam sempre ≤ total, ver `from_lookup`). A janela mínima é 1 s.
 const RANGES: [(&str, u64, u64); 8] = [
     (DB_POOL_MAX, 1, 262_143),
@@ -128,7 +129,7 @@ impl ScaleLimits {
                 })
         };
         let mut limits = Self::default();
-        // As conversões não falham: cada faixa cabe no tipo do campo (a de `u32` termina em 262 143 ou 1 000 000).
+        // As conversões não falham: cada faixa cabe no tipo do campo (o maior teto de um `u32` é 262 143, o do pool).
         if let Some(value) = read(DB_POOL_MAX)? {
             limits.pool_max = u32::try_from(value).unwrap_or(DEFAULT_POOL_MAX);
         }

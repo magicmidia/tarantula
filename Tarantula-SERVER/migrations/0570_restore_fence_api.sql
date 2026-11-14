@@ -4,12 +4,13 @@
 -- own and nothing else (the table, `hold_restored_database`, `release_restore_hold` and `record_restore_denial` stay
 -- closed to it, `tests/backup.rs`).
 --
--- What makes a runtime caller acceptable here is what the existing session-bound routines already demand
--- (`change_own_password`, 0015), repeated in one internal predicate:
+-- What makes a runtime caller acceptable here is what the existing session-bound policies already demand
+-- (`runtime_session_context_matches`, 0023), in one internal predicate:
 --   * the context of the transaction names the actor and says it is a global administrator, and the actor is the
 --     `p_actor_user_id` of the call;
---   * a LIVE session of that actor (not revoked, not expired, active in the last 15 minutes) carries the token hash of
---     the context.
+--   * `runtime_session_context_matches()`: a LIVE session (not revoked, not expired, active in the last 15 minutes) whose
+--     token hash is the one of the context belongs to that user, and the ACTIVE account of that session is a global
+--     administrator exactly as the context says.
 -- The release itself reconfirms in the database that the actor is an ACTIVE global administrator and consumes the TOTP
 -- step in the same transaction (`release_restore_hold`: nothing is left half done when it refuses). The TOTP code is
 -- verified by the SERVER (the console does it in Rust too); a wrong code is recorded here as `restore.reconcile_denied`.
@@ -23,15 +24,7 @@ LANGUAGE sql STABLE SECURITY DEFINER SET search_path = pg_catalog, tarantula AS 
     SELECT p_actor_user_id IS NOT NULL
         AND p_actor_user_id = tarantula.current_user_id()
         AND tarantula.is_global_administrator()
-        AND EXISTS (
-            SELECT 1 FROM tarantula.sessions session
-            JOIN tarantula.users account ON account.id = session.user_id
-            WHERE session.token_hash = decode(NULLIF(current_setting('tarantula.session_token_hash', true), ''), 'hex')
-                AND session.user_id = p_actor_user_id
-                AND session.revoked_at IS NULL
-                AND session.expires_at > clock_timestamp()
-                AND session.last_activity_at > clock_timestamp() - interval '15 minutes'
-                AND account.is_global_administrator AND account.status = 'active')
+        AND tarantula.runtime_session_context_matches()
 $$;
 REVOKE ALL ON FUNCTION tarantula.restore_api_actor_ok(text) FROM PUBLIC, tarantula_runtime, tarantula_recovery;
 
