@@ -4,8 +4,8 @@
 //!
 //! * **The consumer** ([`AlertConsumer`], the inbox of 03-T2, consumer [`CONSUMER`]) turns the events the sources
 //!   already announce (`config.collection_failed`, `config.version_created`, `compliance.changed`,
-//!   `asset_host_key.changed`, `retention.run_failed`, `retention.run_succeeded`) into `alert_raise` /
-//!   `alert_clear` / `alert_reconcile`. A source never calls them in its own transaction: if the alert fails, the
+//!   `asset_host_key.changed`, `retention.run_failed`, `retention.run_succeeded`, and the transitions of a change,
+//!   04-T8b) into `alert_raise` / `alert_clear` / `alert_reconcile`. A source never calls them in its own transaction: if the alert fails, the
 //!   ingestion, the dispatch or the evaluation stays as it was and the inbox delivers the event again.
 //! * **The sweeper** ([`sweep`], [`run_sweeper`]) reads, every minute and for each active organization, the
 //!   conditions that come from TIME or from STATE (an AGENT that went quiet, a certificate, a credential or a
@@ -113,6 +113,65 @@ async fn reconcile(
         .map_err(failed)
 }
 
+/// 04-T8b: makes the alerts of ONE change say what it is NOW (the event only says which change to look at, so an old
+/// event delivered late never reopens what is over). `failed` raises `change_failed` (critical when something took
+/// effect, medium when nothing did) and closes the doubt; `uncertain` raises `change_uncertain`; any other state
+/// closes the doubt. The failure alert is resolved by a person, never here. The change is read by the organization
+/// of the message: a change of another organization is not found (RLS says the same), so nothing is raised. The
+/// detail is a code and a number, never what the equipment said.
+async fn change_alerts(
+    transaction: &mut Transaction<'_, Postgres>,
+    organization_id: &str,
+    change_id: &str,
+    raise_failure: bool,
+) -> Result<(), HandlerError> {
+    // FOR SHARE: the state read cannot move under the raise that follows (the runtime already locks `changes` so).
+    let found: Option<(String, Option<String>, bool)> = sqlx::query_as(
+        "SELECT state,state_code,partial_effect FROM tarantula.changes WHERE organization_id=$1 AND id=$2 FOR SHARE",
+    )
+    .bind(organization_id)
+    .bind(change_id)
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(failed)?;
+    let Some((state, code, partial)) = found else {
+        return Ok(());
+    };
+    match state.as_str() {
+        // Only the event of the failure raises it: a person may have resolved the alert, and any other event of the
+        // same change (delivered late or again) must not open it again.
+        "failed" if raise_failure => {
+            let severity = if partial { "critical" } else { "medium" };
+            sqlx::query("SELECT r_id,r_action FROM tarantula.alert_raise($1,'change_failed','change',$2,'',$3,$4)")
+                .bind(organization_id)
+                .bind(change_id)
+                .bind(severity)
+                .bind(json!({ "code": code, "partial_effect": partial }))
+                .execute(&mut **transaction)
+                .await
+                .map_err(failed)?;
+        }
+        "uncertain" => {
+            return sqlx::query("SELECT r_id,r_action FROM tarantula.alert_raise($1,'change_uncertain','change',$2,'',NULL,$3)")
+                .bind(organization_id)
+                .bind(change_id)
+                .bind(json!({ "code": code }))
+                .execute(&mut **transaction)
+                .await
+                .map(|_| ())
+                .map_err(failed);
+        }
+        _ => {}
+    }
+    sqlx::query("SELECT tarantula.alert_clear($1,'change_uncertain','change',$2,'')")
+        .bind(organization_id)
+        .bind(change_id)
+        .execute(&mut **transaction)
+        .await
+        .map(|_| ())
+        .map_err(failed)
+}
+
 /// Inbox handler of the events of the sources. The organization is the one of the message (the subject the broker
 /// wrote), never a field of the payload; an event of another kind is none of its business. With `outbox::apply`
 /// a redelivered message produces no second effect, and every call below is idempotent anyway (the alert is
@@ -134,6 +193,10 @@ impl Handler for AlertConsumer {
                 | "asset_host_key.changed"
                 | "retention.run_failed"
                 | "retention.run_succeeded"
+                | "change.failed"
+                | "change.uncertain"
+                | "change.verifying"
+                | "change.completed"
         ) {
             return Ok(());
         }
@@ -176,6 +239,11 @@ impl Handler for AlertConsumer {
                     .await
                     .map(|_| ())
                     .map_err(failed)
+            }
+            "change.failed" | "change.uncertain" | "change.verifying" | "change.completed" => {
+                let change = text_field(&payload, "change_id", 64)
+                    .ok_or(HandlerError("invalid_payload"))?;
+                change_alerts(transaction, organization, &change, kind == "change.failed").await
             }
             "retention.run_failed" => sqlx::query(
                 "SELECT r_id,r_action FROM tarantula.alert_raise($1,'retention_error','organization',$1,'',NULL,'{}'::jsonb)",

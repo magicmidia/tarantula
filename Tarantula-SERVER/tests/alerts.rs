@@ -121,10 +121,8 @@ async fn the_catalog_knows_every_type_and_says_which_ones_have_no_source_yet() {
         [
             "agent_disk_full",
             "artifact_backend_unavailable",
-            "change_failed",
             "change_offline_unverified",
             "change_outside_window",
-            "change_uncertain",
             "evaluation_error",
             "remediation_cycle_exhausted",
             "time_untrusted",
