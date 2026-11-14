@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { Link, router } from '@inertiajs/vue3';
+import { Link, router, usePage } from '@inertiajs/vue3';
 import { computed } from 'vue';
 import OverviewCard from '../../Components/OverviewCard.vue';
 import StatusPill from '../../Components/StatusPill.vue';
+import { canManageAgents } from '../../lib/menuAccess';
 import { ago, agentCounts, agentPill, type Operational } from '../../lib/overview';
 
 // AGENTs ligados à organização e se estão falando com o SERVER (presença derivada por ele). Presença não é estado de
@@ -13,7 +14,10 @@ const agents = computed(() => (props.operational?.agents?.state === 'ready' ? pr
 const counts = computed(() => (agents.value ? agentCounts(agents.value.items) : null));
 const active = computed(() => (agents.value?.items ?? []).filter((agent) => agent.binding_status === 'active' && agent.identity_status === 'active'));
 const SHOWN = 6;
-const href = computed(() => (props.organizationId ? `/organizations/${encodeURIComponent(props.organizationId)}/agent-enrollment-grants` : null));
+const page = usePage<{ shell?: { capabilities?: string[] | null } }>();
+const capabilities = computed(() => page.props.shell?.capabilities);
+// ROLE: a inscrição de AGENTs é de quem gere AGENTs; o atalho some para os demais (o SERVER recusa a rota digitada).
+const href = computed(() => (props.organizationId && canManageAgents(capabilities.value) ? `/organizations/${encodeURIComponent(props.organizationId)}/agent-enrollment-grants` : null));
 const name = (agent: { id: string; label: string | null }) => agent.label ?? `AGENT ${agent.id.slice(0, 8)}`;
 </script>
 

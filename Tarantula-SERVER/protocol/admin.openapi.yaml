@@ -9248,11 +9248,26 @@ components:
         name: { type: string }
         status: { type: string, enum: [active, suspended] }
         revision: { type: integer, minimum: 1 }
+    OrganizationListItem:
+      description: >-
+        An `Organization` as the list shows it to the caller (ROLE): `capabilities` is what the caller's ROLE allows in it, as
+        the names the authorization matrix uses (the `Capability` names of `GET /roles`), decided by the same table that
+        decides every request. The global administrator is told every administrative capability except
+        `automation.manage` (suspended organizations included), anyone else only what an ACTIVE vinculo in an ACTIVE
+        organization allows by role (empty for a suspended organization). Operations on equipment (`collection.run`,
+        `discovery.run`, `terminal.open`, `change.apply`) and anything that needs an operator grant are never listed: a grant is
+        not a role fact. A hint for menus and shortcuts only: the SERVER decides each request again (`403`/`404`).
+      allOf:
+        - $ref: '#/components/schemas/Organization'
+        - type: object
+          required: [capabilities]
+          properties:
+            capabilities: { type: array, items: { type: string } }
     OrganizationPage:
       type: object
       required: [data, next_cursor]
       properties:
-        data: { type: array, items: { $ref: '#/components/schemas/Organization' } }
+        data: { type: array, items: { $ref: '#/components/schemas/OrganizationListItem' } }
         next_cursor: { type: [string, 'null'] }
     Account:
       type: object

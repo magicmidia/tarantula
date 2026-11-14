@@ -241,6 +241,9 @@ pub struct Organization {
     pub name: String,
     pub status: OrganizationStatus,
     pub revision: i64,
+    /// OpenAPI `OrganizationListItem` (ROLE): present in `GET /organizations` only; what the caller's role allows here.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capabilities: Option<Vec<String>>,
 }
 
 open_enum! {

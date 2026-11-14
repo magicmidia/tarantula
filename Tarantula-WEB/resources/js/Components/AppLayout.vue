@@ -7,8 +7,9 @@ import NotificationBell from './NotificationBell.vue';
 import ProblemReportDialog from './ProblemReportDialog.vue';
 import { applyDensity, applyTheme, currentDensity, currentTheme } from '../theme';
 import { initials as initialsOf } from '../lib/labels';
+import { menuAllows } from '../lib/menuAccess';
 
-type Shell = { organizations: { id: string; name: string; status: string }[] | null; activeOrganizationId: string | null; instanceName: string | null; version: string; roles?: { id: string; name: string }[] };
+type Shell = { organizations: { id: string; name: string; status: string }[] | null; activeOrganizationId: string | null; instanceName: string | null; version: string; roles?: { id: string; name: string }[]; capabilities?: string[] | null };
 type NavKey = 'overview' | 'devices' | 'topology' | 'compliance' | 'credentials' | 'schedules' | 'tools' | 'alerts' | 'users' | 'settings';
 
 const props = defineProps<{
@@ -66,6 +67,7 @@ const hrefs = computed<Partial<Record<NavKey, string>>>(() => ({
 }));
 const items = computed(() => NAV
   .filter((item) => item.key !== 'users' || props.user?.is_global_administrator) // /users é só do administrador global
+  .filter((item) => menuAllows(shell.value?.capabilities, item.key)) // ROLE: o que o papel não alcança some (o SERVER recusa a rota digitada)
   .map((item) => ({ ...item, href: hrefs.value[item.key] ?? null })));
 const mobileItems = computed(() => items.value.filter((item) => MOBILE_KEYS.includes(item.key)).sort((a, b) => MOBILE_KEYS.indexOf(a.key) - MOBILE_KEYS.indexOf(b.key)));
 

@@ -50,6 +50,12 @@ function automationAuthorizations() {
   ];
 }
 
+// ROLE: o que o SERVER diria a cada perfil em `GET /organizations` (`capabilities`). Dado de ensaio escrito à mão, não a regra do SERVER: serve para a casca
+// mostrar ou esconder itens de menu; o leitor continua recebendo 403 nas telas de administração.
+const CAPABILITIES = {
+  admin: ['asset.read', 'site.read', 'agent.read', 'agent.manage', 'credential.read', 'credential_policy.manage', 'git_export.read', 'audit.read', 'terminal_policy.manage', 'service_account.read', 'service_account.manage'],
+  leitor: ['asset.read', 'site.read', 'agent.read', 'schedule.read', 'alert.read'],
+};
 const userFor = (token) => (token.startsWith('adm')
   ? { id: 'u-admin', username: 'admin', display_name: 'Administrador de ensaio', is_global_administrator: true }
   : { id: 'u-leitor', username: 'leitor', display_name: 'Leitor de ensaio', is_global_administrator: false });
@@ -70,7 +76,7 @@ function route(method, path, token, body, query = new URLSearchParams()) {
   }
   if (path === '/api/v1/auth/me') return userFor(token);
   if (path === '/api/v1/instance') return { instance_name: 'Instância de ensaio', revision: 1 };
-  if (path === '/api/v1/organizations') return { data: [ORG], next_cursor: null };
+  if (path === '/api/v1/organizations') return { data: [{ ...ORG, capabilities: CAPABILITIES[token.startsWith('adm') ? 'admin' : 'leitor'] }], next_cursor: null };
   if (path === `/api/v1/organizations/${ORG.id}`) return ORG;
   if (path === `/api/v1/organizations/${ORG.id}/assets/summary`) return SUMMARY;
   if (path === `/api/v1/organizations/${ORG.id}/assets`) return { data: [ASSET], next_cursor: null };
@@ -105,7 +111,7 @@ const server = http.createServer((req, res) => {
     const terminal = terminalRest(req.method ?? 'GET', url.pathname, Buffer.concat(chunks).toString('utf8'));
     if (terminal) { res.statusCode = terminal[0]; res.end(JSON.stringify(terminal[1])); return; }
     // Só o administrador de ensaio alcança a automação; o leitor recebe 403 para a tela mostrar o estado "sem permissão" (o SERVER real decide pelo papel).
-    if (/\/automation-(settings|authorizations)/.test(url.pathname) && !token.startsWith('adm')) { res.statusCode = 403; res.end('{"code":"forbidden"}'); return; }
+    if (/\/(automation-(settings|authorizations)|service-accounts)/.test(url.pathname) && !token.startsWith('adm')) { res.statusCode = 403; res.end('{"code":"forbidden"}'); return; }
     if (url.pathname === '/api/v1/search' && (url.searchParams.get('q') ?? '').includes('falha')) { res.statusCode = 503; res.end('{"code":"unavailable"}'); return; }
     // Varredura que estourou o tempo no SERVER real (`search_timeout`): 503 com Retry-After.
     if (url.pathname === '/api/v1/search' && (url.searchParams.get('q') ?? '').includes('ocupada')) { res.statusCode = 503; res.setHeader('retry-after', '5'); res.end('{"code":"search_timeout"}'); return; }

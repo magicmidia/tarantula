@@ -53,7 +53,7 @@ class HandleInertiaRequests extends Middleware
 
     private function shell(Request $request): array
     {
-        $shell = ['organizations' => null, 'activeOrganizationId' => null, 'instanceName' => null, 'version' => (string) config('app.version'), 'roles' => []];
+        $shell = ['organizations' => null, 'activeOrganizationId' => null, 'instanceName' => null, 'version' => (string) config('app.version'), 'roles' => [], 'capabilities' => null];
         $token = $request->hasSession() ? $request->session()->get('server_token') : null;
         // Com a troca de senha pendente o SERVER recusa a lista (403): nada a pedir, e o seletor fica vazio.
         if (! is_string($token) || $token === '' || $request->session()->get('must_change_password') === true) {
@@ -77,8 +77,28 @@ class HandleInertiaRequests extends Middleware
         $shell['roles'] = $this->roles($token);
         $active = $request->session()->get('active_organization_id');
         $shell['activeOrganizationId'] = $organizations->contains('id', $active) ? $active : null;
+        $shell['capabilities'] = $shell['activeOrganizationId'] === null ? null : $this->capabilities($response->json('data'), $shell['activeOrganizationId']);
 
         return $shell;
+    }
+
+    /**
+     * O que o papel da pessoa permite na organização ativa (ROLE): o campo `capabilities` do item da lista do SERVER, decidido pela
+     * mesma matriz que decide cada requisição. Só dica de menu: ausente ou fora da forma vira `null` (não esconde nada; o SERVER recusa).
+     *
+     * @return list<string>|null
+     */
+    private function capabilities(mixed $data, string $organizationId): ?array
+    {
+        foreach (is_array($data) ? $data : [] as $item) {
+            if (is_array($item) && ($item['id'] ?? null) === $organizationId) {
+                $list = $item['capabilities'] ?? null;
+
+                return is_array($list) && array_is_list($list) ? array_values(array_filter($list, 'is_string')) : null;
+            }
+        }
+
+        return null;
     }
 
     /**
