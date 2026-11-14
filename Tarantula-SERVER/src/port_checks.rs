@@ -26,7 +26,7 @@ use crate::{
 pub const QUEUE_MINUTES: i64 = 10;
 
 /// Failure codes an AGENT may close a check with (a closed list: anything else is read as `agent_failed`).
-pub const FAILURE_CODES: [&str; 11] = [
+pub const FAILURE_CODES: [&str; 12] = [
     "unknown_kind",
     "kind_not_implemented",
     "agent_out_of_scope",
@@ -38,6 +38,8 @@ pub const FAILURE_CODES: [&str; 11] = [
     "internal_error",
     "agent_stopped",
     "authorization_expired",
+    // 03-T5c: the AGENT's volume is paused (DEC-025); no socket was opened.
+    "storage_full",
 ];
 
 /// What an AGENT is given for one check (`PortCheckAssignment` plus the lease).

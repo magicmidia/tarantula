@@ -497,7 +497,8 @@ fn an_authorization_that_has_not_started_waits() {
 }
 
 #[test]
-fn a_paused_disk_defers_and_a_freed_one_runs() {
+fn a_paused_disk_refuses_with_storage_full_and_a_freed_one_runs() {
+    // 03-T5c: a paused volume is a TERMINAL refusal the SERVER sees (it was a silent deferral before).
     let authorization = verified(&spec());
     assert_eq!(
         Case {
@@ -505,7 +506,7 @@ fn a_paused_disk_defers_and_a_freed_one_runs() {
             ..Case::ok()
         }
         .decide(&authorization),
-        Decision::Defer("storage_paused")
+        Decision::Refuse("storage_full")
     );
     assert_eq!(Case::ok().decide(&authorization), Decision::Go);
     // Uma recusa terminal vem antes do adiamento: disco pausado nao esconde um escopo errado.
@@ -518,4 +519,56 @@ fn a_paused_disk_defers_and_a_freed_one_runs() {
         .decide(&authorization),
         Decision::Refuse("scope")
     );
+}
+
+/// 03-T5c: o disco pausado e julgado DEPOIS do tempo (passo 8 depois do 7): tempo nao comprovado adia, vencida recusa
+/// `expired` e janela futura adia, mesmo com o disco pausado; cada uma com o controle positivo (disco livre, mesmo caso).
+#[test]
+fn a_paused_disk_is_judged_after_the_time_and_never_hides_it() {
+    let authorization = verified(&spec());
+    let mut future = spec();
+    future.not_before = NOW + 300;
+    future.valid_until = NOW + 900;
+    let not_yet = verified(&future);
+    let cases: [(&str, Case, &Authorization, Decision, Decision); 3] = [
+        (
+            "time not proven",
+            Case {
+                time: None,
+                ..Case::ok()
+            },
+            &authorization,
+            Decision::Defer("time_untrusted"),
+            Decision::Defer("time_untrusted"),
+        ),
+        (
+            "expired",
+            Case {
+                time: Some(trusted(NOW + 5_000, NOW + 5_000)),
+                ..Case::ok()
+            },
+            &authorization,
+            Decision::Refuse("expired"),
+            Decision::Refuse("expired"),
+        ),
+        (
+            "not yet valid",
+            Case::ok(),
+            &not_yet,
+            Decision::Defer("not_yet_valid"),
+            Decision::Defer("not_yet_valid"),
+        ),
+    ];
+    for (label, case, authorization, free, paused) in cases {
+        assert_eq!(case.decide(authorization), free, "{label}: disk free");
+        assert_eq!(
+            Case {
+                paused: true,
+                ..case
+            }
+            .decide(authorization),
+            paused,
+            "{label}: disk paused"
+        );
+    }
 }

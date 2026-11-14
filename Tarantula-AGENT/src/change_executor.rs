@@ -278,6 +278,19 @@ async fn read_before<T: Transport>(
     Ok(hex(&base))
 }
 
+/// What a failure to record the intent means (nothing was written to the equipment yet).
+fn stop_of_intent_error(error: IntentError) -> Stop {
+    match error {
+        IntentError::Replay => Stop::Refused("replay"),
+        IntentError::Busy => Stop::Refused("busy"),
+        // The volume filled after the gate: no intent exists and no byte was written, so it is a certain failure the
+        // SERVER must be told (03-T5c), not a silent stop that would leave the job open until the lease lapses
+        // (and then `uncertain`, with an alert, for a write that never happened).
+        IntentError::StorageFull => Stop::Refused("storage_full"),
+        IntentError::NotInState | IntentError::Storage => Stop::Storage,
+    }
+}
+
 /// Runs the change. `Ok(())`: the intent is final and its report is written (waiting for a session).
 pub async fn run<T: Transport>(
     store: &OrganizationStore,
@@ -313,11 +326,7 @@ pub async fn run<T: Transport>(
         },
     )
     .await
-    .map_err(|error| match error {
-        IntentError::Replay => Stop::Refused("replay"),
-        IntentError::Busy => Stop::Refused("busy"),
-        _ => Stop::Storage,
-    })?;
+    .map_err(stop_of_intent_error)?;
     // From here on the equipment may change: every outcome is a state of the intent, never a refusal.
     let id = job.change_id;
     let mut index: u32 = 0;
@@ -513,4 +522,33 @@ pub async fn recover(
         }
     }
     closed
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 03-T5c: a volume that filled before the intent was written is a CERTAIN failure (a refusal with a code the
+    /// SERVER accepts), whereas any other storage failure says nothing and stays a silent stop. Each arm has its
+    /// positive control in the others.
+    #[test]
+    fn a_full_volume_at_the_intent_is_a_refusal_and_other_storage_errors_are_not() {
+        use tarantula_contracts::change::REFUSAL_CODES;
+        assert_eq!(
+            stop_of_intent_error(IntentError::StorageFull),
+            Stop::Refused("storage_full")
+        );
+        assert!(REFUSAL_CODES.contains(&"storage_full"));
+        assert_eq!(
+            stop_of_intent_error(IntentError::Replay),
+            Stop::Refused("replay")
+        );
+        assert_eq!(
+            stop_of_intent_error(IntentError::Busy),
+            Stop::Refused("busy")
+        );
+        for other in [IntentError::Storage, IntentError::NotInState] {
+            assert_eq!(stop_of_intent_error(other), Stop::Storage, "{other:?}");
+        }
+    }
 }

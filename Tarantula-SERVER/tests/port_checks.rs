@@ -227,6 +227,25 @@ async fn a_check_inside_a_scope_is_handed_out_to_a_current_agent_and_closes_with
             "{ip} {results}"
         );
     }
+    // 03-T5c: a paused volume at the AGENT fails the check with its own code and no report (not as `agent_failed`).
+    let (full_id, full_job, full_token) = running_check(&s, &scope_id, "10.1.0.5", &[22, 80]).await;
+    assert!(matches!(
+        finish(
+            &s,
+            &full_job,
+            full_token,
+            Outcome::Failed,
+            "storage_full",
+            None
+        )
+        .await,
+        Reply::Ok { .. }
+    ));
+    let (state, _, failure) = check_state(&s, &full_id).await;
+    assert_eq!(
+        (state.as_str(), failure.as_deref()),
+        ("failed", Some("storage_full"))
+    );
     // A stale token cannot close a final check again.
     assert!(!matches!(
         finish(

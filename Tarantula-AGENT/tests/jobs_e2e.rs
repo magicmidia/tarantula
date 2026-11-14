@@ -2578,6 +2578,8 @@ struct Probe {
     organization: String,
     session_seen: AtomicBool,
     inject: Mutex<Vec<String>>,
+    /// Runs once, right where `inject` does (the first reading after the poll, before `JobStart`).
+    after_the_poll: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     url: String,
 }
 
@@ -2636,13 +2638,92 @@ impl Probe {
         .unwrap();
         if ran {
             self.inject.lock().unwrap().clear();
+            // The AGENT's own world changes at the same instant (03-T5c): e.g. its volume fills.
+            let hook = self.after_the_poll.lock().unwrap().take();
+            if let Some(hook) = hook {
+                hook();
+            }
         }
     }
+}
+
+/// 03-T5c: the volume of the AGENT fills AFTER the gate and before the intent. On its own connection it fills the
+/// table of the authorization uses up to the point where one more row needs a new page (ascending keys, rows smaller
+/// than the real one: the real row cannot fit where a smaller one did not), then the state database is forbidden to
+/// grow. A refusal row (another table, with room in its page) still fits, which is exactly what the refusal inside the
+/// task needs. It is called from the AGENT's synchronous clock, so the filler runs on a thread of its own; the store's
+/// own pool is only used by the runtime of the test (`main`), never by that thread: a connection released into a
+/// runtime that is about to end is dropped, and with it the page limit.
+fn fill_the_authorization_uses(store: Arc<OrganizationStore>, main: tokio::runtime::Handle) {
+    let filler_store = Arc::clone(&store);
+    let pages = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                use sqlx::{Connection, sqlite::SqliteConnectOptions};
+                let mut other = sqlx::SqliteConnection::connect_with(
+                    &SqliteConnectOptions::new()
+                        .filename(filler_store.directory().join("state.sqlite")),
+                )
+                .await
+                .unwrap();
+                let pages: i64 = sqlx::query_scalar("PRAGMA page_count")
+                    .fetch_one(&mut other)
+                    .await
+                    .unwrap();
+                let _: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+                    "PRAGMA max_page_count = {pages}"
+                )))
+                .fetch_one(&mut other)
+                .await
+                .unwrap();
+                let mut refused = false;
+                for n in 0..200_000_u64 {
+                    if sqlx::query(
+                        "INSERT INTO write_authorization_uses (authorization_id, change_id, used_at_unix) VALUES (?1, 'x', 0)",
+                    )
+                    .bind(format!("{n:032x}"))
+                    .execute(&mut other)
+                    .await
+                    .is_err()
+                    {
+                        refused = true;
+                        break;
+                    }
+                }
+                assert!(refused, "the table of uses must reach a page it cannot add");
+                other.close().await.unwrap();
+                pages
+            })
+    })
+    .join()
+    .unwrap();
+    let (done, wait) = std::sync::mpsc::channel();
+    main.spawn(async move {
+        // the size through the store's own connection first: its limit is then exactly the file's
+        let current = store.page_count_for_test().await;
+        assert_eq!(current, pages, "the filler did not grow the file");
+        store.limit_pages_for_test(current).await;
+        let _ = done.send(());
+    });
+    wait.recv()
+        .expect("the limit was applied by the main runtime");
 }
 
 async fn change_agent(
     world: &World,
     sync_interval: Duration,
+) -> (Agent, Arc<Probe>, Arc<Mutex<Vec<u8>>>) {
+    change_agent_guarded(world, sync_interval, None).await
+}
+
+/// The same, with the storage guard of the volume on the stores (03-T5c).
+async fn change_agent_guarded(
+    world: &World,
+    sync_interval: Duration,
+    guard: Option<Arc<StorageGuard>>,
 ) -> (Agent, Arc<Probe>, Arc<Mutex<Vec<u8>>>) {
     let probe = Arc::new(Probe {
         time: clock_at(0),
@@ -2650,13 +2731,14 @@ async fn change_agent(
         organization: world.org.clone(),
         session_seen: AtomicBool::new(false),
         inject: Mutex::new(Vec::new()),
+        after_the_poll: Mutex::new(None),
         url: env::var("TARANTULA_TEST_MIGRATION_DATABASE_URL").unwrap(),
     });
     let (logger, log) = Logger::memory();
     let agent = agent_over_time(
         world,
         &[&world.org],
-        None,
+        guard,
         Arc::clone(&probe) as Arc<dyn tarantula_agent::vault::TimeSource + Send>,
         logger,
         sync_interval,
@@ -2828,6 +2910,138 @@ async fn a_refusal_before_the_start_closes_the_change_from_prepared_to_failed_an
         assert!(!intent_log::authorization_used(&agent.stores[0], &s.spec.id).await);
         world.shutdown().await;
     }
+}
+
+/// 03-T5c: with the volume paused the change is REFUSED with `storage_full` and the SERVER takes it as the terminal
+/// refusal it is (`failed`, code `storage_full`, job `failed`): never `uncertain` (nothing was written, so there is no
+/// doubt to alert on) and never a wait with no conclusion. The control is the neighboring test: the same setup with
+/// room runs and ends `verifying`.
+#[tokio::test]
+async fn a_paused_volume_fails_the_change_with_storage_full_and_the_server_never_sees_it_uncertain()
+{
+    let Some(world) = world(test_dispatch()).await else {
+        return;
+    };
+    let s = setup(&world, change_support::device(), false, |_| {}).await;
+    let meter = ManualSpaceMeter::new(100 * MIB, MIB);
+    let volume = tempfile::tempdir().unwrap();
+    let guard = Arc::new(StorageGuard::new(
+        StoragePolicy {
+            min_free_bytes: 4 * MIB,
+            critical_reserve_bytes: MIB,
+            ..StoragePolicy::default()
+        },
+        Arc::new(meter),
+        volume.path(),
+        &volume.path().join("storage-reserve.bin"),
+        Logger::stderr(),
+    ));
+    assert_ne!(guard.evaluate().state, StorageState::Normal);
+    let (agent, _probe, log) =
+        change_agent_guarded(&world, Duration::from_secs(1), Some(guard)).await;
+    agent.sync(&world).await;
+    let refused = final_intent(&agent, &s.prepared.change).await;
+    assert_eq!(refused.state, IntentState::Refused);
+    assert_eq!(refused.refusal_code.as_deref(), Some("storage_full"));
+    let result = parse_report(refused.report.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        (result.outcome, result.commands_attempted),
+        (Outcome::Refused, 0)
+    );
+    assert_eq!(
+        change_state(&world, &s.prepared.change).await,
+        ("failed".to_owned(), Some("storage_full".to_owned()))
+    );
+    assert_eq!(job_state(&world, &s.prepared.job).await, "failed");
+    assert_eq!(refused.report_state, "receipted");
+    assert!(logged(&log, "change_refused"));
+    // not a socket, not a byte, and the authorization was not spent
+    assert_eq!(s.lab.connections.load(Ordering::SeqCst), 0);
+    assert_eq!(writes(&s.lab), 0);
+    assert!(!intent_log::authorization_used(&agent.stores[0], &s.spec.id).await);
+    world.shutdown().await;
+}
+
+/// 03-T5c: the volume fills AFTER the gate (the guard still says `Normal`) and before the intent is written. The write
+/// never started, so the refusal decided INSIDE the task (after the SERVER confirmed `JobStart`) is kept and reported:
+/// the SERVER takes `failed/storage_full`, never `uncertain` (a lost word here is what would have left the job `running`
+/// until the lease lapsed). The guard learns the volume is full at once. Controls: the neighboring tests run the same
+/// setup with room (`verifying`) and with the guard already paused (refusal at the gate).
+// (Several worker threads: the hook blocks the AGENT's thread in its clock while a thread of its own uses the pool.)
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_volume_that_fills_after_the_gate_refuses_the_change_inside_the_task_and_it_is_never_uncertain()
+ {
+    let Some(world) = world(test_dispatch()).await else {
+        return;
+    };
+    let s = setup(&world, change_support::device(), false, |_| {}).await;
+    let meter = ManualSpaceMeter::new(100 * MIB, 90 * MIB);
+    let volume = tempfile::tempdir().unwrap();
+    let guard = Arc::new(StorageGuard::new(
+        StoragePolicy {
+            min_free_bytes: 4 * MIB,
+            critical_reserve_bytes: MIB,
+            ..StoragePolicy::default()
+        },
+        Arc::new(meter.clone()),
+        volume.path(),
+        &volume.path().join("storage-reserve.bin"),
+        Logger::stderr(),
+    ));
+    assert_eq!(guard.evaluate().state, StorageState::Normal);
+    let (agent, probe, log) =
+        change_agent_guarded(&world, Duration::from_secs(1), Some(Arc::clone(&guard))).await;
+    let store = Arc::clone(&agent.stores[0]);
+    probe.inject.lock().unwrap().push("SELECT 1".to_owned());
+    let main = tokio::runtime::Handle::current();
+    let filled = Arc::new(AtomicBool::new(false));
+    let marker = Arc::clone(&filled);
+    *probe.after_the_poll.lock().unwrap() = Some(Box::new(move || {
+        // The volume fills for real (the cached state of the guard does not know yet).
+        meter.set_available(MIB);
+        fill_the_authorization_uses(store, main);
+        marker.store(true, Ordering::SeqCst);
+    }));
+    agent.sync(&world).await;
+    assert!(
+        filled.load(Ordering::SeqCst),
+        "the volume filled between the poll and the start"
+    );
+    let refused = final_intent(&agent, &s.prepared.change).await;
+    assert_eq!(refused.state, IntentState::Refused);
+    assert_eq!(refused.refusal_code.as_deref(), Some("storage_full"));
+    assert!(
+        logged(&log, "\"state\":\"refused\""),
+        "refused INSIDE the task, not at the gate"
+    );
+    assert!(!logged(&log, "change_refused"), "not the gate's refusal");
+    assert_eq!(
+        guard.snapshot().state,
+        StorageState::Paused,
+        "the guard learns the volume is full at once"
+    );
+    // The report reaches the SERVER in the next session: a refusal, with no byte written, is `failed`, not `uncertain`.
+    agent.sync(&world).await;
+    assert_eq!(
+        change_state(&world, &s.prepared.change).await,
+        ("failed".to_owned(), Some("storage_full".to_owned()))
+    );
+    assert_eq!(job_state(&world, &s.prepared.job).await, "failed");
+    let reported = intent(&agent, &s.prepared.change).await.unwrap();
+    assert_eq!(reported.report_state, "receipted");
+    let result = parse_report(reported.report.as_deref().unwrap()).unwrap();
+    assert_eq!(
+        (
+            result.outcome,
+            result.refusal_code.as_deref(),
+            result.commands_attempted
+        ),
+        (Outcome::Refused, Some("storage_full"), 0)
+    );
+    // nothing was written to the equipment and the authorization was not spent
+    assert_eq!(writes(&s.lab), 0);
+    assert!(!intent_log::authorization_used(&agent.stores[0], &s.spec.id).await);
+    world.shutdown().await;
 }
 
 #[tokio::test]

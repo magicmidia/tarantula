@@ -5,7 +5,7 @@
 //! a time) and its result goes in the `JobFinish` that closes it, with nothing kept locally. A check interrupted by
 //! the loss of the session is `failed(agent_lost)` at the SERVER and redoing it is harmless (a connect reads
 //! nothing). Same order as discovery: authorization (trusted time), disk, package and scope, and only then
-//! `JobStart` and the sockets.
+//! `JobStart` and the sockets. A paused volume fails the check with `storage_full` (03-T5c).
 
 use super::*;
 use crate::{
@@ -92,12 +92,19 @@ impl JobSync {
                 return Ok(());
             }
         }
-        if jobs
-            .store
-            .storage_guard()
-            .is_some_and(|guard| !guard.allows_new_work())
-        {
-            waits("storage_paused");
+        // A paused volume fails the check with `storage_full` (03-T5c), before any socket: it keeps nothing locally,
+        // but it is new work and the answer must be visible, not a wait with no conclusion.
+        if storage_refusal(&jobs.store).is_some() {
+            refuse(STORAGE_FULL);
+            job_call(
+                out,
+                input,
+                organization,
+                &job_id,
+                token,
+                finish(JobOutcome::Failed, STORAGE_FULL, Vec::new()),
+            )
+            .await?;
             return Ok(());
         }
         if let Err(suspension) = package::gate(&jobs.store, time.now()).await {

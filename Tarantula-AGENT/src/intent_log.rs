@@ -14,7 +14,7 @@
 use sqlx::Row;
 use tarantula_contracts::write_authorization::MAX_WRITE_AUTH_SECONDS;
 
-use crate::spool::OrganizationStore;
+use crate::spool::{OrganizationStore, SpoolError};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum State {
@@ -70,12 +70,18 @@ pub enum IntentError {
     Busy,
     /// The row is not in the state the step needs (a bug or a second writer): nothing was changed.
     NotInState,
+    /// The volume is full (SQLite `SQLITE_FULL`): nothing was written, which is a CERTAIN failure before any byte of
+    /// a write (03-T5c), unlike `Storage`, which says nothing about why.
+    StorageFull,
     Storage,
 }
 
 impl From<sqlx::Error> for IntentError {
-    fn from(_: sqlx::Error) -> Self {
-        Self::Storage
+    fn from(error: sqlx::Error) -> Self {
+        match SpoolError::from(error) {
+            SpoolError::StorageFull => Self::StorageFull,
+            _ => Self::Storage,
+        }
     }
 }
 
@@ -256,12 +262,49 @@ pub async fn authorization_used(store: &OrganizationStore, authorization_id: &[u
 /// authorization is not marked used) and holds nothing; a second refusal of the same change is ignored. Only
 /// that conflict is ignored: any other failure (a CHECK, the job id of another change) is an error the caller
 /// reports, never a refusal that silently was not recorded (review L5).
+///
+/// An ordinary write: it does not touch the reserve of the storage guard. It is for the refusals of the gate, which
+/// come BEFORE `JobStart` (03-T5c): if one cannot be kept the SERVER still holds the job as delivered and closes it
+/// `failed(delivery_expired)`, never `uncertain`. A full volume says `IntentError::StorageFull`.
 pub async fn record_refusal(
     store: &OrganizationStore,
     new: &NewIntent<'_>,
     code: &str,
     report: &[u8],
 ) -> Result<(), IntentError> {
+    Ok(insert_refusal(store, new, code, report).await?)
+}
+
+/// The same, as a CRITICAL write (03-T5c): on a physically full volume it may use the reserve of the guard (one retry),
+/// like the end of a collection job. For the refusals decided INSIDE the task, after the SERVER confirmed `JobStart`:
+/// if one is lost the SERVER can only read the silence as `uncertain` when the lease lapses, so this is the result
+/// worth the reserve (the gate's refusals are not: the reserve is shared and finite).
+pub async fn record_refusal_with_reserve(
+    store: &OrganizationStore,
+    new: &NewIntent<'_>,
+    code: &str,
+    report: &[u8],
+) -> Result<(), IntentError> {
+    match store
+        .critical(|| async {
+            insert_refusal(store, new, code, report)
+                .await
+                .map_err(SpoolError::from)
+        })
+        .await
+    {
+        Ok(()) => Ok(()),
+        Err(SpoolError::StorageFull) => Err(IntentError::StorageFull),
+        Err(_) => Err(IntentError::Storage),
+    }
+}
+
+async fn insert_refusal(
+    store: &OrganizationStore,
+    new: &NewIntent<'_>,
+    code: &str,
+    report: &[u8],
+) -> Result<(), sqlx::Error> {
     let commands: u32 = new.step_commands.iter().sum();
     sqlx::query(
         "INSERT INTO change_intents (change_id,job_id,attempt,fencing_token,authorization_id,asset_id,state,step_commands,steps_total,commands_total,refusal_code,offline,started_at_unix,updated_at_unix,report,report_state) VALUES (?1,?2,?3,?4,?5,?6,'refused',?7,?8,?9,?10,?11,?12,?12,?13,'pending') ON CONFLICT(change_id) DO NOTHING",
@@ -280,8 +323,8 @@ pub async fn record_refusal(
     .bind(new.now_unix)
     .bind(report)
     .execute(store.pool())
-    .await?;
-    Ok(())
+    .await
+    .map(|_| ())
 }
 
 fn one(result: Result<sqlx::sqlite::SqliteQueryResult, sqlx::Error>) -> Result<(), IntentError> {
@@ -595,6 +638,176 @@ mod tests {
             intent.commands_acked = acked;
             assert_eq!(intent.steps_applied(), applied, "acked {acked}");
         }
+    }
+
+    async fn store_in(root: &std::path::Path, organization: &str) -> OrganizationStore {
+        OrganizationStore::open(
+            root,
+            crate::spool::OrganizationId::new(organization.to_owned()).unwrap(),
+            zeroize::Zeroizing::new([0x3c; 32]),
+        )
+        .await
+        .unwrap()
+    }
+
+    /// The identifiers of the change `n` (each its own change, job, authorization and asset).
+    fn ids(n: u32) -> (String, String, [u8; 16], String) {
+        let mut authorization = [0_u8; 16];
+        authorization[..4].copy_from_slice(&n.to_be_bytes());
+        (
+            format!("change-{n:05}"),
+            format!("job-{n:05}"),
+            authorization,
+            format!("asset-{n:05}"),
+        )
+    }
+
+    fn intent_of<'a>(
+        (change, job, authorization, asset): &'a (String, String, [u8; 16], String),
+    ) -> NewIntent<'a> {
+        NewIntent {
+            change_id: change,
+            job_id: job,
+            attempt: 1,
+            fencing_token: 5,
+            authorization_id: authorization,
+            asset_id: asset,
+            step_commands: &[1],
+            base_sha256: None,
+            offline: false,
+            now_unix: 1_800_000_000,
+        }
+    }
+
+    /// 03-T5c: a database that cannot grow says so (`StorageFull`) for the intent and for the refusal, which is what lets
+    /// a change that found the volume full be reported as `storage_full` instead of stopping with no word; any other
+    /// failure stays `Storage`. A row written before the volume filled is never lost.
+    #[tokio::test]
+    async fn a_full_database_is_storage_full_for_the_intent_and_the_refusal_and_earlier_rows_stay()
+    {
+        let volume = tempfile::tempdir().unwrap();
+        let store = store_in(volume.path(), "org-fullchg-a").await;
+        // Control: with room, both are written.
+        let first = ids(0);
+        record_refusal(&store, &intent_of(&first), "storage_full", &[1; 64])
+            .await
+            .unwrap();
+        record(&store, &intent_of(&ids(1))).await.unwrap();
+        store
+            .limit_pages_for_test(store.page_count_for_test().await)
+            .await;
+        // (the column takes at most 16 KiB; a real report is far smaller, but a bigger row fills the page sooner)
+        let big = vec![0xC3_u8; 12 * 1024];
+        let mut refused = None;
+        for n in 2..400 {
+            let outcome = record_refusal(&store, &intent_of(&ids(n)), "storage_full", &big).await;
+            if outcome.is_err() {
+                refused = Some(outcome);
+                break;
+            }
+        }
+        assert_eq!(refused, Some(Err(IntentError::StorageFull)));
+        // The intent too (rows are small: keep going until a new page is needed).
+        let mut refused = None;
+        for n in 1_000..6_000 {
+            let outcome = record(&store, &intent_of(&ids(n))).await;
+            if outcome.is_err() {
+                refused = Some(outcome);
+                break;
+            }
+        }
+        assert_eq!(refused, Some(Err(IntentError::StorageFull)));
+        let kept = get(&store, "change-00000").await.unwrap().unwrap();
+        assert_eq!(
+            (kept.state, kept.refusal_code.as_deref()),
+            (State::Refused, Some("storage_full"))
+        );
+    }
+
+    /// Real ENOSPC (a small volume, Linux): the refusal decided inside the task is written with the reserve of the guard,
+    /// so a change refused because the volume is full still leaves that result to be reported; the reserve is finite,
+    /// and the ordinary write (the gate's) never touches it.
+    #[tokio::test]
+    async fn the_refusal_of_a_change_survives_a_physically_full_volume() {
+        use crate::{
+            log::Logger,
+            storage_guard::{
+                MIB, OsSpaceMeter, PauseCause, StorageGuard, StoragePolicy, StorageState,
+            },
+        };
+        let Some(small) = std::env::var_os("TARANTULA_TEST_SMALL_VOLUME") else {
+            assert!(
+                std::env::var("TARANTULA_TEST_REQUIRE_PLATFORM").as_deref() != Ok("1")
+                    || cfg!(windows),
+                "TARANTULA_TEST_REQUIRE_PLATFORM=1 but no small volume was provided"
+            );
+            eprintln!("skipped: TARANTULA_TEST_SMALL_VOLUME not set");
+            return;
+        };
+        let work = tempfile::tempdir_in(small).unwrap();
+        let state = work.path().join("state");
+        std::fs::create_dir(&state).unwrap();
+        let guard = std::sync::Arc::new(StorageGuard::new(
+            StoragePolicy {
+                min_free_bytes: 4 * MIB,
+                critical_reserve_bytes: MIB,
+                ..StoragePolicy::default()
+            },
+            std::sync::Arc::new(OsSpaceMeter),
+            &state,
+            &state.join("storage-reserve.bin"),
+            Logger::memory().0,
+        ));
+        guard.maintain().await;
+        let store = store_in(&state, "org-fullchg-b")
+            .await
+            .with_storage_guard(guard.clone());
+        // Control: with room the refusal is written as it always was.
+        record_refusal(&store, &intent_of(&ids(0)), "storage_full", &[1; 64])
+            .await
+            .unwrap();
+        // Another process fills the volume to the last byte.
+        {
+            use std::io::Write;
+            let mut file = std::fs::File::create(work.path().join("filler.bin")).unwrap();
+            let chunk = vec![0x5A_u8; 64 * 1024];
+            while file.write_all(&chunk).is_ok() && file.sync_all().is_ok() {}
+        }
+        // (12 KiB: the column takes at most 16 KiB; it needs new pages, which a full volume cannot give)
+        let big = vec![0xC3_u8; 12 * 1024];
+        // The gate's ordinary write never touches the reserve: it fails, and the guard is still as it was.
+        assert_eq!(
+            record_refusal(&store, &intent_of(&ids(9)), "storage_full", &big).await,
+            Err(IntentError::StorageFull)
+        );
+        assert_eq!(guard.snapshot().cause, None, "the reserve was not used");
+        record_refusal_with_reserve(&store, &intent_of(&ids(1)), "storage_full", &big)
+            .await
+            .expect("the refusal inside the task uses the reserve");
+        let kept = get(&store, "change-00001").await.unwrap().unwrap();
+        assert_eq!(
+            (
+                kept.state,
+                kept.refusal_code.as_deref(),
+                kept.report_state.as_str()
+            ),
+            (State::Refused, Some("storage_full"), "pending")
+        );
+        assert_eq!(guard.snapshot().state, StorageState::Paused);
+        assert_eq!(guard.snapshot().cause, Some(PauseCause::ReserveConsumed));
+        // The reserve is a finite margin: once it is used up too, the write is refused with the plain error, never a
+        // false success.
+        let mut refused = None;
+        for n in 2..2_000 {
+            let outcome =
+                record_refusal_with_reserve(&store, &intent_of(&ids(n)), "storage_full", &big)
+                    .await;
+            if outcome.is_err() {
+                refused = Some(outcome);
+                break;
+            }
+        }
+        assert_eq!(refused, Some(Err(IntentError::StorageFull)));
     }
 
     #[test]

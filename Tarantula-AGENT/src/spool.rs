@@ -1342,8 +1342,9 @@ impl OrganizationStore {
     }
 
     /// Simula disco cheio: impede o crescimento da base alem de `pages` paginas.
-    #[cfg(test)]
-    pub(crate) async fn limit_pages_for_test(&self, pages: i64) {
+    /// (Tambem para os testes de integracao: feature `diagnostics`, 03-T5c.)
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub async fn limit_pages_for_test(&self, pages: i64) {
         let _: i64 = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
             "PRAGMA max_page_count = {pages}"
         )))
@@ -1352,8 +1353,8 @@ impl OrganizationStore {
         .unwrap();
     }
 
-    #[cfg(test)]
-    pub(crate) async fn page_count_for_test(&self) -> i64 {
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub async fn page_count_for_test(&self) -> i64 {
         sqlx::query_scalar("PRAGMA page_count")
             .fetch_one(&self.pool)
             .await

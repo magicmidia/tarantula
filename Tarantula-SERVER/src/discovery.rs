@@ -46,7 +46,7 @@ use crate::{
 pub const RUN_DEADLINE_SECONDS: u32 = 1_800;
 
 /// Failure codes an AGENT may close a run with (a closed list: anything else is read as `agent_failed`).
-pub const FAILURE_CODES: [&str; 12] = [
+pub const FAILURE_CODES: [&str; 13] = [
     "unknown_kind",
     "kind_not_implemented",
     "agent_out_of_scope",
@@ -59,6 +59,8 @@ pub const FAILURE_CODES: [&str; 12] = [
     "capability_unavailable",
     "internal_error",
     "agent_stopped",
+    // 03-T5c: the AGENT's volume is paused (DEC-025); nothing was probed.
+    "storage_full",
 ];
 
 // ---------------------------------------------------------------------------------------------

@@ -545,6 +545,8 @@ async fn the_run_follows_its_job_to_every_end_and_a_failure_needs_no_report() {
     for (code, kept) in [
         ("kind_not_implemented", "kind_not_implemented"),
         ("scope_changed", "scope_changed"),
+        // 03-T5c: a paused volume at the AGENT is told as such, not as an anonymous failure.
+        ("storage_full", "storage_full"),
         ("<script>", "agent_failed"),
     ] {
         let running = s.running(&scope, &["10.59.0.0/25"]).await;

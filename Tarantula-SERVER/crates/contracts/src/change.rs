@@ -362,7 +362,10 @@ pub enum TimeProof {
     Untrusted,
 }
 
-/// Só recusas TERMINAIS: `time_untrusted` e `storage_paused` adiam e nunca são relatadas (04-T6).
+/// Só recusas TERMINAIS: `time_untrusted` adia e nunca é relatado (04-T6).
+///
+/// `storage_full` (03-T5c): o volume do AGENT está pausado pela guarda de disco (DEC-025); nada foi escrito nem aberto
+/// no equipamento. Substitui o adiamento `storage_paused` da 04-T6: o SERVER vê a mudança falhar, como a coleta.
 ///
 /// `organization_suspended` (04-T7, revisão M3): organização suspensa, a escrita falha fechada; o AGENT que hoje usa
 /// `organization_expired` para isso deve passar a usar este código (mapeamento do AGENT, ainda não feito).
@@ -370,7 +373,7 @@ pub enum TimeProof {
 /// `unreachable` (04-T7, pedido do Sênior da 04-T6): o equipamento não respondeu à leitura prévia (conexão recusada,
 /// tempo esgotado, sessão fechada) — nada foi escrito; é diferente de `precondition_failed`, em que o equipamento
 /// respondeu e o estado não é o avaliado.
-pub const REFUSAL_CODES: [&str; 17] = [
+pub const REFUSAL_CODES: [&str; 18] = [
     "not_authorized",
     "expired",
     "revoked",
@@ -388,6 +391,7 @@ pub const REFUSAL_CODES: [&str; 17] = [
     "busy",
     "unreachable",
     "organization_suspended",
+    "storage_full",
 ];
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -694,9 +698,15 @@ mod tests {
                 v["steps_applied"] = serde_json::json!(0);
             })
         };
-        assert_eq!(REFUSAL_CODES.len(), 17);
+        assert_eq!(REFUSAL_CODES.len(), 18);
         assert!(parse_report(&refused("organization_suspended")).is_ok());
         assert!(parse_report(&refused("unreachable")).is_ok());
+        // 03-T5c: o volume pausado é recusa terminal; o adiamento antigo `storage_paused` continua fora da lista.
+        assert!(parse_report(&refused("storage_full")).is_ok());
+        assert_eq!(
+            parse_report(&refused("storage_paused")),
+            Err(ReportError::Inconsistent)
+        );
         assert_eq!(
             parse_report(&refused("not_reachable")),
             Err(ReportError::Inconsistent)

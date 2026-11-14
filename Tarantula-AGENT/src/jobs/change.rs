@@ -6,8 +6,11 @@
 //! What differs from a collection (and why):
 //!
 //! * **Refusal is terminal, deferral is not.** A refusal (`refused` + code, nothing opened on the equipment) is
-//!   recorded and reported. `time_untrusted`, `not_yet_valid` and `storage_paused` are NOT refusals (DEC-036,
-//!   DEC-025): the job waits here (`Inner.deferred`), is decided again at every session and every scheduler
+//!   recorded and reported. A paused volume is one (`storage_full`, 03-T5c, DEC-025): the SERVER sees the change
+//!   fail; a refusal decided inside the task (after `JobStart`) is written with the reserve of the storage guard
+//!   (`intent_log::record_refusal_with_reserve`), the gate's (before `JobStart`) as an ordinary write.
+//!   `time_untrusted` and `not_yet_valid` are NOT refusals (DEC-036):
+//!   the job waits here (`Inner.deferred`), is decided again at every session and every scheduler
 //!   tick, and the authorization gains no time. The wait is also persisted (`change_deferrals`, review M4): a
 //!   restart reads it back and the gate judges it again (validity, replay), so an `offline_ok` change does not
 //!   depend on the process that deferred it.
@@ -560,7 +563,7 @@ impl JobSync {
         self.session_active(organization)
     }
 
-    /// Decides again the changes of this organization that were waiting (time proven, disk free, a session).
+    /// Decides again the changes of this organization that were waiting (time proven, a session). A change that was waiting from an older process and finds the volume paused is refused `storage_full` here.
     pub(super) async fn retry_deferred(
         &self,
         jobs: &OrgJobs,
@@ -1217,7 +1220,9 @@ async fn refuse_in_task(task: &Task, job: &ChangeJob<'_>, steps: usize, code: Co
         .clamp(1, u32::try_from(MAX_STEPS).unwrap_or(20));
     let report = change_executor::refusal_report(job, steps, code, &*task.time);
     let sizes = vec![0_u32; steps as usize];
-    if intent_log::record_refusal(
+    // After the SERVER confirmed `JobStart` (online) a lost refusal reads as `uncertain` at the lease: it is the write
+    // worth the reserve of the storage guard (the gate's refusals are written without it).
+    let recorded = intent_log::record_refusal_with_reserve(
         &task.store,
         &NewIntent {
             change_id: job.change_id,
@@ -1234,9 +1239,16 @@ async fn refuse_in_task(task: &Task, job: &ChangeJob<'_>, steps: usize, code: Co
         code,
         &report,
     )
-    .await
-    .is_err()
+    .await;
+    // The refusal says the volume is full (the intent could not be written), or its own write found it full: the guard
+    // may not know yet, so it learns now (as the discovery does) and the next jobs fail at the gate instead of each one
+    // finding the volume full for itself.
+    if (code == "storage_full" || recorded == Err(intent_log::IntentError::StorageFull))
+        && let Some(guard) = task.store.storage_guard()
     {
+        guard.evaluate();
+    }
+    if recorded.is_err() {
         task.log.error(
             "change_refusal_not_recorded",
             &[
