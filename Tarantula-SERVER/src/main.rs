@@ -116,7 +116,7 @@ async fn serve() -> Result<(), Box<dyn Error>> {
         .components();
     if !components.agent_channel {
         eprintln!(
-            "This database was restored from a backup and is HELD: the AGENT channel, the broker and the background workers stay off. Reconcile it with `tarantula-server backup reconcile` and restart."
+            "This database was restored from a backup and is HELD: the AGENT channel, the broker and the background workers stay off. Reconcile it with `tarantula-server backup reconcile` or, as a global administrator, with `tarantula restore-hold release` (POST /api/v1/restore-hold/release), and restart."
         );
     }
     let agent_tls = if components.agent_channel {

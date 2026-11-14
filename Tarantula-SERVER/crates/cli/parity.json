@@ -445,6 +445,10 @@
       "cli": "recovery-material status",
       "tui": "settings.security:view"
     },
+    "getRestoreHold": {
+      "cli": "restore-hold get",
+      "tui": "settings.general:view"
+    },
     "getRetentionEstimate": {
       "cli": "retention estimate",
       "tui": "settings.retention:view"
@@ -864,6 +868,10 @@
     "releaseChangeCycleBlock": {
       "cli": "change-cycle-blocks release",
       "tui": "compliance.changes:confirm"
+    },
+    "releaseRestoreHold": {
+      "cli": "restore-hold release",
+      "tui": "settings.general:form"
     },
     "removeChangeWindow": {
       "cli": "change-windows remove",

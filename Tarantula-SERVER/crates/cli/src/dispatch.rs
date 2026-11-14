@@ -116,6 +116,12 @@ static OPS: &[(&str, Op)] = &[
     ("getRecoveryMaterialState", |c, a| {
         Box::pin(async move { ver(c.get_recovery_material_state().await?) })
     }),
+    ("getRestoreHold", |c, a| {
+        Box::pin(async move { val(c.get_restore_hold().await?) })
+    }),
+    ("releaseRestoreHold", |c, a| {
+        Box::pin(async move { val(c.release_restore_hold(&a.body()?).await?) })
+    }),
     ("listOrganizations", |c, a| {
         Box::pin(async move { val(c.list_organizations(&a.query()?).await?) })
     }),

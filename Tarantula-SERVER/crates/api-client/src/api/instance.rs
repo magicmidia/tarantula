@@ -78,6 +78,23 @@ impl Client {
         self.versioned(call).await
     }
 
+    /// Read the restore fence of this database and what releasing it would meet (global administrator only).
+    pub async fn get_restore_hold(&self) -> Result<RestoreHoldState> {
+        let call = Call::new(&operations::GET_RESTORE_HOLD);
+        self.json(call).await
+    }
+
+    /// Release the restore fence after reconciling the restored database (global administrator only).
+    ///
+    /// IRREVERSIBLE. Mutation: carries an `Idempotency-Key`, generated once and reused in every repetition.
+    pub async fn release_restore_hold(
+        &self,
+        body: &RestoreHoldRelease,
+    ) -> Result<RestoreHoldState> {
+        let call = Call::new(&operations::RELEASE_RESTORE_HOLD).json(body)?;
+        self.json(call).await
+    }
+
     /// Release notes of this build.
     pub async fn get_changelog(&self) -> Result<Changelog> {
         let call = Call::new(&operations::GET_CHANGELOG);

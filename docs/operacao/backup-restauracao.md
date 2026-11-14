@@ -1,6 +1,6 @@
 # Backup e restauração
 
-Parte de [docs/operacao](README.md). Backup e restauração **coordenados** do SERVER (07-T5): `pg_dump` em formato custom, os arquivos de artefatos e um manifesto com SHA-256. Fonte e prova: `docs/arquitetura/ond07/07-T5-backup-restauracao.md`. A ferramenta é o subcomando `tarantula-server backup`; **não há API, CLI `tarantula` nem tela WEB de backup** (decisão pendente do Gerente: a liberação da cerca também só existe no console).
+Parte de [docs/operacao](README.md). Backup e restauração **coordenados** do SERVER (07-T5): `pg_dump` em formato custom, os arquivos de artefatos e um manifesto com SHA-256. Fonte e prova: `docs/arquitetura/ond07/07-T5-backup-restauracao.md`. A ferramenta é o subcomando `tarantula-server backup`; **criar e restaurar o pacote só existe no console do host do SERVER** (precisa das credenciais privilegiadas do banco e de `pg_dump`/`pg_restore`, que o serviço não tem); o **estado da cerca e a sua liberação** também estão na API administrativa e na CLI `tarantula` (07-T16, abaixo).
 
 **O que NÃO foi provado** (leia antes de confiar): nenhum teste em Windows Server nem em Ubuntu nativo (só Windows 11 local e PostgreSQL em Podman); `pg_dump`/`pg_restore` de versão **menor** que o servidor; TLS no banco com CA própria; restauração em **cluster vazio** (os papéis são pré-requisito); medição de tempo e tamanho (nada aqui é capacidade medida, DEC-015); ensaio com o AGENT real reconectando ao SERVER restaurado. Um **ensaio de restauração** com o seu pacote real é a prova que importa: veja [Ensaio de restauração](#ensaio-de-restauração).
 
@@ -104,6 +104,20 @@ tarantula-server backup reconcile
 
 Console **interativo** (recusa sem terminal), com `TARANTULA_RECOVERY_DATABASE_URL` e `TARANTULA_TOTP_KEY`. Autentica um **Administrador global** (login, senha e TOTP), mostra o resumo do estado herdado do backup (jobs por estado, eventos pendentes do outbox, último recibo de AGENT, última auditoria), pede a palavra `LIBERAR` e uma observação (até 500 caracteres) e libera numa **única transação** que consome o passo do TOTP. **Recusa** (`55006`) enquanto houver mudança que o worker ainda poderia entregar ao AGENT. **Não altera mudanças nem jobs**: o job `change.apply` em `dispatched`/`running` segue como o backup o conhecia e, depois do reinício, o worker de mudanças o trata pelo caminho normal (com auditoria e evento no outbox). O job de **leitura** que o backup conhece como `running` vira `uncertain` no primeiro ciclo do supervisor e **nunca** é redespachado sozinho (DEC-128 #5); **restaurar não repete trabalho**. Tentativas recusadas (senha, TOTP) são auditadas (`restore.reconcile_denied`, só o login digitado). Depois, **reinicie o SERVER**: o reinício é a segunda chave, o processo não liga o canal sozinho.
 
+#### Pela API e pela CLI (07-T16)
+
+O mesmo núcleo do console (`release_restore_hold`) atende a API administrativa, para quem opera pela CLI `tarantula` ou (em trilha seguinte) pela WEB, sem o console do host:
+
+```bash
+tarantula restore-hold get
+tarantula restore-hold release --set confirmation=LIBERAR --set note="conferi o checklist e cancelei as mudanças pendentes"
+```
+
+- `GET /api/v1/restore-hold` (`restore-hold get`) mostra `state` (`held`/`live`), o pacote de origem, quem liberou e o resumo (`jobs` por estado, `changes_to_cancel`, `outbox_pending`, último recibo de AGENT, última auditoria). `restart_required: true` diz que o banco já está `live` mas **este processo** ainda roda como subiu, retido: **reinicie o SERVER**. A liberação pela API **nunca** liga o canal dos AGENTs.
+- `POST /api/v1/restore-hold/release` (`restore-hold release`) é **irreversível** e exige, no corpo, a palavra `LIBERAR` (`confirmation`), a observação da auditoria (`note`, até 500 caracteres) e um código TOTP **novo** da pessoa (`totp_code`, que a CLI lê do prompt mascarado), além de `Idempotency-Key`. Código errado ou já usado: `403 reauthentication_failed` (conta para o bloqueio do login e é auditado como `restore.reconcile_denied`); `409 restore_changes_pending` enquanto houver mudança que o worker ainda poderia entregar (cancele pela API e repita; nenhum código é gasto); `409 restore_not_held` num banco que não está retido. Repetir a mesma chave com a mesma observação devolve a resposta guardada, sem segunda auditoria.
+- **Só o Administrador global, pela sessão de uma pessoa**: papel de organização e token de conta de serviço recebem `403`; sem token, `401` antes de tudo. Não é operação sobre equipamento, então não há concessão (DEC-126 #4). Com o modo manutenção ligado esta escrita responde `503` como as demais: desligue-o antes (`tarantula maintenance set`).
+- Cinco recusas erradas seguidas travam **o login do administrador** por 15 minutos (o mesmo bloqueio do login e da troca de senha).
+
 ## Ensaio de restauração
 
 `tools/restore_drill.py` exercita `backup` de ponta a ponta em bancos **descartáveis e em loopback**, com PASSA/FALHA por passo (só biblioteca padrão; o ensaio nomeia os bancos `tarantula_drill_<hex>_src|dst` e **só esses são apagados**):
@@ -124,4 +138,4 @@ Faça o ensaio com um pacote real **antes** de precisar dele, e cronometre: o te
 - **Verificador em memória**: um caminho por linha (proporcional ao número de linhas); com centenas de milhões de recibos pede fusão por fluxo ordenado (provisório, a reestimar com a carga).
 - `manifest.json` cresce com o número de arquivos (cerca de 250 bytes cada; teto de leitura provisório).
 - Windows: a ACL do pacote e do diretório restaurado não é verificada.
-- Não há API/CLI/WEB para o estado e a liberação da cerca; `doctor` e `config check` ainda não mostram um banco `held` como `degraded`.
+- O estado e a liberação da cerca têm API e CLI (07-T16), **ainda sem tela WEB**; criar e restaurar o pacote não têm (exigem o host). `doctor` e `config check` ainda não mostram um banco `held` como `degraded`.

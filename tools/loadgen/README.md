@@ -25,7 +25,7 @@ Rodada SCALE (14/11/2026, `docs/arquitetura/ond07/07-T8b-escala.md`):
 
 ```
 LOADGEN_PREFIX=tarantula_scale_ run.py ...              # nomes dos conteineres/volume/bancos (padrao tarantula_load_): duas trilhas nao colidem no mesmo Podman
-run.py fleet --agents 20000 --per-min 400000 --server-env TARANTULA_ENROLL_RATE_GLOBAL=1000000   # inscricao rapida com os limites configuraveis (etapa 1)
+run.py fleet --agents 20000 --per-min 100000 --server-env TARANTULA_ENROLL_RATE_GLOBAL=100000   # inscricao rapida com os limites configuraveis (etapa 1)
 run.py up --pg-direto-ip auto                        # publica TAMBEM o PostgreSQL so no IP da VM do Podman, lido e validado por `wsl ... ip -4 addr show eth0` (A/B sem o wslrelay)
 run.py profile escala ... --pg-direto                   # o SERVER fala com o PostgreSQL por esse IP
 run.py profile escala ... --amostrar-processo wslrelay.exe   # CPU de outro processo do Windows no resultado (processo_*)

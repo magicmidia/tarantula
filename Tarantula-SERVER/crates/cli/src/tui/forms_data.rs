@@ -336,6 +336,10 @@ pub static FORMS: &[(&str, &[F])] = &[
     ("releaseChangeCycleBlock", &[
         F { name: "reason", kind: K::Str, required: true, nullable: false },
     ]),
+    ("releaseRestoreHold", &[
+        F { name: "confirmation", kind: K::Enum(&["LIBERAR"]), required: true, nullable: false },
+        F { name: "note", kind: K::Str, required: true, nullable: false },
+    ]),
     ("renewAutomationAuthorization", &[
         F { name: "policy_id", kind: K::Str, required: true, nullable: false },
         F { name: "rule_id", kind: K::Str, required: true, nullable: false },

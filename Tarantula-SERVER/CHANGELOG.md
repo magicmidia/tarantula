@@ -24,6 +24,10 @@ Notas das versões do SERVER, embutidas no executável e servidas por `GET /api/
 - Isolamento entre organizações com RLS forçada; o papel de execução não altera nem apaga a auditoria.
 - API administrativa descrita em OpenAPI, com erros no formato Problem Details (RFC 9457) e teste de contrato entre as rotas e o documento.
 
+### Operação e escala
+- Estado e liberação da cerca de um banco restaurado na API administrativa e na CLI (`tarantula restore-hold get` e `release`), só para o Administrador global, com confirmação explícita e código TOTP novo; as versões de configuração dizem se estão protegidas da retenção (`protected`).
+- Atenção ao atualizar: os limites de inscrição de AGENT ganharam tetos de proteção (taxa por janela até 100000, conexões até 65535, origens acompanhadas até 1000000). Um valor já configurado acima do teto impede o `serve` de subir até ser baixado (`tarantula-server config check` acusa `scale_limits`).
+
 ### Limitações conhecidas
 - Em desenvolvimento: nada disto foi homologado nas plataformas da matriz nem em escala.
 - Ainda não há coleta de configuração, terminal remoto, descoberta, políticas, CLI/TUI nem instalador.

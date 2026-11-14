@@ -80,6 +80,7 @@ pub mod recovery;
 pub mod recovery_material;
 pub mod remote_password_check;
 pub mod restore_hold;
+pub mod restore_hold_api;
 pub mod retention;
 pub mod roles;
 pub mod runtime_guard;
