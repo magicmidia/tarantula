@@ -88,11 +88,12 @@ def secret(short: str) -> dict:
 
 
 def paged(text: str, size: int, more: str) -> tuple[str, int]:
-    """Saída esperada com marcadores de paginação (um marcador por página cheia; cada um consome uma linha)."""
+    """Saída esperada com marcadores de paginação: um por página cheia, SEM fim de linha, seguido do apagamento (CR, espaços,
+    CR); cada um consome uma tecla (aqui, uma linha vazia = Enter, o primeiro caractere)."""
     out, markers = [], 0
     for idx, line in enumerate(text.splitlines(keepends=True)):
         if size and idx and idx % size == 0:
-            out.append(more + "\n")
+            out.append(more + "\r" + " " * len(more) + "\r")
             markers += 1
         out.append(line)
     return "".join(out), markers

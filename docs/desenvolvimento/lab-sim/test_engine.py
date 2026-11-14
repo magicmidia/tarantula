@@ -3,6 +3,7 @@
 Executar: python -X utf8 -B docs/desenvolvimento/lab-sim/test_engine.py
 Cobre o que o teste de fumaça não isola bem: paginação e 'q', posição do '^', modo, pipes, enable, IAC.
 """
+import io
 import json
 import sys
 import unittest
@@ -28,12 +29,22 @@ class FakeIO:
     def readline(self):
         return self.lines.pop(0) if self.lines else None
 
+    def read_key(self):
+        """A tecla de página: o primeiro caractere da próxima entrada (uma linha vazia é o Enter)."""
+        line = self.readline()
+        return None if line is None else (line[:1] or "\n")
+
     def write(self, text):
         self.out.append(text)
 
     @property
     def text(self):
         return "".join(self.out)
+
+
+def paged(marker):
+    """O que a persona escreve no lugar de cada página: o marcador SEM fim de linha e o apagamento dele (CR, espaços, CR)."""
+    return marker + "\r" + " " * len(marker) + "\r"
 
 
 def session(fixture, lines, login=False):
@@ -50,15 +61,15 @@ class EngineTests(unittest.TestCase):
         io_ = FakeIO([""] * 5)
         engine.Session(persona, io_).emit("".join(lines))
         expected_markers = (len(lines) - 1) // 24
-        self.assertEqual(io_.text.count("--More--\n"), expected_markers)
-        self.assertEqual(io_.text.replace("--More--\n", ""), "".join(lines))
+        self.assertEqual(io_.text.count(paged("--More--")), expected_markers)
+        self.assertEqual(io_.text.replace(paged("--More--"), ""), "".join(lines))
 
     def test_q_stops_paged_output(self):
         persona = engine.Persona(FIXTURES / "cisco-ios", SECRET)
         session_obj = engine.Session(persona, FakeIO(["q"]))
         session_obj.page = 2
         session_obj.emit("a\nb\nc\nd\n")
-        self.assertEqual(session_obj.io.text, "a\nb\n--More--\n")
+        self.assertEqual(session_obj.io.text, "a\nb\n" + paged("--More--"))
 
     def test_cisco_caret_points_to_first_unknown_token_after_prefix(self):
         out = session("cisco-ios", ["show foo", "exit"])
@@ -111,13 +122,13 @@ class VendorTests(unittest.TestCase):
         n = page_lines("aruba-aoscx", "running-config.txt")
         self.assertGreater(n, 0, "a fixture precisa ter mais de uma página para testar a paginação")
         out = session("aruba-aoscx", ["show running-config"] + [""] * n + ["exit"])
-        self.assertEqual(out.count("--More--\n"), n)
+        self.assertEqual(out.count(paged("--More--")), n)
         self.assertIn("hostname SIM-CX-01", out)
 
     def test_procurve_enable_grants_priv_and_pages_with_dash_more(self):
         n = page_lines("aruba-os-switch", "running-config.txt")
         out = session("aruba-os-switch", ["enable", "enable-teste", "show running-config"] + [""] * n + ["exit"])
-        self.assertEqual(out.count("-- MORE --\n"), n)
+        self.assertEqual(out.count(paged("-- MORE --")), n)
         self.assertIn('hostname "SIM-ASW-01"', out)
 
     def test_procurve_wrong_enable_is_denied_and_user_mode_has_no_config(self):
@@ -143,8 +154,45 @@ class VendorTests(unittest.TestCase):
         n = page_lines("huawei-vrp", "current-configuration.txt")
         self.assertGreater(n, 0)
         out = session("huawei-vrp", ["display current-configuration"] + [""] * n + ["quit"])
-        self.assertEqual(out.count("---- More ----\n"), n)
+        self.assertEqual(out.count(paged("---- More ----")), n)
         self.assertIn("sysname SIM-VRP-01", out)
+
+
+class PagerKeyTests(unittest.TestCase):
+    """O marcador de página fica como a linha em andamento e UMA tecla (sem fim de linha) avança, como no equipamento real
+    e como o AGENT faz (`send_key`): o defeito era a persona escrever o marcador com quebra e esperar uma LINHA, o que
+    travava o motor do AGENT em `step_timeout` (huawei.vrp pelo caminho de job)."""
+
+    def run_bytes(self, fixture, data):
+        out = io.BytesIO()
+        engine.Session(engine.Persona(FIXTURES / fixture, SECRET), engine.LineIO(io.BytesIO(data), out)).run()
+        return out.getvalue().decode("utf-8")
+
+    def test_the_marker_has_no_line_break_and_a_bare_space_advances_every_page(self):
+        n = page_lines("huawei-vrp", "current-configuration.txt")
+        self.assertGreater(n, 1)
+        out = self.run_bytes("huawei-vrp", b"display current-configuration\n" + b" " * n + b"quit\n")
+        self.assertEqual(out.count(paged("---- More ----")), n)
+        self.assertNotIn("---- More ----\n", out)  # nenhuma quebra depois do marcador
+        self.assertIn("sysname SIM-VRP-01", out)
+        last = (FIXTURES / "huawei-vrp" / "current-configuration.txt").read_text(encoding="utf-8").splitlines()[-1]
+        self.assertIn(last, out)  # a ultima pagina chegou: nenhuma tecla foi engolida como linha de comando
+        self.assertEqual(out.count("<SIM-VRP-01>"), 2)  # so o prompt inicial e o de depois do comando (sem prompt extra)
+
+    def test_q_as_a_bare_key_stops_the_output_and_the_session_goes_on(self):
+        full = (FIXTURES / "huawei-vrp" / "current-configuration.txt").read_text(encoding="utf-8")
+        out = self.run_bytes("huawei-vrp", b"display current-configuration\nq" + b"quit\n")
+        self.assertEqual(out.count(paged("---- More ----")), 1)
+        self.assertNotIn(full.splitlines()[-1], out)  # parou na primeira pagina
+        self.assertIn(full.splitlines()[0], out)
+
+    def test_the_telnet_key_is_one_byte_and_crlf_counts_as_one_key(self):
+        io_ = telnet_server.TelnetIO(FakeSocket(b" " + bytes([255, 251, 1]) + b"q" + b"\r\n" + b"x"))
+        self.assertEqual(io_.read_key(), " ")
+        self.assertEqual(io_.read_key(), "q")  # a negociacao entre as teclas e recusada, nao vira tecla
+        self.assertEqual(io_.read_key(), "\r")
+        self.assertEqual(io_.read_key(), "x")  # o LF depois do CR foi consumido junto
+        self.assertIsNone(io_.read_key())
 
 
 class WritePersonaTests(unittest.TestCase):

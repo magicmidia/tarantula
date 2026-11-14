@@ -13,10 +13,11 @@ ESTADO = "/agent/state"
 CONFIG = "/agent/etc/agent.toml"
 
 
-def agent_toml(st: dict) -> str:
+def agent_toml(st: dict, instance_id: str | None = None, extra: str = "") -> str:
+    """`instance_id` e `extra` (blocos TOML no fim, ex.: `[storage]`) servem ao segundo AGENT do aceite (ACE34)."""
     pub = ed25519_publica(bytes.fromhex(st["keys"]["package_signing"])).hex()
     return f"""[agent]
-instance_id = "{st['agent_instance_id']}"
+instance_id = "{instance_id or st['agent_instance_id']}"
 state_dir = "{ESTADO}"
 
 [server]
@@ -40,7 +41,7 @@ source_uncertainty_ms = 100
 [[organizations]]
 id = "{st['seed']['org']}"
 binding_revision = 1
-"""
+""" + extra
 
 
 def args_agente(st: dict, *, cmd: list[str], interativo=False, detach=False, nome: str | None = None) -> list[str]:

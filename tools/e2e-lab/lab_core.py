@@ -39,11 +39,15 @@ LOCAL = RAIZ / ".local" / "e2elab"
 SIM = RAIZ / ".local" / "lab-sim" / "sim"
 LAB_SIM = RAIZ / "docs" / "desenvolvimento" / "lab-sim"
 
-P = "tarantula_e2elab_"
+# O prefixo pode ser outro por trilha (`TARANTULA_E2ELAB_PREFIX=tarantula_ace34_`): duas trilhas nao compartilham contêineres,
+# pod, rede nem volumes. Precisa ser `tarantula_<letras/digitos>_` e nunca um dos prefixos de outro projeto.
+P = os.environ.get("TARANTULA_E2ELAB_PREFIX", "tarantula_e2elab_")
+if not re.fullmatch(r"tarantula_[a-z0-9]{3,16}_", P) or P in ("tarantula_lab_", "tarantula_vfy_", "tarantula_ond00_"):
+    raise SystemExit(f"prefixo do laboratorio invalido: {P!r}")
 NET, POD, INFRA = P + "net", P + "pod", P + "infra"
 PG, NATS, SRV, CLIENT, NTS, AGENT = P + "pg", P + "nats", P + "server", P + "client", P + "nts", P + "agent"
-VOLS = {"pg": P + "pgdata", "nats": P + "natsdata", "srv": P + "srv", "agent": P + "agentstate", "root": P + "pkiroot"}
-IMG = "localhost/tarantula_e2elab_node:1"
+VOLS = {"pg": P + "pgdata", "nats": P + "natsdata", "srv": P + "srv", "agent": P + "agentstate", "root": P + "pkiroot", "agent2": P + "agent2etc"}
+IMG = f"localhost/{P}node:1"
 IMG_PG, IMG_NATS = "docker.io/library/postgres:18.6", "docker.io/library/nats:2.15.1"
 IMG_SIM = "localhost/tarantula-sim-debian:1"
 IMG_RUST = "docker.io/library/rust:1.97.1-bookworm"  # so para o openssl (CLI) que gera a CA/certificados de teste

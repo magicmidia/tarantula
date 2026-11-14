@@ -161,9 +161,16 @@ def cenario1(st: dict) -> Cenario:
     limpo, ev_seg = sem_segredo(st, [])
     c1.v("negativo", "nenhuma senha/chave de teste aparece nos logs do SERVER e do AGENT", limpo, ev_seg)
 
-    # achado informativo: o modelo do catalogo com paginacao contra a persona paginada
+    # persona paginada (huawei.vrp): corrigida a persona (marcador sem quebra, uma tecla), o caminho de job conclui (era `step_timeout`)
     job4, _ = coletar(st, op, "huawei", espera=150)
-    c1.notas.append(f"INFORMATIVO huawei.vrp (catalogo, persona paginada ssh-huawei-vrp): state={job4['state']} falha={job4.get('failure_code')} "
-                    f"(o motor passa em catalog_lab; ver relatorio)")
+    c1.v("positivo", "coleta com modelo do CATALOGO PAGINADO (huawei.vrp) contra a persona que pagina: job completed (sem step_timeout)",
+         job4["state"] == "completed", f"state={job4['state']} falha={job4.get('failure_code')} result={json.dumps(job4.get('result'))}")
+    vh = (job4.get("result") or {}).get("version_id")
+    texto_h = conteudo(st, op, "huawei", vh) if vh else ""
+    fix_h = (LOCAL.parents[1] / "docs" / "desenvolvimento" / "lab-sim" / "fixtures" / "huawei-vrp" / "current-configuration.txt").read_text(encoding="utf-8").splitlines()
+    achadas_h = sum(1 for l in fix_h if l.strip() and l.strip() in texto_h)
+    c1.v("positivo", "o conteudo gravado e a configuracao INTEIRA (todas as paginas) e nao carrega o marcador de pagina",
+         bool(fix_h) and achadas_h >= int(len([l for l in fix_h if l.strip()]) * 0.9) and "---- More ----" not in texto_h and "More" not in texto_h,
+         f"{achadas_h}/{len([l for l in fix_h if l.strip()])} linhas da fixture ({len(fix_h)} no total, 24 por pagina) em {len(texto_h)} bytes; marcador presente: {'---- More ----' in texto_h}")
     c1.estado = E_EXEC if c1.ok else E_FALHA
     return c1
