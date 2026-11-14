@@ -54,4 +54,4 @@ Estado: **rascunho do Gerente, sem aprovação G5.** O nível é o maior **prova
 
 ## Resultado do `run --completo`
 
-Ver a seção "Onda 7 — fechamento" de `docs/STATUS-IMPLEMENTACAO.md`.
+13/11/2026, HEAD `58990c7`: VERDE COM RESSALVAS, 4667 passam, 0 falham, 6 ignorados, 22 puladas e 4 impedidas (laboratório de personas parado, volume pequeno, DST, SNMP real). Detalhe na seção "Onda 7 — fechamento" de `docs/STATUS-IMPLEMENTACAO.md`.
