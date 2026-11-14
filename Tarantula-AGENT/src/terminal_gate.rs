@@ -112,13 +112,30 @@ pub type Code = &'static str;
 pub const IDLE_CEILING: Duration = Duration::from_secs(600);
 /// The ceiling of a whole session (4 hours) whatever the authorization says.
 pub const MAX_CEILING: Duration = Duration::from_secs(4 * 3600);
-/// How many seconds BEFORE `not_before` the AGENT already accepts the authorization (TFIX 1). The SERVER signs
-/// `issued_at = not_before = its own now` at the `hello`, while the proven time of the AGENT is a sample of the past
-/// (reused for up to 15 s, `nts_time::EVIDENCE_REUSE`) that may also lag the clock of the SERVER: judged exactly,
-/// the start of a fresh authorization was never proven and every terminal ended in `time_unproven`. Using a window
-/// at most this much early is harmless (the same single-use, scope and credential checks stand); it applies ONLY to
-/// the start: the end (`valid_until`) and the proof of the time itself have no tolerance (DEC-036).
-pub const NOT_BEFORE_TOLERANCE_SECONDS: i64 = 30;
+/// How many seconds BEFORE `not_before` the AGENT already accepts the authorization (achado 1 of the laboratory, widened by TOL). The
+/// SERVER signs `issued_at = not_before = floor(clock_timestamp())` of PostgreSQL at the `hello`, while the proven time
+/// of the AGENT is a sample of the PAST: the terminal reads the `SampledClock` (refreshed every 10 s) that may hold an
+/// NTS cache of up to 15 s (`nts_time::EVIDENCE_REUSE`) and keeps its ORIGINAL `earliest` (`widened_by` only grows the
+/// upper bound), whose age reaches `MAX_EVIDENCE_AGE` (30 s) before the sample is dropped; the clock of the database
+/// may also be ahead of the NTS one. Judged exactly (or with 30 s) a fresh authorization was refused with
+/// `time_unproven` now and then; the real margin of 30 s was about 5 s. A FIXED constant on purpose (a parameter of
+/// security, not a knob: one more surface for DEC-036); the const assert below ties it to `MAX_EVIDENCE_AGE` and to the
+/// 120 s window of the SERVER. It applies ONLY to the start: the end (`valid_until`) and the proof of the time itself
+/// have no tolerance (DEC-036). Residual risk (05-T1, T-18): an authorization usable up to this long before its
+/// `not_before`; today the SERVER only signs `not_before = issued_at`, so nobody holds it before it is issued.
+pub const NOT_BEFORE_TOLERANCE_SECONDS: i64 = 60;
+
+/// The margin the tolerance keeps over the oldest evidence the AGENT still uses, for the offset between the clock of
+/// the database and the NTS one (plus RTT/2 and the source uncertainty).
+const TOLERANCE_SLACK_SECONDS: i64 = 30;
+
+// Changing `MAX_EVIDENCE_AGE` or the window of the SERVER without revisiting the tolerance breaks the build.
+const _: () = assert!(
+    NOT_BEFORE_TOLERANCE_SECONDS
+        >= crate::trusted_time::MAX_EVIDENCE_AGE.as_secs() as i64 + TOLERANCE_SLACK_SECONDS
+        && NOT_BEFORE_TOLERANCE_SECONDS < MAX_TERMINAL_START_SECONDS,
+    "NOT_BEFORE_TOLERANCE_SECONDS must cover MAX_EVIDENCE_AGE plus slack and stay below the SERVER window"
+);
 /// The only port of SSH of this delivery: the package does not carry the port of the model of the asset (debt).
 pub const SSH_PORT: u16 = 22;
 

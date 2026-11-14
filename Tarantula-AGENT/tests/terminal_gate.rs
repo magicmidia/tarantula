@@ -171,8 +171,12 @@ async fn every_step_of_the_gate_refuses_with_its_own_code() {
     .await;
     refused(
         31,
-        // Beyond the explicit tolerance of the start (30 s, see the test of the clock behind the SERVER).
-        changed(31, |b| b.not_before_unix_seconds = NOW + 31),
+        // Beyond the explicit tolerance of the start (60 s, see the test of the clock behind the SERVER).
+        changed(31, |b| {
+            b.issued_at_unix_seconds = NOW + 61;
+            b.not_before_unix_seconds = NOW + 61;
+            b.valid_until_unix_seconds = NOW + 121;
+        }),
         code::REFUSED_EXPIRED,
     )
     .await;
@@ -934,7 +938,7 @@ async fn a_clock_that_cannot_tell_which_side_of_the_end_of_the_window_it_is_on_p
     );
 }
 
-/// TFIX 1: the SERVER signs `issued_at = not_before = (its now)` at the `hello`, and the proven time of the AGENT is a
+/// Achado 1 of the laboratory (tolerance widened to 60 s by TOL): the SERVER signs `issued_at = not_before = (its now)` at the `hello`, and the proven time of the AGENT is a
 /// sample of the PAST (reused for up to 15 s) that can also be a little behind the clock of the SERVER. The start of the
 /// window is therefore judged with the explicit tolerance `NOT_BEFORE_TOLERANCE_SECONDS`, and ONLY the start: the end
 /// (`valid_until`) and the proof of the time itself have no tolerance at all.
@@ -952,13 +956,13 @@ async fn a_clock_a_little_behind_the_server_opens_the_terminal_but_only_at_the_s
         open_of(session_id(n), sign(&b), 80, 24)
     };
     let tolerance = tarantula_agent::terminal_gate::NOT_BEFORE_TOLERANCE_SECONDS;
-    assert_eq!(tolerance, 30, "the documented, short, explicit tolerance");
+    assert_eq!(tolerance, 60, "the documented, short, explicit tolerance");
 
     // The control: an exact clock at the start of the window is admitted (it was before the change too).
     world.clock.set(NOW);
     assert!(admit(&world, lab(), &server_shaped(1)).await.is_ok());
-    // Behind by 1, 5, 29 and exactly 30 s (the edge is inside): admitted.
-    for (n, lag) in [(2_u8, 1_i64), (3, 5), (4, 29), (5, tolerance)] {
+    // Behind by 1, 5, 59 and exactly 60 s (the edge is inside): admitted.
+    for (n, lag) in [(2_u8, 1_i64), (3, 5), (4, tolerance - 1), (5, tolerance)] {
         world.clock.set(NOW - lag);
         assert!(
             admit(&world, lab(), &server_shaped(n)).await.is_ok(),
@@ -970,7 +974,17 @@ async fn a_clock_a_little_behind_the_server_opens_the_terminal_but_only_at_the_s
     world.clock.spread(15);
     assert!(admit(&world, lab(), &server_shaped(6)).await.is_ok());
     world.clock.spread(0);
-    // 31 s behind: the start is still ahead for certain: refused (the closed code of the window, not a new one).
+    // The real worst case (Senior review): a cached NTS sample about 25 s old keeps its `earliest` while the clock of
+    // the database is about 20 s ahead of the NTS one, so the proven interval sits 45 s behind `not_before` and is
+    // widened by the age of the sample.
+    world.clock.set(NOW - 45);
+    world.clock.spread(25);
+    assert!(
+        admit(&world, lab(), &server_shaped(14)).await.is_ok(),
+        "a 25 s old sample with a database clock 20 s ahead must open"
+    );
+    world.clock.spread(0);
+    // 61 s behind: the start is still ahead for certain: refused (the closed code of the window, not a new one).
     world.clock.set(NOW - tolerance - 1);
     assert_eq!(
         admit(&world, lab(), &server_shaped(7)).await.map(|_| ()),
