@@ -263,46 +263,68 @@ pub async fn authorization_used(store: &OrganizationStore, authorization_id: &[u
 /// that conflict is ignored: any other failure (a CHECK, the job id of another change) is an error the caller
 /// reports, never a refusal that silently was not recorded (review L5).
 ///
-/// It is a CRITICAL write (03-T5c): a refusal with `storage_full` is decided precisely because the volume is paused
-/// or full, and it is the result the SERVER must still be told, so on a physically full volume it may use the
-/// reserve of the guard (one retry), like the end of a collection job.
+/// An ordinary write: it does not touch the reserve of the storage guard. It is for the refusals of the gate, which
+/// come BEFORE `JobStart` (03-T5c): if one cannot be kept the SERVER still holds the job as delivered and closes it
+/// `failed(delivery_expired)`, never `uncertain`. A full volume says `IntentError::StorageFull`.
 pub async fn record_refusal(
     store: &OrganizationStore,
     new: &NewIntent<'_>,
     code: &str,
     report: &[u8],
 ) -> Result<(), IntentError> {
-    let commands: u32 = new.step_commands.iter().sum();
-    let authorization = hex16(new.authorization_id);
-    let written = store
+    Ok(insert_refusal(store, new, code, report).await?)
+}
+
+/// The same, as a CRITICAL write (03-T5c): on a physically full volume it may use the reserve of the guard (one retry),
+/// like the end of a collection job. For the refusals decided INSIDE the task, after the SERVER confirmed `JobStart`:
+/// if one is lost the SERVER can only read the silence as `uncertain` when the lease lapses, so this is the result
+/// worth the reserve (the gate's refusals are not: the reserve is shared and finite).
+pub async fn record_refusal_with_reserve(
+    store: &OrganizationStore,
+    new: &NewIntent<'_>,
+    code: &str,
+    report: &[u8],
+) -> Result<(), IntentError> {
+    match store
         .critical(|| async {
-            sqlx::query(
-                "INSERT INTO change_intents (change_id,job_id,attempt,fencing_token,authorization_id,asset_id,state,step_commands,steps_total,commands_total,refusal_code,offline,started_at_unix,updated_at_unix,report,report_state) VALUES (?1,?2,?3,?4,?5,?6,'refused',?7,?8,?9,?10,?11,?12,?12,?13,'pending') ON CONFLICT(change_id) DO NOTHING",
-            )
-            .bind(new.change_id)
-            .bind(new.job_id)
-            .bind(i64::from(new.attempt))
-            .bind(i64::try_from(new.fencing_token).unwrap_or(i64::MAX))
-            .bind(&authorization)
-            .bind(new.asset_id)
-            .bind(join(new.step_commands))
-            .bind(i64::try_from(new.step_commands.len()).unwrap_or(i64::MAX))
-            .bind(i64::from(commands))
-            .bind(code)
-            .bind(i64::from(new.offline))
-            .bind(new.now_unix)
-            .bind(report)
-            .execute(store.pool())
-            .await
-            .map(|_| ())
-            .map_err(SpoolError::from)
+            insert_refusal(store, new, code, report)
+                .await
+                .map_err(SpoolError::from)
         })
-        .await;
-    match written {
+        .await
+    {
         Ok(()) => Ok(()),
         Err(SpoolError::StorageFull) => Err(IntentError::StorageFull),
         Err(_) => Err(IntentError::Storage),
     }
+}
+
+async fn insert_refusal(
+    store: &OrganizationStore,
+    new: &NewIntent<'_>,
+    code: &str,
+    report: &[u8],
+) -> Result<(), sqlx::Error> {
+    let commands: u32 = new.step_commands.iter().sum();
+    sqlx::query(
+        "INSERT INTO change_intents (change_id,job_id,attempt,fencing_token,authorization_id,asset_id,state,step_commands,steps_total,commands_total,refusal_code,offline,started_at_unix,updated_at_unix,report,report_state) VALUES (?1,?2,?3,?4,?5,?6,'refused',?7,?8,?9,?10,?11,?12,?12,?13,'pending') ON CONFLICT(change_id) DO NOTHING",
+    )
+    .bind(new.change_id)
+    .bind(new.job_id)
+    .bind(i64::from(new.attempt))
+    .bind(i64::try_from(new.fencing_token).unwrap_or(i64::MAX))
+    .bind(hex16(new.authorization_id))
+    .bind(new.asset_id)
+    .bind(join(new.step_commands))
+    .bind(i64::try_from(new.step_commands.len()).unwrap_or(i64::MAX))
+    .bind(i64::from(commands))
+    .bind(code)
+    .bind(i64::from(new.offline))
+    .bind(new.now_unix)
+    .bind(report)
+    .execute(store.pool())
+    .await
+    .map(|_| ())
 }
 
 fn one(result: Result<sqlx::sqlite::SqliteQueryResult, sqlx::Error>) -> Result<(), IntentError> {
@@ -702,8 +724,9 @@ mod tests {
         );
     }
 
-    /// Real ENOSPC (a small volume, Linux): the refusal of a change is written with the reserve of the guard, so a change
-    /// refused because the volume is full still leaves that result to be reported. Without a guard the same write fails.
+    /// Real ENOSPC (a small volume, Linux): the refusal decided inside the task is written with the reserve of the guard,
+    /// so a change refused because the volume is full still leaves that result to be reported; the reserve is finite,
+    /// and the ordinary write (the gate's) never touches it.
     #[tokio::test]
     async fn the_refusal_of_a_change_survives_a_physically_full_volume() {
         use crate::{
@@ -752,9 +775,15 @@ mod tests {
         }
         // (12 KiB: the column takes at most 16 KiB; it needs new pages, which a full volume cannot give)
         let big = vec![0xC3_u8; 12 * 1024];
-        record_refusal(&store, &intent_of(&ids(1)), "storage_full", &big)
+        // The gate's ordinary write never touches the reserve: it fails, and the guard is still as it was.
+        assert_eq!(
+            record_refusal(&store, &intent_of(&ids(9)), "storage_full", &big).await,
+            Err(IntentError::StorageFull)
+        );
+        assert_eq!(guard.snapshot().cause, None, "the reserve was not used");
+        record_refusal_with_reserve(&store, &intent_of(&ids(1)), "storage_full", &big)
             .await
-            .expect("the refusal uses the reserve");
+            .expect("the refusal inside the task uses the reserve");
         let kept = get(&store, "change-00001").await.unwrap().unwrap();
         assert_eq!(
             (
@@ -770,7 +799,9 @@ mod tests {
         // false success.
         let mut refused = None;
         for n in 2..2_000 {
-            let outcome = record_refusal(&store, &intent_of(&ids(n)), "storage_full", &big).await;
+            let outcome =
+                record_refusal_with_reserve(&store, &intent_of(&ids(n)), "storage_full", &big)
+                    .await;
             if outcome.is_err() {
                 refused = Some(outcome);
                 break;

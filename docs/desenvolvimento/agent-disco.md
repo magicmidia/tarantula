@@ -73,7 +73,7 @@ Antes, só a coleta falhava visível com o volume pausado (03-T5b); os outros tr
 | `port.check` | `JobFinish failed storage_full` antes de `JobStart` e de qualquer soquete | (não grava nada localmente) |
 | `change.apply` | recusa terminal `storage_full` (`write_gate::decide`, passo 8): relatório `refused` mantido em `change_intents` e enviado; a autorização **não** é gasta | `intent_log::record` devolve `StorageFull`: a mesma recusa (antes: parada silenciosa, job `running` e depois `uncertain`) |
 
-A gravação da recusa da mudança é escrita crítica (usa a reserva em ENOSPC). O SERVER aceita o código porque `storage_full` entrou em `REFUSAL_CODES` (mudança) e em `FAILURE_CODES` (descoberta e `port.check`). Detalhes, provas, o limite da dupla falha e a dívida do heartbeat em [03-T5c](../arquitetura/ond03/03-T5c-disco-cheio-demais-jobs.md).
+A recusa decidida dentro da tarefa (depois do `JobStart`) é escrita crítica (usa a reserva em ENOSPC); a do gate é escrita comum. O SERVER aceita o código porque `storage_full` entrou em `REFUSAL_CODES` (mudança) e em `FAILURE_CODES` (descoberta e `port.check`). Detalhes, provas, o limite da dupla falha e a dívida do heartbeat em [03-T5c](../arquitetura/ond03/03-T5c-disco-cheio-demais-jobs.md).
 
 ## Limites conhecidos
 

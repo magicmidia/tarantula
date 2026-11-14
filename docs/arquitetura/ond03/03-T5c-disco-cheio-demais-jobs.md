@@ -19,7 +19,7 @@ A guarda de armazenamento (`allows_new_work`) já era consultada pelos três tip
 | `change.apply` | o volume encheu depois do gate: `intent_log::record` devolve `StorageFull` (a leitura prévia já ocorreu; nenhum byte foi escrito) | `Stop::Refused("storage_full")` e a mesma recusa. Antes: `Stop::Storage`, sem relatório |
 | `change.apply` | mudança que esperava por tempo/sessão e acha o volume pausado na nova decisão | recusa `storage_full` (a espera por `time_untrusted`/`not_yet_valid` continua adiamento, DEC-036) |
 
-A gravação da recusa (`intent_log::record_refusal`) passou a ser **escrita crítica** (`OrganizationStore::critical`): com o volume fisicamente cheio ela libera a reserva da guarda (64 MiB) e repete uma vez, como o fim de um job de coleta (03-T5b). Sem isso o resultado `storage_full` seria a primeira coisa a se perder justamente com o disco cheio.
+A gravação da recusa tem **duas variantes** (revisão do Sênior): `intent_log::record_refusal_with_reserve` é **escrita crítica** (`OrganizationStore::critical`: com o volume fisicamente cheio libera a reserva da guarda, 64 MiB, e repete uma vez, como o fim de um job de coleta da 03-T5b) e é usada só pelas recusas decididas **dentro da tarefa**, depois do `JobStart` confirmado (`refuse_in_task`), porque uma recusa perdida ali vira silêncio e o SERVER a lê como `uncertain` na lease; `intent_log::record_refusal` é escrita comum e serve às recusas **do gate** (antes do `JobStart`): se uma delas não se grava o job continua entregue e o SERVER o fecha `failed(delivery_expired)`, nunca `uncertain`, então não gasta a reserva (compartilhada e finita). Depois de `StorageFull` na tarefa o AGENT chama `StorageGuard::evaluate`, como a descoberta, para que os próximos jobs falhem no portão.
 
 Nada que possa ser sincronizado é descartado: a recusa só acrescenta uma linha; as pendências de artefatos, eventos, lotes de descoberta e relatórios anteriores continuam intactas (teste com um lote de descoberta pendente).
 
@@ -30,7 +30,7 @@ Para o SERVER aceitar o relatório e mostrar o código, três listas fechadas ga
 - `Tarantula-SERVER/crates/contracts/src/change.rs`: `REFUSAL_CODES` 17 → 18. **Sem isso o relatório da recusa seria `Rejected` (`parse_report`) e, como "um relatório recusado nunca fecha o job de uma mudança" (`changes::finish_job`), o job ficaria à espera da lease**.
 - `Tarantula-SERVER/src/discovery.rs` e `src/port_checks.rs`: `FAILURE_CODES` ganhou `storage_full`; sem isso o SERVER lia o código como `agent_failed` (a falha era visível, mas sem a causa).
 
-Um SERVER anterior a esta mudança continua aceitando o AGENT novo para descoberta/`port.check` (código lido como `agent_failed`, ainda visível), mas **recusa o relatório de `change.apply` com `storage_full`**: SERVER e AGENT saem juntos (mesmo repositório, mesma versão de protocolo; o contrato não mudou de versão porque o vocabulário é aditivo). Registrado como dívida de versionamento do vocabulário (abaixo).
+**SERVER e AGENT saem juntos (skew, aprovado pelo Sênior):** um SERVER anterior a esta mudança continua aceitando o AGENT novo para descoberta/`port.check` (código lido como `agent_failed`, ainda visível), mas **recusa o relatório de `change.apply` com `storage_full`** (`Rejected`; "relatório recusado nunca fecha o job de mudança"): com SERVER antigo + AGENT novo a mudança recusada por disco vira `failed(delivery_expired)` (recusa no gate) ou `uncertain` espúrio com alerta (recusa dentro da tarefa) quando a lease vence. O contrato não mudou de versão porque o vocabulário é aditivo: a implantação não pode atualizar o AGENT antes do SERVER. Dívida de versionamento do vocabulário (abaixo).
 
 ### `change_uncertain` espúrio: conferido
 
@@ -38,7 +38,9 @@ Um SERVER anterior a esta mudança continua aceitando o AGENT novo para descober
 
 ### Heartbeat com o estado de armazenamento: **não feito** (decisão do Gerente)
 
-`AgentHeartbeat` (`protocol/agent_session.proto`) só carrega `boot_id` e `sequence`; não há `HeartbeatLoad`. Fazer o SERVER **ver** o estado do volume (cheio/pausado) sem depender de um job pedido exige (1) campo novo no proto (aditivo e compatível na rede, mas é mudança de contrato e passa pelos testes de compatibilidade `agent_session_pre_ond05.proto`), (2) coluna/tabela no SERVER para guardar o último estado por AGENT (**migração**) e (3) exposição na API/OpenAPI e na tela. Tudo isso foi vetado nesta tarefa. Opções para decidir: **A)** campo opcional `storage_state` (enum `normal|paused`) + `paused_cause` no `AgentHeartbeat`, coluna em `agent_instances` (migração 0530) e alerta `agent_storage_paused`; **B)** reaproveitar o canal de eventos de log do AGENT (`LogBatch`, já aditivo e sem resposta): emitir `storage_paused`/`storage_resumed` (códigos que já existem) e o SERVER derivar o alerta do log, sem proto novo nem migração de estado, ao custo de ser *best effort*. Recomendação: B primeiro (zero contrato), A se o alerta precisar ser garantido. Com esta tarefa um ativo de coleta **só agendada** continua sem sinal no SERVER enquanto o volume estiver cheio.
+`AgentHeartbeat` (`protocol/agent_session.proto`) só carrega `boot_id` e `sequence`; não há `HeartbeatLoad`. Fazer o SERVER **ver** o estado do volume (cheio/pausado) sem depender de um job pedido exige (1) campo novo no proto (aditivo e compatível na rede, mas é mudança de contrato e passa pelos testes de compatibilidade `agent_session_pre_ond05.proto`), (2) coluna/tabela no SERVER para guardar o último estado por AGENT (**migração**) e (3) exposição na API/OpenAPI e na tela. Tudo isso foi vetado nesta tarefa. Opções para decidir: **A)** campo opcional `storage_state` (enum `normal|paused`) + `paused_cause` no `AgentHeartbeat`, coluna em `agent_instances` (migração 0530) e alerta `agent_storage_paused`; **B)** reaproveitar o canal de eventos de log do AGENT (`LogBatch`, já aditivo e sem resposta): emitir `storage_paused`/`storage_resumed` (códigos que já existem) e o SERVER derivar o alerta do log, sem proto novo nem migração de estado, ao custo de ser *best effort*. Recomendação: B primeiro (zero contrato), A se o alerta precisar ser garantido. Com esta tarefa um ativo de coleta **só agendada** continua sem sinal no SERVER enquanto o volume estiver cheio. **Dívida registrada, decisão pendente do Gerente:** a opção B (via `LogBatch`, *best effort*) seria o primeiro passo; nada foi implementado nesta tarefa.
+
+**Dívida de rótulo (WEB, não tocada):** `storage_full` não tem rótulo em PT-BR nas telas que mostram o código de falha de descoberta e de verificação de porta (`PortCheck.vue`, `runs.ts`); aparece o código cru. Quem mexer na WEB acrescenta o rótulo (por exemplo "Volume do AGENT cheio").
 
 ### Provas
 
@@ -50,13 +52,15 @@ Executado no Windows (injeção: medidor manual e `PRAGMA max_page_count`):
 - `change_e2e::a_paused_disk_refuses_the_write_with_storage_full_and_a_freed_one_runs_a_new_change` (AGENT inteiro, sem SERVER: relatório `refused/storage_full` mantido, nenhum soquete, autorização não gasta, a mudança recusada nunca roda sozinha ao voltar o espaço, uma mudança nova roda).
 - `discovery_tests::a_paused_volume_fails_discovery_and_port_check_with_storage_full_before_anything_opens` e `…a_database_that_filled_after_the_gate_fails_the_discovery_with_storage_full` (SERVER simulado em gRPC; zero conexões nos listeners de controle; lote pendente de uma execução anterior intacto; retomada).
 - `jobs_e2e::a_paused_volume_fails_the_change_with_storage_full_and_the_server_never_sees_it_uncertain` (SERVER real e PostgreSQL descartável).
+- `jobs_e2e::a_volume_that_fills_after_the_gate_refuses_the_change_inside_the_task_and_it_is_never_uncertain` (SERVER real; o volume enche **depois** do gate: a tabela de usos fica sem espaço, o `record` da intenção devolve `StorageFull`, a recusa é gravada dentro da tarefa e o relatório chega na sessão seguinte; mudança e job `failed/storage_full`, nunca `uncertain`; a guarda aprende `Paused`). Ficou em `jobs_e2e` e não em `change_e2e` porque "recebido como `failed`" exige o SERVER; para isso `limit_pages_for_test`/`page_count_for_test` passaram a existir também com a feature `diagnostics` (`spool.rs`, só o atributo `cfg`, como os demais ganchos de teste).
+- `write_gate::a_paused_disk_is_judged_after_the_time_and_never_hides_it` (ordem do passo 8: tempo não comprovado → `Defer(time_untrusted)`, vencida → `Refuse(expired)`, janela futura → `Defer(not_yet_valid)`, cada uma com e sem disco pausado).
 - SERVER: `contracts::change::tests` (relatório com `storage_full` aceito; `storage_paused` continua fora), `discovery_agent` e `port_checks` (falha com `storage_full` guardada com o próprio código, não `agent_failed`).
 
 Linux (ENOSPC físico, tmpfs 16 MiB): `intent_log::tests::the_refusal_of_a_change_survives_a_physically_full_volume` (controle com espaço; com o volume cheio a recusa usa a reserva; sem reserva e sem espaço o erro é `StorageFull`, sem falso sucesso).
 
-### Divergências com documentos de outras tarefas (não editados aqui)
+### Documentos de outras tarefas e testes antigos
 
-- [04-T6](../ond04/04-T6-executor-agente.md) (gate, etapa 1 e "Adiamento não persistido") e [04-T5](../ond04/04-T5-mudancas.md) (linha `prepared → failed` e regra 5) dizem que `storage_paused` **adia** e "nunca é relatado". Esta tarefa **substitui** isso por decisão do usuário: o disco pausado é recusa terminal `storage_full`; só `time_untrusted` e `not_yet_valid` adiam. O Gerente decide se reescreve esses trechos.
+- [04-T6](../ond04/04-T6-executor-agente.md) (gate na etapa 1, `refusal_code` na etapa 2, teste 7b, "Adiamento não persistido") e [04-T5](../ond04/04-T5-mudancas.md) (linha `prepared → failed` e regra 5) diziam que `storage_paused` **adia** e "nunca é relatado". **Reescritos nesta revisão** (decisão do usuário): o disco pausado é recusa terminal `storage_full`; só `time_untrusted` e `not_yet_valid` adiam. A ordem foi fixada em teste: o disco é julgado **depois** do tempo (`write_gate::a_paused_disk_is_judged_after_the_time_and_never_hides_it`).
 - O teste antigo `change_e2e::a_paused_disk_defers_the_write_and_a_freed_one_runs_it` afirmava o adiamento; foi reescrito (não enfraquecido: o novo exige a recusa, o relatório e o controle positivo).
 
 ### Limites e dívidas
@@ -68,7 +72,7 @@ Linux (ENOSPC físico, tmpfs 16 MiB): `intent_log::tests::the_refusal_of_a_chang
 - Descoberta: o fim da execução e os lotes (`SpoolSink`) já usam o caminho que não descarta; um volume que enche **durante** a varredura é tratado pela 05-T3 (lotes perdidos contados), não por esta tarefa.
 - Windows (VHD pequeno), Windows Server: não executado; o ENOSPC físico é o do tmpfs no Linux.
 
-### Mutações (6, todas mortas; arquivo restaurado e conferido por hash)
+### Mutações (8, todas mortas; arquivo restaurado e conferido por hash)
 
 | # | Mutação | Quem a mata |
 |---|---|---|
@@ -78,12 +82,15 @@ Linux (ENOSPC físico, tmpfs 16 MiB): `intent_log::tests::the_refusal_of_a_chang
 | M4 | `take_discovery`: o ramo `StorageFull` do `insert_run` volta ao silêncio | `discovery_tests::a_database_that_filled_after_the_gate_…` (a execução não é fechada) |
 | M5 | `stop_of_intent_error`: `StorageFull` volta a `Stop::Storage` | `change_executor::tests::a_full_volume_at_the_intent_is_a_refusal_…` |
 | M6 | `intent_log::record_refusal` deixa de ser escrita crítica (sem reserva) | só o teste físico no Linux `intent_log::tests::the_refusal_of_a_change_survives_a_physically_full_volume` (a escrita falha com o volume cheio) |
+| M7 (revisão) | `write_gate::decide`: o passo 8 (disco) antes do passo 7 (tempo) | `write_gate::a_paused_disk_is_judged_after_the_time_and_never_hides_it` |
+| M8 (revisão) | `refuse_in_task`: a guarda não reavalia o volume depois do `storage_full` | `jobs_e2e::a_volume_that_fills_after_the_gate_refuses_the_change_inside_the_task_…` (a guarda continua `Normal`) |
 
-Sobreviventes: nenhum. Não houve mutação do mapeamento `From<sqlx::Error>` → `IntentError::StorageFull` isolado: o teste portátil `a_full_database_is_storage_full_…` o exige (código `13`), então o sobrevivente seria redundância com ele.
+Sobrevivente declarado: a **escolha do ponto de chamada** (`refuse_in_task` usa `record_refusal_with_reserve`, o gate usa `record_refusal`): trocar uma pela outra não derruba teste algum, porque a diferença só aparece com ENOSPC físico e o teste físico (Linux) exerce as duas funções diretamente, não o ponto de chamada; um e2e físico de `change.apply` não foi feito. Fora isso, nenhum. Não houve mutação do mapeamento `From<sqlx::Error>` → `IntentError::StorageFull` isolado: o teste portátil `a_full_database_is_storage_full_…` o exige (código `13`), então o sobrevivente seria redundância com ele.
 
 ### Verificação (14/11/2026)
 
 - `python -X utf8 tools/verificar.py run --afetados` (Windows, perfil `dev`, slot `e3b`): `VERDE COM RESSALVAS | passou 976, falhou 0, ignorado 1 | puladas 21 em 6 suíte(s) | impedidas 0` (fmt e clippy `-D warnings` ok; `server/lib` 329, `server/compartilhado(8)` 67, `contracts/lib` 102, `contracts/compartilhado(2)` 20, `agent/lib` 284, `agent/compartilhado(17)` 174). As puladas são as de sempre (simulador de laboratório e volume pequeno ausentes no Windows, zona de horário), não as desta tarefa.
 - `python -X utf8 tools/verificar.py run --suites agent/jobs_e2e,agent/change_e2e,agent/write_gate,server/discovery_agent,server/port_checks`: `VERDE COM RESSALVAS | passou 93, falhou 0, ignorado 0 | puladas 5` (SERVER real e PostgreSQL descartável do `verificar`, loopback; as 5 puladas: simulador de laboratório e volume pequeno, as mesmas).
+- Revisão do Sênior (mesma data): `verificar run --suites agent/jobs_e2e,agent/change_e2e,agent/write_gate,agent/lib,server/discovery_agent,server/port_checks`: `VERDE COM RESSALVAS | passou 379, falhou 0, ignorado 0 | puladas 7` (fmt e clippy `-D warnings` ok; o e2e novo de `jobs_e2e` repetido 3 vezes sem falhar); `python -X utf8 tools/check_docs.py`: `10 arquivo(s); 0 violação(ões)`.
 - Linux (Podman, tmpfs de 16 MiB, `--network none`, volume de build próprio `tarantula_full2_target`, removido ao fim): `--lib -- the_refusal_of_a_change` passa 1 teste de 1 (com a mutação M6, falha).
 - Não executado: Windows com volume pequeno real (VHD), Windows Server, e os testes `jobs_e2e` de ENOSPC físico da 03-T5b (não são desta tarefa).
