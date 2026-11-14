@@ -64,7 +64,7 @@ def cenario3(st: dict) -> Cenario:
 
     # TFIX 1: com a hora NTS EXATA do laboratorio (sem adiantamento algum) o terminal abre no MESMO segundo em que o ticket nasce.
     # A autorizacao nasce no `hello` com `not_before = issued_at = agora do SERVER` e o AGENT so tem amostras NTS do passado: ele
-    # aceita o inicio ate `NOT_BEFORE_TOLERANCE_SECONDS` (30 s) antes; a expiracao e a hora nao comprovada continuam sem tolerancia.
+    # aceita o inicio ate `NOT_BEFORE_TOLERANCE_SECONDS` (60 s) antes; a expiracao e a hora nao comprovada continuam sem tolerancia.
     sess = sessao()
     plano = {"origin": ORIGIN_URL, "steps": [
         {"send_text": {"t": "hello", "ticket": sess["ticket"]}}, {"expect_text": "ready", "timeout": 40},
