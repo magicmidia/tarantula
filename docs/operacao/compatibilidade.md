@@ -37,19 +37,19 @@ Todas as demais afirmações sobre empacotamento (números de verificações, ta
 Lido da evidência mais recente do laboratório e do catálogo de modelos. Um modelo descreve **como** coletar; os modelos nascem `in_development` e o próprio documento do modelo não pode declarar `validated_*` (veja [autoria-de-modelos.md](autoria-de-modelos.md#maturidade-e-evidência)). A evidência E3 abaixo é contra **personas sintéticas** cujas fixtures **não foram conferidas** contra a documentação oficial dos fabricantes (`docs/arquitetura/ond03/03-T19-catalogo-evidencia.md`).
 
 <!-- gerado:compatibilidade:inicio -->
-Fonte: `docs/desenvolvimento/lab-sim/evidence/20261114T001120Z-catalogo.json` (execução de 20261114T001120Z; imagem do laboratório `5144434b46eb`; Podman 6.1.0) e `Tarantula-SERVER/models/catalog.sha256`. 34 linhas.
+Fonte: `docs/desenvolvimento/lab-sim/evidence/20261114T025739Z-catalogo.json` (execução de 20261114T025739Z; imagem do laboratório `02c70a20f706`; Podman 6.1.0) e `Tarantula-SERVER/models/catalog.sha256`. 34 linhas.
 
 | Fabricante (do modelo) | Modelo | Protocolo | Nível de evidência | Fluxos exercitados/declarados | Persona simulada | Ressalvas |
 |---|---|---|---|---|---|---|
 | Hewlett Packard Enterprise Aruba | `aruba.aoscx` | snmp v2c | E3 (validado em simulador) | 3/4 | `snmp-aruba-v2c` | Net-SNMP do laboratório, não o motor do AGENT; fluxo não exercitado (a persona não o serve): snmp_interface_names |
 | Hewlett Packard Enterprise Aruba | `aruba.aoscx` | snmp v3 | E3 (validado em simulador) | 3/4 | `snmp-aruba-v3` | Net-SNMP do laboratório, não o motor do AGENT; fluxo não exercitado (a persona não o serve): snmp_interface_names |
-| Hewlett Packard Enterprise Aruba | `aruba.aoscx` | ssh | E3 (validado em simulador) | 4/4 | `ssh-aruba-aoscx` | paginação por casca de teste |
+| Hewlett Packard Enterprise Aruba | `aruba.aoscx` | ssh | E3 (validado em simulador) | 4/4 | `ssh-aruba-aoscx` | — |
 | Hewlett Packard Enterprise Aruba | `aruba.os-switch` | snmp v2c | E2 (só o modelo; protocolo não exercitado) | 0/4 | — | sem persona de laboratório |
 | Hewlett Packard Enterprise Aruba | `aruba.os-switch` | snmp v3 | E2 (só o modelo; protocolo não exercitado) | 0/4 | — | sem persona de laboratório |
-| Hewlett Packard Enterprise Aruba | `aruba.os-switch` | ssh | E3 (validado em simulador) | 2/4 | `ssh-aruba-os-switch` | paginação por casca de teste; fluxo não exercitado (a persona não o serve): interfaces, neighbors |
+| Hewlett Packard Enterprise Aruba | `aruba.os-switch` | ssh | E3 (validado em simulador) | 2/4 | `ssh-aruba-os-switch` | fluxo não exercitado (a persona não o serve): interfaces, neighbors |
 | Hewlett Packard Enterprise Aruba | `aruba.os-switch.telnet` | snmp v2c | E2 (só o modelo; protocolo não exercitado) | 0/4 | — | sem persona de laboratório |
 | Hewlett Packard Enterprise Aruba | `aruba.os-switch.telnet` | snmp v3 | E2 (só o modelo; protocolo não exercitado) | 0/4 | — | sem persona de laboratório |
-| Hewlett Packard Enterprise Aruba | `aruba.os-switch.telnet` | telnet | E3 (validado em simulador) | 2/4 | `telnet-aruba-os-switch` | paginação por casca de teste; fluxo não exercitado (a persona não o serve): interfaces, neighbors |
+| Hewlett Packard Enterprise Aruba | `aruba.os-switch.telnet` | telnet | E3 (validado em simulador) | 2/4 | `telnet-aruba-os-switch` | fluxo não exercitado (a persona não o serve): interfaces, neighbors |
 | Cisco | `cisco.ios` | snmp v2c | E3 (validado em simulador) | 3/4 | `snmp-v2c` | Net-SNMP do laboratório, não o motor do AGENT; fluxo não exercitado (a persona não o serve): snmp_interface_names |
 | Cisco | `cisco.ios` | snmp v3 | E3 (validado em simulador) | 3/4 | `snmp-v3` | Net-SNMP do laboratório, não o motor do AGENT; fluxo não exercitado (a persona não o serve): snmp_interface_names |
 | Cisco | `cisco.ios` | ssh | E3 (validado em simulador) | 3/4 | `ssh-cisco-ios` | fluxo não exercitado (a persona não o serve): neighbors |
@@ -59,16 +59,16 @@ Fonte: `docs/desenvolvimento/lab-sim/evidence/20261114T001120Z-catalogo.json` (e
 | Fortinet | `fortinet.fortios` | rest | E3 (validado em simulador) | 1/2 | `rest-fortios` | fluxo não exercitado (a persona não o serve): rest_interfaces |
 | Fortinet | `fortinet.fortios` | snmp v2c | E2 (só o modelo; protocolo não exercitado) | 0/4 | — | sem persona de laboratório |
 | Fortinet | `fortinet.fortios` | snmp v3 | E2 (só o modelo; protocolo não exercitado) | 0/4 | — | sem persona de laboratório |
-| Fortinet | `fortinet.fortios` | ssh | E3 (validado em simulador) | 2/3 | `ssh-fortios` | paginação por casca de teste; fluxo não exercitado (a persona não o serve): interfaces |
+| Fortinet | `fortinet.fortios` | ssh | E3 (validado em simulador) | 2/3 | `ssh-fortios` | fluxo não exercitado (a persona não o serve): interfaces |
 | Huawei | `huawei.vrp` | snmp v2c | E3 (validado em simulador) | 3/4 | `snmp-huawei-v2c` | Net-SNMP do laboratório, não o motor do AGENT; fluxo não exercitado (a persona não o serve): snmp_interface_names |
 | Huawei | `huawei.vrp` | snmp v3 | E3 (validado em simulador) | 3/4 | `snmp-huawei-v3` | Net-SNMP do laboratório, não o motor do AGENT; fluxo não exercitado (a persona não o serve): snmp_interface_names |
-| Huawei | `huawei.vrp` | ssh | E3 (validado em simulador) | 3/4 | `ssh-huawei-vrp` | paginação por casca de teste; fluxo não exercitado (a persona não o serve): neighbors |
+| Huawei | `huawei.vrp` | ssh | E3 (validado em simulador) | 3/4 | `ssh-huawei-vrp` | fluxo não exercitado (a persona não o serve): neighbors |
 | Huawei | `huawei.vrp.telnet` | snmp v2c | E3 (validado em simulador) | 1/4 | `snmp-huawei-v2c` | Net-SNMP do laboratório, não o motor do AGENT; fluxo não exercitado (a persona não o serve): snmp_interface_names, snmp_interfaces, snmp_neighbors |
 | Huawei | `huawei.vrp.telnet` | snmp v3 | E3 (validado em simulador) | 1/4 | `snmp-huawei-v3` | Net-SNMP do laboratório, não o motor do AGENT; fluxo não exercitado (a persona não o serve): snmp_interface_names, snmp_interfaces, snmp_neighbors |
-| Huawei | `huawei.vrp.telnet` | telnet | E3 (validado em simulador) | 3/4 | `telnet-huawei-vrp` | paginação por casca de teste; fluxo não exercitado (a persona não o serve): neighbors |
+| Huawei | `huawei.vrp.telnet` | telnet | E3 (validado em simulador) | 3/4 | `telnet-huawei-vrp` | fluxo não exercitado (a persona não o serve): neighbors |
 | Juniper Networks | `juniper.junos` | snmp v2c | E2 (só o modelo; protocolo não exercitado) | 0/4 | — | sem persona de laboratório |
 | Juniper Networks | `juniper.junos` | snmp v3 | E2 (só o modelo; protocolo não exercitado) | 0/4 | — | sem persona de laboratório |
-| Juniper Networks | `juniper.junos` | ssh | E3 (validado em simulador) | 2/5 | `ssh-junos` | paginação por casca de teste; fluxo não exercitado (a persona não o serve): chassis, interfaces, neighbors |
+| Juniper Networks | `juniper.junos` | ssh | E3 (validado em simulador) | 2/5 | `ssh-junos` | fluxo não exercitado (a persona não o serve): chassis, interfaces, neighbors |
 | MikroTik | `mikrotik.routeros` | rest | E2 (só o modelo; protocolo não exercitado) | 0/4 | — | sem persona de laboratório |
 | MikroTik | `mikrotik.routeros` | snmp v2c | E2 (só o modelo; protocolo não exercitado) | 0/4 | — | sem persona de laboratório |
 | MikroTik | `mikrotik.routeros` | snmp v3 | E2 (só o modelo; protocolo não exercitado) | 0/4 | — | sem persona de laboratório |
@@ -77,7 +77,7 @@ Fonte: `docs/desenvolvimento/lab-sim/evidence/20261114T001120Z-catalogo.json` (e
 | Generico | `snmp.generic` | snmp v3 | E3 (validado em simulador) | 3/4 | `snmp-v3` | Net-SNMP do laboratório, não o motor do AGENT; fluxo não exercitado (a persona não o serve): snmp_interface_names |
 <!-- gerado:compatibilidade:fim -->
 
-**A evidência é de 13/11/2026** (o rótulo do arquivo está na linha de fonte acima; o runner foi refeito nesse dia, 59 execuções aprovadas, 0 falhas, e a matriz não mudou em relação a 27/10/2026, ver [laboratorio-13-11-2026.md](../desenvolvimento/homologacao/laboratorio-13-11-2026.md)): o motor do AGENT e as personas podem ter mudado desde então, e a matriz só a compara com o **hash do modelo** (o gerador acusa uma evidência de outra versão do modelo). Refaça o runner antes de citar uma linha como atual. Como ler: **Fluxos exercitados/declarados** conta os fluxos do modelo (por exemplo `running_config`, `version`, `interfaces`, `neighbors`) que a persona serviu, contra os declarados. Fluxo não exercitado é comando que a persona não implementa: o comando vem do conhecimento público do fabricante e **não foi verificado**. "Paginação por casca de teste" significa que o laboratório adaptou o pager e a execução **não** conta como elegível a `validated_simulator`. SNMP nunca passa pelo motor do AGENT hoje: o transporte existe, mas não está ligado ao motor, e o laboratório o exercita com o cliente Net-SNMP.
+**A evidência é de 13/11/2026** (o rótulo do arquivo está na linha de fonte acima; o runner foi refeito nesse dia, 59 execuções aprovadas, 0 falhas, e a matriz não mudou em relação a 27/10/2026, ver [laboratorio-13-11-2026.md](../desenvolvimento/homologacao/laboratorio-13-11-2026.md)): o motor do AGENT e as personas podem ter mudado desde então, e a matriz só a compara com o **hash do modelo** (o gerador acusa uma evidência de outra versão do modelo). Refaça o runner antes de citar uma linha como atual. Como ler: **Fluxos exercitados/declarados** conta os fluxos do modelo (por exemplo `running_config`, `version`, `interfaces`, `neighbors`) que a persona serviu, contra os declarados. Fluxo não exercitado é comando que a persona não implementa: o comando vem do conhecimento público do fabricante e **não foi verificado**. Desde a trilha FIX7 o harness não tem mais casca de paginação: as personas paginam como um terminal (marcador em andamento e uma tecla) e as execuções que paginaram passam pelo motor do AGENT sem adaptação alguma (continua sendo "validado em simulador", nunca equipamento). SNMP nunca passa pelo motor do AGENT hoje: o transporte existe, mas não está ligado ao motor, e o laboratório o exercita com o cliente Net-SNMP.
 
 ## O que a matriz não diz
 
