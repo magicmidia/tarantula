@@ -331,7 +331,18 @@ async fn collect<T: Transport>(published: &Published, transport: T, secrets: &Se
         .run_flow("running_config")
         .await
         .expect("a persona responde a leitura");
-    outcome.captures[0].normalized.clone()
+    // A BASE que o SERVER guarda e o AGENT confere e a representacao de TODAS as capturas do fluxo (`jobs::combine`):
+    // o modelo de laboratorio captura a configuracao e a versao (de onde sai o fato `firmware`, TFIX 48b3463). Com mais
+    // de uma captura cada uma vem depois de um cabecalho com o nome; ler so a primeira daria um hash que o AGENT recusa.
+    assert!(outcome.captures.iter().all(|c| c.complete), "leitura incompleta");
+    match outcome.captures.as_slice() {
+        [only] => only.normalized.clone(),
+        many => many
+            .iter()
+            .map(|c| format!("# --- capture: {} ---
+{}", c.name, c.normalized))
+            .collect(),
+    }
 }
 
 fn hash_of(text: &str) -> [u8; 32] {
