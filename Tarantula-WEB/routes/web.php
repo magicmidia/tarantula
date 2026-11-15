@@ -15,6 +15,7 @@ use App\Http\Controllers\CredentialController;
 use App\Http\Controllers\CredentialPolicyController;
 use App\Http\Controllers\GitExportController;
 use App\Http\Controllers\InstanceController;
+use App\Http\Controllers\MaintenanceController;
 use App\Http\Controllers\MembershipController;
 use App\Http\Controllers\NotificationBellController;
 use App\Http\Controllers\NotificationDestinationController;
@@ -356,4 +357,11 @@ Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->
     Route::post('/{accountId}/adopt', [ServiceAccountController::class, 'adopt'])->name('organizations.service-accounts.adopt');
     Route::post('/{accountId}/tokens', [ServiceAccountController::class, 'issueToken'])->name('organizations.service-accounts.tokens.store');
     Route::delete('/{accountId}/tokens/{tokenId}', [ServiceAccountController::class, 'revokeToken'])->name('organizations.service-accounts.tokens.destroy');
+});
+
+// --- 07-T17 (manutenção: estado do modo manutenção e da cerca de restauração; liberação da cerca; DEC-138). O PHP só adapta: papel, TOTP e estado são do SERVER. Bloco próprio, no fim, para a integração. ---
+// A página nunca é guardada por cache: mostra estado operacional e a liberação é irreversível.
+Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->prefix('/settings/maintenance')->group(function (): void {
+    Route::get('/', [MaintenanceController::class, 'show'])->middleware('cache.headers:no_store;private')->name('settings.maintenance');
+    Route::post('/restore-hold/release', [MaintenanceController::class, 'release'])->name('settings.maintenance.release');
 });

@@ -22,7 +22,7 @@ export type ConfigVersion = {
   id: string; asset_id: string; sequence_number: number; observed_at_unix_seconds: number; created_at_unix_seconds: number;
   previous_version_id: string | null; current: boolean; device_model_sha256: string; sanitized_sha256: string;
   raw_sha256?: string; normalized_sha256?: string;
-  /** Retenção (03-T16) ainda não existe no SERVER: se vier, a tela mostra o selo. */
+  /** Protegida da retenção por um administrador (DEC-027); o SERVER a informa na lista e no detalhe (07-T16). Ausente: SERVER antigo. */
   protected?: boolean;
 };
 export type AssetFact = { name: string; value: unknown; observed_at_unix_seconds: number };
@@ -96,7 +96,7 @@ const COLLECTION_ERRORS: Record<string, string> = {
   invalid_credential: 'A credencial cadastrada é inválida.', step_timeout: 'Um passo da coleta passou do tempo.', transport_timeout: 'A conexão com o equipamento expirou.',
   transport_closed: 'O equipamento fechou a conexão.', no_common_algorithm: 'Nenhum algoritmo SSH em comum com o equipamento.',
   limit_bytes: 'A saída passou do limite de bytes.', limit_lines: 'A saída passou do limite de linhas.', limit_pages: 'A paginação passou do limite.',
-  limit_duration: 'A coleta passou do tempo máximo.', unsupported_transport: 'Transporte sem suporte no modelo.', unknown_flow: 'O modelo não tem o fluxo pedido.',
+  limit_duration: 'A coleta passou do tempo máximo.', storage_full: 'O volume do AGENT está cheio: a coleta não rodou e o equipamento não foi tocado. Libere espaço no AGENT.', unsupported_transport: 'Transporte sem suporte no modelo.', unknown_flow: 'O modelo não tem o fluxo pedido.',
 };
 export function errorText(code: string | null | undefined): string {
   if (!code) return 'sem código informado';

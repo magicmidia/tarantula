@@ -45,12 +45,12 @@ function refresh() {
   });
 }
 
-// Proteção contra a retenção (03-T16, DEC-027): só administradores (o SERVER recusa os demais com 403). A lista de versões ainda não
-// informa quais já estão protegidas nem quem as protegeu: sem `protected` no item, o estado é desconhecido e a tela oferece as duas
-// ações (ambas idempotentes); depois de uma ação aceita, o selo vale até a página ser reaberta.
+// Proteção contra a retenção (03-T16, DEC-027): só administradores (o SERVER recusa os demais com 403). O SERVER informa `protected` em
+// cada versão (07-T16) e qualquer membro vê o rótulo "Retida"; a retenção em si não muda. Só um SERVER sem o campo deixa o estado
+// desconhecido: então a tela oferece as duas ações (ambas idempotentes) e lembra a última ação aceita até a página ser reaberta.
 const protection = useAction('version-protection');
 const known = ref<Record<string, boolean>>({});
-const stateOf = (v: ConfigVersion): boolean | null => known.value[v.id] ?? v.protected ?? null;
+const stateOf = (v: ConfigVersion): boolean | null => v.protected ?? known.value[v.id] ?? null;
 const protectionUrl = (v: ConfigVersion) => `${base.value}/versions/${encodeURIComponent(v.id)}/protection`;
 const protectionError = computed(() => protection.errors.value.retention ?? '');
 const unprotecting = ref<ConfigVersion | null>(null);
@@ -80,7 +80,8 @@ const total = computed(() => (props.configuration.state === 'ready' ? props.conf
       </div>
 
       <p v-if="protectionError && !unprotecting" class="notice" data-tone="err" role="alert">{{ protectionError }}</p>
-      <p v-if="isAdministrator && rows.length > 0 && !anyKnown" class="w4-note w4-pad">Proteger mantém a versão fora da retenção automática. O SERVER ainda não informa quais versões já estão protegidas nem quem as protegeu: proteger e desproteger podem ser repetidos sem efeito colateral.</p>
+      <p v-if="rows.some((v) => stateOf(v) === true)" class="w4-note w4-pad" role="note"><strong>Retida</strong> é a versão que um administrador protegeu: a retenção automática não a remove.</p>
+      <p v-if="isAdministrator && rows.length > 0 && !anyKnown" class="w4-note w4-pad">Proteger mantém a versão fora da retenção automática. Este SERVER não informa quais versões já estão protegidas: proteger e desproteger podem ser repetidos sem efeito colateral.</p>
 
       <div v-if="rows.length === 0" class="state">
         <strong>{{ view.cursor ? 'Esta página não tem versões' : 'Nenhuma versão ainda' }}</strong>
@@ -97,7 +98,7 @@ const total = computed(() => (props.configuration.state === 'ready' ? props.conf
             <span class="w4-hash">{{ versionLabel(v) }}</span>
             <span class="w4-bar-group">
               <StatusPill v-if="v.current" tone="ok" label="Atual" />
-              <StatusPill v-if="stateOf(v) === true" tone="info" label="Protegida" />
+              <StatusPill v-if="stateOf(v) === true" tone="info" label="Retida" />
             </span>
           </span>
           <span class="c-observed" role="cell"><span class="only-mobile w4-lbl">Observada em</span>{{ when(v.observed_at_unix_seconds) }}</span>

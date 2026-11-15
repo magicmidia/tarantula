@@ -40,9 +40,10 @@ export const waitText = (reason: string | null): string | null => (reason ? (WAI
 export const FAILURE_CODES: Record<string, string> = {
   agent_lost: 'o AGENT perdeu a conexão durante a operação',
   agent_out_of_scope: 'o AGENT recusou: algum alvo estava fora do escopo do pacote dele',
-  scope_changed: 'O escopo mudou depois do pedido; refaça a varredura',
+  scope_changed: 'o escopo mudou depois do pedido; refaça a operação',
   authorization_expired: 'a autorização (grant) venceu antes de a operação começar',
   report_rejected: 'o SERVER recusou o relatório do AGENT',
+  storage_full: 'o volume do AGENT está cheio: a operação não começou e nada foi sondado; libere espaço no AGENT e repita', // 03-T5c (DEC-138)
 };
 export const STOPPED_REASONS: Record<string, string> = { window_closed: 'a janela do escopo fechou', deadline: 'o prazo da execução acabou', agent_limit: 'o AGENT passou de um limite (lotes recusados)' };
 export const failureText = (code: string | null): string | null => (code ? (FAILURE_CODES[code] ?? `código ${code}`) : null);

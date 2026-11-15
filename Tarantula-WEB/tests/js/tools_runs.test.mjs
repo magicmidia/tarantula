@@ -61,7 +61,7 @@ test('espera e falha explicadas: agent_outdated, waiting_package e scope_changed
   assert.match(waitText('waiting_package'), /pacote/);
   assert.equal(waitText(null), null);
   assert.match(waitText('novo'), /novo/);
-  assert.match(failureText('scope_changed'), /O escopo mudou depois do pedido; refaça a varredura/);
+  assert.match(failureText('scope_changed'), /o escopo mudou depois do pedido; refaça a operação/);
   assert.match(failureText('agent_lost'), /AGENT/);
 });
 test('erros do SERVER viram texto próprio; código novo aparece com o código (nunca some)', () => {
@@ -155,4 +155,15 @@ test('acompanhamento: falha (5xx/rede) recua em vez de martelar e marca desatual
   trackUntilFinal({ read: async () => ({ ok: false, state: 'refused', status: 429, code: 'x', retry_after: 30 }), onUpdate: () => {}, onGone: () => {}, env: clock3.env });
   await flush();
   assert.ok(delays3[0] >= 30_000);
+});
+
+// 03-T5c (DEC-138): o volume cheio do AGENT falha a descoberta, a verificação de porta e a coleta com `storage_full`; a tela diz a causa em PT-BR.
+test('storage_full tem rótulo próprio na descoberta e na verificação de porta (nunca o código cru) e a tela usa a fonte única', async () => {
+  const { readFileSync } = await import('node:fs');
+  assert.match(failureText('storage_full'), /volume do AGENT está cheio/);
+  assert.doesNotMatch(failureText('storage_full'), /storage_full/);
+  assert.match(failureText('codigo_novo'), /codigo_novo/); // código fora da lista continua à mostra
+  const portCheck = readFileSync(new URL('../../resources/js/Pages/Tools/PortCheck.vue', import.meta.url), 'utf8');
+  assert.match(portCheck, /failureText\(check\.failure_code\)/, 'a verificação de porta voltou a traduzir códigos por conta própria');
+  assert.doesNotMatch(portCheck, /check\.failure_code === '/);
 });

@@ -366,7 +366,7 @@ class ToolsScreenTest extends TestCase
             $this->assertStringContainsString($text, $scanner, $text);
         }
         $runs = (string) file_get_contents(resource_path('js/lib/tools/runs.ts')).(string) file_get_contents(resource_path('js/Components/Tools/RunProgress.vue'));
-        foreach (['Na fila', 'Em andamento', 'Concluída', 'Parcial', 'Falhou', 'Cancelada', 'Expirada', 'agent_outdated', 'waiting_package', 'waiting_window', 'waiting_slot', 'O escopo mudou depois do pedido; refaça a varredura'] as $text) {
+        foreach (['Na fila', 'Em andamento', 'Concluída', 'Parcial', 'Falhou', 'Cancelada', 'Expirada', 'agent_outdated', 'waiting_package', 'waiting_window', 'waiting_slot', 'o escopo mudou depois do pedido; refaça a operação'] as $text) {
             $this->assertStringContainsString($text, $runs, $text);
         }
         $this->assertStringContainsString('Sem permissão para usar o verificador', (string) file_get_contents(resource_path('js/Pages/Tools/PortCheck.vue')));

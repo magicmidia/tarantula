@@ -4,7 +4,7 @@ import PortChips from '../../Components/Tools/PortChips.vue';
 import StatusPill from '../../Components/StatusPill.vue';
 import { callJson, mutate, query } from '../../lib/json';
 import { toolsBase, type Check, type Choice, type Scope } from '../../lib/tools/api';
-import { CHECK_STATE, countPorts, isFinal, portResult, stateInfo, toolProblemText, trackUntilFinal, waitText } from '../../lib/tools/runs';
+import { CHECK_STATE, countPorts, failureText, isFinal, portResult, stateInfo, toolProblemText, trackUntilFinal, waitText } from '../../lib/tools/runs';
 
 // Verificador de portas (TCP; 05-T10): por endereço IPv4 DENTRO de um escopo de descoberta, ou por ativo do inventário (o endereço é o do inventário: a WEB nunca o envia).
 // O AGENT é quem testa (a partir do escopo assinado); a WEB pede e acompanha. Resultado por porta: Aberta / Fechada / Filtrada / Inalcançável, nada do que o alvo enviou.
@@ -116,7 +116,7 @@ async function cancel() {
       <template v-else-if="check">
         <div v-if="info" class="tool-pad tool-checkhead" role="status" aria-live="polite"><StatusPill :tone="info.tone" :label="info.label" /><span class="tool-sub">{{ info.text }}</span></div>
         <p v-if="wait" class="notice tool-pad" :data-tone="check.wait_reason === 'agent_outdated' ? 'warn' : undefined">{{ wait }}</p>
-        <p v-if="check.failure_code" class="notice tool-pad" data-tone="err">A verificação falhou: {{ check.failure_code === 'scope_changed' ? 'o escopo mudou depois do pedido; refaça a verificação' : check.failure_code === 'agent_out_of_scope' ? 'o AGENT recusou: o alvo estava fora do escopo do pacote dele' : check.failure_code === 'authorization_expired' ? 'a permissão venceu antes de começar' : check.failure_code === 'agent_lost' ? 'o AGENT perdeu a conexão' : `código ${check.failure_code}` }}.</p>
+        <p v-if="check.failure_code" class="notice tool-pad" data-tone="err">A verificação falhou: {{ failureText(check.failure_code) }}.</p>
         <p v-if="stale" class="notice tool-pad" data-tone="warn">Não foi possível atualizar: o resultado pode estar desatualizado.</p>
         <div v-for="r in check.results" :key="r.port" class="row tool-port-row"><span class="mono tool-portnum">{{ r.port }}</span><span><strong>{{ SERVICES[r.port] ?? 'Porta TCP' }}</strong></span><span class="mono tool-sub">{{ r.latency_ms != null ? `${r.latency_ms} ms` : '—' }}</span><StatusPill :tone="portResult(r.state).tone" :label="portResult(r.state).label" /></div>
         <div v-if="running" class="row tool-sub" role="status">Aguardando o AGENT testar {{ check.ports.length }} porta{{ check.ports.length === 1 ? '' : 's' }}…</div>

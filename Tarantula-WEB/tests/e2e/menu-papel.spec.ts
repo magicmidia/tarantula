@@ -14,7 +14,7 @@ test.describe('administrador global (controle positivo)', () => {
     await page.goto(`${ORG}/service-accounts`);
 
     await expect(MAIN_NAV(page).getByRole('link', { name: 'Credenciais' })).toBeVisible();
-    for (const name of ['Contas de serviço', 'Exportação Git', 'Entrega de credenciais', 'Terminal', 'Atividade', 'Agentes']) {
+    for (const name of ['Contas de serviço', 'Exportação Git', 'Entrega de credenciais', 'Terminal', 'Atividade', 'Agentes', 'Manutenção']) {
       await expect(SETTINGS_NAV(page).getByRole('link', { name }), name).toBeVisible();
     }
   });
@@ -29,9 +29,17 @@ test.describe('leitor', () => {
     await expect(MAIN_NAV(page).getByRole('link', { name: 'Dispositivos' })).toBeVisible();
     await expect(MAIN_NAV(page).getByRole('link', { name: 'Credenciais' })).toHaveCount(0);
     await expect(SETTINGS_NAV(page).getByRole('link', { name: 'Sites' })).toBeVisible();
-    for (const name of ['Contas de serviço', 'Exportação Git', 'Entrega de credenciais', 'Terminal', 'Atividade', 'Agentes']) {
+    for (const name of ['Contas de serviço', 'Exportação Git', 'Entrega de credenciais', 'Terminal', 'Atividade', 'Agentes', 'Manutenção']) {
       await expect(SETTINGS_NAV(page).getByText(name, { exact: true }), name).toHaveCount(0);
     }
+  });
+
+  test('a rota digitada da manutenção continua com o SERVER: a tela diz que falta permissão, sem dado', async ({ page }) => {
+    const response = await page.goto('/settings/maintenance');
+
+    expect(response?.status()).toBeLessThan(500);
+    await expect(page.getByText('Sem permissão para ver a manutenção')).toBeVisible();
+    await expect(page.getByRole('button', { name: /Liberar a cerca/ })).toHaveCount(0);
   });
 
   test('a rota digitada continua recusada pelo SERVER (a tela diz que falta permissão, não some)', async ({ page }) => {
