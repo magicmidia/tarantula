@@ -11,7 +11,7 @@ Estado: **rascunho do Gerente, sem aprovação G5.** O nível é o maior **prova
 | 003 Configuração e histórico por ativo | E3 | catálogo contra personas (59 fluxos); sem equipamento físico |
 | 004 Backup manual e agendado | E3 | agendas e coleta provadas em laboratório; ensaio contínuo de 30 dias não feito |
 | 005 Status e conformidade | E3 | avaliação em Rust e aceite OND-04 (item 3–6 "parcial"); sem escala medida |
-| 006 Administração pela WEB, autoridade no SERVER | E2 | tela WEB para manutenção e para backup/liberação ausentes (hoje só console) |
+| 006 Administração pela WEB, autoridade no SERVER | E2 | tela WEB de manutenção e API/CLI da liberação da cerca existem (07-T16/T17); backup/restauração continuam só no console |
 | 007 CLI/TUI completa, com WEB indisponível | E2 | paridade 278 operações, 7 isenções (DEC-132); TUI/CLI só em E2, sem terminal Linux nativo da matriz |
 | 008 30 dias offline | E2 | AGENT offline provado por suítes e E3 curtos; **ensaio de 30 dias (07-T10) não executado** |
 | 009 Persistência e replay | E2 | falha de energia/disco real não exercida; ENOSPC físico só no tmpfs Linux |
@@ -19,12 +19,12 @@ Estado: **rascunho do Gerente, sem aprovação G5.** O nível é o maior **prova
 | 011 Artefatos grandes | E2 | retomada verificada por testes; sem artefato real de equipamento |
 | 012 mTLS e enrollment | E2 | gRPC/mTLS real entre processos; sem PKI de produção nem Windows Server |
 | 013 Credenciais (cofre local/externo) | E2 | cofre externo só simulado; expiração offline vencida não reexecutada no laboratório |
-| 014 Modelos e conectores híbridos | E3 | só modelos `validated_simulator`; `PagerShim` ainda marca adaptação |
+| 014 Modelos e conectores híbridos | E3 | só modelos `validated_simulator`; 26 entradas `validated_simulator` registradas (07-T15a); aplicar ao banco é ato do operador |
 | 015 Policy sem execução arbitrária | E2 | fuzz sem pânico (07-T11) |
 | 016 Isolamento entre organizações | E2 | IDOR em 232 operações sem vazamento; RLS e papéis provados por testes de banco; sem auditoria independente |
 | 017 Auditoria e cadeia de evidência | E2 | adulteração sob ameaça avançada não provada |
 | 018 Coleta repetida sem revisão nova | E3 | provado em laboratório e suítes |
-| 019 Quotas e degradação | E2 | volume cheio fecha o job `failed storage_full` (03-T5b; ENOSPC físico em Linux tmpfs); heartbeat sem estado de armazenamento; descoberta/port_check/change.apply esperam sem falha visível; disco cheio no Windows não executado |
+| 019 Quotas e degradação | E2 | volume cheio fecha coleta, descoberta, port_check e change.apply com `failed storage_full` (03-T5b/T5c; ENOSPC físico em Linux tmpfs); heartbeat sem estado de armazenamento; disco cheio no Windows não executado |
 | 020 Fidelidade visual | E1 | comparação renderizada parcial; itens novos (busca, KPIs) sem comparação |
 | 021 Acessibilidade e teclado | E2 | axe-core 0 violações serious/critical; leitor de tela real não testado |
 | 022 Restauração e correções manual/automática, escrita offline | E3 | escrita e correção só em simulador (assinador ligado só em laboratório); correção automática sem prova de laboratório; nenhum equipamento real |
