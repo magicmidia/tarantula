@@ -52,9 +52,10 @@ LOOPBACK = "127.0.0.1"
 DEFAULT_PORTS = {"pg": 17432, "nats": 17422, "server": 17080, "web": 17100}
 ADMIN_LOGIN, ADMIN_NAME = "dev.admin", "Administrador Dev (teste)"
 SMOKE_PAGES = ["/", "/organizations", "/users", "/settings/general", "/activity"]
-EXES = {"server": "tarantula-server.exe", "web": "php.exe"}
+EXES = {"server": "tarantula-server.exe", "web": "php.exe", "nts": "tarantula-lab-nts.exe", "agent": "tarantula-agent.exe"}
 # Tudo o que este script cria em .local/dev (o `down --purge` apaga só isto).
-OWNED = ["estado.json", "segredos.json", "credenciais.txt", "recovery-material.txt", "pg.env.tmp", "web.sqlite", "blocklist", "bin", "logs", "run"]
+OWNED = ["estado.json", "segredos.json", "credenciais.txt", "recovery-material.txt", "pg.env.tmp", "web.sqlite", "blocklist", "bin", "logs", "run",
+         "tls", "pki", "pki-root", "artifacts", "git-export", "agent", "nts-src", "models"]  # os quatro últimos grupos: `full`
 
 
 class DevError(Exception):
@@ -106,7 +107,9 @@ def load_segredos() -> dict | None:
 
 
 def register_secrets(seg: dict) -> None:
-    flat = list(seg["pg"].values()) + list(seg["keys"].values()) + [seg["app_key"], seg["admin"]["password"], seg["admin"]["totp_base32"]]
+    flat = list(seg["pg"].values()) + list(seg["keys"].values()) + [seg["app_key"], seg["admin"]["password"], seg["admin"]["totp_base32"], seg.get("pki_root_password")]
+    for user in seg.get("lab_users", {}).values():  # usuários de teste do `full`
+        flat += [user["password"], user["totp_base32"]]
     _secret_values[:] = [v for v in flat if isinstance(v, str) and len(v) >= 8]
 
 
@@ -158,6 +161,9 @@ def write_credentials(estado: dict, seg: dict) -> None:
         "Material de recuperação do administrador: .local/dev/recovery-material.txt",
         f"PostgreSQL: {LOOPBACK}:{ports['pg']}, banco {DB_NAME}; senhas dos papéis em .local/dev/segredos.json",
     ]
+    for user in seg.get("lab_users", {}).values():  # usuários de teste do `full` (organização de laboratório)
+        lines += ["", f"Usuário de teste {user['username']}", f"  senha:    {user['password']}", f"  TOTP (base32): {user['totp_base32']}",
+                  f"  código atual: python -X utf8 tools/dev_up.py totp --user {user['username']}"]
     (DEV / "credenciais.txt").write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
@@ -417,7 +423,9 @@ def server_env(estado: dict, seg: dict) -> dict:
         "TARANTULA_NATS_URL": f"nats://{LOOPBACK}:{estado['ports']['nats']}",
         "TARANTULA_PUBLIC_URL": f"http://{LOOPBACK}:{estado['ports']['web']}",
     }
-    env.update(estado.get("server_extra_env", {}))  # `lab` acrescenta o canal de AGENTs (caminhos e portas; chaves vêm de `keys`)
+    if estado.get("channel"):  # `full` liga o canal de AGENTs (mTLS gerenciado)
+        import dev_full
+        env.update(dev_full.channel_env(sys.modules[__name__], estado, seg))
     return clean_env(env)
 
 
@@ -497,7 +505,7 @@ def need_podman() -> None:
         raise DevError("Podman indisponível; inicie a máquina (`podman machine start`) e repita")
 
 
-def bring_up(rebuild: bool) -> tuple[dict, dict]:
+def bring_up(rebuild: bool, channel: bool = False) -> tuple[dict, dict]:
     need_podman()
     DEV.mkdir(parents=True, exist_ok=True)
     seg, estado = load_segredos(), load_estado()
@@ -516,6 +524,12 @@ def bring_up(rebuild: bool) -> tuple[dict, dict]:
         migrate(estado, seg)
     ensure_blocklist(estado)
     ensure_admin(estado, seg)
+    if channel:  # `full`: canal de AGENTs (PKI, certificado, NTS, AGENT); um SERVER já no ar sem o canal é reiniciado com ele
+        import dev_full
+        had = estado.get("channel")
+        dev_full.prepare_channel(sys.modules[__name__], estado, seg)
+        if not had:
+            stop_proc("server")
     start_server(estado, seg)
     start_web(estado, seg)
     write_credentials(estado, seg)
@@ -523,7 +537,10 @@ def bring_up(rebuild: bool) -> tuple[dict, dict]:
 
 
 def cmd_up(args) -> int:
-    estado, _ = bring_up(args.rebuild)
+    estado, seg = bring_up(args.rebuild)
+    if estado.get("channel"):  # depois de um `full`: religa o NTS de laboratório e o AGENT (as personas: `full` ou `lab`)
+        import dev_full
+        dev_full.resume(sys.modules[__name__], estado, seg)
     ports = estado["ports"]
     say("")
     say("Ambiente de desenvolvimento pronto (dados de TESTE, somente loopback):")
@@ -554,6 +571,10 @@ def cmd_status(_args) -> int:
     pid = pid_alive("web")
     code = http_get(f"http://{LOOPBACK}:{ports['web']}/login")[0] if pid else 0
     rows.append(("WEB", f"{LOOPBACK}:{ports['web']}", f"pid {pid}, /login {code}" if pid else "parada", code == 200))
+    if estado.get("channel"):  # `full`
+        for label, name, port in (("AGENT", "agent", ports.get("agent")), ("NTS lab", "nts", ports.get("nts_ke"))):
+            pid = pid_alive(name)
+            rows.append((label, f"{LOOPBACK}:{port}", f"pid {pid}" if pid else "parado", pid is not None))
     if estado.get("lab"):
         sims = podman("ps", "--filter", "name=^tarantula-sim-", "--format", "{{.Names}}", check=False).stdout.split()
         rows.append(("Personas lab", "127.0.0.1:16xxx", f"{len(sims)} contêiner(es) tarantula-sim-*", len(sims) > 0))
@@ -577,10 +598,16 @@ def fresh_totp(estado: dict, seg: dict, consume: bool) -> tuple[str, int]:
     return totp_code(seg["admin"]["totp_base32"], step), 30 - int(now % 30)
 
 
-def cmd_totp(_args) -> int:
+def cmd_totp(args) -> int:
     seg, estado = load_segredos(), load_estado()
     if seg is None:
         raise DevError("ambiente não criado (rode `up`)")
+    if args.user:  # usuário de teste do `full`: a conta não passa pelo controle de passo deste script
+        found = next((u for u in seg.get("lab_users", {}).values() if u["username"] == args.user), None)
+        if found is None:
+            raise DevError(f"{args.user} não é um usuário de teste do `full`")
+        say(f"{totp_code(found['totp_base32'], int(time.time() // 30))}  (vale até a virada da janela de 30 s)")
+        return 0
     code, left = fresh_totp(estado, seg, consume=False)
     say(f"{code}  (vale mais {left} s; cada código serve para um login)")
     return 0
@@ -632,14 +659,21 @@ def cmd_smoke(_args) -> int:
         raise DevError("ambiente não criado (rode `up`)")
     web_login(estado, seg)
     say("login do administrador pela WEB: OK (302, sessão aberta)")
-    bad = 0
-    for path in SMOKE_PAGES:
+    bad, pages = 0, list(SMOKE_PAGES)
+    org = estado.get("lab", {}).get("org")
+    if org and estado.get("channel"):  # `full`: as telas da organização de laboratório, com o que cada uma carrega
+        pages += [f"/organizations/{org}/{p}" for p in ("assets", "status-schedules", "schedules", "compliance", "alerts", "agent-logs", "topology",
+                                                        "tools", "credentials", "sites", "members", "activity")] + [f"/organizations/{org}/service-accounts", "/settings/maintenance"]
+    for path in pages:
         response, body = web_login.request("GET", path)
         page = re.search(r'<script data-page="app" type="application/json">(.*?)</script>', body, re.S)
-        component = json.loads(page.group(1)).get("component", "?") if page else None
+        props = json.loads(page.group(1)) if page else {}
+        component = props.get("component") if page else None
         good = response.status == 200 and component is not None and "Error" not in component
         bad += not good
-        say(f"  {'OK ' if good else 'FALHA'}  GET {path} -> {response.status} ({component or 'sem página Inertia'})")
+        lists = {k: len(v) if isinstance(v, list) else len(v["data"]) for k, v in (props.get("props") or {}).items()
+                 if isinstance(v, list) or (isinstance(v, dict) and isinstance(v.get("data"), list))}
+        say(f"  {'OK ' if good else 'FALHA'}  GET {path} -> {response.status} ({component or 'sem página Inertia'}) {lists or ''}")
     return 0 if bad == 0 else 1
 
 
@@ -661,7 +695,7 @@ def cmd_down(args) -> int:
     estado = load_estado()
     if estado.get("lab", {}).get("sim_started_by_us") and LAB_SIM.exists() and PODMAN:
         say("personas do laboratório: " + (run([sys.executable, "-X", "utf8", "-B", str(LAB_SIM), "down"], check=False, timeout=300).stdout.strip().splitlines() or ["parado"])[-1])
-    for name in ("web", "server"):
+    for name in ("agent", "nts", "web", "server"):
         say(f"{name}: {'parado' if stop_proc(name) else 'já estava parado'}")
     if PODMAN and podman("info", check=False, timeout=60).returncode == 0:
         for c in (PG_C, NATS_C):
@@ -751,6 +785,11 @@ def cmd_lab(_args) -> int:
     return 0
 
 
+def cmd_full(args) -> int:
+    import dev_full
+    return dev_full.run(sys.modules[__name__], args)
+
+
 def cmd_selftest(_args) -> int:
     # Vetor RFC 6238 (SHA-1, segredo ASCII "12345678901234567890", T=59 s -> passo 1): 94287082 -> 6 dígitos 287082.
     secret = base64.b32encode(b"12345678901234567890").decode()
@@ -770,19 +809,22 @@ def main(argv: list[str] | None = None) -> int:
     up.add_argument("--rebuild", action="store_true", help="para SERVER/WEB, recompila, migra e sobe de novo")
     sub.add_parser("status")
     logs = sub.add_parser("logs")
-    logs.add_argument("what", nargs="?", default="server", choices=["server", "web", "pg", "nats"])
+    logs.add_argument("what", nargs="?", default="server", choices=["server", "web", "pg", "nats", "agent", "nts"])
     logs.add_argument("-n", type=int, default=50)
-    sub.add_parser("totp")
+    totp = sub.add_parser("totp")
+    totp.add_argument("--user", default="", help="login de um usuário de teste do `full` (padrão: o administrador)")
     mfa = sub.add_parser("mfa")
     mfa.add_argument("state", choices=["on", "off"])
     sub.add_parser("smoke")
     sub.add_parser("lab")
+    full = sub.add_parser("full", help="tudo funcionando e populado: canal de AGENTs, AGENT, personas e dados reais (ver DEV-LOCAL.md)")
+    full.add_argument("--only", default="", help="só estas etapas, separadas por vírgula (para depurar)")
     down = sub.add_parser("down")
     down.add_argument("--purge", action="store_true", help="apaga também banco, segredos e logs")
     sub.add_parser("selftest")
     args = parser.parse_args(argv)
     handlers = {"up": cmd_up, "status": cmd_status, "logs": cmd_logs, "totp": cmd_totp, "mfa": cmd_mfa, "smoke": cmd_smoke, "lab": cmd_lab,
-                "down": cmd_down, "selftest": cmd_selftest}
+                "full": cmd_full, "down": cmd_down, "selftest": cmd_selftest}
     try:
         return handlers[args.command](args)
     except DevError as error:
