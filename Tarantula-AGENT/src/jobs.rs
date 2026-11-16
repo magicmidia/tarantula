@@ -1389,6 +1389,16 @@ enum Refusal {
     Wait(&'static str),
 }
 
+/// The port a job connects to: the asset's management port when the SERVER sent one (1..=65535), else the model's.
+/// A value that is not a port is a malformed assignment: `None`, so the job fails closed instead of quietly
+/// connecting somewhere else.
+fn management_port(assigned: u32, default_port: u16) -> Option<u16> {
+    match assigned {
+        0 => Some(default_port),
+        port => u16::try_from(port).ok(),
+    }
+}
+
 /// A volume the storage guard has paused (low space, full, unmeasurable: DEC-025) starts no new collection: the job
 /// is closed as failed with `storage_full` BEFORE the equipment is touched and without a local write (03-T5b). It
 /// never waits for a lease to lapse, which on a full volume is what "no conclusion" was.
@@ -1912,7 +1922,7 @@ impl JobSync {
             model_sha256: resolved.model_sha256.to_vec(),
             model: resolved.model,
             host: resolved.host,
-            port: 0,
+            port: resolved.port,
             rest_tls_sha256: resolved.rest_pin.map(|pin| hex(&pin)).unwrap_or_default(),
             kind: occurrence.kind.job_kind().to_owned(),
             // The fields of a change job (04-T5) do not exist for a schedule: the executor is 04-T6.
@@ -2763,10 +2773,9 @@ impl JobSync {
                 TransportKind::Snmp => 161,
                 _ => 443,
             });
-        let port = u16::try_from(assignment.port)
-            .ok()
-            .filter(|port| *port != 0)
-            .unwrap_or(default_port);
+        let Some(port) = management_port(assignment.port, default_port) else {
+            return Ok(Err(Refusal::Fail("invalid_target".to_owned())));
+        };
         let rest_pin = (!assignment.rest_tls_sha256.is_empty())
             .then(|| tarantula_device_model::decode_sha256(&assignment.rest_tls_sha256))
             .flatten();
@@ -2810,6 +2819,9 @@ impl JobSync {
                 };
                 let credentials = Credentials {
                     username: Some(Zeroizing::new(username)),
+                    enable_secret: material
+                        .field("enable_secret")
+                        .map(|secret| Zeroizing::new(secret.to_owned())),
                     ..Credentials::default()
                 };
                 (Access::Ssh(auth), credentials)
@@ -3017,6 +3029,15 @@ enum Step {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_assets_management_port_wins_and_a_malformed_one_is_refused_not_replaced() {
+        assert_eq!(management_port(0, 22), Some(22), "no port: the model's");
+        assert_eq!(management_port(2222, 22), Some(2222));
+        assert_eq!(management_port(65_535, 22), Some(65_535));
+        assert_eq!(management_port(65_536, 22), None);
+        assert_eq!(management_port(u32::MAX, 22), None);
+    }
 
     #[test]
     fn codes_are_always_what_the_server_accepts() {

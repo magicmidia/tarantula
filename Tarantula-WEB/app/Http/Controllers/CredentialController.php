@@ -22,7 +22,7 @@ class CredentialController extends Controller
     use SendsV4Mutations;
 
     /** Membros possíveis de `secret` (admin.openapi.yaml, CredentialSecretInput); qual vale para cada tipo é do SERVER. */
-    private const SECRET_MEMBERS = 'password,private_key,passphrase,community,token,auth_password,priv_password';
+    private const SECRET_MEMBERS = 'password,private_key,passphrase,community,token,auth_password,priv_password,enable_secret';
 
     private const FIELDS = [
         'name' => 'name', 'type' => 'type', 'purpose' => 'purpose', 'description' => 'description', 'username' => 'username',
@@ -30,6 +30,7 @@ class CredentialController extends Controller
         'secret' => 'secret', 'secret.password' => 'secret_password', 'secret.private_key' => 'secret_private_key',
         'secret.passphrase' => 'secret_passphrase', 'secret.community' => 'secret_community', 'secret.token' => 'secret_token',
         'secret.auth_password' => 'secret_auth_password', 'secret.priv_password' => 'secret_priv_password',
+        'secret.enable_secret' => 'secret_enable_secret',
     ];
 
     public function index(Request $request, string $organizationId, ServerApi $api): Response|RedirectResponse

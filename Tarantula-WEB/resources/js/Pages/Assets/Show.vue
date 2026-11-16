@@ -51,7 +51,7 @@ const groups = computed<{ title: string; rows: Row[] }[]>(() => {
   return [
     { title: 'Identificação', rows: [
       { label: 'Hostname', value: a.hostname, mono: true }, { label: 'Nome de exibição', value: a.display_name },
-      { label: 'IP de gerenciamento', value: a.management_ip, mono: true }, { label: 'Número de série', value: a.serial_number, mono: true },
+      { label: 'IP de gerenciamento', value: a.management_ip, mono: true }, { label: 'Porta de gerenciamento', value: a.management_port != null ? String(a.management_port) : null, mono: true }, { label: 'Número de série', value: a.serial_number, mono: true },
     ] },
     { title: 'Plataforma', rows: [
       { label: 'Fabricante', value: a.vendor }, { label: 'Modelo', value: a.model },

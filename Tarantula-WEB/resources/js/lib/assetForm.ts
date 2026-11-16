@@ -2,7 +2,7 @@
 // REAL ao PHP, para um formulário que mude de forma quebrar o teste e não só o navegador. Só sintaxe apagável (Node 24 remove os tipos).
 export type Site = { id: string; name: string };
 export type Asset = {
-  id: string; hostname: string; display_name: string; management_ip: string | null; vendor: string | null;
+  id: string; hostname: string; display_name: string; management_ip: string | null; management_port: number | null; vendor: string | null;
   platform: string | null; model: string | null; serial_number: string | null; os_version: string | null;
   site: string | null; site_id: string | null; rack: string | null; tenant: string | null; asset_role: string | null;
   environment: string | null; criticality: string | null; status: string; observed_status: string; tags: string[];

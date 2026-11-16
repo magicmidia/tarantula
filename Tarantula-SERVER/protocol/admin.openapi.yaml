@@ -9664,6 +9664,7 @@ components:
         hostname: { type: string, maxLength: 253 }
         display_name: { type: string, maxLength: 120 }
         management_ip: { type: [string, 'null'], format: ip }
+        management_port: { type: [integer, 'null'], minimum: 1, maximum: 65535, description: 'TCP port of the management service (SSH, Telnet or HTTPS, whichever the flow uses); absent/null = the port of the model''s transport. Sent to the AGENT with every job of the asset.' }
         vendor: { type: [string, 'null'], maxLength: 160 }
         platform: { type: [string, 'null'], maxLength: 160 }
         model: { type: [string, 'null'], maxLength: 160 }
@@ -9765,6 +9766,7 @@ components:
         hostname: { type: string, minLength: 1, maxLength: 253 }
         display_name: { type: [string, 'null'], maxLength: 120 }
         management_ip: { type: [string, 'null'], format: ip }
+        management_port: { type: [integer, 'null'], minimum: 1, maximum: 65535, description: 'TCP port of the management service (SSH, Telnet or HTTPS, whichever the flow uses); absent/null = the port of the model''s transport. Sent to the AGENT with every job of the asset.' }
         vendor: { type: [string, 'null'], maxLength: 160 }
         platform: { type: [string, 'null'], maxLength: 160 }
         model: { type: [string, 'null'], maxLength: 160 }
@@ -9787,6 +9789,7 @@ components:
         hostname: { type: string, maxLength: 253 }
         display_name: { type: string, maxLength: 120 }
         management_ip: { type: [string, 'null'], format: ip }
+        management_port: { type: [integer, 'null'], minimum: 1, maximum: 65535, description: 'TCP port of the management service (SSH, Telnet or HTTPS, whichever the flow uses); absent/null = the port of the model''s transport. Sent to the AGENT with every job of the asset.' }
         vendor: { type: [string, 'null'], maxLength: 160 }
         platform: { type: [string, 'null'], maxLength: 160 }
         model: { type: [string, 'null'], maxLength: 160 }
@@ -9802,7 +9805,7 @@ components:
         status: { type: string, enum: [planned, active, maintenance, decommissioning, decommissioned] }
         tags: { type: array, maxItems: 32, items: { type: string, maxLength: 64 } }
         custom_fields: { type: object }
-        clear_fields: { type: array, items: { type: string, enum: [management_ip, vendor, platform, model, serial_number, os_version, site, site_id, rack, tenant, asset_role, environment, criticality] } }
+        clear_fields: { type: array, items: { type: string, enum: [management_ip, management_port, vendor, platform, model, serial_number, os_version, site, site_id, rack, tenant, asset_role, environment, criticality] } }
     InstanceSettings:
       type: object
       required: [instance_name, timezone, locale, revision, updated_at_unix_seconds]
@@ -10064,6 +10067,8 @@ components:
       writeOnly: true
       description: >-
         Write-only. What each type takes: `ssh_password`, `telnet_password` and `https_basic` take `password`;
+        `ssh_password`, `ssh_key` and `telnet_password` also take an optional `enable_secret` (the privilege-elevation
+        secret of a CLI, e.g. Cisco IOS `enable`; delivered to the AGENT with the credential, never returned);
         `ssh_key` takes `private_key` (PEM/OpenSSH text, up to 16 KiB) and optionally `passphrase`; `snmp_v2c`
         takes `community`; `https_token` takes `token` (up to 4 KiB); `snmp_v3` takes `auth_password` and
         `priv_password`, both optional, the latter only with the former (its protocols, non-secret, travel with
@@ -10076,6 +10081,7 @@ components:
         token: { type: string, minLength: 1, maxLength: 4096 }
         auth_password: { type: string, minLength: 1, maxLength: 1024 }
         priv_password: { type: string, minLength: 1, maxLength: 1024 }
+        enable_secret: { type: string, minLength: 1, maxLength: 1024 }
     CredentialInput:
       type: object
       additionalProperties: false

@@ -16,7 +16,7 @@ const asset = props.asset;
 const editing = asset !== null;
 // custom_fields: o PHP devolve o objeto vazio como lista vazia; o formulário exige um objeto JSON.
 const form = useForm({
-  hostname: asset?.hostname ?? '', display_name: asset?.display_name ?? '', management_ip: asset?.management_ip ?? '',
+  hostname: asset?.hostname ?? '', display_name: asset?.display_name ?? '', management_ip: asset?.management_ip ?? '', management_port: asset?.management_port != null ? String(asset.management_port) : '',
   vendor: asset?.vendor ?? '', platform: asset?.platform ?? '', model: asset?.model ?? '', serial_number: asset?.serial_number ?? '',
   os_version: asset?.os_version ?? '', site_id: asset?.site_id ?? '', rack: asset?.rack ?? '', tenant: asset?.tenant ?? '',
   asset_role: asset?.asset_role ?? '', environment: asset?.environment ?? '', criticality: asset?.criticality ?? '',
@@ -30,14 +30,14 @@ const errors = computed(() => form.errors as Record<string, string>);
 // Erros de itens da lista chegam como `tags.0`, `tags.1`...: mostra o primeiro junto ao campo.
 const tagsError = computed(() => errors.value.tags ?? Object.entries(errors.value).find(([key]) => key.startsWith('tags.'))?.[1]);
 const fields = [
-  ['hostname', 'Hostname', true], ['management_ip', 'IP de gerenciamento', false],
+  ['hostname', 'Hostname', true], ['management_ip', 'IP de gerenciamento', false], ['management_port', 'Porta de gerenciamento', false],
   ['display_name', 'Nome de exibição', false], ['vendor', 'Fabricante', false],
   ['model', 'Modelo', false], ['platform', 'Plataforma', false], ['site_id', 'Site', false],
   ['serial_number', 'Número de série', false], ['os_version', 'Versão de sistema', false], ['rack', 'Rack', false],
   ['tenant', 'Tenant', false], ['asset_role', 'Função', false], ['environment', 'Ambiente', false],
   ['criticality', 'Criticidade', false],
 ] as const;
-const MONO_FIELDS = ['hostname', 'management_ip', 'serial_number'];
+const MONO_FIELDS = ['hostname', 'management_ip', 'management_port', 'serial_number'];
 const ADMIN_OPTIONS = Object.entries(ASSET_ADMIN_STATUS).map(([value, { label }]) => ({ value, label }));
 const options = computed(() => siteOptions(props.sites, asset));
 const sitesHref = computed(() => `/organizations/${encodeURIComponent(props.organizationId)}/sites`);
@@ -73,9 +73,10 @@ async function submit() {
               <option v-for="site in options" :key="site.id" :value="site.id">{{ site.name }}</option>
             </select>
           </span>
-          <input v-else :id="`asset-${key}`" v-model="form[key]" class="ui-input" :class="{ mono: MONO_FIELDS.includes(key) }" :required="required || (editing && key === 'display_name')" :maxlength="key === 'hostname' ? 253 : 160" :autofocus="key === 'hostname'" :aria-invalid="Boolean(errors[key])" :aria-describedby="errors[key] ? `asset-${key}-error` : undefined">
+          <input v-else :id="`asset-${key}`" v-model="form[key]" class="ui-input" :class="{ mono: MONO_FIELDS.includes(key) }" :required="required || (editing && key === 'display_name')" :maxlength="key === 'hostname' ? 253 : key === 'management_port' ? 5 : 160" :inputmode="key === 'management_port' ? 'numeric' : undefined" :autofocus="key === 'hostname'" :aria-invalid="Boolean(errors[key])" :aria-describedby="errors[key] ? `asset-${key}-error` : undefined">
           <p v-if="key === 'site_id' && options.length === 0" id="asset-site_id-hint" class="field-hint">Nenhum site cadastrado. <Link :href="sitesHref">Crie um site em Configurações → Sites</Link> para classificar o dispositivo.</p>
           <p v-else-if="key === 'site_id'" id="asset-site_id-hint" class="field-hint">{{ editing ? 'Alterar o site de um dispositivo já cadastrado exige administrador da organização.' : 'Sites cadastrados nesta organização.' }}{{ sitesTruncated ? ' A lista está incompleta: há mais sites do que a tela carrega.' : '' }}</p>
+          <p v-if="key === 'management_port'" class="field-hint">Opcional (1 a 65535). Vazio usa a porta padrão do protocolo do modelo (SSH 22, Telnet 23, HTTPS 443).</p>
           <p v-if="editing && key === 'display_name'" class="field-hint">O SERVER não permite limpar o nome de exibição; para trocá-lo, escreva o novo nome.</p>
           <FieldError :id="`asset-${key}-error`" :message="errors[key]" />
         </div>

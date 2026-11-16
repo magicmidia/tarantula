@@ -236,6 +236,9 @@ struct SnapshotSchedule {
 struct SnapshotAsset {
     asset_id: String,
     rest_tls_sha256: String,
+    /// `assets.management_port` (1..=65535 by the column's CHECK); absent/null: the model's port.
+    #[serde(default)]
+    management_port: Option<i32>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -348,6 +351,11 @@ impl ScheduleSnapshot {
                         decode_sha256(&asset.rest_tls_sha256)
                             .ok_or(SectionsError::Invalid)?
                             .to_vec()
+                    },
+                    management_port: match asset.management_port {
+                        None => 0,
+                        Some(port) if (1..=65_535).contains(&port) => port as u32,
+                        Some(_) => return Err(SectionsError::Invalid),
                     },
                 });
             }
@@ -803,6 +811,7 @@ mod tests {
                 .map(|index| SnapshotAsset {
                     asset_id: format!("a{index}"),
                     rest_tls_sha256: String::new(),
+                    management_port: None,
                 })
                 .collect(),
         }

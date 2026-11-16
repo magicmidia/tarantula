@@ -275,6 +275,20 @@ class AssetsScreenTest extends TestCase
             && $request->hasHeader('Idempotency-Key', 'asset-key-0001'));
     }
 
+    public function test_the_management_port_goes_to_the_server_as_an_integer_and_empty_on_edit_clears_it(): void
+    {
+        Http::fake(['*/assets*' => Http::response($this->asset(['revision' => 4]), 201)]);
+
+        // O formulário envia texto; o SERVER recebe inteiro. Fora de 1..65535 nem sai da WEB.
+        $this->inertia('POST', '/organizations/org-1/assets', $this->form(['management_port' => '2222']))->assertRedirect();
+        Http::assertSent(fn ($request) => $request->method() === 'POST' && $request['management_port'] === 2222);
+
+        $this->inertia('POST', '/organizations/org-1/assets', $this->form(['management_port' => '70000']))->assertSessionHasErrors('management_port');
+
+        $this->inertia('PATCH', '/organizations/org-1/assets/asset-1', $this->form(['management_port' => '', 'display_name' => 'Switch', 'revision' => 3]))->assertRedirect();
+        Http::assertSent(fn ($request) => $request->method() === 'PATCH' && in_array('management_port', $request['clear_fields'], true));
+    }
+
     public function test_create_without_a_site_sends_null_site_id(): void
     {
         Http::fake(['*/assets' => Http::response($this->asset(), 201)]);

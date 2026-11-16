@@ -138,6 +138,7 @@ pub(crate) async fn poll(
             model: Vec::new(),
             host: String::new(),
             rest_tls_sha256: String::new(),
+            port: 0,
             kind: tarantula_contracts::job_kind::PORT_CHECK.to_owned(),
             change_id: String::new(),
             steps: Vec::new(),

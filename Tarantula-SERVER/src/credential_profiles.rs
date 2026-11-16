@@ -413,6 +413,8 @@ impl Kind {
         use Kind::*;
         match (self, field) {
             (SshPassword | TelnetPassword | HttpsBasic, "password") => Presence::Required,
+            // The privilege-elevation secret (Cisco IOS `enable`): optional, only where a CLI login exists.
+            (SshPassword | SshKey | TelnetPassword, "enable_secret") => Presence::Optional,
             (SshKey, "private_key") => Presence::Required,
             (SshKey, "passphrase") => Presence::Optional,
             (SnmpV2c, "community") => Presence::Required,
@@ -463,10 +465,12 @@ struct SecretInput {
     auth_password: Option<Secret>,
     #[serde(skip_serializing_if = "Option::is_none")]
     priv_password: Option<Secret>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enable_secret: Option<Secret>,
 }
 
 impl SecretInput {
-    fn slots(&self) -> [(&'static str, &'static str, &Option<Secret>); 7] {
+    fn slots(&self) -> [(&'static str, &'static str, &Option<Secret>); 8] {
         [
             ("password", "secret.password", &self.password),
             ("private_key", "secret.private_key", &self.private_key),
@@ -475,6 +479,7 @@ impl SecretInput {
             ("token", "secret.token", &self.token),
             ("auth_password", "secret.auth_password", &self.auth_password),
             ("priv_password", "secret.priv_password", &self.priv_password),
+            ("enable_secret", "secret.enable_secret", &self.enable_secret),
         ]
     }
 
@@ -2183,6 +2188,43 @@ mod tests {
             i.priv_password = secret("ijklmnop");
         });
         assert_eq!(verdict(Kind::SnmpV3, &both), vec![]);
+    }
+
+    #[test]
+    fn the_enable_secret_is_optional_only_where_there_is_a_cli_login_and_is_never_logged() {
+        let with_enable = |password: bool| SecretInput {
+            password: secret("x1").filter(|_| password),
+            enable_secret: secret("en4ble"),
+            ..Default::default()
+        };
+        for kind in [Kind::SshPassword, Kind::TelnetPassword] {
+            assert_eq!(verdict(kind, &with_enable(true)), vec![], "{kind:?}");
+        }
+        // An elevation secret on a type with no CLI login is refused, and an empty one is not a secret.
+        assert_eq!(
+            verdict(Kind::HttpsBasic, &with_enable(true)),
+            vec![("secret.enable_secret", "not_allowed")]
+        );
+        assert_eq!(
+            verdict(Kind::SnmpV2c, &with_enable(false)),
+            vec![
+                ("secret.community", "required"),
+                ("secret.enable_secret", "not_allowed")
+            ]
+        );
+        let mut empty = with_enable(true);
+        empty.enable_secret = secret("");
+        assert_eq!(
+            verdict(Kind::SshPassword, &empty),
+            vec![("secret.enable_secret", "required")]
+        );
+        // It is part of what is encrypted, and Debug shows no value.
+        let plaintext = with_enable(true).plaintext().ok().expect("plaintext");
+        assert_eq!(
+            &**plaintext,
+            br#"{"password":"x1","enable_secret":"en4ble"}"#
+        );
+        assert!(!format!("{:?}", with_enable(true)).contains("en4ble"));
     }
 
     #[test]

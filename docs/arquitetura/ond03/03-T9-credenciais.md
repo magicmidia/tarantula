@@ -10,9 +10,9 @@ Escopo: perfis de credencial por organização e vínculo ativo↔credencial no 
 
 | Tipo | Identificador (não secreto, `username`) | Segredo (somente-escrita) |
 |---|---|---|
-| `ssh_password` | obrigatório | `password` |
-| `ssh_key` | obrigatório | `private_key` (texto PEM/OpenSSH, até 16 KiB); `passphrase` opcional |
-| `telnet_password` | opcional (DEC-038: o transporte continua exigindo os dois interruptores) | `password` |
+| `ssh_password` | obrigatório | `password`; `enable_secret` opcional (segredo de elevação de CLI, ex.: Cisco IOS `enable`) |
+| `ssh_key` | obrigatório | `private_key` (texto PEM/OpenSSH, até 16 KiB); `passphrase` e `enable_secret` opcionais |
+| `telnet_password` | opcional (DEC-038: o transporte continua exigindo os dois interruptores) | `password`; `enable_secret` opcional |
 | `snmp_v2c` | ausente | `community` |
 | `snmp_v3` | obrigatório (nome de segurança USM) | `auth_password`, `priv_password` (ambos opcionais; `priv` só com `auth`) |
 | `https_token` | ausente | `token` (até 4 KiB) |

@@ -5,10 +5,11 @@
 │  Topo│> hostname                 : sw-1                              │       │
 │  Conf│  display_name             : Core                              │       │
 │  Cred│  management_ip            :                                   │       │
-│  Agen│  vendor                   :                                   │       │
-│  Ferr│  platform                 :                                   │       │
-│  Aler│  model                    :                                   │       │
-│  Conf│  serial_number            :                                   │       │
+│  Agen│  management_port          :                                   │       │
+│  Ferr│  vendor                   :                                   │       │
+│  Aler│  platform                 :                                   │       │
+│  Conf│  model                    :                                   │       │
+│      │  serial_number            :                                   │       │
 │      │  os_version               :                                   │       │
 │      │  site                     :                                   │       │
 │      │  site_id                  :                                   │       │
@@ -16,7 +17,6 @@
 │      │  tenant                   :                                   │       │
 │      │  asset_role               :                                   │       │
 │      │  environment              :                                   │       │
-│      │  criticality              :                                   │       │
 │      │(mais campos: Tab/Shift+Tab percorre)                          │       │
 │      │                                                               │       │
 │      │Tab próximo · Ctrl+S envia · Esc cancela (nada é enviado)      │       │

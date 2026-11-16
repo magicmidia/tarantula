@@ -73,6 +73,8 @@ struct AssetInput {
     hostname: String,
     display_name: Option<String>,
     management_ip: Option<String>,
+    /// TCP port of the management service (1..=65535); absent = the port of the model's transport.
+    management_port: Option<i32>,
     vendor: Option<String>,
     platform: Option<String>,
     model: Option<String>,
@@ -96,6 +98,7 @@ struct AssetPatch {
     hostname: Option<String>,
     display_name: Option<String>,
     management_ip: Option<String>,
+    management_port: Option<i32>,
     vendor: Option<String>,
     platform: Option<String>,
     model: Option<String>,
@@ -122,6 +125,7 @@ struct Asset {
     hostname: String,
     display_name: String,
     management_ip: Option<String>,
+    management_port: Option<i32>,
     vendor: Option<String>,
     platform: Option<String>,
     model: Option<String>,
@@ -147,7 +151,7 @@ struct Asset {
 /// The columns of an asset, with the joined site name and the deletion time.
 macro_rules! asset_columns {
     () => {
-        "a.id,a.organization_id,a.hostname,a.display_name,a.management_ip,a.vendor,a.platform,a.model,a.serial_number,a.os_version,s.name AS site,a.site_id,a.rack,a.tenant,a.asset_role,a.environment,a.criticality,a.status,a.observed_status,a.tags,a.custom_fields,a.revision,floor(extract(epoch FROM a.deleted_at))::bigint AS deleted_at_unix_seconds"
+        "a.id,a.organization_id,a.hostname,a.display_name,a.management_ip,a.management_port,a.vendor,a.platform,a.model,a.serial_number,a.os_version,s.name AS site,a.site_id,a.rack,a.tenant,a.asset_role,a.environment,a.criticality,a.status,a.observed_status,a.tags,a.custom_fields,a.revision,floor(extract(epoch FROM a.deleted_at))::bigint AS deleted_at_unix_seconds"
     };
 }
 
@@ -1295,7 +1299,7 @@ async fn update_asset(
         }
     }
     let updated = sqlx::query_as::<_, Asset>(asset_select!(
-        "WITH a AS (UPDATE tarantula.assets SET hostname=COALESCE($1,hostname), display_name=COALESCE($2,display_name), management_ip=CASE WHEN $20 @> '[\"management_ip\"]'::jsonb THEN NULL ELSE COALESCE($3,management_ip) END, vendor=CASE WHEN $20 @> '[\"vendor\"]'::jsonb THEN NULL ELSE COALESCE($4,vendor) END, platform=CASE WHEN $20 @> '[\"platform\"]'::jsonb THEN NULL ELSE COALESCE($5,platform) END, model=CASE WHEN $20 @> '[\"model\"]'::jsonb THEN NULL ELSE COALESCE($6,model) END, serial_number=CASE WHEN $20 @> '[\"serial_number\"]'::jsonb THEN NULL ELSE COALESCE($7,serial_number) END, os_version=CASE WHEN $20 @> '[\"os_version\"]'::jsonb THEN NULL ELSE COALESCE($8,os_version) END, site_id=CASE WHEN $20 @> '[\"site\"]'::jsonb OR $20 @> '[\"site_id\"]'::jsonb THEN NULL ELSE COALESCE($21,site_id) END, rack=CASE WHEN $20 @> '[\"rack\"]'::jsonb THEN NULL ELSE COALESCE($9,rack) END, tenant=CASE WHEN $20 @> '[\"tenant\"]'::jsonb THEN NULL ELSE COALESCE($10,tenant) END, asset_role=CASE WHEN $20 @> '[\"asset_role\"]'::jsonb THEN NULL ELSE COALESCE($11,asset_role) END, environment=CASE WHEN $20 @> '[\"environment\"]'::jsonb THEN NULL ELSE COALESCE($12,environment) END, criticality=CASE WHEN $20 @> '[\"criticality\"]'::jsonb THEN NULL ELSE COALESCE($13,criticality) END, status=COALESCE($14,status), tags=COALESCE($15,tags), custom_fields=COALESCE($16,custom_fields), revision=revision+1,updated_at=clock_timestamp() WHERE id=$17 AND organization_id=$18 AND revision=$19 AND deleted_at IS NULL RETURNING *) ",
+        "WITH a AS (UPDATE tarantula.assets SET hostname=COALESCE($1,hostname), display_name=COALESCE($2,display_name), management_ip=CASE WHEN $20 @> '[\"management_ip\"]'::jsonb THEN NULL ELSE COALESCE($3,management_ip) END, vendor=CASE WHEN $20 @> '[\"vendor\"]'::jsonb THEN NULL ELSE COALESCE($4,vendor) END, platform=CASE WHEN $20 @> '[\"platform\"]'::jsonb THEN NULL ELSE COALESCE($5,platform) END, model=CASE WHEN $20 @> '[\"model\"]'::jsonb THEN NULL ELSE COALESCE($6,model) END, serial_number=CASE WHEN $20 @> '[\"serial_number\"]'::jsonb THEN NULL ELSE COALESCE($7,serial_number) END, os_version=CASE WHEN $20 @> '[\"os_version\"]'::jsonb THEN NULL ELSE COALESCE($8,os_version) END, management_port=CASE WHEN $20 @> '[\"management_port\"]'::jsonb THEN NULL ELSE COALESCE($22,management_port) END, site_id=CASE WHEN $20 @> '[\"site\"]'::jsonb OR $20 @> '[\"site_id\"]'::jsonb THEN NULL ELSE COALESCE($21,site_id) END, rack=CASE WHEN $20 @> '[\"rack\"]'::jsonb THEN NULL ELSE COALESCE($9,rack) END, tenant=CASE WHEN $20 @> '[\"tenant\"]'::jsonb THEN NULL ELSE COALESCE($10,tenant) END, asset_role=CASE WHEN $20 @> '[\"asset_role\"]'::jsonb THEN NULL ELSE COALESCE($11,asset_role) END, environment=CASE WHEN $20 @> '[\"environment\"]'::jsonb THEN NULL ELSE COALESCE($12,environment) END, criticality=CASE WHEN $20 @> '[\"criticality\"]'::jsonb THEN NULL ELSE COALESCE($13,criticality) END, status=COALESCE($14,status), tags=COALESCE($15,tags), custom_fields=COALESCE($16,custom_fields), revision=revision+1,updated_at=clock_timestamp() WHERE id=$17 AND organization_id=$18 AND revision=$19 AND deleted_at IS NULL RETURNING *) ",
         "FROM a",
         ""
     ))
@@ -1306,6 +1310,7 @@ async fn update_asset(
     .bind(&asset_id).bind(&organization_id).bind(expected_revision)
     .bind(Value::Array(patch.clear_fields.clone().unwrap_or_default().into_iter().map(Value::String).collect()))
     .bind(site_id)
+    .bind(patch.management_port)
     .fetch_optional(&mut *transaction).await.map_err(|error| {
         if is_unique_violation(&error) { Problem::conflict() } else { Problem::unavailable() }
     })?;
@@ -1965,7 +1970,7 @@ async fn insert_asset(
     site_id: Option<&str>,
 ) -> Result<Asset, Problem> {
     sqlx::query_as::<_, Asset>(asset_select!(
-        "WITH a AS (INSERT INTO tarantula.assets(organization_id,hostname,display_name,management_ip,vendor,platform,model,serial_number,os_version,site_id,rack,tenant,asset_role,environment,criticality,status,tags,custom_fields) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18) RETURNING *) ",
+        "WITH a AS (INSERT INTO tarantula.assets(organization_id,hostname,display_name,management_ip,vendor,platform,model,serial_number,os_version,site_id,rack,tenant,asset_role,environment,criticality,status,tags,custom_fields,management_port) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19) RETURNING *) ",
         "FROM a",
         ""
     ))
@@ -1973,6 +1978,7 @@ async fn insert_asset(
     .bind(&input.vendor).bind(&input.platform).bind(&input.model).bind(&input.serial_number)
     .bind(&input.os_version).bind(site_id).bind(&input.rack).bind(&input.tenant).bind(&input.asset_role)
     .bind(&input.environment).bind(&input.criticality).bind(&input.status).bind(&input.tags).bind(&input.custom_fields)
+    .bind(input.management_port)
     .fetch_one(&mut **transaction).await.map_err(|error| {
         if is_unique_violation(&error) { Problem::conflict() } else { Problem::unavailable() }
     })
@@ -2122,6 +2128,7 @@ struct NormalizedInput {
     hostname: String,
     display_name: String,
     management_ip: Option<String>,
+    management_port: Option<i32>,
     vendor: Option<String>,
     platform: Option<String>,
     model: Option<String>,
@@ -2152,6 +2159,7 @@ fn normalize_input(input: AssetInput) -> Result<NormalizedInput, Problem> {
     }
     let normalized = NormalizedInput {
         management_ip: errors.check("management_ip", normalize_ip(input.management_ip)),
+        management_port: errors.check("management_port", normalize_port(input.management_port)),
         vendor: errors.check("vendor", optional_text(input.vendor, 160)),
         platform: errors.check("platform", optional_text(input.platform, 160)),
         model: errors.check("model", optional_text(input.model, 160)),
@@ -2188,6 +2196,10 @@ fn normalize_patch(mut patch: AssetPatch) -> Result<AssetPatch, Problem> {
     if let Some(value) = patch.management_ip.take() {
         patch.management_ip = errors.check("management_ip", normalize_ip(Some(value)));
     }
+    // The port reaches the AGENT as the port of a TCP connection: only 1..=65535 is ever stored (the column checks it too).
+    if let Some(value) = patch.management_port {
+        errors.check("management_port", normalize_port(Some(value)));
+    }
     for (field, value) in [
         ("vendor", &mut patch.vendor),
         ("platform", &mut patch.platform),
@@ -2220,6 +2232,7 @@ fn normalize_patch(mut patch: AssetPatch) -> Result<AssetPatch, Problem> {
     if let Some(fields) = patch.clear_fields.take() {
         const CLEARABLE: &[&str] = &[
             "management_ip",
+            "management_port",
             "vendor",
             "platform",
             "model",
@@ -2255,6 +2268,7 @@ fn patch_has_values(patch: &AssetPatch) -> bool {
     patch.hostname.is_some()
         || patch.display_name.is_some()
         || patch.management_ip.is_some()
+        || patch.management_port.is_some()
         || patch.vendor.is_some()
         || patch.platform.is_some()
         || patch.model.is_some()
@@ -2296,6 +2310,14 @@ pub(crate) fn normalize_hostname(value: &str) -> Result<String, &'static str> {
         return Err("invalid_format");
     }
     Ok(value)
+}
+
+/// The management port of an asset: a TCP port, 1..=65535 (0 means "none" to the AGENT, so it is never stored).
+fn normalize_port(value: Option<i32>) -> Result<Option<i32>, &'static str> {
+    match value {
+        Some(port) if !(1..=65_535).contains(&port) => Err("out_of_range"),
+        other => Ok(other),
+    }
 }
 
 pub(crate) fn normalize_ip(value: Option<String>) -> Result<Option<String>, &'static str> {
@@ -2459,4 +2481,48 @@ pub(crate) async fn save_idempotency(
 
 pub(crate) fn is_unique_violation(error: &sqlx::Error) -> bool {
     matches!(error, sqlx::Error::Database(database_error) if database_error.code().as_deref() == Some("23505"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn patch(port: Option<i32>, clear: &[&str]) -> AssetPatch {
+        AssetPatch {
+            hostname: None,
+            display_name: None,
+            management_ip: None,
+            management_port: port,
+            vendor: None,
+            platform: None,
+            model: None,
+            serial_number: None,
+            os_version: None,
+            site: None,
+            site_id: None,
+            rack: None,
+            tenant: None,
+            asset_role: None,
+            environment: None,
+            criticality: None,
+            status: None,
+            tags: None,
+            custom_fields: None,
+            clear_fields: Some(clear.iter().map(|field| (*field).to_owned()).collect()),
+        }
+    }
+
+    #[test]
+    fn the_management_port_is_a_tcp_port_or_nothing() {
+        assert_eq!(normalize_port(None), Ok(None));
+        assert_eq!(normalize_port(Some(1)), Ok(Some(1)));
+        assert_eq!(normalize_port(Some(65_535)), Ok(Some(65_535)));
+        for bad in [0, -1, 65_536, i32::MAX] {
+            assert_eq!(normalize_port(Some(bad)), Err("out_of_range"), "{bad}");
+            assert!(normalize_patch(patch(Some(bad), &[])).is_err(), "{bad}");
+        }
+        // Setting and clearing are both ways to edit it.
+        assert!(patch_has_values(&patch(Some(22), &[])));
+        assert!(normalize_patch(patch(None, &["management_port"])).is_ok());
+    }
 }

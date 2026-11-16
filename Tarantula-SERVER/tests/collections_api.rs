@@ -1406,6 +1406,45 @@ async fn the_tls_anchor_belongs_to_the_asset_and_only_an_administrator_sets_it()
 }
 
 #[tokio::test]
+async fn the_agent_is_given_the_management_port_of_the_asset_and_zero_when_it_has_none() {
+    let Some(s) = scene().await else { return };
+    let agent = s.env.agent(&s.org).await;
+    let moved = s.asset(None, &[]).await;
+    let plain = s.asset(None, &[]).await;
+    for asset in [&moved, &plain] {
+        serve_asset(&s.env, &s.org, &agent, asset, &s.admin.id).await;
+    }
+    let mut tx = s.env.owner().await;
+    sqlx::query("UPDATE tarantula.assets SET management_port=2222 WHERE id=$1")
+        .bind(&moved)
+        .execute(&mut *tx)
+        .await
+        .expect("port");
+    tx.commit().await.expect("commit");
+    for asset in [&moved, &plain] {
+        let body = json!({"model_sha256": hex(&s.ssh), "asset_id": asset});
+        assert_eq!(s.post(&s.operator, body).await.0, StatusCode::ACCEPTED);
+    }
+    let offers = s.poll_as(&agent).await;
+    let port_of = |asset: &str| {
+        offers
+            .iter()
+            .find(|offer| offer.asset_id == asset)
+            .map(|offer| offer.port)
+    };
+    assert_eq!(
+        port_of(&moved),
+        Some(2222),
+        "the inventory's port is handed out"
+    );
+    assert_eq!(
+        port_of(&plain),
+        Some(0),
+        "no port: the AGENT uses the model's"
+    );
+}
+
+#[tokio::test]
 async fn the_credential_goes_only_where_an_administrator_approved_and_a_new_address_revokes_it() {
     let Some(s) = scene().await else { return };
     let agent = s.env.agent(&s.org).await;
