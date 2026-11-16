@@ -554,6 +554,7 @@ def bring_up(rebuild: bool, channel: bool = False) -> tuple[dict, dict]:
     if rebuild:
         stop_proc("web")
         stop_proc("server")
+        stop_proc("agent")  # o `full`/`up` o religam com o binário novo (o Windows não deixa sobrescrever um .exe em uso)
     ensure_infra(estado, seg)
     ensure_binaries(rebuild)
     if not pid_alive("server"):
@@ -563,7 +564,7 @@ def bring_up(rebuild: bool, channel: bool = False) -> tuple[dict, dict]:
     if channel:  # `full`: canal de AGENTs (PKI, certificado, NTS, AGENT); um SERVER já no ar sem o canal é reiniciado com ele
         import dev_full
         had = estado.get("channel")
-        dev_full.prepare_channel(sys.modules[__name__], estado, seg)
+        dev_full.prepare_channel(sys.modules[__name__], estado, seg, rebuild)
         if not had:
             stop_proc("server")
     start_server(estado, seg)
@@ -576,7 +577,7 @@ def cmd_up(args) -> int:
     estado, seg = bring_up(args.rebuild)
     if estado.get("channel"):  # depois de um `full`: religa o NTS de laboratório e o AGENT (as personas: `full` ou `lab`)
         import dev_full
-        dev_full.resume(sys.modules[__name__], estado, seg)
+        dev_full.resume(sys.modules[__name__], estado, seg, args.rebuild)
     ports = estado["ports"]
     say("")
     say("Ambiente de desenvolvimento pronto (dados de TESTE, somente loopback):")
@@ -850,7 +851,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Ambiente de desenvolvimento local do Tarântula (loopback, dados de teste).")
     sub = parser.add_subparsers(dest="command", required=True)
     up = sub.add_parser("up")
-    up.add_argument("--rebuild", action="store_true", help="para SERVER/WEB, recompila, migra e sobe de novo")
+    up.add_argument("--rebuild", action="store_true", help="para SERVER/WEB (e o AGENT do `full`), recompila, migra e sobe de novo")
     sub.add_parser("status")
     logs = sub.add_parser("logs")
     logs.add_argument("what", nargs="?", default="server", choices=["server", "web", "pg", "nats", "agent", "nts", "proxy"])

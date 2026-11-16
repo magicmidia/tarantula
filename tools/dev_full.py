@@ -178,11 +178,12 @@ def ensure_ports(U, estado: dict) -> None:
     U.save_estado(estado)
 
 
-def build_extra(U) -> None:
-    """AGENT nativo do Windows e servidor NTS de laboratório, compilados offline e copiados para `.local/dev/bin`."""
+def build_extra(U, rebuild: bool = False) -> None:
+    """AGENT nativo do Windows e servidor NTS de laboratório, compilados offline e copiados para `.local/dev/bin`. `rebuild` recompila o AGENT
+    (o cargo é incremental) para pegar código novo; o NTS só é compilado se faltar. O chamador parou o AGENT antes."""
     bin_dir = U.DEV / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
-    if not (bin_dir / "tarantula-agent.exe").exists():
+    if rebuild or not (bin_dir / "tarantula-agent.exe").exists():
         U.say("compilando o AGENT (offline, perfil dev)")
         U.run(["cargo", "build", "--offline", "-p", "tarantula-agent"], cwd=U.ROOT, timeout=3000)
         shutil.copy2(U.target_dir() / "debug" / "tarantula-agent.exe", bin_dir / "tarantula-agent.exe")
@@ -205,12 +206,12 @@ def private_dir(U, path: Path) -> None:
     U.run(["icacls", str(path), "/inheritance:r", "/grant:r", f"{user}:(OI)(CI)F"])
 
 
-def prepare_channel(U, estado: dict, seg: dict) -> None:
+def prepare_channel(U, estado: dict, seg: dict, rebuild: bool = False) -> None:
     """Antes de subir (ou reiniciar) o SERVER: portas, certificado, PKI e binários. Liga o canal em `estado`."""
     ensure_ports(U, estado)
     ensure_tls(U)
     ensure_pki(U, estado, seg)
-    build_extra(U)
+    build_extra(U, rebuild)
     for d in ("artifacts", "git-export"):
         private_dir(U, U.DEV / d)
     estado["channel"] = True
@@ -228,9 +229,9 @@ def start_nts(U, estado: dict) -> None:
     U.wait_for(lambda: U.tcp_up(p["nts_ke"]), 30, "NTS de laboratório aceitar conexões")
 
 
-def resume(U, estado: dict, seg: dict) -> None:
+def resume(U, estado: dict, seg: dict, rebuild: bool = False) -> None:
     """`up` depois de um `full`: o NTS e o AGENT (já inscrito) voltam a rodar; o SERVER já subiu com o canal ligado."""
-    build_extra(U)
+    build_extra(U, rebuild)
     start_nts(U, estado)
     ag = estado.get("agent", {})
     cfg = (U.DEV / "agent" / "agent.toml")
@@ -404,42 +405,28 @@ def ensure_agent(U, estado: dict, seg: dict, api: Api, adm: str, org: str) -> No
 
 
 # ----------------------------------------------------------------------------------------------------------------
-# Modelos de laboratório: o modelo do catálogo (ou o de LAB2) com a porta SSH da persona publicada em 127.0.0.1
+# Modelos: os do catálogo (e o de escrita do laboratório), publicados como estão; a porta SSH da persona vai em `management_port` do ativo
 # ----------------------------------------------------------------------------------------------------------------
+def model_origin(U, model_id: str) -> Path:
+    if model_id.startswith("lab."):
+        return U.ROOT / "docs" / "desenvolvimento" / "lab-sim" / "models" / f"{model_id}.json"
+    return U.ROOT / "Tarantula-SERVER" / "models" / "catalog" / f"{model_id}.json"
+
+
 def ensure_models(U, estado: dict, seg: dict) -> dict[str, str]:
-    """A coleta SSH usa a porta do MODELO (ou a padrão; AGENT `jobs.rs`). As personas só existem em 127.0.0.1:16xxx e um ativo não tem porta de
-    gerência, então cada persona ganha uma variante `lab.*` do modelo com a porta dela (contorno de laboratório; não muda produto).
-    Devolve id do modelo de origem -> sha256 da variante publicada."""
+    """Publica o que faltar (`tarantula-server models publish`) e devolve id do modelo -> sha256. Sem variantes `lab.*`: desde o 07-T20 a porta
+    de gerência é do ativo e o AGENT a usa no lugar da do modelo."""
     exe, env = str(U.DEV / "bin" / "tarantula-server.exe"), U.server_env(estado, seg)
-    folder = U.DEV / "models"
-    folder.mkdir(exist_ok=True)
 
     def listing():
         return {m["model_id"]: m["model_sha256"] for m in json.loads(U.run([exe, "models", "list", "--json"], env=env, cwd=U.DEV).stdout)}
 
-    published, wanted = listing(), []
-    for _h, _persona, model_id, _v, _p, _r, port in SSH_ASSETS:
-        if any(w[1] == lab_model_id(model_id) for w in wanted):  # a persona com PTY reusa o modelo (e a porta) de outra
-            continue
-        origin = U.ROOT / "docs" / "desenvolvimento" / "lab-sim" / "models" / "lab.write-ios.ssh.json" if model_id.startswith("lab.")             else U.ROOT / "Tarantula-SERVER" / "models" / "catalog" / f"{model_id}.json"
-        wanted.append((model_id, lab_model_id(model_id), origin, "ssh", port))
-    for _key, lab_id, origin, kind, port in wanted:
-        if lab_id in published:
-            continue
-        model = json.loads(origin.read_text(encoding="utf-8"))
-        model["id"], model["title"] = lab_id, "LAB (teste): " + model["title"].removeprefix("LAB: ")
-        for transport in model["transports"]:
-            if transport["kind"] == kind:
-                transport["port"] = port
-        path = folder / f"{lab_id}.json"
-        path.write_text(json.dumps(model, indent=1, ensure_ascii=False), encoding="utf-8")
-        U.say(U.run([exe, "models", "publish", str(path)], env=env, cwd=U.DEV).stdout.strip())
     published = listing()
-    return {key: published[lab_id] for key, lab_id, *_ in wanted}
-
-
-def lab_model_id(model_id: str) -> str:
-    return "lab.dev-write-ios" if model_id.startswith("lab.") else "lab." + model_id
+    for model_id in dict.fromkeys(spec[2] for spec in SSH_ASSETS):
+        if model_id not in published:
+            U.say(U.run([exe, "models", "publish", str(model_origin(U, model_id))], env=env, cwd=U.DEV).stdout.strip())
+    published = listing()
+    return {model_id: published[model_id] for model_id in dict.fromkeys(spec[2] for spec in SSH_ASSETS)}
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -452,15 +439,27 @@ def ensure_asset(U, estado: dict, api: Api, adm: str, org: str, spec: dict) -> d
     if asset is None:
         body = {k: spec[k] for k in ("hostname", "display_name", "management_ip", "vendor", "platform", "model", "asset_role", "site", "rack",
                                       "environment", "criticality", "tags", "status") if k in spec}
-        asset = api.call("POST", f"/organizations/{org}/assets", body, adm, expect=(201,))[1]
+        asset = api.call("POST", f"/organizations/{org}/assets", {**body, "management_port": spec["port"]}, adm, expect=(201,))[1]
+    elif asset.get("management_port") != spec["port"]:  # ambiente criado antes do 07-T20 (porta no modelo `lab.*`) ou porta que mudou
+        _, _, etag = api.call("GET", f"/organizations/{org}/assets/{asset['id']}", token=adm, expect=(200,))
+        asset = api.call("PATCH", f"/organizations/{org}/assets/{asset['id']}", {"management_port": spec["port"]}, adm, if_match=etag, expect=(200,))[1]
     persona = spec.get("persona")
     if persona:
         secret = persona_secret(persona)
         creds = {c["name"]: c for c in api.listing(f"/organizations/{org}/credentials", adm)}
         cred_name = spec.get("credential_name") or f"cred-{persona}"
+        secret_body = {"password": spec.get("password") or secret["TSIM_PASSWORD"]}
+        if spec.get("enable"):  # `enable_secret` (07-T20): o modelo Cisco IOS o pede e o AGENT o entrega junto da credencial
+            secret_body["enable_secret"] = secret["TSIM_ENABLE_PASSWORD"]
         cred = creds.get(cred_name) or api.call("POST", f"/organizations/{org}/credentials", {
-            "name": cred_name, "type": "ssh_password", "username": secret["TSIM_USER"],
-            "secret": {"password": spec.get("password") or secret["TSIM_PASSWORD"]}}, adm, expect=(201,))[1]
+            "name": cred_name, "type": "ssh_password", "username": secret["TSIM_USER"], "secret": secret_body}, adm, expect=(201,))[1]
+        done = estado.setdefault("lab", {}).setdefault("enable_rev", {})
+        if spec.get("enable") and done.get(cred_name) != cred["secret_revision"]:
+            # Credencial criada antes do 07-T20 (ou segredo trocado por fora): PUT com o objeto COMPLETO. Lembra a revisão para não rotacionar a cada `full`.
+            _, _, etag = api.call("GET", f"/organizations/{org}/credentials/{cred['id']}", token=adm, expect=(200,))
+            cred = api.call("PUT", f"/organizations/{org}/credentials/{cred['id']}/secret", {"secret": secret_body}, adm, if_match=etag, expect=(200,))[1]
+            done[cred_name] = cred["secret_revision"]
+            U.save_estado(estado)
         linked = api.listing(f"/organizations/{org}/assets/{asset['id']}/credentials", adm)
         if not any(link.get("credential_id") == cred["id"] for link in linked):
             api.call("POST", f"/organizations/{org}/assets/{asset['id']}/credentials", {"credential_id": cred["id"], "priority": 1}, adm, expect=(201,))
@@ -470,7 +469,7 @@ def ensure_asset(U, estado: dict, api: Api, adm: str, org: str, spec: dict) -> d
             api.call("POST", f"/organizations/{org}/assets/{asset['id']}/host-keys", {"algorithm": algo, "fingerprint": fp}, adm, expect=(200, 201))
             keys = api.listing(f"/organizations/{org}/assets/{asset['id']}/host-keys", adm)
         for key in keys:
-            if key.get("state") != "approved":
+            if key.get("state") not in ("approved", "revoked"):  # revogada é definitiva (409 host_key_invalid_transition)
                 api.call("PATCH", f"/organizations/{org}/assets/{asset['id']}/host-keys/{key['id']}", {"state": "approved"}, adm,
                          if_match=f'"{key.get("revision", 1)}"', expect=(200,))
     schedules = api.listing(f"/organizations/{org}/status-schedules", adm)
@@ -523,9 +522,7 @@ def ssh_specs(estado: dict) -> list[dict]:
             specs[-1]["collect"] = False
             specs[-1]["display_name"] = "sim-lab-pty (persona de simulador com PTY: terminal remoto)"
         if persona == "ssh-cisco-ios":
-            # O cofre do AGENT não entrega `enable_secret` (vault.rs): o modelo Cisco falha em `missing_credential`; este ativo só tem status.
-            specs[-1]["collect"] = False
-            specs[-1]["display_name"] = "sim-cisco-ios (persona de simulador; coleta indisponível: enable secret)"
+            specs[-1]["enable"] = True  # `enable_secret` na credencial (07-T20); a persona o exige (TSIM_ENABLE_PASSWORD)
     # Um ativo com a senha errada (alerta de falha de autenticação, real) e um sem ninguém escutando (inalcançável, real).
     specs.append({"hostname": "sim-mikrotik-senha-errada", "display_name": "sim-mikrotik-senha-errada (credencial propositalmente errada)",
                   "management_ip": "127.0.0.1", "vendor": "MikroTik", "platform": "RouterOS", "asset_role": "borda", "site": SITES[1][0],
@@ -569,8 +566,7 @@ def run_collections(U, api: Api, token: str, org: str, assets: dict, models: dic
 
 
 def model_flow(U, model_id: str, capability: str) -> str | None:
-    origin = U.DEV / "models" / f"{lab_model_id(model_id)}.json"
-    flows = json.loads(origin.read_text(encoding="utf-8"))["flows"]
+    flows = json.loads(model_origin(U, model_id).read_text(encoding="utf-8"))["flows"]
     return next((name for name, flow in flows.items() if flow.get("capability") == capability), None)
 
 
@@ -721,7 +717,7 @@ def run(U, args) -> int:
     sys.path.insert(0, str(U.ROOT / "tools" / "e2e-lab"))
     only = {s for s in args.only.split(",") if s}
     want = lambda stage: not only or stage in only  # noqa: E731
-    estado, seg = U.bring_up(False, channel=True)
+    estado, seg = U.bring_up(True, channel=True)  # sempre recompila (incremental) e reinicia SERVER, WEB e AGENT: código novo nos dois lados
     start_nts(U, estado)
     ensure_personas(U, estado)
     api = Api(U, estado)
