@@ -46,3 +46,6 @@ CLAUDE.local.md
 
 # Configuração local do cargo (diretório de build compartilhado desta máquina)
 /.cargo/
+
+# Capturas de tela do ambiente local (dev_up.py shots)
+/.shots/

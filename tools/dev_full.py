@@ -30,6 +30,7 @@ SSH_ASSETS = [
     ("sim-aruba-aoscx", "ssh-aruba-aoscx", "aruba.aoscx", "Aruba", "AOS-CX", "acesso", 16235),
     ("sim-huawei-vrp", "ssh-huawei-vrp", "huawei.vrp", "Huawei", "VRP", "core", 16237),
     ("sim-lab-write", "ssh-lab-write", "lab.write-ios.ssh", "Laboratório", "persona de escrita", "acesso", 16240),
+    ("sim-lab-pty", "ssh-lab-pty", "cisco.ios", "Laboratório", "persona com PTY (terminal)", "acesso", 16238),  # só status e terminal (ver `ensure_terminal`)
 ]
 FINAL_JOB = ("completed", "failed", "stopped", "cancelled", "expired", "rejected")
 
@@ -418,6 +419,8 @@ def ensure_models(U, estado: dict, seg: dict) -> dict[str, str]:
 
     published, wanted = listing(), []
     for _h, _persona, model_id, _v, _p, _r, port in SSH_ASSETS:
+        if any(w[1] == lab_model_id(model_id) for w in wanted):  # a persona com PTY reusa o modelo (e a porta) de outra
+            continue
         origin = U.ROOT / "docs" / "desenvolvimento" / "lab-sim" / "models" / "lab.write-ios.ssh.json" if model_id.startswith("lab.")             else U.ROOT / "Tarantula-SERVER" / "models" / "catalog" / f"{model_id}.json"
         wanted.append((model_id, lab_model_id(model_id), origin, "ssh", port))
     for _key, lab_id, origin, kind, port in wanted:
@@ -463,7 +466,7 @@ def ensure_asset(U, estado: dict, api: Api, adm: str, org: str, spec: dict) -> d
             api.call("POST", f"/organizations/{org}/assets/{asset['id']}/credentials", {"credential_id": cred["id"], "priority": 1}, adm, expect=(201,))
         algo, fp = host_key_fingerprint(U, persona)
         keys = api.listing(f"/organizations/{org}/assets/{asset['id']}/host-keys", adm)
-        if not keys:
+        if not any(key.get("fingerprint") == fp and key.get("state") != "revoked" for key in keys):  # primeira vez, ou persona recriada (chave de host nova)
             api.call("POST", f"/organizations/{org}/assets/{asset['id']}/host-keys", {"algorithm": algo, "fingerprint": fp}, adm, expect=(200, 201))
             keys = api.listing(f"/organizations/{org}/assets/{asset['id']}/host-keys", adm)
         for key in keys:
@@ -486,12 +489,39 @@ def ensure_credential_policy(api: Api, adm: str, org: str) -> None:
         api.call("PUT", f"/organizations/{org}/credential-policy", {"local_copy_allowed": True}, adm, if_match=etag, expect=(200,))
 
 
+def ensure_public_url(estado: dict, api: Api, adm: str) -> None:
+    """O WebSocket do terminal só é aceito com o `Origin` igual à URL pública da instância (Configurações > Geral); aqui é a porta pública da WEB (o proxy)."""
+    want = f"http://127.0.0.1:{estado['ports']['web']}"
+    _, data, etag = api.call("GET", "/instance", token=adm, expect=(200,))
+    if data.get("public_url") != want:
+        api.call("PATCH", "/instance", {"public_url": want}, adm, if_match=etag, expect=(200,))
+
+
+def ensure_terminal(U, api: Api, adm: str, oa: str, org: str, user: dict, asset: dict) -> None:
+    """Credencial de LEITURA do terminal da persona com PTY: um perfil DIFERENTE do de coleta (o SERVER exige credenciais disjuntas) e declarado
+    como somente leitura pelo administrador da organização, com o TOTP dele (H1). Idempotente. Mostra o que o SERVER diz sobre a disponibilidade."""
+    secret = persona_secret("ssh-lab-pty")
+    name = "cred-terminal-ssh-lab-pty"
+    creds = {c["name"]: c for c in api.listing(f"/organizations/{org}/credentials", adm)}
+    cred = creds.get(name) or api.call("POST", f"/organizations/{org}/credentials", {
+        "name": name, "type": "ssh_password", "username": secret["TSIM_USER"], "secret": {"password": secret["TSIM_PASSWORD"]}}, adm, expect=(201,))[1]
+    path = f"/organizations/{org}/assets/{asset['id']}/terminal-credentials"
+    _, current, etag = api.call("GET", path, token=oa, expect=(200,))
+    if not any(c["credential_id"] == cred["id"] for c in current["credentials"]):
+        api.call("PUT", path, {"credential_ids": [cred["id"]], "declaration": True, "totp_code": fresh_code(U, user)}, oa, if_match=etag, expect=(200,))
+    _, avail, _ = api.call("GET", f"/organizations/{org}/assets/{asset['id']}/terminal-availability", token=oa, expect=(200,))
+    U.say(f"  terminal da persona com PTY (sim-lab-pty): AGENT online={avail.get('agent_online')}, leitura={avail.get('read')}")
+
+
 def ssh_specs(estado: dict) -> list[dict]:
     specs = []
     for i, (hostname, persona, model_id, vendor, platform, role, port) in enumerate(SSH_ASSETS):
         specs.append({"hostname": hostname, "display_name": f"{hostname} (persona de simulador)", "management_ip": "127.0.0.1", "vendor": vendor,
                       "platform": platform, "asset_role": role, "site": SITES[i % 2][0], "environment": "teste", "criticality": "baixa",
                       "status": "active", "tags": ["simulador", "teste"], "persona": persona, "port": port, "model_id": model_id})
+        if persona == "ssh-lab-pty":
+            specs[-1]["collect"] = False
+            specs[-1]["display_name"] = "sim-lab-pty (persona de simulador com PTY: terminal remoto)"
         if persona == "ssh-cisco-ios":
             # O cofre do AGENT não entrega `enable_secret` (vault.rs): o modelo Cisco falha em `missing_credential`; este ativo só tem status.
             specs[-1]["collect"] = False
@@ -708,6 +738,8 @@ def run(U, args) -> int:
     assets = {s["hostname"]: ensure_asset(U, estado, api, adm, org, s) for s in specs}
     U.say(f"{len(assets)} ativos com credencial, chave de host aprovada e sonda de status")
     oa = login(U, api, users["orgadmin"])
+    ensure_public_url(estado, api, adm)
+    ensure_terminal(U, api, adm, oa, org, users["orgadmin"], assets["sim-lab-pty"])
     for key, state in run_collections(U, api, oa, org, assets, models, specs).items():
         U.say(f"  coleta {key[1]:<15} {key[0]:<28} {state[0]} {state[1]}")
     ensure_schedules(U, api, oa, org, assets, models, specs)
@@ -719,3 +751,123 @@ def run(U, args) -> int:
     for key, value in counts(U, api, adm, org).items():
         U.say(f"  {key}: {value}")
     return 0
+
+
+# ----------------------------------------------------------------------------------------------------------------
+# Proxy da WEB (processo próprio: `python dev_full.py proxy <porta pública> <porta do PHP> <porta do SERVER>`)
+# ----------------------------------------------------------------------------------------------------------------
+WS_PATH = "/api/v1/terminal/ws"
+
+
+def _route(head: bytes, php: int, server: int) -> tuple[int, bytes]:
+    """Porta de destino e cabeçalho a repassar. O WebSocket do terminal vai ao SERVER, intacto (Upgrade/Origin/Sec-WebSocket-*); o resto vai ao PHP
+    com `Connection: close`, uma requisição por conexão, para o roteamento valer por requisição (o PHP do `php -S` fecha a conexão de qualquer jeito)."""
+    lines = head[:-4].split(b"\r\n")
+    parts = lines[0].split(b" ")
+    path = parts[1].split(b"?", 1)[0].decode("latin-1") if len(parts) == 3 else ""
+    if path == WS_PATH:
+        return server, head
+    keep = [lines[0]] + [h for h in lines[1:] if not h.lower().startswith((b"connection:", b"keep-alive:", b"proxy-connection:"))]
+    return php, b"\r\n".join(keep + [b"Connection: close"]) + b"\r\n\r\n"
+
+
+async def _pump(reader, writer) -> None:
+    try:
+        while chunk := await reader.read(65536):
+            writer.write(chunk)
+            await writer.drain()
+    except (OSError, ConnectionError):
+        pass
+    finally:
+        try:
+            writer.write_eof()
+        except (OSError, RuntimeError):
+            pass
+
+
+async def _handle(client_r, client_w, php: int, server: int) -> None:
+    import asyncio
+    backend_w = None
+    try:
+        try:
+            head = await asyncio.wait_for(client_r.readuntil(b"\r\n\r\n"), 30)
+        except (asyncio.IncompleteReadError, asyncio.LimitOverrunError, asyncio.TimeoutError, OSError):
+            return
+        port, head = _route(head, php, server)
+        try:
+            backend_r, backend_w = await asyncio.open_connection("127.0.0.1", port)
+        except OSError:
+            client_w.write(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            return
+        if port == server:
+            print(f"{time.strftime('%H:%M:%S')} WebSocket do terminal -> SERVER :{server}", flush=True)  # só o fato; cabeçalhos podem ter cookie
+        backend_w.write(head)
+        tasks = {asyncio.ensure_future(_pump(client_r, backend_w)), asyncio.ensure_future(_pump(backend_r, client_w))}
+        _, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        if pending:  # um lado terminou: o outro tem poucos segundos para esvaziar
+            _, pending = await asyncio.wait(pending, timeout=5)
+        for task in pending:
+            task.cancel()
+    except Exception as error:  # noqa: BLE001 - um erro de conexão nunca derruba o proxy
+        print(f"{time.strftime('%H:%M:%S')} erro de conexão: {type(error).__name__}", flush=True)
+    finally:
+        for writer in (backend_w, client_w):
+            if writer is not None:
+                writer.close()
+
+
+def proxy_serve(listen: int, php: int, server: int) -> int:
+    import asyncio
+
+    async def main() -> None:
+        srv = await asyncio.start_server(lambda r, w: _handle(r, w, php, server), "127.0.0.1", listen)
+        print(f"{time.strftime('%H:%M:%S')} proxy da WEB em 127.0.0.1:{listen} -> PHP :{php}; {WS_PATH} -> SERVER :{server}", flush=True)
+        async with srv:
+            await srv.serve_forever()
+
+    asyncio.run(main())
+    return 0
+
+
+def proxy_selftest() -> None:
+    """Dois destinos falsos: o WebSocket do terminal chega ao SERVER sem alteração; o resto chega ao PHP com `Connection: close`; a resposta volta inteira."""
+    import asyncio
+
+    seen: dict = {}
+
+    def backend(name: str):
+        async def serve(reader, writer):
+            seen[name] = await reader.readuntil(b"\r\n\r\n")
+            writer.write(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\n" + name.encode()[:2])
+            await writer.drain()
+            writer.close()
+        return serve
+
+    async def ask(port: int, path: str, extra: bytes) -> bytes:
+        reader, writer = await asyncio.open_connection("127.0.0.1", port)
+        writer.write(f"GET {path} HTTP/1.1\r\nHost: x\r\n".encode() + extra + b"\r\n")
+        await writer.drain()
+        data = await reader.read()
+        writer.close()
+        return data
+
+    async def main() -> None:
+        servers = [await asyncio.start_server(backend("php"), "127.0.0.1", 0), await asyncio.start_server(backend("server"), "127.0.0.1", 0)]
+        php, server = (s.sockets[0].getsockname()[1] for s in servers)
+        front = await asyncio.start_server(lambda r, w: _handle(r, w, php, server), "127.0.0.1", 0)
+        port = front.sockets[0].getsockname()[1]
+        assert (await ask(port, "/login", b"Connection: keep-alive\r\nKeep-Alive: 5\r\n")).endswith(b"ph")
+        assert b"Connection: close" in seen["php"] and b"keep-alive" not in seen["php"].lower() and b"Host: x" in seen["php"]
+        assert (await ask(port, WS_PATH + "?x=1", b"Upgrade: websocket\r\nConnection: Upgrade\r\nOrigin: http://o\r\n")).endswith(b"se")
+        assert b"Upgrade: websocket" in seen["server"] and b"Connection: Upgrade" in seen["server"] and b"Origin: http://o" in seen["server"]
+        assert (await ask(port, WS_PATH + "x", b"")).endswith(b"ph")  # só o caminho exato do WebSocket vai ao SERVER
+        for s in (*servers, front):
+            s.close()
+
+    asyncio.run(main())
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 5 and sys.argv[1] == "proxy":
+        sys.exit(proxy_serve(int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])))
+    sys.exit("uso: dev_full.py proxy <porta pública> <porta do PHP> <porta do SERVER> (o resto é chamado por dev_up.py)")

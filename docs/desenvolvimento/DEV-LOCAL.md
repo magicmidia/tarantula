@@ -6,8 +6,9 @@ Um comando sobe a aplicação inteira em `127.0.0.1` para abrir no navegador e t
 python -X utf8 tools/dev_up.py up              # sobe (ou confirma) tudo; idempotente
 python -X utf8 tools/dev_up.py totp            # código TOTP atual do administrador
 python -X utf8 tools/dev_up.py status          # o que está no ar
-python -X utf8 tools/dev_up.py logs server     # server | web | pg | nats  (-n N linhas)
+python -X utf8 tools/dev_up.py logs server     # server | web | proxy | pg | nats | agent | nts  (-n N linhas)
 python -X utf8 tools/dev_up.py smoke           # login real pela WEB + GET das telas principais
+python -X utf8 tools/dev_up.py shots           # login real NO NAVEGADOR (Playwright) + PNG de todas as telas e abas + relatório (ver "shots")
 python -X utf8 tools/dev_up.py full            # TUDO funcionando e populado: canal de AGENTs, um AGENT real, personas e dados (ver "full")
 python -X utf8 tools/dev_up.py lab             # opcional e anterior ao `full`: personas + organização/ativos de teste (SEM AGENT)
 python -X utf8 tools/dev_up.py down            # para tudo, mantendo os dados
@@ -18,7 +19,7 @@ python -X utf8 tools/dev_up.py down --purge    # para tudo e apaga banco, segred
 
 | Componente | Endereço | Como |
 |---|---|---|
-| WEB (Laravel/Inertia, assets de `Tarantula-WEB/public/build`) | `http://127.0.0.1:17100` | `php -S` do Laragon, em segundo plano (PID e log em `.local/dev/`) |
+| WEB (Laravel/Inertia, assets de `Tarantula-WEB/public/build`) | `http://127.0.0.1:17100` (porta pública) | **proxy** em Python (`tools/dev_full.py proxy`, só biblioteca padrão) na 17100: HTTP vai ao `php -S` do Laragon na porta interna (17101, `estado.json` `ports.php`) e o WebSocket do terminal (`/api/v1/terminal/ws`) vai direto ao SERVER, como faz o nginx em produção. Os dois em segundo plano (PID e log em `.local/dev/`; `logs web` e `logs proxy`) |
 | SERVER (REST/OpenAPI) | `http://127.0.0.1:17080` (`/healthz/ready`) | `tarantula-server serve` (perfil `dev`), em segundo plano |
 | PostgreSQL 18.6 | `127.0.0.1:17432`, banco `tarantula_dev` | Podman, contêiner `tarantula_dev_pg`, volume `tarantula_dev_pgdata` |
 | NATS 2.15.1 com JetStream | `127.0.0.1:17422` | Podman, contêiner `tarantula_dev_nats`, volume `tarantula_dev_natsdata` |
@@ -79,7 +80,7 @@ O `tarantula-server bootstrap` exige terminal na entrada e na saída e **não fo
 O que fica **populado**, na organização `Laboratório de simuladores (teste)` (cada item pela API/pelo AGENT):
 
 - Usuários de teste `dev.orgadmin` (administrador da organização), `dev.operador` e `dev.leitor` (senha e TOTP em `.local/dev/credenciais.txt`; código: `totp --user <login>`), com grants de operação sobre equipamento (60 dias; renove rodando `full` depois).
-- Dois sites, 8 ativos (6 personas SSH, uma delas Cisco só com status, um com **senha errada de propósito** e um com **porta fechada de propósito**), credenciais de teste vinculadas, chaves de host aprovadas e uma agenda de status por ativo (60 s): o estado observado (`reachable`, `auth_failed`, `unreachable`) vem da sonda do AGENT.
+- Dois sites, 9 ativos (7 personas SSH, uma delas a persona com PTY do terminal, uma delas Cisco só com status, um com **senha errada de propósito** e um com **porta fechada de propósito**), credenciais de teste vinculadas, chaves de host aprovadas e uma agenda de status por ativo (60 s): o estado observado (`reachable`, `auth_failed`, `unreachable`) vem da sonda do AGENT.
 - Coletas de configuração e agendas de configuração (5 min) e de fatos (10 min) executadas pelo AGENT contra as personas; versões de configuração; **uma mudança de configuração real** (VLAN 121 na persona de escrita, com preview, confirmação com TOTP e leitura de volta) que gera a segunda versão e o diff.
 - Duas políticas de conformidade (Telnet desabilitado, crítica; NTP configurado) avaliadas pelo SERVER sobre o que o AGENT coletou, com resultados `compliant`/`violation`/`insufficient_data`.
 - **Alertas disparados de fato**: `critical_violation` (a persona Huawei mantém o Telnet ligado), `auth_failure` e `collection_failing` (o ativo de senha errada).
@@ -94,16 +95,28 @@ O que fica **populado**, na organização `Laboratório de simuladores (teste)` 
 - **Cisco IOS não coleta**: o cofre do AGENT não entrega `enable_secret` (`Tarantula-AGENT/src/vault.rs`, `enable_secret: None`), o modelo exige o enable e a coleta falha em `missing_credential`. O ativo só tem status.
 - **Descoberta e verificador de portas não rodam aqui**: o escopo de descoberta e a verificação de porta só aceitam endereços privados RFC 1918/CGNAT fora da lista de negação fixa, e a lista nega o loopback (`range_denied`); as personas só têm loopback (portas publicadas pelo Podman). Exigiria um perfil de laboratório no produto (decisão do responsável) ou um AGENT Linux dentro da rede das personas.
 - **SNMP/LLDP não funciona**: o Podman do Windows (WSL) não encaminha UDP para o host (`snmp_timeout`), então não há vizinhos descobertos; a topologia tem ligações **manuais** (fonte `manual`).
-- **Terminal remoto continua sem funcionar**: o WebSocket precisa de proxy (nginx) na frente da WEB, que este ambiente não tem.
+- **Terminal remoto: o caminho da WEB ao SERVER funciona, a sessão com equipamento não** (ver "Terminal remoto" abaixo): o AGENT recusa abrir SSH em loopback/porta diferente de 22 (`refused_address`).
 - Os ativos de persona são TCP/SSH; REST das personas (token e pino TLS) e SNMP não foram ligados.
 - Windows e loopback apenas; o AGENT é o binário `dev` do perfil de desenvolvimento, com a hora vinda do NTS de laboratório (o relógio do próprio Windows).
 - Grants de operação, agendas e autorizações têm validade (30-60 dias): se a coleta agendada parar, rode `full` de novo.
 - A pasta de artefatos, a de exportação Git e o estado do AGENT recebem ACL só do usuário atual (`icacls`), porque o SERVER recusa raiz de artefatos que o grupo Users do Windows consegue escrever e `C:\Repositórios` herda essa escrita.
 
+## Terminal remoto (v1, somente leitura, DEC-137) no ambiente local
+
+O que o `full` prepara: a **URL pública da instância** (`PATCH /api/v1/instance`, `public_url = http://127.0.0.1:<porta pública da WEB>`; o SERVER só aceita o `Origin` do WebSocket igual a ela), o proxy acima, o ativo `sim-lab-pty` (persona SSH **com PTY**, `127.0.0.1:16238`, só status e terminal; não coleta, como o Cisco, por causa do `enable`), um perfil de credencial **diferente** do de coleta (o SERVER exige credenciais disjuntas) declarado como somente leitura pelo `dev.orgadmin` (com o TOTP dele) e a chave de host aprovada (o `full` registra a chave **atual** da persona: depois de `lab_sim.py up` recriar um contêiner, rodar `full` de novo aprova a chave nova). O operador `dev.operador` já tem o grant `terminal.open`.
+
+O que foi provado (16/11/2026, pelo navegador, `shots --terminal-only`): login real como `dev.operador`; aba Terminal do ativo; ticket emitido pelo SERVER; WebSocket aberto **pelo proxy** (`/api/v1/terminal/ws`) com `Origin` aceito; o SERVER entregou a abertura ao AGENT pelo canal mTLS. **O que não funciona**: o AGENT responde `refused_address` e a tela mostra "Recusada pelo AGENT". Causa (código, não configuração): `Tarantula-AGENT/src/supervisor.rs` monta o terminal com `TargetPolicy::production()`, que nega loopback (`127.0.0.0/8`, lista fixa) e só aceita a porta 22; as personas só existem em `127.0.0.1:16xxx`. A política de laboratório (`TargetPolicy::lab_loopback()`) só existe em testes e na feature `diagnostics` e não está ligada ao binário. Para ver saída de terminal real é preciso, por decisão do responsável, **um perfil de laboratório no AGENT** (como o da descoberta, `range_denied`) ou um AGENT Linux dentro da rede `tarantula-sim-net` (alvo `10.x:22`). Não feito: seria mudança de produto.
+
+## `shots`: prova visual das telas
+
+`python -X utf8 tools/dev_up.py shots [--out PASTA] [--terminal-only]` (com o ambiente `full` de pé): faz **login real no navegador** (Chromium do Playwright já instalado em `Tarantula-WEB/node_modules` e `%LOCALAPPDATA%\ms-playwright`; sem dependência nova; precisa de `node` no PATH) como `dev.admin`, abre cada tela navegável (menu lateral, Configurações, detalhe de ativo, alerta e política) e clica em **cada aba interna** (`role="tab"`), em 1440x900. A saída (padrão `.shots/` na raiz, ignorada pelo Git; `--out` muda) tem um PNG por tela/aba (`NN-tela[--aba-x].png`, mais `-full.png` quando a página rola), `results.json` e `relatorio.md`, com, por tela: URL, status HTTP, erros de console, respostas HTTP >= 400, se há estado vazio (linha começando com "Nenhum...", "Sem dados", "Ainda não há"), as listas que a página trouxe do SERVER e o PNG; e as listas "telas com erro" e "telas ou abas com estado vazio". O ensaio do terminal (`dev.operador`, `sim-lab-pty`) entra no fim do relatório. As credenciais vêm de `.local/dev/segredos.json`, vão ao Node só por variável de ambiente e nunca são impressas ou gravadas na saída. É prova de **renderização e de ausência de erro técnico**, não de fidelidade visual (compare com o mockup à parte). A detecção de "vazio" e de "aviso" é por texto: confira o PNG antes de concluir que uma tela está quebrada.
+
+Rodar as ferramentas de um worktree sobre o ambiente de outro checkout: `TARANTULA_DEV_ROOT=<raiz do checkout com .local/dev, vendor e node_modules>`.
+
 ## Limites
 
 - **Dados de teste e HTTP puro em loopback.** Nada aqui prova produção, TLS, proxy, desempenho, escala nem Windows Server/Ubuntu.
-- **Terminal remoto não funciona**: o WebSocket (`/api/v1/terminal/ws`) é encaminhado pelo nginx da WEB (pacote/imagem), que este ambiente não usa (`php -S` só atende a WEB), e a URL pública da instância (`Configurações > Geral`) não está configurada. A tela do terminal abre sem sessão real.
+- **Terminal remoto**: ver a seção própria abaixo. Sem `full` (AGENT), a tela do terminal abre sem sessão real.
 - **Só `up`/`lab` não têm canal de AGENTs** (sem coleta, descoberta, escrita em equipamento nem topologia); o `full` liga o canal e o AGENT, com os limites da seção `full`.
 - Binários em perfil `dev` (sem otimização): login e hash Argon2id são mais lentos que em produção. `php -S` atende uma requisição por vez.
 - NATS e PostgreSQL sem TLS e sem autenticação de rede forte: aceitável só porque ficam em `127.0.0.1` de uma máquina de desenvolvimento.
