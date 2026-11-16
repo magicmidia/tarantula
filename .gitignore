@@ -48,4 +48,4 @@ CLAUDE.local.md
 /.cargo/
 
 # Capturas de tela do ambiente local (dev_up.py shots)
-/.shots/
+/.shots*/
