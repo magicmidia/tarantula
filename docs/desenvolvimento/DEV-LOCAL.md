@@ -8,7 +8,8 @@ python -X utf8 tools/dev_up.py totp            # código TOTP atual do administr
 python -X utf8 tools/dev_up.py status          # o que está no ar
 python -X utf8 tools/dev_up.py logs server     # server | web | pg | nats  (-n N linhas)
 python -X utf8 tools/dev_up.py smoke           # login real pela WEB + GET das telas principais
-python -X utf8 tools/dev_up.py lab             # opcional: personas de simulador + organização/ativos de teste (SEM AGENT)
+python -X utf8 tools/dev_up.py full            # TUDO funcionando e populado: canal de AGENTs, um AGENT real, personas e dados (ver "full")
+python -X utf8 tools/dev_up.py lab             # opcional e anterior ao `full`: personas + organização/ativos de teste (SEM AGENT)
 python -X utf8 tools/dev_up.py down            # para tudo, mantendo os dados
 python -X utf8 tools/dev_up.py down --purge    # para tudo e apaga banco, segredos e logs
 ```
@@ -62,13 +63,48 @@ O `tarantula-server bootstrap` exige terminal na entrada e na saída e **não fo
 
 `dev_up.py lab` chama `docs/desenvolvimento/lab-sim/lab_sim.py up` (personas SSH, REST e SNMP em `127.0.0.1:16xxx`, contêineres `tarantula-sim-*`; veja [LAB-SIMULADORES.md](LAB-SIMULADORES.md)) e cria, pela API, a organização `Laboratório de simuladores (teste)` com um ativo por persona SSH (`sim-cisco-ios`, `sim-fortios`, `sim-mikrotik`, `sim-aruba-aoscx`, `sim-huawei-vrp`, `sim-lab-write`), todos com `management_ip` `127.0.0.1`; a porta real de cada um está no nome de exibição. Idempotente. O `down` só derruba as personas se foi o próprio `lab` que as subiu.
 
-**Não há AGENT local**: nenhuma coleta, sonda de status nem descoberta roda, e os ativos ficam "desconhecidos". Motivos de não ter sido feito (não é falha do produto): (1) a coleta SSH usa a porta do modelo ou 22 (`Tarantula-AGENT/src/jobs.rs`), e as personas só existem em `127.0.0.1:16xxx`; (2) um AGENT nativo exige canal mTLS (PKI gerenciada com raiz offline, certificado TLS do canal), um servidor NTS de laboratório (`tools/e2e-lab/nts-lab`, a confiar via `SSL_CERT_FILE`) e inscrição com grant. O laboratório que já faz tudo isso é `tools/e2e-lab/e2e_lab.py` (SERVER e AGENT Linux em contêineres, rede interna), mas ele **não publica portas para o navegador**.
+**O `lab` sozinho não tem AGENT**: nenhuma coleta nem sonda roda e os ativos ficam "desconhecidos". Para o ambiente completo, com AGENT real, use [`full`](#full-o-ambiente-funcionando-e-populado-agent-real-personas-dados-do-caminho-de-produção) (ele inclui tudo o que o `lab` faz e reaproveita a mesma organização).
+
+## `full`: o ambiente funcionando e populado (AGENT real, personas, dados do caminho de produção)
+
+`dev_up.py full` (idempotente; de zero leva alguns minutos, repetido leva ~1-2 min) faz o `up` e, por cima, liga o que faltava para as telas terem dados **reais**: o SERVER e o AGENT conversam pelo canal mTLS e os dados nascem dessa conversa, não de `INSERT` em tabela de resultado (a semeadura é feita só pela API REST do SERVER; o que o AGENT mede, coleta e avalia volta pelo canal).
+
+| O que `full` liga | Como |
+|---|---|
+| Canal de AGENTs do SERVER (mTLS gerenciado) | PKI de teste (raiz "offline" em `.local/dev/pki-root`, intermediária selada do SERVER em `.local/dev/pki`), CA e certificado de TESTE do canal (`openssl` do Git for Windows, SAN `localhost`/`127.0.0.1`) em `.local/dev/tls`; artefatos em `.local/dev/artifacts`. O SERVER é reiniciado com o canal ligado. |
+| NTS de laboratório (hora confiável do AGENT) | `tools/e2e-lab/nts-lab`, compilado offline para Windows; `127.0.0.1:17460` (UDP 17461). O AGENT confia nele por `SSL_CERT_FILE` (a CA de teste). |
+| **Um AGENT nativo do Windows** (`tarantula-agent.exe`) | `check`, `init` (segredo mestre por DPAPI), inscrição com grant de uso único emitido pelo SERVER e `run` em segundo plano; log em `dev_up.py logs agent`. |
+| Personas de simulador (`lab_sim.py up`) | SSH em `127.0.0.1:16230..16240`; o AGENT as acessa direto no loopback. |
+
+O que fica **populado**, na organização `Laboratório de simuladores (teste)` (cada item pela API/pelo AGENT):
+
+- Usuários de teste `dev.orgadmin` (administrador da organização), `dev.operador` e `dev.leitor` (senha e TOTP em `.local/dev/credenciais.txt`; código: `totp --user <login>`), com grants de operação sobre equipamento (60 dias; renove rodando `full` depois).
+- Dois sites, 8 ativos (6 personas SSH, uma delas Cisco só com status, um com **senha errada de propósito** e um com **porta fechada de propósito**), credenciais de teste vinculadas, chaves de host aprovadas e uma agenda de status por ativo (60 s): o estado observado (`reachable`, `auth_failed`, `unreachable`) vem da sonda do AGENT.
+- Coletas de configuração e agendas de configuração (5 min) e de fatos (10 min) executadas pelo AGENT contra as personas; versões de configuração; **uma mudança de configuração real** (VLAN 121 na persona de escrita, com preview, confirmação com TOTP e leitura de volta) que gera a segunda versão e o diff.
+- Duas políticas de conformidade (Telnet desabilitado, crítica; NTP configurado) avaliadas pelo SERVER sobre o que o AGENT coletou, com resultados `compliant`/`violation`/`insufficient_data`.
+- **Alertas disparados de fato**: `critical_violation` (a persona Huawei mantém o Telnet ligado), `auth_failure` e `collection_failing` (o ativo de senha errada).
+- Cinco ligações de topologia **manuais** (ver limites), uma conta de serviço de exemplo (`integracao-leitura (teste)`, leitura) e a tela Manutenção (estado da instalação).
+
+`smoke` depois do `full` também confere as telas da organização e mostra quantos itens cada uma carrega; `status` inclui o AGENT e o NTS. Depois de reiniciar o Windows, `up` religa SERVER, WEB, NTS e AGENT (as personas: `full` ou `lab`).
+
+**Contorno de porta (laboratório, não é mudança de produto).** A coleta SSH usa a porta do **modelo** (ou 22; `Tarantula-AGENT/src/jobs.rs`, `assignment.port` é 0) e o inventário **não tem porta de gerência por ativo**; as personas só existem em `127.0.0.1:16xxx`. Por isso o `full` publica, por persona, uma variante `lab.*` do modelo do catálogo com a porta da persona (`tarantula-server models publish`; a sonda de status já aceita porta por agenda). Opção de produto para decisão do responsável, **não feita**: porta de gerência por ativo (campo do inventário repassado em `JobAssignment.port`), que dispensaria as variantes.
+
+**Limites do `full` (honestos):**
+
+- **Cisco IOS não coleta**: o cofre do AGENT não entrega `enable_secret` (`Tarantula-AGENT/src/vault.rs`, `enable_secret: None`), o modelo exige o enable e a coleta falha em `missing_credential`. O ativo só tem status.
+- **Descoberta e verificador de portas não rodam aqui**: o escopo de descoberta e a verificação de porta só aceitam endereços privados RFC 1918/CGNAT fora da lista de negação fixa, e a lista nega o loopback (`range_denied`); as personas só têm loopback (portas publicadas pelo Podman). Exigiria um perfil de laboratório no produto (decisão do responsável) ou um AGENT Linux dentro da rede das personas.
+- **SNMP/LLDP não funciona**: o Podman do Windows (WSL) não encaminha UDP para o host (`snmp_timeout`), então não há vizinhos descobertos; a topologia tem ligações **manuais** (fonte `manual`).
+- **Terminal remoto continua sem funcionar**: o WebSocket precisa de proxy (nginx) na frente da WEB, que este ambiente não tem.
+- Os ativos de persona são TCP/SSH; REST das personas (token e pino TLS) e SNMP não foram ligados.
+- Windows e loopback apenas; o AGENT é o binário `dev` do perfil de desenvolvimento, com a hora vinda do NTS de laboratório (o relógio do próprio Windows).
+- Grants de operação, agendas e autorizações têm validade (30-60 dias): se a coleta agendada parar, rode `full` de novo.
+- A pasta de artefatos, a de exportação Git e o estado do AGENT recebem ACL só do usuário atual (`icacls`), porque o SERVER recusa raiz de artefatos que o grupo Users do Windows consegue escrever e `C:\Repositórios` herda essa escrita.
 
 ## Limites
 
 - **Dados de teste e HTTP puro em loopback.** Nada aqui prova produção, TLS, proxy, desempenho, escala nem Windows Server/Ubuntu.
 - **Terminal remoto não funciona**: o WebSocket (`/api/v1/terminal/ws`) é encaminhado pelo nginx da WEB (pacote/imagem), que este ambiente não usa (`php -S` só atende a WEB), e a URL pública da instância (`Configurações > Geral`) não está configurada. A tela do terminal abre sem sessão real.
-- **Sem canal de AGENTs** (sem coleta, descoberta, escrita em equipamento, topologia real nem terminal), salvo o que o `lab` descreve acima, que também não tem AGENT.
+- **Só `up`/`lab` não têm canal de AGENTs** (sem coleta, descoberta, escrita em equipamento nem topologia); o `full` liga o canal e o AGENT, com os limites da seção `full`.
 - Binários em perfil `dev` (sem otimização): login e hash Argon2id são mais lentos que em produção. `php -S` atende uma requisição por vez.
 - NATS e PostgreSQL sem TLS e sem autenticação de rede forte: aceitável só porque ficam em `127.0.0.1` de uma máquina de desenvolvimento.
 - O que foi **provado** ao criar o ambiente (16/11/2026, esta máquina): `up` do zero e repetido, `down` e `up` com os dados mantidos, `down --purge` e `up` de novo; `/healthz/ready` 200 (`messaging: ok`); login do administrador pela WEB (POST `/login` com CSRF e TOTP) e GET de 5 telas principais mais as telas da organização de laboratório, todas 200 com página Inertia. **Não provado**: renderização autenticada num navegador (as credenciais ficam numa pasta que a configuração do agente de IA deste projeto não deixa ler; só a tela de login foi aberta no navegador embutido, sem erro no console), fidelidade visual, e qualquer fluxo de escrita.
