@@ -517,6 +517,9 @@ pub struct ActorIdentity {
     pub password_hash: String,
     pub encrypted_totp_secret: Vec<u8>,
     pub last_totp_step: i64,
+    /// DEC-139: the second factor of the account is ON. The consoles that prove the administrator with a TOTP refuse an
+    /// administrator whose factor is off.
+    pub mfa_enabled: bool,
 }
 
 impl fmt::Debug for ActorIdentity {
@@ -539,7 +542,7 @@ pub async fn actor_identity(
         return Ok(None);
     }
     Ok(sqlx::query_as(
-        "SELECT id, username, password_hash, encrypted_totp_secret, last_totp_step FROM tarantula.recovery_actor_identity($1)",
+        "SELECT id, username, password_hash, encrypted_totp_secret, last_totp_step, mfa_enabled FROM tarantula.recovery_actor_identity($1)",
     )
     .bind(&login)
     .fetch_optional(database)

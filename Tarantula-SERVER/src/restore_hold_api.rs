@@ -269,14 +269,19 @@ async fn release(
         return Err(changes_pending(Some(current.changes_to_cancel())));
     }
 
-    let (username, encrypted, last_step): (String, Vec<u8>, i64) = sqlx::query_as(
-        "SELECT username,encrypted_totp_secret,last_totp_step FROM tarantula.users WHERE id=$1 AND status='active'",
+    let (username, encrypted, last_step, mfa_enabled): (String, Vec<u8>, i64, bool) = sqlx::query_as(
+        "SELECT username,encrypted_totp_secret,last_totp_step,mfa_enabled FROM tarantula.users WHERE id=$1 AND status='active'",
     )
     .bind(&identity.id)
     .fetch_optional(&mut *transaction)
     .await
     .map_err(|_| Problem::unavailable())?
     .ok_or_else(Problem::unauthorized)?;
+    // DEC-139: the release is the strongest act of the installation, proved by the TOTP of a global administrator. With the
+    // factor off there is no such proof (the password is NOT accepted instead): turn it on in the profile and repeat.
+    if !mfa_enabled {
+        return Err(Problem::mfa_required());
+    }
     // The same lock the login and the password change use: a wrong code counts there too.
     if let Some((_, seconds)) =
         sqlx::query_as::<_, (i32, i32)>("SELECT * FROM tarantula.login_throttle_status($1)")

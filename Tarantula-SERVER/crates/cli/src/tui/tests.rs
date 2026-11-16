@@ -1021,6 +1021,74 @@ async fn creating_a_user_shows_the_generated_totp_secret_once_and_sends_it() {
     assert!(!t.screen().contains("senha-planted"));
 }
 
+/// DEC-139: the second factor of the account is switched from the security screen, with the password and a code; nothing
+/// is sent without both, and the password never reaches the screen.
+#[tokio::test]
+async fn turning_the_second_factor_off_needs_the_password_and_a_code_and_sends_nothing_without_them()
+ {
+    let mut t = T::open(false, Box::new(|_, _| None)).await;
+    let settings = super::registry::GROUPS
+        .iter()
+        .position(|(id, _)| *id == "settings")
+        .unwrap();
+    let position = super::registry::sections("settings")
+        .iter()
+        .position(|s| s.id == "settings.security")
+        .unwrap();
+    let task = t.app.enter_group(settings, position);
+    drain(&mut t.app, &mut t.src, task, |_| {}).await;
+    pick_action(&mut t, "account mfa disable").await;
+    t.chars("antiga-planted").await;
+    t.ctrl('s').await;
+    assert!(t.mutations().is_empty(), "sem o código: nada enviado");
+    assert!(t.screen().contains("obrigatório"), "{}", t.screen());
+    focus_field(&mut t, "Código TOTP").await;
+    t.chars("654321").await;
+    t.ctrl('s').await;
+    let sent = t.calls("disableOwnMfa").pop().unwrap();
+    assert_eq!(
+        sent.args.body,
+        Some(json!({"current_password": "antiga-planted", "totp": "654321"}))
+    );
+    assert!(!t.screen().contains("planted"), "nenhuma senha na tela");
+}
+
+#[tokio::test]
+async fn turning_the_second_factor_on_shows_the_new_secret_once_and_sends_that_one() {
+    let mut t = T::open(false, Box::new(|_, _| None)).await;
+    let settings = super::registry::GROUPS
+        .iter()
+        .position(|(id, _)| *id == "settings")
+        .unwrap();
+    let position = super::registry::sections("settings")
+        .iter()
+        .position(|s| s.id == "settings.security")
+        .unwrap();
+    let task = t.app.enter_group(settings, position);
+    drain(&mut t.app, &mut t.src, task, |_| {}).await;
+    pick_action(&mut t, "account mfa enable").await;
+    let text = t.screen();
+    assert!(
+        text.contains("Segredo TOTP novo") && text.contains("base32:"),
+        "{text}"
+    );
+    let base32 = text
+        .lines()
+        .find_map(|l| l.split("base32: ").nth(1))
+        .and_then(|s| s.split_whitespace().next())
+        .map(str::to_owned)
+        .unwrap();
+    t.chars("antiga-planted").await;
+    focus_field(&mut t, "código do segredo novo").await;
+    t.chars("111111").await;
+    t.ctrl('s').await;
+    let sent = t.calls("enableOwnMfa").pop().unwrap().args.body.unwrap();
+    assert_eq!(sent["new_secret_base32"], base32.as_str());
+    assert_eq!(sent["new_totp"], "111111");
+    assert_eq!(sent["current_password"], "antiga-planted");
+    assert!(!t.screen().contains("planted"));
+}
+
 // ---- falha ambigua -----------------------------------------------------------------------------------------------
 
 fn unknown_outcome(key: &str) -> CliError {

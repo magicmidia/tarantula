@@ -51,6 +51,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
         Some("recover-account") => recover_account().await,
         Some("recover-with-material") => recover_with_material().await,
         Some("rotate-recovery-material") => rotate_recovery_material().await,
+        // 07-T19 (DEC-139): `user set-mfa --login <login> --on|--off`.
+        Some("user") => {
+            let args: Vec<String> = env::args().skip(2).collect();
+            process::exit(tarantula_server::user_console::run_command(&args).await)
+        }
         Some("pki") => {
             let args: Vec<String> = env::args().skip(2).collect();
             tarantula_server::pki::cli::run(&args).await
@@ -66,7 +71,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         Some("serve") => serve().await,
         _ => {
             eprintln!(
-                "Usage: tarantula-server <migrate|doctor|config|backup|maintenance|bootstrap|recover-account|recover-with-material|rotate-recovery-material|pki|models|collections|serve>"
+                "Usage: tarantula-server <migrate|doctor|config|backup|maintenance|bootstrap|recover-account|recover-with-material|rotate-recovery-material|user|pki|models|collections|serve>"
             );
             process::exit(2);
         }

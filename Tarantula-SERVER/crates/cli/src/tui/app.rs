@@ -1404,8 +1404,8 @@ impl App {
             Role::Secret("password".into()),
             true,
         ));
-        form.fields
-            .push(Field::masked("Código TOTP", Role::Totp, true));
+        // DEC-139: o codigo so e pedido pelo SERVER enquanto o segundo fator da conta esta ligado.
+        form.add_totp_optional();
         self.overlay = Overlay::Form(Box::new(form));
     }
 
@@ -1597,6 +1597,8 @@ impl App {
         match cmd.op {
             "changeCurrentPassword" => return self.open_dedicated(FormKind::ChangePassword),
             "rotateCurrentTotp" => return self.open_dedicated(FormKind::RotateTotp),
+            "disableOwnMfa" => return self.open_dedicated(FormKind::DisableMfa),
+            "enableOwnMfa" => return self.open_dedicated(FormKind::EnableMfa),
             "createUser" => return self.open_dedicated(FormKind::CreateUser),
             _ => {}
         }
@@ -1709,6 +1711,8 @@ impl App {
             match kind {
                 FormKind::ChangePassword => "Trocar a senha",
                 FormKind::RotateTotp => "Trocar o TOTP",
+                FormKind::DisableMfa => "Desligar o segundo fator",
+                FormKind::EnableMfa => "Ligar o segundo fator",
                 _ => "Criar usuário",
             },
             kind,
@@ -1731,7 +1735,7 @@ impl App {
                     Role::Own("repeat"),
                     true,
                 ));
-                form.add_totp();
+                form.add_totp_optional();
             }
             FormKind::RotateTotp => {
                 form.generated_totp = Some(Zeroizing::new(totp_rs::Secret::generate().to_base32()));
@@ -1743,6 +1747,24 @@ impl App {
                 form.fields.push(Field::masked(
                     "código TOTP atual",
                     Role::Own("current_totp"),
+                    true,
+                ));
+                form.fields
+                    .push(Field::masked("código do segredo novo", Role::Totp, true));
+            }
+            FormKind::DisableMfa => {
+                form.fields.push(Field::masked(
+                    "senha atual",
+                    Role::Secret("current_password".into()),
+                    true,
+                ));
+                form.add_totp();
+            }
+            FormKind::EnableMfa => {
+                form.generated_totp = Some(Zeroizing::new(totp_rs::Secret::generate().to_base32()));
+                form.fields.push(Field::masked(
+                    "senha atual",
+                    Role::Secret("current_password".into()),
                     true,
                 ));
                 form.fields
@@ -2047,9 +2069,11 @@ impl App {
                     totp: Secret::new(totp),
                 })
             }
-            FormKind::ChangePassword | FormKind::RotateTotp | FormKind::CreateUser => {
-                self.submit_dedicated(form, collected)
-            }
+            FormKind::ChangePassword
+            | FormKind::RotateTotp
+            | FormKind::DisableMfa
+            | FormKind::EnableMfa
+            | FormKind::CreateUser => self.submit_dedicated(form, collected),
             FormKind::Action => self.submit_action(form, collected),
         }
     }
@@ -2097,6 +2121,24 @@ impl App {
                 );
                 map.insert("new_totp".into(), totp);
                 ("rotateCurrentTotp", map)
+            }
+            FormKind::DisableMfa => {
+                let mut map = Map::new();
+                map.insert("current_password".into(), secret("current_password"));
+                map.insert("totp".into(), totp);
+                ("disableOwnMfa", map)
+            }
+            FormKind::EnableMfa => {
+                let mut map = Map::new();
+                map.insert("current_password".into(), secret("current_password"));
+                map.insert(
+                    "new_secret_base32".into(),
+                    form.generated_totp
+                        .as_ref()
+                        .map_or(Value::Null, |s| Value::String(s.to_string())),
+                );
+                map.insert("new_totp".into(), totp);
+                ("enableOwnMfa", map)
             }
             _ => {
                 if collected.own.get("repeat").map(String::as_str) != secret("password").as_str() {

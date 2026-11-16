@@ -4718,6 +4718,9 @@ pub struct ChangeConfirmInput {
     pub reason: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub totp_code: Option<Secret>,
+    /// DEC-139: the fresh proof of an account whose second factor is OFF (its current password).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_password: Option<Secret>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub allow_offline: Option<bool>,
 }
@@ -4773,6 +4776,9 @@ pub struct ChangeResolveInput {
     pub note: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub totp_code: Option<Secret>,
+    /// DEC-139: the fresh proof of an account whose second factor is OFF (its current password).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_password: Option<Secret>,
 }
 
 open_enum! {
@@ -4924,6 +4930,9 @@ pub struct ChangeSettingsInput {
     pub totp_required: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub totp_code: Option<Secret>,
+    /// DEC-139: the fresh proof of an account whose second factor is OFF (its current password).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_password: Option<Secret>,
 }
 
 /// OpenAPI `WritePolicyEffectiveCeilings`.
@@ -4979,6 +4988,9 @@ pub struct WritePolicyInput {
     pub ceilings: WriteCeilings,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub totp_code: Option<Secret>,
+    /// DEC-139: the fresh proof of an account whose second factor is OFF (its current password).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_password: Option<Secret>,
 }
 
 open_enum! {
@@ -5803,7 +5815,9 @@ pub type DiscoveryCandidatePage = Page<DiscoveryCandidate>;
 pub struct LoginRequest {
     pub username: String,
     pub password: Secret,
-    pub totp: Secret,
+    /// Asked only while the account's second factor is ON (DEC-139); ignored while it is OFF.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp: Option<Secret>,
 }
 
 /// OpenAPI `LoginResponse`.
@@ -5820,7 +5834,9 @@ pub struct LoginResponse {
 pub struct ChangeCurrentPasswordRequest {
     pub current_password: Secret,
     pub new_password: Secret,
-    pub totp: Secret,
+    /// Required while the account's second factor is ON (DEC-139); ignored while it is OFF.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp: Option<Secret>,
 }
 
 /// OpenAPI `RotateCurrentTotpRequest`.
@@ -5828,6 +5844,21 @@ pub struct ChangeCurrentPasswordRequest {
 pub struct RotateCurrentTotpRequest {
     pub current_password: Secret,
     pub current_totp: Secret,
+    pub new_secret_base32: Secret,
+    pub new_totp: Secret,
+}
+
+/// OpenAPI `DisableOwnMfaRequest`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct DisableOwnMfaRequest {
+    pub current_password: Secret,
+    pub totp: Secret,
+}
+
+/// OpenAPI `EnableOwnMfaRequest`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct EnableOwnMfaRequest {
+    pub current_password: Secret,
     pub new_secret_base32: Secret,
     pub new_totp: Secret,
 }
@@ -5852,6 +5883,8 @@ pub struct GetCurrentIdentityResponse {
     #[serde(default)]
     pub last_login_at_unix_seconds: Option<i64>,
     pub must_change_password: bool,
+    /// DEC-139: the account's second factor (TOTP) is on.
+    pub mfa_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password_check_organizations:
         Option<Vec<GetCurrentIdentityResponsePasswordCheckOrganizationsItem>>,
@@ -7383,6 +7416,9 @@ pub struct TerminalCredentialsInput {
     pub declaration: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub totp_code: Option<Secret>,
+    /// DEC-139: the fresh proof of an account whose second factor is OFF (its current password).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_password: Option<Secret>,
 }
 
 /// OpenAPI `TerminalSession`: metadata and counts of bytes only (never a key or an output).
@@ -7443,6 +7479,9 @@ pub struct TerminalSettingsInput {
     pub max_seconds: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub totp_code: Option<Secret>,
+    /// DEC-139: the fresh proof of an account whose second factor is OFF (its current password).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_password: Option<Secret>,
 }
 
 /// Query parameters of `listTerminalSessions`.
@@ -7495,6 +7534,9 @@ pub struct AutomationSettingsInput {
     pub enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub totp_code: Option<Secret>,
+    /// DEC-139: the fresh proof of an account whose second factor is OFF (its current password).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_password: Option<Secret>,
 }
 
 /// OpenAPI `AutomationScope`.

@@ -9,7 +9,7 @@ Regra da v1 declarada no próprio OpenAPI: o documento cobre o que o código já
 | Tema | Regra | Onde está |
 |---|---|---|
 | Versão | Versão principal explícita no caminho: `/api/v1`. | OpenAPI `servers`, regra `OAS-01` de `Tarantula-SERVER/tools/openapi_lint.py` |
-| Autenticação | `Authorization: Bearer <token>`. `POST /auth/login` (usuário, senha e TOTP) devolve um token opaco de sessão; o login é a única operação pública da API. | OpenAPI `security`, regra `SEC-01` |
+| Autenticação | `Authorization: Bearer <token>`. `POST /auth/login` (usuário e senha, mais o TOTP enquanto o segundo fator da conta está ligado, DEC-139) devolve um token opaco de sessão; o login é a única operação pública da API. | OpenAPI `security`, regra `SEC-01` |
 | Sessão | 15 min de inatividade e 8 h absolutas (valor aprovado para prova, DEC-061; `expires_in` = 28800 s). Sessões simultâneas são permitidas e individualmente revogáveis. | `docs/arquitetura/ond06/06-T4-cli.md`, seção "Credenciais, sessão e perfis" |
 | Paginação | Cursor opaco: parâmetros `cursor` e `limit`; resposta `{ "data": [...], "next_cursor": string ou null }`. Listas sem cursor só com a marca `x-bounded-list` e o motivo no contrato. | regras `PAG-01`, `PAG-02` |
 | Concorrência otimista | Recurso com revisão devolve `ETag`; a mutação exige `If-Match`. Revisão velha: `412`; `If-Match` ausente: `428`. | regras `CONC-01` a `CONC-03` |
@@ -28,7 +28,7 @@ Regra da v1 declarada no próprio OpenAPI: o documento cobre o que o código já
 Colunas: **Autorização de acesso** vem de `security` e `x-service-access`; **Capacidade** é a que o portão de conta de serviço exige, não a decisão final por papel (o papel e o grant são decididos no handler; a matriz de papéis está em `docs/arquitetura/CONTRATO-OND-01.md` e é testada em `Tarantula-SERVER/tests/authorization_matrix.rs`). O WebSocket do terminal (`GET /terminal/ws`) aparece como operação do contrato, **mas a camada real de WebSocket está desligada**: veja [operacao.md](operacao.md#terminal-remoto).
 
 <!-- gerado:api:inicio -->
-**280 operações** em 61 grupos, lidas de `Tarantula-SERVER/protocol/admin.openapi.yaml` (caminhos relativos a `/api/v1`). Capacidade = a que o portão de conta de serviço exige (`Tarantula-SERVER/src/service_routes.rs`); `—` = fechada a token ou sem escopo de capacidade; `n/d` = a rota não está na tabela do portão.
+**282 operações** em 61 grupos, lidas de `Tarantula-SERVER/protocol/admin.openapi.yaml` (caminhos relativos a `/api/v1`). Capacidade = a que o portão de conta de serviço exige (`Tarantula-SERVER/src/service_routes.rs`); `—` = fechada a token ou sem escopo de capacidade; `n/d` = a rota não está na tabela do portão.
 
 #### Grupo `agent-enrollment-grants` (3)
 
@@ -112,7 +112,7 @@ Colunas: **Autorização de acesso** vem de `security` e `x-service-access`; **C
 | GET | `/audit-events` | `listAuditEvents` | só sessão (token de serviço recusado) | — | `tarantula audit installation` |
 | GET | `/organizations/{organizationId}/audit-events` | `listOrganizationAuditEvents` | sessão ou token de serviço | AuditRead | `tarantula audit list` |
 
-#### Grupo `auth` (11)
+#### Grupo `auth` (13)
 
 | Método | Caminho | operationId | Autorização de acesso | Capacidade | CLI |
 |---|---|---|---|---|---|
@@ -121,6 +121,8 @@ Colunas: **Autorização de acesso** vem de `security` e `x-service-access`; **C
 | GET | `/auth/me` | `getCurrentIdentity` | só sessão (token de serviço recusado) | — | `tarantula whoami` |
 | PATCH | `/auth/me` | `updateOwnProfile` | só sessão (token de serviço recusado) | — | `tarantula account profile update` |
 | GET | `/auth/me/grants` | `listMyOperatorGrants` | só sessão (token de serviço recusado) | — | `tarantula account grants` |
+| POST | `/auth/mfa/disable` | `disableOwnMfa` | só sessão (token de serviço recusado) | — | `tarantula account mfa disable` |
+| POST | `/auth/mfa/enable` | `enableOwnMfa` | só sessão (token de serviço recusado) | — | `tarantula account mfa enable` |
 | POST | `/auth/password` | `changeCurrentPassword` | só sessão (token de serviço recusado) | — | `tarantula account password change` |
 | GET | `/auth/service-token` | `getOwnServiceToken` | token de serviço (o próprio) | — | `tarantula whoami` |
 | GET | `/auth/sessions` | `listOwnSessions` | só sessão (token de serviço recusado) | — | `tarantula account sessions list` |
@@ -694,6 +696,7 @@ Estes comandos **não** passam pela API: rodam no host do SERVER, com credenciai
 | `maintenance off` | saída de emergência do modo manutenção | dono do schema |
 | `bootstrap` | cria o primeiro Administrador global (terminal obrigatório) | runtime |
 | `recover-account`, `recover-with-material`, `rotate-recovery-material` | recuperação de conta (DEC-062, DEC-097, DEC-107) | console (`TARANTULA_RECOVERY_DATABASE_URL`) |
+| `user set-mfa --login LOGIN --on\|--off` | liga ou desliga o segundo fator (TOTP) de uma conta, sem o código; encerra todas as sessões da conta (DEC-139) | console (`TARANTULA_RECOVERY_DATABASE_URL`), administrador global com senha |
 | `pki init-root\|sign-intermediate\|init-intermediate\|import-intermediate\|status\|revoke` | PKI dos AGENTs | ver [instalacao.md](instalacao.md#pki-dos-agents) |
 | `models validate\|publish\|list\|attach-evidence\|set-maturity` | modelos de equipamento | ver [autoria-de-modelos.md](autoria-de-modelos.md) |
 | `collections resolve --organization ID --collection ID --job ID --decision retry\|discard [--server 127.0.0.1:8080]` | decisão sobre coleta incerta no console | sessão no console |

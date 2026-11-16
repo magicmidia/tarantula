@@ -29,8 +29,12 @@ class SessionController extends Controller
         $input = $request->validate([
             'username' => ['required', 'string', 'max:64'],
             'password' => self::passwordRules(),
-            'totp' => ['required', 'string', 'regex:/^\d{6}$/'],
+            // DEC-139: o código só é pedido pelo SERVER enquanto o segundo fator da conta está ligado; aqui só a forma.
+            'totp' => ['nullable', 'string', 'regex:/^\d{6}$/'],
         ]);
+        if (($input['totp'] ?? null) === null) {
+            unset($input['totp']);
+        }
 
         try {
             // W1: X-Client-Info (01R-T3) = só navegador e sistema, para a pessoa reconhecer a sessão na lista; nada de IP.
@@ -71,6 +75,8 @@ class SessionController extends Controller
         $request->session()->put('server_session_started_at', now()->timestamp);
         // DEC-108: espelho do que o SERVER disse; ele continua decidindo a cada chamada (ver EnforcePasswordChange).
         $request->session()->put('must_change_password', $response->json('must_change_password') === true);
+        // DEC-139: qual prova as confirmações sensíveis perguntam (código ou senha atual); só espelho, o SERVER decide.
+        $request->session()->put('mfa_enabled', $response->json('mfa_enabled') !== false);
         if ($response->json('must_change_password') === true) {
             $request->session()->put('password_check_organizations', ServerApi::passwordCheckOrganizations($response->json('password_check_organizations')));
         }

@@ -9,7 +9,8 @@ use serde_json::{Map, Value, json};
 use tarantula_api_client::{
     Config, Secret,
     models::{
-        ChangeCurrentPasswordRequest, CreateUserRequest, LoginRequest, RotateCurrentTotpRequest,
+        ChangeCurrentPasswordRequest, CreateUserRequest, DisableOwnMfaRequest, EnableOwnMfaRequest,
+        LoginRequest, RotateCurrentTotpRequest,
     },
 };
 
@@ -34,6 +35,8 @@ pub fn handles(op: &str) -> bool {
             | "createUser"
             | "changeCurrentPassword"
             | "rotateCurrentTotp"
+            | "disableOwnMfa"
+            | "enableOwnMfa"
     )
 }
 
@@ -51,6 +54,8 @@ pub async fn run_op(ctx: &mut Ctx<'_>, cmd: &'static Cmd) -> Result<i32, CliErro
         "createUser" => create_user(ctx).await,
         "changeCurrentPassword" => change_password(ctx).await,
         "rotateCurrentTotp" => rotate_totp(ctx).await,
+        "disableOwnMfa" => disable_mfa(ctx).await,
+        "enableOwnMfa" => enable_mfa(ctx).await,
         other => Err(CliError::Internal(format!(
             "operação local sem código: {other}"
         ))),
@@ -101,6 +106,16 @@ fn prompt_secret(ctx: &mut Ctx<'_>, label: &str) -> Result<Secret, CliError> {
     ctx.io
         .prompt_secret(label)
         .map_err(|_| CliError::Interaction("entrada não lida".into()))
+}
+
+/// O codigo TOTP so e exigido pelo SERVER enquanto o segundo fator da conta esta ligado (DEC-139): vazio = nao enviado.
+fn optional_totp(ctx: &mut Ctx<'_>) -> Result<Option<Secret>, CliError> {
+    ctx.io.err(
+        "Deixe o código TOTP em branco se o segundo fator da conta estiver desligado.
+",
+    );
+    let code = prompt_secret(ctx, "Código TOTP")?;
+    Ok((!code.expose().is_empty()).then_some(code))
 }
 
 /// Senha nova pedida duas vezes (o eco esta desligado).
@@ -221,7 +236,7 @@ async fn login(ctx: &mut Ctx<'_>) -> Result<i32, CliError> {
         None => prompt_text(ctx, "Login")?,
     };
     let password = prompt_secret(ctx, "Senha")?;
-    let totp = prompt_secret(ctx, "Código TOTP")?;
+    let totp = optional_totp(ctx)?;
     let info = format!(
         "tarantula-cli {} {}",
         env!("CARGO_PKG_VERSION"),
@@ -312,7 +327,7 @@ async fn change_password(ctx: &mut Ctx<'_>) -> Result<i32, CliError> {
     let (client, _) = ctx.client(true)?;
     let current = prompt_secret(ctx, "Senha atual")?;
     let new = new_password(ctx)?;
-    let totp = prompt_secret(ctx, "Código TOTP")?;
+    let totp = optional_totp(ctx)?;
     client
         .change_current_password(&ChangeCurrentPasswordRequest {
             current_password: current,
@@ -353,6 +368,41 @@ async fn rotate_totp(ctx: &mut Ctx<'_>) -> Result<i32, CliError> {
         .rotate_current_totp(&RotateCurrentTotpRequest {
             current_password,
             current_totp,
+            new_secret_base32: Secret::new(secret),
+            new_totp,
+        })
+        .await?;
+    ctx.emit(&Shown::Empty { status: 204 });
+    Ok(EXIT_OK)
+}
+
+/// DEC-139: desliga o segundo fator da PROPRIA conta (senha atual e um codigo novo; o SERVER encerra as outras sessoes).
+async fn disable_mfa(ctx: &mut Ctx<'_>) -> Result<i32, CliError> {
+    ctx.require_tty("desligar o segundo fator")?;
+    let (client, _) = ctx.client(true)?;
+    let current_password = prompt_secret(ctx, "Senha atual")?;
+    let totp = prompt_secret(ctx, "Código TOTP atual")?;
+    client
+        .disable_own_mfa(&DisableOwnMfaRequest {
+            current_password,
+            totp,
+        })
+        .await?;
+    ctx.emit(&Shown::Empty { status: 204 });
+    Ok(EXIT_OK)
+}
+
+/// DEC-139: liga de novo com um segredo NOVO (mostrado uma vez) provado por um codigo do autenticador novo.
+async fn enable_mfa(ctx: &mut Ctx<'_>) -> Result<i32, CliError> {
+    ctx.require_tty("ligar o segundo fator")?;
+    let (client, _) = ctx.client(true)?;
+    let current_password = prompt_secret(ctx, "Senha atual")?;
+    let secret = totp_rs::Secret::generate().to_base32();
+    show_new_totp(ctx, "conta", &secret);
+    let new_totp = prompt_secret(ctx, "Código TOTP do segredo novo")?;
+    client
+        .enable_own_mfa(&EnableOwnMfaRequest {
+            current_password,
             new_secret_base32: Secret::new(secret),
             new_totp,
         })

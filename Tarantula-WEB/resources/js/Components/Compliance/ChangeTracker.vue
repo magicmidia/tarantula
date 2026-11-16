@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, useId } from 'vue';
 import ModalDialog from '../ModalDialog.vue';
+import ReauthInput from '../ReauthInput.vue';
 import StatusPill from '../StatusPill.vue';
 import { formatUnix } from '../../lib/activity';
 import { problemText, type Failure } from '../../lib/compliance';
 import { ORIGINS, POLL_MS, cancellable, isUncertain, shouldPoll, stateLabel, stateNote, stateTone } from '../../lib/changePreview';
 import { callJson, mutate } from '../../lib/json';
+import { reauthBody, reauthIssue, reauthLabel, reauthValid, useFactorOn } from '../../lib/reauth';
 
 // Acompanhamento de uma mudança (04-T5/T13). A tela só repete o que o SERVER devolve: "sucesso" só em `completed`; `uncertain` nunca oferece
 // "tentar de novo" (só decisão de administrador com TOTP); `prepared` com cancelamento pedido não é `cancelled`. Polling de 3 s só com a aba
@@ -61,15 +63,16 @@ async function cancel() {
 const resolving = ref(false);
 const decision = ref<'completed' | 'failed'>('failed');
 const note = ref('');
+const factorOn = useFactorOn();
 const totp = ref('');
 const resolveError = ref<string | null>(null);
 async function resolve() {
   if (!change.value) return;
   const trimmed = note.value.trim();
   if (trimmed.length < 3 || trimmed.length > 500) { resolveError.value = 'Informe a nota (de 3 a 500 caracteres) com o que você conferiu no equipamento.'; return; }
-  if (!/^[0-9]{6}$/.test(totp.value)) { resolveError.value = 'Digite o código de 6 dígitos do autenticador.'; return; }
+  if (!reauthValid(factorOn.value, totp.value)) { resolveError.value = reauthIssue(factorOn.value); return; }
   busy.value = true; resolveError.value = null;
-  const reply = await mutate<{ state: string }>(`change-resolve:${change.value.id}`, 'POST', `${base.value}/resolve`, { row_version: change.value.row_version, decision: decision.value, note: trimmed, totp_code: totp.value }).catch(() => null);
+  const reply = await mutate<{ state: string }>(`change-resolve:${change.value.id}`, 'POST', `${base.value}/resolve`, { row_version: change.value.row_version, decision: decision.value, note: trimmed, ...reauthBody(factorOn.value, totp.value) }).catch(() => null);
   busy.value = false;
   totp.value = '';
   if (reply?.ok) { resolving.value = false; note.value = ''; message.value = `Decisão registrada: ${stateLabel(reply.data.state)}.`; await load(); } else resolveError.value = reply ? problemText(reply) : 'Falha ao enviar.';
@@ -133,8 +136,8 @@ const when = (s: number | null) => (s ? formatUnix(s) : '—');
           </fieldset>
           <div class="field wide"><label :for="`${id}-note`">Nota <span class="req" aria-hidden="true">*</span></label>
             <textarea :id="`${id}-note`" v-model="note" class="ui-input" rows="3" maxlength="500" required></textarea></div>
-          <div class="field wide"><label :for="`${id}-totp`">Código do autenticador <span class="req" aria-hidden="true">*</span></label>
-            <input :id="`${id}-totp`" v-model="totp" class="ui-input mono" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" required></div>
+          <div class="field wide"><label :for="`${id}-totp`">{{ reauthLabel(factorOn) }} <span class="req" aria-hidden="true">*</span></label>
+            <ReauthInput :id="`${id}-totp`" v-model="totp" :factor-on="factorOn" required /></div>
           <p v-if="resolveError" class="notice wide" data-tone="err" role="alert">{{ resolveError }}</p>
         </div>
         <div class="dlg-foot"><span></span><div class="dlg-actions">

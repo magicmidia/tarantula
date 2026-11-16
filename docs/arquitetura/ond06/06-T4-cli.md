@@ -108,6 +108,8 @@ Gerado de `protocol/admin.openapi.yaml` em 11/11/2026 (script ad hoc do autor do
 | `login` | POST `/auth/login` | `tarantula login` | `auth.login:secret` | D |  |
 | `changeCurrentPassword` | POST `/auth/password` | `tarantula account password change` | `settings.security:secret` | D |  |
 | `rotateCurrentTotp` | POST `/auth/totp` | `tarantula account totp rotate` | `settings.security:secret` | D |  |
+| `disableOwnMfa` | POST `/auth/mfa/disable` | `tarantula account mfa disable` | `settings.security:secret` | D |  |
+| `enableOwnMfa` | POST `/auth/mfa/enable` | `tarantula account mfa enable` | `settings.security:secret` | D |  |
 | `getCurrentIdentity` | GET `/auth/me` | `tarantula whoami` | `settings.security:view` | D |  |
 | `updateOwnProfile` | PATCH `/auth/me` | `tarantula account profile update` | `settings.security:form` | D |  |
 | `listOwnSessions` | GET `/auth/sessions` | `tarantula account sessions list` | `settings.security:list` | D |  |
@@ -386,7 +388,7 @@ Gerado de `protocol/admin.openapi.yaml` em 11/11/2026 (script ad hoc do autor do
 | `renewAutomationAuthorization` | PUT `/o/{o}/automation-authorizations/{authorizationId}` | `tarantula automation-authorizations renew` | `compliance.settings:form` | D |  |
 | `revokeAutomationAuthorization` | DELETE `/o/{o}/automation-authorizations/{authorizationId}` | `tarantula automation-authorizations revoke` | `compliance.settings:confirm` | D |  |
 
-Gerado por `tools/check_parity.py --tabela`: **280** operações, **279** com comando da CLI, **274** com tela da TUI, **7** isenções, **0** pendentes.
+Gerado por `tools/check_parity.py --tabela`: **282** operações, **281** com comando da CLI, **276** com tela da TUI, **7** isenções, **0** pendentes.
 <!-- parity:end -->
 
 Contagem (do mesmo script, 11/11/2026): **214** operações atuais com comando CLI (**214/214**); **211** com tela TUI e **3** isenções (`E-TUI-1`); 168 `R`, 46 `D`. Com a T2: **224** operações, **10** novas com comando e tela. O Gerente confere o total contra o lint do OpenAPI e a saída de `check_parity.py`, nunca contra este número.

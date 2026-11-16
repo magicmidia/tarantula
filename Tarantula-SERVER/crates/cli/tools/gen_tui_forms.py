@@ -19,7 +19,7 @@ OUT = CRATE / "src" / "tui" / "forms_data.rs"
 MANIFEST = CRATE / "parity.json"
 
 # Operacoes cujo corpo a TUI monta em tela propria (segredo, TOTP gerado, credencial): nunca no formulario generico.
-SPECIAL = {"login", "changeCurrentPassword", "rotateCurrentTotp", "createUser"}
+SPECIAL = {"login", "changeCurrentPassword", "rotateCurrentTotp", "disableOwnMfa", "enableOwnMfa", "createUser"}
 # Campos que nunca entram num formulario generico: vao por campo mascarado (ou, o segredo da credencial, por arquivo).
 SECRET_FIELDS = {"totp_code", "secret"}
 

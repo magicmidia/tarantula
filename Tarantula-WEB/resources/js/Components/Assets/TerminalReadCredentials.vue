@@ -1,13 +1,15 @@
 <script setup lang="ts">
 import OperationConfirm from './OperationConfirm.vue';
+import ReauthInput from '../ReauthInput.vue';
 import PanelState from './PanelState.vue';
 import FieldError from '../FieldError.vue';
 import StatusPill from '../StatusPill.vue';
 import { computed, ref } from 'vue';
 import type { Failure } from '../../lib/compliance';
 import { callJson, mutate } from '../../lib/json';
+import { reauthBody, reauthIssue, reauthLabel, reauthValid, useFactorOn } from '../../lib/reauth';
 import {
-  adminFieldError, adminProblemText, blockedReason, DECLARATION_LABEL, DECLARATION_NOTICE, declarationMayBeStale, declaredAtText, KIND_LABEL, totpValid,
+  adminFieldError, adminProblemText, blockedReason, DECLARATION_LABEL, DECLARATION_NOTICE, declarationMayBeStale, declaredAtText, KIND_LABEL,
   type Candidates, type ReadCredential, type ReadCredentialsProp,
 } from '../../lib/terminal/admin';
 
@@ -28,6 +30,7 @@ const candidates = ref<Candidates | null>(null);
 const loadFailure = ref<Failure | null>(null);
 const selected = ref<string[]>([]);
 const declare = ref(false);
+const factorOn = useFactorOn();
 const totp = ref('');
 const busy = ref(false);
 const failure = ref<Failure | null>(null);
@@ -35,7 +38,7 @@ const localError = ref<string | null>(null);
 const done = ref<string | null>(null);
 
 const problem = computed(() => localError.value ?? (failure.value ? adminProblemText(failure.value) : null));
-const totpError = computed(() => (failure.value ? adminFieldError('totp_code', failure.value) : null));
+const totpError = computed(() => (failure.value ? adminFieldError(factorOn.value ? 'totp_code' : 'current_password', failure.value) : null));
 const listError = computed(() => (failure.value ? adminFieldError('credential_ids', failure.value) : null));
 const selectedNames = computed(() => (candidates.value?.profiles ?? []).filter((p) => selected.value.includes(p.id)).map((p) => p.name));
 // Nenhum perfil marcado SÓ é "remover" quando já há declaração; sem declaração é apenas "escolha um perfil".
@@ -65,7 +68,7 @@ async function submit() {
   if (busy.value) return;
   if (selected.value.length === 0 && !removing.value) { localError.value = 'Marque ao menos um perfil (no máximo 2).'; return; }
   if (!declare.value) { localError.value = 'Marque a declaração para continuar.'; return; }
-  if (!totpValid(totp.value)) { localError.value = 'Informe o código de 6 dígitos do autenticador.'; return; }
+  if (!reauthValid(factorOn.value, totp.value)) { localError.value = reauthIssue(factorOn.value); return; }
   const revision = props.readCredentials.revision;
   if (revision === null) { localError.value = 'A revisão atual não está disponível: feche e reabra o painel.'; return; }
   localError.value = null;
@@ -74,7 +77,7 @@ async function submit() {
   // O TOTP sai do campo ANTES do envio: o corpo só vive durante a chamada.
   const code = totp.value;
   totp.value = '';
-  const reply = await mutate<unknown>(`terminal-credentials:${props.assetId}`, 'PUT', base.value, { credential_ids: selected.value, declaration: true, totp_code: code, revision });
+  const reply = await mutate<unknown>(`terminal-credentials:${props.assetId}`, 'PUT', base.value, { credential_ids: selected.value, declaration: true, ...reauthBody(factorOn.value, code), revision });
   busy.value = false;
   if (reply.ok) {
     open.value = false;
@@ -145,8 +148,8 @@ const sorted = computed(() => [...props.readCredentials.data].sort((a: ReadCrede
         <p v-else class="w4-note wide">Marque o perfil cujo usuário, no equipamento, só tem privilégio de leitura.</p>
         <label class="check wide"><input v-model="declare" type="checkbox"> {{ removing ? 'Confirmo a remoção da credencial de leitura deste dispositivo.' : 'Declaro que o usuário do equipamento de cada perfil marcado só tem o privilégio de leitura.' }}</label>
         <div class="field wide">
-          <label for="t9-cred-totp">Código do autenticador (6 dígitos)</label>
-          <input id="t9-cred-totp" v-model="totp" class="ui-input mono" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" :aria-invalid="totpError ? 'true' : undefined" aria-describedby="t9-cred-totp-error">
+          <label for="t9-cred-totp">{{ factorOn ? 'Código do autenticador (6 dígitos)' : reauthLabel(factorOn) }}</label>
+          <ReauthInput id="t9-cred-totp" v-model="totp" :factor-on="factorOn" :aria-invalid="totpError ? 'true' : undefined" aria-describedby="t9-cred-totp-error" />
           <FieldError id="t9-cred-totp-error" :message="totpError ?? undefined" />
         </div>
       </template>

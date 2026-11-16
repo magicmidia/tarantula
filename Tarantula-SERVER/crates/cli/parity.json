@@ -225,6 +225,10 @@
       "cli": "topology links delete",
       "tui": "topology.links:confirm"
     },
+    "disableOwnMfa": {
+      "cli": "account mfa disable",
+      "tui": "settings.security:secret"
+    },
     "discardPolicyDraft": {
       "cli": "policies draft discard",
       "tui": "compliance.policy:confirm"
@@ -250,6 +254,10 @@
     "duplicatePolicy": {
       "cli": "policies duplicate",
       "tui": "compliance.policy:form"
+    },
+    "enableOwnMfa": {
+      "cli": "account mfa enable",
+      "tui": "settings.security:secret"
     },
     "evaluateChangeWindows": {
       "cli": "change-windows evaluate",

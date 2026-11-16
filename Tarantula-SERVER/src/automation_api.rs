@@ -38,7 +38,9 @@ use crate::{
     },
     authorization::Capability,
     changes::{self, ChangeError},
-    changes_api::{begin, conflict, database, etag, finish, read_audit, reauthenticate},
+    changes_api::{
+        begin, conflict, database, etag, finish, read_audit, reauthenticate_or_password,
+    },
     http::{AppState, FieldErrors, Problem, json_body, path_param, query_params},
     service_accounts::refuse_service,
 };
@@ -170,6 +172,8 @@ async fn get_settings(
 struct SettingsInput {
     enabled: bool,
     totp_code: Option<String>,
+    /// DEC-139: the proof of an account whose second factor is OFF (the current password).
+    current_password: Option<String>,
 }
 
 /// The automatic changes of the organization (or of one authorization) that no AGENT holds yet, cancelled with the
@@ -235,12 +239,13 @@ async fn put_settings(
     let was = current["enabled"].as_bool().unwrap_or(false);
     // Turning automatic correction ON is a decision that needs a fresh code, and is audited (index, rule 13).
     if !was && input.enabled {
-        reauthenticate(
+        reauthenticate_or_password(
             &state,
             &identity,
             &token_hash,
             &organization_id,
             input.totp_code.as_deref(),
+            input.current_password.as_deref(),
         )
         .await?;
     }

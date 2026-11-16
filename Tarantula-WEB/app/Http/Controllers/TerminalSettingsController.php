@@ -50,6 +50,7 @@ class TerminalSettingsController extends Controller
             'idle_seconds' => ['nullable', 'integer', 'between:60,600'],
             'max_seconds' => ['nullable', 'integer', 'between:300,14400'],
             'totp_code' => ['nullable', 'string', 'regex:/^[0-9]{6}$/D'],
+            'current_password' => ['nullable', 'string', 'max:1024'],
             'revision' => ['required', 'integer', 'min:1'],
             'idempotency_key' => self::idempotencyKeyRules(),
         ]);
@@ -68,8 +69,10 @@ class TerminalSettingsController extends Controller
                 $body[$seconds] = (int) $data[$seconds];
             }
         }
-        if (isset($data['totp_code'])) {
-            $body['totp_code'] = $data['totp_code'];
+        foreach (['totp_code', 'current_password'] as $proof) {
+            if (isset($data[$proof]) && $data[$proof] !== '') {
+                $body[$proof] = $data[$proof];
+            }
         }
 
         return $this->relay($request, $api, 'PUT', $this->org($organizationId).'/terminal-settings', $body,

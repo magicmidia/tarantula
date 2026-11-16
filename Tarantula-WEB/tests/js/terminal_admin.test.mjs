@@ -116,7 +116,7 @@ test('o TOTP nunca vai a URL, armazenamento ou log, é limpo do campo ANTES do e
     assert.doesNotMatch(source, /v-html|innerHTML|insertAdjacentHTML/, `${file}: HTML dinâmico`);
     assert.doesNotMatch(source, /totp[^\n]*(encodeURIComponent|query\(|URLSearchParams|\?totp)/i, `${file}: TOTP em URL`);
     assert.match(source, /const code = totp\.value;\s*\n\s*totp\.value = '';/, `${file}: o campo precisa ser limpo antes do envio`);
-    assert.match(source, /autocomplete="one-time-code"/);
+    assert.match(source, /<ReauthInput /, `${file}: o campo da prova é o componente que serve ao código e à senha`);
     assert.match(source, /mutate</, `${file}: a mutação usa a chave de idempotência derivada do conteúdo`);
   }
 });
@@ -144,4 +144,33 @@ test('Configurações: o Telnet e a gravação começam desligados no texto, lig
   const layout = read('resources/js/Components/SettingsLayout.vue');
   assert.match(layout, /key: 'terminal', label: 'Terminal'/);
   assert.match(layout, /\/settings\/terminal/);
+});
+
+test('DEC-139: sem segundo fator a prova do terminal é a senha atual, nunca o código, e só quando algo liga', () => {
+  const next = { telnet_enabled: true, recording_enabled: false, idle_seconds: 600, max_seconds: 14400 };
+  assert.deepEqual(settingsBody(off, next, 'minha senha', false), { telnet_enabled: true, current_password: 'minha senha' });
+  assert.deepEqual(settingsBody(off, { ...next, telnet_enabled: false }, 'minha senha', false), {}, 'nada liga: nenhuma prova vai');
+  assert.deepEqual(settingsBody(off, next, '123456'), { telnet_enabled: true, totp_code: '123456' }, 'controle: com o fator ligado continua o código');
+  assert.match(adminFieldError('current_password', { ok: false, state: 'refused', status: 400, code: 'invalid_request', errors: { current_password: 'required' } }), /senha/);
+});
+
+// DEC-139 (07-T19b): toda tela de reconfirmação sensível pergunta a prova que serve à conta: o código com o fator ligado, a senha atual com ele desligado.
+const REAUTH_SCREENS = [
+  'resources/js/Components/Compliance/ChangeFlow.vue', 'resources/js/Components/Compliance/ChangeTracker.vue', 'resources/js/Pages/Compliance/Changes.vue',
+  'resources/js/Components/Compliance/AutomationPanel.vue', 'resources/js/Pages/Settings/Terminal.vue', 'resources/js/Components/Assets/TerminalReadCredentials.vue',
+];
+
+test('as seis telas de reconfirmação oferecem o campo da prova pelo componente comum e levam o corpo certo', () => {
+  for (const file of REAUTH_SCREENS) {
+    const source = read(file);
+    assert.match(source, /<ReauthInput /, file + ': sem o campo da prova (codigo ou senha atual)');
+    assert.match(source, /useFactorOn\(\)/, file + ': nao sabe qual prova perguntar');
+    assert.doesNotMatch(source, /v-model="(totp|code)" class="ui-input mono"/, file + ": campo de codigo solto, sem a senha para a conta sem fator");
+  }
+  const field = read('resources/js/Components/ReauthInput.vue');
+  assert.match(field, /autocomplete="one-time-code"/);
+  assert.match(field, /type="password" autocomplete="current-password"/);
+  assert.doesNotMatch(read('resources/js/lib/json.ts') + field, /localStorage|sessionStorage|console\./);
+  // A senha nunca entra na impressão digital da chave de idempotência.
+  assert.match(read('resources/js/lib/json.ts'), /const \{ current_password: _password, \.\.\.content \} = body;\s*\n\s*const key = await idempotencyKey\(scope, content\);/);
 });

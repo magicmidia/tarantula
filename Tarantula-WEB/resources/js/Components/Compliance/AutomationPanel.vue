@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, useId } from 'vue';
 import ModalDialog from '../ModalDialog.vue';
+import ReauthInput from '../ReauthInput.vue';
 import StatusPill from '../StatusPill.vue';
 import { formatUnix } from '../../lib/activity';
-import { STATES, SCOPE_KINDS, authorizationBody, cancelledText, durationLabel, durationOptions, formIssues, inactiveOwnerText, offlineOffered, problemOf, remainingText, renewalText, runText, scopeText, shownState, totpIssue, type Authorization, type Form, type Settings } from '../../lib/automation';
+import { STATES, SCOPE_KINDS, authorizationBody, cancelledText, durationLabel, durationOptions, formIssues, inactiveOwnerText, offlineOffered, problemOf, remainingText, renewalText, runText, scopeText, shownState, type Authorization, type Form, type Settings } from '../../lib/automation';
 import type { Failure } from '../../lib/compliance';
 import { callJson, mutate, query } from '../../lib/json';
+import { reauthBody, reauthIssue, reauthLabel, reauthValid, useFactorOn } from '../../lib/reauth';
 import type { Rule } from '../../lib/policyDocument';
 
 // Correção automática da política (07-T18, P-47). A WEB só adapta: quem pode ver e operar, o teto de validade, o código do autenticador e cada recusa
@@ -61,6 +63,7 @@ type Dialog = null | 'on' | 'off' | 'create' | 'renew' | 'revoke';
 const dialog = ref<Dialog>(null);
 const busy = ref(false);
 const problem = ref<string | null>(null);
+const factorOn = useFactorOn();
 const totp = ref('');
 const target = ref<Authorization | null>(null);
 function close() { dialog.value = null; target.value = null; problem.value = null; totp.value = ''; }
@@ -70,12 +73,12 @@ async function setSwitch(enabled: boolean) {
   if (!current || busy.value) return;
   const code = totp.value;
   if (enabled) {
-    const issue = totpIssue(code);
+    const issue = reauthValid(factorOn.value, code) ? null : reauthIssue(factorOn.value);
     if (issue) { problem.value = issue; return; }
   }
   totp.value = '';
   busy.value = true; problem.value = null;
-  const reply = await mutate<Settings>('automation-settings', 'PUT', `${api.value}/automation-settings`, { row_version: current.row_version, enabled, ...(enabled ? { totp_code: code } : {}) });
+  const reply = await mutate<Settings>('automation-settings', 'PUT', `${api.value}/automation-settings`, { row_version: current.row_version, enabled, ...(enabled ? reauthBody(factorOn.value, code) : {}) });
   busy.value = false;
   if (!reply.ok) { problem.value = problemOf(reply); if (reply.status === 412 || reply.status === 409) void loadSwitch(); return; }
   switchState.value = { kind: 'ready', value: reply.data };
@@ -202,9 +205,9 @@ const pill = (auth: Authorization) => { const key = shownState(auth, now.value);
     <form @submit.prevent="setSwitch(true)">
       <div class="dlg-body">
         <p class="notice wide" data-tone="warn">Ligar permite que o SERVER crie mudanças automáticas em equipamentos <strong>de toda a organização</strong>, mas só onde uma regra com correção automática tem uma autorização em vigor. Ligar não autoriza nenhuma regra sozinho. O ato fica na auditoria.</p>
-        <div class="field wide"><label :for="`${id}-code`">Código do autenticador <span class="req" aria-hidden="true">*</span></label>
-          <input :id="`${id}-code`" v-model="totp" class="ui-input mono" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" required autofocus :aria-describedby="`${id}-code-h`">
-          <p :id="`${id}-code-h`" class="field-hint">Seis dígitos, um código novo. Ele vai só nesta confirmação e não é guardado.</p></div>
+        <div class="field wide"><label :for="`${id}-code`">{{ reauthLabel(factorOn) }} <span class="req" aria-hidden="true">*</span></label>
+          <ReauthInput :id="`${id}-code`" v-model="totp" :factor-on="factorOn" required autofocus :aria-describedby="`${id}-code-h`" />
+          <p :id="`${id}-code-h`" class="field-hint">{{ factorOn ? 'Seis dígitos, um código novo.' : 'O segundo fator da sua conta está desligado: confirme com a sua senha atual.' }} Vai só nesta confirmação e não é guardado.</p></div>
         <p v-if="problem" class="notice wide" data-tone="err" role="alert">{{ problem }}</p>
       </div>
       <div class="dlg-foot"><span></span><div class="dlg-actions"><button class="ui-btn ui-btn-outline ui-btn-lg" type="button" @click="close">Cancelar</button><button class="ui-btn ui-btn-primary ui-btn-lg" type="submit" :disabled="busy">{{ busy ? 'Ligando…' : 'Ligar a correção automática' }}</button></div></div>

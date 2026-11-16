@@ -118,7 +118,7 @@ async fn run(dir: &std::path::Path, mut line: Vec<&str>, base: &[&str]) -> (i32,
 async fn every_json_output_validates_against_its_schema() {
     let dir = support_io::private_dir();
     let token = token_file(dir.path(), TOKEN);
-    let identity = r#"{"id":"u1","username":"ana","display_name":"Ana","is_global_administrator":false,"revision":1,"must_change_password":false}"#;
+    let identity = r#"{"id":"u1","username":"ana","display_name":"Ana","is_global_administrator":false,"revision":1,"must_change_password":false,"mfa_enabled":true}"#;
     let receipt = r#"{"id":"p1","state":"queued","wait_reason":"none","mode":"asset","scope_id":"sc","scope_revision":1,"authorized_until_unix_seconds":1,"created_at_unix_seconds":1}"#;
     let fake = Fake::start(move |_| {
         Plan::Dynamic(Box::new(move |seen| {

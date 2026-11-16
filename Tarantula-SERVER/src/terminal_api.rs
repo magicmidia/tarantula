@@ -53,7 +53,7 @@ use crate::{
         record_member_audit, refresh_session, set_organization_context,
     },
     authorization::{Access, AssetFacts, Capability, Subject, Target, hold_grant, require},
-    changes_api::reauthenticate,
+    changes_api::reauthenticate_or_password,
     git_export::scan::scan,
     http::{AppState, FieldErrors, Problem, json_body, path_param, query_params},
     terminal::{
@@ -1355,6 +1355,8 @@ struct SettingsInput {
     idle_seconds: Option<i32>,
     max_seconds: Option<i32>,
     totp_code: Option<String>,
+    /// DEC-139: the proof of an account whose second factor is OFF (the current password).
+    current_password: Option<String>,
 }
 
 async fn put_settings(
@@ -1428,12 +1430,13 @@ async fn put_settings(
         return Err(recording_unavailable());
     }
     if turns_on {
-        reauthenticate(
+        reauthenticate_or_password(
             &state,
             &opened.identity,
             &opened.token_hash,
             &organization_id,
             input.totp_code.as_deref(),
+            input.current_password.as_deref(),
         )
         .await?;
     }
@@ -1560,6 +1563,8 @@ struct CredentialsInput {
     /// "This user of the equipment only has the privilege of reading": the act of the administrator, never implied.
     declaration: bool,
     totp_code: Option<String>,
+    /// DEC-139: the proof of an account whose second factor is OFF (the current password).
+    current_password: Option<String>,
 }
 
 async fn put_credentials(
@@ -1619,12 +1624,13 @@ async fn put_credentials(
     }
     // H1: binding (or changing) the credential of reading needs the TOTP code of the person: a wrong, absent or reused
     // code is `403`, the fifth wrong one locks (`429`), and the right one is consumed.
-    reauthenticate(
+    reauthenticate_or_password(
         &state,
         &opened.identity,
         &opened.token_hash,
         &organization_id,
         input.totp_code.as_deref(),
+        input.current_password.as_deref(),
     )
     .await?;
     sqlx::query(

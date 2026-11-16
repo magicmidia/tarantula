@@ -54,8 +54,8 @@ function submit() { form.post('/login', { onFinish: () => { form.password = ''; 
 
         <div class="field">
           <label for="totp">Código de autenticação</label>
-          <input id="totp" v-model="form.totp" class="ui-input login-input otp-input" type="text" inputmode="numeric" autocomplete="one-time-code" name="totp" pattern="[0-9]{6}" maxlength="6" placeholder="000000" required :aria-invalid="Boolean(errors.totp)" :aria-describedby="errors.totp ? 'totp-hint totp-error' : 'totp-hint'">
-          <p id="totp-hint" class="field-hint">Digite o código de 6 dígitos do seu autenticador.</p>
+          <input id="totp" v-model="form.totp" class="ui-input login-input otp-input" type="text" inputmode="numeric" autocomplete="one-time-code" name="totp" pattern="[0-9]{6}" maxlength="6" placeholder="000000" :aria-invalid="Boolean(errors.totp)" :aria-describedby="errors.totp ? 'totp-hint totp-error' : 'totp-hint'">
+          <p id="totp-hint" class="field-hint">Digite o código de 6 dígitos do seu autenticador. Deixe em branco se o segundo fator da sua conta estiver desligado.</p>
           <FieldError id="totp-error" :message="errors.totp" />
         </div>
 

@@ -30,10 +30,11 @@ export function turnsOn(current: Pick<TerminalSettings, 'telnet_enabled' | 'reco
 }
 
 /** Só o que mudou vai ao SERVER (o TOTP, só quando algo liga). A revisão e a chave de operação são do chamador. */
-export function settingsBody(current: TerminalSettings, next: Pick<TerminalSettings, 'telnet_enabled' | 'recording_enabled' | 'idle_seconds' | 'max_seconds'>, totp: string): Record<string, unknown> {
+export function settingsBody(current: TerminalSettings, next: Pick<TerminalSettings, 'telnet_enabled' | 'recording_enabled' | 'idle_seconds' | 'max_seconds'>, totp: string, factorOn = true): Record<string, unknown> {
   const body: Record<string, unknown> = {};
   for (const key of ['telnet_enabled', 'recording_enabled', 'idle_seconds', 'max_seconds'] as const) if (next[key] !== current[key]) body[key] = next[key];
-  if (turnsOn(current, next).length > 0) body.totp_code = totp;
+  // DEC-139: com o segundo fator desligado a prova é a senha atual.
+  if (turnsOn(current, next).length > 0) body[factorOn ? 'totp_code' : 'current_password'] = totp;
   return body;
 }
 
@@ -72,6 +73,7 @@ export function adminFieldError(field: string, failure: Failure): string | null 
   if (code === undefined) return null;
   if (field === 'idle_seconds' || field === 'max_seconds') return 'O SERVER recusou este prazo: ele só pode ser reduzido dentro dos limites, nunca ampliado.';
   if (field === 'totp_code') return 'O código do autenticador deve ter 6 dígitos.';
+  if (field === 'current_password') return 'Informe a sua senha atual.';
   if (field === 'credential_ids') return code === 'not_allowed' ? 'Este perfil não serve como credencial de leitura (finalidade ou tipo não permitidos).' : `O SERVER recusou a escolha (${String(code)}).`;
   return `O SERVER recusou este campo (${String(code)}).`;
 }

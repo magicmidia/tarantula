@@ -15,8 +15,8 @@ import { generateTotpSecret, totpProvisioningUri } from '../../lib/totp';
 
 type PasswordCheck = { state: 'ready' | 'forbidden' | 'unavailable' | 'blocked'; settings?: PasswordCheckSettings } | null;
 type Session = { id: string; current?: boolean; created_at_unix_seconds: number; last_activity_at_unix_seconds: number; expires_at_unix_seconds: number; origin: string | null };
-defineProps<{
-  user: { username: string; display_name: string; is_global_administrator: boolean; email?: string | null; revision?: number; last_login_at_unix_seconds?: number | null } | null;
+const props = defineProps<{
+  user: { username: string; display_name: string; is_global_administrator: boolean; email?: string | null; revision?: number; last_login_at_unix_seconds?: number | null; mfa_enabled?: boolean } | null;
   serverState: 'ready' | 'unavailable';
   mustChangePassword: boolean;
   passwordCheck: PasswordCheck;
@@ -48,6 +48,30 @@ function rotateTotp(): void {
   rotation.post('/account/totp', { preserveScroll: true, onFinish: clearRotationCodes });
 }
 
+// DEC-139: o segundo fator é opcional por conta. O SERVER decide; sem o campo (contas antigas) vale "ligado".
+const factorOn = computed(() => props.user?.mfa_enabled !== false);
+const disableForm = useForm({ current_password: '', totp: '' });
+const disableErrors = computed(() => disableForm.errors as Record<string, string>);
+const enableForm = useForm({ current_password: '', new_secret_base32: generateTotpSecret(), new_totp: '' });
+const enableErrors = computed(() => enableForm.errors as Record<string, string>);
+const enableUri = computed(() => totpProvisioningUri(identity?.username || 'usuario', enableForm.new_secret_base32));
+function disableMfa(): void {
+  disableForm.post('/account/mfa/disable', { preserveScroll: true, onFinish: () => disableForm.reset('current_password', 'totp') });
+}
+// Falha de senha ou de código não troca o segredo novo (o autenticador já o cadastrou); só o sucesso ou a ação explícita o trocam.
+function enableMfa(): void {
+  enableForm.post('/account/mfa/enable', {
+    preserveScroll: true,
+    onSuccess: () => { enableForm.new_secret_base32 = generateTotpSecret(); },
+    onFinish: () => enableForm.reset('current_password', 'new_totp'),
+  });
+}
+function newEnableSecret(): void {
+  enableForm.new_secret_base32 = generateTotpSecret();
+  enableForm.reset('new_totp');
+  enableForm.clearErrors();
+}
+
 function submit() {
   form.post('/account/password', {
     preserveScroll: true,
@@ -75,7 +99,7 @@ function submit() {
         <AccessProfileForm :account="{ username: user.username, display_name: user.display_name, email: user.email ?? null, revision: user.revision }" endpoint="/account/profile" scope="own-profile" />
       </section>
       <form class="panel" aria-labelledby="password-title" @submit.prevent="submit">
-        <div><h2 id="password-title" class="panel-title">Senha</h2><p class="panel-desc">Confirme sua senha atual e o TOTP para definir uma nova frase-senha.</p></div>
+        <div><h2 id="password-title" class="panel-title">Senha</h2><p class="panel-desc">{{ factorOn ? 'Confirme sua senha atual e o TOTP para definir uma nova frase-senha.' : 'Confirme sua senha atual para definir uma nova frase-senha (o segundo fator está desligado).' }}</p></div>
         <p v-if="errors.service" class="notice" data-tone="err" role="alert">{{ errors.service }}</p>
         <p v-if="errors.credentials" class="notice" data-tone="err" role="alert">{{ errors.credentials }}</p>
         <div v-if="errors.password_check" class="notice" data-tone="err" role="alert">
@@ -92,7 +116,7 @@ function submit() {
             <input id="current-password" v-model="form.current_password" class="ui-input" type="password" autocomplete="current-password" required :aria-invalid="Boolean(errors.current_password)" :aria-describedby="errors.current_password ? 'current-password-error' : undefined">
             <FieldError id="current-password-error" :message="errors.current_password" />
           </div>
-          <div class="field">
+          <div v-if="factorOn" class="field">
             <label for="totp">Código TOTP</label>
             <input id="totp" v-model="form.totp" class="ui-input otp-input" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required :aria-invalid="Boolean(errors.totp)" :aria-describedby="errors.totp ? 'totp-error' : undefined">
             <FieldError id="totp-error" :message="errors.totp" />
@@ -115,7 +139,7 @@ function submit() {
         </div>
       </form>
 
-      <form class="panel totp-rotation" autocomplete="off" aria-labelledby="totp-rotation-title" @submit.prevent="rotateTotp">
+      <form v-if="factorOn" class="panel totp-rotation" autocomplete="off" aria-labelledby="totp-rotation-title" @submit.prevent="rotateTotp">
         <div><h2 id="totp-rotation-title" class="panel-title">Autenticador (TOTP)</h2><p class="panel-desc">Confirme a senha e o código atual; prove o novo autenticador antes de salvar.</p></div>
         <p v-if="rotationErrors.service" class="notice" data-tone="err" role="alert">{{ rotationErrors.service }}</p>
         <p v-if="rotationErrors.factor" class="notice" data-tone="err" role="alert">{{ rotationErrors.factor }}</p>
@@ -138,6 +162,44 @@ function submit() {
         <div class="panel-actions">
           <p class="field-hint">Ao concluir, todas as sessões serão encerradas. Você entrará novamente com o novo TOTP.</p>
           <button class="ui-btn ui-btn-primary ui-btn-lg" type="submit" :disabled="rotation.processing">{{ rotation.processing ? 'Validando…' : 'Validar e trocar autenticador' }}</button>
+        </div>
+      </form>
+
+      <form v-if="factorOn" class="panel" autocomplete="off" aria-labelledby="mfa-off-title" @submit.prevent="disableMfa">
+        <div><h2 id="mfa-off-title" class="panel-title">Segundo fator</h2><p class="panel-desc">Está ligado. Desligar faz o login, a troca de senha e as confirmações sensíveis pedirem só a senha. Confirme a senha atual e um código do autenticador.</p></div>
+        <p v-if="disableErrors.service" class="notice" data-tone="err" role="alert">{{ disableErrors.service }}</p>
+        <p v-if="disableErrors.mfa" class="notice" data-tone="err" role="alert">{{ disableErrors.mfa }}</p>
+        <div class="form-grid">
+          <div class="field"><label for="mfa-off-password">Senha atual</label><input id="mfa-off-password" v-model="disableForm.current_password" class="ui-input" type="password" autocomplete="current-password" required :aria-invalid="Boolean(disableErrors.current_password)" :aria-describedby="disableErrors.current_password ? 'mfa-off-password-error' : undefined"><FieldError id="mfa-off-password-error" :message="disableErrors.current_password" /></div>
+          <div class="field"><label for="mfa-off-totp">Código TOTP</label><input id="mfa-off-totp" v-model="disableForm.totp" class="ui-input otp-input" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required :aria-invalid="Boolean(disableErrors.totp)" :aria-describedby="disableErrors.totp ? 'mfa-off-totp-error' : undefined"><FieldError id="mfa-off-totp-error" :message="disableErrors.totp" /></div>
+        </div>
+        <div class="panel-actions">
+          <p class="field-hint">As suas outras sessões serão encerradas; esta continua aberta. A liberação da cerca de restauração e a emissão do material de recuperação seguem exigindo o segundo fator ligado.</p>
+          <button class="ui-btn ui-btn-outline ui-btn-lg ui-btn-danger" type="submit" :disabled="disableForm.processing">{{ disableForm.processing ? 'Validando…' : 'Desligar o segundo fator' }}</button>
+        </div>
+      </form>
+
+      <form v-else class="panel totp-rotation" autocomplete="off" aria-labelledby="mfa-on-title" @submit.prevent="enableMfa">
+        <div><h2 id="mfa-on-title" class="panel-title">Segundo fator</h2><p class="panel-desc">Está desligado: o login pede só a senha. Para ligar de novo, cadastre um autenticador novo e prove-o com um código.</p></div>
+        <p v-if="enableErrors.service" class="notice" data-tone="err" role="alert">{{ enableErrors.service }}</p>
+        <p v-if="enableErrors.mfa" class="notice" data-tone="err" role="alert">{{ enableErrors.mfa }}</p>
+        <div class="form-grid">
+          <div class="field"><label for="mfa-on-password">Senha atual</label><input id="mfa-on-password" v-model="enableForm.current_password" class="ui-input" type="password" autocomplete="current-password" required :aria-invalid="Boolean(enableErrors.current_password)" :aria-describedby="enableErrors.current_password ? 'mfa-on-password-error' : undefined"><FieldError id="mfa-on-password-error" :message="enableErrors.current_password" /></div>
+        </div>
+        <section class="enrollment-panel" aria-labelledby="mfa-on-panel-title">
+          <h3 id="mfa-on-panel-title">Cadastre o novo autenticador antes de continuar</h3>
+          <p>O novo segredo só é enviado para validação e nunca é devolvido pelo SERVER.</p>
+          <label id="mfa-on-secret-label">Chave manual Base32</label>
+          <code id="mfa-on-secret" class="enrollment-secret" role="textbox" aria-readonly="true" tabindex="0" aria-labelledby="mfa-on-secret-label">{{ enableForm.new_secret_base32 }}</code>
+          <details><summary>URI de configuração manual</summary><code class="enrollment-uri">{{ enableUri }}</code></details>
+          <button class="ui-btn ui-btn-outline" type="button" @click="newEnableSecret">Gerar novo segredo</button>
+        </section>
+        <div class="form-grid">
+          <div class="field"><label for="mfa-on-totp">Código do novo autenticador</label><input id="mfa-on-totp" v-model="enableForm.new_totp" class="ui-input otp-input" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" maxlength="6" required :aria-invalid="Boolean(enableErrors.new_totp)" :aria-describedby="enableErrors.new_totp ? 'mfa-on-totp-error' : undefined"><FieldError id="mfa-on-totp-error" :message="enableErrors.new_totp" /></div>
+        </div>
+        <div class="panel-actions">
+          <p class="field-hint">As suas outras sessões serão encerradas; esta continua aberta. O próximo login pedirá o código do novo autenticador.</p>
+          <button class="ui-btn ui-btn-primary ui-btn-lg" type="submit" :disabled="enableForm.processing">{{ enableForm.processing ? 'Validando…' : 'Validar e ligar o segundo fator' }}</button>
         </div>
       </form>
 

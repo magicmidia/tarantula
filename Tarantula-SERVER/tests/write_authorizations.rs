@@ -384,6 +384,91 @@ async fn put_policy(
     .await
 }
 
+/// DEC-139 (07-T19): the fresh proof of a sensitive operation follows the account's second factor. With it ON the code is
+/// the only proof (the password alone is refused); with it OFF the CURRENT PASSWORD is (a valid code of the stored, inert
+/// secret is refused, and so is no proof at all). A wrong password counts toward the same lock as a wrong code.
+#[tokio::test]
+async fn the_fresh_proof_is_the_code_while_the_factor_is_on_and_the_password_while_it_is_off() {
+    let Some(w) = signed().await else { return };
+    let admin = &w.lab.admin;
+    let on = json!({"offline_write_enabled": true, "ceilings": {}});
+    let with = |field: &str, value: Value| {
+        let mut body = on.clone();
+        body[field] = value;
+        body
+    };
+    let written = || async {
+        w.count(
+            "SELECT count(*) FROM tarantula.write_policy WHERE organization_id=$1",
+            &[w.org()],
+        )
+        .await
+    };
+
+    // ON: the password is not a proof, however right it is.
+    let (status, _, body) = put_policy(
+        &w,
+        admin,
+        1,
+        with("current_password", json!(common::PASSWORD)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(written().await, 0);
+
+    // OFF: only the password.
+    let mut tx = w.lab.env.owner().await;
+    sqlx::query("UPDATE tarantula.users SET mfa_enabled=false WHERE id=$1")
+        .bind(&admin.id)
+        .execute(&mut *tx)
+        .await
+        .expect("turn the factor off");
+    tx.commit().await.expect("commit");
+    // An account that sent no password (nothing, or only a code) gets a clear 400 and counts nothing against the person.
+    let throttled = || async {
+        w.count(
+            "SELECT count(*) FROM tarantula.login_throttles WHERE username=$1",
+            &[&admin.username],
+        )
+        .await
+    };
+    for no_password in [on.clone(), with("totp_code", json!(World::code(admin, -1)))] {
+        let (status, _, body) = put_policy(&w, admin, 1, no_password).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
+    }
+    assert_eq!(throttled().await, 0, "no password sent: no attempt counted");
+    // A wrong password is refused (403) and counts toward the login throttle, like a wrong login (S1 of the review).
+    let (status, _, body) = put_policy(
+        &w,
+        admin,
+        1,
+        with("current_password", json!("not the password at all")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "reauthentication_failed", "{body}");
+    assert_eq!(
+        throttled().await,
+        1,
+        "a wrong password counts toward the login throttle"
+    );
+    assert_eq!(
+        written().await,
+        0,
+        "nothing was written by a refused request"
+    );
+    let (status, _, body) = put_policy(
+        &w,
+        admin,
+        1,
+        with("current_password", json!(common::PASSWORD)),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["offline_write_enabled"], true);
+    assert_eq!(audit_count(&w, "write_policy.updated").await, 1);
+}
+
 #[tokio::test]
 async fn offline_writing_is_off_by_default_and_the_ceiling_is_the_administrators() {
     let Some(w) = signed().await else { return };

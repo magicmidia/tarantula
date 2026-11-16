@@ -1198,6 +1198,77 @@ async fn logins_typed_in_failed_recoveries_are_not_shown() {
     assert!(!page.2.to_string().contains("hunter2"));
 }
 
+/// 07-T19 (DEC-139): the second-factor events carry keys that are on the closed list, so the READING API shows them (an
+/// event written by the real routine and read through the API as a global administrator, not through the schema owner).
+#[tokio::test]
+async fn the_second_factor_events_are_shown_with_their_keys_by_the_reading_api() {
+    let Some(s) = scene().await else { return };
+    let (name, id) = s.c.user("audit-mfa", false).await;
+    let token = s.c.session(&id).await;
+    let (status, _, body) = s
+        .c
+        .call(
+            "POST",
+            "/api/v1/auth/mfa/disable",
+            Some(&token),
+            &[],
+            json!({"current_password": common::PASSWORD, "totp": common::totp_code(&name, common::now())}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::NO_CONTENT, "{body}");
+    let page =
+        s.c.get(
+            &format!("{ALL_EVENTS}?action=mfa.disabled&actor_id={id}"),
+            &s.global_token,
+        )
+        .await;
+    assert_eq!(page.0, StatusCode::OK, "{}", page.2);
+    assert_eq!(page.2["data"].as_array().unwrap().len(), 1, "{}", page.2);
+    assert_eq!(
+        page.2["data"][0]["details"],
+        json!({"via": "api", "actor_is_global_administrator": false})
+    );
+    // The other two writers of the new keys: a login without the factor and a recovery.
+    let action = unique_action();
+    seed(
+        &s.c,
+        &s.global_id,
+        None,
+        &format!("{action}login"),
+        "completed",
+        5,
+        json!({"second_factor": "off"}),
+    )
+    .await;
+    seed(
+        &s.c,
+        &s.global_id,
+        None,
+        &format!("{action}recovered"),
+        "completed",
+        6,
+        json!({"user_id": "u1", "target_mfa_enabled_before": false, "target_mfa_enabled": true}),
+    )
+    .await;
+    let page =
+        s.c.get(&format!("{ALL_EVENTS}?action={action}"), &s.global_token)
+            .await;
+    let shown: Vec<&Value> = page.2["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|event| &event["details"])
+        .collect();
+    assert!(
+        shown.contains(&&json!({"second_factor": "off"})),
+        "{shown:?}"
+    );
+    assert!(
+        shown.contains(&&json!({"user_id": "u1", "target_mfa_enabled_before": false, "target_mfa_enabled": true})),
+        "{shown:?}"
+    );
+}
+
 #[tokio::test]
 async fn a_global_administrator_whose_vinculo_cannot_read_the_trail_is_audited() {
     let Some(s) = scene().await else { return };

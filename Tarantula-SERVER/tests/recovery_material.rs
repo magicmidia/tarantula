@@ -475,6 +475,42 @@ async fn consume_recovers_a_suspended_sole_administrator_atomically() {
     assert_no_secret_in_audit(&env, &[&s.rm, &replacement]).await;
 }
 
+/// DEC-139: the recovery with the material turns the second factor ON (the new authenticator it provisions is what
+/// neutralizes a stolen password), and the audit keeps the state before and after.
+#[tokio::test]
+async fn consume_turns_the_second_factor_on_and_the_audit_says_what_it_was() {
+    let _serial = SERIAL.lock().await;
+    let Some(env) = env().await else { return };
+    reset(&env).await;
+    let s = scenario(&env, true).await;
+    owner_sql(
+        &env.db.migration,
+        &format!(
+            "UPDATE tarantula.users SET mfa_enabled = false WHERE id = '{}'",
+            s.target_id
+        ),
+    )
+    .await;
+    let replacement = RecoveryMaterial::generate().unwrap();
+    consume(&env.recovery, request(&s.rm, &s.login, &replacement, None))
+        .await
+        .expect("recovery");
+    let on: Vec<(bool,)> = owner_query(
+        &env.db.migration,
+        "SELECT mfa_enabled FROM tarantula.users WHERE id = $1",
+        &s.target_id,
+    )
+    .await;
+    assert_eq!(on, [(true,)], "the factor is ON after the recovery");
+    let events = audit(&env, "account.recovered_with_material").await;
+    let event = events
+        .iter()
+        .find(|event| event.details["user_id"] == s.target_id.as_str())
+        .expect("recovery event");
+    assert_eq!(event.details["target_mfa_enabled_before"], false);
+    assert_eq!(event.details["target_mfa_enabled"], true);
+}
+
 #[tokio::test]
 async fn consume_recovers_an_active_administrator_without_changing_the_password() {
     let _serial = SERIAL.lock().await;
@@ -1650,6 +1686,8 @@ async fn no_security_definer_routine_is_executable_by_public_and_the_console_rol
             // 0050 (02-T9): `tarantula-server pki revoke|status --export-revoked` roda no console.
             "list_revoked_agent_certificates",
             "publish_device_model_console",
+            // 0571 (07-T19): `tarantula-server user set-mfa` liga/desliga o segundo fator de uma conta.
+            "record_mfa_console_denial",
             "record_recovery_material_denial",
             // 0510 (07-T5): `tarantula-server backup reconcile` (liberar um banco restaurado) roda no console.
             "record_restore_denial",
@@ -1661,7 +1699,8 @@ async fn no_security_definer_routine_is_executable_by_public_and_the_console_rol
             "release_restore_hold",
             "restore_reconcile_preview",
             "revoke_agent_certificate_console",
-            "set_device_model_maturity_console"
+            "set_device_model_maturity_console",
+            "set_user_mfa_console"
         ]
     );
     // ... and the privileges granted to that role directly (not through PUBLIC).

@@ -551,6 +551,26 @@ impl Problem {
         )
     }
 
+    /// DEC-139: the operation proves the person with the second factor, which is OFF for this account.
+    pub(crate) fn mfa_required() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "Second factor required",
+            "This operation needs the second factor, which is off for this account. Turn it on in the profile first.",
+            "mfa_required",
+        )
+    }
+
+    /// DEC-139: the second factor is already in the state that was asked for.
+    pub(crate) fn mfa_state_conflict() -> Self {
+        Self::new(
+            StatusCode::CONFLICT,
+            "Second factor already in that state",
+            "The second factor of this account is already in the requested state.",
+            "mfa_state_conflict",
+        )
+    }
+
     pub(crate) fn forbidden() -> Self {
         Self::new(
             StatusCode::FORBIDDEN,

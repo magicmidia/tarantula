@@ -181,8 +181,8 @@ async fn try_recover(
         .bind(&admin_id)
         .execute(&mut *transaction)
         .await?;
-    let admin = sqlx::query_as::<_, (String, String, String, Vec<u8>, i64, bool, String)>(
-        "SELECT id,username,password_hash,encrypted_totp_secret,last_totp_step,is_global_administrator,status FROM tarantula.users WHERE id=$1 FOR UPDATE",
+    let admin = sqlx::query_as::<_, (String, String, String, Vec<u8>, i64, bool, String, bool)>(
+        "SELECT id,username,password_hash,encrypted_totp_secret,last_totp_step,is_global_administrator,status,mfa_enabled FROM tarantula.users WHERE id=$1 FOR UPDATE",
     )
     .bind(&admin_id)
     .fetch_one(&mut *transaction)
@@ -190,6 +190,15 @@ async fn try_recover(
     // The only password check: the row is locked, so status and credentials cannot change under us.
     if admin.6 != "active" || !admin.5 || !verify_password(admin_password, &admin.2) {
         return Err(deny("invalid_credentials", None, ADMIN_UNAVAILABLE));
+    }
+    // DEC-139: the administrator is proved with a TOTP code; an account with the factor off cannot recover another one
+    // (the reason is the closest of the closed list; the operator is told the real one).
+    if !admin.7 {
+        return Err(deny(
+            "invalid_totp",
+            Some(&admin_id),
+            crate::console::ADMIN_MFA_OFF,
+        ));
     }
     let now = std::time::SystemTime::now()
         .duration_since(UNIX_EPOCH)?
@@ -260,9 +269,16 @@ async fn try_recover(
         // Dropping the transaction rolls everything back, including the session revocation.
         return Err("A conta-alvo não pôde ser reativada; nada foi alterado.".into());
     }
-    sqlx::query("INSERT INTO tarantula.audit_events(actor_user_id,action,outcome,correlation_id,details) VALUES ($1,'user.recovered','completed',gen_random_uuid()::text,jsonb_build_object('user_id',$2))")
+    // DEC-139: the recovery provisions a NEW authenticator and turns the factor ON (a stolen password alone must not open
+    // the recovered account); the routine only ever turns it on and returns the previous state, which the audit keeps.
+    let was_on: bool = sqlx::query_scalar("SELECT tarantula.recovery_enable_mfa($1)")
+        .bind(&target.0)
+        .fetch_one(&mut *transaction)
+        .await?;
+    sqlx::query("INSERT INTO tarantula.audit_events(actor_user_id,action,outcome,correlation_id,details) VALUES ($1,'user.recovered','completed',gen_random_uuid()::text,jsonb_build_object('user_id',$2,'target_mfa_enabled_before',$3::boolean,'target_mfa_enabled',true))")
         .bind(&admin_id)
         .bind(&target.0)
+        .bind(was_on)
         .execute(&mut *transaction)
         .await?;
     transaction.commit().await?;

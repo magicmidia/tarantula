@@ -637,6 +637,75 @@ async fn confirming_a_change_always_needs_the_typed_word_and_yes_does_not_waive_
     );
 }
 
+/// DEC-139 (07-T19b): the fresh proof of a sensitive confirmation is what the account's second factor asks for: the code
+/// with it ON, the current password (masked prompt, `current_password`) with it OFF. Never both, never an argument.
+#[tokio::test]
+async fn a_reconfirmation_asks_for_the_password_when_the_second_factor_is_off_and_for_the_code_when_it_is_on()
+ {
+    for (mfa_enabled, label, member, other) in [
+        (false, "Senha atual", "current_password", "totp_code"),
+        (true, "Código TOTP", "totp_code", "current_password"),
+    ] {
+        let dir = support_io::private_dir();
+        let token = token_file(dir.path(), TOKEN);
+        let identity = format!(
+            r#"{{"id":"u1","username":"ana","display_name":"Ana","is_global_administrator":false,"email":null,"revision":1,"last_login_at_unix_seconds":null,"must_change_password":false,"mfa_enabled":{mfa_enabled}}}"#
+        );
+        let fake = Fake::start(move |_| {
+            let identity = identity.clone();
+            Plan::Dynamic(Box::new(move |seen| {
+                if seen.target.ends_with("/auth/me") {
+                    Answer::json(200, &identity).header("etag", "\"1\"")
+                } else {
+                    Answer::json(
+                        200,
+                        r#"{"totp_required":false,"row_version":2,"updated_by":"u1"}"#,
+                    )
+                    .header("etag", "\"2\"")
+                }
+            }))
+        })
+        .await;
+        let body_file = dir.path().join("body.json");
+        std::fs::write(&body_file, r#"{"totp_required":false}"#).unwrap();
+        let body_file = body_file.to_string_lossy().into_owned();
+        let mut io = TestIo::tty(&[], &["uma-senha-ou-codigo-planted"]);
+        let code = cli(
+            &mut io,
+            dir.path(),
+            &[
+                "change-settings",
+                "set",
+                "--if-match",
+                "1",
+                "--data-file",
+                &body_file,
+                "--server",
+                &fake.url(),
+                "--token-file",
+                &token,
+                "-o",
+                ORG,
+            ],
+        )
+        .await;
+        assert_eq!(code, 0, "{}", io.err);
+        assert_eq!(io.prompts, [label], "only the proof that serves is asked");
+        let put = fake
+            .requests()
+            .into_iter()
+            .find(|seen| seen.method == "PUT")
+            .expect("the PUT");
+        let body: Value = serde_json::from_slice(&put.body).unwrap();
+        assert_eq!(body[member], "uma-senha-ou-codigo-planted", "{body}");
+        assert!(body.get(other).is_none(), "{body}");
+        assert!(
+            !io.out.contains("planted") && !io.err.contains("planted"),
+            "the proof is never echoed"
+        );
+    }
+}
+
 #[tokio::test]
 async fn an_issued_secret_is_delivered_once_and_never_on_a_replay() {
     let dir = support_io::private_dir();
@@ -1106,6 +1175,47 @@ async fn an_unknown_outcome_only_says_to_repeat_with_the_key_when_the_command_ha
     let title = error["title"].as_str().unwrap();
     assert!(!title.contains("--idempotency-key"), "{title}");
     assert!(title.contains("consulte o recurso"), "{title}");
+}
+
+/// DEC-139: the code is asked only while the account's second factor is ON; left blank, the login carries no `totp` member
+/// at all (the SERVER decides), and a typed code still goes.
+#[tokio::test]
+async fn a_login_with_the_code_left_blank_sends_no_code_member_and_a_typed_code_is_sent() {
+    let dir = support_io::private_dir();
+    let login_ok = format!(
+        r#"{{"token":"{}","token_type":"Bearer","expires_in":28800,"must_change_password":false}}"#,
+        &TOKEN["tsa_".len()..]
+    );
+    let server = Fake::start(move |_| Plan::Answer(Answer::json(200, &login_ok))).await;
+    for typed in ["", "123456"] {
+        let mut io = TestIo::tty(&[], &["senha-qualquer", typed]);
+        let code = cli(
+            &mut io,
+            dir.path(),
+            &[
+                "login",
+                "--profile",
+                "lab",
+                "--server",
+                &server.url(),
+                "--username",
+                "admin",
+                "--output",
+                "json",
+            ],
+        )
+        .await;
+        assert_eq!(code, 0, "{}", io.err);
+    }
+    let sent: Vec<Value> = server
+        .requests()
+        .iter()
+        .filter(|request| request.target.ends_with("/auth/login"))
+        .map(|request| serde_json::from_slice(&request.body).unwrap())
+        .collect();
+    assert_eq!(sent.len(), 2);
+    assert!(sent[0].get("totp").is_none(), "{}", sent[0]);
+    assert_eq!(sent[1]["totp"], "123456");
 }
 
 #[tokio::test]

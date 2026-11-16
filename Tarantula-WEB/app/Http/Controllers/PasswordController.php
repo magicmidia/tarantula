@@ -35,6 +35,9 @@ class PasswordController extends Controller
             return $this->expired($request);
         }
         $user = $identity->successful() ? $identity->json() : null;
+        if (is_array($user) && is_bool($user['mfa_enabled'] ?? null)) {
+            $request->session()->put('mfa_enabled', $user['mfa_enabled']);
+        }
 
         return Inertia::render('Settings/Security', [
             'user' => $user ?? $request->session()->get('server_user'),
@@ -120,15 +123,21 @@ class PasswordController extends Controller
             // A política de senha (tamanho mínimo etc.) é do SERVER (DEC-034/053); aqui só o limite em bytes e a confirmação.
             'new_password' => [...self::passwordRules(), 'confirmed'],
             'new_password_confirmation' => self::passwordRules(),
-            'totp' => ['required', 'string', 'regex:/^\d{6}$/'],
+            // DEC-139: o código só é exigido (e conferido) pelo SERVER enquanto o segundo fator da conta está ligado.
+            'totp' => ['nullable', 'string', 'regex:/^\d{6}$/'],
         ]);
         if ($validator->fails()) {
             return back()->withErrors($validator->errors());
         }
+        $payload = $validator->safe()->only(['current_password', 'new_password', 'totp']);
+        $withTotp = ($payload['totp'] ?? null) !== null;
+        if (! $withTotp) {
+            unset($payload['totp']);
+        }
 
         try {
             $response = $api->request((string) $request->session()->get('server_token'), slow: true)
-                ->post('/api/v1/auth/password', $validator->safe()->only(['current_password', 'new_password', 'totp']));
+                ->post('/api/v1/auth/password', $payload);
         } catch (\Throwable) {
             return back()->withErrors(['service' => 'Não foi possível confirmar se a senha mudou. Entre novamente; se a autenticação falhar, repita o fluxo.']);
         }
@@ -165,7 +174,74 @@ class PasswordController extends Controller
         $request->session()->regenerateToken();
         Inertia::clearHistory();
 
-        return redirect()->route('login')->with('status', 'Senha alterada. Entre novamente com a nova senha e o TOTP.');
+        return redirect()->route('login')->with('status', $withTotp ? 'Senha alterada. Entre novamente com a nova senha e o TOTP.' : 'Senha alterada. Entre novamente com a nova senha.');
+    }
+
+    /**
+     * DEC-139: desliga o segundo fator da PRÓPRIA conta. O SERVER confere sessão, senha atual e um código novo, encerra as
+     * outras sessões (esta fica) e audita; aqui só se leva o pedido e se traduz a resposta. Nada do que foi digitado volta
+     * à tela.
+     */
+    public function disableMfa(Request $request, ServerApi $api): RedirectResponse
+    {
+        $validator = Validator::make($request->all(), [
+            'current_password' => self::passwordRules(),
+            'totp' => ['required', 'string', 'regex:/^\d{6}$/'],
+        ]);
+        if ($validator->fails()) {
+            return back()->withErrors($validator->errors());
+        }
+
+        return $this->changeMfa($request, $api, '/api/v1/auth/mfa/disable', $validator->validated(), 'Segundo fator desligado. As outras sessões da sua conta foram encerradas; daqui em diante o login pede só a senha.');
+    }
+
+    /** DEC-139: liga de novo com um segredo NOVO (gerado no navegador, mostrado uma vez) provado por um código. */
+    public function enableMfa(Request $request, ServerApi $api): RedirectResponse
+    {
+        $validator = Validator::make($request->all(), [
+            'current_password' => self::passwordRules(),
+            'new_secret_base32' => ['required', 'string', 'regex:/^[A-Z2-7]{32}$/'],
+            'new_totp' => ['required', 'string', 'regex:/^\d{6}$/'],
+        ]);
+        if ($validator->fails()) {
+            return back()->withErrors($validator->errors());
+        }
+
+        return $this->changeMfa($request, $api, '/api/v1/auth/mfa/enable', $validator->validated(), 'Segundo fator ligado com o novo autenticador. As outras sessões da sua conta foram encerradas; o próximo login pede o código.');
+    }
+
+    /** @param  array<string,mixed>  $payload */
+    private function changeMfa(Request $request, ServerApi $api, string $path, array $payload, string $done): RedirectResponse
+    {
+        try {
+            $response = $api->request((string) $request->session()->get('server_token'), slow: true)->post($path, $payload);
+        } catch (\Throwable) {
+            return back()->withErrors(['service' => 'Não foi possível confirmar se o segundo fator mudou. Recarregue a página e confira o estado atual antes de repetir.']);
+        }
+
+        if ($response->unauthorized() && $response->json('code') !== 'factor_rotation_unauthorized') {
+            return $this->expired($request);
+        }
+        if ($response->unauthorized()) {
+            return back()->withErrors(['mfa' => 'A senha ou o código está incorreto.']);
+        }
+        if ($response->status() === 409) {
+            return back()->withErrors(['mfa' => 'O segundo fator já estava nesse estado. Recarregue a página.']);
+        }
+        if ($response->status() === 400) {
+            return back()->withErrors(['mfa' => 'O SERVER recusou os dados: confira a senha atual (no máximo 1024 bytes), o código de 6 dígitos e, ao ligar, a chave Base32 do novo autenticador.']);
+        }
+        if ($response->status() === 429) {
+            return back()->withErrors(['mfa' => 'Muitas tentativas. Aguarde o desbloqueio para tentar novamente.']);
+        }
+        if (! $response->successful()) {
+            return back()->withErrors(['service' => 'Não foi possível confirmar se o segundo fator mudou. Recarregue a página e confira o estado atual antes de repetir.']);
+        }
+
+        // O espelho de sessão acompanha o que o SERVER acabou de fazer (as OUTRAS sessões caíram; esta fica).
+        $request->session()->put('mfa_enabled', str_ends_with($path, '/enable'));
+
+        return redirect()->route('settings.security')->with('success', $done);
     }
 
     public function rotateTotp(Request $request, ServerApi $api): RedirectResponse

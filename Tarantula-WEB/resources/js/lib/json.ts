@@ -40,7 +40,9 @@ export function query(params: Record<string, string | number | null | undefined>
 
 /** Mutação com Idempotency-Key derivada do CONTEÚDO (lib/idempotency.ts): repetir depois de resultado incerto reaproveita a chave e não duplica. */
 export async function mutate<T>(scope: string, method: 'POST' | 'PUT' | 'DELETE', url: string, body: Record<string, unknown> = {}): Promise<Reply<T>> {
-  const key = await idempotencyKey(scope, body);
+  // A senha atual (prova de conta sem segundo fator) nunca entra na impressão digital da chave (DEC-139); o código, como antes, sim.
+  const { current_password: _password, ...content } = body;
+  const key = await idempotencyKey(scope, content);
   const reply = await callJson<T>(method, url, { ...body, idempotency_key: key });
   if (reply.ok) forgetIdempotencyKey(scope);
   return reply;
