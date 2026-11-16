@@ -116,7 +116,7 @@ class VueContractTest extends TestCase
         // W2AssetFormDialog.vue: submit() troca tags por array e custom_fields por objeto (A2); revision vai junto, mesmo na criação.
         // O corpo exato produzido pelo Vue é exercitado em W2VueContractTest; aqui, o formato que o PHP aceita.
         $payload = [
-            'hostname' => 'qa-sw-01.example.net', 'display_name' => 'QA Switch', 'management_ip' => '192.0.2.10',
+            'hostname' => 'qa-sw-01.example.net', 'display_name' => 'QA Switch', 'management_ip' => '192.0.2.10', 'management_port' => '',
             'vendor' => 'Example', 'platform' => '', 'model' => 'S-1', 'serial_number' => '', 'os_version' => '',
             'site_id' => 'site-lab', 'rack' => '', 'tenant' => '', 'asset_role' => '', 'environment' => 'test', 'criticality' => '',
             'status' => 'planned', 'tags' => ['lab', 'qa'], 'custom_fields' => (object) ['sala' => 'A1', 'extra' => (object) []],

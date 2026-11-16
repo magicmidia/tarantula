@@ -413,6 +413,8 @@ impl Kind {
         use Kind::*;
         match (self, field) {
             (SshPassword | TelnetPassword | HttpsBasic, "password") => Presence::Required,
+            // The privilege-elevation secret (Cisco IOS `enable`): optional, only where a CLI login exists.
+            (SshPassword | SshKey | TelnetPassword, "enable_secret") => Presence::Optional,
             (SshKey, "private_key") => Presence::Required,
             (SshKey, "passphrase") => Presence::Optional,
             (SnmpV2c, "community") => Presence::Required,
@@ -463,10 +465,12 @@ struct SecretInput {
     auth_password: Option<Secret>,
     #[serde(skip_serializing_if = "Option::is_none")]
     priv_password: Option<Secret>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    enable_secret: Option<Secret>,
 }
 
 impl SecretInput {
-    fn slots(&self) -> [(&'static str, &'static str, &Option<Secret>); 7] {
+    fn slots(&self) -> [(&'static str, &'static str, &Option<Secret>); 8] {
         [
             ("password", "secret.password", &self.password),
             ("private_key", "secret.private_key", &self.private_key),
@@ -475,6 +479,7 @@ impl SecretInput {
             ("token", "secret.token", &self.token),
             ("auth_password", "secret.auth_password", &self.auth_password),
             ("priv_password", "secret.priv_password", &self.priv_password),
+            ("enable_secret", "secret.enable_secret", &self.enable_secret),
         ]
     }
 
@@ -497,6 +502,14 @@ impl SecretInput {
             found.push(("secret.priv_password", "requires_auth_password"));
         }
         found
+    }
+
+    /// A Git destination has no CLI login to elevate: an `enable_secret` there would be kept and never used.
+    fn git_export_problems(&self) -> Vec<(&'static str, &'static str)> {
+        match &self.enable_secret {
+            Some(_) => vec![("secret.enable_secret", "not_allowed")],
+            None => Vec::new(),
+        }
     }
 
     /// The secret of a notification channel is the HMAC key of a webhook (or the path with a Slack token): at least
@@ -1028,6 +1041,11 @@ async fn create_credential(
             errors.add(field, code);
         }
     }
+    if purpose == "git_export" {
+        for (field, code) in input.secret.git_export_problems() {
+            errors.add(field, code);
+        }
+    }
     errors.finish()?;
     let kind = kind.ok_or_else(Problem::invalid_request)?;
     // After authorization: whoever may not manage credentials gets 403, not a 503 about the key.
@@ -1515,6 +1533,11 @@ async fn replace_secret(
     .map_err(|_| Problem::unavailable())?;
     if purpose.as_deref() == Some("notification") {
         for (field, code) in input.secret.notification_key_problems() {
+            errors.add(field, code);
+        }
+    }
+    if purpose.as_deref() == Some("git_export") {
+        for (field, code) in input.secret.git_export_problems() {
             errors.add(field, code);
         }
     }
@@ -2183,6 +2206,48 @@ mod tests {
             i.priv_password = secret("ijklmnop");
         });
         assert_eq!(verdict(Kind::SnmpV3, &both), vec![]);
+    }
+
+    #[test]
+    fn the_enable_secret_is_optional_only_where_there_is_a_cli_login_and_is_never_logged() {
+        let with_enable = |password: bool| SecretInput {
+            password: secret("x1").filter(|_| password),
+            enable_secret: secret("en4ble"),
+            ..Default::default()
+        };
+        for kind in [Kind::SshPassword, Kind::TelnetPassword] {
+            assert_eq!(verdict(kind, &with_enable(true)), vec![], "{kind:?}");
+        }
+        // An elevation secret on a type with no CLI login is refused, and an empty one is not a secret.
+        assert_eq!(
+            verdict(Kind::HttpsBasic, &with_enable(true)),
+            vec![("secret.enable_secret", "not_allowed")]
+        );
+        assert_eq!(
+            verdict(Kind::SnmpV2c, &with_enable(false)),
+            vec![
+                ("secret.community", "required"),
+                ("secret.enable_secret", "not_allowed")
+            ]
+        );
+        let mut empty = with_enable(true);
+        empty.enable_secret = secret("");
+        assert_eq!(
+            verdict(Kind::SshPassword, &empty),
+            vec![("secret.enable_secret", "required")]
+        );
+        assert_eq!(
+            with_enable(true).git_export_problems(),
+            vec![("secret.enable_secret", "not_allowed")]
+        );
+        assert_eq!(SecretInput::default().git_export_problems(), vec![]);
+        // It is part of what is encrypted, and Debug shows no value.
+        let plaintext = with_enable(true).plaintext().ok().expect("plaintext");
+        assert_eq!(
+            &**plaintext,
+            br#"{"password":"x1","enable_secret":"en4ble"}"#
+        );
+        assert!(!format!("{:?}", with_enable(true)).contains("en4ble"));
     }
 
     #[test]

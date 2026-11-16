@@ -46,6 +46,7 @@ return [
         'name' => 'nome',
         'hostname' => 'hostname',
         'management_ip' => 'IP de gerenciamento',
+        'management_port' => 'porta de gerenciamento',
         'vendor' => 'fabricante',
         'platform' => 'plataforma',
         'model' => 'modelo',

@@ -382,7 +382,7 @@ pub(crate) fn json_body(ctx: &mut Ctx<'_>) -> Result<Option<Value>, CliError> {
     Ok(body)
 }
 
-const SECRET_FIELDS: [&str; 7] = [
+const SECRET_FIELDS: [&str; 8] = [
     "password",
     "private_key",
     "passphrase",
@@ -390,6 +390,7 @@ const SECRET_FIELDS: [&str; 7] = [
     "token",
     "auth_password",
     "priv_password",
+    "enable_secret",
 ];
 
 /// O objeto `secret` de `credentials create`/`set-secret`: `--secret-stdin`, `--secret-file` ou prompt mascarado.

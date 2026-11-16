@@ -494,6 +494,9 @@ pub struct ScheduleAssetRef {
     /// 32 bytes (the approved pin of a REST asset), or empty.
     #[prost(bytes = "vec", tag = "2")]
     pub rest_tls_sha256: ::prost::alloc::vec::Vec<u8>,
+    /// The asset's management port (1..65535) for the collections of this schedule; 0: none, the model's port.
+    #[prost(uint32, tag = "3")]
+    pub management_port: u32,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct ScheduleModel {

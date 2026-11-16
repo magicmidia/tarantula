@@ -266,6 +266,7 @@ mod ceiling_tests {
                             } else {
                                 Vec::new()
                             },
+                            management_port: 65_535,
                         })
                         .collect(),
                 })

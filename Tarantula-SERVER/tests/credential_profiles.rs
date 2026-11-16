@@ -78,6 +78,13 @@ fn password_credential(name: &str, password: &str) -> Value {
     json!({"name": name, "type": "ssh_password", "username": "svc-tarantula", "secret": {"password": password}})
 }
 
+/// The same credential with an `enable_secret` that carries the password's marker (the sweeps look for the marker).
+fn enabled_credential(name: &str, password: &str) -> Value {
+    let mut body = password_credential(name, password);
+    body["secret"]["enable_secret"] = json!(format!("enable-{password}"));
+    body
+}
+
 fn unique(label: &str) -> String {
     format!("{label}-{}", common::random_hex())
 }
@@ -1032,7 +1039,7 @@ async fn the_secret_is_in_no_table_audit_event_idempotency_record_or_error_in_th
     // Every operation that carries a secret, successful or refused, with the marker in it.
     let mut replies = Vec::new();
     let id = s
-        .make(password_credential(
+        .make(enabled_credential(
             &unique("sweep"),
             &format!("create-{SENTINEL}"),
         ))
@@ -1043,7 +1050,7 @@ async fn the_secret_is_in_no_table_audit_event_idempotency_record_or_error_in_th
             "PUT",
             &format!("{uri}/secret"),
             1,
-            json!({"secret": {"password": format!("rotate-{SENTINEL}")}}),
+            json!({"secret": {"password": format!("rotate-{SENTINEL}"), "enable_secret": format!("enable-rotate-{SENTINEL}")}}),
         )
         .await,
     );
@@ -1052,7 +1059,7 @@ async fn the_secret_is_in_no_table_audit_event_idempotency_record_or_error_in_th
             "PUT",
             &format!("{uri}/secret"),
             1,
-            json!({"secret": {"password": format!("stale-{SENTINEL}")}}),
+            json!({"secret": {"password": format!("stale-{SENTINEL}"), "enable_secret": format!("enable-stale-{SENTINEL}")}}),
         )
         .await,
     );
@@ -1069,6 +1076,14 @@ async fn the_secret_is_in_no_table_audit_event_idempotency_record_or_error_in_th
         s.post(
             &s.admin,
             password_credential(&unique("sweep-bad"), &format!("bad\n-{SENTINEL}")),
+        )
+        .await,
+    );
+    // An elevation secret on a type with no CLI login is refused, and not echoed.
+    replies.push(
+        s.post(
+            &s.admin,
+            json!({"name": unique("sweep-https"), "type": "https_basic", "username": "u", "secret": {"password": format!("https-{SENTINEL}"), "enable_secret": format!("enable-https-{SENTINEL}")}}),
         )
         .await,
     );
@@ -1138,7 +1153,7 @@ async fn the_secret_is_in_no_table_audit_event_idempotency_record_or_error_in_th
 async fn audit_records_what_happened_and_never_the_secret_and_member_reads_are_not_audited() {
     let Some(s) = scene().await else { return };
     let id = s
-        .make(password_credential(
+        .make(enabled_credential(
             &unique("audit"),
             &format!("a-{SENTINEL}"),
         ))
@@ -1148,7 +1163,7 @@ async fn audit_records_what_happened_and_never_the_secret_and_member_reads_are_n
         "PUT",
         &format!("{uri}/secret"),
         1,
-        json!({"secret": {"password": format!("b-{SENTINEL}")}}),
+        json!({"secret": {"password": format!("b-{SENTINEL}"), "enable_secret": format!("enable-b-{SENTINEL}")}}),
     )
     .await;
     s.mutate("PATCH", &uri, 2, json!({"description": "d"}))

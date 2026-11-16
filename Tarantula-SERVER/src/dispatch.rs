@@ -33,7 +33,8 @@
 //!   (`TARANTULA_AGENT_CHANGE_RESULT_V1`) closes the change and the job in one transaction and a late one is
 //!   welcome. The generic supervisor leaves these jobs to `changes::advance`.
 //! * **The TLS anchor of a REST asset** is the asset's (`rest_trust`), handed out only while it is
-//!   approved for the address the asset has; the request carries neither anchor nor port.
+//!   approved for the address the asset has; the request carries neither anchor nor port (the port is the asset's
+//!   `management_port`, handed out with the job; 0 = the model's).
 //! * **A clock behind** (`observed_skewed`): the AGENT's instant is trusted only if it is not earlier
 //!   than the moment the SERVER handed the job to the AGENT minus a tolerance; otherwise the report is
 //!   ordered by its arrival and the collection row says so.
@@ -102,8 +103,10 @@ pub struct Assignment {
     pub host: String,
     /// The TLS anchor of the ASSET (`asset_rest_trust`, set by an administrator and bound to the
     /// address above), hex; empty when the asset has none. Never a field of a collection request.
-    /// The port is the model's (or the protocol default), chosen by the AGENT.
     pub rest_tls_sha256: String,
+    /// The management port of the ASSET (`assets.management_port`, set by an administrator or operator in the inventory);
+    /// 0 when it has none: the AGENT then uses the port of the model's transport. Never a field of a request.
+    pub port: u32,
     /// `config.collect` or `facts.collect` (03-T14): what the flow is for, so the AGENT checks the
     /// capability of the flow it was given.
     pub kind: String,
@@ -465,6 +468,29 @@ pub async fn poll_negotiated(
     .fetch_all(&mut *transaction)
     .await
     .map_err(|_| Reply::Unavailable)?;
+    // The management port of the assets of this batch (the inventory's, never the request's): one read, by a routine
+    // that serves only a valid session of this organization. An asset without a port is simply absent.
+    let asset_ids: Vec<&str> = candidates
+        .iter()
+        .chain(&neighbors)
+        .map(|(_, asset_id, ..)| asset_id.as_str())
+        .collect();
+    let ports: std::collections::HashMap<String, i32> = if asset_ids.is_empty() {
+        Default::default()
+    } else {
+        sqlx::query_as::<_, (String, i32)>(
+            "SELECT asset_id,management_port FROM tarantula.dispatch_asset_ports($1,$2,$3,$4)",
+        )
+        .bind(session.agent_id)
+        .bind(session.epoch)
+        .bind(organization_id)
+        .bind(&asset_ids)
+        .fetch_all(&mut *transaction)
+        .await
+        .map_err(|_| Reply::Unavailable)?
+        .into_iter()
+        .collect()
+    };
     let mut offers = Vec::with_capacity(candidates.len() + neighbors.len());
     for (job_id, asset_id, host, _, payload, anchor) in candidates.into_iter().chain(neighbors) {
         if offers.len() >= limit as usize {
@@ -546,6 +572,10 @@ pub async fn poll_negotiated(
         )
         .await
         .map_err(|_| Reply::Unavailable)?;
+        let port = ports
+            .get(&asset_id)
+            .and_then(|port| u32::try_from(*port).ok())
+            .unwrap_or(0);
         offers.push(Assignment {
             job_id,
             asset_id,
@@ -558,6 +588,7 @@ pub async fn poll_negotiated(
             model,
             host,
             rest_tls_sha256,
+            port,
             kind,
             change_id,
             steps,

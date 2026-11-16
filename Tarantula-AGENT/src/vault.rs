@@ -180,8 +180,13 @@ struct WireMaterial {
 /// Campos secretos de cada tipo: `(nome, obrigatorio)`. Espelha as regras do SERVER (03-T9).
 fn secret_fields(kind: &str) -> Option<&'static [(&'static str, bool)]> {
     Some(match kind {
-        "ssh_password" | "telnet_password" | "https_basic" => &[("password", true)],
-        "ssh_key" => &[("private_key", true), ("passphrase", false)],
+        "ssh_password" | "telnet_password" => &[("password", true), ("enable_secret", false)],
+        "https_basic" => &[("password", true)],
+        "ssh_key" => &[
+            ("private_key", true),
+            ("passphrase", false),
+            ("enable_secret", false),
+        ],
         "snmp_v2c" => &[("community", true)],
         "snmp_v3" => &[("auth_password", false), ("priv_password", false)],
         "https_token" => &[("token", true)],
@@ -306,7 +311,7 @@ impl CredentialMaterial {
         Some(Credentials {
             username: material.username.take(),
             password: material.fields.remove("password"),
-            enable_secret: None,
+            enable_secret: material.fields.remove("enable_secret"),
         })
     }
 }
@@ -1022,6 +1027,32 @@ mod tests {
             )
             .is_ok()
         );
+    }
+
+    #[test]
+    fn the_enable_secret_reaches_the_collector_only_from_a_cli_login_credential() {
+        let with_enable = br#"{"v":1,"type":"ssh_password","username":"admin","expires_at":null,"secret":{"password":"pw","enable_secret":"en4ble"}}"#;
+        let material = CredentialMaterial::parse(with_enable).expect("material");
+        assert!(!format!("{material:?}").contains("en4ble"));
+        let credentials = material.into_collector_credentials().expect("ssh kind");
+        assert_eq!(
+            credentials.enable_secret.as_deref().map(String::as_str),
+            Some("en4ble")
+        );
+        assert_eq!(
+            credentials.password.as_deref().map(String::as_str),
+            Some("pw")
+        );
+        // Without it the model still fails closed with `missing_credential`, as before.
+        let plain = br#"{"v":1,"type":"telnet_password","username":null,"expires_at":null,"secret":{"password":"pw"}}"#;
+        let credentials = CredentialMaterial::parse(plain)
+            .expect("material")
+            .into_collector_credentials()
+            .expect("telnet kind");
+        assert!(credentials.enable_secret.is_none());
+        // An HTTP login has no elevation step: the field is refused, not ignored.
+        let https = br#"{"v":1,"type":"https_basic","username":"u","expires_at":null,"secret":{"password":"pw","enable_secret":"e"}}"#;
+        assert!(CredentialMaterial::parse(https).is_err());
     }
 
     #[test]

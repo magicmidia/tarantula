@@ -621,6 +621,8 @@ pub struct Asset {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub management_ip: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub management_port: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vendor: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub platform: Option<String>,
@@ -785,6 +787,12 @@ pub struct AssetInput {
         skip_serializing_if = "Option::is_none",
         with = "double_option"
     )]
+    pub management_port: Option<Option<i64>>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "double_option"
+    )]
     pub vendor: Option<Option<String>>,
     #[serde(
         default,
@@ -875,6 +883,7 @@ open_enum! {
     /// OpenAPI `AssetPatchClearFieldsItem`; a value this client does not know is kept as `Other`.
     AssetPatchClearFieldsItem {
         ManagementIp = "management_ip",
+        ManagementPort = "management_port",
         Vendor = "vendor",
         Platform = "platform",
         Model = "model",
@@ -899,6 +908,8 @@ pub struct AssetPatch {
     pub display_name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub management_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub management_port: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vendor: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1354,6 +1365,8 @@ pub struct CredentialSecretInput {
     pub auth_password: Option<Secret>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub priv_password: Option<Secret>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_secret: Option<Secret>,
 }
 
 /// OpenAPI `CredentialInput`.

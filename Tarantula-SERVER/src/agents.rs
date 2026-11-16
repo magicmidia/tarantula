@@ -1186,8 +1186,8 @@ fn job_assignment(assignment: dispatch::Assignment) -> Option<JobAssignment> {
         model_sha256: assignment.model_sha256,
         model: assignment.model,
         host: assignment.host,
-        // 0: the port of the model's transport (or the protocol default); the AGENT chooses.
-        port: 0,
+        // The asset's management port from the inventory; 0 = the port of the model's transport (or the protocol default).
+        port: assignment.port,
         rest_tls_sha256: assignment.rest_tls_sha256,
         kind: assignment.kind,
         change_id: assignment.change_id,

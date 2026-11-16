@@ -1301,6 +1301,7 @@ async fn collection_schedules_over_their_ceilings_never_reject_the_rest_of_the_p
         assets: vec![tarantula_contracts::agent_session::ScheduleAssetRef {
             asset_id: "asset-1".into(),
             rest_tls_sha256: Vec::new(),
+            ..Default::default()
         }],
         ..CollectionScheduleEntry::default()
     };

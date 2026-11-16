@@ -509,6 +509,7 @@ class AssetController extends Controller
             'hostname' => ['required', 'string', 'max:253'],
             'display_name' => ['nullable', 'string', 'max:120'],
             'management_ip' => ['nullable', 'ip'],
+            'management_port' => ['nullable', 'integer', 'between:1,65535'],
             'vendor' => ['nullable', 'string', 'max:160'],
             'platform' => ['nullable', 'string', 'max:160'],
             'model' => ['nullable', 'string', 'max:160'],
@@ -554,6 +555,8 @@ class AssetController extends Controller
             'hostname' => $input['hostname'],
             'display_name' => $input['display_name'] ?? null,
             'management_ip' => $input['management_ip'] ?? null,
+            // Chega como texto do formulário; o SERVER recebe um inteiro (ou null = porta do modelo).
+            'management_port' => isset($input['management_port']) ? (int) $input['management_port'] : null,
             'vendor' => $input['vendor'] ?? null,
             'platform' => $input['platform'] ?? null,
             'model' => $input['model'] ?? null,
@@ -571,7 +574,7 @@ class AssetController extends Controller
         ];
         if ($update) {
             // `clear_fields` só existe no AssetPatch. Limpar o site é `site_id` (o `site` é só espelho de leitura).
-            $clearable = ['management_ip', 'vendor', 'platform', 'model', 'serial_number', 'os_version', 'site_id', 'rack', 'tenant', 'asset_role', 'environment', 'criticality'];
+            $clearable = ['management_ip', 'management_port', 'vendor', 'platform', 'model', 'serial_number', 'os_version', 'site_id', 'rack', 'tenant', 'asset_role', 'environment', 'criticality'];
             $payload['clear_fields'] = array_values(array_filter($clearable, fn (string $field): bool => array_key_exists($field, $input) && $input[$field] === null));
             // admin.openapi.yaml (AssetPatch): display_name é string, nunca null, e não consta de clear_fields; vazio na edição
             // significa "manter". A tela impede o campo vazio na edição (ver W2AssetFormDialog.vue); aqui, defesa em profundidade.
@@ -660,7 +663,7 @@ class AssetController extends Controller
     private function errorFor(ServerResponse $response, string $operation): array
     {
         if ($response->status() === 400) {
-            $fields = self::serverFieldErrors($response, ['hostname', 'display_name', 'management_ip', 'vendor', 'platform', 'model', 'serial_number',
+            $fields = self::serverFieldErrors($response, ['hostname', 'display_name', 'management_ip', 'management_port', 'vendor', 'platform', 'model', 'serial_number',
                 'os_version', 'site_id', 'rack', 'tenant', 'asset_role', 'environment', 'criticality', 'status', 'tags', 'custom_fields'], 'asset');
             if ($response->json('errors.site_id') === 'unknown_site') {
                 $fields['site_id'] = 'Este site não existe mais nesta organização. Recarregue a página e escolha outro.';

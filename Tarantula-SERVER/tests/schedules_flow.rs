@@ -471,6 +471,7 @@ async fn the_signed_package_carries_the_schedules_the_models_and_the_zones() {
     assert_eq!(entry.model_sha256, s.config_model.to_vec());
     assert_eq!(entry.assets.len(), 1);
     assert_eq!(entry.assets[0].asset_id, asset);
+    assert_eq!(entry.assets[0].management_port, 0, "no port: the model's");
     assert!(entry.authorized_until_unix_seconds > body.issued_at_unix_seconds);
     // The model travels by its bytes, and they are the published ones.
     assert_eq!(body.schedule_models.len(), 1);
@@ -490,6 +491,23 @@ async fn the_signed_package_carries_the_schedules_the_models_and_the_zones() {
     assert_eq!(changed.revision, first.revision + 1);
     let body: OperationPackageBody = decode_body(&changed.package.body).unwrap();
     assert_eq!(body.collection_schedules.len(), 2);
+    // The management port of the asset travels in the package (offline occurrences use it) and is a content change.
+    let mut tx = s.env.owner().await;
+    sqlx::query("UPDATE tarantula.assets SET management_port=2222 WHERE id=$1")
+        .bind(&asset)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let ported = issue(changed.revision).await;
+    assert_eq!(ported.revision, changed.revision + 1);
+    let body: OperationPackageBody = decode_body(&ported.package.body).unwrap();
+    assert!(
+        body.collection_schedules
+            .iter()
+            .flat_map(|entry| &entry.assets)
+            .all(|reference| reference.management_port == 2222)
+    );
     // No schedule, no section: an organization without schedules has the package it always had.
     let quiet = s.env.org("sched-quiet").await;
     let quiet_agent = s.env.agent(&quiet).await;

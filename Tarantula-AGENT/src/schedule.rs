@@ -103,6 +103,8 @@ pub struct AssetRef {
     pub asset_id: String,
     /// O pino TLS aprovado do ativo REST (SHA-256 do certificado), se houver.
     pub rest_pin: Option<[u8; 32]>,
+    /// A porta de gerencia do ativo (1..=65535); 0: nenhuma, vale a do transporte do modelo.
+    pub management_port: u32,
 }
 
 /// Uma agenda do pacote, tipada e validada.
@@ -239,9 +241,14 @@ fn parse_entry(
             32 => Some(asset.rest_tls_sha256.as_slice().try_into().ok()?),
             _ => return None,
         };
+        // Uma porta que nao e porta e pacote malformado (a agenda inteira e descartada), nunca "a do modelo".
+        if asset.management_port > u32::from(u16::MAX) {
+            return None;
+        }
         assets.push(AssetRef {
             asset_id: asset.asset_id.clone(),
             rest_pin,
+            management_port: asset.management_port,
         });
     }
     if state == State::Active && (assets.is_empty() || !models.contains(&model_sha256)) {
@@ -310,6 +317,8 @@ pub struct Resolved {
     pub rest_pin: Option<[u8; 32]>,
     /// O endereco do ativo: o da agenda de status ativa do pacote (a mesma fonte dos jobs).
     pub host: String,
+    /// A porta de gerencia do ativo na agenda (0: a do modelo), a mesma que o SERVER poe no `JobAssignment`.
+    pub port: u32,
 }
 
 /// A definicao ativa de (agenda, revisao) e o ativo, com o modelo e o endereco.
@@ -354,6 +363,7 @@ pub fn resolve(
         authorized_until: def.authorized_until,
         rest_pin: asset.rest_pin,
         host,
+        port: asset.management_port,
     })
 }
 
@@ -838,6 +848,7 @@ mod tests {
             assets: vec![ScheduleAssetRef {
                 asset_id: "asset-1".into(),
                 rest_tls_sha256: Vec::new(),
+                ..Default::default()
             }],
         }
     }
@@ -1247,6 +1258,36 @@ mod tests {
     }
 
     #[test]
+    fn the_assets_management_port_reaches_an_offline_occurrence_and_a_malformed_one_drops_the_entry()
+     {
+        use tarantula_contracts::agent_session::StatusScheduleAssignment;
+        let mut with_port = entry("ported", 1, "active");
+        with_port.assets[0].management_port = 2222;
+        let mut not_a_port = entry("huge", 1, "active");
+        not_a_port.assets[0].management_port = 65_536;
+        let mut package = body(vec![with_port, not_a_port, entry("plain", 1, "active")]);
+        package.status_schedules = vec![StatusScheduleAssignment {
+            asset_id: "asset-1".into(),
+            status: "active".into(),
+            host: "192.0.2.1".into(),
+            ..StatusScheduleAssignment::default()
+        }];
+        assert_eq!(
+            resolve(&package, "ported", 1, "asset-1").map(|r| r.port),
+            Some(2222)
+        );
+        assert_eq!(
+            resolve(&package, "plain", 1, "asset-1").map(|r| r.port),
+            Some(0)
+        );
+        assert!(
+            resolve(&package, "huge", 1, "asset-1").is_none(),
+            "not a port: nothing is run"
+        );
+        assert_eq!(parse(&package).defs.len(), 2);
+    }
+
+    #[test]
     fn resolving_one_occurrence_validates_one_entry_with_the_semantics_of_parse() {
         use tarantula_contracts::agent_session::StatusScheduleAssignment;
         let mut bad_duplicate = entry("dup", 1, "active");
@@ -1306,6 +1347,7 @@ mod tests {
             .map(|index| AssetRef {
                 asset_id: format!("asset-{index}"),
                 rest_pin: None,
+                management_port: 0,
             })
             .collect();
         // A paused schedule needs nothing.
@@ -1314,6 +1356,7 @@ mod tests {
         paused.assets = vec![AssetRef {
             asset_id: "asset-extra".into(),
             rest_pin: None,
+            management_port: 0,
         }];
         package.credentials.push(CredentialReference {
             asset_id: "asset-extra".into(),

@@ -1406,6 +1406,134 @@ async fn the_tls_anchor_belongs_to_the_asset_and_only_an_administrator_sets_it()
 }
 
 #[tokio::test]
+async fn the_agent_is_given_the_management_port_of_the_asset_and_zero_when_it_has_none() {
+    let Some(s) = scene().await else { return };
+    let agent = s.env.agent(&s.org).await;
+    let moved = s.asset(None, &[]).await;
+    let plain = s.asset(None, &[]).await;
+    for asset in [&moved, &plain] {
+        serve_asset(&s.env, &s.org, &agent, asset, &s.admin.id).await;
+    }
+    let mut tx = s.env.owner().await;
+    sqlx::query("UPDATE tarantula.assets SET management_port=2222 WHERE id=$1")
+        .bind(&moved)
+        .execute(&mut *tx)
+        .await
+        .expect("port");
+    tx.commit().await.expect("commit");
+    for asset in [&moved, &plain] {
+        let body = json!({"model_sha256": hex(&s.ssh), "asset_id": asset});
+        assert_eq!(s.post(&s.operator, body).await.0, StatusCode::ACCEPTED);
+    }
+    let offers = s.poll_as(&agent).await;
+    let port_of = |asset: &str| {
+        offers
+            .iter()
+            .find(|offer| offer.asset_id == asset)
+            .map(|offer| offer.port)
+    };
+    assert_eq!(
+        port_of(&moved),
+        Some(2222),
+        "the inventory's port is handed out"
+    );
+    assert_eq!(
+        port_of(&plain),
+        Some(0),
+        "no port: the AGENT uses the model's"
+    );
+}
+
+#[tokio::test]
+async fn the_asset_ports_routine_serves_only_a_live_session_in_its_own_organization() {
+    let Some(s) = scene().await else { return };
+    let other = s.env.org("ports-other").await;
+    let agent = s.env.agent(&s.org).await;
+    let mut tx = s.env.owner().await;
+    let mut ids = Vec::new();
+    for (org, port) in [(&s.org, 2222), (&other, 3333)] {
+        ids.push(
+            sqlx::query_scalar::<_, String>(
+                "INSERT INTO tarantula.assets(organization_id,hostname,display_name,status,management_ip,management_port) VALUES ($1,$2,$2,'active','192.0.2.7',$3) RETURNING id",
+            )
+            .bind(org)
+            .bind(format!("p{}.example.net", common::random_hex()))
+            .bind(port)
+            .fetch_one(&mut *tx)
+            .await
+            .expect("asset"),
+        );
+    }
+    tx.commit().await.expect("commit");
+    // `context` is the organization the transaction works for; `agent`/`organization` what the call asks about.
+    let call = |context: String, agent: Vec<u8>, organization: String| {
+        let (s, ids) = (&s, ids.clone());
+        async move {
+            let mut tx = s.env.db.runtime.begin().await.expect("begin");
+            sqlx::query("SELECT set_config('tarantula.organization_id',$1,true)")
+                .bind(context)
+                .execute(&mut *tx)
+                .await
+                .expect("context");
+            sqlx::query_as::<_, (String, i32)>(
+                "SELECT asset_id,management_port FROM tarantula.dispatch_asset_ports($1,1,$2,$3)",
+            )
+            .bind(agent)
+            .bind(organization)
+            .bind(ids)
+            .fetch_all(&mut *tx)
+            .await
+            .map_err(|error| {
+                error
+                    .as_database_error()
+                    .and_then(|e| e.code())
+                    .map(|c| c.to_string())
+            })
+        }
+    };
+    // The control: a live session reads its own organization's port, and the other organization's asset is absent.
+    assert_eq!(
+        call(s.org.clone(), agent.clone(), s.org.clone()).await,
+        Ok(vec![(ids[0].clone(), 2222)])
+    );
+    // The context is another organization's: PTA20, no row.
+    assert_eq!(
+        call(other.clone(), agent.clone(), s.org.clone()).await,
+        Err(Some("PTA20".to_owned()))
+    );
+    // A revoked binding and a revoked identity are not sessions: PTA01.
+    let unbound = s.env.agent(&s.org).await;
+    let revoked = s.env.agent(&s.org).await;
+    let mut tx = s.env.owner().await;
+    sqlx::query("UPDATE tarantula.agent_organization_bindings SET status='revoked',revoked_at=clock_timestamp() WHERE agent_instance_id=$1")
+        .bind(&unbound)
+        .execute(&mut *tx)
+        .await
+        .expect("revoke binding");
+    sqlx::query("UPDATE tarantula.agent_identities SET status='revoked',revoked_at=clock_timestamp() WHERE agent_instance_id=$1")
+        .bind(&revoked)
+        .execute(&mut *tx)
+        .await
+        .expect("revoke identity");
+    tx.commit().await.expect("commit");
+    for gone in [unbound, revoked] {
+        assert_eq!(
+            call(s.org.clone(), gone, s.org.clone()).await,
+            Err(Some("PTA01".to_owned()))
+        );
+    }
+    // Only `tarantula_runtime` may run it: no PUBLIC grant, so any other role gets 42501 (the test role cannot
+    // create a role to try it, so the ACL is read).
+    let (runtime_may, public_may): (bool, bool) = sqlx::query_as(
+        "SELECT has_function_privilege('tarantula_runtime', f, 'EXECUTE'), EXISTS (SELECT 1 FROM pg_proc p, aclexplode(p.proacl) a WHERE p.oid = f AND a.grantee = 0) FROM (SELECT 'tarantula.dispatch_asset_ports(bytea,bigint,text,text[])'::regprocedure AS f) q",
+    )
+    .fetch_one(&s.env.db.migration)
+    .await
+    .expect("acl");
+    assert!(runtime_may && !public_may);
+}
+
+#[tokio::test]
 async fn the_credential_goes_only_where_an_administrator_approved_and_a_new_address_revokes_it() {
     let Some(s) = scene().await else { return };
     let agent = s.env.agent(&s.org).await;
