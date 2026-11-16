@@ -1391,10 +1391,12 @@ enum Refusal {
 
 /// The port a job connects to: the asset's management port when the SERVER sent one (1..=65535), else the model's.
 /// A value that is not a port is a malformed assignment: `None`, so the job fails closed instead of quietly
-/// connecting somewhere else.
-fn management_port(assigned: u32, default_port: u16) -> Option<u16> {
+/// connecting somewhere else. SNMP (UDP) never takes it: the port is that of the management service (SSH, Telnet,
+/// HTTPS), so the model's stays.
+fn management_port(transport: TransportKind, assigned: u32, default_port: u16) -> Option<u16> {
     match assigned {
         0 => Some(default_port),
+        _ if transport == TransportKind::Snmp => Some(default_port),
         port => u16::try_from(port).ok(),
     }
 }
@@ -2773,7 +2775,7 @@ impl JobSync {
                 TransportKind::Snmp => 161,
                 _ => 443,
             });
-        let Some(port) = management_port(assignment.port, default_port) else {
+        let Some(port) = management_port(transport, assignment.port, default_port) else {
             return Ok(Err(Refusal::Fail("invalid_target".to_owned())));
         };
         let rest_pin = (!assignment.rest_tls_sha256.is_empty())
@@ -3032,11 +3034,24 @@ mod tests {
 
     #[test]
     fn the_assets_management_port_wins_and_a_malformed_one_is_refused_not_replaced() {
-        assert_eq!(management_port(0, 22), Some(22), "no port: the model's");
-        assert_eq!(management_port(2222, 22), Some(2222));
-        assert_eq!(management_port(65_535, 22), Some(65_535));
-        assert_eq!(management_port(65_536, 22), None);
-        assert_eq!(management_port(u32::MAX, 22), None);
+        assert_eq!(
+            management_port(TransportKind::Ssh, 0, 22),
+            Some(22),
+            "no port: the model's"
+        );
+        assert_eq!(management_port(TransportKind::Ssh, 2222, 22), Some(2222));
+        assert_eq!(
+            management_port(TransportKind::Rest, 65_535, 22),
+            Some(65_535)
+        );
+        assert_eq!(management_port(TransportKind::Ssh, 65_536, 22), None);
+        assert_eq!(management_port(TransportKind::Telnet, u32::MAX, 22), None);
+        // SNMP keeps the model's port even when the asset has a management port (and a malformed one is not read).
+        assert_eq!(management_port(TransportKind::Snmp, 2222, 161), Some(161));
+        assert_eq!(
+            management_port(TransportKind::Snmp, u32::MAX, 161),
+            Some(161)
+        );
     }
 
     #[test]

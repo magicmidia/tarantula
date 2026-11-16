@@ -22,7 +22,16 @@ Duas lacunas do ambiente local `full`: o ativo não tinha porta de gerência (o 
 
 ### Compatibilidade
 
-SERVER e AGENT saem juntos. AGENT antigo + SERVER novo: ignora o campo 3 do pacote (usa a porta do modelo) e **recusa** (`not_allowed`, falha fechada) uma credencial com `enable_secret`; `JobAssignment.port` já existia no protocolo. SERVER antigo + AGENT novo: porta 0 e sem `enable_secret`, como antes.
+SERVER e AGENT saem juntos. `JobAssignment.port` já existia no protocolo e o AGENT antigo já o lia, então com SERVER novo o AGENT antigo **já usa** a porta do ativo nos trabalhos despachados (coleta manual, mudança); só a agenda offline (campo 3 do pacote, ignorado por ele) continua na porta do modelo. O AGENT antigo **recusa** (falha fechada, `missing_credential`/credencial ilegível) uma credencial com `enable_secret`, que ele não conhece. SERVER antigo + AGENT novo: porta 0 e sem `enable_secret`, como antes.
+
+### Revisão do Sênior (aplicada)
+
+- M1: SNMP (UDP) nunca usa a porta de gerência; `management_port(transporte, …)` mantém a do modelo. Teste em `jobs::tests`.
+- M2: mudar `management_port` desliga o interruptor Telnet do ativo como a troca de IP (gatilho `assets_terminal_telnet_off` refeito na própria 0580: `UPDATE OF management_ip, management_port` com `WHEN` em IP OU porta). Teste `terminal::changing_the_management_port_turns_telnet_off…` (controles: outro campo e a mesma porta não desligam).
+- B1: `collections_api::the_asset_ports_routine_serves_only_a_live_session_in_its_own_organization` (controle positivo; contexto de outra organização `PTA20`; vínculo e identidade revogados `PTA01`; ativo de outra organização ausente; papel sem grant `42501`).
+- B2: o `enable_secret` é plantado nas varreduras de segredo: `credential_profiles` (varredura de tabelas/respostas e a de auditoria) e `jobs_e2e::no_secret_reaches_the_log_the_local_table_or_the_server_rows`.
+- B6: `enable_secret` com finalidade `git_export` responde `secret.enable_secret = not_allowed` (criação e troca do segredo).
+- B3/B4: ver Dívidas.
 
 ### Provado / não provado
 
@@ -31,6 +40,6 @@ SERVER e AGENT saem juntos. AGENT antigo + SERVER novo: ignora o campo 3 do paco
 
 ### Dívidas
 
-- Um `enable_secret` em credencial `git_export` do tipo `ssh_key` é aceito e ignorado (a finalidade não restringe os membros do segredo).
-- Uma porta só por ativo: se o mesmo equipamento precisar de SSH em uma porta e HTTPS em outra, é preciso um campo por transporte (decisão de produto).
+- Uma porta só por ativo, para o SSH, Telnet ou HTTPS do fluxo executado (SNMP não a usa): se o mesmo equipamento precisar de SSH em uma porta e HTTPS em outra, é preciso um campo por transporte (decisão de produto). (B3)
+- A confiança TLS de um ativo REST é por certificado e IP; mudar só a porta não a revoga. A importação CSV não traz a coluna e preserva a porta existente. (B4)
 - `tools/dev_full.py` ainda usa as variantes `lab.*` do modelo; ver o relatório da trilha para o que trocar.

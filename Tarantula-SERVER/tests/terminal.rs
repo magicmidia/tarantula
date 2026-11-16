@@ -486,6 +486,44 @@ async fn changing_the_management_address_turns_telnet_off_for_the_asset() {
     assert_eq!(audits[0].1["reason"], "management_address_changed");
 }
 
+#[tokio::test]
+async fn changing_the_management_port_turns_telnet_off_for_the_asset_and_another_field_does_not() {
+    let Some(s) = Scene::new().await else { return };
+    let mut tx = s.env.owner().await;
+    sqlx::query("INSERT INTO tarantula.asset_transport_policy(organization_id,asset_id,telnet_enabled) VALUES ($1,$2,true)")
+        .bind(&s.org).bind(&s.asset).execute(&mut *tx).await.unwrap();
+    tx.commit().await.unwrap();
+    let telnet_on = || {
+        s.count("SELECT count(*) FROM tarantula.asset_transport_policy WHERE organization_id=$1 AND asset_id=$2 AND telnet_enabled", &[&s.org, &s.asset])
+    };
+    for (statement, expected) in [
+        // Controls: another field, and the same port written again, leave it on.
+        (
+            "UPDATE tarantula.assets SET display_name='renamed' WHERE organization_id=$1 AND id=$2",
+            1,
+        ),
+        (
+            "UPDATE tarantula.assets SET management_port=NULL WHERE organization_id=$1 AND id=$2",
+            1,
+        ),
+        // A new port sends the credential to another service.
+        (
+            "UPDATE tarantula.assets SET management_port=2222 WHERE organization_id=$1 AND id=$2",
+            0,
+        ),
+    ] {
+        let mut tx = s.env.owner().await;
+        sqlx::query(statement)
+            .bind(&s.org)
+            .bind(&s.asset)
+            .execute(&mut *tx)
+            .await
+            .unwrap();
+        tx.commit().await.unwrap();
+        assert_eq!(telnet_on().await, expected, "{statement}");
+    }
+}
+
 // ---------------------------------------------------------------------------------------------
 // O ticket
 // ---------------------------------------------------------------------------------------------

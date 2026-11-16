@@ -76,7 +76,7 @@ async function submit() {
           <input v-else :id="`asset-${key}`" v-model="form[key]" class="ui-input" :class="{ mono: MONO_FIELDS.includes(key) }" :required="required || (editing && key === 'display_name')" :maxlength="key === 'hostname' ? 253 : key === 'management_port' ? 5 : 160" :inputmode="key === 'management_port' ? 'numeric' : undefined" :autofocus="key === 'hostname'" :aria-invalid="Boolean(errors[key])" :aria-describedby="errors[key] ? `asset-${key}-error` : undefined">
           <p v-if="key === 'site_id' && options.length === 0" id="asset-site_id-hint" class="field-hint">Nenhum site cadastrado. <Link :href="sitesHref">Crie um site em Configurações → Sites</Link> para classificar o dispositivo.</p>
           <p v-else-if="key === 'site_id'" id="asset-site_id-hint" class="field-hint">{{ editing ? 'Alterar o site de um dispositivo já cadastrado exige administrador da organização.' : 'Sites cadastrados nesta organização.' }}{{ sitesTruncated ? ' A lista está incompleta: há mais sites do que a tela carrega.' : '' }}</p>
-          <p v-if="key === 'management_port'" class="field-hint">Opcional (1 a 65535). Vazio usa a porta padrão do protocolo do modelo (SSH 22, Telnet 23, HTTPS 443).</p>
+          <p v-if="key === 'management_port'" class="field-hint">Opcional (1 a 65535). Vazio usa a porta padrão do protocolo do modelo (SSH 22, Telnet 23, HTTPS 443). Vale para uma só porta de SSH, Telnet ou HTTPS; trocar desliga o Telnet do dispositivo.</p>
           <p v-if="editing && key === 'display_name'" class="field-hint">O SERVER não permite limpar o nome de exibição; para trocá-lo, escreva o novo nome.</p>
           <FieldError :id="`asset-${key}-error`" :message="errors[key]" />
         </div>

@@ -74,6 +74,8 @@ const SEED: u8 = 0x51;
 const CREDENTIAL_KEY: [u8; 32] = [0x43; 32];
 /// A password the tests look for in every row, log and artifact it must never reach.
 const SECRET: &str = "W1-S3cr3t-Marker-Zk9f2";
+/// The enable secret planted in the credential of the Telnet asset: it must follow the password into no log, report or row.
+const ENABLE_MARKER: &str = "W1-Enable-Marker-Qx7d4";
 
 fn now() -> i64 {
     SystemTime::now()
@@ -804,7 +806,8 @@ async fn nothing_leaks_the_secret(world: &World) {
     .await
     .unwrap();
     assert!(
-        rows.iter().all(|row| !row.contains(SECRET)),
+        rows.iter()
+            .all(|row| !row.contains(SECRET) && !row.contains(ENABLE_MARKER)),
         "the secret reached a row of the SERVER"
     );
 }
@@ -974,7 +977,7 @@ async fn telnet_asset(world: &World, organization: &str, port: u16) -> (String, 
         &asset,
         "telnet_password",
         Some("admin"),
-        &format!(r#"{{"password":"{SECRET}"}}"#),
+        &format!(r#"{{"password":"{SECRET}","enable_secret":"{ENABLE_MARKER}"}}"#),
     )
     .await;
     (asset, model)
@@ -2061,7 +2064,7 @@ async fn no_secret_reaches_the_log_the_local_table_or_the_server_rows() {
     assert_eq!(local.outcome.as_deref(), Some("completed"));
     let report = String::from_utf8_lossy(local.report.as_deref().unwrap()).to_string();
     assert!(
-        !report.contains(SECRET),
+        !report.contains(SECRET) && !report.contains(ENABLE_MARKER),
         "the report carries hashes and facts, never the password"
     );
     // The content of the artifacts, too. The raw copy is the device's own text (this device prints
@@ -2079,7 +2082,7 @@ async fn no_secret_reaches_the_log_the_local_table_or_the_server_rows() {
         // The device prints the password in its configuration: none of the three copies keeps it (the
         // AGENT masks the credential it used), and the sanitized one is a real configuration.
         assert!(
-            !text.contains(SECRET),
+            !text.contains(SECRET) && !text.contains(ENABLE_MARKER),
             "{} copy hides the password",
             stored.representation.as_str()
         );
@@ -2093,7 +2096,7 @@ async fn no_secret_reaches_the_log_the_local_table_or_the_server_rows() {
     let log = String::from_utf8_lossy(&buffer.lock().unwrap()).to_string();
     assert!(log.contains("job_reported"), "{log}");
     assert!(
-        !log.contains(SECRET),
+        !log.contains(SECRET) && !log.contains(ENABLE_MARKER),
         "the log of the AGENT never shows a credential"
     );
     nothing_leaks_the_secret(&world).await;

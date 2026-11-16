@@ -127,3 +127,11 @@ LANGUAGE sql STABLE SET search_path = pg_catalog, tarantula AS $$
     FROM latest JOIN eligible ON eligible.eligible_schedule_id = latest.schedule_id
 $$;
 REVOKE ALL ON FUNCTION tarantula.collection_schedule_entries(bytea, text) FROM PUBLIC, tarantula_runtime;
+
+-- Mudar a porta de gerência também leva a credencial a outro destino: o interruptor Telnet do ativo (0451) desliga como na
+-- troca de endereço. Só o gatilho é refeito (mesma função); passa a olhar IP OU porta.
+DROP TRIGGER assets_terminal_telnet_off ON tarantula.assets;
+CREATE TRIGGER assets_terminal_telnet_off AFTER UPDATE OF management_ip, management_port ON tarantula.assets
+    FOR EACH ROW WHEN (NEW.management_ip IS DISTINCT FROM OLD.management_ip
+                       OR NEW.management_port IS DISTINCT FROM OLD.management_port)
+    EXECUTE FUNCTION tarantula.assets_terminal_telnet_off();

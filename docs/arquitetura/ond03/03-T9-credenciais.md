@@ -18,6 +18,8 @@ Escopo: perfis de credencial por organização e vínculo ativo↔credencial no 
 | `https_token` | ausente | `token` (até 4 KiB) |
 | `https_basic` | obrigatório | `password` |
 
+`enable_secret` (07-T20) é só para credencial de dispositivo: com finalidade `git_export` (ou qualquer tipo sem login em CLI) é recusado com `not_allowed`. Uma versão antiga do AGENT não o conhece e recusa a credencial que o traz.
+
 Metadados visíveis: `id`, `name` (único por organização sem caixa, entre os perfis não excluídos), `type` (imutável), `description`,
 `username`, `expires_at_unix_seconds` (opcional; primeiro segundo sem validade), `state` (`active`/`expired`, calculado), `revision`
 (ETag, move a cada mudança, inclusive do segredo), `secret_revision` (move na troca do segredo e, desde a 0457/FIA4, na troca do usuário, que também é material entregue ao AGENT). Protocolos SNMPv3 (SHA/AES) e outros

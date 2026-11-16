@@ -504,6 +504,14 @@ impl SecretInput {
         found
     }
 
+    /// A Git destination has no CLI login to elevate: an `enable_secret` there would be kept and never used.
+    fn git_export_problems(&self) -> Vec<(&'static str, &'static str)> {
+        match &self.enable_secret {
+            Some(_) => vec![("secret.enable_secret", "not_allowed")],
+            None => Vec::new(),
+        }
+    }
+
     /// The secret of a notification channel is the HMAC key of a webhook (or the path with a Slack token): at least
     /// [`NOTIFICATION_KEY_MIN`] bytes, so a short guessable key never signs anything (04-T9 review).
     fn notification_key_problems(&self) -> Vec<(&'static str, &'static str)> {
@@ -1033,6 +1041,11 @@ async fn create_credential(
             errors.add(field, code);
         }
     }
+    if purpose == "git_export" {
+        for (field, code) in input.secret.git_export_problems() {
+            errors.add(field, code);
+        }
+    }
     errors.finish()?;
     let kind = kind.ok_or_else(Problem::invalid_request)?;
     // After authorization: whoever may not manage credentials gets 403, not a 503 about the key.
@@ -1520,6 +1533,11 @@ async fn replace_secret(
     .map_err(|_| Problem::unavailable())?;
     if purpose.as_deref() == Some("notification") {
         for (field, code) in input.secret.notification_key_problems() {
+            errors.add(field, code);
+        }
+    }
+    if purpose.as_deref() == Some("git_export") {
+        for (field, code) in input.secret.git_export_problems() {
             errors.add(field, code);
         }
     }
@@ -2218,6 +2236,11 @@ mod tests {
             verdict(Kind::SshPassword, &empty),
             vec![("secret.enable_secret", "required")]
         );
+        assert_eq!(
+            with_enable(true).git_export_problems(),
+            vec![("secret.enable_secret", "not_allowed")]
+        );
+        assert_eq!(SecretInput::default().git_export_problems(), vec![]);
         // It is part of what is encrypted, and Debug shows no value.
         let plaintext = with_enable(true).plaintext().ok().expect("plaintext");
         assert_eq!(
