@@ -1,4 +1,4 @@
-> Parte do CONTRATO-OND-07. Um arquivo por tarefa. **Implementado (trilha MFA, 16/11/2026). Revisão do Sênior: ainda não feita** (obrigatória: autenticação/sessão, migração/RLS, isolamento, contrato; ver "Para a revisão do Sênior" ao fim). **Decisão do usuário (dono do produto), não do desenvolvimento**: muda DEC-047/051/053/054/076 e a política de login (o TOTP era obrigatório); o texto proposto da DEC-139 está em "Decisão" e é o Gerente quem o grava.
+> Parte do CONTRATO-OND-07. Um arquivo por tarefa. **Implementado (trilha MFA, 16/11/2026). Revisão do Sênior: feita (aprovado com ressalvas, aplicadas)** (obrigatória: autenticação/sessão, migração/RLS, isolamento, contrato; ver "Para a revisão do Sênior" ao fim). **Decisão do usuário (dono do produto), não do desenvolvimento**: muda DEC-047/051/053/054/076 e a política de login (o TOTP era obrigatório); o texto proposto da DEC-139 está em "Decisão" e gravado em DEC-139.
 
 ## Segundo fator (TOTP) opcional por conta (07-T19)
 
