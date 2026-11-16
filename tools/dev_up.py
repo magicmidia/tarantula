@@ -5,6 +5,7 @@
     python -X utf8 tools/dev_up.py status | logs [server|web|pg|nats] [-n N] | totp | smoke
     python -X utf8 tools/dev_up.py shots [--out P]    login real no navegador + PNG de todas as telas e abas + relatorio.md (ver DEV-LOCAL.md)
     python -X utf8 tools/dev_up.py lab                personas de simulador + organização/ativos de teste, SEM AGENT (opcional; ver DEV-LOCAL.md)
+    python -X utf8 tools/dev_up.py agent2 [--rebuild] AGENT Linux em contêiner na rede dos simuladores + descoberta/portas/terminal (o `full` o chama)
     python -X utf8 tools/dev_up.py down [--purge]     para tudo; --purge apaga também os dados (banco, segredos, logs)
 
 Tudo só em 127.0.0.1, com dados de TESTE. PostgreSQL 18 e NATS JetStream em Podman (prefixo `tarantula_dev_`, imagens já
@@ -56,7 +57,7 @@ DEFAULT_PORTS = {"pg": 17432, "nats": 17422, "server": 17080, "web": 17100, "php
 ADMIN_LOGIN, ADMIN_NAME = "dev.admin", "Administrador Dev (teste)"
 SMOKE_PAGES = ["/", "/organizations", "/users", "/settings/general", "/activity"]
 EXES = {"server": "tarantula-server.exe", "web": "php.exe", "nts": "tarantula-lab-nts.exe", "agent": "tarantula-agent.exe",
-        "proxy": Path(sys.executable).name.lower()}
+        "proxy": Path(sys.executable).name.lower(), "fwd": Path(sys.executable).name.lower()}
 # Tudo o que este script cria em .local/dev (o `down --purge` apaga só isto).
 OWNED = ["estado.json", "segredos.json", "credenciais.txt", "recovery-material.txt", "pg.env.tmp", "web.sqlite", "blocklist", "bin", "logs", "run",
          "tls", "pki", "pki-root", "artifacts", "git-export", "agent", "nts-src", "models"]  # os quatro últimos grupos: `full`
@@ -111,7 +112,8 @@ def load_segredos() -> dict | None:
 
 
 def register_secrets(seg: dict) -> None:
-    flat = list(seg["pg"].values()) + list(seg["keys"].values()) + [seg["app_key"], seg["admin"]["password"], seg["admin"]["totp_base32"], seg.get("pki_root_password")]
+    flat = list(seg["pg"].values()) + list(seg["keys"].values()) + [seg["app_key"], seg["admin"]["password"], seg["admin"]["totp_base32"], seg.get("pki_root_password"),
+                                                                       seg.get("agent2_master_key")]
     for user in seg.get("lab_users", {}).values():  # usuários de teste do `full`
         flat += [user["password"], user["totp_base32"]]
     _secret_values[:] = [v for v in flat if isinstance(v, str) and len(v) >= 8]
@@ -613,6 +615,10 @@ def cmd_status(_args) -> int:
         for label, name, port in (("AGENT", "agent", ports.get("agent")), ("NTS lab", "nts", ports.get("nts_ke"))):
             pid = pid_alive(name)
             rows.append((label, f"{LOOPBACK}:{port}", f"pid {pid}" if pid else "parado", pid is not None))
+        if estado.get("agent2", {}).get("enrolled"):  # AGENT 2: contêiner Linux na rede dos simuladores + encaminhador do canal
+            import dev_full
+            state, pid = container_state(dev_full.A2_NAME), pid_alive("fwd")
+            rows.append(("AGENT 2", dev_full.A2_NAME, f"contêiner {state or 'ausente'}; encaminhador {'pid ' + str(pid) if pid else 'parado'}", state == "running" and pid is not None))
     if estado.get("lab"):
         sims = podman("ps", "--filter", "name=^tarantula-sim-", "--format", "{{.Names}}", check=False).stdout.split()
         rows.append(("Personas lab", "127.0.0.1:16xxx", f"{len(sims)} contêiner(es) tarantula-sim-*", len(sims) > 0))
@@ -716,8 +722,9 @@ def cmd_smoke(_args) -> int:
 
 
 def cmd_logs(args) -> int:
-    if args.what in ("pg", "nats"):
-        out = podman("logs", "--tail", str(args.n), PG_C if args.what == "pg" else NATS_C, check=False)
+    if args.what in ("pg", "nats", "agent2"):
+        import dev_full
+        out = podman("logs", "--tail", str(args.n), {"pg": PG_C, "nats": NATS_C, "agent2": dev_full.A2_NAME}[args.what], check=False)
         say(out.stdout + out.stderr)
         return 0
     load_segredos()
@@ -733,15 +740,16 @@ def cmd_down(args) -> int:
     estado = load_estado()
     if estado.get("lab", {}).get("sim_started_by_us") and LAB_SIM.exists() and PODMAN:
         say("personas do laboratório: " + (run([sys.executable, "-X", "utf8", "-B", str(LAB_SIM), "down"], check=False, timeout=300).stdout.strip().splitlines() or ["parado"])[-1])
-    for name in ("agent", "nts", "proxy", "web", "server"):
+    for name in ("fwd", "agent", "nts", "proxy", "web", "server"):
         say(f"{name}: {'parado' if stop_proc(name) else 'já estava parado'}")
     if PODMAN and podman("info", check=False, timeout=60).returncode == 0:
-        for c in (PG_C, NATS_C):
+        import dev_full
+        for c in (dev_full.A2_NAME, PG_C, NATS_C):
             if container_state(c) is not None:
                 podman("rm", "-f", "-t", "5", c) if args.purge else podman("stop", "-t", "10", c, check=False)
                 say(f"{c}: {'removido' if args.purge else 'parado (dados mantidos)'}")
         if args.purge:
-            for volume in (PG_VOL, NATS_VOL):
+            for volume in (PG_VOL, NATS_VOL, dev_full.A2_VOL, dev_full.A2_TARGET_VOL):
                 podman("volume", "rm", "-f", volume, check=False)
     elif args.purge:
         raise DevError("Podman indisponível: não apaguei nada (dados e segredos continuam consistentes entre si)")
@@ -828,6 +836,11 @@ def cmd_shots(args) -> int:
     return dev_shots.run(sys.modules[__name__], args)
 
 
+def cmd_agent2(args) -> int:
+    import dev_full
+    return dev_full.agent2_command(sys.modules[__name__], args)
+
+
 def cmd_full(args) -> int:
     import dev_full
     return dev_full.run(sys.modules[__name__], args)
@@ -854,7 +867,7 @@ def main(argv: list[str] | None = None) -> int:
     up.add_argument("--rebuild", action="store_true", help="para SERVER/WEB (e o AGENT do `full`), recompila, migra e sobe de novo")
     sub.add_parser("status")
     logs = sub.add_parser("logs")
-    logs.add_argument("what", nargs="?", default="server", choices=["server", "web", "pg", "nats", "agent", "nts", "proxy"])
+    logs.add_argument("what", nargs="?", default="server", choices=["server", "web", "pg", "nats", "agent", "nts", "proxy", "fwd", "agent2"])
     logs.add_argument("-n", type=int, default=50)
     totp = sub.add_parser("totp")
     totp.add_argument("--user", default="", help="login de um usuário de teste do `full` (padrão: o administrador)")
@@ -865,6 +878,8 @@ def main(argv: list[str] | None = None) -> int:
     shots.add_argument("--out", default=str(ROOT / ".shots"), help="pasta de saída (padrão: .shots/ na raiz do repositório; ignorada pelo Git)")
     shots.add_argument("--terminal-only", action="store_true", help="só o ensaio do terminal remoto")
     sub.add_parser("lab")
+    agent2 = sub.add_parser("agent2", help="AGENT Linux em contêiner na rede das personas: ativos, descoberta, portas e terminal (ver DEV-LOCAL.md)")
+    agent2.add_argument("--rebuild", action="store_true", help="recompila o AGENT Linux mesmo que o código não tenha mudado")
     full = sub.add_parser("full", help="tudo funcionando e populado: canal de AGENTs, AGENT, personas e dados reais (ver DEV-LOCAL.md)")
     full.add_argument("--only", default="", help="só estas etapas, separadas por vírgula (para depurar)")
     down = sub.add_parser("down")
@@ -872,7 +887,7 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("selftest")
     args = parser.parse_args(argv)
     handlers = {"up": cmd_up, "status": cmd_status, "logs": cmd_logs, "totp": cmd_totp, "mfa": cmd_mfa, "smoke": cmd_smoke, "shots": cmd_shots, "lab": cmd_lab,
-                "full": cmd_full, "down": cmd_down, "selftest": cmd_selftest}
+                "full": cmd_full, "agent2": cmd_agent2, "down": cmd_down, "selftest": cmd_selftest}
     try:
         return handlers[args.command](args)
     except DevError as error:

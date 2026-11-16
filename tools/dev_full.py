@@ -32,6 +32,10 @@ SSH_ASSETS = [
     ("sim-lab-write", "ssh-lab-write", "lab.write-ios.ssh", "Laboratório", "persona de escrita", "acesso", 16240),
     ("sim-lab-pty", "ssh-lab-pty", "cisco.ios", "Laboratório", "persona com PTY (terminal)", "acesso", 16238),  # só status e terminal (ver `ensure_terminal`)
 ]
+A2_NAME, A2_VOL, A2_TARGET_VOL = "tarantula_dev_agent2", "tarantula_dev_agent2", "tarantula_dev_target"
+A2_IMAGE = "docker.io/library/debian:bookworm-slim"  # a mesma base do AGENT Linux do laboratório E2E; os binários entram por volume (sem imagem nova)
+SIM_NET = "tarantula-sim-net"
+A2_NTS_KE, A2_NTS_NTP = 4460, 12300  # dentro do contêiner (a rede dele é só dele)
 FINAL_JOB = ("completed", "failed", "stopped", "cancelled", "expired", "rejected")
 
 
@@ -238,6 +242,7 @@ def resume(U, estado: dict, seg: dict, rebuild: bool = False) -> None:
     if ag.get("enrolled") and cfg.exists() and not U.pid_alive("agent"):
         U.say("iniciando o AGENT (nativo do Windows)")
         U.spawn("agent", [str(U.DEV / "bin" / "tarantula-agent.exe"), "run", "--config", str(cfg.resolve())], agent_env(U), U.DEV)
+    resume_agent2(U, estado)
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -405,6 +410,371 @@ def ensure_agent(U, estado: dict, seg: dict, api: Api, adm: str, org: str) -> No
 
 
 # ----------------------------------------------------------------------------------------------------------------
+# AGENT 2: AGENT Linux em contêiner DENTRO da rede dos simuladores (`tarantula-sim-net`)
+#
+# Por que existe: o AGENT nativo do Windows só alcança as personas pelo loopback (portas 16xxx publicadas), e a política de produção
+# (`TargetPolicy::production()`, `range_denied` da descoberta) recusa loopback e portas diferentes de 22 no terminal. Em vez de enfraquecer
+# essas regras, este AGENT roda como contêiner nas redes `podman` (para falar com o SERVER do anfitrião) e `tarantula-sim-net` (onde as
+# personas têm IP privado e SSH na porta 22). Reaproveita a ideia de `tools/e2e-lab` (AGENT Linux + inscrição com grant), sem pod nem imagem nova:
+# os binários e o estado ficam num volume sobre a imagem `debian:bookworm-slim` que já existe. Só prefixo `tarantula_dev_`.
+# ----------------------------------------------------------------------------------------------------------------
+def lab_path(U) -> None:
+    path = str(U.ROOT / "tools" / "e2e-lab")
+    if path not in sys.path:
+        sys.path.insert(0, path)
+
+
+def a2_sources_mtime(U) -> float:
+    newest = max((U.ROOT / name).stat().st_mtime for name in ("Cargo.toml", "Cargo.lock"))
+    for base in (U.ROOT / "Tarantula-AGENT", U.ROOT / "Tarantula-SERVER" / "crates"):
+        for current, dirs, files in os.walk(base):
+            dirs[:] = [d for d in dirs if d not in ("target", "node_modules")]
+            for name in files:
+                if name.endswith((".rs", ".toml", ".proto")):
+                    newest = max(newest, (Path(current) / name).stat().st_mtime)
+    return newest
+
+
+def build_agent2(U, force: bool = False) -> bool:
+    """AGENT e NTS de laboratório para Linux (perfil dev, offline, no contêiner Rust que já existe), em `.local/dev/bin/linux`. O alvo de
+    compilação fica no volume `tarantula_dev_target` (cache; `down --purge` o remove). Recompila só se o código do AGENT/contratos for mais
+    novo que o binário (ou com `force`). Devolve True se compilou."""
+    out = U.DEV / "bin" / "linux"
+    names = ("tarantula-agent", "tarantula-lab-nts")
+    if not force and all((out / n).exists() for n in names) and min((out / n).stat().st_mtime for n in names) >= a2_sources_mtime(U):
+        return False
+    import io
+    import tarfile
+
+    import podman_rust  # tools/podman_rust.py: o repositório vai por stdin, o registro de crates do host entra somente-leitura
+    U.say("compilando o AGENT Linux no contêiner Rust (offline, perfil dev; a primeira vez leva vários minutos)")
+    script = """
+cargo build --locked --offline -p tarantula-agent >&2
+mkdir -p /tmp/nts && cp -r /nts-src/. /tmp/nts/ && cp /work/Cargo.lock /tmp/nts/Cargo.lock
+(cd /tmp/nts && CARGO_TARGET_DIR=/tmp/target/nts cargo build --offline >&2)
+mkdir -p /tmp/out
+cp /tmp/target/debug/tarantula-agent /tmp/out/tarantula-agent
+cp /tmp/target/nts/debug/tarantula-lab-nts /tmp/out/tarantula-lab-nts
+tar -c -C /tmp/out tarantula-agent tarantula-lab-nts
+"""
+    result = podman_rust.run(script, capture_stdout=True, extra_podman_args=[
+        "-v", f"{A2_TARGET_VOL}:/tmp/target", "-v", f"{U.ROOT / 'tools' / 'e2e-lab' / 'nts-lab'}:/nts-src:ro",
+        "-e", "CARGO_PROFILE_DEV_DEBUG=0", "-e", "CARGO_BUILD_JOBS=4"])  # sem debuginfo e poucos jobs: a máquina do Podman tem 2 GiB
+    if result.returncode != 0:
+        raise U.DevError(f"compilação do AGENT Linux falhou (código {result.returncode}); veja a saída acima")
+    out.mkdir(parents=True, exist_ok=True)
+    with tarfile.open(fileobj=io.BytesIO(result.stdout)) as tar:
+        for member in tar.getmembers():
+            (out / member.name).write_bytes(tar.extractfile(member).read())
+    return True
+
+
+def a2_config(U, estado: dict, seg: dict, org: str) -> str:
+    """O canal vai a `host.containers.internal` (o encaminhador abaixo); o nome TLS continua `localhost`, que o certificado do canal já tem no SAN."""
+    from lab_core import ed25519_publica
+    p, a2 = estado["ports"], estado["agent2"]
+    pub = ed25519_publica(bytes.fromhex(seg["keys"]["package_signing"])).hex()
+    return f'''[agent]
+instance_id = "{a2['instance_id']}"
+state_dir = "/agent/state"
+
+[server]
+uri = "https://host.containers.internal:{p['agent']}"
+name = "{HOST_NAME}"
+root_certificate = "/agent/etc/ca.pem"
+enroll_url = "https://host.containers.internal:{p['enroll']}"
+package_signing_key = "{pub}"
+
+[sync]
+interval_seconds = 5
+
+[scheduler]
+interval_seconds = 5
+
+[time]
+nts_ke_server = "{NTS_NAME}"
+nts_ke_port = {A2_NTS_KE}
+source_uncertainty_ms = 100
+
+[[organizations]]
+id = "{org}"
+binding_revision = 1
+'''
+
+
+def a2_write_volume(U, estado: dict, seg: dict, org: str) -> None:
+    """Binários, configuração, CA, par do NTS de laboratório e segredo mestre (0600) no volume do AGENT 2, com os modos pedidos (o AGENT os exige)."""
+    import subprocess
+
+    from lab_core import tar_modos
+    tls, binaries = U.DEV / "tls", U.DEV / "bin" / "linux"
+    entries = {
+        "bin": (None, 0o755), "state": (None, 0o700), "etc": (None, 0o755), "etc/tls": (None, 0o700), "creds": (None, 0o700),
+        "bin/tarantula-agent": ((binaries / "tarantula-agent").read_bytes(), 0o555),
+        "bin/tarantula-lab-nts": ((binaries / "tarantula-lab-nts").read_bytes(), 0o555),
+        "etc/agent.toml": (a2_config(U, estado, seg, org).encode(), 0o640), "etc/ca.pem": ((tls / "ca.pem").read_bytes(), 0o644),
+        "etc/tls/server.pem": ((tls / "server.pem").read_bytes(), 0o644), "etc/tls/server.key": ((tls / "server.key").read_bytes(), 0o600),
+        "creds/tarantula-agent-master-key": (bytes.fromhex(seg["agent2_master_key"]), 0o600),
+    }
+    result = subprocess.run([U.PODMAN, "run", "--rm", "-i", "--pull=never", "--network", "none", "-v", f"{A2_VOL}:/dst", "--entrypoint", "tar",
+                             A2_IMAGE, "-x", "-C", "/dst"], input=tar_modos(entries), capture_output=True)
+    if result.returncode != 0:
+        raise U.DevError(f"não consegui preparar o volume do AGENT 2: {result.stderr.decode('utf-8', 'replace').strip()[-300:]}")
+
+
+def a2_oneshot(U, args: list[str], input: str | None = None, network: str = "none", check: bool = True):
+    return U.podman("run", "--rm", *(["-i"] if input is not None else []), "--pull=never", "--network", network, "-v", f"{A2_VOL}:/agent",
+                    "-e", "CREDENTIALS_DIRECTORY=/agent/creds", "-e", "SSL_CERT_FILE=/agent/etc/ca.pem", A2_IMAGE, "/agent/bin/tarantula-agent", *args,
+                    input=input, check=check)
+
+
+def host_gateway(U) -> str:
+    """Endereço do anfitrião visto pelos contêineres (a interface virtual do WSL); muda se o Windows reiniciar."""
+    out = U.podman("run", "--rm", "--pull=never", "--network", "podman", A2_IMAGE, "getent", "hosts", "host.containers.internal").stdout.split()
+    if not out:
+        raise U.DevError("não descobri o endereço do anfitrião visto pelos contêineres (host.containers.internal)")
+    return out[0]
+
+
+def _listening(ip: str, port: int) -> bool:
+    import socket
+    with socket.socket() as sock:
+        sock.settimeout(2)
+        return sock.connect_ex((ip, port)) == 0
+
+
+def ensure_forwarder(U, estado: dict) -> bool:
+    """O SERVER escuta só em 127.0.0.1 e o contêiner não alcança o loopback do Windows. Um encaminhador (processo Python, `fwd`) escuta SÓ na
+    interface virtual do WSL (não na rede local) nas portas do canal de AGENTs e da inscrição, e repassa ao loopback. Devolve True se o endereço mudou."""
+    a2, ports = estado.setdefault("agent2", {}), estado["ports"]
+    ip = host_gateway(U)
+    if U.pid_alive("fwd") and a2.get("host_ip") == ip:
+        return False
+    U.stop_proc("fwd")
+    U.say(f"encaminhador do canal de AGENTs para o AGENT 2: {ip}:{ports['agent']},{ports['enroll']} -> 127.0.0.1 (só a interface virtual do WSL)")
+    U.spawn("fwd", [sys.executable, "-X", "utf8", "-B", str(Path(__file__).resolve()), "fwd", ip, f"{ports['agent']},{ports['enroll']}"], U.clean_env({}), U.DEV)
+    U.wait_for(lambda: U.pid_alive("fwd") is not None and _listening(ip, ports["agent"]), 20, "o encaminhador escutar; veja `dev_up.py logs fwd`")
+    changed = a2.get("host_ip") not in (None, ip)
+    a2["host_ip"] = ip
+    U.save_estado(estado)
+    return changed
+
+
+def a2_start(U) -> None:
+    """Cria o contêiner (NTS de laboratório em segundo plano e o AGENT em primeiro plano) ou reinicia o existente. Nas redes `podman` e `tarantula-sim-net`."""
+    state = U.container_state(A2_NAME)
+    if state == "running":
+        return
+    if state is not None:
+        U.say("iniciando o AGENT 2 (contêiner)")
+        U.podman("start", A2_NAME)
+        return
+    U.say("criando o AGENT 2 (contêiner nas redes podman e tarantula-sim-net)")
+    nts = f"/agent/bin/tarantula-lab-nts /agent/etc/tls/server.pem /agent/etc/tls/server.key 127.0.0.1:{A2_NTS_KE} {A2_NTS_NTP}"
+    U.podman("run", "-d", "--pull=never", "--name", A2_NAME, "--label", U.LABEL, "--network", "podman", "--network", SIM_NET, "-v", f"{A2_VOL}:/agent",
+             "-e", "CREDENTIALS_DIRECTORY=/agent/creds", "-e", "SSL_CERT_FILE=/agent/etc/ca.pem", A2_IMAGE,
+             "sh", "-c", f"{nts} & exec /agent/bin/tarantula-agent run --config /agent/etc/agent.toml")
+
+
+def a2_online(api: Api, adm: str, org: str, instance_id: str) -> bool:
+    return any(a["id"] == instance_id and a["presence"]["state"] == "online" for a in api.get(f"/organizations/{org}/agents", adm).get("data", []))
+
+
+def ensure_agent2(U, estado: dict, seg: dict, api: Api, adm: str, org: str, force: bool = False) -> None:
+    lab_path(U)
+    if U.podman("image", "exists", A2_IMAGE, check=False).returncode != 0:
+        raise U.DevError(f"imagem {A2_IMAGE} ausente localmente (este script nunca baixa imagens)")
+    if U.podman("network", "exists", SIM_NET, check=False).returncode != 0:
+        raise U.DevError(f"a rede {SIM_NET} não existe: suba as personas (`dev_up.py lab` ou `full`)")
+    a2 = estado.setdefault("agent2", {})
+    a2.setdefault("instance_id", secrets.token_hex(16))
+    if "agent2_master_key" not in seg:
+        seg["agent2_master_key"] = secrets.token_hex(32)
+        U.write_json(U.DEV / "segredos.json", seg)
+        U.register_secrets(seg)
+    U.save_estado(estado)
+    built = build_agent2(U, force)
+    moved = ensure_forwarder(U, estado)
+    state = U.container_state(A2_NAME)
+    if state is not None and built:
+        U.say("AGENT 2: binário novo, recriando o contêiner (o estado fica no volume)")
+        U.podman("rm", "-f", "-t", "5", A2_NAME)
+        state = None
+    if state is None:
+        a2_write_volume(U, estado, seg, org)
+        if not a2.get("init"):
+            a2_oneshot(U, ["check", "--config", "/agent/etc/agent.toml"])
+            a2_oneshot(U, ["init", "--config", "/agent/etc/agent.toml"])
+            a2["init"] = True
+            U.save_estado(estado)
+        if not a2.get("enrolled"):
+            grant = api.call("POST", f"/organizations/{org}/agent-enrollment-grants", {"expires_in_seconds": 1800}, adm, expect=(201,))[1]
+            token = grant["enrollment_token"]
+            U._secret_values.append(token)
+            result = a2_oneshot(U, ["enroll", "--config", "/agent/etc/agent.toml", "--token-stdin"], input=token + "\n", network="podman", check=False)
+            if result.returncode not in (0, 9):  # 9: já inscrito
+                raise U.DevError(f"inscrição do AGENT 2 falhou (código {result.returncode}): {(result.stderr or result.stdout).strip()[-300:]}")
+            a2["enrolled"] = True
+            U.save_estado(estado)
+            U.say("AGENT 2 inscrito (mTLS gerenciado)")
+    elif moved and state == "running":  # o anfitrião mudou de endereço: o contêiner precisa refazer o /etc/hosts
+        U.podman("restart", "-t", "5", A2_NAME)
+    a2_start(U)
+    U.wait_for(lambda: a2_online(api, adm, org, a2["instance_id"]), 180, "AGENT 2 online (veja `dev_up.py logs agent2`)")
+    a2["ready"] = True
+    U.save_estado(estado)
+    U.say("AGENT 2 online (contêiner nas redes podman e tarantula-sim-net)")
+
+
+def persona_ip(U, persona: str) -> str:
+    out = U.podman("inspect", f"tarantula-sim-{persona}", "--format", '{{(index .NetworkSettings.Networks "' + SIM_NET + '").IPAddress}}').stdout.strip()
+    if not out:
+        raise U.DevError(f"a persona {persona} não tem IP na rede {SIM_NET}")
+    return out
+
+
+def sim_subnet(U) -> str:
+    return json.loads(U.podman("network", "inspect", SIM_NET).stdout)[0]["subnets"][0]["subnet"]
+
+
+def resume_agent2(U, estado: dict) -> None:
+    """`up` depois de um `full`: religa o encaminhador e o contêiner do AGENT 2 (se existe)."""
+    if not estado.get("agent2", {}).get("enrolled"):
+        return
+    moved = ensure_forwarder(U, estado)
+    state = U.container_state(A2_NAME)
+    if state is None:
+        U.say("AGENT 2: contêiner ausente (rode `dev_up.py agent2`)")
+    elif moved and state == "running":
+        U.podman("restart", "-t", "5", A2_NAME)
+    else:
+        a2_start(U)
+
+
+# Descoberta e verificador de portas pelo AGENT 2 (a rede das personas é privada, fora da lista de negação)
+SCOPE_NAME = "Laboratório: rede dos simuladores (sim-net)"
+FINAL_RUN = ("completed", "partial", "failed", "cancelled", "expired")
+
+
+def ensure_discovery(U, estado: dict, api: Api, oa: str, org: str, assets: dict) -> None:
+    """Um escopo de descoberta (AGENT 2, a sub-rede da `tarantula-sim-net`), uma execução e uma verificação de portas de um ativo, uma vez cada."""
+    subnet = sim_subnet(U)
+    scope = next((s for s in api.listing(f"/organizations/{org}/discovery-scopes", oa) if s["name"] == SCOPE_NAME), None)
+    if scope is None:
+        scope = api.call("POST", f"/organizations/{org}/discovery-scopes", {
+            "name": SCOPE_NAME, "agent_id": estado["agent2"]["instance_id"], "allow": [subnet], "tcp_ports": [22, 443], "protocols": ["icmp", "tcp", "ssh_banner"],
+            "max_hosts": 256, "rate_hosts_per_second": 10, "concurrency": 16}, oa, expect=(201,))[1]
+    if not any(r["scope_id"] == scope["id"] for r in api.listing(f"/organizations/{org}/discovery-runs", oa)):
+        run_id = api.call("POST", f"/organizations/{org}/discovery-runs", {"scope_id": scope["id"], "targets": [subnet]}, oa, expect=(202,))[1]["id"]
+        try:
+            U.wait_for(lambda: api.get(f"/organizations/{org}/discovery-runs/{run_id}", oa)["state"] in FINAL_RUN, 240, "a descoberta terminar")
+        except U.DevError as error:
+            U.say(f"  {error}")
+        run = api.get(f"/organizations/{org}/discovery-runs/{run_id}", oa)
+        found = api.listing(f"/organizations/{org}/discovery-runs/{run_id}/candidates", oa)
+        U.say(f"  descoberta de {subnet}: {run['state']} (alvos efetivos {run['effective_hosts']}, candidatos {len(found)}; {run.get('failure_code') or run.get('wait_reason') or 'ok'})")
+    if not api.listing(f"/organizations/{org}/port-checks", oa):
+        check_id = api.call("POST", f"/organizations/{org}/port-checks", {"asset_id": assets["sim-cisco-ios"]["id"], "ports": [22, 23, 443]}, oa, expect=(202,))[1]["id"]
+        try:
+            U.wait_for(lambda: api.get(f"/organizations/{org}/port-checks/{check_id}", oa)["state"] in ("completed", "failed", "cancelled", "expired"), 120, "o verificador de portas terminar")
+        except U.DevError as error:
+            U.say(f"  {error}")
+        check = api.get(f"/organizations/{org}/port-checks/{check_id}", oa)
+        U.say(f"  verificador de portas de sim-cisco-ios ({check['ip']}): {check['state']} {[(r['port'], r['state']) for r in check['results']]}")
+
+
+# Topologia AUTOMÁTICA (SNMP/LLDP-MIB): as duas personas do par LLDP, lidas por UDP dentro da `tarantula-sim-net` pelo AGENT 2
+SNMP_ASSETS = [("sim-snmp-lldp-a", "snmp-lldp-a-v2c"), ("sim-snmp-lldp-b", "snmp-lldp-b-v2c")]
+
+
+def ensure_snmp_topology(U, estado: dict, seg: dict, api: Api, adm: str, oa: str, org: str) -> None:
+    """Dois ativos SNMP (modelo `snmp.generic`, comunidade v2c da persona) e uma redescoberta de vizinhos (`neighbors.collect`) pelo AGENT 2: nascem as
+    ligações de fonte `snmp_lldp_mib` ao lado das manuais. A sonda de status é TCP e SNMP é UDP: a agenda de status só atribui o ativo ao AGENT (porta
+    161 fechada), então estes dois ativos aparecem como inalcançáveis na tela, sem que isso diga nada sobre o SNMP (que funciona)."""
+    exe, env = str(U.DEV / "bin" / "tarantula-server.exe"), U.server_env(estado, seg)
+
+    def published() -> dict:
+        return {m["model_id"]: m["model_sha256"] for m in json.loads(U.run([exe, "models", "list", "--json"], env=env, cwd=U.DEV).stdout)}
+    if "snmp.generic" not in published():
+        U.say(U.run([exe, "models", "publish", str(model_origin(U, "snmp.generic"))], env=env, cwd=U.DEV).stdout.strip())
+    sha = published()["snmp.generic"]
+    existing = {a["hostname"]: a for a in api.listing(f"/organizations/{org}/assets", adm)}
+    creds = {c["name"]: c for c in api.listing(f"/organizations/{org}/credentials", adm)}
+    ids, now = [], int(time.time())
+    for hostname, persona in SNMP_ASSETS:
+        ip = persona_ip(U, persona)
+        asset = existing.get(hostname)
+        if asset is None:
+            asset = api.call("POST", f"/organizations/{org}/assets", {
+                "hostname": hostname, "display_name": f"{hostname} (persona SNMP/LLDP, {ip}; a sonda de status é TCP: inalcançável é esperado)",
+                "management_ip": ip, "vendor": "Laboratório", "platform": "SNMP", "asset_role": "acesso", "site": SITES[0][0], "environment": "teste",
+                "criticality": "baixa", "status": "active", "tags": ["simulador", "teste", "snmp"]}, adm, expect=(201,))[1]
+        elif asset.get("management_ip") != ip:  # a persona foi recriada com outro IP
+            _, _, etag = api.call("GET", f"/organizations/{org}/assets/{asset['id']}", token=adm, expect=(200,))
+            asset = api.call("PATCH", f"/organizations/{org}/assets/{asset['id']}", {"management_ip": ip}, adm, if_match=etag, expect=(200,))[1]
+        name = f"cred-{persona}"
+        cred = creds.get(name) or api.call("POST", f"/organizations/{org}/credentials", {
+            "name": name, "type": "snmp_v2c", "secret": {"community": persona_secret(persona)["TSIM_SNMP_COMMUNITY"]}}, adm, expect=(201,))[1]
+        if not any(link.get("credential_id") == cred["id"] for link in api.listing(f"/organizations/{org}/assets/{asset['id']}/credentials", adm)):
+            api.call("POST", f"/organizations/{org}/assets/{asset['id']}/credentials", {"credential_id": cred["id"], "priority": 1}, adm, expect=(201,))
+        body = {"agent_instance_id": estado["agent2"]["instance_id"], "asset_id": asset["id"], "port": 161, "interval_seconds": 60,
+                "next_due_at_unix_seconds": now, "expires_at_unix_seconds": now + 30 * 86400, "timeout_millis": 3000}
+        mine = [x for x in api.listing(f"/organizations/{org}/status-schedules", adm) if x["asset_id"] == asset["id"] and x["status"] == "active"]
+        if not mine:
+            api.call("POST", f"/organizations/{org}/status-schedules", body, adm, expect=(201,))
+        for sched in mine:
+            if sched["agent_instance_id"] != body["agent_instance_id"]:
+                api.call("PATCH", f"/organizations/{org}/status-schedules/{sched['schedule_id']}", body, adm, if_match=f'"{sched["revision"]}"', expect=(200,))
+        ids.append(asset["id"])
+    if any(link["source"] == "snmp_lldp_mib" for link in api.listing(f"/organizations/{org}/topology/links", adm)):
+        return
+    U.wait_for(lambda: all(x["status"] == "active" for x in api.listing(f"/organizations/{org}/status-schedules", adm) if x["asset_id"] in ids), 30, "as agendas dos ativos SNMP")
+    for _attempt in range(6):  # o AGENT 2 precisa receber o pacote com os ativos antes de aceitar o trabalho
+        status, data, _ = api.call("POST", f"/organizations/{org}/topology/refresh", {"model_sha256": sha, "asset_ids": ids}, oa)
+        if status == 202:
+            break
+        time.sleep(10)
+    else:
+        U.say(f"  redescoberta de vizinhos recusada (HTTP {status}): {json.dumps(data)[:200]}")
+        return
+    try:
+        U.wait_for(lambda: any(link["source"] == "snmp_lldp_mib" for link in api.listing(f"/organizations/{org}/topology/links", adm)), 120, "vizinhos SNMP/LLDP")
+    except U.DevError as error:
+        U.say(f"  {error}")
+    U.say(f"  topologia automática (SNMP/LLDP pelo AGENT 2): {sum(link['source'] == 'snmp_lldp_mib' for link in api.listing(f'/organizations/{org}/topology/links', adm))} ligação(ões) de fonte snmp_lldp_mib")
+
+
+def agent2_command(U, args) -> int:
+    """`dev_up.py agent2`: constrói/liga o AGENT 2, passa os ativos de laboratório para ele (IP da persona na `tarantula-sim-net`, porta 22) e cria a
+    descoberta e o verificador de portas. Idempotente; precisa do ambiente `full` de pé."""
+    global SIM_SECRETS
+    SIM_SECRETS = U.ROOT / ".local" / "lab-sim" / "sim"
+    lab_path(U)
+    U.need_podman()
+    estado, seg = U.load_estado(), U.load_segredos()
+    if not estado.get("channel") or not estado.get("lab", {}).get("org") or seg is None:
+        raise U.DevError("o AGENT 2 precisa do ambiente `full` (canal de AGENTs, organização de laboratório): rode `dev_up.py full`")
+    if U.ready_code(estado) != 200:
+        raise U.DevError("o SERVER não está no ar: rode `dev_up.py up`")
+    api, org = Api(U, estado), estado["lab"]["org"]
+    adm = U.api_token(estado, seg)
+    ensure_agent2(U, estado, seg, api, adm, org, force=args.rebuild)
+    return finish_agent2(U, estado, seg, api, adm, org)
+
+
+def finish_agent2(U, estado: dict, seg: dict, api: Api, adm: str, org: str) -> int:
+    """Depois que o AGENT 2 está online: ativos com o endereço da persona, e a descoberta e o verificador de portas."""
+    oa = login(U, api, seg["lab_users"]["orgadmin"])
+    ensure_models(U, estado, seg)
+    specs = ssh_specs(U, estado)
+    assets = {s["hostname"]: ensure_asset(U, estado, api, adm, org, s) for s in specs}
+    U.say(f"{len(assets)} ativos no AGENT 2 (IP da persona na {SIM_NET}, SSH na porta 22)")
+    ensure_discovery(U, estado, api, oa, org, assets)
+    ensure_snmp_topology(U, estado, seg, api, adm, oa, org)
+    return 0
+
+
+# ----------------------------------------------------------------------------------------------------------------
 # Modelos: os do catálogo (e o de escrita do laboratório), publicados como estão; a porta SSH da persona vai em `management_port` do ativo
 # ----------------------------------------------------------------------------------------------------------------
 def model_origin(U, model_id: str) -> Path:
@@ -440,9 +810,11 @@ def ensure_asset(U, estado: dict, api: Api, adm: str, org: str, spec: dict) -> d
         body = {k: spec[k] for k in ("hostname", "display_name", "management_ip", "vendor", "platform", "model", "asset_role", "site", "rack",
                                       "environment", "criticality", "tags", "status") if k in spec}
         asset = api.call("POST", f"/organizations/{org}/assets", {**body, "management_port": spec["port"]}, adm, expect=(201,))[1]
-    elif asset.get("management_port") != spec["port"]:  # ambiente criado antes do 07-T20 (porta no modelo `lab.*`) ou porta que mudou
+    elif asset.get("management_port") != spec["port"] or asset.get("management_ip") != spec["management_ip"]:
+        # ambiente criado antes do 07-T20 (porta no modelo `lab.*`), ou o ativo passou ao AGENT 2 (IP da persona na sim-net) ou a persona mudou de IP
         _, _, etag = api.call("GET", f"/organizations/{org}/assets/{asset['id']}", token=adm, expect=(200,))
-        asset = api.call("PATCH", f"/organizations/{org}/assets/{asset['id']}", {"management_port": spec["port"]}, adm, if_match=etag, expect=(200,))[1]
+        asset = api.call("PATCH", f"/organizations/{org}/assets/{asset['id']}", {"management_port": spec["port"], "management_ip": spec["management_ip"]},
+                         adm, if_match=etag, expect=(200,))[1]
     persona = spec.get("persona")
     if persona:
         secret = persona_secret(persona)
@@ -472,12 +844,16 @@ def ensure_asset(U, estado: dict, api: Api, adm: str, org: str, spec: dict) -> d
             if key.get("state") not in ("approved", "revoked"):  # revogada é definitiva (409 host_key_invalid_transition)
                 api.call("PATCH", f"/organizations/{org}/assets/{asset['id']}/host-keys/{key['id']}", {"state": "approved"}, adm,
                          if_match=f'"{key.get("revision", 1)}"', expect=(200,))
-    schedules = api.listing(f"/organizations/{org}/status-schedules", adm)
-    if not any(s.get("asset_id") == asset["id"] for s in schedules):
-        now = int(time.time())
-        api.call("POST", f"/organizations/{org}/status-schedules", {
-            "agent_instance_id": estado["agent"]["instance_id"], "asset_id": asset["id"], "port": spec["port"], "interval_seconds": 60,
-            "next_due_at_unix_seconds": now, "expires_at_unix_seconds": now + 30 * 86400, "timeout_millis": 3000}, adm, expect=(201,))
+    # A agenda de status é também o que atribui o ativo a um AGENT (o SERVER entrega a coleta ao AGENT que o "serve": `job_wait_reason`, migração 0161).
+    now = int(time.time())
+    body = {"agent_instance_id": spec["agent_id"], "asset_id": asset["id"], "port": spec["port"], "interval_seconds": 60, "next_due_at_unix_seconds": now,
+            "expires_at_unix_seconds": now + 30 * 86400, "timeout_millis": 3000}
+    mine = [s for s in api.listing(f"/organizations/{org}/status-schedules", adm) if s.get("asset_id") == asset["id"] and s.get("status") == "active"]
+    if not mine:
+        api.call("POST", f"/organizations/{org}/status-schedules", body, adm, expect=(201,))
+    for sched in mine:
+        if sched["agent_instance_id"] != spec["agent_id"] or sched["port"] != spec["port"]:  # passou para outro AGENT (ou outra porta): reatribui
+            api.call("PATCH", f"/organizations/{org}/status-schedules/{sched['schedule_id']}", body, adm, if_match=f'"{sched["revision"]}"', expect=(200,))
     return asset
 
 
@@ -512,7 +888,9 @@ def ensure_terminal(U, api: Api, adm: str, oa: str, org: str, user: dict, asset:
     U.say(f"  terminal da persona com PTY (sim-lab-pty): AGENT online={avail.get('agent_online')}, leitura={avail.get('read')}")
 
 
-def ssh_specs(estado: dict) -> list[dict]:
+def ssh_specs(U, estado: dict) -> list[dict]:
+    """Specs dos ativos. Com o AGENT 2 pronto (`estado["agent2"]["ready"]`), cada ativo usa o IP da persona na `tarantula-sim-net` e a porta 22
+    (e é atribuído ao AGENT 2); sem ele, o loopback e a porta publicada, atribuídos ao AGENT nativo do Windows."""
     specs = []
     for i, (hostname, persona, model_id, vendor, platform, role, port) in enumerate(SSH_ASSETS):
         specs.append({"hostname": hostname, "display_name": f"{hostname} (persona de simulador)", "management_ip": "127.0.0.1", "vendor": vendor,
@@ -532,6 +910,12 @@ def ssh_specs(estado: dict) -> list[dict]:
     specs.append({"hostname": "sim-desligado", "display_name": "sim-desligado (porta fechada de propósito)", "management_ip": "127.0.0.1",
                   "vendor": "Laboratório", "platform": "porta fechada", "asset_role": "acesso", "site": SITES[1][0], "environment": "teste",
                   "criticality": "baixa", "status": "active", "tags": ["simulador", "teste", "falha-proposital"], "persona": None, "port": 16299})
+    on_a2 = estado.get("agent2", {}).get("ready")
+    for spec in specs:
+        spec["agent_id"] = estado["agent2"]["instance_id"] if on_a2 else estado["agent"]["instance_id"]
+        if on_a2:  # `sim-desligado`: o IP de uma persona com a porta 16299, onde ninguém escuta (a conexão é recusada)
+            spec["management_ip"] = persona_ip(U, spec["persona"] or "ssh-cisco-ios")
+            spec["port"] = 22 if spec["persona"] else 16299
     return specs
 
 
@@ -613,7 +997,7 @@ LINKS = [(("sim-mikrotik", "ether1"), ("sim-fortios", "port1")), (("sim-fortios"
 
 
 def ensure_topology(api: Api, adm: str, org: str, assets: dict) -> None:
-    if api.listing(f"/organizations/{org}/topology/links", adm):
+    if any(link["source"] == "manual" for link in api.listing(f"/organizations/{org}/topology/links", adm)):
         return
     for (a, a_port), (b, b_port) in LINKS:
         api.call("POST", f"/organizations/{org}/topology/links", {
@@ -729,13 +1113,20 @@ def run(U, args) -> int:
     ensure_sites(api, adm, org)
     ensure_agent(U, estado, seg, api, adm, org)
     ensure_credential_policy(api, adm, org)
+    try:  # o AGENT 2 (Linux, na rede das personas) leva descoberta, verificador de portas e terminal; sem ele o `full` continua com o AGENT do Windows
+        ensure_agent2(U, estado, seg, api, adm, org)
+    except U.DevError as error:
+        U.say(f"AVISO: o AGENT 2 não subiu ({error}); o ambiente segue só com o AGENT do Windows (rode `dev_up.py agent2` para tentar de novo)")
     models = ensure_models(U, estado, seg)
-    specs = ssh_specs(estado)
+    specs = ssh_specs(U, estado)
     assets = {s["hostname"]: ensure_asset(U, estado, api, adm, org, s) for s in specs}
     U.say(f"{len(assets)} ativos com credencial, chave de host aprovada e sonda de status")
     oa = login(U, api, users["orgadmin"])
     ensure_public_url(estado, api, adm)
     ensure_terminal(U, api, adm, oa, org, users["orgadmin"], assets["sim-lab-pty"])
+    if estado.get("agent2", {}).get("ready"):
+        ensure_discovery(U, estado, api, oa, org, assets)
+        ensure_snmp_topology(U, estado, seg, api, adm, oa, org)
     for key, state in run_collections(U, api, oa, org, assets, models, specs).items():
         U.say(f"  coleta {key[1]:<15} {key[0]:<28} {state[0]} {state[1]}")
     ensure_schedules(U, api, oa, org, assets, models, specs)
@@ -825,6 +1216,37 @@ def proxy_serve(listen: int, php: int, server: int) -> int:
     return 0
 
 
+def fwd_serve(listen_ip: str, ports: list[int]) -> int:
+    """Encaminhador do canal de AGENTs para o AGENT 2 (contêiner): escuta SÓ em `listen_ip` (a interface virtual do WSL) e repassa cada porta ao
+    mesmo número em 127.0.0.1, onde o SERVER escuta. Processo próprio: `python dev_full.py fwd <ip> <porta,porta>`."""
+    import asyncio
+
+    async def handle(port: int, client_r, client_w) -> None:
+        backend_w = None
+        try:
+            backend_r, backend_w = await asyncio.open_connection("127.0.0.1", port)
+            tasks = {asyncio.ensure_future(_pump(client_r, backend_w)), asyncio.ensure_future(_pump(backend_r, client_w))}
+            _, pending = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+            if pending:
+                _, pending = await asyncio.wait(pending, timeout=5)
+            for task in pending:
+                task.cancel()
+        except Exception as error:  # noqa: BLE001 - um erro de conexão nunca derruba o encaminhador
+            print(f"{time.strftime('%H:%M:%S')} :{port} erro de conexão: {type(error).__name__}", flush=True)
+        finally:
+            for writer in (backend_w, client_w):
+                if writer is not None:
+                    writer.close()
+
+    async def main() -> None:
+        servers = [await asyncio.start_server(lambda r, w, p=port: handle(p, r, w), listen_ip, port) for port in ports]
+        print(f"{time.strftime('%H:%M:%S')} encaminhador {listen_ip}:{ports} -> 127.0.0.1", flush=True)
+        await asyncio.gather(*(s.serve_forever() for s in servers))
+
+    asyncio.run(main())
+    return 0
+
+
 def proxy_selftest() -> None:
     """Dois destinos falsos: o WebSocket do terminal chega ao SERVER sem alteração; o resto chega ao PHP com `Connection: close`; a resposta volta inteira."""
     import asyncio
@@ -866,4 +1288,6 @@ def proxy_selftest() -> None:
 if __name__ == "__main__":
     if len(sys.argv) == 5 and sys.argv[1] == "proxy":
         sys.exit(proxy_serve(int(sys.argv[2]), int(sys.argv[3]), int(sys.argv[4])))
-    sys.exit("uso: dev_full.py proxy <porta pública> <porta do PHP> <porta do SERVER> (o resto é chamado por dev_up.py)")
+    if len(sys.argv) == 4 and sys.argv[1] == "fwd":
+        sys.exit(fwd_serve(sys.argv[2], [int(p) for p in sys.argv[3].split(",")]))
+    sys.exit("uso: dev_full.py proxy <porta pública> <porta do PHP> <porta do SERVER> | fwd <ip> <porta,porta> (o resto é chamado por dev_up.py)")
