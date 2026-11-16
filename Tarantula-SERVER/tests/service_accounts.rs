@@ -429,6 +429,63 @@ async fn a_token_is_shown_once_and_only_its_hash_is_kept() {
     );
 }
 
+/// DEC-139 (07-T19): a token is a long-lived credential, so issuing one is proved by the TOTP of the person and by nothing
+/// else. An owner whose second factor is OFF gets `403 mfa_required` (not a code the stored, inert secret would produce, and
+/// not a password), and nothing is issued; with the factor back ON the same request issues (positive control).
+#[tokio::test]
+async fn an_owner_whose_second_factor_is_off_cannot_issue_a_token() {
+    let Some(s) = scene().await else { return };
+    let account = s.account("mfa-off", "reader", &["asset.read"]).await;
+    let uri = s.uri(&format!("/service-accounts/{account}/tokens"));
+    let set_factor = |on: bool| {
+        let (env, owner) = (&s.env, s.owner.id.clone());
+        async move {
+            let mut tx = env.owner().await;
+            sqlx::query("UPDATE tarantula.users SET mfa_enabled=$2 WHERE id=$1")
+                .bind(owner)
+                .bind(on)
+                .execute(&mut *tx)
+                .await
+                .expect("flip the factor");
+            tx.commit().await.expect("commit");
+        }
+    };
+    set_factor(false).await;
+    let valid_code = s.code_for(&s.owner).await;
+    for code in [valid_code, "000000".to_owned()] {
+        let (status, _, body) = s
+            .call(
+                &s.owner,
+                "POST",
+                &uri,
+                &[("Idempotency-Key", &key())],
+                json!({"totp_code": code}),
+            )
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(code_of(&body), "mfa_required");
+    }
+    assert_eq!(
+        s.count(
+            "SELECT count(*) FROM tarantula.service_account_tokens WHERE service_account_id=$1",
+            &[&account]
+        )
+        .await,
+        0
+    );
+    set_factor(true).await;
+    let (status, _, body) = s
+        .call(
+            &s.owner,
+            "POST",
+            &uri,
+            &[("Idempotency-Key", &key())],
+            json!({"totp_code": s.code_for(&s.owner).await}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
+}
+
 #[tokio::test]
 async fn issuing_and_adopting_need_a_human_totp_and_the_lock_has_a_positive_control() {
     let Some(s) = scene().await else { return };

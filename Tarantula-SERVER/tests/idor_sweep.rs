@@ -175,6 +175,8 @@ fn global_table() -> BTreeMap<(&'static str, &'static str), Global> {
         (("GET", "/terminal/ws"), Public),
         (("POST", "/auth/password"), Own),
         (("POST", "/auth/totp"), Own),
+        (("POST", "/auth/mfa/disable"), Own),
+        (("POST", "/auth/mfa/enable"), Own),
         (("GET", "/auth/me"), Own),
         (("PATCH", "/auth/me"), Own),
         (("GET", "/auth/sessions"), Own),

@@ -102,6 +102,7 @@ pub mod terminal_ws;
 pub mod topology;
 pub mod topology_api;
 pub mod transport_policy;
+pub mod user_console;
 pub mod users;
 pub mod write_authorizations;
 pub mod write_authorizations_api;

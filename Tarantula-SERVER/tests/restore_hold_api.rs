@@ -141,6 +141,14 @@ impl Db {
             .expect("scalar")
     }
 
+    /// A statement as the superuser of this database (fixture only).
+    async fn exec(&self, sql: &str) {
+        sqlx::query(sqlx::AssertSqlSafe(sql.to_owned()))
+            .execute(&self.super_pool)
+            .await
+            .expect("exec");
+    }
+
     async fn text(&self, sql: &str) -> String {
         sqlx::query_scalar(sqlx::AssertSqlSafe(sql.to_owned()))
             .fetch_one(&self.super_pool)
@@ -713,6 +721,55 @@ async fn a_code_that_was_already_used_is_refused_even_when_it_is_well_formed() {
         fresh.1["restart_required"], false,
         "a process that started live has nothing to restart"
     );
+}
+
+/// DEC-139 (07-T19): the strongest act stays with the second factor. An administrator who turned it off gets `403
+/// mfa_required` even with a code the stored secret would produce, nothing is spent, the fence stays held and the password
+/// is not accepted instead; turning it back on lets the very same request through (positive control).
+#[tokio::test]
+async fn an_administrator_whose_second_factor_is_off_cannot_release_the_fence() {
+    let Some(mut scene) = Scene::open().await else {
+        return;
+    };
+    let db = scene.database("mfa_off").await;
+    db.hold().await;
+    let app = app_with_state(db.runtime.clone(), |state| state);
+    let (login, id) = admin(&db).await;
+    let token = common::token_for(&app, &login).await;
+    db.exec("UPDATE tarantula.users SET mfa_enabled=false,last_totp_step=-1")
+        .await;
+    let before = db.last_step(&id).await;
+    let reply = release(
+        &app,
+        Some(&token),
+        Some("k-off"),
+        release_body("n", &totp_at(&login, 0)),
+    )
+    .await;
+    assert_code(&reply, StatusCode::FORBIDDEN, "mfa_required");
+    let mut with_password = release_body("n", &totp_at(&login, 0));
+    with_password["current_password"] = json!(common::PASSWORD);
+    let refused = release(&app, Some(&token), Some("k-off-2"), with_password).await;
+    assert_eq!(
+        refused.0,
+        StatusCode::BAD_REQUEST,
+        "the password is not a field here: {}",
+        refused.1
+    );
+    assert_eq!(db.fence().await, "held", "nothing was released");
+    assert_eq!(db.last_step(&id).await, before, "no code was spent");
+
+    db.exec("UPDATE tarantula.users SET mfa_enabled=true,last_totp_step=-1")
+        .await;
+    let released = release(
+        &app,
+        Some(&token),
+        Some("k-on"),
+        release_body("n", &totp_at(&login, 0)),
+    )
+    .await;
+    assert_eq!(released.0, StatusCode::OK, "{}", released.1);
+    assert_eq!(db.fence().await, "live");
 }
 
 #[tokio::test]

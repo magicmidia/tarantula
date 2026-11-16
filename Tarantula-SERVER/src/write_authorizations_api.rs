@@ -33,7 +33,9 @@ use crate::{
     auth::{authenticate, bearer_hash, if_match_revision, record_member_audit},
     authorization::Capability,
     changes::{self, Cancelled},
-    changes_api::{begin, conflict, database, etag, finish, read_audit, reauthenticate},
+    changes_api::{
+        begin, conflict, database, etag, finish, read_audit, reauthenticate_or_password,
+    },
     http::{AppState, FieldErrors, Problem, json_body, path_param, query_params},
     service_accounts::refuse_service,
 };
@@ -162,6 +164,8 @@ struct PolicyInput {
     /// Required: a body without it must not silently reset the ceilings to the defaults.
     ceilings: Ceilings,
     totp_code: Option<String>,
+    /// DEC-139: the proof of an account whose second factor is OFF (the current password).
+    current_password: Option<String>,
 }
 
 /// `None` (the default), `0` (no offline writing for the type) or 15 minutes to 7 days.
@@ -217,12 +221,13 @@ async fn put_policy(
     .into_iter()
     .any(|(was, now, default)| now.unwrap_or(default) > was.unwrap_or(default));
     if input.offline_write_enabled && (!current.0 || grows) {
-        reauthenticate(
+        reauthenticate_or_password(
             &state,
             &identity,
             &token_hash,
             &organization_id,
             input.totp_code.as_deref(),
+            input.current_password.as_deref(),
         )
         .await?;
     }

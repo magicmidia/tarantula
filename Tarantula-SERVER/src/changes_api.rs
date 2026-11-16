@@ -46,7 +46,7 @@ use crate::{
     },
     authorization::{Access, Capability, Subject, Target, require},
     changes::{self, Cancelled, ChangeError, Computed, Confirmation, Decision},
-    credentials::{decrypt_totp_secret, verify_totp},
+    credentials::{decrypt_totp_secret, verify_password, verify_totp},
     http::{AppState, FieldErrors, Problem, json_body, path_param, query_params},
     service_accounts::refuse_service,
     write_authorizations::{self, IssueError},
@@ -342,6 +342,51 @@ pub(crate) async fn reauthenticate(
     organization_id: &str,
     code: Option<&str>,
 ) -> Result<(), Problem> {
+    reauthenticate_as(
+        state,
+        identity,
+        token_hash,
+        organization_id,
+        code,
+        None,
+        false,
+    )
+    .await
+}
+
+/// DEC-139 (07-T19): like [`reauthenticate`], and an account whose second factor is OFF proves itself with its CURRENT
+/// PASSWORD instead (`password`; the same throttle and lock, nothing to consume). With the factor ON the password is
+/// never accepted in place of the code. A caller that does not go through here (service accounts) answers `403
+/// mfa_required` for an account with the factor OFF.
+pub(crate) async fn reauthenticate_or_password(
+    state: &AppState,
+    identity: &Identity,
+    token_hash: &[u8],
+    organization_id: &str,
+    code: Option<&str>,
+    password: Option<&str>,
+) -> Result<(), Problem> {
+    reauthenticate_as(
+        state,
+        identity,
+        token_hash,
+        organization_id,
+        code,
+        password,
+        true,
+    )
+    .await
+}
+
+async fn reauthenticate_as(
+    state: &AppState,
+    identity: &Identity,
+    token_hash: &[u8],
+    organization_id: &str,
+    code: Option<&str>,
+    password: Option<&str>,
+    password_allowed: bool,
+) -> Result<(), Problem> {
     // A token has no TOTP and never proves a person (06-T2): mechanism (4) of the closing of the service tokens.
     if identity.service.is_some() {
         return Err(Problem::forbidden());
@@ -354,8 +399,17 @@ pub(crate) async fn reauthenticate(
             "reauthentication_failed",
         )
     };
+    let failed_password = || {
+        Problem::new(
+            StatusCode::FORBIDDEN,
+            "Reauthentication failed",
+            "The current password is wrong or absent.",
+            "reauthentication_failed",
+        )
+    };
     let key = state.totp_key.as_ref().ok_or_else(Problem::unavailable)?;
     let code = code.map(|code| Zeroizing::new(code.to_owned()));
+    let password = password.map(|password| Zeroizing::new(password.to_owned()));
     let mut transaction = state
         .database
         .begin()
@@ -376,41 +430,60 @@ pub(crate) async fn reauthenticate(
         )
         .with_retry_after(u64::try_from(locked).unwrap_or(900)));
     }
-    let (username, encrypted, last_step): (String, Vec<u8>, i64) = sqlx::query_as(
-        "SELECT username,encrypted_totp_secret,last_totp_step FROM tarantula.users WHERE id=$1 AND status='active'",
+    let (username, encrypted, last_step, password_hash, mfa_enabled): (
+        String,
+        Vec<u8>,
+        i64,
+        String,
+        bool,
+    ) = sqlx::query_as(
+        "SELECT username,encrypted_totp_secret,last_totp_step,password_hash,mfa_enabled FROM tarantula.users WHERE id=$1 AND status='active'",
     )
     .bind(&identity.id)
     .fetch_optional(&mut *transaction)
     .await
     .map_err(database)?
     .ok_or_else(Problem::unauthorized)?;
-    let secret = decrypt_totp_secret(key, &encrypted).map_err(|_| Problem::unavailable())?;
-    let totp = Builder::new()
-        .with_algorithm(Algorithm::SHA1)
-        .with_digits(6)
-        .with_skew(1)
-        .with_step_duration(30)
-        .with_secret(secret.to_vec())
-        .with_issuer(Some("Tarantula".to_owned()))
-        .with_account_name(username)
-        .build()
-        .map_err(|_| Problem::unavailable())?;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_err(|_| Problem::unavailable())?
-        .as_secs();
-    let step = code
-        .as_deref()
-        .filter(|code| code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()))
-        .and_then(|code| verify_totp(&totp, code, now, last_step));
-    let consumed = match step {
-        Some(step) => sqlx::query_scalar::<_, bool>("SELECT tarantula.consume_totp_step($1,$2)")
-            .bind(&identity.id)
-            .bind(i64::try_from(step).unwrap_or(i64::MAX))
-            .fetch_one(&mut *transaction)
-            .await
-            .map_err(database)?,
-        None => false,
+    // DEC-139: with the second factor OFF the proof is the CURRENT PASSWORD (where the operation takes one); a TOTP code
+    // is never accepted for an account that turned the factor off, and the password is never accepted for one that has it on.
+    if !mfa_enabled && !password_allowed {
+        return Err(Problem::mfa_required());
+    }
+    let consumed = if mfa_enabled {
+        let secret = decrypt_totp_secret(key, &encrypted).map_err(|_| Problem::unavailable())?;
+        let totp = Builder::new()
+            .with_algorithm(Algorithm::SHA1)
+            .with_digits(6)
+            .with_skew(1)
+            .with_step_duration(30)
+            .with_secret(secret.to_vec())
+            .with_issuer(Some("Tarantula".to_owned()))
+            .with_account_name(username)
+            .build()
+            .map_err(|_| Problem::unavailable())?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| Problem::unavailable())?
+            .as_secs();
+        let step = code
+            .as_deref()
+            .filter(|code| code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()))
+            .and_then(|code| verify_totp(&totp, code, now, last_step));
+        match step {
+            Some(step) => {
+                sqlx::query_scalar::<_, bool>("SELECT tarantula.consume_totp_step($1,$2)")
+                    .bind(&identity.id)
+                    .bind(i64::try_from(step).unwrap_or(i64::MAX))
+                    .fetch_one(&mut *transaction)
+                    .await
+                    .map_err(database)?
+            }
+            None => false,
+        }
+    } else {
+        password
+            .as_deref()
+            .is_some_and(|typed| typed.len() <= 1024 && verify_password(typed, &password_hash))
     };
     if !consumed {
         let locked_now: i32 = sqlx::query_scalar("SELECT tarantula.reauth_fail($1)")
@@ -430,8 +503,10 @@ pub(crate) async fn reauthenticate(
                 "reauthentication_locked",
             )
             .with_retry_after(u64::try_from(locked_now).unwrap_or(900))
-        } else {
+        } else if mfa_enabled {
             failed()
+        } else {
+            failed_password()
         });
     }
     sqlx::query("SELECT tarantula.reauth_clear($1)")
@@ -732,6 +807,8 @@ struct ConfirmInput {
     digest: String,
     reason: String,
     totp_code: Option<String>,
+    /// DEC-139: the proof of an account whose second factor is OFF (the current password).
+    current_password: Option<String>,
     #[serde(default)]
     allow_offline: bool,
 }
@@ -832,12 +909,13 @@ async fn post_confirm(
         false
     };
     if needs_totp {
-        reauthenticate(
+        reauthenticate_or_password(
             &state,
             &identity,
             &token_hash,
             &organization_id,
             input.totp_code.as_deref(),
+            input.current_password.as_deref(),
         )
         .await?;
     }
@@ -995,6 +1073,8 @@ struct ResolveInput {
     decision: String,
     note: String,
     totp_code: Option<String>,
+    /// DEC-139: the proof of an account whose second factor is OFF (the current password).
+    current_password: Option<String>,
 }
 
 async fn post_resolve(
@@ -1039,12 +1119,13 @@ async fn post_resolve(
         return Err(Problem::precondition_failed());
     }
     // A human decision about a write whose outcome is unknown: always a fresh code (not configurable).
-    reauthenticate(
+    reauthenticate_or_password(
         &state,
         &identity,
         &token_hash,
         &organization_id,
         input.totp_code.as_deref(),
+        input.current_password.as_deref(),
     )
     .await?;
     changes::resolve(
@@ -1554,6 +1635,8 @@ async fn get_settings(
 struct SettingsInput {
     totp_required: bool,
     totp_code: Option<String>,
+    /// DEC-139: the proof of an account whose second factor is OFF (the current password).
+    current_password: Option<String>,
 }
 
 async fn put_settings(
@@ -1583,12 +1666,13 @@ async fn put_settings(
     let was = current["totp_required"].as_bool().unwrap_or(true);
     // Turning the protection OFF is a decision that needs a fresh code, and is audited.
     if was && !input.totp_required {
-        reauthenticate(
+        reauthenticate_or_password(
             &state,
             &identity,
             &token_hash,
             &organization_id,
             input.totp_code.as_deref(),
+            input.current_password.as_deref(),
         )
         .await?;
     }

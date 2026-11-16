@@ -46,6 +46,9 @@ use crate::{
 pub type ConsoleResult = Result<(), Box<dyn std::error::Error>>;
 
 pub const NOT_INTERACTIVE: &str = "Este comando mostra ou lê segredos e exige um terminal interativo (entrada e saída padrão ligadas a um terminal); nada foi alterado.";
+/// DEC-139: the console flows that prove the administrator with a TOTP code cannot run for an account whose second
+/// factor is off (the password is NOT accepted instead: these are the strongest acts of the installation).
+pub const ADMIN_MFA_OFF: &str = "O segundo fator (TOTP) desta conta de administrador está desligado e este comando prova o administrador com o código TOTP. Ligue o segundo fator (Perfil da WEB, ou `tarantula-server user set-mfa --on`) e repita; nada foi alterado.";
 const MATERIAL_SHOWN_INVALID: &str =
     "O material de recuperação exibido é inválido; o anterior continua válido.";
 const TOTP_NOT_VALID: &str =
@@ -549,6 +552,9 @@ pub async fn rotate_recovery_material<B: Backend>(
         .await?;
         return Err(ADMIN_UNAVAILABLE.into());
     };
+    if !actor.mfa_enabled {
+        return Err(ADMIN_MFA_OFF.into());
+    }
     let secret = decrypt_totp_secret(totp_key, &actor.encrypted_totp_secret)
         .map_err(|_| io::Error::other("could not decrypt the administrator TOTP"))?;
     let totp = authenticator(secret.to_vec(), &actor.username)?;

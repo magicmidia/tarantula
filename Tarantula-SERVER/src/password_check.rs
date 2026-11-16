@@ -155,14 +155,14 @@ struct Plan {
 
 /// Decides and performs the remote check for a password change. Returns whether the NEW password
 /// was verified remotely (stored as `password_remote_verified`): false when no organization the
-/// account belongs to has the check on. `step` is the TOTP step the caller proved: it is spent
+/// account belongs to has the check on. `step` is the TOTP step the caller proved (`None` while the second factor is off, DEC-139: nothing to spend): it is spent
 /// when the service refuses the password (a definite answer), not when it cannot answer.
 pub(crate) async fn enforce(
     state: &AppState,
     identity: &Identity,
     token_hash: &[u8],
     new_password: &str,
-    step: i64,
+    step: Option<i64>,
 ) -> Result<bool, Problem> {
     let Some(plan) = requirement(state, identity, token_hash).await? else {
         return Ok(false);
@@ -187,7 +187,9 @@ pub(crate) async fn enforce(
         Ok(Verdict::Clean) => Ok(true),
         Ok(Verdict::Compromised) => {
             // Best effort: the password is refused either way.
-            spend_step(state, identity, token_hash, step).await;
+            if let Some(step) = step {
+                spend_step(state, identity, token_hash, step).await;
+            }
             Err(Problem::password_blocked())
         }
         Err(error) => {

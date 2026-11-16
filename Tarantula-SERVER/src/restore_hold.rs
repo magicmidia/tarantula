@@ -172,6 +172,9 @@ pub async fn reconcile(
         record_denial(database, "invalid_credentials", &login).await;
         return Err(ADMIN_UNAVAILABLE.into());
     };
+    if !actor.mfa_enabled {
+        return Err(crate::console::ADMIN_MFA_OFF.into());
+    }
     let secret = decrypt_totp_secret(totp_key, &actor.encrypted_totp_secret)
         .map_err(|_| io::Error::other("could not decrypt the administrator TOTP"))?;
     let totp = authenticator(secret.to_vec(), &actor.username)?;

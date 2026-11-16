@@ -26,6 +26,27 @@ Pede o material (prompt mascarado; formato e dígito verificador validados local
 
 **NÃO faça:** apagar a conta e recriar (perde vínculos e histórico); editar o banco à mão para "destravar" um bloqueio de tentativas sem o procedimento (se o relógio recuou e o bloqueio dura mais, só o **dono do schema** o libera com uma instrução registrada no procedimento de mudança: `Tarantula-SERVER/README.md`); deixar o PostgreSQL registrar parâmetros de SQL do login do console (vaza o candidato negado); rodar o console com `TARANTULA_TOTP_KEY` diferente da do SERVER (o TOTP gravado fica indecifrável e a conta não entra). Limites declarados: os fluxos de console foram provados com terminal roteirizado, **sem PTY real**; a limpeza de tela não foi verificada em conhost/Windows Terminal/ConPTY.
 
+## Segundo fator (TOTP) desligado ou perdido
+
+**Sintoma:** uma conta (em geral a de teste local) não deve pedir o código TOTP, ou o autenticador foi perdido. O segundo fator é **opcional por conta** (DEC-139) e vem **ligado** por padrão.
+
+**Pela pessoa dona da conta (sessão aberta):** WEB, *Configurações > Segurança > Segundo fator* (ou `tarantula account mfa disable`). Exige a **senha atual** e um **código novo** do autenticador; encerra as **outras** sessões da conta (esta fica) e grava o evento de auditoria `mfa.disabled` com a pessoa. Para ligar de novo: *Validar e ligar o segundo fator* (ou `tarantula account mfa enable`): um **segredo novo** é mostrado **uma vez** e provado com um código; o segredo antigo é substituído.
+
+**Pelo console do SERVER (sem o código; conta de teste ou autenticador perdido):** no host, com terminal interativo e `TARANTULA_RECOVERY_DATABASE_URL`:
+
+```bash
+tarantula-server user set-mfa --login conta-de-teste --off
+tarantula-server user set-mfa --login conta-de-teste --on
+```
+
+O console pede o login e a **senha** de um **administrador global** (o código TOTP não é pedido: é o que o comando contorna), mostra o efeito e pede a palavra `DESLIGAR` ou `LIGAR` digitada. O banco confere de novo o ator, muda a chave, **encerra todas as sessões da conta** e audita (`mfa.disabled`/`mfa.enabled`, `via: console`). Senha errada, ou conta que não é administradora global ativa, não muda nada e é auditada (`account.recovery_denied`, motivo `mfa_console_invalid_credentials`). **Ligar pelo console reativa o MESMO autenticador de antes** (o segredo antigo fica guardado, sem uso, enquanto o fator está desligado): se ele foi removido do aplicativo, ligue pela WEB, que troca o segredo.
+
+**Com o fator desligado:** o login pede só a senha (um código enviado é ignorado e nada é gasto); a troca de senha e as confirmações sensíveis da API aceitam a **senha atual** em `current_password`; as senhas erradas contam para a mesma trava de tentativas. **Continuam exigindo o fator LIGADO** (`403 mfa_required`): a liberação da cerca de restauração (`tarantula-server backup reconcile`, `POST /restore-hold/release`), a emissão do material de recuperação (`rotate-recovery-material`), o administrador que prova outra recuperação por `recover-account` e a emissão/adoção de tokens de conta de serviço. Religue o fator antes dessas operações.
+
+**Recuperação de conta com o fator desligado:** a conta recuperada **continua com o fator desligado** (a recuperação provisiona um autenticador novo, mas não mexe na chave); o evento `user.recovered` registra `target_mfa_enabled`.
+
+**Risco:** com o fator desligado, a senha é o único segredo da conta: use só em ambiente de teste/laboratório. **NÃO faça:** desligar o fator de uma conta de produção para "conveniência"; editar `users.mfa_enabled` à mão (o runtime não tem essa permissão e a rotina do console é quem encerra as sessões e audita). **Limite declarado:** não existe política por organização ou instalação que proíba desligar o fator; o fluxo do console foi provado com terminal roteirizado, **sem PTY real**.
+
 ## Perda de energia
 
 **Estado: perda de energia real NUNCA foi exercitada** (`docs/desenvolvimento/homologacao/03-persistencia.md`: "Sem prova de perda de energia"). O que se sabe: `kill -9` do SERVER sob systemd é seguido de reinício automático (provado em contêiner), e o SERVER abatido a meio de 1 000 AGENTs voltou pronto em segundos com **0 evento perdido e 0 duplicado** [fonte: docs/desenvolvimento/homologacao/carga-2026-11-13.md "0 evento perdido, 0 duplicado"]; o spool do AGENT é SQLite `synchronous=FULL`.

@@ -57,8 +57,8 @@ const CAPABILITIES = {
   leitor: ['asset.read', 'site.read', 'agent.read', 'schedule.read', 'alert.read'],
 };
 const userFor = (token) => (token.startsWith('adm')
-  ? { id: 'u-admin', username: 'admin', display_name: 'Administrador de ensaio', is_global_administrator: true }
-  : { id: 'u-leitor', username: 'leitor', display_name: 'Leitor de ensaio', is_global_administrator: false });
+  ? { id: 'u-admin', username: 'admin', display_name: 'Administrador de ensaio', is_global_administrator: true, mfa_enabled: true }
+  : { id: 'u-leitor', username: 'leitor', display_name: 'Leitor de ensaio', is_global_administrator: false, mfa_enabled: false });
 
 function route(method, path, token, body, query = new URLSearchParams()) {
   if (method === 'POST' && path === '/api/v1/auth/login') {

@@ -29,8 +29,12 @@ class SessionController extends Controller
         $input = $request->validate([
             'username' => ['required', 'string', 'max:64'],
             'password' => self::passwordRules(),
-            'totp' => ['required', 'string', 'regex:/^\d{6}$/'],
+            // DEC-139: o código só é pedido pelo SERVER enquanto o segundo fator da conta está ligado; aqui só a forma.
+            'totp' => ['nullable', 'string', 'regex:/^\d{6}$/'],
         ]);
+        if (($input['totp'] ?? null) === null) {
+            unset($input['totp']);
+        }
 
         try {
             // W1: X-Client-Info (01R-T3) = só navegador e sistema, para a pessoa reconhecer a sessão na lista; nada de IP.

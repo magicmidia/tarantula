@@ -4,7 +4,8 @@
 use tarantula_api_client::{
     Client, IdempotencyKey, Secret,
     models::{
-        ChangeCurrentPasswordRequest, CreateUserRequest, LoginRequest, RotateCurrentTotpRequest,
+        ChangeCurrentPasswordRequest, CreateUserRequest, DisableOwnMfaRequest, EnableOwnMfaRequest,
+        LoginRequest, RotateCurrentTotpRequest,
     },
 };
 
@@ -63,6 +64,16 @@ async fn call_with(client: &Client, op: &str, args: &Args) -> Result<Out, CliErr
         "rotateCurrentTotp" => {
             let request: RotateCurrentTotpRequest = args.body()?;
             client.rotate_current_totp(&request).await?;
+            Ok(Out::Empty)
+        }
+        "disableOwnMfa" => {
+            let request: DisableOwnMfaRequest = args.body()?;
+            client.disable_own_mfa(&request).await?;
+            Ok(Out::Empty)
+        }
+        "enableOwnMfa" => {
+            let request: EnableOwnMfaRequest = args.body()?;
+            client.enable_own_mfa(&request).await?;
             Ok(Out::Empty)
         }
         "createUser" => {
@@ -142,7 +153,8 @@ impl Source for CtxSource<'_, '_> {
                 &LoginRequest {
                     username,
                     password,
-                    totp,
+                    // Vazio = sem codigo (o segundo fator da conta esta desligado, DEC-139).
+                    totp: (!totp.expose().is_empty()).then_some(totp),
                 },
             )
             .await?;

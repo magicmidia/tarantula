@@ -287,7 +287,7 @@ fn login_request() -> LoginRequest {
     LoginRequest {
         username: "ana".into(),
         password: Secret::new("pw-not-a-real-one"),
-        totp: Secret::new("123456"),
+        totp: Some(Secret::new("123456")),
     }
 }
 
@@ -753,7 +753,7 @@ async fn login_and_the_handshake_carry_no_credential_and_a_password_never_prints
     let request = LoginRequest {
         username: "ana".into(),
         password: Secret::new("planted-password-9f3a"),
-        totp: Secret::new("123456"),
+        totp: Some(Secret::new("123456")),
     };
     assert!(
         !format!("{request:?}").contains("planted-password"),

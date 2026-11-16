@@ -1108,6 +1108,47 @@ async fn an_unknown_outcome_only_says_to_repeat_with_the_key_when_the_command_ha
     assert!(title.contains("consulte o recurso"), "{title}");
 }
 
+/// DEC-139: the code is asked only while the account's second factor is ON; left blank, the login carries no `totp` member
+/// at all (the SERVER decides), and a typed code still goes.
+#[tokio::test]
+async fn a_login_with_the_code_left_blank_sends_no_code_member_and_a_typed_code_is_sent() {
+    let dir = support_io::private_dir();
+    let login_ok = format!(
+        r#"{{"token":"{}","token_type":"Bearer","expires_in":28800,"must_change_password":false}}"#,
+        &TOKEN["tsa_".len()..]
+    );
+    let server = Fake::start(move |_| Plan::Answer(Answer::json(200, &login_ok))).await;
+    for typed in ["", "123456"] {
+        let mut io = TestIo::tty(&[], &["senha-qualquer", typed]);
+        let code = cli(
+            &mut io,
+            dir.path(),
+            &[
+                "login",
+                "--profile",
+                "lab",
+                "--server",
+                &server.url(),
+                "--username",
+                "admin",
+                "--output",
+                "json",
+            ],
+        )
+        .await;
+        assert_eq!(code, 0, "{}", io.err);
+    }
+    let sent: Vec<Value> = server
+        .requests()
+        .iter()
+        .filter(|request| request.target.ends_with("/auth/login"))
+        .map(|request| serde_json::from_slice(&request.body).unwrap())
+        .collect();
+    assert_eq!(sent.len(), 2);
+    assert!(sent[0].get("totp").is_none(), "{}", sent[0]);
+    assert_eq!(sent[1]["totp"], "123456");
+}
+
 #[tokio::test]
 async fn login_to_another_server_keeps_neither_the_old_ca_nor_organization_and_shows_the_origin_first()
  {

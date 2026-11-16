@@ -41,6 +41,14 @@ pub fn routes() -> axum::Router<AppState> {
             "/auth/totp",
             post(rotate_totp).layer(DefaultBodyLimit::max(4096)),
         )
+        .route(
+            "/auth/mfa/disable",
+            post(disable_mfa).layer(DefaultBodyLimit::max(4096)),
+        )
+        .route(
+            "/auth/mfa/enable",
+            post(enable_mfa).layer(DefaultBodyLimit::max(4096)),
+        )
         .route("/auth/logout", post(logout))
         .route("/auth/me", get(me))
         .route(
@@ -71,6 +79,8 @@ pub fn routes() -> axum::Router<AppState> {
 struct LoginRequest {
     username: String,
     password: String,
+    /// 07-T19: asked only while the account's second factor is ON; ignored while it is OFF.
+    #[serde(default)]
     totp: String,
 }
 
@@ -78,7 +88,9 @@ struct LoginRequest {
 struct ChangePasswordRequest {
     current_password: String,
     new_password: String,
-    totp: String,
+    /// 07-T19: required while the account's second factor is ON; ignored while it is OFF.
+    #[serde(default)]
+    totp: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -87,6 +99,23 @@ struct RotateTotpRequest {
     current_totp: String,
     new_secret_base32: String,
     new_totp: String,
+}
+
+#[derive(Deserialize)]
+struct DisableMfaRequest {
+    current_password: String,
+    totp: String,
+}
+
+#[derive(Deserialize)]
+struct EnableMfaRequest {
+    current_password: String,
+    new_secret_base32: String,
+    new_totp: String,
+}
+
+fn six_digits(code: &str) -> bool {
+    code.len() == 6 && code.bytes().all(|byte| byte.is_ascii_digit())
 }
 
 #[derive(Serialize)]
@@ -109,6 +138,8 @@ struct UserResponse {
     revision: i64,
     last_login_at_unix_seconds: Option<i64>,
     must_change_password: bool,
+    /// 07-T19: whether the account's second factor (TOTP) is ON.
+    mfa_enabled: bool,
     /// DEC-111: only while a change is pending. Where the administrator can switch the check off.
     #[serde(skip_serializing_if = "Option::is_none")]
     password_check_organizations: Option<Vec<PasswordCheckOrganization>>,
@@ -225,28 +256,42 @@ async fn login(
             .await;
         return Err(Problem::unauthorized());
     }
-    let key = state.totp_key.as_ref().ok_or_else(Problem::unavailable)?;
-    let secret = decrypt_totp_secret(key, &encrypted_secret).map_err(|_| Problem::unavailable())?;
-    let totp = Builder::new()
-        .with_algorithm(Algorithm::SHA1)
-        .with_digits(6)
-        .with_skew(1)
-        .with_step_duration(30)
-        .with_secret(secret.to_vec())
-        .with_issuer(Some("Tarantula".to_owned()))
-        .with_account_name(username.clone())
-        .build()
-        .map_err(|_| Problem::unavailable())?;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| Problem::unavailable())?
-        .as_secs();
-    let Some(step) = verify_totp(&totp, &input.totp, now, last_step) else {
-        let _ = sqlx::query("SELECT * FROM tarantula.login_failed_attempt($1)")
-            .bind(&username)
-            .fetch_optional(&state.database)
-            .await;
-        return Err(Problem::unauthorized());
+    // 07-T19 (DEC-139): the second factor is asked only while it is ON for this account (absent = ON: fail closed).
+    let mfa_enabled =
+        sqlx::query_scalar::<_, Option<bool>>("SELECT tarantula.login_mfa_enabled($1)")
+            .bind(&user_id)
+            .fetch_one(&state.database)
+            .await
+            .map_err(|_| Problem::unavailable())?
+            .unwrap_or(true);
+    let step = if mfa_enabled {
+        let key = state.totp_key.as_ref().ok_or_else(Problem::unavailable)?;
+        let secret =
+            decrypt_totp_secret(key, &encrypted_secret).map_err(|_| Problem::unavailable())?;
+        let totp = Builder::new()
+            .with_algorithm(Algorithm::SHA1)
+            .with_digits(6)
+            .with_skew(1)
+            .with_step_duration(30)
+            .with_secret(secret.to_vec())
+            .with_issuer(Some("Tarantula".to_owned()))
+            .with_account_name(username.clone())
+            .build()
+            .map_err(|_| Problem::unavailable())?;
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| Problem::unavailable())?
+            .as_secs();
+        let Some(step) = verify_totp(&totp, &input.totp, now, last_step) else {
+            let _ = sqlx::query("SELECT * FROM tarantula.login_failed_attempt($1)")
+                .bind(&username)
+                .fetch_optional(&state.database)
+                .await;
+            return Err(Problem::unauthorized());
+        };
+        Some(step)
+    } else {
+        None
     };
     let mut token_bytes = Zeroizing::new(vec![0_u8; 32]);
     SystemRandom::new()
@@ -260,12 +305,24 @@ async fn login(
         .await
         .map_err(|_| Problem::unavailable())?;
     set_context(&mut transaction, &user_id, global, token_hash.as_ref()).await?;
-    let consumed: bool = sqlx::query_scalar("SELECT tarantula.consume_totp_step($1,$2)")
+    let consumed: bool = match step {
+        Some(step) => sqlx::query_scalar("SELECT tarantula.consume_totp_step($1,$2)")
+            .bind(&user_id)
+            .bind(step as i64)
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(|_| Problem::unavailable())?,
+        // The factor was off when the password was checked: it must still be off now. The shared row lock makes a
+        // concurrent "turn it on" wait for this commit, and that routine revokes every other session, this one included.
+        None => sqlx::query_scalar::<_, bool>(
+            "SELECT NOT mfa_enabled FROM tarantula.users WHERE id=$1 AND status='active' FOR SHARE",
+        )
         .bind(&user_id)
-        .bind(step as i64)
-        .fetch_one(&mut *transaction)
+        .fetch_optional(&mut *transaction)
         .await
-        .map_err(|_| Problem::unavailable())?;
+        .map_err(|_| Problem::unavailable())?
+        .unwrap_or(false),
+    };
     if !consumed {
         return Err(Problem::unauthorized());
     }
@@ -285,8 +342,14 @@ async fn login(
         .execute(&mut *transaction)
         .await
         .map_err(|_| Problem::unavailable())?;
-    sqlx::query("INSERT INTO tarantula.audit_events(actor_user_id,action,outcome,correlation_id) VALUES ($1,'auth.login','completed',gen_random_uuid()::text)")
-        .bind(&user_id).execute(&mut *transaction).await.map_err(|_| Problem::unavailable())?;
+    // A login that did not use the second factor is told apart in the audit (DEC-139).
+    let login_details = if step.is_some() {
+        serde_json::json!({})
+    } else {
+        serde_json::json!({"second_factor": "off"})
+    };
+    sqlx::query("INSERT INTO tarantula.audit_events(actor_user_id,action,outcome,correlation_id,details) VALUES ($1,'auth.login','completed',gen_random_uuid()::text,$2)")
+        .bind(&user_id).bind(login_details).execute(&mut *transaction).await.map_err(|_| Problem::unavailable())?;
     transaction
         .commit()
         .await
@@ -332,13 +395,11 @@ async fn change_password(
     let token_hash = bearer_hash(&headers)?;
     let current_password = Zeroizing::new(input.current_password);
     let new_password = Zeroizing::new(input.new_password);
-    let totp_code = Zeroizing::new(input.totp);
+    let totp_code = input.totp.map(Zeroizing::new);
     crate::password_policy::validate_password(&new_password)
         .map_err(|_| Problem::password_policy())?;
-    if current_password.len() > 1024
-        || totp_code.len() != 6
-        || !totp_code.bytes().all(|byte| byte.is_ascii_digit())
-    {
+    // A code that is sent must be well formed (the factor decides below whether one is NEEDED).
+    if current_password.len() > 1024 || totp_code.as_ref().is_some_and(|code| !six_digits(code)) {
         return Err(Problem::invalid_request());
     }
     let blocklist = state
@@ -372,17 +433,22 @@ async fn change_password(
         .execute(&mut *transaction)
         .await
         .map_err(|_| Problem::unavailable())?;
-    let account = sqlx::query_as::<_, (String, String, Vec<u8>, i64, String)>(
-        "SELECT username,password_hash,encrypted_totp_secret,last_totp_step,status FROM tarantula.users WHERE id=$1",
+    let account = sqlx::query_as::<_, (String, String, Vec<u8>, i64, String, bool)>(
+        "SELECT username,password_hash,encrypted_totp_secret,last_totp_step,status,mfa_enabled FROM tarantula.users WHERE id=$1",
     )
     .bind(&identity.id)
     .fetch_optional(&mut *transaction)
     .await
     .map_err(|_| Problem::unavailable())?
     .ok_or_else(Problem::unauthorized)?;
-    let (username, password_hash, encrypted_secret, last_step, status) = account;
+    let (username, password_hash, encrypted_secret, last_step, status, mfa_enabled) = account;
     if status != "active" {
         return Err(Problem::unauthorized());
+    }
+    // DEC-139: with the second factor ON the code is part of the proof (and a missing one is a malformed request, which
+    // counts no attempt); with it OFF the current password alone is, and a code that was sent is ignored.
+    if mfa_enabled && totp_code.is_none() {
+        return Err(Problem::invalid_request());
     }
     if let Some((_, seconds)) =
         sqlx::query_as::<_, (i32, i32)>("SELECT * FROM tarantula.login_throttle_status($1)")
@@ -407,33 +473,39 @@ async fn change_password(
         return Err(Problem::password_change_unauthorized());
     }
 
-    let secret =
-        decrypt_totp_secret(totp_key, &encrypted_secret).map_err(|_| Problem::unavailable())?;
-    let totp = Builder::new()
-        .with_algorithm(Algorithm::SHA1)
-        .with_digits(6)
-        .with_skew(1)
-        .with_step_duration(30)
-        .with_secret(secret.to_vec())
-        .with_issuer(Some("Tarantula".to_owned()))
-        .with_account_name(username.clone())
-        .build()
-        .map_err(|_| Problem::unavailable())?;
-    let now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| Problem::unavailable())?
-        .as_secs();
-    let Some(step) = verify_totp(&totp, &totp_code, now, last_step) else {
-        sqlx::query("SELECT * FROM tarantula.login_failed_attempt($1)")
-            .bind(&username)
-            .execute(&mut *transaction)
-            .await
+    let step = if mfa_enabled {
+        let code = totp_code.as_deref().ok_or_else(Problem::invalid_request)?;
+        let secret =
+            decrypt_totp_secret(totp_key, &encrypted_secret).map_err(|_| Problem::unavailable())?;
+        let totp = Builder::new()
+            .with_algorithm(Algorithm::SHA1)
+            .with_digits(6)
+            .with_skew(1)
+            .with_step_duration(30)
+            .with_secret(secret.to_vec())
+            .with_issuer(Some("Tarantula".to_owned()))
+            .with_account_name(username.clone())
+            .build()
             .map_err(|_| Problem::unavailable())?;
-        transaction
-            .commit()
-            .await
-            .map_err(|_| Problem::unavailable())?;
-        return Err(Problem::password_change_unauthorized());
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_err(|_| Problem::unavailable())?
+            .as_secs();
+        let Some(step) = verify_totp(&totp, code, now, last_step) else {
+            sqlx::query("SELECT * FROM tarantula.login_failed_attempt($1)")
+                .bind(&username)
+                .execute(&mut *transaction)
+                .await
+                .map_err(|_| Problem::unavailable())?;
+            transaction
+                .commit()
+                .await
+                .map_err(|_| Problem::unavailable())?;
+            return Err(Problem::password_change_unauthorized());
+        };
+        Some(step as i64)
+    } else {
+        None
     };
     transaction
         .commit()
@@ -445,8 +517,7 @@ async fn change_password(
     //    When the service itself refuses the password the TOTP step is consumed (one code, one
     //    query with a definite answer); when it cannot answer (503) the code stays usable.
     let remote_verified =
-        crate::password_check::enforce(&state, &identity, &token_hash, &new_password, step as i64)
-            .await?;
+        crate::password_check::enforce(&state, &identity, &token_hash, &new_password, step).await?;
     let new_password_hash = hash_password(&new_password).map_err(|_| Problem::unavailable())?;
 
     // 3. Second transaction: lock the row and confirm that nothing the first one relied on has
@@ -458,24 +529,26 @@ async fn change_password(
         .await
         .map_err(|_| Problem::unavailable())?;
     set_context(&mut transaction, &identity.id, identity.global, &token_hash).await?;
-    let (current_hash, current_step, current_status) = sqlx::query_as::<_, (String, i64, String)>(
-        "SELECT password_hash,last_totp_step,status FROM tarantula.users WHERE id=$1 FOR UPDATE",
-    )
-    .bind(&identity.id)
-    .fetch_optional(&mut *transaction)
-    .await
-    .map_err(|_| Problem::unavailable())?
-    .ok_or_else(Problem::unauthorized)?;
+    let (current_hash, current_step, current_status, current_mfa) =
+        sqlx::query_as::<_, (String, i64, String, bool)>(
+            "SELECT password_hash,last_totp_step,status,mfa_enabled FROM tarantula.users WHERE id=$1 FOR UPDATE",
+        )
+        .bind(&identity.id)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(|_| Problem::unavailable())?
+        .ok_or_else(Problem::unauthorized)?;
     if current_status != "active" {
         return Err(Problem::unauthorized());
     }
-    if current_hash != password_hash || current_step != last_step {
+    // The factor switching while the remote check ran (the proof above was for the other state) is a conflict too.
+    if current_hash != password_hash || current_step != last_step || current_mfa != mfa_enabled {
         return Err(Problem::password_change_conflict());
     }
     let changed: bool = sqlx::query_scalar("SELECT tarantula.change_own_password($1,$2,$3,$4,$5)")
         .bind(&identity.id)
         .bind(new_password_hash)
-        .bind(step as i64)
+        .bind(step)
         .bind(&token_hash)
         .bind(remote_verified)
         .fetch_one(&mut *transaction)
@@ -537,9 +610,9 @@ async fn rotate_totp(
         .await
         .map_err(|_| Problem::unavailable())?;
     set_context(&mut transaction, &identity.id, identity.global, &token_hash).await?;
-    let (username, password_hash, encrypted_old_secret, last_step, status) =
-        sqlx::query_as::<_, (String, String, Vec<u8>, i64, String)>(
-            "SELECT username,password_hash,encrypted_totp_secret,last_totp_step,status FROM tarantula.users WHERE id=$1 FOR UPDATE",
+    let (username, password_hash, encrypted_old_secret, last_step, status, mfa_enabled) =
+        sqlx::query_as::<_, (String, String, Vec<u8>, i64, String, bool)>(
+            "SELECT username,password_hash,encrypted_totp_secret,last_totp_step,status,mfa_enabled FROM tarantula.users WHERE id=$1 FOR UPDATE",
         )
         .bind(&identity.id)
         .fetch_optional(&mut *transaction)
@@ -548,6 +621,10 @@ async fn rotate_totp(
         .ok_or_else(Problem::unauthorized)?;
     if status != "active" {
         return Err(Problem::unauthorized());
+    }
+    // DEC-139: the rotation is of an authenticator that is IN USE; with the factor off the way back is `mfa/enable`.
+    if !mfa_enabled {
+        return Err(Problem::mfa_required());
     }
     if let Some((_, seconds)) =
         sqlx::query_as::<_, (i32, i32)>("SELECT * FROM tarantula.login_throttle_status($1)")
@@ -648,6 +725,221 @@ async fn rotate_totp(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// The RFC 6238 profile of DEC-054 for `secret`.
+fn totp_profile(secret: Vec<u8>, username: &str) -> Result<totp_rs::Totp, Problem> {
+    Builder::new()
+        .with_algorithm(Algorithm::SHA1)
+        .with_digits(6)
+        .with_skew(1)
+        .with_step_duration(30)
+        .with_secret(secret)
+        .with_issuer(Some("Tarantula".to_owned()))
+        .with_account_name(username.to_owned())
+        .build()
+        .map_err(|_| Problem::unavailable())
+}
+
+fn unix_seconds() -> Result<u64, Problem> {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .map_err(|_| Problem::unavailable())
+}
+
+/// One wrong password or code of the factor change: counted by the login throttle (committed before the answer).
+async fn factor_change_failed(
+    mut transaction: sqlx::Transaction<'_, sqlx::Postgres>,
+    username: &str,
+) -> Result<(), Problem> {
+    sqlx::query("SELECT * FROM tarantula.login_failed_attempt($1)")
+        .bind(username)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|_| Problem::unavailable())?;
+    transaction
+        .commit()
+        .await
+        .map_err(|_| Problem::unavailable())?;
+    Ok(())
+}
+
+/// 07-T19 (DEC-139): turns the account's OWN second factor off. Needs the session, the CURRENT password and a fresh,
+/// unreused TOTP code; the other sessions of the account are revoked (this one stays) and the change is audited.
+async fn disable_mfa(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    input: Result<Json<DisableMfaRequest>, JsonRejection>,
+) -> Result<StatusCode, Problem> {
+    let identity = authenticate(&state.database, &headers).await?;
+    if identity.service.is_some() {
+        return Err(Problem::forbidden());
+    }
+    let input = json_body(input)?;
+    let token_hash = bearer_hash(&headers)?;
+    let password = Zeroizing::new(input.current_password);
+    let code = Zeroizing::new(input.totp);
+    if password.len() > 1024 || !six_digits(&code) {
+        return Err(Problem::invalid_request());
+    }
+    let key = state.totp_key.as_ref().ok_or_else(Problem::unavailable)?;
+
+    let mut transaction = state
+        .database
+        .begin()
+        .await
+        .map_err(|_| Problem::unavailable())?;
+    set_context(&mut transaction, &identity.id, identity.global, &token_hash).await?;
+    let (username, password_hash, encrypted_secret, last_step, status, mfa_enabled) =
+        sqlx::query_as::<_, (String, String, Vec<u8>, i64, String, bool)>(
+            "SELECT username,password_hash,encrypted_totp_secret,last_totp_step,status,mfa_enabled FROM tarantula.users WHERE id=$1 FOR UPDATE",
+        )
+        .bind(&identity.id)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(|_| Problem::unavailable())?
+        .ok_or_else(Problem::unauthorized)?;
+    if status != "active" {
+        return Err(Problem::unauthorized());
+    }
+    if !mfa_enabled {
+        return Err(Problem::mfa_state_conflict());
+    }
+    if let Some((_, seconds)) =
+        sqlx::query_as::<_, (i32, i32)>("SELECT * FROM tarantula.login_throttle_status($1)")
+            .bind(&username)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(|_| Problem::unavailable())?
+        && seconds > 0
+    {
+        return Err(Problem::throttled());
+    }
+    if !verify_password(&password, &password_hash) {
+        factor_change_failed(transaction, &username).await?;
+        return Err(Problem::factor_rotation_unauthorized());
+    }
+    let secret = decrypt_totp_secret(key, &encrypted_secret).map_err(|_| Problem::unavailable())?;
+    let totp = totp_profile(secret.to_vec(), &username)?;
+    let Some(step) = verify_totp(&totp, &code, unix_seconds()?, last_step) else {
+        factor_change_failed(transaction, &username).await?;
+        return Err(Problem::factor_rotation_unauthorized());
+    };
+    let changed: bool = sqlx::query_scalar("SELECT tarantula.disable_own_mfa($1,$2,$3,$4)")
+        .bind(&identity.id)
+        .bind(last_step)
+        .bind(step as i64)
+        .bind(&token_hash)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(|_| Problem::unavailable())?;
+    if !changed {
+        return Err(Problem::unauthorized());
+    }
+    sqlx::query("SELECT tarantula.login_clear_failures($1)")
+        .bind(&username)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|_| Problem::unavailable())?;
+    transaction
+        .commit()
+        .await
+        .map_err(|_| Problem::unavailable())?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// 07-T19 (DEC-139): turns the account's OWN second factor back on with a NEW secret (the client generates it, shows it
+/// once and sends it here with a code that proves the authenticator took it). Needs the session and the current
+/// password; the other sessions are revoked, the old secret is replaced and the change is audited.
+async fn enable_mfa(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    input: Result<Json<EnableMfaRequest>, JsonRejection>,
+) -> Result<StatusCode, Problem> {
+    let identity = authenticate(&state.database, &headers).await?;
+    if identity.service.is_some() {
+        return Err(Problem::forbidden());
+    }
+    let input = json_body(input)?;
+    let token_hash = bearer_hash(&headers)?;
+    let password = Zeroizing::new(input.current_password);
+    let encoded_secret = Zeroizing::new(input.new_secret_base32);
+    let code = Zeroizing::new(input.new_totp);
+    if password.len() > 1024 || encoded_secret.len() != 32 || !six_digits(&code) {
+        return Err(Problem::invalid_request());
+    }
+    let key = state.totp_key.as_ref().ok_or_else(Problem::unavailable)?;
+    let new_secret =
+        Secret::try_from_base32(encoded_secret.as_str()).map_err(|_| Problem::invalid_request())?;
+    if new_secret.as_bytes().len() != 20 {
+        return Err(Problem::invalid_request());
+    }
+    let encrypted_new_secret =
+        encrypt_totp_secret(key, new_secret.as_bytes()).map_err(|_| Problem::unavailable())?;
+
+    let mut transaction = state
+        .database
+        .begin()
+        .await
+        .map_err(|_| Problem::unavailable())?;
+    set_context(&mut transaction, &identity.id, identity.global, &token_hash).await?;
+    let (username, password_hash, last_step, status, mfa_enabled) =
+        sqlx::query_as::<_, (String, String, i64, String, bool)>(
+            "SELECT username,password_hash,last_totp_step,status,mfa_enabled FROM tarantula.users WHERE id=$1 FOR UPDATE",
+        )
+        .bind(&identity.id)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(|_| Problem::unavailable())?
+        .ok_or_else(Problem::unauthorized)?;
+    if status != "active" {
+        return Err(Problem::unauthorized());
+    }
+    if mfa_enabled {
+        return Err(Problem::mfa_state_conflict());
+    }
+    if let Some((_, seconds)) =
+        sqlx::query_as::<_, (i32, i32)>("SELECT * FROM tarantula.login_throttle_status($1)")
+            .bind(&username)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(|_| Problem::unavailable())?
+        && seconds > 0
+    {
+        return Err(Problem::throttled());
+    }
+    if !verify_password(&password, &password_hash) {
+        factor_change_failed(transaction, &username).await?;
+        return Err(Problem::factor_rotation_unauthorized());
+    }
+    let totp = totp_profile(new_secret.as_bytes().to_vec(), &username)?;
+    let Some(step) = verify_totp(&totp, &code, unix_seconds()?, last_step) else {
+        factor_change_failed(transaction, &username).await?;
+        return Err(Problem::factor_rotation_unauthorized());
+    };
+    let changed: bool = sqlx::query_scalar("SELECT tarantula.enable_own_mfa($1,$2,$3,$4,$5)")
+        .bind(&identity.id)
+        .bind(encrypted_new_secret)
+        .bind(last_step)
+        .bind(step as i64)
+        .bind(&token_hash)
+        .fetch_one(&mut *transaction)
+        .await
+        .map_err(|_| Problem::unavailable())?;
+    if !changed {
+        return Err(Problem::unauthorized());
+    }
+    sqlx::query("SELECT tarantula.login_clear_failures($1)")
+        .bind(&username)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|_| Problem::unavailable())?;
+    transaction
+        .commit()
+        .await
+        .map_err(|_| Problem::unavailable())?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
 async fn me(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -660,8 +952,8 @@ async fn me(
         .await
         .map_err(|_| Problem::unavailable())?;
     set_context(&mut transaction, &identity.id, identity.global, &token_hash).await?;
-    let user = sqlx::query_as::<_, (String, String, String, bool, Option<String>, i64, Option<i64>)>(
-        "SELECT id,username,display_name,is_global_administrator,email,revision,floor(extract(epoch FROM last_login_at))::bigint FROM tarantula.users WHERE id=$1",
+    let user = sqlx::query_as::<_, (String, String, String, bool, Option<String>, i64, Option<i64>, bool)>(
+        "SELECT id,username,display_name,is_global_administrator,email,revision,floor(extract(epoch FROM last_login_at))::bigint,mfa_enabled FROM tarantula.users WHERE id=$1",
     )
     .bind(&identity.id)
     .fetch_one(&mut *transaction)
@@ -701,6 +993,7 @@ async fn me(
             revision: user.5,
             last_login_at_unix_seconds: user.6,
             must_change_password: identity.password_change_required,
+            mfa_enabled: user.7,
             password_check_organizations,
         }),
     ))

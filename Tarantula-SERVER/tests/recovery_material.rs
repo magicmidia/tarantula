@@ -1650,6 +1650,8 @@ async fn no_security_definer_routine_is_executable_by_public_and_the_console_rol
             // 0050 (02-T9): `tarantula-server pki revoke|status --export-revoked` roda no console.
             "list_revoked_agent_certificates",
             "publish_device_model_console",
+            // 0530 (07-T19): `tarantula-server user set-mfa` liga/desliga o segundo fator de uma conta.
+            "record_mfa_console_denial",
             "record_recovery_material_denial",
             // 0510 (07-T5): `tarantula-server backup reconcile` (liberar um banco restaurado) roda no console.
             "record_restore_denial",
@@ -1661,7 +1663,8 @@ async fn no_security_definer_routine_is_executable_by_public_and_the_console_rol
             "release_restore_hold",
             "restore_reconcile_preview",
             "revoke_agent_certificate_console",
-            "set_device_model_maturity_console"
+            "set_device_model_maturity_console",
+            "set_user_mfa_console"
         ]
     );
     // ... and the privileges granted to that role directly (not through PUBLIC).

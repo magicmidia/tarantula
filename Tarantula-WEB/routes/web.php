@@ -71,6 +71,9 @@ Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->
     Route::redirect('/account/password', '/settings/security')->name('account.password.index');
     Route::post('/account/password', [PasswordController::class, 'update'])->name('account.password.update');
     Route::post('/account/totp', [PasswordController::class, 'rotateTotp'])->name('account.totp.rotate');
+    // 07-T19 (DEC-139): o segundo fator é opcional por conta; o SERVER decide (senha atual + código, sessão viva).
+    Route::post('/account/mfa/disable', [PasswordController::class, 'disableMfa'])->name('account.mfa.disable');
+    Route::post('/account/mfa/enable', [PasswordController::class, 'enableMfa'])->name('account.mfa.enable');
     Route::get('/organizations', [OrganizationController::class, 'index'])->name('organizations.index');
     Route::post('/organizations', [OrganizationController::class, 'store'])->name('organizations.store');
     Route::get('/users', [UserController::class, 'index'])->name('users.index');

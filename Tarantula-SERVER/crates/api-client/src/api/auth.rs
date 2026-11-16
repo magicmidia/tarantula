@@ -37,6 +37,18 @@ impl Client {
         self.nothing(call).await
     }
 
+    /// Turn the authenticated account's second factor (TOTP) off.
+    pub async fn disable_own_mfa(&self, body: &DisableOwnMfaRequest) -> Result<()> {
+        let call = Call::new(&operations::DISABLE_OWN_MFA).json(body)?;
+        self.nothing(call).await
+    }
+
+    /// Turn the authenticated account's second factor (TOTP) back on with a NEW secret.
+    pub async fn enable_own_mfa(&self, body: &EnableOwnMfaRequest) -> Result<()> {
+        let call = Call::new(&operations::ENABLE_OWN_MFA).json(body)?;
+        self.nothing(call).await
+    }
+
     /// Get current identity.
     pub async fn get_current_identity(&self) -> Result<Versioned<GetCurrentIdentityResponse>> {
         let call = Call::new(&operations::GET_CURRENT_IDENTITY);

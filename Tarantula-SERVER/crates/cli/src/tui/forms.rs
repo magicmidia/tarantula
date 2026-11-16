@@ -138,6 +138,10 @@ pub enum FormKind {
     Login,
     ChangePassword,
     RotateTotp,
+    /// DEC-139: desliga o segundo fator da propria conta (senha atual + codigo).
+    DisableMfa,
+    /// DEC-139: liga de novo com um segredo novo (gerado aqui, mostrado uma vez) provado por um codigo.
+    EnableMfa,
     CreateUser,
 }
 
@@ -369,6 +373,16 @@ impl Form {
     pub fn add_totp(&mut self) {
         self.fields
             .push(Field::masked("Código TOTP", Role::Totp, true));
+    }
+
+    /// DEC-139: o SERVER so exige o codigo enquanto o segundo fator da conta esta ligado; vazio = nao enviado.
+    pub fn add_totp_optional(&mut self) {
+        self.fields
+            .push(Field::masked("Código TOTP", Role::Totp, false));
+        self.notes.push(
+            "Código TOTP: deixe em branco se o segundo fator da conta estiver desligado."
+                .to_owned(),
+        );
     }
 
     pub fn add_confirm_word(&mut self) {
@@ -668,6 +682,8 @@ mod tests {
             "login",
             "changeCurrentPassword",
             "rotateCurrentTotp",
+            "disableOwnMfa",
+            "enableOwnMfa",
             "createUser",
             "adoptServiceAccount",
             "replaceCredentialSecret",

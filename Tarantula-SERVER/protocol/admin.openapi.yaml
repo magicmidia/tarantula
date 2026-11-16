@@ -14,7 +14,13 @@ paths:
     post:
       operationId: login
       x-service-access: denied
-      summary: Authenticate with local password and TOTP
+      summary: Authenticate with local password and, while the account's second factor is on, TOTP
+      description: >-
+        DEC-139 (07-T19). The second factor is optional PER ACCOUNT (`mfa_enabled` of `GET /auth/me`, on by default).
+        While it is ON the `totp` code is required (absent or wrong: `401`); while it is OFF the password alone opens the
+        session and a `totp` that is sent is ignored and spends nothing. The answer to a wrong password, an unknown login
+        and a missing code is the same `401`, and the throttle counts the same failures. The audit event `auth.login`
+        of a login without the factor carries `second_factor: off`.
       parameters:
         - name: X-Client-Info
           in: header
@@ -31,7 +37,7 @@ paths:
           application/json:
             schema:
               type: object
-              required: [username, password, totp]
+              required: [username, password]
               properties:
                 username:
                   type: string
@@ -41,7 +47,7 @@ paths:
                     lowercase, DEC-095) before lookup and before counting failed attempts, so every
                     spelling of the same login shares one account and one lockout counter.
                 password: { type: string, maxLength: 1024, format: password }
-                totp: { type: string, pattern: '^\d{6}$' }
+                totp: { type: string, pattern: '^\d{6}$', description: 'Required while the account second factor is on; ignored while it is off.' }
       responses:
         '200':
           description: Authenticated; token is opaque and returned once.
@@ -73,8 +79,10 @@ paths:
       operationId: changeCurrentPassword
       x-service-access: denied
       x-idempotent-by-nature: "A success revokes every session of the account (including the one that authenticated the call) and moves the TOTP step forward, so a replay never reaches the service: it answers 401 (session) and, with a fresh session, the spent step or the new password fails the proof. A stored Idempotency-Key could not replay the 204."
-      summary: Change the authenticated account password with current password and TOTP
+      summary: Change the authenticated account password with current password and, while the second factor is on, TOTP
       description: >-
+        DEC-139 (07-T19): the TOTP is part of the proof only while the account's second factor is ON (a missing code is
+        then `400`); with it OFF the current password is the proof, nothing is spent and a code that is sent is ignored.
         Order: session, body format, local policy (`422 password_policy`), signed local list
         (`422 password_blocked`), the current password and the TOTP code in one short transaction
         (throttle and failures as usual; nothing is consumed, so a caller who cannot prove both
@@ -100,11 +108,11 @@ paths:
           application/json:
             schema:
               type: object
-              required: [current_password, new_password, totp]
+              required: [current_password, new_password]
               properties:
                 current_password: { type: string, maxLength: 1024, format: password }
                 new_password: { type: string, minLength: 15, maxLength: 1024, format: password }
-                totp: { type: string, pattern: '^\d{6}$' }
+                totp: { type: string, pattern: '^\d{6}$', description: 'Required while the account second factor is on; ignored while it is off.' }
       responses:
         '204': { description: Password changed; all sessions were revoked. }
         '400': { $ref: '#/components/responses/Problem' }
@@ -120,6 +128,9 @@ paths:
       x-service-access: denied
       x-idempotent-by-nature: "A success revokes every session of the account and replaces the TOTP secret and step, so a replay answers 401 (session) and with a fresh session the old factor and spent step fail the proof. A stored Idempotency-Key could not replay the 204."
       summary: Rotate the authenticated account TOTP after proving both factors
+      description: >-
+        DEC-139 (07-T19): only while the account's second factor is ON; with it OFF the answer is `403 mfa_required`
+        (nothing is checked, no attempt is counted) and the way back is `POST /auth/mfa/enable`.
       security: [{ bearerAuth: [] }]
       requestBody:
         required: true
@@ -141,6 +152,76 @@ paths:
         '413': { $ref: '#/components/responses/Problem' }
         '429': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
+  /auth/mfa/disable:
+    post:
+      operationId: disableOwnMfa
+      x-service-access: denied
+      x-idempotent-by-nature: "A success moves the TOTP step forward and turns the factor off, so a replay answers 409 (already off) and never repeats an effect. A stored Idempotency-Key could not replay the 204."
+      summary: Turn the authenticated account's second factor (TOTP) off
+      description: >-
+        DEC-139 (07-T19, decision of the product owner). Needs the session, the CURRENT password and a fresh TOTP code
+        that was not used before (a wrong password or code is `401 factor_rotation_unauthorized` and counts toward the
+        login throttle, `429` while locked). A factor that is already off answers `409 mfa_state_conflict` before any
+        proof is judged. On success the OTHER sessions of the account are revoked (the current one stays), the old
+        secret stays stored and unused, and `mfa.disabled` is audited with the actor (`actor_is_global_administrator`
+        tells a global administrator apart). From then on the login, the password change and the re-confirmation of
+        sensitive operations are proved by the password (the fence release and the recovery stay with the factor:
+        `403 mfa_required`). A global administrator and every role may turn it off; an organization/installation policy
+        that forbids it is not implemented (debt).
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [current_password, totp]
+              properties:
+                current_password: { type: string, maxLength: 1024, format: password }
+                totp: { type: string, pattern: '^\d{6}$' }
+      responses:
+        '204': { description: The factor is off; the other sessions were revoked. }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '429': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /auth/mfa/enable:
+    post:
+      operationId: enableOwnMfa
+      x-service-access: denied
+      x-idempotent-by-nature: "A success turns the factor on and moves the TOTP step forward, so a replay answers 409 (already on) and never repeats an effect. A stored Idempotency-Key could not replay the 204."
+      summary: Turn the authenticated account's second factor (TOTP) back on with a NEW secret
+      description: >-
+        DEC-139 (07-T19). The client generates a NEW 160-bit secret, shows it once and sends it here with the CURRENT
+        password and a code that the new authenticator produces (the old authenticator's code proves nothing). A factor
+        that is already on answers `409 mfa_state_conflict`; a wrong password or code is `401 factor_rotation_unauthorized`
+        (counted by the login throttle, `429` while locked). On success the secret is replaced (never returned), the
+        OTHER sessions are revoked (the current one stays), `mfa.enabled` is audited and the login asks for the new
+        code from then on.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [current_password, new_secret_base32, new_totp]
+              properties:
+                current_password: { type: string, maxLength: 1024, format: password }
+                new_secret_base32: { type: string, minLength: 32, maxLength: 32, pattern: '^[A-Z2-7]{32}$', writeOnly: true }
+                new_totp: { type: string, pattern: '^\d{6}$' }
+      responses:
+        '204': { description: The factor is on with the new secret; the other sessions were revoked. }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '429': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
   /auth/me:
     get:
       operationId: getCurrentIdentity
@@ -155,12 +236,13 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [id, username, display_name, is_global_administrator, email, revision, last_login_at_unix_seconds, must_change_password]
+                required: [id, username, display_name, is_global_administrator, email, revision, last_login_at_unix_seconds, must_change_password, mfa_enabled]
                 properties:
                   id: { type: string }
                   username: { type: string }
                   display_name: { type: string }
                   is_global_administrator: { type: boolean }
+                  mfa_enabled: { type: boolean, description: 'DEC-139: whether the account second factor (TOTP) is on (default true). `POST /auth/mfa/disable` and `POST /auth/mfa/enable` change it.' }
                   email: { type: [string, 'null'], description: 'Lowercase; optional; not unique.' }
                   revision: { type: integer, minimum: 1 }
                   last_login_at_unix_seconds: { type: [integer, 'null'], description: 'When the most recent session was created (null: never); accounts that existed before the field was added are filled from their newest session. It includes the CURRENT session (this is the present access, not the previous one). Written by the database; logging in does not change `revision`.' }
@@ -924,7 +1006,8 @@ paths:
         certificates and enrollment invitations come back as the backup had them).
         The body confirms explicitly: `confirmation` must be the word `LIBERAR` (the console asks for it too), `note` is the
         audit note (1 to 500 characters, no control characters) and `totp_code` is a fresh code of the person (a code already used
-        is refused; a wrong one counts in the login throttle and is audited as `restore.reconcile_denied`). Retrying with the same
+        is refused; a wrong one counts in the login throttle and is audited as `restore.reconcile_denied`). DEC-139: an administrator whose second factor is OFF answers `403 mfa_required`
+        (nothing is spent and the password is NOT accepted instead: turn the factor on first). Retrying with the same
         Idempotency-Key and the same `note` replays the stored answer (the code is not part of the fingerprint, so the retry may carry
         the next one); the key reused with another note answers 409 `idempotency_conflict`. `409 restore_not_held`: the database is
         not held (not restored, or released already). `409 restore_changes_pending` (with the member `changes_to_cancel`): cancel those
@@ -11974,6 +12057,7 @@ components:
         digest: { type: string, pattern: '^[0-9a-f]{64}$' }
         reason: { type: string, minLength: 3, maxLength: 300 }
         totp_code: { type: string, pattern: '^[0-9]{6}$' }
+        current_password: { type: string, maxLength: 1024, format: password, description: 'DEC-139: the fresh proof of an account whose second factor is OFF (its current password); never accepted instead of the code while the factor is on.' }
         allow_offline: { type: boolean, default: false }
     ChangeConfirmed:
       type: object
@@ -12001,6 +12085,7 @@ components:
         decision: { type: string, enum: [completed, failed] }
         note: { type: string, minLength: 3, maxLength: 500 }
         totp_code: { type: string, pattern: '^[0-9]{6}$' }
+        current_password: { type: string, maxLength: 1024, format: password, description: 'DEC-139: the fresh proof of an account whose second factor is OFF (its current password); never accepted instead of the code while the factor is on.' }
     Change:
       type: object
       required: [id, asset_id, origin, state, row_version, steps_count]
@@ -12085,6 +12170,7 @@ components:
       properties:
         totp_required: { type: boolean }
         totp_code: { type: string, pattern: '^[0-9]{6}$' }
+        current_password: { type: string, maxLength: 1024, format: password, description: 'DEC-139: the fresh proof of an account whose second factor is OFF (its current password); never accepted instead of the code while the factor is on.' }
     WritePolicy:
       type: object
       required: [offline_write_enabled, ceilings, effective_ceilings, max_ceiling_seconds, row_version]
@@ -12116,6 +12202,7 @@ components:
         offline_write_enabled: { type: boolean }
         ceilings: { $ref: '#/components/schemas/WriteCeilings' }
         totp_code: { type: string, pattern: '^[0-9]{6}$' }
+        current_password: { type: string, maxLength: 1024, format: password, description: 'DEC-139: the fresh proof of an account whose second factor is OFF (its current password); never accepted instead of the code while the factor is on.' }
     WriteAuthorization:
       type: object
       required: [id, change_id, asset_id, agent_id, origin, authorized_by, action_type, offline_ok, state, issued_at_unix_seconds, not_before_unix_seconds, valid_until_unix_seconds, row_version]
@@ -12635,6 +12722,7 @@ components:
         credential_ids: { type: array, maxItems: 2, items: { type: string, maxLength: 64 } }
         declaration: { type: boolean, description: 'Must be true: the administrator declares the privilege of reading.' }
         totp_code: { type: string, pattern: '^[0-9]{6}$' }
+        current_password: { type: string, maxLength: 1024, format: password, description: 'DEC-139: the fresh proof of an account whose second factor is OFF (its current password); never accepted instead of the code while the factor is on.' }
     TerminalSession:
       type: object
       required: [id, asset_id, user_id, mode, transport, reason, state, close_reason, idle_seconds, max_seconds, recording, bytes_in, bytes_out, created_at_unix_seconds, opened_at_unix_seconds, ended_at_unix_seconds]
@@ -12688,6 +12776,7 @@ components:
         idle_seconds: { type: integer, minimum: 60, maximum: 600 }
         max_seconds: { type: integer, minimum: 300, maximum: 14400 }
         totp_code: { type: string, pattern: '^[0-9]{6}$', description: 'Required when this turns Telnet or the recording ON.' }
+        current_password: { type: string, maxLength: 1024, format: password, description: 'DEC-139: the fresh proof of an account whose second factor is OFF (its current password); never accepted instead of the code while the factor is on.' }
     AutomationSettings:
       type: object
       required: [enabled, offline_write_enabled, max_valid_for_seconds, row_version]
@@ -12704,6 +12793,7 @@ components:
       properties:
         enabled: { type: boolean }
         totp_code: { type: string, pattern: '^[0-9]{6}$', description: 'Required when this turns automation ON.' }
+        current_password: { type: string, maxLength: 1024, format: password, description: 'DEC-139: the fresh proof of an account whose second factor is OFF (its current password); never accepted instead of the code while the factor is on.' }
     AutomationScope:
       type: object
       required: [kind]

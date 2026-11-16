@@ -41,6 +41,30 @@ pub static ROTATE_CURRENT_TOTP: Operation = Operation {
     service_access: "denied",
 };
 
+pub static DISABLE_OWN_MFA: Operation = Operation {
+    id: "disableOwnMfa",
+    method: "POST",
+    path: "/auth/mfa/disable",
+    idempotency_key: false,
+    if_match: false,
+    idempotent_by_nature: true,
+    read_only: false,
+    authenticated: true,
+    service_access: "denied",
+};
+
+pub static ENABLE_OWN_MFA: Operation = Operation {
+    id: "enableOwnMfa",
+    method: "POST",
+    path: "/auth/mfa/enable",
+    idempotency_key: false,
+    if_match: false,
+    idempotent_by_nature: true,
+    read_only: false,
+    authenticated: true,
+    service_access: "denied",
+};
+
 pub static GET_CURRENT_IDENTITY: Operation = Operation {
     id: "getCurrentIdentity",
     method: "GET",
@@ -3370,6 +3394,8 @@ pub static OPERATIONS: &[&Operation] = &[
     &LOGIN,
     &CHANGE_CURRENT_PASSWORD,
     &ROTATE_CURRENT_TOTP,
+    &DISABLE_OWN_MFA,
+    &ENABLE_OWN_MFA,
     &GET_CURRENT_IDENTITY,
     &UPDATE_OWN_PROFILE,
     &LIST_OWN_SESSIONS,
