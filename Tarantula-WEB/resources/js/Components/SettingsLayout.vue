@@ -17,33 +17,35 @@ const props = defineProps<{
 const nav = ref<HTMLElement | null>(null);
 // Em telas estreitas as seções rolam na horizontal: mantém a seção atual à vista.
 onMounted(() => nav.value?.querySelector('[aria-current="page"]')?.scrollIntoView({ inline: 'center', block: 'nearest' }));
-const shell = computed(() => usePage<{ shell?: { activeOrganizationId: string | null; capabilities?: string[] | null } }>().props.shell ?? null);
-const agentsHref = computed(() => shell.value?.activeOrganizationId
-  ? `/organizations/${encodeURIComponent(shell.value.activeOrganizationId)}/agent-enrollment-grants` : null);
+const shell = computed(() => usePage<{ shell?: { activeOrganizationId: string | null; organizations?: { id: string }[] | null; capabilities?: string[] | null } }>().props.shell ?? null);
+const agentsHref = computed(() => navOrgId.value
+  ? `/organizations/${encodeURIComponent(navOrgId.value)}/agent-enrollment-grants` : null);
 
+// Em "Todas" (administrador global) os itens por organização usam a primeira organização, em vez de ficarem desabilitados.
+const navOrgId = computed(() => shell.value?.activeOrganizationId ?? shell.value?.organizations?.[0]?.id ?? null);
 const allItems = computed<{ key: string; label: string; href: string | null; hint?: string }[]>(() => [
   { key: 'general', label: 'Geral', href: '/settings/general' },
-  { key: 'retention', label: 'Retenção', href: shell.value?.activeOrganizationId ? `/organizations/${encodeURIComponent(shell.value.activeOrganizationId)}/retention` : null, hint: 'Selecione uma organização para ver a retenção' }, // V4
+  { key: 'retention', label: 'Retenção', href: navOrgId.value ? `/organizations/${encodeURIComponent(navOrgId.value)}/retention` : null, hint: 'Selecione uma organização para ver a retenção' }, // V4
   // --- W3-T20: exportação Git (por organização, como Retenção) ---
-  { key: 'git-export', label: 'Exportação Git', href: shell.value?.activeOrganizationId ? `/organizations/${encodeURIComponent(shell.value.activeOrganizationId)}/git-export` : null, hint: 'Selecione uma organização para ver a exportação Git' },
+  { key: 'git-export', label: 'Exportação Git', href: navOrgId.value ? `/organizations/${encodeURIComponent(navOrgId.value)}/git-export` : null, hint: 'Selecione uma organização para ver a exportação Git' },
   // --- 04-T14: canais, regras e entregas (por organização) e, só para o administrador global, os destinos de webhook da instalação ---
-  { key: 'notifications', label: 'Notificações', href: shell.value?.activeOrganizationId ? `/organizations/${encodeURIComponent(shell.value.activeOrganizationId)}/settings/notifications` : null, hint: 'Selecione uma organização para ver as notificações' },
+  { key: 'notifications', label: 'Notificações', href: navOrgId.value ? `/organizations/${encodeURIComponent(navOrgId.value)}/settings/notifications` : null, hint: 'Selecione uma organização para ver as notificações' },
   ...(props.user?.is_global_administrator ? [{ key: 'notification-destinations', label: 'Destinos de webhook', href: '/settings/notification-destinations' }] : []),
   // --- WEB-T9b: terminal remoto (Telnet, gravação e prazos; por organização) ---
-  { key: 'terminal', label: 'Terminal', href: shell.value?.activeOrganizationId ? `/organizations/${encodeURIComponent(shell.value.activeOrganizationId)}/settings/terminal` : null, hint: 'Selecione uma organização para ver o terminal' },
+  { key: 'terminal', label: 'Terminal', href: navOrgId.value ? `/organizations/${encodeURIComponent(navOrgId.value)}/settings/terminal` : null, hint: 'Selecione uma organização para ver o terminal' },
   // --- 07-T17: manutenção e cerca de restauração, só do administrador global (o SERVER recusa os demais com 403; o item some para eles) ---
   ...(props.user?.is_global_administrator ? [{ key: 'maintenance', label: 'Manutenção', href: '/settings/maintenance' }] : []),
   { key: 'security', label: 'Segurança', href: '/settings/security' },
   // --- V4: entrega de credenciais aos AGENTs (por organização, como Sites e Retenção) ---
-  { key: 'credential-policy', label: 'Entrega de credenciais', href: shell.value?.activeOrganizationId ? `/organizations/${encodeURIComponent(shell.value.activeOrganizationId)}/credential-policy` : null, hint: 'Selecione uma organização para ver a entrega de credenciais' },
+  { key: 'credential-policy', label: 'Entrega de credenciais', href: navOrgId.value ? `/organizations/${encodeURIComponent(navOrgId.value)}/credential-policy` : null, hint: 'Selecione uma organização para ver a entrega de credenciais' },
   { key: 'organizations', label: 'Organizações', href: '/settings/organizations' },
   { key: 'agents', label: 'Agentes', href: agentsHref.value, hint: 'Selecione uma organização para ver a inscrição de AGENTs' },
   // --- 06-T10: contas de serviço (por organização). Quem não administra não a vê no menu (ROLE); a rota digitada continua recusada pelo SERVER ---
-  { key: 'service-accounts', label: 'Contas de serviço', href: shell.value?.activeOrganizationId ? `/organizations/${encodeURIComponent(shell.value.activeOrganizationId)}/service-accounts` : null, hint: 'Selecione uma organização para ver as contas de serviço' },
+  { key: 'service-accounts', label: 'Contas de serviço', href: navOrgId.value ? `/organizations/${encodeURIComponent(navOrgId.value)}/service-accounts` : null, hint: 'Selecione uma organização para ver as contas de serviço' },
   // --- W2: Sites (por organização, como Agentes) ---
-  { key: 'sites', label: 'Sites', href: shell.value?.activeOrganizationId ? `/organizations/${encodeURIComponent(shell.value.activeOrganizationId)}/sites` : null, hint: 'Selecione uma organização para ver os sites' },
+  { key: 'sites', label: 'Sites', href: navOrgId.value ? `/organizations/${encodeURIComponent(navOrgId.value)}/sites` : null, hint: 'Selecione uma organização para ver os sites' },
   // --- W3: Atividade (auditoria). Com organização ativa, a dela; sem ela, a da instalação (o SERVER só a mostra ao administrador global) ---
-  { key: 'activity', label: 'Atividade', href: shell.value?.activeOrganizationId ? `/organizations/${encodeURIComponent(shell.value.activeOrganizationId)}/activity` : (props.user?.is_global_administrator ? '/activity' : null), hint: 'Selecione uma organização para ver a atividade' },
+  { key: 'activity', label: 'Atividade', href: navOrgId.value ? `/organizations/${encodeURIComponent(navOrgId.value)}/activity` : (props.user?.is_global_administrator ? '/activity' : null), hint: 'Selecione uma organização para ver a atividade' },
 ]);
 // ROLE: seção que o papel não alcança some (o SERVER informa em `shell.capabilities`; a rota digitada continua recusada por ele).
 const items = computed(() => allItems.value.filter((item) => menuAllows(shell.value?.capabilities, item.key)));

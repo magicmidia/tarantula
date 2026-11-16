@@ -52,7 +52,9 @@ const activeId = computed(() => {
 });
 const activeOrganization = computed(() => organizations.value?.find((o) => o.id === activeId.value) ?? null);
 
-const orgBase = computed(() => (activeId.value ? `/organizations/${encodeURIComponent(activeId.value)}` : null));
+// Em "Todas" (administrador global) os itens por organização levam à primeira organização, em vez de voltar à Visão geral.
+const navOrgId = computed(() => activeId.value ?? organizations.value?.[0]?.id ?? null);
+const orgBase = computed(() => (navOrgId.value ? `/organizations/${encodeURIComponent(navOrgId.value)}` : null));
 const hrefs = computed<Partial<Record<NavKey, string>>>(() => ({
   overview: '/',
   devices: orgBase.value ? `${orgBase.value}/assets` : '/',
