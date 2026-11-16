@@ -175,6 +175,7 @@ async fn the_login_asks_for_the_totp_only_while_the_factor_is_on() {
     assert_eq!(status, StatusCode::UNAUTHORIZED, "default is ON");
     let (status, body) = common::login(&app, &username, PASSWORD, &username, now() - 30).await;
     assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["mfa_enabled"], true);
     let (_, on_step, ..) = state_of(&db.migration, &id).await;
     assert!(on_step >= 0, "an ON login spends a step");
 
@@ -183,6 +184,10 @@ async fn the_login_asks_for_the_totp_only_while_the_factor_is_on() {
     let (status, body) = login_without_totp(&app, &username, PASSWORD).await;
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["token_type"], "Bearer");
+    assert_eq!(
+        body["mfa_enabled"], false,
+        "the answer tells which proof the confirmations ask for"
+    );
     let token = body["token"].as_str().expect("token").to_owned();
     let (status, identity) = me(&app, &token).await;
     assert_eq!(status, StatusCode::OK);
@@ -758,6 +763,11 @@ async fn a_login_that_saw_the_factor_off_cannot_open_a_session_once_it_turns_on(
         .execute(&mut *flipper)
         .await
         .expect("flip, not committed");
+    // What the login waits for is THIS transaction: only a lock wait on its id releases the gate (S2 of the review).
+    let flipper_xid: String = sqlx::query_scalar("SELECT pg_current_xact_id()::xid::text")
+        .fetch_one(&mut *flipper)
+        .await
+        .expect("xid");
 
     let login = tokio::spawn({
         let (app, username) = (app.clone(), username.clone());
@@ -766,8 +776,9 @@ async fn a_login_that_saw_the_factor_off_cannot_open_a_session_once_it_turns_on(
     let started = std::time::Instant::now();
     loop {
         let waiting: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_locks WHERE NOT granted AND locktype IN ('transactionid','tuple') AND pid <> pg_backend_pid()",
+            "SELECT count(*) FROM pg_locks WHERE NOT granted AND locktype = 'transactionid' AND transactionid::text = $1",
         )
+        .bind(&flipper_xid)
         .fetch_one(&db.migration)
         .await
         .expect("locks");

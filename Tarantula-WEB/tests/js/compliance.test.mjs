@@ -197,3 +197,11 @@ test('valores de fato: tipo conforme o operador', () => {
   assert.equal(factValue('equals', 'true'), true);
   assert.equal(factValue('matches', '^a+$'), '^a+$');
 });
+
+test('DEC-139: sem segundo fator a confirmação aceita a senha atual (qualquer texto não vazio) no lugar do código de 6 dígitos', () => {
+  const ok = { reason: 'janela aprovada', acknowledged: true, totp: 'uma senha atual', totpRequired: true, factorOn: false };
+  assert.deepEqual(confirmIssues(ok), []);
+  assert.equal(confirmIssues({ ...ok, totp: '' }).length, 1, 'exigida e vazia');
+  assert.match(confirmIssues({ ...ok, totp: '' })[0], /senha/);
+  assert.equal(confirmIssues({ ...ok, totp: 'uma senha atual', factorOn: true }).length, 1, 'controle: com o fator ligado a senha não é um código');
+});

@@ -125,6 +125,9 @@ struct LoginResponse {
     expires_in: u32,
     /// DEC-108 #3: the account must replace a password never checked remotely before anything else.
     must_change_password: bool,
+    /// DEC-139: whether the account's second factor is ON, so a client knows which proof the sensitive confirmations ask
+    /// for (the code, or the current password while it is off). Informative: the SERVER decides every proof.
+    mfa_enabled: bool,
 }
 
 #[derive(Serialize)]
@@ -361,6 +364,7 @@ async fn login(
             token_type: "Bearer",
             expires_in: 8 * 60 * 60,
             must_change_password,
+            mfa_enabled,
         }),
     ))
 }

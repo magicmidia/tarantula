@@ -70,7 +70,7 @@ export function fixSteps(rows: Fixable[]): { steps: { action: string; params?: R
 }
 
 /** A confirmação exige motivo de 3 a 300 caracteres e, se o SERVER pede, o código TOTP de 6 dígitos. Só forma: quem julga é o SERVER. */
-export function confirmIssues(input: { reason: string; acknowledged: boolean; totp: string; totpRequired: boolean }): string[] {
+export function confirmIssues(input: { reason: string; acknowledged: boolean; totp: string; totpRequired: boolean; factorOn?: boolean }): string[] {
   const issues: string[] = [];
   const reason = input.reason.trim();
   if (reason.length < 3) issues.push('Informe o motivo (de 3 a 300 caracteres).');
@@ -78,6 +78,8 @@ export function confirmIssues(input: { reason: string; acknowledged: boolean; to
   if (!input.acknowledged) issues.push('Marque que você entendeu o impacto no equipamento.');
   // `totpRequired` só é verdadeiro quando a organização é conhecida por exigir (administradores leem o ajuste); para os demais o campo é
   // opcional na tela e o SERVER recusa a confirmação sem código quando a organização o exige (o padrão é exigir, P-42).
-  if ((input.totpRequired || input.totp !== '') && !/^[0-9]{6}$/.test(input.totp)) issues.push('Digite o código de 6 dígitos do autenticador.');
+  // DEC-139: com o segundo fator desligado a prova é a senha atual (qualquer texto não vazio; o SERVER julga), não um código.
+  const proofOk = input.factorOn === false ? input.totp.length > 0 && input.totp.length <= 1024 : /^[0-9]{6}$/.test(input.totp);
+  if ((input.totpRequired || input.totp !== '') && !proofOk) issues.push(input.factorOn === false ? 'Digite a sua senha atual.' : 'Digite o código de 6 dígitos do autenticador.');
   return issues;
 }

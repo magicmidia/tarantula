@@ -55,11 +55,12 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [token, token_type, expires_in, must_change_password]
+                required: [token, token_type, expires_in, must_change_password, mfa_enabled]
                 properties:
                   token: { type: string, minLength: 64, maxLength: 64 }
                   token_type: { const: Bearer }
                   expires_in: { type: integer, const: 28800 }
+                  mfa_enabled: { type: boolean, description: 'DEC-139: the account second factor is on (the code was asked and proved at this login) or off. Informative: it tells a client which fresh proof the sensitive confirmations ask for; the SERVER decides every proof.' }
                   must_change_password:
                     type: boolean
                     description: >-

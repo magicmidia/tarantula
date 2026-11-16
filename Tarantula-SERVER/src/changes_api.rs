@@ -458,7 +458,7 @@ async fn reauthenticate_as(
             .with_step_duration(30)
             .with_secret(secret.to_vec())
             .with_issuer(Some("Tarantula".to_owned()))
-            .with_account_name(username)
+            .with_account_name(username.clone())
             .build()
             .map_err(|_| Problem::unavailable())?;
         let now = std::time::SystemTime::now()
@@ -481,11 +481,32 @@ async fn reauthenticate_as(
             None => false,
         }
     } else {
-        password
-            .as_deref()
-            .is_some_and(|typed| typed.len() <= 1024 && verify_password(typed, &password_hash))
+        // No password sent (an account that sent only a code): a clear 400 that counts nothing against the person.
+        let Some(typed) = password.as_deref() else {
+            return Err(Problem::invalid_field("current_password", "required"));
+        };
+        // The password is the same secret as the login's: the same throttle lock holds while it is on, and a wrong one
+        // counts toward it (S1 of the review).
+        if let Some((_, seconds)) =
+            sqlx::query_as::<_, (i32, i32)>("SELECT * FROM tarantula.login_throttle_status($1)")
+                .bind(&username)
+                .fetch_optional(&mut *transaction)
+                .await
+                .map_err(database)?
+            && seconds > 0
+        {
+            return Err(Problem::throttled());
+        }
+        typed.len() <= 1024 && verify_password(typed, &password_hash)
     };
     if !consumed {
+        if !mfa_enabled {
+            sqlx::query("SELECT * FROM tarantula.login_failed_attempt($1)")
+                .bind(&username)
+                .execute(&mut *transaction)
+                .await
+                .map_err(database)?;
+        }
         let locked_now: i32 = sqlx::query_scalar("SELECT tarantula.reauth_fail($1)")
             .bind(organization_id)
             .fetch_one(&mut *transaction)
@@ -514,6 +535,13 @@ async fn reauthenticate_as(
         .execute(&mut *transaction)
         .await
         .map_err(database)?;
+    if !mfa_enabled {
+        sqlx::query("SELECT tarantula.login_clear_failures($1)")
+            .bind(&username)
+            .execute(&mut *transaction)
+            .await
+            .map_err(database)?;
+    }
     transaction
         .commit()
         .await

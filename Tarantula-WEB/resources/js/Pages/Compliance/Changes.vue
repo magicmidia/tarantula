@@ -2,6 +2,7 @@
 import { computed, onMounted, ref, useId } from 'vue';
 import { Link, router } from '@inertiajs/vue3';
 import AppLayout from '../../Components/AppLayout.vue';
+import ReauthInput from '../../Components/ReauthInput.vue';
 import StatusPill from '../../Components/StatusPill.vue';
 import ChangeTracker from '../../Components/Compliance/ChangeTracker.vue';
 import CycleBlocks from '../../Components/Compliance/CycleBlocks.vue';
@@ -9,6 +10,7 @@ import { formatUnix } from '../../lib/activity';
 import { problemText, type Failure } from '../../lib/compliance';
 import { CHANGE_STATES, ORIGINS, stateLabel, stateTone } from '../../lib/changePreview';
 import { callJson, mutate } from '../../lib/json';
+import { reauthBody, reauthLabel, reauthValid, useFactorOn } from '../../lib/reauth';
 import { useNavigating } from '../../lib/navigating';
 
 // Mudanças em equipamento (04-T5/T13). Em produção nada é gravável hoje: o SERVER falha fechado, e esta tela diz isso em vez de esconder.
@@ -35,6 +37,7 @@ type Settings = { totp_required: boolean; row_version: number; updated_by: strin
 const settings = ref<Settings | null>(null);
 const settingsFailure = ref<Failure | null>(null);
 const settingsNotice = ref<string | null>(null);
+const factorOn = useFactorOn();
 const totp = ref('');
 const savingSettings = ref(false);
 onMounted(async () => {
@@ -44,9 +47,9 @@ onMounted(async () => {
 });
 async function setTotp(required: boolean) {
   if (!settings.value || savingSettings.value) return;
-  if (!required && !/^[0-9]{6}$/.test(totp.value)) { settingsFailure.value = { ok: false, state: 'refused', status: 422, code: 'reauthentication_failed' }; return; }
+  if (!required && !reauthValid(factorOn.value, totp.value)) { settingsFailure.value = { ok: false, state: 'refused', status: 422, code: 'reauthentication_failed' }; return; }
   savingSettings.value = true; settingsFailure.value = null; settingsNotice.value = null;
-  const reply = await mutate<Settings>('change-settings', 'PUT', `${base.value}/api/change-settings`, { row_version: settings.value.row_version, totp_required: required, ...(required ? {} : { totp_code: totp.value }) });
+  const reply = await mutate<Settings>('change-settings', 'PUT', `${base.value}/api/change-settings`, { row_version: settings.value.row_version, totp_required: required, ...(required ? {} : reauthBody(factorOn.value, totp.value)) });
   savingSettings.value = false;
   totp.value = '';
   if (reply.ok) { settings.value = reply.data; settingsNotice.value = required ? 'Confirmação por TOTP ligada.' : 'Confirmação por TOTP desligada: a alteração foi auditada com o valor anterior.'; } else settingsFailure.value = reply;
@@ -95,7 +98,7 @@ async function setTotp(required: boolean) {
           <div v-if="settings" class="cmp-settings">
             <StatusPill :tone="settings.totp_required ? 'ok' : 'warn'" :label="settings.totp_required ? 'Confirmação por TOTP: ligada' : 'Confirmação por TOTP: desligada'" />
             <button v-if="!settings.totp_required" class="ui-btn ui-btn-primary" type="button" :disabled="savingSettings" @click="setTotp(true)">Ligar a confirmação por TOTP</button>
-            <form v-else class="toolbar" @submit.prevent="setTotp(false)"><label class="sr-only" :for="`${id}-totp`">Código do autenticador</label><input :id="`${id}-totp`" v-model="totp" class="ui-input mono" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" placeholder="Código de 6 dígitos"><button class="ui-btn ui-btn-outline ui-btn-danger" type="submit" :disabled="savingSettings">Desligar a confirmação por TOTP</button></form>
+            <form v-else class="toolbar" @submit.prevent="setTotp(false)"><label class="sr-only" :for="`${id}-totp`">{{ reauthLabel(factorOn) }}</label><ReauthInput :id="`${id}-totp`" v-model="totp" :factor-on="factorOn" :placeholder="factorOn ? 'Código de 6 dígitos' : 'Senha atual'" /><button class="ui-btn ui-btn-outline ui-btn-danger" type="submit" :disabled="savingSettings">Desligar a confirmação por TOTP</button></form>
           </div>
           <p v-else-if="!settingsFailure" class="field-hint" role="status">Carregando…</p>
         </section>

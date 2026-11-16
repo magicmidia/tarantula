@@ -75,6 +75,8 @@ class SessionController extends Controller
         $request->session()->put('server_session_started_at', now()->timestamp);
         // DEC-108: espelho do que o SERVER disse; ele continua decidindo a cada chamada (ver EnforcePasswordChange).
         $request->session()->put('must_change_password', $response->json('must_change_password') === true);
+        // DEC-139: qual prova as confirmações sensíveis perguntam (código ou senha atual); só espelho, o SERVER decide.
+        $request->session()->put('mfa_enabled', $response->json('mfa_enabled') !== false);
         if ($response->json('must_change_password') === true) {
             $request->session()->put('password_check_organizations', ServerApi::passwordCheckOrganizations($response->json('password_check_organizations')));
         }

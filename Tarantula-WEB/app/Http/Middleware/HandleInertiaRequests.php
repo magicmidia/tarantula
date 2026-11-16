@@ -53,7 +53,9 @@ class HandleInertiaRequests extends Middleware
 
     private function shell(Request $request): array
     {
-        $shell = ['organizations' => null, 'activeOrganizationId' => null, 'instanceName' => null, 'version' => (string) config('app.version'), 'roles' => [], 'capabilities' => null];
+        $shell = ['organizations' => null, 'activeOrganizationId' => null, 'instanceName' => null, 'version' => (string) config('app.version'), 'roles' => [], 'capabilities' => null,
+            // DEC-139: o que o SERVER disse no login (e a tela de Segurança atualiza): decide só QUAL prova a tela pergunta (código ou senha atual); quem julga é o SERVER. Ausente vale ligado.
+            'mfaEnabled' => ! $request->hasSession() || $request->session()->get('mfa_enabled') !== false];
         $token = $request->hasSession() ? $request->session()->get('server_token') : null;
         // Com a troca de senha pendente o SERVER recusa a lista (403): nada a pedir, e o seletor fica vazio.
         if (! is_string($token) || $token === '' || $request->session()->get('must_change_password') === true) {

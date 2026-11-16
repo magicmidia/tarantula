@@ -61,7 +61,7 @@ class ComplianceVueContractTest extends TestCase
         }
         // Controle positivo: ele vai no corpo do `confirm`, é limpo depois do envio e nunca vai na criação.
         $flow = $this->source('ChangeFlow.vue');
-        $this->assertMatchesRegularExpression('/changes\/\$\{encodeURIComponent\(created\.data\.id\)\}\/confirm`,\s*\{[^}]*totp_code: code/s', $flow);
+        $this->assertMatchesRegularExpression('/changes\/\$\{encodeURIComponent\(created\.data\.id\)\}\/confirm`,\s*\{[^}]*reauthBody\(factorOn\.value, code\)/s', $flow);
         $this->assertMatchesRegularExpression("/totp\.value = '';/", $flow);
         $this->assertDoesNotMatchRegularExpression('/\/changes`,\s*\{[^}]*totp/', $flow);
     }

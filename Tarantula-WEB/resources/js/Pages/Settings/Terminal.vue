@@ -2,12 +2,14 @@
 import { router } from '@inertiajs/vue3';
 import { computed, reactive, ref, watch } from 'vue';
 import OperationConfirm from '../../Components/Assets/OperationConfirm.vue';
+import ReauthInput from '../../Components/ReauthInput.vue';
 import FieldError from '../../Components/FieldError.vue';
 import SettingsLayout from '../../Components/SettingsLayout.vue';
 import StatusPill from '../../Components/StatusPill.vue';
 import { mutate } from '../../lib/json';
+import { reauthIssue, reauthLabel, reauthValid, useFactorOn } from '../../lib/reauth';
 import type { Failure } from '../../lib/compliance';
-import { adminFieldError, adminProblemText, durationText, IDLE_RANGE, MAX_RANGE, secondsError, settingsBody, totpValid, turnsOn, type TerminalSettings } from '../../lib/terminal/admin';
+import { adminFieldError, adminProblemText, durationText, IDLE_RANGE, MAX_RANGE, secondsError, settingsBody, turnsOn, type TerminalSettings } from '../../lib/terminal/admin';
 
 // Configurações > Terminal (05-T7/T9, DEC-022/024/038): interruptores de Telnet e de gravação da organização e os prazos da sessão. A WEB só adapta: quem
 // pode (`terminal_policy.manage`), o TOTP ao LIGAR, a revisão e a chave de gravação da instalação são decisão do SERVER; permissão por papel aqui é só UX.
@@ -34,13 +36,14 @@ watch(() => props.settings, (fresh) => {
 
 const confirming = ref(false);
 const understood = ref(false);
+const factorOn = useFactorOn();
 const totp = ref('');
 const busy = ref(false);
 const failure = ref<Failure | null>(null);
 const notice = ref<string | null>(null);
 const localError = ref<string | null>(null);
 
-const totpError = computed(() => localError.value ?? (failure.value ? adminFieldError('totp_code', failure.value) : null));
+const totpError = computed(() => localError.value ?? (failure.value ? adminFieldError(factorOn.value ? 'totp_code' : 'current_password', failure.value) : null));
 const problem = computed(() => (failure.value ? adminProblemText(failure.value) : null));
 
 function request() {
@@ -57,8 +60,8 @@ function request() {
 async function save() {
   const base = current.value;
   if (!base || busy.value) return;
-  if (turningOn.value.length > 0 && (!understood.value || !totpValid(totp.value))) {
-    localError.value = !understood.value ? 'Marque a confirmação para continuar.' : 'Informe o código de 6 dígitos do autenticador.';
+  if (turningOn.value.length > 0 && (!understood.value || !reauthValid(factorOn.value, totp.value))) {
+    localError.value = !understood.value ? 'Marque a confirmação para continuar.' : reauthIssue(factorOn.value);
     return;
   }
   localError.value = null;
@@ -67,7 +70,7 @@ async function save() {
   // O TOTP sai do campo ANTES do envio: o que fica na tela e no estado nunca o guarda (o corpo só vive durante a chamada).
   const code = totp.value;
   totp.value = '';
-  const reply = await mutate<TerminalSettings>(`terminal-settings:${props.organizationId}`, 'PUT', `/organizations/${encodeURIComponent(props.organizationId)}/settings/terminal`, { ...settingsBody(base, next.value, code), revision: base.revision });
+  const reply = await mutate<TerminalSettings>(`terminal-settings:${props.organizationId}`, 'PUT', `/organizations/${encodeURIComponent(props.organizationId)}/settings/terminal`, { ...settingsBody(base, next.value, code, factorOn.value), revision: base.revision });
   busy.value = false;
   if (reply.ok) {
     current.value = reply.data;
@@ -165,8 +168,8 @@ function close() { confirming.value = false; totp.value = ''; failure.value = nu
       <p v-if="turningOn.includes('recording')" class="wide"><strong>A saída das sessões passa a ser gravada</strong> (cifrada; as teclas não). A gravação <strong>não é sanitizada</strong>: se o equipamento imprimir uma senha ou uma chave, ela fica guardada por 30 dias, e administradores podem baixá-la (cada download é auditado). Vale para as sessões abertas depois de ligar; as em andamento não mudam.</p>
       <label class="check wide"><input v-model="understood" type="checkbox"> Entendo o risco e quero ligar {{ turningOn.length === 2 ? 'o Telnet e a gravação' : turningOn[0] === 'telnet' ? 'o Telnet no terminal' : 'a gravação' }} nesta organização.</label>
       <div class="field wide">
-        <label for="t9-totp">Código do autenticador (6 dígitos)</label>
-        <input id="t9-totp" v-model="totp" class="ui-input mono" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" :aria-invalid="totpError ? 'true' : undefined" aria-describedby="t9-totp-error">
+        <label for="t9-totp">{{ factorOn ? 'Código do autenticador (6 dígitos)' : reauthLabel(factorOn) }}</label>
+        <ReauthInput id="t9-totp" v-model="totp" :factor-on="factorOn" :aria-invalid="totpError ? 'true' : undefined" aria-describedby="t9-totp-error" />
         <FieldError id="t9-totp-error" :message="totpError ?? undefined" />
       </div>
     </OperationConfirm>

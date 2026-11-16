@@ -1,12 +1,14 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, useId } from 'vue';
 import ModalDialog from '../ModalDialog.vue';
+import ReauthInput from '../ReauthInput.vue';
 import StatusPill from '../StatusPill.vue';
 import ChangeTracker from './ChangeTracker.vue';
 import { formatUnix } from '../../lib/activity';
 import { problemText, type Failure } from '../../lib/compliance';
 import { blockedText, confirmIssues, confirmable } from '../../lib/changePreview';
 import { callJson, mutate } from '../../lib/json';
+import { reauthBody, reauthLabel, useFactorOn } from '../../lib/reauth';
 
 // "Corrigir" em dois passos, SEMPRE: prévia (comandos renderizados pelo modelo, pré-condições, transporte, bloqueios) -> confirmação (motivo,
 // ciência do impacto e TOTP). Nada é escrito aqui: o SERVER decide cada coisa e só o estado `completed` é sucesso. Esta tela nunca reenvia sozinha
@@ -36,11 +38,12 @@ onMounted(load);
 
 const reason = ref('');
 const acknowledged = ref(false);
+const factorOn = useFactorOn();
 const totp = ref('');
 const sending = ref(false);
 const problem = ref<string | null>(null);
 const stale = ref(false);
-const issues = computed(() => confirmIssues({ reason: reason.value, acknowledged: acknowledged.value, totp: totp.value, totpRequired: props.totpKnownRequired === true }));
+const issues = computed(() => confirmIssues({ reason: reason.value, acknowledged: acknowledged.value, totp: totp.value, totpRequired: props.totpKnownRequired === true, factorOn: factorOn.value }));
 const canConfirm = computed(() => confirmable(preview.value));
 const expired = computed(() => preview.value?.preview !== null && preview.value !== null && !canConfirm.value && preview.value.blocked.length === 0);
 
@@ -55,7 +58,7 @@ async function submit() {
   const code = totp.value;
   totp.value = '';
   const confirmed = await mutate<{ state: string }>(`${scope}:confirm:${created.data.id}`, 'POST', `${base.value}/changes/${encodeURIComponent(created.data.id)}/confirm`,
-    { row_version: created.data.row_version, digest: p.preview.digest, reason: trimmed, allow_offline: false, ...(code ? { totp_code: code } : {}) });
+    { row_version: created.data.row_version, digest: p.preview.digest, reason: trimmed, allow_offline: false, ...reauthBody(factorOn.value, code) });
   sending.value = false;
   changeId.value = created.data.id; // a mudança existe (estado `requested`) mesmo que a confirmação falhe: ela é acompanhada, nunca perdida
   if (!confirmed.ok) { handle(confirmed, true); phase.value = 'tracking'; return; }
@@ -113,9 +116,9 @@ const met = (item: Record<string, unknown>): boolean | null => (typeof item.met 
               <textarea :id="`${id}-reason`" v-model="reason" class="ui-input" rows="2" maxlength="300" required></textarea>
               <p class="field-hint">De 3 a 300 caracteres. Fica no registro da mudança; não escreva segredos.</p></div>
             <label class="cmp-radio wide"><input v-model="acknowledged" type="checkbox"> Entendo que estes comandos serão enviados a {{ hostname }} e podem afetar o serviço.</label>
-            <div class="field wide"><label :for="`${id}-totp`">Código do autenticador <span v-if="totpKnownRequired === true" class="req" aria-hidden="true">*</span></label>
-              <input :id="`${id}-totp`" v-model="totp" class="ui-input mono" inputmode="numeric" autocomplete="one-time-code" maxlength="6" pattern="[0-9]{6}" :required="totpKnownRequired === true">
-              <p class="field-hint">A confirmação exige um código novo, salvo se a organização desligou a confirmação por TOTP (o padrão é exigir). O código vai só nesta confirmação.</p></div>
+            <div class="field wide"><label :for="`${id}-totp`">{{ reauthLabel(factorOn) }} <span v-if="totpKnownRequired === true" class="req" aria-hidden="true">*</span></label>
+              <ReauthInput :id="`${id}-totp`" v-model="totp" :factor-on="factorOn" :required="totpKnownRequired === true" />
+              <p class="field-hint">A confirmação exige um código novo (ou, com o segundo fator da conta desligado, a sua senha atual), salvo se a organização desligou a confirmação por TOTP (o padrão é exigir). Vai só nesta confirmação.</p></div>
           </template>
           <p v-if="stale" class="notice wide" data-tone="warn" role="alert">O estado do equipamento mudou desde a prévia. Nada foi enviado: gere uma nova prévia e confira de novo.</p>
           <p v-if="problem && !stale" class="notice wide" data-tone="err" role="alert">{{ problem }}</p>

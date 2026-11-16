@@ -5,7 +5,7 @@
 //! O console autentica o operador sozinho: administrador global (login e SENHA; o código TOTP não é pedido, é o que o
 //! comando contorna). Exige terminal (a senha é lida mascarada), mostra o efeito e pede a confirmação digitada. O banco
 //! confere de novo que o ator é um administrador global ativo, muda a chave, encerra TODAS as sessões da conta e audita
-//! (`mfa.disabled`/`mfa.enabled`, `via: console`) numa só transação (`set_user_mfa_console`, migração 0530, papel de
+//! (`mfa.disabled`/`mfa.enabled`, `via: console`) numa só transação (`set_user_mfa_console`, migração 0571, papel de
 //! recuperação). Uma senha errada é auditada como `account.recovery_denied` (`mfa_console_invalid_credentials`), sem
 //! trava (a fronteira é o console no host, como no `rotate-recovery-material`).
 

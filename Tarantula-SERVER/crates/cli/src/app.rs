@@ -617,14 +617,22 @@ pub(crate) async fn run_api(ctx: &mut Ctx<'_>, cmd: &'static Cmd) -> Result<i32,
         ctx.confirm(&question)?;
     }
     if cmd.flags & TOTP != 0 {
-        let totp = ctx
+        // DEC-139: a conta SEM segundo fator prova a reconfirmação com a senha atual (`current_password`), nas operações cujo
+        // corpo a aceita; as demais (contas de serviço, a cerca) seguem exigindo o código (e o SERVER diz `mfa_required`).
+        let by_password = takes_password_proof(cmd.op) && factor_is_off(&client).await;
+        let (label, field) = if by_password {
+            ("Senha atual", "current_password")
+        } else {
+            ("Código TOTP", "totp_code")
+        };
+        let proof = ctx
             .io
-            .prompt_secret("Código TOTP")
-            .map_err(|_| CliError::Interaction("TOTP não lido".into()))?;
+            .prompt_secret(label)
+            .map_err(|_| CliError::Interaction("prova não lida".into()))?;
         let body = args.body.get_or_insert_with(|| Value::Object(Map::new()));
         match body {
             Value::Object(map) => {
-                map.insert("totp_code".into(), Value::String(totp.expose().to_owned()));
+                map.insert(field.into(), Value::String(proof.expose().to_owned()));
             }
             _ => return Err(CliError::Input("o corpo deve ser um objeto JSON".into())),
         }
@@ -1068,6 +1076,29 @@ pub async fn run(args: &[String], env: &Env, io: &mut dyn Io) -> i32 {
             report.exit_code
         }
     }
+}
+
+/// As operações cujo corpo aceita `current_password` no lugar do código (DEC-139, 07-T19b).
+fn takes_password_proof(op: &str) -> bool {
+    matches!(
+        op,
+        "confirmChange"
+            | "resolveChange"
+            | "putChangeSettings"
+            | "putWritePolicy"
+            | "putTerminalCredentials"
+            | "putTerminalSettings"
+            | "putAutomationSettings"
+    )
+}
+
+/// O segundo fator da conta está DESLIGADO? Pergunta ao SERVER (`GET /auth/me`); qualquer falha (token de serviço, rede) vale
+/// "ligado": pergunta o código, como antes, e o SERVER decide.
+async fn factor_is_off(client: &tarantula_api_client::Client) -> bool {
+    client
+        .get_current_identity()
+        .await
+        .is_ok_and(|identity| !identity.value.mfa_enabled)
 }
 
 #[cfg(test)]

@@ -73,7 +73,7 @@ class MfaOptionalTest extends TestCase
 
         $this->withSession($this->signedIn())->get('/settings/security')
             ->assertOk()
-            ->assertInertia(fn (Assert $page) => $page->component('Settings/Security')->where('user.mfa_enabled', $state));
+            ->assertInertia(fn (Assert $page) => $page->component('Settings/Security')->where('user.mfa_enabled', $state)->where('shell.mfaEnabled', $state));
     }
 
     /** @return array<string,array{bool}> */

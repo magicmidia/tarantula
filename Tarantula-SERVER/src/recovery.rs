@@ -210,8 +210,8 @@ async fn try_recover(
         .ok_or_else(|| deny("invalid_totp", Some(&admin_id), ADMIN_CODE_INVALID))?;
 
     let target = if valid_username(target_username) {
-        sqlx::query_as::<_, (String, String, bool)>(
-            "SELECT id,status,mfa_enabled FROM tarantula.users WHERE username=$1 AND id<>$2 FOR UPDATE",
+        sqlx::query_as::<_, (String, String)>(
+            "SELECT id,status FROM tarantula.users WHERE username=$1 AND id<>$2 FOR UPDATE",
         )
         .bind(target_username)
         .bind(&admin_id)
@@ -269,12 +269,16 @@ async fn try_recover(
         // Dropping the transaction rolls everything back, including the session revocation.
         return Err("A conta-alvo não pôde ser reativada; nada foi alterado.".into());
     }
-    // DEC-139: recovery provisions a new authenticator but does not touch the factor's switch: an account recovered with
-    // the factor OFF stays OFF (the audit says so).
-    sqlx::query("INSERT INTO tarantula.audit_events(actor_user_id,action,outcome,correlation_id,details) VALUES ($1,'user.recovered','completed',gen_random_uuid()::text,jsonb_build_object('user_id',$2,'target_mfa_enabled',$3))")
+    // DEC-139: the recovery provisions a NEW authenticator and turns the factor ON (a stolen password alone must not open
+    // the recovered account); the routine only ever turns it on and returns the previous state, which the audit keeps.
+    let was_on: bool = sqlx::query_scalar("SELECT tarantula.recovery_enable_mfa($1)")
+        .bind(&target.0)
+        .fetch_one(&mut *transaction)
+        .await?;
+    sqlx::query("INSERT INTO tarantula.audit_events(actor_user_id,action,outcome,correlation_id,details) VALUES ($1,'user.recovered','completed',gen_random_uuid()::text,jsonb_build_object('user_id',$2,'target_mfa_enabled_before',$3::boolean,'target_mfa_enabled',true))")
         .bind(&admin_id)
         .bind(&target.0)
-        .bind(target.2)
+        .bind(was_on)
         .execute(&mut *transaction)
         .await?;
     transaction.commit().await?;

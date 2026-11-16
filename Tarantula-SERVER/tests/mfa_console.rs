@@ -366,11 +366,11 @@ async fn the_consoles_that_prove_the_administrator_with_a_code_refuse_one_whose_
 }
 
 /// `recover-account`: the administrator who proves a recovery with a code must have the factor ON; the account that is
-/// recovered keeps whatever the switch said (a recovery provisions an authenticator but does not touch the factor), and the
-/// audit says it.
+/// recovered comes back with the factor ON (the new authenticator is what neutralizes a stolen password) and the audit says
+/// what it was before.
 #[tokio::test]
-async fn recover_account_needs_an_administrator_with_the_factor_on_and_leaves_the_recovered_switch_alone()
- {
+async fn recover_account_needs_an_administrator_with_the_factor_on_and_turns_the_recovered_one_on()
+{
     let Some(scene) = scene().await else { return };
     let (admin, target) = (name("mfa-rec-admin"), name("mfa-rec-target"));
     let admin_id = insert_user(&scene.db.migration, &admin, true).await;
@@ -425,12 +425,36 @@ async fn recover_account_needs_an_administrator_with_the_factor_on_and_leaves_th
     };
     assert_eq!(status, "suspended", "nothing was recovered");
 
-    // Control: with the factor back ON the same request recovers, and the recovered switch stays OFF.
+    // Control: with the factor back ON the same request recovers, and the recovered account comes back with the factor ON:
+    // the NEW authenticator is what neutralizes a stolen password, so the old password alone no longer opens it.
     set_factor(&scene.db.migration, &admin_id, true).await;
     run(admin_code, target_code).await.expect("recovered");
     assert!(
-        !factor(&scene.db.migration, &target_id).await,
-        "the recovery did not turn the factor on"
+        factor(&scene.db.migration, &target_id).await,
+        "the recovery turned the factor on"
+    );
+    let app = common::app(scene.db.runtime.clone());
+    let (status, _, _) = send(
+        &app,
+        request(
+            "POST",
+            "/api/v1/auth/login",
+            None,
+            &[],
+            serde_json::json!({"username": target, "password": PASSWORD}),
+        ),
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "the password alone is not enough"
+    );
+    let (status, _) = common::login(&app, &target, PASSWORD, &target, now()).await;
+    assert_eq!(
+        status,
+        StatusCode::UNAUTHORIZED,
+        "the OLD authenticator does not open it either"
     );
     let recovered = audit(
         &scene.db.migration,
@@ -439,5 +463,6 @@ async fn recover_account_needs_an_administrator_with_the_factor_on_and_leaves_th
     )
     .await;
     assert_eq!(recovered.len(), 1);
-    assert_eq!(recovered[0]["target_mfa_enabled"], false);
+    assert_eq!(recovered[0]["target_mfa_enabled_before"], false);
+    assert_eq!(recovered[0]["target_mfa_enabled"], true);
 }

@@ -413,9 +413,10 @@ class AutomationScreenTest extends TestCase
         $this->assertDoesNotMatchRegularExpression('/console\.(log|info|debug)/', $panel);
         $this->assertStringNotContainsString('v-html', $panel);
         // Controle positivo: lido do campo, apagado antes de esperar o SERVER e enviado só ao ligar.
-        $this->assertMatchesRegularExpression("/const code = totp\.value;.*?totp\.value = '';.*?await mutate<Settings>\('automation-settings', 'PUT'.*?\{ row_version: current\.row_version, enabled, \.\.\.\(enabled \? \{ totp_code: code \} : \{\}\) \}/s", $panel);
-        $this->assertSame(1, preg_match_all('/totp_code/', $panel));
-        $this->assertStringContainsString('autocomplete="one-time-code"', $panel);
+        $this->assertMatchesRegularExpression("/const code = totp\.value;.*?totp\.value = '';.*?await mutate<Settings>\('automation-settings', 'PUT'.*?\{ row_version: current\.row_version, enabled, \.\.\.\(enabled \? reauthBody\(factorOn\.value, code\) : \{\}\) \}/s", $panel);
+        // DEC-139: o corpo certo (código ou senha atual) vem do componente comum, que só vai ao SERVER quando liga.
+        $this->assertStringContainsString('<ReauthInput', $panel);
+        $this->assertStringContainsString('autocomplete="one-time-code"', file_get_contents(dirname(__DIR__, 2).'/resources/js/Components/ReauthInput.vue'));
     }
 
     /** Conflito e versão velha: a tela manda a revisão que leu, recarrega no 409/412 e nunca sobrescreve; revogar e renovar não têm "tentar de novo" automático. */

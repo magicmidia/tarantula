@@ -23,6 +23,15 @@ class ComplianceApiController extends Controller
 
     private const TOTP = ['regex:/^[0-9]{6}$/D'];
 
+    /** DEC-139: a prova de uma conta SEM segundo fator é a senha atual (nunca trimada, nunca devolvida, nunca em log). O SERVER decide qual vale. */
+    private const PASSWORD = ['nullable', 'string', 'max:1024'];
+
+    /** A prova que o navegador mandou, no corpo da chamada ao SERVER (só o que veio). @param array<string,mixed> $input @return array<string,string> */
+    private static function proof(array $input): array
+    {
+        return array_filter(['totp_code' => $input['totp_code'] ?? null, 'current_password' => $input['current_password'] ?? null], fn ($value) => is_string($value) && $value !== '');
+    }
+
     private const OUTCOMES = ['violation', 'insufficient_data', 'error'];
 
     // ---------------------------------------------------------------- Visão geral (cartões "Conformidade por site" e "Divergências recentes")
@@ -288,9 +297,9 @@ class ComplianceApiController extends Controller
     public function confirmChange(Request $request, string $organizationId, string $changeId, ServerApi $api): JsonResponse
     {
         $input = $this->input($request, ['row_version' => ['required', 'integer', 'min:1'], 'digest' => ['required', 'regex:/^[0-9a-f]{64}$/D'], 'reason' => ['required', 'string', 'min:3', 'max:300'],
-            'totp_code' => ['nullable', ...self::TOTP], 'allow_offline' => ['nullable', 'boolean']]);
+            'totp_code' => ['nullable', ...self::TOTP], 'current_password' => self::PASSWORD, 'allow_offline' => ['nullable', 'boolean']]);
         $body = $input instanceof JsonResponse ? [] : ['digest' => $input['digest'], 'reason' => $input['reason'], 'allow_offline' => (bool) ($input['allow_offline'] ?? false)]
-            + (($input['totp_code'] ?? null) !== null ? ['totp_code' => $input['totp_code']] : []);
+            + self::proof($input);
 
         return $input instanceof JsonResponse ? $input : $this->relay($request, $api, 'POST', $this->org($organizationId).'/changes/'.rawurlencode($changeId).'/confirm', $body,
             ['Idempotency-Key' => $input['idempotency_key'], 'If-Match' => '"'.$input['row_version'].'"'], true,
@@ -309,10 +318,11 @@ class ComplianceApiController extends Controller
     public function resolveChange(Request $request, string $organizationId, string $changeId, ServerApi $api): JsonResponse
     {
         $input = $this->input($request, ['row_version' => ['required', 'integer', 'min:1'], 'decision' => ['required', 'in:completed,failed'], 'note' => ['required', 'string', 'min:3', 'max:500'],
-            'totp_code' => ['required', ...self::TOTP]], idempotent: false);
+            // Resolver é decisão humana SEMPRE com prova fresca: o código, ou a senha atual da conta sem segundo fator (DEC-139).
+            'totp_code' => ['required_without:current_password', 'nullable', ...self::TOTP], 'current_password' => ['required_without:totp_code', ...self::PASSWORD]], idempotent: false);
 
         return $input instanceof JsonResponse ? $input : $this->relay($request, $api, 'POST', $this->org($organizationId).'/changes/'.rawurlencode($changeId).'/resolve',
-            ['decision' => $input['decision'], 'note' => $input['note'], 'totp_code' => $input['totp_code']], ['If-Match' => '"'.$input['row_version'].'"'], true,
+            ['decision' => $input['decision'], 'note' => $input['note']] + self::proof($input), ['If-Match' => '"'.$input['row_version'].'"'], true,
             fn (mixed $json): ?array => ComplianceShapes::pick($json, ['id' => 's', 'state' => 's', 'row_version' => 'i']));
     }
 
@@ -324,10 +334,10 @@ class ComplianceApiController extends Controller
     /** Ligar a confirmação por TOTP não exige código; desligar exige (decisão do SERVER). */
     public function updateSettings(Request $request, string $organizationId, ServerApi $api): JsonResponse
     {
-        $input = $this->input($request, ['row_version' => ['required', 'integer', 'min:1'], 'totp_required' => ['required', 'boolean'], 'totp_code' => ['nullable', ...self::TOTP]], idempotent: false);
+        $input = $this->input($request, ['row_version' => ['required', 'integer', 'min:1'], 'totp_required' => ['required', 'boolean'], 'totp_code' => ['nullable', ...self::TOTP], 'current_password' => self::PASSWORD], idempotent: false);
 
         return $input instanceof JsonResponse ? $input : $this->relay($request, $api, 'PUT', $this->org($organizationId).'/change-settings',
-            ['totp_required' => (bool) $input['totp_required']] + (($input['totp_code'] ?? null) !== null ? ['totp_code' => $input['totp_code']] : []),
+            ['totp_required' => (bool) $input['totp_required']] + self::proof($input),
             ['If-Match' => '"'.$input['row_version'].'"'], true, fn (mixed $json): ?array => ComplianceShapes::pick($json, ['totp_required' => 'b', 'row_version' => 'i', 'updated_by' => '?s']));
     }
 
@@ -368,13 +378,13 @@ class ComplianceApiController extends Controller
     /** Ligar exige o TOTP (só no corpo, só ao ligar); desligar não o leva ao SERVER mesmo que o navegador o mande. */
     public function updateAutomationSettings(Request $request, string $organizationId, ServerApi $api): JsonResponse
     {
-        $input = $this->input($request, ['row_version' => ['required', 'integer', 'min:1'], 'enabled' => ['required', 'boolean'], 'totp_code' => ['nullable', ...self::TOTP]], idempotent: false);
+        $input = $this->input($request, ['row_version' => ['required', 'integer', 'min:1'], 'enabled' => ['required', 'boolean'], 'totp_code' => ['nullable', ...self::TOTP], 'current_password' => self::PASSWORD], idempotent: false);
         if ($input instanceof JsonResponse) {
             return $input;
         }
         $on = (bool) $input['enabled'];
 
-        return $this->relay($request, $api, 'PUT', $this->org($organizationId).'/automation-settings', ['enabled' => $on] + ($on && ($input['totp_code'] ?? null) !== null ? ['totp_code' => $input['totp_code']] : []),
+        return $this->relay($request, $api, 'PUT', $this->org($organizationId).'/automation-settings', ['enabled' => $on] + ($on ? self::proof($input) : []),
             ['If-Match' => '"'.$input['row_version'].'"'], true, fn (mixed $json): ?array => ComplianceShapes::pick($json, self::AUTOMATION_SETTINGS));
     }
 

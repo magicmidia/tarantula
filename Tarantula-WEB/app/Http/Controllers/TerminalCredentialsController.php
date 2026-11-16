@@ -72,6 +72,7 @@ class TerminalCredentialsController extends Controller
             'credential_ids.*' => ['string', 'regex:/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/D', 'distinct'],
             'declaration' => ['required', 'boolean'],
             'totp_code' => ['nullable', 'string', 'regex:/^[0-9]{6}$/D'],
+            'current_password' => ['nullable', 'string', 'max:1024'],
             'revision' => ['required', 'integer', 'min:1'],
             'idempotency_key' => self::idempotencyKeyRules(),
         ]);
@@ -80,7 +81,7 @@ class TerminalCredentialsController extends Controller
         }
         $data = $input->validated();
         $body = ['credential_ids' => array_values($data['credential_ids']), 'declaration' => (bool) $data['declaration']]
-            + (isset($data['totp_code']) ? ['totp_code' => $data['totp_code']] : []);
+            + array_filter(['totp_code' => $data['totp_code'] ?? null, 'current_password' => $data['current_password'] ?? null], fn ($value) => is_string($value) && $value !== '');
 
         return $this->relay($request, $api, 'PUT', $this->org($organizationId).'/assets/'.rawurlencode($assetId).'/terminal-credentials', $body,
             ['If-Match' => '"'.$data['revision'].'"', 'Idempotency-Key' => $data['idempotency_key']], true, fn (mixed $json): ?array => TerminalAdmin::credentials($json));

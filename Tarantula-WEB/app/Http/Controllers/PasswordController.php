@@ -35,6 +35,9 @@ class PasswordController extends Controller
             return $this->expired($request);
         }
         $user = $identity->successful() ? $identity->json() : null;
+        if (is_array($user) && is_bool($user['mfa_enabled'] ?? null)) {
+            $request->session()->put('mfa_enabled', $user['mfa_enabled']);
+        }
 
         return Inertia::render('Settings/Security', [
             'user' => $user ?? $request->session()->get('server_user'),
@@ -234,6 +237,9 @@ class PasswordController extends Controller
         if (! $response->successful()) {
             return back()->withErrors(['service' => 'Não foi possível confirmar se o segundo fator mudou. Recarregue a página e confira o estado atual antes de repetir.']);
         }
+
+        // O espelho de sessão acompanha o que o SERVER acabou de fazer (as OUTRAS sessões caíram; esta fica).
+        $request->session()->put('mfa_enabled', str_ends_with($path, '/enable'));
 
         return redirect()->route('settings.security')->with('success', $done);
     }

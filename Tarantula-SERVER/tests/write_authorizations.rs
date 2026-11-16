@@ -424,15 +424,34 @@ async fn the_fresh_proof_is_the_code_while_the_factor_is_on_and_the_password_whi
         .await
         .expect("turn the factor off");
     tx.commit().await.expect("commit");
-    for refused in [
-        on.clone(),
-        with("totp_code", json!(World::code(admin, -1))),
-        with("current_password", json!("not the password at all")),
-    ] {
-        let (status, _, body) = put_policy(&w, admin, 1, refused).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
-        assert_eq!(body["code"], "reauthentication_failed", "{body}");
+    // An account that sent no password (nothing, or only a code) gets a clear 400 and counts nothing against the person.
+    let throttled = || async {
+        w.count(
+            "SELECT count(*) FROM tarantula.login_throttles WHERE username=$1",
+            &[&admin.username],
+        )
+        .await
+    };
+    for no_password in [on.clone(), with("totp_code", json!(World::code(admin, -1)))] {
+        let (status, _, body) = put_policy(&w, admin, 1, no_password).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
     }
+    assert_eq!(throttled().await, 0, "no password sent: no attempt counted");
+    // A wrong password is refused (403) and counts toward the login throttle, like a wrong login (S1 of the review).
+    let (status, _, body) = put_policy(
+        &w,
+        admin,
+        1,
+        with("current_password", json!("not the password at all")),
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+    assert_eq!(body["code"], "reauthentication_failed", "{body}");
+    assert_eq!(
+        throttled().await,
+        1,
+        "a wrong password counts toward the login throttle"
+    );
     assert_eq!(
         written().await,
         0,

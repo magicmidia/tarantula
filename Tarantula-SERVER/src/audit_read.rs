@@ -65,6 +65,8 @@ const DETAIL_KEYS: &[&str] = &[
     "action_type",
     // model.* (the console, no user session)
     "actor",
+    // mfa.disabled, mfa.enabled (07-T19: a global administrator is told apart)
+    "actor_is_global_administrator",
     // agent.read, agent.bindings_listed, agent.label_changed
     "agent_id",
     // alert.acknowledged, alert.silenced, alert.resolved_manual
@@ -275,6 +277,8 @@ const DETAIL_KEYS: &[&str] = &[
     "scope_id",
     // operator_grant.created
     "scope_kind",
+    // auth.login (07-T19: `off` for a login that did not use the second factor)
+    "second_factor",
     // config.version_created
     "sequence",
     // service_account.*, service_token.*, and whatever a service token did (06-T2)
@@ -301,6 +305,10 @@ const DETAIL_KEYS: &[&str] = &[
     "target_count",
     // port_check.requested, port_check.completed|failed|cancelled|expired
     "target_ip",
+    // user.recovered (07-T19: the second factor of the recovered account, now)
+    "target_mfa_enabled",
+    // user.recovered (07-T19: ... and before the recovery)
+    "target_mfa_enabled_before",
     // terminal_settings.updated
     "telnet_enabled",
     // terminal.*
