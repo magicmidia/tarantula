@@ -78,7 +78,7 @@ class HandleInertiaRequests extends Middleware
         $shell['instanceName'] = $this->instanceName($token);
         $shell['roles'] = $this->roles($token);
         $active = $request->session()->get('active_organization_id');
-        $shell['activeOrganizationId'] = $organizations->contains('id', $active) ? $active : null;
+        $shell['activeOrganizationId'] = $organizations->contains('id', $active) ? $active : ($organizations->count() === 1 ? $organizations->first()['id'] : null); // uma só organização: já é a ativa
         $shell['capabilities'] = $shell['activeOrganizationId'] === null ? null : $this->capabilities($response->json('data'), $shell['activeOrganizationId']);
 
         return $shell;

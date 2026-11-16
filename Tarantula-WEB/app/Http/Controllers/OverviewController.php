@@ -47,7 +47,7 @@ class OverviewController extends Controller
 
             // Mesma regra do seletor da barra: só vale a organização que o SERVER lista; quem não é administrador global não tem "Todas".
             $selected = $organizations->firstWhere('id', $request->session()->get('active_organization_id'))
-                ?? (($user['is_global_administrator'] ?? false) === true ? null : $organizations->first());
+                ?? ((($user['is_global_administrator'] ?? false) === true && $organizations->count() !== 1) ? null : $organizations->first()); // uma só organização: já é a ativa
             if ($selected === null && ! (($user['is_global_administrator'] ?? false) === true)) {
                 return $this->render($request, ['kind' => 'none'], null, user: $user);
             }
