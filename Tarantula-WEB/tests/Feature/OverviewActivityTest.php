@@ -104,7 +104,8 @@ class OverviewActivityTest extends TestCase
 
     public function test_the_global_administrator_without_an_organization_reads_the_installation_audit_on_request(): void
     {
-        $this->fakeServer(true);
+        // Duas organizações: com uma só ela é a ativa e o cartão lê a auditoria dela, não a da instalação.
+        $this->fakeServer(true, ['*organizations?limit=50' => Http::response(['data' => [['id' => 'org-1', 'name' => 'Org um', 'status' => 'active', 'revision' => 1], ['id' => 'org-2', 'name' => 'Org dois', 'status' => 'active', 'revision' => 1]], 'next_cursor' => null])]);
 
         $this->overview([], '/?activity=1')->assertInertia(fn (Assert $page) => $page
             ->where('activity.state', 'ready')->where('activity.events.0.id', 'ev-9')->where('activity.href', '/activity'));

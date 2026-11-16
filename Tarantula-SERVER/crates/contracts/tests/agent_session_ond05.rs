@@ -154,6 +154,7 @@ fn frozen_proto() -> String {
 
 /// The table of docs/arquitetura/ond05/05-T0-protocolo.md ("tabela final congelada"): what 05-T0 added to
 /// messages that already existed, `Message field number`. Changing a number here is changing the protocol.
+/// The last row is not from 05-T0: 07-T20 added it later, purely additive (an old reader ignores it), reviewed.
 const ADDED_TO_EXISTING: &str = "
 AgentFrame discovery_result 80
 AgentFrame terminal_open_result 90
@@ -170,6 +171,7 @@ JobAssignment port_check 18
 OperationPackageBody discovery_scopes 23
 OperationPackageBody terminal_read_credentials 24
 AssetAssignment management_address 4
+ScheduleAssetRef management_port 3
 ";
 
 /// The messages and enums that did not exist before 05-T0, with every field: `Message field number`.

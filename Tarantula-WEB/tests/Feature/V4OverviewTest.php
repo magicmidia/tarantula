@@ -160,7 +160,8 @@ class V4OverviewTest extends TestCase
 
     public function test_without_a_chosen_organization_there_is_no_operational_block(): void
     {
-        $this->fakeServer(true);
+        // Duas organizações: com uma só ela é a ativa e há bloco operacional.
+        $this->fakeServer(true, ['*organizations?limit=50' => Http::response(['data' => [['id' => 'org-1', 'name' => 'Org um', 'status' => 'active', 'revision' => 1], ['id' => 'org-2', 'name' => 'Org dois', 'status' => 'active', 'revision' => 1]], 'next_cursor' => null])]);
 
         $this->overview([], '/?activity=1')->assertInertia(fn (Assert $page) => $page->where('scope.kind', 'all')->where('operational', null));
         Http::assertNotSent(fn ($request) => str_contains($request->url(), '/collections'));

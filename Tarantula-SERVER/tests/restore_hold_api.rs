@@ -702,12 +702,13 @@ async fn a_code_that_was_already_used_is_refused_even_when_it_is_well_formed() {
     let app = app_with_state(db.runtime.clone(), |state| state);
     let (login, id) = admin(&db).await;
     let token = common::token_for(&app, &login).await;
-    // The login consumed the step of `now`: the same step's code, valid for the SERVER's window, is a replay.
-    let used = totp_code(&login, now());
+    // The login consumed a step: the code of THAT step (read back, not `now()`: a 30 s boundary between the login and
+    // this line would make `now()` a fresh step), still valid for the SERVER's window, is a replay.
+    let consumed = db.last_step(&id).await;
+    let used = totp_code(&login, u64::try_from(consumed).expect("step") * 30);
     let reply = release(&app, Some(&token), Some("k-used"), release_body("n", &used)).await;
     assert_code(&reply, StatusCode::FORBIDDEN, "reauthentication_failed");
     assert_eq!(db.fence().await, "held");
-    let consumed = db.last_step(&id).await;
     let fresh = release(
         &app,
         Some(&token),

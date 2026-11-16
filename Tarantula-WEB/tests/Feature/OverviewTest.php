@@ -87,6 +87,17 @@ class OverviewTest extends TestCase
         Http::assertNotSent(fn ($request) => str_contains($request->url(), 'org-2/assets'));
     }
 
+    public function test_the_only_listed_organization_is_the_active_one_even_for_a_global_administrator(): void
+    {
+        $this->fakeServer(self::ADMIN, [$this->org('org-1', 'Datacenter')], ['org-1' => Http::response($this->summary(5))]);
+
+        $this->withSession($this->authed())->get('/')
+            ->assertInertia(fn (Assert $page) => $page
+                ->where('scope.kind', 'organization')
+                ->where('scope.organization.id', 'org-1')
+                ->where('shell.activeOrganizationId', 'org-1'));
+    }
+
     public function test_global_administrator_without_active_organization_sums_all_listed_organizations(): void
     {
         $this->fakeServer(self::ADMIN, [$this->org('org-1', 'A'), $this->org('org-2', 'B')], [
@@ -131,12 +142,12 @@ class OverviewTest extends TestCase
 
     public function test_truncation_to_the_first_page_of_organizations_is_labelled(): void
     {
-        $this->fakeServer(self::ADMIN, [$this->org('org-1')], ['org-1' => Http::response($this->summary(1))], 'next-page');
+        $this->fakeServer(self::ADMIN, [$this->org('org-1'), $this->org('org-2')], ['org-1' => Http::response($this->summary(1)), 'org-2' => Http::response($this->summary(1))], 'next-page');
 
         $this->withSession($this->authed())->get('/')
             ->assertInertia(fn (Assert $page) => $page
                 ->where('scope.truncated', true)
-                ->where('scope.listed', 1)
+                ->where('scope.listed', 2)
                 ->where('nextCursor', 'next-page'));
     }
 
@@ -251,7 +262,8 @@ class OverviewTest extends TestCase
 
     public function test_active_organization_missing_from_the_server_list_is_not_queried(): void
     {
-        $this->fakeServer(self::ADMIN, [$this->org('org-1')], ['org-1' => Http::response($this->summary(1))]);
+        // Duas organizações: com uma só ela é a ativa (a regra do seletor), e "Todas" não existe.
+        $this->fakeServer(self::ADMIN, [$this->org('org-1'), $this->org('org-2')], ['org-1' => Http::response($this->summary(1))]);
 
         $this->withSession($this->authed(['active_organization_id' => 'org-9']))->get('/')
             ->assertInertia(fn (Assert $page) => $page->where('scope.kind', 'all'));
