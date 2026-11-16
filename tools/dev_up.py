@@ -3,6 +3,7 @@
 
     python -X utf8 tools/dev_up.py up [--rebuild]     sobe (ou confirma) PostgreSQL, NATS, SERVER e WEB; idempotente
     python -X utf8 tools/dev_up.py status | logs [server|web|pg|nats] [-n N] | totp | smoke
+    python -X utf8 tools/dev_up.py shots [--out P]    login real no navegador + PNG de todas as telas e abas + relatorio.md (ver DEV-LOCAL.md)
     python -X utf8 tools/dev_up.py lab                personas de simulador + organização/ativos de teste, SEM AGENT (opcional; ver DEV-LOCAL.md)
     python -X utf8 tools/dev_up.py down [--purge]     para tudo; --purge apaga também os dados (banco, segredos, logs)
 
@@ -34,7 +35,8 @@ import urllib.request
 from http.cookies import SimpleCookie
 from pathlib import Path
 
-ROOT = Path(__file__).resolve().parent.parent
+# `TARANTULA_DEV_ROOT`: roda estas ferramentas (de outro worktree) sobre o ambiente de um checkout que já tem .local/dev, vendor e node_modules.
+ROOT = Path(os.environ.get("TARANTULA_DEV_ROOT") or Path(__file__).resolve().parent.parent).resolve()
 DEV = ROOT / ".local" / "dev"
 WEB_DIR = ROOT / "Tarantula-WEB"
 HELPER_MANIFEST = ROOT / "docs" / "desenvolvimento" / "lab-visual" / "lab-helper" / "Cargo.toml"
@@ -49,10 +51,12 @@ NATS_IMAGE = "docker.io/library/nats:2.15.1"
 DB_NAME, PG_SUPER = "tarantula_dev", "dev_super"
 OWNER, APP, CONSOLE = "tarantula_owner", "tarantula_app", "tarantula_console"
 LOOPBACK = "127.0.0.1"
-DEFAULT_PORTS = {"pg": 17432, "nats": 17422, "server": 17080, "web": 17100}
+# `web` é a porta PÚBLICA (proxy: HTTP para o PHP e o WebSocket do terminal para o SERVER); `php` é o `php -S` interno.
+DEFAULT_PORTS = {"pg": 17432, "nats": 17422, "server": 17080, "web": 17100, "php": 17101}
 ADMIN_LOGIN, ADMIN_NAME = "dev.admin", "Administrador Dev (teste)"
 SMOKE_PAGES = ["/", "/organizations", "/users", "/settings/general", "/activity"]
-EXES = {"server": "tarantula-server.exe", "web": "php.exe", "nts": "tarantula-lab-nts.exe", "agent": "tarantula-agent.exe"}
+EXES = {"server": "tarantula-server.exe", "web": "php.exe", "nts": "tarantula-lab-nts.exe", "agent": "tarantula-agent.exe",
+        "proxy": Path(sys.executable).name.lower()}
 # Tudo o que este script cria em .local/dev (o `down --purge` apaga só isto).
 OWNED = ["estado.json", "segredos.json", "credenciais.txt", "recovery-material.txt", "pg.env.tmp", "web.sqlite", "blocklist", "bin", "logs", "run",
          "tls", "pki", "pki-root", "artifacts", "git-export", "agent", "nts-src", "models"]  # os quatro últimos grupos: `full`
@@ -474,6 +478,31 @@ def web_env(estado: dict, seg: dict) -> dict:
     })
 
 
+def ensure_php_port(estado: dict) -> int:
+    """Porta interna do `php -S`: ambientes criados antes do proxy ganham a próxima livre perto do padrão, gravada uma vez."""
+    ports = estado["ports"]
+    if "php" not in ports:
+        port, taken = DEFAULT_PORTS["php"], set(ports.values())
+        while not port_free(port) or port in taken:
+            port += 1
+        ports["php"] = port
+        save_estado(estado)
+    return ports["php"]
+
+
+def start_proxy(estado: dict) -> None:
+    """Proxy da WEB na porta pública: HTTP vai ao PHP e o WebSocket do terminal (`/api/v1/terminal/ws`) vai ao SERVER (o `php -S` não faz proxy)."""
+    if pid_alive("proxy"):
+        return
+    ports = estado["ports"]
+    if not port_free(ports["web"]):
+        raise DevError(f"a porta {ports['web']} já está em uso em {LOOPBACK}")
+    say(f"iniciando o proxy da WEB em {LOOPBACK}:{ports['web']} (PHP {ports['php']}, WebSocket do terminal -> SERVER {ports['server']})")
+    spawn("proxy", [sys.executable, "-X", "utf8", "-B", str(Path(__file__).resolve().parent / "dev_full.py"), "proxy",
+                    str(ports["web"]), str(ports["php"]), str(ports["server"])], clean_env({}), DEV)
+    wait_for(lambda: pid_alive("proxy") is not None and tcp_up(ports["web"]), 30, "proxy da WEB escutar; veja `dev_up.py logs proxy`")
+
+
 def start_web(estado: dict, seg: dict) -> None:
     php = shutil.which("php") or r"C:\laragon\bin\php\php-8.4-Win32-vs17-x64\php.exe"
     manifest = WEB_DIR / "public" / "build" / "manifest.json"
@@ -485,16 +514,23 @@ def start_web(estado: dict, seg: dict) -> None:
     env = web_env(estado, seg)
     (DEV / "web.sqlite").touch()
     run([php, "artisan", "migrate", "--force", "--no-interaction"], env=env, cwd=WEB_DIR, timeout=300)
-    if pid_alive("web"):
-        return
-    port = estado["ports"]["web"]
-    if not port_free(port):
-        raise DevError(f"a porta {port} já está em uso em {LOOPBACK}")
-    say(f"iniciando a WEB em {LOOPBACK}:{port}")
-    public = WEB_DIR / "public"
-    router = WEB_DIR / "vendor" / "laravel" / "framework" / "src" / "Illuminate" / "Foundation" / "resources" / "server.php"
-    spawn("web", [php, "-S", f"{LOOPBACK}:{port}", "-t", str(public), str(router)], env, public)
-    wait_for(lambda: http_get(f"http://{LOOPBACK}:{port}/login")[0] == 200, 60, "WEB responder em /login; veja `dev_up.py logs web`")
+    ports, php_port = estado["ports"], ensure_php_port(estado)
+    if estado.get("web_layout") != "proxy" and pid_alive("web"):  # layout antigo: o PHP escutava direto na porta pública
+        say("migrando a WEB para o layout com proxy: reiniciando o PHP na porta interna")
+        stop_proc("web")
+        wait_for(lambda: port_free(ports["web"]), 15, f"a porta {ports['web']} ser liberada")
+    if not pid_alive("web"):
+        if not port_free(php_port):
+            raise DevError(f"a porta {php_port} já está em uso em {LOOPBACK}")
+        say(f"iniciando a WEB (PHP) em {LOOPBACK}:{php_port}")
+        public = WEB_DIR / "public"
+        router = WEB_DIR / "vendor" / "laravel" / "framework" / "src" / "Illuminate" / "Foundation" / "resources" / "server.php"
+        spawn("web", [php, "-S", f"{LOOPBACK}:{php_port}", "-t", str(public), str(router)], env, public)
+        wait_for(lambda: http_get(f"http://{LOOPBACK}:{php_port}/login")[0] == 200, 60, "WEB responder em /login; veja `dev_up.py logs web`")
+    estado["web_layout"] = "proxy"
+    save_estado(estado)
+    start_proxy(estado)
+    wait_for(lambda: http_get(f"http://{LOOPBACK}:{ports['web']}/login")[0] == 200, 30, "o proxy da WEB responder em /login; veja `dev_up.py logs proxy`")
 
 
 # ----------------------------------------------------------------------------------------------------------------
@@ -544,7 +580,7 @@ def cmd_up(args) -> int:
     ports = estado["ports"]
     say("")
     say("Ambiente de desenvolvimento pronto (dados de TESTE, somente loopback):")
-    say(f"  WEB     http://{LOOPBACK}:{ports['web']}")
+    say(f"  WEB     http://{LOOPBACK}:{ports['web']}  (proxy; PHP interno em {ports.get('php')}; terminal WebSocket -> SERVER)")
     say(f"  SERVER  http://{LOOPBACK}:{ports['server']}  (saúde: /healthz/ready)")
     say(f"  PostgreSQL {LOOPBACK}:{ports['pg']}  NATS {LOOPBACK}:{ports['nats']}")
     say("  Credenciais: .local/dev/credenciais.txt (login, senha, TOTP)  |  código TOTP agora: python -X utf8 tools/dev_up.py totp")
@@ -568,9 +604,10 @@ def cmd_status(_args) -> int:
     pid = pid_alive("server")
     code = ready_code(estado) if pid else 0
     rows.append(("SERVER", f"{LOOPBACK}:{ports['server']}", f"pid {pid}, /healthz/ready {code}" if pid else "parado", code == 200))
-    pid = pid_alive("web")
-    code = http_get(f"http://{LOOPBACK}:{ports['web']}/login")[0] if pid else 0
-    rows.append(("WEB", f"{LOOPBACK}:{ports['web']}", f"pid {pid}, /login {code}" if pid else "parada", code == 200))
+    pid, proxy = pid_alive("web"), pid_alive("proxy")
+    code = http_get(f"http://{LOOPBACK}:{ports['web']}/login")[0] if pid and proxy else 0
+    rows.append(("WEB", f"{LOOPBACK}:{ports['web']}", f"proxy pid {proxy} -> PHP :{ports.get('php')} pid {pid}, /login {code}" if pid and proxy
+                 else f"parada (proxy {'ok' if proxy else 'parado'}, PHP {'ok' if pid else 'parado'})", code == 200))
     if estado.get("channel"):  # `full`
         for label, name, port in (("AGENT", "agent", ports.get("agent")), ("NTS lab", "nts", ports.get("nts_ke"))):
             pid = pid_alive(name)
@@ -695,7 +732,7 @@ def cmd_down(args) -> int:
     estado = load_estado()
     if estado.get("lab", {}).get("sim_started_by_us") and LAB_SIM.exists() and PODMAN:
         say("personas do laboratório: " + (run([sys.executable, "-X", "utf8", "-B", str(LAB_SIM), "down"], check=False, timeout=300).stdout.strip().splitlines() or ["parado"])[-1])
-    for name in ("agent", "nts", "web", "server"):
+    for name in ("agent", "nts", "proxy", "web", "server"):
         say(f"{name}: {'parado' if stop_proc(name) else 'já estava parado'}")
     if PODMAN and podman("info", check=False, timeout=60).returncode == 0:
         for c in (PG_C, NATS_C):
@@ -785,6 +822,11 @@ def cmd_lab(_args) -> int:
     return 0
 
 
+def cmd_shots(args) -> int:
+    import dev_shots
+    return dev_shots.run(sys.modules[__name__], args)
+
+
 def cmd_full(args) -> int:
     import dev_full
     return dev_full.run(sys.modules[__name__], args)
@@ -798,6 +840,8 @@ def cmd_selftest(_args) -> int:
     assert len(set(ports.values())) == len(ports)
     _secret_values[:] = ["abcdefgh1234"]
     assert scrub("x abcdefgh1234 y") == "x *** y"
+    import dev_full
+    dev_full.proxy_selftest()
     say("selftest OK")
     return 0
 
@@ -809,13 +853,16 @@ def main(argv: list[str] | None = None) -> int:
     up.add_argument("--rebuild", action="store_true", help="para SERVER/WEB, recompila, migra e sobe de novo")
     sub.add_parser("status")
     logs = sub.add_parser("logs")
-    logs.add_argument("what", nargs="?", default="server", choices=["server", "web", "pg", "nats", "agent", "nts"])
+    logs.add_argument("what", nargs="?", default="server", choices=["server", "web", "pg", "nats", "agent", "nts", "proxy"])
     logs.add_argument("-n", type=int, default=50)
     totp = sub.add_parser("totp")
     totp.add_argument("--user", default="", help="login de um usuário de teste do `full` (padrão: o administrador)")
     mfa = sub.add_parser("mfa")
     mfa.add_argument("state", choices=["on", "off"])
     sub.add_parser("smoke")
+    shots = sub.add_parser("shots", help="login real no navegador (Playwright) e PNG de todas as telas + relatório (ver DEV-LOCAL.md)")
+    shots.add_argument("--out", default=str(ROOT / ".shots"), help="pasta de saída (padrão: .shots/ na raiz do repositório; ignorada pelo Git)")
+    shots.add_argument("--terminal-only", action="store_true", help="só o ensaio do terminal remoto")
     sub.add_parser("lab")
     full = sub.add_parser("full", help="tudo funcionando e populado: canal de AGENTs, AGENT, personas e dados reais (ver DEV-LOCAL.md)")
     full.add_argument("--only", default="", help="só estas etapas, separadas por vírgula (para depurar)")
@@ -823,7 +870,7 @@ def main(argv: list[str] | None = None) -> int:
     down.add_argument("--purge", action="store_true", help="apaga também banco, segredos e logs")
     sub.add_parser("selftest")
     args = parser.parse_args(argv)
-    handlers = {"up": cmd_up, "status": cmd_status, "logs": cmd_logs, "totp": cmd_totp, "mfa": cmd_mfa, "smoke": cmd_smoke, "lab": cmd_lab,
+    handlers = {"up": cmd_up, "status": cmd_status, "logs": cmd_logs, "totp": cmd_totp, "mfa": cmd_mfa, "smoke": cmd_smoke, "shots": cmd_shots, "lab": cmd_lab,
                 "full": cmd_full, "down": cmd_down, "selftest": cmd_selftest}
     try:
         return handlers[args.command](args)
