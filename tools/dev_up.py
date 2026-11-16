@@ -586,6 +586,18 @@ def cmd_totp(_args) -> int:
     return 0
 
 
+def cmd_mfa(args) -> int:
+    """Liga/desliga o segundo fator da conta de teste direto no banco DESCARTÁVEL (só dev; em produção use o Perfil ou `user set-mfa`)."""
+    seg = load_segredos()
+    if seg is None:
+        raise DevError("ambiente não criado (rode `up`)")
+    login = seg["admin"]["username"].replace("'", "''")
+    sql = f"UPDATE tarantula.users SET mfa_enabled = {'true' if args.state == 'on' else 'false'} WHERE username = '{login}';"
+    podman("exec", "-i", PG_C, "psql", "-U", PG_SUPER, "-d", DB_NAME, "-v", "ON_ERROR_STOP=1", "-q", input=sql)
+    say(f"segundo fator {'LIGADO' if args.state == 'on' else 'DESLIGADO'} para o login de teste; entre só com a senha" if args.state == "off" else "segundo fator LIGADO; use `totp` para o código")
+    return 0
+
+
 def web_login(estado: dict, seg: dict) -> dict[str, str]:
     """Replica o POST /login do formulário (CSRF pelo cookie XSRF-TOKEN) com o código TOTP atual. Devolve o jar de cookies."""
     port, jar = estado["ports"]["web"], {}
@@ -761,13 +773,15 @@ def main(argv: list[str] | None = None) -> int:
     logs.add_argument("what", nargs="?", default="server", choices=["server", "web", "pg", "nats"])
     logs.add_argument("-n", type=int, default=50)
     sub.add_parser("totp")
+    mfa = sub.add_parser("mfa")
+    mfa.add_argument("state", choices=["on", "off"])
     sub.add_parser("smoke")
     sub.add_parser("lab")
     down = sub.add_parser("down")
     down.add_argument("--purge", action="store_true", help="apaga também banco, segredos e logs")
     sub.add_parser("selftest")
     args = parser.parse_args(argv)
-    handlers = {"up": cmd_up, "status": cmd_status, "logs": cmd_logs, "totp": cmd_totp, "smoke": cmd_smoke, "lab": cmd_lab,
+    handlers = {"up": cmd_up, "status": cmd_status, "logs": cmd_logs, "totp": cmd_totp, "mfa": cmd_mfa, "smoke": cmd_smoke, "lab": cmd_lab,
                 "down": cmd_down, "selftest": cmd_selftest}
     try:
         return handlers[args.command](args)
