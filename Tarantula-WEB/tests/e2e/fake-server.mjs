@@ -3,6 +3,7 @@
 // Dados são de ensaio e nunca coincidem com o mockup. NÃO simula regra do SERVER: autorização real é do SERVER (Rust).
 // Perfis por usuário de login: "admin" = administrador global; qualquer outro = leitor (sem papel global).
 import http from 'node:http';
+import { contaRest, state as conta } from './support/conta-fake.mjs';
 import { handleUpgrade, log as terminalLog, resetLog, terminalRest } from './support/terminal-fake.mjs';
 
 const PORT = Number(process.env.E2E_SERVER_PORT ?? 18311);
@@ -57,13 +58,13 @@ const CAPABILITIES = {
   leitor: ['asset.read', 'site.read', 'agent.read', 'schedule.read', 'alert.read'],
 };
 const userFor = (token) => (token.startsWith('adm')
-  ? { id: 'u-admin', username: 'admin', display_name: 'Administrador de ensaio', is_global_administrator: true, mfa_enabled: true }
+  ? { id: 'u-admin', username: 'admin', display_name: 'Administrador de ensaio', is_global_administrator: true, mfa_enabled: conta.mfa }
   : { id: 'u-leitor', username: 'leitor', display_name: 'Leitor de ensaio', is_global_administrator: false, mfa_enabled: false });
 
 function route(method, path, token, body, query = new URLSearchParams()) {
   if (method === 'POST' && path === '/api/v1/auth/login') {
     const username = String(JSON.parse(body || '{}').username ?? '');
-    return { token: (username === 'admin' ? 'adm' : 'lei') + 'x'.repeat(61), must_change_password: false };
+    return { token: (username === 'admin' ? 'adm' : 'lei') + 'x'.repeat(61), must_change_password: false, ...(username === 'admin' ? { mfa_enabled: conta.mfa } : {}) };
   }
   if (method === 'PUT' && path === `${O}/automation-settings`) return { ...AUTOMATION_SETTINGS, enabled: JSON.parse(body || '{}').enabled === true, row_version: 2 };
   if (method !== 'GET') return {};
@@ -76,8 +77,6 @@ function route(method, path, token, body, query = new URLSearchParams()) {
   }
   if (path === '/api/v1/auth/me') return userFor(token);
   if (path === '/api/v1/instance') return { instance_name: 'Instância de ensaio', revision: 1 };
-  // Manutenção (07-T17): dado de ensaio da tela (cerca retida, com o resumo); NÃO simula a regra do SERVER. O leitor recebe 403 abaixo.
-  if (path === '/api/v1/maintenance') return { enabled: false, retry_after_seconds: 30, min_agent_protocol_minor: 0, server_protocol_minor: 1, revision: 1, updated_at_unix_seconds: 1_777_000_000 };
   if (path === '/api/v1/restore-hold') {
     return { state: 'held', backup_id: 'ab'.repeat(16), held_at_unix_seconds: 1_777_000_100, released_at_unix_seconds: null, released_by: null, restart_required: false,
       summary: { jobs: { completed: 2 }, changes_to_cancel: 0, outbox_pending: 1, last_receipt_at: 1_776_990_000, last_audit_at: null } };
@@ -114,7 +113,6 @@ function route(method, path, token, body, query = new URLSearchParams()) {
       reported: { version: '0.1.0', platform: 'linux-x86_64', reported_at_unix_seconds: now - 30 }, storage: { level, free_mib: free, collection_paused: level === 'full', reported_at_unix_seconds: now - 60 } });
     return { data: [agent('agent-e2e-ok', 'ok', 40_000), agent('agent-e2e-low', 'low', 300), agent('agent-e2e-full', 'full', 20)], next_cursor: null };
   }
-  if (path === `${O}/second-factor-policy`) return { required: false, revision: 1, members_without_factor: 2 };
   return EMPTY;
 }
 
@@ -131,6 +129,9 @@ const server = http.createServer((req, res) => {
     if (terminal) { res.statusCode = terminal[0]; res.end(JSON.stringify(terminal[1])); return; }
     // Só o administrador de ensaio alcança a automação; o leitor recebe 403 para a tela mostrar o estado "sem permissão" (o SERVER real decide pelo papel).
     if (/\/(automation-(settings|authorizations)|service-accounts|maintenance|restore-hold)/.test(url.pathname) && !token.startsWith('adm')) { res.statusCode = 403; res.end('{"code":"forbidden"}'); return; }
+    // Prova fresca (07-T18/T21): manutenção, política de segundo fator e o fator da própria conta, com estado em memória (support/conta-fake.mjs).
+    const account = contaRest(req.method ?? 'GET', url.pathname, token.startsWith('adm'), req.headers, Buffer.concat(chunks).toString('utf8'));
+    if (account) { res.statusCode = account[0]; res.end(JSON.stringify(account[1])); return; }
     if (url.pathname === '/api/v1/search' && (url.searchParams.get('q') ?? '').includes('falha')) { res.statusCode = 503; res.end('{"code":"unavailable"}'); return; }
     // Varredura que estourou o tempo no SERVER real (`search_timeout`): 503 com Retry-After.
     if (url.pathname === '/api/v1/search' && (url.searchParams.get('q') ?? '').includes('ocupada')) { res.statusCode = 503; res.setHeader('retry-after', '5'); res.end('{"code":"search_timeout"}'); return; }
