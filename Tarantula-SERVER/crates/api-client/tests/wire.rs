@@ -1544,3 +1544,34 @@ async fn a_client_that_did_not_ask_for_the_raw_body_captures_nothing() {
     copy.get_site("org", "s-1").await.unwrap();
     assert!(raw.take().is_some());
 }
+
+/// FIM-B: the AGENT carries the volume state it reported (REQ-019); an older SERVER that omits the member, and a
+/// level this client does not know, are both read without failing (DEC-064: tolerant reading).
+#[test]
+fn an_agent_reads_its_storage_state_and_tolerates_a_server_without_it() {
+    use tarantula_api_client::models::{Agent, AgentStorageLevel};
+    let base = |storage: &str| {
+        format!(
+            r#"{{"id":"0123456789abcdef0123456789abcdef","organization_id":"org","label":null,"binding_status":"active","identity_status":"active","bound_at_unix_seconds":1,"binding_revoked_at_unix_seconds":null,"presence":{{"state":"online","last_seen_at_unix_seconds":2}},"reported":{{"version":null,"platform":null,"reported_at_unix_seconds":null}}{storage},"revision":1}}"#
+        )
+    };
+    let full: Agent = serde_json::from_str(&base(
+        r#","storage":{"level":"full","free_mib":9,"collection_paused":true,"reported_at_unix_seconds":3}"#,
+    ))
+    .expect("an agent with a storage state");
+    let storage = full.storage.expect("the state");
+    assert_eq!(storage.level, AgentStorageLevel::Full);
+    assert_eq!((storage.free_mib, storage.collection_paused), (9, true));
+    let never: Agent = serde_json::from_str(&base(r#","storage":null"#)).expect("never reported");
+    assert!(never.storage.is_none());
+    let older: Agent = serde_json::from_str(&base("")).expect("a SERVER without the member");
+    assert!(older.storage.is_none());
+    let future: Agent = serde_json::from_str(&base(
+        r#","storage":{"level":"critical","free_mib":0,"collection_paused":true,"reported_at_unix_seconds":3}"#,
+    ))
+    .expect("a level of the future");
+    assert_eq!(
+        future.storage.expect("the state").level,
+        AgentStorageLevel::Other("critical".into())
+    );
+}

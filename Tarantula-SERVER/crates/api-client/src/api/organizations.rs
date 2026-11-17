@@ -38,6 +38,33 @@ impl Client {
         self.versioned(call).await
     }
 
+    /// Read whether the organization requires the second factor of its members (07-T21).
+    pub async fn get_organization_second_factor_policy(
+        &self,
+        organization_id: &str,
+    ) -> Result<Versioned<OrganizationSecondFactorPolicy>> {
+        let path = [organization_id];
+        let call = Call::new(&operations::GET_ORGANIZATION_SECOND_FACTOR_POLICY).path(&path);
+        self.versioned(call).await
+    }
+
+    /// Require (or stop requiring) the second factor of the members of an organization (07-T21).
+    ///
+    /// Mutation: carries an `Idempotency-Key`, generated once and reused in every repetition.
+    pub async fn change_organization_second_factor_policy(
+        &self,
+        organization_id: &str,
+        revision: &Revision,
+        body: &ChangeOrganizationSecondFactorPolicyRequest,
+    ) -> Result<Versioned<OrganizationSecondFactorPolicy>> {
+        let path = [organization_id];
+        let call = Call::new(&operations::CHANGE_ORGANIZATION_SECOND_FACTOR_POLICY)
+            .path(&path)
+            .if_match(revision)
+            .json(body)?;
+        self.versioned(call).await
+    }
+
     /// List organizations.
     pub async fn list_organizations(&self, query: &PageQuery) -> Result<OrganizationPage> {
         let call = Call::new(&operations::LIST_ORGANIZATIONS).query(query.pairs());

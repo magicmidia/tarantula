@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { CREDENTIAL_TYPES, EXPIRING_SOON_SECONDS, expiryBadge, localInputToUnix, missingSecret, nextPriority, secretPayload, summarizeExpiry, unixToLocalInput } from '../../resources/js/lib/credentials.ts';
 import { criterion, draftChanged, formatBytes, policyBody, policySentence, tightens } from '../../resources/js/lib/retention.ts';
-import { agentCounts, agentPill, attentionItems, bucketTotal, hourlyBuckets, jobsWindow, sumCounts, withinWindow } from '../../resources/js/lib/overview.ts';
+import { agentCounts, agentPill, attentionItems, bucketTotal, hourlyBuckets, jobsWindow, storagePill, sumCounts, withinWindow } from '../../resources/js/lib/overview.ts';
 
 const NOW = 1_800_000_000;
 
@@ -17,6 +17,13 @@ test('o segredo enviado leva só os membros do tipo que foram preenchidos', () =
   assert.deepEqual(secretPayload('snmp_v3', {}), {});
   // Espaços nas pontas fazem parte do segredo: nada é aparado.
   assert.equal(secretPayload('https_token', { token: ' t ' }).token, ' t ');
+});
+
+test('a senha de elevação em branco não entra no envio e a dica da rotação diz que o valor atual fica', () => {
+  assert.deepEqual(secretPayload('ssh_password', { password: 'p', enable_secret: '' }), { password: 'p' });
+  assert.deepEqual(secretPayload('ssh_password', { password: 'p', enable_secret: 'en' }), { password: 'p', enable_secret: 'en' });
+  const enable = CREDENTIAL_TYPES.ssh_password.secret.find((field) => field.key === 'enable_secret');
+  assert.match(enable.rotateHint, /mantém/);
 });
 
 test('membros obrigatórios em branco são apontados; SNMP v3 aceita sem senhas mas não privacidade sozinha', () => {
@@ -158,7 +165,7 @@ test('uma barra por hora, a última termina agora, e cada trabalho entra no bald
   assert.equal(buckets[23].start, NOW - 3600);
 });
 
-const agent = (over = {}) => ({ id: 'a', label: null, binding_status: 'active', identity_status: 'active', presence: { state: 'online', last_seen_at_unix_seconds: NOW }, reported: { version: null, platform: null, reported_at_unix_seconds: null }, ...over });
+const agent = (over = {}) => ({ id: 'a', label: null, binding_status: 'active', identity_status: 'active', presence: { state: 'online', last_seen_at_unix_seconds: NOW }, reported: { version: null, platform: null, reported_at_unix_seconds: null }, storage: null, ...over });
 
 test('AGENT com vínculo ou identidade encerrados é histórico e não entra na contagem de conectados', () => {
   const list = [agent(), agent({ presence: { state: 'offline', last_seen_at_unix_seconds: null } }), agent({ binding_status: 'revoked', presence: { state: 'offline', last_seen_at_unix_seconds: 1 } }), agent({ identity_status: 'revoked' })];
@@ -167,6 +174,20 @@ test('AGENT com vínculo ou identidade encerrados é histórico e não entra na 
   assert.equal(agentPill(list[3]).label, 'Identidade revogada');
   assert.equal(agentPill(list[0]).tone, 'ok');
   assert.equal(agentPill(list[1]).tone, 'err');
+});
+
+test('o armazenamento do AGENT é o que ele relatou: cheio erra, baixo avisa, ok ou sem relato não aponta nada', () => {
+  const storage = (level) => ({ level, free_mib: 9, collection_paused: level === 'full', reported_at_unix_seconds: NOW });
+  assert.deepEqual(storagePill(storage('full')), { label: 'Armazenamento: cheio', tone: 'err' });
+  assert.deepEqual(storagePill(storage('low')), { label: 'Armazenamento: baixo', tone: 'warn' });
+  assert.deepEqual(storagePill(storage('ok')), { label: 'Armazenamento: ok', tone: 'ok' });
+  assert.equal(storagePill(null), null, 'nunca relatou: não se inventa um estado');
+  assert.equal(storagePill(storage('critical')), null, 'vocabulário desconhecido não vira rótulo');
+  const op = (items) => ({ state: 'ready', jobs: null, credentials: null, retention: null, agents: { state: 'ready', truncated: false, items } });
+  const keys = (items) => attentionItems(op(items), NOW, '/organizations/o').map((item) => `${item.key}:${item.tone}`);
+  assert.deepEqual(keys([agent({ storage: storage('full') }), agent({ id: 'b', storage: storage('low') })]), ['agent-storage-full:err', 'agent-storage-low:warn']);
+  // Controle positivo/negativo: ok, sem relato e vínculo encerrado (histórico) não geram atenção.
+  assert.deepEqual(keys([agent({ storage: storage('ok') }), agent({ id: 'b' }), agent({ id: 'c', binding_status: 'revoked', storage: storage('full') })]), []);
 });
 
 test('os pontos de atenção saem só dos dados lidos, com a gravidade certa, e fonte ilegível não gera nem some', () => {

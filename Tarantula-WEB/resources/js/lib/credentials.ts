@@ -15,11 +15,12 @@ export type AssetCredential = {
   asset_id: string; credential_id: string; priority: number; revision: number; name: string; type: CredentialType;
   state: 'active' | 'expired'; expires_at_unix_seconds: number | null;
 };
-export type SecretField = { key: string; label: string; multiline?: boolean; required: boolean; hint?: string };
+/** `rotateHint` troca a dica na rotação (o campo em branco não apaga o valor atual). */
+export type SecretField = { key: string; label: string; multiline?: boolean; required: boolean; hint?: string; rotateHint?: string };
 export type TypeRule = { label: string; username: 'required' | 'optional' | 'absent'; usernameLabel: string; secret: SecretField[] };
 
 // Opcional nos tipos com login em CLI (SSH senha/chave, Telnet): o SERVER o cifra e entrega ao AGENT com a credencial.
-const ENABLE_SECRET: SecretField = { key: 'enable_secret', label: 'Senha de elevação (enable)', required: false, hint: 'Opcional. Só para equipamento que pede `enable` depois do login (ex.: Cisco IOS).' };
+const ENABLE_SECRET: SecretField = { key: 'enable_secret', label: 'Senha de elevação (enable)', required: false, hint: 'Opcional. Só para equipamento que pede `enable` depois do login (ex.: Cisco IOS).', rotateHint: 'Em branco: mantém a senha de elevação atual.' };
 
 // Membros de `secret` por tipo e regra do identificador não secreto: admin.openapi.yaml (CredentialSecretInput/createCredential).
 export const CREDENTIAL_TYPES: Record<CredentialType, TypeRule> = {

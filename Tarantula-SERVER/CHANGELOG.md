@@ -27,7 +27,7 @@ Notas das versões do SERVER, embutidas no executável e servidas por `GET /api/
 ### Operação e escala
 - Estado e liberação da cerca de um banco restaurado na API administrativa e na CLI (`tarantula restore-hold get` e `release`), só para o Administrador global, com confirmação explícita e código TOTP novo; as versões de configuração dizem se estão protegidas da retenção (`protected`).
 - Atenção ao atualizar: ligar, desligar ou mudar o modo manutenção (`PATCH /maintenance`, `tarantula maintenance set`, tela Configurações > Manutenção) passou a exigir a prova da pessoa (o código TOTP novo, ou a senha atual se o segundo fator da conta está desligado) e, ao ligar ou desligar, a palavra `LIGAR`/`DESLIGAR`; quem chama a API sem esses campos recebe `400`. A recusa fica auditada como `maintenance.denied` e conta no bloqueio do login.
-- `tarantula-server models apply-maturity` aplica ao registro o manifesto `models/maturity.json` (estado `validated_simulator`) de forma idempotente, só para entradas com evidência no relatório do laboratório, sem rebaixar nem sobrescrever o que o operador decidiu; exige a migração 0582.
+- `tarantula-server models apply-maturity` aplica ao registro o manifesto `models/maturity.json` (estado `validated_simulator`) de forma idempotente, só para entradas com evidência no relatório do laboratório, sem rebaixar nem sobrescrever o que o operador decidiu; exige a migração 0611.
 - Atenção ao atualizar: os limites de inscrição de AGENT ganharam tetos de proteção (taxa por janela até 100000, conexões até 65535, origens acompanhadas até 1000000). Um valor já configurado acima do teto impede o `serve` de subir até ser baixado (`tarantula-server config check` acusa `scale_limits`).
 
 ### Limitações conhecidas

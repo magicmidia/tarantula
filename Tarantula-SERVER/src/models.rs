@@ -387,7 +387,7 @@ pub async fn set_maturity(
         .await
 }
 
-/// What `apply_device_model_maturity_console` (migration 0582) did with one entry.
+/// What `apply_device_model_maturity_console` (migration 0611) did with one entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Applied {
     /// `required`/`in_development` became `validated_simulator`, with the evidence of the manifest.

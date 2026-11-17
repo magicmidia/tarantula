@@ -484,9 +484,42 @@ impl Batch {
     }
 }
 
+/// Estado de armazenamento do volume do AGENT (FIM-B, REQ-019, DEC-025/138), no campo `storage` do `LogBatch`. O
+/// SERVER nao confia no remoto: so o vocabulario fechado e o teto abaixo entram no banco.
+pub const STORAGE_LEVELS: [&str; 3] = ["ok", "low", "full"];
+/// Teto de `free_mib` (1 PiB): acima disso o valor nao e de um volume real e o estado e recusado, nao truncado.
+pub const MAX_STORAGE_FREE_MIB: u64 = 1 << 30;
+
+/// `Err` com o codigo estavel do primeiro campo recusado.
+pub fn check_storage(level: &str, free_mib: u64) -> Result<(), &'static str> {
+    if !STORAGE_LEVELS.contains(&level) {
+        return Err("storage_level");
+    }
+    if free_mib > MAX_STORAGE_FREE_MIB {
+        return Err("storage_free_mib");
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_storage_state_is_a_closed_level_and_a_bounded_free_space() {
+        for level in STORAGE_LEVELS {
+            assert_eq!(check_storage(level, 0), Ok(()));
+        }
+        assert_eq!(check_storage("ok", MAX_STORAGE_FREE_MIB), Ok(()));
+        assert_eq!(check_storage("OK", 1), Err("storage_level"));
+        assert_eq!(check_storage("", 1), Err("storage_level"));
+        assert_eq!(check_storage("critical", 1), Err("storage_level"));
+        assert_eq!(
+            check_storage("low", MAX_STORAGE_FREE_MIB + 1),
+            Err("storage_free_mib")
+        );
+        assert_eq!(check_storage("full", u64::MAX), Err("storage_free_mib"));
+    }
 
     const ORG: &str = "0123456789abcdef0123456789abcdef";
 

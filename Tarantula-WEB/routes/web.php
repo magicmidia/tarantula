@@ -30,6 +30,7 @@ use App\Http\Controllers\ProfileController;
 use App\Http\Controllers\RetentionController;
 use App\Http\Controllers\ScheduleController;
 use App\Http\Controllers\SearchController;
+use App\Http\Controllers\SecondFactorPolicyController;
 use App\Http\Controllers\ServiceAccountController;
 use App\Http\Controllers\SessionController;
 use App\Http\Controllers\SiteController;
@@ -66,6 +67,7 @@ Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->
     Route::get('/settings/security', [PasswordController::class, 'index'])->name('settings.security');
     Route::patch('/settings/security/password-check', [PasswordCheckController::class, 'updateInstallation'])->name('settings.security.password-check.update');
     Route::patch('/organizations/{organizationId}/password-check', [PasswordCheckController::class, 'updateOrganization'])->name('organizations.password-check.update');
+    Route::patch('/organizations/{organizationId}/second-factor-policy', [SecondFactorPolicyController::class, 'updateOrganization'])->name('organizations.second-factor-policy.update');
     Route::get('/settings/organizations', [OrganizationController::class, 'settings'])->name('settings.organizations');
     // Rota antiga: mantida por compatibilidade com links e favoritos.
     Route::redirect('/account/password', '/settings/security')->name('account.password.index');

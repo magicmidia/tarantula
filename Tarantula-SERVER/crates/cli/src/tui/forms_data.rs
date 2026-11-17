@@ -26,6 +26,9 @@ pub static FORMS: &[(&str, &[F])] = &[
     ("changeOrganizationPasswordCheck", &[
         F { name: "enabled", kind: K::Bool, required: true, nullable: false },
     ]),
+    ("changeOrganizationSecondFactorPolicy", &[
+        F { name: "required", kind: K::Bool, required: true, nullable: false },
+    ]),
     ("changePasswordCheckSettings", &[
         F { name: "endpoint", kind: K::Str, required: false, nullable: true },
         F { name: "timeout_ms", kind: K::Int, required: false, nullable: true },
@@ -360,6 +363,7 @@ pub static FORMS: &[(&str, &[F])] = &[
         F { name: "enabled", kind: K::Bool, required: false, nullable: false },
     ]),
     ("replaceCredentialSecret", &[
+        F { name: "clear_fields", kind: K::Json, required: false, nullable: false },
     ]),
     ("replaceNotificationChannel", &[
         F { name: "schema", kind: K::Enum(&["tarantula.channel/v1"]), required: true, nullable: false },

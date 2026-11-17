@@ -28,6 +28,7 @@ use tarantula_agent::{
     package::PackageVerifier,
     session::{AgentSyncClient, AgentSyncError, PackageSync, StoreSync},
     spool::{OrganizationId, OrganizationStore},
+    storage_guard::{MIB, ManualSpaceMeter, StorageGuard, StoragePolicy},
     vault::{CredentialSource, ExpirationScope, LocalVault, OrganizationVaultPolicy, VaultMode},
 };
 use tarantula_contracts::agent_log::Entry;
@@ -348,6 +349,15 @@ struct Agent {
 
 /// An AGENT "process" serving every organization given, with a logger that feeds the shipping ring.
 async fn agent(world: &World, organizations: &[&str]) -> Agent {
+    agent_with(world, organizations, None).await
+}
+
+/// `agent`, with the guard of the volume (FIM-B) on every store when one is given.
+async fn agent_with(
+    world: &World,
+    organizations: &[&str],
+    guard: Option<Arc<StorageGuard>>,
+) -> Agent {
     let key = PackageSigner::from_seed(&[SEED; 32]).unwrap().public_key();
     let time: Arc<dyn tarantula_agent::vault::TimeSource + Send> =
         Arc::new(at(trusted(now(), now())));
@@ -356,7 +366,11 @@ async fn agent(world: &World, organizations: &[&str]) -> Agent {
     let mut stores = Vec::new();
     let mut orgs = Vec::new();
     for organization in organizations {
-        let store = Arc::new(open_store(world.agent_root.path(), organization).await);
+        let mut store = open_store(world.agent_root.path(), organization).await;
+        if let Some(guard) = &guard {
+            store = store.with_storage_guard(Arc::clone(guard));
+        }
+        let store = Arc::new(store);
         let vault = LocalVault::open(
             world.agent_root.path(),
             OrganizationId::new((*organization).to_owned()).unwrap(),
@@ -600,5 +614,67 @@ async fn a_full_ring_drains_into_the_server_at_the_shipping_pace_without_a_refus
     .await
     .unwrap();
     assert_eq!((stored, rejected), (10_000, 0));
+    world.shutdown().await;
+}
+
+/// FIM-B (REQ-019, DEC-025), end to end: the AGENT with a FULL volume tells the SERVER in the sync session (with no
+/// log to ship), the SERVER keeps it for the organization of the frame, a later session with room replaces it, and a
+/// frame that only carries the state is never counted as a refused log batch.
+#[tokio::test]
+async fn the_storage_state_of_the_volume_reaches_the_server_in_the_sync_session() {
+    let Some(world) = world().await else { return };
+    let organization = world.org_a.clone();
+    let dir = tempfile::tempdir().unwrap();
+    // 100 MiB volume: pause below 10 MiB, resume at 15 MiB.
+    let meter = ManualSpaceMeter::new(100 * MIB, 9 * MIB);
+    let guard = Arc::new(StorageGuard::new(
+        StoragePolicy {
+            min_free_bytes: 4 * MIB,
+            critical_reserve_bytes: MIB,
+            ..StoragePolicy::default()
+        },
+        Arc::new(meter.clone()),
+        dir.path(),
+        &dir.path().join("storage-reserve.bin"),
+        Logger::memory().0,
+    ));
+    let agent = agent_with(&world, &[&organization], Some(Arc::clone(&guard))).await;
+    let state = |world: &World| {
+        let pool = world.db.migration.clone();
+        let (organization, agent_id) = (organization.clone(), world.agent_id);
+        async move {
+            sqlx::query_as::<_, (String, i64, bool)>(
+                "SELECT level, free_mib, collection_paused FROM tarantula.agent_storage_state WHERE organization_id=$1 AND agent_instance_id=$2",
+            )
+            .bind(organization)
+            .bind(agent_id.as_slice())
+            .fetch_optional(&pool)
+            .await
+            .unwrap()
+        }
+    };
+    assert_eq!(state(&world).await, None, "nothing was told yet");
+    agent.sync(&world).await;
+    assert_eq!(state(&world).await, Some(("full".to_owned(), 9, true)));
+
+    // Room again: the next session replaces the state (one row).
+    // The monitor's cycle: it measures and, with room, recreates the reserve so the pause can end.
+    meter.set_available(50 * MIB);
+    guard.maintain().await;
+    // The frame of the state obeys the 21 s gate of the log batch: wait it out (the real clock decides it).
+    tokio::time::sleep(std::time::Duration::from_secs(22)).await;
+    agent.sync(&world).await;
+    assert_eq!(state(&world).await, Some(("ok".to_owned(), 50, false)));
+
+    // A frame with only the state is not a refused log batch.
+    let refused: Option<i64> = sqlx::query_scalar(
+        "SELECT rejected_batches FROM tarantula.agent_log_state WHERE organization_id=$1 AND agent_instance_id=$2",
+    )
+    .bind(&organization)
+    .bind(world.agent_id.as_slice())
+    .fetch_optional(&world.db.migration)
+    .await
+    .unwrap();
+    assert_eq!(refused.unwrap_or(0), 0);
     world.shutdown().await;
 }

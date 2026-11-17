@@ -1043,6 +1043,18 @@ pub struct OrganizationPasswordCheck {
     pub updated_by: Option<String>,
 }
 
+/// OpenAPI `OrganizationSecondFactorPolicy`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct OrganizationSecondFactorPolicy {
+    pub organization_id: String,
+    pub required: bool,
+    pub revision: i64,
+    pub updated_at_unix_seconds: i64,
+    pub members_without_factor: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated_by: Option<String>,
+}
+
 open_enum! {
     /// OpenAPI `RecoveryMaterialStateState`; a value this client does not know is kept as `Other`.
     RecoveryMaterialStateState {
@@ -1430,10 +1442,20 @@ pub struct CredentialPatch {
     pub clear_fields: Option<Vec<CredentialPatchClearFieldsItem>>,
 }
 
-/// OpenAPI `CredentialSecretReplacement`.
+open_enum! {
+    /// OpenAPI `CredentialSecretReplacementClearFieldsItem`; a value this client does not know is kept as `Other`.
+    CredentialSecretReplacementClearFieldsItem {
+        EnableSecret = "enable_secret",
+    }
+}
+
+/// OpenAPI `CredentialSecretReplacement`. `clear_fields: [EnableSecret]` removes the elevation secret that a rotation
+/// otherwise keeps.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct CredentialSecretReplacement {
     pub secret: CredentialSecretInput,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clear_fields: Option<Vec<CredentialSecretReplacementClearFieldsItem>>,
 }
 
 open_enum! {
@@ -1658,7 +1680,28 @@ pub struct Agent {
     pub binding_revoked_at_unix_seconds: Option<i64>,
     pub presence: AgentPresence,
     pub reported: AgentReported,
+    /// The last volume state the AGENT reported (FIM-B); `None` while it never did. An older SERVER omits it.
+    #[serde(default)]
+    pub storage: Option<AgentStorage>,
     pub revision: i64,
+}
+
+open_enum! {
+    /// OpenAPI `AgentStorageLevel`; a value this client does not know is kept as `Other`.
+    AgentStorageLevel {
+        Ok = "ok",
+        Low = "low",
+        Full = "full",
+    }
+}
+
+/// OpenAPI `AgentStorage`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct AgentStorage {
+    pub level: AgentStorageLevel,
+    pub free_mib: i64,
+    pub collection_paused: bool,
+    pub reported_at_unix_seconds: i64,
 }
 
 open_enum! {
@@ -5969,6 +6012,17 @@ pub struct UpdateUserRequest {
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct ChangeOrganizationPasswordCheckRequest {
     pub enabled: bool,
+}
+
+/// OpenAPI `ChangeOrganizationSecondFactorPolicyRequest`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct ChangeOrganizationSecondFactorPolicyRequest {
+    pub required: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp_code: Option<Secret>,
+    /// DEC-139: the fresh proof of an account whose second factor is OFF (only to turn the policy OFF).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_password: Option<Secret>,
 }
 
 /// OpenAPI `CreateOrganizationRequest`.

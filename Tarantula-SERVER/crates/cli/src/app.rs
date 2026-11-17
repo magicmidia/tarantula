@@ -1091,6 +1091,7 @@ fn takes_password_proof(op: &str) -> bool {
             | "putTerminalSettings"
             | "putAutomationSettings"
             | "changeMaintenance"
+            | "changeOrganizationSecondFactorPolicy"
     )
 }
 

@@ -165,7 +165,7 @@ class OrganizationController extends Controller
                     'nextCursor' => null,
                     'serverState' => 'unavailable',
                     'success' => $request->session()->get('success'),
-                ] + ($checks ? ['passwordChecks' => [], 'restricted' => false] : []));
+                ] + ($checks ? ['passwordChecks' => [], 'secondFactorPolicies' => [], 'restricted' => false] : []));
             }
             $user = $userResponse->json();
             $request->session()->put('server_user', $user);
@@ -177,7 +177,7 @@ class OrganizationController extends Controller
                 'nextCursor' => $page['next_cursor'] ?? null,
                 'serverState' => 'ready',
                 'success' => $request->session()->get('success'),
-            ] + ($checks ? ['passwordChecks' => $this->passwordChecks($api, $token, $page['data'] ?? []), 'restricted' => false] : []));
+            ] + ($checks ? ['passwordChecks' => $this->passwordChecks($api, $token, $page['data'] ?? []), 'secondFactorPolicies' => $this->secondFactorPolicies($api, $token, $page['data'] ?? []), 'restricted' => false] : []));
         } catch (\Throwable) {
             return Inertia::render($component, [
                 'user' => $request->session()->get('server_user'),
@@ -185,7 +185,7 @@ class OrganizationController extends Controller
                 'nextCursor' => null,
                 'serverState' => 'unavailable',
                 'success' => $request->session()->get('success'),
-            ] + ($checks ? ['passwordChecks' => [], 'restricted' => false] : []));
+            ] + ($checks ? ['passwordChecks' => [], 'secondFactorPolicies' => [], 'restricted' => false] : []));
         }
     }
 
@@ -227,6 +227,7 @@ class OrganizationController extends Controller
             'serverState' => 'ready',
             'success' => $request->session()->get('success'),
             'passwordChecks' => $checks,
+            'secondFactorPolicies' => [],
             'restricted' => true,
         ]);
     }
@@ -258,5 +259,35 @@ class OrganizationController extends Controller
         }
 
         return $checks;
+    }
+
+    /**
+     * Segundo fator obrigatório de cada organização (07-T21). Falha de uma não derruba as outras; 403/404 = sem permissão
+     * (inclui o administrador cujo fator está desligado numa organização que o exige).
+     *
+     * @param  array<int,mixed>  $organizations
+     * @return array<string,array{state:string,required?:bool,revision?:int,members_without_factor?:int|null}>
+     */
+    private function secondFactorPolicies(ServerApi $api, string $token, array $organizations): array
+    {
+        $paths = [];
+        foreach ($organizations as $organization) {
+            if (is_array($organization) && is_string($organization['id'] ?? null)) {
+                $paths[$organization['id']] = '/api/v1/organizations/'.rawurlencode($organization['id']).'/second-factor-policy';
+            }
+        }
+        $policies = [];
+        foreach ($api->getMany($token, $paths) as $id => $response) {
+            $policies[(string) $id] = match (true) {
+                ! $response instanceof ServerResponse => ['state' => 'unavailable'],
+                $response->successful() && is_bool($response->json('required')) && is_int($response->json('revision')) => ['state' => 'ready', 'required' => $response->json('required'), 'revision' => $response->json('revision'),
+                    'members_without_factor' => is_int($response->json('members_without_factor')) && $response->json('members_without_factor') >= 0 ? $response->json('members_without_factor') : null],
+                $response->status() === 403 && $response->json('code') === 'organization_second_factor_required' => ['state' => 'blocked'],
+                in_array($response->status(), [403, 404], true) => ['state' => 'forbidden'],
+                default => ['state' => 'unavailable'],
+            };
+        }
+
+        return $policies;
     }
 }

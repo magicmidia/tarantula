@@ -15,7 +15,7 @@
 //!   scheduler at the end of each cycle.
 
 use sqlx::PgPool;
-use tarantula_contracts::agent_log::{Batch, BatchError};
+use tarantula_contracts::agent_log::{Batch, BatchError, check_storage};
 
 use crate::{
     auth::decode_hex,
@@ -91,6 +91,49 @@ pub async fn ingest(
         "duplicate" => Ingest::Duplicate,
         "rate_limited" => Ingest::RateLimited,
         "suspended" => Ingest::Suspended,
+        _ => Ingest::Unavailable,
+    }
+}
+
+/// The storage state the AGENT told in `LogBatch.storage` (FIM-B, REQ-019, DEC-025). The AGENT is not trusted: the
+/// vocabulary and the ceiling are checked here and again by the routine. Answers `Stored`, `Suspended` (a suspended
+/// organization writes nothing), `Rejected` (outside the vocabulary: nothing written) or `Unavailable` (the session or the
+/// binding is not the current one, or the database failed).
+pub async fn record_storage(
+    database: &PgPool,
+    session: &AgentSession<'_>,
+    organization_id: &str,
+    status: &tarantula_contracts::agent_session::StorageStatus,
+) -> Ingest {
+    let checked = check_storage(&status.level, status.free_mib)
+        .and_then(|()| i64::try_from(status.free_mib).map_err(|_| "storage_free_mib"));
+    // A refused state is counted like a refused log batch (the screen of the logs shows the loss); nothing else is kept.
+    let free_mib = match checked {
+        Ok(free_mib) => free_mib,
+        Err(code) => {
+            count_rejected(database, session, organization_id).await;
+            return Ingest::Rejected(code);
+        }
+    };
+    let Ok(mut transaction) = dispatch::begin(database, session, organization_id).await else {
+        return Ingest::Unavailable;
+    };
+    let answer =
+        sqlx::query_scalar::<_, String>("SELECT tarantula.agent_storage_report($1,$2,$3,$4,$5,$6)")
+            .bind(session.agent_id)
+            .bind(session.epoch)
+            .bind(organization_id)
+            .bind(&status.level)
+            .bind(free_mib)
+            .bind(status.collection_paused)
+            .fetch_one(&mut *transaction)
+            .await;
+    match answer.as_deref() {
+        Ok("ok") => match transaction.commit().await {
+            Ok(()) => Ingest::Stored,
+            Err(_) => Ingest::Unavailable,
+        },
+        Ok("suspended") => Ingest::Suspended,
         _ => Ingest::Unavailable,
     }
 }

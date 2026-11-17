@@ -31,13 +31,14 @@ use tarantula_contracts::{
         self, Batch, BatchError, Entry, MAX_ENTRIES, MAX_ENTRIES_PER_MINUTE, MAX_ENTRY_BYTES,
         RING_MAX_BYTES, RING_MAX_ENTRIES, SHIP_INTERVAL_SECONDS, Scope, UNKNOWN,
     },
-    agent_session::{AgentFrame, LogBatch, agent_frame},
+    agent_session::{AgentFrame, LogBatch, StorageStatus, agent_frame},
 };
 use tokio::sync::{mpsc, watch};
 
 use crate::{
     log::{Field, Level},
     spool::OrganizationStore,
+    storage_guard::StorageGuard,
 };
 
 /// Entries waiting to reach the rings (the writer runs every second): beyond it the oldest goes.
@@ -428,18 +429,69 @@ pub async fn commit_shipped(
 /// The sync session's call, after the jobs: one `LogBatch` frame for the organization of `store`, if
 /// there is one to send. A ring that cannot be read ships nothing and breaks nothing.
 pub async fn ship(sender: &mpsc::Sender<AgentFrame>, store: &OrganizationStore) {
-    let now_ms = wall_ms();
-    let Ok(Some(prepared)) = prepare(store, now_ms).await else {
+    ship_at(sender, store, wall_ms()).await;
+}
+
+/// `ship` at an instant given (the tests move it). The storage state rides in the frame of a log batch (which is
+/// already due at most once per 21 s) and, when there is no log to ship, in a frame of its own under the SAME gate
+/// (`last_ship_unix_ms`, written when it leaves): a flow held for a terminal repeats this call every
+/// `sync_interval`, and N repetitions produce at most ceil(time / 21 s) frames, never one per repetition (FIM-B).
+pub async fn ship_at(sender: &mpsc::Sender<AgentFrame>, store: &OrganizationStore, now_ms: i64) {
+    // A ring that cannot be read (or is not due) ships no log, but the storage state still goes: it is exactly what
+    // the operator needs when the volume is full (FIM-B, REQ-019). No guard, no state.
+    let prepared = prepare(store, now_ms).await.ok().flatten();
+    let storage = store.storage_guard().map(|guard| storage_status(guard));
+    if prepared.is_none() && (storage.is_none() || !storage_due(store, now_ms).await) {
         return;
-    };
+    }
     let frame = AgentFrame {
         body: Some(agent_frame::Body::LogBatch(LogBatch {
             organization_id: store.organization_id().as_bytes().to_vec(),
-            payload: prepared.payload.clone(),
+            payload: prepared
+                .as_ref()
+                .map(|prepared| prepared.payload.clone())
+                .unwrap_or_default(),
+            storage,
         })),
     };
     if sender.send(frame).await.is_ok() {
-        let _ = commit_shipped(store, &prepared, now_ms).await;
+        match &prepared {
+            Some(prepared) => {
+                let _ = commit_shipped(store, prepared, now_ms).await;
+            }
+            // Best effort: with the volume full this write may fail, and the state then simply goes again next time.
+            None => {
+                let _ = sqlx::query(
+                    "UPDATE log_ring_state SET last_ship_unix_ms = ? WHERE singleton = 1",
+                )
+                .bind(now_ms)
+                .execute(store.pool())
+                .await;
+            }
+        }
+    }
+}
+
+/// Whether a frame with only the storage state may leave: the same 21 s gate as the log batch. A clock that went back,
+/// or a ring state that cannot be read, never silences the state (it is what the operator needs when the volume is full).
+async fn storage_due(store: &OrganizationStore, now_ms: i64) -> bool {
+    let last: Result<i64, sqlx::Error> =
+        sqlx::query_scalar("SELECT last_ship_unix_ms FROM log_ring_state WHERE singleton = 1")
+            .fetch_one(store.pool())
+            .await;
+    let interval_ms = i64::try_from(SHIP_INTERVAL_SECONDS * 1_000).unwrap_or(21_000);
+    last.map_or(true, |last| {
+        !(now_ms >= last && now_ms - last < interval_ms)
+    })
+}
+
+/// The volume state as the wire carries it (the vocabulary is `agent_log::STORAGE_LEVELS`).
+pub fn storage_status(guard: &StorageGuard) -> StorageStatus {
+    let report = guard.report();
+    StorageStatus {
+        level: report.level.to_owned(),
+        free_mib: report.free_mib,
+        collection_paused: report.collection_paused,
     }
 }
 

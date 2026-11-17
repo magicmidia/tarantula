@@ -4,7 +4,7 @@ import { computed } from 'vue';
 import OverviewCard from '../../Components/OverviewCard.vue';
 import StatusPill from '../../Components/StatusPill.vue';
 import { canManageAgents } from '../../lib/menuAccess';
-import { ago, agentCounts, agentPill, type Operational } from '../../lib/overview';
+import { ago, agentCounts, agentPill, storagePill, type Operational } from '../../lib/overview';
 
 // AGENTs ligados à organização e se estão falando com o SERVER (presença derivada por ele). Presença não é estado de
 // dispositivo: um AGENT sem contato pode estar coletando isolado (DEC-014).
@@ -44,7 +44,8 @@ const name = (agent: { id: string; label: string | null }) => agent.label ?? `AG
         <li v-for="agent in active.slice(0, SHOWN)" :key="agent.id">
           <span class="v4-agent-name"><span class="mono strong ellipsis" :title="agent.id">{{ name(agent) }}</span>
             <span class="v4-sub">{{ [agent.reported.version, agent.reported.platform].filter(Boolean).join(' · ') || 'versão ainda não informada' }}</span></span>
-          <span class="v4-agent-state"><StatusPill v-bind="agentPill(agent)" /><span class="v4-sub">{{ ago(agent.presence.last_seen_at_unix_seconds, nowSeconds) ?? 'nunca falou com o SERVER' }}</span></span>
+          <span class="v4-agent-state"><StatusPill v-bind="agentPill(agent)" />
+            <StatusPill v-if="storagePill(agent.storage)" v-bind="storagePill(agent.storage)!" :title="`${agent.storage!.free_mib} MiB livres${agent.storage!.collection_paused ? ' · novas coletas pausadas' : ''} · informado ${ago(agent.storage!.reported_at_unix_seconds, nowSeconds) ?? ''}`" /><span class="v4-sub">{{ ago(agent.presence.last_seen_at_unix_seconds, nowSeconds) ?? 'nunca falou com o SERVER' }}</span></span>
         </li>
       </ul>
       <p v-if="active.length > SHOWN || agents.truncated || (counts && counts.history > 0)" class="ov-footnote v4-pad">

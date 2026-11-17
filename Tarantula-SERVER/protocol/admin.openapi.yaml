@@ -167,8 +167,9 @@ paths:
         secret stays stored and unused, and `mfa.disabled` is audited with the actor (`actor_is_global_administrator`
         tells a global administrator apart). From then on the login, the password change and the re-confirmation of
         sensitive operations are proved by the password (the fence release and the recovery stay with the factor:
-        `403 mfa_required`). A global administrator and every role may turn it off; an organization/installation policy
-        that forbids it is not implemented (debt).
+        `403 mfa_required`). A global administrator and every role may turn it off, EXCEPT an account with an active
+        link to an organization that requires the second factor (07-T21): `403 organization_second_factor_required`
+        and nothing changes.
       security: [{ bearerAuth: [] }]
       requestBody:
         required: true
@@ -947,6 +948,85 @@ paths:
         '412': { $ref: '#/components/responses/Problem' }
         '413': { $ref: '#/components/responses/Problem' }
         '428': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/second-factor-policy:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+    get:
+      operationId: getOrganizationSecondFactorPolicy
+      x-service-access: denied
+      summary: Read whether the organization requires the second factor (07-T21, DEC-139)
+      description: >-
+        Global administrator, or organization administrator with an active link to the (active) organization; everyone
+        else answers 403 (404 for a global administrator and an unknown organization). Without a stored row the policy is
+        off at revision 1. `members_without_factor` counts the active members whose own second factor is off: the ones
+        the policy blocks as soon as it is on. A member of an organization that requires the factor, whose factor is
+        off, answers `403 organization_second_factor_required` here as everywhere in that organization. The read is
+        audited (`organization.second_factor_policy_listed`) only for a global administrator WITHOUT an active
+        membership in the organization (DEC-105).
+      security: [{ bearerAuth: [] }]
+      responses:
+        '200':
+          description: Current policy.
+          headers:
+            ETag: { schema: { type: string, example: '"1"' }, description: 'Current revision, quoted.' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationSecondFactorPolicy' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
+    patch:
+      operationId: changeOrganizationSecondFactorPolicy
+      x-service-access: denied
+      summary: Require (or stop requiring) the second factor of the members of an organization (07-T21, DEC-139)
+      description: >-
+        Off by default (the behaviour of DEC-139 stays). While ON: (a) `POST /auth/mfa/disable` and the console
+        `user set-mfa --off` refuse (`403 organization_second_factor_required`, `PTM01` in the console) an account with an
+        ACTIVE link to this organization; (b) a member whose factor is off is blocked in THIS organization
+        (`403 organization_second_factor_required` on every operation of it) until it turns the factor on
+        (`POST /auth/mfa/enable`, which does not depend on an organization); other organizations of the same account
+        are not affected, nor is a global administrator without a link. Turning it ON needs a fresh TOTP code of the
+        caller (`totp_code`; the password never replaces it, so an account without the factor answers `403 mfa_required`);
+        turning it OFF takes the code or, with the factor off, the current password (`current_password`). A wrong,
+        absent or reused proof is `403 reauthentication_failed` (`429` while locked). The same Idempotency-Key replays the
+        stored response without a new proof (409 for a different request); a stale `If-Match` answers 412. Audit action
+        `organization.second_factor_policy_updated` with the new state, revision and `members_without_factor`.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { $ref: '#/components/parameters/IfMatch' }
+        - { $ref: '#/components/parameters/IdempotencyKey' }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [required]
+              additionalProperties: false
+              properties:
+                required: { type: boolean }
+                totp_code: { type: string, pattern: '^[0-9]{6}$', description: 'The fresh proof; required to turn the policy ON.' }
+                current_password: { type: string, maxLength: 1024, format: password, description: 'DEC-139: the fresh proof of an account whose second factor is OFF; only to turn the policy OFF.' }
+      responses:
+        '200':
+          description: Policy changed (or stored response replayed).
+          headers:
+            ETag: { schema: { type: string, example: '"2"' }, description: 'New revision, quoted.' }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/OrganizationSecondFactorPolicy' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '409': { $ref: '#/components/responses/Problem' }
+        '412': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '428': { $ref: '#/components/responses/Problem' }
+        '429': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
   /recovery-material:
     get:
@@ -2501,7 +2581,10 @@ paths:
         `secret_revision` both advance by one), so nothing sealed for the old revision is valid for the
         profile any more. The same key and body is answered again without rotating twice; the same key
         with another secret is `409 idempotency_conflict`. Validation is the one of `createCredential`
-        for the type of the profile. Without `TARANTULA_CREDENTIAL_KEY`: `503
+        for the type of the profile. The optional `enable_secret` the new secret does not bring is KEPT (rotating
+        the password does not drop the elevation secret); `clear_fields: [enable_secret]` removes it, and
+        together with a new `enable_secret` is `400 conflicts_with_clear`. The audit records only that it was
+        preserved or removed. Without `TARANTULA_CREDENTIAL_KEY`: `503
         credential_encryption_unavailable`, the old secret stays.
       security: [{ bearerAuth: [] }]
       parameters:
@@ -9868,6 +9951,16 @@ components:
         updated_at_unix_seconds: { type: integer }
         affected_accounts: { type: integer, minimum: 0, description: 'GET only.' }
         updated_by: { type: [string, 'null'], description: 'Present for global administrators only.' }
+    OrganizationSecondFactorPolicy:
+      type: object
+      required: [organization_id, required, revision, updated_at_unix_seconds, members_without_factor]
+      properties:
+        organization_id: { type: string }
+        required: { type: boolean }
+        revision: { type: integer, minimum: 1 }
+        updated_at_unix_seconds: { type: integer }
+        members_without_factor: { type: integer, minimum: 0, description: 'Active members whose own second factor is off: the ones this policy blocks.' }
+        updated_by: { type: [string, 'null'], description: 'Present for global administrators only.' }
     RecoveryMaterialState:
       type: object
       required: [state, revision]
@@ -10123,6 +10216,7 @@ components:
       required: [secret]
       properties:
         secret: { $ref: '#/components/schemas/CredentialSecretInput' }
+        clear_fields: { type: array, maxItems: 1, uniqueItems: true, items: { type: string, enum: [enable_secret] } }
     AssetCredential:
       type: object
       required: [asset_id, credential_id, priority, revision, name, type, state, expires_at_unix_seconds]
@@ -10206,7 +10300,7 @@ components:
         certificate_sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
     Agent:
       type: object
-      required: [id, organization_id, label, binding_status, identity_status, bound_at_unix_seconds, binding_revoked_at_unix_seconds, presence, reported, revision]
+      required: [id, organization_id, label, binding_status, identity_status, bound_at_unix_seconds, binding_revoked_at_unix_seconds, presence, reported, storage, revision]
       properties:
         id: { type: string, pattern: '^[0-9a-f]{32}$', description: 'The AGENT instance identifier.' }
         organization_id: { type: string }
@@ -10217,6 +10311,7 @@ components:
         binding_revoked_at_unix_seconds: { type: [integer, 'null'] }
         presence: { $ref: '#/components/schemas/AgentPresence' }
         reported: { $ref: '#/components/schemas/AgentReported' }
+        storage: { oneOf: [{ $ref: '#/components/schemas/AgentStorage' }, { type: 'null' }], description: 'The last state of the AGENT volume the AGENT itself reported (REQ-019, DEC-025); null while it never reported, and for a vinculo that is not active.' }
         revision: { type: integer, minimum: 1, description: 'Revision of the vinculo with this organization; the ETag and the If-Match of `updateAgent`.' }
     AgentPresence:
       type: object
@@ -10227,6 +10322,20 @@ components:
       properties:
         state: { type: string, enum: [online, delayed, offline] }
         last_seen_at_unix_seconds: { type: [integer, 'null'], description: 'Last contact; null until the AGENT first connects.' }
+    AgentStorage:
+      type: object
+      required: [level, free_mib, collection_paused, reported_at_unix_seconds]
+      description: >-
+        The state of the volume where the AGENT keeps its spool, as the AGENT reported it (the SERVER only checks the
+        vocabulary and the bound; it does not measure anything). `full` means new collections are paused (DEC-025) and the
+        operations that need space (discovery, port check, change, collection) fail with `storage_full`; `low` is still
+        working but below the resume threshold. It says nothing about any asset. It is the last state told, not a live
+        measurement: read `reported_at_unix_seconds` together with the presence.
+      properties:
+        level: { type: string, enum: [ok, low, full] }
+        free_mib: { type: integer, minimum: 0, maximum: 1073741824, description: 'Free space rounded down to MiB.' }
+        collection_paused: { type: boolean }
+        reported_at_unix_seconds: { type: integer, description: 'When the SERVER received the state (its own clock, never the AGENT clock).' }
     AgentReported:
       type: object
       required: [version, platform, reported_at_unix_seconds]
