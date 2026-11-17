@@ -31,7 +31,7 @@ Rotas (`routes/web.php`, bloco próprio no fim, atrás de `RequireServerSession`
 | outro `5xx` ou falha de conexão | **incerto**: "o SERVER pode ter liberado a cerca; atualize o estado antes de repetir" (nunca "recusado") |
 | `401` | sessão encerrada, volta ao login |
 
-**Lacuna: o modo manutenção só é mostrado, não alterado.** O pedido diz "estado do modo manutenção"; ligar/desligar e mudar o piso do AGENT continuam na CLI (`tarantula maintenance set --if-match N --set enabled=...`) e a tela diz isso, com o comando. Acrescentar a escrita seria uma operação nova (`If-Match`, confirmação, teste de papel); **decisão do Gerente** se for desejada. Consequência prática: com a manutenção ligada a liberação responde `503` e a tela manda desligar pela CLI.
+**Lacuna (superada pela [07-T18](07-T18-manutencao-ligar-e-maturidade.md)): o modo manutenção só era mostrado, não alterado.** Nesta entrega ligar/desligar e mudar o piso do AGENT ficavam na CLI e a tela dizia isso, com o comando. A 07-T18 acrescentou o ligar/desligar na tela (com prova da pessoa e palavra digitada); a nova tentativa e o piso do AGENT continuam na CLI.
 
 ### 2. Estado "retido" nas versões (DEC-027, 07-T16)
 

@@ -117,7 +117,8 @@ async fn the_emergency_exit_only_turns_it_off_audits_it_and_a_running_server_fol
                 ("If-Match", &format!("\"{revision}\"")),
                 ("Idempotency-Key", &key),
             ],
-            json!({"enabled": true, "retry_after_seconds": 60, "min_agent_protocol_minor": 1}),
+            // O login gastou o passo atual; o seguinte e aceito (tolerancia de um passo) e e a prova com o fator ligado.
+            json!({"enabled": true, "retry_after_seconds": 60, "min_agent_protocol_minor": 1, "confirmation": "LIGAR", "totp_code": totp_code(&admin, now() + 30)}),
         ),
     )
     .await;

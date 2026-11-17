@@ -3,13 +3,16 @@ import { router, useForm } from '@inertiajs/vue3';
 import { computed, ref, useId } from 'vue';
 import FieldError from '../../Components/FieldError.vue';
 import ModalDialog from '../../Components/ModalDialog.vue';
+import ReauthInput from '../../Components/ReauthInput.vue';
 import SettingsLayout from '../../Components/SettingsLayout.vue';
 import StatusPill from '../../Components/StatusPill.vue';
 import { when } from '../../lib/configView';
 import { forgetIdempotencyKey, idempotencyKey } from '../../lib/idempotency';
-import { jobCount, noteHasControl, releaseReady, REVOKED_LABELS, type HoldState, type MaintenanceState, type Panel } from '../../lib/maintenance';
+import { jobCount, noteHasControl, releaseReady, REVOKED_LABELS, toggleReady, toggleWord, type HoldState, type MaintenanceState, type Panel } from '../../lib/maintenance';
+import { reauthBody, reauthLabel, reauthValid, useFactorOn } from '../../lib/reauth';
 
-// Configurações > Manutenção (07-T17, DEC-138). Só mostra e envia: quem decide (administrador global, TOTP, mudança pendente) é o SERVER.
+// Configurações > Manutenção (07-T17, DEC-138; ligar e desligar: 07-T18). Só mostra e envia: quem decide (administrador global, prova da
+// pessoa, mudança pendente, revisão) é o SERVER.
 // Criar e restaurar pacotes de backup não existem na API; aqui há só a orientação, sem botão que finja fazê-los.
 const props = defineProps<{
   user: { username: string; display_name: string; is_global_administrator: boolean } | null;
@@ -31,6 +34,31 @@ const noteError = computed(() => (noteHasControl(form.note) ? 'A observação é
 const ready = computed(() => releaseReady(form.confirmation, form.note, form.totp_code) && pending.value === 0 && !form.processing);
 
 function openDialog() { form.reset(); form.clearErrors(); open.value = true; }
+
+// Ligar/desligar o modo manutenção (07-T18): a palavra da direção e a prova da pessoa (código com o fator ligado, senha atual com ele desligado).
+const factorOn = useFactorOn();
+const toggleOpen = ref(false);
+const target = computed(() => !props.maintenance.data?.enabled);
+const word = computed(() => toggleWord(target.value));
+const toggleForm = useForm({ confirmation: '', proof: '', idempotency_key: '' });
+const toggleErrors = computed(() => toggleForm.errors as Record<string, string>);
+const proofError = computed(() => toggleErrors.value.totp_code ?? toggleErrors.value.current_password);
+const toggleOk = computed(() => toggleReady(target.value, toggleForm.confirmation, reauthValid(factorOn.value, toggleForm.proof)) && !toggleForm.processing);
+
+function openToggle() { toggleForm.reset(); toggleForm.clearErrors(); toggleOpen.value = true; }
+async function submitToggle() {
+  const revision = props.maintenance.data?.revision ?? 0;
+  // A chave segue a direção e a revisão: repetir depois de um resultado incerto devolve a resposta guardada em vez de alterar duas vezes,
+  // e a prova (de uso único, se código) pode ser a próxima.
+  const key = await idempotencyKey('maintenance-toggle', { enabled: target.value, revision });
+  toggleForm.transform((data) => ({
+    enabled: target.value, revision, confirmation: data.confirmation, idempotency_key: key, ...reauthBody(factorOn.value, data.proof),
+  })).post('/settings/maintenance/toggle', {
+    preserveScroll: true,
+    onSuccess: () => { forgetIdempotencyKey('maintenance-toggle'); toggleOpen.value = false; toggleForm.reset(); },
+    onFinish: () => { toggleForm.proof = ''; }, // a prova nunca fica no formulário depois de enviada
+  });
+}
 async function submit() {
   // A chave segue só a observação: repetir depois de um resultado incerto devolve a resposta guardada em vez de liberar duas vezes,
   // e o código (de uso único) pode ser o próximo.
@@ -81,7 +109,11 @@ async function submit() {
             <div><dt>Revisão</dt><dd class="mono">{{ maintenance.data.revision }}</dd></div>
           </dl>
           <p class="field-hint">Atualizado em {{ when(maintenance.data.updated_at_unix_seconds) }}<template v-if="maintenance.data.updated_by"> por <span class="mono">{{ maintenance.data.updated_by }}</span></template>.
-            Esta tela só mostra o estado: para ligar, desligar ou mudar os valores use a CLI (<span class="mono">tarantula maintenance set --if-match {{ maintenance.data.revision }} --set enabled={{ !maintenance.data.enabled }}</span>).</p>
+            A nova tentativa e o piso do protocolo do AGENT mudam pela CLI (<span class="mono">tarantula maintenance set --if-match {{ maintenance.data.revision }} --set retry_after_seconds=60</span>).</p>
+          <div class="panel-actions">
+            <p class="field-hint">Exige a palavra {{ word }} e {{ factorOn ? 'um código TOTP novo' : 'a sua senha atual' }}.</p>
+            <button class="ui-btn ui-btn-lg" :class="target ? 'ui-btn-outline ui-btn-danger' : 'ui-btn-primary'" type="button" @click="openToggle">{{ target ? 'Ligar o modo manutenção…' : 'Desligar o modo manutenção…' }}</button>
+          </div>
         </template>
       </section>
 
@@ -151,6 +183,35 @@ async function submit() {
         <p class="notice" role="note">Essas operações precisam do papel privilegiado do banco, de <span class="mono">pg_dump</span>/<span class="mono">pg_restore</span> e do diretório de artefatos, que o serviço nunca recebe. Rode-as no console do host do SERVER, com <span class="mono">tarantula-server backup</span> (<span class="mono">create</span>, <span class="mono">verify</span>, <span class="mono">restore</span>, <span class="mono">check</span>); o procedimento está em <span class="mono">docs/operacao/backup-restauracao.md</span>. Depois de restaurar, volte aqui para conferir e liberar a cerca.</p>
       </section>
     </template>
+
+    <ModalDialog v-if="toggleOpen" :title="target ? 'Ligar o modo manutenção' : 'Desligar o modo manutenção'" :subtitle="target ? 'O SERVER recusa toda escrita até você desligá-lo.' : 'As escritas voltam a ser aceitas.'" @close="toggleOpen = false">
+      <form @submit.prevent="submitToggle">
+        <div class="dlg-body">
+          <p class="wide">{{ target
+            ? 'Ligado, o SERVER responde 503 com Retry-After a toda requisição que não seja leitura. Só entrar, sair e desligar a manutenção passam; o trabalho que o SERVER já aceitou não é cancelado.'
+            : 'Desligado, o SERVER volta a aceitar escritas. A mudança fica na auditoria com a sua conta.' }}</p>
+          <div class="field">
+            <label :for="`${id}-tword`">Digite {{ word }} para confirmar</label>
+            <input :id="`${id}-tword`" v-model="toggleForm.confirmation" class="ui-input mono" autocomplete="off" autocapitalize="characters" spellcheck="false" required :aria-invalid="Boolean(toggleErrors.confirmation)" :aria-describedby="toggleErrors.confirmation ? `${id}-tword-error` : undefined">
+            <FieldError :id="`${id}-tword-error`" :message="toggleErrors.confirmation" />
+          </div>
+          <div class="field">
+            <label :for="`${id}-tproof`">{{ reauthLabel(factorOn, 'Código TOTP') }}</label>
+            <ReauthInput :id="`${id}-tproof`" v-model="toggleForm.proof" :factor-on="factorOn" required :aria-invalid="Boolean(proofError)" :aria-describedby="proofError ? `${id}-tproof-error` : `${id}-tproof-hint`" />
+            <p :id="`${id}-tproof-hint`" class="field-hint">{{ factorOn ? 'Um código novo: o SERVER o consome ao alterar.' : 'Com o segundo fator desligado a prova é a senha atual da sua conta.' }}</p>
+            <FieldError :id="`${id}-tproof-error`" :message="proofError" />
+          </div>
+          <p v-if="toggleErrors.toggle" class="notice wide" data-tone="err" role="alert">{{ toggleErrors.toggle }}</p>
+        </div>
+        <div class="dlg-foot">
+          <span></span>
+          <div class="dlg-actions">
+            <button class="ui-btn ui-btn-outline ui-btn-lg" type="button" @click="toggleOpen = false">Cancelar</button>
+            <button class="ui-btn ui-btn-lg" :class="target ? 'ui-btn-outline ui-btn-danger' : 'ui-btn-primary'" type="submit" :disabled="!toggleOk">{{ toggleForm.processing ? 'Alterando…' : target ? 'Ligar a manutenção' : 'Desligar a manutenção' }}</button>
+          </div>
+        </div>
+      </form>
+    </ModalDialog>
 
     <ModalDialog v-if="open" title="Liberar a cerca de restauração" subtitle="A liberação é irreversível." @close="open = false">
       <form @submit.prevent="submit">

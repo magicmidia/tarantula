@@ -987,6 +987,15 @@ pub struct MaintenancePatch {
     pub retry_after_seconds: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_agent_protocol_minor: Option<i64>,
+    /// `LIGAR` / `DESLIGAR`: required with `enabled` (07-T18).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation: Option<String>,
+    /// Fresh code of the person; required while the account's second factor is ON (DEC-139).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp_code: Option<Secret>,
+    /// Current password; required while the account's second factor is OFF (DEC-139).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_password: Option<Secret>,
 }
 
 /// OpenAPI `PasswordCheckSettings`.

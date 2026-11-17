@@ -466,7 +466,7 @@ pub static COMMANDS: &[Cmd] = &[
         body: Body::Json,
         ret: Ret::Versioned,
         idem: true,
-        flags: 0,
+        flags: CONFIRM | TTY | TOTP,
         paged: false,
         token: 'D',
     },

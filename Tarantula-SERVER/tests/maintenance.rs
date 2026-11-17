@@ -19,6 +19,17 @@ async fn begin_global(pool: &sqlx::PgPool) -> sqlx::Transaction<'_, sqlx::Postgr
     transaction
 }
 
+async fn set_mfa(pool: &sqlx::PgPool, user_id: &str, on: bool) {
+    let mut transaction = begin_global(pool).await;
+    sqlx::query("UPDATE tarantula.users SET mfa_enabled=$2,last_totp_step=-1 WHERE id=$1")
+        .bind(user_id)
+        .bind(on)
+        .execute(&mut *transaction)
+        .await
+        .unwrap();
+    transaction.commit().await.unwrap();
+}
+
 fn etag(revision: i64) -> String {
     format!("\"{revision}\"")
 }
@@ -34,7 +45,26 @@ async fn get_state(
     .await
 }
 
+/// A mudanca como uma conta SEM segundo fator a faz (07-T18, DEC-139): a senha atual como prova (reutilizavel, ao contrario de um
+/// codigo TOTP) e a palavra da direcao quando liga ou desliga. As recusas da prova tem teste proprio (`patch_raw`).
 async fn patch_state(
+    app: &Router,
+    token: Option<&str>,
+    revision: Option<i64>,
+    key: &str,
+    mut body: Value,
+) -> (StatusCode, axum::http::HeaderMap, Value) {
+    if let Some(map) = body.as_object_mut() {
+        map.entry("current_password").or_insert(json!(PASSWORD));
+        if let Some(on) = map.get("enabled").and_then(Value::as_bool) {
+            map.entry("confirmation")
+                .or_insert(json!(if on { "LIGAR" } else { "DESLIGAR" }));
+        }
+    }
+    patch_raw(app, token, revision, key, body).await
+}
+
+async fn patch_raw(
     app: &Router,
     token: Option<&str>,
     revision: Option<i64>,
@@ -103,6 +133,8 @@ async fn the_maintenance_mode_blocks_writes_keeps_reads_and_is_audited() {
         token_for(&app, &admin).await,
         token_for(&app, &reader).await,
     );
+    // Depois do login com TOTP, o fator do administrador desliga: a prova das mudancas passa a ser a senha (a sessao segue).
+    set_mfa(&db.migration, &admin_id, false).await;
     let key = |label: &str| format!("maint-{label}-{}", random_hex());
     let installation = Maintenance::installation();
 

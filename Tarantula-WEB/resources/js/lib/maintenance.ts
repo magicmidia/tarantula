@@ -37,3 +37,9 @@ export function releaseReady(confirmation: string, note: string, code: string): 
 
 /** O SERVER (e a WEB) recusam caractere de controle na observação, inclusive a quebra de linha que um campo de várias linhas aceitaria. */
 export const noteHasControl = (note: string): boolean => /\p{Cc}/u.test(note.trim());
+
+/** A palavra digitada que confirma a direção (a mesma que o SERVER exige): `LIGAR` para ligar, `DESLIGAR` para desligar. */
+export const toggleWord = (enable: boolean): string => (enable ? 'LIGAR' : 'DESLIGAR');
+
+/** Forma do diálogo de ligar/desligar: a palavra da direção e a prova já com a forma que serve ao fator da conta (`reauthValid`). */
+export const toggleReady = (enable: boolean, confirmation: string, proofValid: boolean): boolean => confirmation === toggleWord(enable) && proofValid;

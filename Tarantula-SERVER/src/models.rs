@@ -387,13 +387,268 @@ pub async fn set_maturity(
         .await
 }
 
-/// `tarantula-server models validate|publish|list|attach-evidence|set-maturity`.
+/// What `apply_device_model_maturity_console` (migration 0582) did with one entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Applied {
+    /// `required`/`in_development` became `validated_simulator`, with the evidence of the manifest.
+    Promoted,
+    /// Already `validated_simulator`: nothing was written.
+    Unchanged,
+    /// The operator's own state (`known_failure`, `not_applicable`, `validated_device`) is never overwritten.
+    Kept(String),
+    /// The model with this hash does not exist in the registry, or does not declare the entry.
+    NotDeclared,
+}
+
+/// Applies the desired `validated_simulator` of ONE entry through the console routine: one transaction decides and writes
+/// (reuses an identical evidence, never downgrades, never overrides a state the operator set).
+pub async fn apply_maturity(
+    console: &PgPool,
+    model_sha256: &[u8; 32],
+    entry: &str,
+    persona: &str,
+    image_digest: &[u8; 32],
+    result_sha256: &[u8; 32],
+) -> Result<Applied, sqlx::Error> {
+    let answer: String = sqlx::query_scalar(
+        "SELECT tarantula.apply_device_model_maturity_console($1, $2, $3, $4, $5)",
+    )
+    .bind(model_sha256.as_slice())
+    .bind(entry)
+    .bind(persona)
+    .bind(image_digest.as_slice())
+    .bind(result_sha256.as_slice())
+    .fetch_one(console)
+    .await?;
+    match answer.as_str() {
+        "promoted" => Ok(Applied::Promoted),
+        "unchanged" => Ok(Applied::Unchanged),
+        "not_declared" => Ok(Applied::NotDeclared),
+        other => match other.strip_prefix("kept_") {
+            Some(state @ ("known_failure" | "not_applicable" | "validated_device")) => {
+                Ok(Applied::Kept(state.to_owned()))
+            }
+            _ => Err(sqlx::Error::Protocol(
+                "unknown answer of the maturity routine".into(),
+            )),
+        },
+    }
+}
+
+/// The desired registry state (`models/maturity.json`, 07-T15a) and what `apply-maturity` does with it. It is DATA that the
+/// laboratory evidence backs: nothing here promotes beyond `validated_simulator`, and nothing applies without the evidence.
+pub mod maturity_manifest {
+    use std::{collections::HashSet, path::Path};
+
+    use serde::Deserialize;
+
+    use super::dm;
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Manifest {
+        #[allow(dead_code)]
+        note: String,
+        state: String,
+        kind: String,
+        outcome: String,
+        evidence_report: String,
+        image_digest: String,
+        entries: Vec<Entry>,
+    }
+
+    #[derive(Debug, Deserialize)]
+    #[serde(deny_unknown_fields)]
+    pub struct Entry {
+        pub model: String,
+        pub model_sha256: String,
+        pub entry: String,
+        pub persona: String,
+        pub result_sha256: String,
+    }
+
+    /// An entry ready to apply: the hashes are decoded and the shape was checked.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Planned {
+        pub model: String,
+        pub model_sha256: [u8; 32],
+        pub entry: String,
+        pub persona: String,
+        pub result_sha256: [u8; 32],
+        /// The laboratory report lists this very entry with this persona and result.
+        pub evidenced: bool,
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Plan {
+        pub image_digest: [u8; 32],
+        pub entries: Vec<Planned>,
+    }
+
+    const MAX_ENTRIES: usize = 4096;
+
+    /// The shape of the file only (unknown members and wrong types are refused).
+    pub fn parse(manifest: &[u8]) -> Result<Manifest, String> {
+        serde_json::from_slice(manifest)
+            .map_err(|error| format!("manifesto ilegivel: {}", describe(&error)))
+    }
+
+    impl Manifest {
+        /// The laboratory report the manifest names (`docs/...`, relative to a folder above the manifest).
+        pub fn evidence_report(&self) -> &str {
+            &self.evidence_report
+        }
+
+        /// Checks the manifest (fail closed: any doubt rejects the whole file and nothing is applied). Only
+        /// `validated_simulator` / `simulator` / `passed` exist here (`validated_device` is never declared by a file, DEC-113),
+        /// SNMP never enters (the AGENT engine does not run it, 07-T15a), a hash that is not 64 lowercase hexadecimals, a repeated
+        /// entry and a malformed entry name are refused. `report` is the laboratory report (`evidence_report`): an entry is
+        /// `evidenced` only if the report lists it with the same persona and result.
+        pub fn plan(self, report: Option<&[u8]>) -> Result<Plan, String> {
+            let manifest = self;
+            if (&*manifest.state, &*manifest.kind, &*manifest.outcome)
+                != ("validated_simulator", "simulator", "passed")
+            {
+                return Err(
+                    "o manifesto so pode declarar validated_simulator / simulator / passed".into(),
+                );
+            }
+            if manifest.entries.is_empty() || manifest.entries.len() > MAX_ENTRIES {
+                return Err("o manifesto precisa de 1 a 4096 entradas".into());
+            }
+            let image_digest = dm::decode_sha256(&manifest.image_digest)
+                .ok_or("image_digest invalido: 64 hexadecimais minusculos")?;
+            let listed = report.map(listed_by_the_report).transpose()?;
+            let mut seen = HashSet::new();
+            let mut entries = Vec::with_capacity(manifest.entries.len());
+            for item in manifest.entries {
+                let model_sha256 = dm::decode_sha256(&item.model_sha256)
+                    .ok_or("model_sha256 invalido: 64 hexadecimais minusculos")?;
+                let result_sha256 = dm::decode_sha256(&item.result_sha256)
+                    .ok_or("result_sha256 invalido: 64 hexadecimais minusculos")?;
+                if !valid_entry(&item.entry) {
+                    return Err(format!(
+                        "entrada invalida (SNMP nunca e validado em simulador): {}",
+                        dm::printable(&item.entry, 64)
+                    ));
+                }
+                if item.persona.is_empty()
+                    || item.persona.chars().count() > 120
+                    || item.persona.chars().any(char::is_control)
+                {
+                    return Err("persona invalida: 1 a 120 caracteres sem controle".into());
+                }
+                if !seen.insert((model_sha256, item.entry.clone())) {
+                    return Err(format!(
+                        "entrada repetida: {} {}",
+                        dm::printable(&item.model, 64),
+                        dm::printable(&item.entry, 64)
+                    ));
+                }
+                let evidenced = listed.as_ref().is_some_and(|listed| {
+                    listed.contains(&(
+                        item.model.clone(),
+                        item.entry.clone(),
+                        item.persona.clone(),
+                        item.result_sha256.clone(),
+                    ))
+                });
+                entries.push(Planned {
+                    model: item.model,
+                    model_sha256,
+                    entry: item.entry,
+                    persona: item.persona,
+                    result_sha256,
+                    evidenced,
+                });
+            }
+            Ok(Plan {
+                image_digest,
+                entries,
+            })
+        }
+    }
+
+    /// `ssh|telnet|rest` +`/capacidade.operacao` (the capacity of the maturity table; `snmp` and the bare transport are
+    /// declared by models but never validated here).
+    fn valid_entry(entry: &str) -> bool {
+        let Some((transport, capability)) = entry.split_once('/') else {
+            return false;
+        };
+        matches!(transport, "ssh" | "telnet" | "rest")
+            && matches!(capability.split_once('.'), Some((a, b))
+                if !a.is_empty() && !b.is_empty() && capability.bytes().all(|c| c.is_ascii_lowercase() || c == b'.'))
+    }
+
+    /// (modelo, entrada, persona, result_sha256) of `entradas_elegiveis_a_validated_simulator` in the laboratory report.
+    fn listed_by_the_report(
+        report: &[u8],
+    ) -> Result<HashSet<(String, String, String, String)>, String> {
+        let report: serde_json::Value = serde_json::from_slice(report)
+            .map_err(|error| format!("relatorio de evidencia ilegivel: {}", describe(&error)))?;
+        let items = report
+            .get("entradas_elegiveis_a_validated_simulator")
+            .and_then(serde_json::Value::as_array)
+            .ok_or("o relatorio nao tem entradas_elegiveis_a_validated_simulator")?;
+        let field = |item: &serde_json::Value, name: &str| {
+            item.get(name)
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned)
+        };
+        Ok(items
+            .iter()
+            .filter_map(|item| {
+                Some((
+                    field(item, "modelo")?,
+                    field(item, "entrada")?,
+                    field(item, "persona")?,
+                    field(item, "result_sha256")?,
+                ))
+            })
+            .collect())
+    }
+
+    /// The report named by the manifest, looked up from the manifest's folder up to the root of the drive (the repository
+    /// layout puts `docs/` above `Tarantula-SERVER/models/`). Never follows an absolute path or `..`.
+    pub fn find_report(manifest_path: &Path, name: &str) -> Option<std::path::PathBuf> {
+        let relative = Path::new(name);
+        if relative.is_absolute()
+            || relative
+                .components()
+                .any(|part| !matches!(part, std::path::Component::Normal(_)))
+        {
+            return None;
+        }
+        manifest_path
+            .canonicalize()
+            .ok()?
+            .ancestors()
+            .skip(1)
+            .map(|dir| dir.join(relative))
+            .find(|candidate| candidate.is_file())
+    }
+
+    /// The kind of a JSON error, never its text (it could quote a piece of the file).
+    fn describe(error: &serde_json::Error) -> &'static str {
+        match error.classify() {
+            serde_json::error::Category::Io => "leitura",
+            serde_json::error::Category::Syntax => "sintaxe",
+            serde_json::error::Category::Data => "campos ou tipos fora do esperado",
+            serde_json::error::Category::Eof => "fim inesperado",
+        }
+    }
+}
+
+/// `tarantula-server models validate|publish|list|attach-evidence|set-maturity|apply-maturity`.
 pub mod cli {
     use std::{collections::HashMap, env, error::Error, io::Read, path::Path};
 
-    use super::{Evidence, attach_evidence, dm, latest, list, publish, set_maturity};
+    use super::{
+        Applied, Evidence, apply_maturity, attach_evidence, dm, latest, list, maturity_manifest,
+        publish, set_maturity,
+    };
 
-    const USAGE: &str = "uso: tarantula-server models <validate ARQUIVO [--lib DIR] | publish ARQUIVO | list [--json] | attach-evidence HASH --entry E --kind simulator|device --persona TEXTO [--image-digest HEX64] --result HEX64 --outcome passed|failed | set-maturity HASH --entry E --state ESTADO [--evidence-id N]>";
+    const USAGE: &str = "uso: tarantula-server models <validate ARQUIVO [--lib DIR] | publish ARQUIVO | list [--json] | attach-evidence HASH --entry E --kind simulator|device --persona TEXTO [--image-digest HEX64] --result HEX64 --outcome passed|failed | set-maturity HASH --entry E --state ESTADO [--evidence-id N] | apply-maturity ARQUIVO>";
     const MAX_LIBRARY_FILES: usize = 256;
 
     fn option<'a>(args: &'a [String], name: &str) -> Option<&'a str> {
@@ -579,6 +834,86 @@ pub mod cli {
                         "maturidade ja era essa"
                     }
                 );
+            }
+            Some("apply-maturity") => {
+                let path = Path::new(rest.first().ok_or(USAGE)?);
+                let bytes = read_limited(path)?;
+                // The laboratory report the manifest names is what makes an entry applicable: without it none is.
+                let manifest = maturity_manifest::parse(&bytes)?;
+                let report = maturity_manifest::find_report(path, manifest.evidence_report())
+                    .map(|found| read_limited(&found))
+                    .transpose()?;
+                let plan = manifest.plan(report.as_deref())?;
+                let console = console().await?;
+                let (mut promoted, mut unchanged, mut kept, mut refused) =
+                    (0_u32, 0_u32, 0_u32, 0_u32);
+                for item in &plan.entries {
+                    let name = format!(
+                        "{} {}",
+                        dm::printable(&item.model, 64),
+                        dm::printable(&item.entry, 64)
+                    );
+                    if !item.evidenced {
+                        println!(
+                            "sem_evidencia {name} (o relatorio de evidencia nao lista esta entrada com esta persona e este resultado)"
+                        );
+                        refused += 1;
+                        continue;
+                    }
+                    // One entry that the database refuses does not stop the others (each is its own transaction).
+                    let outcome = match apply_maturity(
+                        &console,
+                        &item.model_sha256,
+                        &item.entry,
+                        &item.persona,
+                        &plan.image_digest,
+                        &item.result_sha256,
+                    )
+                    .await
+                    {
+                        Ok(outcome) => outcome,
+                        Err(error) => {
+                            let code = error
+                                .as_database_error()
+                                .and_then(|database| database.code())
+                                .map_or_else(|| "sem_codigo".to_owned(), |code| code.into_owned());
+                            println!("erro {name} (codigo do banco {code})");
+                            refused += 1;
+                            continue;
+                        }
+                    };
+                    match outcome {
+                        Applied::Promoted => {
+                            println!("promovida {name}");
+                            promoted += 1;
+                        }
+                        Applied::Unchanged => {
+                            println!("ja_validada {name}");
+                            unchanged += 1;
+                        }
+                        Applied::Kept(state) => {
+                            println!(
+                                "mantida {name} (estado {state}: decisao do operador, nao e sobrescrita)"
+                            );
+                            kept += 1;
+                        }
+                        Applied::NotDeclared => {
+                            println!(
+                                "nao_declarada {name} (modelo nao publicado com este hash, ou entrada que ele nao declara)"
+                            );
+                            refused += 1;
+                        }
+                    }
+                }
+                println!(
+                    "resumo: {promoted} promovida(s), {unchanged} ja validada(s), {kept} mantida(s), {refused} nao aplicada(s)"
+                );
+                if refused > 0 {
+                    return Err(format!(
+                        "{refused} entrada(s) do manifesto nao foi/foram aplicada(s)"
+                    )
+                    .into());
+                }
             }
             _ => return Err(USAGE.into()),
         }

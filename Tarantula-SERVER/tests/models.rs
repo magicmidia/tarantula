@@ -305,6 +305,7 @@ async fn the_api_runtime_reads_but_can_neither_write_nor_call_the_console_routin
         "SELECT tarantula.publish_device_model_console('{}'::bytea, NULL)",
         "SELECT tarantula.attach_device_model_evidence_console(decode(repeat('00',32),'hex'),'ssh','simulator','p',decode(repeat('00',32),'hex'),decode(repeat('00',32),'hex'),'passed')",
         "SELECT tarantula.set_device_model_maturity_console(decode(repeat('00',32),'hex'),'ssh','required',NULL)",
+        "SELECT tarantula.apply_device_model_maturity_console(decode(repeat('00',32),'hex'),'ssh/config.collect','p',decode(repeat('00',32),'hex'),decode(repeat('00',32),'hex'))",
         "SELECT * FROM tarantula.list_device_models_console(NULL, NULL, 1)",
         "SELECT * FROM tarantula.latest_device_model_console('x')",
     ] {
@@ -1229,4 +1230,257 @@ async fn publishing_a_child_records_the_hash_of_the_latest_base_and_needs_the_ba
         stored["sanitization"]["password"]["replacement"], "${1}<redacted>",
         "inherited redaction"
     );
+}
+
+// ---- apply-maturity (FIM-A, 07-T15a) --------------------------------------------------------
+
+const PERSONA: &str = "persona-cisco-ios-a";
+
+/// `models/maturity.json` + the laboratory report it names, laid out as the repository does (`docs/` above `models/`). The report
+/// lists `listed` entries; the manifest asks for `asked`. Both carry the persona, image and result of `evidence()`.
+fn manifest_on_disk(
+    asked: &[(&str, [u8; 32], &str)],
+    listed: &[(&str, &str)],
+    patch: impl FnOnce(&mut Value),
+) -> String {
+    let dir = std::env::temp_dir().join(format!("tarantula-maturity-{}", common::random_hex()));
+    std::fs::create_dir_all(dir.join("models")).expect("dir");
+    std::fs::create_dir_all(dir.join("docs/evidence")).expect("dir");
+    let result = dm::hex(&[9; 32]);
+    let report = json!({"entradas_elegiveis_a_validated_simulator": listed.iter().map(|(model, entry)| json!({
+        "modelo": model, "entrada": entry, "persona": PERSONA, "result_sha256": result})).collect::<Vec<_>>()});
+    std::fs::write(
+        dir.join("docs/evidence/r.json"),
+        serde_json::to_vec(&report).expect("json"),
+    )
+    .expect("report");
+    let mut manifest = json!({
+        "note": "teste", "state": "validated_simulator", "kind": "simulator", "outcome": "passed",
+        "evidence_report": "docs/evidence/r.json", "image_digest": dm::hex(&[7; 32]),
+        "entries": asked.iter().map(|(model, sha, entry)| json!({
+            "model": model, "model_sha256": dm::hex(sha), "entry": entry, "persona": PERSONA, "result_sha256": result})).collect::<Vec<_>>(),
+    });
+    patch(&mut manifest);
+    let path = dir.join("models/maturity.json");
+    std::fs::write(&path, serde_json::to_vec_pretty(&manifest).expect("json")).expect("manifest");
+    path.to_str().expect("path").to_owned()
+}
+
+#[tokio::test]
+async fn apply_maturity_promotes_only_what_the_evidence_backs_never_twice_and_never_over_the_operator()
+ {
+    let Some(scene) = scene().await else { return };
+    let Ok(url) = env::var("TARANTULA_TEST_RECOVERY_DATABASE_URL") else {
+        common::skip("recovery login not configured");
+        return;
+    };
+    let apply = |file: String| {
+        let url = url.clone();
+        async move {
+            tokio::task::spawn_blocking(move || cli(&["apply-maturity", &file], Some(&url)))
+                .await
+                .expect("join")
+        }
+    };
+    let entry = "ssh/config.collect";
+    let mut ids = Vec::new();
+    let mut shas = Vec::new();
+    for label in ["a", "b", "c", "d", "e"] {
+        let id = unique(&format!("apply-{label}"));
+        let model = compile(&model_json(&id, label));
+        models::publish(&scene.console, &model)
+            .await
+            .expect("publish");
+        ids.push(id);
+        shas.push(model.sha256);
+    }
+    let state = |sha: [u8; 32]| {
+        let ctx = &scene.ctx;
+        async move {
+            ctx.text(
+                "SELECT state FROM tarantula.device_model_maturity WHERE model_sha256 = decode($1,'hex') AND entry = $2",
+                &[&dm::hex(&sha), "ssh/config.collect"],
+            )
+            .await
+        }
+    };
+    let evidences = |sha: [u8; 32]| {
+        let ctx = &scene.ctx;
+        async move {
+            ctx.count(
+                "SELECT count(*) FROM tarantula.device_model_evidence WHERE model_sha256 = decode($1,'hex') AND entry = $2",
+                &[&dm::hex(&sha), "ssh/config.collect"],
+            )
+            .await
+        }
+    };
+    let audited = |sha: [u8; 32], action: &'static str| {
+        let ctx = &scene.ctx;
+        async move {
+            ctx.count(
+                "SELECT count(*) FROM tarantula.audit_events WHERE action = $1 AND details->>'model_sha256' = $2",
+                &[action, &dm::hex(&sha)],
+            )
+            .await
+        }
+    };
+    // The operator declared a known failure on `a`: the manifest must not override it.
+    models::set_maturity(&scene.console, &shas[0], entry, "known_failure", None)
+        .await
+        .expect("known failure");
+
+    // --- Run 1: `a` is kept, `b` is promoted with the evidence of the manifest (attached + audited).
+    let asked = [
+        (ids[0].as_str(), shas[0], entry),
+        (ids[1].as_str(), shas[1], entry),
+    ];
+    let listed = [(ids[0].as_str(), entry), (ids[1].as_str(), entry)];
+    let file = manifest_on_disk(&asked, &listed, |_| {});
+    let (success, text) = apply(file.clone()).await;
+    assert!(success, "{text}");
+    assert!(
+        text.contains(&format!("mantida {} {entry} (estado known_failure", ids[0])),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("promovida {} {entry}", ids[1])),
+        "{text}"
+    );
+    assert_eq!(
+        state(shas[0]).await,
+        "known_failure",
+        "never overrides the operator"
+    );
+    assert_eq!(state(shas[1]).await, "validated_simulator");
+    assert_eq!((evidences(shas[0]).await, evidences(shas[1]).await), (0, 1));
+    assert_eq!(
+        scene.ctx.count(
+            "SELECT count(*) FROM tarantula.device_model_maturity m JOIN tarantula.device_model_evidence e ON e.id = m.evidence_id WHERE m.model_sha256 = decode($1,'hex') AND m.entry = $2 AND e.kind = 'simulator' AND e.outcome = 'passed' AND e.persona = $3 AND e.image_digest = decode($4,'hex') AND e.result_sha256 = decode($5,'hex')",
+            &[&dm::hex(&shas[1]), entry, PERSONA, &dm::hex(&[7; 32]), &dm::hex(&[9; 32])],
+        )
+        .await,
+        1,
+        "the state points at the evidence of the manifest"
+    );
+    assert_eq!(audited(shas[1], "model.maturity_changed").await, 1);
+    assert_eq!(audited(shas[1], "model.evidence_attached").await, 1);
+
+    // --- Run 2 (the same file): idempotent. Nothing new in the evidence or in the audit trail.
+    let (success, text) = apply(file).await;
+    assert!(success, "{text}");
+    assert!(
+        text.contains(&format!("ja_validada {} {entry}", ids[1])),
+        "{text}"
+    );
+    assert_eq!(evidences(shas[1]).await, 1, "no duplicate evidence");
+    assert_eq!(audited(shas[1], "model.maturity_changed").await, 1);
+
+    // --- An interrupted earlier run left the identical evidence: it is reused, not duplicated.
+    let left = models::attach_evidence(
+        &scene.console,
+        &evidence(shas[2], entry, "simulator", "passed"),
+    )
+    .await
+    .expect("evidence");
+    let file = manifest_on_disk(
+        &[(ids[2].as_str(), shas[2], entry)],
+        &[(ids[2].as_str(), entry)],
+        |_| {},
+    );
+    let (success, text) = apply(file).await;
+    assert!(success, "{text}");
+    assert_eq!(
+        evidences(shas[2]).await,
+        1,
+        "the identical evidence was reused"
+    );
+    assert_eq!(
+        scene.ctx.count("SELECT count(*) FROM tarantula.device_model_maturity WHERE model_sha256 = decode($1,'hex') AND entry = $2 AND evidence_id::text = $3",&[&dm::hex(&shas[2]), entry, &left.to_string()]).await,
+        1
+    );
+
+    // --- What the evidence does not back, and what the registry does not have, is reported and refused (exit 1); the other
+    // entries of the same run are still applied. `d` is not in the report, `ghost` was never published, `e` is fine.
+    let ghost = [0xee_u8; 32];
+    let asked = [
+        (ids[3].as_str(), shas[3], entry),
+        ("ghost.model", ghost, entry),
+        (ids[4].as_str(), shas[4], entry),
+    ];
+    let file = manifest_on_disk(
+        &asked,
+        &[("ghost.model", entry), (ids[4].as_str(), entry)],
+        |_| {},
+    );
+    let (success, text) = apply(file).await;
+    assert!(
+        !success,
+        "an entry that was not applied fails the run: {text}"
+    );
+    assert!(
+        text.contains(&format!("sem_evidencia {} {entry}", ids[3])),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("nao_declarada ghost.model {entry}")),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("promovida {} {entry}", ids[4])),
+        "{text}"
+    );
+    assert_eq!(state(shas[3]).await, "in_development");
+    assert_eq!(evidences(shas[3]).await, 0);
+    assert_eq!(state(shas[4]).await, "validated_simulator");
+
+    // --- Fail closed: without the report nothing is applied; a hostile manifest is rejected whole.
+    let fresh = unique("apply-f");
+    let fresh_model = compile(&model_json(&fresh, "f"));
+    models::publish(&scene.console, &fresh_model)
+        .await
+        .expect("publish");
+    let fresh_sha = fresh_model.sha256;
+    let asked = [(fresh.as_str(), fresh_sha, entry)];
+    type Patch = Box<dyn FnOnce(&mut Value)>;
+    let hostile: Vec<(&str, Patch)> = vec![
+        (
+            "relatorio ausente",
+            Box::new(|m| m["evidence_report"] = json!("docs/evidence/nao-existe.json")),
+        ),
+        (
+            "relatorio fora da arvore",
+            Box::new(|m| m["evidence_report"] = json!("../../r.json")),
+        ),
+        (
+            "validated_device",
+            Box::new(|m| m["state"] = json!("validated_device")),
+        ),
+        (
+            "SNMP",
+            Box::new(|m| m["entries"][0]["entry"] = json!("snmp/facts.collect")),
+        ),
+        (
+            "hash invalido",
+            Box::new(|m| m["entries"][0]["result_sha256"] = json!("ZZ")),
+        ),
+        (
+            "campo desconhecido",
+            Box::new(|m| m["promote_all"] = json!(true)),
+        ),
+    ];
+    for (what, patch) in hostile {
+        let file = manifest_on_disk(&asked, &[(fresh.as_str(), entry)], patch);
+        let (success, text) = apply(file).await;
+        assert!(!success, "{what} must fail: {text}");
+        assert!(
+            !text.lines().any(|line| line.starts_with("promovida ")),
+            "{what}: {text}"
+        );
+        assert_eq!(state(fresh_sha).await, "in_development", "{what}");
+        assert_eq!(evidences(fresh_sha).await, 0, "{what}");
+    }
+    // Control of the same scene: the clean manifest does promote it.
+    let (success, text) = apply(manifest_on_disk(&asked, &[(fresh.as_str(), entry)], |_| {})).await;
+    assert!(success && text.contains("promovida"), "{text}");
+    assert_eq!(state(fresh_sha).await, "validated_simulator");
 }

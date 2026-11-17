@@ -24,16 +24,23 @@ use axum::{
 };
 use ring::digest::{SHA256, digest};
 use serde::{Deserialize, Deserializer, Serialize};
-use sqlx::PgPool;
+use sqlx::{PgPool, Postgres, Transaction};
+use zeroize::Zeroizing;
 
 use crate::{
     auth::{
         authenticate, bearer_hash, idempotency_key, if_match_revision, refresh_session, set_context,
     },
+    authorization::{InstallationCapability, Subject, require_installation},
+    console::{authenticator, unix_now},
+    credentials::{decrypt_totp_secret, verify_password, verify_totp},
     http::{AppState, FieldErrors, Problem, json_body},
 };
 
 const OPERATION: &str = "maintenance.update";
+/// The typed confirmation of switching the mode (07-T18): the word of the direction, like `LIBERAR` of the restore fence.
+const CONFIRM_ON: &str = "LIGAR";
+const CONFIRM_OFF: &str = "DESLIGAR";
 const RETRY_AFTER_MIN: u32 = 5;
 const RETRY_AFTER_MAX: u32 = 86_400;
 
@@ -238,6 +245,20 @@ struct Patch {
     retry_after_seconds: Option<u32>,
     #[serde(default, deserialize_with = "present")]
     min_agent_protocol_minor: Option<u32>,
+    /// `LIGAR` / `DESLIGAR`, required (and only meaningful) together with `enabled`.
+    #[serde(default, deserialize_with = "present")]
+    confirmation: Option<String>,
+    /// The proof of the person (DEC-139): the fresh TOTP code with the second factor ON, the current password with it OFF.
+    #[serde(default, deserialize_with = "present")]
+    totp_code: Option<String>,
+    #[serde(default, deserialize_with = "present")]
+    current_password: Option<String>,
+}
+
+/// What the person typed to prove themselves; never logged, never in the fingerprint, never in the audit.
+struct Proof {
+    totp_code: Option<Zeroizing<String>>,
+    current_password: Option<Zeroizing<String>>,
 }
 
 /// Mudança validada; também a forma canônica que entra no resumo da idempotência.
@@ -250,8 +271,29 @@ struct Change {
 
 impl Change {
     /// `ceiling`: a versão menor efetiva deste SERVER (o que ele realmente negocia), não a constante do binário.
-    fn from_patch(patch: Patch, ceiling: u32) -> Result<Self, Problem> {
+    fn from_patch(patch: &Patch, ceiling: u32) -> Result<Self, Problem> {
         let mut errors = FieldErrors::default();
+        // Switching the mode needs the word of its direction; the retry delay and the floor alone do not.
+        let word = patch
+            .enabled
+            .map(|on| if on { CONFIRM_ON } else { CONFIRM_OFF });
+        if word.is_some_and(|word| patch.confirmation.as_deref() != Some(word)) {
+            errors.add("confirmation", "invalid_value");
+        }
+        if patch
+            .totp_code
+            .as_deref()
+            .is_some_and(|code| code.len() != 6 || !code.bytes().all(|byte| byte.is_ascii_digit()))
+        {
+            errors.add("totp_code", "invalid_format");
+        }
+        if patch
+            .current_password
+            .as_deref()
+            .is_some_and(|password| password.is_empty() || password.len() > 1024)
+        {
+            errors.add("current_password", "invalid_format");
+        }
         let retry_after = errors.check(
             "retry_after_seconds",
             patch
@@ -346,9 +388,10 @@ async fn read_state(
     headers: HeaderMap,
 ) -> Result<impl IntoResponse, Problem> {
     let identity = authenticate(&state.database, &headers).await?;
-    if !identity.global {
-        return Err(Problem::forbidden());
-    }
+    require_installation(
+        &Subject::of(&identity),
+        InstallationCapability::MaintenanceRead,
+    )?;
     let token_hash = bearer_hash(&headers)?;
     let mut transaction = state
         .database
@@ -375,14 +418,19 @@ async fn update_state(
     patch: Result<Json<Patch>, JsonRejection>,
 ) -> Result<impl IntoResponse, Problem> {
     let identity = authenticate(&state.database, &headers).await?;
-    if !identity.global {
-        return Err(Problem::forbidden());
-    }
+    require_installation(
+        &Subject::of(&identity),
+        InstallationCapability::MaintenanceWrite,
+    )?;
     // 428 (sem `If-Match`) antes de 400 (corpo ou chave ruins), como os outros recursos.
     let expected_revision = if_match_revision(&headers)?;
-    let patch = json_body(patch)?;
+    let mut patch = json_body(patch)?;
     let key = idempotency_key(&headers)?;
-    let change = Change::from_patch(patch, Maintenance::installation().server_minor())?;
+    let change = Change::from_patch(&patch, Maintenance::installation().server_minor())?;
+    let proof = Proof {
+        totp_code: patch.totp_code.take().map(Zeroizing::new),
+        current_password: patch.current_password.take().map(Zeroizing::new),
+    };
     let token_hash = bearer_hash(&headers)?;
     let request_hash = digest(
         &SHA256,
@@ -395,11 +443,10 @@ async fn update_state(
         .await
         .map_err(|_| Problem::unavailable())?;
     set_context(&mut transaction, &identity.id, true, &token_hash).await?;
+    // Per USER (not per key): attempts of one person with any key are serialized, so the throttle of wrong proofs cannot be
+    // raced and a code cannot be spent twice. The replay below is still filtered by the key.
     sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1))")
-        .bind(format!(
-            "tarantula:maintenance-update:{}:{}",
-            identity.id, key
-        ))
+        .bind(format!("tarantula:maintenance-update:{}", identity.id))
         .execute(&mut *transaction)
         .await
         .map_err(|_| Problem::unavailable())?;
@@ -426,6 +473,15 @@ async fn update_state(
         return Ok((StatusCode::OK, etag(&replay.state), Json(replay)));
     }
 
+    // The replay comes BEFORE the proof is judged: an accepted change stays idempotent after its code was spent.
+    if let Proved::No(denied) = prove(&state, &mut transaction, &identity.id, &proof).await? {
+        // The failure counted in the login throttle and the denial audited are committed; nothing else was written.
+        transaction
+            .commit()
+            .await
+            .map_err(|_| Problem::unavailable())?;
+        return Err(denied);
+    }
     let outcome = sqlx::query_as::<_, UpdateOutcome>(
         "SELECT * FROM tarantula.update_maintenance_state($1,$2,$3,$4)",
     )
@@ -468,6 +524,113 @@ async fn update_state(
     // Só depois do commit: o estado em memória nunca está à frente do banco.
     Maintenance::installation().apply(snapshot_of(&current));
     Ok((StatusCode::OK, etag(&current), Json(response)))
+}
+
+enum Proved {
+    Yes,
+    /// Wrong or already used: the caller commits (throttle and audit) and answers this.
+    No(Problem),
+}
+
+fn reauthentication_failed(by_password: bool) -> Problem {
+    Problem::new(
+        StatusCode::FORBIDDEN,
+        "Reauthentication failed",
+        if by_password {
+            "The current password is wrong or absent."
+        } else {
+            "The code is wrong, absent or was already used."
+        },
+        "reauthentication_failed",
+    )
+}
+
+/// DEC-139: the person proves themselves in the transaction of the change. With the second factor ON the proof is a fresh TOTP
+/// code (consumed here, so it commits only with the change); with it OFF it is the current password, and the one that does not
+/// serve the account is ignored (never "no proof"). The wrong one counts in the login throttle, like the login and the
+/// password change, and is audited as `maintenance.denied` (the reason, never the value). A proof missing for the factor of
+/// the account is a `400` that counts nothing.
+async fn prove(
+    state: &AppState,
+    transaction: &mut Transaction<'_, Postgres>,
+    user_id: &str,
+    proof: &Proof,
+) -> Result<Proved, Problem> {
+    let totp_key = state.totp_key.as_ref().ok_or_else(Problem::unavailable)?;
+    let (username, encrypted, last_step, password_hash, mfa_enabled): (
+        String,
+        Vec<u8>,
+        i64,
+        String,
+        bool,
+    ) = sqlx::query_as(
+        "SELECT username,encrypted_totp_secret,last_totp_step,password_hash,mfa_enabled FROM tarantula.users WHERE id=$1 AND status='active'",
+    )
+    .bind(user_id)
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(|_| Problem::unavailable())?
+    .ok_or_else(Problem::unauthorized)?;
+    if mfa_enabled && proof.totp_code.is_none() {
+        return Err(Problem::invalid_field("totp_code", "required"));
+    }
+    if !mfa_enabled && proof.current_password.is_none() {
+        return Err(Problem::invalid_field("current_password", "required"));
+    }
+    if let Some((_, seconds)) =
+        sqlx::query_as::<_, (i32, i32)>("SELECT * FROM tarantula.login_throttle_status($1)")
+            .bind(&username)
+            .fetch_optional(&mut **transaction)
+            .await
+            .map_err(|_| Problem::unavailable())?
+        && seconds > 0
+    {
+        return Err(Problem::throttled());
+    }
+    let proved = match (&proof.totp_code, &proof.current_password) {
+        (Some(code), _) if mfa_enabled => {
+            let secret =
+                decrypt_totp_secret(totp_key, &encrypted).map_err(|_| Problem::unavailable())?;
+            let totp =
+                authenticator(secret.to_vec(), &username).map_err(|_| Problem::unavailable())?;
+            match unix_now()
+                .ok()
+                .and_then(|now| verify_totp(&totp, code, now, last_step))
+            {
+                Some(step) => {
+                    sqlx::query_scalar::<_, bool>("SELECT tarantula.consume_totp_step($1,$2)")
+                        .bind(user_id)
+                        .bind(i64::try_from(step).map_err(|_| Problem::unavailable())?)
+                        .fetch_one(&mut **transaction)
+                        .await
+                        .map_err(|_| Problem::unavailable())?
+                }
+                None => false,
+            }
+        }
+        (_, Some(password)) if !mfa_enabled => verify_password(password, &password_hash),
+        _ => false,
+    };
+    if proved {
+        sqlx::query("SELECT * FROM tarantula.login_clear_failures($1)")
+            .bind(&username)
+            .execute(&mut **transaction)
+            .await
+            .map_err(|_| Problem::unavailable())?;
+        return Ok(Proved::Yes);
+    }
+    sqlx::query("SELECT * FROM tarantula.login_failed_attempt($1)")
+        .bind(&username)
+        .execute(&mut **transaction)
+        .await
+        .map_err(|_| Problem::unavailable())?;
+    sqlx::query("INSERT INTO tarantula.audit_events(actor_user_id,action,outcome,correlation_id,details) VALUES ($1,'maintenance.denied','denied',gen_random_uuid()::text,jsonb_build_object('reason',$2::text))")
+        .bind(user_id)
+        .bind(if mfa_enabled { "invalid_totp" } else { "invalid_password" })
+        .execute(&mut **transaction)
+        .await
+        .map_err(|_| Problem::unavailable())?;
+    Ok(Proved::No(reauthentication_failed(!mfa_enabled)))
 }
 
 // ---------------------------------------------------------------------------------------------------------

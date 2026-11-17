@@ -328,6 +328,12 @@ pub enum InstallationCapability, name {
     /// Releasing the restore fence of a restored database (07-T5, DEC-062): the global administrator's act, with a
     /// TOTP code of the person and a typed confirmation; irreversible (a `live` fence is final).
     RestoreHoldRelease => "restore_hold.release",
+    /// Reading the maintenance mode (07-T6).
+    MaintenanceRead => "maintenance.read",
+    /// Switching the maintenance mode, its retry delay or the AGENT floor (07-T6, 07-T18): the global administrator's act,
+    /// proved with the person's TOTP code (or the current password while the factor is off, DEC-139) and, to switch it on or
+    /// off, a typed confirmation.
+    MaintenanceWrite => "maintenance.write",
 }
 }
 
@@ -340,9 +346,10 @@ pub fn installation_rule(
     capability: InstallationCapability,
 ) -> bool {
     match capability {
-        InstallationCapability::RestoreHoldRead | InstallationCapability::RestoreHoldRelease => {
-            global && !service_token
-        }
+        InstallationCapability::RestoreHoldRead
+        | InstallationCapability::RestoreHoldRelease
+        | InstallationCapability::MaintenanceRead
+        | InstallationCapability::MaintenanceWrite => global && !service_token,
     }
 }
 
