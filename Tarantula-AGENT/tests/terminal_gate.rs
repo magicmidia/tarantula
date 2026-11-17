@@ -315,7 +315,7 @@ async fn a_used_authorization_is_never_used_again_not_even_after_a_restart_or_a_
 }
 
 #[tokio::test]
-async fn the_deny_list_is_exact_the_neighbours_of_the_metadata_address_are_not_denied_and_only_port_22_is_dialled()
+async fn the_deny_list_is_exact_the_neighbours_of_the_metadata_address_are_not_denied_and_the_port_does_not_open_the_deny_list()
  {
     let world = World::new(&PackageSpec::new(None)).await;
     let mut revision = 1;
@@ -364,15 +364,22 @@ async fn the_deny_list_is_exact_the_neighbours_of_the_metadata_address_are_not_d
     ] {
         assert_eq!(try_address(allowed, 22).await, Ok(()), "{allowed}");
     }
-    // The port is the one of the transport and never a free value.
-    for port in [2222, 23, 8022, 1] {
+    // The port is the one signed by the SERVER (the management port of the asset): any valid port is dialled...
+    for port in [22, 2222, 23, 8022, 1, 65_535] {
         assert_eq!(
             try_address("10.20.30.40", port).await,
-            Err(code::REFUSED_ADDRESS),
+            Ok(()),
             "port {port}"
         );
     }
-    assert_eq!(try_address("10.20.30.40", 22).await, Ok(()));
+    // ...but it never opens what the deny list closes, whatever the port.
+    for port in [22, 2222] {
+        assert_eq!(
+            try_address("127.0.0.1", port).await,
+            Err(code::REFUSED_ADDRESS),
+            "loopback on port {port}"
+        );
+    }
 }
 
 #[tokio::test]

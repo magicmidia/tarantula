@@ -57,6 +57,10 @@
       "cli": "organizations password-check set",
       "tui": "settings.organizations:form"
     },
+    "changeOrganizationSecondFactorPolicy": {
+      "cli": "organizations second-factor-policy set",
+      "tui": "settings.organizations:secret"
+    },
     "changePasswordCheckSettings": {
       "cli": "password-check set",
       "tui": "settings.general:form"
@@ -413,6 +417,10 @@
     },
     "getOrganizationPasswordCheck": {
       "cli": "organizations password-check get",
+      "tui": "settings.organizations:view"
+    },
+    "getOrganizationSecondFactorPolicy": {
+      "cli": "organizations second-factor-policy get",
       "tui": "settings.organizations:view"
     },
     "getOrganizationTransportPolicy": {

@@ -1465,10 +1465,45 @@ async fn locked_kind(
 #[serde(deny_unknown_fields)]
 struct SecretReplacement {
     secret: SecretInput,
+    /// Only `enable_secret` (07-T20 debt): a rotation without it KEEPS the current elevation secret; listing it removes it.
+    clear_fields: Option<Vec<String>>,
+}
+
+/// The `enable_secret` of the secret that is about to be replaced, opened for its (old) revision. `None`: it has none.
+/// Same as `seal_again`: the pair comes from `credential_secret_sealed` and the value never leaves this process.
+async fn current_enable_secret(
+    transaction: &mut Transaction<'static, Postgres>,
+    vault: &CredentialVault,
+    organization_id: &str,
+    credential_id: &str,
+    secret_revision: i64,
+) -> Result<Option<Secret>, Problem> {
+    let (nonce, ciphertext): (Vec<u8>, Vec<u8>) = sqlx::query_as(
+        "SELECT r_nonce,r_ciphertext FROM tarantula.credential_secret_sealed($1,$2)",
+    )
+    .bind(organization_id)
+    .bind(credential_id)
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(|_| Problem::unavailable())?
+    .ok_or_else(Problem::unavailable)?;
+    let plaintext = vault
+        .open(
+            organization_id,
+            credential_id,
+            secret_revision,
+            &nonce,
+            &ciphertext,
+        )
+        .map_err(|_| Problem::unavailable())?;
+    let current: SecretInput =
+        serde_json::from_slice(&plaintext).map_err(|_| Problem::unavailable())?;
+    Ok(current.enable_secret)
 }
 
 /// `PUT .../secret`: replaces the secret. The profile gets a new secret revision, so a ciphertext
-/// sealed for the old one is no longer valid for it (nothing can be delivered from it again).
+/// sealed for the old one is no longer valid for it (nothing can be delivered from it again). The `enable_secret` the
+/// new secret does not bring is KEPT (rotating the password must not drop the elevation), unless `clear_fields` asks.
 async fn replace_secret(
     State(state): State<AppState>,
     ids: Result<Path<(String, String)>, PathRejection>,
@@ -1486,9 +1521,20 @@ async fn replace_secret(
         Capability::CredentialManage,
     )
     .await?;
-    let input = json_body(input)?;
+    let mut input = json_body(input)?;
     let key = idempotency_key(&headers)?;
     let expected_revision = if_match_revision(&headers)?;
+    let clear_enable = match input.clear_fields.as_deref().unwrap_or_default() {
+        [] => false,
+        [field] if field == "enable_secret" => true,
+        _ => return Err(Problem::invalid_field("clear_fields", "invalid_value")),
+    };
+    if clear_enable && input.secret.enable_secret.is_some() {
+        return Err(Problem::invalid_field(
+            "secret.enable_secret",
+            "conflicts_with_clear",
+        ));
+    }
     // The shape of each value first (what the type takes is checked once the profile is known):
     // the plaintext is sized for values that passed it.
     let mut errors = FieldErrors::default();
@@ -1500,7 +1546,7 @@ async fn replace_secret(
     let vault = vault(&state)?;
     let plaintext = input.secret.plaintext()?;
     let request_hash = vault.request_digest(&digest_input(
-        &json!([credential_id, expected_revision]),
+        &json!([credential_id, expected_revision, clear_enable]),
         &plaintext,
     ));
     lock_idempotency(&mut transaction, &identity.id, &organization_id, key).await?;
@@ -1523,14 +1569,19 @@ async fn replace_secret(
     for (field, code) in input.secret.problems(kind) {
         errors.add(field, code);
     }
-    let purpose: Option<String> = sqlx::query_scalar(
-        "SELECT purpose FROM tarantula.credential_profiles WHERE organization_id=$1 AND id=$2 AND deleted_at IS NULL",
+    let (purpose, secret_revision_before) = sqlx::query_as::<_, (String, i64)>(
+        "SELECT purpose,secret_revision FROM tarantula.credential_profiles WHERE organization_id=$1 AND id=$2 AND deleted_at IS NULL",
     )
     .bind(&organization_id)
     .bind(&credential_id)
     .fetch_optional(&mut *transaction)
     .await
-    .map_err(|_| Problem::unavailable())?;
+    .map_err(|_| Problem::unavailable())?
+    .map_or((None, 0), |(purpose, revision)| (Some(purpose), revision));
+    let takes_enable = kind.secret_field("enable_secret") != Presence::Forbidden;
+    if clear_enable && !takes_enable {
+        errors.add("clear_fields", "not_allowed");
+    }
     if purpose.as_deref() == Some("notification") {
         for (field, code) in input.secret.notification_key_problems() {
             errors.add(field, code);
@@ -1542,6 +1593,32 @@ async fn replace_secret(
         }
     }
     errors.finish()?;
+    // Keep (or drop, if asked) the elevation secret the new one does not carry. Only what was done is audited, never the value.
+    let mut enable_action = None;
+    let plaintext = if takes_enable && input.secret.enable_secret.is_none() {
+        match current_enable_secret(
+            &mut transaction,
+            vault,
+            &organization_id,
+            &credential_id,
+            secret_revision_before,
+        )
+        .await?
+        {
+            Some(kept) if !clear_enable => {
+                input.secret.enable_secret = Some(kept);
+                enable_action = Some("preserved");
+                input.secret.plaintext()?
+            }
+            Some(_) => {
+                enable_action = Some("removed");
+                plaintext
+            }
+            None => plaintext,
+        }
+    } else {
+        plaintext
+    };
     let row = sqlx::query_as::<_, ProfileRow>(profile_select!(
         "WITH p AS (UPDATE tarantula.credential_profiles SET revision=revision+1,secret_revision=secret_revision+1,updated_at=clock_timestamp() WHERE organization_id=$1 AND id=$2 AND revision=$3 AND deleted_at IS NULL RETURNING *) ",
         "FROM p",
@@ -1581,7 +1658,14 @@ async fn replace_secret(
         &identity,
         &organization_id,
         "credential.secret_replaced",
-        json!({"credential_id": row.id, "revision": row.revision, "secret_revision": row.secret_revision}),
+        match enable_action {
+            Some(action) => {
+                json!({"credential_id": row.id, "revision": row.revision, "secret_revision": row.secret_revision, "enable_secret": action})
+            }
+            None => {
+                json!({"credential_id": row.id, "revision": row.revision, "secret_revision": row.secret_revision})
+            }
+        },
     )
     .await?;
     finish(transaction, &identity, &token_hash).await?;

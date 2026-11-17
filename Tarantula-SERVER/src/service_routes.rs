@@ -974,6 +974,16 @@ pub const ROUTES: &[(&str, &str, Access)] = &[
     ),
     (
         "GET",
+        "/organizations/{organizationId}/second-factor-policy",
+        Access::Denied,
+    ),
+    (
+        "PATCH",
+        "/organizations/{organizationId}/second-factor-policy",
+        Access::Denied,
+    ),
+    (
+        "GET",
         "/organizations/{organizationId}/schedules",
         Access::Role(Some(Capability::ScheduleRead)),
     ),

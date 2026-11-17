@@ -835,7 +835,13 @@ async fn disable_mfa(
         .bind(&token_hash)
         .fetch_one(&mut *transaction)
         .await
-        .map_err(|_| Problem::unavailable())?;
+        .map_err(|error| match &error {
+            // 07-T21: an organization of the account requires the second factor (the routine refused, nothing changed).
+            sqlx::Error::Database(database) if database.code().as_deref() == Some("PTM01") => {
+                Problem::organization_second_factor_required()
+            }
+            _ => Problem::unavailable(),
+        })?;
     if !changed {
         return Err(Problem::unauthorized());
     }
@@ -1891,6 +1897,16 @@ pub(crate) async fn ensure_can_manage_members(
     .await
     .map_err(|_| Problem::unavailable())?;
     if allowed {
+        // 07-T21: the administration of an organization that requires the second factor is closed to a member whose factor is
+        // off (the same gate as `authorization::require`; the administrator without a vinculo is not a member).
+        let blocked: bool = sqlx::query_scalar("SELECT tarantula.second_factor_blocked($1)")
+            .bind(organization_id)
+            .fetch_one(&mut **transaction)
+            .await
+            .map_err(|_| Problem::unavailable())?;
+        if blocked {
+            return Err(Problem::organization_second_factor_required());
+        }
         Ok(())
     } else if identity.global {
         Err(Problem::not_found())

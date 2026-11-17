@@ -151,6 +151,9 @@ pub async fn set_mfa(
         }
         Ok("target_not_found") => Err("Conta inexistente; nada foi alterado.".into()),
         Ok(_) => Err("Resposta inesperada do banco; confira o estado da conta pelo Perfil.".into()),
+        Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("PTM01") => {
+            Err("Alteração recusada: a conta tem vínculo ativo numa organização que exige o segundo fator; ele não pode ser desligado enquanto o vínculo existir. Nada foi alterado.".into())
+        }
         Err(sqlx::Error::Database(error)) if error.code().as_deref() == Some("42501") => {
             Err("Alteração negada (a conta do operador deixou de ser administradora global ativa); nada foi alterado.".into())
         }
