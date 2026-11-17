@@ -17,7 +17,8 @@
 //! 4. the WINDOW, by PROVEN time (DEC-036): not proven is an immediate refusal (a terminal cannot wait);
 //! 5. SINGLE USE: the id is recorded in SQLite before anything else happens (a restart does not erase it);
 //! 6. the ADDRESS (equal to the management address of the package, outside the fixed deny list, not this very host)
-//!    and the PORT (the one of the transport: 22, never a free value);
+//!    and the PORT (1..=65535 of the SIGNED authorization: the SERVER takes it from the management port of the asset
+//!    or 22, never from the browser; the address rules above apply whatever the port);
 //! 7. the TRANSPORT (SSH only in this delivery);
 //! 8. the MODE and the CREDENTIAL (READ only; a credential of `terminal_read_credentials` that is NOT also in the
 //!    list of collection/writing of ANY asset of the organization: the third layer of the disjunction of H1).
@@ -136,16 +137,11 @@ const _: () = assert!(
         && NOT_BEFORE_TOLERANCE_SECONDS < MAX_TERMINAL_START_SECONDS,
     "NOT_BEFORE_TOLERANCE_SECONDS must cover MAX_EVIDENCE_AGE plus slack and stay below the SERVER window"
 );
-/// The only port of SSH of this delivery: the package does not carry the port of the model of the asset (debt).
-pub const SSH_PORT: u16 = 22;
-
 /// What the AGENT refuses to dial. `production()` is the only policy of the binary; the laboratory policy needs the
 /// feature `diagnostics` (or a test) and is NOT the one the discovery gate uses: this module does not touch it.
 #[derive(Clone, Debug)]
 pub struct TargetPolicy {
     deny: Vec<Cidr>,
-    /// Production: the port is 22 and nothing else. The laboratory lets a loopback listener play the equipment.
-    any_port: bool,
     /// The address of this very host is refused (the AGENT is a client, never a way into its own host).
     refuse_own_host: bool,
 }
@@ -154,7 +150,6 @@ impl TargetPolicy {
     pub fn production() -> Self {
         Self {
             deny: HARD_DENIED.to_vec(),
-            any_port: false,
             refuse_own_host: true,
         }
     }
@@ -170,7 +165,6 @@ impl TargetPolicy {
                 .copied()
                 .filter(|denied| *denied != loopback)
                 .collect(),
-            any_port: true,
             refuse_own_host: false,
         }
     }
@@ -182,8 +176,10 @@ impl TargetPolicy {
         self
     }
 
+    /// The port comes signed from the SERVER (the management port of the asset, or 22); here it is only an input to
+    /// validate: a TCP port, never 0 nor above 65535.
     fn port_allowed(&self, port: u32) -> bool {
-        port != 0 && port <= u32::from(u16::MAX) && (self.any_port || port == u32::from(SSH_PORT))
+        (1..=u32::from(u16::MAX)).contains(&port)
     }
 
     fn denies(&self, address: Ipv4Addr) -> bool {
@@ -497,14 +493,18 @@ mod tests {
         ] {
             assert!(!policy.denies(allowed.parse().unwrap()), "{allowed}");
         }
-        assert!(policy.port_allowed(22));
+        // The port of the asset (1..=65535) is dialable in production; 0 and above 65535 never are.
         assert!(
-            !policy.port_allowed(2222) && !policy.port_allowed(0) && !policy.port_allowed(70_000)
+            policy.port_allowed(22) && policy.port_allowed(2222) && policy.port_allowed(65_535)
+        );
+        assert!(
+            !policy.port_allowed(0)
+                && !policy.port_allowed(65_536)
+                && !policy.port_allowed(u32::MAX)
         );
         let lab = TargetPolicy::lab_loopback();
         assert!(!lab.denies("127.0.0.1".parse().unwrap()));
         assert!(lab.denies("169.254.169.254".parse().unwrap()));
-        assert!(lab.port_allowed(40_000));
     }
 
     #[test]

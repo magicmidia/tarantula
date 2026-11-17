@@ -353,6 +353,30 @@ pub static CHANGE_ORGANIZATION_PASSWORD_CHECK: Operation = Operation {
     service_access: "role",
 };
 
+pub static GET_ORGANIZATION_SECOND_FACTOR_POLICY: Operation = Operation {
+    id: "getOrganizationSecondFactorPolicy",
+    method: "GET",
+    path: "/organizations/{organizationId}/second-factor-policy",
+    idempotency_key: false,
+    if_match: false,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "denied",
+};
+
+pub static CHANGE_ORGANIZATION_SECOND_FACTOR_POLICY: Operation = Operation {
+    id: "changeOrganizationSecondFactorPolicy",
+    method: "PATCH",
+    path: "/organizations/{organizationId}/second-factor-policy",
+    idempotency_key: true,
+    if_match: true,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "denied",
+};
+
 pub static GET_RECOVERY_MATERIAL_STATE: Operation = Operation {
     id: "getRecoveryMaterialState",
     method: "GET",
@@ -3420,6 +3444,8 @@ pub static OPERATIONS: &[&Operation] = &[
     &CHANGE_PASSWORD_CHECK_SETTINGS,
     &GET_ORGANIZATION_PASSWORD_CHECK,
     &CHANGE_ORGANIZATION_PASSWORD_CHECK,
+    &GET_ORGANIZATION_SECOND_FACTOR_POLICY,
+    &CHANGE_ORGANIZATION_SECOND_FACTOR_POLICY,
     &GET_RECOVERY_MATERIAL_STATE,
     &GET_RESTORE_HOLD,
     &RELEASE_RESTORE_HOLD,

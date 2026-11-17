@@ -470,6 +470,98 @@ async fn fi4_changing_the_username_moves_the_secret_revision_and_seals_the_same_
     assert_eq!(after, cipher);
 }
 
+/// 07-T20 debt: rotating only the password KEEPS the `enable_secret` (it used to be dropped with the old object); a
+/// new one replaces it; `clear_fields: ["enable_secret"]` removes it. The audit records only what was done, never a value.
+#[tokio::test]
+async fn rotating_the_password_keeps_the_enable_secret_and_only_clear_fields_removes_it() {
+    let Some(s) = scene().await else { return };
+    let id = s.make(enabled_credential(&unique("enable"), "pw-1")).await;
+    let uri = format!("{}/{id}/secret", base(&s.org));
+    let v = vault();
+    let opened = |revision: i64, (nonce, cipher): (Vec<u8>, Vec<u8>)| {
+        serde_json::from_slice::<Value>(&v.open(&s.org, &id, revision, &nonce, &cipher).unwrap())
+            .unwrap()
+    };
+    // Only the password: the elevation secret stays (and is sealed for the new revision).
+    let (status, _, body) = s
+        .mutate("PUT", &uri, 1, json!({"secret": {"password": "pw-2"}}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        opened(2, s.stored(&id).await),
+        json!({"password": "pw-2", "enable_secret": "enable-pw-1"})
+    );
+    // A new `enable_secret` replaces it.
+    let (status, _, body) = s
+        .mutate(
+            "PUT",
+            &uri,
+            2,
+            json!({"secret": {"password": "pw-3", "enable_secret": "enable-new"}}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(
+        opened(3, s.stored(&id).await),
+        json!({"password": "pw-3", "enable_secret": "enable-new"})
+    );
+    // `clear_fields` together with a new value is a conflict; a field that is not the elevation secret is invalid.
+    let both = s
+        .mutate(
+            "PUT",
+            &uri,
+            3,
+            json!({"secret": {"password": "x", "enable_secret": "y"}, "clear_fields": ["enable_secret"]}),
+        )
+        .await;
+    assert_field(&both, "secret.enable_secret", "conflicts_with_clear");
+    let other = s
+        .mutate(
+            "PUT",
+            &uri,
+            3,
+            json!({"secret": {"password": "x"}, "clear_fields": ["password"]}),
+        )
+        .await;
+    assert_field(&other, "clear_fields", "invalid_value");
+    // Asked to remove it: gone.
+    let (status, _, body) = s
+        .mutate(
+            "PUT",
+            &uri,
+            3,
+            json!({"secret": {"password": "pw-4"}, "clear_fields": ["enable_secret"]}),
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(opened(4, s.stored(&id).await), json!({"password": "pw-4"}));
+    // A profile that never had one: a plain rotation stays plain (control) and no `enable_secret` is audited.
+    let (status, _, body) = s
+        .mutate("PUT", &uri, 4, json!({"secret": {"password": "pw-5"}}))
+        .await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(opened(5, s.stored(&id).await), json!({"password": "pw-5"}));
+    // The audit says only preserved / removed, never a value.
+    let trail: Vec<Value> = s
+        .env
+        .audit(&s.org)
+        .await
+        .into_iter()
+        .filter(|(action, _)| action == "credential.secret_replaced")
+        .map(|(_, details)| details)
+        .collect();
+    let marks: Vec<Option<&str>> = trail
+        .iter()
+        .map(|details| details["enable_secret"].as_str())
+        .collect();
+    assert_eq!(
+        marks,
+        [Some("preserved"), None, Some("removed"), None],
+        "{trail:?}"
+    );
+    assert!(!format!("{trail:?}").contains("enable-"));
+}
+
 /// 05-FIA4 B: the only way the runtime reads the sealed pair (to seal it again) is for an administrator of the
 /// organization of the context, about a live profile of that same organization.
 #[tokio::test]

@@ -714,17 +714,22 @@ pub async fn require(
             return Err(Problem::forbidden());
         }
     }
-    let row = sqlx::query_as::<_, (String, Option<String>)>(
-        "SELECT organization.status,membership.role FROM tarantula.organizations organization LEFT JOIN tarantula.memberships membership ON membership.organization_id=organization.id AND membership.user_id=$2 AND membership.status='active' WHERE organization.id=$1",
+    let row = sqlx::query_as::<_, (String, Option<String>, bool)>(
+        "SELECT organization.status,membership.role,(membership.role IS NOT NULL AND tarantula.second_factor_blocked(organization.id)) FROM tarantula.organizations organization LEFT JOIN tarantula.memberships membership ON membership.organization_id=organization.id AND membership.user_id=$2 AND membership.status='active' WHERE organization.id=$1",
     )
     .bind(organization_id)
     .bind(&subject.user_id)
     .fetch_optional(&mut **transaction)
     .await
     .map_err(|_| Problem::unavailable())?;
-    let Some((status, role)) = row else {
+    let Some((status, role, second_factor_blocked)) = row else {
         return Err(Problem::not_found());
     };
+    // 07-T21: a member whose second factor is off is blocked in an organization that requires it (a global administrator
+    // acting WITHOUT a vinculo is not a member and is not affected). Closed before any capability is weighed.
+    if second_factor_blocked {
+        return Err(Problem::organization_second_factor_required());
+    }
     // `automation.manage` is the organization administrator's act (DEC-130 #2). The matrix of the index says `G` for the
     // global administrator (Pergunta 19, still open): until the owner answers it is DENIED to the global one, closed.
     if subject.global && capability == Capability::AutomationManage {

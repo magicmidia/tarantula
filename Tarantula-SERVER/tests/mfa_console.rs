@@ -213,6 +213,82 @@ async fn the_console_turns_the_factor_off_and_on_for_one_account_and_ends_its_se
     assert_eq!(events.len(), 2);
 }
 
+/// 07-T21: an account with an ACTIVE link to an organization that requires the second factor does not have it turned off by
+/// the console either (the routine refuses, `PTM01`, nothing changes); the controls are an account with no such link, a link
+/// that is not active, and the same account once the policy is off.
+#[tokio::test]
+async fn the_console_does_not_turn_the_factor_off_for_a_member_of_an_organization_that_requires_it()
+{
+    let Some(scene) = scene().await else { return };
+    let (admin, member, former, free) = (
+        name("mfa-pol-admin"),
+        name("mfa-pol-member"),
+        name("mfa-pol-former"),
+        name("mfa-pol-free"),
+    );
+    insert_user(&scene.db.migration, &admin, true).await;
+    let member_id = insert_user(&scene.db.migration, &member, false).await;
+    let former_id = insert_user(&scene.db.migration, &former, false).await;
+    let free_id = insert_user(&scene.db.migration, &free, false).await;
+    let mut tx = owner_tx(&scene.db.migration).await;
+    let organization: String =
+        sqlx::query_scalar("INSERT INTO tarantula.organizations(name) VALUES ($1) RETURNING id")
+            .bind(name("mfa-pol-org"))
+            .fetch_one(&mut *tx)
+            .await
+            .expect("organization");
+    for (user, status) in [(&member_id, "active"), (&former_id, "revoked")] {
+        sqlx::query("INSERT INTO tarantula.memberships(organization_id,user_id,role,status) VALUES ($1,$2,'reader',$3)")
+            .bind(&organization)
+            .bind(user)
+            .bind(status)
+            .execute(&mut *tx)
+            .await
+            .expect("membership");
+    }
+    sqlx::query("INSERT INTO tarantula.organization_second_factor_policy(organization_id,required) VALUES ($1,true)")
+        .bind(&organization)
+        .execute(&mut *tx)
+        .await
+        .expect("policy");
+    tx.commit().await.expect("commit");
+
+    // The member: refused, told why, nothing changed and nothing audited.
+    let mut terminal = script(&admin, PASSWORD, "DESLIGAR");
+    let refused = set_mfa(&mut terminal, &scene.recovery, &member, false)
+        .await
+        .expect_err("refused");
+    assert!(
+        refused.to_string().contains("exige o segundo fator"),
+        "{refused}"
+    );
+    assert!(
+        factor(&scene.db.migration, &member_id).await,
+        "nothing changed"
+    );
+    // Controls: a link that is not active, and an account of no organization, are turned off as before.
+    for (login, id) in [(&former, &former_id), (&free, &free_id)] {
+        let mut terminal = script(&admin, PASSWORD, "DESLIGAR");
+        set_mfa(&mut terminal, &scene.recovery, login, false)
+            .await
+            .expect("turned off");
+        assert!(!factor(&scene.db.migration, id).await, "{login}");
+    }
+    // Turning it ON is never refused by the policy, and with the policy off the member can be turned off (the refusal was the policy's).
+    let mut tx = owner_tx(&scene.db.migration).await;
+    sqlx::query("UPDATE tarantula.organization_second_factor_policy SET required=false,revision=revision+1 WHERE organization_id=$1")
+        .bind(&organization)
+        .execute(&mut *tx)
+        .await
+        .expect("policy off");
+    tx.commit().await.expect("commit");
+    let mut terminal = script(&admin, PASSWORD, "DESLIGAR");
+    set_mfa(&mut terminal, &scene.recovery, &member, false)
+        .await
+        .expect("turned off");
+    assert!(!factor(&scene.db.migration, &member_id).await);
+}
+
 #[tokio::test]
 async fn the_console_refuses_a_wrong_password_a_non_administrator_a_missing_word_and_a_pipe() {
     let Some(scene) = scene().await else { return };

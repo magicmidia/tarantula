@@ -1964,6 +1964,54 @@ async fn a_session_runs_end_to_end_and_the_signed_authorization_is_what_the_agen
 }
 
 #[tokio::test]
+async fn the_signed_ssh_authorization_carries_the_management_port_of_the_asset_and_22_without_one()
+{
+    let Some(s) = Scene::new().await else { return };
+    let mut agent = FakeAgent::connect(&s.agent, 1, 5);
+    let signed_port = |open: tarantula_contracts::agent_session::TerminalOpen| {
+        let envelope = open.authorization.expect("the envelope");
+        tarantula_contracts::terminal::decode_body(&envelope.body)
+            .expect("body")
+            .port
+    };
+    // Control: no port in the inventory is the port of the transport, as before.
+    let created = s.create_ok(&s.operator, &s.asset).await;
+    let conn = s.connect();
+    conn.hello(created["ticket"].as_str().unwrap()).await;
+    let open = agent
+        .next_open(Duration::from_secs(3))
+        .await
+        .expect("TerminalOpen");
+    assert_eq!(signed_port(open), 22);
+    // The port the administrator set in the inventory (never the user's) is the one signed. The first session is
+    // closed so the second one is not refused for the limit of one per asset/user.
+    let mut tx = s.env.owner().await;
+    sqlx::query(
+        "UPDATE tarantula.assets SET management_port=2222 WHERE organization_id=$1 AND id=$2",
+    )
+    .bind(&s.org)
+    .bind(&s.asset)
+    .execute(&mut *tx)
+    .await
+    .unwrap();
+    sqlx::query("UPDATE tarantula.terminal_sessions SET state='closed',close_reason='user_closed',ended_at=now() WHERE organization_id=$1 AND asset_id=$2 AND state NOT IN ('closed','refused','expired')")
+        .bind(&s.org)
+        .bind(&s.asset)
+        .execute(&mut *tx)
+        .await
+        .unwrap();
+    tx.commit().await.unwrap();
+    let created = s.create_ok(&s.operator, &s.asset).await;
+    let conn = s.connect();
+    conn.hello(created["ticket"].as_str().unwrap()).await;
+    let open = agent
+        .next_open(Duration::from_secs(3))
+        .await
+        .expect("TerminalOpen");
+    assert_eq!(signed_port(open), 2222);
+}
+
+#[tokio::test]
 async fn the_agent_that_refuses_ends_the_session_with_a_code_from_the_closed_list() {
     let Some(s) = Scene::new().await else { return };
     let mut agent = FakeAgent::connect(&s.agent, 1, 5);
@@ -2004,6 +2052,7 @@ async fn each_loss_of_authority_ends_a_live_session_within_the_check_and_without
         "session_revoked",
         "asset_unavailable",
         "agent_stops_serving",
+        "second_factor_required",
     ] {
         let Some(s) = Scene::new().await else { return };
         let mut agent = FakeAgent::connect(&s.agent, 1, 5);
@@ -2029,6 +2078,18 @@ async fn each_loss_of_authority_ends_a_live_session_within_the_check_and_without
                 s.env
                     .change_link(&user.id, &s.org, "operator", "revoked")
                     .await;
+                "membership_revoked"
+            }
+            // 07-T21: the organization starts to require the second factor and the member's is off.
+            "second_factor_required" => {
+                let mut tx = s.env.owner().await;
+                sqlx::query("INSERT INTO tarantula.organization_second_factor_policy(organization_id,required) VALUES ($1,true)").bind(&s.org).execute(&mut *tx).await.unwrap();
+                sqlx::query("UPDATE tarantula.users SET mfa_enabled=false WHERE id=$1")
+                    .bind(&user.id)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                tx.commit().await.unwrap();
                 "membership_revoked"
             }
             "user_suspended" => {

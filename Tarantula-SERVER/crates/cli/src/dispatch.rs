@@ -106,6 +106,16 @@ static OPS: &[(&str, Op)] = &[
     ("getOrganizationPasswordCheck", |c, a| {
         Box::pin(async move { ver(c.get_organization_password_check(a.org()?).await?) })
     }),
+    ("getOrganizationSecondFactorPolicy", |c, a| {
+        Box::pin(async move { ver(c.get_organization_second_factor_policy(a.org()?).await?) })
+    }),
+    ("changeOrganizationSecondFactorPolicy", |c, a| {
+        Box::pin(async move {
+            ver(c
+                .change_organization_second_factor_policy(a.org()?, a.rev()?, &a.body()?)
+                .await?)
+        })
+    }),
     ("changeOrganizationPasswordCheck", |c, a| {
         Box::pin(async move {
             ver(c

@@ -40,7 +40,7 @@ async function submit() {
     <form autocomplete="off" @submit.prevent="submit">
       <div class="dlg-body">
         <p class="notice wide" role="note">Digite o novo valor. O atual não é exibido e não pode ser lido. Ao salvar, o SERVER o substitui e o valor antigo deixa de valer (revisão do segredo {{ credential.secret_revision }} → {{ credential.secret_revision + 1 }}).</p>
-        <SecretFields :type="credential.type" :values="secretValues" :errors="errors" />
+        <SecretFields :type="credential.type" :values="secretValues" :errors="errors" rotating />
         <FieldError :id="`${id}-secret-error`" class="wide" :message="errors.secret" />
         <p v-if="errors.credential" class="notice wide" data-tone="err" role="alert">{{ errors.credential }}</p>
         <p v-if="errors.revision" class="notice wide" data-tone="err" role="alert">{{ errors.revision }}</p>
