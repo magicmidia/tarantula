@@ -23,6 +23,7 @@ SIM_SECRETS = None  # preenchido em `run` (.local/lab-sim/sim)
 NTS_NAME = "127.0.0.1"
 HOST_NAME = "localhost"
 # (hostname, persona, modelo do catálogo, fornecedor, plataforma, papel, porta SSH publicada)
+CATALOG_EXTRA = ("aruba.os-switch", "aruba.os-switch.telnet", "cisco.ios.telnet", "huawei.vrp.telnet", "juniper.junos")
 SSH_ASSETS = [
     ("sim-cisco-ios", "ssh-cisco-ios", "cisco.ios", "Cisco", "IOS", "distribuicao", 16230),
     ("sim-fortios", "ssh-fortios", "fortinet.fortios", "Fortinet", "FortiOS", "seguranca", 16232),
@@ -806,7 +807,8 @@ def ensure_models(U, estado: dict, seg: dict) -> dict[str, str]:
         return {m["model_id"]: m["model_sha256"] for m in json.loads(U.run([exe, "models", "list", "--json"], env=env, cwd=U.DEV).stdout)}
 
     published = listing()
-    for model_id in dict.fromkeys(spec[2] for spec in SSH_ASSETS):
+    # Modelos do catálogo sem ativo de laboratório: publicados para que o registro de maturidade (`apply-maturity`) alcance todas as entradas do manifesto.
+    for model_id in (*dict.fromkeys(spec[2] for spec in SSH_ASSETS), *CATALOG_EXTRA):
         if model_id not in published:
             U.say(U.run([exe, "models", "publish", str(model_origin(U, model_id))], env=env, cwd=U.DEV).stdout.strip())
     published = listing()
@@ -815,8 +817,8 @@ def ensure_models(U, estado: dict, seg: dict) -> dict[str, str]:
 
 def ensure_maturity(U, estado: dict, seg: dict) -> None:
     """Aplica o registro desejado de maturidade (`Tarantula-SERVER/models/maturity.json`, 07-T15a): idempotente, só promove entrada com evidência no
-    relatório do laboratório e nunca sobrescreve decisão do operador. Este ambiente publica só os modelos dos ativos de laboratório, então as entradas dos
-    demais voltam como `nao_declarada` (código de saída 1): aviso, não falha."""
+    relatório do laboratório e nunca sobrescreve decisão do operador. O `ensure_models` publica os modelos dos ativos de laboratório e `CATALOG_EXTRA`; entrada de
+    modelo não publicado volta como `nao_declarada` (código de saída 1): aviso, não falha."""
     exe, env = str(U.DEV / "bin" / "tarantula-server.exe"), U.server_env(estado, seg)
     result = U.run([exe, "models", "apply-maturity", str(U.ROOT / "Tarantula-SERVER" / "models" / "maturity.json")], env=env, cwd=U.DEV, check=False)
     lines = result.stdout.splitlines()
