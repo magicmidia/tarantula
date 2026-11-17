@@ -10193,7 +10193,7 @@ components:
         certificate_sha256: { type: string, pattern: '^[0-9a-f]{64}$' }
     Agent:
       type: object
-      required: [id, organization_id, label, binding_status, identity_status, bound_at_unix_seconds, binding_revoked_at_unix_seconds, presence, reported, revision]
+      required: [id, organization_id, label, binding_status, identity_status, bound_at_unix_seconds, binding_revoked_at_unix_seconds, presence, reported, storage, revision]
       properties:
         id: { type: string, pattern: '^[0-9a-f]{32}$', description: 'The AGENT instance identifier.' }
         organization_id: { type: string }
@@ -10204,6 +10204,7 @@ components:
         binding_revoked_at_unix_seconds: { type: [integer, 'null'] }
         presence: { $ref: '#/components/schemas/AgentPresence' }
         reported: { $ref: '#/components/schemas/AgentReported' }
+        storage: { oneOf: [{ $ref: '#/components/schemas/AgentStorage' }, { type: 'null' }], description: 'The last state of the AGENT volume the AGENT itself reported (REQ-019, DEC-025); null while it never reported, and for a vinculo that is not active.' }
         revision: { type: integer, minimum: 1, description: 'Revision of the vinculo with this organization; the ETag and the If-Match of `updateAgent`.' }
     AgentPresence:
       type: object
@@ -10214,6 +10215,20 @@ components:
       properties:
         state: { type: string, enum: [online, delayed, offline] }
         last_seen_at_unix_seconds: { type: [integer, 'null'], description: 'Last contact; null until the AGENT first connects.' }
+    AgentStorage:
+      type: object
+      required: [level, free_mib, collection_paused, reported_at_unix_seconds]
+      description: >-
+        The state of the volume where the AGENT keeps its spool, as the AGENT reported it (the SERVER only checks the
+        vocabulary and the bound; it does not measure anything). `full` means new collections are paused (DEC-025) and the
+        operations that need space (discovery, port check, change, collection) fail with `storage_full`; `low` is still
+        working but below the resume threshold. It says nothing about any asset. It is the last state told, not a live
+        measurement: read `reported_at_unix_seconds` together with the presence.
+      properties:
+        level: { type: string, enum: [ok, low, full] }
+        free_mib: { type: integer, minimum: 0, maximum: 1073741824, description: 'Free space rounded down to MiB.' }
+        collection_paused: { type: boolean }
+        reported_at_unix_seconds: { type: integer, description: 'When the SERVER received the state (its own clock, never the AGENT clock).' }
     AgentReported:
       type: object
       required: [version, platform, reported_at_unix_seconds]

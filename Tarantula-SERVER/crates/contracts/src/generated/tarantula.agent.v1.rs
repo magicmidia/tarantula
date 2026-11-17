@@ -798,8 +798,26 @@ pub struct ScheduleOccurrenceClaim {
 pub struct LogBatch {
     #[prost(bytes = "vec", tag = "1")]
     pub organization_id: ::prost::alloc::vec::Vec<u8>,
+    /// May be empty when the frame only carries `storage`.
     #[prost(bytes = "vec", tag = "2")]
     pub payload: ::prost::alloc::vec::Vec<u8>,
+    /// FIM-B (additive, still 1.4; REQ-019, DEC-025/138): the storage state of the AGENT's volume, sent with every
+    /// batch of the sync session (even with no log to ship). Optional: an AGENT that does not know it leaves it out and
+    /// the SERVER shows "never reported". The SERVER validates it (closed `level`, bounded `free_mib`).
+    #[prost(message, optional, tag = "3")]
+    pub storage: ::core::option::Option<StorageStatus>,
+}
+/// The state of the volume where the AGENT keeps its spool. `level`: ok, low (above the pause threshold but below the
+/// resume one) or full (new collections are paused and the operations that need space fail with `storage_full`).
+/// `free_mib` is the free space rounded DOWN to MiB. It says nothing about any asset.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct StorageStatus {
+    #[prost(string, tag = "1")]
+    pub level: ::prost::alloc::string::String,
+    #[prost(uint64, tag = "2")]
+    pub free_mib: u64,
+    #[prost(bool, tag = "3")]
+    pub collection_paused: bool,
 }
 /// `JobAssignment.kind = "discovery.run"` (05-T2/T3). A PROPOSAL of the SERVER: the AGENT checks it against the
 /// scope of its signed package (same scope_id and REVISION) and refuses the whole job if anything is outside it.

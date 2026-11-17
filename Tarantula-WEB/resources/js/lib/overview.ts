@@ -5,10 +5,13 @@ import type { Tone } from './labels';
 
 export type CollectionCounts = { accepted: number; dispatched: number; running: number; completed: number; failed: number; uncertain: number; cancelled: number };
 export type CollectionItem = { id: string; mode: 'asset' | 'batch'; requested_by: string; asset_count: number; created_at_unix_seconds: number; counts: CollectionCounts };
+export type AgentStorage = { level: 'ok' | 'low' | 'full'; free_mib: number; collection_paused: boolean; reported_at_unix_seconds: number };
 export type AgentRow = {
   id: string; label: string | null; binding_status: 'active' | 'revoked' | 'suspended'; identity_status: 'active' | 'revoked';
   presence: { state: 'online' | 'delayed' | 'offline'; last_seen_at_unix_seconds: number | null };
   reported: { version: string | null; platform: string | null; reported_at_unix_seconds: number | null };
+  /** Último estado do volume que o próprio AGENT relatou (REQ-019, DEC-025); null enquanto nunca relatou. */
+  storage: AgentStorage | null;
 };
 export type Bucket = { start: number; completed: number; failed: number; uncertain: number; open: number; cancelled: number };
 
@@ -67,6 +70,18 @@ export function agentPill(agent: Pick<AgentRow, 'binding_status' | 'identity_sta
   if (agent.binding_status === 'revoked') return { label: 'Vínculo revogado', tone: 'neutral' };
   if (agent.binding_status === 'suspended') return { label: 'Vínculo suspenso', tone: 'neutral' };
   return PRESENCE[agent.presence.state] ?? { label: agent.presence.state, tone: 'neutral' };
+}
+
+export const STORAGE: Record<AgentStorage['level'], { label: string; tone: Tone }> = {
+  ok: { label: 'ok', tone: 'ok' },
+  low: { label: 'baixo', tone: 'warn' },
+  full: { label: 'cheio', tone: 'err' },
+};
+
+/** "Armazenamento: cheio/baixo/ok" do AGENT (o que ele mesmo relatou; não é medição do SERVER); sem relato = null. */
+export function storagePill(storage: AgentStorage | null): { label: string; tone: Tone } | null {
+  const known = storage ? STORAGE[storage.level] : undefined;
+  return known ? { label: `Armazenamento: ${known.label}`, tone: known.tone } : null;
 }
 
 /** Só os AGENTs com vínculo e identidade ativos entram na contagem de "conectados". */
@@ -166,6 +181,11 @@ export function attentionItems(op: Operational, nowSeconds: number, organization
   if (agents?.state === 'ready') {
     const counts = agentCounts(agents.items);
     if (counts.offline > 0) items.push({ key: 'agent-offline', tone: 'err', title: `${plural(counts.offline, 'AGENT sem contato', 'AGENTs sem contato')} com o SERVER`, detail: 'Um AGENT sem contato pode estar coletando isolado; o que ele guarda chega quando voltar.', href: canManageAgents ? `${organizationBase}/agent-enrollment-grants` : null });
+    const active = agents.items.filter((agent) => agent.binding_status === 'active' && agent.identity_status === 'active');
+    const full = active.filter((agent) => agent.storage?.level === 'full').length;
+    const low = active.filter((agent) => agent.storage?.level === 'low').length;
+    if (full > 0) items.push({ key: 'agent-storage-full', tone: 'err', title: `${plural(full, 'AGENT com o armazenamento cheio', 'AGENTs com o armazenamento cheio')}`, detail: 'As novas coletas estão pausadas e descoberta, teste de porta e mudança falham com storage_full; o que já foi guardado não é descartado. Libere espaço no volume do AGENT.', href: null });
+    if (low > 0) items.push({ key: 'agent-storage-low', tone: 'warn', title: plural(low, 'AGENT com pouco armazenamento', 'AGENTs com pouco armazenamento'), detail: 'O volume está abaixo do limiar de retomada: ao passar do limite de pausa as novas coletas param.', href: null });
     if (counts.delayed > 0) items.push({ key: 'agent-delayed', tone: 'warn', title: plural(counts.delayed, 'AGENT atrasado', 'AGENTs atrasados'), detail: 'O último contato está mais antigo que o esperado.', href: canManageAgents ? `${organizationBase}/agent-enrollment-grants` : null });
   }
   const jobs = op.jobs;

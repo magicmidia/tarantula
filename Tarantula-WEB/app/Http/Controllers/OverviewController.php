@@ -291,11 +291,17 @@ class OverviewController extends Controller
                 continue;
             }
             $reported = is_array($agent['reported'] ?? null) ? $agent['reported'] : [];
+            $storage = is_array($agent['storage'] ?? null) ? $agent['storage'] : null;
             $items[] = [
                 'id' => $agent['id'], 'label' => is_string($agent['label'] ?? null) ? $agent['label'] : null,
                 'binding_status' => $agent['binding_status'], 'identity_status' => $agent['identity_status'],
                 'presence' => ['state' => $presence['state'], 'last_seen_at_unix_seconds' => is_int($presence['last_seen_at_unix_seconds'] ?? null) ? $presence['last_seen_at_unix_seconds'] : null],
                 'reported' => ['version' => is_string($reported['version'] ?? null) ? $reported['version'] : null, 'platform' => is_string($reported['platform'] ?? null) ? $reported['platform'] : null],
+                // O que o AGENT relatou do volume (REQ-019): vocabulário fechado; qualquer outra forma é "nunca relatou".
+                'storage' => $storage !== null && in_array($storage['level'] ?? null, ['ok', 'low', 'full'], true) && is_int($storage['free_mib'] ?? null)
+                    && is_bool($storage['collection_paused'] ?? null) && is_int($storage['reported_at_unix_seconds'] ?? null)
+                    ? ['level' => $storage['level'], 'free_mib' => $storage['free_mib'], 'collection_paused' => $storage['collection_paused'], 'reported_at_unix_seconds' => $storage['reported_at_unix_seconds']]
+                    : null,
             ];
         }
 

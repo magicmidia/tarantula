@@ -119,6 +119,25 @@ class V4OverviewTest extends TestCase
             ->where('operational.credentials.state', 'ready')->where('summary.total', 1));
     }
 
+    public function test_the_storage_the_agent_reported_goes_through_and_anything_outside_the_vocabulary_is_never_reported(): void
+    {
+        $storage = fn (string $level, array $extra = []) => ['level' => $level, 'free_mib' => 9, 'collection_paused' => $level === 'full', 'reported_at_unix_seconds' => 5] + $extra;
+        $this->fakeServer(false, [
+            '*organizations/org-1/agents*' => Http::response(['data' => [
+                $this->agent('a1', 'online', ['storage' => $storage('full')]),
+                $this->agent('a2', 'online', ['storage' => null]),
+                $this->agent('a3', 'online'),
+                $this->agent('a4', 'online', ['storage' => $storage('critical')]),
+                $this->agent('a5', 'online', ['storage' => ['level' => 'low', 'free_mib' => '9', 'collection_paused' => false, 'reported_at_unix_seconds' => 5]]),
+            ], 'next_cursor' => null]),
+        ]);
+
+        $this->overview()->assertInertia(fn (Assert $page) => $page->has('operational.agents.items', 5)
+            ->where('operational.agents.items.0.storage', ['level' => 'full', 'free_mib' => 9, 'collection_paused' => true, 'reported_at_unix_seconds' => 5])
+            ->where('operational.agents.items.1.storage', null)->where('operational.agents.items.2.storage', null)
+            ->where('operational.agents.items.3.storage', null)->where('operational.agents.items.4.storage', null));
+    }
+
     public function test_items_without_the_contract_shape_are_dropped_not_counted_as_zero(): void
     {
         $this->fakeServer(false, [

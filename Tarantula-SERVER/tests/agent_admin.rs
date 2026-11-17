@@ -157,7 +157,8 @@ async fn every_member_lists_and_reads_the_agents_of_the_organization() {
             "organization_id",
             "presence",
             "reported",
-            "revision"
+            "revision",
+            "storage"
         ]
     );
     assert_eq!(agent["organization_id"], s.org);

@@ -1649,7 +1649,28 @@ pub struct Agent {
     pub binding_revoked_at_unix_seconds: Option<i64>,
     pub presence: AgentPresence,
     pub reported: AgentReported,
+    /// The last volume state the AGENT reported (FIM-B); `None` while it never did. An older SERVER omits it.
+    #[serde(default)]
+    pub storage: Option<AgentStorage>,
     pub revision: i64,
+}
+
+open_enum! {
+    /// OpenAPI `AgentStorageLevel`; a value this client does not know is kept as `Other`.
+    AgentStorageLevel {
+        Ok = "ok",
+        Low = "low",
+        Full = "full",
+    }
+}
+
+/// OpenAPI `AgentStorage`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct AgentStorage {
+    pub level: AgentStorageLevel,
+    pub free_mib: i64,
+    pub collection_paused: bool,
+    pub reported_at_unix_seconds: i64,
 }
 
 open_enum! {

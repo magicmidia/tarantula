@@ -13,12 +13,16 @@ use std::sync::Arc;
 use tarantula_agent::{
     collector::telnet::{TelnetConfig, TelnetTransport, TransportPolicy},
     log::{Field, Level, Logger},
-    log_shipper::{LogHub, append, commit_shipped, flush, prepare},
+    log_shipper::{LogHub, append, commit_shipped, flush, prepare, ship},
     spool::{OrganizationId, OrganizationStore},
+    storage_guard::{MIB, ManualSpaceMeter, StorageGuard, StoragePolicy},
 };
-use tarantula_contracts::agent_log::{
-    Batch, CODES, Entry, MAX_BATCH_BYTES, MAX_ENTRIES, MAX_ENTRIES_PER_MINUTE, RING_MAX_ENTRIES,
-    Scope, scope_of,
+use tarantula_contracts::{
+    agent_log::{
+        Batch, CODES, Entry, MAX_BATCH_BYTES, MAX_ENTRIES, MAX_ENTRIES_PER_MINUTE,
+        RING_MAX_ENTRIES, Scope, check_storage, scope_of,
+    },
+    agent_session::{AgentFrame, agent_frame},
 };
 use zeroize::Zeroizing;
 
@@ -515,4 +519,87 @@ async fn the_level_and_component_are_kept_in_the_entry_and_a_bare_logger_has_no_
     let bare = Logger::memory().0;
     bare.warn("sync_unavailable", &[]);
     assert!(bare.hub().is_none());
+}
+
+/// FIM-B (REQ-019, DEC-025): the sync session tells the SERVER the state of the volume even with nothing to log (it is
+/// what the operator needs when the volume is full), from the real guard, and an AGENT with no guard says nothing.
+#[tokio::test]
+async fn the_session_ships_the_storage_state_even_with_no_log_and_without_a_guard_it_ships_nothing()
+{
+    let dir = tempfile::tempdir().unwrap();
+    let meter = ManualSpaceMeter::new(100 * MIB, 50 * MIB);
+    let guard = Arc::new(StorageGuard::new(
+        StoragePolicy {
+            min_free_bytes: 4 * MIB,
+            critical_reserve_bytes: MIB,
+            ..StoragePolicy::default()
+        },
+        Arc::new(meter.clone()),
+        dir.path(),
+        &dir.path().join("storage-reserve.bin"),
+        Logger::memory().0,
+    ));
+    let guarded = OrganizationStore::open(
+        dir.path(),
+        OrganizationId::new("org-guarded").unwrap(),
+        Zeroizing::new([7; 32]),
+    )
+    .await
+    .unwrap()
+    .with_storage_guard(Arc::clone(&guard));
+    let bare = store(dir.path(), "org-bare").await;
+    let (sender, mut frames) = tokio::sync::mpsc::channel::<AgentFrame>(4);
+
+    ship(&sender, &guarded).await;
+    let Some(agent_frame::Body::LogBatch(batch)) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), frames.recv())
+            .await
+            .ok()
+            .flatten()
+            .and_then(|frame| frame.body)
+    else {
+        panic!("a LogBatch frame");
+    };
+    let storage = batch.storage.expect("the storage state");
+    assert!(
+        batch.payload.is_empty(),
+        "nothing to log: the frame only carries the state"
+    );
+    assert_eq!(batch.organization_id, b"org-guarded");
+    assert_eq!(
+        (
+            storage.level.as_str(),
+            storage.free_mib,
+            storage.collection_paused
+        ),
+        ("ok", 50, false)
+    );
+
+    // The volume fills: the next frame says `full` and paused, and the SERVER accepts the vocabulary.
+    meter.set_available(9 * MIB);
+    guard.evaluate();
+    ship(&sender, &guarded).await;
+    let Some(agent_frame::Body::LogBatch(batch)) =
+        tokio::time::timeout(std::time::Duration::from_secs(5), frames.recv())
+            .await
+            .ok()
+            .flatten()
+            .and_then(|frame| frame.body)
+    else {
+        panic!("a LogBatch frame");
+    };
+    let storage = batch.storage.expect("the storage state");
+    assert_eq!(
+        (
+            storage.level.as_str(),
+            storage.free_mib,
+            storage.collection_paused
+        ),
+        ("full", 9, true)
+    );
+    assert_eq!(check_storage(&storage.level, storage.free_mib), Ok(()));
+
+    // Controle positivo/negativo: no guard and nothing to log is no frame at all.
+    ship(&sender, &bare).await;
+    assert!(frames.try_recv().is_err());
 }

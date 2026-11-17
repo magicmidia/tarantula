@@ -31,13 +31,14 @@ use tarantula_contracts::{
         self, Batch, BatchError, Entry, MAX_ENTRIES, MAX_ENTRIES_PER_MINUTE, MAX_ENTRY_BYTES,
         RING_MAX_BYTES, RING_MAX_ENTRIES, SHIP_INTERVAL_SECONDS, Scope, UNKNOWN,
     },
-    agent_session::{AgentFrame, LogBatch, agent_frame},
+    agent_session::{AgentFrame, LogBatch, StorageStatus, agent_frame},
 };
 use tokio::sync::{mpsc, watch};
 
 use crate::{
     log::{Field, Level},
     spool::OrganizationStore,
+    storage_guard::StorageGuard,
 };
 
 /// Entries waiting to reach the rings (the writer runs every second): beyond it the oldest goes.
@@ -429,17 +430,37 @@ pub async fn commit_shipped(
 /// there is one to send. A ring that cannot be read ships nothing and breaks nothing.
 pub async fn ship(sender: &mpsc::Sender<AgentFrame>, store: &OrganizationStore) {
     let now_ms = wall_ms();
-    let Ok(Some(prepared)) = prepare(store, now_ms).await else {
+    // A ring that cannot be read (or is not due) ships no log, but the storage state still goes: it is exactly what
+    // the operator needs when the volume is full (FIM-B, REQ-019).
+    let prepared = prepare(store, now_ms).await.ok().flatten();
+    let storage = store.storage_guard().map(|guard| storage_status(guard));
+    if prepared.is_none() && storage.is_none() {
         return;
-    };
+    }
     let frame = AgentFrame {
         body: Some(agent_frame::Body::LogBatch(LogBatch {
             organization_id: store.organization_id().as_bytes().to_vec(),
-            payload: prepared.payload.clone(),
+            payload: prepared
+                .as_ref()
+                .map(|prepared| prepared.payload.clone())
+                .unwrap_or_default(),
+            storage,
         })),
     };
-    if sender.send(frame).await.is_ok() {
-        let _ = commit_shipped(store, &prepared, now_ms).await;
+    if sender.send(frame).await.is_ok()
+        && let Some(prepared) = &prepared
+    {
+        let _ = commit_shipped(store, prepared, now_ms).await;
+    }
+}
+
+/// The volume state as the wire carries it (the vocabulary is `agent_log::STORAGE_LEVELS`).
+pub fn storage_status(guard: &StorageGuard) -> StorageStatus {
+    let report = guard.report();
+    StorageStatus {
+        level: report.level.to_owned(),
+        free_mib: report.free_mib,
+        collection_paused: report.collection_paused,
     }
 }
 
