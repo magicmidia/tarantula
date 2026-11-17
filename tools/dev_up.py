@@ -841,6 +841,11 @@ def cmd_agent2(args) -> int:
     return dev_full.agent2_command(sys.modules[__name__], args)
 
 
+def cmd_maturity(args) -> int:
+    import dev_full
+    return dev_full.maturity_command(sys.modules[__name__], args)
+
+
 def cmd_full(args) -> int:
     import dev_full
     return dev_full.run(sys.modules[__name__], args)
@@ -882,12 +887,13 @@ def main(argv: list[str] | None = None) -> int:
     agent2.add_argument("--rebuild", action="store_true", help="recompila o AGENT Linux mesmo que o código não tenha mudado")
     full = sub.add_parser("full", help="tudo funcionando e populado: canal de AGENTs, AGENT, personas e dados reais (ver DEV-LOCAL.md)")
     full.add_argument("--only", default="", help="só estas etapas, separadas por vírgula (para depurar)")
+    sub.add_parser("maturity", help="`models apply-maturity` no ambiente de dev, com o relatório por entrada (idempotente)")
     down = sub.add_parser("down")
     down.add_argument("--purge", action="store_true", help="apaga também banco, segredos e logs")
     sub.add_parser("selftest")
     args = parser.parse_args(argv)
     handlers = {"up": cmd_up, "status": cmd_status, "logs": cmd_logs, "totp": cmd_totp, "mfa": cmd_mfa, "smoke": cmd_smoke, "shots": cmd_shots, "lab": cmd_lab,
-                "full": cmd_full, "agent2": cmd_agent2, "down": cmd_down, "selftest": cmd_selftest}
+                "full": cmd_full, "maturity": cmd_maturity, "agent2": cmd_agent2, "down": cmd_down, "selftest": cmd_selftest}
     try:
         return handlers[args.command](args)
     except DevError as error:

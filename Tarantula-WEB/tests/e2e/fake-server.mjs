@@ -102,6 +102,19 @@ function route(method, path, token, body, query = new URLSearchParams()) {
     if (token.startsWith('adm')) rows.push({ type: 'user', id: 'u-ensaio', title: 'Pessoa de ensaio', subtitle: 'pessoa.ensaio', status: 'active', organization_id: null, organization_name: null });
     return { data: rows, next_cursor: null };
   }
+  // FIM-A/B/T21 (07-T18/T21): só dado de ensaio para as telas renderizarem o estado (credencial para rotacionar, AGENTs com o armazenamento que eles relataram,
+  // o segundo fator obrigatório da organização). NÃO simula a regra do SERVER.
+  const now = Math.floor(Date.now() / 1000);
+  if (path === `${O}/credentials`) {
+    return { data: [{ id: 'cred-e2e', organization_id: ORG.id, name: 'Credencial de ensaio', type: 'ssh_password', purpose: 'asset', description: null, username: 'ensaio',
+      expires_at_unix_seconds: null, state: 'active', revision: 1, secret_revision: 1, created_at_unix_seconds: now - 86_400, updated_at_unix_seconds: now - 3_600 }], next_cursor: null };
+  }
+  if (path === `${O}/agents`) {
+    const agent = (id, level, free) => ({ id, label: `AGENT ${level}`, binding_status: 'active', identity_status: 'active', presence: { state: 'online', last_seen_at_unix_seconds: now - 30 },
+      reported: { version: '0.1.0', platform: 'linux-x86_64', reported_at_unix_seconds: now - 30 }, storage: { level, free_mib: free, collection_paused: level === 'full', reported_at_unix_seconds: now - 60 } });
+    return { data: [agent('agent-e2e-ok', 'ok', 40_000), agent('agent-e2e-low', 'low', 300), agent('agent-e2e-full', 'full', 20)], next_cursor: null };
+  }
+  if (path === `${O}/second-factor-policy`) return { required: false, revision: 1, members_without_factor: 2 };
   return EMPTY;
 }
 

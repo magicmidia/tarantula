@@ -6,6 +6,7 @@ Um comando sobe a aplicação inteira em `127.0.0.1` para abrir no navegador e t
 python -X utf8 tools/dev_up.py up              # sobe (ou confirma) tudo; idempotente
 python -X utf8 tools/dev_up.py totp            # código TOTP atual do administrador
 python -X utf8 tools/dev_up.py status          # o que está no ar
+python -X utf8 tools/dev_up.py maturity        # `models apply-maturity` no dev, com o relatório por entrada (idempotente; código de saída 1 = há entrada não aplicada)
 python -X utf8 tools/dev_up.py logs server     # server | web | proxy | pg | nats | agent | nts | agent2 | fwd  (-n N linhas)
 python -X utf8 tools/dev_up.py smoke           # login real pela WEB + GET das telas principais
 python -X utf8 tools/dev_up.py shots           # login real NO NAVEGADOR (Playwright) + PNG de todas as telas e abas + relatório (ver "shots")

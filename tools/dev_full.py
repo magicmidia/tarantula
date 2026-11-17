@@ -744,6 +744,20 @@ def ensure_snmp_topology(U, estado: dict, seg: dict, api: Api, adm: str, oa: str
     U.say(f"  topologia automática (SNMP/LLDP pelo AGENT 2): {sum(link['source'] == 'snmp_lldp_mib' for link in api.listing(f'/organizations/{org}/topology/links', adm))} ligação(ões) de fonte snmp_lldp_mib")
 
 
+def maturity_command(U, _args) -> int:
+    """`dev_up.py maturity`: roda `models apply-maturity` no ambiente de dev e imprime o relatório inteiro por entrada (o `full` só imprime o resumo)."""
+    estado, seg = U.load_estado(), U.load_segredos()
+    if seg is None or U.ready_code(estado) != 200:
+        raise U.DevError("o ambiente não está no ar: rode `dev_up.py up`")
+    exe, env = str(U.DEV / "bin" / "tarantula-server.exe"), U.server_env(estado, seg)
+    result = U.run([exe, "models", "apply-maturity", str(U.ROOT / "Tarantula-SERVER" / "models" / "maturity.json")], env=env, cwd=U.DEV, check=False)
+    U.say(result.stdout.rstrip())
+    if result.stderr.strip():
+        U.say(f"stderr: {result.stderr.strip()[-500:]}")
+    U.say(f"código de saída: {result.returncode}")
+    return 0
+
+
 def agent2_command(U, args) -> int:
     """`dev_up.py agent2`: constrói/liga o AGENT 2, passa os ativos de laboratório para ele (IP da persona na `tarantula-sim-net`, porta 22) e cria a
     descoberta e o verificador de portas. Idempotente; precisa do ambiente `full` de pé."""
