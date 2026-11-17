@@ -1098,6 +1098,15 @@ impl SessionContext {
             agent_logs::count_rejected(&self.database, &session, organization).await;
             return Step::Continue;
         }
+        // FIM-B: the state of the AGENT's volume rides in the same frame (best effort, like the log). A frame that
+        // carries only it has an empty payload: it must not be counted as a refused batch.
+        if let Some(storage) = &batch.storage {
+            let _ =
+                agent_logs::record_storage(&self.database, &session, organization, storage).await;
+            if batch.payload.is_empty() {
+                return Step::Continue;
+            }
+        }
         let _ = agent_logs::ingest(&self.database, &session, organization, &batch.payload).await;
         Step::Continue
     }

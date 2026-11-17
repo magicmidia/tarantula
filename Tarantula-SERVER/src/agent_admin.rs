@@ -15,6 +15,8 @@
 //!   isolated and still collecting). On a SERVER started on a held (restored) database the channel is off and the
 //!   `last_seen_at` is the backup's, so every AGENT reads `offline` until the reconciled restart (TFIX 4).
 
+use std::collections::HashMap;
+
 use axum::{
     Json, Router,
     extract::{
@@ -124,6 +126,48 @@ struct AgentRow {
     reported_at_unix_seconds: Option<i64>,
 }
 
+/// The last storage state the AGENT told about its volume (FIM-B, REQ-019, DEC-025), from `agent_storage_states`.
+#[derive(Debug, FromRow)]
+struct StorageRow {
+    agent_instance_id: Vec<u8>,
+    level: String,
+    free_mib: i64,
+    collection_paused: bool,
+    reported_at_unix_seconds: i64,
+}
+
+impl StorageRow {
+    fn json(&self) -> Value {
+        json!({
+            "level": self.level,
+            "free_mib": self.free_mib,
+            "collection_paused": self.collection_paused,
+            "reported_at_unix_seconds": self.reported_at_unix_seconds,
+        })
+    }
+}
+
+/// The storage states of these AGENTs of the organization, by AGENT. An AGENT that never reported (or whose vinculo is
+/// not active) has no entry: the API shows `null`, never a guess. The routine repeats the access check.
+async fn fetch_storage(
+    transaction: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    organization_id: &str,
+    agents: &[Vec<u8>],
+) -> Result<HashMap<Vec<u8>, StorageRow>, Problem> {
+    let rows = sqlx::query_as::<_, StorageRow>(
+        "SELECT agent_instance_id,level,free_mib,collection_paused,reported_at_unix_seconds FROM tarantula.agent_storage_states($1,$2)",
+    )
+    .bind(organization_id)
+    .bind(agents)
+    .fetch_all(&mut **transaction)
+    .await
+    .map_err(|_| Problem::unavailable())?;
+    Ok(rows
+        .into_iter()
+        .map(|row| (row.agent_instance_id.clone(), row))
+        .collect())
+}
+
 /// The shared projection of `list_organization_agents` and `get_organization_agent`.
 macro_rules! agent_select {
     ($function:literal) => {
@@ -150,7 +194,13 @@ impl AgentRow {
         }
     }
 
-    fn json(&self, organization_id: &str, now: i64, held: bool) -> Value {
+    fn json(
+        &self,
+        organization_id: &str,
+        now: i64,
+        held: bool,
+        storage: Option<&StorageRow>,
+    ) -> Value {
         json!({
             "id": self.id(),
             "organization_id": organization_id,
@@ -168,6 +218,7 @@ impl AgentRow {
                 "platform": self.reported_platform,
                 "reported_at_unix_seconds": self.reported_at_unix_seconds,
             },
+            "storage": storage.map(StorageRow::json),
             "revision": self.binding_revision,
         })
     }
@@ -286,6 +337,11 @@ async fn list_agents(
         rows.truncate(limit as usize);
     }
     let next_cursor = has_more.then(|| rows.last().map(AgentRow::id)).flatten();
+    let ids: Vec<Vec<u8>> = rows
+        .iter()
+        .map(|row| row.agent_instance_id.clone())
+        .collect();
+    let storage = fetch_storage(&mut transaction, &organization_id, &ids).await?;
     if !access.member {
         record_member_audit(
             &mut transaction,
@@ -303,7 +359,14 @@ async fn list_agents(
         .map_err(|_| Problem::unavailable())?;
     let data: Vec<Value> = rows
         .iter()
-        .map(|row| row.json(&organization_id, now, state.agent_channel_held))
+        .map(|row| {
+            row.json(
+                &organization_id,
+                now,
+                state.agent_channel_held,
+                storage.get(&row.agent_instance_id),
+            )
+        })
         .collect();
     Ok(Json(json!({"data": data, "next_cursor": next_cursor})))
 }
@@ -343,6 +406,12 @@ async fn get_agent(
         &parse_agent_id(&agent_id)?,
     )
     .await?;
+    let storage = fetch_storage(
+        &mut transaction,
+        &organization_id,
+        std::slice::from_ref(&row.agent_instance_id),
+    )
+    .await?;
     if !access.member {
         record_member_audit(
             &mut transaction,
@@ -360,7 +429,12 @@ async fn get_agent(
         .map_err(|_| Problem::unavailable())?;
     Ok((
         etag(row.binding_revision),
-        Json(row.json(&organization_id, now, state.agent_channel_held)),
+        Json(row.json(
+            &organization_id,
+            now,
+            state.agent_channel_held,
+            storage.get(&row.agent_instance_id),
+        )),
     ))
 }
 
@@ -529,7 +603,18 @@ async fn update_agent(
         _ => return Err(Problem::unavailable()),
     }
     let row = fetch_agent(&mut transaction, &organization_id, &agent).await?;
-    let body = row.json(&organization_id, now, state.agent_channel_held);
+    let storage = fetch_storage(
+        &mut transaction,
+        &organization_id,
+        std::slice::from_ref(&row.agent_instance_id),
+    )
+    .await?;
+    let body = row.json(
+        &organization_id,
+        now,
+        state.agent_channel_held,
+        storage.get(&row.agent_instance_id),
+    );
     save_idempotency(
         &mut transaction,
         IdempotencyRecord {

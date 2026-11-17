@@ -514,7 +514,20 @@ message ScheduleOccurrenceClaim {
 // 48 KiB. The SERVER checks the whole batch again; an entry of another organization refuses it.
 message LogBatch {
   bytes organization_id = 1;
-  bytes payload = 2;
+  bytes payload = 2; // May be empty when the frame only carries `storage`.
+  // FIM-B (additive, still 1.4; REQ-019, DEC-025/138): the storage state of the AGENT's volume, sent with every
+  // batch of the sync session (even with no log to ship). Optional: an AGENT that does not know it leaves it out and
+  // the SERVER shows "never reported". The SERVER validates it (closed `level`, bounded `free_mib`).
+  StorageStatus storage = 3;
+}
+
+// The state of the volume where the AGENT keeps its spool. `level`: ok, low (above the pause threshold but below the
+// resume one) or full (new collections are paused and the operations that need space fail with `storage_full`).
+// `free_mib` is the free space rounded DOWN to MiB. It says nothing about any asset.
+message StorageStatus {
+  string level = 1;
+  uint64 free_mib = 2;
+  bool collection_paused = 3;
 }
 
 // ---------------------------------------------------------------------------------------------

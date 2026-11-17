@@ -154,7 +154,8 @@ fn frozen_proto() -> String {
 
 /// The table of docs/arquitetura/ond05/05-T0-protocolo.md ("tabela final congelada"): what 05-T0 added to
 /// messages that already existed, `Message field number`. Changing a number here is changing the protocol.
-/// The last row is not from 05-T0: 07-T20 added it later, purely additive (an old reader ignores it), reviewed.
+/// The last rows are not from 05-T0: 07-T20 (management_port) and FIM-B (`LogBatch.storage`, REQ-019) added them later,
+/// purely additive (an old reader ignores them), reviewed.
 const ADDED_TO_EXISTING: &str = "
 AgentFrame discovery_result 80
 AgentFrame terminal_open_result 90
@@ -172,6 +173,7 @@ OperationPackageBody discovery_scopes 23
 OperationPackageBody terminal_read_credentials 24
 AssetAssignment management_address 4
 ScheduleAssetRef management_port 3
+LogBatch storage 3
 ";
 
 /// The messages and enums that did not exist before 05-T0, with every field: `Message field number`.
@@ -213,6 +215,9 @@ DiscoveryCredentialRef expires_at_unix_seconds 4
 DiscoveryWindow days_mask 1
 DiscoveryWindow start_minute_utc 2
 DiscoveryWindow end_minute_utc 3
+StorageStatus level 1
+StorageStatus free_mib 2
+StorageStatus collection_paused 3
 DiscoveryResult organization_id 1
 DiscoveryResult job_id 2
 DiscoveryResult fencing_token 3

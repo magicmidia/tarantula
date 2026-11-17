@@ -285,6 +285,15 @@ pub struct StorageSnapshot {
     pub transitions: u64,
 }
 
+/// O que o AGENT conta ao SERVER do volume (`StorageGuard::report`); `level` e do vocabulario de
+/// `tarantula_contracts::agent_log::STORAGE_LEVELS` e `free_mib` e o livre arredondado PARA BAIXO em MiB.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct StorageReport {
+    pub level: &'static str,
+    pub free_mib: u64,
+    pub collection_paused: bool,
+}
+
 /// Periodo em que as coletas ficaram pausadas.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct StorageEpisode {
@@ -412,6 +421,33 @@ impl StorageGuard {
             thresholds: inner.thresholds,
             reserve_present: inner.reserve_present,
             transitions: inner.transitions,
+        }
+    }
+
+    /// O estado para o SERVER (FIM-B, REQ-019): da ULTIMA avaliacao do monitor, sem medir nem tocar em arquivos.
+    /// `full`: coletas pausadas (o que exige espaco falha com `storage_full`); `low`: ainda ativo, mas abaixo do
+    /// limiar de retomada; `ok`: acima dele. Volume nunca medido conta como 0 livre (falha fechada).
+    pub fn report(&self) -> StorageReport {
+        let inner = self.lock();
+        // A volume that cannot be measured has no known free space: 0, never the last value it had (fail closed).
+        let free = match inner.cause {
+            Some(PauseCause::MeasureFailed) => 0,
+            _ => inner.last.map_or(0, |space| space.available_bytes),
+        };
+        let paused = inner.state == StorageState::Paused;
+        let low = inner
+            .thresholds
+            .is_some_and(|thresholds| free < thresholds.resume_at);
+        StorageReport {
+            level: if paused {
+                "full"
+            } else if low {
+                "low"
+            } else {
+                "ok"
+            },
+            free_mib: free / MIB,
+            collection_paused: paused,
         }
     }
 
@@ -943,6 +979,47 @@ mod tests {
         assert!(normal(&guard));
         meter.set_available(10 * MIB - 1);
         assert!(!normal(&guard));
+    }
+
+    /// FIM-B: o que o AGENT conta ao SERVER do volume vem do medidor, com a mesma histerese da pausa.
+    #[test]
+    fn the_report_tells_ok_low_and_full_from_the_measured_volume() {
+        let dir = tempfile::tempdir().unwrap();
+        // total 100 MiB: pausa < 10 MiB, retoma >= 15 MiB.
+        let meter = ManualSpaceMeter::new(100 * MIB, 50 * MIB);
+        let guard = guard_with(&meter, dir.path());
+        let said = |meter_available: u64| {
+            meter.set_available(meter_available);
+            guard.evaluate();
+            guard.report()
+        };
+        let ok = said(50 * MIB);
+        assert_eq!(
+            (ok.level, ok.free_mib, ok.collection_paused),
+            ("ok", 50, false)
+        );
+        // Ainda ativo, mas abaixo do limiar de retomada; arredonda PARA BAIXO em MiB.
+        let low = said(12 * MIB + MIB / 2);
+        assert_eq!(
+            (low.level, low.free_mib, low.collection_paused),
+            ("low", 12, false)
+        );
+        let full = said(9 * MIB);
+        assert_eq!(
+            (full.level, full.free_mib, full.collection_paused),
+            ("full", 9, true)
+        );
+        // Histerese: dentro da faixa continua cheio; so no limiar de retomada volta.
+        assert_eq!(said(14 * MIB).level, "full");
+        assert_eq!(said(15 * MIB).level, "ok");
+        // Volume que nao se mede: falha fechada, pausado.
+        meter.fail();
+        guard.evaluate();
+        let blind = guard.report();
+        assert_eq!(
+            (blind.level, blind.free_mib, blind.collection_paused),
+            ("full", 0, true)
+        );
     }
 
     #[test]
