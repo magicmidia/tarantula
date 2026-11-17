@@ -156,6 +156,7 @@ SELECT kind,id,title,subtitle,status,organization_id,organization_name,relevance
     SELECT 'organization'::text AS kind, o.id, o.name AS title, NULL::text AS subtitle, o.status, o.id AS organization_id, o.name AS organization_name \
       FROM tarantula.organizations o CROSS JOIN p \
       WHERE $3 AND ($2::text IS NULL OR o.id=$2) AND position(p.q in lower(o.name))>0 \
+        AND NOT tarantula.second_factor_blocked(o.id) \
     UNION ALL \
     SELECT 'asset', a.id, a.hostname, a.management_ip::text, a.status, a.organization_id, o.name \
       FROM tarantula.assets a \
@@ -163,6 +164,7 @@ SELECT kind,id,title,subtitle,status,organization_id,organization_name,relevance
       LEFT JOIN tarantula.sites s ON s.organization_id=a.organization_id AND s.id=a.site_id \
       CROSS JOIN p \
       WHERE $4 AND a.deleted_at IS NULL AND ($2::text IS NULL OR a.organization_id=$2) \
+        AND NOT tarantula.second_factor_blocked(a.organization_id) \
         AND (position(p.q in lower(a.hostname))>0 \
           OR position(p.q in lower(a.display_name))>0 \
           OR position(p.q in lower(COALESCE(a.management_ip::text,'')))>0 \

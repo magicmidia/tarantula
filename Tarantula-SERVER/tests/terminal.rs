@@ -2052,6 +2052,7 @@ async fn each_loss_of_authority_ends_a_live_session_within_the_check_and_without
         "session_revoked",
         "asset_unavailable",
         "agent_stops_serving",
+        "second_factor_required",
     ] {
         let Some(s) = Scene::new().await else { return };
         let mut agent = FakeAgent::connect(&s.agent, 1, 5);
@@ -2077,6 +2078,18 @@ async fn each_loss_of_authority_ends_a_live_session_within_the_check_and_without
                 s.env
                     .change_link(&user.id, &s.org, "operator", "revoked")
                     .await;
+                "membership_revoked"
+            }
+            // 07-T21: the organization starts to require the second factor and the member's is off.
+            "second_factor_required" => {
+                let mut tx = s.env.owner().await;
+                sqlx::query("INSERT INTO tarantula.organization_second_factor_policy(organization_id,required) VALUES ($1,true)").bind(&s.org).execute(&mut *tx).await.unwrap();
+                sqlx::query("UPDATE tarantula.users SET mfa_enabled=false WHERE id=$1")
+                    .bind(&user.id)
+                    .execute(&mut *tx)
+                    .await
+                    .unwrap();
+                tx.commit().await.unwrap();
                 "membership_revoked"
             }
             "user_suspended" => {

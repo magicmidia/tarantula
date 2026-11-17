@@ -1593,7 +1593,20 @@ async fn replace_secret(
         }
     }
     errors.finish()?;
-    // Keep (or drop, if asked) the elevation secret the new one does not carry. Only what was done is audited, never the value.
+    let row = sqlx::query_as::<_, ProfileRow>(profile_select!(
+        "WITH p AS (UPDATE tarantula.credential_profiles SET revision=revision+1,secret_revision=secret_revision+1,updated_at=clock_timestamp() WHERE organization_id=$1 AND id=$2 AND revision=$3 AND deleted_at IS NULL RETURNING *) ",
+        "FROM p",
+        ""
+    ))
+    .bind(&organization_id)
+    .bind(&credential_id)
+    .bind(expected_revision)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(|_| Problem::unavailable())?
+    .ok_or_else(Problem::precondition_failed)?;
+    // After the `If-Match` test (a stale revision opens nothing): keep (or drop, if asked) the elevation secret the new one does not carry.
+    // The stored pair is still the old one here and is opened for the revision it was sealed for. Only what was done is audited, never the value.
     let mut enable_action = None;
     let plaintext = if takes_enable && input.secret.enable_secret.is_none() {
         match current_enable_secret(
@@ -1619,18 +1632,6 @@ async fn replace_secret(
     } else {
         plaintext
     };
-    let row = sqlx::query_as::<_, ProfileRow>(profile_select!(
-        "WITH p AS (UPDATE tarantula.credential_profiles SET revision=revision+1,secret_revision=secret_revision+1,updated_at=clock_timestamp() WHERE organization_id=$1 AND id=$2 AND revision=$3 AND deleted_at IS NULL RETURNING *) ",
-        "FROM p",
-        ""
-    ))
-    .bind(&organization_id)
-    .bind(&credential_id)
-    .bind(expected_revision)
-    .fetch_optional(&mut *transaction)
-    .await
-    .map_err(|_| Problem::unavailable())?
-    .ok_or_else(Problem::precondition_failed)?;
     store_secret(
         &mut transaction,
         vault,

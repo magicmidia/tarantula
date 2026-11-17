@@ -458,3 +458,65 @@ async fn a_member_whose_factor_is_off_is_blocked_in_the_organization_that_requir
     assert_eq!(status, StatusCode::OK, "{body}");
     assert_eq!(body["members_without_factor"], 1, "{body}");
 }
+
+/// 07-T21 (M1 da revisão): the global search without an organization is not a way around the block. For a member whose factor
+/// is off, the assets and the NAME of the organization that requires it do not appear (they do with the factor on; the assets of
+/// an organization with no policy always do). `GET /organizations/{id}` (id, name, status, revision) is metadata that the
+/// profile screens need and stays open: it is NOT blocked.
+#[tokio::test]
+async fn the_search_without_an_organization_hides_what_the_block_hides() {
+    let Some(env) = Env::new().await else { return };
+    let strict = env.org("sfsearchstrict").await;
+    let lax = env.org("sfsearchlax").await;
+    let admin = env
+        .person(
+            "sf-search-admin",
+            Some((&strict, "organization_administrator")),
+        )
+        .await;
+    let global = env.global_person("sf-search-global").await;
+    env.link(&global.id, &strict, "reader").await;
+    let hidden = format!("sfsearchhidden{}", common::random_hex());
+    let shown = format!("sfsearchshown{}", common::random_hex());
+    env.asset_with(&strict, "active", &[], None, Some(&hidden))
+        .await;
+    env.asset_with(&lax, "active", &[], None, Some(&shown))
+        .await;
+    turn_on(&env, &strict, &admin, 1).await;
+    let found = |q: String| {
+        let (env, token) = (&env, global.token.clone());
+        async move {
+            let (status, _, body) = env
+                .call(
+                    "GET",
+                    &format!("/api/v1/search?q={q}&limit=50"),
+                    Some(&token),
+                    &[],
+                    Value::Null,
+                )
+                .await;
+            assert_eq!(status, StatusCode::OK, "{body}");
+            body["data"].as_array().map_or(0, Vec::len)
+        }
+    };
+    // Factor off: the strict organization's asset and its name are gone; the other organization's asset stays (control).
+    set_factor(&env, &global.id, false).await;
+    assert_eq!(found(hidden.clone()).await, 0);
+    assert_eq!(found("sfsearchstrict".into()).await, 0);
+    assert_eq!(found(shown).await, 1);
+    // The metadata read stays open.
+    let (status, ..) = env
+        .call(
+            "GET",
+            &format!("/api/v1/organizations/{strict}"),
+            Some(&global.token),
+            &[],
+            Value::Null,
+        )
+        .await;
+    assert_eq!(status, StatusCode::OK);
+    // Factor on again: both appear (positive control in the same scenario).
+    set_factor(&env, &global.id, true).await;
+    assert_eq!(found(hidden).await, 1);
+    assert_eq!(found("sfsearchstrict".into()).await, 1);
+}
