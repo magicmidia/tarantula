@@ -680,14 +680,14 @@ Variáveis visuais da TUI: `TARANTULA_ASCII` e `TARANTULA_HIGH_CONTRAST`; perfis
 
 ```bash
 tarantula maintenance get
-tarantula maintenance set --if-match 3 --set enabled=true
+tarantula maintenance set --if-match 3 --set enabled=true --set confirmation=LIGAR
 tarantula --output json organizations list
 tarantula search --help
 tarantula models list
 tarantula profile add --help
 ```
 
-(`maintenance set` exige `--if-match`; a revisão vem de `maintenance get`. Não existe `--enabled`.)
+(`maintenance set` exige `--if-match`; a revisão vem de `maintenance get`. Não existe `--enabled`. Pede a prova da pessoa no terminal e, ao ligar ou desligar, `--set confirmation=LIGAR|DESLIGAR`.)
 
 ## CLI do console do SERVER: `tarantula-server`
 

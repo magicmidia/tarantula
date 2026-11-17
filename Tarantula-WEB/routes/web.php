@@ -368,5 +368,6 @@ Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->
 // A página nunca é guardada por cache: mostra estado operacional e a liberação é irreversível.
 Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->prefix('/settings/maintenance')->group(function (): void {
     Route::get('/', [MaintenanceController::class, 'show'])->middleware('cache.headers:no_store;private')->name('settings.maintenance');
+    Route::post('/toggle', [MaintenanceController::class, 'toggle'])->name('settings.maintenance.toggle');
     Route::post('/restore-hold/release', [MaintenanceController::class, 'release'])->name('settings.maintenance.release');
 });

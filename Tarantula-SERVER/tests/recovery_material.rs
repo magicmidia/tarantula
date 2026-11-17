@@ -1677,6 +1677,8 @@ async fn no_security_definer_routine_is_executable_by_public_and_the_console_rol
     assert_eq!(
         names,
         [
+            // 0611 (07-T15a): `tarantula-server models apply-maturity` aplica o manifesto de maturidade, no console.
+            "apply_device_model_maturity_console",
             // 0070 (03-T3): `tarantula-server models ...` roda no console.
             "attach_device_model_evidence_console",
             "consume_recovery_material",

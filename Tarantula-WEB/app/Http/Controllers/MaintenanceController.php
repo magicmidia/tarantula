@@ -106,6 +106,85 @@ class MaintenanceController extends Controller
         return redirect()->route('settings.maintenance')->with('success', 'Cerca de restauração liberada pelo SERVER.'.$restart);
     }
 
+    /**
+     * Liga ou desliga o modo manutenção (07-T18, DEC-139). A prova da pessoa (código TOTP com o fator ligado, senha atual com ele
+     * desligado), a palavra da direção e a revisão lida vão ao SERVER, que decide e recusa; a prova só viaja no corpo da chamada:
+     * nunca vai à sessão, a erro, a prop de página nem a log. Resultado incerto (5xx, falha de conexão) nunca vira "recusado".
+     */
+    public function toggle(Request $request, ServerApi $api): RedirectResponse
+    {
+        $validator = Validator::make($request->all(), [
+            'enabled' => ['required', 'boolean'],
+            'revision' => ['required', 'integer', 'min:1'],
+            'confirmation' => ['required', 'string'],
+            'totp_code' => ['required_without:current_password', 'nullable', 'string', 'regex:/^[0-9]{6}$/D'],
+            'current_password' => ['required_without:totp_code', 'nullable', 'string', 'max:1024'],
+            'idempotency_key' => self::idempotencyKeyRules(),
+        ], [
+            'totp_code.*' => 'O código TOTP tem 6 dígitos.',
+            'current_password.*' => 'Digite a sua senha atual.',
+        ]);
+        $validator->after(function ($validator) use ($request): void {
+            $word = $request->boolean('enabled') ? 'LIGAR' : 'DESLIGAR';
+            if ($request->input('confirmation') !== $word) {
+                $validator->errors()->add('confirmation', "Digite a palavra $word, em maiúsculas, para confirmar.");
+            }
+        });
+        if ($validator->fails()) {
+            return back()->withErrors($validator->errors());
+        }
+        $input = $validator->validated();
+        $enabled = (bool) $input['enabled'];
+        $proof = array_filter(['totp_code' => $input['totp_code'] ?? null, 'current_password' => $input['current_password'] ?? null], fn ($value) => is_string($value) && $value !== '');
+
+        try {
+            $response = $api->request((string) $request->session()->get('server_token'))
+                ->withHeaders(['Idempotency-Key' => $input['idempotency_key'], 'If-Match' => '"'.$input['revision'].'"'])
+                ->patch('/api/v1/maintenance', ['enabled' => $enabled, 'confirmation' => $input['confirmation']] + $proof);
+        } catch (\Throwable) {
+            return $this->toggleUndone();
+        }
+        if ($response->unauthorized()) {
+            return $this->expired($request);
+        }
+        if ($response->serverError()) {
+            return $this->toggleUndone();
+        }
+        if ($response->status() === 400 && ($fields = self::serverFieldErrors($response, ['confirmation', 'totp_code', 'current_password'], 'toggle')) !== []) {
+            return back()->withErrors($fields);
+        }
+        if (! $response->successful()) {
+            return $this->toggleRefused($response, $response->json('code'), isset($proof['current_password']));
+        }
+
+        return redirect()->route('settings.maintenance')->with('success', $enabled
+            ? 'Modo manutenção ligado pelo SERVER: toda escrita está bloqueada até você desligá-lo.'
+            : 'Modo manutenção desligado pelo SERVER: as escritas voltaram.');
+    }
+
+    private function toggleRefused(ServerResponse $response, mixed $code, bool $byPassword): RedirectResponse
+    {
+        if ($response->status() === 403 && $code === 'reauthentication_failed') {
+            return back()->withErrors([$byPassword ? 'current_password' : 'totp_code' => $byPassword
+                ? 'A senha atual está incorreta. O modo manutenção não foi alterado; erros seguidos bloqueiam o login.'
+                : 'O código TOTP está incorreto ou já foi usado. O modo manutenção não foi alterado. Espere o próximo código do autenticador e tente de novo; erros seguidos bloqueiam o login.']);
+        }
+        $retry = min(max((int) $response->header('Retry-After'), 0), 86400);
+
+        return back()->withErrors(['toggle' => match (true) {
+            $response->status() === 403 => 'Somente um administrador global altera o modo manutenção, pela própria sessão. Nada foi alterado.',
+            $response->status() === 412 => 'O estado mudou desde que você o abriu. O estado abaixo foi atualizado: confira e tente de novo. Nada foi alterado.',
+            $code === 'idempotency_conflict' => 'A chave desta operação já foi usada para outra mudança. Reabra o diálogo e tente de novo. Nada foi alterado.',
+            $response->status() === 429 => 'Muitas provas erradas: o login está bloqueado por um tempo'.($retry > 0 ? ' (cerca de '.$retry.' s)' : '').'. Nada foi alterado.',
+            default => 'O SERVER recusou a mudança. Nada foi alterado.',
+        }]);
+    }
+
+    private function toggleUndone(): RedirectResponse
+    {
+        return back()->withErrors(['toggle' => 'Não foi possível confirmar o resultado: o SERVER pode ter alterado o modo manutenção. Atualize o estado antes de repetir; repetir com a mesma revisão usa a mesma chave e não altera duas vezes.']);
+    }
+
     private function refused(ServerResponse $response, ?string $code): RedirectResponse
     {
         if ($response->status() === 403 && $code === 'reauthentication_failed') {
@@ -120,7 +199,7 @@ class MaintenanceController extends Controller
             $code === 'restore_changes_pending' => 'Ainda há '.(is_int($pending) && $pending > 0 ? $pending.' '.($pending === 1 ? 'mudança' : 'mudanças') : 'mudança').' que o SERVER poderia entregar a um AGENT. Cancele-'.($pending === 1 ? 'a' : 'as').' pela API (que continua no ar com a cerca retida) e tente de novo. Nenhum código foi gasto.',
             $code === 'idempotency_conflict' => 'A chave desta operação já foi usada com outra observação. Reabra o diálogo e tente de novo. Nada foi liberado.',
             $response->status() === 429 => 'Muitos códigos errados: o login está bloqueado por um tempo'.($retry > 0 ? ' (cerca de '.$retry.' s)' : '').'. Nada foi liberado.',
-            $response->status() === 503 => 'O modo manutenção está ligado e o SERVER bloqueia toda escrita. Desligue-o (CLI: tarantula maintenance set) e tente de novo. Nada foi liberado.',
+            $response->status() === 503 => 'O modo manutenção está ligado e o SERVER bloqueia toda escrita. Desligue-o no painel Modo manutenção, acima, e tente de novo. Nada foi liberado.',
             default => 'O SERVER recusou a liberação. Nada foi liberado.',
         }]);
     }

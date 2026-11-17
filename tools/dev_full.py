@@ -799,6 +799,23 @@ def ensure_models(U, estado: dict, seg: dict) -> dict[str, str]:
     return {model_id: published[model_id] for model_id in dict.fromkeys(spec[2] for spec in SSH_ASSETS)}
 
 
+def ensure_maturity(U, estado: dict, seg: dict) -> None:
+    """Aplica o registro desejado de maturidade (`Tarantula-SERVER/models/maturity.json`, 07-T15a): idempotente, só promove entrada com evidência no
+    relatório do laboratório e nunca sobrescreve decisão do operador. Este ambiente publica só os modelos dos ativos de laboratório, então as entradas dos
+    demais voltam como `nao_declarada` (código de saída 1): aviso, não falha."""
+    exe, env = str(U.DEV / "bin" / "tarantula-server.exe"), U.server_env(estado, seg)
+    result = U.run([exe, "models", "apply-maturity", str(U.ROOT / "Tarantula-SERVER" / "models" / "maturity.json")], env=env, cwd=U.DEV, check=False)
+    lines = result.stdout.splitlines()
+    summary = next((line for line in lines if line.startswith("resumo:")), None)
+    if summary is None:
+        U.say(f"AVISO: a maturidade do catálogo não foi aplicada: {(result.stderr or result.stdout).strip()[-300:]}")
+        return
+    U.say(f"maturidade do catálogo ({len(lines) - 1} entradas no manifesto): {summary.removeprefix('resumo: ')}")
+    for line in lines:
+        if line.startswith(("promovida", "sem_evidencia", "erro")):
+            U.say(f"  {line}")
+
+
 # ----------------------------------------------------------------------------------------------------------------
 # Ativos: credencial, chave de host aprovada, sonda de status pelo AGENT
 # ----------------------------------------------------------------------------------------------------------------
@@ -1118,6 +1135,7 @@ def run(U, args) -> int:
     except U.DevError as error:
         U.say(f"AVISO: o AGENT 2 não subiu ({error}); o ambiente segue só com o AGENT do Windows (rode `dev_up.py agent2` para tentar de novo)")
     models = ensure_models(U, estado, seg)
+    ensure_maturity(U, estado, seg)
     specs = ssh_specs(U, estado)
     assets = {s["hostname"]: ensure_asset(U, estado, api, adm, org, s) for s in specs}
     U.say(f"{len(assets)} ativos com credencial, chave de host aprovada e sonda de status")

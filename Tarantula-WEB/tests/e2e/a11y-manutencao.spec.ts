@@ -41,5 +41,26 @@ for (const theme of ['light', 'dark'] as const) {
       expect(await blocking(page), 'axe com o diálogo aberto').toEqual([]);
       expect(await labelViolations(page), 'rótulos com o diálogo aberto').toEqual([]);
     });
+
+    // 07-T18: o diálogo de ligar o modo manutenção (palavra da direção e prova da pessoa), no estado que a varredura geral não abre.
+    test('o diálogo de ligar o modo manutenção passa no axe e nos rótulos e só habilita com a palavra e o código', async ({ page, context }) => {
+      await context.addInitScript((value) => { try { window.localStorage.setItem('tarantula-theme', value); } catch { /* sem armazenamento */ } }, theme);
+      await page.goto(`${BASE_URL}/settings/maintenance`);
+      await page.locator('main#conteudo').waitFor({ state: 'visible' });
+      await page.getByRole('button', { name: 'Ligar o modo manutenção…' }).click();
+      const dialog = page.getByRole('dialog', { name: 'Ligar o modo manutenção' });
+      await expect(dialog).toBeVisible();
+      const submit = dialog.getByRole('button', { name: 'Ligar a manutenção', exact: true });
+      await expect(submit, 'sem LIGAR e código o botão não habilita').toBeDisabled();
+      await dialog.getByLabel('Digite LIGAR para confirmar').fill('DESLIGAR');
+      await dialog.getByLabel('Código TOTP').fill('123456');
+      await expect(submit, 'a palavra da outra direção não serve').toBeDisabled();
+      await dialog.getByLabel('Digite LIGAR para confirmar').fill('LIGAR');
+      await expect(submit).toBeEnabled();
+      await page.waitForTimeout(400);
+
+      expect(await blocking(page), 'axe com o diálogo aberto').toEqual([]);
+      expect(await labelViolations(page), 'rótulos com o diálogo aberto').toEqual([]);
+    });
   });
 }

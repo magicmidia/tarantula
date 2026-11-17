@@ -777,6 +777,15 @@ paths:
         `above_server_protocol`; `retry_after_seconds` outside 5..86400 answers 400 with `out_of_range`. The audit trail records
         `maintenance.enabled`, `maintenance.disabled` or `maintenance.updated`, the changed field names and the new revision, never the
         values. This is one of the three requests that pass while the maintenance mode is on.
+        07-T18, DEC-139: every change is proved by the person in the same transaction, like the restore fence release: the fresh
+        `totp_code` while the second factor of the account is ON (consumed with the change), the `current_password` while it is OFF
+        (the one that does not serve the account is ignored; no proof at all answers 400 `errors.totp_code` or
+        `errors.current_password` = `required`, counting nothing). A wrong proof answers `403 reauthentication_failed`, counts in the
+        login throttle (`429 authentication_throttled` once locked) and is audited as `maintenance.denied` (the reason, never the
+        value). Switching the mode (`enabled`) also needs `confirmation`: the word `LIGAR` to switch it on, `DESLIGAR` to switch it
+        off (anything else answers 400 `errors.confirmation` = `invalid_value`). The proof and the confirmation are not part of the
+        idempotency fingerprint: a retry after a lost answer may carry the next code and replays the stored answer. A service
+        token never reaches this operation.
       security: [{ bearerAuth: [] }]
       parameters:
         - { $ref: '#/components/parameters/IfMatch' }
@@ -801,6 +810,7 @@ paths:
         '412': { $ref: '#/components/responses/Problem' }
         '413': { $ref: '#/components/responses/Problem' }
         '428': { $ref: '#/components/responses/Problem' }
+        '429': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
   /password-check:
     get:
@@ -9988,6 +9998,9 @@ components:
         enabled: { type: boolean }
         retry_after_seconds: { type: integer, minimum: 5, maximum: 86400 }
         min_agent_protocol_minor: { type: integer, minimum: 0, maximum: 255, description: 'At most `server_protocol_minor`; otherwise 400 `above_server_protocol`.' }
+        confirmation: { type: string, enum: [LIGAR, DESLIGAR], description: 'Required with `enabled`: `LIGAR` when it is true, `DESLIGAR` when it is false.' }
+        totp_code: { type: string, pattern: '^[0-9]{6}$', description: 'A fresh code of the person, required while the second factor of the account is ON; it is consumed by the change.' }
+        current_password: { type: string, minLength: 1, maxLength: 1024, format: password, description: 'The current password of the person, required while the second factor of the account is OFF (DEC-139).' }
     RestoreHoldState:
       type: object
       required: [state, backup_id, held_at_unix_seconds, released_at_unix_seconds, released_by, restart_required, summary]

@@ -67,7 +67,7 @@
   "TARANTULA_PURGE_DATA": {"resumo": "`dpkg --purge`: com valor `yes`, apaga também estado, segredos e usuário (IRREVERSÍVEL). Sem ela o `postrm` mantém tudo."},
   "TARANTULA_RECORDING_KEY": {"resumo": "Chave da gravação cifrada da SAÍDA do terminal (64 hex). Ausente = sem gravação."},
   "TARANTULA_RECORDING_KEY_FILE": {"resumo": "Arquivo com a chave de gravação do terminal (entrypoint)."},
-  "TARANTULA_RECOVERY_DATABASE_URL": {"resumo": "Login do console (`tarantula_console`, membro de `tarantula_recovery`): `recover-with-material`, `rotate-recovery-material`, `user set-mfa`, `backup reconcile`, `models publish|attach-evidence|set-maturity`. O SERVER recusa login privilegiado aqui. Segredo."},
+  "TARANTULA_RECOVERY_DATABASE_URL": {"resumo": "Login do console (`tarantula_console`, membro de `tarantula_recovery`): `recover-with-material`, `rotate-recovery-material`, `user set-mfa`, `backup reconcile`, `models publish|attach-evidence|set-maturity|apply-maturity`. O SERVER recusa login privilegiado aqui. Segredo."},
   "TARANTULA_RESTORE_DATABASE_URL": {"resumo": "`backup restore`: URL de um papel privilegiado em banco VAZIO. Segredo."},
   "TARANTULA_RETENTION_INTERVAL_SECONDS": {"resumo": "Intervalo do ciclo de retenção central, de 60 a 604800 segundos (padrão 3600). Presente e inválido impede a subida."},
   "TARANTULA_SECRET_ENV": {"resumo": "Entrypoint dos pacotes: lista, separada por espaço, dos nomes `NOME` que serão lidos de `NOME_FILE`. Nome fora de `[A-Z0-9_]` ou arquivo ausente/vazio = saída 64."},

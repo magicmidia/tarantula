@@ -271,13 +271,13 @@ class MaintenanceScreenTest extends TestCase
         $this->assertStringNotContainsString('revoga as sessões abertas, inclusive a sua', $source);
     }
 
-    public function test_the_idempotency_key_follows_only_the_note_and_the_cli_hint_follows_the_current_state(): void
+    public function test_the_idempotency_keys_follow_the_content_that_the_server_fingerprints(): void
     {
         $source = (string) file_get_contents(resource_path('js/Pages/Settings/Maintenance.vue'));
 
-        // O código (de uso único) fora da impressão digital: o mesmo texto de observação repete a chave; observação nova, chave nova.
+        // A prova (código de uso único) fora da impressão digital: o mesmo conteúdo repete a chave; conteúdo novo, chave nova.
         $this->assertStringContainsString("idempotencyKey('restore-release', { note: form.note.trim() })", $source);
-        $this->assertStringContainsString('--set enabled={{ !maintenance.data.enabled }}', $source);
+        $this->assertStringContainsString("idempotencyKey('maintenance-toggle', { enabled: target.value, revision })", $source);
     }
 
     public function test_a_note_of_exactly_500_characters_goes_through(): void
@@ -355,6 +355,138 @@ class MaintenanceScreenTest extends TestCase
         $this->fake(['*/api/v1/restore-hold/release' => Http::response(['code' => 'unauthorized'], 401)]);
 
         $this->release()->assertRedirect('/login');
+    }
+
+    // ---------------------------------------------------------------- ligar e desligar (07-T18)
+
+    private function toggle(array $body = []): TestResponse
+    {
+        return $this->authed()->from('/settings/maintenance')->post('/settings/maintenance/toggle', $body + [
+            'enabled' => true, 'revision' => 2, 'confirmation' => 'LIGAR', 'totp_code' => self::CODE, 'idempotency_key' => self::KEY]);
+    }
+
+    private function toggleSent(): ?Request
+    {
+        $found = null;
+        Http::assertSent(function (Request $request) use (&$found) {
+            if ($request->method() === 'PATCH' && str_ends_with($request->url(), '/api/v1/maintenance')) {
+                $found = $request;
+            }
+
+            return $found !== null;
+        });
+
+        return $found;
+    }
+
+    public function test_turning_it_on_calls_the_server_with_the_contract_and_keeps_no_proof(): void
+    {
+        $this->fake(['*/api/v1/maintenance' => Http::response(['enabled' => true, 'revision' => 3] + self::MAINTENANCE)]);
+
+        $this->toggle()->assertRedirect('/settings/maintenance')->assertSessionHas('success')->assertSessionHasNoErrors();
+
+        $sent = $this->toggleSent();
+        $this->assertSame(['enabled' => true, 'confirmation' => 'LIGAR', 'totp_code' => self::CODE], $sent->data());
+        $this->assertSame([self::KEY], $sent->header('Idempotency-Key'));
+        $this->assertSame(['"2"'], $sent->header('If-Match'), 'a revisão lida na tela vai como If-Match');
+        $this->assertSame(['Bearer '.self::TOKEN], $sent->header('Authorization'));
+        $this->assertStringContainsString('ligado', (string) session('success'));
+        $this->assertStringNotContainsString(self::CODE, json_encode(session()->all()), 'o código TOTP não pode ficar na sessão');
+    }
+
+    public function test_an_account_without_the_second_factor_sends_the_password_and_never_a_code(): void
+    {
+        $this->fake(['*/api/v1/maintenance' => Http::response(['enabled' => false, 'revision' => 3] + self::MAINTENANCE)]);
+
+        $this->toggle(['enabled' => false, 'confirmation' => 'DESLIGAR', 'totp_code' => null, 'current_password' => 'senha-atual-planted'])->assertSessionHas('success');
+
+        $this->assertSame(['enabled' => false, 'confirmation' => 'DESLIGAR', 'current_password' => 'senha-atual-planted'], $this->toggleSent()->data());
+        $this->assertStringContainsString('desligado', (string) session('success'));
+        $this->assertStringNotContainsString('senha-atual-planted', json_encode(session()->all()), 'a senha não pode ficar na sessão');
+    }
+
+    public static function malformedToggles(): array
+    {
+        return [
+            'sem palavra' => [['confirmation' => ''], 'confirmation'],
+            'palavra em minúsculas' => [['confirmation' => 'ligar'], 'confirmation'],
+            'palavra da outra direção' => [['confirmation' => 'DESLIGAR'], 'confirmation'],
+            'desligar com a palavra de ligar' => [['enabled' => false, 'confirmation' => 'LIGAR'], 'confirmation'],
+            'sem prova' => [['totp_code' => null], 'totp_code'],
+            'código curto' => [['totp_code' => '12345'], 'totp_code'],
+            'código com letra' => [['totp_code' => '12a456'], 'totp_code'],
+            'revisão ausente' => [['revision' => null], 'revision'],
+            'chave curta' => [['idempotency_key' => 'curta'], 'idempotency_key'],
+        ];
+    }
+
+    #[DataProvider('malformedToggles')]
+    public function test_a_malformed_toggle_never_reaches_the_server_and_names_the_field(array $override, string $field): void
+    {
+        $this->fake(['*' => Http::response([], 200)]);
+
+        $this->toggle($override)->assertRedirect('/settings/maintenance');
+
+        $this->assertArrayHasKey($field, $this->errors());
+        $this->assertStringNotContainsString(self::CODE, json_encode(session()->all()));
+        Http::assertNothingSent();
+    }
+
+    public static function toggleRefusals(): array
+    {
+        return [
+            'papel' => [403, ['code' => 'forbidden'], 'administrador global'],
+            'estado mudou' => [412, ['code' => 'revision_conflict'], 'estado mudou'],
+            'chave com outra mudança' => [409, ['code' => 'idempotency_conflict'], 'outra mudança'],
+            'bloqueio por provas erradas' => [429, ['code' => 'authentication_throttled'], 'bloqueado'],
+        ];
+    }
+
+    #[DataProvider('toggleRefusals')]
+    public function test_each_definitive_refusal_gets_its_own_text_and_changes_nothing(int $status, array $problem, string $expected): void
+    {
+        $this->fake(['*/api/v1/maintenance' => Http::response($problem, $status, ['Retry-After' => '60'])]);
+
+        $this->toggle()->assertSessionMissing('success');
+
+        $this->assertStringContainsString($expected, $this->errors()['toggle']);
+        $this->assertStringContainsString('Nada foi alterado', $this->errors()['toggle']);
+        $this->assertStringNotContainsString('pode ter alterado', $this->errors()['toggle'], 'recusa definitiva nunca vira "incerto"');
+    }
+
+    public function test_a_wrong_proof_is_reported_on_the_field_that_was_sent(): void
+    {
+        $this->fake(['*/api/v1/maintenance' => Http::response(['code' => 'reauthentication_failed'], 403)]);
+
+        $this->toggle()->assertSessionMissing('success');
+        $this->assertStringContainsString('incorreto ou já foi usado', $this->errors()['totp_code']);
+        $this->assertArrayNotHasKey('toggle', $this->errors());
+
+        $this->toggle(['totp_code' => null, 'current_password' => 'senha-atual-planted'])->assertSessionMissing('success');
+        $this->assertStringContainsString('senha atual está incorreta', $this->errors()['current_password']);
+        $this->assertStringNotContainsString('senha-atual-planted', json_encode(session()->all()), 'a senha não pode ficar na sessão nem no erro');
+    }
+
+    public function test_a_server_failure_or_a_dropped_connection_on_the_toggle_is_uncertain_never_a_plain_refusal(): void
+    {
+        $this->fake(['*/api/v1/maintenance' => Http::response(['code' => 'database_unavailable'], 503)]);
+        $this->toggle()->assertSessionMissing('success');
+        $this->assertStringContainsString('pode ter alterado', $this->errors()['toggle']);
+
+        $this->fake(['*/api/v1/maintenance' => fn () => throw new ConnectionException('timeout')]);
+        $this->toggle()->assertSessionMissing('success');
+        $this->assertStringContainsString('pode ter alterado', $this->errors()['toggle']);
+    }
+
+    public function test_a_bad_request_on_the_toggle_names_the_field_and_an_expired_session_returns_to_login(): void
+    {
+        $this->fake(['*/api/v1/maintenance' => Http::response(['code' => 'invalid_request', 'errors' => ['confirmation' => 'invalid_value']], 400)]);
+        $this->toggle()->assertSessionMissing('success');
+        $this->assertArrayHasKey('confirmation', $this->errors());
+
+        $this->fake(['*/api/v1/maintenance' => Http::response(['code' => 'unauthorized'], 401)]);
+        $this->toggle()->assertRedirect('/login');
+        $this->post('/settings/maintenance/toggle', [])->assertRedirect('/login');
     }
 
     // ---------------------------------------------------------------- menu e orientação
