@@ -160,11 +160,11 @@ O modo manutenção bloqueia a **escrita** da API administrativa durante um upgr
 
 ```bash
 tarantula maintenance get
-tarantula maintenance set --if-match 3 --set enabled=true
-tarantula maintenance set --if-match 4 --set enabled=false
+tarantula maintenance set --if-match 3 --set enabled=true --set confirmation=LIGAR
+tarantula maintenance set --if-match 4 --set enabled=false --set confirmation=DESLIGAR
 ```
 
-(A revisão de `--if-match` vem de `maintenance get`; **não existe `--enabled`**. Também aceita `retry_after_seconds` e `min_agent_protocol_minor`.)
+(A revisão de `--if-match` vem de `maintenance get`; **não existe `--enabled`**. Também aceita `retry_after_seconds` e `min_agent_protocol_minor`. Toda mudança exige a **prova da pessoa**, pedida no terminal em prompt mascarado: o código TOTP novo, ou a senha atual se o segundo fator da conta está desligado (DEC-139); ligar ou desligar exige ainda `--set confirmation=LIGAR|DESLIGAR`. Sem TTY o comando não roda (código 11). A tela Configurações > Manutenção da WEB liga e desliga com a mesma prova; a nova tentativa e o piso do AGENT mudam só pela CLI.)
 
 Ligado, **toda requisição que não é leitura** (`GET`, `HEAD`, `OPTIONS`) recebe `503` `application/problem+json` com `code = "maintenance"`, `Retry-After` e **nada é escrito**, com qualquer credencial, inclusive nenhuma. **Passam só três**: `PATCH /api/v1/maintenance`, `POST /api/v1/auth/login` e `POST /api/v1/auth/logout`. Leituras e `/healthz/*` continuam. A inscrição de AGENT também recebe `503` (o convite não é consumido).
 
@@ -178,7 +178,7 @@ tarantula-server maintenance off
 
 Usa a credencial do dono do schema (`TARANTULA_MIGRATION_DATABASE_URL`, a mesma do `migrate`), **só desliga** (já desligada: nada muda), incrementa a revisão, audita `maintenance.disabled` com ator `console` e não muda o piso nem o prazo. Saída `0` desligada ou já desligada; `2` uso; `1` sem credencial, sem conexão ou sem a rotina (código fixo em stderr, nunca a URL). Um SERVER em execução relê o estado do banco a cada 5 s.
 
-**Piso de versão do AGENT** (`min_agent_protocol_minor`): vale sobre a versão menor **negociada** na sessão gRPC e só na **abertura** da sessão. Abaixo do piso a sessão não abre (`SESSION_ERROR_PROTOCOL_VERSION`, final, não retentável) e o AGENT recusado **continua coletando e guardando localmente** (DEC-014); só não sincroniza até ser atualizado. O teto do piso é o minor **efetivo** deste SERVER (o `GET` o mostra em `server_protocol_minor`): sem `TARANTULA_PACKAGE_SIGNING_KEY` é menor que o do binário, e um piso acima dele é recusado (`400 above_server_protocol`). **Suba o piso só depois de atualizar os AGENTs**; ao rebaixar o SERVER, baixe o piso antes (senão todos os AGENTs são recusados de forma visível). Não há tela WEB para a manutenção: só CLI, TUI e API.
+**Piso de versão do AGENT** (`min_agent_protocol_minor`): vale sobre a versão menor **negociada** na sessão gRPC e só na **abertura** da sessão. Abaixo do piso a sessão não abre (`SESSION_ERROR_PROTOCOL_VERSION`, final, não retentável) e o AGENT recusado **continua coletando e guardando localmente** (DEC-014); só não sincroniza até ser atualizado. O teto do piso é o minor **efetivo** deste SERVER (o `GET` o mostra em `server_protocol_minor`): sem `TARANTULA_PACKAGE_SIGNING_KEY` é menor que o do binário, e um piso acima dele é recusado (`400 above_server_protocol`). **Suba o piso só depois de atualizar os AGENTs**; ao rebaixar o SERVER, baixe o piso antes (senão todos os AGENTs são recusados de forma visível). A tela WEB (Configurações > Manutenção) liga e desliga o modo; o piso e a nova tentativa mudam só por CLI, TUI e API.
 
 ## Upgrade
 
@@ -187,7 +187,7 @@ Versões: **SemVer, 0.x até o aceite G5; 1.0.0 só depois** (DEC-133, P-72). Ho
 Roteiro (**corrigido**: o backup vem **depois** de ligar a manutenção e de **parar o SERVER**, porque o portão não bloqueia a ingestão gRPC e só o SERVER parado dá um backup sem ingestão nova; os AGENTs preservam o que não foi confirmado e sincronizam quando o SERVER volta):
 
 1. **`migrate plan`** com o binário **novo** (só leitura; confira o veredito: `up_to_date`, `upgrade_pending`, `schema_ahead`, `blocked`, `unknown`).
-2. **Ligar a manutenção**: `tarantula maintenance set --if-match <revisão> --set enabled=true`.
+2. **Ligar a manutenção**: `tarantula maintenance set --if-match <revisão> --set enabled=true --set confirmation=LIGAR` (ou a tela Configurações > Manutenção).
 3. Esperar o trabalho em curso terminar.
 4. **Parar o SERVER**: `systemctl stop tarantula-server`.
 5. **Backup coordenado**, com o SERVER parado ([backup-restauracao.md](backup-restauracao.md)).

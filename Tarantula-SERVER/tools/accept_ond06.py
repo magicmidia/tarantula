@@ -1006,7 +1006,8 @@ def i5(it, amb):
     zero = "00000000-0000-4000-8000-000000000000"
     exigem = [["login"], ["users", "create"], ["account", "totp", "rotate"], ["account", "password", "change"], ["-o", org, "service-accounts", "tokens", "issue", zero],
               ["-o", org, "service-accounts", "adopt", zero, "--if-match", '"1"'], ["-o", org, "changes", "confirm", zero, "--if-match", '"1"'],
-              ["-o", org, "change-settings", "set", "--if-match", '"1"', "--set", "enabled=false"]]
+              ["-o", org, "change-settings", "set", "--if-match", '"1"', "--set", "enabled=false"],
+              ["maintenance", "set", "--if-match", '"1"', "--set", "enabled=false", "--set", "confirmation=DESLIGAR"]]
     codigos = {" ".join(a[2:] if a[0] == "-o" else a): amb.cli(a, token_arquivo=adm)["codigo"] for a in exigem}
     it += f"comandos que EXIGEM TTY/TOTP rodados sem TTY (nada pode ser perguntado nem enviado; esperado 11): {codigos}"
     if any(v != 11 for v in codigos.values()):

@@ -271,7 +271,7 @@ async fn a_change_of_the_mode_is_proved_by_the_person_and_a_wrong_proof_changes_
         &off_token,
         off_revision,
         &key("junkcode"),
-        disable(json!({"current_password": PASSWORD, "totp_code": "000000"})),
+        disable(json!({"current_password": PASSWORD, "totp_code": "not-a-code"})),
     )
     .await;
     assert_eq!(reply.0, StatusCode::OK, "{}", reply.1);
@@ -344,6 +344,19 @@ async fn a_change_of_the_mode_is_proved_by_the_person_and_a_wrong_proof_changes_
         "controle do varredor"
     );
     assert!(!locked.1.to_string().contains(PASSWORD));
+
+    // --- Revisao velha com o codigo CERTO e 412 e o codigo NAO e gasto (rollback): o mesmo codigo, com a revisao certa, passa.
+    let reviser = format!("maint-proof-rev-{}", random_hex());
+    insert_user(&db.migration, &reviser, true).await;
+    let rev_token = token_for(&app, &reviser).await;
+    let current = revision(&app, &rev_token).await;
+    let once = totp_code(&reviser, now() + 30);
+    let body = json!({"retry_after_seconds": 90, "totp_code": once});
+    let old = patch(&app, &rev_token, current - 1, &key("rev-old"), body.clone()).await;
+    code_is(&old, StatusCode::PRECONDITION_FAILED, "revision_conflict");
+    let fresh_try = patch(&app, &rev_token, current, &key("rev-new"), body).await;
+    assert_eq!(fresh_try.0, StatusCode::OK, "{}", fresh_try.1);
+    assert_eq!(fresh_try.1["retry_after_seconds"], 90);
 
     // --- A trava e por PESSOA (nao por chave): tentativas paralelas da mesma conta, com chaves diferentes, se enfileiram e o
     // bloqueio dos erros nao pode ser corrido. Deterministico: o teste segura a propria trava numa transacao aberta, prova por

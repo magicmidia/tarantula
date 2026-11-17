@@ -166,7 +166,7 @@ SERVER_MODULE_SUITES = {
     "automation": ["automation", "administration_without_web", "migrations_checksums", "migration_routine_regression"],
     "automation_api": ["automation", "administration_without_web", "service_access_contract", "authorization_matrix"],
     "backup": ["backup", "recovery_material", "migrations_checksums"],
-    "maintenance": ["maintenance", "maintenance_console", "maintenance_enroll", "maintenance_gate", "maintenance_plan", "service_access_contract"],
+    "maintenance": ["maintenance", "maintenance_proof", "maintenance_console", "maintenance_enroll", "maintenance_gate", "maintenance_plan", "service_access_contract"],
     "metrics": ["metrics"],
     "restore_hold": ["backup", "recovery_material"],
     "write_authorizations": ["write_authorizations", "changes", "authorization_matrix"],

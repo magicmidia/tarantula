@@ -545,13 +545,16 @@ pub mod maturity_manifest {
                         dm::printable(&item.entry, 64)
                     ));
                 }
+                // The report must list the entry AND vouch for the very model bytes and simulator image the manifest names: a
+                // changed model or a rebuilt image makes the old evidence stale (07-T15a).
                 let evidenced = listed.as_ref().is_some_and(|listed| {
-                    listed.contains(&(
+                    listed.entries.contains(&(
                         item.model.clone(),
                         item.entry.clone(),
                         item.persona.clone(),
                         item.result_sha256.clone(),
-                    ))
+                    )) && listed.catalog.get(&item.model) == Some(&item.model_sha256)
+                        && listed.image.as_deref() == Some(manifest.image_digest.as_str())
                 });
                 entries.push(Planned {
                     model: item.model,
@@ -580,10 +583,15 @@ pub mod maturity_manifest {
                 if !a.is_empty() && !b.is_empty() && capability.bytes().all(|c| c.is_ascii_lowercase() || c == b'.'))
     }
 
-    /// (modelo, entrada, persona, result_sha256) of `entradas_elegiveis_a_validated_simulator` in the laboratory report.
-    fn listed_by_the_report(
-        report: &[u8],
-    ) -> Result<HashSet<(String, String, String, String)>, String> {
+    /// What the laboratory report vouches for: the eligible entries (modelo, entrada, persona, result_sha256), the SHA-256 of
+    /// each model of its catalog (`catalogo`) and the image of the simulator (`imagem.image_id_sha256`).
+    struct Listed {
+        entries: HashSet<(String, String, String, String)>,
+        catalog: std::collections::HashMap<String, String>,
+        image: Option<String>,
+    }
+
+    fn listed_by_the_report(report: &[u8]) -> Result<Listed, String> {
         let report: serde_json::Value = serde_json::from_slice(report)
             .map_err(|error| format!("relatorio de evidencia ilegivel: {}", describe(&error)))?;
         let items = report
@@ -595,7 +603,7 @@ pub mod maturity_manifest {
                 .and_then(serde_json::Value::as_str)
                 .map(str::to_owned)
         };
-        Ok(items
+        let entries = items
             .iter()
             .filter_map(|item| {
                 Some((
@@ -605,11 +613,30 @@ pub mod maturity_manifest {
                     field(item, "result_sha256")?,
                 ))
             })
-            .collect())
+            .collect();
+        let catalog = report
+            .get("catalogo")
+            .and_then(serde_json::Value::as_array)
+            .map(|models| {
+                models
+                    .iter()
+                    .filter_map(|model| Some((field(model, "modelo")?, field(model, "sha256")?)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let image = report
+            .get("imagem")
+            .and_then(|image| field(image, "image_id_sha256"));
+        Ok(Listed {
+            entries,
+            catalog,
+            image,
+        })
     }
 
-    /// The report named by the manifest, looked up from the manifest's folder up to the root of the drive (the repository
-    /// layout puts `docs/` above `Tarantula-SERVER/models/`). Never follows an absolute path or `..`.
+    /// The report named by the manifest, looked up from the manifest's folder upwards, at most 3 levels and never above the
+    /// first folder that holds a `.git` (the repository layout puts `docs/` above `Tarantula-SERVER/models/`). Never follows
+    /// an absolute path or `..`.
     pub fn find_report(manifest_path: &Path, name: &str) -> Option<std::path::PathBuf> {
         let relative = Path::new(name);
         if relative.is_absolute()
@@ -619,13 +646,24 @@ pub mod maturity_manifest {
         {
             return None;
         }
-        manifest_path
+        let mut found = None;
+        for dir in manifest_path
             .canonicalize()
             .ok()?
             .ancestors()
             .skip(1)
-            .map(|dir| dir.join(relative))
-            .find(|candidate| candidate.is_file())
+            .take(3)
+        {
+            let candidate = dir.join(relative);
+            if candidate.is_file() {
+                found = Some(candidate);
+                break;
+            }
+            if dir.join(".git").exists() {
+                break;
+            }
+        }
+        found
     }
 
     /// The kind of a JSON error, never its text (it could quote a piece of the file).

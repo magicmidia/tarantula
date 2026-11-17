@@ -280,20 +280,6 @@ impl Change {
         if word.is_some_and(|word| patch.confirmation.as_deref() != Some(word)) {
             errors.add("confirmation", "invalid_value");
         }
-        if patch
-            .totp_code
-            .as_deref()
-            .is_some_and(|code| code.len() != 6 || !code.bytes().all(|byte| byte.is_ascii_digit()))
-        {
-            errors.add("totp_code", "invalid_format");
-        }
-        if patch
-            .current_password
-            .as_deref()
-            .is_some_and(|password| password.is_empty() || password.len() > 1024)
-        {
-            errors.add("current_password", "invalid_format");
-        }
         let retry_after = errors.check(
             "retry_after_seconds",
             patch
@@ -571,11 +557,23 @@ async fn prove(
     .await
     .map_err(|_| Problem::unavailable())?
     .ok_or_else(Problem::unauthorized)?;
-    if mfa_enabled && proof.totp_code.is_none() {
-        return Err(Problem::invalid_field("totp_code", "required"));
-    }
-    if !mfa_enabled && proof.current_password.is_none() {
-        return Err(Problem::invalid_field("current_password", "required"));
+    // The shape is judged only for the proof that serves the account (DEC-139: the other one is ignored, whatever it is).
+    if mfa_enabled {
+        match proof.totp_code.as_deref() {
+            None => return Err(Problem::invalid_field("totp_code", "required")),
+            Some(code) if code.len() != 6 || !code.bytes().all(|byte| byte.is_ascii_digit()) => {
+                return Err(Problem::invalid_field("totp_code", "invalid_format"));
+            }
+            Some(_) => {}
+        }
+    } else {
+        match proof.current_password.as_deref() {
+            None => return Err(Problem::invalid_field("current_password", "required")),
+            Some(password) if password.is_empty() || password.len() > 1024 => {
+                return Err(Problem::invalid_field("current_password", "invalid_format"));
+            }
+            Some(_) => {}
+        }
     }
     if let Some((_, seconds)) =
         sqlx::query_as::<_, (i32, i32)>("SELECT * FROM tarantula.login_throttle_status($1)")

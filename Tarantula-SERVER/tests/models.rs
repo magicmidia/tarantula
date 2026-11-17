@@ -1243,12 +1243,28 @@ fn manifest_on_disk(
     listed: &[(&str, &str)],
     patch: impl FnOnce(&mut Value),
 ) -> String {
+    manifest_with_report(asked, listed, patch, |_| {})
+}
+
+/// Like `manifest_on_disk`, and `patch_report` edits the report (its `catalogo` vouches for the model hashes of `asked` and its
+/// `imagem` for the image of the simulator).
+fn manifest_with_report(
+    asked: &[(&str, [u8; 32], &str)],
+    listed: &[(&str, &str)],
+    patch: impl FnOnce(&mut Value),
+    patch_report: impl FnOnce(&mut Value),
+) -> String {
     let dir = std::env::temp_dir().join(format!("tarantula-maturity-{}", common::random_hex()));
     std::fs::create_dir_all(dir.join("models")).expect("dir");
     std::fs::create_dir_all(dir.join("docs/evidence")).expect("dir");
     let result = dm::hex(&[9; 32]);
-    let report = json!({"entradas_elegiveis_a_validated_simulator": listed.iter().map(|(model, entry)| json!({
-        "modelo": model, "entrada": entry, "persona": PERSONA, "result_sha256": result})).collect::<Vec<_>>()});
+    let mut report = json!({
+        "entradas_elegiveis_a_validated_simulator": listed.iter().map(|(model, entry)| json!({
+            "modelo": model, "entrada": entry, "persona": PERSONA, "result_sha256": result})).collect::<Vec<_>>(),
+        "catalogo": asked.iter().map(|(model, sha, _)| json!({"modelo": model, "sha256": dm::hex(sha)})).collect::<Vec<_>>(),
+        "imagem": {"image_id_sha256": dm::hex(&[7; 32])},
+    });
+    patch_report(&mut report);
     std::fs::write(
         dir.join("docs/evidence/r.json"),
         serde_json::to_vec(&report).expect("json"),
@@ -1432,6 +1448,101 @@ async fn apply_maturity_promotes_only_what_the_evidence_backs_never_twice_and_ne
     assert_eq!(state(shas[3]).await, "in_development");
     assert_eq!(evidences(shas[3]).await, 0);
     assert_eq!(state(shas[4]).await, "validated_simulator");
+
+    // --- A report that vouches for ANOTHER model hash or ANOTHER simulator image does not back the entry (stale evidence).
+    let stale = unique("apply-stale");
+    let stale_model = compile(&model_json(&stale, "stale"));
+    models::publish(&scene.console, &stale_model)
+        .await
+        .expect("publish");
+    let stale_asked = [(stale.as_str(), stale_model.sha256, entry)];
+    let stale_listed = [(stale.as_str(), entry)];
+    type Edit = Box<dyn FnOnce(&mut Value)>;
+    let stale_cases: Vec<(&str, Edit)> = vec![
+        (
+            "hash do modelo diferente no catalogo do relatorio",
+            Box::new(|r| r["catalogo"][0]["sha256"] = json!(dm::hex(&[0xab; 32]))),
+        ),
+        (
+            "modelo ausente do catalogo do relatorio",
+            Box::new(|r| r["catalogo"] = json!([])),
+        ),
+        (
+            "imagem do relatorio diferente da do manifesto",
+            Box::new(|r| r["imagem"]["image_id_sha256"] = json!(dm::hex(&[0xcd; 32]))),
+        ),
+    ];
+    for (what, edit) in stale_cases {
+        let file = manifest_with_report(&stale_asked, &stale_listed, |_| {}, edit);
+        let (success, text) = apply(file).await;
+        assert!(!success, "{what} must fail: {text}");
+        assert!(
+            text.contains(&format!("sem_evidencia {stale} {entry}")),
+            "{what}: {text}"
+        );
+        assert_eq!(state(stale_model.sha256).await, "in_development", "{what}");
+        assert_eq!(evidences(stale_model.sha256).await, 0, "{what}");
+    }
+    // Control of the same scene: the report that vouches for both promotes it.
+    let (success, text) = apply(manifest_on_disk(&stale_asked, &stale_listed, |_| {})).await;
+    assert!(
+        success && text.contains(&format!("promovida {stale} {entry}")),
+        "{text}"
+    );
+
+    // --- The report is looked up 3 levels up at most and never above a folder with `.git`.
+    let deep = unique("apply-deep");
+    let deep_model = compile(&model_json(&deep, "deep"));
+    models::publish(&scene.console, &deep_model)
+        .await
+        .expect("publish");
+    let deep_asked = [(deep.as_str(), deep_model.sha256, entry)];
+    let deep_listed = [(deep.as_str(), entry)];
+    let copy_to = |from: &str, below: &str, git: bool| -> String {
+        let root = std::path::Path::new(from)
+            .parent()
+            .expect("models")
+            .parent()
+            .expect("root");
+        let folder = root.join("models").join(below);
+        std::fs::create_dir_all(&folder).expect("dir");
+        if git {
+            std::fs::create_dir_all(root.join("models/.git")).expect("dir");
+        }
+        let target = folder.join("maturity.json");
+        std::fs::copy(from, &target).expect("copy");
+        target.to_str().expect("path").to_owned()
+    };
+    for (what, below, git, found) in [
+        (
+            "quatro niveis acima: nao achado",
+            "sub/deeper",
+            false,
+            false,
+        ),
+        (
+            "acima de uma pasta com .git: nao achado",
+            "sub",
+            true,
+            false,
+        ),
+        // Last: it promotes the entry, so the refusals above ran on an `in_development` one.
+        ("tres niveis acima: achado", "sub", false, true),
+    ] {
+        let origin = manifest_on_disk(&deep_asked, &deep_listed, |_| {});
+        let file = copy_to(&origin, below, git);
+        let (success, text) = apply(file).await;
+        assert_eq!(success, found, "{what}: {text}");
+        assert_eq!(
+            text.contains(&format!("sem_evidencia {deep} {entry}")),
+            !found,
+            "{what}: {text}"
+        );
+        if !found {
+            assert_eq!(state(deep_model.sha256).await, "in_development", "{what}");
+        }
+    }
+    assert_eq!(state(deep_model.sha256).await, "validated_simulator");
 
     // --- Fail closed: without the report nothing is applied; a hostile manifest is rejected whole.
     let fresh = unique("apply-f");

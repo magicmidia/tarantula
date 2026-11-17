@@ -138,4 +138,4 @@ Faça o ensaio com um pacote real **antes** de precisar dele, e cronometre: o te
 - **Verificador em memória**: um caminho por linha (proporcional ao número de linhas); com centenas de milhões de recibos pede fusão por fluxo ordenado (provisório, a reestimar com a carga).
 - `manifest.json` cresce com o número de arquivos (cerca de 250 bytes cada; teto de leitura provisório).
 - Windows: a ACL do pacote e do diretório restaurado não é verificada.
-- O estado e a liberação da cerca têm API e CLI (07-T16), **ainda sem tela WEB**; criar e restaurar o pacote não têm (exigem o host). `doctor` e `config check` ainda não mostram um banco `held` como `degraded`.
+- O estado e a liberação da cerca têm API e CLI (07-T16) e a tela WEB Configurações > Manutenção (07-T17); criar e restaurar o pacote não têm (exigem o host). `doctor` e `config check` ainda não mostram um banco `held` como `degraded`.
