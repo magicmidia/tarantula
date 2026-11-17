@@ -429,7 +429,11 @@ impl StorageGuard {
     /// limiar de retomada; `ok`: acima dele. Volume nunca medido conta como 0 livre (falha fechada).
     pub fn report(&self) -> StorageReport {
         let inner = self.lock();
-        let free = inner.last.map_or(0, |space| space.available_bytes);
+        // A volume that cannot be measured has no known free space: 0, never the last value it had (fail closed).
+        let free = match inner.cause {
+            Some(PauseCause::MeasureFailed) => 0,
+            _ => inner.last.map_or(0, |space| space.available_bytes),
+        };
         let paused = inner.state == StorageState::Paused;
         let low = inner
             .thresholds
@@ -1011,8 +1015,11 @@ mod tests {
         // Volume que nao se mede: falha fechada, pausado.
         meter.fail();
         guard.evaluate();
-        assert_eq!(guard.report().level, "full");
-        assert!(guard.report().collection_paused);
+        let blind = guard.report();
+        assert_eq!(
+            (blind.level, blind.free_mib, blind.collection_paused),
+            ("full", 0, true)
+        );
     }
 
     #[test]

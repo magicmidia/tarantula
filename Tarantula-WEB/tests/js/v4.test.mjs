@@ -19,6 +19,13 @@ test('o segredo enviado leva só os membros do tipo que foram preenchidos', () =
   assert.equal(secretPayload('https_token', { token: ' t ' }).token, ' t ');
 });
 
+test('a senha de elevação em branco não entra no envio e a dica da rotação diz que o valor atual fica', () => {
+  assert.deepEqual(secretPayload('ssh_password', { password: 'p', enable_secret: '' }), { password: 'p' });
+  assert.deepEqual(secretPayload('ssh_password', { password: 'p', enable_secret: 'en' }), { password: 'p', enable_secret: 'en' });
+  const enable = CREDENTIAL_TYPES.ssh_password.secret.find((field) => field.key === 'enable_secret');
+  assert.match(enable.rotateHint, /mantém/);
+});
+
 test('membros obrigatórios em branco são apontados; SNMP v3 aceita sem senhas mas não privacidade sozinha', () => {
   assert.deepEqual(missingSecret('ssh_password', {}), ['Senha']);
   assert.deepEqual(missingSecret('ssh_key', { passphrase: 'x' }), ['Chave privada']);

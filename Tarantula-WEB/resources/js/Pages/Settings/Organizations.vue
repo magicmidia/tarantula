@@ -2,14 +2,16 @@
 import { Link } from '@inertiajs/vue3';
 import OrganizationsPanel from '../../Components/OrganizationsPanel.vue';
 import PasswordCheckPanel from '../../Components/PasswordCheckPanel.vue';
+import SecondFactorPolicyPanel from '../../Components/SecondFactorPolicyPanel.vue';
 import SettingsLayout from '../../Components/SettingsLayout.vue';
 
 type User = { id: string; username: string; display_name: string; is_global_administrator: boolean };
 type Organization = { id: string; name: string; status: 'active' | 'suspended'; revision: number };
 type Check = { state: 'ready' | 'forbidden' | 'unavailable'; enabled?: boolean; revision?: number };
+type Policy = { state: 'ready' | 'forbidden' | 'blocked' | 'unavailable'; required?: boolean; revision?: number; members_without_factor?: number | null };
 defineProps<{
   user: User | null; organizations: Organization[]; nextCursor?: string | null; serverState: 'ready' | 'unavailable'; success?: string | null;
-  passwordChecks: Record<string, Check>; restricted: boolean;
+  passwordChecks: Record<string, Check>; secondFactorPolicies: Record<string, Policy>; restricted: boolean;
 }>();
 </script>
 
@@ -24,5 +26,6 @@ defineProps<{
     <OrganizationsPanel v-else :user="user" :organizations="organizations" :next-cursor="nextCursor" :server-state="serverState" :success="success" base-path="/settings/organizations" />
     <p v-if="restricted && success" class="notice" data-tone="ok" role="status">{{ success }}</p>
     <PasswordCheckPanel :organizations="organizations" :checks="passwordChecks" :server-state="serverState" />
+    <SecondFactorPolicyPanel v-if="!restricted" :organizations="organizations" :policies="secondFactorPolicies" :server-state="serverState" />
   </SettingsLayout>
 </template>

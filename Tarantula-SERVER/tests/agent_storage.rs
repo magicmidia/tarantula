@@ -206,6 +206,18 @@ async fn a_report_outside_the_vocabulary_or_from_the_wrong_session_or_for_a_susp
             "{bad:?}"
         );
     }
+    // Each refused state is counted like a refused log batch (the valid one was not): the loss shows on the log screen.
+    let mut tx = env.owner().await;
+    let refused: i64 = sqlx::query_scalar(
+        "SELECT rejected_batches FROM tarantula.agent_log_state WHERE organization_id=$1 AND agent_instance_id=$2",
+    )
+    .bind(&org)
+    .bind(&agent)
+    .fetch_one(&mut *tx)
+    .await
+    .expect("counter");
+    tx.commit().await.expect("commit counter");
+    assert_eq!(refused, 5);
     // The table repeats the rule for anything that reaches it another way (the owner included).
     let mut tx = env.owner().await;
     let error = sqlx::query("INSERT INTO tarantula.agent_storage_state(organization_id,agent_instance_id,level,free_mib,collection_paused) VALUES ($1,$2,'critical',1,false) ON CONFLICT (organization_id,agent_instance_id) DO UPDATE SET level='critical'")

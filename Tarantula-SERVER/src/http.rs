@@ -318,6 +318,7 @@ pub fn router(state: AppState) -> Router {
         .nest("/api/v1", crate::recovery_material::routes())
         .nest("/api/v1", crate::restore_hold_api::routes())
         .nest("/api/v1", crate::retention::routes())
+        .nest("/api/v1", crate::second_factor_policy::routes())
         .nest("/api/v1", crate::git_export::routes())
         .nest("/api/v1", crate::roles::routes())
         .nest("/api/v1", crate::change_windows::routes())
@@ -558,6 +559,17 @@ impl Problem {
             "Second factor required",
             "This operation needs the second factor, which is off for this account. Turn it on in the profile first.",
             "mfa_required",
+        )
+    }
+
+    /// 07-T21: an organization of the account requires the second factor (`403`): it cannot be turned off while the account is a
+    /// member of one, and a member whose factor is off is blocked in that organization until it is back on.
+    pub(crate) fn organization_second_factor_required() -> Self {
+        Self::new(
+            StatusCode::FORBIDDEN,
+            "Second factor required by the organization",
+            "An organization of this account requires the second factor: it cannot be turned off, and while it is off this organization is blocked. Turn it on in the profile.",
+            "organization_second_factor_required",
         )
     }
 

@@ -105,11 +105,15 @@ pub async fn record_storage(
     organization_id: &str,
     status: &tarantula_contracts::agent_session::StorageStatus,
 ) -> Ingest {
-    if let Err(code) = check_storage(&status.level, status.free_mib) {
-        return Ingest::Rejected(code);
-    }
-    let Ok(free_mib) = i64::try_from(status.free_mib) else {
-        return Ingest::Rejected("storage_free_mib");
+    let checked = check_storage(&status.level, status.free_mib)
+        .and_then(|()| i64::try_from(status.free_mib).map_err(|_| "storage_free_mib"));
+    // A refused state is counted like a refused log batch (the screen of the logs shows the loss); nothing else is kept.
+    let free_mib = match checked {
+        Ok(free_mib) => free_mib,
+        Err(code) => {
+            count_rejected(database, session, organization_id).await;
+            return Ingest::Rejected(code);
+        }
     };
     let Ok(mut transaction) = dispatch::begin(database, session, organization_id).await else {
         return Ingest::Unavailable;

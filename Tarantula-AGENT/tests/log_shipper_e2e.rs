@@ -661,6 +661,8 @@ async fn the_storage_state_of_the_volume_reaches_the_server_in_the_sync_session(
     // The monitor's cycle: it measures and, with room, recreates the reserve so the pause can end.
     meter.set_available(50 * MIB);
     guard.maintain().await;
+    // The frame of the state obeys the 21 s gate of the log batch: wait it out (the real clock decides it).
+    tokio::time::sleep(std::time::Duration::from_secs(22)).await;
     agent.sync(&world).await;
     assert_eq!(state(&world).await, Some(("ok".to_owned(), 50, false)));
 

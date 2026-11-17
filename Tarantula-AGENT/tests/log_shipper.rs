@@ -13,7 +13,7 @@ use std::sync::Arc;
 use tarantula_agent::{
     collector::telnet::{TelnetConfig, TelnetTransport, TransportPolicy},
     log::{Field, Level, Logger},
-    log_shipper::{LogHub, append, commit_shipped, flush, prepare, ship},
+    log_shipper::{LogHub, append, commit_shipped, flush, prepare, ship_at},
     spool::{OrganizationId, OrganizationStore},
     storage_guard::{MIB, ManualSpaceMeter, StorageGuard, StoragePolicy},
 };
@@ -550,7 +550,7 @@ async fn the_session_ships_the_storage_state_even_with_no_log_and_without_a_guar
     let bare = store(dir.path(), "org-bare").await;
     let (sender, mut frames) = tokio::sync::mpsc::channel::<AgentFrame>(4);
 
-    ship(&sender, &guarded).await;
+    ship_at(&sender, &guarded, T0).await;
     let Some(agent_frame::Body::LogBatch(batch)) =
         tokio::time::timeout(std::time::Duration::from_secs(5), frames.recv())
             .await
@@ -578,7 +578,8 @@ async fn the_session_ships_the_storage_state_even_with_no_log_and_without_a_guar
     // The volume fills: the next frame says `full` and paused, and the SERVER accepts the vocabulary.
     meter.set_available(9 * MIB);
     guard.evaluate();
-    ship(&sender, &guarded).await;
+    // Past the 21 s gate of the first frame.
+    ship_at(&sender, &guarded, T0 + 21_000).await;
     let Some(agent_frame::Body::LogBatch(batch)) =
         tokio::time::timeout(std::time::Duration::from_secs(5), frames.recv())
             .await
@@ -600,6 +601,46 @@ async fn the_session_ships_the_storage_state_even_with_no_log_and_without_a_guar
     assert_eq!(check_storage(&storage.level, storage.free_mib), Ok(()));
 
     // Controle positivo/negativo: no guard and nothing to log is no frame at all.
-    ship(&sender, &bare).await;
+    ship_at(&sender, &bare, T0 + 60_000).await;
     assert!(frames.try_recv().is_err());
+}
+
+/// FIM-B: a flow held for a terminal repeats the shipping call every `sync_interval`. The frame that only carries the
+/// storage state obeys the same 21 s gate as a log batch: N repetitions make at most ceil(time / 21 s) frames.
+#[tokio::test]
+async fn a_held_flow_repeating_the_call_makes_at_most_one_state_frame_per_interval() {
+    let dir = tempfile::tempdir().unwrap();
+    let guard = Arc::new(StorageGuard::new(
+        StoragePolicy {
+            min_free_bytes: 4 * MIB,
+            critical_reserve_bytes: MIB,
+            ..StoragePolicy::default()
+        },
+        Arc::new(ManualSpaceMeter::new(100 * MIB, 50 * MIB)),
+        dir.path(),
+        &dir.path().join("storage-reserve.bin"),
+        Logger::memory().0,
+    ));
+    let guarded = OrganizationStore::open(
+        dir.path(),
+        OrganizationId::new("org-held").unwrap(),
+        Zeroizing::new([7; 32]),
+    )
+    .await
+    .unwrap()
+    .with_storage_guard(guard);
+    let (sender, mut frames) = tokio::sync::mpsc::channel::<AgentFrame>(256);
+    // One repetition per second for 100 s (one per `sync_interval` of 1 s, as the held flow does).
+    for second in 0..100_i64 {
+        ship_at(&sender, &guarded, T0 + second * 1_000).await;
+    }
+    let mut sent = 0;
+    while frames.try_recv().is_ok() {
+        sent += 1;
+    }
+    // Controle positivo: it does send (at 0, 21, 42, 63 and 84 s); the ceiling is ceil(100 / 21) = 5.
+    assert_eq!(sent, 5);
+    // A clock that went back never silences the state.
+    ship_at(&sender, &guarded, T0 - 500_000).await;
+    assert!(frames.try_recv().is_ok());
 }
