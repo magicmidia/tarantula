@@ -36,7 +36,8 @@ case "$1" in
             echo "  migre com a credencial do dono em ARQUIVO (README.Debian: TARANTULA_MIGRATION_DATABASE_URL_FILE), nunca a URL na linha de comando; systemctl start tarantula-server." >&2
         else
             echo "tarantula-server: instalado. O serviço NÃO foi habilitado nem iniciado: edite /etc/tarantula-server/server.env," >&2
-            echo "  crie os segredos em /etc/tarantula-server/secrets e siga /usr/share/doc/tarantula-server/README.Debian." >&2
+            echo "  crie os segredos em /etc/tarantula-server/secrets e siga /usr/share/doc/tarantula-server/README.Debian" >&2
+            echo "  ou deixe o assistente guiar: sudo tarantula setup --help (comando de operação em /usr/sbin/tarantula)." >&2
         fi
         ;;
     abort-upgrade | abort-remove | abort-deconfigure) ;;

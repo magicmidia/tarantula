@@ -142,7 +142,7 @@ Rodar as ferramentas de um worktree sobre o ambiente de outro checkout: `TARANTU
 
 ## Limites
 
-- **Dados de teste e HTTP puro em loopback.** Nada aqui prova produção, TLS, proxy, desempenho, escala nem Windows Server/Ubuntu.
+- **Dados de teste e HTTP puro em loopback.** Nada aqui prova produção, TLS, proxy, desempenho, escala nem Windows Server/Ubuntu. Este ambiente (`dev_up.py`) é **só de desenvolvimento no Windows**: para operar um **servidor Ubuntu** (comando `tarantula status|start|stop|health|doctor`, assistente `tarantula setup`, guia do zero) veja [docs/operacao/ubuntu-26-04-servidor.md](../operacao/ubuntu-26-04-servidor.md) e [docs/operacao/comando-tarantula.md](../operacao/comando-tarantula.md); os scripts ficam em `packaging/ops/` e seus testes (`packaging/ops/tests/run.sh`) rodam só em contêiner Linux descartável.
 - **Terminal remoto**: ver a seção própria abaixo. Sem `full` (AGENT), a tela do terminal abre sem sessão real.
 - **Só `up`/`lab` não têm canal de AGENTs** (sem coleta, descoberta, escrita em equipamento nem topologia); o `full` liga o canal e o AGENT, com os limites da seção `full`.
 - Binários em perfil `dev` (sem otimização): login e hash Argon2id são mais lentos que em produção. `php -S` atende uma requisição por vez.

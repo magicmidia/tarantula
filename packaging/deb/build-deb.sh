@@ -35,6 +35,13 @@ t=$work/server
 install -D -m 0755 /bins/tarantula-server "$t/usr/bin/tarantula-server"
 install -D -m 0755 /bins/tarantula "$t/usr/bin/tarantula"
 install -D -m 0755 /packaging/common/entrypoint.sh "$t/usr/lib/tarantula-server/entrypoint.sh"
+# Comando de operação `tarantula` (status/start/stop/health/doctor/config/setup...). Em /usr/sbin de propósito: /usr/bin/tarantula é o CLIENTE da
+# API (repassa-se a ele o que o comando de operação não reconhece). A lista de variáveis (config check) vem de docs/operacao/variaveis.json
+# (tools/package_deb.py a copia para packaging/ops; ausente = a validação de nomes é pulada com aviso).
+install -D -m 0755 /packaging/ops/tarantula "$t/usr/sbin/tarantula"
+install -D -m 0755 /packaging/ops/tarantula-setup "$t/usr/sbin/tarantula-setup"
+install -D -m 0644 /packaging/ops/ops-lib.sh "$t/usr/lib/tarantula-server/ops-lib.sh"
+if [ -f /packaging/ops/variaveis.json ]; then install -D -m 0644 /packaging/ops/variaveis.json "$t/usr/share/tarantula-server/variaveis.json"; fi
 install -D -m 0644 "$src/server/tarantula-server.service" "$t/usr/lib/systemd/system/tarantula-server.service"
 install -D -m 0644 "$src/server/server.env" "$t/etc/tarantula-server/server.env"
 install -D -m 0644 "$src/server/README.Debian" "$t/usr/share/doc/tarantula-server/README.Debian"
@@ -43,6 +50,7 @@ finish tarantula-server "$t" server
 # --- tarantula-agent ------------------------------------------------------------------------------------
 t=$work/agent
 install -D -m 0755 /bins/tarantula-agent "$t/usr/bin/tarantula-agent"
+install -D -m 0755 /packaging/ops/tarantula-agentctl "$t/usr/sbin/tarantula-agentctl"
 install -D -m 0644 "$src/agent/tarantula-agent.service" "$t/usr/lib/systemd/system/tarantula-agent.service"
 install -D -m 0644 "$src/agent/agent.toml" "$t/etc/tarantula-agent/agent.toml"
 install -D -m 0644 "$src/agent/README.Debian" "$t/usr/share/doc/tarantula-agent/README.Debian"

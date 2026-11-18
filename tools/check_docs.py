@@ -49,6 +49,9 @@ CONHECIDOS = {
     "cd", "export", "psql", "pg_dump", "pg_restore", "sha256sum", "python", "python3", "systemd-run", "systemd-creds",
     "id", "df", "date", "timedatectl", "chronyc", "ss", "curl", "Get-Content", "Get-FileHash", "Get-Service",
     "Get-Date", "cargo", "Out-File", "Set-Location", "New-Item", "icacls", "wsl", "set",
+    # guia do servidor Ubuntu (ubuntu-26-04-servidor.md): ferramentas do sistema que o operador usa
+    "ufw", "nats-server", "rm", "mv", "grep", "tail", "sed", "pg_isready", "apt-cache", "apt-mark", "runuser", "getent",
+    "dpkg-deb", "nano", "hostnamectl", "free", "ip", "ssh", "sort", "userdel", "groupdel", "systemd-analyze", "du",
 }
 INSTALADOS = {  # caminho de instalação -> verificação equivalente
     "/usr/bin/tarantula-server": "tarantula-server",
@@ -58,9 +61,11 @@ INSTALADOS = {  # caminho de instalação -> verificação equivalente
 }
 ENTRYPOINT = "/usr/lib/tarantula-server/entrypoint.sh"
 EXECUTAVEIS_PROPRIOS = {"tarantula", "tarantula-server", "tarantula-agent"}
-SCRIPTS_RELATIVOS = {  # `sh gen-secrets.sh` dentro de packaging/oci/compose
+SCRIPTS_RELATIVOS = {  # `sh gen-secrets.sh` dentro de packaging/oci/compose; os scripts de operação instalados pelo pacote
     "gen-secrets.sh": "packaging/oci/compose/gen-secrets.sh",
     "./gen-secrets.sh": "packaging/oci/compose/gen-secrets.sh",
+    "tarantula-setup": "packaging/ops/tarantula-setup",
+    "tarantula-agentctl": "packaging/ops/tarantula-agentctl",
 }
 # Módulos cujas strings literais definem os subcomandos/opções de cada `tarantula-server <topo>`.
 SERVER_FONTES = {
@@ -214,6 +219,12 @@ class Fontes:
     def cli_textos(self):
         return "\n".join(self.txt(f"Tarantula-SERVER/crates/cli/src/{n}.rs")
                          for n in ("table", "tree", "dispatch", "args", "local", "app"))
+
+    def ops(self):
+        """Vocabulário do comando de operação (`packaging/ops/tarantula`): as listas OPS_* declaradas no próprio script."""
+        txt = self.txt("packaging/ops/tarantula")
+        return {n: set(((re.search(rf'^{n}="([^"]*)"', txt, re.M) or [None, ""])[1]).split())
+                for n in ("OPS_VERBS", "OPS_COMPONENTS", "OPS_COMPONENT_VERBS", "OPS_CONFIG_VERBS", "OPS_MAINTENANCE_VERBS")}
 
     def agent_palavras(self):
         if self._agent is None:
@@ -453,6 +464,33 @@ def _agent(args, fontes, viol):
             viol(f"opção inexistente em tarantula-agent: {a}")
 
 
+def _ops(palavras, opcoes, fontes, viol):
+    """`tarantula status|start|...|setup` do pacote tarantula-server (/usr/sbin): vocabulário e opções vêm do próprio script. True se é dele."""
+    o = fontes.ops()
+    p0, p1 = palavras[0], (palavras[1] if len(palavras) > 1 else None)
+    if p0 in o["OPS_COMPONENTS"]:
+        ok = p1 is None or p1 in o["OPS_COMPONENT_VERBS"]
+    elif p0 in o["OPS_VERBS"]:
+        if p0 == "config":
+            ok = p1 is None or p1 in o["OPS_CONFIG_VERBS"]
+        elif p0 == "maintenance":
+            ok = p1 is None or p1 in o["OPS_MAINTENANCE_VERBS"]
+        elif p0 in o["OPS_COMPONENT_VERBS"]:
+            ok = p1 is None or p1 in o["OPS_COMPONENTS"] | {"all"}
+        else:
+            ok = True
+    else:
+        return False
+    if not ok:
+        viol(f"comando inexistente no comando de operação: tarantula {' '.join(palavras)}")
+        return True
+    texto = fontes.txt("packaging/ops/tarantula") + (fontes.txt("packaging/ops/tarantula-setup") if p0 == "setup" else "")
+    for a in opcoes:
+        if a.startswith("--") and a.split("=")[0] not in texto:
+            viol(f"opção inexistente no comando de operação: tarantula {p0} ... {a}")
+    return True
+
+
 def _cli(args, fontes, viol):
     folhas, grupos = fontes.cli()
     aceitas = CLI_GLOBAIS_VALOR | CLI_GLOBAIS_BOOL | {"--" + x for x in fontes.cli_longs()}
@@ -474,8 +512,8 @@ def _cli(args, fontes, viol):
     # o maior prefixo que é um comando completo, ou o texto inteiro é um grupo
     folha = next((c for c in (" ".join(palavras[:k]) for k in range(len(palavras), 0, -1)) if c in folhas), None)
     if folha is None:
-        if " ".join(palavras) not in grupos:
-            viol(f"comando inexistente na CLI: tarantula {' '.join(palavras)}")
+        if " ".join(palavras) not in grupos and not _ops(palavras, args[i:], fontes, viol):
+            viol(f"comando inexistente na CLI: tarantula {' '.join(palavras)} (nem no comando de operação)")
         return
     validas = aceitas | {"--" + q for q in fontes.cli_consultas(folha)}
     for a in args[i:]:

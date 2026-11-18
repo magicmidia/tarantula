@@ -8,6 +8,8 @@ Manual de instalação, operação, backup, runbooks e referência do Tarântula
 
 | Documento | Para quê |
 |---|---|
+| [ubuntu-26-04-servidor.md](ubuntu-26-04-servidor.md) | **comece aqui para um servidor Ubuntu 26.04 LTS** (o padrão): do zero ao ar, ponta a ponta: dimensionamento sem promessa, rede e firewall, usuários e permissões, NTP, PostgreSQL 18, NATS JetStream, SERVER/WEB/AGENT, proxy TLS, primeiro administrador, backup, upgrade, `purge`, hardening, logs e troubleshooting por sintoma |
+| [comando-tarantula.md](comando-tarantula.md) | referência do comando de operação `tarantula` (`status`, `start`, `stop`, `restart`, `logs`, `health`, `doctor`, `config`, `upgrade-check`, `maintenance`, `bootstrap`), do assistente `tarantula setup` e do `tarantula-agentctl`, com códigos de saída |
 | [instalacao.md](instalacao.md) | `.deb` (Ubuntu 24.04 e 26.04), imagem OCI, Windows (o que existe e o que não), primeira subida (`migrate`, `bootstrap`, TOTP, lista de senhas assinada), primeiro administrador, inscrição de AGENT, PKI |
 | [operacao.md](operacao.md) | systemd, variáveis de ambiente, logs, `/metrics`, diagnóstico do AGENT, modo manutenção, upgrade, SemVer, terminal remoto, busca global |
 | [escala.md](escala.md) | limites de escala configuráveis do SERVER (pool do PostgreSQL, espera por conexão, taxa e conexões de inscrição de AGENT): variáveis, faixas, o que continua fixo (07-T8b) |
@@ -45,6 +47,7 @@ O verificador **não** executa os comandos: ele prova que o executável, o subco
 ## Estado do produto, em uma frase por área
 
 - **SERVER e AGENT**: funcionais nas fatias descritas em `docs/STATUS-IMPLEMENTACAO.md`; empacotados em `.deb` e imagem, provados em contêiner.
+- **Operação do host Ubuntu**: o pacote `tarantula-server` instala o comando `tarantula` (status, start/stop, health, doctor, config, `setup`) e o `tarantula-agent` o `tarantula-agentctl`; provados em contêiner Ubuntu 26.04 com systemd real e **binários de mentira**, não em máquina nativa nem com o SERVER real ([comando-tarantula.md](comando-tarantula.md)).
 - **WEB**: Laravel/Inertia/Vue, adaptador do SERVER (autoridade única); `.deb` só no Ubuntu 26.04, imagem OCI nos demais.
 - **Windows**: AGENT em primeiro plano, **sem serviço nem `.msi`** (EULA do WiX pendente, DEC-133).
 - **Terminal remoto pela WEB**: **somente leitura** na v1 (DEC-137); WebSocket compilado e provado no arame (SERVER real + AGENT falso) e no navegador (SERVER falso), **nunca ligados juntos** com SERVER, AGENT e navegador reais; exige a URL pública da instância configurada e o proxy do WebSocket ([operacao.md](operacao.md#terminal-remoto)).

@@ -34,6 +34,8 @@ def build(version: str, touch_server_env: bool = False) -> Path:
     ctx = WORK / "ctx-deb"
     C.clean(ctx)
     C.copy_packaging(ctx)
+    # `tarantula config check` valida os nomes contra a lista de variáveis da documentação (única fonte): vai junto, com LF.
+    C.lf_copy(C.ROOT / "docs/operacao/variaveis.json", ctx / "packaging/ops/variaveis.json")
     if touch_server_env:
         env = ctx / "packaging/deb/server/server.env"
         env.write_text(env.read_text(encoding="utf-8") + "# padrão novo desta versão do pacote\n", encoding="utf-8")
