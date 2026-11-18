@@ -5,11 +5,13 @@ Section: admin
 Priority: optional
 Maintainer: Tarantula <packaging@tarantula.invalid>
 Depends: libc6 (>= 2.36), libgcc-s1
-Recommends: git
-Suggests: postgresql, nats-server
+Recommends: git, openssl
+Suggests: postgresql, nats-server, ufw
 Description: Tarantula SERVER (sem assinatura; nao distribuir)
  Servico central do Tarantula (API REST em loopback, canal gRPC/mTLS dos
- agentes, migracoes embutidas) e a CLI/TUI `tarantula`.
+ agentes, migracoes embutidas), a CLI/TUI `tarantula` (/usr/bin) e o comando
+ de operacao `tarantula` (/usr/sbin: status, start, stop, health, doctor,
+ config, maintenance e o assistente `tarantula setup`).
  .
  Artefato SEM ASSINATURA e nao destinado a distribuicao (DEC-133).
  O pacote nao inicia o servico nem aplica migracoes: veja README.Debian.

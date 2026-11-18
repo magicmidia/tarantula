@@ -1,0 +1,1199 @@
+#!/bin/bash
+# tarantula: comando único de OPERAÇÃO do host do Tarântula (serviços, saúde, diagnóstico, configuração, manutenção e instalação guiada).
+# Ubuntu Server 26.04 LTS é o padrão; 24.04 funciona com ressalvas (a WEB por .deb não instala lá). Instalado em /usr/sbin/tarantula pelo
+# pacote tarantula-server; o cliente da API continua em /usr/bin/tarantula (verbos não reconhecidos aqui vão para ele).
+#
+# Códigos de saída: 0 ok | 1 aviso (funciona, degradado) | 2 falha | 64 uso incorreto | 69 ferramenta ausente | 77 precisa de root |
+#                   78 pré-requisito não atendido | 130 cancelado. `tarantula <comando> --help` descreve cada comando.
+# Regras: segredo nunca em argv, log ou eco; `--dry-run` em tudo que muda estado; nunca reinicia o php-fpm do Ubuntu (só o pool próprio).
+# shellcheck disable=SC2015,SC2034 # SC2015: `A && B || C` onde B (rpt_ok) não falha; SC2034: OPS_* e C_LABEL são lidos por tools/check_docs.py
+set -eu
+set -o pipefail
+export LC_ALL=C.UTF-8
+umask 077
+
+here=$(dirname "$(readlink -f "$0")")
+lib=""
+for d in "$here" /usr/lib/tarantula-server; do
+    if [ -r "$d/ops-lib.sh" ]; then
+        lib=$d/ops-lib.sh
+        break
+    fi
+done
+[ -n "$lib" ] || {
+    echo "erro: ops-lib.sh não encontrado (pacote tarantula-server incompleto?)" >&2
+    exit 69
+}
+# shellcheck source=ops-lib.sh
+. "$lib"
+
+# Vocabulário (lido por tools/check_docs.py para validar a documentação).
+OPS_VERBS="status start stop restart reload enable disable logs health doctor version config upgrade-check maintenance bootstrap setup help cli"
+OPS_COMPONENTS="postgres nats server web agent"
+OPS_COMPONENT_VERBS="status start stop restart reload enable disable logs"
+OPS_CONFIG_VERBS="show check"
+OPS_MAINTENANCE_VERBS="on off status get set"
+
+SERVER_ENV=$R/etc/tarantula-server/server.env
+SECRETS=$R/etc/tarantula-server/secrets
+WEB_ENV=$R/etc/tarantula-web/web.env
+AGENT_TOML=$R/etc/tarantula-agent/agent.toml
+STATE_SERVER=$R/var/lib/tarantula-server
+UNIT_SERVER=$R/usr/lib/systemd/system/tarantula-server.service
+ENTRYPOINT=$R/usr/lib/tarantula-server/entrypoint.sh
+SERVER_BIN=$R/usr/bin/tarantula-server
+CLI_BIN=$R/usr/bin/tarantula
+AGENT_BIN=$R/usr/bin/tarantula-agent
+NGINX_SITE=$R/etc/nginx/sites-available/tarantula-web
+NGINX_TLS_SITE=$R/etc/nginx/sites-available/tarantula-tls
+VARIAVEIS=$R/usr/share/tarantula-server/variaveis.json
+[ -r "$VARIAVEIS" ] || VARIAVEIS=$here/variaveis.json
+
+# Opções comuns (preenchidas por parse_flags).
+JSON=0 DRYRUN=0 YES=0 TIMEOUT=60 NOWAIT=0 FOLLOW=0 LINES_N=50 SINCE="" ACCESS=0 CONSOLE=0 NOW=0 CONFIRM_PG=0
+POS=()
+
+parse_flags() {
+    POS=()
+    while [ $# -gt 0 ]; do
+        case $1 in
+            --json) JSON=1 ;;
+            --dry-run) DRYRUN=1 ;;
+            --yes | -y) YES=1 ;;
+            --no-wait) NOWAIT=1 ;;
+            --now) NOW=1 ;;
+            --confirm-postgres) CONFIRM_PG=1 ;;
+            --console) CONSOLE=1 ;;
+            --access) ACCESS=1 ;;
+            -f | --follow) FOLLOW=1 ;;
+            --timeout)
+                [ $# -ge 2 ] || die "$EX_USAGE" "--timeout exige um número de segundos"
+                TIMEOUT=$2
+                shift
+                ;;
+            -n | --lines)
+                [ $# -ge 2 ] || die "$EX_USAGE" "$1 exige um número"
+                LINES_N=$2
+                shift
+                ;;
+            --since)
+                [ $# -ge 2 ] || die "$EX_USAGE" "--since exige um instante (ex.: '1 hour ago')"
+                SINCE=$2
+                shift
+                ;;
+            -h | --help) POS+=("--help") ;;
+            --) shift; POS+=("$@"); break ;;
+            -*) die "$EX_USAGE" "opção desconhecida: $1 (veja --help)" ;;
+            *) POS+=("$1") ;;
+        esac
+        shift
+    done
+    case $TIMEOUT in '' | *[!0-9]*) die "$EX_USAGE" "--timeout precisa ser um inteiro" ;; esac
+    case $LINES_N in '' | *[!0-9]*) die "$EX_USAGE" "-n precisa ser um inteiro" ;; esac
+    [ "$LINES_N" -ge 1 ] && [ "$LINES_N" -le 100000 ] || die "$EX_USAGE" "-n fora de 1..100000"
+    if [ -n "$SINCE" ]; then
+        case $SINCE in *[!0-9A-Za-z\ :.+-]* | -*) die "$EX_USAGE" "--since com caracteres inválidos" ;; esac
+    fi
+}
+
+wants_help() { [ "${#POS[@]}" -gt 0 ] && [ "${POS[0]}" = "--help" ]; }
+
+# run_mut <comando...>: executa (ou, com --dry-run, só mostra). O log e a tela só levam o comando, nunca segredo (não há segredo em argv).
+run_mut() {
+    if [ "$DRYRUN" -eq 1 ]; then
+        say "[dry-run] $*"
+        return 0
+    fi
+    "$@"
+}
+
+# pg_guard <ação>: parar, reiniciar ou desabilitar o PostgreSQL (que pode atender outros sistemas do host) exige a resposta num TERMINAL
+# ou a bandeira própria --confirm-postgres; --yes NÃO basta. Devolve 0 se pode seguir, 1 se o operador recusou.
+pg_guard() {
+    [ "$CONFIRM_PG" -eq 1 ] && return 0
+    [ "$DRYRUN" -eq 1 ] && return 0
+    [ -t 0 ] || die "$EX_USAGE" "$1 do PostgreSQL exige terminal ou --confirm-postgres (--yes não basta: ele pode atender outros sistemas)"
+    local ans
+    printf 'O PostgreSQL pode atender outros sistemas deste host. %s mesmo assim? [s/N] ' "$1" >&2
+    read -r ans || ans=""
+    case $ans in s | S | sim | SIM) return 0 ;; *) return 1 ;; esac
+}
+
+confirm() { # confirm <pergunta>
+    [ "$YES" -eq 1 ] && return 0
+    [ -t 0 ] || die "$EX_USAGE" "pergunta sem terminal ($1): repita com --yes se for intencional"
+    local ans
+    printf '%s [s/N] ' "$1" >&2
+    read -r ans || ans=""
+    case $ans in s | S | sim | SIM) return 0 ;; *) return 1 ;; esac
+}
+
+# ---------------------------------------------------------------------------------------------------------
+# Componentes
+# ---------------------------------------------------------------------------------------------------------
+C_NAME="" C_UNIT="" C_PKG="" C_LABEL=""
+
+comp_init() {
+    C_NAME=$1
+    case $1 in
+        postgres) C_UNIT=postgresql.service C_PKG=postgresql C_LABEL="PostgreSQL" ;;
+        nats)
+            C_PKG=nats-server C_LABEL="NATS JetStream"
+            if unit_loaded tarantula-nats.service; then C_UNIT=tarantula-nats.service; else C_UNIT=nats-server.service; fi
+            ;;
+        server) C_UNIT=tarantula-server.service C_PKG=tarantula-server C_LABEL="SERVER" ;;
+        web) C_UNIT=tarantula-web.service C_PKG=tarantula-web C_LABEL="WEB (pool PHP-FPM próprio)" ;;
+        agent) C_UNIT=tarantula-agent.service C_PKG=tarantula-agent C_LABEL="AGENT" ;;
+        *) return 1 ;;
+    esac
+    # Garantia: nenhuma unidade do php-fpm do Ubuntu entra aqui (o pool da WEB é a unidade própria).
+    case $C_UNIT in *php*) die "$EX_FAIL" "recusado: o php-fpm do sistema nunca é controlado por este comando" ;; esac
+}
+
+comp_installed() { unit_loaded "$C_UNIT"; }
+
+comp_version() {
+    local v=""
+    case $C_NAME in
+        postgres) have psql && v=$(psql --version 2>/dev/null | sed -n 's/^psql (PostgreSQL) \([0-9][^ ]*\).*/\1/p') ;;
+        nats) have nats-server && v=$(nats-server --version 2>/dev/null | awk '{print $NF}') ;;
+    esac
+    [ -n "$v" ] || v=$(dpkg-query -W -f='${Version}' "$C_PKG" 2>/dev/null || true)
+    printf '%s' "${v:--}"
+}
+
+# Sondas de prontidão: definem P_STATE (ok | aviso | falha | na) e P_DETAIL.
+P_STATE="" P_DETAIL=""
+
+server_bind() {
+    local b
+    b=$(env_get "$SERVER_ENV" TARANTULA_SERVER_BIND)
+    printf '%s' "${b:-127.0.0.1:8080}"
+}
+
+web_listen() {
+    local l=""
+    [ -r "$NGINX_SITE" ] && l=$(awk '$1 == "listen" { gsub(";", "", $2); print $2; exit }' "$NGINX_SITE")
+    printf '%s' "${l:-127.0.0.1:8081}"
+}
+
+nats_hostport() {
+    local u
+    u=$(env_get "$SERVER_ENV" TARANTULA_NATS_URL)
+    u=${u#*://}
+    u=${u%%/*}
+    printf '%s' "$u"
+}
+
+probe() { # probe <componente>
+    P_STATE=na P_DETAIL=""
+    case $1 in
+        server)
+            split_hostport "$(server_bind)"
+            if ! http_probe "$SPLIT_HOST" "$SPLIT_PORT" /healthz/ready; then
+                P_STATE=falha P_DETAIL="sem resposta em $SPLIT_HOST:$SPLIT_PORT"
+            elif [ "$HTTP_CODE" = 200 ]; then
+                if printf '%s' "$HTTP_BODY" | grep -Eq '"maintenance" *: *true'; then
+                    P_STATE=aviso P_DETAIL="pronto, em MODO MANUTENÇÃO (escrita bloqueada)"
+                elif printf '%s' "$HTTP_BODY" | grep -Eqi 'degraded|unavailable'; then
+                    P_STATE=aviso P_DETAIL="pronto com componente degradado (veja: tarantula doctor)"
+                else
+                    P_STATE=ok P_DETAIL="ready 200 em $SPLIT_HOST:$SPLIT_PORT"
+                fi
+            else
+                P_STATE=falha P_DETAIL="ready respondeu HTTP $HTTP_CODE"
+            fi
+            ;;
+        web)
+            split_hostport "$(web_listen)"
+            if ! http_probe "$SPLIT_HOST" "$SPLIT_PORT" /up; then
+                P_STATE=falha P_DETAIL="sem resposta em $SPLIT_HOST:$SPLIT_PORT (site do nginx habilitado? pool ativo?)"
+            elif [ "$HTTP_CODE" = 200 ]; then
+                P_STATE=ok P_DETAIL="/up 200 em $SPLIT_HOST:$SPLIT_PORT"
+            elif [ "$HTTP_CODE" = 500 ]; then
+                P_STATE=falha P_DETAIL="/up 500: APP_KEY vazia ou APP_URL sem https (DEC-104)"
+            else
+                P_STATE=falha P_DETAIL="/up respondeu HTTP $HTTP_CODE"
+            fi
+            ;;
+        nats)
+            local hp
+            hp=$(nats_hostport)
+            if [ -z "$hp" ]; then
+                P_STATE=na P_DETAIL="mensageria desligada por configuração (sem TARANTULA_NATS_URL)"
+            else
+                split_hostport "$hp"
+                if port_open "$SPLIT_HOST" "$SPLIT_PORT"; then P_STATE=ok P_DETAIL="aceita conexão em $hp"; else P_STATE=falha P_DETAIL="sem resposta em $hp"; fi
+            fi
+            ;;
+        postgres)
+            if have pg_isready; then
+                if pg_isready -q -h 127.0.0.1 -p 5432; then P_STATE=ok P_DETAIL="aceita conexão em 127.0.0.1:5432"; else P_STATE=falha P_DETAIL="pg_isready recusou 127.0.0.1:5432"; fi
+            elif port_open 127.0.0.1 5432; then
+                P_STATE=ok P_DETAIL="porta 5432 aberta"
+            else
+                P_STATE=falha P_DETAIL="porta 5432 fechada"
+            fi
+            ;;
+        agent) P_STATE=na P_DETAIL="sem endpoint local (veja: tarantula agent logs)" ;;
+    esac
+}
+
+# last_failure <unidade>: última linha de erro do journal (redigida e cortada).
+last_failure() {
+    have journalctl || return 0
+    journalctl -u "$1" -p err -n 1 --no-pager -q -o cat 2>/dev/null | redact | head -n1 | cut -c1-160 || true
+}
+
+# migrations_state: em dia | pendentes | falha | não verificado (só leitura; precisa de root e da credencial do dono).
+run_owner() {
+    env TARANTULA_SECRET_ENV=TARANTULA_MIGRATION_DATABASE_URL TARANTULA_MIGRATION_DATABASE_URL_FILE="$SECRETS/migration_database_url" "$ENTRYPOINT" "$@"
+}
+
+migrations_state() {
+    if ! is_root || [ ! -x "$SERVER_BIN" ] || [ ! -r "$SECRETS/migration_database_url" ]; then
+        printf 'não verificado (precisa de root e do arquivo migration_database_url)'
+        return
+    fi
+    local rc=0
+    run_owner "$SERVER_BIN" migrate status >/dev/null 2>&1 || rc=$?
+    case $rc in
+        0) printf 'em dia' ;;
+        3) printf 'PENDENTES (tarantula-server migrate plan; backup antes)' ;;
+        *) printf 'falha ao ler (código %s; veja: tarantula-server migrate status)' "$rc" ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------------------------------------
+# status
+# ---------------------------------------------------------------------------------------------------------
+usage_status() {
+    cat <<'EOF'
+Uso: tarantula status [postgres|nats|server|web|agent|all] [--json]
+     tarantula <componente> status [--json]
+
+Mostra, por componente: serviço systemd (ativo/habilitado), versão, prontidão (/healthz/ready do SERVER, /up da WEB, porta do NATS e do
+PostgreSQL), instante de início e a última falha do journal. Para o SERVER acrescenta migrações pendentes (SÓ LEITURA: nunca aplica;
+precisa de root) e espaço livre. Componentes não instalados são mostrados como tal e não contam como falha em `all`.
+
+Saída: 0 tudo ativo e pronto | 1 algum aviso (ex.: modo manutenção) | 2 algum componente parado/falho (ou o pedido não instalado)
+       64 uso incorreto.
+EOF
+}
+
+comp_list() { # comp_list <arg> -> COMPS (e ALL=1 quando "all")
+    ALL=0
+    COMPS=()
+    case ${1:-all} in
+        all) ALL=1 COMPS=(postgres nats server web agent) ;;
+        postgres | nats | server | web | agent) COMPS=("$1") ;;
+        *) die "$EX_USAGE" "componente desconhecido: $1 (use: postgres nats server web agent all)" ;;
+    esac
+}
+
+cmd_status() {
+    wants_help && { usage_status; return 0; }
+    comp_list "${POS[0]:-all}"
+    local worst=0 first=1 name
+    if [ "$JSON" -eq 1 ]; then
+        printf '{"schema":"tarantula.ops.status/v1","host":%s,"components":[' "$(jstr "$(hostname)")"
+    else
+        say "Tarântula - estado dos componentes ($(hostname), $(date -u +%Y-%m-%dT%H:%M:%SZ))"
+        printf '%-10s %-12s %-10s %-13s %-8s %s\n' COMPONENTE ATIVO HABILITADO VERSÃO PRONTO DETALHE
+    fi
+    for name in "${COMPS[@]}"; do
+        comp_init "$name"
+        local active enabled version since fail inst=1
+        comp_installed || inst=0
+        if [ "$inst" -eq 0 ]; then
+            if [ "$ALL" -eq 0 ]; then worst=2; fi
+            active="-" enabled="-" version="-" since="" fail="" P_STATE=na P_DETAIL="não instalado neste host"
+        else
+            active=$(systemctl is-active "$C_UNIT" 2>/dev/null || true)
+            enabled=$(systemctl is-enabled "$C_UNIT" 2>/dev/null || true)
+            version=$(comp_version)
+            since=$(systemctl show -p ActiveEnterTimestamp --value "$C_UNIT" 2>/dev/null || true)
+            if [ "$active" = active ]; then probe "$name"; else P_STATE=na P_DETAIL="serviço $active"; fi
+            fail=$(last_failure "$C_UNIT")
+            case $active in
+                active)
+                    case $P_STATE in
+                        falha) worst=2 ;;
+                        aviso) [ "$worst" -ge 1 ] || worst=1 ;;
+                    esac
+                    ;;
+                *) if [ "$name" = agent ] && [ "$ALL" -eq 1 ] && [ "$active" = inactive ]; then :; else worst=2; fi ;;
+            esac
+        fi
+        if [ "$JSON" -eq 1 ]; then
+            [ "$first" -eq 1 ] || printf ','
+            first=0
+            printf '{"component":%s,"unit":%s,"installed":%s,"active":%s,"enabled":%s,"version":%s,"ready":%s,"detail":%s,"since":%s,"last_failure":%s}' \
+                "$(jstr "$name")" "$(jstr "$C_UNIT")" "$([ "$inst" -eq 1 ] && echo true || echo false)" "$(jstr "$active")" "$(jstr "$enabled")" \
+                "$(jstr "$version")" "$(jstr "$P_STATE")" "$(jstr "$P_DETAIL")" "$(jstr "$since")" "$(jstr "${fail:-}")"
+        else
+            printf '%-10s %-12s %-10s %-13s %-8s %s\n' "$name" "$active" "$enabled" "$version" "$P_STATE" "$P_DETAIL"
+            [ -n "${fail:-}" ] && printf '           última falha no journal: %s\n' "$fail"
+            [ -n "$since" ] && [ "$active" = active ] && printf '           ativo desde: %s\n' "$since"
+        fi
+    done
+    local mig disk
+    mig="" disk=$(free_kib "$STATE_SERVER")
+    case " ${COMPS[*]} " in *" server "*) comp_init server; comp_installed && mig=$(migrations_state) ;; esac
+    if [ "$JSON" -eq 1 ]; then
+        printf '],"migrations":%s,"disk_free_kib":%s}\n' "$(jstr "$mig")" "${disk:-0}"
+    else
+        [ -n "$mig" ] && say "migrações do banco: $mig"
+        [ -n "${disk:-}" ] && say "espaço livre em /var/lib: $(human_kib "$disk")"
+    fi
+    return "$worst"
+}
+
+# ---------------------------------------------------------------------------------------------------------
+# start | stop | restart | reload | enable | disable
+# ---------------------------------------------------------------------------------------------------------
+usage_action() {
+    cat <<EOF
+Uso: tarantula $1 [postgres|nats|server|web|agent|all] [--dry-run] [--yes] [--timeout S] [--no-wait] [--confirm-postgres]
+     tarantula <componente> $1 ...
+
+$2
+Ordem em \`all\`: subida postgres -> nats -> server -> web (-> agent, se instalado e habilitado); parada na ordem inversa.
+Depois de start/restart espera ficar PRONTO (padrão 60 s, --timeout; --no-wait não espera).
+\`all\` NÃO inclui o postgres em stop, restart e disable (ele pode atender outros sistemas): só pelo nome (\`tarantula postgres stop\`), e a confirmação exige
+TERMINAL ou --confirm-postgres (--yes não basta). Reiniciá-lo derruba o SERVER, que sai sozinho e volta por Restart=on-failure.
+A WEB mexe SÓ na unidade tarantula-web (pool próprio) e, em reload, no nginx (nginx -t antes); o php-fpm do Ubuntu nunca é tocado.
+Precisa de root. Saída: 0 concluído | 2 falhou ou não ficou pronto no prazo | 64 uso | 77 sem root.
+EOF
+}
+
+wait_ready() { # wait_ready <componente>: espera ficar pronto; devolve 0/1
+    local name=$1 t=0 active
+    comp_init "$name"
+    while [ "$t" -le "$TIMEOUT" ]; do
+        active=$(systemctl is-active "$C_UNIT" 2>/dev/null || true)
+        if [ "$active" = failed ]; then
+            err "$name: a unidade falhou ao subir. Última falha: $(last_failure "$C_UNIT")"
+            say "  veja: tarantula $name logs -n 50"
+            return 1
+        fi
+        if [ "$active" = active ]; then
+            probe "$name"
+            case $P_STATE in ok | aviso | na) say "  $name pronto: ${P_DETAIL:-ativo}"; return 0 ;; esac
+        fi
+        sleep 2
+        t=$((t + 2))
+    done
+    err "$name: não ficou pronto em ${TIMEOUT}s (${P_DETAIL:-sem detalhe}). Veja: tarantula $name logs -n 50"
+    return 1
+}
+
+unit_action() { # unit_action <ação> <componente>
+    local action=$1 name=$2 rc=0
+    comp_init "$name"
+    if ! comp_installed; then
+        warn "$name não está instalado neste host (unidade $C_UNIT ausente): ignorado"
+        return 0
+    fi
+    case $name in
+        postgres)
+            if [ "$action" = stop ] || [ "$action" = restart ]; then
+                pg_guard "$action" || { say "  postgres: mantido como estava"; return 0; }
+                [ "$action" = restart ] && say "  o SERVER perde o banco e sai em cerca de 12 s; volta sozinho (Restart=on-failure)."
+            fi
+            ;;
+        web)
+            if [ "$action" = reload ]; then
+                say "reload web (pool $C_UNIT e nginx, com nginx -t antes)"
+                run_mut systemctl reload "$C_UNIT" || rc=$?
+                if systemctl is-active --quiet nginx 2>/dev/null; then
+                    if nginx -t >/dev/null 2>&1; then run_mut systemctl reload nginx || rc=$?; else err "nginx -t reprovou: nginx NÃO recarregado (rode: nginx -t)"; rc=2; fi
+                fi
+                return "$rc"
+            fi
+            if [ "$action" = start ] || [ "$action" = restart ]; then
+                # a WEB só responde com o nginx: se estiver parado, inicia (nunca reinicia nem para o nginx: ele é do sistema e pode servir outros sites)
+                if ! systemctl is-active --quiet nginx 2>/dev/null; then
+                    say "  nginx inativo: iniciando (a WEB só responde com ele)"
+                    run_mut systemctl start nginx || { err "não consegui iniciar o nginx (rode: nginx -t)"; return 2; }
+                fi
+            fi
+            ;;
+    esac
+    if [ "$action" = reload ] && [ "$name" != web ] && ! systemctl show -p CanReload --value "$C_UNIT" 2>/dev/null | grep -q yes; then
+        warn "$name: a unidade não suporta reload; use restart"
+        return 0
+    fi
+    if { [ "$action" = start ] || [ "$action" = restart ]; } && [ "$(systemctl is-active "$C_UNIT" 2>/dev/null || true)" = failed ]; then
+        say "  $name estava em 'failed' (limite de reinícios do systemd): limpando com systemctl reset-failed"
+        run_mut systemctl reset-failed "$C_UNIT" || true
+    fi
+    say "$action $name ($C_UNIT)"
+    run_mut systemctl "$action" "$C_UNIT" || rc=$?
+    if [ "$rc" -ne 0 ]; then
+        err "$name: systemctl $action falhou ($rc). Última falha: $(last_failure "$C_UNIT")"
+        return 2
+    fi
+    if { [ "$action" = start ] || [ "$action" = restart ]; } && [ "$NOWAIT" -eq 0 ] && [ "$DRYRUN" -eq 0 ]; then
+        wait_ready "$name" || return 2
+    fi
+    return 0
+}
+
+cmd_action() { # cmd_action <ação> <descrição> args...
+    local action=$1 desc=$2
+    shift 2
+    wants_help && { usage_action "$action" "$desc"; return 0; }
+    [ "$DRYRUN" -eq 1 ] || need_root "tarantula $action"
+    have systemctl || die "$EX_UNAVAIL" "systemctl não encontrado (o host precisa de systemd)"
+    comp_list "${POS[0]:-all}"
+    local ordered=() name rc=0 any=0
+    if [ "$ALL" -eq 1 ]; then
+        case $action in
+            stop | restart | disable)
+                # `all` NUNCA para, reinicia nem desabilita o PostgreSQL (pode atender outros sistemas): só pelo nome, com confirmação
+                local kept=()
+                for name in "${COMPS[@]}"; do [ "$name" = postgres ] || kept+=("$name"); done
+                COMPS=("${kept[@]}")
+                say "(all não inclui o postgres em $action: use 'tarantula postgres $action')"
+                ;;
+        esac
+    fi
+    case $action in
+        start | restart | reload | enable)
+            for name in "${COMPS[@]}"; do ordered+=("$name"); done ;;
+        stop | disable)
+            local i
+            for ((i = ${#COMPS[@]} - 1; i >= 0; i--)); do ordered+=("${COMPS[i]}"); done ;;
+    esac
+    for name in "${ordered[@]}"; do
+        if [ "$ALL" -eq 1 ] && [ "$name" = agent ]; then
+            # em `all` o AGENT (costuma ficar em outro host) só entra se estiver habilitado (subir) ou ativo (parar)
+            comp_init agent
+            comp_installed || continue
+            case $action in
+                stop) systemctl is-active --quiet "$C_UNIT" 2>/dev/null || continue ;;
+                *) systemctl is-enabled --quiet "$C_UNIT" 2>/dev/null || continue ;;
+            esac
+        fi
+        any=1
+        if [ "$action" = enable ] || [ "$action" = disable ]; then
+            comp_init "$name"
+            comp_installed || { warn "$name não instalado: ignorado"; continue; }
+            if [ "$name" = postgres ] && [ "$action" = disable ]; then pg_guard disable || { say "  postgres: mantido como estava"; continue; }; fi
+            if [ "$NOW" -eq 1 ]; then run_mut systemctl "$action" --now "$C_UNIT" || rc=2; else run_mut systemctl "$action" "$C_UNIT" || rc=2; fi
+            say "$action $name: ok"
+        else
+            unit_action "$action" "$name" || rc=2
+        fi
+    done
+    [ "$any" -eq 1 ] || warn "nada a fazer"
+    return "$rc"
+}
+
+# ---------------------------------------------------------------------------------------------------------
+# logs
+# ---------------------------------------------------------------------------------------------------------
+usage_logs() {
+    cat <<'EOF'
+Uso: tarantula logs [postgres|nats|server|web|agent|all] [-f] [-n N] [--since 'instante'] [--access]
+     tarantula <componente> logs ...
+
+Lê o journal (journalctl) das unidades do Tarântula, REDIGINDO o que parece segredo (URL com senha, Bearer, token, chave, 64 hex).
+-n N linhas (padrão 50, de 1 a 100000) | -f acompanha | --since '1 hour ago' | --access (WEB: log de acesso do nginx, sem query string).
+O journal só é legível por root ou pelos grupos adm/systemd-journal. Saída: 0 | 2 falha | 64 uso.
+EOF
+}
+
+cmd_logs() {
+    wants_help && { usage_logs; return 0; }
+    have journalctl || die "$EX_UNAVAIL" "journalctl não encontrado"
+    comp_list "${POS[0]:-all}"
+    if [ "$ACCESS" -eq 1 ]; then
+        [ "${POS[0]:-}" = web ] || die "$EX_USAGE" "--access só vale para: tarantula web logs --access"
+        local f=$R/var/log/nginx/tarantula-web.access.log
+        [ -r "$f" ] || die "$EX_FAIL" "log de acesso ilegível ou ausente: $f"
+        if [ "$FOLLOW" -eq 1 ]; then tail -n "$LINES_N" -f "$f" | redact; else tail -n "$LINES_N" "$f" | redact; fi
+        return 0
+    fi
+    local args=() name
+    for name in "${COMPS[@]}"; do
+        comp_init "$name"
+        args+=(-u "$C_UNIT")
+    done
+    args+=(-n "$LINES_N" --no-pager -o short-iso)
+    [ -z "$SINCE" ] || args+=("--since=$SINCE")
+    [ "$FOLLOW" -eq 0 ] || args+=(-f)
+    journalctl "${args[@]}" | redact
+}
+
+# ---------------------------------------------------------------------------------------------------------
+# Relatório (health e doctor)
+# ---------------------------------------------------------------------------------------------------------
+RPT_L=() RPT_N=() RPT_D=()
+rpt() { RPT_L+=("$1") RPT_N+=("$2") RPT_D+=("$3"); }  # rpt <ok|aviso|falha|info> <nome> <detalhe>
+rpt_ok() { rpt ok "$1" "${2:-}"; }
+rpt_warn() { rpt aviso "$1" "${2:-}"; }
+rpt_fail() { rpt falha "$1" "${2:-}"; }
+rpt_info() { rpt info "$1" "${2:-}"; }
+
+rpt_print() { # rpt_print <schema> -> imprime e devolve 0/1/2
+    local i worst=0 tag
+    if [ "$JSON" -eq 1 ]; then
+        printf '{"schema":"%s","checks":[' "$1"
+        for i in "${!RPT_L[@]}"; do
+            [ "$i" -eq 0 ] || printf ','
+            printf '{"name":%s,"level":%s,"detail":%s}' "$(jstr "${RPT_N[i]}")" "$(jstr "${RPT_L[i]}")" "$(jstr "${RPT_D[i]}")"
+        done
+    fi
+    for i in "${!RPT_L[@]}"; do
+        case ${RPT_L[i]} in falha) worst=2 ;; aviso) [ "$worst" -ge 1 ] || worst=1 ;; esac
+    done
+    if [ "$JSON" -eq 1 ]; then
+        printf '],"exit":%s}\n' "$worst"
+    else
+        for i in "${!RPT_L[@]}"; do
+            case ${RPT_L[i]} in ok) tag="${C_GRN}[ok]${C_RST}    " ;; aviso) tag="${C_YLW}[aviso]${C_RST}" ;; falha) tag="${C_RED}[falha]${C_RST}" ;; *) tag="${C_DIM}[info]${C_RST}  " ;; esac
+            printf '%s %s%s\n' "$tag" "${RPT_N[i]}" "${RPT_D[i]:+: ${RPT_D[i]}}"
+        done
+        case $worst in 0) say "resultado: saudável" ;; 1) say "resultado: AVISOS (funciona, degradado)" ;; *) say "resultado: FALHAS" ;; esac
+    fi
+    return "$worst"
+}
+
+health_component() { # health_component <nome>
+    local name=$1 active
+    comp_init "$name"
+    if ! comp_installed; then
+        rpt_info "$name" "não instalado neste host"
+        return
+    fi
+    active=$(systemctl is-active "$C_UNIT" 2>/dev/null || true)
+    if [ "$active" != active ]; then
+        if [ "$name" = agent ] && [ "$active" = inactive ]; then rpt_info "$name" "parado (AGENT costuma ficar em outro host)"; else rpt_fail "$name" "serviço $active ($C_UNIT)"; fi
+        return
+    fi
+    probe "$name"
+    case $P_STATE in
+        ok) rpt_ok "$name" "$P_DETAIL" ;;
+        aviso) rpt_warn "$name" "$P_DETAIL" ;;
+        na) rpt_ok "$name" "ativo${P_DETAIL:+ ($P_DETAIL)}" ;;
+        *) rpt_fail "$name" "$P_DETAIL" ;;
+    esac
+}
+
+usage_health() {
+    cat <<'EOF'
+Uso: tarantula health [--json]
+
+Checagens objetivas e rápidas (sem alterar nada): serviço ativo e pronto de postgres, nats, server (/healthz/ready), web (/up) e agent,
+mais espaço livre. Saída: 0 saudável | 1 avisos (ex.: modo manutenção, NATS desligado) | 2 falhas | 64 uso incorreto.
+Para o diagnóstico acionável (permissões, papéis do banco, TLS, relógio...) use: tarantula doctor.
+EOF
+}
+
+cmd_health() {
+    wants_help && { usage_health; return 0; }
+    have systemctl || die "$EX_UNAVAIL" "systemctl não encontrado"
+    local name disk
+    for name in postgres nats server web agent; do health_component "$name"; done
+    disk=$(free_kib "$STATE_SERVER")
+    if [ -n "$disk" ]; then
+        if [ "$disk" -lt 1048576 ]; then rpt_fail disco "só $(human_kib "$disk") livres em /var/lib (crítico: < 1 GiB)"
+        elif [ "$disk" -lt 5242880 ]; then rpt_warn disco "$(human_kib "$disk") livres em /var/lib (< 5 GiB)"
+        else rpt_ok disco "$(human_kib "$disk") livres em /var/lib"; fi
+    fi
+    rpt_print tarantula.ops.health/v1
+}
+
+# ---------------------------------------------------------------------------------------------------------
+# Execução com o ambiente do serviço (sem segredo em argv: o ambiente vai por processo, os segredos por *_FILE)
+# ---------------------------------------------------------------------------------------------------------
+load_env_into_process() { # exporta server.env (KEY=valor, sem source) no processo atual
+    local line key val
+    [ -r "$1" ] || return 0
+    while IFS= read -r line || [ -n "$line" ]; do
+        line=${line%$'\r'}
+        case $line in '' | '#'* | ' '*'#'*) continue ;; esac
+        if [[ $line =~ ^[[:space:]]*([A-Z][A-Z0-9_]*)=(.*)$ ]]; then
+            key=${BASH_REMATCH[1]} val=${BASH_REMATCH[2]}
+            case $val in \"*\") val=${val#\"}; val=${val%\"} ;; \'*\') val=${val#\'}; val=${val%\'} ;; esac
+            export "$key=$val"
+        fi
+    done <"$1"
+}
+
+run_as_service() { # run_as_service <comando...>: como o usuário do serviço, com server.env e o entrypoint (segredos por arquivo)
+    local secret_env
+    secret_env=$(sed -n 's/^Environment=TARANTULA_SECRET_ENV="\(.*\)"$/\1/p' "$UNIT_SERVER" 2>/dev/null)
+    (
+        load_env_into_process "$SERVER_ENV"
+        if [ "$(id -un)" = tarantula-server ]; then
+            exec env TARANTULA_SECRET_ENV="$secret_env" "$ENTRYPOINT" "$@"
+        fi
+        exec runuser -u tarantula-server -- env TARANTULA_SECRET_ENV="$secret_env" "$ENTRYPOINT" "$@"
+    )
+}
+
+# ---------------------------------------------------------------------------------------------------------
+# doctor
+# ---------------------------------------------------------------------------------------------------------
+usage_doctor() {
+    cat <<'EOF'
+Uso: tarantula doctor [--json]
+
+Diagnóstico ACIONÁVEL do host (só leitura): sistema operacional e arquitetura da matriz, systemd, pacotes, usuários e grupos, permissões de
+/etc/tarantula-* e dos segredos, portas (loopback), APP_KEY, papéis do PostgreSQL sem SUPERUSER/BYPASSRLS, relógio/NTP, espaço, PHP,
+site e TLS do nginx, firewall, unidades falhas e o `tarantula-server doctor` (que já existe: é invocado, não reimplementado).
+Precisa de root para tudo; sem root pula o que não consegue ler e diz. Cada aviso/falha traz o que fazer.
+Saída: 0 tudo em ordem | 1 avisos | 2 falhas | 64 uso incorreto. (Não confundir com `tarantula cli doctor`, o diagnóstico do CLIENTE.)
+EOF
+}
+
+check_perm() { # check_perm <caminho> <modo-máximo-octal> <dono:grupo esperado> <rótulo>
+    local path=$1 max=$2 owner=$3 label=$4 mode own
+    [ -e "$path" ] || return 0
+    mode=$(stat -c '%a' "$path")
+    own=$(stat -c '%U:%G' "$path")
+    if [ $((8#$mode & ~8#$max & 8#777)) -ne 0 ]; then
+        rpt_fail "$label" "modo $mode é MAIS ABERTO que $max: chmod $max $path"
+    elif [ "$own" != "$owner" ]; then
+        rpt_fail "$label" "dono $own, esperado $owner: chown $owner $path"
+    else
+        rpt_ok "$label" "$mode $own"
+    fi
+}
+
+listen_check() { # listen_check <porta> <rótulo> <loopback-obrigatório 1|0>
+    local port=$1 label=$2 must=$3 addrs
+    have ss || return 0
+    addrs=$(ss -Hltn "sport = :$port" 2>/dev/null | awk '{print $4}')
+    [ -n "$addrs" ] || { rpt_info "porta $port ($label)" "ninguém escuta"; return; }
+    if printf '%s\n' "$addrs" | grep -Eq '^(0\.0\.0\.0|\*|\[::\]|::):'; then
+        if [ "$must" -eq 1 ]; then rpt_fail "porta $port ($label)" "escuta em TODAS as interfaces; deve ser só loopback"
+        else rpt_warn "porta $port ($label)" "escuta em todas as interfaces: restrinja a 127.0.0.1 (listen_addresses/listen) ou proteja por firewall"; fi
+    else
+        rpt_ok "porta $port ($label)" "$(printf '%s' "$addrs" | head -n1)"
+    fi
+}
+
+doctor_checks() {
+    local id ver arch pkg
+    id=$(os_field ID)
+    ver=$(os_field VERSION_ID)
+    if [ "$id" = ubuntu ] && [ "$ver" = 26.04 ]; then rpt_ok "sistema" "Ubuntu 26.04 LTS (padrão do servidor)"
+    elif [ "$id" = ubuntu ] && [ "$ver" = 24.04 ]; then rpt_warn "sistema" "Ubuntu 24.04: SERVER/AGENT por .deb; a WEB por .deb NÃO instala (PHP 8.3 < 8.4.1): use a imagem OCI"
+    else rpt_warn "sistema" "$(os_field PRETTY_NAME) está fora da matriz (DEC-040): sem prova"; fi
+    arch=$(uname -m)
+    [ "$arch" = x86_64 ] && rpt_ok "arquitetura" "x86_64" || rpt_warn "arquitetura" "$arch: a matriz inicial é x86_64 (DEC-040)"
+    [ -d /run/systemd/system ] && rpt_ok "systemd" "presente" || rpt_warn "systemd" "este host não roda systemd como PID 1: os serviços não são gerenciáveis"
+    for pkg in tarantula-server tarantula-agent tarantula-web; do
+        if dpkg-query -W -f='${Status}' "$pkg" 2>/dev/null | grep -q 'install ok installed'; then
+            rpt_ok "pacote $pkg" "$(dpkg-query -W -f='${Version}' "$pkg")"
+        else
+            rpt_info "pacote $pkg" "não instalado"
+        fi
+    done
+    local u
+    for u in tarantula-server tarantula-agent tarantula-web; do
+        [ -e "$R/usr/lib/systemd/system/$u.service" ] || continue
+        if getent passwd "$u" >/dev/null; then
+            case $(getent passwd "$u" | cut -d: -f7) in */nologin | */false) rpt_ok "usuário $u" "existe, sem shell de login" ;; *) rpt_warn "usuário $u" "tem shell de login: usermod -s /usr/sbin/nologin $u" ;; esac
+        else
+            rpt_fail "usuário $u" "ausente: reinstale o pacote (o postinst o cria)"
+        fi
+    done
+    # Permissões (o postinst e o statoverride as definem; o operador pode ter mexido).
+    if [ -d "$R/etc/tarantula-server" ]; then
+        check_perm "$R/etc/tarantula-server" 750 root:tarantula-server "/etc/tarantula-server"
+        check_perm "$SECRETS" 750 root:tarantula-server "/etc/tarantula-server/secrets"
+        local f base
+        for f in "$SECRETS"/*; do
+            [ -f "$f" ] || continue
+            base=$(basename "$f")
+            case $base in
+                migration_database_url | recovery_database_url) check_perm "$f" 600 root:root "segredo $base (credencial de manutenção: o serviço NÃO pode lê-la)" ;;
+                *) check_perm "$f" 640 root:tarantula-server "segredo $base" ;;
+            esac
+        done
+        [ -e "$SERVER_ENV" ] && check_perm "$SERVER_ENV" 644 root:root "server.env (sem segredos)"
+    fi
+    [ -d "$STATE_SERVER" ] && check_perm "$STATE_SERVER" 750 tarantula-server:tarantula-server "/var/lib/tarantula-server"
+    [ -d "$R/var/lib/tarantula-agent" ] && check_perm "$R/var/lib/tarantula-agent" 700 tarantula-agent:tarantula-agent "/var/lib/tarantula-agent (o AGENT recusa grupo/outros)"
+    [ -e "$WEB_ENV" ] && check_perm "$WEB_ENV" 640 root:tarantula-web "web.env (guarda a APP_KEY)"
+    # server.env: sem segredo inline e com o essencial.
+    if [ -r "$SERVER_ENV" ]; then
+        [ -n "$(env_get "$SERVER_ENV" TARANTULA_PASSWORD_BLOCKLIST_PATH)" ] && [ -n "$(env_get "$SERVER_ENV" TARANTULA_PASSWORD_BLOCKLIST_PUBLIC_KEY)" ] \
+            && rpt_ok "lista de senhas assinada" "configurada em server.env" \
+            || rpt_fail "lista de senhas assinada" "sem ela o SERVER não sobe nem faz bootstrap: defina TARANTULA_PASSWORD_BLOCKLIST_PATH e a chave pública (veja ubuntu-26-04-servidor.md)"
+    fi
+    # Web: APP_KEY (sem imprimir), https e proxy confiável.
+    if [ -r "$WEB_ENV" ]; then
+        local k url
+        k=$(env_get "$WEB_ENV" APP_KEY)
+        if [ "${#k}" -gt 20 ] && [ "${k#base64:}" != "$k" ]; then rpt_ok "APP_KEY" "definida"; else rpt_fail "APP_KEY" "vazia ou inválida: a WEB responde 500 (falha fechada). Gere: tarantula setup --only secrets"; fi
+        url=$(env_get "$WEB_ENV" APP_URL)
+        case $url in
+            https://*.example.test*) rpt_warn "APP_URL" "ainda é o valor fictício do pacote: defina a URL pública (tarantula setup --only config)" ;;
+            https://*) rpt_ok "APP_URL" "$url" ;;
+            *) rpt_fail "APP_URL" "precisa ser https:// em produção (DEC-104); /up responde 500 sem isso" ;;
+        esac
+        [ -n "$(env_get "$WEB_ENV" TRUSTED_PROXIES)" ] && rpt_ok "TRUSTED_PROXIES" "definido" \
+            || rpt_warn "TRUSTED_PROXIES" "vazio: o limite de login por IP vira global e NÃO há HSTS (achado F6); defina o IP do proxy TLS"
+    fi
+    rpt_info "URL pública da instância" "fica no BANCO (não em variável): confira com 'tarantula instance get'; sem ela o terminal responde 403 origin_not_allowed"
+    # Portas.
+    listen_check 8080 "REST do SERVER" 1
+    listen_check 8081 "nginx da WEB" 1
+    listen_check 5432 PostgreSQL 0
+    listen_check 4222 NATS 0
+    # Papéis do PostgreSQL (verificação direta e independente; o doctor do SERVER confere de novo pelo login do runtime).
+    if is_root && have psql && id postgres >/dev/null 2>&1 && port_open 127.0.0.1 5432; then
+        local roles bad
+        roles=$(runuser -u postgres -- sh -c 'cd / && exec psql -X -tA -F:' 2>/dev/null <<'SQL' || true
+SELECT rolname, rolsuper, rolbypassrls, rolcreaterole FROM pg_roles WHERE rolname LIKE 'tarantula\_%' ORDER BY 1;
+SQL
+        )
+        if [ -z "$roles" ]; then
+            rpt_warn "papéis PostgreSQL" "nenhum papel tarantula_* encontrado (ainda não criados? tarantula setup --only postgres)"
+        else
+            bad=$(printf '%s\n' "$roles" | awk -F: '$2 == "t" || $3 == "t" || $4 == "t" { printf "%s ", $1 }')
+            [ -z "$bad" ] && rpt_ok "papéis PostgreSQL" "sem SUPERUSER, BYPASSRLS nem CREATEROLE ($(printf '%s\n' "$roles" | wc -l) papéis)" \
+                || rpt_fail "papéis PostgreSQL" "com privilégio indevido: $bad(ALTER ROLE ... NOSUPERUSER NOBYPASSRLS NOCREATEROLE)"
+        fi
+    else
+        rpt_info "papéis PostgreSQL" "pulado (precisa de root, psql e o PostgreSQL local)"
+    fi
+    # Relógio.
+    if have timedatectl; then
+        case $(timedatectl show -p NTPSynchronized --value 2>/dev/null || true) in
+            yes) rpt_ok "relógio" "sincronizado por NTP" ;;
+            no) rpt_warn "relógio" "NÃO sincronizado: timedatectl set-ntp true (e veja runbooks.md, relógio não confiável; DEC-036)" ;;
+            *) rpt_info "relógio" "estado do NTP indisponível aqui" ;;
+        esac
+    fi
+    local disk
+    disk=$(free_kib "$R/var/lib")
+    if [ -n "$disk" ]; then
+        if [ "$disk" -lt 1048576 ]; then rpt_fail "espaço em /var/lib" "$(human_kib "$disk") livres (crítico)"; elif [ "$disk" -lt 5242880 ]; then rpt_warn "espaço em /var/lib" "$(human_kib "$disk") livres"; else rpt_ok "espaço em /var/lib" "$(human_kib "$disk") livres"; fi
+    fi
+    # PHP e nginx (WEB).
+    if have php; then
+        local pv
+        pv=$(php -r 'echo PHP_VERSION;' 2>/dev/null || true)
+        if [ -n "$pv" ]; then version_ge "$pv" 8.4.1 && rpt_ok "PHP" "$pv (>= 8.4.1)" || rpt_fail "PHP" "$pv < 8.4.1: a WEB exige 8.4.1+ (use a imagem OCI)"; fi
+    fi
+    if have nginx && [ -e "$R/etc/nginx/sites-enabled/tarantula-web" ]; then
+        nginx -t >/dev/null 2>&1 && rpt_ok "nginx" "configuração válida (nginx -t), site tarantula-web habilitado" || rpt_fail "nginx" "nginx -t reprova a configuração: rode 'nginx -t'"
+    elif [ -e "$NGINX_SITE" ]; then
+        rpt_warn "nginx" "site tarantula-web instalado mas NÃO habilitado (ln -s ... sites-enabled/tarantula-web)"
+    fi
+    if [ -r "$NGINX_TLS_SITE" ]; then
+        local cert
+        cert=$(awk '$1 == "ssl_certificate" { gsub(";", "", $2); print $2; exit }' "$NGINX_TLS_SITE")
+        if [ -n "$cert" ] && [ -r "$cert" ] && have openssl; then
+            if ! openssl x509 -in "$cert" -noout -checkend 0 >/dev/null 2>&1; then rpt_fail "TLS do proxy" "certificado VENCIDO ($cert)"
+            elif ! openssl x509 -in "$cert" -noout -checkend $((30 * 86400)) >/dev/null 2>&1; then rpt_warn "TLS do proxy" "certificado vence em menos de 30 dias ($cert)"
+            elif grep -q 'LABORATORIO' "$NGINX_TLS_SITE"; then rpt_warn "TLS do proxy" "certificado AUTOASSINADO DE LABORATÓRIO: não use em produção"
+            else rpt_ok "TLS do proxy" "certificado válido por mais de 30 dias"; fi
+        else
+            rpt_info "TLS do proxy" "site tarantula-tls presente; certificado não conferido"
+        fi
+    else
+        rpt_info "TLS do proxy" "sem site tarantula-tls do setup: o TLS é do SEU proxy (instalacao.md, Proxy TLS da WEB)"
+    fi
+    # Firewall (só informa).
+    if have ufw && is_root; then
+        case $(ufw status 2>/dev/null | head -n1) in *inactive*) rpt_info "firewall" "ufw inativo (veja ubuntu-26-04-servidor.md: sugestão de regras)" ;; *active*) rpt_ok "firewall" "ufw ativo" ;; *) rpt_info "firewall" "estado do ufw desconhecido" ;; esac
+    else
+        rpt_info "firewall" "ufw ausente ou sem root: não verificado"
+    fi
+    if have systemctl; then
+        local failed
+        failed=$(systemctl --failed --no-legend --plain 2>/dev/null | awk '{print $1}' | grep -E '^(tarantula|postgresql|nats)' | tr '\n' ' ' || true)
+        [ -z "$failed" ] && rpt_ok "unidades falhas" "nenhuma" || rpt_fail "unidades falhas" "$failed(systemctl reset-failed <unidade> depois de corrigir a causa)"
+    fi
+    # tarantula-server doctor (já existe; é só invocado, com o ambiente do serviço).
+    if [ -x "$SERVER_BIN" ] && [ -r "$SERVER_ENV" ] && is_root; then
+        local out rc=0
+        out=$(run_as_service "$SERVER_BIN" doctor 2>&1) || rc=$?
+        case $rc in
+            0) rpt_ok "tarantula-server doctor" "saída 0" ;;
+            3) rpt_warn "tarantula-server doctor" "saída 3 (avisos)" ;;
+            *) rpt_fail "tarantula-server doctor" "saída $rc" ;;
+        esac
+        DOCTOR_SERVER_OUT=$out
+    else
+        rpt_info "tarantula-server doctor" "pulado (precisa de root, do binário e do server.env)"
+    fi
+    if [ -x "$AGENT_BIN" ] && [ -r "$AGENT_TOML" ] && is_root; then
+        local arc=0
+        runuser -u tarantula-agent -- "$AGENT_BIN" check --config "$AGENT_TOML" >/dev/null 2>&1 || arc=$?
+        case $arc in 0) rpt_ok "tarantula-agent check" "configuração válida" ;; 3) rpt_warn "tarantula-agent check" "agent.toml inválido (3): o modelo do pacote é inválido de propósito até ser preenchido" ;; *) rpt_fail "tarantula-agent check" "saída $arc" ;; esac
+    fi
+}
+
+DOCTOR_SERVER_OUT=""
+cmd_doctor() {
+    wants_help && { usage_doctor; return 0; }
+    doctor_checks
+    local rc=0
+    rpt_print tarantula.ops.doctor/v1 || rc=$?
+    if [ "$JSON" -eq 0 ] && [ -n "$DOCTOR_SERVER_OUT" ]; then
+        say ""
+        say "--- tarantula-server doctor (saída do próprio SERVER) ---"
+        printf '%s\n' "$DOCTOR_SERVER_OUT" | redact
+    fi
+    return "$rc"
+}
+
+# ---------------------------------------------------------------------------------------------------------
+# config show | check
+# ---------------------------------------------------------------------------------------------------------
+usage_config() {
+    cat <<'EOF'
+Uso: tarantula config show [server|web|agent|nats]
+     tarantula config check
+
+show: imprime server.env, web.env e agent.toml SEM segredos (chaves, senhas, tokens e URLs de banco aparecem como ****; APP_KEY como
+      "(definida)"/"(VAZIA)"). Os arquivos de segredo (secrets/*) NUNCA são lidos.
+check: valida as variáveis de server.env e web.env sem imprimir valores: nome desconhecido (usa variaveis.json do pacote), segredo inline
+      (deve ser NOME_FILE), NOME e NOME_FILE juntos, arquivo ausente ou vazio, bind fora do loopback, NATS sem TLS fora do loopback, chaves de
+      64 hex distintas entre si, APP_KEY/APP_URL; e chama `tarantula-server config check` com o ambiente do serviço.
+Saída: 0 | 1 avisos | 2 falhas | 64 uso.
+EOF
+}
+
+cmd_config_show() {
+    local which=${1:-all} shown=0
+    case $which in all | server | web | agent | nats) ;; *) die "$EX_USAGE" "config show [server|web|agent|nats]" ;; esac
+    if [ "$which" = all ] || [ "$which" = server ]; then
+        if [ -r "$SERVER_ENV" ]; then say "# $SERVER_ENV"; mask_env_line "$SERVER_ENV"; shown=1; else warn "server.env ilegível ou ausente"; fi
+    fi
+    if [ "$which" = all ] || [ "$which" = web ]; then
+        if [ -r "$WEB_ENV" ]; then say "# $WEB_ENV"; mask_env_line "$WEB_ENV"; shown=1; else warn "web.env ilegível (precisa de root ou grupo tarantula-web) ou ausente"; fi
+    fi
+    if [ "$which" = all ] || [ "$which" = agent ]; then
+        if [ -r "$AGENT_TOML" ]; then
+            say "# $AGENT_TOML"
+            grep -Ev '^[[:space:]]*(#|$)' "$AGENT_TOML" | sed -E 's#((token|secret|password|key)[A-Za-z_]*[[:space:]]*=[[:space:]]*).*#\1"****"#I' | redact
+            shown=1
+        else warn "agent.toml ilegível ou ausente"; fi
+    fi
+    if [ "$which" = nats ]; then
+        local c=$R/etc/tarantula-nats/nats.conf
+        if [ -r "$c" ]; then say "# $c (auth.conf NUNCA é exibido)"; grep -Ev '^[[:space:]]*(#|$)' "$c" | redact; shown=1; else warn "sem $c (NATS do próprio operador?)"; fi
+    fi
+    [ "$shown" -eq 1 ]
+}
+
+cmd_config_check() {
+    local names="" key name file mode
+    if [ -r "$VARIAVEIS" ]; then
+        names=$(grep -o '"TARANTULA_[A-Z0-9_]*"' "$VARIAVEIS" | tr -d '"' | sort -u)
+    else
+        rpt_warn "variaveis.json" "ausente: a validação de nomes foi pulada"
+    fi
+    local secret_names
+    secret_names=$(sed -n 's/^Environment=TARANTULA_SECRET_ENV="\(.*\)"$/\1/p' "$UNIT_SERVER" 2>/dev/null)
+    if [ -r "$SERVER_ENV" ]; then
+        # nomes
+        while IFS= read -r key; do
+            [ -n "$key" ] || continue
+            if [ -n "$names" ] && ! printf '%s\n' "$names" | grep -qx "$key"; then rpt_fail "server.env: $key" "variável desconhecida (erro de digitação?): o SERVER a ignoraria em silêncio"; fi
+            case $key in
+                *_FILE) ;;
+                *) if printf '%s\n' "$secret_names" | tr ' ' '\n' | grep -qx "$key"; then rpt_fail "server.env: $key" "SEGREDO inline: use ${key}_FILE apontando a um arquivo 0640 em secrets/"; fi ;;
+            esac
+        done < <(grep -E '^[[:space:]]*TARANTULA_[A-Z0-9_]+=' "$SERVER_ENV" | sed -E 's/^[[:space:]]*([A-Z0-9_]+)=.*/\1/' | sort -u)
+        for name in $secret_names; do
+            file=$(env_get "$SERVER_ENV" "${name}_FILE")
+            if [ -n "$file" ]; then
+                if [ -n "$(env_get "$SERVER_ENV" "$name")" ]; then rpt_fail "server.env: $name" "$name e ${name}_FILE juntos: o entrypoint recusa (saída 64)"; fi
+                if [ ! -s "$file" ]; then rpt_fail "server.env: ${name}_FILE" "arquivo ausente ou vazio: $file"; else
+                    mode=$(stat -c '%a' "$file")
+                    [ $((8#$mode & 8#007)) -eq 0 ] && rpt_ok "server.env: ${name}_FILE" "$file ($mode)" || rpt_fail "server.env: ${name}_FILE" "$file legível por todos ($mode): chmod 0640"
+                fi
+            fi
+        done
+        for key in TARANTULA_DATABASE_URL_FILE TARANTULA_TOTP_KEY_FILE TARANTULA_PASSWORD_BLOCKLIST_PATH TARANTULA_PASSWORD_BLOCKLIST_PUBLIC_KEY; do
+            [ -n "$(env_get "$SERVER_ENV" "$key")" ] || rpt_fail "server.env: $key" "obrigatória e ausente"
+        done
+        local pk
+        pk=$(env_get "$SERVER_ENV" TARANTULA_PASSWORD_BLOCKLIST_PUBLIC_KEY)
+        [ -z "$pk" ] || printf '%s' "$pk" | grep -Eqx '[0-9a-fA-F]{64}' || rpt_fail "server.env: TARANTULA_PASSWORD_BLOCKLIST_PUBLIC_KEY" "precisa de 64 hexadecimais"
+        local bind
+        bind=$(env_get "$SERVER_ENV" TARANTULA_SERVER_BIND)
+        if [ -n "$bind" ]; then split_hostport "$bind"; loopback_host "$SPLIT_HOST" && rpt_ok "server.env: TARANTULA_SERVER_BIND" "$bind (loopback)" || rpt_fail "server.env: TARANTULA_SERVER_BIND" "$bind não é loopback: o SERVER recusa; exponha por proxy TLS"; fi
+        local nurl
+        nurl=$(env_get "$SERVER_ENV" TARANTULA_NATS_URL)
+        case $nurl in
+            nats://*) split_hostport "${nurl#nats://}"; loopback_host "${SPLIT_HOST%%/*}" || rpt_fail "server.env: TARANTULA_NATS_URL" "nats:// só vale para loopback; outro host exige tls://" ;;
+        esac
+        # chaves de 64 hex e distintas entre si (sem imprimir)
+        local seen="" kf
+        for name in TARANTULA_TOTP_KEY TARANTULA_ARTIFACT_KEY TARANTULA_CREDENTIAL_KEY TARANTULA_PACKAGE_SIGNING_KEY TARANTULA_RECORDING_KEY TARANTULA_PKI_KEY; do
+            kf=$(env_get "$SERVER_ENV" "${name}_FILE")
+            [ -n "$kf" ] && [ -r "$kf" ] || continue
+            if ! tr -d '\n' <"$kf" | grep -Eqx '[0-9a-fA-F]{64}'; then rpt_fail "chave ${name}" "o arquivo não tem exatamente 64 hexadecimais"; continue; fi
+            local h
+            h=$(sha256sum "$kf" | cut -d' ' -f1)
+            if printf '%s\n' "$seen" | grep -qx "$h"; then rpt_fail "chave ${name}" "repete outra chave da instalação (precisam ser DIFERENTES)"; else seen="$seen
+$h"; fi
+        done
+    else
+        rpt_fail "server.env" "ausente ou ilegível ($SERVER_ENV)"
+    fi
+    if [ -r "$WEB_ENV" ]; then
+        local k
+        k=$(env_get "$WEB_ENV" APP_KEY)
+        [ "${#k}" -gt 20 ] && [ "${k#base64:}" != "$k" ] && rpt_ok "web.env: APP_KEY" "definida" || rpt_fail "web.env: APP_KEY" "vazia ou inválida (base64:...)"
+        case $(env_get "$WEB_ENV" APP_URL) in https://*) rpt_ok "web.env: APP_URL" "https" ;; *) rpt_fail "web.env: APP_URL" "precisa de https:// (DEC-104)" ;; esac
+        case $(env_get "$WEB_ENV" TARANTULA_SERVER_URL) in http://127.* | http://localhost* | http://\[::1\]* | https://*) rpt_ok "web.env: TARANTULA_SERVER_URL" "ok" ;; "") rpt_warn "web.env: TARANTULA_SERVER_URL" "ausente" ;; *) rpt_fail "web.env: TARANTULA_SERVER_URL" "http só em loopback" ;; esac
+    fi
+    if [ -x "$SERVER_BIN" ] && [ -r "$SERVER_ENV" ] && is_root; then
+        local rc=0
+        run_as_service "$SERVER_BIN" config check >/dev/null 2>&1 || rc=$?
+        case $rc in 0) rpt_ok "tarantula-server config check" "saída 0" ;; *) rpt_fail "tarantula-server config check" "saída $rc (rode: tarantula-server config check, com o ambiente do serviço, para ver QUAL regra)" ;; esac
+    else
+        rpt_info "tarantula-server config check" "pulado (precisa de root e do binário)"
+    fi
+    rpt_print tarantula.ops.config_check/v1
+}
+
+cmd_config() {
+    wants_help && { usage_config; return 0; }
+    case ${POS[0]:-} in
+        show) cmd_config_show "${POS[1]:-all}" ;;
+        check) cmd_config_check ;;
+        *) usage_config >&2; return "$EX_USAGE" ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------------------------------------
+# upgrade-check
+# ---------------------------------------------------------------------------------------------------------
+usage_upgrade() {
+    cat <<'EOF'
+Uso: tarantula upgrade-check [--json]
+
+Pré-checagem ANTES de `apt upgrade` (só leitura): pacotes tarantula-* instalados x candidatos, dpkg íntegro, pacotes retidos (hold), serviços,
+espaço livre, e o roteiro obrigatório (migrate plan -> manutenção -> parar o SERVER -> backup -> migrate -> subir). Lembra que a atualização do
+pacote PARA o SERVER e NÃO o reinicia, e que o AGENT é religado.
+Saída: 0 pronto | 1 avisos | 2 bloqueio (dpkg quebrado, pouco espaço, serviço falho) | 64 uso.
+EOF
+}
+
+cmd_upgrade_check() {
+    wants_help && { usage_upgrade; return 0; }
+    local pkg cur cand
+    for pkg in tarantula-server tarantula-agent tarantula-web; do
+        cur=$(dpkg-query -W -f='${Version}' "$pkg" 2>/dev/null || true)
+        [ -n "$cur" ] || continue
+        cand=""
+        have apt-cache && cand=$(apt-cache policy "$pkg" 2>/dev/null | awk '/Candidate:/ { print $2 }')
+        if [ -z "$cand" ] || [ "$cand" = "(none)" ] || [ "$cand" = "$cur" ]; then rpt_ok "$pkg" "$cur (sem versão candidata no apt; pacote local: use dpkg -i/apt install ./arquivo.deb)"
+        else rpt_warn "$pkg" "$cur -> $cand disponível"; fi
+    done
+    if have dpkg; then
+        local aud
+        aud=$(dpkg --audit 2>/dev/null | head -n3 | tr '\n' ' ')
+        [ -z "$aud" ] && rpt_ok "dpkg" "íntegro" || rpt_fail "dpkg" "estado inconsistente: $aud(corrija com: dpkg --configure -a)"
+    fi
+    if have apt-mark; then
+        local hold
+        hold=$(apt-mark showhold 2>/dev/null | grep -E 'tarantula|postgresql|nats' | tr '\n' ' ' || true)
+        [ -z "$hold" ] && rpt_ok "pacotes retidos" "nenhum relevante" || rpt_warn "pacotes retidos" "$hold(apt-mark unhold ... se for intencional atualizar)"
+    fi
+    local disk
+    disk=$(free_kib "$R/var/lib")
+    if [ -n "$disk" ]; then
+        if [ "$disk" -lt 1048576 ]; then rpt_fail "espaço" "$(human_kib "$disk") livres: libere antes de atualizar e de fazer backup"; elif [ "$disk" -lt 5242880 ]; then rpt_warn "espaço" "$(human_kib "$disk") livres (< 5 GiB): o backup pode não caber"; else rpt_ok "espaço" "$(human_kib "$disk") livres"; fi
+    fi
+    have systemctl && [ -n "$(systemctl --failed --no-legend --plain 2>/dev/null | awk '{print $1}' | grep -E '^tarantula' || true)" ] && rpt_fail "serviços" "há unidade tarantula-* falha: corrija ANTES de atualizar (tarantula status)"
+    rpt_info "1. migrate plan" "depois de instalar o pacote novo e ANTES de iniciar o SERVER: tarantula-server migrate plan (só leitura; veredito up_to_date/upgrade_pending/schema_ahead/blocked)"
+    rpt_info "2. manutenção" "tarantula maintenance on (exige a prova da pessoa no terminal)"
+    rpt_info "3. parar o SERVER" "tarantula server stop (o modo manutenção NÃO bloqueia a ingestão gRPC: só o SERVER parado dá backup sem ingestão nova)"
+    rpt_info "4. BACKUP" "tarantula-server backup create ... (backup-restauracao.md) e guarde as CHAVES fora do host: sem elas o backup não restaura nada útil"
+    rpt_info "5. migrate" "migração aplicada é IMUTÁVEL e não há voltar: o caminho de volta é restaurar o backup"
+    rpt_info "6. subir e conferir" "tarantula server start; tarantula health; tarantula maintenance off (ou: tarantula maintenance off --console)"
+    rpt_print tarantula.ops.upgrade_check/v1
+}
+
+# ---------------------------------------------------------------------------------------------------------
+# maintenance
+# ---------------------------------------------------------------------------------------------------------
+usage_maintenance() {
+    cat <<'EOF'
+Uso: tarantula maintenance status
+     tarantula maintenance on  [--dry-run]
+     tarantula maintenance off [--dry-run]
+     tarantula maintenance off --console          (saída de emergência no host do SERVER, como root)
+     tarantula maintenance get | set ...          (repassa ao cliente da API)
+
+Encapsula `tarantula maintenance get|set` (cliente da API, DEC-138 / 07-T18): LIGAR/DESLIGAR exige ser Administrador global JÁ AUTENTICADO
+(`tarantula login`) e a PROVA da pessoa (código TOTP novo ou senha atual) pedida pelo próprio cliente em prompt mascarado, num terminal: este
+comando NUNCA aceita senha nem código em argumento e não os lê. Lê a revisão atual (ETag) sozinho e confirma com LIGAR/DESLIGAR.
+--console: `tarantula-server maintenance off` com a credencial do dono do schema (migration_database_url, root:root 0600); SÓ desliga.
+Saída: a do cliente da API (0 ok; 11 sem terminal) | 2 falha | 64 uso | 77 sem root (--console).
+EOF
+}
+
+cmd_maintenance() {
+    wants_help && { usage_maintenance; return 0; }
+    local sub=${POS[0]:-} a
+    for a in "${POS[@]:1}"; do
+        case $a in *password* | *totp* | *secret* | *token*) die "$EX_USAGE" "a prova (senha/TOTP) é pedida pelo terminal; nunca por argumento" ;; esac
+    done
+    case $sub in
+        status | get) [ -x "$CLI_BIN" ] || die "$EX_UNAVAIL" "cliente da API ausente ($CLI_BIN)"; exec "$CLI_BIN" maintenance get "${POS[@]:1}" ;;
+        set) [ -x "$CLI_BIN" ] || die "$EX_UNAVAIL" "cliente da API ausente"; exec "$CLI_BIN" maintenance set "${POS[@]:1}" ;;
+        on | off)
+            if [ "$sub" = off ] && [ "$CONSOLE" -eq 1 ]; then
+                need_root "maintenance off --console"
+                [ -r "$SECRETS/migration_database_url" ] || die "$EX_CONFIG" "falta $SECRETS/migration_database_url (credencial do dono do schema)"
+                say "saída de emergência: desliga o modo manutenção pelo console do SERVER (auditado como ator console)"
+                run_mut run_owner "$SERVER_BIN" maintenance off
+                return $?
+            fi
+            [ -x "$CLI_BIN" ] || die "$EX_UNAVAIL" "cliente da API ausente ($CLI_BIN)"
+            local etag rev enabled confirm_word
+            if [ "$sub" = on ]; then enabled=true confirm_word=LIGAR; else enabled=false confirm_word=DESLIGAR; fi
+            etag=$("$CLI_BIN" maintenance get --output json 2>/dev/null | sed -n -E 's/.*"etag" *: *"(([^"\\]|\\.)*)".*/\1/p' | head -n1) || true
+            rev=$(printf '%s' "$etag" | tr -dc '0-9')
+            [ -n "$rev" ] || die "$EX_FAIL" "não consegui ler a revisão atual: faça 'tarantula login' (Administrador global) e rode 'tarantula maintenance get'"
+            say "modo manutenção ${sub}: revisão $rev; o cliente vai pedir a prova da pessoa neste terminal"
+            if [ "$DRYRUN" -eq 1 ]; then say "[dry-run] $CLI_BIN maintenance set --if-match $rev --set enabled=$enabled --set confirmation=$confirm_word"; return 0; fi
+            exec "$CLI_BIN" maintenance set --if-match "$rev" --set "enabled=$enabled" --set "confirmation=$confirm_word"
+            ;;
+        *) usage_maintenance >&2; return "$EX_USAGE" ;;
+    esac
+}
+
+# ---------------------------------------------------------------------------------------------------------
+# bootstrap
+# ---------------------------------------------------------------------------------------------------------
+usage_bootstrap() {
+    cat <<'EOF'
+Uso: tarantula bootstrap
+
+Cria o PRIMEIRO Administrador global: executa `tarantula-server bootstrap` como o usuário do serviço, com o ambiente do serviço (server.env e
+segredos por arquivo). É INTERATIVO e EXIGE terminal na entrada e na saída: pede login, senha e mostra o segredo TOTP e o material de recuperação
+UMA vez. Não aceita senha em argumento e não pode ser automatizado. Precisa de root, do banco migrado e da lista de senhas assinada configurada.
+Saída: a do `tarantula-server bootstrap` | 64 uso | 69 binário ausente | 77 sem root | 78 sem terminal.
+EOF
+}
+
+cmd_bootstrap() {
+    wants_help && { usage_bootstrap; return 0; }
+    [ "${#POS[@]}" -eq 0 ] || die "$EX_USAGE" "bootstrap não tem argumentos (a senha é pedida no terminal)"
+    need_root "bootstrap"
+    [ -x "$SERVER_BIN" ] || die "$EX_UNAVAIL" "tarantula-server ausente ($SERVER_BIN)"
+    [ -t 0 ] && [ -t 1 ] || die "$EX_CONFIG" "o bootstrap exige terminal na entrada e na saída (rode num terminal interativo)"
+    if [ "$DRYRUN" -eq 1 ]; then say "[dry-run] tarantula-server bootstrap (como tarantula-server, com o ambiente do serviço)"; return 0; fi
+    run_as_service "$SERVER_BIN" bootstrap
+}
+
+# ---------------------------------------------------------------------------------------------------------
+# version, help, setup, cli
+# ---------------------------------------------------------------------------------------------------------
+cmd_version() {
+    wants_help && { say "Uso: tarantula version  (versões dos pacotes tarantula-*, PostgreSQL, NATS, PHP, nginx e do sistema)"; return 0; }
+    local p v
+    for p in tarantula-server tarantula-agent tarantula-web; do
+        v=$(dpkg-query -W -f='${Version}' "$p" 2>/dev/null || true)
+        printf '%-18s %s\n' "$p" "${v:-não instalado}"
+    done
+    have psql && printf '%-18s %s\n' PostgreSQL "$(psql --version | sed -n 's/^psql (PostgreSQL) \([0-9][^ ]*\).*/\1/p')"
+    have nats-server && printf '%-18s %s\n' NATS "$(nats-server --version | awk '{print $NF}')"
+    have php && printf '%-18s %s\n' PHP "$(php -r 'echo PHP_VERSION;' 2>/dev/null)"
+    have nginx && printf '%-18s %s\n' nginx "$(nginx -v 2>&1 | sed 's#.*/##')"
+    printf '%-18s %s\n' sistema "$(os_field PRETTY_NAME)"
+    say "(artefatos SEM ASSINATURA, não destinados à distribuição: DEC-133)"
+}
+
+usage_main() {
+    cat <<'EOF'
+tarantula - operação do host do Tarântula (Ubuntu Server 26.04 LTS é o padrão; 24.04 com ressalvas)
+
+Uso: tarantula <comando> [componente] [opções]      componentes: postgres nats server web agent (ou all)
+
+  status [comp] [--json]        estado dos serviços, versão, prontidão, migrações pendentes (só leitura), disco
+  start | stop | restart | reload [comp]   ordem postgres -> nats -> server -> web (parada na inversa), espera ficar pronto
+  enable | disable [comp] [--now]
+  logs [comp] [-f] [-n N] [--since X]      journal com segredos redigidos
+  health [--json]               checagens objetivas rápidas (saída 0/1/2)
+  doctor [--json]               diagnóstico acionável (inclui `tarantula-server doctor`)
+  config show|check             configuração SEM segredos / validação
+  upgrade-check                 pré-checagem antes de `apt upgrade`
+  maintenance status|on|off     modo manutenção (exige a prova da pessoa; usa o cliente da API)
+  bootstrap                     cria o primeiro Administrador global (interativo, exige terminal)
+  setup [opções]                instalação guiada e idempotente (tarantula setup --help)
+  version                       versões instaladas
+  cli <args>                    repassa ao cliente da API (/usr/bin/tarantula): `cli status`, `cli doctor`, `cli version`
+
+Por componente:  tarantula web status | start | stop | restart | reload | enable | disable | logs     (idem server, agent, nats, postgres)
+Opções comuns:   --dry-run (só mostra o que mudaria) | --yes (sem perguntas) | --timeout S | --json (status, health, doctor, config check)
+Qualquer outro verbo (login, assets, organizations, instance, ...) é repassado ao cliente da API: /usr/bin/tarantula.
+Códigos de saída: 0 ok | 1 aviso | 2 falha | 64 uso | 69 ferramenta ausente | 77 precisa de root | 78 pré-requisito | 130 cancelado
+Ajuda por comando: tarantula <comando> --help   (documentação: docs/operacao/comando-tarantula.md)
+EOF
+}
+
+passthrough() {
+    [ -x "$CLI_BIN" ] || die "$EX_UNAVAIL" "comando desconhecido e o cliente da API não está instalado ($CLI_BIN): tarantula --help"
+    exec "$CLI_BIN" "$@"
+}
+
+main() {
+    local verb=${1:-}
+    [ $# -gt 0 ] && shift
+    case $verb in
+        "" | -h | --help | help) usage_main; return 0 ;;
+        -V | --version) cmd_version; return 0 ;;
+        setup)
+            local s=""
+            for d in "$here" /usr/sbin; do [ -x "$d/tarantula-setup" ] && { s=$d/tarantula-setup; break; }; done
+            [ -n "$s" ] || die "$EX_UNAVAIL" "tarantula-setup não encontrado"
+            exec "$s" "$@"
+            ;;
+        cli) passthrough "$@" ;;
+        postgres | nats | server | web | agent)
+            # `tarantula web status` == `tarantula status web`
+            local comp=$verb act=${1:-}
+            [ $# -gt 0 ] && shift
+            case $act in
+                "" | -h | --help | help) say "Uso: tarantula $comp status|start|stop|restart|reload|enable|disable|logs [opções]   (tarantula --help)"; return 0 ;;
+                status | start | stop | restart | reload | enable | disable | logs) main "$act" "$comp" "$@"; return $? ;;
+                *) die "$EX_USAGE" "ação desconhecida para $comp: $act (status start stop restart reload enable disable logs)" ;;
+            esac
+            ;;
+        status | start | stop | restart | reload | enable | disable | logs | health | doctor | version | config | upgrade-check | maintenance | bootstrap)
+            if [ "$verb" = maintenance ] && [ "${1:-}" != on ] && [ "${1:-}" != off ] && [ "${1:-}" != status ] && [ "${1:-}" != --help ] && [ "${1:-}" != -h ] && [ -n "${1:-}" ]; then
+                # `maintenance get|set ...` são do cliente da API.
+                passthrough maintenance "$@"
+            fi
+            parse_flags "$@"
+            case $verb in
+                status) cmd_status ;;
+                start) cmd_action start "Inicia o(s) serviço(s) e espera ficar(em) pronto(s)." ;;
+                stop) cmd_action stop "Para o(s) serviço(s) na ordem inversa (web, server, nats, postgres)." ;;
+                restart) cmd_action restart "Reinicia o(s) serviço(s) e espera ficar(em) pronto(s)." ;;
+                reload) cmd_action reload "Recarrega a configuração sem derrubar (WEB: pool + nginx -t + nginx reload; PostgreSQL/NATS conforme a unidade)." ;;
+                enable) cmd_action enable "Habilita o(s) serviço(s) na inicialização (--now também inicia)." ;;
+                disable) cmd_action disable "Desabilita o(s) serviço(s) na inicialização (--now também para)." ;;
+                logs) cmd_logs ;;
+                health) cmd_health ;;
+                doctor) cmd_doctor ;;
+                version) cmd_version ;;
+                config) cmd_config ;;
+                upgrade-check) cmd_upgrade_check ;;
+                maintenance) cmd_maintenance ;;
+                bootstrap) cmd_bootstrap ;;
+            esac
+            ;;
+        *) passthrough "$verb" "$@" ;;
+    esac
+}
+
+main "$@"

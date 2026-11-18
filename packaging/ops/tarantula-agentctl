@@ -1,0 +1,129 @@
+#!/bin/bash
+# tarantula-agentctl: operação MÍNIMA do AGENT (pacote tarantula-agent): status, start, stop, restart, enable, disable, logs, check, version.
+# Em um host com o pacote tarantula-server use `tarantula agent ...` (o mesmo, dentro do comando completo). Standalone de propósito: o host do AGENT
+# costuma não ter o SERVER. Segredos: nunca em argv/log; o journal é redigido.
+# Códigos de saída: 0 ok | 1 aviso | 2 falha | 64 uso | 69 ferramenta ausente | 77 precisa de root.
+set -eu
+set -o pipefail
+export LC_ALL=C.UTF-8
+
+UNIT=tarantula-agent.service
+TOML=/etc/tarantula-agent/agent.toml
+BIN=/usr/bin/tarantula-agent
+STATE=/var/lib/tarantula-agent
+if [ -n "${TARANTULA_TEST_ROOT:-}" ] && [ -f "${TARANTULA_TEST_ROOT}/.tarantula-test-root" ] \
+    && [ "$(stat -c '%u' "${TARANTULA_TEST_ROOT}/.tarantula-test-root")" = 0 ] \
+    && [ $((8#$(stat -c '%a' "${TARANTULA_TEST_ROOT}/.tarantula-test-root") & 8#022)) -eq 0 ]; then
+    R=${TARANTULA_TEST_ROOT%/}
+    TOML=$R$TOML BIN=$R$BIN STATE=$R$STATE
+else
+    export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+fi
+
+die() { printf 'erro: %s\n' "$2" >&2; exit "$1"; }
+need_root() { [ "$(id -u)" -eq 0 ] || die 77 "precisa de root: sudo tarantula-agentctl $1"; }
+redact() {
+    sed -u -E -e 's#(://[^:/@ ]*:)[^@ ]+@#\1***@#g' -e 's#(://)[^:/@ ]+@#\1***@#g' -e 's#(Bearer )[A-Za-z0-9._~+/=-]+#\1***#g' \
+        -e 's#(TARENR_|TARREC-)[A-Za-z0-9-]+#\1***#g' \
+        -e 's#((password|secret|token)[A-Za-z_]*"? *[=:] *)"[^"]*"#\1"***"#gI' \
+        -e "s#((password|secret|token)[A-Za-z_]*'? *[=:] *)'[^']*'#\\1'***'#gI" \
+        -e 's#((password|secret|token)[A-Za-z_]*[=:] *)[^ ,"]+#\1***#gI' -e 's#[0-9a-fA-F]{64}#[hex64]#g'
+}
+
+usage() {
+    cat <<'EOF'
+Uso: tarantula-agentctl <comando> [opções]
+
+  status [--json]            serviço (ativo/habilitado), versão, validade do agent.toml, espaço livre do estado, última falha
+  start | stop | restart     inicia/para/reinicia e (start/restart) espera ficar ativo (--timeout S, padrão 30)  [--dry-run]
+  enable | disable           liga/desliga na inicialização
+  logs [-f] [-n N] [--since X]   journal com segredos redigidos
+  check                      tarantula-agent check --config /etc/tarantula-agent/agent.toml (saída 3 = modelo inválido de propósito)
+  version
+
+O AGENT NÃO é iniciado pelo pacote: antes, segredo mestre, agent.toml, init e enroll (docs/operacao/instalacao.md). Pará-lo NÃO apaga o spool:
+a coleta offline é preservada (DEC-014); parar o serviço, porém, para de coletar até religá-lo.
+Saída: 0 ok | 1 aviso | 2 falha | 64 uso | 69 ferramenta ausente | 77 sem root.
+EOF
+}
+
+json_esc() { printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr '\n\t' '  ' | tr -d '\000-\010\013-\037'; }
+
+cmd=${1:-}
+[ $# -gt 0 ] && shift
+DRY=0 JSON=0 FOLLOW=0 LINES_N=50 SINCE="" TIMEOUT=30
+while [ $# -gt 0 ]; do
+    case $1 in
+        --dry-run) DRY=1 ;;
+        --json) JSON=1 ;;
+        -f | --follow) FOLLOW=1 ;;
+        -n) [ $# -ge 2 ] || die 64 "-n exige um número"; LINES_N=$2; shift ;;
+        --since) [ $# -ge 2 ] || die 64 "--since exige um instante"; SINCE=$2; shift ;;
+        --timeout) [ $# -ge 2 ] || die 64 "--timeout exige segundos"; TIMEOUT=$2; shift ;;
+        -h | --help) usage; exit 0 ;;
+        *) die 64 "opção desconhecida: $1" ;;
+    esac
+    shift
+done
+case $LINES_N$TIMEOUT in *[!0-9]*) die 64 "-n e --timeout precisam ser inteiros" ;; esac
+case $SINCE in *[!0-9A-Za-z\ :.+-]* | -*) die 64 "--since inválido" ;; esac
+
+command -v systemctl >/dev/null 2>&1 || die 69 "systemctl não encontrado"
+loaded() { [ "$(systemctl show -p LoadState --value "$UNIT" 2>/dev/null)" = loaded ]; }
+
+case $cmd in
+    "" | help | -h | --help) usage ;;
+    version) dpkg-query -W -f='tarantula-agent ${Version}\n' tarantula-agent 2>/dev/null || echo "tarantula-agent: não instalado" ;;
+    status)
+        loaded || die 2 "tarantula-agent não está instalado (unidade $UNIT ausente)"
+        active=$(systemctl is-active "$UNIT" 2>/dev/null || true)
+        enabled=$(systemctl is-enabled "$UNIT" 2>/dev/null || true)
+        version=$(dpkg-query -W -f='${Version}' tarantula-agent 2>/dev/null || echo "-")
+        rc=0
+        if [ -x "$BIN" ] && [ -r "$TOML" ]; then
+            if [ "$(id -u)" -eq 0 ] && command -v runuser >/dev/null 2>&1; then runuser -u tarantula-agent -- "$BIN" check --config "$TOML" >/dev/null 2>&1 || rc=$?; else "$BIN" check --config "$TOML" >/dev/null 2>&1 || rc=$?; fi
+            case $rc in 0) cfg="válido" ;; 3) cfg="INVÁLIDO (3: modelo do pacote não preenchido?)" ;; *) cfg="não conferido (código $rc)" ;; esac
+        else cfg="não conferido (sem binário ou agent.toml legível)"; fi
+        free=$(df -Pk "$STATE" 2>/dev/null | awk 'NR == 2 { printf "%.1f GiB", $4 / 1048576 }' || true)
+        fail=$(journalctl -u "$UNIT" -p err -n 1 --no-pager -q -o cat 2>/dev/null | redact | head -n1 | cut -c1-160 || true)
+        if [ "$JSON" -eq 1 ]; then
+            printf '{"schema":"tarantula.ops.agent_status/v1","active":"%s","enabled":"%s","version":"%s","config":"%s","state_free":"%s","last_failure":"%s"}\n' \
+                "$(json_esc "$active")" "$(json_esc "$enabled")" "$(json_esc "$version")" "$(json_esc "$cfg")" "$(json_esc "${free:-}")" "$(json_esc "$fail")"
+        else
+            printf 'AGENT %s  ativo=%s  habilitado=%s\nagent.toml: %s\nespaço livre do estado: %s\n' "$version" "$active" "$enabled" "$cfg" "${free:--}"
+            [ -z "$fail" ] || printf 'última falha no journal: %s\n' "$fail"
+        fi
+        [ "$active" = active ] || exit 2
+        [ "$rc" -eq 0 ] || exit 1
+        ;;
+    start | stop | restart | enable | disable)
+        need_root "$cmd"
+        loaded || die 2 "tarantula-agent não está instalado"
+        if [ "$DRY" -eq 1 ]; then echo "[dry-run] systemctl $cmd $UNIT"; exit 0; fi
+        systemctl "$cmd" "$UNIT" || die 2 "systemctl $cmd falhou (veja: tarantula-agentctl logs -n 50)"
+        if [ "$cmd" = start ] || [ "$cmd" = restart ]; then
+            t=0
+            while [ "$t" -le "$TIMEOUT" ]; do
+                s=$(systemctl is-active "$UNIT" 2>/dev/null || true)
+                [ "$s" = active ] && { echo "AGENT ativo"; exit 0; }
+                [ "$s" = failed ] && die 2 "a unidade falhou ao subir (config inválida? veja: tarantula-agentctl check; logs -n 50)"
+                sleep 1
+                t=$((t + 1))
+            done
+            die 2 "o AGENT não ficou ativo em ${TIMEOUT}s"
+        fi
+        echo "$cmd: ok"
+        ;;
+    logs)
+        args=(-u "$UNIT" -n "$LINES_N" --no-pager -o short-iso)
+        [ -z "$SINCE" ] || args+=("--since=$SINCE")
+        [ "$FOLLOW" -eq 0 ] || args+=(-f)
+        journalctl "${args[@]}" | redact
+        ;;
+    check)
+        [ -x "$BIN" ] || die 69 "tarantula-agent ausente"
+        if [ "$(id -u)" -eq 0 ]; then exec runuser -u tarantula-agent -- "$BIN" check --config "$TOML"; fi
+        exec "$BIN" check --config "$TOML"
+        ;;
+    *) die 64 "comando desconhecido: $cmd (tarantula-agentctl --help)" ;;
+esac

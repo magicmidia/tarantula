@@ -12,6 +12,8 @@ Parte de [docs/operacao](README.md). Instalação própria, para várias organiz
 
 "Provado" significa **em contêiner**: nenhuma combinação foi homologada em máquina nativa (P-70, DEC-133; veja [compatibilidade.md](compatibilidade.md)). Windows: o que existe e o que não existe está em [Windows](#windows).
 
+**Atalho para Ubuntu Server 26.04 (o padrão de servidor):** o guia [ubuntu-26-04-servidor.md](ubuntu-26-04-servidor.md) leva do zero ao ar e o assistente `tarantula setup` ([comando-tarantula.md](comando-tarantula.md#tarantula-setup)) automatiza o que é seguro automatizar nas seções abaixo (PostgreSQL e papéis, NATS, chaves, `server.env`/`web.env`, `migrate`, site TLS, serviços); o `bootstrap` continua manual e interativo. O pacote `tarantula-server` instala também o comando de operação em `/usr/sbin/tarantula` (o cliente da API continua em `/usr/bin/tarantula`).
+
 ## Pré-requisitos comuns
 
 - **PostgreSQL**: foi provado o 18.6 (imagem `postgres:18.6`), em banco descartável. Versões e implantação de produção continuam por especificar; não há prova de outra versão.

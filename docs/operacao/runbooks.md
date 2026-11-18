@@ -148,7 +148,7 @@ tarantula organizations update --organization MINHA-ORG --if-match 2 --set statu
 
 ## SERVER indisponível
 
-**Sintoma:** WEB e CLI não conectam; `tarantula doctor` falha em URL ou TLS; `/healthz/ready` não responde. **Efeito:** os AGENTs seguem coletando e guardando offline (DEC-014); a administração pela CLI/TUI também depende do SERVER (com a **WEB** indisponível e o SERVER no ar, a CLI mantém a administração completa, DEC-033).
+**Sintoma:** WEB e CLI não conectam; `tarantula doctor` do cliente (no host do SERVER: `tarantula cli doctor`) falha em URL ou TLS; `/healthz/ready` não responde. **Efeito:** os AGENTs seguem coletando e guardando offline (DEC-014); a administração pela CLI/TUI também depende do SERVER (com a **WEB** indisponível e o SERVER no ar, a CLI mantém a administração completa, DEC-033).
 
 **Verificação, nesta ordem:**
 1. `systemctl status tarantula-server` e `journalctl -u tarantula-server`: o `ExecStartPre` (`config check`) falha fechado com configuração inválida; rode `tarantula-server config check` com o ambiente do serviço (nunca imprime valores).
