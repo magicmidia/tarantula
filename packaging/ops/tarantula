@@ -50,7 +50,7 @@ VARIAVEIS=$R/usr/share/tarantula-server/variaveis.json
 [ -r "$VARIAVEIS" ] || VARIAVEIS=$here/variaveis.json
 
 # Opções comuns (preenchidas por parse_flags).
-JSON=0 DRYRUN=0 YES=0 TIMEOUT=60 NOWAIT=0 FOLLOW=0 LINES_N=50 SINCE="" ACCESS=0 CONSOLE=0 NOW=0
+JSON=0 DRYRUN=0 YES=0 TIMEOUT=60 NOWAIT=0 FOLLOW=0 LINES_N=50 SINCE="" ACCESS=0 CONSOLE=0 NOW=0 CONFIRM_PG=0
 POS=()
 
 parse_flags() {
@@ -62,6 +62,7 @@ parse_flags() {
             --yes | -y) YES=1 ;;
             --no-wait) NOWAIT=1 ;;
             --now) NOW=1 ;;
+            --confirm-postgres) CONFIRM_PG=1 ;;
             --console) CONSOLE=1 ;;
             --access) ACCESS=1 ;;
             -f | --follow) FOLLOW=1 ;;
@@ -104,6 +105,18 @@ run_mut() {
         return 0
     fi
     "$@"
+}
+
+# pg_guard <ação>: parar, reiniciar ou desabilitar o PostgreSQL (que pode atender outros sistemas do host) exige a resposta num TERMINAL
+# ou a bandeira própria --confirm-postgres; --yes NÃO basta. Devolve 0 se pode seguir, 1 se o operador recusou.
+pg_guard() {
+    [ "$CONFIRM_PG" -eq 1 ] && return 0
+    [ "$DRYRUN" -eq 1 ] && return 0
+    [ -t 0 ] || die "$EX_USAGE" "$1 do PostgreSQL exige terminal ou --confirm-postgres (--yes não basta: ele pode atender outros sistemas)"
+    local ans
+    printf 'O PostgreSQL pode atender outros sistemas deste host. %s mesmo assim? [s/N] ' "$1" >&2
+    read -r ans || ans=""
+    case $ans in s | S | sim | SIM) return 0 ;; *) return 1 ;; esac
 }
 
 confirm() { # confirm <pergunta>
@@ -341,13 +354,14 @@ cmd_status() {
 # ---------------------------------------------------------------------------------------------------------
 usage_action() {
     cat <<EOF
-Uso: tarantula $1 [postgres|nats|server|web|agent|all] [--dry-run] [--yes] [--timeout S] [--no-wait]
+Uso: tarantula $1 [postgres|nats|server|web|agent|all] [--dry-run] [--yes] [--timeout S] [--no-wait] [--confirm-postgres]
      tarantula <componente> $1 ...
 
 $2
 Ordem em \`all\`: subida postgres -> nats -> server -> web (-> agent, se instalado e habilitado); parada na ordem inversa.
 Depois de start/restart espera ficar PRONTO (padrão 60 s, --timeout; --no-wait não espera).
-Parar ou reiniciar o PostgreSQL pede confirmação (ele pode atender outros sistemas; o SERVER sai sozinho e volta por Restart=on-failure).
+\`all\` NÃO inclui o postgres em stop, restart e disable (ele pode atender outros sistemas): só pelo nome (\`tarantula postgres stop\`), e a confirmação exige
+TERMINAL ou --confirm-postgres (--yes não basta). Reiniciá-lo derruba o SERVER, que sai sozinho e volta por Restart=on-failure.
 A WEB mexe SÓ na unidade tarantula-web (pool próprio) e, em reload, no nginx (nginx -t antes); o php-fpm do Ubuntu nunca é tocado.
 Precisa de root. Saída: 0 concluído | 2 falhou ou não ficou pronto no prazo | 64 uso | 77 sem root.
 EOF
@@ -384,7 +398,7 @@ unit_action() { # unit_action <ação> <componente>
     case $name in
         postgres)
             if [ "$action" = stop ] || [ "$action" = restart ]; then
-                confirm "O PostgreSQL pode atender outros sistemas deste host. $action mesmo assim?" || { say "  postgres: mantido como estava"; return 0; }
+                pg_guard "$action" || { say "  postgres: mantido como estava"; return 0; }
                 [ "$action" = restart ] && say "  o SERVER perde o banco e sai em cerca de 12 s; volta sozinho (Restart=on-failure)."
             fi
             ;;
@@ -434,6 +448,17 @@ cmd_action() { # cmd_action <ação> <descrição> args...
     have systemctl || die "$EX_UNAVAIL" "systemctl não encontrado (o host precisa de systemd)"
     comp_list "${POS[0]:-all}"
     local ordered=() name rc=0 any=0
+    if [ "$ALL" -eq 1 ]; then
+        case $action in
+            stop | restart | disable)
+                # `all` NUNCA para, reinicia nem desabilita o PostgreSQL (pode atender outros sistemas): só pelo nome, com confirmação
+                local kept=()
+                for name in "${COMPS[@]}"; do [ "$name" = postgres ] || kept+=("$name"); done
+                COMPS=("${kept[@]}")
+                say "(all não inclui o postgres em $action: use 'tarantula postgres $action')"
+                ;;
+        esac
+    fi
     case $action in
         start | restart | reload | enable)
             for name in "${COMPS[@]}"; do ordered+=("$name"); done ;;
@@ -455,6 +480,7 @@ cmd_action() { # cmd_action <ação> <descrição> args...
         if [ "$action" = enable ] || [ "$action" = disable ]; then
             comp_init "$name"
             comp_installed || { warn "$name não instalado: ignorado"; continue; }
+            if [ "$name" = postgres ] && [ "$action" = disable ]; then pg_guard disable || { say "  postgres: mantido como estava"; continue; }; fi
             if [ "$NOW" -eq 1 ]; then run_mut systemctl "$action" --now "$C_UNIT" || rc=2; else run_mut systemctl "$action" "$C_UNIT" || rc=2; fi
             say "$action $name: ok"
         else

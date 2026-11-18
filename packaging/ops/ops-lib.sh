@@ -13,9 +13,14 @@ EX_CANCEL=130 # cancelado pelo operador
 
 # Raiz alternativa SÓ para os testes automatizados: vale apenas se existir o arquivo-marca dentro dela.
 R=""
-if [ -n "${TARANTULA_TEST_ROOT:-}" ] && [ -e "${TARANTULA_TEST_ROOT}/.tarantula-test-root" ]; then
+# Só vale se a marca for do root e ninguém mais puder escrevê-la (um ambiente herdado não redireciona um comando de root).
+if [ -n "${TARANTULA_TEST_ROOT:-}" ] && [ -f "${TARANTULA_TEST_ROOT}/.tarantula-test-root" ] \
+    && [ "$(stat -c '%u' "${TARANTULA_TEST_ROOT}/.tarantula-test-root")" = 0 ] \
+    && [ $((8#$(stat -c '%a' "${TARANTULA_TEST_ROOT}/.tarantula-test-root") & 8#022)) -eq 0 ]; then
     R=${TARANTULA_TEST_ROOT%/}
 fi
+# PATH fixo (um PATH herdado não faz um comando de root executar o que não é do sistema); os testes mantêm o deles.
+[ -n "$R" ] || export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
 
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
     C_RED=$'\033[31m' C_GRN=$'\033[32m' C_YLW=$'\033[33m' C_DIM=$'\033[2m' C_RST=$'\033[0m'
@@ -88,11 +93,14 @@ mask_env_line() {
 # redact: filtro de fluxo que apaga o que parece segredo (melhor esforço; a fonte não deveria registrar nenhum).
 redact() {
     sed -u -E \
-        -e 's#(://[^:/@ ]+:)[^@ ]+@#\1***@#g' \
+        -e 's#(://[^:/@ ]*:)[^@ ]+@#\1***@#g' \
+        -e 's#(://)[^:/@ ]+@#\1***@#g' \
         -e 's#(Bearer )[A-Za-z0-9._~+/=-]+#\1***#g' \
         -e 's#(TARENR_|TARREC-)[A-Za-z0-9-]+#\1***#g' \
         -e 's#(base64:)[A-Za-z0-9+/=]{16,}#\1***#g' \
-        -e 's#(([Pp][Aa][Ss][Ss][Ww][Oo][Rr][Dd]|[Ss][Ee][Cc][Rr][Ee][Tt]|[Tt][Oo][Kk][Ee][Nn]|[Aa][Pp][Pp]_[Kk][Ee][Yy])[A-Za-z_]*[=:] *)[^ ,"]+#\1***#g' \
+        -e 's#((password|secret|token|app_key)[A-Za-z_]*"? *[=:] *)"[^"]*"#\1"***"#gI' \
+        -e "s#((password|secret|token|app_key)[A-Za-z_]*'? *[=:] *)'[^']*'#\\1'***'#gI" \
+        -e 's#((password|secret|token|app_key)[A-Za-z_]*[=:] *)[^ ,"]+#\1***#gI' \
         -e 's#[0-9a-fA-F]{64}#[hex64]#g'
 }
 

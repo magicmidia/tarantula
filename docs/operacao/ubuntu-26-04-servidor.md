@@ -98,7 +98,7 @@ sudo apt-get install ./tarantula-server_*.deb
 sudo tarantula setup --dry-run --deb-dir /srv/debs --public-url https://tarantula.empresa.local --self-signed --blocklist-dir /srv/blocklist --blocklist-public-key HEX64
 ```
 
-3. Execute (sem `--yes` ele pergunta antes de instalar do `apt`, de instalar cada `.deb` e de migrar). `--sha256sums` confere os `.deb` contra a lista de quem os forneceu:
+3. Execute (sem `--yes` ele pergunta antes de instalar do `apt` e de migrar). `--sha256sums` confere os `.deb` contra a lista de quem os forneceu; **sem essa lista a confirmação de cada `.deb` exige terminal, mesmo com `--yes`**, e o `.deb` é lido e instalado a partir de uma cópia do root:
 
 ```bash
 sudo tarantula setup --deb-dir /srv/debs --sha256sums /srv/debs/SHA256SUMS --public-url https://tarantula.empresa.local --tls-cert /etc/ssl/tarantula.crt --tls-key /etc/ssl/tarantula.key --blocklist-dir /srv/blocklist --blocklist-public-key HEX64
@@ -144,7 +144,7 @@ Confira: `sudo tarantula doctor` (verifica os papéis sem privilégio indevido) 
 
 ### NATS JetStream
 
-Opcional para o SERVER subir (sem `TARANTULA_NATS_URL` a mensageria fica indisponível e `ready` mostra `messaging`). Com mensageria: `nats://` **só em loopback**, `tls://` para outro host; use **token** (`TARANTULA_NATS_TOKEN_FILE`) ou usuário/senha, nunca os dois. O `setup` cria `tarantula-nats.service` (usuário `tarantula-nats`, `nats.conf` em loopback, `auth.conf` com token 0640, JetStream em `/var/lib/tarantula-nats`, sandbox do systemd) e **desabilita** a unidade `nats-server` da distribuição que o `apt` teria iniciado sem autenticação. À mão, o modelo é `packaging/oci/compose/nats.conf`. A versão provada é a `2.15.1`; a do Ubuntu `2.10.27` não foi provada. A retomada depois de uma indisponibilidade **longa** do NATS não foi exercitada ([runbooks.md](runbooks.md#nats-indisponível)).
+Opcional para o SERVER subir (sem `TARANTULA_NATS_URL` a mensageria fica indisponível e `ready` mostra `messaging`). Com mensageria: `nats://` **só em loopback**, `tls://` para outro host; use **token** (`TARANTULA_NATS_TOKEN_FILE`) ou usuário/senha, nunca os dois. O `setup` cria `tarantula-nats.service` (usuário `tarantula-nats`, `nats.conf` em loopback, `auth.conf` com token 0640, JetStream em `/var/lib/tarantula-nats`, sandbox do systemd) e **mascara** a unidade `nats-server` da distribuição antes de instalar o pacote (o `apt` a iniciaria sem autenticação) e tenta desmascarar e desabilitar depois (numa execução completa de prova a unidade terminou **mascarada**, o que é seguro: ela não sobe sem autenticação; a causa não foi esclarecida e uma execução isolada a desmascarou). À mão, o modelo é `packaging/oci/compose/nats.conf`. A versão provada é a `2.15.1`; a do Ubuntu `2.10.27` não foi provada. A retomada depois de uma indisponibilidade **longa** do NATS não foi exercitada ([runbooks.md](runbooks.md#nats-indisponível)).
 
 ### SERVER, WEB e AGENT por `.deb`
 
@@ -206,7 +206,7 @@ sudo tarantula server logs -n 100
 sudo tarantula doctor
 ```
 
-Referência completa, com códigos de saída: [comando-tarantula.md](comando-tarantula.md). Regras que valem sempre: `tarantula web ...` **nunca** mexe no `php-fpm` do Ubuntu; parar/reiniciar o PostgreSQL pergunta; `start` espera ficar pronto; `config show` nunca mostra segredo. Monitoramento: `tarantula health --json` e `tarantula status --json` dão `schema` e `exit` para um verificador externo; `/metrics` ([operacao.md](operacao.md#saúde-e-metrics)) é opcional.
+Referência completa, com códigos de saída: [comando-tarantula.md](comando-tarantula.md). Regras que valem sempre: `tarantula web ...` **nunca** mexe no `php-fpm` do Ubuntu; `all` nunca para nem reinicia o PostgreSQL (só `tarantula postgres stop|restart`, com terminal ou `--confirm-postgres`; `--yes` não basta); `start` espera ficar pronto; `config show` nunca mostra segredo. Monitoramento: `tarantula health --json` e `tarantula status --json` dão `schema` e `exit` para um verificador externo; `/metrics` ([operacao.md](operacao.md#saúde-e-metrics)) é opcional.
 
 ## Backup e restauração
 
@@ -223,6 +223,8 @@ Siga o roteiro de [operacao.md](operacao.md#upgrade): `migrate plan` com o biná
 ## Desinstalação e `purge`
 
 `apt-get remove` mantém configuração, segredos, dados e usuário. O `purge` só apaga estado, segredos e usuário com `TARANTULA_PURGE_DATA=yes` e é **IRREVERSÍVEL** (as chaves não se recuperam; o spool do AGENT guarda resultados ainda não sincronizados). Antes: backup e chaves fora do host.
+
+`stop all` não inclui o PostgreSQL (ele pode atender outros sistemas); pare-o pelo nome só se for o caso (`tarantula postgres stop`, com terminal ou `--confirm-postgres`).
 
 ```bash
 sudo tarantula stop all --yes

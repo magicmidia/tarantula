@@ -90,6 +90,9 @@ echo "2026-11-18T10:00:00+00:00 h tarantula-server[1]: conectou postgres://taran
 echo "2026-11-18T10:00:01+00:00 h tarantula-server[1]: Authorization: Bearer TOKEN-PLANTADO-ABC"
 echo "2026-11-18T10:00:02+00:00 h tarantula-server[1]: chave 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef usada"
 echo "2026-11-18T10:00:03+00:00 h tarantula-server[1]: password=SEGREDO-PLANTADO-XYZ ok"
+echo '2026-11-18T10:00:04+00:00 h tarantula-server[1]: {"password":"JSON-SEGREDO-1","user":"x"}'
+echo '2026-11-18T10:00:05+00:00 h tarantula-server[1]: cache redis://:RDS-PW-2@cache:6379 e nats://NATS-TOK-3@127.0.0.1:4222'
+echo '2026-11-18T10:00:06+00:00 h tarantula-server[1]: password="com espaco 4" fim' 
 EOF
     cat >"$FAKE/bin/dpkg-query" <<'EOF'
 #!/bin/sh
@@ -112,6 +115,36 @@ case "$*" in
 esac
 exit 0
 EOF
+    : >"$FAKE/roles"
+    cat >"$FAKE/bin/runuser" <<'EOF'
+#!/bin/sh
+# runuser de teste: para `postgres` (que não existe no contêiner) só executa o comando; para os demais usa o runuser de verdade.
+if [ "$1" = -u ] && [ "$2" = postgres ]; then shift 3; exec "$@"; fi
+exec /usr/sbin/runuser "$@"
+EOF
+    cat >"$FAKE/bin/psql" <<'EOF'
+#!/bin/sh
+# psql de mentira: papéis existentes em $FAKE/roles; guarda o SQL de escrita em $FAKE/sql_log (com as senhas: é só o contêiner de teste).
+sql=$(cat)
+case $sql in
+    "SELECT 1 FROM pg_roles"*) role=${sql#*rolname=\'}; role=${role%%\'*}; if grep -qx "$role" "$FAKE/roles" 2>/dev/null; then echo 1; fi ;;
+    SHOW*) case $sql in *log_statement*) echo none ;; *log_min_duration*) echo -1 ;; *) echo 0 ;; esac ;;
+    *) printf '%s\n' "$sql" >>"$FAKE/sql_log"; if [ -e "$FAKE/psql_fail" ]; then exit 3; fi ;;
+esac
+EOF
+    cat >"$FAKE/bin/dpkg-deb" <<'EOF'
+#!/bin/sh
+# dpkg-deb -f <arquivo> <campo>
+b=$(basename "$2")
+case $3 in Version) echo 0.2.0-1 ;; Package) echo "${b%%_*}" ;; Architecture) echo amd64 ;; esac
+EOF
+    cat >"$FAKE/bin/apt-get" <<'EOF'
+#!/bin/sh
+echo "$*" >>"$FAKE/apt_calls"
+exit 0
+EOF
+    : >"$FAKE/sql_log"
+    : >"$FAKE/apt_calls"
     chmod 0755 "$FAKE"/bin/* "$R/usr/bin/tarantula"
     : >"$FAKE/cli_calls"
 }
@@ -194,7 +227,16 @@ if in_group ordem; then
     for u in postgresql nats-server tarantula-server tarantula-web; do : >"$FAKE/state/$u"; done
     ops stop all --yes; eq "stop all sai 0" 0 "$RC"
     order=$(grep '^stop ' "$FAKE/calls" | sed 's/stop //; s/\.service//' | tr '\n' ' ')
-    eq "ordem de parada: web -> server -> nats -> postgres" "tarantula-web tarantula-server nats-server postgresql " "$order"
+    eq "ordem de parada: web -> server -> nats (o postgres NÃO entra em all)" "tarantula-web tarantula-server nats-server " "$order"
+    has "diz que o all deixou o postgres de fora" "all não inclui o postgres"
+    : >"$FAKE/calls"
+    ops restart all --yes --no-wait; eq "restart all sai 0" 0 "$RC"
+    eq "restart all não reinicia o postgres" 0 "$(grep -c '^restart postgresql' "$FAKE/calls")"
+    : >"$FAKE/calls"
+    ops postgres stop --yes </dev/null; eq "postgres stop com --yes e sem terminal = 64 (--yes NÃO basta)" 64 "$RC"
+    eq "e não parou" 0 "$(grep -c '^stop postgresql' "$FAKE/calls")"
+    ops postgres stop --confirm-postgres </dev/null; eq "postgres stop com --confirm-postgres sai 0 (controle positivo)" 0 "$RC"
+    eq "e parou" 1 "$(grep -c '^stop postgresql' "$FAKE/calls")"
     : >"$FAKE/calls"
     : >"$FAKE/state/nginx"
     ops web restart --no-wait; eq "web restart sai 0" 0 "$RC"
@@ -251,6 +293,11 @@ if in_group logs; then
     hasnt "Bearer redigido" "TOKEN-PLANTADO-ABC"
     hasnt "64 hex redigido" "0123456789abcdef0123456789abcdef"
     hasnt "password= redigido" "SEGREDO-PLANTADO-XYZ"
+    hasnt "JSON com senha redigido" "JSON-SEGREDO-1"
+    hasnt "redis://:senha@ redigido" "RDS-PW-2"
+    hasnt "nats://token@ redigido" "NATS-TOK-3"
+    hasnt "senha entre aspas e com espaço redigida" "com espaco 4"
+    has "o resto do JSON continua legível" '"user":"x"' 
     has "o resto da linha continua legível" "conectou postgres://tarantula_app:***@127.0.0.1"
     OUT=$(tail -n1 "$FAKE/jargs")
     has "passou -n ao journalctl" "-n 20"
@@ -346,7 +393,8 @@ if in_group setup; then
     setup --only nada; eq "etapa desconhecida = 64" 64 "$RC"
     setup --bogus; eq "opção desconhecida = 64" 64 "$RC"
     before=$(find "$R" -type f | sort | xargs sha256sum | sha256sum)
-    setup --dry-run --yes --public-url https://t.example.test --self-signed --skip preflight,packages,debs; after=$(find "$R" -type f | sort | xargs sha256sum | sha256sum)
+    mkdir -p "$T/blk"; printf 'h\n' >"$T/blk/passwords.txt"; printf 's' >"$T/blk/passwords.txt.sig"
+    setup --dry-run --yes --public-url https://t.lab.invalid --self-signed --blocklist-dir "$T/blk" --blocklist-public-key "$(printf 'a%.0s' $(seq 64))" --skip preflight,packages,debs; after=$(find "$R" -type f | sort | xargs sha256sum | sha256sum)
     eq "--dry-run sai 0" 0 "$RC"; has "dry-run chegou até a etapa tls" "etapa: tls"
     eq "--dry-run não altera NENHUM arquivo" "$before" "$after"
     # secrets: idempotente, 0640, 64 hex, distintas, valores nunca impressos
@@ -376,15 +424,18 @@ if in_group setup; then
     cat >>"$R/etc/tarantula-server/server.env" <<'EOF'
 TARANTULA_PUBLIC_URL=https://antigo.lab.invalid
 EOF
-    setup --only config --yes --public-url https://novo.lab.invalid; eq "config sai 0" 0 "$RC"
+    setup --only config --yes --public-url https://novo.lab.invalid; eq "config sem a lista de senhas = PENDENTE (1), não concluída" 1 "$RC"; has "diz PENDÊNCIAS" "PENDÊNCIAS"
+    eq "e não foi marcada como concluída" 0 "$(grep -c '^config$' "$R/var/lib/tarantula-setup/done" 2>/dev/null)"
     eq "valor existente diferente NÃO é sobrescrito sob --yes" "https://antigo.lab.invalid" "$(grep '^TARANTULA_PUBLIC_URL=' "$R/etc/tarantula-server/server.env" | cut -d= -f2)"
     has "avisa que manteve" "mantido"
     grep -q '^TARANTULA_TOTP_KEY_FILE=/etc/tarantula-server/secrets/totp_key$' "$R/etc/tarantula-server/server.env" && ok || bad "gravou TOTP_KEY_FILE onde só havia o exemplo comentado"
     eq "não duplicou a chave" 1 "$(grep -c '^TARANTULA_TOTP_KEY_FILE=' "$R/etc/tarantula-server/server.env")"
-    setup --only config --yes --overwrite-config --public-url https://novo.lab.invalid; eq "com --overwrite-config e --yes sai 0" 0 "$RC"
+    setup --only config --yes --overwrite-config --public-url https://novo.lab.invalid; eq "com --overwrite-config e --yes (ainda sem a lista) = 1" 1 "$RC"
     eq "--overwrite-config troca o valor (controle positivo)" "https://novo.lab.invalid" "$(grep '^TARANTULA_PUBLIC_URL=' "$R/etc/tarantula-server/server.env" | cut -d= -f2)"
     [ "$(stat -c '%a %U:%G' "$R/etc/tarantula-web/web.env")" = "640 root:tarantula-web" ] && ok || bad "web.env manteve dono e modo"
     setup --only config --yes --public-url http://inseguro.test; eq "URL pública sem https = 64" 64 "$RC"
+    setup --only config --yes --public-url 'https://x.lab.invalid;evil'; eq "URL pública com ';' = 64" 64 "$RC"
+    setup --only config --yes --db-name 'Banco-1'; eq "--db-name inválido = 64" 64 "$RC"
     # apt/dpkg: sem --deb-dir e sem pacote instalado, falha com instrução
     reset_root
     cat >"$FAKE/bin/dpkg-query" <<'EOF'
@@ -393,6 +444,90 @@ exit 1
 EOF
     setup --only debs --yes; eq "sem --deb-dir e sem pacote: 78" 78 "$RC"; has "diz como obter os .deb" "package_deb.py"
     # SHA-256 errado recusa; certo aceita (dpkg-deb falso)
+fi
+
+if in_group setup2; then
+    hex64=$(printf 'a%.0s' $(seq 64))
+    # ---------------- M1: lista de senhas copiada COMO o usuário do serviço (nunca `install -o` do root em diretório dele)
+    reset_root
+    mkdir -p "$T/blk"; printf 'h\n' >"$T/blk/passwords.txt"; printf 's' >"$T/blk/passwords.txt.sig"
+    setup --only config --yes --blocklist-dir "$T/blk" --blocklist-public-key "$hex64"
+    b=$R/var/lib/tarantula-server/data/blocklist
+    eq "controle: sem symlink a lista é copiada, dono tarantula-server 0640" "tarantula-server 640" "$(stat -c '%U %a' "$b/passwords.txt" 2>/dev/null)"
+    reset_root
+    mkdir -p "$R/etc/alvo-root"; chmod 0755 "$R/etc/alvo-root"
+    runuser -u tarantula-server -- sh -c "mkdir -p '$R/var/lib/tarantula-server/data' && ln -s '$R/etc/alvo-root' '$R/var/lib/tarantula-server/data/blocklist'"
+    setup --only config --yes --blocklist-dir "$T/blk" --blocklist-public-key "$hex64"
+    eq "symlink plantado pelo serviço para um diretório do root: nada é escrito nele" 0 "$(find "$R/etc/alvo-root" -type f | wc -l)"
+    [ "$RC" -ne 0 ] && ok || bad "e o setup falha em vez de seguir (rc=$RC)" "$OUT"
+
+    # ---------------- M2/M5: credenciais do PostgreSQL
+    reset_root
+    setup --only postgres --yes; eq "postgres (papéis novos) sai 0" 0 "$RC"
+    eq "database_url 0640 root:tarantula-server" "640 root:tarantula-server" "$(stat -c '%a %U:%G' "$R/etc/tarantula-server/secrets/database_url")"
+    eq "migration_database_url 0600 root:root" "600 root:root" "$(stat -c '%a %U:%G' "$R/etc/tarantula-server/secrets/migration_database_url")"
+    eq "recovery_database_url 0600 root:root" "600 root:root" "$(stat -c '%a %U:%G' "$R/etc/tarantula-server/secrets/recovery_database_url")"
+    eq "nenhum .new sobra" 0 "$(find "$R/etc/tarantula-server/secrets" -name '*.new' | wc -l)"
+    OUT=$(cat "$FAKE/sql_log")
+    has "a sessão desliga log_statement" "SET log_statement = 'none'"
+    has "a sessão desliga log_min_duration_statement" "SET log_min_duration_statement = -1"
+    has "a sessão desliga log_min_duration_sample" "SET log_min_duration_sample = -1"
+    has "a sessão zera log_transaction_sample_rate" "SET log_transaction_sample_rate = 0"
+    pwapp=$(sed -n 's#^postgres://tarantula_app:##p' "$R/etc/tarantula-server/secrets/database_url" | cut -d@ -f1)
+    has "a senha do arquivo é a que foi para o SQL (consistência)" "PASSWORD '$pwapp'"
+    setup --only postgres --yes; case $OUT in *"$pwapp"*) bad "o setup imprimiu a senha" ;; *) ok ;; esac
+    # arquivo existente com formato desconhecido + papel ausente: NÃO sobrescreve sem confirmação
+    reset_root
+    short=curta; old_url="postgres://tarantula_app:${short}@h/db"; printf '%s' "$old_url" >"$R/etc/tarantula-server/secrets/database_url"; chown root:tarantula-server "$R/etc/tarantula-server/secrets/database_url"; chmod 0640 "$R/etc/tarantula-server/secrets/database_url"
+    setup --only postgres --yes; eq "arquivo de formato desconhecido + papel ausente: PENDENTE (1)" 1 "$RC"
+    eq "o arquivo existente NÃO foi sobrescrito" "$old_url" "$(cat "$R/etc/tarantula-server/secrets/database_url")"
+    case $(cat "$FAKE/sql_log") in *"CREATE ROLE tarantula_app"*) bad "criou o papel com senha nova mesmo assim" ;; *) ok ;; esac
+    setup --only postgres --yes --reset-db-passwords; eq "com --reset-db-passwords e --yes sai 0 (controle positivo)" 0 "$RC"
+    case $(cat "$R/etc/tarantula-server/secrets/database_url") in *curta*) bad "o arquivo não foi trocado com a bandeira" ;; *) ok ;; esac
+    # papel existe e o arquivo não: PENDENTE, nada criado
+    reset_root
+    echo tarantula_app >"$FAKE/roles"
+    setup --only postgres --yes; eq "papel existente sem arquivo de senha: PENDENTE (1)" 1 "$RC"
+    [ ! -e "$R/etc/tarantula-server/secrets/database_url" ] && ok || bad "criou o arquivo mesmo sem a bandeira"
+    case $(cat "$FAKE/sql_log") in *"ALTER ROLE tarantula_app PASSWORD"*) bad "trocou a senha sem a bandeira" ;; *) ok ;; esac
+    # SQL falha: nenhum arquivo, nenhum .new
+    reset_root
+    : >"$FAKE/psql_fail"
+    setup --only postgres --yes; eq "SQL que falha = 2" 2 "$RC"
+    eq "e nenhum arquivo de credencial (nem .new) fica" 0 "$(find "$R/etc/tarantula-server/secrets" -type f | wc -l)"
+
+    # ---------------- M4: .deb de fora
+    reset_root
+    mkdir -p "$T/debs"; printf 'conteudo-deb' >"$T/debs/tarantula-server_0.2.0-1_amd64.deb"
+    sum=$(sha256sum "$T/debs/tarantula-server_0.2.0-1_amd64.deb" | cut -d' ' -f1)
+    setup --only debs --yes --deb-dir "$T/debs"; eq "sem --sha256sums e sem terminal, mesmo com --yes: 78" 78 "$RC"
+    eq "e o apt não foi chamado" 0 "$(wc -l <"$FAKE/apt_calls")"
+    printf '%s  tarantula-server_0.2.0-1_amd64.deb\n' "$(printf 'x%.0s' $(seq 64))" >"$T/sums.bad"
+    setup --only debs --yes --deb-dir "$T/debs" --sha256sums "$T/sums.bad"; eq "hash que não consta = 2" 2 "$RC"
+    eq "e o apt não foi chamado (hash errado)" 0 "$(wc -l <"$FAKE/apt_calls")"
+    printf '%s  tarantula-server_0.2.0-1_amd64.deb\n' "$sum" >"$T/sums.ok"
+    setup --only debs --yes --deb-dir "$T/debs" --sha256sums "$T/sums.ok"; eq "hash certo sai 0 (controle positivo)" 0 "$RC"
+    OUT=$(cat "$FAKE/apt_calls")
+    has "usa --no-remove" "--no-remove"
+    case $OUT in *"$T/debs/"*) bad "instalou o ORIGINAL em vez da cópia do root" "$OUT" ;; *) ok ;; esac
+    has "instala a cópia (diretório temporário do root)" "/tarantula-server_0.2.0-1_amd64.deb"
+    # NATS fornecido pelo operador: nada é executado em --dry-run
+    reset_root
+    printf '#!/bin/sh\ntouch "%s/executou"\n' "$T" >"$T/natsfake"; chmod 0755 "$T/natsfake"
+    setup --only nats --dry-run --nats-bin "$T/natsfake"; eq "nats --dry-run com --nats-bin sai 0" 0 "$RC"
+    [ ! -e "$T/executou" ] && ok || bad "o binário do operador foi EXECUTADO em dry-run"
+    setup --only nats --yes --nats-bin "$T/natsfake"; [ "$RC" -ne 0 ] && ok || bad "nats-bin sem terminal passou com --yes (rc=$RC)" "$OUT"
+    [ ! -e "$T/executou" ] && ok || bad "o binário do operador foi executado antes da confirmação"
+
+    # ---------------- TARANTULA_TEST_ROOT só com a marca do root e sem escrita de outros; PATH fixo fora do modo de teste
+    reset_root
+    : >"$FAKE/calls"
+    ops status server; [ -s "$FAKE/calls" ] && ok || bad "controle: com a marca 0644 do root o systemctl de mentira é usado"
+    : >"$FAKE/calls"; chmod 0666 "$R/.tarantula-test-root"
+    ops status server; [ ! -s "$FAKE/calls" ] && ok || bad "marca gravável por outros foi aceita"
+    chmod 0644 "$R/.tarantula-test-root"; chown nobody "$R/.tarantula-test-root"; : >"$FAKE/calls"
+    ops status server; [ ! -s "$FAKE/calls" ] && ok || bad "marca de outro dono foi aceita"
+    chown root "$R/.tarantula-test-root"
 fi
 
 if [ "$GROUP" = all ] || [ "$GROUP" = lib ]; then

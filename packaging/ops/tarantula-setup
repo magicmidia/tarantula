@@ -41,6 +41,7 @@ NGINX_AVAIL=$R/etc/nginx/sites-available
 NGINX_ENABLED=$R/etc/nginx/sites-enabled
 TLS_DIR=$R/etc/tarantula-web/tls
 
+EX_PENDING=75 # etapa PARCIAL: o que faltou está dito; o --resume não a marca como concluída
 DRYRUN=0 YES=0 RESUME=0 ONLY="" SKIP="" DEB_DIR="" SUMS="" PUBLIC_URL="" TLS_CERT="" TLS_KEY="" SELF_SIGNED=0
 BLOCK_DIR="" BLOCK_PUB="" NATS_BIN="" DB_NAME=tarantula WITH_AGENT=0 AGENT_CHANNEL=0 APPLY_UFW=0 RESET_DB_PW=0 OVERWRITE_CONFIG=0 FORCE_OS=0
 
@@ -124,6 +125,38 @@ ask_destructive() { # ask_destructive <flag 0|1> <pergunta>: exige a bandeira ex
     printf '%s [s/N] ' "$2" >&2
     read -r a || a=""
     case $a in s | S | sim | SIM) return 0 ;; *) return 1 ;; esac
+}
+
+# ask_tty <pergunta>: confirmação que --yes NÃO dispensa (exige terminal): vale para o que vem de fora (.deb e binário sem hash conferido).
+ask_tty() {
+    [ -t 0 ] || fail "$EX_CONFIG" "$1: a confirmação exige TERMINAL (--yes não basta sem um hash conferido): rode num terminal ou forneça --sha256sums"
+    local a
+    printf '%s [s/N] ' "$1" >&2
+    read -r a || a=""
+    case $a in s | S | sim | SIM) return 0 ;; *) return 1 ;; esac
+}
+
+# Diretório de trabalho do root (0755, root): cópia do que vem de fora, que é conferida e instalada a partir da CÓPIA (não do original, que
+# outro usuário pode trocar entre a conferência e o uso).
+WORK=""
+work_dir() { # cria (uma vez) o diretório e o deixa em $WORK; NÃO chame em $(...): o valor se perderia no subshell
+    if [ -z "$WORK" ]; then
+        WORK=$(mktemp -d)
+        chmod 0755 "$WORK"
+    fi
+}
+trap '[ -z "$WORK" ] || rm -rf "$WORK"' EXIT
+
+# copy_as_service <origem> <destino>: grava COMO o usuário do serviço (a origem é lida pelo root e entra por stdin). Nunca `install -o` do root num
+# caminho que esse usuário controla: ele seguiria um symlink plantado e mudaria dono/conteúdo do alvo.
+copy_as_service() {
+    if [ "$DRYRUN" -eq 1 ]; then
+        say "[dry-run] copiaria $1 para $2 como tarantula-server (0640)"
+        return 0
+    fi
+    logf "copia como tarantula-server: $2"
+    # shellcheck disable=SC2016 # o sh -c recebe o destino como argumento ($1) de propósito, sem interpolar no código
+    runuser -u tarantula-server -- sh -c 'umask 027; cat >"$1"' _ "$2" <"$1" || fail "$EX_FAIL" "não consegui gravar $2 como tarantula-server"
 }
 
 # --- utilitários -----------------------------------------------------------------------------------------
@@ -253,17 +286,25 @@ step_packages() {
     have openssl || want+=(openssl)
     if [ "${#want[@]}" -eq 0 ]; then info "pacotes de base já presentes"; return 0; fi
     ask "Instalar do apt do Ubuntu: ${want[*]}?" || fail "$EX_CANCEL" "cancelado"
-    local before_nats=0
-    systemctl is-active --quiet nats-server.service 2>/dev/null && before_nats=1
-    run_mut apt-get install -y --no-install-recommends "${want[@]}"
-    # O pacote do Debian/Ubuntu inicia o NATS distro sem autenticação: o Tarântula usa a SUA unidade (tarantula-nats).
+    local mask_nats=0 rc=0
     case " ${want[*]} " in *" nats-server "*)
-        if [ "$before_nats" -eq 0 ] && [ -d /run/systemd/system ]; then run_mut systemctl disable --now nats-server.service || true; fi ;;
+        # O pacote do Debian/Ubuntu iniciaria o NATS da distribuição SEM autenticação: a unidade é mascarada ANTES da instalação (e desmascarada
+        # e desabilitada depois); o Tarântula usa a SUA (tarantula-nats). Só se o operador ainda não tem a unidade.
+        if [ -d /run/systemd/system ] && ! unit_loaded nats-server.service; then
+            mask_nats=1
+            run_mut systemctl mask nats-server.service
+        fi ;;
     esac
+    run_mut apt-get install -y --no-install-recommends --no-remove "${want[@]}" || rc=$?
+    if [ "$mask_nats" -eq 1 ]; then
+        run_mut systemctl unmask nats-server.service || true
+        run_mut systemctl disable --now nats-server.service || true
+    fi
+    return "$rc"
 }
 
 step_debs() {
-    local pkg f ver cur sum list=() skip_web=0
+    local pkg f name ver cur sum list=() skip_web=0
     if [ -z "$DEB_DIR" ]; then
         is_installed tarantula-server && { info "tarantula-server já instalado ($(dpkg-query -W -f='${Version}' tarantula-server)); sem --deb-dir nada a instalar"; return 0; }
         fail "$EX_CONFIG" "tarantula-server não está instalado e faltou --deb-dir. Os .deb (SEM ASSINATURA, DEC-133) saem de 'python -X utf8 tools/package_oci.py build' + 'tools/package_deb.py build' (.local/package/debs/<versão>/)."
@@ -280,26 +321,34 @@ step_debs() {
             note "$pkg: nenhum .deb em $DEB_DIR (pulado)"
             continue
         fi
+        name=$(basename "$f")
+        if [ "$DRYRUN" -eq 0 ]; then
+            # Tudo (leitura, hash e instalação) é feito na CÓPIA do root: o original pode ser trocado por outro usuário no meio do caminho.
+            work_dir
+            cp -- "$f" "$WORK/$name"
+            chmod 0644 "$WORK/$name"
+            f=$WORK/$name
+        fi
         ver=$(dpkg-deb -f "$f" Version)
-        [ "$(dpkg-deb -f "$f" Package)" = "$pkg" ] || fail "$EX_CONFIG" "$f não é o pacote $pkg"
-        case $(dpkg-deb -f "$f" Architecture) in all | "$(dpkg --print-architecture)") ;; *) fail "$EX_CONFIG" "arquitetura de $f não serve a este host" ;; esac
+        [ "$(dpkg-deb -f "$f" Package)" = "$pkg" ] || fail "$EX_CONFIG" "$name não é o pacote $pkg"
+        case $(dpkg-deb -f "$f" Architecture) in all | "$(dpkg --print-architecture)") ;; *) fail "$EX_CONFIG" "arquitetura de $name não serve a este host" ;; esac
         cur=$(dpkg-query -W -f='${Version}' "$pkg" 2>/dev/null || true)
         if [ "$cur" = "$ver" ]; then info "$pkg $ver já instalado"; continue; fi
         sum=$(sha256sum "$f" | cut -d' ' -f1)
-        info "$pkg $ver  SHA-256 $sum  ($f)"
+        info "$pkg $ver  SHA-256 $sum  ($name)"
         if [ -n "$SUMS" ]; then
             [ -r "$SUMS" ] || fail "$EX_CONFIG" "--sha256sums ilegível: $SUMS"
-            awk -v h="$sum" -v n="$(basename "$f")" 'tolower($1) == h && ($2 == n || $2 == "*" n) { ok = 1 } END { exit ok ? 0 : 1 }' "$SUMS" || fail "$EX_FAIL" "o SHA-256 de $(basename "$f") NÃO consta em $SUMS: arquivo adulterado ou lista errada. Nada foi instalado."
+            awk -v h="$sum" -v n="$name" 'tolower($1) == h && ($2 == n || $2 == "*" n) { ok = 1 } END { exit ok ? 0 : 1 }' "$SUMS" || fail "$EX_FAIL" "o SHA-256 de $name NÃO consta em $SUMS: arquivo adulterado ou lista errada. Nada foi instalado."
             info "  hash conferido contra $SUMS"
         else
-            note "$pkg: sem --sha256sums, o hash acima só vale se você o conferiu com quem forneceu o pacote. Artefato SEM ASSINATURA (DEC-133)."
-            ask "Instalar $(basename "$f")?" || fail "$EX_CANCEL" "cancelado"
+            note "$pkg: sem --sha256sums o hash acima só vale se você o conferiu com quem forneceu o pacote (artefato SEM ASSINATURA, DEC-133): a confirmação exige TERMINAL, mesmo com --yes."
+            if [ "$DRYRUN" -eq 1 ]; then say "[dry-run] pediria a sua confirmação em terminal para instalar $name"; else ask_tty "Instalar $name?" || fail "$EX_CANCEL" "cancelado"; fi
         fi
         list+=("$f")
     done
     if [ "${#list[@]}" -eq 0 ]; then info "nada a instalar"; return 0; fi
     export DEBIAN_FRONTEND=noninteractive
-    run_mut apt-get install -y --no-install-recommends "${list[@]}"
+    run_mut apt-get install -y --no-install-recommends --no-remove "${list[@]}"
 }
 
 step_postgres() {
@@ -315,8 +364,7 @@ step_postgres() {
             [ "$t" -lt 40 ] || fail "$EX_FAIL" "o PostgreSQL não respondeu em 127.0.0.1:5432 (journalctl -u postgresql)"
         done
     fi
-    case $DB_NAME in '' | *[!A-Za-z0-9_]*) fail "$EX_USAGE" "--db-name só aceita [A-Za-z0-9_]" ;; esac
-    local role exists urlfile pw sql="" created=0 role_login keepfile=0 mode owner
+    local role exists urlfile pw sql="" created=0 role_login keepfile=0 mode owner partial=0
     local -A newpw=()
     local keepfiles=()
     run_mut install -d -o root -g tarantula-server -m 0750 "$SECRETS"
@@ -324,6 +372,9 @@ step_postgres() {
     # log_min_error_statement impede o texto da instrução de ir ao log também em erro).
     sql+="SET log_statement = 'none';
 SET log_min_error_statement = 'panic';
+SET log_min_duration_statement = -1;
+SET log_min_duration_sample = -1;
+SET log_transaction_sample_rate = 0;
 "
     # papéis sem login (sem senha)
     sql+="SELECT 'CREATE ROLE tarantula_runtime NOLOGIN' WHERE NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname='tarantula_runtime') \\gexec
@@ -336,18 +387,27 @@ SELECT 'CREATE ROLE tarantula_recovery NOLOGIN NOSUPERUSER NOCREATEDB NOCREATERO
             tarantula_console) urlfile=$SECRETS/recovery_database_url ;;
         esac
         exists=$(printf "SELECT 1 FROM pg_roles WHERE rolname='%s';\n" "$role" | pg_admin 2>/dev/null || true)
+        # um arquivo de credencial que existe mas não se lê é sinal de algo errado: nada é apagado nem trocado
+        if [ -e "$urlfile" ] && [ ! -r "$urlfile" ]; then fail "$EX_CONFIG" "$urlfile existe e não é legível: corrija o dono/modo e rode de novo (nada foi alterado)"; fi
         if [ "$exists" = 1 ] && [ -e "$urlfile" ]; then info "papel $role e arquivo de credencial já existem: mantidos"; continue; fi
         if [ "$exists" = 1 ]; then
             if ask_destructive "$RESET_DB_PW" "O papel $role existe sem arquivo de senha. Gerar NOVA senha (quem usa a antiga deixa de entrar)?"; then :; else
-                note "papel $role existe mas $(basename "$urlfile") não: use --reset-db-passwords para gerar uma senha nova (confirmação própria). Etapa parcial."
+                note "papel $role existe mas $(basename "$urlfile") não: use --reset-db-passwords para gerar uma senha nova (confirmação própria). Etapa PARCIAL."
+                partial=1
                 continue
             fi
         fi
         pw=""
-        if [ "$exists" != 1 ] && [ -r "$urlfile" ]; then
+        if [ "$exists" != 1 ] && [ -e "$urlfile" ]; then
             # arquivo de credencial sem o papel: recria o papel com a senha que o arquivo já tem (nada é sobrescrito)
             pw=$(sed -n 's#^postgres://[^:]*:\([0-9a-f]\{48\}\)@.*#\1#p' "$urlfile")
-            if [ -n "$pw" ]; then info "papel $role ausente, mas $(basename "$urlfile") existe: recriando o papel com a senha desse arquivo"; keepfile=1; fi
+            if [ -n "$pw" ]; then info "papel $role ausente, mas $(basename "$urlfile") existe: recriando o papel com a senha desse arquivo"; keepfile=1
+            elif ask_destructive "$RESET_DB_PW" "$urlfile existe, mas não tem a senha no formato do setup. Substituí-lo por uma credencial NOVA?"; then :
+            else
+                note "$(basename "$urlfile") existe mas não tem a senha no formato do setup: mantido; use --reset-db-passwords para trocá-lo (confirmação própria). Etapa PARCIAL."
+                partial=1
+                continue
+            fi
         fi
         [ -n "$pw" ] || pw=$(rand_hex 24)
         newpw[$role]=$pw
@@ -378,26 +438,39 @@ ALTER DATABASE $DB_NAME OWNER TO tarantula_owner;
 GRANT CREATE, CONNECT ON DATABASE $DB_NAME TO tarantula_owner;
 "
     if [ "$DRYRUN" -eq 1 ]; then say "[dry-run] criaria/ajustaria papéis (senhas só em arquivo) e o banco $DB_NAME"; return 0; fi
-    printf '%s' "$sql" | pg_admin >/dev/null || fail "$EX_FAIL" "falha ao criar papéis/banco no PostgreSQL (journalctl -u postgresql)"
-    logf "papéis e banco $DB_NAME aplicados"
+    # ORDEM SEGURA: as credenciais novas são gravadas ANTES, como `<arquivo>.new` (0600/0640); só depois do SQL bem-sucedido o `.new` vira o
+    # arquivo (rename atômico). Se o SQL falhar, os `.new` são apagados e nada do que existia foi tocado; se algo cair no meio, o `.new` guarda a senha.
+    local news=()
     for role in "${!newpw[@]}"; do
-        pw=${newpw[$role]}
+        case " ${keepfiles[*]:-} " in *" $role "*) continue ;; esac # o arquivo já tinha essa senha
         case $role in
             tarantula_owner) urlfile=$SECRETS/migration_database_url mode=0600 owner=root:root ;;
             tarantula_app) urlfile=$SECRETS/database_url mode=0640 owner=root:tarantula-server ;;
             tarantula_console) urlfile=$SECRETS/recovery_database_url mode=0600 owner=root:root ;;
         esac
-        case " ${keepfiles[*]:-} " in *" $role "*) continue ;; esac # o arquivo já tinha essa senha
-        rm -f "$urlfile" # só chega aqui se o arquivo não existia ou se a troca foi confirmada
-        printf '%s' "postgres://${role}:${pw}@127.0.0.1:5432/${DB_NAME}" | write_secret "$urlfile" "$mode" "$owner" || fail "$EX_FAIL" "não consegui gravar $urlfile"
-        info "credencial de $role gravada em $urlfile ($mode $owner)"
+        rm -f "$urlfile.new"
+        printf '%s' "postgres://${role}:${newpw[$role]}@127.0.0.1:5432/${DB_NAME}" | write_secret "$urlfile.new" "$mode" "$owner" || fail "$EX_FAIL" "não consegui gravar $urlfile.new"
+        news+=("$urlfile")
+    done
+    if ! printf '%s' "$sql" | pg_admin >/dev/null; then
+        for urlfile in "${news[@]}"; do rm -f "$urlfile.new"; done
+        fail "$EX_FAIL" "falha ao criar papéis/banco no PostgreSQL (journalctl -u postgresql); nenhum arquivo de credencial foi alterado"
+    fi
+    logf "papéis e banco $DB_NAME aplicados"
+    for urlfile in "${news[@]}"; do
+        mv -f "$urlfile.new" "$urlfile" || fail "$EX_FAIL" "não consegui renomear $urlfile.new (a senha nova está nele)"
+        info "credencial gravada em $urlfile"
     done
     unset newpw pw
     [ "$created" -eq 1 ] || info "papéis e banco conferidos (nada novo)"
-    # Registro de parâmetros de SQL deve ficar desligado (a senha pode aparecer num log de instrução).
-    local ls
-    ls=$(printf 'SHOW log_statement;\n' | pg_admin 2>/dev/null || true)
-    case $ls in none | "") ;; *) note "log_statement=$ls no PostgreSQL: parâmetros de SQL podem ser registrados; deixe 'none' (instalacao.md, papéis do PostgreSQL)" ;; esac
+    # Registro de instruções/parâmetros de SQL deve ficar desligado no servidor (a senha pode aparecer num log): avisa.
+    local param val
+    for param in log_statement:none log_min_duration_statement:-1 log_min_duration_sample:-1 log_transaction_sample_rate:0; do
+        val=$(printf 'SHOW %s;\n' "${param%%:*}" | pg_admin 2>/dev/null || true)
+        case $val in "${param#*:}" | "") ;; *) note "${param%%:*}=$val no PostgreSQL: pode registrar texto e parâmetros de SQL (inclusive senhas); o esperado é '${param#*:}' (instalacao.md, papéis do PostgreSQL)" ;; esac
+    done
+    [ "$partial" -eq 0 ] || return "$EX_PENDING"
+    return 0
 }
 
 step_nats() {
@@ -405,19 +478,30 @@ step_nats() {
     if [ -n "$NATS_BIN" ]; then
         [ -f "$NATS_BIN" ] && [ ! -L "$NATS_BIN" ] && [ -x "$NATS_BIN" ] || fail "$EX_CONFIG" "--nats-bin precisa ser um arquivo regular executável (sem symlink): $NATS_BIN"
         [ $((8#$(stat -c '%a' "$NATS_BIN") & 8#022)) -eq 0 ] || note "$NATS_BIN é gravável por grupo/outros"
-        sum=$(sha256sum "$NATS_BIN" | cut -d' ' -f1)
-        ver=$("$NATS_BIN" --version 2>/dev/null || echo "?")
-        info "nats-server informado: $ver  SHA-256 $sum  (origem: o arquivo que VOCÊ forneceu; confira o hash com o site oficial)"
-        ask "Instalar este binário em /usr/local/bin/nats-server?" || fail "$EX_CANCEL" "cancelado"
-        run_mut install -m 0755 -o root -g root "$NATS_BIN" "$R/usr/local/bin/nats-server"
+        if [ "$DRYRUN" -eq 1 ]; then
+            # nada do que veio de fora é EXECUTADO em dry-run (nem a versão)
+            say "[dry-run] copiaria $NATS_BIN para um diretório do root, mostraria o SHA-256, pediria confirmação em terminal, leria a versão como 'nobody' e instalaria em /usr/local/bin/nats-server"
+        else
+            local copy
+            work_dir
+            copy=$WORK/nats-server
+            cp -- "$NATS_BIN" "$copy"
+            chmod 0755 "$copy"
+            sum=$(sha256sum "$copy" | cut -d' ' -f1)
+            info "nats-server informado: SHA-256 $sum  (origem: o arquivo que VOCÊ forneceu; confira o hash com o site oficial; a versão só é lida depois da sua confirmação)"
+            ask_tty "Instalar este binário? (ele será executado UMA vez como 'nobody' para ler a versão e instalado em /usr/local/bin/nats-server)" || fail "$EX_CANCEL" "cancelado"
+            ver=$(runuser -u nobody -- "$copy" --version 2>/dev/null || echo "?")
+            info "versão informada pelo binário: $ver"
+            install -m 0755 -o root -g root "$copy" "$R/usr/local/bin/nats-server"
+        fi
         bin=$R/usr/local/bin/nats-server
     else
         bin=$(command -v nats-server || true)
         [ -n "$bin" ] || { [ "$DRYRUN" -eq 1 ] && bin=/usr/bin/nats-server || fail "$EX_CONFIG" "nats-server não encontrado (etapa packages ou --nats-bin)"; }
     fi
-    if [ -x "$bin" ]; then
+    if [ "$DRYRUN" -eq 0 ] && [ -x "$bin" ]; then
         local nv
-        nv=$("$bin" --version 2>/dev/null | awk '{print $NF}' || true)
+        nv=$(runuser -u nobody -- "$bin" --version 2>/dev/null | awk '{print $NF}' || true)
         case $nv in v2.15.1 | 2.15.1) info "NATS $nv (versão provada)" ;; *) note "NATS ${nv:-?}: só a 2.15.1 foi provada com o SERVER; outra versão não foi provada" ;; esac
     fi
     getent passwd tarantula-nats >/dev/null || run_mut useradd --system --user-group --no-create-home --home-dir "$NATS_STATE" --shell /usr/sbin/nologin --comment "Tarantula NATS" tarantula-nats
@@ -517,7 +601,7 @@ step_secrets() {
 
 step_config() {
     is_installed tarantula-server || { [ "$DRYRUN" -eq 1 ] && { say "[dry-run] ajustaria server.env e web.env"; return 0; }; fail "$EX_CONFIG" "instale o tarantula-server antes"; }
-    local s=$SECRETS key
+    local s=$SECRETS key pending=0
     set_env_key "$SERVER_ENV" TARANTULA_DATABASE_URL_FILE "/etc/tarantula-server/secrets/database_url"
     set_env_key "$SERVER_ENV" TARANTULA_TOTP_KEY_FILE "/etc/tarantula-server/secrets/totp_key"
     for key in credential_key package_signing_key recording_key; do
@@ -545,8 +629,8 @@ step_config() {
             note "já existe uma lista diferente em $bdir: mantida (troque à mão se for o caso)"
         elif [ ! -e "$bdir/passwords.txt" ]; then
             run_mut runuser -u tarantula-server -- mkdir -p "$bdir"
-            run_mut install -o tarantula-server -g tarantula-server -m 0640 "$BLOCK_DIR/passwords.txt" "$bdir/passwords.txt"
-            run_mut install -o tarantula-server -g tarantula-server -m 0640 "$BLOCK_DIR/passwords.txt.sig" "$bdir/passwords.txt.sig"
+            copy_as_service "$BLOCK_DIR/passwords.txt" "$bdir/passwords.txt"
+            copy_as_service "$BLOCK_DIR/passwords.txt.sig" "$bdir/passwords.txt.sig"
             [ "$DRYRUN" -eq 1 ] || info "lista de senhas assinada copiada para $bdir"
         fi
         set_env_key "$SERVER_ENV" TARANTULA_PASSWORD_BLOCKLIST_PATH "$bdir/passwords.txt"
@@ -557,13 +641,18 @@ step_config() {
     fi
     if ! blocklist_ready; then
         note "PENDENTE: lista de senhas bloqueadas ASSINADA (do release) e a chave pública dela. Sem elas o SERVER não sobe nem faz bootstrap. Passe --blocklist-dir e --blocklist-public-key e rode: tarantula setup --only config"
+        pending=1
     fi
     if web_present && { [ -e "$WEB_ENV" ] || [ "$DRYRUN" -eq 1 ]; }; then
         [ -z "$PUBLIC_URL" ] || set_env_key "$WEB_ENV" APP_URL "$PUBLIC_URL"
         set_env_key "$WEB_ENV" TARANTULA_SERVER_URL "http://127.0.0.1:8080"
         if [ -n "$TLS_CERT" ] || [ "$SELF_SIGNED" -eq 1 ]; then set_env_key "$WEB_ENV" TRUSTED_PROXIES "127.0.0.1"; fi
-        case $(env_get "$WEB_ENV" APP_URL) in https://*.example.test*) note "APP_URL ainda é o valor fictício do pacote: informe --public-url" ;; esac
+        if [ -z "$PUBLIC_URL" ]; then
+            case $(env_get "$WEB_ENV" APP_URL) in https://*.example.test*) note "APP_URL ainda é o valor fictício do pacote: informe --public-url"; pending=1 ;; esac
+        fi
     fi
+    [ "$pending" -eq 0 ] || return "$EX_PENDING"
+    return 0
 }
 
 ops_env_run() { # roda um comando do servidor com a credencial do DONO (arquivo) pelo entrypoint do pacote, como root
@@ -577,6 +666,12 @@ step_migrate() {
     [ -r "$SECRETS/migration_database_url" ] || fail "$EX_CONFIG" "falta $SECRETS/migration_database_url (etapa postgres)"
     ops_env_run "$bin" migrate status >/dev/null 2>&1 || rc=$?
     if [ "$rc" -eq 0 ]; then info "migrações: já em dia"; return 0; fi
+    if [ "$rc" -ne 3 ]; then
+        # só o código 3 (migrações pendentes) autoriza migrar; qualquer outro (banco fora, credencial, esquema à frente, divergente...) PARA
+        local st
+        st=$(ops_env_run "$bin" migrate status 2>&1 || true)
+        fail "$EX_FAIL" "migrate status saiu com $rc (só 3 = pendentes autoriza migrar); nada foi aplicado. Saída (códigos fixos, sem valores): $st"
+    fi
     if [ -d /run/systemd/system ] && systemctl is-active --quiet tarantula-server.service 2>/dev/null; then
         fail "$EX_CONFIG" "o SERVER está ATIVO: migre com ele parado (tarantula server stop; backup; tarantula-server migrate). Este é um upgrade: veja 'tarantula upgrade-check'."
     fi
@@ -624,7 +719,8 @@ step_tls() {
         [ $((8#$(stat -c '%a' "$TLS_KEY") & 8#007)) -eq 0 ] || fail "$EX_CONFIG" "a chave privada é legível por outros: chmod 0600 $TLS_KEY"
         crt=$(readlink -f "$TLS_CERT") key=$(readlink -f "$TLS_KEY") kind=operador
     fi
-    local site=$NGINX_AVAIL/tarantula-tls body
+    case $crt$key in *[!A-Za-z0-9._/-]*) fail "$EX_CONFIG" "caminho de certificado/chave com caracteres fora de [A-Za-z0-9._/-] (iria para a configuração do nginx): $crt $key" ;; esac
+    local site=$NGINX_AVAIL/tarantula-tls body bak=""
     body=$(cat <<EOF
 # Gerado por 'tarantula setup'. Proxy TLS na frente da WEB do Tarantula (a WEB fala HTTP só em 127.0.0.1:8081). Certificado: $kind.
 # O log de acesso registra \$uri (SEM a query string: a busca global leva o texto em ?q=). Nunca registre \$request nem \$request_uri.
@@ -633,7 +729,7 @@ log_format tarantula_tls_sem_query '\$remote_addr [\$time_local] "\$request_meth
 server {
     listen 80;
     server_name $host;
-    return 301 https://\$host\$request_uri;
+    return 301 https://\$server_name\$request_uri;
 }
 
 server {
@@ -643,6 +739,8 @@ server {
     ssl_certificate $crt;
     ssl_certificate_key $key;
     ssl_protocols TLSv1.2 TLSv1.3;
+    ssl_ciphers ECDHE-ECDSA-AES128-GCM-SHA256:ECDHE-RSA-AES128-GCM-SHA256:ECDHE-ECDSA-AES256-GCM-SHA384:ECDHE-RSA-AES256-GCM-SHA384:ECDHE-ECDSA-CHACHA20-POLY1305:ECDHE-RSA-CHACHA20-POLY1305;
+    ssl_prefer_server_ciphers off;
     ssl_session_cache shared:tarantula_tls:10m;
     ssl_session_timeout 1d;
     ssl_session_tickets off;
@@ -676,6 +774,7 @@ EOF
         ask_destructive "$OVERWRITE_CONFIG" "$site já existe e é diferente: substituir?" || { note "$site já existe e difere: mantido (use --overwrite-config)"; return 0; }
     fi
     if [ "$DRYRUN" -eq 1 ]; then say "[dry-run] gravaria $site, habilitaria tarantula-web e tarantula-tls, nginx -t e reload"; return 0; fi
+    if [ -e "$site" ]; then bak=$(mktemp); cp -p "$site" "$bak"; fi
     printf '%s\n' "$body" >"$site"
     chmod 0644 "$site"
     local made=()
@@ -685,20 +784,23 @@ EOF
     done
     if nginx -t >/dev/null 2>&1; then
         [ -d /run/systemd/system ] && systemctl reload nginx 2>/dev/null || true
+        [ -z "$bak" ] || rm -f "$bak"
         info "site TLS ($kind) habilitado; nginx -t ok"
     else
         local m
         for m in "${made[@]}"; do rm -f "$m"; done
-        fail "$EX_FAIL" "nginx -t reprovou a configuração gerada: os links novos foram desfeitos (rode: nginx -t)"
+        if [ -n "$bak" ]; then cp -p "$bak" "$site"; rm -f "$bak"; else rm -f "$site"; fi
+        fail "$EX_FAIL" "nginx -t reprovou a configuração gerada: o site e os links novos foram desfeitos (o anterior, se havia, foi restaurado); rode: nginx -t"
     fi
 }
 
 step_firewall() {
-    local ssh_port=22 p
-    if have ss; then
-        p=$(ss -Hltnp 2>/dev/null | awk '/"sshd"/ { n = split($4, a, ":"); print a[n]; exit }')
-        [ -z "$p" ] || ssh_port=$p
-    fi
+    local ssh_port=22 p=""
+    # Porta do SSH: configuração efetiva (sshd -T), socket do systemd (Ubuntu 24.04+ ativa o sshd por ssh.socket) e, por último, o que escuta.
+    have sshd && p=$(sshd -T 2>/dev/null | awk '$1 == "port" { print $2; exit }')
+    if [ -z "$p" ] && have systemctl; then p=$(systemctl show ssh.socket -p Listen --value 2>/dev/null | awk 'NR == 1 { n = split($1, a, ":"); print a[n] }'); fi
+    if [ -z "$p" ] && have ss; then p=$(ss -Hltnp 2>/dev/null | awk '/"sshd"/ { n = split($4, a, ":"); print a[n]; exit }'); fi
+    case $p in '' | *[!0-9]*) ;; *) ssh_port=$p ;; esac
     info "firewall (SUGESTÃO; o setup nunca ativa o ufw sem confirmação própria):"
     info "  ufw allow ${ssh_port}/tcp       # SSH: sem esta regra, ativar o ufw derruba a sua sessão"
     info "  ufw allow 443/tcp              # WEB (proxy TLS)"
@@ -727,20 +829,21 @@ step_bootstrap() {
     if [ "$DRYRUN" -eq 1 ]; then say "[dry-run] tarantula bootstrap (interativo, em terminal)"; return 0; fi
     if [ "$YES" -eq 1 ] || [ ! -t 0 ] || [ ! -t 1 ]; then
         note "bootstrap NÃO executado: exige terminal na entrada e na saída e é interativo (mostra o segredo TOTP e o material de recuperação UMA vez). Rode você, num terminal: sudo tarantula setup --only bootstrap"
-        return 0
+        return "$EX_PENDING"
     fi
-    ask "Criar agora o primeiro Administrador global (bootstrap, interativo)?" || { note "bootstrap adiado"; return 0; }
+    ask "Criar agora o primeiro Administrador global (bootstrap, interativo)?" || { note "bootstrap adiado"; return "$EX_PENDING"; }
     "$OPS" bootstrap
 }
 
 step_services() {
     [ -n "$OPS" ] || fail "$EX_UNAVAIL" "comando tarantula não encontrado"
     [ -d /run/systemd/system ] || { note "sem systemd: serviços não iniciados"; return 0; }
-    local c args=() ok_server=1
+    local c args=() ok_server=1 pending=0
     [ "$DRYRUN" -eq 0 ] || args+=(--dry-run)
     if ! blocklist_ready; then
         note "SERVER e WEB NÃO serão iniciados: falta a lista de senhas assinada (veja a etapa config)"
         ok_server=0
+        pending=1
     fi
     for c in postgres nats server web; do
         case $c in server | web) [ "$ok_server" -eq 1 ] || continue ;; esac
@@ -753,6 +856,8 @@ step_services() {
         "$OPS" start "$c" --yes "${args[@]}" || fail "$EX_FAIL" "start $c falhou (tarantula $c logs -n 50)"
     done
     if is_installed tarantula-web && [ "$DRYRUN" -eq 0 ] && ! systemctl is-active --quiet nginx; then run_mut systemctl enable --now nginx; fi
+    [ "$pending" -eq 0 ] || return "$EX_PENDING"
+    return 0
 }
 
 step_health() {
@@ -794,6 +899,10 @@ main() {
         shift
     done
     local s
+    if [ -n "$PUBLIC_URL" ]; then
+        printf '%s' "$PUBLIC_URL" | grep -Eqx 'https://[A-Za-z0-9.-]+(:[0-9]{1,5})?(/[A-Za-z0-9._~/-]*)?' || die "$EX_USAGE" "--public-url inválida: use https://host[:porta][/caminho], sem espaços nem caracteres de controle (DEC-104)"
+    fi
+    case $DB_NAME in '' | [0-9]* | *[!a-z0-9_]*) die "$EX_USAGE" "--db-name só aceita [a-z_][a-z0-9_]*" ;; esac
     # shellcheck disable=SC2086 # a lista de etapas é separada por espaço de propósito
     for s in ${ONLY//,/ } ${SKIP//,/ }; do
         case " $STEPS " in *" $s "*) ;; *) die "$EX_USAGE" "etapa desconhecida: $s (tarantula setup --list-steps)" ;; esac
@@ -805,7 +914,7 @@ main() {
         LOG_READY=1
     fi
     info "tarantula setup: $(date -u +%Y-%m-%dT%H:%M:%SZ)$([ "$DRYRUN" -eq 1 ] && printf ' (dry-run)')"
-    local rc
+    local rc pending=()
     for s in $STEPS; do
         if [ -n "$ONLY" ] && ! in_list "$s" "$ONLY"; then continue; fi
         if [ -n "$SKIP" ] && in_list "$s" "$SKIP"; then info "== $s: pulada (--skip)"; continue; fi
@@ -813,9 +922,19 @@ main() {
         info "== etapa: $s"
         rc=0
         "step_${s//-/_}" || rc=$?
+        if [ "$rc" -eq "$EX_PENDING" ]; then
+            # etapa PARCIAL: segue para as próximas, mas NÃO a marca como concluída (o --resume a refaz)
+            pending+=("$s")
+            logf "etapa $s PARCIAL"
+            continue
+        fi
         if [ "$rc" -ne 0 ]; then logf "etapa $s terminou com $rc"; return "$rc"; fi
         mark_done "$s"
     done
+    if [ "${#pending[@]}" -gt 0 ]; then
+        info "setup TERMINOU COM PENDÊNCIAS (etapas parciais, não marcadas como concluídas): ${pending[*]}. Resolva o que os avisos acima dizem e rode: tarantula setup --resume"
+        return 1
+    fi
     info "setup concluído. Primeiro acesso: o administrador global criado no bootstrap entra pela WEB (${PUBLIC_URL:-URL do proxy TLS}) e configura a URL pública da INSTÂNCIA (ubuntu-26-04-servidor.md)."
 }
 

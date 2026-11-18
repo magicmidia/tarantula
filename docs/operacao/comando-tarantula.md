@@ -21,7 +21,7 @@ Os dois `tarantula` convivem por **caminho** (`/usr/sbin` e `/usr/bin` são arqu
 - Fora do host do SERVER (uma estação com só o cliente) `tarantula status` e `tarantula doctor` continuam sendo os do cliente.
 - O comando de operação sem root faz só leituras (`status`, `health`, `doctor` parcial, `logs` se o usuário lê o journal); o que muda estado pede root (`77`).
 
-Decisão de nome (pendente do Gerente): o nome do comando de operação é uma constante de empacotamento (`packaging/deb/build-deb.sh`); trocá-lo (por exemplo para `tarantula-ctl`) não exige mexer nos scripts.
+**Decidido:** o comando de operação fica em `/usr/sbin/tarantula` (o dono pediu `tarantula web status|start|stop`); o cliente da API é sempre alcançável por `tarantula cli ...` ou `/usr/bin/tarantula`.
 
 ## Códigos de saída
 
@@ -45,7 +45,8 @@ Componentes: `postgres`, `nats`, `server`, `web`, `agent` ou `all`. `tarantula w
 | Opção | Onde | Efeito |
 |---|---|---|
 | `--dry-run` | tudo que muda estado | só mostra o que faria (`[dry-run] systemctl ...`); não exige root |
-| `--yes` | `start`, `stop`, `restart`, `setup` | não pergunta. Não toca em segredo nem configuração existente e não ativa o firewall (isso exige confirmação própria) |
+| `--yes` | `start`, `stop`, `restart`, `setup` | não pergunta. Não toca em segredo nem configuração existente, não ativa o firewall e **não basta** para parar/reiniciar o PostgreSQL nem para instalar um `.deb` ou binário sem hash conferido (confirmações próprias) |
+| `--confirm-postgres` | `stop`, `restart`, `disable` do `postgres` | a confirmação própria para sem terminal (por exemplo em automação), no lugar da pergunta |
 | `--timeout S` | `start`, `restart` | espera máxima até ficar pronto (padrão 60) |
 | `--no-wait` | `start`, `restart` | não espera ficar pronto |
 | `--json` | `status`, `health`, `doctor`, `config check`, `upgrade-check` | saída JSON (`schema` e `exit`) |
@@ -55,9 +56,9 @@ Segredo **nunca** vai em argumento, em log nem em eco: o comando recusa opções
 
 ## Ordem e regras do ciclo de vida
 
-- **Subida** (`start all`, `restart all`, `enable all`): postgres → nats → server → web (e o agent, se instalado **e habilitado**). **Parada** (`stop all`): a ordem inversa (agent se ativo, web, server, nats, postgres).
+- **Subida** (`start all`, `reload all`, `enable all`): postgres → nats → server → web (e o agent, se instalado **e habilitado**). **Parada** (`stop all`): a ordem inversa **sem o postgres** (agent se ativo, web, server, nats). `restart all` e `disable all` também deixam o postgres de fora.
 - Depois de `start`/`restart` o comando **espera ficar pronto**: SERVER por `GET /healthz/ready` em loopback, WEB por `/up`, NATS e PostgreSQL pela porta. Se a unidade falhar, mostra a última falha do journal; se estourar o prazo, sai `2`.
-- **Parar ou reiniciar o PostgreSQL pede confirmação** (ele pode atender outros sistemas do host). Reiniciá-lo derruba o SERVER, que sai sozinho e volta por `Restart=on-failure` ([runbooks.md](runbooks.md#postgresql-indisponível)).
+- **`all` nunca para, reinicia nem desabilita o PostgreSQL** (ele pode atender outros sistemas do host): `stop all`, `restart all` e `disable all` o deixam de fora e dizem isso. Só pelo nome (`tarantula postgres stop|restart|disable`), e a confirmação exige **terminal** ou `--confirm-postgres`; `--yes` **não basta** (sem terminal e sem a bandeira sai `64`). Reiniciá-lo derruba o SERVER, que sai sozinho e volta por `Restart=on-failure` ([runbooks.md](runbooks.md#postgresql-indisponível)).
 - **O `php-fpm` do Ubuntu nunca é tocado.** A WEB é a unidade própria `tarantula-web` (pool PHP-FPM do pacote). `web start` e `web restart` iniciam o nginx **só se estiver parado** e nunca o reiniciam nem o param (ele é do sistema e pode servir outros sites); `web reload` recarrega o pool e, depois de `nginx -t`, o nginx.
 - Uma unidade em `failed` pelo limite de reinícios do systemd (`StartLimitBurst`) é limpa (`systemctl reset-failed`) antes de um `start`/`restart` explícito.
 - O AGENT em `all` só entra se estiver habilitado (subir) ou ativo (parar): ele costuma ficar em outro host.
@@ -130,21 +131,23 @@ sudo tarantula setup --resume --yes --deb-dir /srv/debs
 |---|---|
 | `preflight` | root, SO, arquitetura x86_64, memória, disco, relógio, portas livres (8080, 8081, 5432, 4222, 443: ocupada por outro programa = para) |
 | `packages` | `postgresql-18` e `nats-server` pelo `apt` **do Ubuntu** (origem e versão mostradas e confirmadas); se o repositório não traz `postgresql-18` ou `nats-server`, **para (`78`) e diz o que fazer**; nunca baixa nem adiciona repositório |
-| `debs` | instala `tarantula-server`, `tarantula-web` (e `tarantula-agent` com `--with-agent`) de `--deb-dir`: SHA-256 mostrado, **conferido** contra `--sha256sums` (hash que não consta = nada é instalado) ou confirmado por você |
-| `postgres` | cria `tarantula_runtime`, `tarantula_recovery`, `tarantula_owner`, `tarantula_app`, `tarantula_console` e o banco, **sem** `SUPERUSER`/`BYPASSRLS`/`CREATEROLE`; senhas aleatórias só em `secrets/database_url` (0640), `migration_database_url` e `recovery_database_url` (0600 `root:root`) |
-| `nats` | `tarantula-nats.service` em loopback com token (arquivos 0640); o `nats-server` da distribuição, ou o seu (`--nats-bin`, com versão e SHA-256 mostrados) |
+| `debs` | instala `tarantula-server`, `tarantula-web` (e `tarantula-agent` com `--with-agent`) de `--deb-dir`: cada `.deb` é **copiado** para um diretório do root e lido, conferido e instalado **a partir da cópia**; SHA-256 mostrado e **conferido** contra `--sha256sums` (hash que não consta = nada é instalado); **sem `--sha256sums` a confirmação exige TERMINAL, mesmo com `--yes`** (sem terminal sai `78`) |
+| `postgres` | cria `tarantula_runtime`, `tarantula_recovery`, `tarantula_owner`, `tarantula_app`, `tarantula_console` e o banco, **sem** `SUPERUSER`/`BYPASSRLS`/`CREATEROLE`; senhas aleatórias só em `secrets/database_url` (0640), `migration_database_url` e `recovery_database_url` (0600 `root:root`); a sessão SQL desliga o registro de instruções (`log_statement`, `log_min_duration_statement`, `log_min_duration_sample`, `log_transaction_sample_rate`) e **avisa** se o servidor os tem ligados; cada credencial nova é gravada como `.new` **antes** do SQL e só renomeada depois dele (falha do SQL = nada alterado); arquivo existente de formato desconhecido, ilegível ou de papel sem a bandeira **nunca** é apagado ou trocado sem `--reset-db-passwords`. A senha **não** vai como hash SCRAM (vai em claro na sessão SQL, por stdin) |
+| `nats` | `tarantula-nats.service` em loopback com token (arquivos 0640); o `nats-server` da distribuição (a unidade `nats-server` do `apt` é **mascarada antes** da instalação para não subir sem autenticação), ou o seu (`--nats-bin`: copiado para um diretório do root, SHA-256 mostrado, confirmação em **terminal**; só **depois** dela o binário roda, uma vez, como `nobody`, para ler a versão; **nada** disso em `--dry-run`) |
 | `secrets` | chaves de 64 hexadecimais distintas (`totp_key`, `credential_key`, `package_signing_key`, `recording_key`; com `--agent-channel` também `artifact_key` e `pki_key`) e `APP_KEY`, **só se não existirem**; nunca impressas |
 | `config` | `server.env` e `web.env`; valor existente diferente **não** é trocado sem `--overwrite-config`; copia a lista de senhas assinada (`--blocklist-dir`) e a chave pública (`--blocklist-public-key`) |
 | `migrate` | `migrate status` e, se pendente e confirmado, `migrate` com a credencial do dono em arquivo, com o SERVER parado |
 | `tls` | site nginx `tarantula-tls` com o certificado informado (`--tls-cert`/`--tls-key`) ou **autoassinado de laboratório** (`--self-signed`, 90 dias, nome `LABORATORIO`); `nginx -t` antes de recarregar, com desfazer dos links se reprovar. Let's Encrypt: só documentado |
-| `firewall` | **sugere** regras `ufw`; só aplica com `--apply-ufw`, e ativar o `ufw` exige digitar `ATIVAR` num terminal |
+| `firewall` | **sugere** regras `ufw` (a porta do SSH vem de `sshd -T`, do `ssh.socket` ou do que escuta); com `--apply-ufw` ele **acrescenta** as regras `allow` (que **ficam gravadas** mesmo que você não ative) e só **ativa** o `ufw` se você digitar `ATIVAR` num terminal |
 | `bootstrap` | o primeiro Administrador global: **interativo, exige terminal**; com `--yes` ou sem terminal é pulado com a instrução |
 | `services` | habilita e inicia na ordem postgres → nats → server → web (SERVER e WEB só com a lista de senhas configurada) |
 | `health` | `tarantula health` |
 
 Opções além das de `--help`: `--only ETAPA[,ETAPA]`, `--skip ETAPA[,ETAPA]`, `--resume` (pula as concluídas), `--db-name`, `--reset-db-passwords` (gera **nova** senha de um papel que existe sem arquivo de senha; invalida quem usa a antiga; confirmação própria), `--force-os`. O log (`/var/log/tarantula/setup.log`, 0600) leva comandos e decisões, **nunca** segredos. O estado de `--resume` fica em `/var/lib/tarantula-setup`.
 
-**Confirmações.** `--yes` aceita as perguntas comuns (instalar do `apt`, instalar um `.deb` cujo hash você já deu, migrar). Tudo que é **destrutivo** exige uma bandeira própria *e* confirmação (ou as duas bandeiras com `--yes`): `--overwrite-config`, `--reset-db-passwords`, `--apply-ufw`. Sem a bandeira, `--yes` apenas mantém o que existe e avisa.
+**Etapas parciais.** Uma etapa que não pôde terminar (papel do banco sem arquivo de senha, lista de senhas assinada ausente, `bootstrap` não executado) devolve um código "pendente": o `setup` segue, **não** a marca como concluída (o `--resume` a refaz), lista as pendências no fim e sai `1`. `migrate` só aplica migrações com o código `3` de `migrate status` (pendentes); qualquer outro código **para** e mostra o status. `--public-url` (`https://host[:porta][/caminho]`) e `--db-name` (`[a-z_][a-z0-9_]*`) são validados.
+
+**Confirmações.** `--yes` aceita as perguntas comuns (instalar do `apt` com `--no-remove`, instalar um `.deb` cujo hash você conferiu por `--sha256sums`, migrar). Tudo que é **destrutivo** exige uma bandeira própria *e* confirmação (ou as duas bandeiras com `--yes`): `--overwrite-config`, `--reset-db-passwords`, `--apply-ufw`. Sem a bandeira, `--yes` apenas mantém o que existe e avisa.
 
 ## `tarantula-agentctl` (host só com o AGENT)
 
