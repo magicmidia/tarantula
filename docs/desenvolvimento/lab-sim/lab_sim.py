@@ -103,6 +103,13 @@ PERSONAS = [
     {"name": "tarantula-sim-ssh-lab-write", "short": "ssh-lab-write", "role": "ssh", "fixture": "lab-write-ios",
      "proto": "tcp", "host_port": 16240, "port": 22, "env": {"TSIM_SSH_PROFILE": "modern"},
      "secrets": ["password"], "optional": None},
+    # Persona de ESCRITA no estilo IOS (rótulo lab): prova a ação `set_vlan` declarada nos modelos `cisco.ios*` do catálogo.
+    {"name": "tarantula-sim-ssh-cisco-write", "short": "ssh-cisco-write", "role": "ssh", "fixture": "cisco-ios-write",
+     "proto": "tcp", "host_port": 16241, "port": 22, "env": {"TSIM_SSH_PROFILE": "modern"},
+     "secrets": ["password", "enable"], "optional": None},
+    {"name": "tarantula-sim-telnet-cisco-write", "short": "telnet-cisco-write", "role": "telnet",
+     "fixture": "cisco-ios-write", "proto": "tcp", "host_port": 16327, "port": 23, "env": {},
+     "secrets": ["password", "enable"], "optional": "telnet"},
     {"name": "tarantula-sim-telnet-cisco-ios", "short": "telnet-cisco-ios", "role": "telnet", "fixture": "cisco-ios",
      "proto": "tcp", "host_port": 16323, "port": 23, "env": {},
      "secrets": ["password", "enable"], "optional": "telnet"},

@@ -11,7 +11,7 @@ Parte de [docs/operacao](README.md). Um **modelo** é um documento JSON (`tarant
 - Não declara maturidade `validated_*`: compatibilidade sem evidência não existe (veja [Maturidade e evidência](#maturidade-e-evidência)).
 - Não tem expressão regular com retrocesso (lookaround e backreference são recusados), nem casamento vazio, nem programa compilado acima dos tetos do crate (`Tarantula-SERVER/crates/device-model/src/limits.rs`).
 - Não herda maturidade e não remove uma redação herdada (só a sobrescreve).
-- A **escrita** em equipamento (restauração, correção) só existe para uma `action` que declara `error_patterns` **e** `prompt`; sem os dois o SERVER bloqueia a prévia e o AGENT recusa. Os modelos do catálogo inicial só leem.
+- A **escrita** em equipamento (restauração, correção) só existe para uma `action` que declara `error_patterns` **e** `prompt`; sem os dois o SERVER bloqueia a prévia e o AGENT recusa. No catálogo só `cisco.ios` e `cisco.ios.telnet` declaram escrita (a ação `set_vlan`), provada em simulador contra a persona de escrita `cisco-ios-write` (E3, rótulo `lab`; ver `lab_write_t15.rs`); os demais só leem. Acrescentar uma ação de escrita a um modelo do catálogo exige persona de escrita que a prove e a linha correspondente em `APPROVED_WRITES` de `crates/device-model/tests/catalog.rs`.
 
 ## Esquema e versionamento
 
