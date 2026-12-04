@@ -39,7 +39,7 @@ export const cancellable = (change: ChangeLike): boolean => ['requested', 'autho
 
 /** Bloqueios da prévia explicados. Código desconhecido aparece com o próprio código (nunca some). */
 const BLOCKED: Record<string, string> = {
-  action_not_writable: 'O modelo do equipamento não marca esta ação como gravável. Em produção nenhuma ação é gravável hoje: o SERVER falha fechado e nada será escrito. A mudança não pode ser solicitada.',
+  action_not_writable: 'O modelo do equipamento não declara como o equipamento recusa um comando e onde ele termina, então esta ação não é gravável (o SERVER falha fechado). Nada será escrito. A mudança não pode ser solicitada.',
   transport_not_writable: 'O transporte deste ativo não é liberado para escrita. Nada será escrito.',
   mixed_transports: 'Os passos precisariam de transportes diferentes no mesmo equipamento. Separe a mudança.',
   telnet_not_enabled: 'O Telnet não está habilitado para este ativo (precisa estar ligado na organização e no ativo). Nada será escrito.',
@@ -51,7 +51,24 @@ const BLOCKED: Record<string, string> = {
   rule_unknown: 'A regra citada não existe na política vigente.',
   no_base_version: 'O ativo não tem uma versão coletada para servir de base: colete antes.',
   asset_unavailable: 'O ativo está descomissionado ou sem IP de gerenciamento.',
+  already_current: 'Esta já é a versão atual do dispositivo: não há o que restaurar.',
+  nothing_restorable: 'A diferença para esta versão não contém nada que o modelo do equipamento saiba escrever. Nada será enviado; veja abaixo o que não é restaurável.',
+  too_many_steps: 'A restauração precisaria de mais de 20 passos e uma restauração parcial não existe. Restaure por etapas, de uma versão mais próxima da atual.',
+  model_invalid: 'O modelo que coletou a versão atual não está disponível: colete de novo.',
 };
+/** O que a diferença para a versão alvo contém e o modelo não expressa (A2): o SERVER lista e NUNCA envia. */
+export type NotRestorable = { kind: string; vlan?: string; added?: number; removed?: number; changed?: number };
+export function notRestorableText(item: NotRestorable): string {
+  const vlan = item.vlan ? `VLAN ${item.vlan}` : 'VLAN';
+  switch (item.kind) {
+    case 'vlan_removal': return `${vlan} existe agora e não existe na versão alvo: este modelo não tem ação para removê-la.`;
+    case 'vlan_without_name': return `${vlan} está na versão alvo sem nome: o modelo só cria ou renomeia VLAN com nome.`;
+    case 'vlan_sanitized': return `${vlan}: o nome casa com uma regra de ocultação do modelo; o texto guardado não é o que o equipamento tem e não é reescrito.`;
+    case 'vlan_not_expressible': return `${vlan}: o modelo não aceita este número ou este nome.`;
+    case 'other_lines': return `Outras linhas da configuração diferem (${item.added ?? 0} incluídas, ${item.removed ?? 0} removidas, ${item.changed ?? 0} alteradas): este modelo só escreve VLANs.`;
+    default: return `Diferença sem ação no modelo (${item.kind}).`;
+  }
+}
 export const blockedText = (code: string): string => BLOCKED[code] ?? `Bloqueio sem explicação nesta tela (código ${code}). Nada será escrito.`;
 
 type PreviewLike = { blocked: string[]; preview: { id: string; digest: string; expires_at_unix_seconds: number } | null };

@@ -189,6 +189,7 @@ Colunas: **Autorização de acesso** vem de `security` e `x-service-access`; **C
 | GET | `/organizations/{organizationId}/changes` | `listChanges` | sessão ou token de serviço | ChangeRead | `tarantula changes list` |
 | POST | `/organizations/{organizationId}/changes` | `createChange` | sessão ou token de serviço | ChangeApply | `tarantula changes create` |
 | POST | `/organizations/{organizationId}/changes/preview` | `previewChange` | sessão ou token de serviço | ChangeApply | `tarantula changes preview` |
+| POST | `/organizations/{organizationId}/assets/{assetId}/versions/{versionId}/restore` | `restoreConfigVersion` | sessão ou token de serviço | ChangeApply | `tarantula assets versions restore` |
 | GET | `/organizations/{organizationId}/changes/{changeId}` | `getChange` | sessão ou token de serviço | ChangeRead | `tarantula changes get` |
 | POST | `/organizations/{organizationId}/changes/{changeId}/cancel` | `cancelChange` | sessão ou token de serviço | ChangeManage | `tarantula changes cancel` |
 | POST | `/organizations/{organizationId}/changes/{changeId}/confirm` | `confirmChange` | só sessão (token de serviço recusado) | — | `tarantula changes confirm` |

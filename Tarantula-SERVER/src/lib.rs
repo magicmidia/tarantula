@@ -30,6 +30,7 @@ pub mod changes_api;
 pub mod collections_api;
 pub mod collections_cli;
 pub mod config_ingest;
+pub mod config_restore;
 pub mod config_versions;
 pub mod console;
 pub mod credential_delivery;

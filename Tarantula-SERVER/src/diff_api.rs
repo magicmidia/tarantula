@@ -33,7 +33,7 @@ use crate::{
 const MAX_BODY_BYTES: usize = 4 * 1024 * 1024;
 const MAX_LABEL_CHARS: usize = 120;
 /// Comparacoes simultaneas: cada uma ocupa uma thread por ate o orcamento de tempo.
-static SLOTS: Semaphore = Semaphore::const_new(4);
+pub(crate) static SLOTS: Semaphore = Semaphore::const_new(4);
 
 pub fn routes() -> Router<AppState> {
     Router::new().route(
@@ -81,7 +81,7 @@ fn too_large(overrun: Overrun) -> Problem {
     }
 }
 
-fn problem(error: DiffError) -> Problem {
+pub(crate) fn problem(error: DiffError) -> Problem {
     match error {
         DiffError::TooLarge(overrun) => too_large(overrun),
         DiffError::ContextOutOfRange => Problem::invalid_field("context", "out_of_range"),

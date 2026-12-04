@@ -161,7 +161,7 @@ pub struct Computed {
 }
 
 impl Computed {
-    fn blocked(code: &str) -> Self {
+    pub fn blocked(code: &str) -> Self {
         Self {
             model_sha256: None,
             base_version_id: None,
@@ -361,6 +361,7 @@ pub struct SavedPreview {
     pub expires_at_unix: i64,
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn save_preview(
     tx: &mut Transaction<'_, Postgres>,
     organization_id: &str,
@@ -369,6 +370,7 @@ async fn save_preview(
     change_id: Option<&str>,
     steps: &[Step],
     computed: &Computed,
+    action_type: &str,
 ) -> Result<SavedPreview> {
     let (Some(model), Some(base), Some(digest)) = (
         computed.model_sha256,
@@ -378,7 +380,7 @@ async fn save_preview(
         return Err(ChangeError::Blocked(computed.blocked.clone()));
     };
     let (id, expires): (String, i64) = sqlx::query_as(
-        "INSERT INTO tarantula.change_previews(organization_id,asset_id,change_id,created_by,steps,model_sha256,base_version_id,digest,expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,clock_timestamp()+make_interval(secs=>$9::double precision)) RETURNING id,floor(extract(epoch from expires_at))::bigint",
+        "INSERT INTO tarantula.change_previews(organization_id,asset_id,change_id,created_by,steps,model_sha256,base_version_id,digest,expires_at,action_type) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,clock_timestamp()+make_interval(secs=>$9::double precision),$10) RETURNING id,floor(extract(epoch from expires_at))::bigint",
     )
     .bind(organization_id)
     .bind(asset_id)
@@ -389,6 +391,7 @@ async fn save_preview(
     .bind(base)
     .bind(digest.as_slice())
     .bind(change::PREVIEW_TTL_SECONDS as f64)
+    .bind(action_type)
     .fetch_one(&mut **tx)
     .await
     .map_err(|e| db(&e))?;
@@ -398,18 +401,33 @@ async fn save_preview(
     })
 }
 
-/// `POST changes/preview`: the preview of new steps. A confirmable one is saved for 10 minutes.
+/// `POST changes/preview`: the preview of new steps. A confirmable one is saved for 10 minutes. `action_type` is
+/// `manual`, or `restore` when the SERVER itself derived the steps from a configuration version (A2, DEC-019): it
+/// travels with the saved preview to the change, so the ceiling of that type is the one that applies.
 pub async fn preview(
     tx: &mut Transaction<'_, Postgres>,
     organization_id: &str,
     actor: &str,
     asset_id: &str,
     steps: &[Step],
+    action_type: &str,
     writable: Writable,
 ) -> Result<(Computed, Option<SavedPreview>)> {
     let computed = compute(tx, organization_id, asset_id, steps, writable).await?;
     let saved = if computed.digest.is_some() {
-        Some(save_preview(tx, organization_id, actor, asset_id, None, steps, &computed).await?)
+        Some(
+            save_preview(
+                tx,
+                organization_id,
+                actor,
+                asset_id,
+                None,
+                steps,
+                &computed,
+                action_type,
+            )
+            .await?,
+        )
     } else {
         None
     };
@@ -478,6 +496,8 @@ pub async fn preview_existing(
                 Some(change_id),
                 &steps,
                 &computed,
+                // The type of a preview matters to `request` only (a preview that has a change is the one of its confirmation).
+                "manual",
             )
             .await?,
         )
@@ -495,6 +515,7 @@ async fn insert_change(
     origin: Origin,
     requested_by: Option<&str>,
     reason: Option<&str>,
+    action_type: &str,
     model_sha256: &[u8; 32],
     steps: &[Step],
 ) -> Result<String> {
@@ -506,7 +527,7 @@ async fn insert_change(
     .bind(origin.as_str())
     .bind(requested_by)
     .bind(reason)
-    .bind(origin.action_type())
+    .bind(action_type)
     .bind(model_sha256.as_slice())
     .fetch_one(&mut **tx)
     .await
@@ -553,8 +574,8 @@ pub async fn request(
     reason: &str,
     writable: Writable,
 ) -> Result<String> {
-    let saved: Option<(String, Value, Vec<u8>, bool)> = sqlx::query_as(
-        "SELECT asset_id,steps,digest,expires_at>clock_timestamp() FROM tarantula.change_previews WHERE organization_id=$1 AND id=$2 AND created_by=$3 AND change_id IS NULL",
+    let saved: Option<(String, Value, Vec<u8>, bool, String)> = sqlx::query_as(
+        "SELECT asset_id,steps,digest,expires_at>clock_timestamp(),action_type FROM tarantula.change_previews WHERE organization_id=$1 AND id=$2 AND created_by=$3 AND change_id IS NULL",
     )
     .bind(organization_id)
     .bind(preview_id)
@@ -562,7 +583,7 @@ pub async fn request(
     .fetch_optional(&mut **tx)
     .await
     .map_err(|e| db(&e))?;
-    let Some((asset_id, steps, saved_digest, live)) = saved else {
+    let Some((asset_id, steps, saved_digest, live, action_type)) = saved else {
         return Err(ChangeError::NotFound);
     };
     let steps: Vec<Step> = serde_json::from_value(steps).map_err(|_| ChangeError::Database)?;
@@ -581,6 +602,7 @@ pub async fn request(
         Origin::Manual,
         Some(actor),
         Some(reason),
+        &action_type,
         &model,
         &steps,
     )
@@ -614,7 +636,7 @@ async fn save_preview_copy(
     change_id: &str,
     preview_id: &str,
 ) -> Result<()> {
-    sqlx::query("INSERT INTO tarantula.change_previews(organization_id,asset_id,change_id,created_by,steps,model_sha256,base_version_id,digest,expires_at) SELECT organization_id,asset_id,$3,$4,steps,model_sha256,base_version_id,digest,expires_at FROM tarantula.change_previews WHERE organization_id=$1 AND id=$2")
+    sqlx::query("INSERT INTO tarantula.change_previews(organization_id,asset_id,change_id,created_by,steps,model_sha256,base_version_id,digest,expires_at,action_type) SELECT organization_id,asset_id,$3,$4,steps,model_sha256,base_version_id,digest,expires_at,action_type FROM tarantula.change_previews WHERE organization_id=$1 AND id=$2")
         .bind(organization_id)
         .bind(preview_id)
         .bind(change_id)
@@ -780,6 +802,7 @@ pub async fn request_system(
         origin,
         None,
         None,
+        origin.action_type(),
         &model,
         steps,
     )

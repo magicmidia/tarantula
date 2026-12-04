@@ -385,6 +385,18 @@ impl Client {
         self.json(call).await
     }
 
+    /// The preview of a change that restores a configuration version (A2, DEC-019).
+    pub async fn restore_config_version(
+        &self,
+        organization_id: &str,
+        asset_id: &str,
+        version_id: &str,
+    ) -> Result<ChangeRestorePreview> {
+        let path = [organization_id, asset_id, version_id];
+        let call = Call::new(&operations::RESTORE_CONFIG_VERSION).path(&path);
+        self.json(call).await
+    }
+
     /// Lift the protection of a version (administrators).
     pub async fn unprotect_config_version(
         &self,

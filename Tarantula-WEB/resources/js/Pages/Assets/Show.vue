@@ -34,6 +34,8 @@ const props = defineProps<{
   operations: Operations | null;
   // 04-T13: aba Conformidade (só a aba aberta traz dados).
   compliance: ComplianceProp | null;
+  // A2: o que a aba Histórico precisa para oferecer "Restaurar esta versão" (dica de interface; o SERVER decide na prévia e na confirmação).
+  restoreAccess: { apply: boolean; manage: boolean } | null;
   // 05-T9: aba Terminal (só a aba aberta traz dados).
   terminal: TerminalProp | null;
 }>();
@@ -171,7 +173,7 @@ function editFromDelete() { deleting.value = false; staleNotice.value = null; fo
           <AssetConfigTab v-else-if="tab === 'configuracao' && configuration && content && view" :organization-id="organizationId" :asset-id="asset.id" :hostname="asset.hostname"
             :configuration="configuration" :content="content" :view="view" :is-administrator="isAdministrator" />
           <AssetHistoryTab v-else-if="tab === 'historico' && versions && configuration && view" :organization-id="organizationId" :asset-id="asset.id" :versions="versions"
-            :configuration="configuration" :view="view" :is-administrator="isAdministrator" />
+            :configuration="configuration" :view="view" :is-administrator="isAdministrator" :hostname="asset.hostname" :can-restore="restoreAccess?.apply === true" :can-resolve="restoreAccess?.manage === true" />
           <DiffTab v-else-if="tab === 'diff' && versions && view" :organization-id="organizationId" :asset-id="asset.id" :hostname="asset.hostname" :versions="versions" :diff="diff" :view="view" />
           <template v-else-if="tab === 'informacoes' && configuration && facts">
             <AssetInfoTab :observed-status="asset.observed_status" :configuration="configuration" :facts="facts" />
