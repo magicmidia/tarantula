@@ -46,6 +46,7 @@ use App\Http\Controllers\ToolsPortCheckController;
 use App\Http\Controllers\TopologyApiController;
 use App\Http\Controllers\TopologyController;
 use App\Http\Controllers\UserController;
+use App\Http\Controllers\WriteSettingsController;
 use App\Http\Middleware\EnforcePasswordChange;
 use App\Http\Middleware\RequireServerSession;
 use Illuminate\Support\Facades\Route;
@@ -283,6 +284,7 @@ Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->
 
     Route::get('/schedules', [ScheduleController::class, 'index'])->name('schedules.index');
     Route::post('/schedules', [ScheduleController::class, 'store'])->name('schedules.store');
+    Route::put('/schedules/{scheduleId}', [ScheduleController::class, 'update'])->name('schedules.update');
     Route::post('/schedules/{scheduleId}/pause', [ScheduleController::class, 'pause'])->name('schedules.pause');
     Route::post('/schedules/{scheduleId}/resume', [ScheduleController::class, 'resume'])->name('schedules.resume');
     Route::post('/schedules/{scheduleId}/run', [ScheduleController::class, 'run'])->name('schedules.run');
@@ -355,6 +357,10 @@ Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->
     // WEB-T9b: administração do terminal (Configurações e a declaração da credencial somente-leitura). Quem pode e o TOTP são do SERVER.
     Route::get('/settings/terminal', [TerminalSettingsController::class, 'show'])->name('terminal-settings.show');
     Route::put('/settings/terminal', [TerminalSettingsController::class, 'update'])->name('terminal-settings.update');
+    // A7: escrita offline (DEC-020/035): política da organização e autorizações de escrita. Quem pode, a prova fresca e a revogação são do SERVER.
+    Route::get('/settings/write', [WriteSettingsController::class, 'show'])->name('write-settings.show');
+    Route::put('/settings/write', [WriteSettingsController::class, 'update'])->name('write-settings.update');
+    Route::post('/write-authorizations/{authorizationId}/revoke', [WriteSettingsController::class, 'revoke'])->where('authorizationId', '[0-9a-f]{32}')->name('write-authorizations.revoke');
     Route::get('/assets/{assetId}/terminal-credentials/candidates', [TerminalCredentialsController::class, 'candidates'])->name('terminal-credentials.candidates');
     Route::put('/assets/{assetId}/terminal-credentials', [TerminalCredentialsController::class, 'update'])->name('terminal-credentials.update');
 });

@@ -68,6 +68,11 @@ crate = "tarantula-server"
 expression = "LicenseRef-Tarantula-Proprietary"
 license-files = []
 
+[[licenses.clarify]]
+crate = "tarantula-winsvc"
+expression = "LicenseRef-Tarantula-Proprietary"
+license-files = []
+
 [bans]
 multiple-versions = "warn"
 # Dependências por caminho dentro do workspace aparecem como curinga ("*") nos crates considerados públicos.

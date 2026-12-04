@@ -263,8 +263,8 @@ test('a linha do log é texto: componente, código e campos curtos', () => {
 
 test('o que a linha de uma agenda oferece: leitor nada; gerida pela política só pausa; status legado é só leitura; removida nada', () => {
   const base = { kind: 'config', state: 'active', managed_by: 'schedules', revision: 3 };
-  assert.deepEqual(scheduleActions(base, false), { pause: false, resume: false, run: false, remove: false, history: true, readonly: false });
-  assert.deepEqual(scheduleActions(base, true), { pause: true, resume: false, run: true, remove: true, history: true, readonly: false });
+  assert.deepEqual(scheduleActions(base, false), { pause: false, resume: false, run: false, edit: false, remove: false, history: true, readonly: false });
+  assert.deepEqual(scheduleActions(base, true), { pause: true, resume: false, run: true, edit: true, remove: true, history: true, readonly: false });
   assert.equal(scheduleActions({ ...base, state: 'paused' }, true).resume, true);
   assert.equal(scheduleActions({ ...base, state: 'paused' }, true).run, false);
   const policy = scheduleActions({ ...base, kind: 'policy_evaluation', managed_by: 'policy' }, true);
@@ -273,7 +273,7 @@ test('o que a linha de uma agenda oferece: leitor nada; gerida pela política s�
   assert.equal(policy.run, true, 'avaliar agora é permitido');
   const legacy = scheduleActions({ kind: 'status', state: 'active', managed_by: 'status_schedules', revision: null }, true);
   assert.deepEqual([legacy.pause, legacy.resume, legacy.run, legacy.remove, legacy.history, legacy.readonly], [false, false, false, false, false, true]);
-  assert.deepEqual(scheduleActions({ ...base, state: 'removed' }, true), { pause: false, resume: false, run: false, remove: false, history: true, readonly: false });
+  assert.deepEqual(scheduleActions({ ...base, state: 'removed' }, true), { pause: false, resume: false, run: false, edit: false, remove: false, history: true, readonly: false });
 });
 
 test('só se cancela uma execução que ainda não terminou', () => {

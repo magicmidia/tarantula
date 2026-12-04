@@ -613,6 +613,30 @@ class OpsScreensTest extends TestCase
         Http::assertNothingSent();
     }
 
+    public function test_editing_a_schedule_replaces_the_whole_definition_with_the_revision_the_key_and_a_new_validity(): void
+    {
+        $this->fake(['*/organizations/org-1/schedules/s-1' => Http::response($this->schedule(['revision' => 6]))]);
+        $edit = ['name' => 'noturna 2', 'kind' => 'config', 'model_sha256' => str_repeat('c', 64), 'target_kind' => 'filter', 'site_id' => 'site-1', 'cadence_type' => 'interval', 'seconds' => 7200, 'valid_days' => 7, 'revision' => 5, 'idempotency_key' => 'key-edt-0001'];
+        $this->inertia('PUT', '/organizations/org-1/schedules/s-1', $edit)->assertRedirect();
+        $request = $this->last('PUT', '/schedules/s-1');
+        $this->assertSame('"5"', $request->header('If-Match')[0]);
+        $this->assertSame('key-edt-0001', $request->header('Idempotency-Key')[0]);
+        $this->assertSame(['name' => 'noturna 2', 'kind' => 'config', 'valid_for_seconds' => 7 * 86400, 'cadence' => ['type' => 'interval', 'seconds' => 7200], 'model_sha256' => str_repeat('c', 64), 'filter' => ['site_id' => 'site-1']], $request->data());
+        $this->assertStringContainsString('nova revisão', session('success'));
+
+        // Sem a revisão nada é enviado (a troca às cegas sobrescreveria a mudança de outra pessoa); o 412 do SERVER vira o aviso de "mudou desde a leitura".
+        Http::swap(new Factory);
+        Http::fake();
+        $this->inertia('PUT', '/organizations/org-1/schedules/s-1', array_diff_key($edit, ['revision' => 1]))->assertRedirect()->assertSessionHasErrors('revision');
+        Http::assertNothingSent();
+        $this->fake(['*/organizations/org-1/schedules/s-1' => Http::response(['code' => 'precondition_failed'], 412)]);
+        $this->inertia('PUT', '/organizations/org-1/schedules/s-1', $edit)->assertRedirect();
+        $this->assertStringContainsString('mudou desde a leitura', $this->errors()['schedule']);
+        $this->fake(['*/organizations/org-1/schedules/s-1' => Http::response(['code' => 'managed_by_policy'], 409)]);
+        $this->inertia('PUT', '/organizations/org-1/schedules/s-1', $edit)->assertRedirect();
+        $this->assertStringContainsString('gerida pela política', $this->errors()['schedule']);
+    }
+
     public function test_schedule_refusals_of_the_server_are_explained_in_the_dialog_fields(): void
     {
         $post = ['name' => 'n', 'kind' => 'config', 'model_sha256' => str_repeat('c', 64), 'target_kind' => 'asset', 'asset_id' => 'as-1', 'cadence_type' => 'cron', 'expression' => '* * * * *', 'time_zone' => 'UTC', 'valid_days' => 365, 'idempotency_key' => 'key-sch-0004'];

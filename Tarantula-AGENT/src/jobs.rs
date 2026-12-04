@@ -1389,6 +1389,19 @@ enum Refusal {
     Wait(&'static str),
 }
 
+/// What a suspension of the signed package does to a job already accepted (DEC-071). `OrganizationSuspendedByServer` WAITS
+/// (never fails, never cancels): the job keeps its authorization and validity and runs again if an active package arrives
+/// before `authorized_until`.
+fn package_refusal(suspension: Suspension) -> Refusal {
+    match suspension {
+        Suspension::NotAssigned => Refusal::Wait("asset_not_in_package"),
+        // Every credential of the asset ended: the collection could not authenticate. The job
+        // FAILS visibly (the asset shows it) instead of waiting for an authorization to lapse.
+        Suspension::CredentialExpired => Refusal::Fail("credential_expired".to_owned()),
+        other => Refusal::Wait(other.code()),
+    }
+}
+
 /// The port a job connects to: the asset's management port when the SERVER sent one (1..=65535), else the model's.
 /// A value that is not a port is a malformed assignment: `None`, so the job fails closed instead of quietly
 /// connecting somewhere else. SNMP (UDP) never takes it: the port is that of the management service (SSH, Telnet,
@@ -2698,13 +2711,7 @@ impl JobSync {
             Err(_) => return Ok(Err(Refusal::Wait("package_unreadable"))),
         };
         if let Err(suspension) = view.authorize(&assignment.asset_id, time.now()) {
-            return Ok(Err(match suspension {
-                Suspension::NotAssigned => Refusal::Wait("asset_not_in_package"),
-                // Every credential of the asset ended: the collection could not authenticate. The job
-                // FAILS visibly (the asset shows it) instead of waiting for an authorization to lapse.
-                Suspension::CredentialExpired => Refusal::Fail("credential_expired".to_owned()),
-                other => Refusal::Wait(other.code()),
-            }));
+            return Ok(Err(package_refusal(suspension)));
         }
         // 3. The model the SERVER named, as published (the hash is the identity).
         let Ok(model_hash) = <[u8; 32]>::try_from(assignment.model_sha256.as_slice()) else {
@@ -3031,6 +3038,19 @@ enum Step {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_organization_suspended_by_the_server_makes_an_accepted_collection_wait_not_fail() {
+        assert!(matches!(
+            package_refusal(Suspension::OrganizationSuspendedByServer),
+            Refusal::Wait("organization_suspended")
+        ));
+        // Control: a real failure of the same function still fails.
+        assert!(matches!(
+            package_refusal(Suspension::CredentialExpired),
+            Refusal::Fail(code) if code == "credential_expired"
+        ));
+    }
 
     #[test]
     fn the_assets_management_port_wins_and_a_malformed_one_is_refused_not_replaced() {
