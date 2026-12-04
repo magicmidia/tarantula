@@ -235,6 +235,7 @@ HostKeyObservation algorithm 2
 HostKeyObservation fingerprint 3
 SnmpEngineObservation asset_id 1
 SnmpEngineObservation engine_id 2
+SnmpEngineObservation authenticated 3
 HostKeyReportAck organization_id 1
 HostKeyReportAck stored 2
 HostKeyReportAck refused 3

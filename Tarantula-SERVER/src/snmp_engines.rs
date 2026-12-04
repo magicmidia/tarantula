@@ -291,7 +291,7 @@ pub async fn ingest_report(
     let payload = Value::Array(
         valid
             .iter()
-            .map(|o| json!({"asset_id": o.asset_id, "engine_id": hex(&o.engine_id)}))
+            .map(|o| json!({"asset_id": o.asset_id, "engine_id": hex(&o.engine_id), "authenticated": o.authenticated}))
             .collect(),
     );
     let Ok(mut transaction) = crate::dispatch::begin(database, session, organization_id).await

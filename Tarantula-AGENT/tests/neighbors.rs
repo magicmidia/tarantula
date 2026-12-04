@@ -460,7 +460,8 @@ mod pinned_engine {
         );
         assert_eq!(
             report_batch(&store, 8).await.unwrap(),
-            vec![(ASSET.to_owned(), ENGINE_ID.to_vec())]
+            vec![(ASSET.to_owned(), ENGINE_ID.to_vec(), true)],
+            "the learned engine goes as authenticated"
         );
         // The pinned engine (control): it still passes.
         assert!(collect(&agent, &store, None).await.is_ok());
@@ -499,8 +500,8 @@ mod pinned_engine {
         );
         assert_eq!(
             report_batch(&store, 8).await.unwrap(),
-            vec![(ASSET.to_owned(), ENGINE_ID.to_vec())],
-            "the engine the device presented is queued for the SERVER"
+            vec![(ASSET.to_owned(), ENGINE_ID.to_vec(), false)],
+            "the engine the device presented is queued for the SERVER, NOT authenticated"
         );
     }
 

@@ -8,8 +8,9 @@
 //! * `report_batch` / `mark_reported`: o relato pela sessao (`HostKeyReport.snmp_engines`), so apagado depois do `stored` do SERVER.
 //!
 //! O SERVER decide pelo registro dele e nunca troca o fixado sozinho; o AGENT recusa (falha fechada) o que diverge.
-//! Ainda NAO ha chamador em `jobs.rs`: a coleta SNMP do AGENT e v2c (03-T8 "nao ligado ao motor"); a v3 chama estas funcoes
-//! ao ser ligada (docs/arquitetura/ond03/B7-snmp-engine-id.md).
+//! O chamador e `neighbors::collect` (a coleta de vizinhos v3 do `jobs.rs`); o relato leva `authenticated = true` so para o
+//! aprendido (resposta com MAC valido) e `false` para o recusado (a descoberta do USM nao e autenticada): o SERVER so
+//! fixa o autenticado (docs/arquitetura/ond03/B7-snmp-engine-id.md).
 
 use tarantula_contracts::snmp_engine::is_valid;
 
@@ -80,13 +81,14 @@ pub async fn record_changed(
     Ok(result.rows_affected() > 0)
 }
 
-/// O que ainda nao foi entregue: `(ativo, engine)`, no maximo `limit`, em ordem estavel.
+/// O que ainda nao foi entregue: `(ativo, engine, autenticado)`, no maximo `limit`, em ordem estavel. `autenticado` e
+/// verdadeiro so para o `learned` (visto numa resposta com MAC valido); o `changed` (recusado) vai como `false`.
 pub async fn report_batch(
     store: &OrganizationStore,
     limit: u32,
-) -> Result<Vec<(String, Vec<u8>)>, sqlx::Error> {
+) -> Result<Vec<(String, Vec<u8>, bool)>, sqlx::Error> {
     sqlx::query_as(
-        "SELECT asset_id, engine_id FROM snmp_engines WHERE reported = 0 ORDER BY asset_id, engine_id LIMIT ?",
+        "SELECT asset_id, engine_id, kind = 'learned' FROM snmp_engines WHERE reported = 0 ORDER BY asset_id, engine_id LIMIT ?",
     )
     .bind(i64::from(limit.clamp(1, 128)))
     .fetch_all(store.pool())
@@ -96,10 +98,10 @@ pub async fn report_batch(
 /// So depois de o SERVER confirmar a gravacao: o aprendido passa a `reported` (continua fixando o ativo) e o recusado e apagado.
 pub async fn mark_reported(
     store: &OrganizationStore,
-    sent: &[(String, Vec<u8>)],
+    sent: &[(String, Vec<u8>, bool)],
 ) -> Result<(), sqlx::Error> {
     let mut transaction = store.pool().begin().await?;
-    for (asset_id, engine) in sent {
+    for (asset_id, engine, _) in sent {
         sqlx::query("UPDATE snmp_engines SET reported = 1 WHERE asset_id = ? AND engine_id = ? AND kind = 'learned'")
             .bind(asset_id)
             .bind(engine)

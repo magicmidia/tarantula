@@ -253,9 +253,11 @@ impl SnmpClient {
     /// B7: o engine ID so depois de uma resposta AUTENTICADA (a descoberta, RFC 3414 §4, nao e): e o que o chamador pode
     /// aprender como primeiro contato (TOFU). `None` em v2c ou antes de uma resposta com MAC valido.
     pub fn confirmed_engine_id(&self) -> Option<&[u8]> {
+        // noAuthNoPriv marca `pinned` ao aceitar dado sem MAC: nao e autenticacao, entao nunca confirma um engine.
+        let authenticated = matches!(&self.profile, Profile::V3(credentials) if credentials.level() != SecurityLevel::NoAuthNoPriv);
         self.v3
             .as_ref()
-            .filter(|state| state.pinned)
+            .filter(|state| state.pinned && authenticated)
             .map(|state| state.engine_id.as_slice())
     }
 

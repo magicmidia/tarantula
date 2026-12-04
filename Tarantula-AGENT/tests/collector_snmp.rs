@@ -545,6 +545,21 @@ async fn a_pinned_engine_id_is_accepted_and_a_different_one_is_refused_before_au
     assert_eq!(same.confirmed_engine_id(), Some(&ENGINE_ID[..]));
 }
 
+// B7: noAuthNoPriv marca o engine como `pinned` ao aceitar dado sem MAC; isso NAO e autenticacao: nunca confirma um engine.
+#[tokio::test]
+async fn no_auth_no_priv_never_confirms_an_engine_id() {
+    let agent = v3_agent(SecurityLevel::NoAuthNoPriv, AuthProto::Sha1).await;
+    let mut client = v3_client(
+        &agent,
+        creds(SecurityLevel::NoAuthNoPriv, AuthProto::Sha1),
+        fast(),
+    )
+    .await;
+    assert_eq!(sys_name(&mut client).await.unwrap(), name_value());
+    assert_eq!(client.engine_id(), Some(&ENGINE_ID[..]));
+    assert_eq!(client.confirmed_engine_id(), None);
+}
+
 #[tokio::test]
 async fn resync_is_bounded_when_the_agent_never_accepts_our_time() {
     let (agent, mut client) = synced_v3().await;

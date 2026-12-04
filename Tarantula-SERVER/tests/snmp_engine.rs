@@ -23,10 +23,20 @@ use tarantula_server::{
 const A: [u8; 8] = [0x80, 0, 0x1f, 0x88, 0x80, 1, 2, 3];
 const B: [u8; 8] = [0x80, 0, 0x1f, 0x88, 0x80, 9, 9, 9];
 
+/// An engine seen in a response with a valid MAC (what the AGENT may learn).
 fn seen(asset: &str, engine: &[u8]) -> SnmpEngineObservation {
     SnmpEngineObservation {
         asset_id: asset.to_owned(),
         engine_id: engine.to_vec(),
+        authenticated: true,
+    }
+}
+
+/// An engine the AGENT REFUSED (the USM discovery that showed it is not authenticated).
+fn refused(asset: &str, engine: &[u8]) -> SnmpEngineObservation {
+    SnmpEngineObservation {
+        authenticated: false,
+        ..seen(asset, engine)
     }
 }
 
@@ -156,6 +166,72 @@ async fn the_first_engine_is_learned_and_a_different_one_never_replaces_it_but_r
     );
     assert_eq!(
         unresolved(&env, &org, "snmp_engine_id_changed").await.len(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn an_engine_nobody_authenticated_never_becomes_the_pin() {
+    let Some(env) = Env::new().await else { return };
+    let org = env.org("snmp-unauth").await;
+    let admin = env
+        .person(
+            "snmp-unauth-admin",
+            Some((&org, "organization_administrator")),
+        )
+        .await;
+    let (alone, framed) = (env.asset_with_ip(&org).await, env.asset_with_ip(&org).await);
+    let agent = env.agent(&org).await;
+    serve(&env, &org, &agent, &alone, &admin.id).await;
+    serve(&env, &org, &agent, &framed, &admin.id).await;
+
+    // A report with ONLY a refused engine for an asset with no pin: nothing is pinned (the discovery can be forged), it is
+    // counted as refused and no alert is announced (there is no pin to differ from).
+    assert_eq!(
+        report(&env, &agent, &org, &[refused(&alone, &A)]).await,
+        Report::Stored { refused: 1 }
+    );
+    assert_eq!(pin(&env, &org, &alone).await, None);
+    assert!(
+        outbox_events(&env, &org, "asset_snmp_engine.changed")
+            .await
+            .is_empty()
+    );
+    // Control: the same engine, AUTHENTICATED, is learned.
+    assert_eq!(
+        report(&env, &agent, &org, &[seen(&alone, &A)]).await,
+        Report::Stored { refused: 0 }
+    );
+    assert_eq!(pin(&env, &org, &alone).await, Some((hex(&A), None, 1)));
+
+    // One frame: the learned X (B) and the refused Y (A), Y first and Y < X: the pin is X whatever the order, Y only waits.
+    assert!(A < B);
+    assert_eq!(
+        report(
+            &env,
+            &agent,
+            &org,
+            &[refused(&framed, &A), seen(&framed, &B)]
+        )
+        .await,
+        Report::Stored { refused: 0 }
+    );
+    assert_eq!(
+        pin(&env, &org, &framed).await,
+        Some((hex(&B), Some(hex(&A)), 2))
+    );
+    assert_eq!(
+        outbox_events(&env, &org, "asset_snmp_engine.changed")
+            .await
+            .len(),
+        1
+    );
+    // The same pending engine again is not a second event (stable dedupe key).
+    report(&env, &agent, &org, &[refused(&framed, &A)]).await;
+    assert_eq!(
+        outbox_events(&env, &org, "asset_snmp_engine.changed")
+            .await
+            .len(),
         1
     );
 }

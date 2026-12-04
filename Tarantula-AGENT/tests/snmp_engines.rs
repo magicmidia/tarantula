@@ -38,7 +38,7 @@ async fn the_first_authenticated_engine_is_learned_reported_and_never_replaced_b
     );
     // o relato: sobe ate o SERVER confirmar; depois de confirmado continua fixando o ativo.
     let sent = report_batch(&store, 64).await.unwrap();
-    assert_eq!(sent, vec![("asset-1".to_owned(), A.to_vec())]);
+    assert_eq!(sent, vec![("asset-1".to_owned(), A.to_vec(), true)]);
     mark_reported(&store, &sent).await.unwrap();
     assert!(report_batch(&store, 64).await.unwrap().is_empty());
     assert_eq!(

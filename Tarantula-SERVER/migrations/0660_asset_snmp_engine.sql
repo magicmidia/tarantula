@@ -7,8 +7,11 @@
 --     `pending_engine_id` is the last DIFFERENT engine the AGENT reported (never trusted). The pin never moves by itself:
 --     an administrator accepts the pending one (`engine_id := pending`) or clears the row (the next authenticated contact is
 --     learned again, TOFU) through the REST route (`snmp_engines.rs`). Both moves change `revision`, the ETag.
---   * `agent_snmp_engine_report`: the AGENT reports engines it saw at an AUTHENTICATED contact. No row: the engine is learned
---     (audit `asset_snmp_engine.learned`). Same engine: nothing. A different one: it becomes `pending_engine_id` and the
+--   * `agent_snmp_engine_report`: the AGENT reports engines with a mark `authenticated` (true only for an engine it saw in a
+--     response with a valid MAC; false for one it REFUSED, which is the unauthenticated discovery of the USM and can be
+--     forged). Only an authenticated observation CREATES the pin (trust on first use; audit `asset_snmp_engine.learned`): an
+--     unauthenticated one for an asset with no row writes nothing (refused, counted and audited). Same engine: nothing. A
+--     different one (either mark): it becomes `pending_engine_id` and the
 --     outbox event `asset_snmp_engine.changed` (the alert consumer raises `snmp_engine_id_changed`, critical). Same gate,
 --     serves-the-asset check, advisory lock and "not trusted" validation as `agent_host_key_report` (0630); a suspended
 --     organization writes nothing (DEC-067). The routine never decides for the administrator.
@@ -60,7 +63,9 @@ CREATE POLICY audit_events_agent_snmp_engine ON tarantula.audit_events FOR INSER
         AND outcome IN ('completed', 'denied')
     );
 
--- `p_observations`: a jsonb array of at most 128 objects {asset_id, engine_id} (`engine_id` is lowercase hex, 10..64 digits).
+-- `p_observations`: a jsonb array of at most 128 objects {asset_id, engine_id, authenticated} (`engine_id` is lowercase hex, 10..64
+-- digits; `authenticated` a boolean, absent means false). Per asset the authenticated ones are processed FIRST, so a frame with the
+-- learned X and the refused Y pins X whatever their order.
 -- Answers {"status":"ok","stored":N,"refused":M} or {"status":"suspended"}.
 CREATE FUNCTION tarantula.agent_snmp_engine_report(
     p_agent bytea, p_epoch bigint, p_organization_id text, p_observations jsonb
@@ -76,6 +81,8 @@ DECLARE
     refused integer := 0;
     prior_global text := current_setting('tarantula.global_administrator', true);
     serves boolean;
+    v_auth boolean;
+    v_rev bigint;
 BEGIN
     PERFORM tarantula.agent_log_gate(p_agent, p_epoch, p_organization_id);
     IF p_observations IS NULL OR jsonb_typeof(p_observations) <> 'array'
@@ -86,7 +93,8 @@ BEGIN
         RETURN jsonb_build_object('status', 'suspended');
     END IF;
     -- Ordered by asset: two reports that touch the same assets take the advisory locks in the same order (no deadlock).
-    FOR item IN SELECT value FROM jsonb_array_elements(p_observations) ORDER BY value ->> 'asset_id', value ->> 'engine_id' LOOP
+    FOR item IN SELECT value FROM jsonb_array_elements(p_observations)
+        ORDER BY value ->> 'asset_id', COALESCE(value -> 'authenticated' = 'true'::jsonb, false) DESC, value ->> 'engine_id' LOOP
         IF jsonb_typeof(item) <> 'object'
             OR jsonb_typeof(item -> 'asset_id') IS DISTINCT FROM 'string'
             OR jsonb_typeof(item -> 'engine_id') IS DISTINCT FROM 'string' THEN
@@ -95,6 +103,7 @@ BEGIN
         END IF;
         v_asset := item ->> 'asset_id';
         v_hex := item ->> 'engine_id';
+        v_auth := COALESCE(item -> 'authenticated' = 'true'::jsonb, false);
         IF char_length(v_asset) NOT BETWEEN 1 AND 64 OR v_hex !~ '^[0-9a-f]{10,64}$' OR char_length(v_hex) % 2 <> 0 THEN
             refused := refused + 1;
             CONTINUE;
@@ -115,7 +124,11 @@ BEGIN
         PERFORM pg_advisory_xact_lock(hashtext('tarantula:asset-snmp-engine:' || p_organization_id || ':' || v_asset));
         SELECT * INTO known FROM tarantula.asset_snmp_engines e
         WHERE e.organization_id = p_organization_id AND e.asset_id = v_asset FOR UPDATE;
-        IF NOT FOUND THEN
+        IF NOT FOUND AND NOT v_auth THEN
+            -- An engine nobody authenticated pins nothing: the discovery of the USM is not authenticated (RFC 3414 §4).
+            refused := refused + 1;
+            CONTINUE;
+        ELSIF NOT FOUND THEN
             INSERT INTO tarantula.asset_snmp_engines (organization_id, asset_id, engine_id)
             VALUES (p_organization_id, v_asset, v_engine);
             INSERT INTO tarantula.audit_events (actor_user_id, organization_id, action, outcome, correlation_id, details)
@@ -124,21 +137,25 @@ BEGIN
         ELSIF known.engine_id <> v_engine THEN
             -- A CHANGE: the pin stays; the observed engine waits for the administrator. A moved pending engine moves the
             -- revision, so an `If-Match` taken on what the administrator saw before it no longer applies.
+            v_rev := known.revision;
             IF known.pending_engine_id IS DISTINCT FROM v_engine THEN
                 UPDATE tarantula.asset_snmp_engines
                 SET pending_engine_id = v_engine, changed_at = clock_timestamp(), revision = revision + 1,
                     updated_at = clock_timestamp()
                 WHERE organization_id = p_organization_id AND asset_id = v_asset;
+                v_rev := v_rev + 1;
             END IF;
             INSERT INTO tarantula.audit_events (actor_user_id, organization_id, action, outcome, correlation_id, details)
             VALUES (NULL, p_organization_id, 'asset_snmp_engine.changed', 'completed', gen_random_uuid()::text,
                     jsonb_build_object('asset_id', v_asset, 'engine_id', v_hex, 'pinned_engine_id', encode(known.engine_id, 'hex'),
                                        'agent_instance_id', encode(p_agent, 'hex')));
-            -- One event per report of the change: the alert folds into the open one of the asset (a resolved one reopens).
+            -- One event per (pin row, revision, engine): the same pending engine reported again is not a second change.
             INSERT INTO tarantula.outbox (organization_id, aggregate_type, aggregate_id, event_type, dedupe_key, payload)
             VALUES (p_organization_id, 'asset', v_asset, 'asset_snmp_engine.changed',
-                    'asset_snmp_engine_changed:' || gen_random_uuid()::text,
-                    jsonb_build_object('asset_id', v_asset, 'engine_id', v_hex, 'pinned_engine_id', encode(known.engine_id, 'hex')));
+                    'asset_snmp_engine_changed:' || v_asset || ':' || v_hex || ':' || v_rev::text || ':'
+                        || (extract(epoch FROM known.learned_at) * 1000000)::bigint::text,
+                    jsonb_build_object('asset_id', v_asset, 'engine_id', v_hex, 'pinned_engine_id', encode(known.engine_id, 'hex')))
+            ON CONFLICT (organization_id, dedupe_key) DO NOTHING;
         END IF;
         stored := stored + 1;
     END LOOP;

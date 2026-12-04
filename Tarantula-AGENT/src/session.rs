@@ -331,12 +331,13 @@ async fn report_host_keys(
                         observations,
                         snmp_engines: engines
                             .iter()
-                            .map(
-                                |(asset_id, engine_id)| crate::protocol::SnmpEngineObservation {
+                            .map(|(asset_id, engine_id, authenticated)| {
+                                crate::protocol::SnmpEngineObservation {
                                     asset_id: asset_id.clone(),
                                     engine_id: engine_id.clone(),
-                                },
-                            )
+                                    authenticated: *authenticated,
+                                }
+                            })
                             .collect(),
                     },
                 )),

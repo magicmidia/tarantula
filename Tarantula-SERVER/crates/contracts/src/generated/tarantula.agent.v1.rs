@@ -1108,6 +1108,11 @@ pub struct SnmpEngineObservation {
     pub asset_id: ::prost::alloc::string::String,
     #[prost(bytes = "vec", tag = "2")]
     pub engine_id: ::prost::alloc::vec::Vec<u8>,
+    /// True only for an engine seen in a response with a VALID MAC (the AGENT may learn it: trust on first use). False for an engine
+    /// it REFUSED because it differs from the pinned one (the USM discovery that showed it is not authenticated): the SERVER
+    /// never pins it, it only records it as `pending_engine_id` of an asset that already has a pin.
+    #[prost(bool, tag = "3")]
+    pub authenticated: bool,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct HostKeyObservation {
