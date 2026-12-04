@@ -163,6 +163,76 @@ impl Client {
         self.versioned(call).await
     }
 
+    /// Revoke the vinculo of the AGENT with this organization.
+    ///
+    /// Mutation: carries an `Idempotency-Key`, generated once and reused in every repetition.
+    pub async fn revoke_agent_binding(
+        &self,
+        organization_id: &str,
+        agent_id: &str,
+        revision: &Revision,
+        body: &AgentProof,
+    ) -> Result<Versioned<Agent>> {
+        let path = [organization_id, agent_id];
+        let call = Call::new(&operations::REVOKE_AGENT_BINDING)
+            .path(&path)
+            .if_match(revision)
+            .json(body)?;
+        self.versioned(call).await
+    }
+
+    /// Revoke the whole identity of the AGENT (global administrator).
+    ///
+    /// Mutation: carries an `Idempotency-Key`, generated once and reused in every repetition.
+    pub async fn revoke_agent_identity(
+        &self,
+        organization_id: &str,
+        agent_id: &str,
+        revision: &Revision,
+        body: &AgentProof,
+    ) -> Result<Versioned<Agent>> {
+        let path = [organization_id, agent_id];
+        let call = Call::new(&operations::REVOKE_AGENT_IDENTITY)
+            .path(&path)
+            .if_match(revision)
+            .json(body)?;
+        self.versioned(call).await
+    }
+
+    /// Reconfirm a suspended vinculo of the AGENT.
+    ///
+    /// Mutation: carries an `Idempotency-Key`, generated once and reused in every repetition.
+    pub async fn reconfirm_agent_binding(
+        &self,
+        organization_id: &str,
+        agent_id: &str,
+        revision: &Revision,
+        body: &AgentProof,
+    ) -> Result<Versioned<Agent>> {
+        let path = [organization_id, agent_id];
+        let call = Call::new(&operations::RECONFIRM_AGENT_BINDING)
+            .path(&path)
+            .if_match(revision)
+            .json(body)?;
+        self.versioned(call).await
+    }
+
+    /// Issue the grant that re-enrolls the AGENT with a new key pair.
+    ///
+    /// Mutation: carries an `Idempotency-Key`, generated once and reused in every repetition.
+    pub async fn issue_agent_reenrollment_grant(
+        &self,
+        organization_id: &str,
+        agent_id: &str,
+        body: &AgentReenrollmentInput,
+    ) -> Result<AgentEnrollmentGrantIssue> {
+        let path = [organization_id, agent_id];
+        let call = Call::new(&operations::ISSUE_AGENT_REENROLLMENT_GRANT)
+            .path(&path)
+            .json(body)?;
+        self.json(call).await
+    }
+
     /// The vinculo of the AGENT with this organization.
     pub async fn get_agent_bindings(
         &self,

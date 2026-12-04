@@ -1683,7 +1683,16 @@ pub struct Agent {
     /// The last volume state the AGENT reported (FIM-B); `None` while it never did. An older SERVER omits it.
     #[serde(default)]
     pub storage: Option<AgentStorage>,
+    /// The validity of the active certificate when the SERVER knows it (managed PKI); `None` otherwise. An older SERVER omits it.
+    #[serde(default)]
+    pub certificate: Option<AgentCertificate>,
     pub revision: i64,
+}
+
+/// OpenAPI `AgentCertificate`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct AgentCertificate {
+    pub not_after_unix_seconds: i64,
 }
 
 open_enum! {
@@ -1746,6 +1755,26 @@ pub struct AgentPatch {
     pub label: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clear_fields: Option<Vec<AgentPatchClearFieldsItem>>,
+}
+
+/// OpenAPI `AgentProof`: the fresh proof of the person (DEC-139/140).
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize, Default)]
+pub struct AgentProof {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp_code: Option<Secret>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_password: Option<Secret>,
+}
+
+/// OpenAPI `AgentReenrollmentInput`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize, Default)]
+pub struct AgentReenrollmentInput {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expires_in_seconds: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub totp_code: Option<Secret>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub current_password: Option<Secret>,
 }
 
 open_enum! {

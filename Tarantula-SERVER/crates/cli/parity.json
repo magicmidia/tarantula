@@ -553,6 +553,10 @@
       "cli": "agents enrollment-grants issue",
       "tui": "settings.agents:secret"
     },
+    "issueAgentReenrollmentGrant": {
+      "cli": "agents reenroll",
+      "tui": "settings.agents:secret"
+    },
     "issueServiceAccountToken": {
       "cli": "service-accounts tokens issue",
       "tui": "settings.service-accounts:secret"
@@ -869,6 +873,10 @@
       "cli": "notifications read",
       "tui": "bell:confirm"
     },
+    "reconfirmAgentBinding": {
+      "cli": "agents reconfirm-binding",
+      "tui": "settings.agents:confirm"
+    },
     "refreshTopology": {
       "cli": "topology refresh",
       "tui": "topology.graph:confirm"
@@ -969,8 +977,16 @@
       "cli": "notification-deliveries retry",
       "tui": "settings.notifications:confirm"
     },
+    "revokeAgentBinding": {
+      "cli": "agents revoke-binding",
+      "tui": "settings.agents:confirm"
+    },
     "revokeAgentEnrollmentGrant": {
       "cli": "agents enrollment-grants revoke",
+      "tui": "settings.agents:confirm"
+    },
+    "revokeAgentIdentity": {
+      "cli": "agents revoke-identity",
       "tui": "settings.agents:confirm"
     },
     "revokeAssetRestTrust": {

@@ -444,7 +444,7 @@ fn credential_secret(ctx: &mut Ctx<'_>) -> Result<Value, CliError> {
 
 fn secret_output_field(op: &str) -> Option<&'static str> {
     match op {
-        "issueAgentEnrollmentGrant" => Some("enrollment_token"),
+        "issueAgentEnrollmentGrant" | "issueAgentReenrollmentGrant" => Some("enrollment_token"),
         "issueServiceAccountToken" => Some("token"),
         "createTerminalSession" => Some("ticket"),
         _ => None,
@@ -863,7 +863,7 @@ fn revoke_hint(op: &str, map: &Map<String, Value>) -> String {
                 .unwrap_or("(desconhecido)"),
         )
     };
-    if op == "issueAgentEnrollmentGrant" {
+    if op == "issueAgentEnrollmentGrant" || op == "issueAgentReenrollmentGrant" {
         let id = get("grant_id");
         format!("revogue o pedido {id} com `tarantula agents enrollment-grants revoke {id}`")
     } else if op == "createTerminalSession" {
@@ -1091,6 +1091,10 @@ fn takes_password_proof(op: &str) -> bool {
             | "putTerminalSettings"
             | "putAutomationSettings"
             | "changeMaintenance"
+            | "revokeAgentBinding"
+            | "revokeAgentIdentity"
+            | "reconfirmAgentBinding"
+            | "issueAgentReenrollmentGrant"
             | "changeOrganizationSecondFactorPolicy"
     )
 }

@@ -285,6 +285,7 @@ pub fn router(state: AppState) -> Router {
         .route("/api/v1", get(api_info))
         .nest("/api/v1", crate::auth::routes())
         .nest("/api/v1", crate::agent_admin::routes())
+        .nest("/api/v1", crate::agent_lifecycle_api::routes())
         .nest("/api/v1", crate::agent_logs_api::routes())
         .nest("/api/v1", crate::agent_enrollment::routes())
         .nest("/api/v1", crate::alerts_api::routes())
