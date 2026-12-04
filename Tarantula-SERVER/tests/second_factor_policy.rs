@@ -459,6 +459,63 @@ async fn a_member_whose_factor_is_off_is_blocked_in_the_organization_that_requir
     assert_eq!(body["members_without_factor"], 1, "{body}");
 }
 
+/// 07-T21 (dívida 1): the block is not only in `authorization::require`: the door every organization-scoped route opens
+/// (`set_organization_context`) refuses a member whose factor is off, so a route that decides by RLS alone is closed too.
+/// Each route has a factor-on control; with it off the answer is 403 `organization_second_factor_required`.
+#[tokio::test]
+async fn every_route_that_opens_the_organization_context_inherits_the_block() {
+    let Some(env) = Env::new().await else { return };
+    let strict = env.org("sf-door-strict").await;
+    let admin = env
+        .person(
+            "sf-door-admin",
+            Some((&strict, "organization_administrator")),
+        )
+        .await;
+    let member = env
+        .person("sf-door-member", Some((&strict, "reader")))
+        .await;
+    turn_on(&env, &strict, &admin, 1).await;
+    // Three routes the reader reads (200) and three where the reader has no role: with the factor on `require` answers a
+    // plain `forbidden`, so the second-factor code with it off can only come from the door.
+    let routes = [
+        ("agents", StatusCode::OK, Value::Null),
+        ("alerts", StatusCode::OK, Value::Null),
+        ("sites", StatusCode::OK, Value::Null),
+        ("memberships", StatusCode::FORBIDDEN, json!("forbidden")),
+        (
+            "agent-enrollment-grants",
+            StatusCode::FORBIDDEN,
+            json!("forbidden"),
+        ),
+        ("password-check", StatusCode::FORBIDDEN, json!("forbidden")),
+    ];
+    set_factor(&env, &member.id, true).await;
+    for (route, expected, code) in &routes {
+        let path = format!("/api/v1/organizations/{strict}/{route}");
+        let (status, _, body) = env
+            .call("GET", &path, Some(&member.token), &[], Value::Null)
+            .await;
+        assert_eq!(status, *expected, "{route} with the factor on: {body}");
+        assert_eq!(&body["code"], code, "{route} with the factor on: {body}");
+    }
+    set_factor(&env, &member.id, false).await;
+    for (route, ..) in &routes {
+        let path = format!("/api/v1/organizations/{strict}/{route}");
+        let (status, _, body) = env
+            .call("GET", &path, Some(&member.token), &[], Value::Null)
+            .await;
+        assert_eq!(
+            (status, &body["code"]),
+            (
+                StatusCode::FORBIDDEN,
+                &json!("organization_second_factor_required")
+            ),
+            "{route} with the factor off: {body}"
+        );
+    }
+}
+
 /// 07-T21 (M1 da revisão): the global search without an organization is not a way around the block. For a member whose factor
 /// is off, the assets and the NAME of the organization that requires it do not appear (they do with the factor on; the assets of
 /// an organization with no policy always do). `GET /organizations/{id}` (id, name, status, revision) is metadata that the

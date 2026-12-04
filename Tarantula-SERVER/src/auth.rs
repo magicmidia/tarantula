@@ -1875,6 +1875,18 @@ pub(crate) async fn set_organization_context(
         .execute(&mut **transaction)
         .await
         .map_err(|_| Problem::unavailable())?;
+    // 07-T21 (dívida 1): the one door every organization-scoped route opens, so each inherits the block of a member whose
+    // second factor is off in an organization that requires it (403 before any read or write; `authorization::require` and
+    // `ensure_can_manage_members` keep their own gate). Organization metadata, `/auth/me` and the MFA routes use
+    // `set_context` only, so they stay open (DEC-140).
+    let blocked: bool = sqlx::query_scalar("SELECT tarantula.second_factor_blocked($1)")
+        .bind(organization_id)
+        .fetch_one(&mut **transaction)
+        .await
+        .map_err(|_| Problem::unavailable())?;
+    if blocked {
+        return Err(Problem::organization_second_factor_required());
+    }
     Ok(())
 }
 
