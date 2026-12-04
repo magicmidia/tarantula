@@ -39,7 +39,7 @@ export const cancellable = (change: ChangeLike): boolean => ['requested', 'autho
 
 /** Bloqueios da prévia explicados. Código desconhecido aparece com o próprio código (nunca some). */
 const BLOCKED: Record<string, string> = {
-  action_not_writable: 'O modelo do equipamento não marca esta ação como gravável. Em produção nenhuma ação é gravável hoje: o SERVER falha fechado e nada será escrito. A mudança não pode ser solicitada.',
+  action_not_writable: 'O modelo do equipamento não declara como o equipamento recusa um comando e onde ele termina, então esta ação não é gravável (o SERVER falha fechado). Nada será escrito. A mudança não pode ser solicitada.',
   transport_not_writable: 'O transporte deste ativo não é liberado para escrita. Nada será escrito.',
   mixed_transports: 'Os passos precisariam de transportes diferentes no mesmo equipamento. Separe a mudança.',
   telnet_not_enabled: 'O Telnet não está habilitado para este ativo (precisa estar ligado na organização e no ativo). Nada será escrito.',
@@ -63,6 +63,7 @@ export function notRestorableText(item: NotRestorable): string {
   switch (item.kind) {
     case 'vlan_removal': return `${vlan} existe agora e não existe na versão alvo: este modelo não tem ação para removê-la.`;
     case 'vlan_without_name': return `${vlan} está na versão alvo sem nome: o modelo só cria ou renomeia VLAN com nome.`;
+    case 'vlan_sanitized': return `${vlan}: o nome casa com uma regra de ocultação do modelo; o texto guardado não é o que o equipamento tem e não é reescrito.`;
     case 'vlan_not_expressible': return `${vlan}: o modelo não aceita este número ou este nome.`;
     case 'other_lines': return `Outras linhas da configuração diferem (${item.added ?? 0} incluídas, ${item.removed ?? 0} removidas, ${item.changed ?? 0} alteradas): este modelo só escreve VLANs.`;
     default: return `Diferença sem ação no modelo (${item.kind}).`;

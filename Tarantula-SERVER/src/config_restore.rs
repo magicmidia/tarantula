@@ -17,6 +17,8 @@ use serde_json::{Value, json};
 use tarantula_contracts::change::{Step, render_commands};
 use tarantula_device_model::model::Model;
 
+use tarantula_device_model::pattern;
+
 use crate::diff::{self, DiffError, Options};
 
 const VLAN_ACTION: &str = "set_vlan";
@@ -72,6 +74,13 @@ pub fn plan(model: &Model, current: &str, target: &str) -> Result<Plan, DiffErro
     let (now, now_rest) = split_vlans(current);
     let (wanted, wanted_rest) = split_vlans(target);
     let action = model.actions.get(VLAN_ACTION);
+    // A name line that a redaction of the model matches (or that is already redacted) is not a value to write back: the
+    // sanitized text no longer holds what the equipment had (L2).
+    let redactions: Vec<_> = model
+        .sanitization
+        .values()
+        .filter_map(|redaction| pattern::compile(&redaction.pattern).ok())
+        .collect();
     let mut plan = Plan::default();
     for (id, name) in &wanted {
         if now.get(id) == Some(name) {
@@ -81,6 +90,13 @@ pub fn plan(model: &Model, current: &str, target: &str) -> Result<Plan, DiffErro
             plan.not_restorable.push(skipped("vlan_without_name", *id));
             continue;
         };
+        let line = format!(" name {name}");
+        if name.contains("<redacted>")
+            || redactions.iter().any(|redaction| redaction.is_match(&line))
+        {
+            plan.not_restorable.push(skipped("vlan_sanitized", *id));
+            continue;
+        }
         let params = BTreeMap::from([
             ("id".to_owned(), id.to_string()),
             ("name".to_owned(), name.clone()),
@@ -182,5 +198,30 @@ mod tests {
         let plan = plan(&model("{}"), "", "vlan 10\n name voz\n").expect("plan");
         assert!(plan.steps.is_empty());
         assert_eq!(plan.not_restorable[0]["kind"], "vlan_not_expressible");
+    }
+
+    #[test]
+    fn a_name_line_that_a_redaction_matches_is_never_written_back() {
+        let mut model = model(SET_VLAN);
+        model.sanitization.insert(
+            "secret_name".into(),
+            tarantula_device_model::model::Redaction {
+                pattern: "^( name )segredo$".into(),
+                replacement: "${1}<redacted>".into(),
+            },
+        );
+        let plan = plan(
+            &model,
+            "",
+            "vlan 10
+ name segredo
+vlan 20
+ name livre
+",
+        )
+        .expect("plan");
+        let steps: Vec<_> = plan.steps.iter().map(|s| s.params["id"].as_str()).collect();
+        assert_eq!(steps, ["20"], "control: the other VLAN is restored");
+        assert_eq!(plan.not_restorable[0]["kind"], "vlan_sanitized");
     }
 }

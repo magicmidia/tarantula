@@ -521,6 +521,7 @@ pub(crate) async fn sanitized_text(
     identity: &Identity,
     organization_id: &str,
     artifact: &[u8],
+    max_bytes: u64,
 ) -> Result<String, Problem> {
     let artifact: [u8; 16] = artifact.try_into().map_err(|_| Problem::unavailable())?;
     let backend = state.artifacts.as_ref().ok_or_else(|| {
@@ -540,11 +541,11 @@ pub(crate) async fn sanitized_text(
         state.now(),
     )
     .await?;
-    if opened.size > MAX_CONTENT_BYTES {
+    if opened.size > max_bytes {
         return Err(Problem::new(
             StatusCode::PAYLOAD_TOO_LARGE,
             "Content too large",
-            "The representation is larger than 4 MiB; it cannot be restored from here.",
+            "The representation is larger than the ceiling of the comparison (2 MiB); it cannot be restored from here.",
             "content_too_large",
         ));
     }

@@ -231,7 +231,7 @@ final class ComplianceShapes
     public static function restorePreview(mixed $row): ?array
     {
         $p = self::preview($row);
-        $r = is_array($row) ? self::pick($row['restore'] ?? null, ['version_id' => 's', 'predicted' => 'a', 'not_restorable' => 'a']) : null;
+        $r = is_array($row) ? self::pick($row['restore'] ?? null, ['version_id' => 's', 'predicted' => 'a', 'not_restorable' => 'a', 'not_restorable_total' => 'i']) : null;
         if ($p === null || $r === null) {
             return null;
         }

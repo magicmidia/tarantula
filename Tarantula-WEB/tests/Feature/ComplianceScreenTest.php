@@ -416,7 +416,7 @@ class ComplianceScreenTest extends TestCase
     public function test_restoring_a_version_relays_to_the_server_and_a_blocked_restore_can_never_be_confirmed(): void
     {
         $version = str_repeat('a', 32);
-        $restore = ['version_id' => $version, 'predicted' => [['vlan' => '10', 'from' => 'velho', 'to' => 'voz']], 'not_restorable' => [['kind' => 'vlan_removal', 'vlan' => '30']]];
+        $restore = ['version_id' => $version, 'predicted' => [['vlan' => '10', 'from' => 'velho', 'to' => 'voz']], 'not_restorable' => [['kind' => 'vlan_removal', 'vlan' => '30']], 'not_restorable_total' => 1];
         $this->fake(['*/organizations/org-1/assets/a1/versions/'.$version.'/restore' => Http::response($this->preview(['restore' => $restore]))]);
         $ok = $this->api('POST', '/assets/a1/versions/'.$version.'/restore')->assertOk()->json('data');
         $this->assertSame('prev-1', $ok['preview']['id']);

@@ -4787,6 +4787,8 @@ pub struct ChangeRestorePreviewRestore {
     pub version_id: String,
     pub predicted: Vec<Value>,
     pub not_restorable: Vec<Value>,
+    #[serde(default)]
+    pub not_restorable_total: i64,
 }
 
 /// OpenAPI `ChangeRestorePreview`: a `ChangePreview` and what the restore holds.

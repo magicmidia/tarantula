@@ -174,6 +174,8 @@ async fn a_restore_derives_the_steps_the_model_writes_and_lists_the_rest() {
         ])
     );
 
+    assert_eq!(body["restore"]["not_restorable_total"], 2);
+
     // The preview goes on through the flow of changes and is born of the type `restore`, requested by the person.
     let change = request(&w, operator, &body).await;
     let row: (String, String, String) =
@@ -337,4 +339,36 @@ async fn window(w: &World, change: &str) -> i64 {
     let (_, body) =
         tarantula_contracts::write_authorization_codec::open(&bytes).expect("an envelope");
     body.valid_until - body.issued_at
+}
+
+/// A difference longer than the list is cut with its total beside it (L3), and a blocked restore saves no preview.
+#[tokio::test]
+async fn a_long_difference_is_cut_in_the_list_and_counted_in_the_total() {
+    let Some(w) = world().await else { return };
+    let many: String = (2..=102)
+        .map(|id| {
+            format!(
+                "vlan {id}
+ name v{id}
+"
+            )
+        })
+        .collect();
+    let (asset, versions) = asset_with(
+        &w,
+        &[
+            "hostname sw
+",
+            &many,
+        ],
+    )
+    .await;
+    let (status, body) = restore(&w, &w.lab.operator, &asset, &versions[0]).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["blocked"], json!(["nothing_restorable"]));
+    assert_eq!(
+        body["restore"]["not_restorable"].as_array().map(Vec::len),
+        Some(100)
+    );
+    assert_eq!(body["restore"]["not_restorable_total"], 102);
 }

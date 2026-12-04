@@ -16,7 +16,7 @@ import { reauthBody, reauthLabel, useFactorOn } from '../../lib/reauth';
 type Preview = {
   asset_id: string; steps: Record<string, unknown>[]; preconditions: Record<string, unknown>[]; transport: string | null; max_duration_ms: number | null; blocked: string[];
   preview: { id: string; digest: string; expires_at_unix_seconds: number } | null;
-  restore?: { version_id: string; predicted: { vlan: string; from: string | null; to: string }[]; not_restorable: NotRestorable[] };
+  restore?: { version_id: string; predicted: { vlan: string; from: string | null; to: string }[]; not_restorable: NotRestorable[]; not_restorable_total: number };
 };
 type Step = { action: string; params?: Record<string, string>; rule_id?: string; policy_id?: string };
 const props = defineProps<{ organizationId: string; assetId: string; hostname: string; steps: Step[]; restoreVersion?: string; omitted?: number; canCancel: boolean; canResolve: boolean; totpKnownRequired?: boolean | null }>();
@@ -92,7 +92,7 @@ const met = (item: Record<string, unknown>): boolean | null => (typeof item.met 
       <div class="dlg-body cmp-flow-body">
         <p v-if="failure" class="notice wide" data-tone="err" role="alert">{{ problemText(failure) }} Nada foi solicitado.</p>
         <template v-else-if="preview">
-          <p class="notice wide" data-tone="warn">Esta é uma <strong>prévia</strong>: nada foi enviado ao equipamento. Em produção nenhuma ação é gravável hoje (o SERVER falha fechado), então a prévia costuma voltar bloqueada.</p>
+          <p class="notice wide" data-tone="warn">Esta é uma <strong>prévia</strong>: nada foi enviado ao equipamento. Só os comandos listados abaixo, renderizados pelo modelo, seriam enviados.</p>
           <p v-if="omitted" class="notice wide" data-tone="warn">Só os primeiros 20 passos entram numa mudança; {{ omitted }} correção{{ omitted === 1 ? '' : 'ões' }} ficou de fora. Corrija o restante depois.</p>
           <div v-if="preview.blocked.length" class="wide" role="alert">
             <h3 class="cmp-sub">Bloqueada: não pode ser solicitada</h3>
@@ -105,6 +105,7 @@ const met = (item: Record<string, unknown>): boolean | null => (typeof item.met 
             <template v-if="preview.restore.not_restorable.length">
               <h3 class="cmp-sub">Não restaurável por este modelo <StatusPill tone="warn" label="não será enviado" /></h3>
               <ul class="cmp-blocked"><li v-for="(item, index) in preview.restore.not_restorable" :key="index"><span>{{ notRestorableText(item) }}</span></li></ul>
+              <p v-if="preview.restore.not_restorable_total > preview.restore.not_restorable.length" class="field-hint">Mostrando {{ preview.restore.not_restorable.length }} de {{ preview.restore.not_restorable_total }} itens.</p>
               <p class="field-hint">Ao fim, a configuração do equipamento pode continuar diferente da versão escolhida nestes pontos: confira depois da verificação.</p>
             </template>
           </div>

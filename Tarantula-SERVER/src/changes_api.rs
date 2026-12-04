@@ -54,6 +54,7 @@ use crate::{
 
 const DEFAULT_PAGE: i64 = 50;
 const MAX_PAGE: i64 = 100;
+const MAX_NOT_RESTORABLE: usize = 100;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -779,22 +780,8 @@ async fn post_restore(
             match published {
                 None => Some("model_invalid"),
                 Some(published) => {
-                    let current = crate::config_versions::sanitized_text(
-                        &state,
-                        &mut transaction,
-                        &identity,
-                        &organization_id,
-                        &current,
-                    )
-                    .await?;
-                    let target = crate::config_versions::sanitized_text(
-                        &state,
-                        &mut transaction,
-                        &identity,
-                        &organization_id,
-                        &target,
-                    )
-                    .await?;
+                    // The slot first (M1): a busy SERVER answers before it reads two artifacts, and the reads are bounded by the
+                    // ceiling of the diff itself.
                     let permit = crate::diff_api::SLOTS.try_acquire().map_err(|_| {
                         Problem::new(
                             StatusCode::TOO_MANY_REQUESTS,
@@ -803,6 +790,24 @@ async fn post_restore(
                             "diff_busy",
                         )
                     })?;
+                    let current = crate::config_versions::sanitized_text(
+                        &state,
+                        &mut transaction,
+                        &identity,
+                        &organization_id,
+                        &current,
+                        crate::diff::MAX_SIDE_BYTES as u64,
+                    )
+                    .await?;
+                    let target = crate::config_versions::sanitized_text(
+                        &state,
+                        &mut transaction,
+                        &identity,
+                        &organization_id,
+                        &target,
+                        crate::diff::MAX_SIDE_BYTES as u64,
+                    )
+                    .await?;
                     // CPU for up to the budget of the diff: off the async executor, the slot held until the task ends.
                     plan = tokio::task::spawn_blocking(move || {
                         let _permit = permit;
@@ -821,6 +826,12 @@ async fn post_restore(
             }
         }
     };
+    // The names come from a configuration the equipment held: the same scan the preview of typed steps passes (L1).
+    for step in &plan.steps {
+        for (name, value) in &step.params {
+            no_secret("params", &format!("{name} {value}"))?;
+        }
+    }
     let (computed, saved) = match blocked {
         Some(code) => (Computed::blocked(code), None),
         None => changes::preview(
@@ -844,10 +855,14 @@ async fn post_restore(
     )
     .await?;
     let mut body = preview_json(&asset_id, &plan.steps, &computed, saved.as_ref());
+    // The list is bounded (L3); the total says when it was cut, so a long difference is never shown as a short one.
+    let total = plan.not_restorable.len();
+    plan.not_restorable.truncate(MAX_NOT_RESTORABLE);
     body["restore"] = json!({
         "version_id": version_id,
         "predicted": plan.predicted,
         "not_restorable": plan.not_restorable,
+        "not_restorable_total": total,
     });
     finish(transaction, &identity, &token_hash).await?;
     Ok(Json(body))

@@ -4120,7 +4120,7 @@ paths:
         SERVER derives the steps from the difference between the current version and `versionId` (their sanitized texts)
         and LIMITS them to the actions the published model of the asset writes (today `set_vlan`: a VLAN the target has
         and the current version lacks or names differently). What the difference holds beyond that is listed in
-        `restore.not_restorable` (`vlan_removal`, `vlan_without_name`, `vlan_not_expressible`, `other_lines` with the
+        `restore.not_restorable` (`vlan_removal`, `vlan_without_name`, `vlan_not_expressible`, `vlan_sanitized`, `other_lines` with the
         counts of lines) and is NEVER sent; `restore.predicted` says what each step changes. Nothing is invented: the
         commands are the ones the model renders. `blocked` adds `already_current`, `nothing_restorable` and
         `too_many_steps` (more than 20 steps: no partial restore) to the codes of `previewChange`. A confirmable preview
@@ -12404,9 +12404,10 @@ components:
           properties:
             restore:
               type: object
-              required: [version_id, predicted, not_restorable]
+              required: [version_id, predicted, not_restorable, not_restorable_total]
               properties:
                 version_id: { type: string }
+                not_restorable_total: { type: integer, description: 'How many items the difference holds that no step expresses; `not_restorable` lists at most 100 of them.' }
                 predicted:
                   type: array
                   description: What each step changes, `{vlan, from, to}` (`from` is null for a VLAN the asset lacks).
