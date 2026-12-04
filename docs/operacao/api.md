@@ -28,7 +28,7 @@ Regra da v1 declarada no próprio OpenAPI: o documento cobre o que o código já
 Colunas: **Autorização de acesso** vem de `security` e `x-service-access`; **Capacidade** é a que o portão de conta de serviço exige, não a decisão final por papel (o papel e o grant são decididos no handler; a matriz de papéis está em `docs/arquitetura/CONTRATO-OND-01.md` e é testada em `Tarantula-SERVER/tests/authorization_matrix.rs`). O WebSocket do terminal (`GET /terminal/ws`) aparece como operação do contrato, **mas a camada real de WebSocket está desligada**: veja [operacao.md](operacao.md#terminal-remoto).
 
 <!-- gerado:api:inicio -->
-**288 operações** em 62 grupos, lidas de `Tarantula-SERVER/protocol/admin.openapi.yaml` (caminhos relativos a `/api/v1`). Capacidade = a que o portão de conta de serviço exige (`Tarantula-SERVER/src/service_routes.rs`); `—` = fechada a token ou sem escopo de capacidade; `n/d` = a rota não está na tabela do portão.
+**289 operações** em 62 grupos, lidas de `Tarantula-SERVER/protocol/admin.openapi.yaml` (caminhos relativos a `/api/v1`). Capacidade = a que o portão de conta de serviço exige (`Tarantula-SERVER/src/service_routes.rs`); `—` = fechada a token ou sem escopo de capacidade; `n/d` = a rota não está na tabela do portão.
 
 #### Grupo `agent-enrollment-grants` (3)
 
@@ -70,7 +70,7 @@ Colunas: **Autorização de acesso** vem de `security` e `x-service-access`; **C
 | POST | `/organizations/{organizationId}/alerts/{alertId}/resolve` | `resolveAlert` | sessão ou token de serviço | AlertAcknowledge | `tarantula alerts resolve` |
 | POST | `/organizations/{organizationId}/alerts/{alertId}/silence` | `silenceAlert` | sessão ou token de serviço | AlertAcknowledge | `tarantula alerts silence` |
 
-#### Grupo `assets` (34)
+#### Grupo `assets` (35)
 
 | Método | Caminho | operationId | Autorização de acesso | Capacidade | CLI |
 |---|---|---|---|---|---|
@@ -108,6 +108,7 @@ Colunas: **Autorização de acesso** vem de `security` e `x-service-access`; **C
 | GET | `/organizations/{organizationId}/assets/{assetId}/versions/{versionId}/content` | `getAssetVersionContent` | sessão ou token de serviço | ArtifactRead | `tarantula assets versions content` |
 | DELETE | `/organizations/{organizationId}/assets/{assetId}/versions/{versionId}/protection` | `unprotectConfigVersion` | sessão ou token de serviço | RetentionManage | `tarantula assets versions unprotect` |
 | PUT | `/organizations/{organizationId}/assets/{assetId}/versions/{versionId}/protection` | `protectConfigVersion` | sessão ou token de serviço | RetentionManage | `tarantula assets versions protect` |
+| POST | `/organizations/{organizationId}/assets/{assetId}/versions/{versionId}/restore` | `restoreConfigVersion` | sessão ou token de serviço | ChangeApply | `tarantula assets versions restore` |
 
 #### Grupo `audit-events` (2)
 
@@ -189,7 +190,6 @@ Colunas: **Autorização de acesso** vem de `security` e `x-service-access`; **C
 | GET | `/organizations/{organizationId}/changes` | `listChanges` | sessão ou token de serviço | ChangeRead | `tarantula changes list` |
 | POST | `/organizations/{organizationId}/changes` | `createChange` | sessão ou token de serviço | ChangeApply | `tarantula changes create` |
 | POST | `/organizations/{organizationId}/changes/preview` | `previewChange` | sessão ou token de serviço | ChangeApply | `tarantula changes preview` |
-| POST | `/organizations/{organizationId}/assets/{assetId}/versions/{versionId}/restore` | `restoreConfigVersion` | sessão ou token de serviço | ChangeApply | `tarantula assets versions restore` |
 | GET | `/organizations/{organizationId}/changes/{changeId}` | `getChange` | sessão ou token de serviço | ChangeRead | `tarantula changes get` |
 | POST | `/organizations/{organizationId}/changes/{changeId}/cancel` | `cancelChange` | sessão ou token de serviço | ChangeManage | `tarantula changes cancel` |
 | POST | `/organizations/{organizationId}/changes/{changeId}/confirm` | `confirmChange` | só sessão (token de serviço recusado) | — | `tarantula changes confirm` |
