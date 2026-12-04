@@ -711,6 +711,7 @@ Estes comandos **não** passam pela API: rodam no host do SERVER, com credenciai
 | `bootstrap` | cria o primeiro Administrador global (terminal obrigatório) | runtime |
 | `recover-account`, `recover-with-material`, `rotate-recovery-material` | recuperação de conta (DEC-062, DEC-097, DEC-107) | console (`TARANTULA_RECOVERY_DATABASE_URL`) |
 | `user set-mfa --login LOGIN --on\|--off` | liga ou desliga o segundo fator (TOTP) de uma conta, sem o código; encerra todas as sessões da conta (DEC-139) | console (`TARANTULA_RECOVERY_DATABASE_URL`), administrador global com senha |
+| `keys rotate --key totp\|credential\|pki [--dry-run]` | gira uma chave de aplicação com o SERVER **parado** (`artifact` e `recording` recusam: dívida); ver [runbooks.md](runbooks.md#girar-uma-chave-de-aplicação) | dono do schema (`TARANTULA_MIGRATION_DATABASE_URL`) |
 | `pki init-root\|sign-intermediate\|init-intermediate\|import-intermediate\|status\|revoke` | PKI dos AGENTs | ver [instalacao.md](instalacao.md#pki-dos-agents) |
 | `models validate\|publish\|list\|attach-evidence\|set-maturity` | modelos de equipamento | ver [autoria-de-modelos.md](autoria-de-modelos.md) |
 | `collections resolve --organization ID --collection ID --job ID --decision retry\|discard [--server 127.0.0.1:8080]` | decisão sobre coleta incerta no console | sessão no console |

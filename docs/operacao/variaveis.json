@@ -44,7 +44,7 @@
   "TARANTULA_HIGH_CONTRAST": {"resumo": "TUI: tema de alto contraste. Qualquer valor presente liga."},
   "TARANTULA_METRICS_BIND": {"resumo": "`/metrics` (07-T7): `IP:porta` só de loopback. Vai sempre junto de `TARANTULA_METRICS_TOKEN_FILE`; uma sem a outra impede a subida; nenhuma das duas = sem `/metrics`."},
   "TARANTULA_METRICS_TOKEN_FILE": {"resumo": "`/metrics`: arquivo do token Bearer (de 32 a 256 caracteres ASCII imprimíveis; em Unix modo 0600, senão o SERVER não sobe; lido até 1 KiB)."},
-  "TARANTULA_MIGRATION_DATABASE_URL": {"resumo": "Credencial de manutenção (dono do schema): `migrate`, `migrate status|plan`, `maintenance off`. O serviço nunca a recebe. Segredo."},
+  "TARANTULA_MIGRATION_DATABASE_URL": {"resumo": "Credencial de manutenção (dono do schema): `migrate`, `migrate status|plan`, `maintenance off`, `keys rotate`. O serviço nunca a recebe. Segredo."},
   "TARANTULA_MIGRATION_DATABASE_URL_FILE": {"resumo": "Arquivo (0600 root:root) com a URL do dono do schema, para o entrypoint; use com `TARANTULA_SECRET_ENV=TARANTULA_MIGRATION_DATABASE_URL`."},
   "TARANTULA_NATS_CA_FILE": {"resumo": "NATS: CA (PEM) para `tls://`."},
   "TARANTULA_NATS_PASSWORD_FILE": {"resumo": "NATS: arquivo com a senha, com `TARANTULA_NATS_USER`."},

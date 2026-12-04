@@ -100,8 +100,8 @@ prioridade). Leituras só quando o administrador global age sem vínculo: `crede
 ### Pendências para 03-T10
 
 Entrega cifrada, cofre local/externo, combinação por organização, expiração em execução e a leitura do texto cifrado estão na seção
-seguinte (03-T10). Seguem abertos: rotação da `TARANTULA_CREDENTIAL_KEY` (hoje `scheme = 1` e um único segredo por perfil; trocar a
-chave exige recifrar em manutenção, não implementado) e preenchimento de `ssh_key` com validação real do formato da chave.
+seguinte (03-T10). Seguem abertos: rotação da `TARANTULA_CREDENTIAL_KEY` (B6: `tarantula-server keys rotate --key credential`, uma transação com o SERVER parado, recifra
+todos os segredos e o valor de verificação; ver [runbooks.md](../../operacao/runbooks.md#girar-uma-chave-de-aplicação); `scheme` segue 1) e preenchimento de `ssh_key` com validação real do formato da chave.
 
 ### Dívidas e observações da revisão do Sênior (03-T9)
 

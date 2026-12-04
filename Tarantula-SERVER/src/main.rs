@@ -85,6 +85,11 @@ async fn run() -> Result<(), Box<dyn Error>> {
             let args: Vec<String> = env::args().skip(2).collect();
             process::exit(tarantula_server::user_console::run_command(&args).await)
         }
+        // B6: `keys rotate --key <totp|credential|artifact|pki|recording> [--dry-run]` (docs/operacao/runbooks.md).
+        Some("keys") => {
+            let args: Vec<String> = env::args().skip(2).collect();
+            process::exit(tarantula_server::key_rotation::run(&args).await)
+        }
         Some("pki") => {
             let args: Vec<String> = env::args().skip(2).collect();
             tarantula_server::pki::cli::run(&args).await
@@ -100,7 +105,7 @@ async fn run() -> Result<(), Box<dyn Error>> {
         Some("serve") => serve().await,
         _ => {
             eprintln!(
-                "Usage: tarantula-server <migrate|doctor|config|backup|maintenance|bootstrap|recover-account|recover-with-material|rotate-recovery-material|user|pki|models|collections|serve>"
+                "Usage: tarantula-server <migrate|doctor|config|backup|maintenance|bootstrap|recover-account|recover-with-material|rotate-recovery-material|user|keys|pki|models|collections|serve>"
             );
             process::exit(2);
         }
@@ -159,6 +164,8 @@ async fn serve() -> Result<(), Box<dyn Error>> {
         None
     };
     let totp_key = tarantula_server::bootstrap::load_encryption_key()?;
+    // A key that is not the one the installation registered (e.g. the old one after `keys rotate --key totp`) stops the start.
+    tarantula_server::credentials::verify_totp_key(&database, &totp_key).await?;
     let bind: SocketAddr = env::var("TARANTULA_SERVER_BIND")
         .unwrap_or_else(|_| "127.0.0.1:8080".to_owned())
         .parse()?;
@@ -250,6 +257,20 @@ async fn serve() -> Result<(), Box<dyn Error>> {
         ];
         if !tarantula_server::bootstrap::credential_key_is_independent(seed, &others) {
             return Err("TARANTULA_PACKAGE_SIGNING_KEY must be independent from TARANTULA_TOTP_KEY, TARANTULA_CREDENTIAL_KEY, TARANTULA_ARTIFACT_KEY and TARANTULA_PKI_KEY".into());
+        }
+    }
+    // The master key of the terminal recordings (05-FIA) is dedicated too (B6): it must not repeat any other key.
+    // `terminal` was built above (a set-and-invalid value already stopped the start); `RecordingKey::from_env` reads it again.
+    if let Ok(Some(recording)) = tarantula_server::terminal_recording::RecordingKey::from_env() {
+        let others = [
+            Some(totp_key),
+            credential_key,
+            tarantula_server::bootstrap::load_artifact_key().ok(),
+            tarantula_server::bootstrap::load_pki_key().ok(),
+            package_seed.as_deref().copied(),
+        ];
+        if !recording.is_independent_of(&others) {
+            return Err("TARANTULA_RECORDING_KEY must be independent from TARANTULA_TOTP_KEY, TARANTULA_CREDENTIAL_KEY, TARANTULA_ARTIFACT_KEY, TARANTULA_PKI_KEY and TARANTULA_PACKAGE_SIGNING_KEY".into());
         }
     }
     // Writing to equipment (DEC-135; 07-T16): the terminal session and the confirmation of a change need the signer. Both come
@@ -936,11 +957,10 @@ async fn bootstrap() -> Result<(), Box<dyn Error>> {
 
 async fn recover_account() -> Result<(), Box<dyn Error>> {
     require_terminal()?;
-    tarantula_server::recovery::run(
-        runtime_database().await?,
-        tarantula_server::bootstrap::load_encryption_key()?,
-    )
-    .await
+    let database = runtime_database().await?;
+    let key = tarantula_server::bootstrap::load_encryption_key()?;
+    tarantula_server::credentials::verify_totp_key(&database, &key).await?;
+    tarantula_server::recovery::run(database, key).await
 }
 
 async fn recover_with_material() -> Result<(), Box<dyn Error>> {
@@ -949,10 +969,12 @@ async fn recover_with_material() -> Result<(), Box<dyn Error>> {
     // unusable (missing or invalid configuration) is told then.
     let blocklist = tarantula_server::blocked_passwords::SignedPasswordBlocklist::from_env();
     let database = recovery_database().await?;
+    let key = tarantula_server::bootstrap::load_encryption_key()?;
+    tarantula_server::credentials::verify_totp_key(&database, &key).await?;
     tarantula_server::console::recover_with_material(
         &mut tarantula_server::console::StdTerminal,
         &database,
-        &tarantula_server::bootstrap::load_encryption_key()?,
+        &key,
         blocklist.as_ref(),
     )
     .await
@@ -961,10 +983,12 @@ async fn recover_with_material() -> Result<(), Box<dyn Error>> {
 async fn rotate_recovery_material() -> Result<(), Box<dyn Error>> {
     require_terminal()?;
     let database = recovery_database().await?;
+    let key = tarantula_server::bootstrap::load_encryption_key()?;
+    tarantula_server::credentials::verify_totp_key(&database, &key).await?;
     tarantula_server::console::rotate_recovery_material(
         &mut tarantula_server::console::StdTerminal,
         &database,
-        &tarantula_server::bootstrap::load_encryption_key()?,
+        &key,
     )
     .await
 }

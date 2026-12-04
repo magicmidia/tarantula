@@ -55,7 +55,7 @@ fn start(directory: &Path, database_url: &str, extra: &[(&str, &str)]) -> Starte
     }
     command
         .env("TARANTULA_DATABASE_URL", database_url)
-        .env("TARANTULA_TOTP_KEY", "11".repeat(32))
+        .env("TARANTULA_TOTP_KEY", "42".repeat(32)) // the key of the fixture accounts (common::TOTP_KEY): serve checks it against them
         .env(
             "TARANTULA_PASSWORD_BLOCKLIST_PATH",
             directory.join("blocklist.txt"),

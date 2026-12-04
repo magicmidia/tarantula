@@ -16,6 +16,7 @@ use crate::{
 
 pub async fn run(database: PgPool) -> Result<(), Box<dyn std::error::Error>> {
     let key = load_encryption_key()?;
+    crate::credentials::verify_totp_key(&database, &key).await?;
     // Fail before any prompt when the signed list is not usable.
     let blocklist = SignedPasswordBlocklist::from_env()
         .map_err(|_| "A lista assinada de senhas bloqueadas nao esta configurada ou e invalida.")?;
@@ -189,7 +190,7 @@ fn load_key_from_env(name: &str) -> Result<[u8; 32], Box<dyn std::error::Error>>
     parse_key(name, &encoded)
 }
 
-fn parse_key(name: &str, encoded: &str) -> Result<[u8; 32], Box<dyn std::error::Error>> {
+pub fn parse_key(name: &str, encoded: &str) -> Result<[u8; 32], Box<dyn std::error::Error>> {
     let invalid = || format!("{name} deve conter 64 caracteres hexadecimais.");
     // `decode_hex` is strict (ASCII hex digits only), so multibyte text cannot panic or slip through.
     let decoded = Zeroizing::new(decode_hex(encoded).ok_or_else(invalid)?);

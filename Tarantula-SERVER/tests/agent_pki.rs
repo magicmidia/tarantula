@@ -1766,7 +1766,7 @@ fn serve_refuses_to_start_with_both_pki_modes_configured() {
             "TARANTULA_DATABASE_URL",
             "postgres://nobody@127.0.0.1:1/none",
         )
-        .env("TARANTULA_TOTP_KEY", "11".repeat(32))
+        .env("TARANTULA_TOTP_KEY", "42".repeat(32)) // the key of the fixture accounts (common::TOTP_KEY): serve checks it against them
         .env("TARANTULA_AGENT_TLS_CERT", "c")
         .env("TARANTULA_AGENT_TLS_KEY", "k")
         .env("TARANTULA_AGENT_CLIENT_CA", "ca")
@@ -1803,7 +1803,7 @@ fn the_service_directory_with_the_root_key_stops_serve_before_it_listens() {
     let mut child = Command::new(env!("CARGO_BIN_EXE_tarantula-server"))
         .arg("serve")
         .env("TARANTULA_DATABASE_URL", runtime_url)
-        .env("TARANTULA_TOTP_KEY", "11".repeat(32))
+        .env("TARANTULA_TOTP_KEY", "42".repeat(32)) // the key of the fixture accounts (common::TOTP_KEY): serve checks it against them
         .env(
             "TARANTULA_PASSWORD_BLOCKLIST_PATH",
             scratch.path().join("blocklist.txt"),
