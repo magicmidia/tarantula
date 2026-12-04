@@ -1060,10 +1060,30 @@ fn the_lab_model_is_writable_by_the_servers_rule_and_the_catalog_only_where_a_pe
     }
 }
 
+/// O plano do catalogo recusa as VLANs reservadas do IOS (1, 1002-1005) antes de qualquer comando; as vizinhas passam.
+#[test]
+fn the_catalog_cisco_plan_refuses_the_reserved_vlans() {
+    for kind in [Kind::CiscoTelnet, Kind::CiscoSsh] {
+        let published = model(kind);
+        for id in [1_u32, 1002, 1003, 1004, 1005, 0, 4095] {
+            assert!(
+                Plan::build(&published, &steps_for(id, "X")).is_err(),
+                "{kind:?}: {id}"
+            );
+        }
+        for id in [2_u32, 1001, 1006, 4094] {
+            assert!(
+                Plan::build(&published, &steps_for(id, "X")).is_ok(),
+                "{kind:?}: {id}"
+            );
+        }
+    }
+}
+
 /// O MODELO DO CATALOGO (`cisco.ios` por SSH, `cisco.ios.telnet`) executa `set_vlan` contra a persona de escrita no estilo
 /// IOS (`cisco-ios-write`: login, `enable`, paginacao e `configure terminal` do catalogo; rotulo lab, E3, nunca
 /// equipamento): aplica, e a leitura independente de uma sessao nova mostra a VLAN com o hash que o AGENT relatou. Controle
-/// positivo irmao: a VLAN reservada que o modelo aceita e a persona nega para a mudanca sem tocar o estado.
+/// positivo irmao: avisos reais do IOS (VTP em modo cliente, `%Default VLAN 1 ...`) contam como falha e nao viram Applied.
 #[tokio::test]
 async fn the_catalog_cisco_models_apply_set_vlan_to_the_cisco_write_persona() {
     let _serial = ssh_support::serial().await;
@@ -1111,20 +1131,49 @@ async fn the_catalog_cisco_models_apply_set_vlan_to_the_cisco_write_persona() {
                 "segredo do enable vazou"
             );
         }
-        // a VLAN reservada passa no modelo e a persona a nega: parcial, estado intacto
-        let denied = change(
+        // Textos de AVISO do IOS que nao comecam com `% Invalid input` (o padrao antigo os deixaria passar como aplicados):
+        // o `vlan` recusado pelo VTP em modo cliente para no comando 2 e nao abre a VLAN (estado intacto); o aviso `%` ao
+        // nomear para no comando 3 (a VLAN ja abriu, o nome NAO muda) e `end` nunca e enviado.
+        let vtp = change(
             kind,
             &published,
-            "c1002",
-            1002,
-            "RESERVADA",
+            "c3001",
+            3001,
+            "CLIENTE",
             hash_of(&after),
             |_| {},
         );
-        agent.offer(&denied).await;
-        let (_, result) = agent.finished("c1002").await;
+        agent.offer(&vtp).await;
+        let (_, result) = agent.finished("c3001").await;
         assert_ne!(result.outcome, Outcome::Applied, "{kind:?}: {result:?}");
+        assert_eq!(
+            (result.commands_attempted, result.commands_acked),
+            (2, 1),
+            "{kind:?}: {result:?}"
+        );
         let last = read_config(kind, &published, &secrets, &agent.store).await;
-        assert_eq!(last, after, "{kind:?}: a recusa nao muda o estado");
+        assert_eq!(last, after, "{kind:?}: a recusa do VTP nao muda o estado");
+        let warned = change(
+            kind,
+            &published,
+            "c3002",
+            3002,
+            "ALVO",
+            hash_of(&last),
+            |_| {},
+        );
+        agent.offer(&warned).await;
+        let (_, result) = agent.finished("c3002").await;
+        assert_ne!(result.outcome, Outcome::Applied, "{kind:?}: {result:?}");
+        assert_eq!(
+            (result.commands_attempted, result.commands_acked),
+            (3, 2),
+            "{kind:?}: {result:?}"
+        );
+        let last = read_config(kind, &published, &secrets, &agent.store).await;
+        assert!(
+            !last.contains("name ALVO"),
+            "{kind:?}: o nome recusado nao entra: {last}"
+        );
     }
 }

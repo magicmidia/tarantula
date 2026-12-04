@@ -37,7 +37,7 @@ Todas as demais afirmações sobre empacotamento (números de verificações, ta
 Lido da evidência mais recente do laboratório e do catálogo de modelos. Um modelo descreve **como** coletar; os modelos nascem `in_development` e o próprio documento do modelo não pode declarar `validated_*` (veja [autoria-de-modelos.md](autoria-de-modelos.md#maturidade-e-evidência)). A evidência E3 abaixo é contra **personas sintéticas** cujas fixtures **não foram conferidas** contra a documentação oficial dos fabricantes (`docs/arquitetura/ond03/03-T19-catalogo-evidencia.md`).
 
 <!-- gerado:compatibilidade:inicio -->
-Fonte: `docs/desenvolvimento/lab-sim/evidence/20261204T135154Z-catalogo.json` (execução de 20261204T135154Z; imagem do laboratório `02c70a20f706`; Podman 6.1.0) e `Tarantula-SERVER/models/catalog.sha256`. 34 linhas.
+Fonte: `docs/desenvolvimento/lab-sim/evidence/20261204T175638Z-catalogo.json` (execução de 20261204T175638Z; imagem do laboratório `02c70a20f706`; Podman 6.1.0) e `Tarantula-SERVER/models/catalog.sha256`. 34 linhas.
 
 | Fabricante (do modelo) | Modelo | Protocolo | Nível de evidência | Fluxos exercitados/declarados | Persona simulada | Ressalvas |
 |---|---|---|---|---|---|---|

@@ -11,6 +11,8 @@
   "errors": {"invalid": "% Invalid input detected at '^' marker.", "incomplete": "% Incomplete command."},
   "state": {"file": "running-config.txt"},
   "reserved_vlans": [1, 1002, 1003, 1004, 1005],
+  "vlan_replies": {"3001": "VTP VLAN configuration not allowed when device is in CLIENT mode."},
+  "name_replies": {"3002": "%Default VLAN 1 may not have its name changed."},
   "commands": [
     {"forms": ["terminal length"], "action": "page_len", "modes": ["user", "priv"]},
     {"forms": ["show version", "sh ver"], "action": "file", "file": "show-version.txt", "modes": ["user", "priv"]},

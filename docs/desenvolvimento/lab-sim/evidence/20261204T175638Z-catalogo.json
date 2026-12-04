@@ -1,5 +1,5 @@
 {
-  "gerado_em_utc": "20261204T135154Z",
+  "gerado_em_utc": "20261204T175638Z",
   "nivel": "E3 (simulador de laboratório; NÃO é E4/E5; não declara compatibilidade com equipamento real; DEC-016/113)",
   "aviso": "Fixtures e personas são sintéticas e não foram conferidas contra a documentação oficial dos fabricantes. 'executado_em_simulador_E3' significa que o fluxo do modelo rodou contra a persona e a saída coube nas expectativas; 'nao_homologado' significa que não há persona ou que não houve execução.",
   "podman": "6.1.0",
@@ -41,13 +41,13 @@
   "validacao_do_catalogo": {
     "comando": "cargo test -p tarantula-device-model --offline --test catalog",
     "codigo": 0,
-    "resumo": "test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.41s",
+    "resumo": "test result: ok. 17 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.80s",
     "aprovado": true
   },
   "motor_do_agent": {
     "comando": "cargo test -p tarantula-agent --offline --test catalog_lab (REQUIRE_LAB=1)",
     "codigo": 0,
-    "resumo": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 19.97s",
+    "resumo": "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 20.06s",
     "telnet_habilitado": true,
     "falha_de_execucao": false
   },
@@ -74,13 +74,13 @@
     },
     {
       "modelo": "cisco.ios",
-      "sha256": "3f9a8148b8d283abebe7131563878c440e208735dd70e858135654fdbadb2a1f",
+      "sha256": "473776170bea250a697a84d6cc337ad9296d9240aa129c073c3009079cf4c38f",
       "familia": "cisco-ios",
       "extends": []
     },
     {
       "modelo": "cisco.ios.telnet",
-      "sha256": "3bd8e73f80caf5c002b5237874afb0371cd1655a8f6d4556236fd102bb464c03",
+      "sha256": "170e396345ff50743559a2a38bbbb556dff27dcd4bc6660cb7bcca8e4b4710a4",
       "familia": "cisco-ios",
       "extends": [
         "cisco.ios"
@@ -336,7 +336,7 @@
       "flow": "interfaces",
       "kind": "run",
       "model_id": "cisco.ios",
-      "model_sha256": "3f9a8148b8d283abebe7131563878c440e208735dd70e858135654fdbadb2a1f",
+      "model_sha256": "473776170bea250a697a84d6cc337ad9296d9240aa129c073c3009079cf4c38f",
       "persona": "ssh-cisco-ios",
       "status": "passed",
       "transport": "ssh",
@@ -360,7 +360,7 @@
       "flow": "running_config",
       "kind": "run",
       "model_id": "cisco.ios",
-      "model_sha256": "3f9a8148b8d283abebe7131563878c440e208735dd70e858135654fdbadb2a1f",
+      "model_sha256": "473776170bea250a697a84d6cc337ad9296d9240aa129c073c3009079cf4c38f",
       "persona": "ssh-cisco-ios",
       "status": "passed",
       "transport": "ssh",
@@ -386,7 +386,7 @@
       "flow": "version",
       "kind": "run",
       "model_id": "cisco.ios",
-      "model_sha256": "3f9a8148b8d283abebe7131563878c440e208735dd70e858135654fdbadb2a1f",
+      "model_sha256": "473776170bea250a697a84d6cc337ad9296d9240aa129c073c3009079cf4c38f",
       "persona": "ssh-cisco-ios",
       "status": "passed",
       "transport": "ssh",
@@ -408,7 +408,7 @@
       "flow": "interfaces",
       "kind": "run",
       "model_id": "cisco.ios.telnet",
-      "model_sha256": "3bd8e73f80caf5c002b5237874afb0371cd1655a8f6d4556236fd102bb464c03",
+      "model_sha256": "170e396345ff50743559a2a38bbbb556dff27dcd4bc6660cb7bcca8e4b4710a4",
       "persona": "telnet-cisco-ios",
       "status": "passed",
       "transport": "telnet",
@@ -432,7 +432,7 @@
       "flow": "running_config",
       "kind": "run",
       "model_id": "cisco.ios.telnet",
-      "model_sha256": "3bd8e73f80caf5c002b5237874afb0371cd1655a8f6d4556236fd102bb464c03",
+      "model_sha256": "170e396345ff50743559a2a38bbbb556dff27dcd4bc6660cb7bcca8e4b4710a4",
       "persona": "telnet-cisco-ios",
       "status": "passed",
       "transport": "telnet",
@@ -458,7 +458,7 @@
       "flow": "version",
       "kind": "run",
       "model_id": "cisco.ios.telnet",
-      "model_sha256": "3bd8e73f80caf5c002b5237874afb0371cd1655a8f6d4556236fd102bb464c03",
+      "model_sha256": "170e396345ff50743559a2a38bbbb556dff27dcd4bc6660cb7bcca8e4b4710a4",
       "persona": "telnet-cisco-ios",
       "status": "passed",
       "transport": "telnet",
@@ -2193,42 +2193,42 @@
       "entrada": "ssh/config.collect",
       "persona": "ssh-cisco-ios",
       "result_sha256": "ec9970320f8bccd32d062f0458c2b2c175f8a2f86ea6057bc7cff03470876c06",
-      "comando_sugerido": "tarantula-server models attach-evidence 3f9a8148b8d283abebe7131563878c440e208735dd70e858135654fdbadb2a1f --entry ssh/config.collect --kind simulator --persona ssh-cisco-ios --image-digest 02c70a20f7066eef50a5af05867f989e676bf14735f92a2d0d01a70238181541 --result ec9970320f8bccd32d062f0458c2b2c175f8a2f86ea6057bc7cff03470876c06 --outcome passed"
+      "comando_sugerido": "tarantula-server models attach-evidence 473776170bea250a697a84d6cc337ad9296d9240aa129c073c3009079cf4c38f --entry ssh/config.collect --kind simulator --persona ssh-cisco-ios --image-digest 02c70a20f7066eef50a5af05867f989e676bf14735f92a2d0d01a70238181541 --result ec9970320f8bccd32d062f0458c2b2c175f8a2f86ea6057bc7cff03470876c06 --outcome passed"
     },
     {
       "modelo": "cisco.ios",
       "entrada": "ssh/facts.collect",
       "persona": "ssh-cisco-ios",
       "result_sha256": "34d8a14f8be1e6c680d74c83b2d55afdcbe7c527eaca7f732ecd72aed99ece7f",
-      "comando_sugerido": "tarantula-server models attach-evidence 3f9a8148b8d283abebe7131563878c440e208735dd70e858135654fdbadb2a1f --entry ssh/facts.collect --kind simulator --persona ssh-cisco-ios --image-digest 02c70a20f7066eef50a5af05867f989e676bf14735f92a2d0d01a70238181541 --result 34d8a14f8be1e6c680d74c83b2d55afdcbe7c527eaca7f732ecd72aed99ece7f --outcome passed"
+      "comando_sugerido": "tarantula-server models attach-evidence 473776170bea250a697a84d6cc337ad9296d9240aa129c073c3009079cf4c38f --entry ssh/facts.collect --kind simulator --persona ssh-cisco-ios --image-digest 02c70a20f7066eef50a5af05867f989e676bf14735f92a2d0d01a70238181541 --result 34d8a14f8be1e6c680d74c83b2d55afdcbe7c527eaca7f732ecd72aed99ece7f --outcome passed"
     },
     {
       "modelo": "cisco.ios",
       "entrada": "ssh/interfaces.collect",
       "persona": "ssh-cisco-ios",
       "result_sha256": "ee863c93bddd347815d5acacd10055dd3c2c1d2fc8108b8de0246d6aa875c2f2",
-      "comando_sugerido": "tarantula-server models attach-evidence 3f9a8148b8d283abebe7131563878c440e208735dd70e858135654fdbadb2a1f --entry ssh/interfaces.collect --kind simulator --persona ssh-cisco-ios --image-digest 02c70a20f7066eef50a5af05867f989e676bf14735f92a2d0d01a70238181541 --result ee863c93bddd347815d5acacd10055dd3c2c1d2fc8108b8de0246d6aa875c2f2 --outcome passed"
+      "comando_sugerido": "tarantula-server models attach-evidence 473776170bea250a697a84d6cc337ad9296d9240aa129c073c3009079cf4c38f --entry ssh/interfaces.collect --kind simulator --persona ssh-cisco-ios --image-digest 02c70a20f7066eef50a5af05867f989e676bf14735f92a2d0d01a70238181541 --result ee863c93bddd347815d5acacd10055dd3c2c1d2fc8108b8de0246d6aa875c2f2 --outcome passed"
     },
     {
       "modelo": "cisco.ios.telnet",
       "entrada": "telnet/config.collect",
       "persona": "telnet-cisco-ios",
       "result_sha256": "1ee31a5cd41531a059dbea509578c9784c613c27d9caad96b63a87ff66eac9a4",
-      "comando_sugerido": "tarantula-server models attach-evidence 3bd8e73f80caf5c002b5237874afb0371cd1655a8f6d4556236fd102bb464c03 --entry telnet/config.collect --kind simulator --persona telnet-cisco-ios --image-digest 02c70a20f7066eef50a5af05867f989e676bf14735f92a2d0d01a70238181541 --result 1ee31a5cd41531a059dbea509578c9784c613c27d9caad96b63a87ff66eac9a4 --outcome passed"
+      "comando_sugerido": "tarantula-server models attach-evidence 170e396345ff50743559a2a38bbbb556dff27dcd4bc6660cb7bcca8e4b4710a4 --entry telnet/config.collect --kind simulator --persona telnet-cisco-ios --image-digest 02c70a20f7066eef50a5af05867f989e676bf14735f92a2d0d01a70238181541 --result 1ee31a5cd41531a059dbea509578c9784c613c27d9caad96b63a87ff66eac9a4 --outcome passed"
     },
     {
       "modelo": "cisco.ios.telnet",
       "entrada": "telnet/facts.collect",
       "persona": "telnet-cisco-ios",
       "result_sha256": "dabf0f5cba657f345da7a6313bf732ff3a8d52637f854a430cff1628783c80ad",
-      "comando_sugerido": "tarantula-server models attach-evidence 3bd8e73f80caf5c002b5237874afb0371cd1655a8f6d4556236fd102bb464c03 --entry telnet/facts.collect --kind simulator --persona telnet-cisco-ios --image-digest 02c70a20f7066eef50a5af05867f989e676bf14735f92a2d0d01a70238181541 --result dabf0f5cba657f345da7a6313bf732ff3a8d52637f854a430cff1628783c80ad --outcome passed"
+      "comando_sugerido": "tarantula-server models attach-evidence 170e396345ff50743559a2a38bbbb556dff27dcd4bc6660cb7bcca8e4b4710a4 --entry telnet/facts.collect --kind simulator --persona telnet-cisco-ios --image-digest 02c70a20f7066eef50a5af05867f989e676bf14735f92a2d0d01a70238181541 --result dabf0f5cba657f345da7a6313bf732ff3a8d52637f854a430cff1628783c80ad --outcome passed"
     },
     {
       "modelo": "cisco.ios.telnet",
       "entrada": "telnet/interfaces.collect",
       "persona": "telnet-cisco-ios",
       "result_sha256": "6af8765e7cd68f1bc222b645fbaad3c0ccf0db4f3136cec1b94630ebcd73dbd4",
-      "comando_sugerido": "tarantula-server models attach-evidence 3bd8e73f80caf5c002b5237874afb0371cd1655a8f6d4556236fd102bb464c03 --entry telnet/interfaces.collect --kind simulator --persona telnet-cisco-ios --image-digest 02c70a20f7066eef50a5af05867f989e676bf14735f92a2d0d01a70238181541 --result 6af8765e7cd68f1bc222b645fbaad3c0ccf0db4f3136cec1b94630ebcd73dbd4 --outcome passed"
+      "comando_sugerido": "tarantula-server models attach-evidence 170e396345ff50743559a2a38bbbb556dff27dcd4bc6660cb7bcca8e4b4710a4 --entry telnet/interfaces.collect --kind simulator --persona telnet-cisco-ios --image-digest 02c70a20f7066eef50a5af05867f989e676bf14735f92a2d0d01a70238181541 --result 6af8765e7cd68f1bc222b645fbaad3c0ccf0db4f3136cec1b94630ebcd73dbd4 --outcome passed"
     },
     {
       "modelo": "fortinet.fortios",

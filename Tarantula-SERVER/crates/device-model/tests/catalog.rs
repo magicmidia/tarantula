@@ -513,6 +513,27 @@ const APPROVED_WRITES: [(&str, &str, TransportKind, [&str; 4]); 2] = [
     ),
 ];
 
+/// Id de VLAN 2-4094 sem as reservadas do IOS (1 e 1002-1005), sem zero a esquerda.
+const VLAN_ID_PATTERN: &str = "^(?:[2-9]|[1-9][0-9]|[1-9][0-9][0-9]|1000|1001|100[6-9]|10[1-9][0-9]|1[1-9][0-9][0-9]|[23][0-9][0-9][0-9]|40[0-8][0-9]|409[0-4])$";
+
+/// Os `params`, as `error_patterns` e o `prompt` de `set_vlan` ficam FIXADOS (falha fechada: afrouxar o id para aceitar VLAN
+/// reservada, ou tirar o `^%` das recusas, reprova o catalogo).
+fn pins_set_vlan_contract(action: &tarantula_device_model::model::Action) -> bool {
+    serde_json::to_value(&action.params).ok()
+        == Some(json!({
+            "id": {"type": "string", "pattern": VLAN_ID_PATTERN, "max_len": 4},
+            "name": {"type": "string", "pattern": "^[A-Za-z0-9_-]+$", "max_len": 32},
+        }))
+        && action.error_patterns
+            == [
+                "(?m)^% Invalid input",
+                "(?m)^% Incomplete command",
+                "(?m)^%",
+                "(?m)not allowed|[Rr]ejected",
+            ]
+        && action.prompt.as_deref() == Some("[A-Za-z0-9_-]+(\\([^)]*\\))?# ?$")
+}
+
 fn read_only_violations(model: &Model) -> Vec<String> {
     let allowed: Vec<Regex> = ALLOWED_COMMANDS
         .iter()
@@ -527,6 +548,7 @@ fn read_only_violations(model: &Model) -> Vec<String> {
                     && approved == name
                     && *transport == action.transport
                     && action.commands == *commands
+                    && pins_set_vlan_contract(action)
             });
         // Aprovada nao basta: precisa ser gravavel (sem `error_patterns`/`prompt` o SERVER a bloquearia e o AGENT a
         // recusaria) e so sobre sessao de texto.
@@ -641,6 +663,15 @@ fn a_write_command_in_a_read_model_is_caught() {
         .unwrap()
         .remove("error_patterns");
     assert!(violations_of(&not_writable).contains(&"actions".to_owned()));
+    // Os `params` e as recusas fixados: id largo (aceita VLAN reservada) ou sem o `^%` reprovam.
+    let mut wide_id = cisco_value();
+    wide_id["actions"]["set_vlan"]["params"]["id"] =
+        json!({"type": "integer", "min": 1, "max": 4094});
+    assert!(violations_of(&wide_id).contains(&"actions".to_owned()));
+    let mut no_warning = cisco_value();
+    no_warning["actions"]["set_vlan"]["error_patterns"] =
+        json!(["(?m)^% Invalid input", "(?m)^% Incomplete command"]);
+    assert!(violations_of(&no_warning).contains(&"actions".to_owned()));
     let mut elsewhere = serde_json::from_slice::<Value>(&sources()["fortinet.fortios"]).unwrap();
     elsewhere["actions"] = cisco_value()["actions"].clone();
     assert!(violations_of(&elsewhere).contains(&"actions".to_owned()));
@@ -944,6 +975,44 @@ fn validated_simulator_entries_are_exactly_the_ones_the_lab_exercised() {
             "{id}/{entry}"
         );
         assert_eq!(row["persona"], reported["persona"], "{id}/{entry}");
+    }
+}
+
+/// O que o IOS responde quando RECUSA ou AVISA conta como falha (falha fechada), e o `id` nunca leva a VLAN reservada.
+#[test]
+fn the_cisco_set_vlan_treats_warnings_as_failures_and_never_takes_a_reserved_vlan() {
+    let catalog = catalog();
+    for id in ["cisco.ios", "cisco.ios.telnet"] {
+        let action = &catalog[id].model.actions["set_vlan"];
+        let refused = |text: &str| {
+            action
+                .error_patterns
+                .iter()
+                .any(|p| pattern::compile(p).expect("padrao").is_match(text))
+        };
+        for text in [
+            "%Default VLAN 1 may not have its name changed.\n",
+            "VTP VLAN configuration not allowed when device is in CLIENT mode.\n",
+            "% Invalid input detected at '^' marker.\n",
+            "Request rejected\n",
+        ] {
+            assert!(refused(text), "{id}: nao recusou {text:?}");
+        }
+        assert!(
+            !refused("SIM-IOS-W01(config-vlan)# "),
+            "{id}: eco de prompt"
+        );
+        let id_param = &action.params["id"];
+        for bad in [
+            "0", "1", "1002", "1003", "1004", "1005", "4095", "01", "-5", "10 0", "100\n",
+        ] {
+            assert!(!id_param.accepts(bad), "{id}: aceitou {bad:?}");
+        }
+        for good in [
+            "2", "99", "100", "1001", "1006", "2999", "3001", "4089", "4094",
+        ] {
+            assert!(id_param.accepts(good), "{id}: recusou {good:?}");
+        }
     }
 }
 
