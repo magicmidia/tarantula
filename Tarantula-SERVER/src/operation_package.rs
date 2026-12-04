@@ -61,10 +61,10 @@ fn unix_now() -> i64 {
 /// Default validity of a package from its issue: 35 days (DEC-114 P-21, DEC-128 #4), longer than the 30 days
 /// of offline autonomy (DEC-014) so a package issued just before an isolation outlives it, with a margin.
 pub const DEFAULT_VALIDITY_DAYS: i64 = 35;
-/// Range of `TARANTULA_OPERATION_PACKAGE_VALIDITY_DAYS`. The floor is the offline autonomy plus one day (a
+/// Range of `TARANTULA_OPERATION_PACKAGE_VALIDITY_DAYS`. The floor is the offline autonomy plus two days (clock tolerance, DEC-036; a
 /// shorter package would defeat it); the ceiling keeps the validity plus the 1-day reissue inside the zone-rule
 /// window of the package (`schedules::ZONE_LAG_SECONDS`, 48 days).
-pub const MIN_VALIDITY_DAYS: i64 = 31;
+pub const MIN_VALIDITY_DAYS: i64 = 32;
 pub const MAX_VALIDITY_DAYS: i64 = 45;
 /// Name of the variable that sets the validity per installation.
 pub const VALIDITY_DAYS_VARIABLE: &str = "TARANTULA_OPERATION_PACKAGE_VALIDITY_DAYS";
@@ -941,8 +941,17 @@ mod tests {
     fn validity_days_default_range_and_refusal() {
         assert_eq!(parse_validity_days(None), Ok(35));
         assert_eq!(parse_validity_days(Some(" 45 ")), Ok(45));
-        assert_eq!(parse_validity_days(Some("31")), Ok(31));
-        for bad in ["30", "46", "0", "-35", "", "35d", "999999999999999999999"] {
+        assert_eq!(parse_validity_days(Some("32")), Ok(32));
+        for bad in [
+            "30",
+            "31",
+            "46",
+            "0",
+            "-35",
+            "",
+            "35d",
+            "999999999999999999999",
+        ] {
             assert!(parse_validity_days(Some(bad)).is_err(), "{bad}");
         }
     }

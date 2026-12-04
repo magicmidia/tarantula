@@ -53,7 +53,7 @@
   "TARANTULA_NATS_USER": {"resumo": "NATS: usuário (com `TARANTULA_NATS_PASSWORD_FILE`). Exclusivo com o token."},
   "TARANTULA_PACKAGE_SIGNING_KEY": {"resumo": "Chave que assina pacotes de operação e agendas para o AGENT e as autorizações de escrita e de terminal (64 hex). Ausente = protocolo efetivo menor (07-T6, piso de versão), sessão de terminal `503 terminal_unavailable` e nenhuma mudança gravável (07-T16)."},
   "TARANTULA_PACKAGE_SIGNING_KEY_FILE": {"resumo": "Arquivo com a chave de assinatura de pacotes (entrypoint)."},
-  "TARANTULA_OPERATION_PACKAGE_VALIDITY_DAYS": {"resumo": "Validade do pacote de operação assinado, em dias, de 31 a 45 (padrão 35, DEC-114/DEC-128). O piso é a autonomia offline de 30 dias mais 1; o teto é a janela de regras de fuso do pacote. Presente e fora da faixa impede a subida; a reemissão continua em 1 dia."},
+  "TARANTULA_OPERATION_PACKAGE_VALIDITY_DAYS": {"resumo": "Validade do pacote de operação assinado, em dias, de 32 a 45 (padrão 35, DEC-114/DEC-128). O piso é a autonomia offline de 30 dias mais 2 (tolerância de relógio, DEC-036); o teto é a janela de regras de fuso do pacote. Presente e fora da faixa impede a subida; a reemissão continua em 1 dia."},
   "TARANTULA_PASSWORD_BLOCKLIST_PATH": {"resumo": "Lista local ASSINADA de senhas bloqueadas (hashes SHA-256; o `.sig` Ed25519 fica ao lado). Obrigatória: sem ela o SERVER não sobe nem faz `bootstrap`. Vem do release."},
   "TARANTULA_PASSWORD_BLOCKLIST_PUBLIC_KEY": {"resumo": "Chave PÚBLICA Ed25519 (64 hex) que verifica a lista de senhas bloqueadas. Não é segredo."},
   "TARANTULA_PG_DUMP": {"resumo": "`backup`: caminho do `pg_dump` (padrão: o do PATH)."},

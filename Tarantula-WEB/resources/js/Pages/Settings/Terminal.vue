@@ -119,7 +119,7 @@ function close() { confirming.value = false; totp.value = ''; failure.value = nu
             <div class="v3-item-title"><strong>Telnet no terminal</strong><span class="w4-note">Terminal por Telnet não disponível nesta versão: o AGENT só abre o terminal por SSH, então este interruptor não tem efeito.</span></div>
             <span class="t9-switch-end">
               <StatusPill :tone="current.telnet_enabled ? 'warn' : 'neutral'" :label="current.telnet_enabled ? 'Ligado' : 'Desligado'" />
-              <label class="switch-row" data-disabled><span class="sr-only">Telnet no terminal</span><input v-model="form.telnet" class="switch-input" type="checkbox" role="switch" disabled><span class="switch-track" aria-hidden="true"></span></label>
+              <label class="switch-row" data-disabled><span class="sr-only">Telnet no terminal</span><input v-model="form.telnet" class="switch-input" type="checkbox" role="switch" :disabled="!current.telnet_enabled"><span class="switch-track" aria-hidden="true"></span></label>
             </span>
           </li>
           <li class="v3-item v3-switch">
