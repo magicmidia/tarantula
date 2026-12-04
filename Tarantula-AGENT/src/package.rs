@@ -158,7 +158,7 @@ pub enum Suspension {
     CredentialExpired,
     /// O pacote gravado nao confere com o selo local: falha fechada.
     PackageUnreadable,
-    /// O SERVER suspendeu a organizacao (`organization_state` assinado no pacote, DEC-064): nenhuma escrita
+    /// O SERVER suspendeu a organizacao (`organization_state` assinado no pacote, DEC-070/071): nenhuma escrita
     /// (nem `offline_ok`) e nenhuma coleta nova. Distinto de `OrganizationSuspended`, que e a politica DEC-026.
     OrganizationSuspendedByServer,
 }

@@ -233,7 +233,7 @@ impl OperationPackages {
         };
         let mut snapshot: Snapshot =
             serde_json::from_str(&snapshot).map_err(|_| PackageError::Unavailable)?;
-        // 04-T6/T7 (DEC-064): the state of the organization goes in the signed body. Not in the snapshot document
+        // 04-T6/T7 (DEC-070/071): the state of the organization goes in the signed body. Not in the snapshot document
         // (0140 is not redefined): its own routine, same authority. NULL: the authority refused after all.
         let state: Option<String> =
             sqlx::query_scalar("SELECT tarantula.operation_package_organization_state($1,$2,$3)")

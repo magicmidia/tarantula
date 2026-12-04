@@ -1,4 +1,4 @@
--- 04-T6/T7 follow-up (DEC-064/020/026): the signed operation package carries the STATE of the organization.
+-- 04-T6/T7 follow-up (DEC-070/071/020/026): the signed operation package carries the STATE of the organization.
 --
 -- Until now a suspended organization got an EMPTY package (`operation_package_snapshot`, 0140) and the AGENT could not
 -- tell "empty because suspended" from "asset removed": a write with `offline_ok` held by the AGENT was limited only by its

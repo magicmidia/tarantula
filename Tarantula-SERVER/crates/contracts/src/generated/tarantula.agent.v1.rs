@@ -446,8 +446,9 @@ pub struct OperationPackageBody {
     #[prost(message, repeated, tag = "24")]
     pub terminal_read_credentials: ::prost::alloc::vec::Vec<CredentialReference>,
     /// 04-T6/T7 (additive, no protocol bump: an AGENT that does not know it ignores it and keeps its old behavior, which
-    /// is the empty package of a suspended organization refusing for `scope`). DEC-064: a SUSPENDED organization
-    /// executes no write (offline_ok and automatic correction included) and starts no new collection; results are kept.
+    /// is the empty package of a suspended organization refusing for `scope`). DEC-070/071: a SUSPENDED
+    /// organization executes no write (offline_ok included; the write waits, it is not cancelled) and starts no new
+    /// collection; accepted work keeps its original validity and results are kept.
     /// The signature covers it. Absent (0) means ACTIVE, so a package of an older SERVER keeps meaning what it meant.
     #[prost(enumeration = "OrganizationState", tag = "25")]
     pub organization_state: i32,

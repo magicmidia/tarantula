@@ -1601,7 +1601,7 @@ async fn up_to_two_server_keys_verify_packages_and_the_key_id_only_selects_never
     assert!(PackageVerifier::with_keys(&[public(1), public(2), public(3)], AGENT).is_none());
 }
 
-/// 04-T6/T7 (DEC-064/020/026): the signed `organization_state`. A package of a SUSPENDED organization, even with
+/// 04-T6/T7 (DEC-070/071/020/026): the signed `organization_state`. A package of a SUSPENDED organization, even with
 /// everything else valid (and with the time unproven, which is not a deferral here), stops every operation of the
 /// organization at the gate and for each asset; a newer ACTIVE package resumes; a local edit of the stored summary
 /// breaks the seal (fail closed). The control is the same package, active.

@@ -409,14 +409,24 @@ fn the_package_decides_assignment_and_expiry_and_an_unproven_time_defers() {
     assert_eq!(Case::ok().decide(&authorization), Decision::Go);
 }
 
-/// 04-T6/T7 (DEC-064/020): the organization suspended by the SERVER executes NO write, `offline_ok` included, with or
-/// without a session; the control is the same authorization and facts with the package assigning the asset.
+/// 04-T6/T7 (DEC-070/071/020): the organization suspended by the SERVER executes NO write, `offline_ok` included, with or
+/// without a session; it WAITS (the job is not ended) and the original validity keeps limiting it. Controls: the same
+/// authorization with the package assigning the asset runs (reactivation), and the expired one is refused.
 #[test]
-fn an_organization_suspended_by_the_server_writes_nothing_not_even_with_offline_ok() {
+fn an_organization_suspended_by_the_server_defers_every_write_and_the_validity_still_limits_it() {
     let mut allowed = spec();
     allowed.offline_ok = true;
+    allowed.not_before = NOW - 10;
+    allowed.valid_until = NOW + 100;
     let authorization = verified(&allowed);
+    let suspended = |session, time| Case {
+        session,
+        time: Some(time),
+        package: PackageState::Suspended(Suspension::OrganizationSuspendedByServer),
+        ..Case::ok()
+    };
     for session in [false, true] {
+        // Reactivated (an active package assigning the asset), inside the validity: runs.
         let ok = Case {
             session,
             ..Case::ok()
@@ -426,17 +436,29 @@ fn an_organization_suspended_by_the_server_writes_nothing_not_even_with_offline_
             Decision::Go,
             "controle, session={session}"
         );
-        let suspended = Case {
-            session,
-            package: PackageState::Suspended(Suspension::OrganizationSuspendedByServer),
-            ..Case::ok()
-        };
+        // Suspended, inside the validity: waits, with the reason.
         assert_eq!(
-            suspended.decide(&authorization),
-            Decision::Refuse("organization_suspended"),
+            suspended(session, trusted(NOW, NOW)).decide(&authorization),
+            Decision::Defer("organization_suspended"),
+            "session={session}"
+        );
+        // Suspended and the validity ended: refused as expired, never kept forever.
+        assert_eq!(
+            suspended(session, trusted(NOW + 100, NOW + 100)).decide(&authorization),
+            Decision::Refuse("expired"),
             "session={session}"
         );
     }
+    // The time that cannot be proven keeps waiting (it never refuses and never lengthens the validity).
+    let unproven = Case {
+        time: None,
+        package: PackageState::Suspended(Suspension::OrganizationSuspendedByServer),
+        ..Case::ok()
+    };
+    assert_eq!(
+        unproven.decide(&authorization),
+        Decision::Defer("organization_suspended")
+    );
 }
 
 #[test]
