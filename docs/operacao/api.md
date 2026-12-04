@@ -28,7 +28,7 @@ Regra da v1 declarada no próprio OpenAPI: o documento cobre o que o código já
 Colunas: **Autorização de acesso** vem de `security` e `x-service-access`; **Capacidade** é a que o portão de conta de serviço exige, não a decisão final por papel (o papel e o grant são decididos no handler; a matriz de papéis está em `docs/arquitetura/CONTRATO-OND-01.md` e é testada em `Tarantula-SERVER/tests/authorization_matrix.rs`). O WebSocket do terminal (`GET /terminal/ws`) aparece como operação do contrato, **mas a camada real de WebSocket está desligada**: veja [operacao.md](operacao.md#terminal-remoto).
 
 <!-- gerado:api:inicio -->
-**284 operações** em 62 grupos, lidas de `Tarantula-SERVER/protocol/admin.openapi.yaml` (caminhos relativos a `/api/v1`). Capacidade = a que o portão de conta de serviço exige (`Tarantula-SERVER/src/service_routes.rs`); `—` = fechada a token ou sem escopo de capacidade; `n/d` = a rota não está na tabela do portão.
+**288 operações** em 62 grupos, lidas de `Tarantula-SERVER/protocol/admin.openapi.yaml` (caminhos relativos a `/api/v1`). Capacidade = a que o portão de conta de serviço exige (`Tarantula-SERVER/src/service_routes.rs`); `—` = fechada a token ou sem escopo de capacidade; `n/d` = a rota não está na tabela do portão.
 
 #### Grupo `agent-enrollment-grants` (3)
 
@@ -38,7 +38,7 @@ Colunas: **Autorização de acesso** vem de `security` e `x-service-access`; **C
 | POST | `/organizations/{organizationId}/agent-enrollment-grants` | `issueAgentEnrollmentGrant` | sessão ou token de serviço | AgentManage | `tarantula agents enrollment-grants issue` |
 | DELETE | `/organizations/{organizationId}/agent-enrollment-grants/{grantId}` | `revokeAgentEnrollmentGrant` | sessão ou token de serviço | AgentManage | `tarantula agents enrollment-grants revoke` |
 
-#### Grupo `agents` (6)
+#### Grupo `agents` (10)
 
 | Método | Caminho | operationId | Autorização de acesso | Capacidade | CLI |
 |---|---|---|---|---|---|
@@ -48,6 +48,10 @@ Colunas: **Autorização de acesso** vem de `security` e `x-service-access`; **C
 | GET | `/organizations/{organizationId}/agents/{agentId}/bindings` | `getAgentBindings` | sessão ou token de serviço | AgentRead | `tarantula agents bindings` |
 | GET | `/organizations/{organizationId}/agents/{agentId}/logs` | `getAgentLogs` | sessão ou token de serviço | AgentLogRead | `tarantula agents logs show` |
 | GET | `/organizations/{organizationId}/agents/{agentId}/logs/download` | `downloadAgentLogs` | sessão ou token de serviço | AgentLogRead | `tarantula agents logs download` |
+| POST | `/organizations/{organizationId}/agents/{agentId}/reconfirm-binding` | `reconfirmAgentBinding` | só sessão (token de serviço recusado) | — | `tarantula agents reconfirm-binding` |
+| POST | `/organizations/{organizationId}/agents/{agentId}/reenrollment-grants` | `issueAgentReenrollmentGrant` | só sessão (token de serviço recusado) | — | `tarantula agents reenroll` |
+| POST | `/organizations/{organizationId}/agents/{agentId}/revoke-binding` | `revokeAgentBinding` | só sessão (token de serviço recusado) | — | `tarantula agents revoke-binding` |
+| POST | `/organizations/{organizationId}/agents/{agentId}/revoke-identity` | `revokeAgentIdentity` | só sessão (token de serviço recusado) | — | `tarantula agents revoke-identity` |
 
 #### Grupo `alert-settings` (2)
 

@@ -79,11 +79,11 @@ impl GrantSecret {
 }
 
 #[derive(Serialize)]
-struct IssueGrantResponse {
-    grant_id: String,
-    status: String,
-    expires_at_unix_seconds: i64,
-    enrollment_token: Option<String>,
+pub(crate) struct IssueGrantResponse {
+    pub(crate) grant_id: String,
+    pub(crate) status: String,
+    pub(crate) expires_at_unix_seconds: i64,
+    pub(crate) enrollment_token: Option<String>,
 }
 
 impl Drop for IssueGrantResponse {

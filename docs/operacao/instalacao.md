@@ -127,6 +127,7 @@ access_log /var/log/nginx/access.log sem_query;
 ```
 
   Apache: `LogFormat` com `%U` (nunca `%r` nem `%q`); HAProxy: `%HP` em vez de `%r`/`%HU`; balanceadores de nuvem: desligar o registro da URL completa.
+- **Importação de CSV (corpo do pedido).** O nginx da WEB já aceita `client_max_body_size 3m;`, acima do limite da aplicação; o seu proxy TLS da frente precisa de pelo menos o mesmo (o padrão do nginx, `1m`, recusa o CSV com 413 antes de chegar à WEB). O site que o `setup` gera já o traz.
 - **Terminal remoto (WebSocket, 07-T17).** O nginx da WEB (o do `.deb` e o da imagem) já encaminha **somente** `/api/v1/terminal/ws` ao SERVER (`127.0.0.1:8080`, loopback: no OCI a WEB divide o espaço de rede do SERVER). O **seu proxy TLS da frente** tem de repassar `Upgrade` e `Connection: upgrade` desse caminho, manter o tempo de leitura acima de 660 s e **não reescrever o `Origin`** (o que o navegador envia tem de chegar ao SERVER como está): o SERVER recusa um `Origin` que não seja a URL pública da instância (`403 origin_not_allowed`). Se mudou `TARANTULA_SERVER_BIND`, ajuste a porta do `proxy_pass` no nginx. Provado só em sintaxe (`nginx -t`), não com tráfego. Passo obrigatório depois do `bootstrap`: [URL pública da instância](#url-pública-da-instância-terminal-remoto).
 
 ## Imagem OCI (compose)

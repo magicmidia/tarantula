@@ -116,10 +116,10 @@ function close() { confirming.value = false; totp.value = ''; failure.value = nu
 
         <ul class="v3-list" aria-label="Interruptores do terminal">
           <li class="v3-item v3-switch">
-            <div class="v3-item-title"><strong>Telnet no terminal</strong><span class="w4-note">Transporte legado <strong>sem cifra</strong>: usuário, senha e tudo o que aparece no terminal trafegam em texto claro. Desligado por padrão.</span></div>
+            <div class="v3-item-title"><strong>Telnet no terminal</strong><span class="w4-note">Terminal por Telnet não disponível nesta versão: o AGENT só abre o terminal por SSH, então este interruptor não tem efeito.</span></div>
             <span class="t9-switch-end">
               <StatusPill :tone="current.telnet_enabled ? 'warn' : 'neutral'" :label="current.telnet_enabled ? 'Ligado' : 'Desligado'" />
-              <label class="switch-row"><span class="sr-only">Telnet no terminal</span><input v-model="form.telnet" class="switch-input" type="checkbox" role="switch"><span class="switch-track" aria-hidden="true"></span></label>
+              <label class="switch-row" data-disabled><span class="sr-only">Telnet no terminal</span><input v-model="form.telnet" class="switch-input" type="checkbox" role="switch" :disabled="!current.telnet_enabled"><span class="switch-track" aria-hidden="true"></span></label>
             </span>
           </li>
           <li class="v3-item v3-switch">
@@ -150,7 +150,7 @@ function close() { confirming.value = false; totp.value = ''; failure.value = nu
         </div>
 
         <ul class="v4-rules" aria-label="O que estas configurações significam">
-          <li>O Telnet no terminal só funciona com <strong>três chaves</strong>: esta, a do transporte da organização e a do dispositivo (aba Segurança do dispositivo). Ligar não concede permissão de abrir terminal: cada pessoa precisa de uma permissão explícita, com escopo e validade.</li>
+          <li>O terminal por Telnet não está disponível nesta versão: o AGENT recusa o transporte, mesmo com as chaves da organização e do dispositivo ligadas. Abrir terminal exige uma permissão explícita, com escopo e validade.</li>
           <li>Retenção: as <strong>gravações</strong> ficam 30 dias e o histórico de sessões 365 dias (valores provisórios da instalação, ainda não configuráveis por organização). A gravação <strong>não é sanitizada</strong>: o equipamento pode imprimir segredos.</li>
           <li>Esta versão do terminal é somente leitura: a leitura é declarada por um administrador por dispositivo (aba Terminal do dispositivo).</li>
         </ul>

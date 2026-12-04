@@ -262,6 +262,7 @@ async fn serve() -> Result<(), Box<dyn Error>> {
                 tarantula_server::credential_delivery::PackageSigner::from_seed(seed)
                     .map_err(|_| "TARANTULA_PACKAGE_SIGNING_KEY could not be used")?,
             )
+            .with_validity_from_env()?
             .with_dispatch(tarantula_server::dispatch::DispatchConfig::default()),
         )),
         None => {

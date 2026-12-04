@@ -102,6 +102,10 @@ pub enum Capability, name {
     /// Changing what the organization records about its AGENTs (the label; revocation and the
     /// lifecycle follow on this capability): administrators only.
     AgentManage => "agent.manage",
+    /// Revoking the WHOLE identity of an AGENT, which ends its vinculos with EVERY organization and every certificate (DEC-139/140,
+    /// A3): the global administrator alone, whatever the roles (like `organization.manage`). An administrator of one
+    /// organization ends only its own vinculo, which is `agent.manage`.
+    AgentIdentityRevoke => "agent.identity_revoke",
     /// Seeing the credential profiles of an organization and which assets use them (03-T9). Never
     /// the secret, which no capability reads: administrators only, operators and readers do not see
     /// even the names.
@@ -474,6 +478,7 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
             | OrganizationManage
             | AuditRead
             | AgentManage
+            | AgentIdentityRevoke
             | CredentialRead
             | CredentialManage
             | HostKeyRead
@@ -521,6 +526,7 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
             | OrganizationManage
             | AuditRead
             | AgentManage
+            | AgentIdentityRevoke
             | CredentialRead
             | CredentialManage
             | HostKeyRead
@@ -546,7 +552,7 @@ pub fn role_rule(role: OrganizationRole, capability: Capability) -> RoleRule {
             | TerminalRecordingRead
             | TerminalPolicyManage,
         )
-        | (OrganizationAdministrator, OrganizationManage) => RoleRule::Denied,
+        | (OrganizationAdministrator, OrganizationManage | AgentIdentityRevoke) => RoleRule::Denied,
     }
 }
 

@@ -140,7 +140,7 @@ async fn every_member_lists_and_reads_the_agents_of_the_organization() {
         );
         assert_eq!(page["next_cursor"], Value::Null);
     }
-    // The shape is closed: nothing about assets, certificates or other organizations leaks in.
+    // The shape is closed: nothing about assets or other organizations leaks in; of the certificate, only its validity (A4).
     let (_, _, page) = s.get(&agents_url(&s.org), &s.reader).await;
     let agent = &page["data"][0];
     let mut keys: Vec<&String> = agent.as_object().unwrap().keys().collect();
@@ -151,6 +151,7 @@ async fn every_member_lists_and_reads_the_agents_of_the_organization() {
             "binding_revoked_at_unix_seconds",
             "binding_status",
             "bound_at_unix_seconds",
+            "certificate",
             "id",
             "identity_status",
             "label",

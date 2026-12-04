@@ -3,7 +3,7 @@
   "state": "validated_simulator",
   "kind": "simulator",
   "outcome": "passed",
-  "evidence_report": "docs/desenvolvimento/lab-sim/evidence/20261114T110334Z-catalogo.json",
+  "evidence_report": "docs/desenvolvimento/lab-sim/evidence/20261204T175638Z-catalogo.json",
   "image_digest": "02c70a20f7066eef50a5af05867f989e676bf14735f92a2d0d01a70238181541",
   "entries": [
     {
@@ -64,42 +64,42 @@
     },
     {
       "model": "cisco.ios",
-      "model_sha256": "b50e79d9af97f0d668611ecb5058580e55d11f02795e7c6585036c1e90d03143",
+      "model_sha256": "473776170bea250a697a84d6cc337ad9296d9240aa129c073c3009079cf4c38f",
       "entry": "ssh/config.collect",
       "persona": "ssh-cisco-ios",
       "result_sha256": "ec9970320f8bccd32d062f0458c2b2c175f8a2f86ea6057bc7cff03470876c06"
     },
     {
       "model": "cisco.ios",
-      "model_sha256": "b50e79d9af97f0d668611ecb5058580e55d11f02795e7c6585036c1e90d03143",
+      "model_sha256": "473776170bea250a697a84d6cc337ad9296d9240aa129c073c3009079cf4c38f",
       "entry": "ssh/facts.collect",
       "persona": "ssh-cisco-ios",
       "result_sha256": "34d8a14f8be1e6c680d74c83b2d55afdcbe7c527eaca7f732ecd72aed99ece7f"
     },
     {
       "model": "cisco.ios",
-      "model_sha256": "b50e79d9af97f0d668611ecb5058580e55d11f02795e7c6585036c1e90d03143",
+      "model_sha256": "473776170bea250a697a84d6cc337ad9296d9240aa129c073c3009079cf4c38f",
       "entry": "ssh/interfaces.collect",
       "persona": "ssh-cisco-ios",
       "result_sha256": "ee863c93bddd347815d5acacd10055dd3c2c1d2fc8108b8de0246d6aa875c2f2"
     },
     {
       "model": "cisco.ios.telnet",
-      "model_sha256": "6112ccc2bf350b6edf971742338df093f015591cc2b3989aee943ce86f1617bc",
+      "model_sha256": "170e396345ff50743559a2a38bbbb556dff27dcd4bc6660cb7bcca8e4b4710a4",
       "entry": "telnet/config.collect",
       "persona": "telnet-cisco-ios",
       "result_sha256": "1ee31a5cd41531a059dbea509578c9784c613c27d9caad96b63a87ff66eac9a4"
     },
     {
       "model": "cisco.ios.telnet",
-      "model_sha256": "6112ccc2bf350b6edf971742338df093f015591cc2b3989aee943ce86f1617bc",
+      "model_sha256": "170e396345ff50743559a2a38bbbb556dff27dcd4bc6660cb7bcca8e4b4710a4",
       "entry": "telnet/facts.collect",
       "persona": "telnet-cisco-ios",
       "result_sha256": "dabf0f5cba657f345da7a6313bf732ff3a8d52637f854a430cff1628783c80ad"
     },
     {
       "model": "cisco.ios.telnet",
-      "model_sha256": "6112ccc2bf350b6edf971742338df093f015591cc2b3989aee943ce86f1617bc",
+      "model_sha256": "170e396345ff50743559a2a38bbbb556dff27dcd4bc6660cb7bcca8e4b4710a4",
       "entry": "telnet/interfaces.collect",
       "persona": "telnet-cisco-ios",
       "result_sha256": "6af8765e7cd68f1bc222b645fbaad3c0ccf0db4f3136cec1b94630ebcd73dbd4"

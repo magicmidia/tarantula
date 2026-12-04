@@ -112,6 +112,27 @@ pub const ROUTES: &[(&str, &str, Access)] = &[
         "/organizations/{organizationId}/agents/{agentId}/logs/download",
         Access::Role(Some(Capability::AgentLogRead)),
     ),
+    // A3: the lifecycle asks the proof of a PERSON (DEC-139/140), which a token never gives: closed to tokens.
+    (
+        "POST",
+        "/organizations/{organizationId}/agents/{agentId}/reconfirm-binding",
+        Access::Denied,
+    ),
+    (
+        "POST",
+        "/organizations/{organizationId}/agents/{agentId}/reenrollment-grants",
+        Access::Denied,
+    ),
+    (
+        "POST",
+        "/organizations/{organizationId}/agents/{agentId}/revoke-binding",
+        Access::Denied,
+    ),
+    (
+        "POST",
+        "/organizations/{organizationId}/agents/{agentId}/revoke-identity",
+        Access::Denied,
+    ),
     (
         "GET",
         "/organizations/{organizationId}/alert-settings",

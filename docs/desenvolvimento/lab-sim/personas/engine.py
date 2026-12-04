@@ -196,6 +196,10 @@ class Session:
             # válido: o que o MODELO aceita e o equipamento nega (a rejeição que só o equipamento conhece).
             if not (arg.isdigit() and 1 <= int(arg) <= 4094) or int(arg) in self.p.m.get("reserved_vlans", []):
                 return self.invalid(line, toks, words)
+            # `vlan_replies` (manifest): o equipamento responde com um texto e NÃO abre a VLAN (ex.: VTP em modo cliente).
+            if arg in self.p.m.get("vlan_replies", {}):
+                self.io.write(self.p.m["vlan_replies"][arg] + "\n")
+                return None
             with self.p.lock:
                 self.p.load_state()  # outro processo (SSH) pode ter mudado o estado entre os comandos
                 self.p.vlans.setdefault(int(arg), f"VLAN{int(arg):04d}")
@@ -205,6 +209,10 @@ class Session:
         else:
             if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", arg) or self.vlan is None:
                 return self.invalid(line, toks, words)
+            # `name_replies` (manifest): aviso do equipamento ao nomear a VLAN, sem mudar o nome.
+            if str(self.vlan) in self.p.m.get("name_replies", {}):
+                self.io.write(self.p.m["name_replies"][str(self.vlan)] + "\n")
+                return None
             with self.p.lock:
                 self.p.load_state()
                 self.p.vlans[self.vlan] = arg

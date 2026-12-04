@@ -79,7 +79,12 @@ fn label(capability: Capability) -> &'static str {
         Capability::OrganizationManage => "Administrar organizações",
         Capability::AuditRead => "Consultar a auditoria",
         Capability::AgentRead => "Consultar AGENTs e presença",
-        Capability::AgentManage => "Gerenciar AGENTs (rótulo)",
+        Capability::AgentManage => {
+            "Gerenciar AGENTs (rótulo, revogar o vínculo, reconfirmar e reinscrever)"
+        }
+        Capability::AgentIdentityRevoke => {
+            "Revogar a identidade de um AGENT (todas as organizações)"
+        }
         Capability::CredentialRead => "Consultar perfis de credencial e vínculos",
         Capability::CredentialManage => "Gerenciar perfis de credencial e vínculos",
         Capability::HostKeyRead => "Consultar chaves de host SSH dos ativos",
