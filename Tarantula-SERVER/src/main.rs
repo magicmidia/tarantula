@@ -12,11 +12,40 @@ static MIGRATOR: sqlx::migrate::Migrator = sqlx::migrate!("./migrations");
 /// at once, a smaller one waits a minute.
 const S3_DRAIN_BATCH: usize = 50;
 
-#[tokio::main]
-async fn main() {
-    if let Err(error) = run().await {
-        eprintln!("Tarantula SERVER stopped: {error}");
-        process::exit(1);
+#[cfg(windows)]
+mod winservice;
+
+/// Parada pedida pelo SCM (servico do Windows); `shutdown_signal` a espera junto do Ctrl+C.
+#[cfg(windows)]
+static SERVICE_STOP: tokio::sync::Notify = tokio::sync::Notify::const_new();
+
+fn main() {
+    // OND-07: `service <verbo>` e `serve --service` so existem no Windows; no Linux o systemd faz o papel.
+    #[cfg(windows)]
+    if let Some(code) = winservice::dispatch(&mut env::args_os().skip(1).collect()) {
+        process::exit(i32::from(code));
+    }
+    process::exit(block_on_run());
+}
+
+/// Roda o comando da linha de comando ate o fim; devolve o codigo de saida do processo.
+fn block_on_run() -> i32 {
+    let runtime = match tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(runtime) => runtime,
+        Err(error) => {
+            eprintln!("Tarantula SERVER stopped: {error}");
+            return 1;
+        }
+    };
+    match runtime.block_on(run()) {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("Tarantula SERVER stopped: {error}");
+            1
+        }
     }
 }
 
@@ -984,8 +1013,15 @@ async fn shutdown_signal() {
     #[cfg(not(unix))]
     let terminate = std::future::pending::<()>();
 
+    // Servico do Windows: o Stop/Shutdown do SCM segue o mesmo caminho de encerramento limpo.
+    #[cfg(windows)]
+    let service_stop = SERVICE_STOP.notified();
+    #[cfg(not(windows))]
+    let service_stop = std::future::pending::<()>();
+
     tokio::select! {
         _ = ctrl_c => {},
         _ = terminate => {},
+        _ = service_stop => {},
     }
 }
