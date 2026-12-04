@@ -399,6 +399,34 @@ static OPS: &[(&str, Op)] = &[
                 .await?)
         })
     }),
+    ("revokeAgentBinding", |c, a| {
+        Box::pin(async move {
+            ver(c
+                .revoke_agent_binding(a.org()?, a.p(0), a.rev()?, &a.body()?)
+                .await?)
+        })
+    }),
+    ("revokeAgentIdentity", |c, a| {
+        Box::pin(async move {
+            ver(c
+                .revoke_agent_identity(a.org()?, a.p(0), a.rev()?, &a.body()?)
+                .await?)
+        })
+    }),
+    ("reconfirmAgentBinding", |c, a| {
+        Box::pin(async move {
+            ver(c
+                .reconfirm_agent_binding(a.org()?, a.p(0), a.rev()?, &a.body()?)
+                .await?)
+        })
+    }),
+    ("issueAgentReenrollmentGrant", |c, a| {
+        Box::pin(async move {
+            val(c
+                .issue_agent_reenrollment_grant(a.org()?, a.p(0), &a.body()?)
+                .await?)
+        })
+    }),
     ("getAgentBindings", |c, a| {
         Box::pin(async move { val(c.get_agent_bindings(a.org()?, a.p(0)).await?) })
     }),

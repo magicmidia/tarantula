@@ -290,6 +290,60 @@ async fn send_events(
     Ok(())
 }
 
+/// Entrega as chaves de host vistas (A6): um `HostKeyReport` por organizacao com pendencia, ate 64 de cada lista, e a
+/// resposta do SERVER decide: so `stored` marca o que foi enviado como entregue (senao tudo fica para a proxima sessao). Um
+/// erro do banco local de uma organizacao e dela: as outras seguem.
+async fn report_host_keys(
+    plans: &mut [StorePlan<'_>],
+    sender: &mpsc::Sender<AgentFrame>,
+    response: &mut tonic::Streaming<crate::protocol::ServerFrame>,
+    hub: Option<&crate::terminal::Hub>,
+) -> Result<(), AgentSyncError> {
+    use crate::collector::host_keys::{mark_reported, report_batch};
+    for plan in plans.iter().filter(|plan| plan.failure.is_none()) {
+        let Ok(batch) = report_batch(plan.store, 64).await else {
+            continue;
+        };
+        if batch.observations.is_empty() {
+            continue;
+        }
+        let organization_id = plan.store.organization_id().as_bytes().to_vec();
+        let observations = batch
+            .observations
+            .iter()
+            .map(
+                |(asset_id, algorithm, fingerprint)| crate::protocol::HostKeyObservation {
+                    asset_id: asset_id.clone(),
+                    algorithm: algorithm.clone(),
+                    fingerprint: fingerprint.as_str().to_owned(),
+                },
+            )
+            .collect();
+        sender
+            .send(AgentFrame {
+                body: Some(agent_frame::Body::HostKeyReport(
+                    crate::protocol::HostKeyReport {
+                        organization_id: organization_id.clone(),
+                        observations,
+                    },
+                )),
+            })
+            .await
+            .map_err(|_| AgentSyncError::UnexpectedFrame)?;
+        match next_frame(hub, response).await? {
+            Some(server_frame::Body::HostKeyReportAck(ack))
+                if ack.organization_id == organization_id =>
+            {
+                if ack.stored {
+                    let _ = mark_reported(plan.store, &batch.candidates, &batch.alert_ids).await;
+                }
+            }
+            _ => return Err(AgentSyncError::UnexpectedFrame),
+        }
+    }
+    Ok(())
+}
+
 /// Divide `budget` entre as organizacoes que tem `needs[i]` eventos: quem precisa de menos que a parte
 /// justa fica com o que precisa e o resto e repartido entre as demais (nenhuma fica sem nada enquanto
 /// houver orcamento).
@@ -520,6 +574,27 @@ impl AgentSyncClient {
     /// encerra tudo (`Err`). Spool e chaves continuam por organizacao: cada recibo e aplicado no
     /// store do dono.
     pub async fn sync_stores(
+        &mut self,
+        stores: &[&OrganizationStore],
+    ) -> Result<Vec<StoreSync>, AgentSyncError> {
+        loop {
+            match self.sync_stores_once(stores).await {
+                // A SERVER older than the minor announced refuses the hello (`failed_precondition`, before it opens
+                // anything): the AGENT repeats it with the next lower minor it can speak (1.6 -> 1.5 -> 1.4) and reports
+                // no host keys below 1.6, keeping them. The floor is the minor of the jobs: below it nothing changes.
+                Err(AgentSyncError::Rpc(status))
+                    if status.code() == tonic::Code::FailedPrecondition
+                        && self.jobs.is_some()
+                        && self.jobs_minor > JOBS_MIN_MINOR =>
+                {
+                    self.jobs_minor -= 1;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    async fn sync_stores_once(
         &mut self,
         stores: &[&OrganizationStore],
     ) -> Result<Vec<StoreSync>, AgentSyncError> {
@@ -764,6 +839,10 @@ impl AgentSyncClient {
 
         let hub = hub_guard.as_ref().map(|guard| &guard.0);
         send_events(&mut plans, &sender, &mut response, hub).await?;
+        // Chaves de host vistas (A6): candidatas e mudancas, com confirmacao do SERVER, antes dos jobs.
+        if self.negotiated_minor >= tarantula_contracts::host_key_report::MIN_PROTOCOL_MINOR {
+            report_host_keys(&mut plans, &sender, &mut response, hub).await?;
+        }
         // Jobs de coleta (03-T13): na mesma sessao, depois dos eventos (um recibo de evento nunca espera
         // por um job) e so com a 1.4 negociada.
         if let Some(jobs) = self

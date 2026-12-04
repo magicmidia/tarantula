@@ -66,6 +66,10 @@ const SSH_PERSONA: &str = "ssh-lab-write";
 const SSH_CONTAINER: &str = "tarantula-sim-ssh-lab-write";
 const TELNET_CONTAINER: &str = "tarantula-sim-telnet-lab-write";
 const SSH_STATE_FILE: &str = "/tmp/tsim-state-lab-write-ios.json";
+// A persona de escrita no estilo IOS que prova a acao `set_vlan` declarada nos modelos `cisco.ios*` do CATALOGO.
+const CISCO_TELNET_CONTAINER: &str = "tarantula-sim-telnet-cisco-write";
+const CISCO_SSH_CONTAINER: &str = "tarantula-sim-ssh-cisco-write";
+const CISCO_STATE_FILE: &str = "/tmp/tsim-state-cisco-ios-write.json";
 const BOTH: TransportPolicy = TransportPolicy {
     telnet_organization_enabled: true,
     telnet_asset_enabled: true,
@@ -89,6 +93,8 @@ fn ssh_port() -> u16 {
 enum Kind {
     Telnet,
     Ssh,
+    CiscoTelnet,
+    CiscoSsh,
 }
 
 impl Kind {
@@ -96,6 +102,8 @@ impl Kind {
         match self {
             Self::Telnet => telnet_port(),
             Self::Ssh => ssh_port(),
+            Self::CiscoTelnet => cisco_port("TARANTULA_LAB_CISCO_WRITE_TELNET_PORT", 16327),
+            Self::CiscoSsh => cisco_port("TARANTULA_LAB_CISCO_WRITE_SSH_PORT", 16241),
         }
     }
 
@@ -103,19 +111,41 @@ impl Kind {
         match self {
             Self::Telnet => TELNET_PERSONA,
             Self::Ssh => SSH_PERSONA,
+            Self::CiscoTelnet => "telnet-cisco-write",
+            Self::CiscoSsh => "ssh-cisco-write",
         }
     }
 
     fn name(self) -> &'static str {
-        match self {
-            Self::Telnet => "telnet",
-            Self::Ssh => "ssh",
-        }
+        if self.is_telnet() { "telnet" } else { "ssh" }
     }
+
+    fn is_telnet(self) -> bool {
+        matches!(self, Self::Telnet | Self::CiscoTelnet)
+    }
+
+    /// A persona e a do catalogo (login com `enable`) e o modelo e o do CATALOGO, nao o de laboratorio.
+    fn is_catalog(self) -> bool {
+        matches!(self, Self::CiscoTelnet | Self::CiscoSsh)
+    }
+}
+
+fn cisco_port(variable: &str, default: u16) -> u16 {
+    std::env::var(variable)
+        .ok()
+        .and_then(|value| value.parse().ok())
+        .unwrap_or(default)
 }
 
 /// O modelo de laboratorio (o mesmo arquivo que o SERVER publicaria), compilado pelo crate do modelo.
 fn model(kind: Kind) -> Arc<Published> {
+    if kind.is_catalog() {
+        return catalog_model(if kind.is_telnet() {
+            "cisco.ios.telnet"
+        } else {
+            "cisco.ios"
+        });
+    }
     let path = format!(
         "{}/../docs/desenvolvimento/lab-sim/models/lab.write-ios.{}.json",
         env!("CARGO_MANIFEST_DIR"),
@@ -125,6 +155,40 @@ fn model(kind: Kind) -> Arc<Published> {
     Arc::new(publish(
         &serde_json::from_str(&text).expect("json do modelo"),
     ))
+}
+
+/// O modelo do CATALOGO de producao (o arquivo que o SERVER publica), com a heranca `extends` resolvida pelas fontes do
+/// proprio catalogo: e ele, nao uma copia de laboratorio, que a mudanca executa.
+fn catalog_model(id: &str) -> Arc<Published> {
+    let dir = format!(
+        "{}/../Tarantula-SERVER/models/catalog",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let mut sources = BTreeMap::new();
+    for entry in std::fs::read_dir(&dir).expect("catalogo") {
+        let path = entry.expect("entrada").path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "json")
+        {
+            let bytes = std::fs::read(&path).expect("modelo");
+            let source = tarantula_device_model::parse_source(&bytes).expect("fonte");
+            sources.insert(source.id, bytes);
+        }
+    }
+    let library: BTreeMap<_, _> = sources
+        .iter()
+        .map(|(id, bytes)| {
+            (
+                id.clone(),
+                tarantula_device_model::parse_source(bytes).expect("fonte"),
+            )
+        })
+        .collect();
+    let published =
+        tarantula_device_model::compile(&sources[id], &|parent| library.get(parent).cloned())
+            .unwrap_or_else(|error| panic!("{id}: {error}"));
+    Arc::new(published)
 }
 
 fn engine() -> EngineConfig {
@@ -146,12 +210,16 @@ impl TimeSource for Clock {
 struct Secrets {
     user: Zeroizing<String>,
     password: Zeroizing<String>,
+    enable: Option<Zeroizing<String>>,
 }
 
 fn secrets(lab: &ssh_support::Lab, kind: Kind) -> Secrets {
     Secrets {
         user: lab.secret(kind.persona(), "TSIM_USER"),
         password: lab.secret(kind.persona(), "TSIM_PASSWORD"),
+        enable: kind
+            .is_catalog()
+            .then(|| lab.secret(kind.persona(), "TSIM_ENABLE_PASSWORD")),
     }
 }
 
@@ -159,7 +227,10 @@ fn credentials(secrets: &Secrets) -> Credentials {
     Credentials {
         username: Some(Zeroizing::new((*secrets.user).clone())),
         password: Some(Zeroizing::new((*secrets.password).clone())),
-        enable_secret: None,
+        enable_secret: secrets
+            .enable
+            .as_ref()
+            .map(|enable| Zeroizing::new((**enable).clone())),
     }
 }
 
@@ -183,11 +254,11 @@ fn signed_package(kind: Kind) -> OperationPackage {
         issued_at_unix_seconds: NOW - 10,
         valid_until_unix_seconds: NOW + 30 * 86_400,
         expiration_policy: ExpirationPolicy::AffectedOperations as i32,
-        telnet_organization_enabled: kind == Kind::Telnet,
+        telnet_organization_enabled: kind.is_telnet(),
         assets: vec![AssetAssignment {
             asset_id: ASSET.into(),
             site_id: String::new(),
-            telnet_asset_enabled: kind == Kind::Telnet,
+            telnet_asset_enabled: kind.is_telnet(),
             ..Default::default()
         }],
         credentials: vec![CredentialReference {
@@ -230,10 +301,16 @@ async fn agent(kind: Kind, secrets: &Secrets, approve_host_key: bool) -> Agent {
     )
     .await;
     outcome.expect("the package installs");
-    let kind_name = match kind {
-        Kind::Telnet => "telnet_password",
-        Kind::Ssh => "ssh_password",
+    let kind_name = if kind.is_telnet() {
+        "telnet_password"
+    } else {
+        "ssh_password"
     };
+    let enable = secrets
+        .enable
+        .as_ref()
+        .map(|enable| format!(r#","enable_secret":"{}""#, **enable))
+        .unwrap_or_default();
     vault
         .store(
             "cred-1",
@@ -241,14 +318,14 @@ async fn agent(kind: Kind, secrets: &Secrets, approve_host_key: bool) -> Agent {
             NOW - 10,
             NOW + 30 * 86_400,
             format!(
-                r#"{{"v":1,"type":"{kind_name}","username":"{}","secret":{{"password":"{}"}}}}"#,
+                r#"{{"v":1,"type":"{kind_name}","username":"{}","secret":{{"password":"{}"{enable}}}}}"#,
                 *secrets.user, *secrets.password
             )
             .as_bytes(),
         )
         .await
         .expect("the credential is stored");
-    if kind == Kind::Ssh && approve_host_key {
+    if !kind.is_telnet() && approve_host_key {
         ssh_support::learn_and_approve(&store, ASSET, &ssh_support::config(kind.port())).await;
     }
     let credentials = CredentialSource::new(
@@ -293,8 +370,8 @@ async fn read_config(
     secrets: &Secrets,
     store: &Arc<OrganizationStore>,
 ) -> String {
-    match kind {
-        Kind::Telnet => {
+    match kind.is_telnet() {
+        true => {
             let (logger, _) = Logger::memory();
             let address = ssh_support::addr(kind.port());
             let transport =
@@ -303,7 +380,7 @@ async fn read_config(
                     .expect("a persona Telnet atende");
             collect(published, transport, secrets).await
         }
-        Kind::Ssh => {
+        false => {
             let auth = SshAuth::Password {
                 username: Zeroizing::new((*secrets.user).clone()),
                 password: Zeroizing::new((*secrets.password).clone()),
@@ -395,8 +472,8 @@ fn change(
     spec.base = base;
     spec.offline_ok = true;
     spec.transport = kind.name().to_owned();
-    spec.telnet_org = kind == Kind::Telnet;
-    spec.telnet_asset = kind == Kind::Telnet;
+    spec.telnet_org = kind.is_telnet();
+    spec.telnet_asset = kind.is_telnet();
     spec.id = ring_id(name);
     adjust(&mut spec);
     let address = ssh_support::addr(kind.port());
@@ -802,22 +879,21 @@ fn podman(args: &[&str]) -> std::process::Output {
 /// Estado conhecido: a persona Telnet reinicia (o estado vive na memoria do processo dela) e o arquivo de estado da persona
 /// SSH e apagado. Sem isso o teste nao se repete: as VLANs de uma execucao anterior ficariam na persona.
 fn reset(kind: Kind) {
-    match kind {
-        Kind::Telnet => {
-            assert!(
-                podman(&["restart", "-t", "0", TELNET_CONTAINER])
-                    .status
-                    .success()
-            );
-            wait_for_prompt(kind.port(), b"Username:");
-        }
-        Kind::Ssh => {
-            assert!(
-                podman(&["exec", SSH_CONTAINER, "rm", "-f", SSH_STATE_FILE])
-                    .status
-                    .success()
-            );
-        }
+    let (container, state_file) = match kind {
+        Kind::Telnet => (TELNET_CONTAINER, SSH_STATE_FILE),
+        Kind::Ssh => (SSH_CONTAINER, SSH_STATE_FILE),
+        Kind::CiscoTelnet => (CISCO_TELNET_CONTAINER, CISCO_STATE_FILE),
+        Kind::CiscoSsh => (CISCO_SSH_CONTAINER, CISCO_STATE_FILE),
+    };
+    if kind.is_telnet() {
+        assert!(podman(&["restart", "-t", "0", container]).status.success());
+        wait_for_prompt(kind.port(), b"Username:");
+    } else {
+        assert!(
+            podman(&["exec", container, "rm", "-f", state_file])
+                .status
+                .success()
+        );
     }
 }
 
@@ -940,10 +1016,10 @@ async fn a_write_over_ssh_needs_the_approved_host_key_and_is_refused_when_the_ke
 }
 
 /// O modelo de laboratorio e o que a REGRA DO SERVER (`changes::writable_by_model`, a mesma que o SERVER liga em producao
-/// com a chave de pacotes) aceita como gravavel; um modelo do CATALOGO continua somente leitura. Nao precisa da persona:
-/// prova que o modelo `lab` esta fora do catalogo e que ele nao abre escrita de fabricante (DEC-016/113).
+/// com a chave de pacotes) aceita como gravavel; no CATALOGO so a VLAN do Cisco IOS o e. Nao precisa da persona: prova que
+/// o modelo `lab` esta fora do catalogo e que nenhum outro modelo do catalogo abre escrita (DEC-016/113).
 #[test]
-fn the_lab_model_is_writable_by_the_servers_rule_and_the_catalog_still_is_not() {
+fn the_lab_model_is_writable_by_the_servers_rule_and_the_catalog_only_where_a_persona_proves_it() {
     for kind in [Kind::Telnet, Kind::Ssh] {
         let lab = model(kind);
         assert!(
@@ -962,6 +1038,7 @@ fn the_lab_model_is_writable_by_the_servers_rule_and_the_catalog_still_is_not() 
                 .is_some_and(|title| title.starts_with("LAB:"))
         );
     }
+    // O catalogo so e gravavel onde a persona de escrita o prova: a VLAN do Cisco IOS (SSH e Telnet), nada mais.
     for entry in std::fs::read_dir(format!(
         "{}/../Tarantula-SERVER/models/catalog",
         env!("CARGO_MANIFEST_DIR")
@@ -969,24 +1046,134 @@ fn the_lab_model_is_writable_by_the_servers_rule_and_the_catalog_still_is_not() 
     .expect("catalogo")
     {
         let path = entry.expect("entrada").path();
-        // os modelos de catalogo que estendem outro (`extends`) nao se compilam planos aqui: basta o que compila
-        let Ok(json) =
-            serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(&path).unwrap())
-        else {
-            continue;
+        let id = path.file_stem().unwrap().to_string_lossy().into_owned();
+        let published = catalog_model(&id);
+        for action in published.model.actions.keys() {
+            let proven =
+                matches!(id.as_str(), "cisco.ios" | "cisco.ios.telnet") && action == "set_vlan";
+            assert_eq!(
+                tarantula_server::changes::writable_by_model(&published, action),
+                proven,
+                "{id}/{action}"
+            );
+        }
+    }
+}
+
+/// O plano do catalogo recusa as VLANs reservadas do IOS (1, 1002-1005) antes de qualquer comando; as vizinhas passam.
+#[test]
+fn the_catalog_cisco_plan_refuses_the_reserved_vlans() {
+    for kind in [Kind::CiscoTelnet, Kind::CiscoSsh] {
+        let published = model(kind);
+        for id in [1_u32, 1002, 1003, 1004, 1005, 0, 4095] {
+            assert!(
+                Plan::build(&published, &steps_for(id, "X")).is_err(),
+                "{kind:?}: {id}"
+            );
+        }
+        for id in [2_u32, 1001, 1006, 4094] {
+            assert!(
+                Plan::build(&published, &steps_for(id, "X")).is_ok(),
+                "{kind:?}: {id}"
+            );
+        }
+    }
+}
+
+/// O MODELO DO CATALOGO (`cisco.ios` por SSH, `cisco.ios.telnet`) executa `set_vlan` contra a persona de escrita no estilo
+/// IOS (`cisco-ios-write`: login, `enable`, paginacao e `configure terminal` do catalogo; rotulo lab, E3, nunca
+/// equipamento): aplica, e a leitura independente de uma sessao nova mostra a VLAN com o hash que o AGENT relatou. Controle
+/// positivo irmao: avisos reais do IOS (VTP em modo cliente, `%Default VLAN 1 ...`) contam como falha e nao viram Applied.
+#[tokio::test]
+async fn the_catalog_cisco_models_apply_set_vlan_to_the_cisco_write_persona() {
+    let _serial = ssh_support::serial().await;
+    for kind in [Kind::CiscoTelnet, Kind::CiscoSsh] {
+        let Some(lab) = lab_for(kind) else {
+            return;
         };
-        if json.get("extends").is_some() {
-            continue;
+        reset(kind);
+        let secrets = secrets(&lab, kind);
+        let published = model(kind);
+        assert!(tarantula_server::changes::writable_by_model(
+            &published, "set_vlan"
+        ));
+        let agent = agent(kind, &secrets, true).await;
+        let before = read_config(kind, &published, &secrets, &agent.store).await;
+        assert!(
+            no_vlan(&before, 100),
+            "{kind:?}: a persona comeca sem a VLAN 100"
+        );
+        let apply = change(
+            kind,
+            &published,
+            "c100",
+            100,
+            "USUARIOS-CAT",
+            hash_of(&before),
+            |_| {},
+        );
+        agent.offer(&apply).await;
+        let (intent, result) = agent.finished("c100").await;
+        assert_eq!(intent.state, State::Done, "{kind:?}");
+        assert_eq!(result.outcome, Outcome::Applied, "{kind:?}: {result:?}");
+        assert_eq!((result.commands_attempted, result.commands_acked), (4, 4));
+        let after = read_config(kind, &published, &secrets, &agent.store).await;
+        assert!(has_vlan(&after, 100, "USUARIOS-CAT"), "{kind:?}: {after}");
+        assert_eq!(result.post_sha256, Some(hex(&hash_of(&after))));
+        for leak in [
+            dump(&agent.store).await,
+            String::from_utf8_lossy(intent.report.as_deref().unwrap()).into_owned(),
+            String::from_utf8_lossy(&agent.log.lock().unwrap()).into_owned(),
+        ] {
+            assert!(!leak.contains(&*secrets.password), "segredo vazou");
+            assert!(
+                !leak.contains(&***secrets.enable.as_ref().unwrap()),
+                "segredo do enable vazou"
+            );
         }
-        let bytes = serde_json::to_vec(&json).unwrap();
-        if let Ok(published) = tarantula_device_model::compile(&bytes, &|_| None) {
-            for action in published.model.actions.keys() {
-                assert!(
-                    !tarantula_server::changes::writable_by_model(&published, action),
-                    "o catalogo nao declara escrita: {}",
-                    path.display()
-                );
-            }
-        }
+        // Textos de AVISO do IOS que nao comecam com `% Invalid input` (o padrao antigo os deixaria passar como aplicados):
+        // o `vlan` recusado pelo VTP em modo cliente para no comando 2 e nao abre a VLAN (estado intacto); o aviso `%` ao
+        // nomear para no comando 3 (a VLAN ja abriu, o nome NAO muda) e `end` nunca e enviado.
+        let vtp = change(
+            kind,
+            &published,
+            "c3001",
+            3001,
+            "CLIENTE",
+            hash_of(&after),
+            |_| {},
+        );
+        agent.offer(&vtp).await;
+        let (_, result) = agent.finished("c3001").await;
+        assert_ne!(result.outcome, Outcome::Applied, "{kind:?}: {result:?}");
+        assert_eq!(
+            (result.commands_attempted, result.commands_acked),
+            (2, 1),
+            "{kind:?}: {result:?}"
+        );
+        let last = read_config(kind, &published, &secrets, &agent.store).await;
+        assert_eq!(last, after, "{kind:?}: a recusa do VTP nao muda o estado");
+        let warned = change(
+            kind,
+            &published,
+            "c3002",
+            3002,
+            "ALVO",
+            hash_of(&last),
+            |_| {},
+        );
+        agent.offer(&warned).await;
+        let (_, result) = agent.finished("c3002").await;
+        assert_ne!(result.outcome, Outcome::Applied, "{kind:?}: {result:?}");
+        assert_eq!(
+            (result.commands_attempted, result.commands_acked),
+            (3, 2),
+            "{kind:?}: {result:?}"
+        );
+        let last = read_config(kind, &published, &secrets, &agent.store).await;
+        assert!(
+            !last.contains("name ALVO"),
+            "{kind:?}: o nome recusado nao entra: {last}"
+        );
     }
 }

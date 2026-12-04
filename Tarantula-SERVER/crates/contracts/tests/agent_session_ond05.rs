@@ -174,6 +174,8 @@ OperationPackageBody terminal_read_credentials 24
 AssetAssignment management_address 4
 ScheduleAssetRef management_port 3
 LogBatch storage 3
+AgentFrame host_key_report 100
+ServerFrame host_key_report_ack 60
 ";
 
 /// The messages and enums that did not exist before 05-T0, with every field: `Message field number`.
@@ -223,6 +225,14 @@ DiscoveryResult job_id 2
 DiscoveryResult fencing_token 3
 DiscoveryResult seq 4
 DiscoveryResult payload 5
+HostKeyReport organization_id 1
+HostKeyReport observations 2
+HostKeyObservation asset_id 1
+HostKeyObservation algorithm 2
+HostKeyObservation fingerprint 3
+HostKeyReportAck organization_id 1
+HostKeyReportAck stored 2
+HostKeyReportAck refused 3
 TerminalMode TERMINAL_MODE_UNSPECIFIED 0
 TerminalMode TERMINAL_MODE_READ 1
 TerminalMode TERMINAL_MODE_WRITE 2

@@ -267,6 +267,9 @@ pub static FORMS: &[(&str, &[F])] = &[
         F { name: "expires_in_seconds", kind: K::Int, required: false, nullable: false },
         F { name: "binding_mode", kind: K::Enum(&["exclusive", "shared"]), required: false, nullable: false },
     ]),
+    ("issueAgentReenrollmentGrant", &[
+        F { name: "expires_in_seconds", kind: K::Int, required: false, nullable: false },
+    ]),
     ("issueServiceAccountToken", &[
         F { name: "label", kind: K::Str, required: false, nullable: true },
         F { name: "expires_in_seconds", kind: K::Int, required: false, nullable: false },
@@ -321,6 +324,8 @@ pub static FORMS: &[(&str, &[F])] = &[
     ]),
     ("readAllNotifications", &[
         F { name: "before_unix_seconds", kind: K::Int, required: false, nullable: false },
+    ]),
+    ("reconfirmAgentBinding", &[
     ]),
     ("refreshTopology", &[
         F { name: "model_sha256", kind: K::Str, required: true, nullable: false },
@@ -419,6 +424,10 @@ pub static FORMS: &[(&str, &[F])] = &[
     ]),
     ("resumeSchedule", &[
         F { name: "valid_for_seconds", kind: K::Int, required: false, nullable: false },
+    ]),
+    ("revokeAgentBinding", &[
+    ]),
+    ("revokeAgentIdentity", &[
     ]),
     ("setAssetRestTrust", &[
         F { name: "certificate_sha256", kind: K::Str, required: true, nullable: false },

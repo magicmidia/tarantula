@@ -1085,6 +1085,54 @@ pub static UPDATE_AGENT: Operation = Operation {
     service_access: "role",
 };
 
+pub static REVOKE_AGENT_BINDING: Operation = Operation {
+    id: "revokeAgentBinding",
+    method: "POST",
+    path: "/organizations/{organizationId}/agents/{agentId}/revoke-binding",
+    idempotency_key: true,
+    if_match: true,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "denied",
+};
+
+pub static REVOKE_AGENT_IDENTITY: Operation = Operation {
+    id: "revokeAgentIdentity",
+    method: "POST",
+    path: "/organizations/{organizationId}/agents/{agentId}/revoke-identity",
+    idempotency_key: true,
+    if_match: true,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "denied",
+};
+
+pub static RECONFIRM_AGENT_BINDING: Operation = Operation {
+    id: "reconfirmAgentBinding",
+    method: "POST",
+    path: "/organizations/{organizationId}/agents/{agentId}/reconfirm-binding",
+    idempotency_key: true,
+    if_match: true,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "denied",
+};
+
+pub static ISSUE_AGENT_REENROLLMENT_GRANT: Operation = Operation {
+    id: "issueAgentReenrollmentGrant",
+    method: "POST",
+    path: "/organizations/{organizationId}/agents/{agentId}/reenrollment-grants",
+    idempotency_key: true,
+    if_match: false,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "denied",
+};
+
 pub static GET_AGENT_BINDINGS: Operation = Operation {
     id: "getAgentBindings",
     method: "GET",
@@ -3505,6 +3553,10 @@ pub static OPERATIONS: &[&Operation] = &[
     &LIST_AGENTS,
     &GET_AGENT,
     &UPDATE_AGENT,
+    &REVOKE_AGENT_BINDING,
+    &REVOKE_AGENT_IDENTITY,
+    &RECONFIRM_AGENT_BINDING,
+    &ISSUE_AGENT_REENROLLMENT_GRANT,
     &GET_AGENT_BINDINGS,
     &GET_AGENT_LOGS,
     &DOWNLOAD_AGENT_LOGS,

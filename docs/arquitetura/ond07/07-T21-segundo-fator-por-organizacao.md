@@ -37,6 +37,6 @@ Configuração POR ORGANIZAÇÃO, padrão DESLIGADA (sem linha = comportamento d
 
 ### Dívidas
 
-1. Auditar as demais rotas que decidem pelo vínculo sem `require` (ponto 3) e, se houver, passá-las pelo mesmo gate.
+1. ~~Auditar as demais rotas que decidem pelo vínculo sem `require`~~ **Fechada (B5):** `auth::set_organization_context`, a porta que toda rota com `{organization_id}` abre, consulta `second_factor_blocked` e responde `403 organization_second_factor_required` (uma consulta por requisição, sem RLS); `GET /auth/me/grants` filtra as organizações bloqueadas. Seguem abertos por `set_context`: metadados da organização, `/auth/me`, MFA e Perfil (DEC-140). Teste: `every_route_that_opens_the_organization_context_inherits_the_block`. Não provado: o filtro de `/auth/me/grants` (sem teste) e o custo da consulta extra sob carga.
 2. Uma política "instalação inteira" (todas as organizações) continua fora.
 3. O bloqueio não derruba sessões web nem cancela o trabalho já aceito (ponto 4; o terminal aberto é fechado pela revalidação).

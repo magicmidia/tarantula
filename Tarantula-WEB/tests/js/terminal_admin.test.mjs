@@ -141,6 +141,9 @@ test('Configurações: o Telnet e a gravação começam desligados no texto, lig
   assert.match(page, /não é sanitizada/);
   assert.match(page, /\(turningOn\.value\.length > 0\) confirming\.value = true/);
   assert.match(page, /de 1 a 10 minutos|IDLE_RANGE/);
+  // O AGENT recusa o Telnet no terminal: só dá para DESLIGAR quem já está ligado (ligar é impossível), com a dica.
+  assert.match(page, /v-model="form\.telnet"[^>]*:disabled="!current\.telnet_enabled">/);
+  assert.match(page, /Terminal por Telnet não disponível nesta versão/);
   const layout = read('resources/js/Components/SettingsLayout.vue');
   assert.match(layout, /key: 'terminal', label: 'Terminal'/);
   assert.match(layout, /\/settings\/terminal/);

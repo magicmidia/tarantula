@@ -1186,7 +1186,7 @@ async fn my_grants(
     let rows = sqlx::query_as::<_, GrantRow>(grant_select!(
         "",
         "FROM tarantula.operator_grants g",
-        "JOIN tarantula.memberships m ON m.organization_id=g.organization_id AND m.user_id=g.user_id AND m.status='active' AND m.role IN ('operator','organization_administrator') JOIN tarantula.organizations o ON o.id=g.organization_id AND o.status='active' WHERE g.user_id=$1 AND g.status='active' AND g.valid_until>to_timestamp($2::double precision) AND ($3::bigint IS NULL OR ((extract(epoch FROM g.created_at)*1000000)::bigint,g.id) < ($3,$4)) ORDER BY g.created_at DESC,g.id DESC LIMIT $5"
+        "JOIN tarantula.memberships m ON m.organization_id=g.organization_id AND m.user_id=g.user_id AND m.status='active' AND m.role IN ('operator','organization_administrator') JOIN tarantula.organizations o ON o.id=g.organization_id AND o.status='active' WHERE g.user_id=$1 AND g.status='active' AND NOT tarantula.second_factor_blocked(g.organization_id) AND g.valid_until>to_timestamp($2::double precision) AND ($3::bigint IS NULL OR ((extract(epoch FROM g.created_at)*1000000)::bigint,g.id) < ($3,$4)) ORDER BY g.created_at DESC,g.id DESC LIMIT $5"
     ))
     .bind(&identity.id)
     .bind(now as f64)

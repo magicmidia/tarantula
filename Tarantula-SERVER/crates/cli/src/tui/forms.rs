@@ -687,6 +687,9 @@ mod tests {
             "createUser",
             "adoptServiceAccount",
             "replaceCredentialSecret",
+            "revokeAgentBinding",
+            "revokeAgentIdentity",
+            "reconfirmAgentBinding",
         ];
         for cmd in crate::table::COMMANDS {
             if cmd.body == Body::Json && !without_generic_fields.contains(&cmd.op) {

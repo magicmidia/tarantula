@@ -18,7 +18,8 @@ pub const PORT_CHECK: &str = "port.check";
 pub const NEIGHBORS_COLLECT: &str = "neighbors.collect";
 
 /// A versao menor mais nova que o SERVER fala e o AGENT anuncia (cada release aditivo sobe este numero).
-pub const LATEST_MINOR: u32 = 5;
+/// 1.6 (A6): o AGENT relata chaves de host vistas (`HostKeyReport`, `host_key_report`); 1.5 = tipos da OND-05 e terminal.
+pub const LATEST_MINOR: u32 = 6;
 /// Menor versao menor em que cada grupo existe. Hoje sao iguais (nasceram juntos); ficam separadas para que
 /// um grupo futuro suba sem arrastar os outros.
 pub const DISCOVERY_MIN_MINOR: u32 = 5;

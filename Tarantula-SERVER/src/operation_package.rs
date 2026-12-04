@@ -58,10 +58,34 @@ fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
-/// Validity of a package from its issue. Longer than the 30 days of offline autonomy (DEC-014) so a
-/// package issued just before an isolation outlives it, with a margin. Provisional: DEC-035 leaves the
-/// numbers open. A constant, not a knob: a shorter validity would defeat the offline autonomy.
-pub const VALIDITY_SECONDS: i64 = 45 * 86_400;
+/// Default validity of a package from its issue: 35 days (DEC-114 P-21, DEC-128 #4), longer than the 30 days
+/// of offline autonomy (DEC-014) so a package issued just before an isolation outlives it, with a margin.
+pub const DEFAULT_VALIDITY_DAYS: i64 = 35;
+/// Range of `TARANTULA_OPERATION_PACKAGE_VALIDITY_DAYS`. The floor is the offline autonomy plus two days (clock tolerance, DEC-036; a
+/// shorter package would defeat it); the ceiling keeps the validity plus the 1-day reissue inside the zone-rule
+/// window of the package (`schedules::ZONE_LAG_SECONDS`, 48 days).
+pub const MIN_VALIDITY_DAYS: i64 = 32;
+pub const MAX_VALIDITY_DAYS: i64 = 45;
+/// Name of the variable that sets the validity per installation.
+pub const VALIDITY_DAYS_VARIABLE: &str = "TARANTULA_OPERATION_PACKAGE_VALIDITY_DAYS";
+
+/// Days of validity from the variable's value (absent: the default); present and out of range is an error,
+/// never a silently different validity.
+pub fn parse_validity_days(value: Option<&str>) -> Result<i64, String> {
+    let Some(value) = value else {
+        return Ok(DEFAULT_VALIDITY_DAYS);
+    };
+    value
+        .trim()
+        .parse::<i64>()
+        .ok()
+        .filter(|days| (MIN_VALIDITY_DAYS..=MAX_VALIDITY_DAYS).contains(days))
+        .ok_or_else(|| {
+            format!(
+                "{VALIDITY_DAYS_VARIABLE} must be a number of days between {MIN_VALIDITY_DAYS} and {MAX_VALIDITY_DAYS}"
+            )
+        })
+}
 /// An unchanged package is signed again (a new revision) once it is this old, so an AGENT that stays
 /// online always holds a package with almost all of its validity left.
 pub const REISSUE_AFTER_SECONDS: i64 = 86_400;
@@ -99,6 +123,7 @@ pub struct OperationPackages {
     /// Dispatch of collection jobs (03-T13). It lives here because a job goes only to an AGENT that
     /// verifies packages: the same sessions that carry a package carry the jobs of its assets.
     dispatch: Option<crate::dispatch::DispatchConfig>,
+    validity_seconds: i64,
 }
 
 /// The id of a signing key: the first bytes of the SHA-256 of its PUBLIC key. The AGENT uses it only to
@@ -116,7 +141,15 @@ impl OperationPackages {
             signer,
             key_id,
             dispatch: None,
+            validity_seconds: DEFAULT_VALIDITY_DAYS * 86_400,
         }
+    }
+
+    /// Validity of the packages from `TARANTULA_OPERATION_PACKAGE_VALIDITY_DAYS` (absent: 35 days).
+    pub fn with_validity_from_env(mut self) -> Result<Self, String> {
+        let days = parse_validity_days(std::env::var(VALIDITY_DAYS_VARIABLE).ok().as_deref())?;
+        self.validity_seconds = days * 86_400;
+        Ok(self)
     }
 
     /// Turns on the dispatch of collection jobs (protocol 1.4) for the sessions of this SERVER.
@@ -308,7 +341,7 @@ impl OperationPackages {
         .bind(organization_id)
         .bind(content_sha256.as_ref())
         .bind(held)
-        .bind(VALIDITY_SECONDS)
+        .bind(self.validity_seconds)
         .bind(REISSUE_AFTER_SECONDS)
         .fetch_one(&mut *transaction)
         .await
@@ -903,6 +936,25 @@ struct Built {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn validity_days_default_range_and_refusal() {
+        assert_eq!(parse_validity_days(None), Ok(35));
+        assert_eq!(parse_validity_days(Some(" 45 ")), Ok(45));
+        assert_eq!(parse_validity_days(Some("32")), Ok(32));
+        for bad in [
+            "30",
+            "31",
+            "46",
+            "0",
+            "-35",
+            "",
+            "35d",
+            "999999999999999999999",
+        ] {
+            assert!(parse_validity_days(Some(bad)).is_err(), "{bad}");
+        }
+    }
 
     #[test]
     fn unknown_ack_reasons_collapse_to_unspecified() {

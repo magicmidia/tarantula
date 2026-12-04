@@ -245,6 +245,14 @@ class WritePersonaTests(unittest.TestCase):
         self.assertIn("% Invalid input detected", out)
         self.assertEqual(persona.vlans, {})
 
+    def test_the_cisco_write_persona_answers_with_ios_warnings_that_change_nothing(self):
+        persona = engine.Persona(FIXTURES / "cisco-ios-write", SECRET)
+        persona.secret = {**SECRET, "TSIM_ENABLE_PASSWORD": "x"}
+        out = self.run_on(persona, ["enable", "x", "configure terminal", "vlan 3001", "vlan 3002", "name ALVO", "end", "exit"])
+        self.assertIn("VTP VLAN configuration not allowed when device is in CLIENT mode.\n", out)
+        self.assertIn("%Default VLAN 1 may not have its name changed.\n", out)
+        self.assertEqual(persona.vlans, {3002: "VLAN3002"})  # 3001 nem abriu; 3002 abriu mas o nome não mudou
+
     def test_drop_after_apply_closes_the_session_after_mutating_without_answering(self):
         persona = self.persona()
         out = self.run_on(persona, ["configure terminal", "vlan 4090", "name NUNCA-LIDO", "end", "exit"])

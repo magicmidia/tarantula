@@ -9,6 +9,7 @@ pub mod credential_bundle;
 pub mod discovery_batch;
 pub mod discovery_result;
 pub mod evaluation;
+pub mod host_key_report;
 pub mod job_kind;
 pub mod neighbors;
 pub mod operation_package;
