@@ -577,6 +577,27 @@ impl AgentSyncClient {
         &mut self,
         stores: &[&OrganizationStore],
     ) -> Result<Vec<StoreSync>, AgentSyncError> {
+        loop {
+            match self.sync_stores_once(stores).await {
+                // A SERVER older than the minor announced refuses the hello (`failed_precondition`, before it opens
+                // anything): the AGENT repeats it with the next lower minor it can speak (1.6 -> 1.5 -> 1.4) and reports
+                // no host keys below 1.6, keeping them. The floor is the minor of the jobs: below it nothing changes.
+                Err(AgentSyncError::Rpc(status))
+                    if status.code() == tonic::Code::FailedPrecondition
+                        && self.jobs.is_some()
+                        && self.jobs_minor > JOBS_MIN_MINOR =>
+                {
+                    self.jobs_minor -= 1;
+                }
+                other => return other,
+            }
+        }
+    }
+
+    async fn sync_stores_once(
+        &mut self,
+        stores: &[&OrganizationStore],
+    ) -> Result<Vec<StoreSync>, AgentSyncError> {
         let mut plans: Vec<StorePlan<'_>> = Vec::with_capacity(stores.len());
         for store in stores {
             let mut plan = StorePlan::new(store);

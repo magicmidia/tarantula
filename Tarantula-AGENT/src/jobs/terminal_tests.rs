@@ -697,7 +697,18 @@ impl AgentSession for Scripted {
         else {
             return Err(Status::invalid_argument("hello must be first"));
         };
-        *self.hello_minor.lock().unwrap() = Some(hello.protocol_minor);
+        // The FIRST hello (the AGENT may repeat it with a lower minor after a refusal).
+        self.hello_minor
+            .lock()
+            .unwrap()
+            .get_or_insert(hello.protocol_minor);
+        // A SERVER refuses a minor newer than its own exactly as `validate_hello` of the SERVER does (the test of the
+        // SERVER proves the status), before it opens anything.
+        if hello.protocol_minor > self.accept_minor {
+            return Err(Status::failed_precondition(
+                "agent protocol minor version is newer than this SERVER",
+            ));
+        }
         let (tx, rx) = mpsc::channel(64);
         let received = Arc::clone(&self.received);
         let accept_minor = self.accept_minor;

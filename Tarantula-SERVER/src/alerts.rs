@@ -230,10 +230,18 @@ impl Handler for AlertConsumer {
                     .filter(|value| is_host_key_fingerprint(value))
                     .ok_or(HandlerError("invalid_payload"))?;
                 let algorithm = text_field(&payload, "algorithm", 32);
+                // A6: a key the AGENT saw but the SERVER could not keep as a candidate (the asset already has 8 pending) is
+                // still a change from the approved key: its alert has its own discriminator, which the reconcile resolves
+                // only when the key is decided (0630), never because no candidate row exists.
+                let discriminator = if payload.get("overflow").and_then(Value::as_bool) == Some(true) {
+                    format!("overflow:{fingerprint}")
+                } else {
+                    fingerprint
+                };
                 sqlx::query("SELECT r_id,r_action FROM tarantula.alert_raise($1,'host_key_changed','asset',$2,$3,NULL,$4)")
                     .bind(organization)
                     .bind(&asset)
-                    .bind(&fingerprint)
+                    .bind(&discriminator)
                     .bind(json!({ "algorithm": algorithm }))
                     .execute(&mut **transaction)
                     .await

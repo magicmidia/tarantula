@@ -324,3 +324,104 @@ async fn the_agent_is_not_trusted_shape_asset_candidate_limit_session_and_organi
     );
     assert_eq!(keys(&env, &org_b, &asset_b).await, 1);
 }
+
+#[tokio::test]
+async fn a_different_key_with_the_candidate_slots_full_still_alerts_and_the_alert_survives_the_reconcile()
+ {
+    let Some(env) = Env::new().await else { return };
+    let org = env.org("hk-overflow").await;
+    let admin = env
+        .person(
+            "hk-overflow-admin",
+            Some((&org, "organization_administrator")),
+        )
+        .await;
+    let asset = env.asset_with_ip(&org).await;
+    let agent = env.agent(&org).await;
+    serve(&env, &org, &agent, &asset, &admin.id).await;
+    // An approved key and 8 candidates waiting for a decision: the asset has no free slot.
+    let approved = env.fingerprint();
+    let mut tx = env.owner_as(&admin.id).await;
+    sqlx::query("INSERT INTO tarantula.asset_host_keys(organization_id,asset_id,algorithm,fingerprint,state,approved_by,approved_at) VALUES ($1,$2,'ssh-ed25519',$3,'approved',$4,clock_timestamp())")
+        .bind(&org)
+        .bind(&asset)
+        .bind(&approved)
+        .bind(&admin.id)
+        .execute(&mut *tx)
+        .await
+        .expect("approved key");
+    tx.commit().await.expect("commit");
+    for _ in 0..8 {
+        env.host_key(&org, &asset).await;
+    }
+    let stranger = env.fingerprint();
+
+    // The key is not kept (nothing to approve), but the change is announced: audit + the event of the alert.
+    assert_eq!(
+        report(
+            &env,
+            &agent,
+            1,
+            &org,
+            &[seen(&asset, "ssh-ed25519", &stranger)]
+        )
+        .await,
+        Report::Stored { refused: 1 }
+    );
+    assert_eq!(key(&env, &org, &asset, &stranger).await, None);
+    let events = outbox_events(&env, &org, "asset_host_key.changed").await;
+    assert_eq!(events.len(), 1);
+    assert!(
+        env.audit(&org)
+            .await
+            .iter()
+            .any(|(action, details)| action == "asset_host_key.changed"
+                && details["overflow"] == true)
+    );
+    for event in &events {
+        let done = outbox::apply(&env.db.runtime, CONSUMER, event, &AlertConsumer).await;
+        assert!(matches!(done, Ok(Applied::Processed)), "{done:?}");
+    }
+    assert_eq!(unresolved(&env, &org, "host_key_changed").await.len(), 1);
+
+    // The reconcile (the sweeper's source) does NOT resolve it: there is no candidate row, which is not a decision.
+    let swept =
+        tarantula_server::alerts::sweep_organization(&env.db.runtime, &org, &["host_keys"]).await;
+    assert_eq!(swept.failures, 0);
+    assert_eq!(unresolved(&env, &org, "host_key_changed").await.len(), 1);
+    // The same key reported again is not a second change (idempotent).
+    report(
+        &env,
+        &agent,
+        1,
+        &org,
+        &[seen(&asset, "ssh-ed25519", &stranger)],
+    )
+    .await;
+    assert_eq!(
+        outbox_events(&env, &org, "asset_host_key.changed")
+            .await
+            .len(),
+        1
+    );
+    // Control: with NO approved key the same overflow is not a change (nothing to differ from): no event.
+    let asset2 = env.asset_with_ip(&org).await;
+    serve(&env, &org, &agent, &asset2, &admin.id).await;
+    for _ in 0..8 {
+        env.host_key(&org, &asset2).await;
+    }
+    report(
+        &env,
+        &agent,
+        1,
+        &org,
+        &[seen(&asset2, "ssh-ed25519", &env.fingerprint())],
+    )
+    .await;
+    assert_eq!(
+        outbox_events(&env, &org, "asset_host_key.changed")
+            .await
+            .len(),
+        1
+    );
+}

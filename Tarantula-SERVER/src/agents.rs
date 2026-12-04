@@ -2114,6 +2114,13 @@ mod tests {
         assert!(validate_hello(&[1; 16], &hello).is_ok());
         hello.protocol_minor = 5;
         assert!(validate_hello(&[1; 16], &hello).is_ok());
+        // A minor newer than this SERVER is refused with `failed_precondition`: the AGENT falls back to the next lower one.
+        hello.protocol_minor = PROTOCOL_MINOR + 1;
+        assert_eq!(
+            validate_hello(&[1; 16], &hello).unwrap_err().code(),
+            tonic::Code::FailedPrecondition
+        );
+        hello.protocol_minor = 5;
         // The session negotiates the lower of the two (`stream_session`): 5 stays 5 (no host key report).
         assert_eq!(hello.protocol_minor.min(PROTOCOL_MINOR), 5);
         assert_eq!(4_u32.min(PROTOCOL_MINOR), 4);
