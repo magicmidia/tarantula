@@ -92,6 +92,7 @@ CLI_LOCAIS = ["version", "profile add", "profile list", "profile use", "profile 
 NAO_OPERACAO = {
     r"^TARANTULA_TEST_": "só testes",
     r"^TARANTULA_UPDATE_GOLDEN$": "regrava golden de teste",
+    r"^TARANTULA_(A|B|OTHER)$": "chaves fictícias dos testes do leitor de --env-file (winsvc)",
     r"^TARANTULA_AGENT_RESTART_CHILD_": "mecanismo interno de teste do AGENT",
     r"^TARANTULA_ENROLL_TOKEN$": "o AGENT RECUSA o token no ambiente (agent-enroll.md)",
     r"^TARANTULA_EVENTS$": "nome do stream NATS, não variável",
@@ -183,6 +184,8 @@ class Fontes:
             palavras = set(re.findall(r'Some\("([a-z][a-z-]*)"\)', t))
             for grupo in re.findall(r"command @ \(([^)]*)\)", t):
                 palavras.update(re.findall(r'"([a-z-]+)"', grupo))
+            # `service` (só Windows) é tratado antes do analisador, em winservice.rs
+            palavras.update(re.findall(r'word == "([a-z][a-z-]*)"', self.txt("Tarantula-SERVER/src/winservice.rs")))
             self._server_top = palavras
         return self._server_top
 
@@ -234,6 +237,7 @@ class Fontes:
             ps = set(re.findall(r"tarantula-agent (?!<)([a-z][a-z-]*)", u))
             for alt in re.findall(r"<([^>]*)>", u):
                 ps.update(x.split()[0] for x in alt.split("|"))
+            ps.update(re.findall(r'word == "([a-z][a-z-]*)"', self.txt("Tarantula-AGENT/src/winservice.rs")))
             self._agent = ps
         return self._agent
 
