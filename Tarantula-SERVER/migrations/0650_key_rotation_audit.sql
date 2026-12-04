@@ -47,3 +47,24 @@ END
 $$;
 REVOKE ALL ON FUNCTION tarantula.register_totp_key_check(bytea) FROM PUBLIC;
 GRANT EXECUTE ON FUNCTION tarantula.register_totp_key_check(bytea) TO tarantula_runtime, tarantula_recovery;
+
+-- O PRIMEIRO registro (ainda sem valor) so vale se a chave em uso abrir um segredo TOTP que ja existe: esta rotina devolve o valor
+-- registrado (se houver) e UM segredo cifrado de conta (se houver conta), so o par cifrado, inutil sem a chave da aplicacao (o
+-- mesmo que o login ja entrega a quem informa a conta). Quem decide e a aplicacao, que e a unica a ter a chave. Instalacao sem
+-- conta registra normalmente.
+CREATE FUNCTION tarantula.totp_key_check_state()
+RETURNS TABLE(registered_value bytea, probe_secret bytea)
+LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, tarantula AS $$
+DECLARE
+    prior_global text;
+BEGIN
+    prior_global := current_setting('tarantula.global_administrator', true);
+    PERFORM set_config('tarantula.global_administrator', 'true', true);
+    RETURN QUERY SELECT
+        (SELECT check_row.check_value FROM tarantula.totp_key_check check_row),
+        (SELECT account.encrypted_totp_secret FROM tarantula.users account ORDER BY account.created_at, account.id LIMIT 1);
+    PERFORM set_config('tarantula.global_administrator', COALESCE(prior_global, ''), true);
+END
+$$;
+REVOKE ALL ON FUNCTION tarantula.totp_key_check_state() FROM PUBLIC;
+GRANT EXECUTE ON FUNCTION tarantula.totp_key_check_state() TO tarantula_runtime, tarantula_recovery;

@@ -498,6 +498,46 @@ async fn after_a_totp_rotation_the_old_key_is_refused_by_every_command_that_chec
 }
 
 #[tokio::test]
+async fn the_first_registration_of_the_totp_key_needs_a_key_that_opens_an_existing_secret() {
+    let Some(scene) = Scene::open().await else {
+        return;
+    };
+    // Accounts sealed with OLD exist before any command registered a key (an installation older than the check).
+    scene.totp_users(2).await;
+    let registered = || async {
+        let mut tx = scene.tx().await;
+        let count: i64 = sqlx::query_scalar("SELECT count(*) FROM tarantula.totp_key_check")
+            .fetch_one(&mut *tx)
+            .await
+            .expect("count");
+        tx.rollback().await.expect("rollback");
+        count
+    };
+    let refused = verify_totp_key(&scene.owner, &NEW)
+        .await
+        .expect_err("a key that opens no existing secret must not become the installation's");
+    assert!(refused.contains("does not open"), "{refused}");
+    assert_eq!(registered().await, 0, "nothing was registered");
+    // Control: the key the accounts were created with registers, and then the other one is the mismatch.
+    verify_totp_key(&scene.owner, &OLD)
+        .await
+        .expect("registers");
+    assert_eq!(registered().await, 1);
+    assert!(verify_totp_key(&scene.owner, &NEW).await.is_err());
+}
+
+#[tokio::test]
+async fn an_installation_without_accounts_registers_the_first_key_it_sees() {
+    let Some(scene) = Scene::open().await else {
+        return;
+    };
+    verify_totp_key(&scene.owner, &NEW)
+        .await
+        .expect("no account to contradict the key");
+    assert!(verify_totp_key(&scene.owner, &OLD).await.is_err());
+}
+
+#[tokio::test]
 async fn an_open_recovery_console_session_refuses_the_rotation() {
     let Some(scene) = Scene::open().await else {
         return;
