@@ -2,6 +2,7 @@
 import PanelState from './PanelState.vue';
 import OperationConfirm from './OperationConfirm.vue';
 import StatusPill from '../StatusPill.vue';
+import ChangeFlow from '../Compliance/ChangeFlow.vue';
 import { computed, ref } from 'vue';
 import { Link, router } from '@inertiajs/vue3';
 import { useAction } from '../../lib/useAction';
@@ -11,6 +12,7 @@ import { shortHash, tabQuery, versionLabel, when, type ConfigState, type ConfigV
 // cursor. Mostra o horário observado e a confirmação central lado a lado (a retenção conta da segunda; DEC-027).
 const props = defineProps<{
   organizationId: string; assetId: string; versions: Panel<ConfigVersion[]>; configuration: Panel<ConfigState | null>; view: View; isAdministrator: boolean;
+  hostname: string; canRestore: boolean; canResolve: boolean;
 }>();
 
 const base = computed(() => `/organizations/${encodeURIComponent(props.organizationId)}/assets/${encodeURIComponent(props.assetId)}`);
@@ -61,6 +63,8 @@ function unprotect(v: ConfigVersion) {
   void protection.run('delete', protectionUrl(v), { version: v.id }, () => { known.value = { ...known.value, [v.id]: false }; unprotecting.value = null; });
 }
 const anyKnown = computed(() => rows.value.some((v) => v.protected !== undefined) || Object.keys(known.value).length > 0);
+// Restaurar (A2, DEC-019): abre o fluxo de mudança existente; o SERVER deriva os passos da diferença com a versão atual e só envia o que o modelo escreve.
+const restoring = ref<string | null>(null);
 const total = computed(() => (props.configuration.state === 'ready' ? props.configuration.data?.versions_count : null));
 </script>
 
@@ -108,6 +112,7 @@ const total = computed(() => (props.configuration.state === 'ready' ? props.conf
             <span class="w4-actions">
               <Link class="ui-btn ui-btn-outline w4-link-btn" :href="base" :data="tabQuery('configuracao', { version: v.current ? '' : v.id })" :aria-label="`Ver a configuração de ${versionLabel(v)}`">Ver</Link>
               <button v-if="v.previous_version_id" class="ui-btn ui-btn-outline w4-link-btn" type="button" :aria-label="`Comparar ${versionLabel(v)} com a versão anterior`" @click="compare(v.previous_version_id, v.id)">Diff com a anterior</button>
+              <button v-if="canRestore && !v.current" class="ui-btn ui-btn-outline w4-link-btn" type="button" :aria-label="`Restaurar ${versionLabel(v)}`" @click="restoring = v.id">Restaurar esta versão</button>
               <template v-if="isAdministrator">
                 <button v-if="stateOf(v) !== true" class="ui-btn ui-btn-outline w4-link-btn" type="button" :disabled="protection.form.processing" :aria-label="`Proteger ${versionLabel(v)} da retenção`" @click="protect(v)">Proteger</button>
                 <button v-if="stateOf(v) !== false" class="ui-btn ui-btn-outline w4-link-btn" type="button" :disabled="protection.form.processing" :aria-label="`Remover a proteção de ${versionLabel(v)}`" @click="protection.form.clearErrors(); unprotecting = v">Desproteger</button>
@@ -124,6 +129,8 @@ const total = computed(() => (props.configuration.state === 'ready' ? props.conf
         </nav>
       </div>
     </template>
+
+    <ChangeFlow v-if="restoring" :organization-id="organizationId" :asset-id="assetId" :hostname="hostname" :steps="[]" :restore-version="restoring" :can-cancel="true" :can-resolve="canResolve" @close="restoring = null; router.reload()" />
 
     <OperationConfirm v-if="unprotecting" title="Remover a proteção da versão" :subtitle="versionLabel(unprotecting)" confirm-label="Remover proteção" busy-label="Removendo…" danger :busy="protection.form.processing"
       :error="protectionError" @confirm="unprotect(unprotecting)" @close="unprotecting = null">

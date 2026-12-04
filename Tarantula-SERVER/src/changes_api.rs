@@ -54,12 +54,17 @@ use crate::{
 
 const DEFAULT_PAGE: i64 = 50;
 const MAX_PAGE: i64 = 100;
+const MAX_NOT_RESTORABLE: usize = 100;
 
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route(
             "/organizations/{organization_id}/changes/preview",
             post(post_preview).layer(DefaultBodyLimit::max(32_768)),
+        )
+        .route(
+            "/organizations/{organization_id}/assets/{asset_id}/versions/{version_id}/restore",
+            post(post_restore),
         )
         .route(
             "/organizations/{organization_id}/changes",
@@ -632,6 +637,7 @@ async fn post_preview(
         &identity.id,
         &input.asset_id,
         &input.steps,
+        "manual",
         state.change_writable,
     )
     .await
@@ -704,6 +710,160 @@ async fn post_preview_existing(
     )
     .await?;
     let body = preview_json(&asset_id, &steps, &computed, saved.as_ref());
+    finish(transaction, &identity, &token_hash).await?;
+    Ok(Json(body))
+}
+
+/// `POST assets/{a}/versions/{v}/restore` (A2, DEC-019): the preview of a change that takes the asset from its current
+/// version to `v`. Same capability and grant as any preview (`change.apply` covering the asset; every role). The steps
+/// are DERIVED by the SERVER from the two sanitized texts and limited to what the model of the asset writes
+/// (`config_restore`); what the difference holds beyond that is listed in `restore.not_restorable` and never sent. A
+/// confirmable preview is saved with the type of action `restore` (its ceiling of validity) and goes on through
+/// `POST changes` and the confirmation, like any other. Nothing is written but the saved preview and the audit.
+async fn post_restore(
+    State(state): State<AppState>,
+    ids: Result<Path<(String, String, String)>, PathRejection>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, Problem> {
+    let identity = authenticate(&state.database, &headers).await?;
+    let (organization_id, asset_id, version_id) = path_param(ids)?;
+    let token_hash = bearer_hash(&headers)?;
+    let (mut transaction, _) = begin(
+        &state,
+        &identity,
+        &token_hash,
+        &organization_id,
+        Capability::ChangeApply,
+    )
+    .await?;
+    asset_access(
+        &state,
+        &mut transaction,
+        &identity,
+        &organization_id,
+        &asset_id,
+        Capability::ChangeApply,
+    )
+    .await?;
+    let target_id = crate::config_versions::parse_id(&version_id)?;
+    // The target is a version of THIS asset of THIS organization; the current one is the projection of the asset.
+    let target: Vec<u8> = sqlx::query_scalar(
+        "SELECT sanitized_artifact_id FROM tarantula.config_versions WHERE organization_id=$1 AND asset_id=$2 AND id=$3",
+    )
+    .bind(&organization_id)
+    .bind(&asset_id)
+    .bind(&target_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(database)?
+    .ok_or_else(Problem::not_found)?;
+    let current: Option<(Vec<u8>, Vec<u8>, Vec<u8>)> = sqlx::query_as(
+        "SELECT v.id,v.device_model_sha256,v.sanitized_artifact_id FROM tarantula.asset_configuration_state s JOIN tarantula.config_versions v ON v.organization_id=s.organization_id AND v.id=s.current_version_id WHERE s.organization_id=$1 AND s.asset_id=$2",
+    )
+    .bind(&organization_id)
+    .bind(&asset_id)
+    .fetch_optional(&mut *transaction)
+    .await
+    .map_err(database)?;
+    let mut plan = crate::config_restore::Plan::default();
+    let blocked = match current {
+        None => Some("no_base_version"),
+        Some((id, ..)) if id == target_id => Some("already_current"),
+        Some((_, model, current)) => {
+            let model: Option<[u8; 32]> = model.as_slice().try_into().ok();
+            let published = match model {
+                Some(model) => changes::load_model(&mut transaction, &model)
+                    .await
+                    .map_err(problem)?,
+                None => None,
+            };
+            match published {
+                None => Some("model_invalid"),
+                Some(published) => {
+                    // The slot first (M1): a busy SERVER answers before it reads two artifacts, and the reads are bounded by the
+                    // ceiling of the diff itself.
+                    let permit = crate::diff_api::SLOTS.try_acquire().map_err(|_| {
+                        Problem::new(
+                            StatusCode::TOO_MANY_REQUESTS,
+                            "Too many comparisons",
+                            "Other comparisons are running; try again shortly.",
+                            "diff_busy",
+                        )
+                    })?;
+                    let current = crate::config_versions::sanitized_text(
+                        &state,
+                        &mut transaction,
+                        &identity,
+                        &organization_id,
+                        &current,
+                        crate::diff::MAX_SIDE_BYTES as u64,
+                    )
+                    .await?;
+                    let target = crate::config_versions::sanitized_text(
+                        &state,
+                        &mut transaction,
+                        &identity,
+                        &organization_id,
+                        &target,
+                        crate::diff::MAX_SIDE_BYTES as u64,
+                    )
+                    .await?;
+                    // CPU for up to the budget of the diff: off the async executor, the slot held until the task ends.
+                    plan = tokio::task::spawn_blocking(move || {
+                        let _permit = permit;
+                        crate::config_restore::plan(&published.model, &current, &target)
+                    })
+                    .await
+                    .map_err(|_| Problem::unavailable())?
+                    .map_err(crate::diff_api::problem)?;
+                    match plan.steps.len() {
+                        0 => Some("nothing_restorable"),
+                        1..=20 => None,
+                        // A restore that sent only the first 20 would be a silent partial one: it does not exist.
+                        _ => Some("too_many_steps"),
+                    }
+                }
+            }
+        }
+    };
+    // The names come from a configuration the equipment held: the same scan the preview of typed steps passes (L1).
+    for step in &plan.steps {
+        for (name, value) in &step.params {
+            no_secret("params", &format!("{name} {value}"))?;
+        }
+    }
+    let (computed, saved) = match blocked {
+        Some(code) => (Computed::blocked(code), None),
+        None => changes::preview(
+            &mut transaction,
+            &organization_id,
+            &identity.id,
+            &asset_id,
+            &plan.steps,
+            "restore",
+            state.change_writable,
+        )
+        .await
+        .map_err(problem)?,
+    };
+    record_member_audit(
+        &mut transaction,
+        &identity,
+        &organization_id,
+        "config.restore_requested",
+        json!({"asset_id": asset_id, "version_id": version_id, "steps": plan.steps.len(), "blocked": computed.blocked.len()}),
+    )
+    .await?;
+    let mut body = preview_json(&asset_id, &plan.steps, &computed, saved.as_ref());
+    // The list is bounded (L3); the total says when it was cut, so a long difference is never shown as a short one.
+    let total = plan.not_restorable.len();
+    plan.not_restorable.truncate(MAX_NOT_RESTORABLE);
+    body["restore"] = json!({
+        "version_id": version_id,
+        "predicted": plan.predicted,
+        "not_restorable": plan.not_restorable,
+        "not_restorable_total": total,
+    });
     finish(transaction, &identity, &token_hash).await?;
     Ok(Json(body))
 }

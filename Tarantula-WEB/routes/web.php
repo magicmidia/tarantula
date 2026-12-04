@@ -223,6 +223,7 @@ Route::middleware([RequireServerSession::class, EnforcePasswordChange::class])->
         Route::post('/policies/{policyId}/import-reference', [ComplianceApiController::class, 'importReference'])->name('compliance.api.import-reference');
         Route::post('/policies/{policyId}/from-diff', [ComplianceApiController::class, 'fromDiff'])->name('compliance.api.from-diff');
         Route::post('/changes/preview', [ComplianceApiController::class, 'previewChange'])->name('compliance.api.changes.preview');
+        Route::post('/assets/{assetId}/versions/{versionId}/restore', [ComplianceApiController::class, 'restoreVersion'])->name('compliance.api.versions.restore');
         Route::post('/changes', [ComplianceApiController::class, 'createChange'])->name('compliance.api.changes.create');
         Route::get('/changes/{changeId}', [ComplianceApiController::class, 'change'])->name('compliance.api.changes.show');
         Route::post('/changes/{changeId}/preview', [ComplianceApiController::class, 'previewExisting'])->name('compliance.api.changes.preview-existing');

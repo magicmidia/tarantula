@@ -6,7 +6,7 @@ import StatusPill from '../StatusPill.vue';
 import ChangeTracker from './ChangeTracker.vue';
 import { formatUnix } from '../../lib/activity';
 import { problemText, type Failure } from '../../lib/compliance';
-import { blockedText, confirmIssues, confirmable } from '../../lib/changePreview';
+import { blockedText, confirmIssues, confirmable, notRestorableText, type NotRestorable } from '../../lib/changePreview';
 import { callJson, mutate } from '../../lib/json';
 import { reauthBody, reauthLabel, useFactorOn } from '../../lib/reauth';
 
@@ -16,9 +16,10 @@ import { reauthBody, reauthLabel, useFactorOn } from '../../lib/reauth';
 type Preview = {
   asset_id: string; steps: Record<string, unknown>[]; preconditions: Record<string, unknown>[]; transport: string | null; max_duration_ms: number | null; blocked: string[];
   preview: { id: string; digest: string; expires_at_unix_seconds: number } | null;
+  restore?: { version_id: string; predicted: { vlan: string; from: string | null; to: string }[]; not_restorable: NotRestorable[]; not_restorable_total: number };
 };
 type Step = { action: string; params?: Record<string, string>; rule_id?: string; policy_id?: string };
-const props = defineProps<{ organizationId: string; assetId: string; hostname: string; steps: Step[]; omitted?: number; canCancel: boolean; canResolve: boolean; totpKnownRequired?: boolean | null }>();
+const props = defineProps<{ organizationId: string; assetId: string; hostname: string; steps: Step[]; restoreVersion?: string; omitted?: number; canCancel: boolean; canResolve: boolean; totpKnownRequired?: boolean | null }>();
 const emit = defineEmits<{ close: [] }>();
 
 const id = useId();
@@ -30,7 +31,10 @@ const changeId = ref<string | null>(null);
 
 async function load() {
   phase.value = 'loading'; failure.value = null; preview.value = null;
-  const reply = await callJson<Preview>('POST', `${base.value}/changes/preview`, { asset_id: props.assetId, steps: props.steps });
+  // Restauração (DEC-019): o SERVER deriva os passos da diferença entre a versão atual e a alvo; daqui em diante é a mesma prévia -> confirmação.
+  const reply = props.restoreVersion
+    ? await callJson<Preview>('POST', `${base.value}/assets/${encodeURIComponent(props.assetId)}/versions/${encodeURIComponent(props.restoreVersion)}/restore`, {})
+    : await callJson<Preview>('POST', `${base.value}/changes/preview`, { asset_id: props.assetId, steps: props.steps });
   if (reply.ok) preview.value = reply.data; else failure.value = reply;
   phase.value = 'preview';
 }
@@ -76,7 +80,7 @@ const met = (item: Record<string, unknown>): boolean | null => (typeof item.met 
 </script>
 
 <template>
-  <ModalDialog :title="phase === 'tracking' ? 'Acompanhar mudança' : 'Corrigir: prévia da mudança'" :subtitle="hostname" @close="emit('close')">
+  <ModalDialog :title="phase === 'tracking' ? 'Acompanhar mudança' : restoreVersion ? 'Restaurar versão: prévia da mudança' : 'Corrigir: prévia da mudança'" :subtitle="hostname" @close="emit('close')">
     <div v-if="phase === 'loading'" class="dlg-body"><p class="wide" role="status">Calculando a prévia no SERVER…</p></div>
 
     <div v-else-if="phase === 'tracking' && changeId" class="dlg-body cmp-flow-body">
@@ -88,11 +92,22 @@ const met = (item: Record<string, unknown>): boolean | null => (typeof item.met 
       <div class="dlg-body cmp-flow-body">
         <p v-if="failure" class="notice wide" data-tone="err" role="alert">{{ problemText(failure) }} Nada foi solicitado.</p>
         <template v-else-if="preview">
-          <p class="notice wide" data-tone="warn">Esta é uma <strong>prévia</strong>: nada foi enviado ao equipamento. Em produção nenhuma ação é gravável hoje (o SERVER falha fechado), então a prévia costuma voltar bloqueada.</p>
+          <p class="notice wide" data-tone="warn">Esta é uma <strong>prévia</strong>: nada foi enviado ao equipamento. Só os comandos listados abaixo, renderizados pelo modelo, seriam enviados.</p>
           <p v-if="omitted" class="notice wide" data-tone="warn">Só os primeiros 20 passos entram numa mudança; {{ omitted }} correção{{ omitted === 1 ? '' : 'ões' }} ficou de fora. Corrija o restante depois.</p>
           <div v-if="preview.blocked.length" class="wide" role="alert">
             <h3 class="cmp-sub">Bloqueada: não pode ser solicitada</h3>
             <ul class="cmp-blocked"><li v-for="code in preview.blocked" :key="code"><span class="mono strong">{{ code }}</span><span>{{ blockedText(code) }}</span></li></ul>
+          </div>
+          <div v-if="preview.restore" class="wide">
+            <h3 class="cmp-sub">O que seria restaurado <StatusPill tone="neutral" label="previsto" /></h3>
+            <ul v-if="preview.restore.predicted.length" class="cmp-pre"><li v-for="item in preview.restore.predicted" :key="item.vlan"><span class="mono">VLAN {{ item.vlan }}: {{ item.from ?? '(não existe)' }} → {{ item.to }}</span></li></ul>
+            <p v-else class="field-hint">Nada que o modelo do equipamento saiba escrever.</p>
+            <template v-if="preview.restore.not_restorable.length">
+              <h3 class="cmp-sub">Não restaurável por este modelo <StatusPill tone="warn" label="não será enviado" /></h3>
+              <ul class="cmp-blocked"><li v-for="(item, index) in preview.restore.not_restorable" :key="index"><span>{{ notRestorableText(item) }}</span></li></ul>
+              <p v-if="preview.restore.not_restorable_total > preview.restore.not_restorable.length" class="field-hint">Mostrando {{ preview.restore.not_restorable.length }} de {{ preview.restore.not_restorable_total }} itens.</p>
+              <p class="field-hint">Ao fim, a configuração do equipamento pode continuar diferente da versão escolhida nestes pontos: confira depois da verificação.</p>
+            </template>
           </div>
           <div class="wide">
             <h3 class="cmp-sub">Comandos que seriam executados <StatusPill tone="neutral" label="previsto" /></h3>

@@ -4169,6 +4169,43 @@ paths:
         '403': { $ref: '#/components/responses/Problem' }
         '404': { $ref: '#/components/responses/Problem' }
         '503': { $ref: '#/components/responses/Problem' }
+  /organizations/{organizationId}/assets/{assetId}/versions/{versionId}/restore:
+    parameters:
+      - { name: organizationId, in: path, required: true, schema: { type: string } }
+      - { name: assetId, in: path, required: true, schema: { type: string } }
+      - { name: versionId, in: path, required: true, schema: { type: string, pattern: '^[0-9a-f]{32}$' } }
+    post:
+      operationId: restoreConfigVersion
+      x-service-access: role
+      summary: The preview of a change that restores a configuration version (A2, DEC-019)
+      description: >-
+        `change.apply` with a grant that covers the asset (every role, the administrators included: DEC-126 #4). The
+        SERVER derives the steps from the difference between the current version and `versionId` (their sanitized texts)
+        and LIMITS them to the actions the published model of the asset writes (today `set_vlan`: a VLAN the target has
+        and the current version lacks or names differently). What the difference holds beyond that is listed in
+        `restore.not_restorable` (`vlan_removal`, `vlan_without_name`, `vlan_not_expressible`, `vlan_sanitized`, `other_lines` with the
+        counts of lines) and is NEVER sent; `restore.predicted` says what each step changes. Nothing is invented: the
+        commands are the ones the model renders. `blocked` adds `already_current`, `nothing_restorable` and
+        `too_many_steps` (more than 20 steps: no partial restore) to the codes of `previewChange`. A confirmable preview
+        is saved for 10 minutes with the type of action `restore` and goes on through `createChange` and
+        `confirmChange` like any other (the validity of its authorization takes the ceiling of `restore`). A version of
+        another asset or organization is `404`. Audit `config.restore_requested` (ids and counts).
+      security: [{ bearerAuth: [] }]
+      x-idempotent-by-nature: the preview changes nothing a person acts on; a repetition computes the same digest over the same state
+      responses:
+        '200':
+          description: The preview, with what is and is not restorable.
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ChangeRestorePreview' }
+        '400': { $ref: '#/components/responses/Problem' }
+        '401': { $ref: '#/components/responses/Problem' }
+        '403': { $ref: '#/components/responses/Problem' }
+        '404': { $ref: '#/components/responses/Problem' }
+        '413': { $ref: '#/components/responses/Problem' }
+        '422': { $ref: '#/components/responses/Problem' }
+        '429': { $ref: '#/components/responses/Problem' }
+        '503': { $ref: '#/components/responses/Problem' }
   /organizations/{organizationId}/credential-policy:
     parameters:
       - { name: organizationId, in: path, required: true, schema: { type: string } }
@@ -12438,6 +12475,26 @@ components:
             id: { type: string }
             digest: { type: string, pattern: '^[0-9a-f]{64}$' }
             expires_at_unix_seconds: { type: integer }
+    ChangeRestorePreview:
+      allOf:
+        - { $ref: '#/components/schemas/ChangePreview' }
+        - type: object
+          required: [restore]
+          properties:
+            restore:
+              type: object
+              required: [version_id, predicted, not_restorable, not_restorable_total]
+              properties:
+                version_id: { type: string }
+                not_restorable_total: { type: integer, description: 'How many items the difference holds that no step expresses; `not_restorable` lists at most 100 of them.' }
+                predicted:
+                  type: array
+                  description: What each step changes, `{vlan, from, to}` (`from` is null for a VLAN the asset lacks).
+                  items: { type: object }
+                not_restorable:
+                  type: array
+                  description: What the difference holds and no step expresses; never sent.
+                  items: { type: object }
     ChangeCreateInput:
       type: object
       required: [preview_id, digest, reason]

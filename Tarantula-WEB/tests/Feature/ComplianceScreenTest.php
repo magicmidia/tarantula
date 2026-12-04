@@ -413,6 +413,28 @@ class ComplianceScreenTest extends TestCase
             'preview' => ['id' => 'prev-1', 'digest' => str_repeat('d', 64), 'expires_at_unix_seconds' => 1_777_000_600]];
     }
 
+    public function test_restoring_a_version_relays_to_the_server_and_a_blocked_restore_can_never_be_confirmed(): void
+    {
+        $version = str_repeat('a', 32);
+        $restore = ['version_id' => $version, 'predicted' => [['vlan' => '10', 'from' => 'velho', 'to' => 'voz']], 'not_restorable' => [['kind' => 'vlan_removal', 'vlan' => '30']], 'not_restorable_total' => 1];
+        $this->fake(['*/organizations/org-1/assets/a1/versions/'.$version.'/restore' => Http::response($this->preview(['restore' => $restore]))]);
+        $ok = $this->api('POST', '/assets/a1/versions/'.$version.'/restore')->assertOk()->json('data');
+        $this->assertSame('prev-1', $ok['preview']['id']);
+        $this->assertSame($restore, $ok['restore']);
+        $this->assertNotNull($this->sent('POST', '/assets/a1/versions/'.$version.'/restore'));
+
+        // Bloqueada (nada a restaurar): sem `preview`, mesmo que o SERVER mandasse uma referência.
+        $this->fake(['*/organizations/org-1/assets/a1/versions/'.$version.'/restore' => Http::response($this->preview(['restore' => $restore, 'blocked' => ['nothing_restorable']]))]);
+        $blocked = $this->api('POST', '/assets/a1/versions/'.$version.'/restore')->assertOk()->json('data');
+        $this->assertSame(['nothing_restorable'], $blocked['blocked']);
+        $this->assertNull($blocked['preview']);
+
+        // Sem a seção `restore` a forma é inesperada; um id de versão que não é o do SERVER nem chega a ele.
+        $this->fake(['*/organizations/org-1/assets/a1/versions/'.$version.'/restore' => Http::response($this->preview())]);
+        $this->api('POST', '/assets/a1/versions/'.$version.'/restore')->assertJson(['ok' => false, 'state' => 'unavailable']);
+        $this->api('POST', '/assets/a1/versions/not-a-version/restore')->assertNotFound();
+    }
+
     public function test_a_blocked_preview_is_explained_and_can_never_be_confirmed_even_if_the_server_sent_a_ref(): void
     {
         $this->fake(['*/organizations/org-1/changes/preview' => Http::response($this->preview(['blocked' => ['action_not_writable']]))]);

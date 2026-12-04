@@ -2,7 +2,7 @@
 
 Código: `Tarantula-AGENT/src/collector/snmp/{mod,ber,pdu,usm,client,walk}.rs`. Testes: unitários (`ber`, `usm`) e `Tarantula-AGENT/tests/collector_snmp.rs` (cliente × agente simulado em `tests/collector_snmp_support/`), `collector_snmp_fuzz.rs` (BER hostil, semente fixa) e `collector_snmp_real.rs` (contra um `snmpd` real; ver "Evidência").
 
-**Estado em uma linha:** cliente de LEITURA (GET, GETNEXT, GETBULK, walk) com BER e USM implementados à mão (DEC-127: nenhuma crate SNMP), testado contra um agente simulado em Rust, vetores de RFC/NIST e (quando executado) um Net-SNMP real. **Ainda não ligado ao motor de coleta** (interface proposta abaixo) e **não homologado contra equipamentos**: só simulador/`snmpd` de laboratório.
+**Estado em uma linha:** cliente de LEITURA (GET, GETNEXT, GETBULK, walk) com BER e USM implementados à mão (DEC-127: nenhuma crate SNMP), testado contra um agente simulado em Rust, vetores de RFC/NIST e (quando executado) um Net-SNMP real. **Ligado só à coleta de vizinhos** (`neighbors::collect`, v2c e v3 authPriv; engine ID SNMPv3 fixado por ativo: [B7-snmp-engine-id.md](../arquitetura/ond03/B7-snmp-engine-id.md)); **ainda não ligado ao motor de coleta de configuração** (interface proposta abaixo) e **não homologado contra equipamentos**: só simulador/`snmpd` de laboratório.
 
 ## 1. Decidido (semântica congelada aqui)
 

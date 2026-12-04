@@ -961,6 +961,10 @@
       "cli": "collections resolve",
       "tui": "devices.collections:confirm"
     },
+    "restoreConfigVersion": {
+      "cli": "assets versions restore",
+      "tui": "devices.versions:view"
+    },
     "restoreDiscoveryCandidate": {
       "cli": "discovery candidates restore",
       "tui": "tools.candidates:confirm"

@@ -62,7 +62,7 @@ const state = computed(() => props.compliance.state as State);
       </ul>
       <div v-if="compliance.nextCursor" class="panel-foot"><button class="ui-btn ui-btn-outline" type="button" @click="router.get(url, { tab: 'conformidade', cursor: compliance.nextCursor, ...(compliance.policy ? { policy: compliance.policy } : {}) }, { preserveScroll: true })">Próxima página</button></div>
       <p v-if="canApply && fixAll.omitted" class="field-hint">Só os primeiros {{ MAX_STEPS }} passos entram numa mudança; {{ fixAll.omitted }} ficaram de fora.</p>
-      <p v-if="canApply && fixAll.steps.length" class="field-hint">“Corrigir tudo” cobre as violações corrigíveis <em>desta página</em>. Em produção nenhuma ação é gravável hoje: a prévia costuma voltar bloqueada e nada é escrito.</p>
+      <p v-if="canApply && fixAll.steps.length" class="field-hint">“Corrigir tudo” cobre as violações corrigíveis <em>desta página</em>. Se o modelo do equipamento não declara ação gravável, a prévia volta bloqueada e nada é escrito.</p>
     </template>
 
     <ChangeFlow v-if="flow" :organization-id="organizationId" :asset-id="assetId" :hostname="hostname" :steps="flow.steps" :omitted="flow.omitted" :can-cancel="true" :can-resolve="compliance.access.manage" @close="flow = null; router.reload()" />

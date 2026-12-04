@@ -1481,6 +1481,18 @@ pub static UNPROTECT_CONFIG_VERSION: Operation = Operation {
     service_access: "role",
 };
 
+pub static RESTORE_CONFIG_VERSION: Operation = Operation {
+    id: "restoreConfigVersion",
+    method: "POST",
+    path: "/organizations/{organizationId}/assets/{assetId}/versions/{versionId}/restore",
+    idempotency_key: false,
+    if_match: false,
+    idempotent_by_nature: true,
+    read_only: false,
+    authenticated: true,
+    service_access: "role",
+};
+
 pub static GET_CREDENTIAL_DELIVERY_POLICY: Operation = Operation {
     id: "getCredentialDeliveryPolicy",
     method: "GET",
@@ -3610,6 +3622,7 @@ pub static OPERATIONS: &[&Operation] = &[
     &RUN_RETENTION,
     &PROTECT_CONFIG_VERSION,
     &UNPROTECT_CONFIG_VERSION,
+    &RESTORE_CONFIG_VERSION,
     &GET_CREDENTIAL_DELIVERY_POLICY,
     &PUT_CREDENTIAL_DELIVERY_POLICY,
     &GET_ASSET_TRANSPORT_POLICY,

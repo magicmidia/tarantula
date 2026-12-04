@@ -223,6 +223,24 @@ final class ComplianceShapes
         return $c;
     }
 
+    /**
+     * A prévia de uma restauração: a prévia comum e o que a restauração contém (o que cada passo muda e o que o modelo não expressa, que nunca é enviado).
+     *
+     * @return array<string,mixed>|null
+     */
+    public static function restorePreview(mixed $row): ?array
+    {
+        $p = self::preview($row);
+        $r = is_array($row) ? self::pick($row['restore'] ?? null, ['version_id' => 's', 'predicted' => 'a', 'not_restorable' => 'a', 'not_restorable_total' => 'i']) : null;
+        if ($p === null || $r === null) {
+            return null;
+        }
+        $r['predicted'] = array_slice($r['predicted'], 0, 20);
+        $r['not_restorable'] = array_slice($r['not_restorable'], 0, 100);
+
+        return $p + ['restore' => $r];
+    }
+
     /** @return array<string,mixed>|null */
     public static function preview(mixed $row): ?array
     {
