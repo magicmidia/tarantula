@@ -402,6 +402,9 @@ enum Endpoint {
     ListHostKeys,
     RegisterHostKey,
     DecideHostKey,
+    /// B7: the pinned SNMPv3 engine ID. Administrators only, for reading too (the decision of a device's identity).
+    GetSnmpEngine,
+    DecideSnmpEngine,
     /// 03-T6: the Telnet switches. Every member reads; only administrators write.
     GetOrgTransportPolicy,
     PutOrgTransportPolicy,
@@ -624,6 +627,8 @@ const ENDPOINTS: &[Endpoint] = &[
     Endpoint::ListHostKeys,
     Endpoint::RegisterHostKey,
     Endpoint::DecideHostKey,
+    Endpoint::GetSnmpEngine,
+    Endpoint::DecideSnmpEngine,
     Endpoint::ListCredentials,
     Endpoint::GetCredential,
     Endpoint::CreateCredential,
@@ -808,8 +813,10 @@ impl Endpoint {
             | Self::ReplaceCredentialSecret
             | Self::DeleteCredential
             | Self::LinkAssetCredential => Capability::CredentialManage,
-            Self::ListHostKeys => Capability::HostKeyRead,
-            Self::RegisterHostKey | Self::DecideHostKey => Capability::HostKeyManage,
+            Self::ListHostKeys | Self::GetSnmpEngine => Capability::HostKeyRead,
+            Self::RegisterHostKey | Self::DecideHostKey | Self::DecideSnmpEngine => {
+                Capability::HostKeyManage
+            }
             Self::CreateSite | Self::PatchSite | Self::DeleteSite => Capability::SiteManage,
             Self::GetTopologyGraph => Capability::TopologyRead,
             Self::CreateTopologyLink | Self::GetTopologySettings => Capability::TopologyLinkManage,
@@ -2000,6 +2007,26 @@ async fn call_for(
                 uri: format!("{base}/assets/{asset}/host-keys/{id}"),
                 headers: vec![idem("Idempotency-Key"), ("If-Match", "\"1\"".to_owned())],
                 body: json!({"state": "approved"}),
+            }
+        }
+        Endpoint::GetSnmpEngine => {
+            let asset = env.asset(org, "active", &[]).await;
+            env.snmp_engine(org, &asset, false).await;
+            Call {
+                method: "GET",
+                uri: format!("{base}/assets/{asset}/snmp-engine"),
+                headers: vec![],
+                body: Value::Null,
+            }
+        }
+        Endpoint::DecideSnmpEngine => {
+            let asset = env.asset(org, "active", &[]).await;
+            env.snmp_engine(org, &asset, true).await;
+            Call {
+                method: "PATCH",
+                uri: format!("{base}/assets/{asset}/snmp-engine"),
+                headers: vec![("If-Match", "\"1\"".to_owned())],
+                body: json!({"action": "accept"}),
             }
         }
         Endpoint::ListAlerts => Call {

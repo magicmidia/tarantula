@@ -507,6 +507,44 @@ async fn unauthenticated_report_with_another_engine_id_cannot_replace_the_pinned
     assert_eq!(agent.knobs.requests.load(SeqCst), 1);
 }
 
+// B7: o engine ID FIXADO para o ativo. A descoberta nao e autenticada: um engine diferente do fixado falha fechado ANTES de
+// qualquer mensagem autenticada (a credencial nao e usada contra o impostor).
+#[tokio::test]
+async fn a_pinned_engine_id_is_accepted_and_a_different_one_is_refused_before_authenticating() {
+    let agent = v3_agent(SecurityLevel::AuthPriv, AuthProto::Sha1).await;
+    let mut other = v3_client(
+        &agent,
+        creds(SecurityLevel::AuthPriv, AuthProto::Sha1),
+        fast(),
+    )
+    .await;
+    other.expect_engine_id(Some(vec![0xAA; 8]));
+    assert_eq!(
+        sys_name(&mut other).await.unwrap_err(),
+        SnmpError::EngineIdChanged
+    );
+    assert_eq!(
+        other.confirmed_engine_id(),
+        None,
+        "nenhum engine confirmado"
+    );
+    assert_eq!(
+        agent.knobs.requests.load(SeqCst),
+        1,
+        "so a descoberta (sem MAC) chegou ao equipamento; nenhum pedido autenticado"
+    );
+    // controle positivo: o MESMO cenario com o engine certo fixado passa e o engine e confirmado (MAC valido).
+    let mut same = v3_client(
+        &agent,
+        creds(SecurityLevel::AuthPriv, AuthProto::Sha1),
+        fast(),
+    )
+    .await;
+    same.expect_engine_id(Some(ENGINE_ID.to_vec()));
+    assert_eq!(sys_name(&mut same).await.unwrap(), name_value());
+    assert_eq!(same.confirmed_engine_id(), Some(&ENGINE_ID[..]));
+}
+
 #[tokio::test]
 async fn resync_is_bounded_when_the_agent_never_accepts_our_time() {
     let (agent, mut client) = synced_v3().await;

@@ -272,6 +272,23 @@ impl OperationPackages {
                 asset.management_address.clone_from(address);
             }
         }
+        // B7: the SNMPv3 engine ID pinned for each assigned asset (the AGENT refuses any other). Part of the content: a
+        // changed pin is a new package.
+        let pins: Vec<(String, Vec<u8>)> = sqlx::query_as(
+            "SELECT asset_id,engine_id FROM tarantula.snmp_engine_package_pins($1,$2,$3,$4)",
+        )
+        .bind(agent.as_slice())
+        .bind(session_epoch)
+        .bind(organization_id)
+        .bind(&asset_ids)
+        .fetch_all(&mut *transaction)
+        .await
+        .map_err(unavailable)?;
+        for asset in &mut snapshot.assets {
+            if let Some((_, engine)) = pins.iter().find(|(id, _)| *id == asset.asset_id) {
+                asset.snmp_engine_id.clone_from(engine);
+            }
+        }
         // 05-T8: the READ-ONLY credentials of the terminal of the assets this AGENT serves, only for an AGENT that
         // negotiated the terminal (`LIMIT 10001` in the routine: one over the item ceiling, so the excess is SEEN; what
         // does not fit is left out of the package by `into_body`, visible and audited, never the package itself).
@@ -640,6 +657,9 @@ struct SnapshotAsset {
     /// 05-T4: filled by `port_check_asset_addresses`, not by the snapshot document.
     #[serde(default)]
     management_address: String,
+    /// B7: the SNMPv3 engine ID pinned for the asset (filled by `snmp_engine_package_pins`, empty: none yet).
+    #[serde(skip)]
+    snmp_engine_id: Vec<u8>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -799,6 +819,7 @@ impl Snapshot {
                     site_id: asset.site_id,
                     telnet_asset_enabled: asset.telnet_asset_enabled,
                     management_address: asset.management_address,
+                    snmp_engine_id: asset.snmp_engine_id,
                 })
                 .collect(),
             status_schedules: self
@@ -999,6 +1020,7 @@ mod tests {
             assets: vec![SnapshotAsset {
                 asset_id: "asset-1".into(),
                 management_address: String::new(),
+                snmp_engine_id: Vec::new(),
                 site_id: String::new(),
                 telnet_asset_enabled: false,
             }],
@@ -1042,6 +1064,7 @@ mod tests {
             .map(|index| SnapshotAsset {
                 asset_id: format!("a{index}"),
                 management_address: String::new(),
+                snmp_engine_id: Vec::new(),
                 site_id: String::new(),
                 telnet_asset_enabled: false,
             })
@@ -1062,6 +1085,7 @@ mod tests {
                 .map(|_| SnapshotAsset {
                     asset_id: id.to_owned(),
                     management_address: String::new(),
+                    snmp_engine_id: Vec::new(),
                     site_id: id.to_owned(),
                     telnet_asset_enabled: true,
                 })

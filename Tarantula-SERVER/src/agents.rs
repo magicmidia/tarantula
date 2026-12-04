@@ -1129,6 +1129,7 @@ impl SessionContext {
         use tarantula_contracts::host_key_report::{MAX_OBSERVATIONS, MIN_PROTOCOL_MINOR};
         if self.negotiated_minor < MIN_PROTOCOL_MINOR
             || report.observations.len() > MAX_OBSERVATIONS
+            || report.snmp_engines.len() > tarantula_contracts::snmp_engine::MAX_OBSERVATIONS
         {
             return Step::Reply(Err(Status::invalid_argument(
                 "this host key report is not served by this session",
@@ -1142,23 +1143,44 @@ impl SessionContext {
                 "invalid organization in the host key report",
             )));
         };
-        let outcome = if self.host_key_frames.fetch_add(1, Ordering::SeqCst) >= MAX_HOST_KEY_FRAMES
-        {
+        let session = AgentSession {
+            agent_id: &self.agent_id,
+            epoch,
+        };
+        let over = self.host_key_frames.fetch_add(1, Ordering::SeqCst) >= MAX_HOST_KEY_FRAMES;
+        // `stored` only when BOTH parts were written (the AGENT marks what it sent as delivered on it). A part that is empty
+        // is not sent to the database. B7: the SNMPv3 engines ride in the same frame.
+        let keys = if over {
             crate::host_keys::Report::Unavailable
+        } else if report.observations.is_empty() && !report.snmp_engines.is_empty() {
+            crate::host_keys::Report::Stored { refused: 0 }
         } else {
             crate::host_keys::ingest_report(
                 &self.database,
-                &AgentSession {
-                    agent_id: &self.agent_id,
-                    epoch,
-                },
+                &session,
                 organization,
                 &report.observations,
             )
             .await
         };
-        let (stored, refused) = match outcome {
-            crate::host_keys::Report::Stored { refused } => (true, refused),
+        let engines = if over {
+            crate::snmp_engines::Report::Unavailable
+        } else if report.snmp_engines.is_empty() {
+            crate::snmp_engines::Report::Stored { refused: 0 }
+        } else {
+            crate::snmp_engines::ingest_report(
+                &self.database,
+                &session,
+                organization,
+                &report.snmp_engines,
+            )
+            .await
+        };
+        let (stored, refused) = match (keys, engines) {
+            (
+                crate::host_keys::Report::Stored { refused: a },
+                crate::snmp_engines::Report::Stored { refused: b },
+            ) => (true, a.saturating_add(b)),
             _ => (false, 0),
         };
         Step::Reply(Ok(ServerFrame {

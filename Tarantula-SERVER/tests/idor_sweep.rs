@@ -709,6 +709,7 @@ idor.example.net
             json!({"algorithm": "ssh-ed25519", "fingerprint": format!("SHA256:{}", "A".repeat(43))})
         }
         ("PATCH", "/assets/{assetId}/host-keys/{hostKeyId}") => json!({"state": "approved"}),
+        ("PATCH", "/assets/{assetId}/snmp-engine") => json!({"action": "clear"}),
         ("PATCH", "/agents/{agentId}") => json!({"label": "idor"}),
         ("PUT", "/operator-grant-limits/{capability}") => json!({"max_seconds": 3600}),
         ("PUT", "/schedule-policy") => json!({"max_authorization_seconds": 86400}),

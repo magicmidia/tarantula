@@ -1013,6 +1013,30 @@ pub static DECIDE_ASSET_HOST_KEY: Operation = Operation {
     service_access: "role",
 };
 
+pub static GET_ASSET_SNMP_ENGINE: Operation = Operation {
+    id: "getAssetSnmpEngine",
+    method: "GET",
+    path: "/organizations/{organizationId}/assets/{assetId}/snmp-engine",
+    idempotency_key: false,
+    if_match: false,
+    idempotent_by_nature: false,
+    read_only: false,
+    authenticated: true,
+    service_access: "role",
+};
+
+pub static DECIDE_ASSET_SNMP_ENGINE: Operation = Operation {
+    id: "decideAssetSnmpEngine",
+    method: "PATCH",
+    path: "/organizations/{organizationId}/assets/{assetId}/snmp-engine",
+    idempotency_key: false,
+    if_match: true,
+    idempotent_by_nature: true,
+    read_only: false,
+    authenticated: true,
+    service_access: "role",
+};
+
 pub static GET_ASSET_REST_TRUST: Operation = Operation {
     id: "getAssetRestTrust",
     method: "GET",
@@ -3547,6 +3571,8 @@ pub static OPERATIONS: &[&Operation] = &[
     &LIST_ASSET_HOST_KEYS,
     &REGISTER_ASSET_HOST_KEY,
     &DECIDE_ASSET_HOST_KEY,
+    &GET_ASSET_SNMP_ENGINE,
+    &DECIDE_ASSET_SNMP_ENGINE,
     &GET_ASSET_REST_TRUST,
     &SET_ASSET_REST_TRUST,
     &REVOKE_ASSET_REST_TRUST,

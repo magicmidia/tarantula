@@ -21,6 +21,7 @@ pub mod artifact {
 
 pub mod renewal;
 pub mod schedule;
+pub mod snmp_engine;
 pub mod status_event;
 pub mod terminal;
 pub mod write_authorization;

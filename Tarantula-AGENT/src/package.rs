@@ -461,8 +461,11 @@ fn parse_sections(
     }
     let mut assets = HashSet::with_capacity(body.assets.len());
     for asset in &body.assets {
+        // B7: o engine ID fixado e vazio (ainda nao ha) ou tem 5..32 octetos; outra coisa recusa o pacote (falha fechada).
         if !valid_id(&asset.asset_id)
             || !(asset.site_id.is_empty() || valid_id(&asset.site_id))
+            || !(asset.snmp_engine_id.is_empty()
+                || tarantula_contracts::snmp_engine::is_valid(&asset.snmp_engine_id))
             || !assets.insert(asset.asset_id.as_str())
         {
             return Err(malformed());
@@ -665,6 +668,12 @@ pub async fn install(
         package.verified_at_unix,
     )
     .await?;
+
+    // B7: o que o SERVER ja confirmou do engine aprendido passa a ser decidido pelo pacote (que o traz, ou nao, se o
+    // administrador limpou o engine); o ainda nao relatado continua valendo localmente.
+    sqlx::query("DELETE FROM snmp_engines WHERE kind = 'learned' AND reported = 1")
+        .execute(&mut *transaction)
+        .await?;
 
     let mut schedules_applied = 0;
     let mut schedules_rejected = package.schedules_rejected;

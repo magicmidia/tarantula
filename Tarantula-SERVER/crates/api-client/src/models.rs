@@ -1611,6 +1611,36 @@ pub struct AssetHostKeyDecision {
     pub state: AssetHostKeyDecisionState,
 }
 
+/// OpenAPI `AssetSnmpEngine`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct AssetSnmpEngine {
+    pub asset_id: String,
+    #[serde(default)]
+    pub engine_id: Option<String>,
+    #[serde(default)]
+    pub pending_engine_id: Option<String>,
+    #[serde(default)]
+    pub learned_at_unix_seconds: Option<i64>,
+    #[serde(default)]
+    pub changed_at_unix_seconds: Option<i64>,
+    #[serde(default)]
+    pub revision: Option<i64>,
+}
+
+open_enum! {
+    /// OpenAPI `AssetSnmpEngineDecisionAction`; a value this client does not know is kept as `Other`.
+    AssetSnmpEngineDecisionAction {
+        Accept = "accept",
+        Clear = "clear",
+    }
+}
+
+/// OpenAPI `AssetSnmpEngineDecision`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct AssetSnmpEngineDecision {
+    pub action: AssetSnmpEngineDecisionAction,
+}
+
 open_enum! {
     /// OpenAPI `AssetRestTrustState`; a value this client does not know is kept as `Other`.
     AssetRestTrustState {

@@ -304,6 +304,7 @@ pub fn router(state: AppState) -> Router {
         .nest("/api/v1", crate::port_checks_api::routes())
         .nest("/api/v1", crate::evaluation_api::routes())
         .nest("/api/v1", crate::host_keys::routes())
+        .nest("/api/v1", crate::snmp_engines::routes())
         .nest("/api/v1", crate::rest_trust::routes())
         .nest("/api/v1", crate::instance::routes())
         .nest("/api/v1", crate::maintenance::routes())

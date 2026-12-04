@@ -177,6 +177,7 @@ LogBatch storage 3
 AgentFrame host_key_report 100
 ServerFrame host_key_report_ack 60
 OperationPackageBody organization_state 25
+AssetAssignment snmp_engine_id 5
 ";
 
 /// The messages and enums that did not exist before 05-T0, with every field: `Message field number`.
@@ -228,9 +229,12 @@ DiscoveryResult seq 4
 DiscoveryResult payload 5
 HostKeyReport organization_id 1
 HostKeyReport observations 2
+HostKeyReport snmp_engines 3
 HostKeyObservation asset_id 1
 HostKeyObservation algorithm 2
 HostKeyObservation fingerprint 3
+SnmpEngineObservation asset_id 1
+SnmpEngineObservation engine_id 2
 HostKeyReportAck organization_id 1
 HostKeyReportAck stored 2
 HostKeyReportAck refused 3
@@ -658,6 +662,7 @@ fn an_old_peer_keeps_the_old_fields_of_a_job_a_package_and_an_asset_that_carry_n
             site_id: "s".into(),
             telnet_asset_enabled: true,
             management_address: "192.0.2.7".into(),
+            snmp_engine_id: vec![0x80, 0, 0, 1, 2],
         }],
         credentials: vec![CredentialReference {
             asset_id: "a".into(),

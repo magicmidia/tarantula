@@ -58,6 +58,9 @@ pub enum SnmpError {
     WrongDigest,
     DecryptionError,
     NotInTimeWindow,
+    /// B7: o engine ID visto difere do FIXADO para o ativo (equipamento trocado ou impostor). Falha fechada, ANTES de
+    /// qualquer mensagem autenticada: a credencial nao e usada contra ele.
+    EngineIdChanged,
 }
 
 impl fmt::Display for SnmpError {
@@ -76,6 +79,7 @@ impl fmt::Display for SnmpError {
             Self::WrongDigest => f.write_str("usm_wrong_digest"),
             Self::DecryptionError => f.write_str("usm_decryption_error"),
             Self::NotInTimeWindow => f.write_str("usm_not_in_time_window"),
+            Self::EngineIdChanged => f.write_str("snmp_engine_id_changed"),
         }
     }
 }
@@ -182,6 +186,10 @@ pub struct SnmpClient {
     limits: Limits,
     rng: SystemRandom,
     v3: Option<V3State>,
+    /// B7: o engine ID fixado para o ativo (`None`: ainda nao ha; o primeiro autenticado sera aprendido pelo chamador).
+    expected_engine: Option<Vec<u8>>,
+    /// O engine que divergiu do fixado (para o chamador relatar a mudanca ao SERVER).
+    refused_engine: Option<Vec<u8>>,
 }
 
 enum Step<T> {
@@ -231,7 +239,29 @@ impl SnmpClient {
             limits,
             rng: SystemRandom::new(),
             v3: None,
+            expected_engine: None,
+            refused_engine: None,
         })
+    }
+
+    /// B7: fixa o engine ID esperado do ativo (v3). Um engine diferente em qualquer momento e `EngineIdChanged` e nenhuma
+    /// mensagem autenticada sai para ele. Chamar antes do primeiro pedido; so vale em v3.
+    pub fn expect_engine_id(&mut self, engine_id: Option<Vec<u8>>) {
+        self.expected_engine = engine_id;
+    }
+
+    /// B7: o engine ID so depois de uma resposta AUTENTICADA (a descoberta, RFC 3414 §4, nao e): e o que o chamador pode
+    /// aprender como primeiro contato (TOFU). `None` em v2c ou antes de uma resposta com MAC valido.
+    pub fn confirmed_engine_id(&self) -> Option<&[u8]> {
+        self.v3
+            .as_ref()
+            .filter(|state| state.pinned)
+            .map(|state| state.engine_id.as_slice())
+    }
+
+    /// B7: depois de `EngineIdChanged`, o engine ID que o equipamento apresentou (nao autenticado), para relatar a mudanca.
+    pub fn refused_engine_id(&self) -> Option<&[u8]> {
+        self.refused_engine.as_deref()
     }
 
     pub fn limits(&self) -> &Limits {
@@ -416,15 +446,23 @@ impl SnmpClient {
                     engine_id,
                     boots,
                     time,
-                } => self.adopt(engine_id, boots, time),
+                } => self.adopt(engine_id, boots, time)?,
             }
         }
         Err(SnmpError::NotInTimeWindow)
     }
 
-    fn adopt(&mut self, engine_id: Vec<u8>, boots: u32, time: u32) {
+    fn adopt(&mut self, engine_id: Vec<u8>, boots: u32, time: u32) -> Result<(), SnmpError> {
+        if self
+            .expected_engine
+            .as_deref()
+            .is_some_and(|expected| expected != engine_id)
+        {
+            self.refused_engine = Some(engine_id);
+            return Err(SnmpError::EngineIdChanged);
+        }
         let Profile::V3(credentials) = &self.profile else {
-            return;
+            return Ok(());
         };
         let (keys, pinned) = match self.v3.take() {
             Some(state) if state.engine_id == engine_id => (state.keys, state.pinned),
@@ -438,6 +476,7 @@ impl SnmpClient {
             keys,
             pinned,
         });
+        Ok(())
     }
     /// RFC 3414 §4: pedido sem autenticacao e sem engine ID; o agente responde com Report e o seu
     /// engine ID, `engineBoots` e `engineTime`. Esses valores NAO autenticados so servem de ponto
@@ -473,6 +512,14 @@ impl SnmpClient {
             }
         })
         .await?;
+        if self
+            .expected_engine
+            .as_deref()
+            .is_some_and(|expected| expected != found.0)
+        {
+            self.refused_engine = Some(found.0);
+            return Err(SnmpError::EngineIdChanged);
+        }
         let keys = credentials.localize(&found.0);
         self.v3 = Some(V3State {
             engine_id: found.0,

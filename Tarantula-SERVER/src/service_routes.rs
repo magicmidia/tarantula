@@ -259,6 +259,16 @@ pub const ROUTES: &[(&str, &str, Access)] = &[
         Access::Role(Some(Capability::HostKeyManage)),
     ),
     (
+        "GET",
+        "/organizations/{organizationId}/assets/{assetId}/snmp-engine",
+        Access::Role(Some(Capability::HostKeyRead)),
+    ),
+    (
+        "PATCH",
+        "/organizations/{organizationId}/assets/{assetId}/snmp-engine",
+        Access::Role(Some(Capability::HostKeyManage)),
+    ),
+    (
         "DELETE",
         "/organizations/{organizationId}/assets/{assetId}/rest-trust",
         Access::Role(Some(Capability::HostKeyManage)),

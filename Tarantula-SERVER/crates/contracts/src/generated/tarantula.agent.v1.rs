@@ -556,6 +556,10 @@ pub struct AssetAssignment {
     /// reach against it, never against a request. Filled by 05-T4.
     #[prost(string, tag = "4")]
     pub management_address: ::prost::alloc::string::String,
+    /// B7 (additive, no protocol bump). The SNMPv3 engine ID the SERVER PINNED for the asset (5..32 bytes; empty: none yet,
+    /// so the AGENT learns it at the first authenticated contact and reports it). The package signature covers it.
+    #[prost(bytes = "vec", tag = "5")]
+    pub snmp_engine_id: ::prost::alloc::vec::Vec<u8>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct HostKeyEntry {
@@ -1092,6 +1096,18 @@ pub struct HostKeyReport {
     pub organization_id: ::prost::alloc::vec::Vec<u8>,
     #[prost(message, repeated, tag = "2")]
     pub observations: ::prost::alloc::vec::Vec<HostKeyObservation>,
+    /// B7 (additive, same minor 1.6): SNMPv3 engine IDs seen at an authenticated contact (at most 128). A report may carry only these.
+    #[prost(message, repeated, tag = "3")]
+    pub snmp_engines: ::prost::alloc::vec::Vec<SnmpEngineObservation>,
+}
+/// The SERVER pins the FIRST engine ID reported for an asset and raises the alert `snmp_engine_id_changed` when a later one
+/// differs; it never replaces the pinned one by itself (an administrator accepts or clears it). Not trusted: 5..32 bytes.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct SnmpEngineObservation {
+    #[prost(string, tag = "1")]
+    pub asset_id: ::prost::alloc::string::String,
+    #[prost(bytes = "vec", tag = "2")]
+    pub engine_id: ::prost::alloc::vec::Vec<u8>,
 }
 #[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
 pub struct HostKeyObservation {

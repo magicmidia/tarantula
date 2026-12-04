@@ -252,6 +252,33 @@ impl Client {
         self.versioned(call).await
     }
 
+    /// The pinned SNMPv3 engine ID of an asset (B7).
+    pub async fn get_asset_snmp_engine(
+        &self,
+        organization_id: &str,
+        asset_id: &str,
+    ) -> Result<Versioned<AssetSnmpEngine>> {
+        let path = [organization_id, asset_id];
+        let call = Call::new(&operations::GET_ASSET_SNMP_ENGINE).path(&path);
+        self.versioned(call).await
+    }
+
+    /// Accept the reported SNMPv3 engine ID or clear the pin (B7).
+    pub async fn decide_asset_snmp_engine(
+        &self,
+        organization_id: &str,
+        asset_id: &str,
+        revision: &Revision,
+        body: &AssetSnmpEngineDecision,
+    ) -> Result<AssetSnmpEngine> {
+        let path = [organization_id, asset_id];
+        let call = Call::new(&operations::DECIDE_ASSET_SNMP_ENGINE)
+            .path(&path)
+            .if_match(revision)
+            .json(body)?;
+        self.json(call).await
+    }
+
     /// The TLS anchor of a REST asset (03-T13).
     pub async fn get_asset_rest_trust(
         &self,
