@@ -40,6 +40,7 @@ export const TYPES: Record<string, string> = {
   change_outside_window: 'Mudança fora da janela', git_export_failed: 'Exportação Git parada', retention_error: 'Erro na retenção', package_expiring: 'Pacote de operação perto de vencer',
   artifact_backend_unavailable: 'Armazenamento de artefatos indisponível', change_failed: 'Mudança falhou', change_uncertain: 'Mudança com resultado incerto',
   remediation_cycle_exhausted: 'Correção automática bloqueada', change_offline_unverified: 'Mudança offline sem verificação',
+  agent_disk_low: 'Disco do AGENT baixo', automation_skipped: 'Correção automática não executada', change_organization_suspended: 'Mudança parada: organização suspensa',
 };
 export const typeLabel = (code: string): string => TYPES[code] ?? code;
 

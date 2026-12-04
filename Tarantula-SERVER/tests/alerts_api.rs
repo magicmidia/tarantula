@@ -547,7 +547,7 @@ async fn the_settings_document_is_bounded_by_the_catalog_and_keeps_the_security_
         (Some(1), Some("\"1\""))
     );
     let settings = body["settings"].as_array().expect("settings");
-    assert_eq!(settings.len(), 19);
+    assert_eq!(settings.len(), 22);
     let find = |kind: &str| {
         settings
             .iter()
@@ -567,14 +567,18 @@ async fn the_settings_document_is_bounded_by_the_catalog_and_keeps_the_security_
     );
     assert_eq!(offline["availability"], "available");
     // A type the SERVER has no source for says so; it is never shown as ok.
-    let disk = find("agent_disk_full");
+    let clock = find("time_untrusted");
     assert_eq!(
         (
-            disk["availability"].as_str(),
-            disk["unavailable_reason"].as_str()
+            clock["availability"].as_str(),
+            clock["unavailable_reason"].as_str()
         ),
-        (Some("unavailable"), Some("agent_does_not_report_storage"))
+        (
+            Some("unavailable"),
+            Some("agent_does_not_report_time_trust")
+        )
     );
+    assert_eq!(find("agent_disk_full")["availability"], "available");
     assert_eq!(find("host_key_changed")["never_disabled"], true);
 
     // The readers of the settings are the administrators.

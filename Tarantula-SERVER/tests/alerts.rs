@@ -101,7 +101,7 @@ async fn the_catalog_knows_every_type_and_says_which_ones_have_no_source_yet() {
     .fetch_all(&w.env.db.migration)
     .await
     .expect("catalog");
-    assert_eq!(rows.len(), 19);
+    assert_eq!(rows.len(), 22);
     let starred: Vec<&str> = rows.iter().filter(|r| r.1).map(|r| r.0.as_str()).collect();
     assert_eq!(
         starred,
@@ -119,7 +119,6 @@ async fn the_catalog_knows_every_type_and_says_which_ones_have_no_source_yet() {
     assert_eq!(
         without_source,
         [
-            "agent_disk_full",
             "artifact_backend_unavailable",
             "change_offline_unverified",
             "change_outside_window",

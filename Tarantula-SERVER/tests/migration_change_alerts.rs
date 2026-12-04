@@ -43,12 +43,18 @@ async fn migration_0550_applies_to_a_database_that_already_has_the_later_ones_an
         .await
         .unwrap();
 
-    // Everything but 0550: the migrations of the release before this one (0560 and 0561 are applied).
+    // Everything but 0550 and what came after 0561: the release before this one (0560 and 0561 are applied). Later
+    // migrations redefine the catalog (0670), so they are the "later release" that `migrate` brings after 0550.
+    let later: Vec<i64> = MIGRATOR
+        .iter()
+        .map(|migration| migration.version)
+        .filter(|version| *version > 561)
+        .collect();
     let mut before = Migrator::DEFAULT;
     before.migrations = Cow::Owned(
         MIGRATOR
             .iter()
-            .filter(|migration| migration.version != 550)
+            .filter(|migration| migration.version != 550 && migration.version <= 561)
             .cloned()
             .collect(),
     );
@@ -74,7 +80,12 @@ async fn migration_0550_applies_to_a_database_that_already_has_the_later_ones_an
     let state = migration_state(&MIGRATOR, &owner_url)
         .await
         .expect("the state");
-    assert_eq!(state.pending.iter().map(|p| p.0).collect::<Vec<_>>(), [550]);
+    let mut expected_pending = vec![550];
+    expected_pending.extend(&later);
+    assert_eq!(
+        state.pending.iter().map(|p| p.0).collect::<Vec<_>>(),
+        expected_pending
+    );
     assert_eq!(plan_verdict(&state), "upgrade_pending");
 
     // `migrate` (the same `run` of the binary) applies the one that is missing, out of order, and nothing else.
@@ -84,7 +95,7 @@ async fn migration_0550_applies_to_a_database_that_already_has_the_later_ones_an
             .fetch_all(&owner)
             .await
             .unwrap();
-    assert_eq!(after.len(), applied.len() + 1);
+    assert_eq!(after.len(), applied.len() + 1 + later.len());
     assert!(after.iter().all(|row| row.2), "no dirty migration");
     for (version, checksum) in &applied {
         let now = after.iter().find(|row| row.0 == *version).expect("kept");
@@ -110,6 +121,7 @@ async fn migration_0550_applies_to_a_database_that_already_has_the_later_ones_an
                 false,
                 Some("awaiting_04_t7".to_owned())
             ),
+            ("change_organization_suspended".to_owned(), true, None),
             (
                 "change_outside_window".to_owned(),
                 false,
