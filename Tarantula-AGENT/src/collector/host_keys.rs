@@ -25,9 +25,10 @@
 //! `package::install` na MESMA transacao do pacote). `install` segue como porta local de laboratorio
 //! (quem a chama deve ter verificado a origem) e grava com a revisao do pacote corrente.
 //!
-//! Lacuna conhecida (03-T13): o envio de candidatas e alertas ao SERVER (`pending_reports`) depende de
-//! uma sessao propria; aqui so ficam persistidos e prontos para entrega. Ate la o SSH NAO e
-//! utilizavel de ponta a ponta.
+//! Entrega ao SERVER (A6): a sessao de sincronizacao envia as candidatas e as chaves dos alertas num
+//! `HostKeyReport` (`report_batch`, deduplicado, limite por quadro) e so as marca como entregues
+//! (`mark_reported`) depois do `HostKeyReportAck` com `stored`. O SERVER grava como candidata pendente e
+//! alerta a mudanca; NUNCA aprova: a aprovacao segue manual e auditada.
 
 use std::{future::Future, pin::Pin, sync::Arc};
 
@@ -758,6 +759,50 @@ pub async fn mark_reported(
     }
     transaction.commit().await?;
     Ok(())
+}
+
+/// What one `HostKeyReport` carries (A6): the keys seen, deduplicated, and what to mark as delivered when the SERVER
+/// confirms it stored them.
+#[derive(Debug, Default)]
+pub struct ReportBatch {
+    /// `(asset_id, algorithm, fingerprint)`, each key once even when several alerts name it.
+    pub observations: Vec<(String, String, Fingerprint)>,
+    pub candidates: Vec<CandidateReport>,
+    pub alert_ids: Vec<i64>,
+}
+
+/// Candidates not yet delivered and the keys of the alerts (a different key than the approved one, a revoked one that
+/// came back), at most `limit` of each list per call. Order of arrival; nothing is marked here.
+pub async fn report_batch(
+    store: &OrganizationStore,
+    limit: u32,
+) -> Result<ReportBatch, HostKeyError> {
+    let (candidates, alerts) = pending_reports(store, limit).await?;
+    let mut batch = ReportBatch::default();
+    let mut push = |asset: &str, algorithm: &str, fingerprint: &Fingerprint| {
+        let known = batch
+            .observations
+            .iter()
+            .any(|(a, _, f)| a == asset && f == fingerprint);
+        if !known {
+            batch
+                .observations
+                .push((asset.to_owned(), algorithm.to_owned(), fingerprint.clone()));
+        }
+    };
+    for candidate in &candidates {
+        push(
+            &candidate.asset_id,
+            &candidate.algorithm,
+            &candidate.fingerprint,
+        );
+    }
+    for alert in &alerts {
+        push(&alert.asset_id, &alert.algorithm, &alert.seen);
+    }
+    batch.alert_ids = alerts.iter().map(|alert| alert.id).collect();
+    batch.candidates = candidates;
+    Ok(batch)
 }
 
 #[cfg(test)]
