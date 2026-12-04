@@ -13,6 +13,8 @@ pub enum Verb {
     Status,
     /// So o AGENT: cria o segredo mestre (DPAPI) COMO a conta do servico (ver `service::init`).
     Init,
+    /// So o AGENT: inscreve lendo `enroll.token` do `state_dir` como a conta do servico.
+    Enroll,
 }
 
 #[derive(Debug, Eq, PartialEq)]
@@ -39,6 +41,7 @@ pub fn parse(arguments: &[OsString], default_name: &str, extra: &[&'static str])
         "stop" => Verb::Stop,
         "status" => Verb::Status,
         "init" => Verb::Init,
+        "enroll" => Verb::Enroll,
         _ => return None,
     };
     let (mut name, mut account) = (None, None);
@@ -125,6 +128,10 @@ mod tests {
             Some("NT AUTHORITY\\LocalService")
         );
         assert_eq!(parsed.value("--config").unwrap(), "a.toml");
+        assert_eq!(
+            parse(&args(&["enroll"]), "x", &[]).unwrap().verb,
+            Verb::Enroll
+        );
         let named = parse(&args(&["status", "--name", "teste"]), "x", &[]).unwrap();
         assert_eq!((named.verb, named.name.as_str()), (Verb::Status, "teste"));
     }

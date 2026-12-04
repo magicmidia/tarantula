@@ -3,11 +3,13 @@
 
 use std::{ffi::OsString, path::Path, process::ExitCode, sync::mpsc::Receiver};
 
-use tarantula_agent::{config::Config, log::Logger};
+use tarantula_agent::{config::Config, enroll::TokenSource, log::Logger};
 use tarantula_winsvc::{EXIT_ACL, acl, args, args::Verb, dispatcher, logging, service};
 
 const DEFAULT_NAME: &str = "tarantula-agent";
-const USAGE: &str = "usage: tarantula-agent service install --config <absolute file.toml> [--name <name>] [--account <account>] | tarantula-agent service <uninstall|start|stop|status|init> [--name <name>] | tarantula-agent run --service [--name <name>] --config <file.toml> (only started by the Service Control Manager)";
+/// Token de inscricao deixado pelo operador DENTRO do `state_dir` protegido; apagado apos o uso.
+const ENROLL_TOKEN_FILE: &str = "enroll.token";
+const USAGE: &str = "usage: tarantula-agent service install --config <absolute file.toml> [--name <name>] [--account <account>] | tarantula-agent service <uninstall|start|stop|status|init|enroll> [--name <name>] | tarantula-agent run --service [--name <name>] --config <file.toml> (only started by the Service Control Manager)";
 
 /// `Some(codigo)` se a linha de comando era do servico (e ja foi tratada); `None` = segue o fluxo normal.
 pub fn dispatch(arguments: &mut Vec<OsString>) -> Option<u8> {
@@ -56,7 +58,10 @@ fn service_command(arguments: &[OsString]) -> u8 {
             service::stop(&parsed.name).map(|()| format!("service {} stopped", parsed.name))
         }
         Verb::Status => service::status(&parsed.name),
-        Verb::Init => service::run_init(&parsed.name).map(|()| "master key created".to_owned()),
+        Verb::Init => service::run_once(&parsed.name, service::INIT_ARGUMENT)
+            .map(|()| "master key created".to_owned()),
+        Verb::Enroll => service::run_once(&parsed.name, service::ENROLL_ARGUMENT)
+            .map(|()| "enrolled; the token file was deleted".to_owned()),
     };
     match result {
         Ok(message) => {
@@ -84,7 +89,6 @@ fn install(parsed: &args::Parsed) -> Result<String, tarantula_winsvc::Error> {
             "the configuration is invalid (run `check` for the reason)",
         )
     })?;
-    crate::create_state_dir(&config.state_dir)?;
     let spec = service::Spec {
         name: &parsed.name,
         display: "Tarantula AGENT",
@@ -96,10 +100,17 @@ fn install(parsed: &args::Parsed) -> Result<String, tarantula_winsvc::Error> {
             .collect(),
         account: parsed.account.as_deref(),
     };
-    service::install(&spec, &[&config.state_dir])?;
+    // O diretorio de estado e criado pelo `install` JA protegido (dono Administradores); a configuracao
+    // existente passa pela mesma regra de dono e ACL.
+    let protect = service::Protect {
+        dirs: std::slice::from_ref(&config.state_dir),
+        files: &[config_path.to_path_buf()],
+    };
+    service::install(&spec, &protect)?;
     Ok(format!(
-        "service {} installed (auto start, restart on failure); state_dir ACL restricted to SYSTEM, Administrators and the service account. Next: `tarantula-agent service init --name {}`, then enroll",
-        parsed.name, parsed.name
+        "service {name} installed (auto start, restart on failure); state_dir and the configuration are restricted to SYSTEM, Administrators and the service. Next: `tarantula-agent service init --name {name}`; put the enrollment token in {token} and run `tarantula-agent service enroll --name {name}` (the file is deleted after use); then `service start`",
+        name = parsed.name,
+        token = config.state_dir.join(ENROLL_TOKEN_FILE).display()
     ))
 }
 
@@ -113,9 +124,13 @@ fn body(name: &str, config_path: &Path, stop: Receiver<()>, started: &[OsString]
             return 3;
         }
     };
-    // Falha fechada: diretorio de estado acessivel a mais alguem que SYSTEM/Administradores/conta.
-    if let Err(error) = acl::verify(&config.state_dir) {
-        event(true, &format!("state_dir ACL refused: {error}"));
+    // Falha fechada: estado e configuracao so de SYSTEM/Administradores/servico, dono confiavel, pai seguro.
+    let verified = acl::service_sid(name).and_then(|sid| {
+        acl::verify(&config.state_dir, &sid)?;
+        acl::verify(config_path, &sid)
+    });
+    if let Err(error) = verified {
+        event(true, &format!("ACL refused: {error}"));
         return EXIT_ACL;
     }
     if let Err(error) = logging::redirect_to_file(&config.state_dir.join("service.log")) {
@@ -123,11 +138,15 @@ fn body(name: &str, config_path: &Path, stop: Receiver<()>, started: &[OsString]
         return 1;
     }
     let log = Logger::stderr();
-    let code = if started
-        .iter()
-        .any(|argument| argument == service::INIT_ARGUMENT)
-    {
+    let asked = |argument: &str| started.iter().any(|started| started == argument);
+    let code = if asked(service::INIT_ARGUMENT) {
         crate::initialize(&config, &log)
+    } else if asked(service::ENROLL_ARGUMENT) {
+        // O token vem de arquivo no `state_dir` protegido, nunca de argumento; some apos a tentativa.
+        let token = config.state_dir.join(ENROLL_TOKEN_FILE);
+        let code = crate::enroll_command(&config, &TokenSource::File(token.clone()), &log);
+        let _ = std::fs::remove_file(&token);
+        code
     } else {
         crate::run(config, log, crate::StopSource::Service(stop))
     };

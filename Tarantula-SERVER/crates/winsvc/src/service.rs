@@ -2,7 +2,7 @@
 
 use std::{
     ffi::{OsStr, OsString},
-    path::Path,
+    path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
 };
@@ -47,11 +47,28 @@ fn open(name: &str, access: ServiceAccess) -> Result<Service, Error> {
     Ok(manager(ServiceManagerAccess::CONNECT)?.open_service(name, access)?)
 }
 
-/// Registra o servico (partida automatica, reinicio em falha conservador) e aplica a ACL restrita
-/// em cada caminho de `protect`. Se a ACL falhar o servico e removido: nada fica instalado sem ela.
-pub fn install(spec: &Spec, protect: &[&Path]) -> Result<(), Error> {
+/// O que o servico protege: diretorios (criados ja protegidos, ou vazios e de dono confiavel) e
+/// arquivos existentes (configuracao, arquivo de ambiente).
+pub struct Protect<'a> {
+    pub dirs: &'a [PathBuf],
+    pub files: &'a [PathBuf],
+}
+
+/// Registra o servico (partida automatica, reinicio em falha conservador) e protege cada caminho
+/// de `protect` (ACL so de SYSTEM, Administradores e do SID do proprio servico). Tudo que da para
+/// recusar (executavel/diretorio gravavel por terceiros, dono errado, diretorio nao vazio, pai
+/// inseguro) e recusado ANTES de criar o servico; se a ACL falhar depois, o servico e removido.
+pub fn install(spec: &Spec, protect: &Protect) -> Result<(), Error> {
     if !valid_name(spec.name) {
         return Err(Error::Invalid("service name"));
+    }
+    let executable = std::env::current_exe()?;
+    acl::check_executable(&executable)?;
+    for dir in protect.dirs {
+        acl::preflight(dir, true)?;
+    }
+    for file in protect.files {
+        acl::preflight(file, false)?;
     }
     let account = spec
         .account
@@ -62,7 +79,7 @@ pub fn install(spec: &Spec, protect: &[&Path]) -> Result<(), Error> {
         service_type: ServiceType::OWN_PROCESS,
         start_type: ServiceStartType::AutoStart,
         error_control: ServiceErrorControl::Normal,
-        executable_path: std::env::current_exe()?,
+        executable_path: executable,
         launch_arguments: spec.args.clone(),
         dependencies: vec![],
         account_name: Some(OsString::from(&account)),
@@ -70,14 +87,41 @@ pub fn install(spec: &Spec, protect: &[&Path]) -> Result<(), Error> {
     };
     let manager = manager(ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE)?;
     let service = manager.create_service(&info, ServiceAccess::ALL_ACCESS)?;
-    let configured = configure(&service, spec.description).and_then(|()| {
-        protect
-            .iter()
-            .try_for_each(|path| acl::restrict(path, &account))
-    });
-    if let Err(error) = configured {
+    let mut created = Vec::new();
+    if let Err(error) = configure(&service, spec.description)
+        .and_then(|()| protect_all(spec.name, protect, &mut created))
+    {
         let _ = service.delete();
+        for dir in created {
+            let _ = std::fs::remove_dir(dir);
+        }
         return Err(error);
+    }
+    Ok(())
+}
+
+/// Administradores, dono dos diretorios que criamos.
+const ADMINISTRATORS: &str = "S-1-5-32-544";
+
+fn protect_all<'a>(
+    name: &str,
+    protect: &'a Protect,
+    created: &mut Vec<&'a Path>,
+) -> Result<(), Error> {
+    // O SID do PROPRIO servico (a ACL nunca concede o da conta que ele usa).
+    let sid = acl::service_sid(name)?;
+    for dir in protect.dirs {
+        if dir.exists() {
+            acl::restrict(dir, &sid)?;
+        } else {
+            acl::create_dir(dir, ADMINISTRATORS, &sid)?;
+            created.push(dir);
+        }
+        acl::verify(dir, &sid)?;
+    }
+    for file in protect.files {
+        acl::restrict(file, &sid)?;
+        acl::verify(file, &sid)?;
     }
     Ok(())
 }
@@ -185,16 +229,16 @@ pub fn stop(name: &str) -> Result<(), Error> {
     )
 }
 
-/// `init` do AGENT: inicia o servico UMA vez com o argumento de partida `--init-master-key` (nao
-/// persiste na configuracao) e espera ele terminar. O corpo cria o segredo mestre sob a conta do
-/// servico (DPAPI e por conta) e para; o codigo de saida e o do `init`.
-pub fn run_init(name: &str) -> Result<(), Error> {
+/// Inicia o servico UMA vez com um argumento de partida (`StartService`; nao persiste na
+/// configuracao) e espera ele terminar: o corpo faz so aquela tarefa sob a conta do servico (o que
+/// o DPAPI exige) e para. O codigo de saida e o da tarefa. Nunca passe segredo como argumento.
+pub fn run_once(name: &str, argument: &str) -> Result<(), Error> {
     let service = open(name, ServiceAccess::START | ServiceAccess::QUERY_STATUS)?;
     if service.query_status()?.current_state != ServiceState::Stopped {
-        return Err(Error::Invalid("the service must be stopped to run init"));
+        return Err(Error::Invalid("the service must be stopped"));
     }
-    service.start(&[INIT_ARGUMENT])?;
-    let deadline = Instant::now() + Duration::from_secs(60);
+    service.start(&[argument])?;
+    let deadline = Instant::now() + Duration::from_secs(120);
     loop {
         let status = service.query_status()?;
         if status.current_state == ServiceState::Stopped {
@@ -204,14 +248,16 @@ pub fn run_init(name: &str) -> Result<(), Error> {
             };
         }
         if Instant::now() >= deadline {
-            return Err(Error::Timeout("init to finish"));
+            return Err(Error::Timeout("the task to finish"));
         }
         thread::sleep(Duration::from_millis(250));
     }
 }
 
-/// Argumento de partida (`StartService`) que pede so a criacao do segredo mestre.
+/// Cria o segredo mestre (DPAPI) como a conta do servico.
 pub const INIT_ARGUMENT: &str = "--init-master-key";
+/// Inscreve o AGENT lendo o token de um arquivo dentro do `state_dir` protegido (apagado depois).
+pub const ENROLL_ARGUMENT: &str = "--enroll";
 
 /// Estado legivel: `running`, `stopped (exit code N)`, ...
 pub fn status(name: &str) -> Result<String, Error> {
