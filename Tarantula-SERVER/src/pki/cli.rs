@@ -195,6 +195,63 @@ pub fn import_intermediate(
     Ok(sha256(&intermediate_der))
 }
 
+/// Abre `intermediate.key.enc` com `key` e confere que e a chave do certificado da intermediaria.
+fn open_intermediate(
+    dir: &Path,
+    key: &[u8; 32],
+) -> Result<(Zeroizing<Vec<u8>>, [u8; 32]), PkiError> {
+    let der = read_certificate(&dir.join(INTERMEDIATE_CERT_FILE))?;
+    let intermediate = cert::parse(&der)?;
+    let spki_hash = sha256(&spki_from_point(&intermediate.point));
+    let pkcs8 = vault::open_intermediate_key(
+        key,
+        &vault::read_sealed(&dir.join(INTERMEDIATE_KEY_FILE))?,
+        &spki_hash,
+    )?;
+    if cert::public_point(&cert::signer_from_pkcs8(&pkcs8)?)? != intermediate.point {
+        return Err(PkiError::Key);
+    }
+    Ok((pkcs8, spki_hash))
+}
+
+/// `keys rotate --key pki --dry-run`: o arquivo abre com a chave atual? Nada e gravado.
+pub fn check_intermediate_key(dir: &Path, key: &[u8; 32]) -> Result<(), PkiError> {
+    open_intermediate(dir, key).map(|_| ())
+}
+
+/// `keys rotate --key pki` (B6): re-sela `intermediate.key.enc` da chave `old` para a `new`. O arquivo novo nasce ao lado
+/// (`.new`), e conferido abrindo-o com a chave nova, e so entao substitui o antigo (renomeacao atomica): uma falha no meio
+/// deixa o arquivo antigo intacto, nunca um arquivo misto.
+pub fn rotate_intermediate_key(dir: &Path, old: &[u8; 32], new: &[u8; 32]) -> Result<(), PkiError> {
+    let (pkcs8, spki_hash) = open_intermediate(dir, old)?;
+    let staged = dir.join(format!("{INTERMEDIATE_KEY_FILE}.new"));
+    // Sobra de uma tentativa que caiu no meio: e nossa, e nunca e a copia valida.
+    let _ = std::fs::remove_file(&staged);
+    vault::write_new_private(
+        &staged,
+        &vault::seal_intermediate_key(new, &pkcs8, &spki_hash)?,
+    )?;
+    let verified = vault::open_intermediate_key(new, &vault::read_sealed(&staged)?, &spki_hash)
+        .and_then(|again| {
+            if *again == *pkcs8 {
+                Ok(())
+            } else {
+                Err(PkiError::Key)
+            }
+        });
+    if let Err(error) = verified {
+        let _ = std::fs::remove_file(&staged);
+        return Err(error);
+    }
+    std::fs::rename(&staged, dir.join(INTERMEDIATE_KEY_FILE)).map_err(|_| PkiError::File)?;
+    // Unix: a renomeacao so e durável depois do fsync do diretório (no Windows o diretório não se abre assim).
+    #[cfg(unix)]
+    if let Ok(handle) = std::fs::File::open(dir) {
+        let _ = handle.sync_all();
+    }
+    Ok(())
+}
+
 pub struct Status {
     pub lines: Vec<String>,
 }

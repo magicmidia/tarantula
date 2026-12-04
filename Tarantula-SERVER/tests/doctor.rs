@@ -583,6 +583,13 @@ fn fixtures() -> Vec<(
             "TARANTULA_RECORDING_KEY",
         ),
         (
+            "TARANTULA_RECORDING_KEY",
+            Some(hex_key(0x11)),
+            "recording_key",
+            "not_independent",
+            "independent",
+        ),
+        (
             "TARANTULA_NATS_TOKEN_FILE",
             Some("whatever".into()),
             "messaging_nats",
