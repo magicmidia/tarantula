@@ -103,7 +103,7 @@ class AssetController extends Controller
         $props = ['user' => $request->session()->get('server_user'), 'organizationId' => $organizationId, 'asset' => null,
             'sites' => [], 'sitesTruncated' => false, 'serverState' => 'unavailable', 'success' => $request->session()->get('success'),
             'tab' => 'cadastro', 'isAdministrator' => false, 'view' => null, 'configuration' => null, 'versions' => null, 'content' => null, 'facts' => null, 'diff' => null,
-            'operations' => null, 'compliance' => null, 'terminal' => null];
+            'operations' => null, 'compliance' => null, 'restoreAccess' => null, 'terminal' => null];
         try {
             $identity = $api->request($token)->get('/api/v1/auth/me');
             $asset = $api->request($token)->get($base.'/assets/'.rawurlencode($assetId));
@@ -142,6 +142,8 @@ class AssetController extends Controller
         $compliance = new CompliancePanels($api, $token, $organizationId);
         $config['compliance'] = $tab === 'conformidade'
             ? $compliance->assetTab($assetId, $request->query('cursor'), $request->query('policy'), $compliance->access((bool) ($user['is_global_administrator'] ?? false))) : null;
+        // A2: "Restaurar esta versão" na aba Histórico é só dica de interface (grant `change.apply` ativo; o SERVER decide na prévia e na confirmação).
+        $config['restoreAccess'] = $tab === 'historico' ? $compliance->access((bool) ($user['is_global_administrator'] ?? false)) : null;
         // 05-T9: aba Terminal (disponibilidade e sessões deste dispositivo; o ticket e o WebSocket nunca passam pelo PHP).
         $terminal = new TerminalPanels($api, $token, $base, $assetId);
         $config['terminal'] = $tab === 'terminal' ? $terminal->props(ServerPage::cursor($request->query('cursor'))) : null;

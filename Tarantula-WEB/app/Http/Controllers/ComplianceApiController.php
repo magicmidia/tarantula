@@ -273,6 +273,12 @@ class ComplianceApiController extends Controller
             ['asset_id' => $input['asset_id'], 'steps' => $this->steps($input['steps'])], [], false, ComplianceShapes::preview(...));
     }
 
+    /** Restaurar uma versão (DEC-019): o SERVER deriva os passos da diferença e os limita ao que o modelo escreve; aqui só a prévia, que segue o fluxo de mudança. */
+    public function restoreVersion(Request $request, string $organizationId, string $assetId, string $versionId, ServerApi $api): JsonResponse
+    {
+        return $this->relay($request, $api, 'POST', $this->org($organizationId).'/assets/'.rawurlencode($assetId).'/versions/'.rawurlencode($versionId).'/restore', null, [], false, ComplianceShapes::restorePreview(...));
+    }
+
     public function previewExisting(Request $request, string $organizationId, string $changeId, ServerApi $api): JsonResponse
     {
         return $this->relay($request, $api, 'POST', $this->org($organizationId).'/changes/'.rawurlencode($changeId).'/preview', null, [], false, ComplianceShapes::preview(...));

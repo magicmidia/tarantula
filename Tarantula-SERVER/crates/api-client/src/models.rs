@@ -4781,6 +4781,22 @@ pub struct ChangePreview {
     pub preview: Option<ChangePreviewPreview>,
 }
 
+/// OpenAPI `ChangeRestorePreviewRestore`.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct ChangeRestorePreviewRestore {
+    pub version_id: String,
+    pub predicted: Vec<Value>,
+    pub not_restorable: Vec<Value>,
+}
+
+/// OpenAPI `ChangeRestorePreview`: a `ChangePreview` and what the restore holds.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct ChangeRestorePreview {
+    #[serde(flatten)]
+    pub preview: ChangePreview,
+    pub restore: ChangeRestorePreviewRestore,
+}
+
 /// OpenAPI `ChangeCreateInput`.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct ChangeCreateInput {

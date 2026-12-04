@@ -339,6 +339,11 @@ pub const ROUTES: &[(&str, &str, Access)] = &[
         Access::Role(Some(Capability::RetentionManage)),
     ),
     (
+        "POST",
+        "/organizations/{organizationId}/assets/{assetId}/versions/{versionId}/restore",
+        Access::Role(Some(Capability::ChangeApply)),
+    ),
+    (
         "GET",
         "/organizations/{organizationId}/audit-events",
         Access::Role(Some(Capability::AuditRead)),

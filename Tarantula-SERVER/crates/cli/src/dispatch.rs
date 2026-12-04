@@ -528,6 +528,9 @@ static OPS: &[(&str, Op)] = &[
     ("protectConfigVersion", |c, a| {
         Box::pin(async move { val(c.protect_config_version(a.org()?, a.p(0), a.p(1)).await?) })
     }),
+    ("restoreConfigVersion", |c, a| {
+        Box::pin(async move { val(c.restore_config_version(a.org()?, a.p(0), a.p(1)).await?) })
+    }),
     ("unprotectConfigVersion", |c, a| {
         Box::pin(async move {
             c.unprotect_config_version(a.org()?, a.p(0), a.p(1)).await?;

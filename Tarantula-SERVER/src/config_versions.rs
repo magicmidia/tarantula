@@ -159,7 +159,7 @@ async fn require_asset(
 }
 
 /// 32 lower-case hexadecimal digits. Anything else cannot name a version: `404`, never a hint.
-fn parse_id(value: &str) -> Result<Vec<u8>, Problem> {
+pub(crate) fn parse_id(value: &str) -> Result<Vec<u8>, Problem> {
     if value.len() == 32
         && value
             .bytes()
@@ -510,6 +510,70 @@ async fn get_content(
         "size_bytes": size,
         "text": text,
     })))
+}
+
+/// The SANITIZED text of a stored artifact (the only representation every member reads), for a caller that works on it
+/// inside the request (the restore of a version, A2). Same ceiling, same integrity check as `get_content`; not audited
+/// here (nothing leaves the SERVER: the caller audits what it does with it).
+pub(crate) async fn sanitized_text(
+    state: &AppState,
+    transaction: &mut Transaction<'static, Postgres>,
+    identity: &Identity,
+    organization_id: &str,
+    artifact: &[u8],
+) -> Result<String, Problem> {
+    let artifact: [u8; 16] = artifact.try_into().map_err(|_| Problem::unavailable())?;
+    let backend = state.artifacts.as_ref().ok_or_else(|| {
+        Problem::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Artifact storage unavailable",
+            "The artifact storage is not configured on this SERVER.",
+            "artifact_storage_unavailable",
+        )
+    })?;
+    let opened = open_artifact(
+        transaction,
+        backend.as_ref(),
+        &Subject::of(identity),
+        organization_id,
+        &artifact,
+        state.now(),
+    )
+    .await?;
+    if opened.size > MAX_CONTENT_BYTES {
+        return Err(Problem::new(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "Content too large",
+            "The representation is larger than 4 MiB; it cannot be restored from here.",
+            "content_too_large",
+        ));
+    }
+    let mut content = opened.content;
+    let bytes = tokio::task::spawn_blocking(move || {
+        let mut bytes = Vec::new();
+        while let Some(chunk) = content.next_chunk().map_err(|_| ())? {
+            bytes.extend_from_slice(&chunk);
+        }
+        Ok::<_, ()>(bytes)
+    })
+    .await
+    .map_err(|_| Problem::unavailable())?
+    .map_err(|()| {
+        Problem::new(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Stored content failed verification",
+            "The stored representation did not pass its integrity check and is not served.",
+            "artifact_corrupt",
+        )
+    })?;
+    String::from_utf8(bytes).map_err(|_| {
+        Problem::new(
+            StatusCode::UNPROCESSABLE_ENTITY,
+            "Content is not text",
+            "The representation is not valid UTF-8 and cannot be restored.",
+            "content_not_text",
+        )
+    })
 }
 
 #[derive(Debug, FromRow)]
