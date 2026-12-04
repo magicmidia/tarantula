@@ -745,6 +745,7 @@ server {
     ssl_session_timeout 1d;
     ssl_session_tickets off;
     access_log /var/log/nginx/tarantula-tls.access.log tarantula_tls_sem_query;
+    client_max_body_size 3m;    # importação de CSV da WEB (até 2 MiB); o padrão do nginx é 1 MB
 
     # Terminal remoto (WebSocket): o Origin do navegador passa INTACTO; leitura >= 660 s (o nginx da WEB a 700 s).
     location = /api/v1/terminal/ws {

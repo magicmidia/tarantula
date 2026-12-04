@@ -1087,7 +1087,7 @@ async fn an_expired_package_and_untrusted_time_run_nothing() {
     blind.jobs.run_schedules(&world.org).await;
     tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(blind.local().await.is_empty());
-    // The package is valid for 45 days: 46 days later it has lapsed, and with it every schedule (DEC-026).
+    // The package is valid for 35 days: 46 days later it has lapsed, and with it every schedule (DEC-026).
     let lapsed = agent(&world, &[&world.org], 46 * 86_400).await;
     lapsed.jobs.run_schedules(&world.org).await;
     tokio::time::sleep(Duration::from_millis(300)).await;

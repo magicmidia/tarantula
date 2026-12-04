@@ -45,7 +45,7 @@ use crate::{
 };
 
 /// Zone rules in a package cover [start of the UTC day - 3 days, start of the UTC day + 48 days]: the
-/// package is valid for 45 days from an issue that is at most one day after that start, so the whole
+/// package is valid for at most 45 days (35 by default) from an issue that is at most one day after that start, so the whole
 /// validity (and the lookback of a catch-up after a restart) is inside the window. Quantized to the
 /// UTC day so the content of a package does not change from one session to the next.
 pub const ZONE_LEAD_SECONDS: i64 = 3 * 86_400;
