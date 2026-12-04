@@ -3,9 +3,11 @@
 
 use crate::agent_session::HostKeyObservation;
 
-/// The report exists only for a session that negotiated the minor of the jobs (1.4): the executor that makes the SSH
-/// connections is what sees the keys, with or without the terminal (1.5). An older peer never sends the frame.
-pub const MIN_PROTOCOL_MINOR: u32 = 4;
+/// The report exists only for a session that negotiated 1.6. A SERVER below it does not know the frame (it would end the
+/// session), so the AGENT keeps its candidates until the session speaks 1.6; and the SERVER refuses the frame below it.
+pub const MIN_PROTOCOL_MINOR: u32 = 6;
+
+const _: () = assert!(MIN_PROTOCOL_MINOR <= crate::job_kind::LATEST_MINOR);
 /// Observations per frame. A frame over it is a protocol violation (the session ends).
 pub const MAX_OBSERVATIONS: usize = 128;
 /// Same list as the CHECK of `asset_host_keys` and `host_keys::CANONICAL_ALGORITHMS` of the AGENT.

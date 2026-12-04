@@ -39,7 +39,7 @@ message AgentFrame {
     TerminalData terminal_data = 91;
     TerminalClose terminal_close = 92;
     TerminalWindow terminal_window = 93;
-    // A6 (03-T5/T13, additive, needs protocol 1.4): the host keys the AGENT saw that are not approved (candidates) or that
+    // A6 (03-T5/T13, additive, needs protocol 1.6): the host keys the AGENT saw that are not approved (candidates) or that
     // differ from the approved one. Numbers from 100. The SERVER answers with HostKeyReportAck.
     HostKeyReport host_key_report = 100;
   }

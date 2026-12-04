@@ -400,6 +400,17 @@ async fn agent_with(
         orgs,
         log.clone(),
     );
+    // As production builds it: with the terminal (1.5+), so the session announces the latest minor (1.6, which carries the
+    // host key report).
+    config.terminal = Some(tarantula_agent::terminal::TerminalConfig {
+        gate: tarantula_agent::terminal_gate::Gate::new(
+            tarantula_agent::terminal_gate::TerminalVerifier::with_keys(&[[1; 32]], world.agent_id)
+                .unwrap(),
+            tarantula_agent::terminal_gate::TargetPolicy::production(),
+        ),
+        limits: tarantula_agent::terminal::Limits::default(),
+        standby: Duration::ZERO,
+    });
     config.lease_margin = Duration::from_secs(2);
     config.sync_interval = Duration::from_secs(1);
     Agent {

@@ -76,6 +76,15 @@ fn answer(body: Option<agent_frame::Body>) -> Option<server_frame::Body> {
                 committed_at_unix_seconds: 1_700_000_001,
             }))
         }
+        Some(agent_frame::Body::HostKeyReport(report)) => {
+            Some(server_frame::Body::HostKeyReportAck(
+                tarantula_contracts::agent_session::HostKeyReportAck {
+                    organization_id: report.organization_id,
+                    stored: true,
+                    refused: 0,
+                },
+            ))
+        }
         _ => None,
     }
 }
@@ -768,6 +777,9 @@ struct Negotiation {
     /// The minor in the `Hello` of the AGENT.
     announced: Option<u32>,
     negotiated: u32,
+    /// `HostKeyReport` frames the SERVER received, and the candidates the AGENT still holds as undelivered afterwards.
+    host_key_reports: usize,
+    undelivered_candidates: usize,
 }
 
 /// `announce`: `Some(minor)` uses the test hook (an AGENT of that minor); `None` is the AGENT as production builds it.
@@ -801,6 +813,23 @@ async fn negotiation(with_terminal: bool, accept_minor: u32, announce: Option<u3
             .await
             .unwrap(),
     );
+    // A host key the equipment presented and that nobody approved: a candidate the AGENT has to deliver (A6).
+    crate::collector::host_keys::check(
+        &store,
+        "asset-1",
+        crate::collector::host_keys::SeenKey {
+            algorithm: "ssh-ed25519".to_owned(),
+            fingerprint: crate::collector::host_keys::Fingerprint::parse(&format!(
+                "SHA256:{}",
+                "A".repeat(43)
+            ))
+            .unwrap(),
+        },
+        crate::collector::host_keys::HostKeyPolicy::Deny,
+        1_700_000_000,
+    )
+    .await
+    .expect_err("an unapproved key is refused and becomes a candidate");
     // A pending event: its receipt is read among terminal frames.
     store
         .enqueue(
@@ -864,12 +893,25 @@ async fn negotiation(with_terminal: bool, accept_minor: u32, announce: Option<u3
     });
     let pending = store.pending().await.unwrap().len();
     let announced = *hello_minor.lock().unwrap();
+    let undelivered_candidates = crate::collector::host_keys::pending_reports(&store, 10)
+        .await
+        .unwrap()
+        .0
+        .len();
+    let host_key_reports = received
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|frame| matches!(frame.body, Some(agent_frame::Body::HostKeyReport(_))))
+        .count();
     Negotiation {
         result,
         refused: refusals(&received),
         pending,
         announced,
         negotiated: client.negotiated_minor(),
+        host_key_reports,
+        undelivered_candidates,
     }
 }
 
@@ -926,6 +968,25 @@ async fn the_agent_announces_the_latest_minor_and_still_works_with_a_server_that
     old_agent.result.expect("an AGENT of 1.4");
     assert_eq!(old_agent.announced, Some(4));
     assert_eq!(old_agent.negotiated, 4);
+}
+
+#[tokio::test]
+async fn the_host_key_report_is_sent_only_in_a_session_that_negotiated_1_6() {
+    // A SERVER of 1.5 does not know the frame (it would end the session): the AGENT sends nothing and KEEPS the candidate.
+    let old = negotiation(true, 5, None).await;
+    old.result.expect("a SERVER of 1.5");
+    assert_eq!(old.negotiated, 5);
+    assert_eq!(old.host_key_reports, 0);
+    assert_eq!(
+        old.undelivered_candidates, 1,
+        "the candidate waits for a session that supports it"
+    );
+    // Control: the same AGENT against a SERVER of 1.6 sends it once, and the answer marks it as delivered.
+    let current = negotiation(true, 6, None).await;
+    current.result.expect("a SERVER of 1.6");
+    assert_eq!(current.negotiated, 6);
+    assert_eq!(current.host_key_reports, 1);
+    assert_eq!(current.undelivered_candidates, 0);
 }
 
 #[tokio::test]

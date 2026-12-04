@@ -2105,16 +2105,16 @@ mod tests {
     }
 
     #[test]
-    fn this_server_speaks_1_5_and_still_accepts_the_agent_that_announces_1_4() {
+    fn this_server_speaks_1_6_and_still_accepts_the_agent_that_announces_1_4_or_1_5() {
         // 1.4 was not released: the minor went to 5 so that an AGENT built before 05-T0 (it announces 4) is
         // told apart from one that knows the kinds and the terminal of OND-05.
-        assert_eq!(PROTOCOL_MINOR, 5);
+        assert_eq!(PROTOCOL_MINOR, 6);
         let mut hello = hello();
         hello.protocol_minor = 4;
         assert!(validate_hello(&[1; 16], &hello).is_ok());
         hello.protocol_minor = 5;
         assert!(validate_hello(&[1; 16], &hello).is_ok());
-        // The session negotiates the lower of the two (`stream_session`): 4 stays 4.
+        // The session negotiates the lower of the two (`stream_session`): 5 stays 5 (no host key report).
         assert_eq!(hello.protocol_minor.min(PROTOCOL_MINOR), 5);
         assert_eq!(4_u32.min(PROTOCOL_MINOR), 4);
     }

@@ -65,7 +65,7 @@ pub mod agent_frame {
         TerminalClose(super::TerminalClose),
         #[prost(message, tag = "93")]
         TerminalWindow(super::TerminalWindow),
-        /// A6 (03-T5/T13, additive, needs protocol 1.4): the host keys the AGENT saw that are not approved (candidates) or that
+        /// A6 (03-T5/T13, additive, needs protocol 1.6): the host keys the AGENT saw that are not approved (candidates) or that
         /// differ from the approved one. Numbers from 100. The SERVER answers with HostKeyReportAck.
         #[prost(message, tag = "100")]
         HostKeyReport(super::HostKeyReport),
