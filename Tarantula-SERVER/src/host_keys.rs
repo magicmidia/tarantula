@@ -12,9 +12,10 @@
 //! Everything is the administrators' (`HostKeyRead` / `HostKeyManage`): the decision lets the AGENT
 //! hand a credential to a device. No public key is stored, only the SHA-256 fingerprint.
 //!
-//! Gap (02-T13 / 03-T13): the approved keys reach the AGENT through the signed package and the AGENT
-//! reports candidates through the session; until then the AGENT's own SQLite is fed by whoever
-//! operates it, and this API is the SERVER's record of the decision.
+//! The approved keys reach the AGENT through the signed package (02-T13), and the AGENT reports what it
+//! saw through the sync session (`HostKeyReport`, A6, `ingest_report`, migration 0630): an unknown key
+//! becomes a candidate here, a key different from the approved one also raises the `host_key_changed`
+//! alert. The report NEVER approves; this API (`PATCH`) is the only decision.
 
 use axum::{
     Json, Router,
@@ -646,6 +647,66 @@ async fn decide_host_key(
     .await?;
     finish(transaction, &identity, &token_hash).await?;
     Ok((etag(row.revision), Json(body)))
+}
+
+/// What became of a `HostKeyReport` of the AGENT (A6, 03-T5/T13).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Report {
+    /// Written (idempotent); `refused` observations were not kept.
+    Stored { refused: u32 },
+    /// A suspended organization writes nothing (DEC-067): the AGENT keeps everything.
+    Suspended,
+    /// The session or the binding is not the current one, or the database failed: nothing was written.
+    Unavailable,
+}
+
+/// The AGENT's report of host keys it saw: candidates and keys that differ from the approved one. NEVER approves: the
+/// routine `agent_host_key_report` (0630) records candidates, counts, audits and raises the change alert by the outbox.
+/// The observations are checked again here (the frame is not trusted) and again by the routine.
+pub async fn ingest_report(
+    database: &sqlx::PgPool,
+    session: &crate::dispatch::AgentSession<'_>,
+    organization_id: &str,
+    observations: &[tarantula_contracts::agent_session::HostKeyObservation],
+) -> Report {
+    use tarantula_contracts::host_key_report::{MAX_OBSERVATIONS, is_well_formed};
+    if observations.len() > MAX_OBSERVATIONS {
+        return Report::Unavailable;
+    }
+    let (valid, malformed): (Vec<_>, Vec<_>) = observations.iter().partition(|o| is_well_formed(o));
+    let payload = Value::Array(
+        valid
+            .iter()
+            .map(|o| json!({"asset_id": o.asset_id, "algorithm": o.algorithm, "fingerprint": o.fingerprint}))
+            .collect(),
+    );
+    let Ok(mut transaction) = crate::dispatch::begin(database, session, organization_id).await
+    else {
+        return Report::Unavailable;
+    };
+    let answer =
+        sqlx::query_scalar::<_, Value>("SELECT tarantula.agent_host_key_report($1,$2,$3,$4)")
+            .bind(session.agent_id)
+            .bind(session.epoch)
+            .bind(organization_id)
+            .bind(&payload)
+            .fetch_one(&mut *transaction)
+            .await;
+    let Ok(answer) = answer else {
+        return Report::Unavailable;
+    };
+    if transaction.commit().await.is_err() {
+        return Report::Unavailable;
+    }
+    match answer["status"].as_str() {
+        Some("ok") => Report::Stored {
+            refused: u32::try_from(answer["refused"].as_i64().unwrap_or(0))
+                .unwrap_or(0)
+                .saturating_add(u32::try_from(malformed.len()).unwrap_or(u32::MAX)),
+        },
+        Some("suspended") => Report::Suspended,
+        _ => Report::Unavailable,
+    }
 }
 
 #[cfg(test)]

@@ -678,3 +678,77 @@ async fn the_storage_state_of_the_volume_reaches_the_server_in_the_sync_session(
     assert_eq!(refused.unwrap_or(0), 0);
     world.shutdown().await;
 }
+
+#[tokio::test]
+async fn a_host_key_candidate_seen_by_the_agent_reaches_the_server_pending_and_is_then_marked_delivered()
+ {
+    use tarantula_agent::collector::host_keys::{
+        Fingerprint, HostKeyPolicy, SeenKey, check, pending_reports,
+    };
+    let Some(world) = world().await else { return };
+    let organization = world.org_a.clone();
+    // An asset of the organization that this AGENT serves (an active status schedule), and a key the equipment presented.
+    let asset: String = sqlx::query_scalar("INSERT INTO tarantula.assets(organization_id,hostname,display_name,status,management_ip) VALUES ($1,$2,$2,'active','127.0.0.1') RETURNING id")
+        .bind(&organization)
+        .bind(format!("hk-{}.example.test", random_hex()))
+        .fetch_one(&world.db.migration)
+        .await
+        .unwrap();
+    sqlx::query("INSERT INTO tarantula.agent_status_schedules(schedule_id,organization_id,agent_instance_id,asset_id,port,interval_seconds,next_due_at,expires_at,timeout_millis,created_by) VALUES ($1,$2,$3,$4,22,3600,clock_timestamp()+interval '1 hour',clock_timestamp()+interval '30 days',2000,(SELECT id FROM tarantula.users WHERE is_global_administrator LIMIT 1))")
+        .bind(random_hex())
+        .bind(&organization)
+        .bind(world.agent_id.as_slice())
+        .bind(&asset)
+        .execute(&world.db.migration)
+        .await
+        .unwrap();
+    let agent = agent(&world, &[&organization]).await;
+    let fingerprint = format!("SHA256:{}{}", "A".repeat(27), random_hex());
+    // Policy `deny` and no approved key: the connection is refused BEFORE the credential and the key becomes a candidate.
+    let verdict = check(
+        &agent.stores[0],
+        &asset,
+        SeenKey {
+            algorithm: "ssh-ed25519".to_owned(),
+            fingerprint: Fingerprint::parse(&fingerprint).unwrap(),
+        },
+        HostKeyPolicy::Deny,
+        now(),
+    )
+    .await;
+    assert!(verdict.is_err());
+    assert_eq!(
+        pending_reports(&agent.stores[0], 10).await.unwrap().0.len(),
+        1
+    );
+
+    agent.sync(&world).await;
+    let central: Vec<(String, i64)> = sqlx::query_as("SELECT state,seen_count FROM tarantula.asset_host_keys WHERE organization_id=$1 AND asset_id=$2 AND fingerprint=$3")
+        .bind(&organization)
+        .bind(&asset)
+        .bind(&fingerprint)
+        .fetch_all(&world.db.migration)
+        .await
+        .unwrap();
+    // Pending approval (never approved by the report), and the AGENT no longer holds it as undelivered.
+    assert_eq!(central, vec![("candidate".to_owned(), 1)]);
+    assert!(
+        pending_reports(&agent.stores[0], 10)
+            .await
+            .unwrap()
+            .0
+            .is_empty()
+    );
+    // A second session does not report it again (idempotent).
+    agent.sync(&world).await;
+    let seen: i64 = sqlx::query_scalar(
+        "SELECT seen_count FROM tarantula.asset_host_keys WHERE organization_id=$1 AND fingerprint=$2",
+    )
+    .bind(&organization)
+    .bind(&fingerprint)
+    .fetch_one(&world.db.migration)
+    .await
+    .unwrap();
+    assert_eq!(seen, 1);
+    world.shutdown().await;
+}

@@ -93,6 +93,9 @@ const MAX_JOB_FRAMES: u32 = 4_096;
 /// `LogBatch` frames served per session (04-T11): each one costs a transaction even when the database
 /// refuses it, so a session that goes beyond is ignored (best effort: the AGENT loses logs, never data).
 const MAX_LOG_FRAMES: u32 = 1_024;
+/// `HostKeyReport` frames served per session (A6): the AGENT sends one per organization per sync pass; past this the
+/// answer is `stored = false` without touching the database.
+const MAX_HOST_KEY_FRAMES: u32 = 256;
 
 /// What the cap of `LogBatch` frames makes of the Nth frame of a session (`previous` = frames before it).
 #[derive(Debug, Eq, PartialEq)]
@@ -203,6 +206,8 @@ struct SessionContext {
     /// Quadros de job desta sessao (03-T13).
     job_frames: AtomicU32,
     log_frames: AtomicU32,
+    /// `HostKeyReport` frames served in this session (A6): each costs a transaction.
+    host_key_frames: AtomicU32,
 }
 
 /// Recusas de renovacao toleradas por sessao (cada pedido recusado ainda custa uma assinatura).
@@ -346,6 +351,7 @@ impl agent_session_server::AgentSession for AgentSessionService {
             package_acks: std::sync::Mutex::new(HashSet::new()),
             job_frames: AtomicU32::new(0),
             log_frames: AtomicU32::new(0),
+            host_key_frames: AtomicU32::new(0),
         };
         tokio::spawn(async move {
             // Held for the life of the flow: dropping it (any way out of this task) ends the terminal sessions.
@@ -547,6 +553,7 @@ impl SessionContext {
             Some(agent_frame::Body::CredentialAck(ack)) => self.credential_ack_step(ack).await,
             Some(agent_frame::Body::PackageAck(ack)) => self.package_ack_step(ack).await,
             Some(agent_frame::Body::LogBatch(batch)) => self.log_step(batch).await,
+            Some(agent_frame::Body::HostKeyReport(report)) => self.host_key_step(report).await,
             Some(
                 body @ (agent_frame::Body::JobPoll(_)
                 | agent_frame::Body::JobStart(_)
@@ -1109,6 +1116,60 @@ impl SessionContext {
         }
         let _ = agent_logs::ingest(&self.database, &session, organization, &batch.payload).await;
         Step::Continue
+    }
+}
+
+/// `HostKeyReport` (A6, 03-T5/T13): candidates and changes of SSH host keys. Unlike the log it IS answered (the AGENT only
+/// marks what it sent as delivered after `stored = true`). It never approves a key.
+impl SessionContext {
+    async fn host_key_step(
+        &self,
+        report: tarantula_contracts::agent_session::HostKeyReport,
+    ) -> Step {
+        use tarantula_contracts::host_key_report::{MAX_OBSERVATIONS, MIN_PROTOCOL_MINOR};
+        if self.negotiated_minor < MIN_PROTOCOL_MINOR
+            || report.observations.len() > MAX_OBSERVATIONS
+        {
+            return Step::Reply(Err(Status::invalid_argument(
+                "this host key report is not served by this session",
+            )));
+        }
+        let (Ok(organization), Ok(epoch)) = (
+            validate_organization_id(&report.organization_id),
+            i64::try_from(self.epoch),
+        ) else {
+            return Step::Reply(Err(Status::invalid_argument(
+                "invalid organization in the host key report",
+            )));
+        };
+        let outcome = if self.host_key_frames.fetch_add(1, Ordering::SeqCst) >= MAX_HOST_KEY_FRAMES
+        {
+            crate::host_keys::Report::Unavailable
+        } else {
+            crate::host_keys::ingest_report(
+                &self.database,
+                &AgentSession {
+                    agent_id: &self.agent_id,
+                    epoch,
+                },
+                organization,
+                &report.observations,
+            )
+            .await
+        };
+        let (stored, refused) = match outcome {
+            crate::host_keys::Report::Stored { refused } => (true, refused),
+            _ => (false, 0),
+        };
+        Step::Reply(Ok(ServerFrame {
+            body: Some(server_frame::Body::HostKeyReportAck(
+                tarantula_contracts::agent_session::HostKeyReportAck {
+                    organization_id: report.organization_id,
+                    stored,
+                    refused,
+                },
+            )),
+        }))
     }
 }
 

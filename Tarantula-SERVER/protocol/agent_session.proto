@@ -39,6 +39,9 @@ message AgentFrame {
     TerminalData terminal_data = 91;
     TerminalClose terminal_close = 92;
     TerminalWindow terminal_window = 93;
+    // A6 (03-T5/T13, additive, needs protocol 1.4): the host keys the AGENT saw that are not approved (candidates) or that
+    // differ from the approved one. Numbers from 100. The SERVER answers with HostKeyReportAck.
+    HostKeyReport host_key_report = 100;
   }
 }
 
@@ -102,6 +105,7 @@ message ServerFrame {
     TerminalResize terminal_resize = 42;
     TerminalClose terminal_close = 43;
     TerminalWindow terminal_window = 44;
+    HostKeyReportAck host_key_report_ack = 60; // A6: answers a HostKeyReport. Numbers from 60.
   }
 }
 
@@ -692,4 +696,29 @@ message TerminalWindow {
   bytes session_id = 1;
   bytes organization_id = 2;
   uint32 credit_bytes = 3;
+}
+
+// A6. SSH host keys the AGENT saw for ONE organization (at most 128 observations; tarantula-contracts, host_key_report).
+// An observation only says "this key was presented by this asset": the SERVER decides what it is (a new candidate, a
+// change from the approved key, a revoked key that came back) from ITS own records, and NEVER approves. The AGENT is
+// not trusted: the SERVER checks the algorithm, the fingerprint shape and that this AGENT serves the asset.
+message HostKeyReport {
+  bytes organization_id = 1;
+  repeated HostKeyObservation observations = 2;
+}
+
+message HostKeyObservation {
+  string asset_id = 1;
+  string algorithm = 2; // ssh-ed25519, ecdsa-sha2-nistp256|384|521 or ssh-rsa.
+  string fingerprint = 3; // SHA256: + 43 base64 characters (the OpenSSH shape); the public key is not sent.
+}
+
+// `stored` = the report was written (idempotent: the same key again only counts as seen) and the AGENT may mark what it
+// sent as delivered; false = nothing was written (suspended organization, session or binding no longer current, database
+// failure): the AGENT keeps everything and tries again. `refused` = observations the SERVER did not keep (asset not served
+// by this AGENT, malformed, or the candidate limit of the asset); the AGENT does not resend them.
+message HostKeyReportAck {
+  bytes organization_id = 1;
+  bool stored = 2;
+  uint32 refused = 3;
 }

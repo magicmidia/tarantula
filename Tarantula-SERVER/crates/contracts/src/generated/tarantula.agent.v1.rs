@@ -3,7 +3,7 @@
 pub struct AgentFrame {
     #[prost(
         oneof = "agent_frame::Body",
-        tags = "1, 2, 3, 4, 5, 6, 7, 20, 21, 22, 23, 24, 40, 60, 80, 90, 91, 92, 93"
+        tags = "1, 2, 3, 4, 5, 6, 7, 20, 21, 22, 23, 24, 40, 60, 80, 90, 91, 92, 93, 100"
     )]
     pub body: ::core::option::Option<agent_frame::Body>,
 }
@@ -65,6 +65,10 @@ pub mod agent_frame {
         TerminalClose(super::TerminalClose),
         #[prost(message, tag = "93")]
         TerminalWindow(super::TerminalWindow),
+        /// A6 (03-T5/T13, additive, needs protocol 1.4): the host keys the AGENT saw that are not approved (candidates) or that
+        /// differ from the approved one. Numbers from 100. The SERVER answers with HostKeyReportAck.
+        #[prost(message, tag = "100")]
+        HostKeyReport(super::HostKeyReport),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -142,7 +146,7 @@ pub struct AgentHeartbeat {
 pub struct ServerFrame {
     #[prost(
         oneof = "server_frame::Body",
-        tags = "1, 2, 3, 4, 5, 6, 7, 8, 20, 21, 22, 40, 41, 42, 43, 44"
+        tags = "1, 2, 3, 4, 5, 6, 7, 8, 20, 21, 22, 40, 41, 42, 43, 44, 60"
     )]
     pub body: ::core::option::Option<server_frame::Body>,
 }
@@ -192,6 +196,9 @@ pub mod server_frame {
         TerminalClose(super::TerminalClose),
         #[prost(message, tag = "44")]
         TerminalWindow(super::TerminalWindow),
+        /// A6: answers a HostKeyReport. Numbers from 60.
+        #[prost(message, tag = "60")]
+        HostKeyReportAck(super::HostKeyReportAck),
     }
 }
 #[derive(Clone, PartialEq, ::prost::Message)]
@@ -1067,6 +1074,41 @@ pub struct TerminalWindow {
     pub organization_id: ::prost::alloc::vec::Vec<u8>,
     #[prost(uint32, tag = "3")]
     pub credit_bytes: u32,
+}
+/// A6. SSH host keys the AGENT saw for ONE organization (at most 128 observations; tarantula-contracts, host_key_report).
+/// An observation only says "this key was presented by this asset": the SERVER decides what it is (a new candidate, a
+/// change from the approved key, a revoked key that came back) from ITS own records, and NEVER approves. The AGENT is
+/// not trusted: the SERVER checks the algorithm, the fingerprint shape and that this AGENT serves the asset.
+#[derive(Clone, PartialEq, ::prost::Message)]
+pub struct HostKeyReport {
+    #[prost(bytes = "vec", tag = "1")]
+    pub organization_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(message, repeated, tag = "2")]
+    pub observations: ::prost::alloc::vec::Vec<HostKeyObservation>,
+}
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct HostKeyObservation {
+    #[prost(string, tag = "1")]
+    pub asset_id: ::prost::alloc::string::String,
+    /// ssh-ed25519, ecdsa-sha2-nistp256|384|521 or ssh-rsa.
+    #[prost(string, tag = "2")]
+    pub algorithm: ::prost::alloc::string::String,
+    /// SHA256: + 43 base64 characters (the OpenSSH shape); the public key is not sent.
+    #[prost(string, tag = "3")]
+    pub fingerprint: ::prost::alloc::string::String,
+}
+/// `stored` = the report was written (idempotent: the same key again only counts as seen) and the AGENT may mark what it
+/// sent as delivered; false = nothing was written (suspended organization, session or binding no longer current, database
+/// failure): the AGENT keeps everything and tries again. `refused` = observations the SERVER did not keep (asset not served
+/// by this AGENT, malformed, or the candidate limit of the asset); the AGENT does not resend them.
+#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+pub struct HostKeyReportAck {
+    #[prost(bytes = "vec", tag = "1")]
+    pub organization_id: ::prost::alloc::vec::Vec<u8>,
+    #[prost(bool, tag = "2")]
+    pub stored: bool,
+    #[prost(uint32, tag = "3")]
+    pub refused: u32,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord, ::prost::Enumeration)]
 #[repr(i32)]
