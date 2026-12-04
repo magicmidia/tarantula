@@ -2001,7 +2001,7 @@ async fn the_agent_checks_its_own_package_and_the_authorization_before_touching_
     let device_b = device(Behavior::Answer).await;
     let (asset_a, model) = telnet_asset(&world, &world.org, device_a.port).await;
     let (asset_b, model_b) = telnet_asset(&world, &world.org, device_b.port).await;
-    // A first session installs the package (45 days of validity) while there is no job.
+    // A first session installs the package (35 days of validity) while there is no job.
     agent(&world, &[&world.org]).await.sync(&world).await;
 
     // 1. An AGENT whose trusted clock is 50 days ahead: its package has expired. The SERVER still
